@@ -6,8 +6,11 @@ use boss_coordinator_thread_reconciler::Changes;
 use boss_protocol::{CoordinatorThreadCreationTrigger, CoordinatorThreadLinkKind, CoordinatorThreadSummary};
 use std::collections::{BTreeMap, BTreeSet};
 
-fn enabled(state: &ServerState) -> bool {
+pub(super) fn enabled(state: &ServerState) -> bool {
     coordinator_threads::enabled(state)
+        && state
+            .feature_flags
+            .is_enabled(boss_feature_flags::COORDINATOR_ONGOING_EFFORT_THREADS_FLAG)
         && state
             .feature_flags
             .is_enabled(boss_feature_flags::COORDINATOR_PERSISTENT_HISTORY_FLAG)
@@ -22,7 +25,7 @@ pub(super) fn reconcile_after_archive(
     changed_threads: &[CoordinatorThreadSummary],
     now_ms: i64,
 ) -> Result<Changes> {
-    if !enabled(state) || turn_uids.is_empty() {
+    if !enabled(state) {
         return Ok(Changes::default());
     }
     let db = &state.work_db;
@@ -42,26 +45,28 @@ pub(super) fn reconcile_after_archive(
         let Some(mut thread) = db.get_coordinator_thread(&changed.id)? else {
             continue;
         };
+        let projects: BTreeSet<String> = thread
+            .links
+            .iter()
+            .filter(|link| link.target_kind == CoordinatorThreadLinkKind::Project)
+            .map(|link| link.target_id.clone())
+            .collect();
         if thread.primary_project_id.is_none()
-            && let Some(project) = thread
-                .links
-                .iter()
-                .find(|link| link.target_kind == CoordinatorThreadLinkKind::Project)
-                .map(|link| link.target_id.clone())
+            && projects.len() == 1
+            && let Some(project) = projects.first()
         {
-            let (adopted, retired) = db.adopt_ongoing_effort_project(&thread.id, &project, now_ms)?;
+            let (adopted, retired, moved) = db.adopt_ongoing_effort_project(&thread.id, project, now_ms)?;
             if let Some(retired) = retired {
                 removed.insert(retired);
             }
+            item_uids.extend(moved);
             thread = adopted;
         }
-        if thread.primary_project_id.is_some() {
-            let turns = db.backfill_coordinator_thread_effort(&thread.id, &[], now_ms)?;
-            item_uids.extend(db.coordinator_turn_item_ids(&turns)?);
-        }
+        item_uids.extend(db.backfill_new_coordinator_effort_links(&thread.id, now_ms)?);
         threads.insert(thread.id.clone(), thread);
     }
 
+    threads.retain(|id, _| !removed.contains(id));
     let tags = db.coordinator_chat_item_thread_tags(&item_uids.into_iter().collect::<Vec<_>>())?;
     Ok(Changes {
         threads: threads.into_values().collect(),

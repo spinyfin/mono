@@ -85,6 +85,10 @@ impl ThreadLifecycleSweep {
             int(COORDINATOR_THREAD_INACTIVITY_HOURS_SETTING, 72),
             int(COORDINATOR_HISTORY_RETENTION_DAYS_SETTING, 0),
         )
+        .with_ongoing_efforts_enabled(
+            self.feature_flags
+                .is_enabled(boss_feature_flags::COORDINATOR_ONGOING_EFFORT_THREADS_FLAG),
+        )
         .with_ongoing_effort_inactivity_days(int(COORDINATOR_ONGOING_EFFORT_INACTIVITY_DAYS_SETTING, 14));
         let now_ms = SystemTime::now()
             .duration_since(UNIX_EPOCH)
