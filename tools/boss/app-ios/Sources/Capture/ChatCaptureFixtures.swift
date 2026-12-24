@@ -10,9 +10,19 @@ import UniformTypeIdentifiers
 
 /// A canned coordinator for screenshots: one conversation and no network.
 struct FixtureChatTransport: CoordinatorChatTransport {
+    enum StopBehavior: Sendable {
+        case offline
+        case hold
+        case fail(RPCError)
+    }
+
+    var phase: Boss_Client_V1_ConversationPhase = .waitingForPermission
+    var stopBehavior: StopBehavior = .offline
+
     @MainActor func conversation(instanceID: String) -> CoordinatorStreamStore {
-        CoordinatorStreamStore(projection: ConversationProjection()) { _, deliver in
-            for frame in Self.frames {
+        let phase = self.phase
+        return CoordinatorStreamStore(projection: ConversationProjection()) { _, deliver in
+            for frame in Self.frames(phase: phase) {
                 guard await deliver(frame) else { return }
             }
             try await Task.sleep(for: .seconds(3600))
@@ -43,6 +53,18 @@ struct FixtureChatTransport: CoordinatorChatTransport {
         throw Self.offline
     }
 
+    func stopTurn(_ request: Boss_Client_V1_StopTurnRequest) async throws -> Boss_Client_V1_StopTurnResponse {
+        switch stopBehavior {
+        case .offline:
+            throw Self.offline
+        case .hold:
+            try await Task.sleep(for: .seconds(3600))
+            return Boss_Client_V1_StopTurnResponse()
+        case .fail(let error):
+            throw error
+        }
+    }
+
     func history(_ request: Boss_Client_V1_ListHistoryRequest) async throws -> Boss_Client_V1_ListHistoryResponse {
         Boss_Client_V1_ListHistoryResponse()
     }
@@ -69,14 +91,14 @@ struct FixtureChatTransport: CoordinatorChatTransport {
 
     // MARK: - The conversation
 
-    private static var frames: [Boss_Client_V1_ConversationFrame] {
+    private static func frames(phase: Boss_Client_V1_ConversationPhase) -> [Boss_Client_V1_ConversationFrame] {
         var cursor = Boss_Client_V1_Cursor()
         cursor.epochID = "fixture-generation"
         cursor.seq = 20
 
         var snapshot = Boss_Client_V1_ConversationSnapshot()
-        snapshot.items = items
-        snapshot.state.phase = .waitingForPermission
+        snapshot.items = items(phase: phase)
+        snapshot.state.phase = phase
 
         var first = Boss_Client_V1_ConversationFrame()
         first.cursor = cursor
@@ -87,7 +109,7 @@ struct FixtureChatTransport: CoordinatorChatTransport {
         return [first, second]
     }
 
-    private static var items: [Boss_Client_V1_ChatItem] {
+    private static func items(phase: Boss_Client_V1_ConversationPhase) -> [Boss_Client_V1_ChatItem] {
         let reply = """
             Two changes are ready to merge:
 
@@ -96,25 +118,34 @@ struct FixtureChatTransport: CoordinatorChatTransport {
 
             Run `bossctl devices list` to see this phone.
             """
-        var permission = Boss_Client_V1_PermissionRequest()
-        permission.requestID = "merge"
-        permission.title = "Merge the retry backoff change?"
-        permission.input = "gh pr merge 42 --squash"
-        permission.resolution = .pending
-        permission.options = [
-            option("allow", "Allow", .allowOnce),
-            option("reject", "Deny", .rejectOnce),
-        ]
-
-        let bodies: [Boss_Client_V1_ChatItem.OneOf_Body] = [
+        var bodies: [Boss_Client_V1_ChatItem.OneOf_Body] = [
             message(.user, "What is waiting on me this morning?"),
             activity(.toolCall, "gh pr list", "2 open pull requests", "completed"),
             activity(.agent, "ci-watcher", "Watching the pairing copy checks", "running"),
-            message(.coordinator, reply),
-            activity(.notice, "login_required", "Run claude login.", ""),
-            message(.user, "Merge the retry one."),
-            .permission(permission),
         ]
+        if phase == .waitingForPermission {
+            var permission = Boss_Client_V1_PermissionRequest()
+            permission.requestID = "merge"
+            permission.title = "Merge the retry backoff change?"
+            permission.input = "gh pr merge 42 --squash"
+            permission.resolution = .pending
+            permission.options = [
+                option("allow", "Allow", .allowOnce),
+                option("reject", "Deny", .rejectOnce),
+            ]
+            bodies += [
+                message(.coordinator, reply),
+                activity(.notice, "login_required", "Run claude login.", ""),
+                message(.user, "Merge the retry one."),
+                .permission(permission),
+            ]
+        } else {
+            bodies += [
+                message(.coordinator, reply),
+                message(.user, "Run the full test suite and report any failures."),
+                activity(.toolCall, "bazel test //tools/boss/app-ios/...", "Running tests", "running"),
+            ]
+        }
         let start: UInt64 = 1_750_000_000_000
         return bodies.enumerated().map { index, body in
             var item = Boss_Client_V1_ChatItem()

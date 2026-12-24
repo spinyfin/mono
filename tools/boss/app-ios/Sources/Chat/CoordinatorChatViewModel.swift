@@ -36,6 +36,11 @@ final class CoordinatorChatViewModel {
         case failed(String)
     }
 
+    enum StopState: Equatable {
+        case stopping
+        case failed(String)
+    }
+
     struct ImageKey: Hashable {
         let instanceID: String
         let generationID: String
@@ -67,6 +72,7 @@ final class CoordinatorChatViewModel {
     private var composers: [Instance: Composer] = [:]
     private(set) var outbox: [OutboxMessage] = []
     private var permissionAnswers: [String: PermissionAnswer] = [:]
+    private var stopStates: [Instance: StopState] = [:]
     private var images: [ImageKey: ImageState] = [:]
 
     private(set) var history = ChatHistory()
@@ -412,6 +418,42 @@ final class CoordinatorChatViewModel {
                 permissionAnswers[key] = .failed("This request is no longer open.")
             } catch {
                 permissionAnswers[key] = .failed(Self.describe(error))
+            }
+        }
+    }
+
+    // MARK: - Stopping a turn
+
+    var stopState: StopState? { stopStates[selected] }
+
+    var canStopTurn: Bool {
+        switch store.projection.state.phase {
+        case .working, .waitingForPermission: true
+        default: false
+        }
+    }
+
+    @discardableResult
+    func stopTurn() -> Task<Void, Never>? {
+        let instance = selected
+        guard canStopTurn,
+            stopStates[instance] != .stopping,
+            let generationID = store.projection.epochID,
+            !generationID.isEmpty
+        else { return nil }
+        stopStates[instance] = .stopping
+        var request = Boss_Client_V1_StopTurnRequest()
+        request.instanceID = instanceID(for: instance)
+        request.generationID = generationID
+        return Task { [request] in
+            do {
+                _ = try await transport.stopTurn(request)
+                stopStates[instance] = nil
+            } catch let error as RPCError where error.code == .failedPrecondition {
+                // The turn finished or the generation moved on before the stop arrived.
+                stopStates[instance] = nil
+            } catch {
+                stopStates[instance] = .failed(Self.describe(error))
             }
         }
     }
