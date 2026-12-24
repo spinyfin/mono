@@ -17,11 +17,11 @@ use super::short_propose_run::{ShortProposeRun, run_short_propose_agent};
 use super::*;
 
 /// How long one review run may take before it counts as unavailable. Runs on
-/// recorded comparisons of 76-328 KB took 10-21 seconds, so this is about twice
-/// the slowest. The merge reconcile that waits for it is cancelled after 60
-/// seconds (`RECONCILE_ONE_TIMEOUT`), which leaves room for the source fetch and
-/// the subprocess teardown.
-const DEADLINE: Duration = Duration::from_secs(45);
+/// recorded comparisons of 76-328 KB took 10-21 seconds. The merge reconcile
+/// that waits for it is cancelled after 60 seconds (`RECONCILE_ONE_TIMEOUT`);
+/// with the 5 second teardown margin, this leaves 20 seconds for the source
+/// fetch and everything else before the review.
+const DEADLINE: Duration = Duration::from_secs(35);
 
 /// The [`RepairReviewAgent`] of a running engine. It is handed to the merge
 /// sweep before [`ServerState`] exists and bound to it once it does; until

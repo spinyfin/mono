@@ -87,7 +87,7 @@ where
     let socket_path =
         existing_socket.ok_or_else(|| anyhow::anyhow!("frontend socket path not set for {label} agent"))?;
 
-    // The teardown margin is for reaping the process, not for answering.
+// The teardown margin is for reaping the process, not for answering.
     let ticket = state
         .propose_runs
         .register_until(kind, &work_item_id, Instant::now() + deadline, validate);

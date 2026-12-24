@@ -146,6 +146,38 @@ impl ProposeRunRegistry {
         }
     }
 
+    /// Like [`Self::register`], but nothing is accepted at or after
+    /// `accept_until`. The clock is read on both sides of `validate`, so a
+    /// submission that arrives late and one whose validation finishes late are
+    /// both refused. A value accepted in time stays accepted.
+    pub fn register_until<T, F>(
+        &self,
+        allowed_kind: ProposalKind,
+        work_item_id: impl Into<String>,
+        accept_until: Instant,
+        validate: F,
+    ) -> ProposeRunTicket<T>
+    where
+        T: Send + 'static,
+        F: Fn(&str) -> std::result::Result<T, ProposalSubmissionError> + Send + Sync + 'static,
+    {
+        let refuse_if_late = move || {
+            if Instant::now() < accept_until {
+                return Ok(());
+            }
+            Err(ProposalSubmissionError::new(
+                ProposalErrorCode::NotAccepted,
+                "the deadline for this run has passed",
+            ))
+        };
+        self.register(allowed_kind, work_item_id, move |canonical_json| {
+            refuse_if_late()?;
+            let value = validate(canonical_json)?;
+            refuse_if_late()?;
+            Ok(value)
+        })
+    }
+
     /// The single [`ProposalKind`] `run_id` is permitted to submit, or `None`
     /// when `run_id` is not an active short propose-agent run.
     pub fn allowed_kind(&self, run_id: &str) -> Option<ProposalKind> {
@@ -777,6 +809,41 @@ mod tests {
 
         drop(ticket);
         assert_eq!(registry.allowed_kind(&run_id), None);
+    }
+
+    #[test]
+    fn nothing_is_accepted_once_the_deadline_has_passed() {
+        let registry = ProposeRunRegistry::new();
+        let submit = |ticket: &ProposeRunTicket<()>| {
+            registry
+                .submit(ticket.run_id(), ProposalKind::MergeIntentReview, "{}")
+                .unwrap()
+        };
+
+        // The submission arrives after the deadline.
+        let late: ProposeRunTicket<()> =
+            registry.register_until(ProposalKind::MergeIntentReview, "task", Instant::now(), |_| Ok(()));
+        assert_eq!(submit(&late).unwrap_err().code, ProposalErrorCode::NotAccepted);
+        assert!(late.take_accepted().is_none());
+
+        // It arrives in time, but validating it outlasts the deadline.
+        let accept_until = Instant::now() + Duration::from_millis(200);
+        let slow: ProposeRunTicket<()> =
+            registry.register_until(ProposalKind::MergeIntentReview, "task", accept_until, move |_| {
+                std::thread::sleep(accept_until.saturating_duration_since(Instant::now()));
+                Ok(())
+            });
+        assert_eq!(submit(&slow).unwrap_err().code, ProposalErrorCode::NotAccepted);
+        assert!(slow.take_accepted().is_none());
+
+        let in_time: ProposeRunTicket<()> = registry.register_until(
+            ProposalKind::MergeIntentReview,
+            "task",
+            Instant::now() + Duration::from_secs(60),
+            |_| Ok(()),
+        );
+        submit(&in_time).unwrap();
+        assert!(in_time.take_accepted().is_some());
     }
 
     #[test]
