@@ -1805,6 +1805,8 @@ pub enum FrontendEvent {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         value: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
+        int_value: Option<i64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         coordinators: Option<CoordinatorsConfigSnapshot>,
     },
     /// Response to [`FrontendRequest::GetSettings`]: a snapshot of every
@@ -1814,6 +1816,8 @@ pub enum FrontendEvent {
         settings: Vec<SettingSnapshot>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         string_settings: Vec<StringSettingSnapshot>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        int_settings: Vec<IntSettingSnapshot>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         coordinators: Option<CoordinatorsConfigSnapshot>,
     },

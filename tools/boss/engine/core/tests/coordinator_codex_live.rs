@@ -134,6 +134,7 @@ async fn setting(app: &mut App, key: &str, value: &str) {
                 key: key.into(),
                 value: Some(value.into()),
                 enabled: None,
+                int_value: None,
             })
             .await,
             FrontendEvent::SettingSet { .. }

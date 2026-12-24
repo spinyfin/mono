@@ -37,9 +37,9 @@ pub use invalidation::{InvalidationClass, MAX_RUNTIME_PATCH_ITEMS, WorkRuntimePa
 // Snapshot / pool-summary DTOs: split out to keep this file under the size limit.
 mod snapshot_wire;
 pub use snapshot_wire::{
-    CoordinatorConfigStatus, CoordinatorsConfigSnapshot, FeatureFlagSnapshot, OffsiteBackupSettings,
-    OperatorDecisionNotification, SettingSnapshot, StringSettingSnapshot, TrunkQueueCheckDto, WorkerPoolClaimEntry,
-    WorkerPoolEntry, WorkspacePoolEntry,
+    CoordinatorConfigStatus, CoordinatorsConfigSnapshot, FeatureFlagSnapshot, IntSettingSnapshot,
+    OffsiteBackupSettings, OperatorDecisionNotification, SettingSnapshot, StringSettingSnapshot, TrunkQueueCheckDto,
+    WorkerPoolClaimEntry, WorkerPoolEntry, WorkspacePoolEntry,
 };
 
 mod topic_event_payload;

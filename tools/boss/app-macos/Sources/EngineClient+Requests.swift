@@ -230,6 +230,19 @@ extension EngineClient {
         ])
     }
 
+    /// Set one per-installation integer setting. Engine validates against
+    /// `[min, max]` before mutating or persisting `settings.toml` and replies
+    /// with `setting_set` on success or `work_error` (carrying the same
+    /// request ID) on rejection.
+    @discardableResult
+    func sendSetIntSetting(key: String, value: Int64) -> String? {
+        sendLine([
+            "type": "set_setting",
+            "key": key,
+            "int_value": NSNumber(value: value),
+        ])
+    }
+
     /// Fetch the persisted off-machine backup configuration.
     @discardableResult
     func sendGetOffsiteBackup() -> String? {

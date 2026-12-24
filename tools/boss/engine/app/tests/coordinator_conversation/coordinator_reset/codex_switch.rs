@@ -1246,6 +1246,7 @@ async fn failed_target_startup_retains_recovery_and_supports_retry_and_return_to
             key: COORDINATOR_DRIVER_SETTING.to_owned(),
             enabled: None,
             value: Some(COORDINATOR_DRIVER_CLAUDE.to_owned()),
+            int_value: None,
         },
     )
     .await;

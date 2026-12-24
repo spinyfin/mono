@@ -768,6 +768,38 @@ extension EngineClient {
         )
     }
 
+    func parseStrictInt64(_ raw: Any?) -> Int64? {
+        guard let number = raw as? NSNumber else { return nil }
+        if CFGetTypeID(number) == CFBooleanGetTypeID() { return nil }
+        if CFNumberIsFloatType(number) { return nil }
+        var value: Int64 = 0
+        guard CFNumberGetValue(number, .sInt64Type, &value) else { return nil }
+        return value
+    }
+
+    func parseEngineIntSetting(_ payload: [String: Any]) -> EngineIntSetting? {
+        guard
+            let key = payload["key"] as? String,
+            !key.isEmpty,
+            let description = payload["description"] as? String,
+            let defaultValue = parseStrictInt64(payload["default_value"]),
+            let value = parseStrictInt64(payload["value"]),
+            let min = parseStrictInt64(payload["min"]),
+            let max = parseStrictInt64(payload["max"]),
+            min <= max
+        else {
+            return nil
+        }
+        return EngineIntSetting(
+            key: key,
+            description: description,
+            defaultValue: defaultValue,
+            value: value,
+            min: min,
+            max: max
+        )
+    }
+
     func parseEngineStringSetting(_ payload: [String: Any]) -> EngineStringSetting? {
         guard
             let key = payload["key"] as? String,

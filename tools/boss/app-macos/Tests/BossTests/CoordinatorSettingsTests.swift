@@ -76,9 +76,10 @@ final class CoordinatorSettingsTests: XCTestCase {
 
         await fulfillment(of: [expectation], timeout: 2.0)
 
-        if case let .settingsList(settings, stringSettings, coordinators) = events[0] {
+        if case let .settingsList(settings, stringSettings, intSettings, coordinators) = events[0] {
             XCTAssertEqual(settings.count, 1)
             XCTAssertEqual(stringSettings.count, 2)
+            XCTAssertTrue(intSettings.isEmpty)
             XCTAssertEqual(stringSettings[0].key, CoordinatorSettingKey.interactiveModel)
             XCTAssertEqual(stringSettings[0].value, "sonnet")
             XCTAssertEqual(stringSettings[0].allowedValues, ["opus", "sonnet", "fable"])
@@ -95,9 +96,10 @@ final class CoordinatorSettingsTests: XCTestCase {
             XCTFail("expected settingsList, got \(events[0])")
         }
 
-        if case let .settingSet(key, _, value, coordinators, requestId) = events[1] {
+        if case let .settingSet(key, _, value, intValue, coordinators, requestId) = events[1] {
             XCTAssertEqual(key, CoordinatorSettingKey.backgroundModel)
             XCTAssertEqual(value, "sonnet")
+            XCTAssertNil(intValue)
             XCTAssertEqual(requestId, "req-set")
             XCTAssertEqual(coordinators?.background.model, "sonnet")
             XCTAssertEqual(coordinators?.background.runningModel, "opus")
@@ -351,7 +353,7 @@ final class CoordinatorSettingsTests: XCTestCase {
         """)
         await fulfillment(of: [exp], timeout: 2.0)
 
-        guard case let .settingsList(_, stringSettings, coordinators) = events.first,
+        guard case let .settingsList(_, stringSettings, _, coordinators) = events.first,
               let interactive = coordinators?.interactive
         else {
             XCTFail("expected settingsList with interactive coordinators status")
@@ -494,5 +496,164 @@ final class CoordinatorSettingsTests: XCTestCase {
         XCTAssertNil(vm.pendingCoordinatorReset)
         XCTAssertFalse(vm.coordinatorResetWaiting)
         XCTAssertNil(vm.coordinatorModelRecreateConfirmation)
+    }
+
+    private func sampleIntSettings(
+        inactivityHours: Int64 = 72,
+        retentionDays: Int64 = 0
+    ) -> [EngineIntSetting] {
+        [
+            EngineIntSetting(
+                key: CoordinatorSettingKey.threadInactivityHours,
+                description: "Hours before a coordinator thread expires.",
+                defaultValue: 72,
+                value: inactivityHours,
+                min: 1,
+                max: 720
+            ),
+            EngineIntSetting(
+                key: CoordinatorSettingKey.historyRetentionDays,
+                description: "Days of coordinator chat history kept. 0 keeps it forever.",
+                defaultValue: 0,
+                value: retentionDays,
+                min: 0,
+                max: 3650
+            ),
+        ]
+    }
+
+    func testEngineClientDecodesIntSettingsAndRejectsNonIntegerPayloads() async {
+        let client = EngineClient(socketPath: "/tmp/unused-int-settings-test.sock")
+        var events: [EngineEvent] = []
+        let expectation = XCTestExpectation(description: "decoded int settings wire events")
+        client.onEvent = { event in
+            events.append(event)
+            if events.count == 2 {
+                expectation.fulfill()
+            }
+        }
+
+        let settingsListLine = """
+        {"request_id":"req-int-list","payload":{"type":"settings_list","settings":[],"string_settings":[],"int_settings":[{"key":"coordinator.thread_inactivity_hours","description":"Inactivity","default_value":72,"value":48,"min":1,"max":720},{"key":"coordinator.history_retention_days","description":"Retention","default_value":0,"value":90,"min":0,"max":3650},{"key":"bad.bool","description":"Bad bool","default_value":0,"value":true,"min":0,"max":10},{"key":"bad.float","description":"Bad float","default_value":0,"value":1.5,"min":0,"max":10},{"key":"bad.range","description":"Bad range","default_value":5,"value":5,"min":10,"max":1}]}}
+        """
+        let settingSetLine = """
+        {"request_id":"req-int-set","payload":{"type":"setting_set","key":"coordinator.thread_inactivity_hours","enabled":false,"int_value":24}}
+        """
+
+        client.consumeLineForTesting(settingsListLine)
+        client.consumeLineForTesting(settingSetLine)
+
+        await fulfillment(of: [expectation], timeout: 2.0)
+
+        if case let .settingsList(_, _, intSettings, _) = events[0] {
+            XCTAssertEqual(intSettings.count, 2)
+            XCTAssertEqual(intSettings[0].key, CoordinatorSettingKey.threadInactivityHours)
+            XCTAssertEqual(intSettings[0].defaultValue, 72)
+            XCTAssertEqual(intSettings[0].value, 48)
+            XCTAssertEqual(intSettings[0].min, 1)
+            XCTAssertEqual(intSettings[0].max, 720)
+            XCTAssertEqual(intSettings[1].key, CoordinatorSettingKey.historyRetentionDays)
+            XCTAssertEqual(intSettings[1].defaultValue, 0)
+            XCTAssertEqual(intSettings[1].value, 90)
+            XCTAssertEqual(intSettings[1].min, 0)
+            XCTAssertEqual(intSettings[1].max, 3650)
+        } else {
+            XCTFail("expected settingsList, got \(events[0])")
+        }
+
+        if case let .settingSet(key, _, value, intValue, _, requestId) = events[1] {
+            XCTAssertEqual(key, CoordinatorSettingKey.threadInactivityHours)
+            XCTAssertNil(value)
+            XCTAssertEqual(intValue, 24)
+            XCTAssertEqual(requestId, "req-int-set")
+        } else {
+            XCTFail("expected settingSet, got \(events[1])")
+        }
+    }
+
+    func testRejectedAndAcceptedIntSettingsAvoidOptimisticMutationAndHandleDisconnect() {
+        let model = ChatViewModel(socketPath: "/tmp/boss-test-\(UUID().uuidString).sock")
+        var sent: [[String: Any]] = []
+        model.outboundRecorder = { sent.append($0) }
+        model.engine.simulateConnectedForTesting = true
+
+        model.applyEventForTest(.settingsList(
+            settings: [],
+            stringSettings: [],
+            intSettings: sampleIntSettings(),
+            coordinators: nil
+        ))
+
+        // Rejected out-of-range write sends int_value only, does not mutate optimistically,
+        // and routes the correlated work_error into intSettingErrors without leaking to workErrorMessage.
+        model.setEngineIntSetting(key: CoordinatorSettingKey.threadInactivityHours, value: 999)
+        XCTAssertEqual(sent.last?["type"] as? String, "set_setting")
+        XCTAssertEqual(sent.last?["key"] as? String, CoordinatorSettingKey.threadInactivityHours)
+        XCTAssertEqual((sent.last?["int_value"] as? NSNumber)?.int64Value, 999)
+        XCTAssertNil(sent.last?["enabled"])
+        XCTAssertNil(sent.last?["value"])
+        XCTAssertEqual(model.intSetting(for: CoordinatorSettingKey.threadInactivityHours)?.value, 72)
+        XCTAssertTrue(model.pendingIntSettingKeys.contains(CoordinatorSettingKey.threadInactivityHours))
+        guard let reqID = model.pendingIntSettingRequests.keys.first else {
+            XCTFail("expected pending int setting request ID")
+            return
+        }
+        let rejection = "setting \"coordinator.thread_inactivity_hours\" must be between 1 and 720, got 999"
+        model.applyEventForTest(.workError(message: rejection, requestId: reqID))
+        XCTAssertEqual(model.intSetting(for: CoordinatorSettingKey.threadInactivityHours)?.value, 72)
+        XCTAssertEqual(model.intSettingErrors[CoordinatorSettingKey.threadInactivityHours], rejection)
+        XCTAssertFalse(model.pendingIntSettingKeys.contains(CoordinatorSettingKey.threadInactivityHours))
+        XCTAssertNil(model.workErrorMessage)
+
+        // Accepted write commits new value and clears inline error.
+        model.setEngineIntSetting(key: CoordinatorSettingKey.historyRetentionDays, value: 90)
+        let retentionReqID = model.pendingIntSettingRequests.keys.first
+        model.intSettingErrors[CoordinatorSettingKey.historyRetentionDays] = "stale error"
+        model.applyEventForTest(.settingSet(
+            key: CoordinatorSettingKey.historyRetentionDays,
+            enabled: false,
+            value: nil,
+            intValue: 90,
+            coordinators: nil,
+            requestId: retentionReqID
+        ))
+        XCTAssertEqual(model.intSetting(for: CoordinatorSettingKey.historyRetentionDays)?.value, 90)
+        XCTAssertNil(model.intSettingErrors[CoordinatorSettingKey.historyRetentionDays])
+        XCTAssertTrue(model.pendingIntSettingKeys.isEmpty)
+
+        // Disconnect settles any in-flight integer setting write with an inline error.
+        model.setEngineIntSetting(key: CoordinatorSettingKey.threadInactivityHours, value: 48)
+        XCTAssertTrue(model.pendingIntSettingKeys.contains(CoordinatorSettingKey.threadInactivityHours))
+        model.disconnectIntSettingEdits()
+        XCTAssertTrue(model.pendingIntSettingKeys.isEmpty)
+        XCTAssertEqual(model.intSetting(for: CoordinatorSettingKey.threadInactivityHours)?.value, 72)
+        XCTAssertEqual(
+            model.intSettingErrors[CoordinatorSettingKey.threadInactivityHours],
+            "Connection lost before the setting change was confirmed."
+        )
+    }
+
+    func testIntSettingPresentationHelpersFormatUnitsAndKeepForeverDefault() {
+        let inactivity = sampleIntSettings()[0]
+        let retention = sampleIntSettings()[1]
+        XCTAssertEqual(CoordinatorSettingsPresentation.intSettingUnitLabel(1, singular: "hour", plural: "hours"), "hour")
+        XCTAssertEqual(CoordinatorSettingsPresentation.intSettingUnitLabel(72, singular: "hour", plural: "hours"), "hours")
+        XCTAssertEqual(
+            CoordinatorSettingsPresentation.intSettingRangeHint(
+                inactivity,
+                singularUnit: "hour",
+                pluralUnit: "hours"
+            ),
+            "Default: 72 hours (1–720)."
+        )
+        XCTAssertEqual(
+            CoordinatorSettingsPresentation.intSettingRangeHint(
+                retention,
+                singularUnit: "day",
+                pluralUnit: "days",
+                zeroLabel: "Keep forever"
+            ),
+            "0 = Keep forever. Default: 0 (Keep forever) (0–3650)."
+        )
     }
 }

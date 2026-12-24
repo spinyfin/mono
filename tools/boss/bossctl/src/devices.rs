@@ -108,6 +108,7 @@ async fn set_listener(client: &mut BossClient, json: bool, value: String) -> Res
             key: LISTEN_SETTING.to_owned(),
             enabled: None,
             value: Some(value),
+            int_value: None,
         })
         .await
         .context("saving the listener setting")?;
