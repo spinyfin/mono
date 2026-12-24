@@ -69,6 +69,12 @@ pub(super) async fn write_claimed_probe(
             }
             ProbeDispatchOutcome::Dispatched(state)
         }
+        Err(PaneSendFailure::Tmux(error)) if error.is::<super::pane_provider_limit::ProviderLimitDialogOnScreen>() => {
+            let state = server_state
+                .settle_provider_limited_probe(run_id, &probe_id, error.to_string())
+                .await;
+            ProbeDispatchOutcome::Dispatched(state)
+        }
         Err(PaneSendFailure::Tmux(error)) if error.is::<boss_tmux::BlockingDialogOnScreen>() => {
             server_state
                 .settle_blocked_probe(run_id, &probe_id, error.to_string())
@@ -446,6 +452,14 @@ pub(super) async fn inject_claimed_probe(
                  released, so there was no later boundary to re-queue against",
             )
             .await
+        }
+        PaneInjectOutcome::SendFailed(PaneSendFailure::Tmux(error))
+            if error.is::<super::pane_provider_limit::ProviderLimitDialogOnScreen>() =>
+        {
+            let state = server_state
+                .settle_provider_limited_probe(run_id, &probe_id, error.to_string())
+                .await;
+            ProbeDispatchOutcome::Dispatched(state)
         }
         PaneInjectOutcome::SendFailed(PaneSendFailure::Tmux(error))
             if error.is::<boss_tmux::BlockingDialogOnScreen>() =>

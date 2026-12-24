@@ -165,6 +165,112 @@ pub fn extract_grok_provider_limit(text: &str, now_epoch_s: i64) -> Option<crate
     None
 }
 
+const GROK_PANE_TAIL_WINDOW_LINES: usize = 20;
+
+const EXPLICIT_PANE_LIMIT_MARKERS: &[&str] = &[
+    "you hit your weekly limit",
+    "you've hit your weekly limit",
+    "you have hit your weekly limit",
+    "usage_limit_reached",
+    "usage_pool_exhausted",
+];
+
+const PANE_LIMIT_CHOICE_MARKERS: &[&str] = &["buy more credits", "buy credits", "try again"];
+
+const CHOICE_PAIRED_PANE_LIMIT_MARKERS: &[&str] = &["weekly limit", "usage limit"];
+
+fn is_grok_boxed_composer_start(line: &str) -> bool {
+    let Some(rest) = line.strip_prefix(['│', '┃', '║', '|']) else {
+        return false;
+    };
+    rest.trim_start().starts_with('❯')
+}
+
+fn is_grok_box_bottom_border(line: &str) -> bool {
+    line.starts_with(['╰', '└', '┗'])
+}
+
+fn clean_grok_dialog_line(line: &str) -> &str {
+    const TRIM_CHARS: &[char] = &[
+        '╭', '╮', '╰', '╯', '┌', '┐', '└', '┘', '│', '┃', '║', '|', '─', '━', ' ', '\t',
+    ];
+    line.trim_matches(TRIM_CHARS)
+}
+
+/// Extract a provider quota-exhaustion signal when Grok Build's interactive
+/// usage-limit dialog owns the active bottom surface of the visible pane.
+///
+/// Under `--no-alt-screen`, Grok's live composer renders a boxed `│ ❯` prompt
+/// closed by a `╰…╯` border on every idle and busy poll, while historical user
+/// messages in scrollback render a bare `❯` without the box border. When a
+/// modal dialog (such as `"You hit your weekly limit"` with choices to buy more
+/// credits or try again) opens, it replaces that live composer at the bottom of
+/// the screen. Scanning only below any closed `│ ❯` composer box (and refusing
+/// active busy chrome `Esc:cancel` / `[stop]`) ensures assistant prose, file
+/// reads, or test output above an active composer can never match as a dialog.
+pub fn extract_grok_pane_provider_limit(pane_text: &str, now_epoch_s: i64) -> Option<crate::ProviderLimitSignal> {
+    use crate::provider_limit::{ProviderLimitKind, contains_any, signal_from_text};
+
+    let lines: Vec<&str> = pane_text
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .collect();
+    if lines.is_empty() {
+        return None;
+    }
+
+    let active_start = if let Some(composer_idx) = lines.iter().rposition(|line| is_grok_boxed_composer_start(line)) {
+        let rel_close = lines[composer_idx + 1..]
+            .iter()
+            .position(|line| is_grok_box_bottom_border(line))?;
+        composer_idx + 1 + rel_close + 1
+    } else {
+        lines.len().saturating_sub(GROK_PANE_TAIL_WINDOW_LINES)
+    };
+    if active_start >= lines.len() {
+        return None;
+    }
+
+    let active = &lines[active_start..];
+    if active
+        .iter()
+        .any(|line| line.contains("Esc:cancel") || line.contains("[stop]"))
+    {
+        return None;
+    }
+
+    let cleaned: Vec<&str> = active
+        .iter()
+        .map(|line| clean_grok_dialog_line(line))
+        .filter(|line| !line.is_empty())
+        .collect();
+    if cleaned.is_empty() {
+        return None;
+    }
+
+    let joined = cleaned.join("\n");
+    let lower = joined.to_ascii_lowercase();
+    let has_explicit = contains_any(&lower, EXPLICIT_PANE_LIMIT_MARKERS);
+    let has_choices = contains_any(&lower, PANE_LIMIT_CHOICE_MARKERS);
+    let has_choice_paired = has_choices && contains_any(&lower, CHOICE_PAIRED_PANE_LIMIT_MARKERS);
+    if !has_explicit && !has_choice_paired {
+        return None;
+    }
+
+    let mut signal = signal_from_text(ProviderLimitKind::QuotaExhausted, &joined, now_epoch_s);
+    if let Some(headline) = cleaned.iter().copied().find(|line| {
+        let l = line.to_ascii_lowercase();
+        contains_any(&l, EXPLICIT_PANE_LIMIT_MARKERS) || contains_any(&l, CHOICE_PAIRED_PANE_LIMIT_MARKERS)
+    }) {
+        let redacted = crate::redact_diagnostic(headline);
+        if !redacted.is_empty() {
+            signal.provider_message = redacted;
+        }
+    }
+    Some(signal)
+}
+
 /// Classify a raw Grok/xAI error string. See the module docs for the rule
 /// set. Case-insensitive, substring-based; the haystack is space-padded so
 /// a bare status code like `"500"` at the very start or end still matches
@@ -296,5 +402,68 @@ mod tests {
         assert_eq!(signal.kind, crate::ProviderLimitKind::RateLimit);
         assert_eq!(signal.retry_after_secs, Some(8));
         assert_eq!(classify_grok_error(text), WorkerErrorClass::Transient);
+    }
+
+    #[test]
+    fn weekly_limit_dialog_in_pane_is_quota_exhausted() {
+        let dialog = "\
+            Worked for 14m\n\
+            ╭──────────────────────────────────────────────╮\n\
+            │ You hit your weekly limit                    │\n\
+            │ 1 (●) Buy more credits                       │\n\
+            │ 2 (○) Try again                              │\n\
+            ╰──────────────────────────────────────────────╯\n\
+            Shift+Tab:mode  │  Ctrl+.:shortcuts\n";
+        let signal = extract_grok_pane_provider_limit(dialog, 1_000).expect("pane weekly-limit dialog");
+        assert_eq!(signal.kind, crate::ProviderLimitKind::QuotaExhausted);
+        assert_eq!(signal.provider_message, "You hit your weekly limit");
+        assert_eq!(signal.worker_error_class(1_000), WorkerErrorClass::QuotaExhausted);
+
+        let with_reset = "\
+            You hit your weekly limit\n\
+            Resets in 29h\n\
+            ❯ Buy more credits\n\
+              Try again\n";
+        let reset_signal = extract_grok_pane_provider_limit(with_reset, 1_000).expect("pane dialog with reset");
+        assert_eq!(reset_signal.kind, crate::ProviderLimitKind::QuotaExhausted);
+        assert_eq!(reset_signal.provider_message, "You hit your weekly limit");
+        assert_eq!(reset_signal.reset_epoch_s, Some(1_000 + 29 * 3600));
+    }
+
+    #[test]
+    fn pane_limit_extractor_ignores_transcript_above_composer_or_busy_turn() {
+        let idle_with_transcript_mention = "\
+            Found string: \"You hit your weekly limit\"\n\
+            1 (●) Buy more credits\n\
+            2 (○) Try again\n\
+            Worked for 19s\n\
+            ╭─────────────────────────────────────────────╮\n\
+            │ ❯                                           │\n\
+            ╰──────────────────── Grok 4.6 (high) · always-approve ─╯\n\
+            Shift+Tab:mode  │  Ctrl+.:shortcuts\n";
+        assert_eq!(
+            extract_grok_pane_provider_limit(idle_with_transcript_mention, 1_000),
+            None
+        );
+
+        let multiline_composer = "\
+            ╭─────────────────────────────────────────────╮\n\
+            │ ❯ Fix the bug when Grok Build shows         │\n\
+            │   \"You hit your weekly limit\" / Try again │\n\
+            ╰──────────────────── Grok 4.6 (high) · always-approve ─╯\n\
+            Shift+Tab:mode  │  Ctrl+.:shortcuts\n";
+        assert_eq!(extract_grok_pane_provider_limit(multiline_composer, 1_000), None);
+
+        let busy_turn = "\
+            You hit your weekly limit\n\
+            Shift+Tab:mode  │  Esc:cancel  │  Ctrl+.:shortcuts\n";
+        assert_eq!(extract_grok_pane_provider_limit(busy_turn, 1_000), None);
+
+        let approval_dialog = "\
+            ›  Discover boss CLI and propose verbs\n\
+            1 (○) Yes, and don't ask again for anything (always-approve mode)\n\
+            2 (●) Yes, proceed\n\
+            3 (○) No, reject (type to add feedback)\n";
+        assert_eq!(extract_grok_pane_provider_limit(approval_dialog, 1_000), None);
     }
 }

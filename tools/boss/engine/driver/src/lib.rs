@@ -2518,6 +2518,22 @@ pub trait AgentDriver: Send + Sync {
         None
     }
 
+    /// Whether pre-input pane interactions (`send-keys`, interrupt gestures,
+    /// prompt resubmits) should inspect the visible screen via
+    /// [`Self::extract_pane_provider_limit`]. Drivers whose provider limits
+    /// arrive through transcript/hook errors keep the `false` default so no
+    /// extra `tmux capture-pane` runs on their input path.
+    fn checks_pane_for_provider_limit(&self) -> bool {
+        false
+    }
+
+    /// Recognise an active provider quota or rate-limit modal dialog in the
+    /// worker's visible terminal pane. Must ignore ordinary transcript or tool
+    /// output rendered above an active input composer.
+    fn extract_pane_provider_limit(&self, _pane_text: &str, _now_epoch_s: i64) -> Option<ProviderLimitSignal> {
+        None
+    }
+
     /// The tail of this driver's own private error log for the run
     /// `run_id` (the execution id). Consulted for every fatal run alongside
     /// any transcript error rows, so its output may overlap with them;

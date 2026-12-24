@@ -669,3 +669,211 @@ async fn submitted_displacement_breaks_consecutive_delivery_failures() {
         ExecutionStatus::Running
     );
 }
+
+fn record_grok_quota_reading(db: &WorkDb, observed_at_epoch_s: i64, used_percent: f64, resets_at_epoch_s: i64) {
+    let limit = boss_protocol::DriverQuotaLimit::builder()
+        .id("billing-period")
+        .label("Billing period")
+        .applies_to_dispatch(true)
+        .used_percent(used_percent)
+        .window(boss_protocol::DriverQuotaWindow::Weekly)
+        .resets_at_epoch_s(resets_at_epoch_s)
+        .source("grok-quota-probe")
+        .build();
+    let snapshot = boss_protocol::DriverQuotaSnapshot {
+        entries: vec![boss_protocol::DriverQuotaEntry {
+            driver: "grok".into(),
+            observed_at_epoch_s,
+            outcome: boss_protocol::DriverQuotaOutcome::Reading(boss_protocol::DriverQuotaReading::from_windows(
+                vec![limit],
+                0,
+            )),
+        }],
+        generated_at_epoch_s: Some(observed_at_epoch_s),
+        ..Default::default()
+    };
+    db.record_quota_snapshot(&snapshot, observed_at_epoch_s).unwrap();
+}
+
+#[tokio::test]
+async fn nudges_failing_while_driver_is_marked_exhausted_requeue_on_available_driver_without_counting_failures() {
+    let workspace = tempdir().unwrap();
+    let (_dir, db, _product_id, chore_id, execution_id) = fixture(workspace.path());
+    db.set_driver_traffic_split(boss_protocol::DriverTrafficSplit::new(25, 25, 25, 25))
+        .unwrap();
+    db.record_execution_launch_config(&execution_id, "grok", "grok-4.6", None)
+        .unwrap();
+
+    let now = boss_engine_utils::epoch_time::now_epoch_secs();
+    record_grok_quota_reading(&db, now - 600, 100.0, now + 29 * 3600);
+
+    let TestHarness {
+        handler,
+        probes,
+        cube,
+        pane,
+        ..
+    } = TestHarness::new(db.clone(), StubPrDetector::ok(None));
+    let breaker = Arc::new(crate::nudge_breaker::NudgeBreaker::new());
+    let handler = handler.with_nudge_breaker(breaker.clone());
+
+    assert!(matches!(
+        handler.on_stop(&execution_id).await,
+        StopOutcome::AwaitingInput
+    ));
+
+    probes.set_delivery(failed(PROBE_ONE));
+    let outcome = handler.recheck_background_nudge(&execution_id).await;
+    let Some(StopOutcome::ProviderLimitRequeued { detail }) = outcome else {
+        panic!("expected ProviderLimitRequeued when nudge fails on quota-exhausted driver, got {outcome:?}");
+    };
+    assert!(detail.contains("grok provider limit"), "{detail}");
+    assert_eq!(
+        breaker.delivery_failures(&execution_id),
+        0,
+        "undeliverable nudges must not be counted against a quota-stopped run",
+    );
+    assert!(!nudge_breaker_attention_filed(&db, &execution_id));
+
+    let ended = db.get_execution(&execution_id).unwrap();
+    assert_eq!(ended.status, ExecutionStatus::Orphaned);
+    assert!(
+        ended
+            .last_error
+            .as_deref()
+            .is_some_and(|e| e.starts_with("Requeued after grok provider limit")),
+        "unexpected last_error: {:?}",
+        ended.last_error,
+    );
+    let history = db.work_item_history_snapshot(&chore_id).unwrap();
+    assert_eq!(
+        history
+            .executions
+            .iter()
+            .find(|e| e.id == execution_id)
+            .and_then(|e| e.terminal_cause.as_deref()),
+        Some("provider_limit"),
+    );
+
+    let successor = db
+        .list_ready_executions()
+        .unwrap()
+        .into_iter()
+        .find(|exec| exec.work_item_id == chore_id)
+        .expect("unpinned task must be requeued onto an available driver");
+    assert_ne!(successor.id, execution_id);
+    let allocated = db
+        .get_execution_driver_decision(&successor.id)
+        .unwrap()
+        .and_then(|d| d.driver);
+    assert!(
+        allocated.is_some() && allocated.as_deref() != Some("grok"),
+        "requeued execution must route away from quota-exhausted grok, got {allocated:?}",
+    );
+    assert_eq!(cube.release_calls.lock().await.as_slice(), ["lease-1"]);
+    assert_eq!(pane.calls.lock().await.as_slice(), [execution_id.as_str()]);
+    assert!(db.list_attention_items(&execution_id).unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn ordinary_nudge_delivery_failure_with_quota_available_keeps_current_failure_handling() {
+    let workspace = tempdir().unwrap();
+    let (_dir, db, _product_id, chore_id, execution_id) = fixture(workspace.path());
+    db.set_driver_traffic_split(boss_protocol::DriverTrafficSplit::new(25, 25, 25, 25))
+        .unwrap();
+    db.record_execution_launch_config(&execution_id, "grok", "grok-4.6", None)
+        .unwrap();
+
+    let now = boss_engine_utils::epoch_time::now_epoch_secs();
+    record_grok_quota_reading(&db, now - 60, 40.0, now + 29 * 3600);
+
+    let TestHarness {
+        handler, probes, cube, ..
+    } = TestHarness::new(db.clone(), StubPrDetector::ok(None));
+    let breaker = Arc::new(crate::nudge_breaker::NudgeBreaker::new());
+    let handler = handler.with_nudge_breaker(breaker.clone());
+
+    assert!(matches!(
+        handler.on_stop(&execution_id).await,
+        StopOutcome::AwaitingInput
+    ));
+
+    for attempt in 1..crate::nudge_breaker::DEFAULT_MAX_UNPRODUCTIVE_NUDGES {
+        probes.set_delivery(failed(&format!("probe-{attempt}")));
+        let outcome = handler.recheck_background_nudge(&execution_id).await;
+        assert!(
+            matches!(outcome, Some(StopOutcome::AwaitingInput)),
+            "failed delivery {attempt} with quota available must re-issue nudge, got {outcome:?}",
+        );
+        assert_eq!(breaker.delivery_failures(&execution_id), attempt);
+    }
+
+    probes.set_delivery(failed("probe-3"));
+    let outcome = handler.recheck_background_nudge(&execution_id).await;
+    let Some(StopOutcome::NudgeBreakerParked { reason }) = outcome else {
+        panic!("expected NudgeBreakerParked on genuine delivery failure with quota available, got {outcome:?}");
+    };
+    assert!(
+        reason.contains("auto-nudge delivery failed 3 times in a row"),
+        "{reason}"
+    );
+    assert_eq!(db.get_execution(&execution_id).unwrap().status, ExecutionStatus::Failed);
+    assert!(
+        db.list_ready_executions()
+            .unwrap()
+            .into_iter()
+            .all(|exec| exec.work_item_id != chore_id),
+        "genuine delivery failure must not automatically requeue",
+    );
+    assert_eq!(cube.release_calls.lock().await.as_slice(), ["lease-1"]);
+    assert!(nudge_breaker_attention_filed(&db, &execution_id));
+}
+
+#[tokio::test]
+async fn kill_switch_off_restores_nudge_delivery_failure_when_driver_is_exhausted() {
+    let workspace = tempdir().unwrap();
+    let (_dir, db, _product_id, chore_id, execution_id) = fixture(workspace.path());
+    db.set_driver_traffic_split(boss_protocol::DriverTrafficSplit::new(25, 25, 25, 25))
+        .unwrap();
+    db.record_execution_launch_config(&execution_id, "grok", "grok-4.6", None)
+        .unwrap();
+
+    let now = boss_engine_utils::epoch_time::now_epoch_secs();
+    record_grok_quota_reading(&db, now - 600, 100.0, now + 29 * 3600);
+
+    let flags = Arc::new(crate::feature_flags::FeatureFlagsStore::new(
+        workspace.path().join("feature_flags.json"),
+    ));
+    flags
+        .set(crate::feature_flags::PROVIDER_LIMIT_PANE_AND_NUDGE_REQUEUE_FLAG, false)
+        .unwrap();
+
+    let TestHarness { handler, probes, .. } = TestHarness::new(db.clone(), StubPrDetector::ok(None));
+    let breaker = Arc::new(crate::nudge_breaker::NudgeBreaker::new());
+    let handler = handler.with_feature_flags(flags).with_nudge_breaker(breaker.clone());
+
+    assert!(matches!(
+        handler.on_stop(&execution_id).await,
+        StopOutcome::AwaitingInput
+    ));
+    for attempt in 1..crate::nudge_breaker::DEFAULT_MAX_UNPRODUCTIVE_NUDGES {
+        probes.set_delivery(failed(&format!("probe-{attempt}")));
+        assert!(matches!(
+            handler.recheck_background_nudge(&execution_id).await,
+            Some(StopOutcome::AwaitingInput)
+        ));
+    }
+    probes.set_delivery(failed("probe-3"));
+    let outcome = handler.recheck_background_nudge(&execution_id).await;
+    assert!(
+        matches!(outcome, Some(StopOutcome::NudgeBreakerParked { .. })),
+        "{outcome:?}"
+    );
+    assert_eq!(db.get_execution(&execution_id).unwrap().status, ExecutionStatus::Failed);
+    assert!(
+        db.list_ready_executions()
+            .unwrap()
+            .into_iter()
+            .all(|exec| exec.work_item_id != chore_id)
+    );
+}

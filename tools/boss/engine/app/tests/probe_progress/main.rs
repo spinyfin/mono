@@ -5,6 +5,7 @@ use boss_engine_app::app::test_api::worker_routes as app;
 
 mod awaiting_input_status;
 mod driver_start_signal;
+mod grok_weekly_limit;
 mod probe_delivery;
 mod probe_delivery_deadline;
 mod probe_interrupt;

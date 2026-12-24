@@ -567,6 +567,8 @@ impl WorkerCompletionHandler {
         self.build_wait_tracker.forget(&execution.id);
         self.background_children_tracker.forget(&execution.id);
         self.hold_registry.release(&execution.id);
+        self.probe_queuer
+            .clear_pending_probes(&execution.id, "worker stopped by provider limit; execution requeued");
         crate::structured_output::clear_all(&self.structured_output_dir, &execution.id);
         self.finish_worker_teardown(
             &execution.id,
@@ -603,6 +605,72 @@ impl WorkerCompletionHandler {
                 detail: format!("Requeued after {reason}"),
             }
         }
+    }
+
+    /// Classify a live execution as stopped by a provider quota/rate limit
+    /// (observed from an interactive limit dialog in its pane, a driver failure
+    /// hook, or failed nudge delivery while the driver is held for quota
+    /// exhaustion) and requeue it through [`Self::finalize_provider_limited`].
+    pub async fn try_requeue_live_provider_limited(
+        &self,
+        execution_id: &str,
+        driver_name: &str,
+        signal: crate::driver::ProviderLimitSignal,
+        now_epoch_s: i64,
+    ) -> Option<StopOutcome> {
+        if !self
+            .feature_flags
+            .is_enabled(crate::feature_flags::PROVIDER_LIMIT_PANE_AND_NUDGE_REQUEUE_FLAG)
+        {
+            return None;
+        }
+        if self
+            .work_db
+            .provider_limit_suppressed(driver_name, &signal)
+            .unwrap_or(false)
+        {
+            return None;
+        }
+        let execution = match self.work_db.get_execution(execution_id) {
+            Ok(execution) if execution.status.is_live() => execution,
+            Ok(_) => return Some(StopOutcome::AlreadyTerminal),
+            Err(err) => {
+                tracing::error!(
+                    execution_id,
+                    ?err,
+                    "could not load execution for provider-limit requeue"
+                );
+                return Some(StopOutcome::DbError);
+            }
+        };
+        let raw = signal.provider_message.clone();
+        let detail = if signal.worker_error_class(now_epoch_s) == crate::driver::WorkerErrorClass::QuotaExhausted {
+            crate::driver::format_quota_terminal_detail(driver_name, &signal)
+        } else {
+            raw.clone()
+        };
+        if execution.kind == ExecutionKind::Progression {
+            if let Err(err) = self
+                .work_db
+                .record_driver_exhaustion(driver_name, &execution.id, &signal, now_epoch_s)
+            {
+                tracing::warn!(
+                    execution_id = %execution.id,
+                    ?err,
+                    "could not record driver exhaustion for a provider-limited progression run",
+                );
+            }
+            return Some(self.finalize_progression(&execution, Some(&detail)).await);
+        }
+        let recovered = crate::stop::RecoveredFatalDriverDetail::builder()
+            .detail(detail)
+            .raw(raw)
+            .signal(signal)
+            .driver_name(driver_name)
+            .now_epoch_s(now_epoch_s)
+            .had_diagnostic(true)
+            .build();
+        Some(self.finalize_provider_limited(&execution, &recovered).await)
     }
 
     /// Finalize a completed remote worker whose structured-output artifact

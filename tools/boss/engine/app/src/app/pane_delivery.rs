@@ -794,6 +794,9 @@ impl ServerState {
             )));
         }
         let tmux = tmux.with_blocking_dialog_markers(driver.blocking_dialog_markers());
+        self.guard_pane_provider_limit(run_id, driver.as_ref(), &tmux, &session_name)
+            .await
+            .map_err(PaneSendFailure::Tmux)?;
         self.leave_pane_modes_before_keys(run_id, &tmux, &session_name)
             .await
             .map_err(PaneSendFailure::Tmux)?;
@@ -1104,7 +1107,7 @@ impl ServerState {
         Self::tmux_capture_shows_text(&tmux, &session_name, &needle).await
     }
 
-    fn pane_capture_target(&self, run_id: &str) -> Option<(Tmux, String)> {
+    pub(super) fn pane_capture_target(&self, run_id: &str) -> Option<(Tmux, String)> {
         let pane = self.worker_registry.pane_for_run(run_id)?;
         let session_name = pane.tmux_session_name?;
         let tmux = self.tmux_for_pane_delivery(run_id).ok()?;

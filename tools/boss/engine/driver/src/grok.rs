@@ -70,10 +70,11 @@ pub use home::{
     resolve_grok_auth_source, trust_path_variants,
 };
 
-use classify_error::{classify_grok_error, extract_grok_provider_limit};
+use classify_error::{classify_grok_error, extract_grok_pane_provider_limit, extract_grok_provider_limit};
 use environment::GrokProcessEnvironment;
 use home::{read_session_id, read_workspace_path_stamp};
 pub use oauth_refresh::{GROK_LOGIN_AFFIRMATION, GrokOauthLiveness, refresh_shared_oauth_credential_blocking};
+pub use progress::GROK_STOP_FAILURE_NOTIFICATION_PREFIX;
 use progress::GrokProgressSession;
 use transcript::GrokTranscriptSession;
 use turn_end_recovery::{is_cancelled_turn_end, prepare_snapshot};
@@ -798,6 +799,14 @@ impl AgentDriver for GrokDriver {
 
     fn extract_provider_limit(&self, text: &str, now_epoch_s: i64) -> Option<crate::ProviderLimitSignal> {
         extract_grok_provider_limit(text, now_epoch_s)
+    }
+
+    fn checks_pane_for_provider_limit(&self) -> bool {
+        true
+    }
+
+    fn extract_pane_provider_limit(&self, pane_text: &str, now_epoch_s: i64) -> Option<crate::ProviderLimitSignal> {
+        extract_grok_pane_provider_limit(pane_text, now_epoch_s)
     }
 
     fn pane_conversation(&self, _run_id: &str) -> Option<crate::PaneConversation> {

@@ -114,6 +114,10 @@ const APPROVAL_PROMPT_NOTIFICATION_TYPE: &str = "permission_prompt";
 /// `permission_prompt` notification whatever Grok sent.
 pub(super) const APPROVAL_PROMPT_MESSAGE: &str = "Tool permission requested";
 
+/// Prefix written on [`WorkerEvent::Notification`] events normalised from
+/// Grok's `StopFailure` hook (`hookEventName: "stop_failure"`).
+pub const GROK_STOP_FAILURE_NOTIFICATION_PREFIX: &str = "grok StopFailure: ";
+
 /// Whether a decoded event is Grok's approval-prompt notification. Backs
 /// [`crate::AgentDriver::approval_prompt_reported`].
 ///
@@ -191,15 +195,28 @@ fn normalize_grok_hook_event(raw: &Value) -> Result<WorkerEvent, NormalizeError>
     // API-error turns (`StopFailure`) and interrupted/cut-off turns
     // (`StopCancelled`) fire instead of `Stop` in Grok 1.0+. Surfacing them as
     // non-gating `Notification` events lets hook ingress persist
-    // `transcriptPath` and fold any model calls recorded for the turn.
+    // `transcriptPath`, fold any model calls recorded for the turn, and inspect
+    // `errorDetails` when Grok reports account quota exhaustion.
     if let Some(kind @ ("StopFailure" | "StopCancelled")) = canonical.get("hook_event_name").and_then(Value::as_str) {
         let kind = kind.to_owned();
-        let detail = canonical
+        let primary = canonical
             .get("error")
             .or_else(|| canonical.get("reason"))
             .and_then(Value::as_str)
-            .unwrap_or("unspecified")
-            .to_owned();
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let extra = canonical
+            .get("errorDetails")
+            .or_else(|| canonical.get("error_details"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let detail = match (primary, extra) {
+            (Some(primary), Some(extra)) => format!("{primary}: {extra}"),
+            (Some(primary), None) => primary.to_owned(),
+            (None, Some(extra)) => extra.to_owned(),
+            (None, None) => "unspecified".to_owned(),
+        };
         if let Some(object) = canonical.as_object_mut() {
             object.insert("hook_event_name".to_owned(), Value::String("Notification".to_owned()));
             object.insert("message".to_owned(), Value::String(format!("grok {kind}: {detail}")));
@@ -700,6 +717,21 @@ mod tests {
             WorkerEvent::Notification {
                 session_id: "s-1".into(),
                 message: "grok StopCancelled: user_interrupt".into(),
+            }
+        );
+
+        let weekly_limit = json!({
+            "hookEventName": "stop_failure",
+            "sessionId": "s-1",
+            "error": "rate_limit",
+            "errorDetails": "You hit your weekly limit.",
+            "transcriptPath": "/tmp/updates.jsonl",
+        });
+        assert_eq!(
+            session().normalize_progress_event(&weekly_limit).unwrap(),
+            WorkerEvent::Notification {
+                session_id: "s-1".into(),
+                message: "grok StopFailure: rate_limit: You hit your weekly limit.".into(),
             }
         );
     }

@@ -58,6 +58,20 @@ impl TestServer {
         self.inner.mark_in_flight_probe_interrupting(run_id, probe_id)
     }
 
+    pub fn queue_interrupting_hung_wait_probe(&self, run_id: &str, text: &str) -> String {
+        self.inner.queue_probe_inner(
+            run_id.to_owned(),
+            text.to_owned(),
+            false,
+            false,
+            crate::app::probes::QueueOptions {
+                origin: crate::app::probes::ProbeOrigin::HungWait,
+                interrupt: true,
+                requires_turn_boundary: false,
+            },
+        )
+    }
+
     pub fn clear_interrupt_boundary_on_prompt_submit(&self, run_id: &str, ingress_seq: Option<u64>) {
         self.inner
             .clear_interrupt_boundary_on_prompt_submit(run_id, ingress_seq)

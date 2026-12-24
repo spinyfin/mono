@@ -251,6 +251,9 @@ pub(super) async fn dispatch_staged_worker_event_fanout(
     );
     on_heap(|| server_state.publish_hook_derived_events(incoming)).await;
     let stale_boundary = on_heap(|| dispatch_live_worker_state_outcome(server_state, incoming)).await;
+    if on_heap(|| server_state.requeue_on_grok_stop_failure_if_provider_limited(incoming)).await {
+        return;
+    }
     server_state.watch_approval_prompt(incoming);
     // Codex guard-trace observation: record whether this turn's PreToolUse
     // guards ran and what they decided — and, when tool calls ran with no
