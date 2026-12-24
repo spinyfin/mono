@@ -395,7 +395,6 @@ impl LiveHistoryArchiver {
                                             &state,
                                             &snapshot.attribution,
                                             &progress.turns,
-                                            &changes.threads,
                                             super::coordinator_threads::now_ms(),
                                         );
                                         tags.extend(changes.tags);
@@ -417,10 +416,12 @@ impl LiveHistoryArchiver {
                     .unwrap_or_default();
                     progress = next_progress;
                     super::coordinator_threads::publish_changes(&server_state, changes).await;
-                    // `publish_changes` already queues any `seed` threads via the
-                    // single publish chokepoint, so only turn classifications are
-                    // forwarded here.
-                    progress.pending_followups.titles.clear();
+                    // Naming is intentionally queued concurrently from the
+                    // single publish chokepoint (`publish_changes` -> `push`),
+                    // independent of turn classification, so `seed` threads
+                    // settle promptly even when classification is off or slow.
+                    // If classification later combines duplicates, the merge
+                    // retires the duplicate as usual.
                     super::coordinator_thread_followup::spawn(
                         &server_state,
                         std::mem::take(&mut progress.pending_followups),
@@ -542,7 +543,7 @@ struct ArchiveProgress {
     reconciled_attribution: Option<boss_engine_coordinator_chat::AttributionSnapshot>,
     reconciled_items: Vec<String>,
     reconciler: boss_coordinator_thread_reconciler::Reconciler,
-    /// Remembers which turns and titles the follow-up classifier already saw.
+    /// Remembers which turns the follow-up classifier already saw.
     followups: super::coordinator_thread_followup::Tracker,
     /// Follow-up work from the latest reconciliation, taken by the worker.
     pending_followups: super::coordinator_thread_followup::Work,
@@ -911,13 +912,11 @@ pub(super) async fn run_startup_history_import(
         }
         // Sweep pre-existing `seed` rows so none stay hidden after upgrade or
         // restart: rows with no exchanges settle immediately to their fallback
-        // name, and rows with exchanges are published so `push` queues naming.
-        if tag_threads() && flags.is_enabled(boss_feature_flags::COORDINATOR_PERSISTENT_HISTORY_FLAG) {
+        // name regardless of whether they were already added to `changes.threads`,
+        // and rows with exchanges are published so `push` queues naming.
+        if tag_threads() {
             let now = super::coordinator_threads::now_ms();
             for seed_id in work_db.coordinator_seed_thread_ids()? {
-                if changes.threads.iter().any(|thread| thread.id == seed_id) {
-                    continue;
-                }
                 let Some(thread) = work_db.get_coordinator_thread(&seed_id)? else {
                     continue;
                 };
@@ -925,9 +924,13 @@ pub(super) async fn run_startup_history_import(
                     if let Some(settled) =
                         work_db.settle_coordinator_thread_seed_title(&seed_id, &thread.title, "work_item", now)?
                     {
-                        changes.threads.push(settled);
+                        if let Some(existing) = changes.threads.iter_mut().find(|t| t.id == seed_id) {
+                            *existing = settled;
+                        } else {
+                            changes.threads.push(settled);
+                        }
                     }
-                } else {
+                } else if !changes.threads.iter().any(|t| t.id == seed_id) {
                     changes.threads.push(thread);
                 }
             }

@@ -415,7 +415,7 @@ Passive session awareness:
 
 ### Kill switches
 
-Six runtime flags in `tools/boss/engine/feature-flags/src/flags/` (all `default_enabled: true`, toggled live via `bossctl flags` with no restart or DB edit):
+Seven runtime flags in `tools/boss/engine/feature-flags/src/flags/` (all `default_enabled: true`, toggled live via `bossctl flags` with no restart or DB edit):
 
 - `coordinator_persistent_history`: gates live `WorkDb` turn archival, startup transcript import, and `FetchHistory` cross-session scroll-back (falling back cleanly to single-generation `Fetch`).
 - `coordinator_threads`: master threads kill switch; turning it off disables thread creation, tagging, backfill, completion notices, thread clearing by `thread_lifecycle_sweep` (history retention still runs), and `boss coordinator thread` mutations, and pushes `threads_enabled: false` so `app-macos` hides `CoordinatorThreadsPane`, hides badges, and clears any active filter.
@@ -423,6 +423,7 @@ Six runtime flags in `tools/boss/engine/feature-flags/src/flags/` (all `default_
 - `coordinator_thread_topic_grouping`: gates joining filings to the turn's thread, re-placing turns whose own agent or item opened their thread, joining report turns to their sender's thread, combining duplicates, and the queued-item lifecycle rules. Turning it off stops further grouping; threads already combined stay combined, and their retired ids keep resolving.
 - `coordinator_thread_per_request`: gates [One thread per request](#one-thread-per-request). Turning it off restores threads that stay open until their work finishes, along with latent anchors and their promotion; threads already resolved stay resolved.
 - `coordinator_thread_lifecycle_sweep`: gates the periodic [lifecycle sweep](#managed-lifecycle-concrete-resolution-rules-and-inactivity-expiry), both thread clearing and history retention. Turning it off leaves threads and history as they are; threads already cleared stay under Closed, and deleted turns stay deleted.
+- `coordinator_thread_hide_until_named`: hides unsettled `seed` threads from clients until naming settles them as `utility_refined` or `work_item`. Turning it off immediately republishes and lists hidden `seed` threads with their fallback name.
 
 ## Risks / open questions
 

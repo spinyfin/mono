@@ -77,6 +77,34 @@ pub(super) async fn publish_changes(state: &ServerState, changes: Changes) {
     }
 }
 
+/// Republish all current `seed` rows so toggling
+/// `coordinator_thread_hide_until_named` off immediately reveals previously
+/// hidden threads in connected apps.
+pub(super) async fn publish_seed_threads(state: &ServerState) {
+    if !enabled(state) {
+        return;
+    }
+    let db = state.work_db.clone();
+    let threads = tokio::task::spawn_blocking(move || -> Result<Vec<CoordinatorThreadSummary>> {
+        let mut rows = Vec::new();
+        for id in db.coordinator_seed_thread_ids()? {
+            if let Some(thread) = db.get_coordinator_thread(&id)? {
+                rows.push(thread);
+            }
+        }
+        Ok(rows)
+    })
+    .await;
+    match threads {
+        Ok(Ok(rows)) => {
+            if !rows.is_empty() {
+                publish(state, rows, Vec::new()).await;
+            }
+        }
+        result => tracing::warn!(?result, "could not load seed coordinator threads to republish"),
+    }
+}
+
 /// An empty push still tells clients whether threads are enabled. Any `seed`
 /// thread reaching this chokepoint is queued for detached naming; while
 /// `coordinator_thread_hide_until_named` is enabled, `seed` threads are withheld
