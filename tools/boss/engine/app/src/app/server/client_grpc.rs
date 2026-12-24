@@ -184,6 +184,17 @@ impl ServerState {
                     );
                 continue;
             }
+            // Preflight fallible DB lookup and tmux availability before
+            // freezing or detaching the live ChatService, so a transient
+            // failure leaves the instance running and eligible for the next sweep.
+            if let Err(error) = self.work_db.coordinator_tmux_record_for_instance(&instance_id) {
+                tracing::warn!(instance_id, %error, "failed to look up idle secondary coordinator record; will retry");
+                continue;
+            }
+            if let Err(error) = self.preflight_tmux() {
+                tracing::warn!(instance_id, %error, "tmux unavailable while reaping idle secondary coordinator; will retry");
+                continue;
+            }
             match current.freeze_if_quiescent().await {
                 Ok(Ok(())) => match self.stop_coordinator_instance_locked(&parsed, &instance_id).await {
                     Ok(()) => {
@@ -200,8 +211,18 @@ impl ServerState {
                         reaped += 1;
                     }
                     Err(error) => {
-                        current.unfreeze().await;
-                        tracing::warn!(instance_id, %error, "failed to reap idle secondary coordinator instance");
+                        // stop_coordinator_instance_locked detaches the chat service
+                        // before killing tmux, so unfreeze() would be a no-op here.
+                        self.coordinator
+                            .secondary_idle_tracker
+                            .lock()
+                            .expect("secondary_idle_tracker lock")
+                            .remove(&instance_id);
+                        tracing::warn!(
+                            instance_id,
+                            %error,
+                            "failed to kill tmux for detached idle secondary coordinator instance"
+                        );
                     }
                 },
                 Ok(Err(_)) => {
