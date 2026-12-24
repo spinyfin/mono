@@ -85,12 +85,23 @@ sh_test(
         "tests/local_network_test.py",
         "tests/log_rotation_test.py",
         "tests/release_test.py",
+        "tests/release_test_runner.py",
         "tests/worker_policy_test.py",
         ":release_files",
         "//.buildkite:pipeline_ymls",
         "//.buildkite/steps:nativelink-release.sh",
         "//tools/boss/installer:sign-boss-app.sh",
         "//tools/boss/installer:sign-standalone-tool.sh",
+    ],
+)
+
+sh_test(
+    name = "release_test_runner_test",
+    size = "small",
+    srcs = ["tests/release_test_runner_test.sh"],
+    data = [
+        "tests/release_test_runner.py",
+        "tests/release_test_runner_test.py",
     ],
 )
 

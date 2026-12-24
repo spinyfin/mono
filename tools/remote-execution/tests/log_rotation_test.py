@@ -23,6 +23,12 @@ import log_service
 import log_writer
 
 
+def fifo_writer(path):
+    # A consumer can exit after the liveness assertion. Fail with ENXIO then,
+    # rather than waiting forever for a new reader that this fixture never starts.
+    return os.fdopen(os.open(path, os.O_WRONLY | os.O_NONBLOCK), "wb", buffering=0)
+
+
 class LogWriterTests(unittest.TestCase):
     def setUp(self):
         temp = tempfile.TemporaryDirectory(dir=os.environ["TEST_TMPDIR"])
@@ -184,6 +190,28 @@ class LogWriterTests(unittest.TestCase):
             self.assertEqual(process.returncode, 0)
             self.assertEqual(self.history(8), data + b"queued during restart\nresumed\n")
         self.assertTrue(all(p.stat().st_size <= 128 for p in self.root.glob("nativelink.log*")))
+
+    def test_fifo_writer_reports_reader_exit_instead_of_waiting_forever(self):
+        fifo = self.root / "pipe"
+        log_writer.ensure_fifo(fifo)
+        reader = os.open(fifo, os.O_RDONLY | os.O_NONBLOCK)
+        os.close(reader)  # The consumer exits between the liveness check and open.
+        code = """
+import errno, sys
+sys.path[:0] = sys.argv[1:3]
+from log_rotation_test import fifo_writer
+try:
+    with fifo_writer(sys.argv[3]):
+        raise AssertionError('opening a FIFO without a reader must fail')
+except OSError as error:
+    assert error.errno == errno.ENXIO, error
+"""
+        child = subprocess.run(
+            [sys.executable, "-B", "-c", code, str(Path(__file__).parent),
+             str(Path(log_writer.__file__).parent), str(fifo)],
+            capture_output=True, text=True, timeout=5,
+        )
+        self.assertEqual(child.returncode, 0, child.stderr)
 
     def test_consume_drains_pipe_and_rate_limits_syslog_on_write_errors(self):
         fifo = self.root / "pipe"
@@ -391,7 +419,7 @@ class LogReleaseMixin:
         self.assertEqual(len(processes), 1)
         self.assertIsNone(processes[0].poll())
         settings = json.loads((instance.root / "log-config.json").read_text())
-        with Path(settings["fifo"]).open("wb", buffering=0) as stream:
+        with fifo_writer(settings["fifo"]) as stream:
             stream.write(b"worker started after logger readiness\n")
         cleanup()
         self.assertEqual(processes[0].returncode, 0)

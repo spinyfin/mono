@@ -94,7 +94,9 @@ case "${1:-}" in
     echo "--- :bazel: [nativelink-release] building release probe"
     bazel build --remote_download_outputs=toplevel //tools/remote-execution/nativelink/release-probe:release-probe
     echo "--- :test_tube: [nativelink-release] testing release probe"
-    bazel test //tools/remote-execution/nativelink/release-probe:release-probe_test //tools/remote-execution:release_test
+    # Include failed/timed-out test.log in the job log, including flushed case
+    # timings and the pre-deadline Python stacks from release_test.
+    bazel test //tools/remote-execution/nativelink/release-probe:release-probe_test //tools/remote-execution:release_test --test_output=errors
     [[ "${1}" != verify ]] || exit 0
     echo "--- :package: [nativelink-release] packaging and uploading release assets"
     cp "${repo}/bazel-bin/tools/remote-execution/nativelink/release-probe/release-probe" "${binaries}/release-probe"
