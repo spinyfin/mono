@@ -27,86 +27,103 @@ impl CodexSource {
 
     pub async fn collect(&self, context: &CoordinatorUsageContext) -> CoordinatorUsageCollection {
         let mut result = CoordinatorUsageCollection::default();
-        let live = context
-            .live_record
-            .as_ref()
-            .filter(|r| r.driver == CoordinatorDriver::Codex);
+        let codex = |record: &&CoordinatorTmuxRecord| record.driver == CoordinatorDriver::Codex;
+        // The main instance first, then each secondary: (store root, live
+        // record, whether this is the main instance).
+        let sources = std::iter::once((
+            context.chat_store_root.as_ref(),
+            context.live_record.as_ref().filter(codex),
+            true,
+        ))
+        .chain(context.secondary_sources.iter().map(|source| {
+            (
+                source.chat_store_root.as_ref(),
+                source.live_record.as_ref().filter(codex),
+                false,
+            )
+        }));
         if !context.codex_capture_enabled {
             // No listing means no fact pruning. Keep the durable live identity
             // without reading files or changing its last measured usage.
-            if let Some(id) = live.and_then(|r| r.chat_generation_id.as_ref()) {
-                result.active_session_ids.push(format!("codex:{id}"));
-            }
+            result.active_session_ids.extend(
+                sources
+                    .filter_map(|(_, live, _)| live.and_then(|r| r.chat_generation_id.as_ref()))
+                    .map(|id| format!("codex:{id}")),
+            );
             return result;
         }
-        let Some(root) = context.chat_store_root.clone() else {
-            missing(
-                &mut result,
-                live,
-                context.now_epoch_s,
-                "Codex generation directory is unavailable",
-            );
-            // Legacy callers have no Codex source to list.
-            if live.is_none() {
-                result.listed_session_ids = Some(Vec::new());
-            }
-            return result;
-        };
-        let generations = tokio::task::spawn_blocking(move || GenerationStore::new(root).list_generations()).await;
-        let Ok(Ok(generations)) = generations else {
-            missing(
-                &mut result,
-                live,
-                context.now_epoch_s,
-                "Codex generations could not be listed",
-            );
-            return result;
-        };
         let mut captures = self.captures.lock().await;
         let mut listed = Vec::new();
-        let mut covered = false;
-        for generation in generations {
-            let record = live.filter(|r| r.chat_generation_id.as_deref() == Some(generation.id()));
-            // A dedicated home is created only by the Codex launch path. Never
-            // search the operator's home or a Claude transcript directory.
-            if record.is_none() && !generation.dir().join("codex-home").is_dir() {
+        let mut listing_complete = true;
+        for (root, live, primary) in sources {
+            let Some(root) = root.cloned() else {
+                missing(
+                    &mut result,
+                    live,
+                    context.now_epoch_s,
+                    "Codex generation directory is unavailable",
+                );
+                // Legacy callers have no Codex source to list.
+                listing_complete &= live.is_none();
                 continue;
-            }
-            let id = format!("codex:{}", generation.id());
-            listed.push(id.clone());
-            let capture = captures.entry(id.clone()).or_insert_with(|| Capture::new(&generation));
-            capture.poll(&generation).await;
-            let active = record.is_some();
-            if active {
-                covered = true;
-                result.active_session_ids.push(id.clone());
-                let record = record.expect("active record");
-                result.covered_spawn_tokens.push(record.spawn_token.clone());
-                if let Some(tokens) = capture.root_context() {
-                    result.live_context = Some(LiveCoordinatorContextReading {
-                        spawn_token: record.spawn_token.clone(),
-                        observed_context_tokens: tokens,
-                    });
+            };
+            let generations = tokio::task::spawn_blocking(move || GenerationStore::new(root).list_generations()).await;
+            let Ok(Ok(generations)) = generations else {
+                missing(
+                    &mut result,
+                    live,
+                    context.now_epoch_s,
+                    "Codex generations could not be listed",
+                );
+                listing_complete = false;
+                continue;
+            };
+            let mut covered = false;
+            for generation in generations {
+                let record = live.filter(|r| r.chat_generation_id.as_deref() == Some(generation.id()));
+                // A dedicated home is created only by the Codex launch path.
+                // Never search the operator's home or a Claude transcript
+                // directory.
+                if record.is_none() && !generation.dir().join("codex-home").is_dir() {
+                    continue;
+                }
+                let id = format!("codex:{}", generation.id());
+                listed.push(id.clone());
+                let capture = captures.entry(id.clone()).or_insert_with(|| Capture::new(&generation));
+                capture.poll(&generation).await;
+                let active = record.is_some();
+                if let Some(record) = record {
+                    covered = true;
+                    result.active_session_ids.push(id.clone());
+                    result.covered_spawn_tokens.push(record.spawn_token.clone());
+                    if primary && let Some(tokens) = capture.root_context() {
+                        result.live_context = Some(LiveCoordinatorContextReading {
+                            spawn_token: record.spawn_token.clone(),
+                            observed_context_tokens: tokens,
+                        });
+                    }
+                }
+                if capture.dirty || capture.active != Some(active) || capture.owner.as_ref() != record {
+                    capture.active = Some(active);
+                    capture.owner = record.cloned();
+                    capture.dirty = true;
+                    result
+                        .snapshots
+                        .push(capture.snapshot(&id, record, context.now_epoch_s));
                 }
             }
-            if capture.dirty || capture.active != Some(active) || capture.owner.as_ref() != record {
-                capture.active = Some(active);
-                capture.owner = record.cloned();
-                capture.dirty = true;
-                result
-                    .snapshots
-                    .push(capture.snapshot(&id, record, context.now_epoch_s));
+            if !covered {
+                missing(
+                    &mut result,
+                    live,
+                    context.now_epoch_s,
+                    "Codex generation has not appeared",
+                );
             }
         }
-        captures.retain(|id, _| listed.contains(id));
-        result.listed_session_ids = Some(listed);
-        if !covered {
-            missing(
-                &mut result,
-                live,
-                context.now_epoch_s,
-                "Codex generation has not appeared",
-            );
+        if listing_complete {
+            captures.retain(|id, _| listed.contains(id));
+            result.listed_session_ids = Some(listed);
         }
         result
     }
@@ -114,6 +131,7 @@ impl CodexSource {
 
 fn missing(result: &mut CoordinatorUsageCollection, record: Option<&CoordinatorTmuxRecord>, now: i64, reason: &str) {
     if let Some(record) = record {
+        let first_new = result.snapshots.len();
         emit_unmeasured_spawn_placeholder(
             result,
             record,
@@ -123,7 +141,7 @@ fn missing(result: &mut CoordinatorUsageCollection, record: Option<&CoordinatorT
             now,
             reason.into(),
         );
-        for snapshot in &mut result.snapshots {
+        for snapshot in &mut result.snapshots[first_new..] {
             for slice in &mut snapshot.slices {
                 slice.driver = Some("codex".into());
                 slice.source = SOURCE.into();

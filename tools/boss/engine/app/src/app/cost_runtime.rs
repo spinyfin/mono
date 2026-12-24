@@ -1,5 +1,6 @@
 //! Runtime observations supplied to reporting handlers.
 use super::*;
+use boss_engine_runtime::coordinator_tmux::CoordinatorInstanceId;
 
 const COORDINATOR_USAGE_REFRESH_MIN_INTERVAL: Duration = Duration::from_secs(2);
 
@@ -33,20 +34,48 @@ impl ServerState {
         let codex_usage = self
             .feature_flags
             .is_enabled(boss_feature_flags::COORDINATOR_CODEX_USAGE_FLAG);
+        let registry_instance_ids = self
+            .coordinator
+            .chat
+            .lock()
+            .expect("coordinator_chat lock")
+            .instance_ids();
         let records = boss_work_db::db_diagnostics::spawn_blocking(move || {
             let interactive = db.coordinator_tmux_record().ok().flatten();
             let (bg_live, bg_retired) = bg_coordinator_usage_records(db.bg_coordinator_record().ok().flatten());
-            (interactive, bg_live, bg_retired)
+            let mut secondary_ids: std::collections::BTreeSet<String> = registry_instance_ids
+                .into_iter()
+                .filter(|id| id != boss_work_db::MAIN_COORDINATOR_INSTANCE_ID)
+                .collect();
+            if let Ok(persisted) = db.list_coordinator_instance_ids() {
+                secondary_ids.extend(
+                    persisted
+                        .into_iter()
+                        .filter(|id| id != boss_work_db::MAIN_COORDINATOR_INSTANCE_ID),
+                );
+            }
+            let secondary_records: Vec<(String, Option<boss_work_db::CoordinatorTmuxRecord>)> = secondary_ids
+                .into_iter()
+                .map(|instance_id| {
+                    let record = db.coordinator_tmux_record_for_instance(&instance_id).ok().flatten();
+                    (instance_id, record)
+                })
+                .collect();
+            (interactive, bg_live, bg_retired, secondary_records)
         })
         .await
         .ok();
-        let (live_record, bg_live_record, bg_retired_record) = records.unwrap_or((None, None, None));
-        if !should_sync_coordinator_usage(
-            working_directory.as_deref(),
-            live_record.is_some(),
-            bg_working_directory.as_deref(),
-            bg_live_record.is_some() || bg_retired_record.is_some(),
-        ) {
+        let (live_record, bg_live_record, bg_retired_record, secondary_records) =
+            records.unwrap_or((None, None, None, Vec::new()));
+        let secondary_sources = self.build_secondary_coordinator_usage_sources(secondary_records);
+        if secondary_sources.is_empty()
+            && !should_sync_coordinator_usage(
+                working_directory.as_deref(),
+                live_record.is_some(),
+                bg_working_directory.as_deref(),
+                bg_live_record.is_some() || bg_retired_record.is_some(),
+            )
+        {
             return;
         }
         // Arms come from the live tmux record written at spawn. A transcript
@@ -56,6 +85,7 @@ impl ServerState {
             .codex_capture_enabled(codex_usage)
             .maybe_working_directory(working_directory)
             .maybe_live_record(live_record)
+            .secondary_sources(secondary_sources)
             .maybe_bg_working_directory(bg_working_directory)
             .maybe_bg_generations_dir(bg_generations_dir)
             .maybe_bg_live_record(bg_live_record)
@@ -82,6 +112,29 @@ impl ServerState {
                 "coordinator usage capture failed (best-effort)"
             );
         }
+    }
+
+    /// Transcript inputs for every `device:<id>` coordinator instance, whose
+    /// working directory and generation store are separate from main's.
+    /// Records are preloaded inside `spawn_blocking` so this performs no SQLite I/O.
+    fn build_secondary_coordinator_usage_sources(
+        &self,
+        secondary_records: Vec<(String, Option<boss_work_db::CoordinatorTmuxRecord>)>,
+    ) -> Vec<boss_engine_runtime::coordinator_usage::InteractiveUsageSource> {
+        secondary_records
+            .into_iter()
+            .filter_map(|(instance_id, record)| {
+                let id = CoordinatorInstanceId::parse(&instance_id).ok()?;
+                let paths = self.coordinator_instance_paths(&id).ok()?;
+                Some(
+                    boss_engine_runtime::coordinator_usage::InteractiveUsageSource::builder()
+                        .working_directory(paths.working_directory)
+                        .maybe_live_record(record)
+                        .maybe_chat_store_root(self.coordinator_chat_store_root_for_instance(&instance_id))
+                        .build(),
+                )
+            })
+            .collect()
     }
 
     fn bg_coordinator_paths(&self) -> Option<boss_engine_runtime::bg_coordinator::environment::Paths> {

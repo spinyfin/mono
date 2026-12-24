@@ -672,8 +672,11 @@ pub struct CoordinatorChatHistoricalItem {
     pub primary_product_id: Option<String>,
 }
 
+/// Canonical instance id of the primary desktop coordinator (`boss-coordinator`).
+pub const MAIN_COORDINATOR_INSTANCE_ID: &str = "main";
+
 fn default_coordinator_instance_id() -> String {
-    "main".to_owned()
+    MAIN_COORDINATOR_INSTANCE_ID.to_owned()
 }
 
 /// Session-boundary metadata for one session appearing in a history page.

@@ -1,5 +1,5 @@
-//! Multi-instance coordinator identity, isolated directory layout, and shared
-//! operator memory linking.
+//! Instance identity, isolated directory layout, and shared operator memory
+//! linking.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -7,14 +7,20 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result, bail};
 use sha2::{Digest, Sha256};
 
-use super::COORDINATOR_SESSION_NAME;
-use crate::work::MAIN_COORDINATOR_INSTANCE_ID;
+use boss_protocol::MAIN_COORDINATOR_INSTANCE_ID;
+
+/// Detached tmux session name of the `main` coordinator, and the prefix of
+/// every secondary instance's session name.
+pub const COORDINATOR_SESSION_NAME: &str = "boss-coordinator";
 
 /// Prefix for per-device remote ACP coordinator instance ids.
 pub const DEVICE_INSTANCE_PREFIX: &str = "device:";
 
 /// Directory under `<state_root>` holding isolated per-device coordinator homes.
 pub const COORDINATOR_INSTANCES_DIR_NAME: &str = "coordinator-instances";
+
+/// Directory under `<state_root>` holding coordinator host sockets.
+const HOST_SOCKET_DIR_NAME: &str = "chat";
 
 /// Maximum length accepted for the `<device_id>` suffix of `device:<device_id>`.
 const MAX_DEVICE_ID_LEN: usize = 128;
@@ -29,11 +35,16 @@ pub enum CoordinatorInstanceId {
 }
 
 impl CoordinatorInstanceId {
+    /// Accepts only ASCII alphanumerics, `-` and `_` (paired device ids are
+    /// `dev_<random>`), so an id can never contain a path or metadata-key
+    /// separator.
     pub fn device(device_id: impl Into<String>) -> Result<Self> {
         let device_id = device_id.into();
         if device_id.is_empty()
             || device_id.len() > MAX_DEVICE_ID_LEN
-            || device_id.chars().any(|c| c.is_whitespace() || c.is_control())
+            || !device_id
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
         {
             bail!("invalid coordinator device_id: {device_id:?}");
         }
@@ -95,7 +106,13 @@ impl CoordinatorInstanceId {
                     .instance_id(self.clone())
                     .session_name(self.session_name())
                     .working_directory(instance_dir.join("session"))
-                    .host_socket_path(instance_dir.join("host.sock"))
+                    // Beside main's `chat/host.sock`, not under the instance
+                    // directory: Unix socket paths are limited to 103 bytes.
+                    .host_socket_path(
+                        state_root
+                            .join(HOST_SOCKET_DIR_NAME)
+                            .join(format!("{}.sock", Self::device_slug(device_id))),
+                    )
                     .generation_store_root(instance_dir.join("coordinator-chat"))
                     .main_working_directory(main_working_directory.to_path_buf())
                     .build()
@@ -241,14 +258,20 @@ mod tests {
             paths_a.working_directory.with_extension("coordinator-input"),
             paths_b.working_directory.with_extension("coordinator-input")
         );
-        // Traversal characters still map to a safe hashed slug under coordinator-instances.
-        let tricky = CoordinatorInstanceId::parse("device:../../etc").unwrap();
-        let tricky_paths = tricky.resolve_paths(state, &main_dir);
-        assert!(
-            tricky_paths
-                .working_directory
-                .starts_with(state.join("coordinator-instances"))
-        );
+        for unsafe_id in ["../../etc", "x.y", "x%", "a/b", "a:b", "é"] {
+            assert!(CoordinatorInstanceId::device(unsafe_id).is_err(), "{unsafe_id}");
+        }
+    }
+
+    #[test]
+    fn device_host_socket_fits_the_unix_limit_for_long_usernames() {
+        // Same length as a production state root under a 32-character username.
+        let state = Path::new("/Users/a-thirty-two-character-username1/Library/Application Support/Demo");
+        let paths = CoordinatorInstanceId::device("iphone")
+            .unwrap()
+            .resolve_paths(state, &state.join("boss-session"));
+        let socket = paths.host_socket_path.unwrap();
+        assert!(socket.as_os_str().len() <= 103, "{}", socket.display());
     }
 
     #[test]

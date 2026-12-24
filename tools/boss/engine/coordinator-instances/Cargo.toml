@@ -1,0 +1,17 @@
+[package]
+name = "boss-engine-coordinator-instances"
+version.workspace = true
+edition.workspace = true
+workspace = "../../../.."
+
+[dependencies]
+anyhow = { workspace = true }
+bon = { workspace = true }
+boss-engine-coordinator-prompt = { path = "../coordinator-prompt" }
+boss-protocol = { path = "../../protocol" }
+libc = { workspace = true }
+sha2 = { workspace = true }
+tokio = { workspace = true, features = ["sync"] }
+
+[dev-dependencies]
+tempfile = { workspace = true }

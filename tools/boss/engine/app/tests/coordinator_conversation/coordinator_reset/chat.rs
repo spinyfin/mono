@@ -24,7 +24,7 @@ fn initial_session_wire() -> Vec<WireRecord> {
     boss_engine_coordinator_chat_mock_host::session_established_records("sess-chat-1")
 }
 
-struct OkPreflight;
+pub(super) struct OkPreflight;
 
 #[async_trait::async_trait]
 impl ChatPreflightProbe for OkPreflight {

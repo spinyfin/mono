@@ -24,11 +24,13 @@ pub mod chat_backend;
 pub mod chat_delivery;
 pub mod handoff_write_recipe;
 pub mod inbox;
-pub mod instances;
 pub mod reset_handoff;
 pub mod size_rotation;
 pub mod version;
-pub use instances::{CoordinatorInstanceId, CoordinatorInstancePaths, ensure_shared_memory_link};
+pub use boss_engine_coordinator_instances::{
+    COORDINATOR_SESSION_NAME, CoordinatorInstanceId, CoordinatorInstancePaths, CoordinatorRegistry, InstanceSlot,
+    ensure_shared_memory_link,
+};
 pub use version::coordinator_working_directory;
 
 mod claude_version;
@@ -51,7 +53,6 @@ pub use restart_failures::{CoordinatorRestartFailures, RestartChurnDecision, Res
 use session_start::prepare_session_start_brief;
 use session_start::start_new;
 
-pub const COORDINATOR_SESSION_NAME: &str = "boss-coordinator";
 const SPAWN_TOKEN_ENV: &str = "BOSS_SPAWN_TOKEN";
 const FRONTEND_SOCKET_ENV: &str = "BOSS_SOCKET_PATH";
 const SESSION_SCHEMA_ENV: &str = "BOSS_SESSION_SCHEMA";
@@ -998,6 +999,30 @@ pub async fn pane_pid(tmux: &Tmux, record: &CoordinatorTmuxRecord) -> Result<lib
         bail!("coordinator pane pid is not positive: {pid}");
     }
     Ok(pid)
+}
+
+/// [`pane_pid`], refusing any pane that fails the token-verified liveness
+/// probe. Secondary panes run with `remain-on-exit`, so a pane whose process
+/// exited still reports that PID, which the OS may since have given to an
+/// unrelated process.
+pub async fn live_pane_pid(tmux: &Tmux, record: &CoordinatorTmuxRecord) -> Result<libc::pid_t> {
+    match boss_tmux::probe_pane(tmux, &record.session_name, &record.spawn_token).await {
+        boss_tmux::PaneProbe::Alive => pane_pid(tmux, record).await,
+        boss_tmux::PaneProbe::Absent => bail!("coordinator pane {} is absent", record.session_name),
+        boss_tmux::PaneProbe::ForeignToken => {
+            bail!("coordinator pane {} carries a foreign spawn token", record.session_name)
+        }
+        boss_tmux::PaneProbe::Dead { status } => {
+            bail!(
+                "coordinator pane {} is dead (status: {})",
+                record.session_name,
+                status.as_deref().unwrap_or("none")
+            )
+        }
+        boss_tmux::PaneProbe::Unreadable { stage, error } => {
+            Err(error).with_context(|| format!("probing coordinator pane {} ({stage})", record.session_name))
+        }
+    }
 }
 
 async fn confirm_existing_intent(

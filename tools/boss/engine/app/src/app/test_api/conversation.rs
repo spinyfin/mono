@@ -98,6 +98,38 @@ impl TestServer {
         self.inner.set_test_chat_launch_overrides(overrides);
     }
 
+    pub fn set_test_instance_launch_overrides(
+        &self,
+        instance_id: &str,
+        overrides: boss_engine_runtime::coordinator_tmux::chat_backend::ChatLaunchContext,
+        claude_home: std::path::PathBuf,
+    ) {
+        self.inner
+            .set_test_instance_launch_overrides(instance_id, overrides, claude_home);
+    }
+
+    pub async fn ensure_coordinator_instance(
+        &self,
+        instance_id: &boss_engine_runtime::coordinator_tmux::CoordinatorInstanceId,
+    ) -> Result<boss_engine_runtime::coordinator_tmux::CoordinatorLifecycleOutcome> {
+        self.inner.ensure_coordinator_instance(instance_id).await
+    }
+
+    pub async fn refresh_secondary_coordinator_pids(&self, tmux: &boss_tmux::Tmux) {
+        self.inner.refresh_secondary_coordinator_pids(tmux).await;
+    }
+
+    pub async fn stop_coordinator_instance(
+        &self,
+        instance_id: &boss_engine_runtime::coordinator_tmux::CoordinatorInstanceId,
+    ) -> Result<()> {
+        self.inner.stop_coordinator_instance(instance_id).await
+    }
+
+    pub fn coordinator_instance_for_pid(&self, pid: libc::pid_t) -> Option<String> {
+        self.inner.coordinator_instance_for_pid(Some(pid))
+    }
+
     pub fn coordinator_chat(&self) -> Option<Arc<dyn boss_engine_coordinator_chat::ChatBackend>> {
         self.inner.coordinator_chat()
     }
@@ -279,7 +311,11 @@ pub fn live_history_archiver(
     crate::app::coordinator_history::LiveHistoryArchiver,
     tokio::task::JoinHandle<()>,
 ) {
-    crate::app::coordinator_history::LiveHistoryArchiver::new(server.inner.clone(), generation_id)
+    crate::app::coordinator_history::LiveHistoryArchiver::new_for_instance(
+        server.inner.clone(),
+        boss_work_db::MAIN_COORDINATOR_INSTANCE_ID,
+        generation_id,
+    )
 }
 
 pub mod coordinator_chat {
