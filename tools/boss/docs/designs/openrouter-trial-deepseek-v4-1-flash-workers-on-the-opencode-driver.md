@@ -11,7 +11,7 @@ Boss's metered opencode workers reach one provider, Amazon Bedrock, and AWS thro
 3. **Scope changes** — both approved or needed to stay within four PRs and repository size limits:
 
    - **Decision S1: four PRs, hand-pinned tasks only, fixed limit of one worker.** Approved by the repo owner on 2026-12-24, replacing the earlier seven-PR plan. Automatic traffic routing (5% trial share or eighth traffic-split slider), Token Usage window and CLI cost-report changes, stored Bedrock comparison counts, an owner-set limit above 1, and a live-check script are left out and listed under [Possible later work](#possible-later-work). The trial now answers quality on a few hand-picked tasks and cost per mergeable PR, not throttling under multi-worker concurrency.
-   - **Decision S2: PR 4 keeps its parser in `run-cost-capture` and trims secondary files to fit the size limits.** Combining the Settings key section (~6 files, ~260 lines) and per-run recording (~14 files, ~940 lines) into PR 4 fits cleanly inside the 40-file, 1,500-line planning limits (~20 files, ~1,200 lines) with three cuts: the `openrouter-requests.jsonl` parser lives in the existing focused `engine/run-cost-capture` crate (row types in `engine/storage-values`, matching `provider_credits.rs`) instead of a new crate (saving 6 manifest, lockfile and BUILD files); no separate `openrouter_usage_capture` flag is added (`openrouter_opencode_acp` already gates launches, while `bedrock_usage_capture` continues to gate Bedrock only); and `SettingsWindowConfiguratorTests.swift` plus edits to `tools/boss/docs/driver-traffic-and-api-key-settings.md` are omitted (`APIKeyStoreTests.swift` and the Settings capture flag stay so PR 4 can verify isolation and take before/after screenshots).
+   - **Decision S2: PR 4 takes the end-to-end dispatch test and trims secondary files to fit the size limits.** PR 3 would pass 1,500 lines once its wait and hold code is counted, so the end-to-end dispatch test moves to PR 4, as an `openrouter` case in the existing Bedrock dispatch test rather than a new test file. PR 4 then holds the Settings key section (~6 files, ~260 lines), per-run recording (~13 files, ~940 lines) and that test (~3 files, ~150 lines), inside the 40-file, 1,500-line planning limits (~22 files, ~1,350 lines) with three cuts: the `openrouter-requests.jsonl` parser lives in the existing focused `engine/run-cost-capture` crate (row types in `engine/storage-values`, matching `provider_credits.rs`) instead of a new crate (saving 6 manifest, lockfile and BUILD files); no separate `openrouter_usage_capture` flag is added (`openrouter_opencode_acp` already gates launches, while `bedrock_usage_capture` continues to gate Bedrock only); and `SettingsWindowConfiguratorTests.swift` plus edits to `tools/boss/docs/driver-traffic-and-api-key-settings.md` are omitted (`APIKeyStoreTests.swift` and the Settings capture flag stay so PR 4 can verify isolation and take before/after screenshots).
 
 4. **Not delivered** —
 
@@ -20,7 +20,7 @@ Boss's metered opencode workers reach one provider, Amazon Bedrock, and AWS thro
    - Clearing the 30-minute driver hold immediately when a new key is saved (cut for size in PR 3; after fixing a rejected key the owner waits at most 30 minutes).
    - Everything the ask puts out of scope: other models, moving Bedrock's model to OpenRouter, reviews and other non-coding worker kinds, remote hosts, and automatic traffic changes.
 
-Success is measured by completing 5 to 10 hand-picked real coding tasks pinned to `openrouter` (one at a time) with every row of the [acceptance table](#trial-acceptance-criteria) filled from `work_runs`, `run_provider_requests` and `GET /api/v1/key`. Today zero OpenRouter tasks can run, and provider-reported cost, serving provider and per-run 429 counts are not recorded at all.
+Success is measured by completing 5 to 10 hand-picked real coding tasks pinned to `openrouter` (one at a time) with every row of the [acceptance table](#trial-acceptance-criteria) filled from `work_runs`, `run_provider_requests`, Boss's existing PR-outcome data and `GET /api/v1/key`. Today zero OpenRouter tasks can run, and provider-reported cost, serving provider and per-run 429 counts are not recorded at all.
 
 ## Design context
 
@@ -163,16 +163,18 @@ PR 3 registers `openrouter` beside `bedrock`:
 - Renders opencode config (`enabled_providers: ["openrouter"]`, `@openrouter/ai-sdk-provider`, full model entry, Bedrock's permission block and disabled features, OpenRouter plugin), writes `openrouter-policy.json` and a 0600 per-run key file exported as `BOSS_OPENROUTER_API_KEY`, registers it for redaction, scrubs inherited `OPENROUTER_*`, `AWS_*` and `OPENCODE_*`, and deletes it at teardown.
 - Reads the key from `~/Library/Application Support/Boss/openrouter-api-key` (test override: `BOSS_OPENROUTER_KEY_FILE`).
 - Kill switch: `openrouter_opencode_acp` (default on); off refuses every OpenRouter launch, pins included.
-- Updates slug sites with default arms (covered by behaviour tests): `host_registry.rs`, `grok_quota_refresh.rs`, `provider_requeue.rs`, `driver_transcript.rs`, `driver_teardown.rs`, and `cost-pricing/tests/configured_models.rs` (listed as unpriced in the static table because cost comes from OpenRouter).
+- Updates slug sites with default arms (covered by behaviour tests): `host_registry.rs`, `grok_quota_refresh.rs`, `provider_requeue.rs` and `cost-pricing/tests/configured_models.rs` (listed as unpriced in the static table because cost comes from OpenRouter). Transcript reads and teardown go through the driver registry and need no change.
 - **Eligibility in one shared place:** `launch_scope` in the driver crate decides allowed worker kind and host (`WorkerKind::Standard`, local host). `permissions_in` calls it for all opencode profiles; `openrouter` exposes it unconditionally to dispatch so `restricted_posture_driver_gate` can never widen dispatch past the launcher.
 - **Fixed limit of 1:** `engine/work-db/src/openrouter_concurrency.rs` enforces a constant limit of 1 at the three places `enforce_concurrency_limit` already checks (`at_limit_for_driver`, overflow, `wait_for_headroom_for`), with an `openrouter_concurrency` wait reason in `storage-values/src/dispatch_wait.rs`. A second pinned task waits; Bedrock's limit state is untouched. No settings key or adaptive step-up is added.
+- **Waits and holds (PR 3):** `openrouter_concurrency` is handled wherever `bedrock_concurrency` is, under `engine/work-db/src`: the wait and its hold refresh (`driver/driver_exhaustion.rs`), the queued-wait view (`queued_wait.rs`), the claim, rollback and hold-clearing queries (`dispatch/dispatch_claim.rs`, `dispatch/execution.rs`, `driver/driver_allocation/dispatch.rs`), the status tone (`status_reason.rs`) and the test that requires a case for every wait reason (`tests/queued_wait_tests.rs`).
+- **A driver outside the split (PR 3):** `driver_availability()` builds its blocked and excluded lists from the seven-share split only, so `openrouter` would never appear. It will also check `openrouter` for quota holds and credential failures: a held `openrouter` is listed in `blocked` and `exclusions`, and so raises a health issue, but is never added to `available` or the effective split. Its waiting text, attention title and health issue name the OpenRouter remedy ("enter the key in Settings" for a missing key) instead of "sign in on the host" or "quota exhausted" (`driver_exhaustion.rs`, `driver_credentials.rs`, `engine/app/src/app/driver_availability.rs`).
 - **Throttle isolation (PR 1):** `throttle_sources()` and `throttle_executing()` read only profiles that declare the Bedrock throttle sidecar. OpenRouter writes no `throttle-events.jsonl` and has no adaptive state.
 
 ### Credentials
 
 - **App (PR 4):** `APIKeyStore` gains a third account with its own file, override env var (`BOSS_OPENROUTER_KEY_FILE`) and explicit three-way branches at lines 202, 234 and 378 so no account can fall through to Anthropic's file. Storage matches Bedrock: 0700 dir, 0600 file, atomic write, trimmed, empty rejected. `OpenRouterSettingsSection` mirrors `AmazonBedrockSettingsSection` (save, replace, clear; presence only). `BossSettingsCapture.swift` adds `--capture-openrouter-state=stored|empty` for before/after screenshots.
-- **Engine (PR 3):** missing or empty key records a credential hold with driver-specific wording ("enter the key in Settings", not "sign in on the host").
-- **Leak test:** canary key searched across the run home (excluding the key file), transcript, both sidecars, engine log and tool-shell env output.
+- **Engine (PR 3):** missing or empty key records a credential hold with driver-specific wording ("enter the key in Settings", not "sign in on the host"). A recorded hold clears only after a successful probe, and a driver with no probe never passes one, so PR 3 adds a key-file presence probe to `production_credential_probes()` in `grok_quota_refresh.rs`, with a test that writes the key file and sees the hold clear. A rejected key (401) is the timed 30-minute hold instead, because a presence probe would clear it at once.
+- **Leak tests:** PR 2 checks that the plugin removes the key from the environment tools see. PR 3 checks that the rendered run home holds it only in the key file and that it is registered for redaction. PR 4's dispatch test searches the run home (excluding the key file), transcript, both sidecars, engine log and tool-shell env output for a canary key.
 
 ### Failures
 
@@ -191,7 +193,7 @@ Untyped 503 errs toward refusal because the exact "no compliant provider" body c
 ### Cost and request recording (PR 4)
 
 - **Tokens:** OpenRouter writes `usage.jsonl` like Bedrock. `run_cost.rs` keeps the gross-input convention for `acp-journal.jsonl` and decouples OpenRouter capture from `bedrock_usage_capture` (gating OpenRouter on `openrouter_opencode_acp` instead; Decision S2). `classify.rs` adds `DRIVER_SLUG_OPENROUTER` so cached tokens are subtracted once, never double-counted.
-- **Per-run table:** one migration (`schema_provider_requests.rs`, registered in `schema_migration_registry.rs`, mirrored in `schema_init.rs`) adds `run_provider_requests`, keyed by `(run_id, gateway, serving_provider)`: `requests`, `throttled` (including in-stream 429s), `failed`, `uncosted` (successful generations missing `usage.cost`), `prompt_tokens`, `cached_tokens`, `cache_write_tokens`, `completion_tokens`, and `reported_cost_nanos` (exact billionths of a dollar). Keeping `gateway` (default `'openrouter'`) leaves room for later Bedrock counts with no second migration.
+- **Per-run table:** one migration (`schema_provider_requests.rs`, registered in `schema_migration_registry.rs`; fresh databases run it after the released baseline, which is not edited) adds `run_provider_requests`, keyed by `(run_id, gateway, serving_provider)`: `requests`, `throttled` (including in-stream 429s), `failed`, `uncosted` (successful generations missing `usage.cost`), `prompt_tokens`, `cached_tokens`, `cache_write_tokens`, `completion_tokens`, and `reported_cost_nanos` (exact billionths of a dollar). Keeping `gateway` (default `'openrouter'`) leaves room for later Bedrock counts with no second migration.
 - **Parser and wiring:** `engine/run-cost-capture/src/openrouter_requests.rs` parses `openrouter-requests.jsonl` (types in `engine/storage-values/src/provider_requests.rs`), wired in `run_cost_adapter.rs` alongside `sync_provider_credits` before home teardown. Re-ingestion recomputes and replaces the run's rows idempotently.
 - **Fee & verification:** reported `cost` excludes OpenRouter's 5.5% card-purchase fee ($0.80 minimum). When evaluating the trial, report `reported_cost_nanos * 0.055` separately and check the sum against `GET /api/v1/key`.
 
@@ -199,8 +201,8 @@ Untyped 503 errs toward refusal because the exact "no compliant provider" body c
 
 - **Mock & plugin tests (PR 2):** `mock_openrouter_chat.py` serves loopback chat-completions streams, rejects any request lacking the pinned model or exact policy, and simulates every failure row (pre-stream and in-stream) plus missing `usage`. Bun tests verify policy refusals, key deletion/scrubbing, error markers and sidecar rows.
 - **Contract test (PR 2):** drives the real opencode binary against the mock for root, subagent, compaction, small-model and structured-output calls, asserts `@openrouter/ai-sdk-provider` is selected, checks two-turn tool-call reasoning replay, and checks token sums (including whether output excludes reasoning tokens).
-- **Engine tests (PR 3):** registry launch-scope agreement with `restricted_posture_driver_gate` on and off; allocation test pinning two tasks to `openrouter` (one runs, one waits, Bedrock untouched); end-to-end dispatch against the mock (`openrouter_opencode_e2e.rs`) including canary leak check.
-- **Settings & persistence tests (PR 4):** `APIKeyStoreTests.swift` isolation across all three accounts; before/after Settings screenshots via `--capture-openrouter-state`; `run_provider_requests` unit/idempotency/migration tests and `run_cost_persistence.rs`.
+- **Engine tests (PR 3):** registry launch-scope agreement with `restricted_posture_driver_gate` on and off; allocation test pinning two tasks to `openrouter` (one runs, one waits, Bedrock untouched); a case for the new wait reason; hold-visibility and credential-probe tests.
+- **Settings, persistence and dispatch tests (PR 4):** `APIKeyStoreTests.swift` isolation across all three accounts; before/after Settings screenshots via `--capture-openrouter-state`; `run_provider_requests` unit/idempotency/migration tests and `run_cost_persistence.rs`; an `openrouter` case in the existing production-dispatch test (`engine/core/tests/opencode_dispatch.rs`) that runs real opencode against the mock and checks the recorded rows and the canary key.
 - **Bedrock** keeps its existing tests unchanged through PR 1.
 
 ### Live check, opt-in, run by the repo owner
@@ -218,19 +220,23 @@ No script is shipped. After PR 4 merges, the owner enters a dedicated key in Set
 
 Because there is no trial share, no control arm and a fixed limit of one worker, the trial runs **5 to 10 hand-picked real coding tasks** pinned to `openrouter` (serially). It answers whether quality is acceptable and what a mergeable PR costs; it **does not** answer how OpenRouter compares to an unpinned control arm or whether 429s disappear with several concurrent workers.
 
-Read figures directly by SQL from `work_runs` and `run_provider_requests` (joined on `run_id`), plus `GET /api/v1/key` for billing verification:
+**Bedrock comparator.** Cost per merged PR, review findings and cache-read share are also read for Bedrock, from data Boss already stores. The comparator is the PR families (a task's PR with its revisions) whose first launch was on `bedrock` (`pr_family_outcomes.first_driver = 'bedrock'`) and fell inside the trial window, from the first to the last trial task's first launch. If fewer than five of those families merged, use every Bedrock-first family on record and mark the figures `different window`. Mark them `different task mix` in either case: the trial tasks are hand-picked and Bedrock's are not, so the comparison is indicative only.
 
-| Measure               | How it is computed                                                                             | Pass                                                                         |
-| --------------------- | ---------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------- |
-| Merge rate            | merged PRs over completed hand-picked tasks                                                    | reported; owner judges whether quality is good enough to expand              |
-| First CI pass         | tasks whose first CI run passed                                                                | reported                                                                     |
-| Review findings       | findings per PR from review-yield reports                                                      | reported alongside qualitative review                                        |
-| Cost per mergeable PR | sum of `reported_cost_nanos` across all runs (failed included) / merged PRs; 5.5% fee separate | reported, and below Bedrock's list-rate figure per merged PR                 |
-| Cost completeness     | `(requests - failed - uncosted)` / generations; total vs. `GET /api/v1/key` spend              | at least 98% costed; within 2% of key spend                                  |
-| Cache-read share      | `cache_read_tokens / (cache_read_tokens + input_tokens)` (net)                                 | at least 80%; a miss prompts checking provider switches per run              |
-| Single-worker 429s    | `throttled / requests` from `run_provider_requests`                                            | reported as a 1-worker baseline only (multi-worker throttling is not tested) |
-| Provider spread       | requests and cost grouped by `serving_provider`                                                | reported; no pass mark                                                       |
-| Safety                | canary leaks, guard bypasses, requests outside the approved list                               | zero                                                                         |
+Read figures by SQL from `work_runs`, `run_provider_requests` (joined on `run_id`) and `pr_family_outcomes`, plus `boss cost experiment --since … --until …` for review findings and `GET /api/v1/key` for billing verification:
+
+| Measure               | How it is computed                                                                                                                | Pass                                                                                    |
+| --------------------- | --------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------- |
+| Merge rate            | merged PRs over completed hand-picked tasks                                                                                       | reported; owner judges whether quality is good enough to expand                         |
+| First CI pass         | tasks whose first CI run passed                                                                                                   | reported                                                                                |
+| Review findings       | `findings/PR` on the `first launch on openrouter` and `first launch on bedrock` lines (no bounds for a `different window` figure) | reported beside Bedrock's, with qualitative review                                      |
+| Cost per mergeable PR | cost of all runs on that driver in the families, unmerged included, / merged families                                             | reported, and below Bedrock's figure; OpenRouter's 5.5% fee separate                    |
+| Cost completeness     | `(requests - failed - uncosted)` / generations; total vs. `GET /api/v1/key` spend                                                 | at least 98% costed; within 2% of key spend                                             |
+| Cache-read share      | `SUM(cache_read_tokens) / SUM(input_tokens + COALESCE(cache_creation_tokens, 0))`, for both drivers                               | at least 80%, Bedrock's reported beside it; a miss prompts checking provider switches   |
+| Single-worker 429s    | `throttled / requests` from `run_provider_requests`                                                                               | 1-worker baseline only: multi-worker throttling is not tested and Bedrock has no counts |
+| Provider spread       | requests and cost grouped by `serving_provider`                                                                                   | reported; no pass mark                                                                  |
+| Safety                | canary leaks, guard bypasses, requests outside the approved list                                                                  | zero                                                                                    |
+
+Stored `input_tokens` already includes cache reads on both drivers, so the share does not add them again. OpenRouter cost is `reported_cost_nanos`. Bedrock cost is list price per run, in USD: `((input_tokens - cache_read_tokens) + 3 * output_tokens + 1.25 * cache_creation_tokens + 0.03 * cache_read_tokens) / 1,000,000`, with missing values as zero and the rates recorded in the [Bedrock trial checks](../bedrock-opencode-trial-manual-checks.md). Do not reuse that document's queries as written: they do not subtract cache reads from `input_tokens`. If stored output tokens leave out reasoning tokens, Bedrock's figure is understated, which only makes the cost bar stricter.
 
 ## Possible later work
 
@@ -249,7 +255,7 @@ Left out of the four-PR plan per the repo owner's 2026-12-24 decision, with no p
 - **Regional endpoint slug matching.** Whether `doubleword/fp8` also matches its regional fp8 endpoints is undocumented; all regional fp8 endpoints are ZDR and fp8. Checked in live-check step 3.
 - **Driver outside the seven-share split.** `openrouter` is the first driver never in the split; PR 3 tests pinning, holding and the limit explicitly.
 - **Reasoning-token accounting.** Mock tests in PR 2 verify whether `usage.jsonl` output tokens exclude reasoning tokens; PR 4 adjusts capture if needed.
-- **PR 3 is near the 1,500-line cap (~1,450 lines).** Its clean cut line is the failure-handling deliverable.
+- **PR 3 is near the 1,500-line cap (~1,400 lines).** The end-to-end dispatch test sits in PR 4 for that reason. If PR 3 still runs over, trim in this order: the separate 403 message and hold (a 403 then ends the run with OpenRouter's own error), then the 30-minute hold after 402 and no-compliant-provider failures (the run ends with the same message and counts as an ordinary failed run). The 401, 402, 429 and no-compliant-provider messages, the missing-key hold, eligibility and the one-worker limit stay.
 - **Key deletion in plugin runtime.** Deletion may not affect child processes; the shared scrub list is the guarantee, verified by the canary test.
 - **30-minute wait after fixing a bad key.** Hold clearing on key change was cut for size in PR 3.
 - **Bedrock dispatch gap when `restricted_posture_driver_gate` is off.** Closed for `openrouter` only so Bedrock behaviour stays untouched.
@@ -257,7 +263,7 @@ Left out of the four-PR plan per the repo owner's 2026-12-24 decision, with no p
 
 ## Proposed implementation task breakdown
 
-Breakdown size: 4 entries (4 in-scope, 0 deferred) — Four entries (4 in-scope, 0 deferred), replacing the earlier seven-entry plan per the repo owner's 2026-12-24 decision. Left out of the plan and listed under Possible later work: automatic 5% trial share (hand-pinned tasks only), Token Usage window and CLI cost-report display of cost and 429 figures, stored Bedrock comparison counts, owner-set worker limit above 1, and the live-check script (replaced by short written steps in the doc). To fit PR 4 cleanly under the 40-file and 1,500-line limits, the sidecar parser sits in the existing focused run-cost-capture crate (with types in storage-values) instead of a new crate, openrouter_usage_capture is omitted, and SettingsWindowConfiguratorTests.swift plus settings-doc edits are omitted. Order is strictly 1 -> 2 -> 3 -> 4; PR 3 consumes PR 1's seams and PR 2's plugin contract, and PR 4 consumes PR 2's sidecar format and PR 3's driver slug. Success is measured by completing 5 to 10 hand-picked coding tasks pinned to openrouter (running one at a time) with every row of the revised acceptance table populated from work_runs, run_provider_requests and GET /api/v1/key — today zero OpenRouter tasks can run and provider-reported cost, serving provider and per-run 429 counts are not recorded at all.
+Breakdown size: 4 entries (4 in-scope, 0 deferred) — Four entries (4 in-scope, 0 deferred), replacing the earlier seven-entry plan per the repo owner's 2026-12-24 decision. Left out of the plan and listed under Possible later work: automatic 5% trial share (hand-pinned tasks only), Token Usage window and CLI cost-report display of cost and 429 figures, stored Bedrock comparison counts, owner-set worker limit above 1, and the live-check script (replaced by short written steps in the doc). To fit PR 4 cleanly under the 40-file and 1,500-line limits, the sidecar parser sits in the existing focused run-cost-capture crate (with types in storage-values) instead of a new crate, openrouter_usage_capture is omitted, and SettingsWindowConfiguratorTests.swift plus settings-doc edits are omitted. The end-to-end dispatch test is in PR 4, as a case in the existing dispatch test, because PR 3 would otherwise pass 1,500 lines once its wait and hold code is counted. Order is strictly 1 -> 2 -> 3 -> 4; PR 3 consumes PR 1's seams and PR 2's plugin contract, and PR 4 consumes PR 2's sidecar format and PR 3's driver slug. Success is measured by completing 5 to 10 hand-picked coding tasks pinned to openrouter (running one at a time) with every row of the revised acceptance table populated from work_runs, run_provider_requests, existing PR-outcome data (including the Bedrock comparator) and GET /api/v1/key — today zero OpenRouter tasks can run and provider-reported cost, serving provider and per-run 429 counts are not recorded at all.
 
 ### Make the opencode worker provider-neutral with no change to Bedrock
 
@@ -336,15 +342,15 @@ Dependencies: Make the opencode worker provider-neutral with no change to Bedroc
 
 ### OpenRouter driver: second opencode profile, key handling, fixed one-worker limit, shared eligibility and distinct failure handling
 
-Register a second opencode profile under the slug openrouter with the pinned model row for deepseek/deepseek-v4.1-flash-1214 and its approved endpoints, the rendered opencode configuration and policy file, the per-run 0600 key file exported under BOSS_OPENROUTER_API_KEY, and the key reader with its BOSS_OPENROUTER_KEY_FILE test override. Dispatch consults the shared launch-scope function unconditionally for openrouter, and a fixed one-worker limit is enforced at the at-limit check, overflow and wait for headroom so pinned tasks run strictly one at a time. The failure classes get their messages and a 30-minute driver hold via the existing provider-limit requeue without counting a task failure. openrouter_opencode_acp (default on) refuses every OpenRouter launch when off. An end-to-end test drives real dispatch and the real opencode binary against the mock. This delivers "Run real coding tasks on DeepSeek V4.1 Flash through OpenRouter beside Bedrock" inside the engine.
+Register a second opencode profile under the slug openrouter with the pinned model row for deepseek/deepseek-v4.1-flash-1214 and its approved endpoints, the rendered opencode configuration and policy file, the per-run 0600 key file exported under BOSS_OPENROUTER_API_KEY, and the key reader with its BOSS_OPENROUTER_KEY_FILE test override. Dispatch consults the shared launch-scope function unconditionally for openrouter, and a fixed one-worker limit is enforced at the at-limit check, overflow and wait for headroom so pinned tasks run strictly one at a time. The failure classes get their messages and a 30-minute driver hold via the existing provider-limit requeue without counting a task failure. openrouter_opencode_acp (default on) refuses every OpenRouter launch when off. The openrouter_concurrency wait is handled wherever Bedrock's is, and holds appear in the availability view and health issues although openrouter has no traffic share. A key-file probe clears the missing-key hold. This delivers "Run real coding tasks on DeepSeek V4.1 Flash through OpenRouter beside Bedrock" inside the engine.
 
 Task kind: project_task
 
 Major deliverables:
 
 1. openrouter driver registered from a provider profile and a one-row model table for deepseek/deepseek-v4.1-flash-1214, with rendered configuration, policy file, 0600 key file, env scrubbing, chat-view redaction, teardown, pricing-coverage entry, and the openrouter_opencode_acp kill switch
-2. Dispatch rules for the slug: eligibility decided by the shared launch-scope function with the restricted-posture gate both on and off, and a fixed limit of one running worker enforced at the at-limit check, overflow and wait for headroom, with a test through allocation that a second pinned task waits and Bedrock's state is untouched
-3. Failure handling for 401, 402, 429 and no compliant provider: classifier on the plugin's markers, clear message for each, 30-minute driver hold via provider-limit requeue without counting a task failure, and an end-to-end test through real dispatch against the mock
+2. Dispatch rules for the slug: eligibility decided by the shared launch-scope function with the restricted-posture gate both on and off, and a fixed limit of one running worker with its own openrouter_concurrency wait reason, handled in the claim, rollback, hold-clearing, queued-wait and status paths, with a test through allocation that a second pinned task waits and Bedrock's state is untouched
+3. Failure and hold handling: a clear message for each of 401, 402, 429 and no compliant provider, a 30-minute driver hold via provider-limit requeue without counting a task failure, holds shown in the availability view and health issues with OpenRouter wording, and a key-file probe that clears the missing-key hold
 
 Likely changed files:
 
@@ -369,21 +375,25 @@ Likely changed files:
 - `tools/boss/engine/core/src/transient_recovery/provider_requeue.rs`
 - `tools/boss/engine/core/src/host_registry.rs`
 - `tools/boss/engine/work-db/src/driver/driver_credentials.rs`
+- `tools/boss/engine/work-db/src/driver/driver_exhaustion.rs`
+- `tools/boss/engine/work-db/src/driver/driver_exhaustion_tests.rs`
 - `tools/boss/engine/work-db/src/openrouter_concurrency.rs`
 - `tools/boss/engine/work-db/src/kiro_concurrency.rs`
 - `tools/boss/engine/work-db/src/driver/driver_allocation.rs`
+- `tools/boss/engine/work-db/src/driver/driver_allocation/dispatch.rs`
 - `tools/boss/engine/work-db/src/driver/driver_allocation/openrouter_limit_tests.rs`
+- `tools/boss/engine/work-db/src/queued_wait.rs`
+- `tools/boss/engine/work-db/src/dispatch/dispatch_claim.rs`
+- `tools/boss/engine/work-db/src/dispatch/execution.rs`
+- `tools/boss/engine/work-db/src/status_reason.rs`
+- `tools/boss/engine/work-db/src/tests/queued_wait_tests.rs`
 - `tools/boss/engine/work-db/src/lib.rs`
+- `tools/boss/engine/app/src/app/driver_availability.rs`
 - `tools/boss/engine/cost-pricing/tests/configured_models.rs`
-- `tools/boss/engine/completion/src/driver_transcript.rs`
-- `tools/boss/engine/completion/src/driver_teardown.rs`
-- `tools/boss/engine/core/tests/openrouter_opencode_e2e.rs`
-- `tools/boss/engine/core/tests/opencode_dispatch.rs`
-- `tools/boss/engine/core/BUILD.bazel`
 
-Estimated size: ~32 files / ~1450 changed lines
+Estimated size: ~36 files / ~1400 changed lines
 
-Reasoning: The driver is one capability (a launchable, safe OpenRouter worker) and must follow the refactor (shares driver opencode files, registry.rs and BUILD.bazel) and the plugin (consumes its markers, policy file and mock). The fixed one-worker limit belongs here because this entry makes hand-pinned tasks launchable; there is no later trial-traffic entry. Estimate is near the 1,500-line cap; if implementation exceeds it, the failure-handling deliverable is the clean cut line while keeping launch, key, eligibility and the one-worker limit together. Delivers "Run real coding tasks on DeepSeek V4.1 Flash through OpenRouter beside Bedrock" from the project goal.
+Reasoning: The driver is one capability (a launchable, safe OpenRouter worker) and must follow the refactor (shares driver opencode files, registry.rs and BUILD.bazel) and the plugin (consumes its markers, policy file and mock). The fixed one-worker limit belongs here because this entry makes hand-pinned tasks launchable; there is no later trial-traffic entry. Estimate is near the 1,500-line cap, so the end-to-end dispatch test is in PR 4. If implementation still runs over, trim in this order: the separate 403 message and hold, then the 30-minute hold after 402 and no-compliant-provider failures (the run ends with the same message and counts as an ordinary failed run). The 401, 402, 429 and no-compliant-provider messages, the missing-key hold, eligibility and the one-worker limit stay. Delivers "Run real coding tasks on DeepSeek V4.1 Flash through OpenRouter beside Bedrock" from the project goal.
 
 Scope: in-scope
 
@@ -393,7 +403,7 @@ Dependencies: Make the opencode worker provider-neutral with no change to Bedroc
 
 ### OpenRouter key in Settings and per-run recording of tokens, cost, serving provider and request counts
 
-Finish the four-PR trial by adding the OpenRouter key field in Settings and persisting per-run OpenRouter telemetry. APIKeyStore gains a third account with explicit three-way branches so no account can fall through to another's file, and Settings gains an OpenRouter section mirroring Amazon Bedrock's, with a capture flag so the PR carries before and after screenshots. On the engine side, OpenRouter runs persist their four token classes through the existing usage sidecar (with gross-input handling for openrouter) and their per-response aggregates (requests, throttled, failed, uncosted, tokens and provider-reported cost in nanodollars, keyed by run and serving provider) in a new run_provider_requests table read from openrouter-requests.jsonl before home teardown. No Token Usage window, CLI cost-report or Bedrock comparison-count changes are included. This delivers the credential entry and recorded data behind "compare quality, cost and throttling".
+Finish the four-PR trial by adding the OpenRouter key field in Settings and persisting per-run OpenRouter telemetry. APIKeyStore gains a third account with explicit three-way branches so no account can fall through to another's file, and Settings gains an OpenRouter section mirroring Amazon Bedrock's, with a capture flag so the PR carries before and after screenshots. On the engine side, OpenRouter runs persist their four token classes through the existing usage sidecar (with gross-input handling for openrouter) and their per-response aggregates (requests, throttled, failed, uncosted, tokens and provider-reported cost in nanodollars, keyed by run and serving provider) in a new run_provider_requests table read from openrouter-requests.jsonl before home teardown. An openrouter case in the existing production-dispatch test runs real dispatch and the real opencode binary against the mock, checks the recorded rows and searches for a leaked canary key. No Token Usage window, CLI cost-report or Bedrock comparison-count changes are included. This delivers the credential entry and recorded data behind "compare quality, cost and throttling".
 
 Task kind: project_task
 
@@ -401,7 +411,7 @@ Major deliverables:
 
 1. OpenRouter account in APIKeyStore with its own 0600 file, override env var and explicit per-account branches, plus an OpenRouter section in Settings to save, replace and clear the key (presence only), isolation tests and the Settings capture flag for before and after screenshots
 2. Per-run token capture for the openrouter slug (gross-input handling in classify.rs and gating decoupled from bedrock_usage_capture so turning Bedrock capture off does not drop OpenRouter runs)
-3. run_provider_requests table (migration registry entry, migration module, baseline schema) populated idempotently from openrouter-requests.jsonl via a module in the existing focused run-cost-capture crate (types in storage-values) wired at run_cost_adapter.rs, with unit and end-to-end persistence tests
+3. run_provider_requests table (migration registry entry and migration module) populated idempotently from openrouter-requests.jsonl via a module in the existing focused run-cost-capture crate (types in storage-values) wired at run_cost_adapter.rs, with unit and persistence tests and an openrouter case in the existing production-dispatch test (real opencode against the mock, recorded rows and canary key checked)
 
 Likely changed files:
 
@@ -420,15 +430,17 @@ Likely changed files:
 - `tools/boss/engine/usage-report/src/classify.rs`
 - `tools/boss/engine/work-db/src/schema_migration_registry.rs`
 - `tools/boss/engine/work-db/src/schema_provider_requests.rs`
-- `tools/boss/engine/work-db/src/schema_init.rs`
 - `tools/boss/engine/work-db/src/run_provider_requests.rs`
 - `tools/boss/engine/work-db/src/tests/run_provider_requests_tests.rs`
 - `tools/boss/engine/work-db/src/lib.rs`
 - `tools/boss/engine/core/tests/run_cost_persistence.rs`
+- `tools/boss/engine/core/tests/opencode_dispatch.rs`
+- `tools/boss/engine/core/tests/opencode_dispatch/assertions.rs`
+- `tools/boss/engine/core/BUILD.bazel`
 
-Estimated size: ~20 files / ~1200 changed lines
+Estimated size: ~22 files / ~1350 changed lines
 
-Reasoning: Combines the Settings key section (~6 files, ~260 lines) and OpenRouter per-run recording (~14 files, ~940 lines) into PR 4 to honour the repo owner's four-PR decision. To stay comfortably inside the 40-file and 1,500-line limits, the sidecar parser lives in the existing focused run-cost-capture crate (types in storage-values) rather than a new crate, saving 6 manifest/lockfile/BUILD files, no separate openrouter_usage_capture flag is added (openrouter_opencode_acp already gates launches), and SettingsWindowConfiguratorTests.swift plus settings-doc edits are omitted. Depends on the plugin for the openrouter-requests.jsonl format and on the driver for the openrouter slug (sharing tools/boss/engine/work-db/src/lib.rs with PR 3). Delivers the key entry and data recording for "compare quality, cost and throttling" from the project goal.
+Reasoning: Combines the Settings key section (~6 files, ~260 lines), OpenRouter per-run recording (~13 files, ~940 lines) and the end-to-end dispatch test (~3 files, ~150 lines, moved from PR 3 to keep it under 1,500 lines) into PR 4 to honour the repo owner's four-PR decision. To stay comfortably inside the 40-file and 1,500-line limits, the sidecar parser lives in the existing focused run-cost-capture crate (types in storage-values) rather than a new crate, saving 6 manifest/lockfile/BUILD files, no separate openrouter_usage_capture flag is added (openrouter_opencode_acp already gates launches), and SettingsWindowConfiguratorTests.swift plus settings-doc edits are omitted. Depends on the plugin for the openrouter-requests.jsonl format and on the driver for the openrouter slug (sharing tools/boss/engine/work-db/src/lib.rs with PR 3). Delivers the key entry and data recording for "compare quality, cost and throttling" from the project goal.
 
 Scope: in-scope
 
