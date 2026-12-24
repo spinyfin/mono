@@ -495,6 +495,24 @@ pub(super) fn run_jj(
     run_jj_within(runner, database_path, invocation, None)
 }
 
+/// Raw Git pushes update Git's remote-tracking refs, but secondary jj
+/// workspaces do not auto-import them. Complete publication locally before
+/// reporting success, so all readers of remote bookmarks see the pushed tip.
+/// This imports existing refs only; it neither fetches nor invents a remote head.
+pub(super) fn import_after_git_push(runner: &dyn CommandRunner, cwd: &Path) -> Result<()> {
+    run_jj(
+        runner,
+        None,
+        &RealCommandRunner::invocation(cwd, "jj", &["git", "import", "--ignore-working-copy"]),
+    )
+    .map_err(|error| {
+        CubeError::InvalidArgument(format!(
+            "Git push succeeded, but importing its remote-tracking refs into jj failed: {error}"
+        ))
+    })?;
+    Ok(())
+}
+
 /// Engine-owned pointer namespaces: per-execution recovery and base
 /// bookmarks, teardown-preserved tips, and archived unpublished heads. They
 /// are never the branch a PR is published from, nor stacked-PR boundaries.

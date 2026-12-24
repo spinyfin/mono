@@ -401,6 +401,7 @@ fn pr_push_force_with_lease_happy_path() {
             &["push", "--force-with-lease", "github", "boss/exec_abc"],
             "",
         ),
+        ExpectedCommand::ok(cwd.clone(), "jj", &["git", "import", "--ignore-working-copy"], ""),
         // verify
         ExpectedCommand::ok(
             cwd.clone(),
