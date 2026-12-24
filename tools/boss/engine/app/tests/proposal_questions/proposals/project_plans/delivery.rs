@@ -663,9 +663,9 @@ impl merge_when_ready::DirectMergeExecutor for RecordingDirectMergeExecutor {
     }
 }
 
-fn stored_populator_steps(state: &Arc<ServerState>) -> boss_engine_runtime::populator::LivePopulatorSteps {
+fn stored_populator_steps() -> boss_engine_runtime::populator::LivePopulatorSteps {
     boss_engine_runtime::populator::LivePopulatorSteps {
-        utility: state.utility_model.clone(),
+        project_plan_worker_recovery_enabled: true,
         background_coordinator_enabled: true,
         stored_plan_merge_validation_enabled: true,
         mechanical_refactor_file_count_bypass_enabled: true,
@@ -967,7 +967,7 @@ async fn merge_signoff_end_to_end_delivery_human_only_merge_retry_and_exactly_on
         design_task_id: fx.work_item_id.clone(),
         pr_url: design_doc_read::PR_URL.to_owned(),
     };
-    let steps = stored_populator_steps(&fx.server_state);
+    let steps = stored_populator_steps();
     let first_outcome = boss_engine_runtime::populator::Populator::run(
         &fx.server_state.work_db,
         &steps,
@@ -1135,7 +1135,7 @@ async fn unsigned_external_merge_blocks_populator_until_owner_yes_and_kill_switc
         design_task_id: fx.work_item_id.clone(),
         pr_url: design_doc_read::PR_URL.to_owned(),
     };
-    let steps = stored_populator_steps(&fx.server_state);
+    let steps = stored_populator_steps();
     let blocked_pop = boss_engine_runtime::populator::Populator::run(
         &fx.server_state.work_db,
         &steps,
