@@ -11,6 +11,7 @@
 //! Paths to the helper binaries come from the environment because Bazel
 //! stages them in the test's runfiles (see this package's `BUILD.bazel`).
 
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 use std::process::Stdio;
@@ -2126,6 +2127,60 @@ async fn missing_stored_image_withdraws_only_its_prompt_and_survives_restart() {
         |i| matches!(&i.kind, CoordinatorChatItemKind::Notice(n) if n.text.contains("stored image is unavailable"))
     ));
     restarted.shutdown().await;
+}
+
+#[tokio::test]
+async fn send_rejects_fifo_and_oversized_attachment_paths() {
+    let mut script = session_setup();
+    script.push(expects("never sent".to_owned()));
+    let harness = Harness::start(&script, &[]).await;
+    harness.establish_session().await;
+    let service = harness.start_service().await;
+    wait_live(&service).await;
+
+    let fifo = harness.generation.dir().join("pipe");
+    let fifo_c = std::ffi::CString::new(fifo.as_os_str().as_bytes()).unwrap();
+    assert_eq!(unsafe { libc::mkfifo(fifo_c.as_ptr(), 0o600) }, 0);
+    let fifo_outcome = service
+        .send_operator_message_with_image_sources(
+            "fifo".into(),
+            "cm-fifo".into(),
+            vec![boss_engine_coordinator_chat::ImageSource::Path(
+                fifo.to_string_lossy().into_owned(),
+            )],
+        )
+        .await;
+    assert!(
+        matches!(fifo_outcome, Err(ChatError::AttachmentsRejected(ref rejections))
+            if rejections.len() == 1
+                && rejections[0].reason
+                    == boss_protocol::CoordinatorChatAttachmentRejectionReason::NotRegularFile),
+        "{fifo_outcome:?}"
+    );
+
+    let huge = harness.generation.dir().join("huge.png");
+    let file = std::fs::File::create(&huge).unwrap();
+    file.set_len(3_750_001).unwrap();
+    let huge_outcome = service
+        .send_operator_message_with_image_sources(
+            "huge".into(),
+            "cm-huge".into(),
+            vec![boss_engine_coordinator_chat::ImageSource::Path(
+                huge.to_string_lossy().into_owned(),
+            )],
+        )
+        .await;
+    assert!(
+        matches!(huge_outcome, Err(ChatError::AttachmentsRejected(ref rejections))
+        if rejections.len() == 1
+            && matches!(
+                rejections[0].reason,
+                boss_protocol::CoordinatorChatAttachmentRejectionReason::TooLarge { .. }
+            )),
+        "{huge_outcome:?}"
+    );
+    assert!(read_intent_file(&harness.generation.intent_path()).unwrap().is_empty());
+    service.shutdown().await;
 }
 
 #[tokio::test]

@@ -3,6 +3,7 @@
 //! App registration excludes automated callers before considering restart
 //! recovery. See [`super::Dispatch`] for the per-request context.
 
+use super::coordinator_chat::CoordinatorInstanceError;
 use super::coordinator_state::CoordinatorInstalledVersionCacheEntry;
 use super::tmux_state::PreflightTmuxError;
 use super::*;
@@ -1873,6 +1874,77 @@ async fn replace_coordinator_through_handoff(
             }
             Err(ReplacementFailure::Recreation(error))
         }
+    }
+}
+
+impl ServerState {
+    /// Recreate `main` through the confirmed handoff path, holding the same
+    /// in-flight flag as every other reset. The replacement runs in its own
+    /// task, so a caller that goes away cannot drop it part way through. The
+    /// caller must not hold `tmux_lock` (that lock *is* the main instance lock).
+    pub(super) async fn spawn_main_operator_replacement(
+        self: &Arc<Self>,
+        tmux: boss_tmux::Tmux,
+        expected_spawn_token: String,
+    ) -> anyhow::Result<boss_engine_runtime::coordinator_tmux::CoordinatorLifecycleOutcome> {
+        if self
+            .coordinator
+            .reset_in_flight
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return Err(CoordinatorInstanceError::ResetInProgress.into());
+        }
+        let in_flight = ResetInFlight(self.coordinator.reset_in_flight.clone());
+        let server_state = self.clone();
+        boss_task_scope::spawn(async move {
+            let _in_flight = in_flight;
+            server_state
+                .replace_main_coordinator_for_operator_reset(&tmux, &expected_spawn_token)
+                .await
+        })
+        .await
+        .map_err(|error| anyhow::anyhow!("coordinator replacement task failed: {error}"))?
+    }
+
+    async fn replace_main_coordinator_for_operator_reset(
+        self: &Arc<Self>,
+        tmux: &boss_tmux::Tmux,
+        expected_spawn_token: &str,
+    ) -> anyhow::Result<boss_engine_runtime::coordinator_tmux::CoordinatorLifecycleOutcome> {
+        let working_directory = self.coordinator.resolved_session_directory()?;
+        replace_coordinator_through_handoff(
+            CoordinatorReplacement::builder()
+                .server_state(self)
+                .tmux(tmux)
+                .working_directory(&working_directory)
+                .expected_spawn_token(expected_spawn_token)
+                .reason(boss_protocol::CoordinatorRecreateReason::OperatorReset)
+                .force_without_handoff(false)
+                .require_fresh_handoff(false)
+                .still_wanted(&|| true)
+                .on_stale_handoff(&|| {})
+                .build(),
+        )
+        .await
+        .map(|replaced| replaced.outcome)
+        .map_err(operator_replacement_error)
+    }
+}
+
+/// Lost races and a busy session are preconditions the client can retry, so
+/// they keep a type; everything else stays an opaque internal failure.
+fn operator_replacement_error(failure: ReplacementFailure) -> anyhow::Error {
+    match failure {
+        ReplacementFailure::Aborted => CoordinatorInstanceError::SessionChanged.into(),
+        ReplacementFailure::RecreationLock(error) => {
+            tracing::warn!(
+                error = %format!("{error:#}"),
+                "operator coordinator replacement could not proceed"
+            );
+            CoordinatorInstanceError::ReplacementBusy.into()
+        }
+        other => anyhow::anyhow!("{}", other.error_text()),
     }
 }
 

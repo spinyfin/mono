@@ -9,6 +9,7 @@ use super::chat::OkPreflight;
 use super::*;
 
 const DEVICE: &str = "device:iphone-1";
+const DEVICE_ID: &str = "iphone-1";
 
 struct DeviceFixture {
     state: TestServer,
@@ -75,6 +76,7 @@ async fn spawned_device() -> DeviceFixture {
     let runner = Arc::new(LiveCoordinatorRunner::default());
     *runner.pane_pid.lock().unwrap() = format!("{}\n", std::process::id());
     let state = server(temp.path(), &runner);
+    seed_paired_device(&state.work_db, DEVICE_ID);
     state.set_test_instance_launch_overrides(
         DEVICE,
         ChatLaunchContext::builder()
@@ -97,6 +99,37 @@ async fn spawned_device() -> DeviceFixture {
 
 fn registered(state: &TestServer) -> Option<String> {
     state.coordinator_instance_for_pid(std::process::id() as libc::pid_t)
+}
+
+fn seed_paired_device(db: &boss_work_db::WorkDb, device_id: &str) {
+    let secret = [7u8; 32];
+    db.create_paired_client_invite(
+        &boss_work_db::CreatePairedClientInviteInput::builder()
+            .invite_id(format!("inv-{device_id}"))
+            .label("test phone")
+            .secret_sha256(secret)
+            .created_at(1)
+            .expires_at(i64::MAX)
+            .build(),
+    )
+    .unwrap();
+    match db
+        .redeem_paired_client_invite(
+            &boss_work_db::RedeemPairedClientInviteInput::builder()
+                .secret_sha256(secret)
+                .device_id(device_id)
+                .device_name("phone")
+                .platform("ios")
+                .token_sha256([8u8; 32])
+                .now_epoch_s(2)
+                .max_failed_attempts(5)
+                .build(),
+        )
+        .unwrap()
+    {
+        boss_work_db::RedeemPairedClientInviteOutcome::Redeemed(_) => {}
+        other => panic!("expected redeemed paired client, got {other:?}"),
+    }
 }
 
 #[tokio::test]
@@ -227,4 +260,60 @@ async fn usage_sync_records_a_device_instance_transcript() {
             .any(|run| run.execution_id.ends_with("sess-device-usage")),
         "the device instance's transcript must be recorded"
     );
+}
+
+#[tokio::test]
+async fn ensure_refuses_after_the_paired_device_is_revoked() {
+    let f = spawned_device().await;
+    let instance = CoordinatorInstanceId::parse(DEVICE).unwrap();
+    assert_eq!(
+        f.state.work_db.revoke_paired_client(DEVICE_ID, 100).unwrap(),
+        boss_work_db::RevokePairedClientOutcome::Revoked
+    );
+    let err = f.state.ensure_coordinator_instance(&instance).await.unwrap_err();
+    assert!(
+        err.to_string().contains("revoked"),
+        "expected a revocation refusal, got: {err:#}"
+    );
+}
+
+#[tokio::test]
+async fn recreating_a_device_instance_keeps_metadata_and_changes_generation() {
+    let f = spawned_device().await;
+    let instance = CoordinatorInstanceId::parse(DEVICE).unwrap();
+    let before = f
+        .state
+        .work_db
+        .coordinator_tmux_record_for_instance(DEVICE)
+        .unwrap()
+        .expect("spawned instance must have a tmux record");
+    let generation = f
+        .state
+        .live_coordinator_chat_service_for_instance(DEVICE)
+        .expect("spawned instance must have a live chat service")
+        .generation_id()
+        .to_owned();
+    f.state
+        .recreate_coordinator_instance(&instance, &generation)
+        .await
+        .unwrap();
+    let after = f
+        .state
+        .work_db
+        .coordinator_tmux_record_for_instance(DEVICE)
+        .unwrap()
+        .expect("recreate must not clear instance metadata");
+    assert_ne!(after.spawn_token, before.spawn_token);
+    assert_eq!(
+        after.pending_start_reason.as_deref(),
+        Some("recreate_operator_reset_without_handoff"),
+        "no handoff is requested for a device instance"
+    );
+    let new_generation = f
+        .state
+        .live_coordinator_chat_service_for_instance(DEVICE)
+        .expect("recreate must install a live chat service")
+        .generation_id()
+        .to_owned();
+    assert_ne!(new_generation, generation);
 }

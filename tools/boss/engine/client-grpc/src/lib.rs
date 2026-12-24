@@ -74,7 +74,7 @@ impl RunningServer {
 
 #[derive(bon::Builder)]
 #[builder(on(String, into))]
-struct ClientServerStart {
+pub struct ClientServerStart {
     path: PathBuf,
     config: ClientApiConfig,
     fixture: bool,
@@ -109,30 +109,8 @@ impl ClientServer {
         .await
     }
 
-    #[allow(clippy::too_many_arguments)]
-    pub async fn start_with_coordinator(
-        path: PathBuf,
-        config: ClientApiConfig,
-        fixture: bool,
-        auth: ClientAuthStore,
-        flags: Arc<FeatureFlagsStore>,
-        classify: Arc<dyn Fn(i32) -> LocalPeerClass + Send + Sync>,
-        status: watch::Receiver<EngineStatus>,
-        coordinator: Arc<dyn CoordinatorRuntime>,
-    ) -> Result<RunningServer> {
-        Self::serve(
-            ClientServerStart::builder()
-                .path(path)
-                .config(config)
-                .fixture(fixture)
-                .auth(auth)
-                .flags(flags)
-                .classify(classify)
-                .status(status)
-                .coordinator(coordinator)
-                .build(),
-        )
-        .await
+    pub async fn start_with_coordinator(start: ClientServerStart) -> Result<RunningServer> {
+        Self::serve(start).await
     }
 
     async fn serve(start: ClientServerStart) -> Result<RunningServer> {
@@ -189,13 +167,20 @@ impl ClientServer {
         let (status_watchers_tx, status_watchers_rx) = watch::channel(0usize);
         if let Some(runtime) = coordinator.clone() {
             let mut revocations = auth.subscribe_revocations();
+            let auth = auth.clone();
             tokio::spawn(async move {
                 loop {
                     match revocations.recv().await {
                         Ok(device_id) => {
                             coordinator_service::stop_revoked_device(&runtime, &device_id).await;
                         }
-                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
+                        Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
+                            tracing::warn!(
+                                skipped,
+                                "paired-device revocation notifications lagged; reconciling coordinator instances"
+                            );
+                            coordinator_service::reconcile_revoked_device_instances(&runtime, &auth).await;
+                        }
                         Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
                     }
                 }

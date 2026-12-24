@@ -98,6 +98,10 @@ pub struct ServiceTuning {
     /// Default on; disable to restore accept-duplicate behaviour.
     #[builder(default)]
     pub strict_send_idempotency: crate::turns::RuntimeGate,
+    /// Cap and compact persisted send receipts when a generation is loaded.
+    /// Default on; disable to keep every receipt and never rewrite the file.
+    #[builder(default)]
+    pub accepted_send_receipt_cap: crate::turns::RuntimeGate,
     /// Unattended sessions cannot wait for or accept human permission grants.
     #[builder(default)]
     pub deny_permissions: bool,
@@ -478,7 +482,8 @@ impl ChatService {
         let load = {
             let generation = generation.clone();
             let redactor = redactor.clone();
-            tokio::task::spawn_blocking(move || load_generation(&generation, redactor))
+            let bounded = tuning.accepted_send_receipt_cap.enabled();
+            tokio::task::spawn_blocking(move || load_generation(&generation, redactor, bounded))
         };
         let Loaded {
             reducer,
@@ -967,7 +972,11 @@ struct Loaded {
     accepted_sends: HashMap<(String, String), crate::accepted_sends::AcceptedSend>,
 }
 
-fn load_generation(generation: &Generation, redactor: CredentialRedactor) -> io::Result<Loaded> {
+fn load_generation(
+    generation: &Generation,
+    redactor: CredentialRedactor,
+    bounded_receipts: bool,
+) -> io::Result<Loaded> {
     // Opening the intent log first truncates a record cut off by a crash, so
     // what recovery reads is what appends continue from.
     let intent = crate::intent::IntentLog::open(&generation.intent_path())?;
@@ -995,14 +1004,17 @@ fn load_generation(generation: &Generation, redactor: CredentialRedactor) -> io:
         intent_records = recovery.intent_records_replayed,
         "recovered the coordinator chat generation"
     );
-    let (mut client_message_ids, cancelled_client_message_ids) =
-        accepted_client_message_ids(&generation.intent_path())?;
+    let QueuedClientIds {
+        accepted: mut client_message_ids,
+        cancelled: cancelled_client_message_ids,
+        message_ids,
+    } = queued_client_ids(&generation.intent_path())?;
     client_message_ids.extend(recovery.reducer.queue().steering_client_ids().cloned());
     client_message_ids.extend(recovery.reducer.items().iter().filter_map(|item| match &item.kind {
         boss_protocol::CoordinatorChatItemKind::Message(message) => message.client_message_id.clone(),
         _ => None,
     }));
-    let mut accepted_sends = crate::accepted_sends::load_for_generation(generation)?;
+    let mut accepted_sends = crate::accepted_sends::load_for_generation(generation, bounded_receipts)?;
     for client_message_id in &client_message_ids {
         accepted_sends
             .entry((String::new(), client_message_id.clone()))
@@ -1011,7 +1023,12 @@ fn load_generation(generation: &Generation, redactor: CredentialRedactor) -> io:
                 generation_id: generation.id().to_owned(),
                 client_message_id: client_message_id.clone(),
                 digest: String::new(),
-                message_id: format!("queued:{client_message_id}"),
+                // The queued prompt's own id, so withdrawing it releases this
+                // receipt too.
+                message_id: message_ids
+                    .get(client_message_id)
+                    .cloned()
+                    .unwrap_or_else(|| format!("queued:{client_message_id}")),
             });
     }
     Ok(Loaded {
@@ -1023,18 +1040,30 @@ fn load_generation(generation: &Generation, redactor: CredentialRedactor) -> io:
     })
 }
 
+struct QueuedClientIds {
+    accepted: HashSet<String>,
+    cancelled: HashSet<String>,
+    /// Message id of the latest queued prompt for each client id.
+    message_ids: HashMap<String, String>,
+}
+
 /// Accepted ids and cancellation tombstones. Stop still releases returned ids;
 /// individual cancellation consumes its id permanently within the generation.
-fn accepted_client_message_ids(intent_path: &std::path::Path) -> io::Result<(HashSet<String>, HashSet<String>)> {
+fn queued_client_ids(intent_path: &std::path::Path) -> io::Result<QueuedClientIds> {
     let mut cancelled = HashSet::new();
     let mut by_intent: HashMap<u64, String> = HashMap::new();
+    let mut message_ids = HashMap::new();
     for record in read_intent_file_if_exists(intent_path)? {
         match record.kind {
             IntentRecordKind::Queued {
                 intent_id,
                 client_message_id: Some(client_message_id),
+                message_id,
                 ..
             } => {
+                if let Some(message_id) = message_id {
+                    message_ids.insert(client_message_id.clone(), message_id);
+                }
                 by_intent.insert(intent_id, client_message_id);
             }
             IntentRecordKind::Withdrawn { intent_id, reason } => {
@@ -1049,5 +1078,9 @@ fn accepted_client_message_ids(intent_path: &std::path::Path) -> io::Result<(Has
             _ => {}
         }
     }
-    Ok((by_intent.into_values().collect(), cancelled))
+    Ok(QueuedClientIds {
+        accepted: by_intent.into_values().collect(),
+        cancelled,
+        message_ids,
+    })
 }

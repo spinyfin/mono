@@ -2,7 +2,9 @@ use boss_client_auth::{ClientApiConfig, ClientAuthStore};
 use boss_client_grpc::auth_interceptor::LocalPeerClass;
 use boss_client_grpc::coordinator_service::InstanceSnapshot;
 use boss_client_grpc::session_service::now_epoch_s;
-use boss_client_grpc::{ClientServer, CoordinatorRuntime, EngineHealth, EngineStatus, RunningServer};
+use boss_client_grpc::{
+    ClientServer, ClientServerStart, CoordinatorRuntime, EngineHealth, EngineStatus, RunningServer,
+};
 use boss_engine_coordinator_chat::{
     ChatService, CredentialRedactor, GenerationStore, HostEndpoint, ServiceConfig, ServiceTuning, read_stored,
 };
@@ -10,7 +12,7 @@ use boss_engine_coordinator_chat_mock_host::{MockHost, session_established_recor
 use boss_feature_flags::FeatureFlagsStore;
 use boss_protocol::{
     CoordinatorChatHistoryPage, CoordinatorChatItem, CoordinatorChatItemKind, CoordinatorChatMessageItem,
-    CoordinatorChatMessageRole,
+    CoordinatorChatMessageRole, CoordinatorChatToolStatus,
 };
 use boss_protocol_client::v1::{
     coordinator_service_client::CoordinatorServiceClient, session_service_client::SessionServiceClient, *,
@@ -202,13 +204,13 @@ impl CoordinatorRuntime for TestRuntime {
 
     async fn list_history(
         &self,
-        instance_id: Option<&str>,
+        instance_ids: Option<&[String]>,
         product_id: Option<&str>,
         page_size: u32,
         before: Option<&CoordinatorHistoryCursor>,
     ) -> Result<CoordinatorChatHistoryPage, Box<Status>> {
         let db = self.work_db.clone();
-        let instance = instance_id.map(str::to_owned);
+        let instances = instance_ids.map(|ids| ids.to_vec());
         let product = product_id.map(str::to_owned);
         let cursor = before.cloned();
         tokio::task::spawn_blocking(move || {
@@ -216,7 +218,7 @@ impl CoordinatorRuntime for TestRuntime {
                 cursor.as_ref(),
                 product.as_deref(),
                 None,
-                instance.as_deref(),
+                instances.as_deref(),
                 page_size,
             )
         })
@@ -253,17 +255,21 @@ impl Fixture {
         runtime.ensure_instance("main").await.unwrap();
         let tls = directory.path().join("tls");
         let server = ClientServer::start_with_coordinator(
-            directory.path().join("engine.grpc.sock"),
-            ClientApiConfig::builder()
-                .listen("127.0.0.1:0")
-                .tls_dir(tls.clone())
+            ClientServerStart::builder()
+                .path(directory.path().join("engine.grpc.sock"))
+                .config(
+                    ClientApiConfig::builder()
+                        .listen("127.0.0.1:0")
+                        .tls_dir(tls.clone())
+                        .build(),
+                )
+                .fixture(true)
+                .auth(store.clone())
+                .flags(flags)
+                .classify(Arc::new(|_| LocalPeerClass::Operator))
+                .status(receiver)
+                .coordinator(runtime.clone())
                 .build(),
-            true,
-            store.clone(),
-            flags,
-            Arc::new(|_| LocalPeerClass::Operator),
-            receiver,
-            runtime.clone(),
         )
         .await
         .unwrap();
@@ -1329,5 +1335,233 @@ async fn queued_send_can_be_resent_after_recreate() {
         .into_inner();
     assert_eq!(retry.message_id, resent.message_id);
     assert_eq!(new_host.sent_prompts().len(), 1);
+    fixture.server.shutdown().await;
+}
+
+#[tokio::test]
+async fn remote_list_history_without_instance_id_excludes_other_devices() {
+    let mut fixture = Fixture::start().await;
+    let paired = fixture.pair().await;
+    let own = format!("device:{}", paired.device_id);
+    persist_history(&fixture.runtime.work_db, "main", "gen:main", 1_000, "main turn");
+    persist_history(&fixture.runtime.work_db, &own, "gen:own", 2_000, "own turn");
+    persist_history(
+        &fixture.runtime.work_db,
+        "device:other-1",
+        "gen:other",
+        3_000,
+        "other turn",
+    );
+    let page = fixture
+        .remote_coordinator
+        .list_history(request(
+            ListHistoryRequest {
+                instance_id: String::new(),
+                page_size: 10,
+                page_token: String::new(),
+                product_id: None,
+            },
+            Some(&paired.bearer_token),
+        ))
+        .await
+        .unwrap()
+        .into_inner();
+    let instances: Vec<_> = page.entries.iter().map(|entry| entry.instance_id.as_str()).collect();
+    assert!(
+        instances.contains(&"main"),
+        "unified history must include main: {instances:?}"
+    );
+    assert!(
+        instances.contains(&own.as_str()),
+        "unified history must include the caller's device: {instances:?}"
+    );
+    assert!(
+        !instances.contains(&"device:other-1"),
+        "a paired device must not read another device's history: {instances:?}"
+    );
+    fixture.server.shutdown().await;
+}
+
+#[tokio::test]
+async fn replay_resume_after_any_item_frame_is_lossless() {
+    let mut fixture = Fixture::start().await;
+    let host = fixture.runtime.host("main").await;
+    host.set_auto_reply(false);
+    fixture
+        .coordinator
+        .send_message(request(
+            SendMessageRequest {
+                instance_id: "main".into(),
+                client_message_id: "cm-replay".into(),
+                text: "run a tool".into(),
+                images: vec![],
+            },
+            None,
+        ))
+        .await
+        .unwrap();
+    host.wait_for_prompt_count(1).await;
+    host.emit_from_agent(json!({
+        "jsonrpc": "2.0",
+        "method": "session/update",
+        "params": {
+            "sessionId": "sess-1",
+            "update": {
+                "sessionUpdate": "tool_call",
+                "toolCallId": "call-1",
+                "title": "touch x",
+                "kind": "execute",
+                "status": "pending",
+                "rawInput": {"command": "touch x"}
+            }
+        }
+    }));
+    host.emit_from_agent(json!({
+        "jsonrpc": "2.0",
+        "method": "session/update",
+        "params": {
+            "sessionId": "sess-1",
+            "update": {
+                "sessionUpdate": "tool_call",
+                "toolCallId": "call-2",
+                "title": "touch y",
+                "kind": "execute",
+                "status": "pending",
+                "rawInput": {"command": "touch y"}
+            }
+        }
+    }));
+    host.emit_from_agent(json!({
+        "jsonrpc": "2.0",
+        "method": "session/update",
+        "params": {
+            "sessionId": "sess-1",
+            "update": {
+                "sessionUpdate": "tool_call_update",
+                "toolCallId": "call-1",
+                "title": "touch x",
+                "kind": "execute",
+                "status": "completed",
+                "rawInput": {"command": "touch x"}
+            }
+        }
+    }));
+    let service = fixture.runtime.live("main").await.unwrap().unwrap();
+    let generation = service.generation_id().to_owned();
+    // Wait for the tool call to complete: that moves its updated_seq past the
+    // call created after it, so item order and update order disagree.
+    let expected = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let items = service.fetch(0).await.unwrap().items;
+            let tool = items.iter().find(|item| {
+                matches!(&item.kind, CoordinatorChatItemKind::ToolCall(call)
+                    if call.status == CoordinatorChatToolStatus::Completed)
+            });
+            if let Some(tool) = tool
+                && items
+                    .iter()
+                    .any(|item| item.seq > tool.seq && item.updated_seq < tool.updated_seq)
+            {
+                break items.into_iter().map(|item| item.id).collect::<Vec<_>>();
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the completed tool call must be updated after a later item");
+    let watch = |seq: u64| {
+        let mut coordinator = fixture.coordinator.clone();
+        let cursor = Cursor {
+            epoch_id: generation.clone(),
+            seq,
+        };
+        async move {
+            coordinator
+                .watch_conversation(request(
+                    WatchConversationRequest {
+                        instance_id: "main".into(),
+                        resume_cursor: Some(cursor),
+                    },
+                    None,
+                ))
+                .await
+                .unwrap()
+                .into_inner()
+        }
+    };
+    let mut replay = watch(1).await;
+    let mut delivered = Vec::new();
+    loop {
+        let frame = next_frame(&mut replay).await;
+        match frame.body {
+            Some(conversation_frame::Body::Item(item)) => {
+                delivered.push((item.id, frame.cursor.expect("replay frames carry a cursor").seq));
+            }
+            Some(conversation_frame::Body::CaughtUp(_)) => break,
+            _ => {}
+        }
+    }
+    drop(replay);
+    // Disconnect after each item frame in turn and resume from its cursor.
+    for cut in 1..=delivered.len() {
+        let mut resumed = watch(delivered[cut - 1].1).await;
+        let mut seen: Vec<_> = delivered[..cut].iter().map(|(id, _)| id.clone()).collect();
+        loop {
+            match next_frame(&mut resumed).await.body {
+                Some(conversation_frame::Body::Item(item)) => seen.push(item.id),
+                Some(conversation_frame::Body::CaughtUp(_)) => break,
+                _ => {}
+            }
+        }
+        for id in &expected {
+            assert!(
+                seen.contains(id),
+                "resuming after item frame {cut} must still deliver {id}, got {seen:?}"
+            );
+        }
+    }
+    fixture.server.shutdown().await;
+}
+
+#[tokio::test]
+async fn send_rejects_another_device_upload_id() {
+    let mut fixture = Fixture::start().await;
+    let owner = fixture.pair().await;
+    let other = fixture.pair().await;
+    let png = tiny_png();
+    let uploaded = fixture
+        .remote_coordinator
+        .upload_chat_image(request(
+            UploadChatImageRequest {
+                instance_id: "main".into(),
+                client_upload_id: "chip-secret".into(),
+                image: Some(InlineChatImage {
+                    data: png,
+                    mime_type: "image/png".into(),
+                    filename: Some("shot.png".into()),
+                }),
+            },
+            Some(&owner.bearer_token),
+        ))
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(uploaded.image_id.starts_with("upload-"));
+    let denied = fixture
+        .remote_coordinator
+        .send_message(request(
+            SendMessageRequest {
+                instance_id: "main".into(),
+                client_message_id: "cm-stolen".into(),
+                text: String::new(),
+                images: vec![ChatImageInput {
+                    source: Some(chat_image_input::Source::UploadedImageId(uploaded.image_id)),
+                }],
+            },
+            Some(&other.bearer_token),
+        ))
+        .await
+        .unwrap_err();
+    assert_eq!(denied.code(), Code::PermissionDenied);
     fixture.server.shutdown().await;
 }

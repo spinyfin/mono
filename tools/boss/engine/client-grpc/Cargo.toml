@@ -11,6 +11,7 @@ async-trait = { workspace = true }
 bon = { workspace = true }
 boss-client-auth = { path = "../client-auth" }
 boss-engine-coordinator-chat = { path = "../coordinator-chat" }
+boss-engine-coordinator-instances = { path = "../coordinator-instances" }
 boss-engine-utils = { path = "../utils" }
 boss-feature-flags = { path = "../feature-flags" }
 boss-protocol = { path = "../../protocol" }

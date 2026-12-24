@@ -260,3 +260,95 @@ async fn cancelled_prompt_is_not_redelivered_on_retry_after_recreate() {
     next_service.shutdown().await;
     let _ = next_host.kill().await;
 }
+
+#[tokio::test]
+async fn a_retry_with_a_rejected_attachment_does_not_return_the_receipt() {
+    let mut script = session_setup();
+    script.extend([
+        expects(prompt_request(3, "busy")),
+        says(permission_request(0, "tool", "wait")),
+        expects("never sent".to_owned()),
+    ]);
+    let harness = Harness::start(&script, &[]).await;
+    harness.establish_session().await;
+    let mut config = harness.config();
+    config.tuning.strict_send_idempotency = RuntimeGate::new(|| true);
+    let service = ChatService::start(config).await.unwrap();
+    wait_live(&service).await;
+    service
+        .send_operator_message("busy".into(), "busy-id".into())
+        .await
+        .unwrap();
+    wait_fetch(&service, "permission", |f| pending_permission(f).is_some()).await;
+    let send = |sources| service.send_operator_accepted("draft".into(), "draft-id".into(), sources, String::new());
+    send(vec![]).await.unwrap();
+
+    let unsupported = boss_engine_coordinator_chat::ImageSource::Bytes {
+        data: b"not an image".to_vec(),
+        mime_type: "image/png".into(),
+        filename: None,
+    };
+    assert!(matches!(
+        send(vec![unsupported]).await,
+        Err(ChatError::AttachmentsRejected(_))
+    ));
+    service.shutdown().await;
+}
+
+#[tokio::test]
+async fn stopping_a_recovered_prompt_releases_its_rebuilt_receipt() {
+    let mut script = session_setup();
+    script.extend([
+        expects(prompt_request(3, "busy")),
+        says(permission_request(0, "tool", "wait")),
+        expects(permission_cancelled(0)),
+        expects(cancel_notification()),
+        says(prompt_response(3, "cancelled")),
+        expects("never sent".to_owned()),
+    ]);
+    let harness = Harness::start(&script, &[]).await;
+    harness.establish_session().await;
+    let mut config = harness.config();
+    config.tuning.strict_send_idempotency = RuntimeGate::new(|| true);
+    let service = ChatService::start(config).await.unwrap();
+    wait_live(&service).await;
+    service
+        .send_operator_message("busy".into(), "busy-id".into())
+        .await
+        .unwrap();
+    wait_fetch(&service, "permission", |f| pending_permission(f).is_some()).await;
+    service
+        .send_operator_accepted("first draft".into(), "draft-id".into(), vec![], String::new())
+        .await
+        .unwrap();
+    service.shutdown().await;
+    // Lose the persisted receipts: the next start rebuilds them from the queue.
+    let receipts = harness.generation.dir().parent().unwrap().join("accepted-sends.jsonl");
+    std::fs::remove_file(&receipts).unwrap();
+
+    let mut config = harness.config();
+    config.tuning.strict_send_idempotency = RuntimeGate::new(|| true);
+    let service = ChatService::start(config).await.unwrap();
+    wait_live(&service).await;
+    // Stop returns the draft to the composer, which may send it again.
+    let outcome = service.cancel().await.unwrap();
+    assert_eq!(outcome.returned_to_composer.len(), 1);
+    service
+        .send_operator_accepted("second draft".into(), "draft-id".into(), vec![], String::new())
+        .await
+        .unwrap();
+
+    let queued_texts: Vec<_> = harness
+        .intent_log()
+        .into_iter()
+        .filter_map(|record| match record {
+            IntentRecordKind::Queued { text, .. } => Some(text),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        queued_texts.iter().any(|text| text == "second draft"),
+        "a withdrawn prompt's id must be usable again, got {queued_texts:?}"
+    );
+    service.shutdown().await;
+}

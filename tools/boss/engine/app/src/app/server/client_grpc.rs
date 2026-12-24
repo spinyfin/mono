@@ -2,7 +2,7 @@
 
 use super::*;
 use boss_client_grpc::auth_interceptor::LocalPeerClass;
-use boss_client_grpc::{ClientServer, EngineHealth, EngineStatus, ProductSummary, RunningServer};
+use boss_client_grpc::{ClientServer, ClientServerStart, EngineHealth, EngineStatus, ProductSummary, RunningServer};
 
 pub(super) async fn start(
     state: Arc<ServerState>,
@@ -32,14 +32,18 @@ pub(super) async fn start(
     let initial = snapshot(&state).await;
     let (status_tx, status_rx) = tokio::sync::watch::channel(initial);
     let server = ClientServer::start_with_coordinator(
-        path,
-        config,
-        isolation.is_test_fixture,
-        auth,
-        state.feature_flags.clone(),
-        classify,
-        status_rx,
-        Arc::new(super::super::coordinator_chat::AppCoordinatorRuntime { state: state.clone() }),
+        ClientServerStart::builder()
+            .path(path)
+            .config(config)
+            .fixture(isolation.is_test_fixture)
+            .auth(auth)
+            .flags(state.feature_flags.clone())
+            .classify(classify)
+            .status(status_rx)
+            .coordinator(Arc::new(super::super::coordinator_chat::AppCoordinatorRuntime {
+                state: state.clone(),
+            }))
+            .build(),
     )
     .await?;
     let session_id = state.allocate_session_id();

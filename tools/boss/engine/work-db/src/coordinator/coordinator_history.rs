@@ -556,13 +556,14 @@ impl WorkDb {
     }
 
     /// Fetch a chronological page of durable coordinator history items,
-    /// optionally scoped to `product_id`, `thread_id`, and/or `instance_id`.
+    /// optionally scoped to `product_id`, `thread_id`, and/or a set of
+    /// `instance_id`s. `None` is unrestricted; `Some(&[])` matches nothing.
     pub fn fetch_coordinator_instance_history_page(
         &self,
         before: Option<&CoordinatorHistoryCursor>,
         product_id: Option<&str>,
         thread_id: Option<&str>,
-        instance_id: Option<&str>,
+        instance_ids: Option<&[String]>,
         limit: u32,
     ) -> Result<CoordinatorChatHistoryPage> {
         let effective_limit = if limit == 0 {
@@ -621,10 +622,20 @@ impl WorkDb {
             bound.push(SqlValue::Text(thread_id.to_owned()));
         }
 
-        if let Some(instance_id) = instance_id.filter(|id| !id.trim().is_empty()) {
-            let p = bound.len() + 1;
-            sql.push_str(&format!(" AND s.instance_id = ?{p}"));
-            bound.push(SqlValue::Text(instance_id.to_owned()));
+        match instance_ids {
+            None => {}
+            Some([]) => sql.push_str(" AND 1 = 0"),
+            Some(ids) => {
+                let start = bound.len() + 1;
+                let placeholders = (0..ids.len())
+                    .map(|offset| format!("?{}", start + offset))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                sql.push_str(&format!(" AND s.instance_id IN ({placeholders})"));
+                for id in ids {
+                    bound.push(SqlValue::Text(id.clone()));
+                }
+            }
         }
 
         let limit_param = bound.len() + 1;
@@ -1021,8 +1032,22 @@ mod tests {
         assert_eq!(unified.session_dividers[1].instance_id, "device:iphone-1");
 
         let only_phone = db
-            .fetch_coordinator_instance_history_page(None, None, None, Some("device:iphone-1"), 10)
+            .fetch_coordinator_instance_history_page(None, None, None, Some(&["device:iphone-1".to_owned()]), 10)
             .unwrap();
+        let allowed = db
+            .fetch_coordinator_instance_history_page(
+                None,
+                None,
+                None,
+                Some(&["main".to_owned(), "device:iphone-1".to_owned()]),
+                10,
+            )
+            .unwrap();
+        assert_eq!(allowed.items.len(), 2);
+        let none_allowed = db
+            .fetch_coordinator_instance_history_page(None, None, None, Some(&[]), 10)
+            .unwrap();
+        assert!(none_allowed.items.is_empty());
         assert_eq!(only_phone.items.len(), 1);
         assert_eq!(only_phone.items[0].session_id, "gen:dev-1");
         assert_eq!(only_phone.session_dividers[0].instance_id, "device:iphone-1");

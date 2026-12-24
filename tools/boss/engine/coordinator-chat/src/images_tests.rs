@@ -1,4 +1,5 @@
 use super::*;
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::PermissionsExt;
 
 fn png(width: u32, height: u32) -> Vec<u8> {
@@ -321,6 +322,48 @@ fn upload_is_device_scoped_and_failure_does_not_delete_reused_uploads() {
 }
 
 #[test]
+fn store_sources_rejects_fifo_and_oversized_paths() {
+    let dir = tempfile::tempdir().unwrap();
+    let generation = crate::retention::GenerationStore::new(dir.path().join("chat"))
+        .create()
+        .unwrap();
+    let fifo = dir.path().join("pipe");
+    let fifo_c = std::ffi::CString::new(fifo.as_os_str().as_bytes()).unwrap();
+    assert_eq!(unsafe { libc::mkfifo(fifo_c.as_ptr(), 0o600) }, 0);
+    let fifo_err = store_sources(
+        &generation,
+        1,
+        &[ImageSource::Path(fifo.to_string_lossy().into_owned())],
+        "fifo",
+    )
+    .unwrap_err();
+    assert_eq!(fifo_err[0].reason, Rejection::NotRegularFile);
+
+    let huge = dir.path().join("huge.png");
+    let file = std::fs::File::create(&huge).unwrap();
+    file.set_len(MAX_BYTES + 1).unwrap();
+    let huge_err = store_sources(
+        &generation,
+        2,
+        &[ImageSource::Path(huge.to_string_lossy().into_owned())],
+        "huge",
+    )
+    .unwrap_err();
+    assert_eq!(huge_err[0].reason, Rejection::TooLarge { max_bytes: MAX_BYTES });
+}
+
+#[test]
+fn uploaded_image_ids_are_scoped_to_the_calling_device() {
+    assert!(uploaded_image_belongs_to_device("1-0.image", "phone"));
+    assert!(uploaded_image_belongs_to_device("upload-phone-chip.image", "phone"));
+    assert!(!uploaded_image_belongs_to_device("upload-tablet-chip.image", "phone"));
+    assert!(uploaded_image_belongs_to_device("upload-tablet-chip.image", ""));
+    let digest_id = upload_image_id(&"d".repeat(128), "chip");
+    assert!(uploaded_image_belongs_to_device(&digest_id, &"d".repeat(128)));
+    assert!(!uploaded_image_belongs_to_device(&digest_id, "phone"));
+}
+
+#[test]
 fn longest_upload_identity_produces_a_readable_image_id() {
     let dir = tempfile::tempdir().unwrap();
     let generation = crate::retention::GenerationStore::new(dir.path().join("chat"))
@@ -331,4 +374,40 @@ fn longest_upload_identity_produces_a_readable_image_id() {
     let id = opaque_image_id(&image.path);
     assert!(is_safe_image_id(&id));
     assert_eq!(read_stored(&generation, &id).unwrap().0, bytes);
+}
+
+/// Persisted receipts hold this digest, so an identical retry has to reproduce
+/// it byte for byte after an engine update.
+#[test]
+fn uploaded_image_digest_covers_the_id_and_then_the_bytes() {
+    let dir = tempfile::tempdir().unwrap();
+    let generation = crate::retention::GenerationStore::new(dir.path().join("chat"))
+        .create()
+        .unwrap();
+    let bytes = png(1, 1);
+    let source = ImageSource::Bytes {
+        data: bytes.clone(),
+        mime_type: "image/png".into(),
+        filename: None,
+    };
+    let (stored, inline) = store_sources_with_digest(&generation, 1, std::slice::from_ref(&source), "hello").unwrap();
+    let image_id = stored[0].path.strip_prefix("images/").unwrap().to_owned();
+    let uploaded = ImageSource::Stored {
+        image_id: image_id.clone(),
+    };
+    let (_, digest) = store_sources_with_digest(&generation, 2, &[uploaded], "hello").unwrap();
+
+    let mut expected = Sha256::new();
+    expected.update(5u64.to_le_bytes());
+    expected.update(b"hello");
+    expected.update(1u64.to_le_bytes());
+    for field in [image_id.as_bytes(), bytes.as_slice()] {
+        expected.update((field.len() as u64).to_le_bytes());
+        expected.update(field);
+    }
+    assert_eq!(digest, format!("{:x}", expected.finalize()));
+    assert_ne!(digest, inline);
+
+    let (_, other_text) = store_sources_with_digest(&generation, 3, std::slice::from_ref(&source), "hello!").unwrap();
+    assert_ne!(inline, other_text);
 }
