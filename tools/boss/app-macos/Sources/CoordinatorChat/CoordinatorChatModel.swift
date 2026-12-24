@@ -21,6 +21,19 @@ struct CoordinatorChatStreamingDisplay: Equatable, Sendable {
     let updatedSeq: UInt64
 }
 
+extension CoordinatorChatStreamingDisplay {
+    init(inProgress: CoordinatorChatInProgressMessage) {
+        let split = CoordinatorChatMarkdownSplitter.split(inProgress.text)
+        self.init(
+            itemId: inProgress.itemId,
+            role: inProgress.role,
+            settledBlocks: split.settledBlocks,
+            activeTail: split.activeTail,
+            updatedSeq: inProgress.updatedSeq
+        )
+    }
+}
+
 /// Splits a streaming markdown buffer into completed top-level blocks and a
 /// trailing incomplete block, keeping fenced code blocks intact across blank
 /// lines.
@@ -2681,14 +2694,7 @@ final class CoordinatorChatModel: ObservableObject {
             }
             return
         }
-        let split = CoordinatorChatMarkdownSplitter.split(raw.text)
-        let next = CoordinatorChatStreamingDisplay(
-            itemId: raw.itemId,
-            role: raw.role,
-            settledBlocks: split.settledBlocks,
-            activeTail: split.activeTail,
-            updatedSeq: raw.updatedSeq
-        )
+        let next = CoordinatorChatStreamingDisplay(inProgress: raw)
         lastStreamingPublishAt = clock.now()
         if streamingDisplay != next {
             streamingDisplay = next

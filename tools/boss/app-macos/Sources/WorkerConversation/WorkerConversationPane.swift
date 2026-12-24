@@ -264,17 +264,9 @@ private struct WorkerConversationTimeline: View {
             }
 
             if !follow.isBottomVisible {
-                Button {
+                CoordinatorChatJumpToLatestButton(labelPadding: CGSize(width: 8, height: 4)) {
                     follow.pinToBottom()
-                } label: {
-                    Label("Jump to latest", systemImage: "arrow.down.to.line")
-                        .font(.caption.weight(.medium))
-                        .padding(.horizontal, 8)
-                        .padding(.vertical, 4)
                 }
-                .buttonStyle(.borderedProminent)
-                .controlSize(.small)
-                .shadow(color: .black.opacity(0.18), radius: 4, y: 2)
                 .padding(8)
                 .accessibilityIdentifier("worker-conversation-jump-to-latest")
             }
@@ -349,11 +341,24 @@ private struct WorkerConversationComposer: View {
                     .font(.caption)
                     .foregroundStyle(.secondary)
                     .frame(maxWidth: .infinity, alignment: .leading)
+                // There is no composer to hold an unsent message any more.
+                if !model.draft.isEmpty {
+                    Text(model.draft)
+                        .font(.system(size: 13))
+                        .textSelection(.enabled)
+                        .lineLimit(6)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .accessibilityIdentifier("worker-conversation-unsent-message")
+                }
             } else {
                 entry
             }
         }
         .padding(8)
+        // Also catches a "queued" reply that arrives after the run has ended.
+        .onChange(of: runIsOver && model.sendStatus == .queued, initial: true) { _, stranded in
+            if stranded { model.queuedMessageStranded() }
+        }
     }
 
     @ViewBuilder
@@ -389,49 +394,25 @@ private struct WorkerConversationComposer: View {
 
     private var entry: some View {
         HStack(alignment: .bottom, spacing: 8) {
-            ZStack(alignment: .topLeading) {
-                CoordinatorChatComposerTextView(
-                    text: $model.draft,
-                    onSend: { model.sendDraft() },
-                    onStop: {
-                        guard live?.activity == .working else { return false }
-                        model.interrupt()
-                        return true
-                    },
-                    accessibilityIdentifier: "worker-conversation-composer",
-                    accessibilityLabel: "Message the worker"
-                )
-                if model.draft.isEmpty {
-                    Text("Message the worker…")
-                        .font(.system(size: 13))
-                        .foregroundStyle(.tertiary)
-                        .lineLimit(1)
-                        .padding(.horizontal, CoordinatorChatComposerTextView.horizontalInset + 5)
-                        .padding(.vertical, CoordinatorChatComposerTextView.verticalInset)
-                        .allowsHitTesting(false)
-                        .accessibilityHidden(true)
-                }
-            }
-            .background(
-                RoundedRectangle(cornerRadius: 8, style: .continuous)
-                    .fill(Color(nsColor: .controlBackgroundColor))
-            )
-            .overlay(
-                RoundedRectangle(cornerRadius: 8, style: .continuous)
-                    .stroke(Color.secondary.opacity(0.25), lineWidth: 1)
+            CoordinatorChatComposerField(
+                text: $model.draft,
+                showsPlaceholder: model.draft.isEmpty,
+                placeholder: "Message the worker…",
+                placeholderLineLimit: 1,
+                onSend: { model.sendDraft() },
+                onStop: {
+                    guard live?.activity == .working else { return false }
+                    model.interrupt()
+                    return true
+                },
+                accessibilityIdentifier: "worker-conversation-composer",
+                accessibilityLabel: "Message the worker"
             )
 
-            Button {
+            CoordinatorChatSendButton(iconSize: 22, isEnabled: model.canSend) {
                 model.sendDraft()
-            } label: {
-                Image(systemName: "arrow.up.circle.fill")
-                    .font(.system(size: 22))
             }
-            .buttonStyle(.plain)
-            .foregroundStyle(model.canSend ? Color.accentColor : Color.secondary.opacity(0.5))
-            .disabled(!model.canSend)
             .help("Send (Return). Shift-Return inserts a newline.")
-            .accessibilityLabel("Send")
             .accessibilityIdentifier("worker-conversation-send")
             .padding(.bottom, 6)
 

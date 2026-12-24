@@ -47,8 +47,6 @@ extension EngineClient {
         )
     }
 
-    /// A history page, or the engine's answer to a message or interrupt.
-    /// `nil` for any other reply type, or a malformed one.
     /// A push on `worker_conversation.<run_id>`.
     func parseWorkerConversationTopicEvent(_ event: [String: Any]) -> WorkerConversationEvent? {
         guard let runId = event["run_id"] as? String, let view = event["view"] as? [String: Any],
@@ -57,6 +55,8 @@ extension EngineClient {
         return .update(runId: runId, snapshot: snapshot)
     }
 
+    /// A history page, or the engine's answer to a message or interrupt.
+    /// `nil` for any other reply type, or a malformed one.
     func parseWorkerConversationReply(
         type: String, payload: [String: Any], requestId: String?
     ) -> WorkerConversationEvent? {

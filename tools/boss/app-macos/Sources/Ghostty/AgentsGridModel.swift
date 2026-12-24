@@ -185,11 +185,12 @@ final class AgentsGridModel: ObservableObject {
     }
 
     /// Live members placed on the selected page that have no viewer yet, in
-    /// cell order. A run shown as a conversation needs none. These are the runs whose cards read "Connecting…" when
+    /// cell order. These are the runs whose cards read "Connecting…" when
     /// the page is shown, and the ones the view asks the engine to attach.
     /// Off-page members are left to the engine's own retry: their surfaces
     /// would be mounted invisibly, and asking for them when their page is
     /// selected keeps each request tied to something the user can see.
+    /// A run shown as a conversation needs no viewer.
     var viewerlessRunIdsOnSelectedPage: [String] {
         guard let page = layout.currentPage else { return [] }
         return page.cells.compactMap { cell in

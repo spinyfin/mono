@@ -7,7 +7,8 @@ import Observation
 @MainActor
 @Observable
 final class WorkerConversationStore {
-    /// Conversations kept after their panes go away.
+    /// Conversations kept after their panes go away. Those holding unsent
+    /// input are kept beyond it.
     static let retainedModelLimit = 24
 
     /// Runs the engine has said are shown as a conversation. Kept after the
@@ -64,7 +65,7 @@ final class WorkerConversationStore {
     private func evict() {
         let watched = watchedRuns
         var excess = models.count - Self.retainedModelLimit
-        for runId in recency where excess > 0 && !watched.contains(runId) {
+        for runId in recency where excess > 0 && !watched.contains(runId) && models[runId]?.holdsUnsentInput != true {
             models[runId] = nil
             recency.removeAll { $0 == runId }
             excess -= 1
@@ -119,15 +120,19 @@ final class WorkerConversationStore {
     }
 
     func connectionLost() {
-        for runId in watchedRuns { models[runId]?.connectionLost() }
+        let watched = watchedRuns
+        for (runId, model) in models where watched.contains(runId) || model.holdsUnsentInput {
+            model.connectionLost()
+        }
     }
 
     /// A new session is registered: it has no subscriptions, and conversations
-    /// held for unwatched runs may be behind.
+    /// held for unwatched runs may be behind. Those are dropped unless they
+    /// hold unsent input; watching one again reloads it.
     func connectionRestored() {
         let watched = watchedRuns
-        models = models.filter { watched.contains($0.key) }
-        recency.removeAll { !watched.contains($0) }
+        models = models.filter { watched.contains($0.key) || $0.value.holdsUnsentInput }
+        recency.removeAll { models[$0] == nil }
         for runId in watched.sorted() { open(runId) }
     }
 }

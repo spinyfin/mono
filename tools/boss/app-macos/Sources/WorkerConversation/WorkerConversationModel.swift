@@ -56,6 +56,14 @@ final class WorkerConversationModel {
     /// again if they scroll back.
     static let retainedItemLimit = 2000
 
+    private struct SentMessage {
+        let requestId: String
+        let text: String
+        let afterSeq: UInt64
+        /// Given back to the composer because the run ended with it queued.
+        var givenBack = false
+    }
+
     let runId: String
 
     private(set) var rows: [WorkerConversationRow] = []
@@ -79,7 +87,10 @@ final class WorkerConversationModel {
     @ObservationIgnored private var inProgress: CoordinatorChatInProgressMessage?
     @ObservationIgnored private var pageRequest: String?
     @ObservationIgnored private var olderRequest: String?
-    @ObservationIgnored private var sentMessage: (requestId: String, text: String, afterSeq: UInt64)?
+    @ObservationIgnored private var sentMessage: SentMessage?
+    /// Whether any history page has arrived. Until one has, pushed items are
+    /// only the tail of the conversation.
+    @ObservationIgnored private var hasLandedPage = false
     @ObservationIgnored private var interruptRequest: String?
     /// Items pushed while a history page was on its way; the page was read
     /// before them.
@@ -174,6 +185,7 @@ final class WorkerConversationModel {
         if pushed.isEmpty || snapshot.state.lastSeq >= state.lastSeq {
             apply(snapshot)
         }
+        hasLandedPage = true
         loadPhase = .loaded
         rebuild()
     }
@@ -194,7 +206,8 @@ final class WorkerConversationModel {
         merge(snapshot.items)
         pushedSinceRequest?.append(contentsOf: snapshot.items)
         apply(snapshot)
-        if pageRequest == nil { loadPhase = .loaded }
+        // With no page yet, a push must not hide the failure and its Retry.
+        if hasLandedPage, pageRequest == nil { loadPhase = .loaded }
         if interruptStatus == .sent, !snapshot.items.isEmpty { interruptStatus = .idle }
         trim()
         rebuild()
@@ -245,7 +258,7 @@ final class WorkerConversationModel {
                 agentItems: CoordinatorChatAgentItem.descendants(of: item, in: sorted)
             )
         }
-        if !hasOlder, let brief = next.firstIndex(where: { Self.isEngineMessage($0.item) }) {
+        if hasLandedPage, !hasOlder, let brief = next.firstIndex(where: { Self.isEngineMessage($0.item) }) {
             next[brief].isBrief = true
         }
         if rows != next { rows = next }
@@ -260,14 +273,7 @@ final class WorkerConversationModel {
            case let .message(message) = held.kind, !message.text.isEmpty {
             return nil
         }
-        let split = CoordinatorChatMarkdownSplitter.split(inProgress.text)
-        return CoordinatorChatStreamingDisplay(
-            itemId: inProgress.itemId,
-            role: inProgress.role,
-            settledBlocks: split.settledBlocks,
-            activeTail: split.activeTail,
-            updatedSeq: inProgress.updatedSeq
-        )
+        return CoordinatorChatStreamingDisplay(inProgress: inProgress)
     }
 
     private static func isTranscriptRoot(_ item: CoordinatorChatItem, agentSessions: Set<String>) -> Bool {
@@ -300,7 +306,7 @@ final class WorkerConversationModel {
             sendStatus = .failed(reason: "Not connected to the engine. The message was not sent.")
             return
         }
-        sentMessage = (requestId, text, state.lastSeq)
+        sentMessage = SentMessage(requestId: requestId, text: text, afterSeq: state.lastSeq)
         draft = ""
         sendStatus = .sending
         sendVersion &+= 1
@@ -324,6 +330,21 @@ final class WorkerConversationModel {
         sendStatus = .failed(reason: reason)
     }
 
+    /// Text or a send that exists only here, so the model must be kept.
+    var holdsUnsentInput: Bool {
+        !draft.isEmpty || sendStatus == .sending || sendStatus == .queued
+    }
+
+    /// The run ended with the message still queued: give the text back. The
+    /// message is still remembered, in case the final conversation shows that
+    /// the worker did get it.
+    func queuedMessageStranded() {
+        guard sendStatus == .queued, let text = sentMessage?.text else { return }
+        draft = draft.isEmpty ? text : "\(text)\n\n\(draft)"
+        sentMessage?.givenBack = true
+        sendStatus = .failed(reason: "The run ended before the worker took the message.")
+    }
+
     /// The worker's conversation now shows the message that was sent.
     private func noteEcho(_ item: CoordinatorChatItem) {
         guard let sentMessage, item.seq > sentMessage.afterSeq,
@@ -332,6 +353,9 @@ final class WorkerConversationModel {
         else { return }
         self.sentMessage = nil
         sendStatus = .idle
+        if sentMessage.givenBack, draft.hasPrefix(sentMessage.text) {
+            draft = String(draft.dropFirst(sentMessage.text.count).drop(while: \.isNewline))
+        }
     }
 
     func interrupt() {

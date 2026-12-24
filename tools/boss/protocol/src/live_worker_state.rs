@@ -342,7 +342,8 @@ pub struct LiveWorkerState {
     /// the client should draw it from the worker conversation feed
     /// (`worker_conversation`). False for terminal-based workers, for remote
     /// workers, and while the `worker_conversation_feed` flag is off. The
-    /// engine derives it when it builds a snapshot, not at registration.
+    /// engine derives it at registration; only the
+    /// `worker_conversation_feed` flag is applied when it builds a snapshot.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub conversation_feed: bool,
     /// Badge type for the run (`"review"`, `"automation"`, `"design"`,

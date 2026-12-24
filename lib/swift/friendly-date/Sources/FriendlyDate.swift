@@ -317,6 +317,14 @@ public enum FriendlyDate {
         return days == 1 ? "in 1 day" : "in \(days) days"
     }
 
+    /// A fixed backoff, as opposed to a countdown: `"shortly"` below five
+    /// seconds, otherwise `"after a 40s delay"`.
+    public static func retryDelay(seconds: Int) -> String {
+        if seconds < 5 { return "shortly" }
+        if seconds < 90 { return "after a \(seconds)s delay" }
+        return "after a \(seconds / 60) min delay"
+    }
+
     public static func relative(epochSeconds: Int?, now: Date = Date()) -> String? {
         guard let epochSeconds, let date = parse(epochSeconds: epochSeconds) else { return nil }
         return relative(date, now: now)
