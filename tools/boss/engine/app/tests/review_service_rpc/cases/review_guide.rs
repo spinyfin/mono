@@ -1276,8 +1276,9 @@ async fn coalesced_opens_observe_wait_only_for_their_published_attempt_and_compa
         "{}",
         format_diag()
     );
-    assert!(
-        metric(&f, "review_guide.open_to_guide.sum_ms").unwrap() >= 10_000,
+    assert_eq!(
+        metric(&f, "review_guide.open_to_guide.sum_ms"),
+        Some(10_000),
         "{}",
         format_diag()
     );

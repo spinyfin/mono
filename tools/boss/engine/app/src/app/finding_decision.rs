@@ -56,14 +56,14 @@ pub(super) async fn prepare_with_trigger(
     state: &Arc<ServerState>,
     discover: bool,
     hang_guard: Duration,
-    deadline_trigger: tokio::sync::oneshot::Receiver<()>,
+    deadline_expire: Arc<std::sync::atomic::AtomicBool>,
     observed_stdout: Arc<Mutex<Vec<u8>>>,
 ) -> anyhow::Result<()> {
     prepare_inner(
         state,
         discover,
         hang_guard,
-        Some(deadline_trigger),
+        Some(deadline_expire),
         Some(observed_stdout),
     )
     .await
@@ -73,7 +73,7 @@ async fn prepare_inner(
     state: &Arc<ServerState>,
     discover: bool,
     deadline: Duration,
-    #[cfg(test)] mut deadline_trigger: Option<tokio::sync::oneshot::Receiver<()>>,
+    #[cfg(test)] mut deadline_expire: Option<Arc<std::sync::atomic::AtomicBool>>,
     #[cfg(test)] observed_stdout: Option<Arc<Mutex<Vec<u8>>>>,
 ) -> anyhow::Result<()> {
     let queue = if discover {
@@ -87,7 +87,7 @@ async fn prepare_inner(
             &mut pending,
             deadline,
             #[cfg(test)]
-            deadline_trigger.take(),
+            deadline_expire.take(),
             #[cfg(test)]
             observed_stdout.clone(),
         )
@@ -123,7 +123,7 @@ async fn explain(
     state: &Arc<ServerState>,
     pending: &mut boss_work_db::finding_decision::PendingDecision,
     deadline: Duration,
-    #[cfg(test)] deadline_trigger: Option<tokio::sync::oneshot::Receiver<()>>,
+    #[cfg(test)] deadline_expire: Option<Arc<std::sync::atomic::AtomicBool>>,
     #[cfg(test)] observed_stdout: Option<Arc<Mutex<Vec<u8>>>>,
 ) -> anyhow::Result<boss_protocol::OperatorQuestion> {
     let overall_deadline = tokio::time::Instant::now() + deadline;
@@ -153,7 +153,7 @@ async fn explain(
         pending,
         remaining,
         #[cfg(test)]
-        deadline_trigger,
+        deadline_expire,
         #[cfg(test)]
         observed_stdout,
     )
@@ -177,7 +177,7 @@ async fn explain_via_propose_agent(
     state: &Arc<ServerState>,
     pending: &boss_work_db::finding_decision::PendingDecision,
     deadline: Duration,
-    #[cfg(test)] deadline_trigger: Option<tokio::sync::oneshot::Receiver<()>>,
+    #[cfg(test)] deadline_expire: Option<Arc<std::sync::atomic::AtomicBool>>,
     #[cfg(test)] observed_stdout: Option<Arc<Mutex<Vec<u8>>>>,
 ) -> anyhow::Result<boss_protocol::OperatorQuestion> {
     let boss_binary = resolve_boss_binary()?;
@@ -224,11 +224,9 @@ async fn explain_via_propose_agent(
         .unwrap_or_else(|| PathBuf::from("claude"));
 
     #[cfg(test)]
-    let _ = &deadline_trigger;
-    #[cfg(test)]
-    let partial_stdout = observed_stdout;
+    let (partial_stdout, expire) = (observed_stdout, deadline_expire);
     #[cfg(not(test))]
-    let partial_stdout = None;
+    let (partial_stdout, expire) = (None, None);
     let request = ProposeAgentRequest::builder()
         .claude_program(claude_program)
         .boss_binary(boss_binary)
@@ -240,6 +238,7 @@ async fn explain_via_propose_agent(
         .input_json(input_json)
         .deadline(deadline)
         .maybe_partial_stdout(partial_stdout)
+        .maybe_expire(expire)
         .build();
     let pid_registry = WorkerRegistryPidAdapter(state.worker_registry.clone());
     let run = execute_propose_run(&pid_registry, ticket, request).await;

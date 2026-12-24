@@ -27,6 +27,7 @@ use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -269,6 +270,9 @@ pub struct ProposeAgentRequest {
     /// Callers that wrap `run_propose_agent` in an outer timeout can read this
     /// buffer after cancellation to recover observed model usage.
     pub partial_stdout: Option<Arc<Mutex<Vec<u8>>>>,
+    /// Optional flag that expires the subprocess runner's own deadline through
+    /// the normal group-kill and `TimedOut` report path.
+    pub expire: Option<Arc<AtomicBool>>,
 }
 
 /// Tracks spawned subprocess PIDs for a short propose-agent run so the engine
@@ -644,15 +648,17 @@ where
     let deadline = req.deadline;
     let partial_stdout = req.partial_stdout.unwrap_or_else(|| Arc::new(Mutex::new(Vec::new())));
     let partial_stdout_runner = Arc::clone(&partial_stdout);
+    let expire = req.expire;
     let cancel = boss_command_runner::CancelHandle::default();
     let guard = cancel.guard();
     let spawn_cancel = cancel.clone();
     let outcome = tokio::task::spawn_blocking(move || {
         let mut register_pid = Some(register_pid);
-        boss_command_runner::output_blocking_timeout_in_group_with_partial_stdout(
+        boss_command_runner::output_blocking_timeout_in_group_with_partial_stdout_and_expire(
             &mut command,
             deadline,
             partial_stdout_runner,
+            expire,
             |pid| {
                 spawn_cancel.on_spawn(pid);
                 if let Some(cb) = register_pid.take() {
