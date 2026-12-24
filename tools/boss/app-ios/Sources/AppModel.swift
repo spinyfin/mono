@@ -38,6 +38,12 @@ final class AppModel {
     var engineStatus: Boss_Client_V1_EngineStatus? {
         connectionStatus == .live ? statusStore?.projection.latest : nil
     }
+    /// Products from the last live status frame, preserved across transient
+    /// status disconnects so the work board keeps its selection, cards, and
+    /// resume cursor. Cleared when pairing/session changes.
+    var boardProducts: [Boss_Client_V1_ProductSummary]? {
+        statusStore?.projection.lastProducts
+    }
     private(set) var loadFailed = false
     @ObservationIgnored private(set) var sessionGeneration = 0
     var deviceName: String
@@ -309,10 +315,14 @@ final class AppModel {
 /// Every status frame is a complete snapshot, so reconnects need no cursor.
 struct EngineStatusProjection: StreamProjection {
     var latest: Boss_Client_V1_EngineStatus?
+    /// Products reported by the last live status frame, retained across
+    /// reconnects so a transient drop does not look like zero products.
+    var lastProducts: [Boss_Client_V1_ProductSummary]?
     var resumeCursor: Boss_Client_V1_Cursor? { nil }
     mutating func prepareForSubscription() { latest = nil }
     mutating func apply(_ frame: Boss_Client_V1_EngineStatus) -> StreamFrameOutcome {
         latest = frame
+        lastProducts = frame.products
         return .caughtUp
     }
 }

@@ -157,9 +157,15 @@ final class WorkPresentationTests: XCTestCase {
         XCTAssertEqual(WorkPresentation.ciBadge("skipped")?.tone, .neutral)
 
         XCTAssertNil(WorkPresentation.mergeBadge(""))
-        XCTAssertEqual(WorkPresentation.mergeBadge("Mergeable")?.tone, .positive)
-        XCTAssertEqual(WorkPresentation.mergeBadge("Has conflicts")?.tone, .negative)
-        XCTAssertEqual(WorkPresentation.mergeBadge("Waiting for review")?.tone, .warning)
+        XCTAssertEqual(WorkPresentation.mergeBadge("Merge: no conflicts")?.tone, .positive)
+        XCTAssertEqual(WorkPresentation.mergeBadge("Merge: merged")?.tone, .positive)
+        XCTAssertEqual(WorkPresentation.mergeBadge("Merge: conflict cleared")?.tone, .info)
+        XCTAssertEqual(WorkPresentation.mergeBadge("Merge: checks failed")?.tone, .negative)
+        XCTAssertEqual(WorkPresentation.mergeBadge("Merge: conflict needs attention")?.tone, .negative)
+        XCTAssertEqual(WorkPresentation.mergeBadge("Merge: waiting for AI review")?.tone, .info)
+        XCTAssertEqual(WorkPresentation.mergeBadge("Merge: approval required")?.tone, .warning)
+        XCTAssertEqual(WorkPresentation.mergeBadge("Merge: not requested")?.tone, .neutral)
+        XCTAssertEqual(WorkPresentation.mergeBadge("Merge: future summary")?.tone, .neutral)
     }
 
     func testElapsedLabelFormatsUnits() {

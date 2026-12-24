@@ -74,6 +74,7 @@ swift_library(
     target_compatible_with = ["@platforms//os:macos"],
     deps = [
         ":boss_client_kit",
+        "//tools/boss/app-macos:engine_fixture_readiness",
         "//tools/boss/protocol-client:client_v1_swift_proto",
         "@swiftpkg_grpc_swift_2//:GRPCCore",
         "@swiftpkg_grpc_swift_nio_transport//:GRPCNIOTransportHTTP2Posix",

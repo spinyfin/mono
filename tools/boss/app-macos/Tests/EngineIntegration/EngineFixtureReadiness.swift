@@ -5,14 +5,14 @@ import Foundation
 /// The fixture writes `boss-engine listening on <socket>` after bind. The
 /// socket file existing is not enough: `connect()` can succeed before the
 /// accept loop starts.
-enum EngineFixtureReadiness {
-    static func waitForListening(socket: String, output: FileHandle) throws {
+public enum EngineFixtureReadiness {
+    public static func waitForListening(socket: String, output: FileHandle) throws {
         // Consume each available chunk: a fixed-length read can wait for more
         // bytes even after the engine has announced readiness and gone quiet.
         try waitForListening(socket: socket) { output.availableData }
     }
 
-    static func waitForListening(socket: String, read: () throws -> Data) throws {
+    public static func waitForListening(socket: String, read: () throws -> Data) throws {
         let ready = Data("boss-engine listening on \(socket)".utf8)
         var pending = Data()
         while true {

@@ -62,7 +62,7 @@ struct RootShellView: View {
 
     @ViewBuilder private var chatTab: some View {
         if let chat = model.chat {
-            IOSCoordinatorChatView(chat: chat, products: model.engineStatus?.products ?? [])
+            IOSCoordinatorChatView(chat: chat, products: model.boardProducts ?? [])
                 // A new pairing is a new conversation, with none of the old state.
                 .id(ObjectIdentifier(chat))
         } else {
@@ -74,7 +74,7 @@ struct RootShellView: View {
         if let board = model.board {
             InProgressListView(
                 board: board,
-                products: model.engineStatus?.products ?? [],
+                products: model.boardProducts ?? [],
                 onAskCoordinator: askCoordinator
             )
             .id(ObjectIdentifier(board))
@@ -87,7 +87,7 @@ struct RootShellView: View {
         if let board = model.board {
             ReadyToMergeListView(
                 board: board,
-                products: model.engineStatus?.products ?? [],
+                products: model.boardProducts ?? [],
                 onAskCoordinator: askCoordinator
             )
             .id(ObjectIdentifier(board))

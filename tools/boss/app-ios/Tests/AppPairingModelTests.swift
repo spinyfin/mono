@@ -394,3 +394,171 @@ final class ConnectionBannerTests: XCTestCase {
     }
 }
 
+@MainActor
+final class BoardProductsReconnectTests: XCTestCase {
+    private func makeProduct(_ id: String, _ name: String) -> Boss_Client_V1_ProductSummary {
+        var product = Boss_Client_V1_ProductSummary()
+        product.productID = id
+        product.name = name
+        return product
+    }
+
+    private func makeStatus(products: [Boss_Client_V1_ProductSummary]) -> Boss_Client_V1_EngineStatus {
+        var status = Boss_Client_V1_EngineStatus()
+        status.health = .healthy
+        status.engineVersion = "1.0.0"
+        status.products = products
+        return status
+    }
+
+    func testStatusReconnectPreservesSelectedProductStoreCardsAndCursor() async throws {
+        let store = MemoryStore()
+        try store.save(
+            EngineCredentials(
+                endpoint: try XCTUnwrap(EngineEndpoint("100.64.0.7:9443")),
+                caCertificateDER: nil,
+                deviceID: "device-1",
+                bearerToken: "boss_dev_secret",
+                engineName: "Studio"
+            ))
+
+        let prodA = makeProduct("prod-a", "Alpha")
+        let prodB = makeProduct("prod-b", "Beta")
+        let initialStatus = makeStatus(products: [prodA, prodB])
+        let statusGate = Mutex<CheckedContinuation<Void, Never>?>(nil)
+        let attemptCounter = Mutex(0)
+
+        let model = AppModel(
+            store: store,
+            identity: ClientIdentity(platform: "ios", version: "test"),
+            deviceName: "Office iPhone",
+            runWatch: true,
+            watch: { _, deliver in
+                let attempt = attemptCounter.withLock { value in value += 1; return value }
+                if attempt == 2 {
+                    throw RPCError(code: .unavailable, message: "transient drop")
+                }
+                _ = await deliver(initialStatus)
+                await withCheckedContinuation { continuation in
+                    statusGate.withLock { $0 = continuation }
+                }
+            },
+            boardTransport: ReconnectStubBoardTransport()
+        )
+        model.start()
+
+        let deadline = ContinuousClock.now + .seconds(2)
+        while model.connectionStatus != .live {
+            guard ContinuousClock.now < deadline else {
+                XCTFail("timed out waiting for initial live status")
+                return
+            }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+
+        XCTAssertEqual(model.boardProducts?.map(\.productID), ["prod-a", "prod-b"])
+
+        let board = try XCTUnwrap(model.board)
+        board.syncProducts(model.boardProducts ?? [])
+        board.selectProduct("prod-b")
+        board.activate()
+
+        let boardDeadline = ContinuousClock.now + .seconds(2)
+        while board.status != .live {
+            guard ContinuousClock.now < boardDeadline else {
+                XCTFail("timed out waiting for live board stream")
+                return
+            }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+
+        let storeBefore = try XCTUnwrap(board.store)
+        let cursorBefore = try XCTUnwrap(storeBefore.projection.resumeCursor)
+        let cardsBefore = board.workingCards
+
+        // Trigger a status disconnect by resuming the stream into an attempt that fails.
+        statusGate.withLock { $0?.resume(); $0 = nil }
+        let dropDeadline = ContinuousClock.now + .seconds(2)
+        while model.connectionStatus == .live {
+            guard ContinuousClock.now < dropDeadline else {
+                XCTFail("timed out waiting for status drop")
+                return
+            }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+
+        // `engineStatus` is nil while not live, yet `boardProducts` keeps the last live list.
+        XCTAssertNil(model.engineStatus)
+        XCTAssertEqual(model.boardProducts?.map(\.productID), ["prod-a", "prod-b"])
+
+        // Syncing what RootShellView passes during the drop leaves selection, store, cards, and cursor intact.
+        board.syncProducts(model.boardProducts ?? [])
+        XCTAssertEqual(board.selectedProductID, "prod-b")
+        XCTAssertTrue(board.store === storeBefore)
+        XCTAssertEqual(board.workingCards, cardsBefore)
+        XCTAssertEqual(board.store?.projection.resumeCursor, cursorBefore)
+
+        // When status recovers, everything stays intact.
+        let restoreDeadline = ContinuousClock.now + .seconds(5)
+        while model.connectionStatus != .live {
+            guard ContinuousClock.now < restoreDeadline else {
+                XCTFail("timed out waiting for status restore")
+                return
+            }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        board.syncProducts(model.boardProducts ?? [])
+        XCTAssertEqual(board.selectedProductID, "prod-b")
+        XCTAssertTrue(board.store === storeBefore)
+        XCTAssertEqual(board.workingCards, cardsBefore)
+        XCTAssertEqual(board.store?.projection.resumeCursor, cursorBefore)
+
+        // A live status frame reporting zero products genuinely clears the board.
+        var projection = EngineStatusProjection()
+        _ = projection.apply(makeStatus(products: [prodA]))
+        projection.prepareForSubscription()
+        XCTAssertEqual(projection.lastProducts?.map(\.productID), ["prod-a"])
+        _ = projection.apply(makeStatus(products: []))
+        XCTAssertEqual(projection.lastProducts, [])
+
+        // Unpairing clears `boardProducts`.
+        model.unpair()
+        XCTAssertNil(model.boardProducts)
+        statusGate.withLock { $0?.resume(); $0 = nil }
+    }
+}
+
+private final class ReconnectStubBoardTransport: BoardTransport, Sendable {
+    @MainActor func navigator(
+        productID: String,
+        sections: [Boss_Client_V1_NavigatorSection]
+    ) -> NavigatorStreamStore {
+        NavigatorStreamStore(projection: NavigatorProjection()) { _, deliver in
+            var card = Boss_Client_V1_NavigatorCard()
+            card.rootID = "task-\(productID)"
+            card.productID = productID
+            card.title = "Task for \(productID)"
+            card.section = .working
+            card.sortKey = "1"
+            var cursor = Boss_Client_V1_Cursor()
+            cursor.epochID = "epoch-1"
+            cursor.seq = 7
+            var snapshot = Boss_Client_V1_NavigatorSnapshot()
+            snapshot.cards = [card]
+            var snapFrame = Boss_Client_V1_NavigatorFrame()
+            snapFrame.cursor = cursor
+            snapFrame.body = .snapshot(snapshot)
+            var caughtUp = Boss_Client_V1_NavigatorFrame()
+            caughtUp.cursor = cursor
+            caughtUp.body = .caughtUp(Boss_Client_V1_CaughtUp())
+            _ = await deliver(snapFrame)
+            _ = await deliver(caughtUp)
+            try await Task.sleep(for: .seconds(60))
+        }
+    }
+
+    func getWorkItem(workItemID: String) async throws -> Boss_Client_V1_WorkItem {
+        throw RPCError(code: .notFound, message: "missing \(workItemID)")
+    }
+}
+

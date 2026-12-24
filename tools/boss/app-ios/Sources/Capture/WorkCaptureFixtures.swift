@@ -92,7 +92,7 @@ struct FixtureBoardTransport: BoardTransport {
         ready.reasonLabel = "Ready to merge"
         ready.prURL = "https://github.com/spinyfin/mono/pull/5555"
         ready.ciStatus = "passing"
-        ready.mergeReadiness = "Mergeable"
+        ready.mergeReadiness = "Merge: no conflicts"
 
         return [working, ready]
     }

@@ -1,10 +1,12 @@
 import BossClientProtocol
 import Darwin
+import EngineFixtureReadiness
 import Foundation
 import GRPCCore
 import GRPCNIOTransportHTTP2Posix
 import GRPCProtobuf
 import SQLite3
+import Synchronization
 import XCTest
 
 @testable import BossClientKit
@@ -19,10 +21,10 @@ import XCTest
 /// termination on device revocation.
 ///
 /// Note: `CoordinatorService.WatchConversation` requires a live coordinator
-/// backend (tmux/agent binary), which the hermetic test sandbox blocks. That
-/// RPC's `FAILED_PRECONDITION` handling is verified directly here, and
-/// `CoordinatorStreamStore` cursor-resume/reconnect is covered in
-/// `ChannelTLSTests`.
+/// backend (tmux + ACP adapter + agent-host). Here we verify that without one,
+/// the RPC surfaces a non-auth error (`FAILED_PRECONDITION` or `INTERNAL`) so
+/// paired clients do not unpair; `CoordinatorStreamStore` cursor-resume and
+/// reconnect are covered in `ChannelTLSTests`.
 @MainActor
 final class LiveEngineGrpcIntegrationTests: XCTestCase {
     private let identity = ClientIdentity(platform: "ios", version: "1.0.0-test")
@@ -111,12 +113,18 @@ final class LiveEngineGrpcIntegrationTests: XCTestCase {
         print("[e2e] step 3: open concurrent streams")
         let statusStoreA = makeStatusStore(channel: channelA)
         let statusStoreB = makeStatusStore(channel: channelB)
-        let navStoreA = NavigatorStreamStore(productID: "prod_e2e", sections: [.working, .ready], channel: channelA)
+        let navFrameKindsA = FrameKindRecorder()
+        let navStoreA = makeRecordingNavigatorStore(
+            productID: "prod_e2e",
+            sections: [.working, .ready],
+            channel: channelA,
+            recordedKinds: navFrameKindsA
+        )
         let navStoreB = NavigatorStreamStore(productID: "prod_e2e", sections: [.working, .ready], channel: channelB)
 
         let statusTaskA = Task { await statusStoreA.run() }
         let statusTaskB = Task { await statusStoreB.run() }
-        let navTaskA = Task { await navStoreA.run() }
+        var navTaskA = Task { await navStoreA.run() }
         let navTaskB = Task { await navStoreB.run() }
         defer {
             statusTaskA.cancel()
@@ -152,8 +160,8 @@ final class LiveEngineGrpcIntegrationTests: XCTestCase {
         XCTAssertTrue(histA.nextPageToken.isEmpty)
         XCTAssertTrue(histB.nextPageToken.isEmpty)
 
-        // Verify WatchConversation without a live chat backend (tmux/agent binary blocked
-        // in the hermetic test sandbox) surfaces a non-auth failure so clients never unpair.
+        // Verify WatchConversation without a live chat backend surfaces a non-auth
+        // failure (FAILED_PRECONDITION or INTERNAL) so clients never unpair.
         do {
             try await channelA.call(retry: .never) { client in
                 var request = Boss_Client_V1_WatchConversationRequest()
@@ -181,19 +189,26 @@ final class LiveEngineGrpcIntegrationTests: XCTestCase {
         }
         chatTaskA.cancel()
 
-        // 4. Disconnect client A and verify live delta + cursor-based resume while B stays live.
+        // 4. Stop client A's stream, mutate while A is offline, verify B receives the live
+        //    delta, then restart the same `navStoreA` and verify catch-up arrives as a delta
+        //    (not a full snapshot).
         print("[e2e] step 4: disconnect and cursor resume")
         let cursorBeforeDisconnect = navStoreA.projection.resumeCursor
         let priorEpoch = try XCTUnwrap(cursorBeforeDisconnect?.epochID)
         let priorSeq = try XCTUnwrap(cursorBeforeDisconnect?.seq)
 
+        navTaskA.cancel()
+        await navTaskA.value
         await channelA.disconnect()
+        navFrameKindsA.clear()
 
         // Mutate the task through the real frontend RPC so the engine emits WorkInvalidated.
         try engine.updateWorkItemTitle(id: "task_e2e_1", title: "Updated working task")
         try await waitUntil("client B receives live title delta") {
             navStoreB.projection.cards.first(where: { $0.rootID == "task_e2e_1" })?.title == "Updated working task"
         }
+
+        navTaskA = Task { await navStoreA.run() }
         try await waitUntil("client A resumes from cursor and catches up") {
             navStoreA.status == .live
                 && navStoreA.projection.cards.first(where: { $0.rootID == "task_e2e_1" })?.title == "Updated working task"
@@ -201,6 +216,15 @@ final class LiveEngineGrpcIntegrationTests: XCTestCase {
         let cursorAfterResume = navStoreA.projection.resumeCursor
         XCTAssertEqual(cursorAfterResume?.epochID, priorEpoch)
         XCTAssertGreaterThan(cursorAfterResume?.seq ?? 0, priorSeq)
+        let resumeKinds = navFrameKindsA.snapshot()
+        XCTAssertTrue(
+            resumeKinds.contains("delta"),
+            "expected delta catch-up after cursor resume, got frames: \(resumeKinds)"
+        )
+        XCTAssertFalse(
+            resumeKinds.contains("snapshot"),
+            "cursor resume should not fall back to a full snapshot, got frames: \(resumeKinds)"
+        )
 
         // 5. Kill-switch shutoff via real bossctl cuts active streams and blocks new RPCs;
         //    re-enabling restores access.
@@ -248,6 +272,37 @@ final class LiveEngineGrpcIntegrationTests: XCTestCase {
         }
         let itemB = try await Self.getWorkItem(id: "task_e2e_1", channel: channelB)
         XCTAssertEqual(itemB.title, "Post-revocation update")
+    }
+
+    @MainActor
+    private func makeRecordingNavigatorStore(
+        productID: String,
+        sections: [Boss_Client_V1_NavigatorSection],
+        channel: BossChannelManager,
+        recordedKinds: FrameKindRecorder
+    ) -> NavigatorStreamStore {
+        NavigatorStreamStore(projection: NavigatorProjection(), retrier: Retrier(policy: .untilCancelled)) { cursor, deliver in
+            var request = Boss_Client_V1_WatchNavigatorRequest()
+            request.productID = productID
+            request.sections = sections
+            if let cursor { request.resumeCursor = cursor }
+            try await channel.withClient { [request] client in
+                try await Boss_Client_V1_BoardService.Client(wrapping: client)
+                    .watchNavigator(request) { response in
+                        for try await frame in response.messages {
+                            let kind: String
+                            switch frame.body {
+                            case .snapshot: kind = "snapshot"
+                            case .delta: kind = "delta"
+                            case .caughtUp: kind = "caughtUp"
+                            case nil: kind = "empty"
+                            }
+                            recordedKinds.append(kind)
+                            guard await deliver(frame) else { return }
+                        }
+                    }
+            }
+        }
     }
 
     @MainActor
@@ -303,12 +358,20 @@ final class LiveEngineGrpcIntegrationTests: XCTestCase {
         let deadline = ContinuousClock.now + timeout
         while !condition() {
             guard ContinuousClock.now < deadline else {
-                XCTFail("timed out waiting for: \(description)")
-                return
+                throw NSError(domain: "LiveEngineGrpcIntegrationTests", code: 1, userInfo: [
+                    NSLocalizedDescriptionKey: "timed out waiting for: \(description)",
+                ])
             }
             try await Task.sleep(for: .milliseconds(25))
         }
     }
+}
+
+private final class FrameKindRecorder: Sendable {
+    private let kinds = Mutex<[String]>([])
+    func append(_ kind: String) { kinds.withLock { $0.append(kind) } }
+    func clear() { kinds.withLock { $0.removeAll() } }
+    func snapshot() -> [String] { kinds.withLock { $0 } }
 }
 
 private struct SimpleStatusProjection: StreamProjection {
@@ -364,7 +427,7 @@ private final class LiveEngineFixture {
         try output.fileHandleForWriting.close()
 
         do {
-            try Self.waitForListening(socket: socketPath, output: stdout)
+            try EngineFixtureReadiness.waitForListening(socket: socketPath, output: stdout)
             // Confirm the local gRPC socket is accepting before returning.
             try Self.waitForFile(path: grpcSocketPath)
         } catch {
@@ -505,7 +568,7 @@ private final class LiveEngineFixture {
         var data = try JSONSerialization.data(withJSONObject: payload)
         data.append(0x0A)
         let reply = try sendFrontendLine(data, matchingRequestID: requestID)
-        guard reply.contains("work_item_updated") || !reply.contains("work_error") else {
+        guard reply.contains("work_item_updated") else {
             throw NSError(domain: "FrontendRPC", code: 1, userInfo: [
                 NSLocalizedDescriptionKey: "update_work_item failed: \(reply)",
             ])
@@ -581,24 +644,6 @@ private final class LiveEngineFixture {
             throw NSError(domain: "LiveEngineFixtureSQL", code: 2, userInfo: [
                 NSLocalizedDescriptionKey: String(cString: sqlite3_errmsg(connection)),
             ])
-        }
-    }
-
-    private static func waitForListening(socket: String, output: FileHandle) throws {
-        let ready = Data("boss-engine listening on \(socket)".utf8)
-        var pending = Data()
-        while true {
-            let chunk = output.availableData
-            guard !chunk.isEmpty else {
-                throw NSError(domain: "LiveEngineFixture", code: 1, userInfo: [
-                    NSLocalizedDescriptionKey: "engine stdout closed before announcing \(socket)",
-                ])
-            }
-            pending.append(chunk)
-            while let newline = pending.firstIndex(of: 0x0A) {
-                if pending[..<newline] == ready { return }
-                pending.removeSubrange(...newline)
-            }
         }
     }
 
