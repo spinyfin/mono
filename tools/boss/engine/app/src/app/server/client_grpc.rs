@@ -309,7 +309,7 @@ pub(super) async fn start(
     state.topic_broker.register_session(&session_id, sink.clone()).await;
     let shutdown = server.subscribe_shutdown();
     let watchers = server.subscribe_status_watchers();
-    let _ = spawn_client_event_forwarder(
+    drop(spawn_client_event_forwarder(
         state,
         session_id,
         sink,
@@ -319,7 +319,7 @@ pub(super) async fn start(
         status_tx,
         board_changes_tx,
         board_watch_rx,
-    );
+    ));
     Ok(server)
 }
 
@@ -1072,23 +1072,22 @@ mod board_runtime_tests {
 
     async fn publish_product_invalidation(state: &Arc<ServerState>, product_id: &str, revision: u64) {
         let topic = work_product_topic(product_id);
-        let envelope = boss_protocol::FrontendEnvelope {
-            seq: revision,
-            ts_unix_ms: 0,
-            payload: FrontendEvent::TopicEvent {
-                topic: topic.clone(),
-                revision,
-                event: TopicEventPayload::WorkInvalidated {
-                    product_id: Some(product_id.to_owned()),
-                    task_id: None,
-                    project_id: None,
-                    reason: Some("test".to_owned()),
-                    changed_ids: Vec::new(),
-                    removed_ids: Vec::new(),
-                },
+        let event = FrontendEvent::TopicEvent {
+            topic: topic.clone(),
+            revision,
+            origin_session_id: "test-session".to_owned(),
+            origin_request_id: None,
+            event: TopicEventPayload::WorkInvalidated {
+                reason: "test".to_owned(),
+                product_id: Some(product_id.to_owned()),
+                item_ids: Vec::new(),
+                class: boss_protocol::InvalidationClass::Structural,
             },
         };
-        state.topic_broker.publish(&topic, envelope).await;
+        state
+            .topic_broker
+            .publish(&topic, FrontendEventEnvelope::push_with_revision(revision, event))
+            .await;
     }
 
     #[tokio::test]
