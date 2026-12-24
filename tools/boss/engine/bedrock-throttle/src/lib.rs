@@ -37,6 +37,11 @@
 //! and may call Bedrock again at any moment. Time between prompts, and time
 //! with no Bedrock worker, is not active.
 //!
+//! For the limiter, active time counts only together with requests. Time since
+//! the last counted response is held back until the next one arrives, and is
+//! dropped if the runs in flight change or end first. A worker that stopped
+//! calling Bedrock but still looks busy therefore earns nothing.
+//!
 //! The sweep clocks active time from one poll to the next, at most
 //! [`MAX_ACTIVE_TICK_MS`] a poll. Traffic made while nothing was being clocked
 //! (the engine was down, or its worker not yet re-adopted) is counted when the
@@ -54,7 +59,7 @@
 //! touches the work database or dispatch. Consumers (conditions, live worker
 //! state) read it; the adaptive concurrency limiter builds on it separately.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::Mutex;
 
@@ -285,9 +290,13 @@ pub struct BedrockThrottlePoll {
     pub concurrency_sample: Option<boss_engine_storage_values::BedrockActivitySample>,
 }
 
+/// Progress at one occupancy that has not been handed over yet.
 #[derive(Debug, Default)]
 struct PendingProbe {
     activity: Activity,
+    /// Active time since the last counted request. It joins `activity` with the
+    /// next request at the same occupancy, and is dropped if none comes.
+    unconfirmed_ms: u64,
     /// Responses up to here are in `activity` or were counted before it.
     counted_through_ms: i64,
 }
@@ -297,29 +306,51 @@ impl PendingProbe {
         self.activity.has_data()
     }
 
+    /// Unconfirmed time only makes the progress before it due.
     fn ready_to_flush(&self) -> bool {
-        self.activity.active_ms >= PROBE_FLUSH_INTERVAL_MS
+        self.activity.active_ms.saturating_add(self.unconfirmed_ms) >= PROBE_FLUSH_INTERVAL_MS
             || self.activity.admitted.saturating_add(self.activity.throttled) >= PROBE_FLUSH_MIN_RESPONSES
     }
 
     fn add(&mut self, activity: Activity, counted_through_ms: i64) {
+        self.unconfirmed_ms = self.unconfirmed_ms.saturating_add(activity.active_ms);
+        self.activity.occupancy = activity.occupancy;
+        if !activity.has_requests() {
+            return;
+        }
         self.activity = Activity {
             occupancy: activity.occupancy,
-            active_ms: self.activity.active_ms.saturating_add(activity.active_ms),
+            active_ms: self
+                .activity
+                .active_ms
+                .saturating_add(std::mem::take(&mut self.unconfirmed_ms)),
             admitted: self.activity.admitted.saturating_add(activity.admitted),
             throttled: self.activity.throttled.saturating_add(activity.throttled),
         };
         self.counted_through_ms = counted_through_ms;
     }
 
-    fn take_sample(&mut self) -> Option<boss_engine_storage_values::BedrockActivitySample> {
-        if !self.has_data() {
-            return None;
-        }
+    /// Hand over the confirmed progress while the same runs keep executing.
+    fn flush(&mut self) -> Option<boss_engine_storage_values::BedrockActivitySample> {
+        let occupancy = self.activity.occupancy;
+        let unconfirmed_ms = self.unconfirmed_ms;
+        let sample = self.finish();
+        self.activity.occupancy = occupancy;
+        self.unconfirmed_ms = unconfirmed_ms;
+        sample
+    }
+
+    /// Hand over the confirmed progress and drop the rest, because the runs
+    /// that were executing changed.
+    fn finish(&mut self) -> Option<boss_engine_storage_values::BedrockActivitySample> {
         let Self {
             activity,
             counted_through_ms,
+            ..
         } = std::mem::take(self);
+        if !activity.has_data() {
+            return None;
+        }
         Some(
             boss_engine_storage_values::BedrockActivitySample::builder()
                 .active_occupancy(activity.occupancy)
@@ -336,6 +367,8 @@ impl PendingProbe {
 struct ProbeTracker {
     clock: ActiveClock,
     pending: PendingProbe,
+    /// Runs executing at the last poll.
+    executing: HashSet<String>,
     /// Where counting stands; see [`BedrockThrottleMonitor::resume_from`].
     counted_through_ms: Option<i64>,
     resumed: bool,
@@ -603,14 +636,17 @@ impl BedrockThrottleMonitor {
             ));
         }
         let live_runs = u32::try_from(inner.tails.live.len()).unwrap_or(u32::MAX);
-        let mut cur_executing = 0u32;
+        let mut executing = HashSet::new();
         for (run_id, tail) in &mut inner.tails.live {
             if is_busy(run_id) {
-                cur_executing = cur_executing.saturating_add(1);
+                executing.insert(run_id.clone());
             } else {
                 tail.retries.clear();
             }
         }
+        let cur_executing = u32::try_from(executing.len()).unwrap_or(u32::MAX);
+        let runs_changed = executing != inner.probe.executing;
+        inner.probe.executing = executing;
         let prev_executing = inner.probe.clock.last_executing_runs;
         let (active_ms_delta, credited_occupancy) = inner.probe.clock.tick(now_ms, cur_executing);
         let activity = if prev_executing == 0 {
@@ -644,12 +680,20 @@ impl BedrockThrottleMonitor {
             let mut emitted = None;
             if activity.has_data() {
                 if activity.occupancy != pending.activity.occupancy {
-                    emitted = pending.take_sample();
+                    emitted = pending.finish();
                 }
                 pending.add(activity, counted_through_ms);
             }
-            if emitted.is_none() && pending.has_data() && (cur_executing == 0 || pending.ready_to_flush()) {
-                emitted = pending.take_sample();
+            if runs_changed {
+                // A later request cannot vouch for a run that has gone.
+                pending.unconfirmed_ms = 0;
+            }
+            if emitted.is_none() {
+                if cur_executing == 0 {
+                    emitted = pending.finish();
+                } else if pending.has_data() && pending.ready_to_flush() {
+                    emitted = pending.flush();
+                }
             }
             emitted
         };
@@ -827,6 +871,7 @@ mod concurrency_signal_tests {
         );
 
         // Executing at occupancy 1 buffers until PROBE_FLUSH_INTERVAL_MS (30s).
+        // The 15 s after the last response are held back.
         assert!(
             monitor
                 .poll_for_concurrency(BASE_MS + 60_000, |_| true)
@@ -846,11 +891,12 @@ mod concurrency_signal_tests {
             .concurrency_sample
             .expect("30s active flushes probe batch");
         assert_eq!(flushed.active_occupancy, 1);
-        assert_eq!(flushed.active_ms, 30_000);
+        assert_eq!(flushed.active_ms, 15_000);
         assert_eq!(flushed.admitted_requests, 1);
         assert_eq!(flushed.throttled_attempts, 1);
 
-        // Going idle flushes any trailing partial active window immediately.
+        // Going idle flushes any trailing partial active window immediately,
+        // with the time held back earlier but not the time after the response.
         append_row(&path, BASE_MS + 95_000, 200, 0, "ok-2");
         assert!(
             monitor
@@ -863,7 +909,7 @@ mod concurrency_signal_tests {
             .concurrency_sample
             .expect("going idle flushes partial batch");
         assert_eq!(trailing.active_occupancy, 1);
-        assert_eq!(trailing.active_ms, 10_000);
+        assert_eq!(trailing.active_ms, 25_000);
         assert_eq!(trailing.admitted_requests, 1);
     }
 
@@ -932,9 +978,57 @@ mod concurrency_signal_tests {
         // 20 s, 360 s capped to 30, 10 s, and 5 s up to now.
         assert_eq!(totals(&sample), (1, 65, 2, 1));
         assert_eq!(sample.counted_through_ms, Some(BASE_MS + 415_000));
-        // Only clocked time follows; nothing is counted twice.
-        let next = runs.sweep(445, &["a"], true).unwrap();
-        assert_eq!(totals(&next), (1, 30, 0, 0));
+        // Only clocked time follows, with the next request; nothing is counted twice.
+        assert_eq!(runs.sweep(445, &["a"], true), None);
+        runs.responses("a", &[(450, 200, 0)]);
+        let next = runs.sweep(455, &["a"], true).unwrap();
+        assert_eq!(totals(&next), (1, 40, 1, 0));
+    }
+
+    #[test]
+    fn time_after_the_last_request_is_dropped_when_the_run_ends() {
+        let runs = Runs::resumed(BASE_MS);
+        runs.sweep(0, &["a"], true);
+        runs.responses("a", &[(10, 200, 0)]);
+        assert_eq!(totals(&runs.sweep(30, &["a"], true).unwrap()), (1, 30, 1, 0));
+        for at_s in (40..=3_000).step_by(10) {
+            assert_eq!(runs.sweep(at_s, &["a"], true), None);
+        }
+        assert_eq!(runs.sweep(3_010, &["a"], false), None);
+
+        // The next run starts from nothing.
+        runs.sweep(3_020, &["b"], true);
+        runs.responses("b", &[(3_025, 200, 0)]);
+        runs.sweep(3_030, &["b"], true);
+        assert_eq!(totals(&runs.sweep(3_032, &["b"], false).unwrap()), (1, 10, 1, 0));
+    }
+
+    /// One run replacing another between two sweeps leaves the occupancy as it was.
+    #[test]
+    fn a_new_run_does_not_confirm_the_silence_of_the_one_before() {
+        let runs = Runs::resumed(BASE_MS);
+        runs.sweep(0, &["a"], true);
+        runs.responses("a", &[(10, 200, 0)]);
+        assert_eq!(totals(&runs.sweep(30, &["a"], true).unwrap()), (1, 30, 1, 0));
+        for at_s in (40..=600).step_by(10) {
+            assert_eq!(runs.sweep(at_s, &["a"], true), None);
+        }
+        runs.sweep(610, &["b"], true);
+        runs.responses("b", &[(615, 200, 0)]);
+        runs.sweep(620, &["b"], true);
+        assert_eq!(totals(&runs.sweep(622, &["b"], false).unwrap()), (1, 10, 1, 0));
+    }
+
+    /// Responses the previous engine already counted cannot confirm time that
+    /// passes after the restart.
+    #[test]
+    fn requests_counted_before_a_restart_do_not_confirm_time_after_it() {
+        let runs = Runs::resumed(BASE_MS);
+        runs.responses("a", &[(-20, 200, 0), (0, 200, 0)]);
+        for at_s in (0..=600).step_by(10) {
+            assert_eq!(runs.sweep(at_s, &["a"], true), None);
+        }
+        assert_eq!(runs.sweep(610, &["a"], false), None);
     }
 
     #[test]

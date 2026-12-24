@@ -17,6 +17,15 @@ fn render(setting: &BedrockMaxWorkersSetting, live: Option<&BedrockConcurrencyLi
             result["limit"] = live.limit.into();
             result["occupancy"] = live.occupancy.into();
             result["adaptive_enabled"] = live.adaptive_enabled.into();
+            for (key, value) in [
+                ("probe_active_secs", live.probe_active_secs),
+                ("probe_admitted_requests", live.probe_admitted_requests),
+                ("probe_throttled_attempts", live.probe_throttled_attempts),
+            ] {
+                if let Some(value) = value {
+                    result[key] = value.into();
+                }
+            }
             if let Some(epoch) = live.last_signal_epoch_s {
                 result["last_signal_epoch_s"] = epoch.into();
             }
@@ -89,6 +98,18 @@ mod tests {
             .occupancy(occupancy)
             .adaptive_enabled(adaptive_enabled)
             .build()
+    }
+
+    #[test]
+    fn json_reports_the_step_up_window() {
+        let mut live = live(1, 0, true);
+        live.probe_active_secs = Some(1_830);
+        live.probe_admitted_requests = Some(0);
+        live.probe_throttled_attempts = Some(3);
+        let json: serde_json::Value = serde_json::from_str(&render(&SETTING, Some(&live), true).unwrap()).unwrap();
+        assert_eq!(json["probe_active_secs"], 1_830);
+        assert_eq!(json["probe_admitted_requests"], 0);
+        assert_eq!(json["probe_throttled_attempts"], 3);
     }
 
     #[test]

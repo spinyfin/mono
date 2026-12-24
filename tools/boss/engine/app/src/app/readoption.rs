@@ -17,6 +17,7 @@ use boss_protocol::{AttachWorkerPaneInput, CreateAttentionItemInput, LiveWorkerS
 
 use boss_engine_runtime::agent_jsonl_progress::IngressCheckpointStore;
 use boss_engine_runtime::worker_readoption::{ContradictionVerdict, ReapReason, classify_contradiction};
+use boss_feature_flags::ACP_SKIP_ENDED_RUN_TAKEOVER_FLAG;
 use boss_work_db::WorkExecution;
 
 pub use boss_engine_storage_values::attention_kinds::PROGRESS_INGRESS_UNRECOVERABLE_ATTENTION_KIND;
@@ -934,6 +935,10 @@ impl ServerState {
     /// Retry ACP socket takeover for any live tmux-hosted run whose driver
     /// declares ACP control but which has no controller in `acp_workers`
     /// (for example after a transient connect timeout on an earlier adoption pass).
+    ///
+    /// A run whose execution has ended is left alone: its session was closed on
+    /// purpose, and only its process is still waiting to be reaped. Taking it
+    /// over again would bring back its last unanswered prompt as a busy worker.
     pub(super) async fn retry_missing_acp_takeovers(&self) {
         let candidates: Vec<String> = self
             .live_worker_states
@@ -946,10 +951,15 @@ impl ServerState {
             })
             .map(|state| state.run_id)
             .collect();
+        let skip_ended = self.feature_flags.is_enabled(ACP_SKIP_ENDED_RUN_TAKEOVER_FLAG);
         for run_id in candidates {
             let Ok(execution) = self.work_db.get_execution(&run_id) else {
                 continue;
             };
+            if skip_ended && execution.status.is_terminal() {
+                tracing::debug!(run_id = %run_id, status = %execution.status, "readopt: run has ended; not taking its ACP session over");
+                continue;
+            }
             let Some(driver) =
                 boss_engine_completion::driver_transcript::driver_for_spawned_execution(&self.work_db, &run_id)
             else {

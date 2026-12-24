@@ -10,7 +10,9 @@
 //! (falling back to a static 1-worker Bedrock cap when disabled).
 //!
 //! The first sweep of an engine's life resumes counting from the point the
-//! limiter last persisted; `boss_bedrock_throttle` defines active time.
+//! limiter last persisted; `boss_bedrock_throttle` defines active time. A run
+//! whose execution has ended is never executing here, even while its session is
+//! still attached with an unanswered prompt.
 
 use std::collections::HashMap;
 use std::time::Duration;
@@ -20,6 +22,13 @@ use boss_feature_flags::{BEDROCK_ADAPTIVE_CONCURRENCY_FLAG, BEDROCK_THROTTLE_TEL
 use super::*;
 
 const SWEEP_INTERVAL: Duration = Duration::from_secs(2);
+
+/// A run without an execution row, or whose row cannot be read, has not ended.
+fn execution_has_ended(work_db: &WorkDb, run_id: &str) -> bool {
+    work_db
+        .get_execution(run_id)
+        .is_ok_and(|execution| execution.status.is_terminal())
+}
 
 impl ServerState {
     /// One sweep; `was_storming` carries the last published storm verdict.
@@ -52,6 +61,10 @@ impl ServerState {
                     }
                 }
             }
+            let executing: Vec<String> = executing
+                .into_iter()
+                .filter(|run_id| !execution_has_ended(&work_db, run_id))
+                .collect();
             monitor.sync_runs(&sources);
             let poll = monitor.poll_for_concurrency(now_ms, |id| executing.iter().any(|busy| busy == id));
             let mut limit_changed = false;

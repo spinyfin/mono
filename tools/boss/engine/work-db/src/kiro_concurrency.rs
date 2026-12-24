@@ -191,6 +191,35 @@ struct BedrockProbeWindow {
     probe_throttled_attempts: u64,
 }
 
+impl BedrockProbeWindow {
+    /// Active time without a single request cannot have come from a working
+    /// run, so it is no evidence for a higher limit.
+    fn is_time_without_requests(&self) -> bool {
+        self.probe_active_ms > 0 && self.probe_admitted_requests == 0 && self.probe_throttled_attempts == 0
+    }
+}
+
+/// Progress that was thrown away, kept so the caller can log it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct DiscardedWindow {
+    limit: u32,
+    probe: BedrockProbeWindow,
+    reason: &'static str,
+}
+
+impl DiscardedWindow {
+    fn log(&self) {
+        tracing::info!(
+            limit = self.limit,
+            active_secs = self.probe.probe_active_ms / 1000,
+            admitted_requests = self.probe.probe_admitted_requests,
+            throttled_attempts = self.probe.probe_throttled_attempts,
+            reason = self.reason,
+            "Bedrock step-up window reset"
+        );
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
 struct StoredBedrockLimit {
@@ -217,8 +246,36 @@ impl Default for StoredBedrockLimit {
 }
 
 impl StoredBedrockLimit {
-    fn reset_probe(&mut self) {
-        self.probe = BedrockProbeWindow::default();
+    /// Empty the window. Returns what was lost, or `None` if it was empty.
+    fn take_probe(&mut self, reason: &'static str) -> Option<DiscardedWindow> {
+        let probe = std::mem::take(&mut self.probe);
+        (probe != BedrockProbeWindow::default()).then_some(DiscardedWindow {
+            limit: self.limit,
+            probe,
+            reason,
+        })
+    }
+
+    /// Empty the window and log why, unless it was already empty.
+    fn reset_probe(&mut self, reason: &'static str) {
+        if let Some(discarded) = self.take_probe(reason) {
+            discarded.log();
+        }
+    }
+
+    /// Pull the limit inside the configured bounds and drop a window that
+    /// cannot count towards the next increase.
+    fn repair(&mut self, config: &BedrockConcurrencyConfig) -> Option<DiscardedWindow> {
+        let clamped = self.limit.clamp(config.min_limit, config.max_limit);
+        if clamped != self.limit {
+            let discarded = self.take_probe("the limit moved inside the configured bounds");
+            self.limit = clamped;
+            return discarded;
+        }
+        if self.probe.is_time_without_requests() {
+            return self.take_probe("the stored window had active time but no requests");
+        }
+        None
     }
 }
 
@@ -462,44 +519,51 @@ fn reclamp_stored_bedrock_state(conn: &Connection, config: &BedrockConcurrencyCo
     if let Some(raw) = raw
         && let Ok(mut state) = serde_json::from_str::<StoredBedrockLimit>(&raw)
     {
-        let clamped = state.limit.clamp(config.min_limit, config.max_limit);
-        if clamped != state.limit {
-            state.limit = clamped;
-            state.reset_probe();
+        let before = state.clone();
+        let discarded = state.repair(config);
+        if state != before {
             store_bedrock_state(conn, &state)?;
+        }
+        if let Some(discarded) = discarded {
+            discarded.log();
         }
     }
     Ok(())
 }
 
+/// The stored state as readers should see it. A repair is neither stored nor
+/// logged here; see [`load_repaired_bedrock_state`].
 fn load_bedrock_state(conn: &Connection, config: &BedrockConcurrencyConfig) -> Result<StoredBedrockLimit> {
+    Ok(load_repaired_bedrock_state(conn, config)?.0)
+}
+
+/// The stored state for a caller that changes it, with any progress the repair
+/// dropped: that caller stores the result and logs the loss.
+fn load_repaired_bedrock_state(
+    conn: &Connection,
+    config: &BedrockConcurrencyConfig,
+) -> Result<(StoredBedrockLimit, Option<DiscardedWindow>)> {
+    let initial = || StoredBedrockLimit {
+        limit: config.initial_limit,
+        ..StoredBedrockLimit::default()
+    };
     let raw: Option<String> = conn
         .query_row("SELECT value FROM metadata WHERE key=?1", [BEDROCK_STATE_KEY], |r| {
             r.get(0)
         })
         .optional()?;
     let Some(raw) = raw else {
-        return Ok(StoredBedrockLimit {
-            limit: config.initial_limit,
-            ..StoredBedrockLimit::default()
-        });
+        return Ok((initial(), None));
     };
     match serde_json::from_str::<StoredBedrockLimit>(&raw) {
         Ok(mut state) => {
-            let clamped = state.limit.clamp(config.min_limit, config.max_limit);
-            if clamped != state.limit {
-                state.limit = clamped;
-                state.reset_probe();
-            }
-            Ok(state)
+            let discarded = state.repair(config);
+            Ok((state, discarded))
         }
         Err(error) => {
             tracing::warn!(%error, "discarding unreadable Bedrock concurrency state");
             conn.execute("DELETE FROM metadata WHERE key=?1", [BEDROCK_STATE_KEY])?;
-            Ok(StoredBedrockLimit {
-                limit: config.initial_limit,
-                ..StoredBedrockLimit::default()
-            })
+            Ok((initial(), None))
         }
     }
 }
@@ -555,8 +619,8 @@ fn apply_bedrock_step_down(
     let before = state.limit;
     let next = decrease_limit(Some(state.limit), occupancy.max(1), config.decrease_step)
         .clamp(config.min_limit, config.max_limit);
+    state.reset_probe("a throttling signal arrived");
     state.limit = next;
-    state.reset_probe();
     state.last_signal_epoch_s = Some(now);
     state.last_signal = Some(clip_signal(evidence));
     next != before
@@ -582,7 +646,7 @@ fn apply_bedrock_activity(
         return (true, limit_changed);
     }
     if sample.storm_active {
-        state.reset_probe();
+        state.reset_probe("a throttling storm is active");
         return (*state != before, false);
     }
     // Activity-gated invariant: idle wall-clock time or under-saturated
@@ -600,6 +664,11 @@ fn apply_bedrock_activity(
         .probe_throttled_attempts
         .saturating_add(sample.throttled_attempts);
 
+    if state.probe.is_time_without_requests() {
+        state.reset_probe("the window had active time but no requests");
+        return (*state != before, false);
+    }
+
     let min_active_ms = config.step_up_min_active_secs.saturating_mul(1000);
     let mut limit_changed = false;
     if state.probe.probe_active_ms >= min_active_ms
@@ -610,17 +679,21 @@ fn apply_bedrock_activity(
             state.probe.probe_throttled_attempts,
             config.step_up_max_throttled_bps,
         );
-        if qualifies {
-            let next = state.limit.saturating_add(config.increase_step).min(config.max_limit);
-            limit_changed = next != state.limit;
-            state.limit = next;
-        }
-        if !limit_changed {
-            log_window_without_step_up(state, config, qualifies);
-        }
+        let next = if qualifies {
+            state.limit.saturating_add(config.increase_step).min(config.max_limit)
+        } else {
+            state.limit
+        };
+        limit_changed = next != state.limit;
         // Reset after every completed window so a later clean period after AWS
         // loosens account limits is not poisoned by an older noisy window.
-        state.reset_probe();
+        if limit_changed {
+            state.reset_probe("the window completed and raised the limit");
+            state.limit = next;
+        } else {
+            log_window_without_step_up(state, config, qualifies);
+            state.probe = BedrockProbeWindow::default();
+        }
     }
     (*state != before, limit_changed)
 }
@@ -915,7 +988,7 @@ pub(crate) fn observe_bedrock_terminal_429_in(
 ) -> Result<BedrockConcurrencyStatus> {
     let config = load_bedrock_config(conn)?;
     let adaptive = bedrock_adaptive_concurrency_enabled(conn)?;
-    let mut state = load_bedrock_state(conn, &config)?;
+    let (mut state, discarded) = load_repaired_bedrock_state(conn, &config)?;
     // Count the signalling execution even if it already left the live set.
     let mut occupancy = bedrock_occupancy(conn, None)?;
     let still_live: i64 = conn.query_row(
@@ -930,6 +1003,9 @@ pub(crate) fn observe_bedrock_terminal_429_in(
         occupancy = occupancy.saturating_add(1);
     }
     if adaptive {
+        if let Some(discarded) = discarded {
+            discarded.log();
+        }
         apply_bedrock_step_down(&mut state, &config, occupancy, evidence, now);
         store_bedrock_state(conn, &state)?;
         tracing::info!(
@@ -1111,7 +1187,7 @@ impl WorkDb {
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let config = load_bedrock_config(&tx)?;
         let adaptive = bedrock_adaptive_concurrency_enabled(&tx)?;
-        let mut state = load_bedrock_state(&tx, &config)?;
+        let (mut state, discarded) = load_repaired_bedrock_state(&tx, &config)?;
         let occupancy = bedrock_occupancy(&tx, None)?;
         if !adaptive {
             return Ok(BedrockThrottleUpdate {
@@ -1119,10 +1195,13 @@ impl WorkDb {
                 limit_changed: false,
             });
         }
+        if let Some(discarded) = &discarded {
+            discarded.log();
+        }
         let before_limit = state.limit;
         let (changed, limit_changed) = apply_bedrock_activity(&mut state, &config, sample, occupancy, now);
         let mut pending = PendingEvents::new();
-        if changed {
+        if changed || discarded.is_some() {
             store_bedrock_state(&tx, &state)?;
             if limit_changed {
                 tracing::info!(
