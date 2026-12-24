@@ -7,6 +7,7 @@ workspace = "../../../.."
 [dependencies]
 anyhow = { workspace = true }
 boss-backoff = { path = "../../backoff" }
+boss-engine-storage-values = { path = "../storage-values" }
 boss-github = { path = "../../github" }
 boss-observation-contracts = { path = "../observation-contracts" }
 boss-work-db = { path = "../work-db" }

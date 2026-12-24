@@ -114,6 +114,7 @@ alias(
         "//tools/boss/engine/merge-poller:__pkg__",
         "//tools/boss/engine/observation-contracts:__pkg__",
         "//tools/boss/engine/pane-summary:__pkg__",
+        "//tools/boss/engine/pr-publication:__pkg__",
         "//tools/boss/engine/progression-brief:__pkg__",
         "//tools/boss/engine/progression-network-gate:__pkg__",
         "//tools/boss/engine/rpc-handler-context:__pkg__",

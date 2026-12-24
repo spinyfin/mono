@@ -58,7 +58,8 @@ TEST_DEPS = [
     "//tools/boss/engine/deterministic-resolvers:deterministic_resolvers_test_support",
 ]
 
-# progression-network-gate and coordinator-usage are visible only to core. Keep
+# progression-network-gate, coordinator-usage and pr-publication are visible only
+# to core. Keep
 # their direct test wiring here rather than in the shared lists app_test loads:
 # app reaches them through runtime_test_support's re-exports, so it needs no
 # direct dep.
@@ -71,6 +72,8 @@ CORE_TEST_ALIASES = TEST_ALIASES | {
     "//tools/boss/engine/worker-settings:worker_settings_test_support": "boss_worker_settings",
     "//tools/boss/engine/progression-network-gate": "boss_progression_network_gate_production",
     "//tools/boss/engine/progression-network-gate:progression_network_gate_test_support": "boss_progression_network_gate",
+    "//tools/boss/engine/pr-publication": "boss_engine_pr_publication_production",
+    "//tools/boss/engine/pr-publication:pr_publication_test_support": "boss_engine_pr_publication",
 }
 
 CORE_TEST_SWAPS = TEST_SWAPS + [
@@ -78,6 +81,7 @@ CORE_TEST_SWAPS = TEST_SWAPS + [
     "//tools/boss/engine/coordinator-usage",
     "//tools/boss/engine/worker-settings",
     "//tools/boss/engine/progression-network-gate",
+    "//tools/boss/engine/pr-publication",
 ]
 
 CORE_TEST_DEPS = TEST_DEPS + [
@@ -85,6 +89,7 @@ CORE_TEST_DEPS = TEST_DEPS + [
     "//tools/boss/engine/coordinator-usage:coordinator_usage_test_support",
     "//tools/boss/engine/worker-settings:worker_settings_test_support",
     "//tools/boss/engine/progression-network-gate:progression_network_gate_test_support",
+    "//tools/boss/engine/pr-publication:pr_publication_test_support",
 ]
 
 # Production targets that have swapped `*_test_support` variants in the engine
@@ -391,6 +396,7 @@ def runtime_libraries():
             "//tools/boss/engine/pr-review-sources",
             "//tools/boss/engine/pr-template",
             "//tools/boss/engine/progression-network-gate",
+            "//tools/boss/engine/pr-publication",
             "//tools/boss/engine/recovery",
             "//tools/boss/engine/settings",
             "//tools/boss/engine/review-guide",

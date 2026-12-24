@@ -1,0 +1,177 @@
+//! One publication pass over every PR the engine is watching, against
+//! observations a caller already holds.
+//!
+//! The pass accepts delivery from execution history, so it needs no hand-off
+//! from the run that did the work and picks up after an engine restart. It
+//! also says, on the work item, when a draft has been left with nothing that
+//! will publish it.
+
+use std::collections::HashMap;
+
+use anyhow::Result;
+use boss_engine_storage_values::attention_kinds::PR_DRAFT_UNPUBLISHED;
+use boss_observation_contracts::{PrLifecycleProbe, PrLifecycleState};
+use boss_work_db::{DraftProducers, DraftWatch};
+
+use crate::{CHECKS_FAILED, DraftPrPublisher, PublicationOutcome};
+
+/// What a pass changed, for the caller to announce.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct PassReport {
+    /// PRs seen published for the first time.
+    pub published: Vec<String>,
+    /// `(product_id, work_item_id)` of items whose attention items changed.
+    pub changed_items: Vec<(String, String)>,
+}
+
+impl DraftPrPublisher<'_> {
+    /// Publish every watched draft whose conditions now hold.
+    ///
+    /// `watches` must have been read before `probes` were requested; a watched
+    /// PR with no successful observation is left for a later pass.
+    /// `declarations_required` is false only when runs are not asked to
+    /// declare delivery.
+    pub async fn publish_ready(
+        &self,
+        watches: &[DraftWatch],
+        probes: &HashMap<String, Result<PrLifecycleProbe, String>>,
+        declarations_required: bool,
+        now: i64,
+    ) -> PassReport {
+        let mut report = PassReport::default();
+        for watch in watches {
+            let Some(Ok(probe)) = probes.get(&watch.pr_url) else {
+                continue;
+            };
+            if let Err(error) = self
+                .advance(watch, probe, declarations_required, now, &mut report)
+                .await
+            {
+                tracing::warn!(pr_url = %watch.pr_url, ?error, "could not advance draft publication");
+            }
+        }
+        match self
+            .db
+            .resolve_unwatched_draft_attentions(PR_DRAFT_UNPUBLISHED, watches)
+        {
+            Ok(changed) => report.changed_items.extend(changed),
+            Err(error) => tracing::warn!(?error, "could not clear finished draft attention items"),
+        }
+        report
+    }
+
+    async fn advance(
+        &self,
+        watch: &DraftWatch,
+        probe: &PrLifecycleProbe,
+        declarations_required: bool,
+        now: i64,
+        report: &mut PassReport,
+    ) -> Result<()> {
+        let url = watch.pr_url.as_str();
+        let open = matches!(probe.state, PrLifecycleState::Open(_));
+        if !watch.owned {
+            match probe.is_draft {
+                // The run that opened it never reported it.
+                Some(true) if open => {
+                    self.db
+                        .record_draft_pr_created(url, &watch.work_item_id, watch.manual)?;
+                    self.db.clear_draft_pr_intent(&watch.work_item_id)?;
+                }
+                Some(false) => return self.db.clear_draft_pr_intent(&watch.work_item_id),
+                _ => return Ok(()),
+            }
+        }
+        let producers = self
+            .db
+            .draft_pr_producers(url, &watch.work_item_id, declarations_required)?;
+        let head = probe.head_ref_oid.as_deref().filter(|head| !head.is_empty());
+        if let (Some(head), Some(execution)) = (head, producers.delivered_by.as_deref())
+            && open
+            && !watch.manual
+            && probe.is_draft == Some(true)
+        {
+            self.db.accept_draft_pr_delivery(url, head, Some(execution))?;
+        }
+        let previous = self.db.draft_publication(url)?.and_then(|row| row.reason);
+        let outcome = self.reconcile(probe, watch.head_generation, now).await?;
+        if outcome == PublicationOutcome::Published {
+            report.published.push(url.to_owned());
+        }
+        let stranded = self.stranded_reason(watch, probe, &producers, previous.as_deref(), &outcome)?;
+        self.report_stranded(watch, stranded, report)
+    }
+
+    /// Why nothing will publish this draft unless something else happens.
+    fn stranded_reason(
+        &self,
+        watch: &DraftWatch,
+        probe: &PrLifecycleProbe,
+        producers: &DraftProducers,
+        previous: Option<&str>,
+        outcome: &PublicationOutcome,
+    ) -> Result<Option<String>> {
+        if watch.manual
+            || producers.pending
+            || !matches!(probe.state, PrLifecycleState::Open(_))
+            || probe.is_draft != Some(true)
+        {
+            return Ok(None);
+        }
+        let Some(row) = self.db.draft_publication(&watch.pr_url)? else {
+            return Ok(None);
+        };
+        if row.published_at.is_some() {
+            return Ok(None);
+        }
+        if let PublicationOutcome::Stopped(reason) = outcome {
+            return Ok(Some(reason.clone()));
+        }
+        if producers.delivered_by.is_none() && row.delivered_head.as_deref() != probe.head_ref_oid.as_deref() {
+            return Ok(Some(
+                "The work stopped before it was declared delivered, and no run is working on it".to_owned(),
+            ));
+        }
+        // A run to fix failed checks is started after this in the pass that
+        // first sees the failure, so only one seen before counts.
+        if previous == Some(CHECKS_FAILED)
+            && matches!(outcome, PublicationOutcome::Waiting(why) if why == CHECKS_FAILED)
+        {
+            return Ok(Some(
+                "Required checks failed, and no run is working on a fix".to_owned(),
+            ));
+        }
+        Ok(None)
+    }
+
+    fn report_stranded(&self, watch: &DraftWatch, reason: Option<String>, report: &mut PassReport) -> Result<()> {
+        let open = self
+            .db
+            .list_attention_items_for_work_item(&watch.work_item_id)?
+            .into_iter()
+            .find(|item| item.kind == PR_DRAFT_UNPUBLISHED && item.status == "open");
+        match reason {
+            Some(reason) => {
+                let body = format!("{}: this pull request is still a draft. {reason}.", watch.pr_url);
+                if open.is_some_and(|item| item.body_markdown == body) {
+                    return Ok(());
+                }
+                self.db.upsert_refreshing_work_item_attention(
+                    &watch.work_item_id,
+                    PR_DRAFT_UNPUBLISHED,
+                    "Pull request is still a draft",
+                    &body,
+                )?;
+            }
+            None if open.is_some() => {
+                self.db
+                    .resolve_work_item_attention_kind(&watch.work_item_id, PR_DRAFT_UNPUBLISHED)?;
+            }
+            None => return Ok(()),
+        }
+        report
+            .changed_items
+            .push((watch.product_id.clone(), watch.work_item_id.clone()));
+        Ok(())
+    }
+}

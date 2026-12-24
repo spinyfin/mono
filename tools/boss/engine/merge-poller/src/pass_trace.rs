@@ -28,6 +28,8 @@ pub enum PassPhase {
     Probe,
     /// Candidates whose probe reports a merged or closed PR.
     TerminalWalk,
+    /// Marking the engine's ready draft PRs ready for review.
+    DraftPublication,
     /// Upkeep of candidates whose PR is still open.
     OpenWalk,
     /// `pending` CI-remediation attempts with no live execution.
@@ -54,11 +56,12 @@ impl PassPhase {
     /// Every phase a pass can run. Terminal merge observation always
     /// precedes the rest; open walk, local upkeep and the per-execution
     /// families rotate their starting order across passes.
-    pub const ALL: [PassPhase; 14] = [
+    pub const ALL: [PassPhase; 15] = [
         PassPhase::ListCandidates,
         PassPhase::MergeDisarm,
         PassPhase::Probe,
         PassPhase::TerminalWalk,
+        PassPhase::DraftPublication,
         PassPhase::OpenWalk,
         PassPhase::StrandedCi,
         PassPhase::StrandedBlocked,
@@ -78,6 +81,7 @@ impl PassPhase {
             PassPhase::MergeDisarm => "merge_disarm",
             PassPhase::Probe => "probe",
             PassPhase::TerminalWalk => "terminal_walk",
+            PassPhase::DraftPublication => "draft_publication",
             PassPhase::OpenWalk => "open_walk",
             PassPhase::StrandedCi => "stranded_ci",
             PassPhase::StrandedBlocked => "stranded_blocked",
@@ -115,6 +119,11 @@ crate::register_gauge!(PHASE_PROBE_MS, "merge_poller.phase_ms.probe", PHASE_GAUG
 crate::register_gauge!(
     PHASE_TERMINAL_WALK_MS,
     "merge_poller.phase_ms.terminal_walk",
+    PHASE_GAUGE_HELP
+);
+crate::register_gauge!(
+    PHASE_DRAFT_PUBLICATION_MS,
+    "merge_poller.phase_ms.draft_publication",
     PHASE_GAUGE_HELP
 );
 crate::register_gauge!(PHASE_OPEN_WALK_MS, "merge_poller.phase_ms.open_walk", PHASE_GAUGE_HELP);
@@ -161,11 +170,12 @@ crate::register_gauge!(
 crate::register_gauge!(PHASE_LATE_PR_MS, "merge_poller.phase_ms.late_pr", PHASE_GAUGE_HELP);
 
 /// One gauge per phase, indexed like [`PassPhase::ALL`].
-static PHASE_GAUGES: [&GaugeHandle; 14] = [
+static PHASE_GAUGES: [&GaugeHandle; 15] = [
     &PHASE_LIST_CANDIDATES_MS,
     &PHASE_MERGE_DISARM_MS,
     &PHASE_PROBE_MS,
     &PHASE_TERMINAL_WALK_MS,
+    &PHASE_DRAFT_PUBLICATION_MS,
     &PHASE_OPEN_WALK_MS,
     &PHASE_STRANDED_CI_MS,
     &PHASE_STRANDED_BLOCKED_MS,

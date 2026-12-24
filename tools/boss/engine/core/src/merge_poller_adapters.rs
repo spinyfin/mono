@@ -9,6 +9,7 @@
 //! probe types. [`CoreSweepHost`] is the one place production and the engine's
 //! integration tests assemble them.
 
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -17,8 +18,10 @@ use boss_engine_merge_poller::{
     ConflictCleared, ConflictHandling, ConflictResponse, LoopPasses, PopulationRequest, PopulationRequests,
     QueueConflictHandoff, SweepPasses,
 };
+use boss_engine_pr_publication::DraftPrPublisher;
 use boss_execution_contracts::{CubeClient, ExecutionPublisher};
 use boss_feature_flags::{ConflictDeferralArm, FeatureFlagsStore};
+use boss_github::gh_runner::{CommandGhRunner, GhRunner};
 use boss_observation_contracts::{DesignDetection, PrLifecycleProbe};
 
 use crate::completion_adapters::CoreDocDetection;
@@ -30,7 +33,7 @@ use crate::metrics::Registry;
 use crate::populator;
 use crate::speculative_conflict::{self, SpeculativeCheckSchedule};
 use crate::stacked_pr_structuring::{self, GhPrChangedFiles, StackingSchedule};
-use crate::work::{PendingMergeCheck, PrStateChecker, WorkDb};
+use crate::work::{DraftWatch, PendingMergeCheck, PrStateChecker, WorkDb};
 
 /// The sweep host a production merge-poller loop runs against.
 pub struct CoreSweepHost {
@@ -62,6 +65,8 @@ struct MergeServices {
     #[builder(required, default = None)]
     main_snapshot_source: Option<Arc<dyn boss_engine_merge_intent_review::MainSnapshotSource>>,
     custom_review: bool,
+    /// Where draft publication reads required checks and marks PRs ready.
+    draft_github: Arc<dyn GhRunner>,
 }
 
 impl MergeServices {
@@ -420,9 +425,16 @@ impl CoreSweepHost {
                 lockfile_verifier: None,
                 main_snapshot_source: None,
                 custom_review: false,
+                draft_github: Arc::new(CommandGhRunner),
             },
             feature_flags: None,
         }
+    }
+
+    /// Publish drafts through `github` instead of the `gh` command.
+    pub fn with_draft_github(mut self, github: Arc<dyn GhRunner>) -> Self {
+        self.merge.draft_github = github;
+        self
     }
 
     /// Use `executor` for the merge continuation and for turning auto-merge
@@ -745,7 +757,41 @@ impl PopulationRequests for CoreSweepHost {
     }
 }
 
+#[async_trait]
 impl boss_engine_merge_poller::SweepHost for CoreSweepHost {
+    async fn publish_ready_drafts(
+        &self,
+        work_db: &WorkDb,
+        publisher: &dyn ExecutionPublisher,
+        watches: &[DraftWatch],
+        probes: &HashMap<String, Result<PrLifecycleProbe, String>>,
+    ) {
+        // Without declared outcomes nothing records delivery, so the pass
+        // infers it from a run that stopped successfully.
+        let declarations_required = self.feature_flags.as_deref().is_none_or(|flags| {
+            let policy = flags.worker_terminal_policy();
+            policy.run_done && policy.inference_recovery_only
+        });
+        let report = DraftPrPublisher::new(work_db, self.merge.draft_github.as_ref())
+            .publish_ready(
+                watches,
+                probes,
+                declarations_required,
+                boss_engine_utils::epoch_time::now_epoch_secs(),
+            )
+            .await;
+        for (product_id, work_item_id) in report.changed_items {
+            publisher
+                .publish_work_item_changed(&product_id, &work_item_id, "pr_draft_publication")
+                .await;
+        }
+        // Publication moves what GitHub reports about the PR; look again now
+        // rather than on the next full sweep.
+        for pr_url in report.published {
+            publisher.request_pr_reconcile(&pr_url).await;
+        }
+    }
+
     fn post_merge_size_eligibility(&self, cycle_root_id: &str) -> bool {
         let key = boss_feature_flags::POST_MERGE_SIZE_ELIGIBILITY_EXPERIMENT;
         self.feature_flags

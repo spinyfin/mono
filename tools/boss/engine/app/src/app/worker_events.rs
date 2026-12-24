@@ -1136,6 +1136,13 @@ async fn dispatch_live_worker_state_outcome(
                             &feed.output_text,
                             &candidates,
                         );
+                        pr_status::record_draft_creation(
+                            &server_state.work_db,
+                            run_id,
+                            &feed.command,
+                            &feed.output_text,
+                            &candidates,
+                        );
                         if let Some(sha) = published
                             && !pr_status::publication_pushed_nothing(&feed.output_text)
                             && server_state

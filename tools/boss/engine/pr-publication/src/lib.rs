@@ -9,9 +9,9 @@
 //! [`WorkDb`], which callers update as PRs are created and delivered.
 //!
 //! It reads no creation setting, so turning draft creation off later does not
-//! strand drafts the engine already owns.
+//! strand drafts the engine already owns. [`DraftPrPublisher::publish_ready`]
+//! runs it over every watched PR, deriving delivery from execution history.
 
-use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::Result;
@@ -21,10 +21,12 @@ use boss_work_db::{DraftAttemptFailure, DraftBlocker, DraftClaim, WorkDb};
 
 mod checks;
 mod github;
+mod pass;
 
 pub use checks::{RequiredChecks, RequiredContexts, required_checks};
 use github::CallError;
 pub use github::{MARK_READY_MUTATION, PR_TARGET_QUERY};
+pub use pass::PassReport;
 
 /// How long a claimed attempt holds off other callers.
 const CLAIM_LEASE_SECS: i64 = 300;
@@ -40,6 +42,8 @@ const MAX_RETRY_SECS: i64 = 3600;
 const MAX_TRANSIENT_ATTEMPTS: u32 = 8;
 /// Attempts per delivered head when GitHub refuses the request.
 const MAX_REFUSED_ATTEMPTS: u32 = 3;
+/// Why a draft with a failed required check is waiting.
+const CHECKS_FAILED: &str = "Required checks failed";
 
 /// What one reconcile pass established. The text is plain language, fit to show
 /// a person.
@@ -66,13 +70,14 @@ enum Call {
     MarkReady,
 }
 
-pub struct DraftPrPublisher {
-    db: Arc<WorkDb>,
-    github: Arc<dyn GhRunner>,
+/// Holds no state of its own: claims and retry timing live in [`WorkDb`].
+pub struct DraftPrPublisher<'a> {
+    db: &'a WorkDb,
+    github: &'a dyn GhRunner,
 }
 
-impl DraftPrPublisher {
-    pub fn new(db: Arc<WorkDb>, github: Arc<dyn GhRunner>) -> Self {
+impl<'a> DraftPrPublisher<'a> {
+    pub fn new(db: &'a WorkDb, github: &'a dyn GhRunner) -> Self {
         Self { db, github }
     }
 
@@ -120,13 +125,13 @@ impl DraftPrPublisher {
         // What the observation alone rules out costs nothing to answer.
         match required_checks(probe.ci_checks.as_ref(), &RequiredContexts::Unknown) {
             RequiredChecks::Pending => return self.waiting(url, now, "Required checks are still running"),
-            RequiredChecks::Failed => return self.waiting(url, now, "Required checks failed"),
+            RequiredChecks::Failed => return self.waiting(url, now, CHECKS_FAILED),
             _ => {}
         }
         if let Some(blocker) = self.db.draft_publication_blocker(url, head, head_generation, now)? {
             return self.blocked(url, now, blocker);
         }
-        let target = match github::publication_target(self.github.as_ref(), node_id).await {
+        let target = match github::publication_target(self.github, node_id).await {
             Ok(target) => target,
             Err(error) => {
                 tracing::warn!(pr_url = url, %error, "could not read the draft's publication target");
@@ -146,7 +151,7 @@ impl DraftPrPublisher {
         match required_checks(probe.ci_checks.as_ref(), &target.required) {
             RequiredChecks::NoneRequired | RequiredChecks::Passed => {}
             RequiredChecks::Pending => return self.waiting(url, now, "Required checks are still running"),
-            RequiredChecks::Failed => return self.waiting(url, now, "Required checks failed"),
+            RequiredChecks::Failed => return self.waiting(url, now, CHECKS_FAILED),
             RequiredChecks::Unknown => return self.waiting(url, now, "The full check results are not known yet"),
         }
 
@@ -154,7 +159,7 @@ impl DraftPrPublisher {
             DraftClaim::Claimed { attempt, token } => (attempt, token),
             DraftClaim::Blocked(blocker) => return self.blocked(url, now, blocker),
         };
-        let marked = tokio::time::timeout(MARK_READY_TIMEOUT, github::mark_ready(self.github.as_ref(), node_id))
+        let marked = tokio::time::timeout(MARK_READY_TIMEOUT, github::mark_ready(self.github, node_id))
             .await
             .unwrap_or_else(|_| Err(CallError::Transient("the request timed out".to_owned())));
         match marked {

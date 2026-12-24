@@ -70,7 +70,7 @@ pub(super) fn publish_protected(
 }
 
 pub(super) fn history_policy(runner: &dyn CommandRunner, cwd: &Path) -> Result<RevisionHistoryPolicy> {
-    let Some(boss) = super::workspace_local_rebase::worker_session_conflict_resolver(|key| std::env::var(key).ok())
+    let Some(boss) = super::workspace_local_rebase::worker_session_conflict_resolver(|key| runner.session_env(key))
     else {
         return Ok(RevisionHistoryPolicy::default());
     };
@@ -81,9 +81,34 @@ pub(super) fn append_only(runner: &dyn CommandRunner, cwd: &Path) -> Result<bool
     Ok(history_policy(runner, cwd)?.append_only)
 }
 
-pub(super) fn read_policy(runner: &dyn CommandRunner, cwd: &Path, boss: &str) -> Result<RevisionHistoryPolicy> {
+/// Whether the engine wants a PR this worker opens to start as a draft. `false`
+/// outside a worker session.
+pub(super) fn create_draft(runner: &dyn CommandRunner, cwd: &Path) -> Result<bool> {
+    let Some(boss) = super::workspace_local_rebase::worker_session_conflict_resolver(|key| runner.session_env(key))
+    else {
+        return Ok(false);
+    };
+    read_create_draft(runner, cwd, &boss)
+}
+
+pub(super) fn read_create_draft(runner: &dyn CommandRunner, cwd: &Path, boss: &str) -> Result<bool> {
+    match read_status(runner, cwd, boss)?.get("create_draft") {
+        Some(serde_json::Value::Bool(value)) => Ok(*value),
+        // Compatibility with engines predating the policy.
+        None => Ok(false),
+        _ => Err(CubeError::InvalidArgument(
+            "invalid create_draft publication policy".into(),
+        )),
+    }
+}
+
+fn read_status(runner: &dyn CommandRunner, cwd: &Path, boss: &str) -> Result<serde_json::Value> {
     let output = runner.run(&RealCommandRunner::invocation(cwd, boss, &["pr", "status", "--json"]))?;
-    let status: serde_json::Value = serde_json::from_str(&output)?;
+    Ok(serde_json::from_str(&output)?)
+}
+
+pub(super) fn read_policy(runner: &dyn CommandRunner, cwd: &Path, boss: &str) -> Result<RevisionHistoryPolicy> {
+    let status = read_status(runner, cwd, boss)?;
     let append_only = match status.get("append_only") {
         Some(serde_json::Value::Bool(value)) => *value,
         // Compatibility with engines predating the policy.

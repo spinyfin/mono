@@ -533,6 +533,7 @@ _COMPLETION_MERGE_DEPS = [
     "//tools/boss/engine/merge-poller:merge_poller_test_support",
     "//tools/boss/engine/metrics",
     "//tools/boss/engine/observation-contracts:observation_contracts_test_support",
+    "//tools/boss/engine/pr-publication:pr_publication_test_support",
     "//tools/boss/engine/pr-review",
     "//tools/boss/engine/recovery",
     "//tools/boss/engine/review-guide",
@@ -541,6 +542,7 @@ _COMPLETION_MERGE_DEPS = [
     "//tools/boss/engine/test-git",
     "//tools/boss/engine/utils",
     "//tools/boss/engine/work-db:work_db_test_support",
+    "//tools/boss/github",
     "//tools/boss/protocol",
     "@mono_crates_rs//chrono",
 ]

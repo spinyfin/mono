@@ -94,7 +94,7 @@ pub enum DraftAttemptFailure {
     Stop,
 }
 
-fn load(conn: &Connection, pr_url: &str) -> Result<Option<DraftPublication>> {
+pub(super) fn load(conn: &Connection, pr_url: &str) -> Result<Option<DraftPublication>> {
     Ok(conn
         .query_row(
             "SELECT pr_url, work_item_id, manual, delivered_head, delivered_execution_id, delivered_at,
@@ -131,7 +131,7 @@ fn audit(conn: &Connection, work_item_id: &str, property: &str, pr_url: &str, ba
 }
 
 /// Whether an execution of this kind can push commits to the PR.
-fn pushes_commits(kind: &ExecutionKind) -> bool {
+pub(super) fn pushes_commits(kind: &ExecutionKind) -> bool {
     // Answer and triage agents are not reviewers of the branch, but they work
     // read-only too, so they cannot move its head.
     !kind.never_writes_pr_branch() && !matches!(kind, ExecutionKind::AnswerAgent | ExecutionKind::AutomationTriage)
@@ -371,6 +371,17 @@ impl WorkDb {
         )? == 1;
         if first {
             audit(&tx, &row.work_item_id, DRAFT_PUBLISHED_PROPERTY, pr_url, basis)?;
+            // A Trunk merge request held for the draft is now ready to submit.
+            tx.execute(
+                "UPDATE trunk_merge_intents SET last_trunk_state = ?2, last_trunk_state_at = ?3
+                 WHERE pr_url = ?1 AND status = 'active' AND last_trunk_state = ?4",
+                params![
+                    pr_url,
+                    TRUNK_INTENT_AWAITING_RESUBMIT,
+                    now_string(),
+                    TRUNK_INTENT_AWAITING_PUBLICATION
+                ],
+            )?;
         }
         tx.commit()?;
         Ok(first)

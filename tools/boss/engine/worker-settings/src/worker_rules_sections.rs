@@ -296,10 +296,18 @@ pub(crate) fn telemetry_through_probes(boss: &str, cube: &str) -> String {
     )
 }
 
-/// The `--draft` PR creation directive, when the run is in draft-PR mode.
+/// How new PRs are opened and who takes them out of draft. In draft-PR mode a
+/// person publishes, and the run passes `--draft` itself.
 pub(crate) fn draft_directive(draft_pr_mode: bool, cube: &str) -> String {
     if !draft_pr_mode {
-        return String::new();
+        return format!(
+            "\n## PR creation mode\n\
+             \n\
+             `{cube} pr create` may open a new PR as a draft. That is expected: leave\n\
+             its draft state alone and do not run `gh pr ready`. It is marked ready\n\
+             for review automatically once your delivery is accepted and required\n\
+             checks pass.\n"
+        );
     }
     format!(
         "\n## PR creation mode\n\

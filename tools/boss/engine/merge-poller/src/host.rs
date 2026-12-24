@@ -13,14 +13,14 @@
 //! sweep awaits the same futures at the same points and reads the same
 //! boolean / count back.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::time::Instant;
 
 use async_trait::async_trait;
 use boss_execution_contracts::{CubeClient, ExecutionPublisher};
 use boss_metrics::Registry;
 use boss_observation_contracts::{DesignDetection, PrLifecycleProbe};
-use boss_work_db::{PendingMergeCheck, PrStateChecker, WorkDb};
+use boss_work_db::{DraftWatch, PendingMergeCheck, PrStateChecker, WorkDb};
 
 /// What the sweep knows about *how* a freshly observed conflict may be
 /// remediated, before the host chooses between its remediators.
@@ -253,7 +253,9 @@ impl ActiveProducts for EveryProductActive {
 
 /// Everything the sweep needs from the engine host: conflict handling, design-doc
 /// pointer maintenance (the same [`DesignDetection`] contract the completion
-/// service consumes), project population and the loop's optional passes.
+/// service consumes), project population, draft PR publication and the loop's
+/// optional passes.
+#[async_trait]
 pub trait SweepHost: ConflictHandling + DesignDetection + PopulationRequests + LoopPasses {
     /// Whether this PR family uses the size-based post-merge eligibility experiment.
     fn post_merge_size_eligibility(&self, _cycle_root_id: &str) -> bool {
@@ -262,4 +264,16 @@ pub trait SweepHost: ConflictHandling + DesignDetection + PopulationRequests + L
 
     /// Copy committed lifecycle observations into the host forensic log.
     fn emit_merge_intent_audit(&self, _work_db: &WorkDb) {}
+
+    /// Publish the draft PRs the engine owns against this pass's
+    /// observations. `watches` is every draft being watched, read before the
+    /// PRs were probed; a PR absent from `probes` was not observed this time.
+    async fn publish_ready_drafts(
+        &self,
+        _work_db: &WorkDb,
+        _publisher: &dyn ExecutionPublisher,
+        _watches: &[DraftWatch],
+        _probes: &HashMap<String, Result<PrLifecycleProbe, String>>,
+    ) {
+    }
 }

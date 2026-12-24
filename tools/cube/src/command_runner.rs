@@ -28,6 +28,13 @@ pub struct CommandOutput {
 }
 
 pub trait CommandRunner {
+    /// A variable describing the worker session this process runs in. Scripted
+    /// runners override it, so their tests neither depend on nor mutate the
+    /// process environment.
+    fn session_env(&self, name: &str) -> Option<String> {
+        std::env::var(name).ok()
+    }
+
     /// Export command output without stripping whitespace or decoding bytes.
     fn run_to_file(
         &self,

@@ -405,6 +405,10 @@ fn claude_md_draft_directive_absent_when_disabled() {
         !rendered.contains("--draft"),
         "CLAUDE.md must NOT include --draft directive when draft_pr_mode is false",
     );
+    assert!(
+        rendered.contains("It is marked ready\nfor review automatically"),
+        "a run must be told not to publish its own draft",
+    );
 }
 
 #[test]

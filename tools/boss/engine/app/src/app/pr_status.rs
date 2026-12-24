@@ -204,6 +204,63 @@ fn resolve_effective_pr(work_db: &WorkDb, task: &Task, execution: &boss_work_db:
     }
 }
 
+/// Whether a PR this run opens should start as a draft. A run with no PR yet
+/// also leaves an intent behind, so the engine can adopt the draft even if the
+/// publication announcement never reaches it.
+fn draft_creation_policy(server_state: &ServerState, work_db: &WorkDb, effective: &EffectivePr) -> bool {
+    let manual = server_state.settings.is_enabled("default_pr_draft_mode");
+    let create_draft = manual
+        || server_state
+            .feature_flags
+            .is_enabled(boss_feature_flags::WORKER_PR_DRAFT_PUBLICATION_FLAG);
+    if create_draft
+        && effective.pr_url.is_none()
+        && let Err(err) = work_db.record_draft_pr_intent(&effective.status_task_id, manual)
+    {
+        tracing::warn!(work_item_id = %effective.status_task_id, ?err, "failed to record draft PR intent");
+    }
+    create_draft
+}
+
+/// Take ownership of a draft Cube says it just opened. `candidate_urls` are the
+/// command's PR URLs that passed the product-repository gate.
+pub fn record_draft_creation(
+    work_db: &WorkDb,
+    execution_id: &str,
+    command: &str,
+    output: &str,
+    candidate_urls: &[String],
+) {
+    if !boss_engine_completion::pr_url_capture::is_pr_url_finalization_command_str(command) || !opened_draft(output) {
+        return;
+    }
+    let Some(url) = parse_published_announcement(output)
+        .and_then(|published| published.pr_url)
+        .filter(|url| candidate_urls.contains(url))
+    else {
+        return;
+    };
+    let record = || -> anyhow::Result<()> {
+        let work_item_id = work_db.get_execution(execution_id)?.work_item_id;
+        let manual = work_db.draft_pr_intent(&work_item_id)?.unwrap_or(false);
+        work_db.record_draft_pr_created(&url, &work_item_id, manual)?;
+        work_db.clear_draft_pr_intent(&work_item_id)
+    };
+    if let Err(err) = record() {
+        tracing::warn!(execution_id, pr_url = %url, ?err, "failed to record draft PR creation");
+    }
+}
+
+fn opened_draft(output: &str) -> bool {
+    let json = output
+        .find('{')
+        .zip(output.rfind('}'))
+        .filter(|(start, end)| end > start)
+        .and_then(|(start, end)| serde_json::from_str::<serde_json::Value>(&output[start..=end]).ok());
+    json.is_some_and(|value| value.get("draft") == Some(&serde_json::Value::Bool(true)))
+        || output.lines().any(|line| line.trim() == "draft true")
+}
+
 pub(super) async fn handle_get_pr_status(ctx: Dispatch, req: FrontendRequest) {
     let Dispatch {
         server_state,
@@ -253,6 +310,7 @@ pub(super) async fn handle_get_pr_status(ctx: Dispatch, req: FrontendRequest) {
         }
     };
     let effective = resolve_effective_pr(&work_db, &task, &execution);
+    let create_draft = draft_creation_policy(&server_state, &work_db, &effective);
     let append_only = execution.kind == ExecutionKind::RevisionImplementation
         && server_state
             .feature_flags
@@ -303,6 +361,7 @@ pub(super) async fn handle_get_pr_status(ctx: Dispatch, req: FrontendRequest) {
                     .append_only(append_only)
                     .rebase_required(rebase_required)
                     .maybe_rebase_required_reason(rebase_required_reason)
+                    .create_draft(create_draft)
                     .maybe_pr_url(pr_url_for_display)
                     .maybe_mergeable(snapshot.mergeable)
                     .maybe_merge_state_status(snapshot.merge_state_status)
@@ -331,6 +390,7 @@ pub(super) async fn handle_get_pr_status(ctx: Dispatch, req: FrontendRequest) {
                     .append_only(append_only)
                     .rebase_required(rebase_required)
                     .maybe_rebase_required_reason(rebase_required_reason)
+                    .create_draft(create_draft)
                     .pr_url(pr_url)
                     .maybe_mergeable(snapshot.mergeable)
                     .maybe_merge_state_status(snapshot.merge_state_status)
@@ -359,6 +419,7 @@ pub(super) async fn handle_get_pr_status(ctx: Dispatch, req: FrontendRequest) {
                         .append_only(append_only)
                         .rebase_required(rebase_required)
                         .maybe_rebase_required_reason(rebase_required_reason)
+                        .create_draft(create_draft)
                         .pr_url(pr_url)
                         .maybe_mergeable(snapshot.mergeable)
                         .maybe_merge_state_status(snapshot.merge_state_status)
@@ -391,6 +452,7 @@ pub(super) async fn handle_get_pr_status(ctx: Dispatch, req: FrontendRequest) {
                     .append_only(append_only)
                     .rebase_required(rebase_required)
                     .maybe_rebase_required_reason(rebase_required_reason)
+                    .create_draft(create_draft)
                     .pr_url(pr_url)
                     .maybe_mergeable(snapshot.mergeable)
                     .maybe_merge_state_status(snapshot.merge_state_status)
@@ -458,6 +520,7 @@ pub(super) async fn handle_get_pr_status(ctx: Dispatch, req: FrontendRequest) {
                 .append_only(append_only)
                 .rebase_required(rebase_required)
                 .maybe_rebase_required_reason(rebase_required_reason)
+                .create_draft(create_draft)
                 .pr_url(pr_url)
                 .mergeable(mergeable)
                 .maybe_merge_state_status(merge_state_status)

@@ -2004,7 +2004,9 @@ impl ServerState {
         let merge_probe_for_state = ci_probe.clone();
         // An injected executor is the whole submission boundary: it stands in
         // for GitHub, so the freshness gate's GitHub reads do not run around it.
-        let direct_merge_executor_for_state = direct_merge_executor_override.unwrap_or_else(|| {
+        // Draft hold wraps every executor so Merge on an unpublished engine
+        // draft waits for publication instead of failing.
+        let inner_merge_executor = direct_merge_executor_override.unwrap_or_else(|| {
             boss_engine_runtime::merge_freshness_wiring::gate_merge_submissions(
                 Arc::new(merge_when_ready::CommandDirectMergeExecutor),
                 boss_engine_runtime::merge_freshness_wiring::MergeFreshnessWiring::builder()
@@ -2017,6 +2019,11 @@ impl ServerState {
                     .build(),
             )
         });
+        let direct_merge_executor_for_state: Arc<dyn merge_when_ready::DirectMergeExecutor> =
+            Arc::new(boss_engine_runtime::draft_merge_hold::DraftHoldingMergeExecutor::new(
+                inner_merge_executor,
+                work_db.clone(),
+            ));
 
         // Create the live per-slot worker registry and the operator-hold
         // registry before the completion handler is built, so the

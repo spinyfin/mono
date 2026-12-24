@@ -296,6 +296,59 @@ async fn status_with_no_pr_yet_returns_all_none() {
     assert!(!status.refresh_throttled);
 }
 
+async fn asks_for_a_draft(fx: &PrFixture) -> bool {
+    status_view(call_status(&fx.server_state, Some(self_pid()), &fx.execution_id, false).await).create_draft
+}
+
+#[tokio::test]
+async fn status_asks_for_a_draft_unless_the_flag_is_off_and_nobody_publishes_by_hand() {
+    let fx = PrFixture::new();
+    assert!(asks_for_a_draft(&fx).await);
+
+    fx.server_state
+        .feature_flags
+        .set(boss_feature_flags::WORKER_PR_DRAFT_PUBLICATION_FLAG, false)
+        .unwrap();
+    assert!(!asks_for_a_draft(&fx).await);
+
+    fx.server_state.settings.set("default_pr_draft_mode", true).unwrap();
+    assert!(asks_for_a_draft(&fx).await);
+}
+
+#[tokio::test]
+async fn a_draft_cube_announces_is_adopted_as_the_status_call_asked_for_it() {
+    let (server_state, _dir) = test_server_state();
+    let db = &server_state.work_db;
+    let product = boss_engine_runtime::test_support::create_test_product(db);
+    let task = boss_engine_runtime::test_support::create_test_chore(db, product.id.clone(), "Draft me");
+    let execution = boss_engine_runtime::test_support::create_execution_started_now(db, &task.id);
+    server_state.worker_registry.register(self_pid(), execution.clone());
+    server_state.settings.set("default_pr_draft_mode", true).unwrap();
+
+    let status = status_view(call_status(&server_state, Some(self_pid()), &execution, false).await);
+    assert!(status.create_draft);
+
+    let url = "https://github.com/example/repo/pull/7";
+    // What `cube pr create` prints.
+    let output = format!("{url}\nhead {CHECKS_HEAD}\n");
+    let announce = |output: &str| {
+        pr_status::record_draft_creation(
+            db,
+            &execution,
+            "cube pr create --branch b --title t --body-file f",
+            output,
+            &[url.to_owned()],
+        );
+        db.draft_publication(url).unwrap()
+    };
+    assert!(announce(&output).is_none(), "a normal PR is not adopted");
+
+    let adopted = announce(&format!("{output}draft true")).expect("the draft is adopted");
+    assert_eq!(adopted.work_item_id, task.id);
+    assert!(adopted.manual, "a person publishes this one");
+    assert_eq!(db.draft_pr_intent(&task.id).unwrap(), None);
+}
+
 #[tokio::test]
 async fn status_with_refresh_calls_the_probe_and_persists_the_observation() {
     let calls = Arc::new(AtomicUsize::new(0));

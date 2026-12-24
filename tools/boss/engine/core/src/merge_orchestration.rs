@@ -1,5 +1,6 @@
 //! Probe and verify merge readiness through one injectable GitHub boundary.
 use super::*;
+use crate::draft_merge_hold::DraftObserved;
 
 #[async_trait]
 pub(super) trait MergeClient: Send + Sync {
@@ -181,7 +182,8 @@ fn validate_probe(probe: &MergeProbe, head_sha: &str) -> Result<()> {
         return Err(MergeFailure::Closed.into());
     }
     if probe.is_draft {
-        return Err(MergeFailure::Draft.into());
+        let head_sha = head_sha.to_owned();
+        return Err(anyhow::Error::new(MergeFailure::Draft).context(DraftObserved { head_sha }));
     }
     if probe.review_decision.as_deref() == Some("CHANGES_REQUESTED") {
         return Err(MergeFailure::ChangesRequested.into());

@@ -210,6 +210,13 @@ async fn resume_for_signoff(
     let Some(head) = probe.head_ref_oid.as_deref().filter(|head| !head.is_empty()) else {
         return Ok(ResumeOutcome::Unchanged);
     };
+    // The engine has yet to publish this draft. Neither the draft state nor a
+    // head its author is still moving is a reason to pause before then.
+    if probe.is_draft != Some(false)
+        && db.draft_publication_holds_merge(&candidate.pr_url, boss_engine_utils::epoch_time::now_epoch_secs())?
+    {
+        return resume_after_stale_retry(db, &intent.id);
+    }
     if !db.design_plan_merge_signoff_allows_continuation(
         &candidate.work_item_id,
         &candidate.pr_url,
