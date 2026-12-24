@@ -11,7 +11,9 @@ use boss_client_grpc::coordinator_service::buffered_stream;
 use boss_client_grpc::limits::{
     ClientApiLimits, MAX_FRAME_BYTES, STREAM_BUFFER_CAPACITY, TONIC_DEFAULT_MAX_RECV_MESSAGE_SIZE,
 };
-use boss_client_grpc::{ClientServer, ClientServerStart, EngineHealth, EngineStatus, RunningServer};
+use boss_client_grpc::{
+    ClientServer, ClientServerStart, CoordinatorRuntime, EngineHealth, EngineStatus, RunningServer,
+};
 use boss_client_grpc_test_support::{TestRuntime, connect_unix};
 use boss_feature_flags::FeatureFlagsStore;
 use boss_protocol_client::v1::{coordinator_service_client::CoordinatorServiceClient, *};

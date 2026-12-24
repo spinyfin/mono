@@ -192,12 +192,17 @@ impl ClientServer {
             flags: flags.clone(),
         };
         let mut limits_changes = flags.subscribe(CLIENT_API_LIMITS_FLAG);
-        let incoming = Arc::new(tokio::sync::Mutex::new(
-            stream::select(local_incoming, remote_incoming).boxed(),
-        ));
+        // One accept task owns the listener for the process lifetime. Each
+        // tonic generation receives already-accepted connections over a channel
+        // so a reload never contends on `incoming.next()` and can take new
+        // connections while the previous generation drains.
+        let mut listener_incoming = Some(stream::select(local_incoming, remote_incoming).boxed());
+        let accept_target: Arc<std::sync::Mutex<Option<AcceptTarget>>> = Arc::new(std::sync::Mutex::new(None));
         let cleanup = path.clone();
         let task = tokio::spawn(async move {
+            let mut accept_task: Option<tokio::task::JoinHandle<()>> = None;
             let mut active: Option<ActiveGeneration> = None;
+            let mut retiring: Option<ActiveGeneration> = None;
             loop {
                 if *shutdown_rx.borrow() {
                     break;
@@ -208,19 +213,29 @@ impl ClientServer {
                 let active_limits = limits::ClientApiLimits::for_flags(&flags);
                 let generation = spawn_server_generation(
                     active_limits,
-                    incoming.clone(),
                     auth_interceptor.clone(),
                     status.clone(),
                     status_watchers_tx.clone(),
                     endpoint_rx.clone(),
                     coordinator.clone(),
                 );
+                {
+                    let mut target = accept_target.lock().expect("client gRPC accept target lock");
+                    *target = Some(AcceptTarget {
+                        tx: generation.inbox,
+                        force_close: generation.force_close.subscribe(),
+                    });
+                }
+                if let Some(incoming) = listener_incoming.take() {
+                    accept_task = Some(spawn_accept_loop(incoming, accept_target.clone(), shutdown_rx.clone()));
+                }
+                if let Some(previous) = retiring.take() {
+                    tokio::spawn(drain_generation(previous));
+                }
                 let mut gen_task = generation.task;
-                let gen_shutdown_tx = generation.shutdown;
-                let gen_force_close_tx = generation.force_close;
                 active = Some(ActiveGeneration {
-                    shutdown: gen_shutdown_tx.clone(),
-                    force_close: gen_force_close_tx.clone(),
+                    shutdown: generation.shutdown,
+                    force_close: generation.force_close,
                     task: None,
                 });
                 let mut reload = false;
@@ -239,9 +254,8 @@ impl ClientServer {
                                 let _ = shutdown_rx.changed().await;
                             }
                         } => {
-                            if let Some(mut current) = active.take() {
+                            if let Some(current) = active.as_mut() {
                                 current.task = Some(gen_task);
-                                drain_generation(current).await;
                             }
                             break;
                         }
@@ -261,9 +275,9 @@ impl ClientServer {
                                             "client_api_limits changed; reloading client gRPC server"
                                         );
                                         reload = true;
-                                        if let Some(mut retiring) = active.take() {
-                                            retiring.task = Some(gen_task);
-                                            tokio::spawn(drain_generation(retiring));
+                                        if let Some(mut current) = active.take() {
+                                            current.task = Some(gen_task);
+                                            retiring = Some(current);
                                         }
                                         break;
                                     }
@@ -276,8 +290,18 @@ impl ClientServer {
                     break;
                 }
             }
+            {
+                let mut target = accept_target.lock().expect("client gRPC accept target lock");
+                *target = None;
+            }
+            if let Some(previous) = retiring.take() {
+                drain_generation(previous).await;
+            }
             if let Some(current) = active.take() {
                 drain_generation(current).await;
+            }
+            if let Some(accept) = accept_task.take() {
+                accept.abort();
             }
             if let Err(error) = tokio::fs::remove_file(cleanup).await {
                 tracing::warn!(%error, "remove client gRPC socket");
@@ -304,13 +328,18 @@ struct ActiveGeneration {
 struct SpawnedGeneration {
     shutdown: watch::Sender<bool>,
     force_close: watch::Sender<bool>,
+    inbox: tokio::sync::mpsc::UnboundedSender<std::io::Result<CancelableConnection>>,
     task: tokio::task::JoinHandle<()>,
 }
 
-#[allow(clippy::too_many_arguments)]
+#[derive(Clone)]
+struct AcceptTarget {
+    tx: tokio::sync::mpsc::UnboundedSender<std::io::Result<CancelableConnection>>,
+    force_close: watch::Receiver<bool>,
+}
+
 fn spawn_server_generation(
     active_limits: Option<limits::ClientApiLimits>,
-    incoming: Arc<tokio::sync::Mutex<futures::stream::BoxStream<'static, std::io::Result<transport::Connection>>>>,
     auth_interceptor: ClientAuthInterceptor,
     status: watch::Receiver<EngineStatus>,
     status_watchers_tx: watch::Sender<usize>,
@@ -318,7 +347,8 @@ fn spawn_server_generation(
     coordinator: Option<Arc<dyn CoordinatorRuntime>>,
 ) -> SpawnedGeneration {
     let (gen_shutdown_tx, gen_shutdown_rx) = watch::channel(false);
-    let (force_close_tx, force_close_rx) = watch::channel(false);
+    let (force_close_tx, _) = watch::channel(false);
+    let (inbox_tx, mut inbox_rx) = tokio::sync::mpsc::unbounded_channel();
     let sessions = Sessions::builder()
         .auth(auth_interceptor.clone())
         .status(status)
@@ -330,7 +360,7 @@ fn spawn_server_generation(
     let coordinators = Coordinators {
         auth: auth_interceptor,
         runtime: coordinator,
-        shutdown: gen_shutdown_rx.clone(),
+        shutdown: gen_shutdown_rx,
     };
     let mut session_service = SessionServiceServer::new(sessions);
     let mut coordinator_service = CoordinatorServiceServer::new(coordinators);
@@ -349,13 +379,15 @@ fn spawn_server_generation(
         tracing::info!("client_api_limits disabled; using tonic transport defaults");
     }
     // tonic 0.12.3's `serve_with_incoming_shutdown` uses an unbiased `select!`
-    // over the shutdown future and `incoming.next()`. If the signal wins, tonic
-    // stops polling the incoming stream while it awaits `signal_tx.closed()`,
-    // which leaves `shared_incoming` holding the shared accept mutex until old
-    // connections drain. Drive shutdown by ending `gen_incoming` instead: a
-    // never-ready signal keeps tonic polling until the stream ends and drops
-    // the mutex, so the replacement generation can accept immediately.
-    let gen_incoming = shared_incoming(incoming, gen_shutdown_rx, force_close_rx);
+    // over the shutdown future and `incoming.next()`. A never-ready signal
+    // keeps the generation alive until its inbox sender is dropped, which
+    // ends `gen_incoming` and is how a reload hands accepts to the replacement
+    // without waiting for old connections.
+    let gen_incoming = async_stream::stream! {
+        while let Some(item) = inbox_rx.recv().await {
+            yield item;
+        }
+    };
     let task = tokio::spawn(async move {
         if let Err(error) = server
             .add_service(session_service)
@@ -369,6 +401,7 @@ fn spawn_server_generation(
     SpawnedGeneration {
         shutdown: gen_shutdown_tx,
         force_close: force_close_tx,
+        inbox: inbox_tx,
         task,
     }
 }
@@ -486,28 +519,33 @@ impl tokio::io::AsyncWrite for CancelableConnection {
     }
 }
 
-fn shared_incoming(
-    incoming: Arc<tokio::sync::Mutex<futures::stream::BoxStream<'static, std::io::Result<transport::Connection>>>>,
-    mut stop: watch::Receiver<bool>,
-    force_close: watch::Receiver<bool>,
-) -> futures::stream::BoxStream<'static, std::io::Result<CancelableConnection>> {
-    Box::pin(async_stream::stream! {
+fn spawn_accept_loop(
+    mut incoming: futures::stream::BoxStream<'static, std::io::Result<transport::Connection>>,
+    target: Arc<std::sync::Mutex<Option<AcceptTarget>>>,
+    mut shutdown: watch::Receiver<bool>,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
         loop {
-            if *stop.borrow() {
+            if *shutdown.borrow() {
                 break;
             }
-            let next = {
-                let mut guard = incoming.lock().await;
-                tokio::select! {
-                    biased;
-                    _ = stop.changed() => None,
-                    item = guard.next() => item,
+            tokio::select! {
+                biased;
+                _ = shutdown.changed() => break,
+                item = incoming.next() => {
+                    let Some(item) = item else {
+                        break;
+                    };
+                    let Some(current) = target
+                        .lock()
+                        .expect("client gRPC accept target lock")
+                        .clone()
+                    else {
+                        continue;
+                    };
+                    let wrapped = item.map(|conn| CancelableConnection::new(conn, current.force_close.clone()));
+                    let _ = current.tx.send(wrapped);
                 }
-            };
-            match next {
-                Some(Ok(conn)) => yield Ok(CancelableConnection::new(conn, force_close.clone())),
-                Some(Err(err)) => yield Err(err),
-                None => break,
             }
         }
     })

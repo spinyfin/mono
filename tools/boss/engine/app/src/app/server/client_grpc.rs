@@ -648,6 +648,15 @@ exit 1\n",
             .insert(secondary_id.to_owned());
         let (new_service, _host) = start_live_service(dir.path(), "reensured").await;
         state.set_live_coordinator_chat_service_for_instance(secondary_id, Some(new_service));
+        assert!(
+            state
+                .coordinator
+                .pending_secondary_teardown
+                .lock()
+                .expect("pending_secondary_teardown lock")
+                .contains(secondary_id),
+            "test-only setter must leave pending teardown in place so the sweep retry guard is what drops it"
+        );
 
         assert_eq!(state.sweep_secondary_coordinator_idle(Instant::now()).await, 0);
         assert!(

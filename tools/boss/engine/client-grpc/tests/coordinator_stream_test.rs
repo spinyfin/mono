@@ -1,7 +1,9 @@
 use boss_client_auth::{ClientApiConfig, ClientAuthStore};
 use boss_client_grpc::auth_interceptor::LocalPeerClass;
 use boss_client_grpc::session_service::now_epoch_s;
-use boss_client_grpc::{ClientServer, ClientServerStart, EngineHealth, EngineStatus, RunningServer};
+use boss_client_grpc::{
+    ClientServer, ClientServerStart, CoordinatorRuntime, EngineHealth, EngineStatus, RunningServer,
+};
 use boss_client_grpc_test_support::{TestRuntime, connect_unix};
 use boss_feature_flags::FeatureFlagsStore;
 use boss_protocol::{
