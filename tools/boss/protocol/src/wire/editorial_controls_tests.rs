@@ -271,23 +271,108 @@ fn engine_pool_config_round_trips_through_serde() {
 }
 
 #[test]
-fn set_setting_is_backward_compatible_for_bool_and_string() {
+fn set_setting_is_backward_compatible_for_bool_string_and_int() {
     let legacy_bool = r#"{"type":"set_setting","key":"default_pr_draft_mode","enabled":true}"#;
     match serde_json::from_str::<FrontendRequest>(legacy_bool).unwrap() {
-        FrontendRequest::SetSetting { key, enabled, value } => {
+        FrontendRequest::SetSetting {
+            key,
+            enabled,
+            value,
+            int_value,
+        } => {
             assert_eq!(key, "default_pr_draft_mode");
             assert_eq!(enabled, Some(true));
             assert_eq!(value, None);
+            assert_eq!(int_value, None);
         }
         other => panic!("unexpected variant: {other:?}"),
     }
 
     let string_req = r#"{"type":"set_setting","key":"coordinator.model","value":"sonnet"}"#;
     match serde_json::from_str::<FrontendRequest>(string_req).unwrap() {
-        FrontendRequest::SetSetting { key, enabled, value } => {
+        FrontendRequest::SetSetting {
+            key,
+            enabled,
+            value,
+            int_value,
+        } => {
             assert_eq!(key, "coordinator.model");
             assert_eq!(enabled, None);
             assert_eq!(value.as_deref(), Some("sonnet"));
+            assert_eq!(int_value, None);
+        }
+        other => panic!("unexpected variant: {other:?}"),
+    }
+
+    let int_req = r#"{"type":"set_setting","key":"coordinator.thread_inactivity_hours","int_value":48}"#;
+    match serde_json::from_str::<FrontendRequest>(int_req).unwrap() {
+        FrontendRequest::SetSetting {
+            key,
+            enabled,
+            value,
+            int_value,
+        } => {
+            assert_eq!(key, "coordinator.thread_inactivity_hours");
+            assert_eq!(enabled, None);
+            assert_eq!(value, None);
+            assert_eq!(int_value, Some(48));
+        }
+        other => panic!("unexpected variant: {other:?}"),
+    }
+
+    let legacy_list = r#"{"type":"settings_list","settings":[]}"#;
+    match serde_json::from_str::<FrontendEvent>(legacy_list).unwrap() {
+        FrontendEvent::SettingsList { int_settings, .. } => {
+            assert!(int_settings.is_empty());
+        }
+        other => panic!("unexpected variant: {other:?}"),
+    }
+
+    let int_list = serde_json::to_string(&FrontendEvent::SettingsList {
+        settings: vec![],
+        string_settings: vec![],
+        int_settings: vec![IntSettingSnapshot {
+            key: "coordinator.history_retention_days".into(),
+            description: "Days kept".into(),
+            default_value: 0,
+            value: 30,
+            min: 0,
+            max: 3650,
+        }],
+        coordinators: None,
+    })
+    .unwrap();
+    match serde_json::from_str::<FrontendEvent>(&int_list).unwrap() {
+        FrontendEvent::SettingsList { int_settings, .. } => {
+            assert_eq!(int_settings.len(), 1);
+            assert_eq!(int_settings[0].key, "coordinator.history_retention_days");
+            assert_eq!(int_settings[0].value, 30);
+            assert_eq!(int_settings[0].min, 0);
+            assert_eq!(int_settings[0].max, 3650);
+        }
+        other => panic!("unexpected variant: {other:?}"),
+    }
+
+    let int_set = serde_json::to_string(&FrontendEvent::SettingSet {
+        key: "coordinator.thread_inactivity_hours".into(),
+        enabled: false,
+        value: None,
+        int_value: Some(24),
+        coordinators: None,
+    })
+    .unwrap();
+    match serde_json::from_str::<FrontendEvent>(&int_set).unwrap() {
+        FrontendEvent::SettingSet {
+            key,
+            enabled,
+            value,
+            int_value,
+            ..
+        } => {
+            assert_eq!(key, "coordinator.thread_inactivity_hours");
+            assert!(!enabled);
+            assert_eq!(value, None);
+            assert_eq!(int_value, Some(24));
         }
         other => panic!("unexpected variant: {other:?}"),
     }
