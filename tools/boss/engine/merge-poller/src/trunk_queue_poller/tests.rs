@@ -75,6 +75,8 @@ struct StubTrunkApi {
     during_get_queue: Mutex<Option<BoardEdit>>,
     #[builder(default)]
     during_submit: Mutex<Option<BoardEdit>>,
+    #[builder(default)]
+    during_cancel: Mutex<Option<BoardEdit>>,
 }
 
 type BoardEdit = Box<dyn FnOnce() + Send>;
@@ -211,6 +213,7 @@ impl TrunkQueueApi for StubTrunkApi {
             request.pr.number,
             request.target_branch.clone(),
         ));
+        run_once(&self.during_cancel);
         let mut replies = self.cancel_replies.lock().unwrap();
         let reply = if replies.len() > 1 {
             replies.pop_front()

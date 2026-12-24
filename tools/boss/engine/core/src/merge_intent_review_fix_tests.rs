@@ -1395,3 +1395,37 @@ async fn released_review_fix_hold_owes_trunk_one_resubmission() {
         "Trunk products never merge directly"
     );
 }
+
+/// A hold or withdrawal that lands after the settle step read a parked
+/// submission owns it: the card must not claim it is queued.
+#[tokio::test]
+async fn a_parked_submission_that_changed_is_not_shown_as_queued() {
+    let scene = ReviewFixScene::new();
+    let id = &scene.candidate.work_item_id;
+    let parked = scene
+        .db
+        .insert_trunk_merge_intent(
+            boss_work_db::TrunkMergeIntentInsertInput::builder()
+                .work_item_id(id)
+                .pr_url(PR)
+                .pr_number(4330)
+                .repo("spinyfin/mono")
+                .target_branch("main")
+                .initial_trunk_state(boss_work_db::TRUNK_INTENT_SUPERSEDED_BY_CONFLICT)
+                .build(),
+        )
+        .unwrap()
+        .expect("submission");
+    scene
+        .db
+        .record_trunk_merge_intent_state(&parked.id, boss_work_db::TRUNK_INTENT_HELD_FOR_REVIEW)
+        .unwrap();
+    scene.db.set_task_merge_queue_state(id, None, None).unwrap();
+
+    assert!(!requeue_parked_submission(&scene.db, id, &parked).unwrap());
+
+    let WorkItem::Chore(task) = scene.db.get_work_item(id).unwrap() else {
+        panic!("expected a chore");
+    };
+    assert_ne!(task.merge_queue_state.as_deref(), Some("queued"));
+}

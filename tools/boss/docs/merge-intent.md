@@ -285,6 +285,7 @@ stateDiagram-v2
 ```
 
 - The hold stamps the active `trunk_merge_intents` row `boss:held_for_review` in its own transaction. The Trunk queue poller cancels the entry and then records `boss:held_for_review_cancelled`.
+- A submit that returns after the hold started leaves the held request in place, and the cancel is owed again. A cancel reply sent before that is not recorded.
 - A release parks the row as `boss:awaiting_resubmit`, and the poller submits the PR's current head once.
 - A request that ends during the hold is not resubmitted: the row is retired, or handed to the end-of-request withdrawal.
 - The default-on `review_fix_hold_withdraws_trunk_submission` runtime kill switch leaves the Trunk submission in the queue during a hold. Turned off, a cancel not yet confirmed is dropped; a submission already cancelled is still resubmitted on release.

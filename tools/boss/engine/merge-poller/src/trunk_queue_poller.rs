@@ -71,8 +71,8 @@ use crate::conflict_stop_gate::{self, ConflictClearance};
 use crate::host::ConflictHandling;
 use crate::metrics::Registry;
 use crate::trunk_merge::{
-    TRUNK_INTENT_AWAITING_RESUBMIT, TRUNK_INTENT_HELD_CANCELLED, TRUNK_INTENT_HELD_FOR_REVIEW,
-    TRUNK_INTENT_SUBMIT_FAILED, TRUNK_INTENT_SUPERSEDED_BY_CONFLICT, TRUNK_INTENT_WITHDRAW, is_terminal_trunk_state,
+    TRUNK_INTENT_AWAITING_RESUBMIT, TRUNK_INTENT_HELD_FOR_REVIEW, TRUNK_INTENT_SUBMIT_FAILED,
+    TRUNK_INTENT_SUPERSEDED_BY_CONFLICT, TRUNK_INTENT_WITHDRAW, is_terminal_trunk_state,
     is_trunk_intent_held_for_review, trunk_repo_ref,
 };
 use crate::work::{ActiveTrunkMergeIntent, PendingMergeCheck, WorkDb};
@@ -1764,7 +1764,19 @@ async fn withdraw_held_intent(
         {
             return;
         }
-        record_observed_state(ctx, member, TRUNK_INTENT_HELD_CANCELLED);
+        // Not recorded if a submit landed while the cancel was in flight:
+        // the entry may be live, so the next pass cancels again.
+        match ctx
+            .work_db
+            .confirm_trunk_merge_intent_hold_cancel(&member.intent.id, member.intent.last_trunk_state_at.as_deref())
+        {
+            Ok(true) => {}
+            Ok(false) => return,
+            Err(err) => {
+                tracing::warn!(intent_id = %member.intent.id, ?err, "trunk queue poller: failed to record hold cancel");
+                return;
+            }
+        }
     }
     if over {
         retire_withdrawn_intent(ctx, evidence, member, outcome).await;

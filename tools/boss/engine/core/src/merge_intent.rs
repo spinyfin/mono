@@ -1438,21 +1438,8 @@ async fn settle_with_remediation_options(
             }
             if !facts.can_remerge {
                 if let Some(trunk) = parked_trunk.as_ref() {
-                    db.mark_active_trunk_intent_awaiting_resubmit(
-                        &candidate.work_item_id,
-                        &[
-                            crate::work::TRUNK_INTENT_SUPERSEDED_BY_CONFLICT,
-                            crate::work::TRUNK_INTENT_HELD_CANCELLED,
-                        ],
-                    )?;
-                    let detail = boss_engine_merge_poller::trunk_merge::optimistic_pending_detail_json_for_task(
-                        db,
-                        &candidate.work_item_id,
-                        Some(&trunk.repo),
-                        Some(&trunk.target_branch),
-                    );
-                    db.set_task_merge_queue_state(&candidate.work_item_id, Some("queued"), Some(&detail))?;
-                    return Ok(Some(Settled::RecoveredParkedResubmit));
+                    let requeued = requeue_parked_submission(db, &candidate.work_item_id, trunk)?;
+                    return Ok(requeued.then_some(Settled::RecoveredParkedResubmit));
                 }
                 let end = MergeIntentEnd {
                     status: MERGE_INTENT_LAPSED,
@@ -1465,6 +1452,33 @@ async fn settle_with_remediation_options(
             remerge(db, candidate, executor, &intent, head, basis).await
         }
     }
+}
+
+/// Have the poller submit a parked Trunk submission again, and show the card
+/// as queued. Does neither, returning `false`, if the submission changed since
+/// it was read: a new hold or a withdrawal owns it now.
+fn requeue_parked_submission(
+    db: &WorkDb,
+    work_item_id: &str,
+    trunk: &crate::work::TrunkMergeIntent,
+) -> anyhow::Result<bool> {
+    let marked = db.mark_active_trunk_intent_awaiting_resubmit(
+        work_item_id,
+        &[
+            crate::work::TRUNK_INTENT_SUPERSEDED_BY_CONFLICT,
+            crate::work::TRUNK_INTENT_HELD_CANCELLED,
+        ],
+    )?;
+    if marked {
+        let detail = boss_engine_merge_poller::trunk_merge::optimistic_pending_detail_json_for_task(
+            db,
+            work_item_id,
+            Some(&trunk.repo),
+            Some(&trunk.target_branch),
+        );
+        db.set_task_merge_queue_state(work_item_id, Some("queued"), Some(&detail))?;
+    }
+    Ok(marked)
 }
 
 fn end_request(

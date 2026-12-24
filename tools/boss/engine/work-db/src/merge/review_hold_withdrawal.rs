@@ -61,11 +61,42 @@ impl WorkDb {
     /// A submission reached Trunk after a hold was stamped on its intent.
     /// Any cancel already confirmed ran before the entry existed, so owe it
     /// again. Returns whether the intent is held.
+    ///
+    /// Also moves `last_trunk_state_at` back a second, so that a cancel sent
+    /// before the entry existed cannot be confirmed by
+    /// [`Self::confirm_trunk_merge_intent_hold_cancel`]. The timestamp has
+    /// one-second resolution, so writing the current time could repeat it.
     pub fn reowe_trunk_merge_intent_hold_cancel(&self, intent_id: &str) -> Result<bool> {
         let changed = self.connect()?.execute(
-            "UPDATE trunk_merge_intents SET last_trunk_state = ?2
+            "UPDATE trunk_merge_intents
+             SET last_trunk_state = ?2,
+                 last_trunk_state_at = CAST(CAST(COALESCE(last_trunk_state_at, ?4) AS INTEGER) - 1 AS TEXT)
              WHERE id = ?1 AND status = 'active' AND last_trunk_state IN (?2, ?3)",
-            params![intent_id, TRUNK_INTENT_HELD_FOR_REVIEW, TRUNK_INTENT_HELD_CANCELLED],
+            params![
+                intent_id,
+                TRUNK_INTENT_HELD_FOR_REVIEW,
+                TRUNK_INTENT_HELD_CANCELLED,
+                now_string()
+            ],
+        )?;
+        Ok(changed > 0)
+    }
+
+    /// Record that the owed cancel landed, unless it was owed again since the
+    /// caller read the intent with `last_trunk_state_at = seen_at`. Returns
+    /// whether it was recorded.
+    pub fn confirm_trunk_merge_intent_hold_cancel(&self, id: &str, seen_at: Option<&str>) -> Result<bool> {
+        let changed = self.connect()?.execute(
+            "UPDATE trunk_merge_intents
+             SET last_trunk_state = ?2, last_trunk_state_at = ?3
+             WHERE id = ?1 AND status = 'active' AND last_trunk_state = ?4 AND last_trunk_state_at IS ?5",
+            params![
+                id,
+                TRUNK_INTENT_HELD_CANCELLED,
+                now_string(),
+                TRUNK_INTENT_HELD_FOR_REVIEW,
+                seen_at
+            ],
         )?;
         Ok(changed > 0)
     }

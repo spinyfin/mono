@@ -1242,6 +1242,14 @@ pub(super) struct TrunkQueueMergeRequest {
     pub pinned_design_plan_head_sha: Option<String>,
 }
 
+/// The card's post-rebase status while a review fix holds the merge request.
+fn held_after_rebase_detail(after: &AfterRebaseRecord) -> String {
+    format!(
+        "Rebased onto {}; will be queued once the review fix is done",
+        after.base_branch
+    )
+}
+
 /// The `trunk_queue` branch of [`handle_merge_when_ready`]: submit the PR
 /// to the product's Trunk merge queue and record a standing merge intent.
 ///
@@ -1389,10 +1397,7 @@ pub(super) async fn handle_trunk_queue_merge(
                     record_after_rebase(&work_db, &work_item_id, &pr_url, after_rebase.as_ref());
                     if reply_already_sent {
                         if let Some(after) = after_rebase.as_ref() {
-                            let held_detail = format!(
-                                "Rebased onto {}; will be queued once the review fix is done",
-                                after.base_branch
-                            );
+                            let held_detail = held_after_rebase_detail(after);
                             let _ = work_db.set_ci_failure_blocked_detail(&work_item_id, &pr_url, &held_detail);
                             publisher
                                 .publish_work_item_changed(&product_id, &work_item_id, "ci_merge_rebase_held")
@@ -1740,13 +1745,19 @@ pub(super) async fn handle_trunk_queue_merge(
                 // for the PR as the merge poller last saw it.
                 record_after_rebase(&work_db, &work_item_id, &pr_url, after_rebase.as_ref());
                 if reply_already_sent && let Some(after) = after_rebase.as_ref() {
-                    let submitted_detail = format!(
-                        "Rebased onto {}; submitted to Trunk queue, waiting for CI",
-                        after.base_branch
-                    );
+                    let submitted_detail = if held {
+                        held_after_rebase_detail(after)
+                    } else {
+                        format!(
+                            "Rebased onto {}; submitted to Trunk queue, waiting for CI",
+                            after.base_branch
+                        )
+                    };
                     let _ = work_db.set_ci_failure_blocked_detail(&work_item_id, &pr_url, &submitted_detail);
                 }
-                let remembered = remember_merge_request(&work_db, &work_item_id, &pr_url, None);
+                // A held request already stands. Recording it again would
+                // supersede it and lose the hold the settle step releases.
+                let remembered = !held && remember_merge_request(&work_db, &work_item_id, &pr_url, None);
                 tracing::info!(
                     %work_item_id,
                     %pr_url,
@@ -1761,7 +1772,13 @@ pub(super) async fn handle_trunk_queue_merge(
                         FrontendEvent::MergeWhenReadyAccepted {
                             work_item_id: work_item_id.clone(),
                             pr_url: pr_url.clone(),
-                            action: merge_when_ready::MergeAction::TrunkEnqueued.as_str().to_owned(),
+                            action: if held {
+                                merge_when_ready::MergeAction::RequestRecorded
+                            } else {
+                                merge_when_ready::MergeAction::TrunkEnqueued
+                            }
+                            .as_str()
+                            .to_owned(),
                         },
                     );
                 }

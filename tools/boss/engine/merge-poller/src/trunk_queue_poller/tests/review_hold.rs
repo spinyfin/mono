@@ -91,6 +91,38 @@ async fn a_failed_cancel_is_retried() {
     );
 }
 
+/// The cancel is sent before a submit that was in flight reaches Trunk, and
+/// answers only after that submit returned.
+#[tokio::test]
+async fn a_late_cancel_reply_does_not_overwrite_a_cancel_owed_again() {
+    let (_tmp, db) = crate::test_support::open_db();
+    let db = std::sync::Arc::new(db);
+    let task_id = seed_request(&db, "late-cancel-reply");
+    hold(&db, &task_id);
+    let intent_id = db.get_active_trunk_merge_intent(&task_id).unwrap().unwrap().id;
+    let api = StubTrunkApi::default();
+    api.set_cancel_replies(vec![Err(StubError::NotFound), Ok(())]);
+    let submit_db = std::sync::Arc::clone(&db);
+    *api.during_cancel.lock().unwrap() = Some(Box::new(move || {
+        assert!(submit_db.reowe_trunk_merge_intent_hold_cancel(&intent_id).unwrap());
+    }));
+    let mut probe = probe();
+    let now = Instant::now();
+
+    pass(&mut probe, &db, &api, now).await;
+    assert_eq!(
+        submission_state(&db, &task_id).as_deref(),
+        Some(TRUNK_INTENT_HELD_FOR_REVIEW)
+    );
+
+    pass(&mut probe, &db, &api, later(now)).await;
+    assert_eq!(api.cancel_call_count(), 2);
+    assert_eq!(
+        submission_state(&db, &task_id).as_deref(),
+        Some(TRUNK_INTENT_HELD_CANCELLED)
+    );
+}
+
 #[tokio::test]
 async fn a_released_hold_submits_again_exactly_once() {
     let (_tmp, db) = crate::test_support::open_db();
@@ -159,10 +191,10 @@ async fn a_merge_that_beat_the_hold_cancel_is_recorded() {
     assert_eq!(intent_row(&db, &task_id).0, "merged");
 }
 
-/// Trunk has no entry to cancel because it already merged, and the merge
-/// poller has not yet seen that.
+/// The merge poller records the merge after the cancel was confirmed. The
+/// hold path does not read GitHub for a card still in review.
 #[tokio::test]
-async fn a_merge_seen_after_the_hold_cancel_retires_the_submission_as_merged() {
+async fn a_merge_recorded_after_the_hold_cancel_retires_the_submission_as_merged() {
     let (_tmp, db) = crate::test_support::open_db();
     let task_id = seed_request(&db, "merged-after-cancel");
     hold(&db, &task_id);
