@@ -7,18 +7,20 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use boss_board_projection::{CatchUpPlan, NavigatorDeltaEntry, NavigatorDeltaRing, NavigatorResetReason, Recovery};
-use boss_protocol_client::{Validate, v1::*};
+use boss_protocol_client::v1::*;
 use futures::StreamExt;
 use futures::stream::BoxStream;
 use tokio::sync::{Mutex, broadcast, watch};
 use tonic::{Request, Response, Status};
 
-use crate::auth_interceptor::{CallerIdentity, ClientAuthInterceptor};
+use crate::auth_interceptor::ClientAuthInterceptor;
 use crate::coordinator_service::buffered_stream_with_shutdown;
 use crate::limits::ClientApiLimits;
+use crate::stream_gate::{RemoteStreamGate, gated_replay};
 
-/// Outbound broadcast capacity for coalesced per-product board updates inside
-/// the gRPC hub. A lagged receiver recovers cleanly from the ring (or via
+/// Outbound broadcast capacity for per-product board updates inside the gRPC
+/// hub: one message per applied ring revision, none of them coalesced. (The
+/// change listener coalesces the invalidations that feed it.) A lagged receiver recovers cleanly from the ring (or via
 /// `SNAPSHOT` with `CURSOR_EXPIRED` if older than `N_ring`).
 const PRODUCT_UPDATE_CHANNEL_CAPACITY: usize = 1024;
 
@@ -224,89 +226,81 @@ impl NavigatorHub {
                 tokio::select! {
                     biased;
                     _ = shutdown.changed() => break,
-                    event = changes.recv() => match event {
-                        Ok(change) => {
-                            let product = hub.products.lock().await.get(&change.product_id).cloned();
-                            if let Some(state) = product {
-                                match hub.refresh_locked(&change.product_id, &state).await {
-                                    Ok(()) => {
-                                        pending_retries.remove(&change.product_id);
-                                        if pending_retries.is_empty() {
-                                            retry_backoff = INITIAL_RETRY_BACKOFF;
-                                        }
-                                    }
-                                    Err(error) => {
-                                        tracing::warn!(
-                                            product_id = %change.product_id,
-                                            revision = change.revision,
-                                            error = %error.message(),
-                                            "failed to refresh navigator projection after board change; scheduling retry"
-                                        );
-                                        let was_empty = pending_retries.is_empty();
-                                        pending_retries.insert(change.product_id);
-                                        if was_empty {
-                                            retry_sleep.as_mut().reset(tokio::time::Instant::now() + retry_backoff);
-                                        }
-                                    }
+                    event = changes.recv() => {
+                        let mut changed = BTreeSet::<String>::new();
+                        let mut lagged = 0u64;
+                        match event {
+                            Ok(change) => {
+                                changed.insert(change.product_id);
+                            }
+                            Err(broadcast::error::RecvError::Lagged(skipped)) => lagged += skipped,
+                            Err(broadcast::error::RecvError::Closed) => break,
+                        }
+                        // One load reflects every change queued before it, so
+                        // fold the backlog into one refresh per product. The
+                        // drain is bounded so a busy producer cannot starve it.
+                        for _ in 0..changes.len() {
+                            match changes.try_recv() {
+                                Ok(change) => {
+                                    changed.insert(change.product_id);
                                 }
+                                Err(broadcast::error::TryRecvError::Lagged(skipped)) => lagged += skipped,
+                                Err(_) => break,
                             }
                         }
-                        Err(broadcast::error::RecvError::Lagged(skipped)) => {
-                            tracing::warn!(skipped, "board change notifications lagged; refreshing tracked products");
-                            let tracked: Vec<(String, Arc<ProductState>)> = hub
-                                .products
-                                .lock()
-                                .await
-                                .iter()
-                                .map(|(id, state)| (id.clone(), Arc::clone(state)))
-                                .collect();
-                            for (product_id, state) in tracked {
-                                match hub.refresh_locked(&product_id, &state).await {
-                                    Ok(()) => {
-                                        pending_retries.remove(&product_id);
-                                    }
-                                    Err(error) => {
-                                        tracing::warn!(
-                                            %product_id,
-                                            error = %error.message(),
-                                            "failed to refresh navigator projection after lag; scheduling retry"
-                                        );
-                                        let was_empty = pending_retries.is_empty();
-                                        pending_retries.insert(product_id);
-                                        if was_empty {
-                                            retry_sleep.as_mut().reset(tokio::time::Instant::now() + retry_backoff);
-                                        }
-                                    }
+                        let targets: Vec<(String, Arc<ProductState>)> = {
+                            let products = hub.products.lock().await;
+                            if lagged > 0 {
+                                tracing::warn!(skipped = lagged, "board change notifications lagged; refreshing tracked products");
+                                products.iter().map(|(id, state)| (id.clone(), Arc::clone(state))).collect()
+                            } else {
+                                changed
+                                    .into_iter()
+                                    .filter_map(|id| products.get(&id).map(Arc::clone).map(|state| (id, state)))
+                                    .collect()
+                            }
+                        };
+                        let was_empty = pending_retries.is_empty();
+                        for (product_id, result) in hub.refresh_products(targets).await {
+                            match result {
+                                Ok(()) => {
+                                    pending_retries.remove(&product_id);
                                 }
-                            }
-                            if pending_retries.is_empty() {
-                                retry_backoff = INITIAL_RETRY_BACKOFF;
-                            }
-                        }
-                        Err(broadcast::error::RecvError::Closed) => break,
-                    },
-                    _ = &mut retry_sleep, if has_retries => {
-                        let to_retry: Vec<String> = pending_retries.iter().cloned().collect();
-                        let mut still_failing = BTreeSet::new();
-                        for product_id in to_retry {
-                            let product = hub.products.lock().await.get(&product_id).cloned();
-                            let Some(state) = product else {
-                                continue;
-                            };
-                            if *state.watchers.lock().expect("product watchers lock") == 0 {
-                                continue;
-                            }
-                            match hub.refresh_locked(&product_id, &state).await {
-                                Ok(()) => {}
                                 Err(error) => {
                                     tracing::warn!(
                                         %product_id,
                                         error = %error.message(),
-                                        retry_in_ms = retry_backoff.as_millis() as u64,
-                                        "retry refreshing navigator projection failed"
+                                        "failed to refresh navigator projection after board change; scheduling retry"
                                     );
-                                    still_failing.insert(product_id);
+                                    pending_retries.insert(product_id);
                                 }
+                            }
+                        }
+                        if pending_retries.is_empty() {
+                            retry_backoff = INITIAL_RETRY_BACKOFF;
+                        } else if was_empty {
+                            retry_sleep.as_mut().reset(tokio::time::Instant::now() + retry_backoff);
+                        }
+                    }
+                    _ = &mut retry_sleep, if has_retries => {
+                        let targets: Vec<(String, Arc<ProductState>)> = {
+                            let products = hub.products.lock().await;
+                            pending_retries
+                                .iter()
+                                .filter_map(|id| products.get(id).map(|state| (id.clone(), Arc::clone(state))))
+                                .filter(|(_, state)| *state.watchers.lock().expect("product watchers lock") > 0)
+                                .collect()
+                        };
+                        let mut still_failing = BTreeSet::new();
+                        for (product_id, result) in hub.refresh_products(targets).await {
+                            if let Err(error) = result {
+                                tracing::warn!(
+                                    %product_id,
+                                    error = %error.message(),
+                                    retry_in_ms = retry_backoff.as_millis() as u64,
+                                    "retry refreshing navigator projection failed"
+                                );
+                                still_failing.insert(product_id);
                             }
                         }
                         pending_retries = still_failing;
@@ -320,6 +314,19 @@ impl NavigatorHub {
                 }
             }
         })
+    }
+
+    /// Refresh each product once, concurrently so one slow load does not hold
+    /// up the rest of the batch.
+    async fn refresh_products(
+        &self,
+        targets: Vec<(String, Arc<ProductState>)>,
+    ) -> Vec<(String, Result<(), Box<Status>>)> {
+        futures::future::join_all(targets.into_iter().map(|(product_id, state)| async move {
+            let result = self.refresh_locked(&product_id, &state).await;
+            (product_id, result)
+        }))
+        .await
     }
 
     fn next_epoch_id(&self) -> String {
@@ -506,19 +513,6 @@ impl Boards {
             .as_ref()
             .ok_or_else(|| Status::failed_precondition("board runtime is not configured").into())
     }
-
-    fn authorize(&self, request: &mut Request<impl Validate>) -> Result<CallerIdentity, Box<Status>> {
-        let caller = self.auth.authorize(request, false, false)?;
-        caller.require_operator()?;
-        request
-            .get_ref()
-            .validate()
-            .map_err(|error| Status::invalid_argument(error.to_string()))?;
-        if matches!(caller, CallerIdentity::RemotePairedDevice(_)) {
-            self.auth.network_watch()?;
-        }
-        Ok(caller)
-    }
 }
 
 #[tonic::async_trait]
@@ -529,13 +523,8 @@ impl board_service_server::BoardService for Boards {
         &self,
         mut request: Request<WatchNavigatorRequest>,
     ) -> Result<Response<Self::WatchNavigatorStream>, Status> {
-        let caller = self.authorize(&mut request).map_err(|error| *error)?;
-        let mut network = if matches!(caller, CallerIdentity::RemotePairedDevice(_)) {
-            Some(self.auth.network_watch().map_err(|error| *error)?)
-        } else {
-            None
-        };
-        let generation = network.as_ref().map(|rx| rx.borrow().1);
+        let caller = self.auth.authorize_operator(&mut request).map_err(|error| *error)?;
+        let mut gate = RemoteStreamGate::open(&self.auth, caller).map_err(|error| *error)?;
         let input = request.into_inner();
         let filter = SectionFilter::from_proto(&input.sections);
         let hub = Arc::clone(self.hub().map_err(|error| *error)?);
@@ -549,56 +538,20 @@ impl board_service_server::BoardService for Boards {
             cursor_state.observe_frame(frame);
         }
         let mut shutdown = self.shutdown.clone();
-        let catch_up_shutdown = shutdown.clone();
         let buffer_shutdown = shutdown.clone();
         let flags = self.auth.flags.clone();
-        let catch_up_stream = async_stream::try_stream! {
-            for frame in catch_up {
-                if *catch_up_shutdown.borrow() {
-                    break;
-                }
-                yield frame;
-                if *catch_up_shutdown.borrow() {
-                    break;
-                }
-            }
-        }
-        .boxed();
+        let catch_up_stream = gated_replay(catch_up, gate.clone(), shutdown.clone());
         let live_stream = async_stream::try_stream! {
             let _watcher_guard = watcher_guard;
             loop {
                 if *shutdown.borrow() {
                     break;
                 }
-                if let Some(rx) = &network {
-                    let current = *rx.borrow();
-                    if !current.0 || Some(current.1) != generation {
-                        Err(Status::unavailable("remote client API disabled"))?;
-                    }
-                }
-                if let CallerIdentity::RemotePairedDevice(device) = &caller
-                    && (*device.revocation_rx.borrow() || device.revocation_rx.has_changed().is_err())
-                {
-                    Err(Status::unauthenticated("device revoked"))?;
-                }
+                gate.check().map_err(|error| *error)?;
                 let event = tokio::select! {
                     biased;
                     _ = shutdown.changed() => WatchEvent::Shutdown,
-                    _ = async {
-                        match &mut network {
-                            Some(rx) => { let _ = rx.changed().await; }
-                            None => std::future::pending().await,
-                        }
-                    } => WatchEvent::Interrupt,
-                    _ = async {
-                        match &caller {
-                            CallerIdentity::RemotePairedDevice(device) => {
-                                let mut rx = device.revocation_rx.clone();
-                                let _ = rx.changed().await;
-                            }
-                            _ => std::future::pending().await,
-                        }
-                    } => WatchEvent::Interrupt,
+                    _ = gate.interrupted() => WatchEvent::Interrupt,
                     update = updates.recv() => WatchEvent::Update(update),
                 };
                 match event {
@@ -619,6 +572,7 @@ impl board_service_server::BoardService for Boards {
                                 .map_err(|error| *error)?;
                             for frame in frames {
                                 cursor_state.observe_frame(&frame);
+                                gate.check().map_err(|error| *error)?;
                                 yield frame;
                             }
                             continue;
@@ -634,6 +588,7 @@ impl board_service_server::BoardService for Boards {
                         let frames = snapshot_frames(&epoch_id, revision, &cards, reason, filter);
                         for frame in frames {
                             cursor_state.observe_frame(&frame);
+                            gate.check().map_err(|error| *error)?;
                             yield frame;
                         }
                     }
@@ -645,6 +600,7 @@ impl board_service_server::BoardService for Boards {
                             .map_err(|error| *error)?;
                         for frame in frames {
                             cursor_state.observe_frame(&frame);
+                            gate.check().map_err(|error| *error)?;
                             yield frame;
                         }
                     }
@@ -670,7 +626,7 @@ impl board_service_server::BoardService for Boards {
     }
 
     async fn get_work_item(&self, mut request: Request<GetWorkItemRequest>) -> Result<Response<WorkItem>, Status> {
-        let _caller = self.authorize(&mut request).map_err(|error| *error)?;
+        let _caller = self.auth.authorize_operator(&mut request).map_err(|error| *error)?;
         let work_item_id = request.into_inner().work_item_id;
         let item = self
             .hub()

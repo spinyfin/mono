@@ -33,12 +33,21 @@ struct WatchState {
     events: Vec<(String, bool)>,
 }
 
+/// Fault injection and observation for snapshot loads.
+#[derive(Default)]
+struct LoadProbe {
+    fail_next: AtomicBool,
+    /// Hold to stall snapshot loads.
+    hold: tokio::sync::Mutex<()>,
+    counts: Mutex<HashMap<String, usize>>,
+}
+
 struct TestBoardRuntime {
     boards: Mutex<HashMap<String, ProductBoard>>,
     items: Mutex<HashMap<String, WorkItem>>,
     changes: broadcast::Sender<BoardChange>,
     watches: Mutex<WatchState>,
-    fail_next_load: AtomicBool,
+    loading: LoadProbe,
 }
 
 impl TestBoardRuntime {
@@ -49,7 +58,7 @@ impl TestBoardRuntime {
             items: Mutex::new(HashMap::new()),
             changes,
             watches: Mutex::new(WatchState::default()),
-            fail_next_load: AtomicBool::new(false),
+            loading: LoadProbe::default(),
         })
     }
 
@@ -66,8 +75,18 @@ impl TestBoardRuntime {
         }
     }
 
+    fn load_count(&self, product_id: &str) -> usize {
+        self.loading
+            .counts
+            .lock()
+            .unwrap()
+            .get(product_id)
+            .copied()
+            .unwrap_or(0)
+    }
+
     fn fail_next_load(&self) {
-        self.fail_next_load.store(true, Ordering::SeqCst);
+        self.loading.fail_next.store(true, Ordering::SeqCst);
     }
 
     fn set_item(&self, item: WorkItem) {
@@ -82,7 +101,15 @@ impl TestBoardRuntime {
 #[async_trait::async_trait]
 impl BoardRuntime for TestBoardRuntime {
     async fn load_navigator_snapshot(&self, product_id: &str) -> Result<NavigatorProductSnapshot, Box<Status>> {
-        if self.fail_next_load.swap(false, Ordering::SeqCst) {
+        *self
+            .loading
+            .counts
+            .lock()
+            .unwrap()
+            .entry(product_id.to_owned())
+            .or_default() += 1;
+        let _hold = self.loading.hold.lock().await;
+        if self.loading.fail_next.swap(false, Ordering::SeqCst) {
             return Err(Status::unavailable("transient load failure").into());
         }
         let boards = self.boards.lock().unwrap();
@@ -807,6 +834,64 @@ async fn transient_refresh_failure_retries_and_delivers_delta() {
         panic!("expected recovered delta frame after retry");
     };
     assert_eq!(body.upserted_cards[0].title, "recovered");
+}
+
+#[tokio::test]
+async fn burst_of_board_changes_is_coalesced_into_one_reload_per_product() {
+    let mut fixture = Fixture::start(None).await;
+    let mut streams = Vec::new();
+    for product_id in ["prod-1", "prod-2"] {
+        fixture.runtime.set_board(
+            product_id,
+            1,
+            vec![card("card-1", NavigatorSection::Working, "1-a", "v1")],
+        );
+        let mut stream = fixture
+            .board
+            .watch_navigator(request(
+                WatchNavigatorRequest {
+                    product_id: product_id.into(),
+                    sections: vec![],
+                    resume_cursor: None,
+                },
+                None,
+            ))
+            .await
+            .unwrap()
+            .into_inner();
+        let _ = next_frame(&mut stream).await;
+        let _ = next_frame(&mut stream).await;
+        streams.push(stream);
+    }
+    let baseline = fixture.runtime.load_count("prod-1");
+
+    // Stall the listener inside its first reload, then queue a burst behind it.
+    let hold = fixture.runtime.loading.hold.lock().await;
+    let update = |product_id: &str, revision: u64| {
+        let title = format!("v{revision}");
+        fixture.runtime.set_board(
+            product_id,
+            revision,
+            vec![card("card-1", NavigatorSection::Working, "1-a", &title)],
+        );
+    };
+    update("prod-1", 2);
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while fixture.runtime.load_count("prod-1") == baseline {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("listener must start reloading");
+    for revision in 3..=52 {
+        update("prod-1", revision);
+    }
+    // Queued last: once it is delivered, the whole burst has been processed.
+    update("prod-2", 2);
+    drop(hold);
+
+    let _ = next_frame(&mut streams[1]).await;
+    assert_eq!(fixture.runtime.load_count("prod-1") - baseline, 2);
 }
 
 #[tokio::test]

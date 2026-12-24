@@ -9,7 +9,7 @@ use boss_engine_coordinator_chat::{
 };
 use boss_engine_coordinator_instances::{CoordinatorInstanceId, DEVICE_INSTANCE_PREFIX};
 use boss_protocol::{CoordinatorChatConnectionState, CoordinatorChatHistoryPage, CoordinatorChatTopicUpdate};
-use boss_protocol_client::{Validate, v1::*};
+use boss_protocol_client::v1::*;
 use boss_work_db::{CoordinatorHistoryCursor, MAIN_COORDINATOR_INSTANCE_ID};
 use futures::StreamExt;
 use futures::stream::BoxStream;
@@ -19,6 +19,7 @@ use tonic::{Request, Response, Status};
 use crate::auth_interceptor::{CallerIdentity, ClientAuthInterceptor, LocalPeerClass};
 use crate::coordinator_mapping::{self as map, prompt_chat_image};
 use crate::limits::ClientApiLimits;
+use crate::stream_gate::{RemoteStreamGate, gated_replay};
 
 /// One live or listed coordinator instance, as the gRPC layer projects it.
 #[derive(Debug, Clone)]
@@ -87,19 +88,6 @@ impl Coordinators {
             .ok_or_else(|| Status::failed_precondition("coordinator runtime is not configured").into())
     }
 
-    async fn authorize(&self, request: &mut Request<impl Validate>) -> Result<CallerIdentity, Box<Status>> {
-        let caller = self.auth.authorize(request, false, false)?;
-        caller.require_operator()?;
-        request
-            .get_ref()
-            .validate()
-            .map_err(|error| Status::invalid_argument(error.to_string()))?;
-        if matches!(caller, CallerIdentity::RemotePairedDevice(_)) {
-            self.auth.network_watch()?;
-        }
-        Ok(caller)
-    }
-
     async fn live_for(&self, caller: &CallerIdentity, instance_id: &str) -> Result<ChatService, Box<Status>> {
         let instance_id = self.authorized_instance(caller, instance_id)?;
         self.runtime()?.live_or_ensure(&instance_id).await
@@ -136,7 +124,7 @@ impl coordinator_service_server::CoordinatorService for Coordinators {
         &self,
         mut request: Request<ListInstancesRequest>,
     ) -> Result<Response<ListInstancesResponse>, Status> {
-        let caller = self.authorize(&mut request).await.map_err(|error| *error)?;
+        let caller = self.auth.authorize_operator(&mut request).map_err(|error| *error)?;
         let mut instances = self
             .runtime()
             .map_err(|error| *error)?
@@ -171,7 +159,7 @@ impl coordinator_service_server::CoordinatorService for Coordinators {
         &self,
         mut request: Request<EnsureInstanceRequest>,
     ) -> Result<Response<CoordinatorInstance>, Status> {
-        let caller = self.authorize(&mut request).await.map_err(|error| *error)?;
+        let caller = self.auth.authorize_operator(&mut request).map_err(|error| *error)?;
         let instance_id = self
             .authorized_instance(&caller, &request.into_inner().instance_id)
             .map_err(|error| *error)?;
@@ -190,13 +178,8 @@ impl coordinator_service_server::CoordinatorService for Coordinators {
         &self,
         mut request: Request<WatchConversationRequest>,
     ) -> Result<Response<Self::WatchConversationStream>, Status> {
-        let caller = self.authorize(&mut request).await.map_err(|error| *error)?;
-        let mut network = if matches!(caller, CallerIdentity::RemotePairedDevice(_)) {
-            Some(self.auth.network_watch().map_err(|error| *error)?)
-        } else {
-            None
-        };
-        let generation = network.as_ref().map(|rx| rx.borrow().1);
+        let caller = self.auth.authorize_operator(&mut request).map_err(|error| *error)?;
+        let mut gate = RemoteStreamGate::open(&self.auth, caller.clone()).map_err(|error| *error)?;
         let input = request.into_inner();
         let service = self
             .live_for(&caller, &input.instance_id)
@@ -213,20 +196,8 @@ impl coordinator_service_server::CoordinatorService for Coordinators {
         for frame in &catch_up {
             dedupe.observe_frame(frame);
         }
-        let catch_up_shutdown = shutdown.clone();
         let buffer_shutdown = shutdown.clone();
-        let catch_up_stream = async_stream::try_stream! {
-            for item in catch_up {
-                if *catch_up_shutdown.borrow() {
-                    break;
-                }
-                yield item;
-                if *catch_up_shutdown.borrow() {
-                    break;
-                }
-            }
-        }
-        .boxed();
+        let catch_up_stream = gated_replay(catch_up, gate.clone(), shutdown.clone());
         let live_stream = async_stream::try_stream! {
             loop {
                 if *shutdown.borrow() {
@@ -235,36 +206,12 @@ impl coordinator_service_server::CoordinatorService for Coordinators {
                 if matches!(*status.borrow(), ConnectionStatus::Stopped { .. }) {
                     Err(Status::unavailable("the coordinator chat service is no longer running"))?;
                 }
-                if let Some(rx) = &network {
-                    let current = *rx.borrow();
-                    if !current.0 || Some(current.1) != generation {
-                        Err(Status::unavailable("remote client API disabled"))?;
-                    }
-                }
-                if let CallerIdentity::RemotePairedDevice(device) = &caller
-                    && (*device.revocation_rx.borrow() || device.revocation_rx.has_changed().is_err())
-                {
-                    Err(Status::unauthenticated("device revoked"))?;
-                }
+                gate.check().map_err(|error| *error)?;
                 let event = tokio::select! {
                     biased;
                     _ = shutdown.changed() => WatchEvent::Shutdown,
                     result = status.changed() => WatchEvent::Status(result),
-                    _ = async {
-                        match &mut network {
-                            Some(rx) => { let _ = rx.changed().await; }
-                            None => std::future::pending().await,
-                        }
-                    } => WatchEvent::Interrupt,
-                    _ = async {
-                        match &caller {
-                            CallerIdentity::RemotePairedDevice(device) => {
-                                let mut rx = device.revocation_rx.clone();
-                                let _ = rx.changed().await;
-                            }
-                            _ => std::future::pending().await,
-                        }
-                    } => WatchEvent::Interrupt,
+                    _ = gate.interrupted() => WatchEvent::Interrupt,
                     push = pushes.recv() => WatchEvent::Push(push.map(Box::new)),
                 };
                 match event {
@@ -286,6 +233,7 @@ impl coordinator_service_server::CoordinatorService for Coordinators {
                         dedupe = LiveDedupe::default();
                         for frame in frames {
                             dedupe.observe_frame(&frame);
+                            gate.check().map_err(|error| *error)?;
                             yield frame;
                         }
                     }
@@ -317,7 +265,7 @@ impl coordinator_service_server::CoordinatorService for Coordinators {
         &self,
         mut request: Request<SendMessageRequest>,
     ) -> Result<Response<SendMessageResponse>, Status> {
-        let caller = self.authorize(&mut request).await.map_err(|error| *error)?;
+        let caller = self.auth.authorize_operator(&mut request).map_err(|error| *error)?;
         let input = request.into_inner();
         let service = self
             .live_for(&caller, &input.instance_id)
@@ -344,7 +292,7 @@ impl coordinator_service_server::CoordinatorService for Coordinators {
         &self,
         mut request: Request<UploadChatImageRequest>,
     ) -> Result<Response<ChatImage>, Status> {
-        let caller = self.authorize(&mut request).await.map_err(|error| *error)?;
+        let caller = self.auth.authorize_operator(&mut request).map_err(|error| *error)?;
         let input = request.into_inner();
         let service = self
             .live_for(&caller, &input.instance_id)
@@ -369,7 +317,7 @@ impl coordinator_service_server::CoordinatorService for Coordinators {
         &self,
         mut request: Request<GetChatImageRequest>,
     ) -> Result<Response<Self::GetChatImageStream>, Status> {
-        let caller = self.authorize(&mut request).await.map_err(|error| *error)?;
+        let caller = self.auth.authorize_operator(&mut request).map_err(|error| *error)?;
         let input = request.into_inner();
         if !is_safe_image_id(&input.image_id) {
             return Err(Status::invalid_argument("invalid image_id"));
@@ -416,7 +364,7 @@ impl coordinator_service_server::CoordinatorService for Coordinators {
         &self,
         mut request: Request<AnswerPermissionRequest>,
     ) -> Result<Response<Empty>, Status> {
-        let caller = self.authorize(&mut request).await.map_err(|error| *error)?;
+        let caller = self.auth.authorize_operator(&mut request).map_err(|error| *error)?;
         let input = request.into_inner();
         let service = self
             .require_live(&caller, &input.instance_id)
@@ -431,7 +379,7 @@ impl coordinator_service_server::CoordinatorService for Coordinators {
     }
 
     async fn cancel_turn(&self, mut request: Request<CancelTurnRequest>) -> Result<Response<Empty>, Status> {
-        let caller = self.authorize(&mut request).await.map_err(|error| *error)?;
+        let caller = self.auth.authorize_operator(&mut request).map_err(|error| *error)?;
         let input = request.into_inner();
         let service = self
             .require_live(&caller, &input.instance_id)
@@ -443,7 +391,7 @@ impl coordinator_service_server::CoordinatorService for Coordinators {
     }
 
     async fn stop_turn(&self, mut request: Request<StopTurnRequest>) -> Result<Response<StopTurnResponse>, Status> {
-        let caller = self.authorize(&mut request).await.map_err(|error| *error)?;
+        let caller = self.auth.authorize_operator(&mut request).map_err(|error| *error)?;
         let input = request.into_inner();
         let service = self
             .require_live(&caller, &input.instance_id)
@@ -465,7 +413,7 @@ impl coordinator_service_server::CoordinatorService for Coordinators {
         &self,
         mut request: Request<RecreateInstanceRequest>,
     ) -> Result<Response<CoordinatorInstance>, Status> {
-        let caller = self.authorize(&mut request).await.map_err(|error| *error)?;
+        let caller = self.auth.authorize_operator(&mut request).map_err(|error| *error)?;
         let input = request.into_inner();
         let instance_id = self
             .authorized_instance(&caller, &input.instance_id)
@@ -483,7 +431,7 @@ impl coordinator_service_server::CoordinatorService for Coordinators {
         &self,
         mut request: Request<ListHistoryRequest>,
     ) -> Result<Response<ListHistoryResponse>, Status> {
-        let caller = self.authorize(&mut request).await.map_err(|error| *error)?;
+        let caller = self.auth.authorize_operator(&mut request).map_err(|error| *error)?;
         let input = request.into_inner();
         let instance_ids = history_instance_ids(self, &caller, &input.instance_id).map_err(|error| *error)?;
         let product = input.product_id.clone();

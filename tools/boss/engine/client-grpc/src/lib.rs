@@ -7,6 +7,7 @@ pub mod coordinator_service;
 pub mod limits;
 mod pairing_invite;
 pub mod session_service;
+mod stream_gate;
 pub mod tailscale;
 mod transport;
 
