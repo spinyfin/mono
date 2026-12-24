@@ -409,6 +409,18 @@ final class DriverTrafficSplitTests: XCTestCase {
         try png.write(to: URL(fileURLWithPath: output).appendingPathComponent(outputFilename))
         return png
     }
+    @MainActor
+    func testQuotaCardExplanationLocalizesTheBudgetResetInstant() {
+        let raw = "Bedrock monthly dollar limit reached; resets 2027-01-01T08:00:00Z."
+        let row = DriverQuotaRow(
+            entry: DriverQuotaEntry(driver: "bedrock", observedAtEpochS: 0, outcome: .notTracked),
+            now: Date(timeIntervalSince1970: 1_798_100_000),
+            checking: false,
+            dispatch: DriverDispatchStatus(driver: "bedrock", state: .billingLimit, explanation: raw, untilEpochS: nil))
+        XCTAssertFalse(row.explanationProse.text.contains("2027-01-01T08:00:00Z"), row.explanationProse.text)
+        XCTAssertFalse(row.explanationProse.help.isEmpty)
+    }
+
     /// The shipped starting point: everything on the engine's default
     /// driver, nothing on Grok or Antigravity.
     func testEngineDefaultIsAllClaude() {

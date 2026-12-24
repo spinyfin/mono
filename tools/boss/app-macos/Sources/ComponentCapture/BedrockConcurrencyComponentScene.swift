@@ -187,6 +187,14 @@ enum BedrockConcurrencyComponentScene {
         model.driverEffectiveRouting = DriverEffectiveRouting.decode(
             from: payload(state: state, now: Int(Date().timeIntervalSince1970))
         )
+        // A held budget also reaches the Driver Quota card, as a dispatch status.
+        if let budget = model.driverEffectiveRouting.bedrockBudget, budget.held {
+            model.driverQuota.dispatch = [
+                DriverDispatchStatus(
+                    driver: DriverSlug.bedrock.rawValue, state: .billingLimit,
+                    explanation: budget.reason ?? "", untilEpochS: budget.resetsAtEpochS),
+            ]
+        }
         return Form {
             Section("Driver Traffic") {
                 if state == "levels" {
