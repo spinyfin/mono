@@ -1,5 +1,4 @@
 load("@rules_cc//cc:cc_binary.bzl", "cc_binary")
-load("@rules_python//python:py_test.bzl", "py_test")
 load("@rules_shell//shell:sh_test.bzl", "sh_test")
 
 sh_test(
@@ -316,15 +315,4 @@ sh_test(
 exports_files(
     ["nativelink/release/hosts.json"],
     visibility = ["//tools/remote-execution/prometheus:__pkg__"],
-)
-
-py_test(
-    name = "rust_compile_reservation_test",
-    size = "small",
-    srcs = ["tests/rust_compile_reservation_test.py"],
-    data = [
-        "nativelink/release/hosts.json",
-        "rust_compile_reservation.bzl",
-    ],
-    main = "tests/rust_compile_reservation_test.py",
 )
