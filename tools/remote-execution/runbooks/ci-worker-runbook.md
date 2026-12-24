@@ -2880,7 +2880,7 @@ Slots: start at the value for the host's class and raise only after a day of rea
 
   Confirm `<host>` has a unique `^[a-z]+$` short hostname, does not collide with `release/hosts.json` or any sibling Spot VM (`/etc/machine-id`, SSH host key, and Tailscale IPv4 must all differ when bringing up `balveda` alongside `horza`), and render `/home/bduff/nativelink/worker.json5` on the persistent OS disk using `E8`'s verified private `NL_SPOT_HUB_HOST`, `SLOTS=16`, `remote_cache_compression=True`, `DATA=/mnt/ephemeral/nativelink-linux-worker/v1.8`, and the conservative non-reflink `ext4` cap `CAP=257698037760` (`240 GiB`). Because `FilesystemStore` `<content_path>.exec` `0o555` copies are uncounted by `max_bytes` and allocate full blocks on non-reflink `ext4` (up to `2 * max_bytes`), the proposed `450 GiB` (`483183820800` B) CAS figure is **provisional** and is refused by default on `ext4` unless `ALLOW_PROVISIONAL_CAS_CAP=1` is explicitly passed after verifying `content.exec / content` headroom or CoW reflink sharing (F11, `mono#5371`). Keep `nativelink-worker.service` stopped and disabled here.
 
-  The rendered file must also carry `worker_tier=spot` and no `local_only`. That comes from the reviewed renderer (A15), never from a hand edit. A renderer without it still produces a file here, and J24 then refuses it.
+  The rendered file must also carry `worker_tier=spot` and no `local_only`. That comes from the reviewed renderer (A15), which the block selects with `tier='spot'`, never from a hand edit. Before writing anything, the block runs the routing attestation's own worker-config check (J24) on the rendered bytes. A wrong label, including `local_only`, exits non-zero without writing `worker.json5` or printing `SPOT_WORKER_CONFIG_OK`. A `~/mono-re` older than the Spot-aware renderer is refused this way: update it to current `main` and rerun.
 
   ```sh
   HOST='<host>' SLOTS='16' CAP='257698037760' DATA='/mnt/ephemeral/nativelink-linux-worker/v1.8' PEER_IDENTITY_JSON='' python3 - <<'PY'
@@ -2888,8 +2888,9 @@ Slots: start at the value for the host's class and raise only after a day of rea
   from pathlib import Path
   home = Path(os.environ.get('NL_TEST_HOME', str(Path.home())))
   source = Path(os.environ.get('NL_REPO_NATIVELINK', str(home / 'mono-re/tools/remote-execution/nativelink')))
-  sys.path.insert(0, str(source / 'release'))
+  sys.path[:0] = [str(source / 'release'), str(source)]
   import config
+  import spot_routing_attestation
   name = os.environ['HOST'].strip()
   static_host = os.environ.get('NL_TEST_HOSTNAME') or socket.gethostname().split('.', 1)[0]
   assert re.fullmatch(r'[a-z]+', name), f'Spot worker name {name!r} must match ^[a-z]+$'
@@ -2932,12 +2933,14 @@ Slots: start at the value for the host's class and raise only after a day of rea
       user='bduff',
       home=str(home),
       hub_host=hub_host,
+      tier='spot',
       remote_cache_compression=True,
       slots=slots,
       store_cap=cap,
       data=os.environ['DATA'],
   )
   rendered = config.render(host, source)['worker.json5']
+  spot_routing_attestation.validate_worker_config(rendered, name)
   (dest / 'worker.json5').write_bytes(rendered)
   (dest / 'bootstrap-host.json').write_text(json.dumps(host, indent=2) + '\n')
   (dest / 'spot-identity.json').write_text(json.dumps(my_identity, indent=2) + '\n')

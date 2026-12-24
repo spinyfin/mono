@@ -45,6 +45,21 @@ def _extract_installed_script(step: serve.Step, path: str) -> str:
     return match.group(1) + "\n"
 
 
+def _load_release_config() -> types.ModuleType:
+    release_dir = str(NATIVELINK_DIR / "release")
+    sys.path.insert(0, release_dir)
+    try:
+        import config
+    finally:
+        sys.path.remove(release_dir)
+    return config
+
+
+def _platform_properties(worker_json5: str, parse_json5) -> dict[str, str]:
+    properties = parse_json5(worker_json5)["workers"][0]["local"]["platform_properties"]
+    return {key: entry["values"][0] for key, entry in properties.items()}
+
+
 def _load_module_from_source(name: str, source: str, temp_dir: Path) -> types.ModuleType:
     script_path = temp_dir / f"{name}.py"
     script_path.write_text(source, encoding="utf-8")
@@ -792,6 +807,7 @@ print("horza-1")
 
         r1 = run_render(vm1, home1, mid1, ssh1, "100.90.0.11")
         self.assertEqual(r1.returncode, 0, r1.stderr)
+        self.assertIn(f"SPOT_WORKER_CONFIG_OK {vm1} rbe.dubh.org 16 257698037760", r1.stdout)
         worker_json5 = (home1 / "nativelink/worker.json5").read_text(encoding="utf-8")
         self.assertIn("max_inflight_tasks: 16,", worker_json5)
         self.assertIn('cpu_count: { values: ["16"] }', worker_json5)
@@ -843,7 +859,38 @@ print("horza-1")
         r2 = run_render(vm2, home2, mid2, ssh2, "100.90.0.12", peer_json=peer_file)
         self.assertEqual(r2.returncode, 0, r2.stderr)
 
-        # Admission gate MUST refuse (exit 78) the renderer's current general-pool config.
+        # The attestation, the J24 admission check and the hub's registration
+        # rules all accept what J21 rendered, and all refuse the static-tier
+        # rendering of the same host.
+        config = _load_release_config()
+        attestation = _load_module_from_source(
+            "spot_attestation",
+            (NATIVELINK_DIR / "spot_routing_attestation.py").read_text(encoding="utf-8"),
+            self.tmp,
+        )
+        admission = _load_module_from_source("admission_rules", admit_source, self.tmp)
+        hub_rules = config.spot_spillover((NATIVELINK_DIR / "hub.json5").read_text(encoding="utf-8"))
+        spot_properties = _platform_properties(worker_json5, attestation.parse_json5)
+        self.assertEqual(spot_properties["worker_tier"], "spot")
+        self.assertEqual(spot_properties["OSFamily"], "linux")
+        self.assertEqual(spot_properties["worker-host"], vm1)
+        self.assertNotIn("local_only", spot_properties)
+        attestation.validate_worker_config(worker_json5.encode(), vm1)
+        admission.check_worker(admission._parse_json5(worker_json5), vm1)
+        self.assertIsNone(config.spot_spillover_refusal(hub_rules, spot_properties))
+
+        host = json.loads((home1 / "nativelink/bootstrap-host.json").read_text(encoding="utf-8"))
+        self.assertEqual(host.pop("tier"), "spot")
+        static_json5 = config.render(host, NATIVELINK_DIR)["worker.json5"].decode()
+        with self.assertRaisesRegex(attestation.AttestationError, "worker_tier"):
+            attestation.validate_worker_config(static_json5.encode(), vm1)
+        with self.assertRaisesRegex(RuntimeError, "worker_tier"):
+            admission.check_worker(admission._parse_json5(static_json5), vm1)
+        self.assertIsNotNone(config.spot_spillover_refusal(
+            hub_rules, _platform_properties(static_json5, attestation.parse_json5)))
+
+        # The installed admission script MUST refuse (exit 78) that rendering.
+        (home1 / "nativelink/worker.json5").write_text(static_json5, encoding="utf-8")
         admit_script = home1 / "nativelink/check-spot-admission.py"
         admit_script.write_text(admit_source, encoding="utf-8")
         admit_script.chmod(0o755)
@@ -914,10 +961,7 @@ print("horza-1")
         admit_mod = _load_module_from_source("admission", admit_source, self.tmp)
         worker_path = home1 / "nativelink/worker.json5"
         att_path = home1 / "nativelink/test-only-routing.json"
-        # The renderer emits the static workers' labels; stand in for a Spot renderer.
-        spot_cfg = worker_json5.replace(
-            'worker_tier: { values: ["local"] }', 'worker_tier: { values: ["spot"] }'
-        ).replace('local_only: { values: ["1"] },', "")
+        spot_cfg = worker_json5
         worker_path.write_text(spot_cfg)
         (home1 / "nativelink/release-state.json").write_text(json.dumps({"nativelink_version": "nativelink fixture"}))
         with self.assertRaises(FileNotFoundError):
@@ -1067,6 +1111,70 @@ print("horza-1")
         admit_script.chmod(0o755)
         result = subprocess.run([sys.executable, str(dispatch_script), "--exec", "/worker"], env={**os.environ, **env}, capture_output=True, text=True)
         self.assertEqual(result.returncode, 78, result.stderr)
+
+    def test_spot_render_refuses_wrong_tier_labels_without_writing_a_config(self) -> None:
+        render_script = self.tmp / "render_spot.py"
+        render_script.write_text(
+            extract_python_heredocs(self._step_by_marker("SPOT_WORKER_CONFIG_OK"))[0], encoding="utf-8")
+        host = next(h.name for h in self.rb.hosts.values() if h.cls == "azure-spot")
+        machine_id = self.tmp / "machine-id"
+        machine_id.write_text("1" * 32 + "\n")
+        ssh_pub = self.tmp / "ssh.pub"
+        ssh_pub.write_text("ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIFirstVmKey vm\n")
+        # Each defect wraps the real renderer in a copy of the checkout J21 reads.
+        defects = (
+            # A checkout whose renderer ignores the tier renders a static worker.
+            ("worker_tier", """
+_render = render
+def render(host, source):
+    return _render({key: value for key, value in host.items() if key != "tier"}, source)
+"""),
+            ("local_only", """
+_render = render
+def render(host, source):
+    files = _render(host, source)
+    files["worker.json5"] = files["worker.json5"].replace(
+        b"cpu_count:", b'local_only: { values: ["1"] }, cpu_count:')
+    return files
+"""),
+        )
+        for label, defect in defects:
+            with self.subTest(label=label):
+                source = self.tmp / label / "nativelink"
+                shutil.copytree(NATIVELINK_DIR / "release", source / "release")
+                for name in ("spot_routing_attestation.py", "headcrash-worker/worker.json5"):
+                    (source / name).parent.mkdir(exist_ok=True)
+                    (source / name).write_bytes((NATIVELINK_DIR / name).read_bytes())
+                renderer = source / "release/config.py"
+                renderer.chmod(0o644)
+                renderer.write_bytes(renderer.read_bytes() + defect.encode())
+                home = self.tmp / label / "home"
+                (home / "nativelink").mkdir(parents=True)
+                (home / "nativelink/hub-endpoint.env").write_text("NL_SPOT_HUB_HOST=rbe.dubh.org\n")
+                result = subprocess.run(
+                    [sys.executable, "-B", str(render_script)],
+                    env={
+                        **os.environ,
+                        "HOST": host,
+                        "SLOTS": "16",
+                        "CAP": "257698037760",
+                        "DATA": "/mnt/ephemeral/nativelink-linux-worker/v1.8",
+                        "PEER_IDENTITY_JSON": "",
+                        "NL_TEST_HOME": str(home),
+                        "NL_REPO_NATIVELINK": str(source),
+                        "NL_TEST_HOSTNAME": host,
+                        "NL_TEST_MACHINE_ID": str(machine_id),
+                        "NL_TEST_SSH_PUB": str(ssh_pub),
+                        "NL_TEST_TAILSCALE_IP": "100.90.0.11",
+                    },
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                self.assertNotEqual(result.returncode, 0, result.stdout)
+                self.assertIn(label, result.stderr)
+                self.assertNotIn("SPOT_WORKER_CONFIG_OK", result.stdout)
+                self.assertFalse((home / "nativelink/worker.json5").exists())
 
     def test_interruptible_host_in_hosts_json_blocks_rollout_and_trips_failure_limit(self) -> None:
         release_dir = NATIVELINK_DIR / "release"

@@ -1169,6 +1169,56 @@ class ReleaseTests(LogReleaseMixin, unittest.TestCase):
                 controller.rollout(hosts, paths, transport, Mock(), "team", state)
             self.assertFalse(state.exists())
 
+    def test_static_hosts_render_the_template_tier_labels_with_or_without_a_tier(self):
+        template = (SOURCE / "headcrash-worker/worker.json5").read_text()
+        labels = [line for line in template.splitlines()
+                  if line.strip().startswith(("worker_tier:", "local_only:"))]
+        for host in self.fleet["hosts"]:
+            with self.subTest(host=host["name"]):
+                files = config.render(host, SOURCE)
+                self.assertEqual(config.render({**host, "tier": "local"}, SOURCE), files)
+                if host["platform"].startswith("linux"):
+                    lines = files["worker.json5"].decode().splitlines()
+                    self.assertEqual(
+                        [line for line in lines
+                         if line.strip().startswith(("worker_tier:", "local_only:"))], labels)
+
+    def test_spot_rendering_differs_from_static_only_in_the_tier_labels(self):
+        host = next(h for h in self.fleet["hosts"] if h["platform"].startswith("linux"))
+        static = config.render(host, SOURCE)
+        spot = config.render({**host, "tier": "spot"}, SOURCE)
+        self.assertEqual(spot["service"], static["service"])
+        static_lines = static["worker.json5"].decode().splitlines()
+        expected = [line.replace('["local"]', '["spot"]') if "worker_tier:" in line else line
+                    for line in static_lines if not line.strip().startswith("local_only:")]
+        self.assertEqual(spot["worker.json5"].decode().splitlines(), expected)
+
+    def test_render_refuses_unknown_tiers_and_spot_macs(self):
+        linux = next(h for h in self.fleet["hosts"] if h["platform"].startswith("linux"))
+        mac = next(h for h in self.fleet["hosts"] if h["platform"].startswith("darwin"))
+        for host in (linux, mac):
+            for tier in ("Spot", "", None):
+                with self.subTest(host=host["name"], tier=tier):
+                    with self.assertRaisesRegex(ValueError, "unknown worker tier"):
+                        config.render({**host, "tier": tier}, SOURCE)
+        with self.assertRaisesRegex(ValueError, "only a Linux worker"):
+            config.render({**mac, "tier": "spot"}, SOURCE)
+
+    def test_spot_render_fails_when_a_template_tier_line_is_missing_or_repeated(self):
+        template = (SOURCE / "headcrash-worker/worker.json5").read_text()
+        host = next(h for h in self.fleet["hosts"] if h["platform"].startswith("linux"))
+        source = self.root / "drifted"
+        (source / "headcrash-worker").mkdir(parents=True)
+        for label in ("worker_tier:", "local_only:"):
+            line = next(
+                line for line in template.splitlines(keepends=True) if line.strip().startswith(label))
+            for name, drifted in (("missing", template.replace(line, "")),
+                                  ("repeated", template.replace(line, line * 2))):
+                with self.subTest(label=label, drift=name):
+                    (source / "headcrash-worker/worker.json5").write_text(drifted)
+                    with self.assertRaisesRegex(ValueError, "once each"):
+                        config.render({**host, "tier": "spot"}, source)
+
     def test_hosts_declare_hub_host_and_compression_and_preflight_prints_config_diff(self):
         headcrash = next(h for h in self.fleet["hosts"] if h["name"] == "headcrash")
         empiricist = next(h for h in self.fleet["hosts"] if h["name"] == "empiricist")
