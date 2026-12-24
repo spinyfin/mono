@@ -33,13 +33,19 @@ class RunnerTests(unittest.TestCase):
                 output += lines.get(timeout=10)
             self.assertIsNone(child.poll(), "diagnostics must not end the stalled test")
             self.assertIn("start test=__main__.StalledFixture.test_waiting_for_input", output)
-            self.assertIn("test=__main__.StalledFixture.test_waiting_for_input", output)
-            self.assertIn("load_average=", output)
-            self.assertIn("case_elapsed_seconds=", output)
+            stacks_begin_lines = [
+                line for line in output.splitlines()
+                if "RELEASE_TEST_TIMING stacks_begin " in line
+            ]
+            self.assertEqual(len(stacks_begin_lines), 1, output)
+            stacks_begin = stacks_begin_lines[0]
+            self.assertIn(
+                "test=__main__.StalledFixture.test_waiting_for_input", stacks_begin)
+            self.assertIn("load_average=", stacks_begin)
+            self.assertIn("case_elapsed_seconds=", stacks_begin)
             self.assertIn("in test_waiting_for_input", output)
             self.assertIn("in background_wait", output)
             self.assertNotIn("finish test=", output)
-            self.assertEqual(output.count("RELEASE_TEST_TIMING stacks_begin"), 1)
             # Model the executor killing the child. There must already be a
             # complete diagnostic on the pipe, not in an exit-time buffer.
             child.kill()

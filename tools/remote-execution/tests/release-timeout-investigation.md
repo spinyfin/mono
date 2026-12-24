@@ -108,7 +108,12 @@ The bounded-load probe used **two child processes**, one CPU arithmetic loop
 and one disk writer repeatedly overwriting/fsyncing a 64KiB file with 5ms
 pauses. Each had a 40s lifetime; both were terminated and reaped when the suite
 finished. This respects the shared-machine limit instead of saturating all
-CPUs or growing files. The unchanged 216-case suite passed in **20.954s**
+CPUs or growing files. That is one CPU loop on a 12-CPU host plus one paced
+64KiB writer; it does not saturate CPU or disk. A separate slow-files probe
+injected a delay into `Path.open`, which shows artificial suite slowness rather
+than host contention. The per-case comparison under heavy CPU and disk load
+was not performed, so behaviour under real host contention remains unmeasured.
+The unchanged 216-case suite passed in **20.954s**
 (exit 0), versus **20.540s** in the paired normal run (+0.414s / +2.0%).
 Per-case medians for cases over 10ms increased 1.3%; four cases increased by
 over 100ms. There was no stuck case and no uniform multi-fold slowdown.
