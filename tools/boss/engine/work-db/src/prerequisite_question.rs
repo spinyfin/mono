@@ -885,7 +885,9 @@ pub(crate) fn queue_continuation_for_execution(
         return Ok(());
     }
     let kind = execution_kind_for_work_item(conn, &task.id)?;
-    if primary_pr_awaits_review(conn, &task.id)? {
+    // A design binds its PR before its plan is reviewed, so a returned plan
+    // still needs a run.
+    if primary_pr_awaits_review(conn, &task.id)? && !crate::project_plans::returned_plan_owes_a_run(conn, &task.id)? {
         return Ok(());
     }
     let Some(repo_remote_url) = resolve_repo_for_work_item(conn, &task.id)? else {

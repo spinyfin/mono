@@ -115,6 +115,44 @@ pub(crate) fn declined_block(question: &OperatorQuestionView, timestamp: &str, a
     lines
 }
 
+/// The brief addendum when the owner answers No to a project-plan card: the
+/// question, the answer, what the card said it means, and the review findings,
+/// so the next worker revises the plan instead of asking again.
+pub(crate) fn plan_returned_block(
+    question: &OperatorQuestionView,
+    findings: &[String],
+    review_summary: Option<&str>,
+    timestamp: &str,
+    actor: &str,
+) -> String {
+    let author = AnswerAuthor::from_actor(actor);
+    let mut lines = format!(
+        "\n\n---\n\n## {} on the project plan ({timestamp})\n\n- **Question asked:** {}\n- **Answer:** No\n",
+        author.recorded_heading(),
+        question.text,
+    );
+    if !author.is_human() {
+        lines.push_str(&format!("- **Answered by:** {} (`{actor}`)\n", author.display_actor()));
+    }
+    for (label, section) in [("Context of the question", "Context:"), ("What No means", "No:")] {
+        if let Some(text) = boss_protocol::explanation_section(&question.explanation, section) {
+            lines.push_str(&format!("- **{label}:** {text}\n"));
+        }
+    }
+    if !findings.is_empty() {
+        lines.push_str("\nEditorial review findings returned by owner decision:\n");
+        for finding in findings {
+            lines.push_str(&format!("- {finding}\n"));
+        }
+    } else if let Some(summary) = review_summary {
+        lines.push_str(&format!("\nReview notes written before the decision:\n{summary}\n"));
+    }
+    lines.push_str(
+        "\nThis decision is made; do not ask it again. Revise the implementation plan to match it and resubmit via `boss propose project-plan`.\n",
+    );
+    lines
+}
+
 /// The brief addendum for a multiple-choice answer: the chosen option,
 /// verbatim, plus any structured per-option addendum. Unlike
 /// [`authorization_block`] it grants nothing beyond the decision itself.
