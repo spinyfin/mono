@@ -77,15 +77,15 @@ pub fn editorial_review_guidance_with_merge_approval(
     scope_review: bool,
     merge_approval: bool,
 ) -> String {
-    let value_checks = match (value_review, merge_approval) {
-        (true, true) => EDITORIAL_REVIEW_VALUE_CHECKS,
-        (true, false) => EDITORIAL_REVIEW_LEGACY_VALUE_CHECKS,
-        (false, _) => "",
+    let value_checks = if value_review {
+        editorial_review_value_checks(merge_approval)
+    } else {
+        String::new()
     };
-    let scope_checks = match (scope_review, merge_approval) {
-        (true, true) => EDITORIAL_REVIEW_SCOPE_CHECKS,
-        (true, false) => EDITORIAL_REVIEW_LEGACY_SCOPE_CHECKS,
-        (false, _) => "",
+    let scope_checks = if scope_review {
+        editorial_review_scope_checks(merge_approval)
+    } else {
+        String::new()
     };
     let value_approve = if value_review {
         EDITORIAL_REVIEW_VALUE_APPROVE_CLAUSE
@@ -107,9 +107,15 @@ pub fn editorial_review_guidance_with_merge_approval(
     } else {
         ""
     };
+    let escalation_examples = if merge_approval {
+        "such as an ambiguous brief or unresolved non-size/scope blocker"
+    } else {
+        "such as plan size, scope decisions, or an ambiguous brief"
+    };
+    let verdicts_after_approve = editorial_review_verdicts_after_approve(escalation_examples);
     format!(
         "{EDITORIAL_REVIEW_SHAPE_CHECKS_BEFORE_VERDICTS}{doc_read_verdicts}{EDITORIAL_REVIEW_SHAPE_CHECKS_AFTER_VERDICTS}{value_checks}{scope_checks}\n\
-         {EDITORIAL_REVIEW_VERDICTS_BEFORE_APPROVE}{value_approve}{scope_approve}{merge_signoff_verdict}{EDITORIAL_REVIEW_VERDICTS_AFTER_APPROVE}"
+         {EDITORIAL_REVIEW_VERDICTS_BEFORE_APPROVE}{value_approve}{scope_approve}{merge_signoff_verdict}{verdicts_after_approve}"
     )
 }
 
@@ -132,59 +138,56 @@ Judge what mechanical validation cannot:
 
 "#;
 
-/// Value checks appended to the shape checks while both value review and
-/// merge-signoff disclosures are on.
-pub const EDITORIAL_REVIEW_VALUE_CHECKS: &str = r#"
+/// Shared value checks with mode-specific size approval instructions.
+fn editorial_review_value_checks(merge_approval: bool) -> String {
+    let size_verdict = if merge_approval {
+        r#"Use `--verdict merge-signoff --size-signoff` for size only when the plan passes every other check, so the owner's size signoff at Merge in Review is the only thing outstanding."#
+    } else {
+        r#"Escalate for size only when the plan passes every other check, so the owner's size approval is the only thing outstanding."#
+    };
+    let plan_size_check = if merge_approval {
+        r#"Do not use `--verdict approve`: when every other check passes, use `--verdict merge-signoff --size-signoff [--size-reason "<why footprint exceeds one capability>"]` (combining any `--scope-decision` flags when scope decisions are also listed) so the design advances directly to Review with its size disclosed for the owner's Merge decision."#
+    } else {
+        r#"Do not approve it: when every other check passes, use `--verdict escalate` with a yes/no question asking the owner to approve the plan at that size."#
+    };
+    format!(
+        r#"
 Then judge value, not just shape. A plan can be perfectly split and still be the wrong plan. Report a pass or a finding for each of the six named checks below, citing the check by its name (for example "Goal traceability: rows 4, 7 and 9 name no part of the goal"). Push back with `request-changes` on any plan that fails one; Plan size has its own verdict rule.
-Judge every other shape and value check before Plan size. If any of them fails, return `request-changes` with all findings, including a Plan size finding when it applies. Use `--verdict merge-signoff --size-signoff` for size only when the plan passes every other check, so the owner's size signoff at Merge in Review is the only thing outstanding.
+Judge every other shape and value check before Plan size. If any of them fails, return `request-changes` with all findings, including a Plan size finding when it applies. {size_verdict}
 A `deferred: true` entry is acceptable only for a real deferred decision that the project goal or design brief calls for. Polish or unrequested work is cut, and noted in the design doc if worth remembering, never kept as a deferred entry. The value checks, including Plan size, count and judge only in-scope entries; deferred entries are judged by the shape checks.
 - Goal traceability: each row must say which part of the project goal it delivers, quoting the project goal or design brief. If a row cannot name one, it is polish: the finding is to cut it, or to move it to deferred, future scope when it is a real deferred decision as defined above.
 - No polish of working surfaces: reject rows that refine a surface, metric or path the design's own evidence shows already works (for example a rate the design reports as already high), unless the goal explicitly asks for that refinement.
 - Value per row: a refactor-only row is justified only when a goal-serving row in the same plan needs it. Count the refactor-only rows and the goal-serving rows in your report, and reject a plan in which enabling refactors dominate.
-- Plan size: a plan of more than about 10 rows, or one whose total estimated diff is well beyond one capability, needs explicit owner approval before materialisation. Do not use `--verdict approve`: when every other check passes, use `--verdict merge-signoff --size-signoff [--size-reason "<why footprint exceeds one capability>"]` (combining any `--scope-decision` flags when scope decisions are also listed) so the design advances directly to Review with its size disclosed for the owner's Merge decision.
+- Plan size: a plan of more than about 10 rows, or one whose total estimated diff is well beyond one capability, needs explicit owner approval before materialisation. {plan_size_check}
 - Shipped value: per the repo's kill-switch rule, ordinary improvements default their flag ON. Push back on a plan whose rows all ship with their flag defaulting off, unless the design brief says to launch dark.
 - Goal metrics: the plan must measure success against the project goal, not against a proxy the design already scores well on. Reject success measures that were already met before the work.
-"#;
-
-/// Legacy value checks used when `project_plan_merge_approval` is off.
-pub const EDITORIAL_REVIEW_LEGACY_VALUE_CHECKS: &str = r#"
-Then judge value, not just shape. A plan can be perfectly split and still be the wrong plan. Report a pass or a finding for each of the six named checks below, citing the check by its name (for example "Goal traceability: rows 4, 7 and 9 name no part of the goal"). Push back with `request-changes` on any plan that fails one; Plan size has its own verdict rule.
-Judge every other shape and value check before Plan size. If any of them fails, return `request-changes` with all findings, including a Plan size finding when it applies. Escalate for size only when the plan passes every other check, so the owner's size approval is the only thing outstanding.
-A `deferred: true` entry is acceptable only for a real deferred decision that the project goal or design brief calls for. Polish or unrequested work is cut, and noted in the design doc if worth remembering, never kept as a deferred entry. The value checks, including Plan size, count and judge only in-scope entries; deferred entries are judged by the shape checks.
-- Goal traceability: each row must say which part of the project goal it delivers, quoting the project goal or design brief. If a row cannot name one, it is polish: the finding is to cut it, or to move it to deferred, future scope when it is a real deferred decision as defined above.
-- No polish of working surfaces: reject rows that refine a surface, metric or path the design's own evidence shows already works (for example a rate the design reports as already high), unless the goal explicitly asks for that refinement.
-- Value per row: a refactor-only row is justified only when a goal-serving row in the same plan needs it. Count the refactor-only rows and the goal-serving rows in your report, and reject a plan in which enabling refactors dominate.
-- Plan size: a plan of more than about 10 rows, or one whose total estimated diff is well beyond one capability, needs explicit owner approval before materialisation. Do not approve it: when every other check passes, use `--verdict escalate` with a yes/no question asking the owner to approve the plan at that size.
-- Shipped value: per the repo's kill-switch rule, ordinary improvements default their flag ON. Push back on a plan whose rows all ship with their flag defaulting off, unless the design brief says to launch dark.
-- Goal metrics: the plan must measure success against the project goal, not against a proxy the design already scores well on. Reject success measures that were already met before the work.
-"#;
+"#
+    )
+}
 
 /// Extra condition on `approve` while the value review is on.
 pub const EDITORIAL_REVIEW_VALUE_APPROVE_CLAUSE: &str =
     ", including all six value checks; the summary states the result of each value check by name";
 
-/// Scope-vs-ask checks appended while `project_plan_scope_review` and
-/// `project_plan_merge_approval` are on.
-pub const EDITORIAL_REVIEW_SCOPE_CHECKS: &str = r#"
+/// Shared scope checks with mode-specific owner decision instructions.
+fn editorial_review_scope_checks(merge_approval: bool) -> String {
+    let scope_decision_check = if merge_approval {
+        r#"- When every shape, value, and scope defect check passes and the `## Scope vs. the ask` section lists one or more scope decisions, record them for the owner's Review + Merge decision using `--verdict merge-signoff --scope-decision "<verbatim Decision S1: ...>"` (one `--scope-decision` per decision, or `--scope-decisions-file scratch/scope-decisions.txt`, one decision per line; add `--size-signoff` as well if Plan size also requires signoff). Never approve the plan on the owner's behalf with `--verdict approve`, and do not raise a separate `--verdict escalate` question for size/scope-only signoff. (If any `request-changes` finding also exists, return `request-changes` first so the design worker fixes all defects before advancing to Review.)"#
+    } else {
+        r#"- When the `## Scope vs. the ask` section lists one or more scope decisions, you must **raise them to the owner** as a card using `--verdict escalate` (`--question "<yes/no decision>" --explanation-file scratch/explanation.txt`), quoting each decision verbatim. Never approve the plan on the owner's behalf. (If `request-changes` findings also exist, return `request-changes` first so the design worker fixes them before escalating.)"#
+    };
+    format!(
+        r#"
 Also check `## Scope vs. the ask` against the project goal or design brief:
 - Push back with `request-changes` when:
   - the design doc lacks the `## Scope vs. the ask` section (placed first after the title);
   - the section's quoted ask ("What was asked") does not match the project goal or design brief;
   - the doc plainly narrows, widens or reframes the ask (for example, non-goals that exclude part of the stated goal) without listing it as a scope decision ("Decision S1: ...");
   - plan rows deliver work outside the stated scope.
-- When every shape, value, and scope defect check passes and the `## Scope vs. the ask` section lists one or more scope decisions, record them for the owner's Review + Merge decision using `--verdict merge-signoff --scope-decision "<verbatim Decision S1: ...>"` (one `--scope-decision` per decision, or `--scope-decisions-file scratch/scope-decisions.txt`, one decision per line; add `--size-signoff` as well if Plan size also requires signoff). Never approve the plan on the owner's behalf with `--verdict approve`, and do not raise a separate `--verdict escalate` question for size/scope-only signoff. (If any `request-changes` finding also exists, return `request-changes` first so the design worker fixes all defects before advancing to Review.)
-"#;
-
-/// Legacy scope checks used when `project_plan_merge_approval` is off.
-pub const EDITORIAL_REVIEW_LEGACY_SCOPE_CHECKS: &str = r#"
-Also check `## Scope vs. the ask` against the project goal or design brief:
-- Push back with `request-changes` when:
-  - the design doc lacks the `## Scope vs. the ask` section (placed first after the title);
-  - the section's quoted ask ("What was asked") does not match the project goal or design brief;
-  - the doc plainly narrows, widens or reframes the ask (for example, non-goals that exclude part of the stated goal) without listing it as a scope decision ("Decision S1: ...");
-  - plan rows deliver work outside the stated scope.
-- When the `## Scope vs. the ask` section lists one or more scope decisions, you must **raise them to the owner** as a card using `--verdict escalate` (`--question "<yes/no decision>" --explanation-file scratch/explanation.txt`), quoting each decision verbatim. Never approve the plan on the owner's behalf. (If `request-changes` findings also exist, return `request-changes` first so the design worker fixes them before escalating.)
-"#;
+{scope_decision_check}
+"#
+    )
+}
 
 /// Extra condition on `approve` while the scope review is on.
 pub const EDITORIAL_REVIEW_SCOPE_APPROVE_CLAUSE: &str = ", and confirms `## Scope vs. the ask` is present, matches the ask, has no unlisted scope changes or out-of-scope rows, and lists no scope decisions";
@@ -198,10 +201,14 @@ const EDITORIAL_REVIEW_VERDICTS_BEFORE_APPROVE: &str = r#"Review only: NEVER rew
 Choose one verdict and resolve via `boss gatekeeper resolve <event-id> --outcome project-plan-review`:
 - `--verdict approve --summary-file scratch/outcome.json` when the plan satisfies every editorial criterion"#;
 
-const EDITORIAL_REVIEW_VERDICTS_AFTER_APPROVE: &str = r#".
+fn editorial_review_verdicts_after_approve(escalation_examples: &str) -> String {
+    format!(
+        r#".
 - `--verdict request-changes --finding "<specific finding>" [--finding "..."] --summary-file scratch/outcome.json` (or `--findings-file scratch/findings.txt`, one finding per line) to return specific, actionable findings to the design worker so it revises and resubmits. When the review round cap is reached, returning findings automatically escalates to the owner as a decision.
-- `--verdict escalate --question "<yes/no decision>" --explanation-file scratch/explanation.txt [--finding "..."] --summary-file scratch/outcome.json` only when an owner judgment call (such as an ambiguous brief or unresolved non-size/scope blocker) is required before the plan can proceed.
-"#;
+- `--verdict escalate --question "<yes/no decision>" --explanation-file scratch/explanation.txt [--finding "..."] --summary-file scratch/outcome.json` only when an owner judgment call ({escalation_examples}) is required before the plan can proceed.
+"#
+    )
+}
 
 /// Create the current-plan projection. `proposal_id` intentionally has no FK:
 /// the apply pipeline runs before it inserts the corresponding

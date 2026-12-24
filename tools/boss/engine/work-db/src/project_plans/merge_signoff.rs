@@ -879,6 +879,9 @@ impl WorkDb {
         background_coordinator_enabled: bool,
     ) -> Result<DesignPlanMergePreflight> {
         let conn = self.connect()?;
+        if !background_coordinator_enabled || !project_plan_merge_approval_enabled(&conn)? {
+            return Ok(DesignPlanMergePreflight::NotRequired);
+        }
         let Some(stored) = load_project_plan_in_tx(&conn, work_item_id)? else {
             return Ok(DesignPlanMergePreflight::NotRequired);
         };
@@ -910,12 +913,6 @@ impl WorkDb {
                 "Answer the open plan review decision on this design before merging.".to_owned(),
             )),
             ProjectPlanReviewStatus::AwaitingMergeApproval => {
-                if !project_plan_merge_approval_enabled(&conn)? {
-                    return Ok(DesignPlanMergePreflight::Refused(
-                        "Merge plan signoff is turned off; answer the plan approval question on this design before merging."
-                            .to_owned(),
-                    ));
-                }
                 if !is_deliberate_human_caller {
                     return Ok(DesignPlanMergePreflight::Refused(
                         "This design plan has size or scope disclosures that require a deliberate human Merge decision in Review."
@@ -1085,7 +1082,8 @@ impl WorkDb {
     /// conflict continuation, or Trunk queue auto-resubmit) may submit a merge
     /// for `work_item_id` at `head_sha`.
     ///
-    /// Returns `false` whenever `work_item_id` is a design task whose stored
+    /// With either the coordinator or Merge approval disabled, returns `true`.
+    /// Otherwise returns `false` whenever `work_item_id` is a design task whose stored
     /// plan is unapproved or whose recorded human Merge approval does not match
     /// the exact `(proposal_id, pr_url, head_sha)`.
     pub fn design_plan_merge_signoff_allows_continuation(
@@ -1096,6 +1094,9 @@ impl WorkDb {
         background_coordinator_enabled: bool,
     ) -> Result<bool> {
         let conn = self.connect()?;
+        if !background_coordinator_enabled || !project_plan_merge_approval_enabled(&conn)? {
+            return Ok(true);
+        }
         let Some(stored) = load_project_plan_in_tx(&conn, work_item_id)? else {
             return Ok(true);
         };
@@ -1123,9 +1124,6 @@ impl WorkDb {
             }
             ProjectPlanReviewStatus::ChangesRequested | ProjectPlanReviewStatus::Escalated => Ok(false),
             ProjectPlanReviewStatus::AwaitingMergeApproval => {
-                if !project_plan_merge_approval_enabled(&conn)? {
-                    return Ok(false);
-                }
                 let Some(proposal_id) = current_proposal_id(&conn, work_item_id)? else {
                     return Ok(false);
                 };
