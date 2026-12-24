@@ -305,6 +305,7 @@ async fn start_server(
 #[test]
 fn measure_protobuf_payload_sizes() {
     // 1. Cold-start ConversationSnapshot across session sizes.
+    let mut max_conversation_snapshot_bytes = 0usize;
     for (label, turns, msg_bytes, tool_bytes) in [
         ("typical_20_turns", 20u64, 512usize, 1024usize),
         ("active_100_turns", 100u64, 768usize, 2048usize),
@@ -338,13 +339,13 @@ fn measure_protobuf_payload_sizes() {
                 reset_reason: ResetReason::Unspecified as i32,
             })),
         };
-        println!(
-            "CAL conversation_snapshot label={label} items={turns} encoded_bytes={}",
-            snap.encoded_len()
-        );
+        let encoded_bytes = snap.encoded_len();
+        max_conversation_snapshot_bytes = max_conversation_snapshot_bytes.max(encoded_bytes);
+        println!("CAL conversation_snapshot label={label} items={turns} encoded_bytes={encoded_bytes}");
     }
 
     // 2. Cold-start NavigatorSnapshot across active-product card counts.
+    let mut max_navigator_snapshot_bytes = 0usize;
     for (label, count) in [
         ("small_product_20_cards", 20u64),
         ("busy_product_100_cards", 100u64),
@@ -374,10 +375,9 @@ fn measure_protobuf_payload_sizes() {
                 reset_reason: ResetReason::Unspecified as i32,
             })),
         };
-        println!(
-            "CAL navigator_snapshot label={label} cards={count} encoded_bytes={}",
-            frame.encoded_len()
-        );
+        let encoded_bytes = frame.encoded_len();
+        max_navigator_snapshot_bytes = max_navigator_snapshot_bytes.max(encoded_bytes);
+        println!("CAL navigator_snapshot label={label} cards={count} encoded_bytes={encoded_bytes}");
     }
 
     // 3. Single NavigatorDelta carrying 1, 10, 64, and 256 affected cards.
@@ -456,6 +456,8 @@ fn measure_protobuf_payload_sizes() {
 
     // Assert calibrated M_frame keeps generous headroom over every peak.
     assert!(send_max_8_imgs.encoded_len() * 2 < MAX_FRAME_BYTES);
+    assert!(max_conversation_snapshot_bytes * 17 < MAX_FRAME_BYTES);
+    assert!(max_navigator_snapshot_bytes * 70 < MAX_FRAME_BYTES);
     assert!(single_max_img.encoded_len() < TONIC_DEFAULT_MAX_RECV_MESSAGE_SIZE);
     assert!(send_max_8_imgs.encoded_len() > TONIC_DEFAULT_MAX_RECV_MESSAGE_SIZE);
 }
@@ -635,6 +637,219 @@ async fn calibrated_limits_allow_large_uploads_and_shed_stalled_streams() {
     tokio::time::sleep(Duration::from_millis(20)).await;
     let collected: Vec<u32> = unbounded.map(|r| r.unwrap()).collect().await;
     assert_eq!(collected.len(), 20);
+
+    // Terminal errors arriving on a full buffer must not be replaced by ResourceExhausted.
+    flags.set(boss_feature_flags::CLIENT_API_LIMITS_FLAG, true).unwrap();
+    let mut with_terminal: Vec<Result<u32, Status>> = (0..2).map(Ok).collect();
+    with_terminal.push(Err(Status::unauthenticated("device revoked")));
+    let source = Box::pin(futures::stream::iter(with_terminal));
+    let mut bounded_terminal = buffered_stream(source, 2, flags.clone());
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    let mut terminal_code = None;
+    while let Some(item) = bounded_terminal.next().await {
+        if let Err(status) = item {
+            terminal_code = Some(status.code());
+            break;
+        }
+    }
+    assert_eq!(
+        terminal_code,
+        Some(Code::Unauthenticated),
+        "terminal errors on a full buffer must be preserved instead of replaced with ResourceExhausted"
+    );
+
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn live_toggle_client_api_limits_reloads_max_frame_size_without_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let runtime = BenchRuntime::new();
+    runtime.start_instance("main").await;
+    let (server, flags) = start_server(&dir, runtime, true).await;
+
+    let oversized_request = || {
+        with_epoch(UploadChatImageRequest {
+            instance_id: "main".into(),
+            client_upload_id: "live-toggle".into(),
+            image: Some(InlineChatImage {
+                data: make_minimal_png(4 * 1024 * 1024 + 1024),
+                mime_type: "image/png".into(),
+                filename: Some("big.png".into()),
+            }),
+        })
+    };
+
+    // 1. ON: >4 MiB clears tonic's decoder.
+    let mut client = CoordinatorServiceClient::new(connect_unix(&server.local_path).await);
+    if let Err(status) = client.upload_chat_image(oversized_request()).await {
+        assert_ne!(status.code(), Code::OutOfRange, "ON must allow >4 MiB: {status}");
+    }
+
+    // 2. Flip OFF on the running server: tonic reverts to 4 MiB decode default with no restart.
+    flags.set(boss_feature_flags::CLIENT_API_LIMITS_FLAG, false).unwrap();
+    let mut saw_out_of_range = false;
+    for _ in 0..40 {
+        let mut client = CoordinatorServiceClient::new(connect_unix(&server.local_path).await);
+        if let Err(status) = client.upload_chat_image(oversized_request()).await
+            && status.code() == Code::OutOfRange
+        {
+            saw_out_of_range = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(
+        saw_out_of_range,
+        "disabling client_api_limits must revert M_frame to tonic's 4 MiB default without restart"
+    );
+
+    // 3. Flip back ON on the running server: >4 MiB clears tonic's decoder again.
+    flags.set(boss_feature_flags::CLIENT_API_LIMITS_FLAG, true).unwrap();
+    let mut cleared_again = false;
+    for _ in 0..40 {
+        let mut client = CoordinatorServiceClient::new(connect_unix(&server.local_path).await);
+        match client.upload_chat_image(oversized_request()).await {
+            Ok(_) => {
+                cleared_again = true;
+                break;
+            }
+            Err(status) if status.code() != Code::OutOfRange && status.code() != Code::Unavailable => {
+                cleared_again = true;
+                break;
+            }
+            Err(_) => tokio::time::sleep(Duration::from_millis(25)).await,
+        }
+    }
+    assert!(
+        cleared_again,
+        "re-enabling client_api_limits must restore calibrated M_frame without restart"
+    );
+
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn live_cold_start_and_large_replay_succeed_with_limits_enabled() {
+    let dir = tempfile::tempdir().unwrap();
+    let runtime = BenchRuntime::new();
+    let (_svc, host) = runtime.start_instance("main").await;
+    let (server, _flags) = start_server(&dir, runtime, true).await;
+
+    let mut client = CoordinatorServiceClient::new(connect_unix(&server.local_path).await);
+
+    // Emit more than STREAM_BUFFER_CAPACITY (1,024) distinct tool calls through
+    // the real MockHost -> ChatService -> WatchConversation path.
+    let tool_count = STREAM_BUFFER_CAPACITY as u64 + 176;
+    let burst_start = Instant::now();
+    for i in 1..=tool_count {
+        host.emit_from_agent(json!({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "sessionId": "sess-bench",
+                "update": {
+                    "sessionUpdate": "tool_call",
+                    "toolCallId": format!("tc-large-{i}"),
+                    "title": format!("subagent step {i}"),
+                    "status": "completed"
+                }
+            }
+        }));
+    }
+    for i in 1..=100u64 {
+        host.emit_from_agent(json!({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "sessionId": "sess-bench",
+                "update": {
+                    "sessionUpdate": "agent_message_chunk",
+                    "content": { "type": "text", "text": format!("delta-{i} ") }
+                }
+            }
+        }));
+    }
+
+    // Wait for ChatService to ingest all emitted tool calls.
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let mut snap_stream = client
+                .watch_conversation(with_epoch(WatchConversationRequest {
+                    instance_id: "main".into(),
+                    resume_cursor: None,
+                }))
+                .await
+                .unwrap()
+                .into_inner();
+            let first = snap_stream.next().await.unwrap().unwrap();
+            if let Some(conversation_frame::Body::Snapshot(snap)) = first.body
+                && snap.items.len() as u64 >= tool_count
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("all tool calls ingested by ChatService");
+
+    // 1. Cold start snapshot with client_api_limits=true.
+    let mut stream = client
+        .watch_conversation(with_epoch(WatchConversationRequest {
+            instance_id: "main".into(),
+            resume_cursor: None,
+        }))
+        .await
+        .unwrap()
+        .into_inner();
+    let first_frame = stream.next().await.unwrap().unwrap();
+    let caught_up = stream.next().await.unwrap().unwrap();
+    let epoch = first_frame.cursor.as_ref().unwrap().epoch_id.clone();
+    assert!(matches!(first_frame.body, Some(conversation_frame::Body::Snapshot(_))));
+    assert!(matches!(caught_up.body, Some(conversation_frame::Body::CaughtUp(_))));
+    assert!(first_frame.encoded_len() * 10 < MAX_FRAME_BYTES);
+    println!(
+        "CAL live_limits_on_cold_start_large items={} encoded_bytes={} elapsed_ms={:.2}",
+        tool_count,
+        first_frame.encoded_len(),
+        burst_start.elapsed().as_secs_f64() * 1000.0
+    );
+
+    // 2. Reconnect catch-up replay of >B_stream frames with client_api_limits=true.
+    let replay_start = Instant::now();
+    let mut replay_stream = client
+        .watch_conversation(with_epoch(WatchConversationRequest {
+            instance_id: "main".into(),
+            resume_cursor: Some(Cursor {
+                epoch_id: epoch,
+                seq: 1,
+            }),
+        }))
+        .await
+        .unwrap()
+        .into_inner();
+    let mut replay_frames = 0usize;
+    let mut replay_bytes = 0usize;
+    let mut saw_caught_up = false;
+    while let Some(frame) = replay_stream.next().await {
+        let frame = frame.expect("large catch-up replay must not fail with ResourceExhausted");
+        replay_frames += 1;
+        replay_bytes += frame.encoded_len();
+        if matches!(frame.body, Some(conversation_frame::Body::CaughtUp(_))) {
+            saw_caught_up = true;
+            break;
+        }
+    }
+    assert!(saw_caught_up, "large catch-up replay must reach CaughtUp");
+    assert!(
+        replay_frames > STREAM_BUFFER_CAPACITY,
+        "regression must actually exceed B_stream ({STREAM_BUFFER_CAPACITY}), got {replay_frames}"
+    );
+    println!(
+        "CAL live_limits_on_large_replay frames={replay_frames} total_bytes={replay_bytes} elapsed_ms={:.2}",
+        replay_start.elapsed().as_secs_f64() * 1000.0
+    );
 
     server.shutdown().await;
 }

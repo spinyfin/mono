@@ -15,7 +15,7 @@ use boss_client_auth::{
     ClientApiConfig, ClientAuthStore, ClientListenerPlan, ClientTlsSource, TlsIdentitySpec,
     load_or_create_tls_identity, load_override_tls_identity,
 };
-use boss_feature_flags::{CLIENT_NETWORK_API_FLAG, FeatureFlagsStore};
+use boss_feature_flags::{CLIENT_API_LIMITS_FLAG, CLIENT_NETWORK_API_FLAG, FeatureFlagsStore};
 use boss_protocol_client::v1::coordinator_service_server::CoordinatorServiceServer;
 use boss_protocol_client::v1::session_service_server::SessionServiceServer;
 use coordinator_service::Coordinators;
@@ -191,49 +191,105 @@ impl ClientServer {
             store: auth,
             flags: flags.clone(),
         };
-        let active_limits = limits::ClientApiLimits::for_flags(&flags);
-        let sessions = Sessions::builder()
-            .auth(auth_interceptor.clone())
-            .status(status)
-            .status_watchers(status_watchers_tx)
-            .shutdown(shutdown_rx.clone())
-            .endpoint(endpoint_rx)
-            .maybe_coordinator(coordinator.clone())
-            .build();
-        let coordinators = Coordinators {
-            auth: auth_interceptor,
-            runtime: coordinator,
-            shutdown: shutdown_rx.clone(),
-        };
-        let mut session_service = SessionServiceServer::new(sessions);
-        let mut coordinator_service = CoordinatorServiceServer::new(coordinators);
-        let mut server = Server::builder();
-        if let Some(limits) = active_limits {
-            session_service = session_service
-                .max_decoding_message_size(limits.max_frame_bytes)
-                .max_encoding_message_size(limits.max_frame_bytes);
-            coordinator_service = coordinator_service
-                .max_decoding_message_size(limits.max_frame_bytes)
-                .max_encoding_message_size(limits.max_frame_bytes);
-            server = server
-                .http2_keepalive_interval(Some(limits.http2_keepalive_interval))
-                .http2_keepalive_timeout(Some(limits.http2_keepalive_timeout));
-        } else {
-            tracing::info!("client_api_limits disabled; using tonic transport defaults");
-        }
+        let mut limits_changes = flags.subscribe(CLIENT_API_LIMITS_FLAG);
+        let incoming = Arc::new(tokio::sync::Mutex::new(
+            stream::select(local_incoming, remote_incoming).boxed(),
+        ));
         let cleanup = path.clone();
         let task = tokio::spawn(async move {
-            let result = server
-                .add_service(session_service)
-                .add_service(coordinator_service)
-                .serve_with_incoming_shutdown(stream::select(local_incoming, remote_incoming), async move {
-                    if !*shutdown_rx.borrow() {
-                        let _ = shutdown_rx.changed().await;
+            loop {
+                if *shutdown_rx.borrow() {
+                    break;
+                }
+                if let Some(rx) = &mut limits_changes {
+                    let _ = rx.borrow_and_update();
+                }
+                let active_limits = limits::ClientApiLimits::for_flags(&flags);
+                let (gen_shutdown_tx, gen_shutdown_rx) = watch::channel(false);
+                let sessions = Sessions::builder()
+                    .auth(auth_interceptor.clone())
+                    .status(status.clone())
+                    .status_watchers(status_watchers_tx.clone())
+                    .shutdown(gen_shutdown_rx.clone())
+                    .endpoint(endpoint_rx.clone())
+                    .maybe_coordinator(coordinator.clone())
+                    .build();
+                let coordinators = Coordinators {
+                    auth: auth_interceptor.clone(),
+                    runtime: coordinator.clone(),
+                    shutdown: gen_shutdown_rx.clone(),
+                };
+                let mut session_service = SessionServiceServer::new(sessions);
+                let mut coordinator_service = CoordinatorServiceServer::new(coordinators);
+                let mut server = Server::builder();
+                if let Some(limits) = active_limits {
+                    session_service = session_service
+                        .max_decoding_message_size(limits.max_frame_bytes)
+                        .max_encoding_message_size(limits.max_frame_bytes);
+                    coordinator_service = coordinator_service
+                        .max_decoding_message_size(limits.max_frame_bytes)
+                        .max_encoding_message_size(limits.max_frame_bytes);
+                    server = server
+                        .http2_keepalive_interval(Some(limits.http2_keepalive_interval))
+                        .http2_keepalive_timeout(Some(limits.http2_keepalive_timeout));
+                } else {
+                    tracing::info!("client_api_limits disabled; using tonic transport defaults");
+                }
+                let gen_incoming = shared_incoming(incoming.clone(), gen_shutdown_rx.clone());
+                let mut stop_signal = gen_shutdown_rx.clone();
+                let mut server_fut = std::pin::pin!(
+                    server
+                        .add_service(session_service)
+                        .add_service(coordinator_service)
+                        .serve_with_incoming_shutdown(gen_incoming, async move {
+                            if !*stop_signal.borrow() {
+                                let _ = stop_signal.changed().await;
+                            }
+                        })
+                );
+                let mut reload = false;
+                loop {
+                    tokio::select! {
+                        biased;
+                        result = &mut server_fut => {
+                            if let Err(error) = result {
+                                tracing::error!(%error, "client gRPC router stopped");
+                            }
+                            break;
+                        }
+                        _ = async {
+                            if !*shutdown_rx.borrow() {
+                                let _ = shutdown_rx.changed().await;
+                            }
+                        }, if !*gen_shutdown_tx.borrow() => {
+                            gen_shutdown_tx.send_replace(true);
+                        }
+                        changed = async {
+                            match &mut limits_changes {
+                                Some(rx) => rx.changed().await,
+                                None => std::future::pending().await,
+                            }
+                        }, if !*gen_shutdown_tx.borrow() => {
+                            match changed {
+                                Err(_) => limits_changes = None,
+                                Ok(()) => {
+                                    let next_limits = limits::ClientApiLimits::for_flags(&flags);
+                                    if next_limits != active_limits {
+                                        tracing::info!(
+                                            enabled = next_limits.is_some(),
+                                            "client_api_limits changed; reloading client gRPC server"
+                                        );
+                                        reload = true;
+                                        gen_shutdown_tx.send_replace(true);
+                                    }
+                                }
+                            }
+                        }
                     }
-                })
-                .await;
-            if let Err(error) = result {
-                tracing::error!(%error, "client gRPC router stopped");
+                }
+                if !reload || *shutdown_rx.borrow() {
+                    break;
+                }
             }
             if let Err(error) = tokio::fs::remove_file(cleanup).await {
                 tracing::warn!(%error, "remove client gRPC socket");
@@ -247,6 +303,31 @@ impl ClientServer {
             task: Some(task),
         })
     }
+}
+
+fn shared_incoming(
+    incoming: Arc<tokio::sync::Mutex<futures::stream::BoxStream<'static, std::io::Result<transport::Connection>>>>,
+    mut stop: watch::Receiver<bool>,
+) -> futures::stream::BoxStream<'static, std::io::Result<transport::Connection>> {
+    Box::pin(async_stream::stream! {
+        loop {
+            if *stop.borrow() {
+                break;
+            }
+            let next = {
+                let mut guard = incoming.lock().await;
+                tokio::select! {
+                    biased;
+                    _ = stop.changed() => None,
+                    item = guard.next() => item,
+                }
+            };
+            match next {
+                Some(item) => yield item,
+                None => break,
+            }
+        }
+    })
 }
 
 pub(crate) async fn bind_remote(

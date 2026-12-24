@@ -489,9 +489,12 @@ impl ServerState {
         instance_id: &CoordinatorInstanceId,
         id_str: &str,
     ) -> anyhow::Result<()> {
-        self.clear_coordinator_chat_service_for_instance(id_str).await;
-        self.set_secondary_coordinator_pid(id_str, None);
+        // Run fallible DB lookup, tmux preflight, and kill before detaching
+        // the live ChatService so a failed stop (for example during idle reap)
+        // leaves the actor running and unfreezeable for retry on the next sweep.
         let Some(record) = self.work_db.coordinator_tmux_record_for_instance(id_str)? else {
+            self.clear_coordinator_chat_service_for_instance(id_str).await;
+            self.set_secondary_coordinator_pid(id_str, None);
             return Ok(());
         };
         let tmux = self
@@ -500,6 +503,8 @@ impl ServerState {
         tmux.kill_session_verified(&record.session_name, &record.spawn_token)
             .await
             .map_err(|err| anyhow::anyhow!("cannot kill coordinator instance {id_str} tmux session: {err}"))?;
+        self.clear_coordinator_chat_service_for_instance(id_str).await;
+        self.set_secondary_coordinator_pid(id_str, None);
         // Capture the outgoing instance's final turns before clearing its
         // metadata and registry slot, so usage written since the last refresh
         // is not lost.

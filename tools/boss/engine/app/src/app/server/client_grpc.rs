@@ -118,9 +118,11 @@ impl ServerState {
 
         let mut reaped = 0usize;
         for (instance_id, service) in live_secondary {
+            let observed_generation_id = service.generation_id().to_owned();
             let Ok(snapshot) = service.activity_snapshot().await else {
                 continue;
             };
+            let observed_marker = (snapshot.last_wire_seq, snapshot.last_intent_seq);
             let due = self
                 .coordinator
                 .secondary_idle_tracker
@@ -128,8 +130,9 @@ impl ServerState {
                 .expect("secondary_idle_tracker lock")
                 .observe(
                     &instance_id,
+                    &observed_generation_id,
                     snapshot.is_quiescent(),
-                    (snapshot.last_wire_seq, snapshot.last_intent_seq),
+                    observed_marker,
                     now,
                     limits.secondary_coordinator_idle_timeout,
                 );
@@ -160,6 +163,27 @@ impl ServerState {
                     .remove(&instance_id);
                 continue;
             };
+            let current_generation_id = current.generation_id().to_owned();
+            let Ok(current_snapshot) = current.activity_snapshot().await else {
+                continue;
+            };
+            let current_marker = (current_snapshot.last_wire_seq, current_snapshot.last_intent_seq);
+            if current_generation_id != observed_generation_id || current_marker != observed_marker {
+                let _ = self
+                    .coordinator
+                    .secondary_idle_tracker
+                    .lock()
+                    .expect("secondary_idle_tracker lock")
+                    .observe(
+                        &instance_id,
+                        &current_generation_id,
+                        current_snapshot.is_quiescent(),
+                        current_marker,
+                        now,
+                        limits.secondary_coordinator_idle_timeout,
+                    );
+                continue;
+            }
             match current.freeze_if_quiescent().await {
                 Ok(Ok(())) => match self.stop_coordinator_instance_locked(&parsed, &instance_id).await {
                     Ok(()) => {
@@ -266,5 +290,123 @@ async fn snapshot(state: &Arc<ServerState>) -> EngineStatus {
         dispatch_paused: report.dispatch_paused,
         products,
         engine_version: report.engine_version,
+    }
+}
+
+#[cfg(test)]
+mod secondary_idle_sweep_tests {
+    use super::*;
+    use crate::app::tests::test_server_state;
+    use boss_engine_coordinator_chat::{
+        ChatService, CredentialRedactor, GenerationStore, HostEndpoint, ServiceConfig, ServiceTuning,
+    };
+
+    async fn start_disconnected_service(dir: &Path, name: &str) -> ChatService {
+        let generation = GenerationStore::new(dir.join(name)).create().unwrap();
+        let socket_path = generation.dir().join("absent.sock");
+        ChatService::start(ServiceConfig {
+            endpoint: HostEndpoint {
+                socket_path,
+                peer_pid: std::process::id() as i32,
+            },
+            generation,
+            redactor: CredentialRedactor::none(),
+            tuning: ServiceTuning::default(),
+        })
+        .await
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn flag_off_clears_tracker_and_never_reaps() {
+        let (state, dir) = test_server_state();
+        let service = start_disconnected_service(dir.path(), "secondary").await;
+        let instance_id = "device:flag-off";
+        state.set_live_coordinator_chat_service_for_instance(instance_id, Some(service.clone()));
+
+        let now = Instant::now();
+        let timeout = boss_client_grpc::limits::ClientApiLimits::CALIBRATED.secondary_coordinator_idle_timeout;
+        state
+            .coordinator
+            .secondary_idle_tracker
+            .lock()
+            .expect("secondary_idle_tracker lock")
+            .observe(instance_id, service.generation_id(), true, (0, 0), now, timeout);
+        assert_eq!(
+            state
+                .coordinator
+                .secondary_idle_tracker
+                .lock()
+                .expect("secondary_idle_tracker lock")
+                .tracked_count(),
+            1
+        );
+
+        state
+            .feature_flags
+            .set(boss_feature_flags::CLIENT_API_LIMITS_FLAG, false)
+            .unwrap();
+        assert_eq!(state.sweep_secondary_coordinator_idle(now + timeout * 2).await, 0);
+        assert_eq!(
+            state
+                .coordinator
+                .secondary_idle_tracker
+                .lock()
+                .expect("secondary_idle_tracker lock")
+                .tracked_count(),
+            0
+        );
+        assert!(state.live_coordinator_chat_service_for_instance(instance_id).is_some());
+    }
+
+    #[tokio::test]
+    async fn main_is_never_tracked_or_reaped_and_non_quiescent_secondary_is_skipped() {
+        let (state, dir) = test_server_state();
+        let main_service = start_disconnected_service(dir.path(), "main").await;
+        state.set_live_coordinator_chat_service_for_instance(MAIN_COORDINATOR_INSTANCE_ID, Some(main_service));
+
+        let secondary_id = "device:disconnected";
+        let secondary_service = start_disconnected_service(dir.path(), "secondary").await;
+        state.set_live_coordinator_chat_service_for_instance(secondary_id, Some(secondary_service));
+
+        let now = Instant::now();
+        let timeout = boss_client_grpc::limits::ClientApiLimits::CALIBRATED.secondary_coordinator_idle_timeout;
+        assert_eq!(state.sweep_secondary_coordinator_idle(now).await, 0);
+        assert_eq!(state.sweep_secondary_coordinator_idle(now + timeout * 2).await, 0);
+        assert_eq!(
+            state
+                .coordinator
+                .secondary_idle_tracker
+                .lock()
+                .expect("secondary_idle_tracker lock")
+                .tracked_count(),
+            0
+        );
+        assert!(
+            state
+                .live_coordinator_chat_service_for_instance(MAIN_COORDINATOR_INSTANCE_ID)
+                .is_some()
+        );
+        assert!(state.live_coordinator_chat_service_for_instance(secondary_id).is_some());
+    }
+
+    #[tokio::test]
+    async fn stale_generation_in_tracker_does_not_reap_replacement_generation() {
+        let (state, dir) = test_server_state();
+        let secondary_id = "device:replaced";
+        let new_service = start_disconnected_service(dir.path(), "new-gen").await;
+        state.set_live_coordinator_chat_service_for_instance(secondary_id, Some(new_service.clone()));
+
+        let now = Instant::now();
+        let timeout = boss_client_grpc::limits::ClientApiLimits::CALIBRATED.secondary_coordinator_idle_timeout;
+        state
+            .coordinator
+            .secondary_idle_tracker
+            .lock()
+            .expect("secondary_idle_tracker lock")
+            .observe(secondary_id, "old-gen-id", true, (0, 0), now, timeout);
+
+        assert_eq!(state.sweep_secondary_coordinator_idle(now + timeout * 2).await, 0);
+        assert!(state.live_coordinator_chat_service_for_instance(secondary_id).is_some());
     }
 }
