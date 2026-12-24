@@ -54,7 +54,8 @@ pub fn apply_buildkite_cli_delegate_flag(path: &Path) {
     set_buildkite_cli_delegate_enabled(flags.peek_enabled(boss_feature_flags::SCOPED_HOME_BUILDKITE_CLI_FLAG));
 }
 
-fn buildkite_cli_delegate_enabled() -> bool {
+/// Current delegate switch value, also exposed for failure diagnostics.
+pub fn buildkite_cli_delegate_enabled() -> bool {
     BUILDKITE_CLI_DELEGATE_ENABLED.load(Ordering::Acquire)
 }
 
