@@ -2813,7 +2813,18 @@ Slots: start at the value for the host's class and raise only after a day of rea
 
   ```sh
   systemctl --user enable --now nativelink-worker.service
-  journalctl --user -u nativelink-worker -n 20 --no-pager | grep 'Worker registered with scheduler'
+  (
+    deadline=$((SECONDS + 60))
+    until invocation="$(systemctl --user show -p InvocationID --value nativelink-worker.service)" &&
+      [ -n "$invocation" ] &&
+      journalctl --user _SYSTEMD_INVOCATION_ID="$invocation" --no-pager | grep 'Worker registered with scheduler'; do
+      if [ "$SECONDS" -ge "$deadline" ]; then
+        echo 'nativelink-worker.service did not register with the scheduler within 60 seconds (lines from this start only)' >&2
+        exit 1
+      fi
+      sleep 2
+    done
+  )
   ```
 
 - [ ] Gate: run the per-worker sandbox gate {#j16 who=laptop hosts=beelink-ser,nuc11}
@@ -2968,7 +2979,16 @@ Slots: start at the value for the host's class and raise only after a day of rea
   journalctl --user -u nativelink-sandbox-sync.service -n 20 --no-pager
   test -x "$HOME/nativelink/action-sandbox.sh"
   systemctl --user enable --now nativelink-sandbox-sync.timer nativelink-sandbox-status.service
-  curl --fail --noproxy '*' "http://$ts_ip:9787/sandbox"
+  (
+    deadline=$((SECONDS + 15))
+    until curl --fail --silent --show-error --noproxy '*' --max-time 2 "http://$ts_ip:9787/sandbox"; do
+      if [ "$SECONDS" -ge "$deadline" ]; then
+        echo "J22: the sandbox status reporter did not answer http://$ts_ip:9787/sandbox within 15 seconds" >&2
+        exit 1
+      fi
+      sleep 1
+    done
+  )
   ```
 
 - [ ] Install the worker user unit, `32G`/`36G` memory cap, and fail-closed ephemeral launcher (keep disabled) (Azure Spot) {#j23 who=claude hosts=azure-spot}
@@ -3066,8 +3086,10 @@ Slots: start at the value for the host's class and raise only after a day of rea
   systemctl --user daemon-reload
   systemctl --user disable --now nativelink-worker.service 2>/dev/null || true
   "$HOME/nativelink/check-ephemeral-ready.py" && echo EPHEMERAL_PRECHECK_OK
-  test "$(systemctl --user is-enabled nativelink-worker.service 2>/dev/null || echo disabled)" = disabled
-  test "$(systemctl --user is-active nativelink-worker.service 2>/dev/null || echo inactive)" = inactive
+  test "$(systemctl --user show -p UnitFileState --value nativelink-worker.service)" = disabled &&
+    test "$(systemctl --user show -p ActiveState --value nativelink-worker.service)" = inactive ||
+    { echo 'J23: nativelink-worker.service must be installed, disabled and inactive:' >&2
+      systemctl --user show -p UnitFileState,ActiveState nativelink-worker.service >&2; false; }
   ```
 
 - [ ] Gate: verify test-only routing prerequisite before enabling the worker (Azure Spot) {#j24 who=laptop hosts=azure-spot}
@@ -3262,7 +3284,18 @@ Slots: start at the value for the host's class and raise only after a day of rea
   chmod 0755 "$HOME/nativelink/check-spot-admission.py"
   "$HOME/nativelink/check-spot-admission.py" || exit 1
   systemctl --user enable --now nativelink-worker.service
-  journalctl --user -u nativelink-worker -n 20 --no-pager | grep 'Worker registered with scheduler'
+  (
+    deadline=$((SECONDS + 60))
+    until invocation="$(systemctl --user show -p InvocationID --value nativelink-worker.service)" &&
+      [ -n "$invocation" ] &&
+      journalctl --user _SYSTEMD_INVOCATION_ID="$invocation" --no-pager | grep 'Worker registered with scheduler'; do
+      if [ "$SECONDS" -ge "$deadline" ]; then
+        echo 'nativelink-worker.service did not register with the scheduler within 60 seconds (lines from this start only)' >&2
+        exit 1
+      fi
+      sleep 2
+    done
+  )
   ```
 
   The worker is now connected and quarantined. It receives nothing until J26, and only the pinned probe until J27.
