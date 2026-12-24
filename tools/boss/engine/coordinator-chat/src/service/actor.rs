@@ -623,7 +623,14 @@ impl Actor {
         let (images, digest) = match stored {
             Ok(stored) => stored,
             Err(rejections) => {
+                // Only a vanished source may fall back to the receipt. Any
+                // other rejection means this retry carries a bad or changed
+                // payload, which the caller has to hear about.
+                let source_vanished = rejections.iter().all(|rejection| {
+                    rejection.reason == boss_protocol::CoordinatorChatAttachmentRejectionReason::FileAccess
+                });
                 if let Some(existing) = existing
+                    && source_vanished
                     && (strict || existing.generation_id == self.wiring.generation.id())
                 {
                     return Ok(existing);

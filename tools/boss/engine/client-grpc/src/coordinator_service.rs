@@ -632,7 +632,7 @@ async fn replay_frames(service: &ChatService, after_seq: u64) -> Result<Vec<Conv
         watermark = watermark.max(in_progress.updated_seq);
         frames.push(frame(
             &epoch,
-            in_progress.updated_seq,
+            watermark,
             conversation_frame::Body::InProgress(map::in_progress(&in_progress)),
         ));
     }

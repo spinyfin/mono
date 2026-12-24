@@ -304,6 +304,11 @@ async fn recreating_a_device_instance_keeps_metadata_and_changes_generation() {
         .unwrap()
         .expect("recreate must not clear instance metadata");
     assert_ne!(after.spawn_token, before.spawn_token);
+    assert_eq!(
+        after.pending_start_reason.as_deref(),
+        Some("recreate_operator_reset_without_handoff"),
+        "no handoff is requested for a device instance"
+    );
     let new_generation = f
         .state
         .live_coordinator_chat_service_for_instance(DEVICE)

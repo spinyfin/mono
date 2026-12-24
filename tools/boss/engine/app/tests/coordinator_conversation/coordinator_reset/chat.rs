@@ -1444,3 +1444,68 @@ async fn chat_idle_auto_upgrade_aborts_when_desired_backend_switches_to_terminal
 
     f.state.clear_coordinator_chat_service().await;
 }
+
+fn main_instance() -> boss_engine_runtime::coordinator_tmux::CoordinatorInstanceId {
+    boss_engine_runtime::coordinator_tmux::CoordinatorInstanceId::parse("main").unwrap()
+}
+
+#[tokio::test]
+async fn remote_recreate_of_main_is_refused_while_another_reset_runs() {
+    let f = chat_fixture(Duration::from_secs(5), Duration::from_secs(5), true).await;
+    f.state
+        .coordinator
+        .reset_in_flight
+        .store(true, std::sync::atomic::Ordering::Release);
+
+    let error = f
+        .state
+        .recreate_coordinator_instance(&main_instance(), f.generation.id())
+        .await
+        .unwrap_err();
+
+    assert!(error.to_string().contains("already in progress"), "{error:#}");
+    assert!(f.runner.position("new-session").is_none());
+}
+
+#[tokio::test]
+async fn remote_recreate_of_main_outlives_a_caller_that_goes_away() {
+    let f = chat_fixture(Duration::from_secs(5), Duration::from_secs(5), false).await;
+    let instance = main_instance();
+    tokio::select! {
+        result = f.state.recreate_coordinator_instance(&instance, f.generation.id()) => {
+            panic!("the replacement must still be waiting for the handoff: {:?}", result.map(drop));
+        }
+        // The handoff request reached the agent, so the replacement is under
+        // way. Returning from here drops the caller's future.
+        _ = f.host.wait_for_prompt_count(1) => {}
+    }
+
+    assert!(
+        f.state
+            .coordinator
+            .reset_in_flight
+            .load(std::sync::atomic::Ordering::Acquire),
+        "the replacement must keep running after its caller is dropped"
+    );
+}
+
+#[tokio::test]
+async fn with_the_handoff_switch_off_remote_recreate_of_main_asks_for_no_handoff() {
+    let f = chat_fixture(Duration::from_secs(5), Duration::from_secs(5), false).await;
+    f.state
+        .feature_flags
+        .set(boss_feature_flags::COORDINATOR_RECREATE_HANDOFF_FLAG, false)
+        .unwrap();
+
+    // Whether the new session comes up is the Ensure path's business.
+    let _ = f
+        .state
+        .recreate_coordinator_instance(&main_instance(), f.generation.id())
+        .await;
+
+    assert!(f.runner.position("if-shell").is_some(), "the old session is stopped");
+    assert!(
+        f.host.wait_for_prompt_count(0).await.is_empty(),
+        "no handoff request may be sent"
+    );
+}

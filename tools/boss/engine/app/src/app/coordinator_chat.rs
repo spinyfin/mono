@@ -32,7 +32,7 @@ const NOT_RUNNING: &str = "the chat backend is not running";
 /// Typed failures the gRPC adapter maps to FAILED_PRECONDITION or INVALID_ARGUMENT.
 /// Everything else becomes INTERNAL with the chain logged, not sent to the client.
 #[derive(Debug, thiserror::Error)]
-enum CoordinatorInstanceError {
+pub(super) enum CoordinatorInstanceError {
     #[error("expected_generation_id {expected:?} does not match live generation {current:?}")]
     StaleGeneration { expected: String, current: String },
     #[error("remote coordinator instances are disabled by feature flag `{flag}`")]
@@ -41,6 +41,12 @@ enum CoordinatorInstanceError {
     InvalidArgument(String),
     #[error("paired device is revoked or unknown")]
     DeviceRevoked,
+    #[error("a coordinator reset is already in progress")]
+    ResetInProgress,
+    #[error("the coordinator session changed during the replacement; refresh and retry")]
+    SessionChanged,
+    #[error("the coordinator session or its settings are busy; retry the request")]
+    ReplacementBusy,
 }
 
 enum CoordinatorInstanceLifecycle {
@@ -424,7 +430,9 @@ impl ServerState {
                     &spawn,
                     spawn_token,
                     CoordinatorRecreateReason::OperatorReset,
-                    false,
+                    // No handoff is requested on this path, and the audit
+                    // start reason has to say so.
+                    true,
                 )
                 .await
             }
@@ -513,8 +521,9 @@ impl ServerState {
 
     /// Compare-and-swap recreate: refuse a stale `expected_generation_id`.
     /// `main` goes through the confirmed handoff replacement so unsaved context
-    /// is written and the audit reason is an explicit operator reset. Device
-    /// instances use the same spawn-token recreate path with `OperatorReset`.
+    /// is written and the audit reason is an explicit operator reset; with
+    /// `coordinator_recreate_handoff` off it is stopped and ensured instead.
+    /// Device instances use the spawn-token recreate path without a handoff.
     pub(super) async fn recreate_coordinator_instance(
         self: &Arc<Self>,
         instance_id: &CoordinatorInstanceId,
@@ -550,16 +559,13 @@ impl ServerState {
             .into());
         }
         if instance_id.is_main() {
-            let spawn_token = self.work_db.coordinator_tmux_record()?.map(|record| record.spawn_token);
-            drop(guard);
-            return match spawn_token {
-                Some(spawn_token) => {
-                    self.replace_main_coordinator_for_operator_reset(&tmux, &spawn_token)
-                        .await
-                }
-                None => {
-                    let guard = lock.lock().await;
-                    self.run_coordinator_instance_lifecycle(
+            if !self
+                .feature_flags
+                .is_enabled(boss_feature_flags::COORDINATOR_RECREATE_HANDOFF_FLAG)
+            {
+                self.stop_coordinator_instance_locked(instance_id, &id_str).await?;
+                return self
+                    .run_coordinator_instance_lifecycle(
                         instance_id,
                         &id_str,
                         &tmux,
@@ -567,9 +573,23 @@ impl ServerState {
                         CoordinatorInstanceLifecycle::Ensure,
                         &guard,
                     )
-                    .await
-                }
+                    .await;
+            }
+            let Some(record) = self.work_db.coordinator_tmux_record()? else {
+                return self
+                    .run_coordinator_instance_lifecycle(
+                        instance_id,
+                        &id_str,
+                        &tmux,
+                        &paths,
+                        CoordinatorInstanceLifecycle::Ensure,
+                        &guard,
+                    )
+                    .await;
             };
+            // The replacement takes the instance lock itself.
+            drop(guard);
+            return self.spawn_main_operator_replacement(tmux, record.spawn_token).await;
         }
         let lifecycle = match self.work_db.coordinator_tmux_record_for_instance(&id_str)? {
             Some(record) => CoordinatorInstanceLifecycle::Recreate {
@@ -880,6 +900,11 @@ impl ServerState {
         ctx.service_tuning.codex_launch_mode_gate = boss_engine_coordinator_chat::CodexLaunchModeGate::new(move || {
             flags.is_enabled(boss_feature_flags::CODEX_CHILD_LAUNCH_MODE_FLAG)
         });
+        let flags = self.feature_flags.clone();
+        ctx.service_tuning.accepted_send_receipt_cap =
+            boss_engine_coordinator_chat::turns::RuntimeGate::new(move || {
+                flags.is_enabled(boss_feature_flags::COORDINATOR_ACCEPTED_SEND_CAP_FLAG)
+            });
         let flags = self.feature_flags.clone();
         ctx.service_tuning.strict_send_idempotency = boss_engine_coordinator_chat::turns::RuntimeGate::new(move || {
             flags.is_enabled(boss_feature_flags::COORDINATOR_SEND_IDEMPOTENCY_FLAG)
@@ -1471,12 +1496,15 @@ fn grpc_status(error: anyhow::Error) -> Box<boss_client_grpc::Status> {
             }
             CoordinatorInstanceError::StaleGeneration { .. }
             | CoordinatorInstanceError::RemoteInstancesDisabled { .. }
-            | CoordinatorInstanceError::DeviceRevoked => {
+            | CoordinatorInstanceError::DeviceRevoked
+            | CoordinatorInstanceError::ResetInProgress
+            | CoordinatorInstanceError::SessionChanged
+            | CoordinatorInstanceError::ReplacementBusy => {
                 boss_client_grpc::Status::failed_precondition(typed.to_string()).into()
             }
         };
     }
-    tracing::error!(%error, "coordinator instance operation failed");
+    tracing::error!(error = %format!("{error:#}"), "coordinator instance operation failed");
     boss_client_grpc::Status::internal("coordinator instance operation failed").into()
 }
 
@@ -2812,6 +2840,15 @@ mod grpc_status_tests {
             revoked.code(),
             boss_client_grpc::Status::failed_precondition("x").code()
         );
+
+        for precondition in [
+            CoordinatorInstanceError::ResetInProgress,
+            CoordinatorInstanceError::SessionChanged,
+            CoordinatorInstanceError::ReplacementBusy,
+        ] {
+            let status = grpc_status(precondition.into());
+            assert_eq!(status.code(), boss_client_grpc::Status::failed_precondition("x").code());
+        }
 
         let internal = grpc_status(anyhow::anyhow!("tmux socket vanished"));
         assert_eq!(internal.code(), boss_client_grpc::Status::internal("x").code());

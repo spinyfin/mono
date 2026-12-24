@@ -180,7 +180,7 @@ pub fn store_sources_with_digest(
             },
         }]);
     }
-    let digest = payload_digest_from_validated(text, &validated);
+    let digest = payload_digest_from_validated(text, sources, &validated);
     let mut stored = Vec::new();
     let mut written = Vec::new();
     for (index, (bytes, mut image, already_stored)) in validated.into_iter().enumerate() {
@@ -203,12 +203,23 @@ pub fn store_sources_with_digest(
     Ok((stored, digest))
 }
 
-fn payload_digest_from_validated(text: &str, validated: &[(Vec<u8>, PromptImageRef, bool)]) -> String {
+/// Digest of one send, compared against persisted receipts on retry, so the
+/// encoding is stable: an uploaded image contributes its id, then its bytes.
+/// `validated` holds one entry per source, in order.
+fn payload_digest_from_validated(
+    text: &str,
+    sources: &[ImageSource],
+    validated: &[(Vec<u8>, PromptImageRef, bool)],
+) -> String {
     let mut hasher = Sha256::new();
     hasher.update((text.len() as u64).to_le_bytes());
     hasher.update(text.as_bytes());
     hasher.update((validated.len() as u64).to_le_bytes());
-    for (bytes, _, _) in validated {
+    for (source, (bytes, _, _)) in sources.iter().zip(validated) {
+        if let ImageSource::Stored { image_id } = source {
+            hasher.update((image_id.len() as u64).to_le_bytes());
+            hasher.update(image_id.as_bytes());
+        }
         hasher.update((bytes.len() as u64).to_le_bytes());
         hasher.update(bytes);
     }

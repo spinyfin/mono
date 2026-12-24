@@ -375,3 +375,39 @@ fn longest_upload_identity_produces_a_readable_image_id() {
     assert!(is_safe_image_id(&id));
     assert_eq!(read_stored(&generation, &id).unwrap().0, bytes);
 }
+
+/// Persisted receipts hold this digest, so an identical retry has to reproduce
+/// it byte for byte after an engine update.
+#[test]
+fn uploaded_image_digest_covers_the_id_and_then_the_bytes() {
+    let dir = tempfile::tempdir().unwrap();
+    let generation = crate::retention::GenerationStore::new(dir.path().join("chat"))
+        .create()
+        .unwrap();
+    let bytes = png(1, 1);
+    let source = ImageSource::Bytes {
+        data: bytes.clone(),
+        mime_type: "image/png".into(),
+        filename: None,
+    };
+    let (stored, inline) = store_sources_with_digest(&generation, 1, std::slice::from_ref(&source), "hello").unwrap();
+    let image_id = stored[0].path.strip_prefix("images/").unwrap().to_owned();
+    let uploaded = ImageSource::Stored {
+        image_id: image_id.clone(),
+    };
+    let (_, digest) = store_sources_with_digest(&generation, 2, &[uploaded], "hello").unwrap();
+
+    let mut expected = Sha256::new();
+    expected.update(5u64.to_le_bytes());
+    expected.update(b"hello");
+    expected.update(1u64.to_le_bytes());
+    for field in [image_id.as_bytes(), bytes.as_slice()] {
+        expected.update((field.len() as u64).to_le_bytes());
+        expected.update(field);
+    }
+    assert_eq!(digest, format!("{:x}", expected.finalize()));
+    assert_ne!(digest, inline);
+
+    let (_, other_text) = store_sources_with_digest(&generation, 3, std::slice::from_ref(&source), "hello!").unwrap();
+    assert_ne!(inline, other_text);
+}

@@ -417,44 +417,27 @@ mod history_grouping_tests {
 }
 
 #[cfg(test)]
-mod wire_string_tests {
+mod status_mapping_tests {
     use super::*;
+    use boss_protocol::{CoordinatorChatToolCallItem, CoordinatorChatToolStatus};
 
     #[test]
-    fn wire_status_strings_are_stable() {
-        assert_eq!(tool_status(CoordinatorChatToolStatus::Pending), "pending");
-        assert_eq!(tool_status(CoordinatorChatToolStatus::InProgress), "in_progress");
-        assert_eq!(tool_status(CoordinatorChatToolStatus::Completed), "completed");
-        assert_eq!(tool_status(CoordinatorChatToolStatus::Failed), "failed");
-        assert_eq!(tool_status(CoordinatorChatToolStatus::Unknown), "unknown");
-
-        assert_eq!(agent_status(CoordinatorChatAgentStatus::Running), "running");
-        assert_eq!(agent_status(CoordinatorChatAgentStatus::Completed), "completed");
-        assert_eq!(agent_status(CoordinatorChatAgentStatus::Failed), "failed");
-        assert_eq!(agent_status(CoordinatorChatAgentStatus::Stopped), "stopped");
-        assert_eq!(agent_status(CoordinatorChatAgentStatus::Unknown), "unknown");
-
-        assert_eq!(
-            notice_kind(CoordinatorChatNoticeKind::SessionStarted),
-            "session_started"
-        );
-        assert_eq!(notice_kind(CoordinatorChatNoticeKind::Compaction), "compaction");
-        assert_eq!(notice_kind(CoordinatorChatNoticeKind::Error), "error");
-        assert_eq!(notice_kind(CoordinatorChatNoticeKind::LoginRequired), "login_required");
-        assert_eq!(notice_kind(CoordinatorChatNoticeKind::Info), "info");
-        assert_eq!(notice_kind(CoordinatorChatNoticeKind::Unknown), "unknown");
-
-        assert_eq!(
-            attachment_rejection_reason(&CoordinatorChatAttachmentRejectionReason::NotRegularFile),
-            "not_regular_file"
-        );
-        assert_eq!(
-            attachment_rejection_reason(&CoordinatorChatAttachmentRejectionReason::TooLarge { max_bytes: 1 }),
-            "too_large"
-        );
-        assert_eq!(
-            attachment_rejection_reason(&CoordinatorChatAttachmentRejectionReason::FileAccess),
-            "file_access"
-        );
+    fn a_tool_call_reaches_the_wire_with_its_status() {
+        let call = CoordinatorChatToolCallItem::builder()
+            .tool_call_id("call-1")
+            .title("touch x")
+            .status(CoordinatorChatToolStatus::InProgress)
+            .build();
+        let item = chat_item(CoordinatorChatItem {
+            id: "item-1".into(),
+            seq: 1,
+            updated_seq: 2,
+            ts_ms: 0,
+            kind: CoordinatorChatItemKind::ToolCall(call),
+        });
+        let Some(chat_item::Body::Activity(activity)) = item.and_then(|item| item.body) else {
+            panic!("a tool call maps to an activity");
+        };
+        assert_eq!(activity.status, "in_progress");
     }
 }

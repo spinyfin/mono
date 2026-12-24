@@ -12,7 +12,7 @@ use boss_engine_coordinator_chat_mock_host::{MockHost, session_established_recor
 use boss_feature_flags::FeatureFlagsStore;
 use boss_protocol::{
     CoordinatorChatHistoryPage, CoordinatorChatItem, CoordinatorChatItemKind, CoordinatorChatMessageItem,
-    CoordinatorChatMessageRole,
+    CoordinatorChatMessageRole, CoordinatorChatToolStatus,
 };
 use boss_protocol_client::v1::{
     coordinator_service_client::CoordinatorServiceClient, session_service_client::SessionServiceClient, *,
@@ -1383,7 +1383,7 @@ async fn remote_list_history_without_instance_id_excludes_other_devices() {
 }
 
 #[tokio::test]
-async fn replay_resume_after_the_first_frame_is_lossless() {
+async fn replay_resume_after_any_item_frame_is_lossless() {
     let mut fixture = Fixture::start().await;
     let host = fixture.runtime.host("main").await;
     host.set_auto_reply(false);
@@ -1422,9 +1422,12 @@ async fn replay_resume_after_the_first_frame_is_lossless() {
         "params": {
             "sessionId": "sess-1",
             "update": {
-                "sessionUpdate": "agent_message_chunk",
-                "messageId": "msg-1",
-                "content": {"type": "text", "text": "Working"}
+                "sessionUpdate": "tool_call",
+                "toolCallId": "call-2",
+                "title": "touch y",
+                "kind": "execute",
+                "status": "pending",
+                "rawInput": {"command": "touch y"}
             }
         }
     }));
@@ -1434,7 +1437,7 @@ async fn replay_resume_after_the_first_frame_is_lossless() {
         "params": {
             "sessionId": "sess-1",
             "update": {
-                "sessionUpdate": "tool_call",
+                "sessionUpdate": "tool_call_update",
                 "toolCallId": "call-1",
                 "title": "touch x",
                 "kind": "execute",
@@ -1445,69 +1448,77 @@ async fn replay_resume_after_the_first_frame_is_lossless() {
     }));
     let service = fixture.runtime.live("main").await.unwrap().unwrap();
     let generation = service.generation_id().to_owned();
+    // Wait for the tool call to complete: that moves its updated_seq past the
+    // call created after it, so item order and update order disagree.
     let expected = tokio::time::timeout(Duration::from_secs(5), async {
         loop {
-            let fetch = service.fetch(0).await.unwrap();
-            if fetch.items.len() >= 2 {
-                break fetch.items.into_iter().map(|item| item.id).collect::<Vec<_>>();
+            let items = service.fetch(0).await.unwrap().items;
+            let tool = items.iter().find(|item| {
+                matches!(&item.kind, CoordinatorChatItemKind::ToolCall(call)
+                    if call.status == CoordinatorChatToolStatus::Completed)
+            });
+            if let Some(tool) = tool
+                && items
+                    .iter()
+                    .any(|item| item.seq > tool.seq && item.updated_seq < tool.updated_seq)
+            {
+                break items.into_iter().map(|item| item.id).collect::<Vec<_>>();
             }
             tokio::task::yield_now().await;
         }
     })
     .await
-    .expect("conversation must contain replayable items");
-    let mut replay = fixture
-        .coordinator
-        .watch_conversation(request(
-            WatchConversationRequest {
-                instance_id: "main".into(),
-                resume_cursor: Some(Cursor {
-                    epoch_id: generation.clone(),
-                    seq: 1,
-                }),
-            },
-            None,
-        ))
-        .await
-        .unwrap()
-        .into_inner();
-    let first = next_frame(&mut replay).await;
-    let first_cursor = first.cursor.clone().expect("replay frames carry a cursor");
-    drop(replay);
-    let mut resumed = fixture
-        .coordinator
-        .watch_conversation(request(
-            WatchConversationRequest {
-                instance_id: "main".into(),
-                resume_cursor: Some(first_cursor),
-            },
-            None,
-        ))
-        .await
-        .unwrap()
-        .into_inner();
-    let mut seen = match first.body {
-        Some(conversation_frame::Body::Item(item)) => vec![item.id],
-        _ => Vec::new(),
+    .expect("the completed tool call must be updated after a later item");
+    let watch = |seq: u64| {
+        let mut coordinator = fixture.coordinator.clone();
+        let cursor = Cursor {
+            epoch_id: generation.clone(),
+            seq,
+        };
+        async move {
+            coordinator
+                .watch_conversation(request(
+                    WatchConversationRequest {
+                        instance_id: "main".into(),
+                        resume_cursor: Some(cursor),
+                    },
+                    None,
+                ))
+                .await
+                .unwrap()
+                .into_inner()
+        }
     };
+    let mut replay = watch(1).await;
+    let mut delivered = Vec::new();
     loop {
-        match next_frame(&mut resumed).await.body {
-            Some(conversation_frame::Body::Item(item)) => seen.push(item.id),
+        let frame = next_frame(&mut replay).await;
+        match frame.body {
+            Some(conversation_frame::Body::Item(item)) => {
+                delivered.push((item.id, frame.cursor.expect("replay frames carry a cursor").seq));
+            }
             Some(conversation_frame::Body::CaughtUp(_)) => break,
-            Some(
-                conversation_frame::Body::Snapshot(_)
-                | conversation_frame::Body::State(_)
-                | conversation_frame::Body::Delta(_)
-                | conversation_frame::Body::InProgress(_),
-            ) => {}
-            None => panic!("empty frame"),
+            _ => {}
         }
     }
-    for id in &expected {
-        assert!(
-            seen.contains(id),
-            "resuming from the first replay cursor must still deliver {id}, got {seen:?}"
-        );
+    drop(replay);
+    // Disconnect after each item frame in turn and resume from its cursor.
+    for cut in 1..=delivered.len() {
+        let mut resumed = watch(delivered[cut - 1].1).await;
+        let mut seen: Vec<_> = delivered[..cut].iter().map(|(id, _)| id.clone()).collect();
+        loop {
+            match next_frame(&mut resumed).await.body {
+                Some(conversation_frame::Body::Item(item)) => seen.push(item.id),
+                Some(conversation_frame::Body::CaughtUp(_)) => break,
+                _ => {}
+            }
+        }
+        for id in &expected {
+            assert!(
+                seen.contains(id),
+                "resuming after item frame {cut} must still deliver {id}, got {seen:?}"
+            );
+        }
     }
     fixture.server.shutdown().await;
 }
