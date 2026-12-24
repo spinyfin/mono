@@ -140,6 +140,7 @@ pub fn seed_thread(db: &boss_work_db::WorkDb) -> boss_protocol::CoordinatorThrea
             .id("thr_test")
             .primary_product_id(product.id)
             .title("Cache rollout")
+            .title_source("manual")
             .creation_trigger(boss_protocol::CoordinatorThreadCreationTrigger::Manual)
             .created_at(1)
             .updated_at(1)
