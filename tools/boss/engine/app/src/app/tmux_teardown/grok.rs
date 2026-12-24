@@ -400,7 +400,7 @@ impl ServerState {
                         None
                     };
                     self.remaining_at_escape_decision = Some(boss_engine_driver::grok::remaining_budget(self.deadline));
-                    return replacement;
+                    replacement
                 }
                 #[cfg(not(any(test, feature = "test-support")))]
                 None
