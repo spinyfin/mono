@@ -65,6 +65,9 @@ struct RunOnce {
     plan: PathBuf,
     #[arg(long, default_value_t = 7200)]
     deadline_seconds: u64,
+    /// Tighter bound on the build phase alone.
+    #[arg(long)]
+    build_deadline_seconds: Option<u64>,
     #[arg(long)]
     cube: PathBuf,
     #[arg(long)]
@@ -118,6 +121,7 @@ fn run_once(args: RunOnce) -> Result<()> {
         revision,
         plan,
         deadline_seconds,
+        build_deadline_seconds,
         cube,
         bazel,
         jj,
@@ -136,6 +140,10 @@ fn run_once(args: RunOnce) -> Result<()> {
     ensure!(
         deadline_seconds > 0 && deadline_seconds <= 7200,
         "deadline must be 1..7200 seconds"
+    );
+    ensure!(
+        build_deadline_seconds.is_none_or(|seconds| seconds > 0 && seconds <= 7200),
+        "build deadline must be 1..7200 seconds"
     );
     let plan = CapturePlan::decode(&fs::read(plan)?)?;
     let window = window_helper(capture_helper.zip(capture_team_id), &plan)?;
@@ -167,7 +175,10 @@ fn run_once(args: RunOnce) -> Result<()> {
             pool,
             supervisor,
             deadline_ms: now_ms() + deadline_seconds * 1000,
-            bounds: Bounds::default(),
+            bounds: Bounds {
+                build_ms: build_deadline_seconds.map(|seconds| seconds * 1000),
+                ..Bounds::default()
+            },
         };
         Ok(admission::fresh_record(new, root))
     })?;

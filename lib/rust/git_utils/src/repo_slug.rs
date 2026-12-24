@@ -82,6 +82,22 @@ pub fn parse_github_slug_result(remote_url: &str) -> anyhow::Result<String> {
     Ok(format!("{owner}/{repo}"))
 }
 
+/// Lower-cased `owner/repo` for a github.com remote URL or a bare slug.
+pub fn canonical_slug(value: &str) -> Option<String> {
+    if let Some(slug) = parse_github_slug(value) {
+        return Some(slug.to_ascii_lowercase());
+    }
+    let (owner, repo) = value.trim().trim_end_matches(".git").split_once('/')?;
+    let valid = |part: &str| {
+        !part.is_empty()
+            && part != "."
+            && part != ".."
+            && !part.starts_with('-')
+            && part.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+    };
+    (valid(owner) && valid(repo)).then(|| format!("{owner}/{repo}").to_ascii_lowercase())
+}
+
 /// Short name of a repo URL: the path basename minus a trailing `.git`.
 ///
 /// Strips protocol + host and takes the final path segment, handling
@@ -279,6 +295,20 @@ pub fn is_bare_repo_slug(value: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn canonical_slug_accepts_slugs_and_github_urls_only() {
+        for value in [
+            " Acme/Widgets.git ",
+            "git@github.com:acme/widgets.git",
+            "https://github.com/acme/widgets",
+        ] {
+            assert_eq!(super::canonical_slug(value).as_deref(), Some("acme/widgets"), "{value}");
+        }
+        for value in ["widgets", "../widgets", "a/b/c", "https://example.com/acme/widgets"] {
+            assert_eq!(super::canonical_slug(value), None, "{value}");
+        }
+    }
+
     use super::*;
 
     // ── short_name_for / parse_github_owner_repo (ex boss-github) ──────────

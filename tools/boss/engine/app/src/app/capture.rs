@@ -1,9 +1,11 @@
 //! Caller attribution and dispatch wiring for the focused capture subsystem.
 use super::*;
 use boss_engine_capture::CaptureCaller;
+pub(crate) use boss_engine_capture::CaptureReply;
+pub(crate) use boss_engine_capture::CaptureService;
 #[cfg(test)]
 pub(crate) use boss_engine_capture::fake::FakeCapture;
-pub(crate) use boss_engine_capture::{CaptureReply, CaptureRuntime, CaptureService};
+pub use boss_engine_capture::{CaptureRuntime, CaptureSubmitSpec, CaptureTransportError};
 use boss_metrics::Registry;
 use boss_protocol::{CaptureRefusal, CaptureRefusalCode};
 

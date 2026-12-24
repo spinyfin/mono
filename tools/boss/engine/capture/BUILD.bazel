@@ -4,9 +4,9 @@ load("@rules_rust//rust:defs.bzl", "rust_library", "rust_test")
 exports_files(["Cargo.toml"])
 
 _DEPS = [
+    "//lib/rust/git_utils",
     "//tools/boss/command-runner",
     "//tools/boss/engine/conflict-diagnosis",
-    "//tools/boss/github",
     "//tools/boss/protocol",
     "//tools/boss/capture-client:capture_client",
     "//tools/capture-service/protocol",

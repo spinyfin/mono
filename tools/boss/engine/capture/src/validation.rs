@@ -2,7 +2,6 @@ use crate::{invalid, refusal};
 use boss_protocol::{CaptureRefusal, CaptureRefusalCode, CaptureSourceKind};
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::BTreeSet,
     path::{Component, Path, PathBuf},
     time::{SystemTime, UNIX_EPOCH},
 };
@@ -77,20 +76,7 @@ pub(crate) struct RequestIdentity {
     pub output_dir: PathBuf,
 }
 
-pub fn canonical_slug(value: &str) -> Option<String> {
-    boss_github::pr_url::parse_product_slug(value).or_else(|| {
-        let value = value.trim().trim_end_matches(".git");
-        let (owner, repo) = value.split_once('/')?;
-        let valid = |s: &str| {
-            !s.is_empty()
-                && s != "."
-                && s != ".."
-                && !s.starts_with('-')
-                && s.bytes().all(|c| c.is_ascii_alphanumeric() || b"._-".contains(&c))
-        };
-        (valid(owner) && valid(repo)).then(|| value.to_ascii_lowercase())
-    })
-}
+pub use git_utils::repo_slug::canonical_slug;
 
 pub(crate) fn uuid(id: &str) -> Result<String, CaptureRefusal> {
     capture_client::request_uuid(id).map_err(|_| invalid("request_id must be a UUID"))
@@ -101,29 +87,8 @@ pub(crate) fn effective_plan(json: &str, selected: &[String]) -> Result<Vec<u8>,
         tracing::debug!(error = %e, "invalid capture plan");
         invalid("invalid capture plan")
     })?;
-    if !selected.is_empty() {
-        let names: BTreeSet<_> = selected.iter().collect();
-        if names.len() != selected.len()
-            || names
-                .iter()
-                .any(|name| !plan.states.iter().any(|state| &state.name == *name))
-        {
-            return Err(invalid("selected capture states must exist and be unique"));
-        }
-        let mut previous_selected = false;
-        plan.states = plan
-            .states
-            .into_iter()
-            .filter_map(|mut state| {
-                let keep = names.contains(&state.name);
-                // A skipped predecessor did not launch an app. Start this state's
-                // declared command rather than silently capturing an extra state.
-                state.reuse_previous_app &= previous_selected;
-                previous_selected = keep;
-                keep.then_some(state)
-            })
-            .collect();
-    }
+    plan.select_states(selected)
+        .map_err(|_| invalid("selected capture states must exist and be unique"))?;
     plan.validate().map_err(|_| invalid("invalid effective capture plan"))?;
     serde_json::to_vec(&plan).map_err(crate::internal)
 }

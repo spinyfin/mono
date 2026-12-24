@@ -161,6 +161,32 @@ impl CapturePlan {
         Ok(plan)
     }
 
+    /// Narrow the plan to the `selected` states, in plan order. An empty
+    /// selection keeps every state.
+    pub fn select_states(&mut self, selected: &[String]) -> Result<(), PlanError> {
+        if selected.is_empty() {
+            return Ok(());
+        }
+        let names: BTreeSet<&str> = selected.iter().map(String::as_str).collect();
+        require(
+            names.len() == selected.len()
+                && names
+                    .iter()
+                    .all(|name| self.states.iter().any(|state| state.name == *name)),
+            "selected capture states must exist and be unique",
+        )?;
+        let mut previous_selected = false;
+        self.states.retain_mut(|state| {
+            let keep = names.contains(state.name.as_str());
+            // A skipped predecessor did not launch an app. Start this state's
+            // declared command rather than silently capturing an extra state.
+            state.reuse_previous_app &= previous_selected;
+            previous_selected = keep;
+            keep
+        });
+        Ok(())
+    }
+
     pub fn validate(&self) -> Result<(), PlanError> {
         require(self.version == crate::PLAN_VERSION, "unsupported plan version")?;
         require(

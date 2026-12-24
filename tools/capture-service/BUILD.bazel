@@ -27,7 +27,10 @@ rust_library(
 
 exports_files(
     ["profiles/boss.json"],
-    visibility = ["//tools/capture-service/runner:__pkg__"],
+    visibility = [
+        "//tools/boss/cli:__pkg__",
+        "//tools/capture-service/runner:__pkg__",
+    ],
 )
 
 # Match the inherited Cargo workspace version without a second version source.

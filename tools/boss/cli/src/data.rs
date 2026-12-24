@@ -2449,6 +2449,7 @@ pub(crate) async fn resolve_ids_filter(
                         CliError::EngineUnavailable(_) => CliError::engine_unavailable(message),
                         CliError::Application(_) => unreachable!("handled above"),
                         CliError::Internal(_) => CliError::internal(anyhow::anyhow!(message)),
+                        CliError::Exit { code, .. } => CliError::Exit { code, message },
                     });
                 }
             },

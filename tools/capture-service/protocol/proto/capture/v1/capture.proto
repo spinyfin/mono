@@ -176,6 +176,8 @@ message Job {
   string cleanup_failure = 6;
   bool cleanup_verified = 7;
   ResultManifest manifest = 8;
+  // Set with original_failure: "preparing", "building" or "capturing".
+  string failed_phase = 9;
 }
 
 message ResultManifest {

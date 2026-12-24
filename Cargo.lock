@@ -477,6 +477,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "async-trait",
+ "base64 0.22.1",
  "bon",
  "boss-build-info",
  "boss-client",
@@ -491,6 +492,7 @@ dependencies = [
  "boss-jj-divergence",
  "boss-protocol",
  "boss-work-db-fixtures",
+ "capture-protocol",
  "clap",
  "comfy-table",
  "git-utils",
@@ -500,6 +502,7 @@ dependencies = [
  "serde_json",
  "tempfile",
  "tokio",
+ "uuid",
  "wiremock",
 ]
 
@@ -1168,11 +1171,11 @@ dependencies = [
  "bon",
  "boss-command-runner",
  "boss-conflict-diagnosis",
- "boss-github",
  "boss-protocol",
  "capture-client",
  "capture-protocol",
  "capture-service",
+ "git-utils",
  "rusqlite",
  "serde",
  "serde_json",

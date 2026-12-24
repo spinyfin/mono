@@ -96,6 +96,10 @@ pub(crate) use serde::Serialize;
 
 mod attach;
 mod buildkite_release;
+mod capture;
+mod capture_download;
+mod capture_local;
+mod capture_source;
 mod ci;
 mod context;
 mod pr;
@@ -255,6 +259,11 @@ pub(crate) enum CliError {
     Conflict(String),
     EngineUnavailable(String),
     Application(String),
+    /// A command with its own documented exit codes (`boss capture`).
+    Exit {
+        code: u8,
+        message: String,
+    },
     Internal(anyhow::Error),
 }
 
@@ -304,6 +313,7 @@ impl CliError {
             Self::EngineUnavailable(_) => ExitCode::from(5),
             Self::Application(_) => ExitCode::from(6),
             Self::Internal(_) => ExitCode::from(7),
+            Self::Exit { code, .. } => ExitCode::from(*code),
         }
     }
 }
@@ -316,7 +326,8 @@ impl std::fmt::Display for CliError {
             | Self::NotFound(message)
             | Self::Conflict(message)
             | Self::EngineUnavailable(message)
-            | Self::Application(message) => f.write_str(message),
+            | Self::Application(message)
+            | Self::Exit { message, .. } => f.write_str(message),
             Self::Internal(err) => write!(f, "{err:#}"),
         }
     }
@@ -389,6 +400,10 @@ pub(crate) async fn run_cli(cli: Cli) -> Result<(), CliError> {
         Commands::Attention { command } => {
             let ctx = RunContext::from_flags(&cli.global)?;
             run_attention_command(command, &ctx).await
+        }
+        Commands::Capture(args) => {
+            let ctx = RunContext::from_flags(&cli.global)?;
+            capture::run_capture_command(*args, &ctx).await
         }
         Commands::Attach(args) => {
             let ctx = RunContext::from_flags(&cli.global)?;

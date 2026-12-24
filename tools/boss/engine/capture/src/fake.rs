@@ -54,6 +54,20 @@ impl FakeCapture {
         })
     }
 
+    /// Add or replace one artifact of a stored job.
+    pub fn put_artifact(&self, request_id: &str, artifact: CaptureArtifact, bytes: Vec<u8>) {
+        self.artifacts
+            .lock()
+            .expect("fake capture")
+            .entry(request_id.to_owned())
+            .or_default()
+            .insert(artifact.name.clone(), bytes);
+        if let Some(job) = self.jobs.lock().expect("fake capture").get_mut(request_id) {
+            job.artifacts.retain(|item| item.name != artifact.name);
+            job.artifacts.push(artifact);
+        }
+    }
+
     pub fn fail_next(&self, kind: &str) {
         *self.next_submit.lock().expect("fake capture") = match kind {
             "remote_unavailable" => FakeSubmit::RemoteUnavailable,
