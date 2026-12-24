@@ -301,6 +301,11 @@ pub struct ChatActivitySnapshot {
     /// Monotonic intent-log sequence number last applied by the reducer.
     #[builder(default)]
     pub last_intent_seq: u64,
+    /// Sequence of the newest operator message. Engine control turns (handoff
+    /// requests, reset prompts) do not advance this, so an idle-reap sweep can
+    /// tell user activity apart from its own handoff turn.
+    #[builder(default)]
+    pub last_operator_seq: u64,
 }
 
 impl ChatActivitySnapshot {
@@ -818,8 +823,19 @@ impl ChatService {
     /// new prompt acceptance/dispatch so an imminent idle upgrade teardown
     /// cannot race an operator or engine send. Returns `Ok(Ok(()))` when frozen
     /// or `Ok(Err(snapshot))` when busy (leaving the actor running normally).
+    /// Refuses to freeze while any `WatchConversation` subscriber is attached,
+    /// including one that arrived between the caller's last watcher count and
+    /// this freeze.
     pub async fn freeze_if_quiescent(&self) -> Result<Result<(), ChatActivitySnapshot>, ChatError> {
-        self.ask(|reply| Command::FreezeIfQuiescent { reply }).await
+        if self.active_watchers() > 0 {
+            return Ok(Err(self.activity_snapshot().await?));
+        }
+        let result = self.ask(|reply| Command::FreezeIfQuiescent { reply }).await?;
+        if result.is_ok() && self.active_watchers() > 0 {
+            self.unfreeze().await;
+            return Ok(Err(self.activity_snapshot().await?));
+        }
+        Ok(result)
     }
 
     /// Reverses [`Self::freeze_if_quiescent`] if an upgrade aborts before

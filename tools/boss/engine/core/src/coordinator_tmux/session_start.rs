@@ -342,7 +342,7 @@ pub(super) fn prepare_session_start_brief_for_instance(
         codex_inline_handoff_write,
         threads_enabled,
     } = credential;
-    let state = work_db.coordinator_handoff_state();
+    let state = work_db.coordinator_handoff_state_preferring_instance(instance_id);
     match &state {
         HandoffState::Present(handoff) => {
             if let Err(error) =
@@ -706,6 +706,53 @@ mod tests {
         assert!(
             !disabled_prompt.contains("## Active coordinator threads"),
             "{disabled_prompt}"
+        );
+    }
+
+    #[test]
+    fn session_start_brief_prefers_an_instance_idle_reap_handoff() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = boss_work_db::test_support::open_with_cached_schema(std::path::PathBuf::from(":memory:")).unwrap();
+        db.set_coordinator_handoff("- main fact", "token-main", 1_756_800_000)
+            .unwrap();
+        db.record_coordinator_tmux_spawn_intent_with_driver_for_instance(
+            crate::work::CoordinatorSpawnTarget {
+                instance_id: "device:phone",
+                session_name: "boss-coordinator-phone",
+                spawn_token: "token-phone",
+            },
+            ("opus", None),
+            (crate::work::CoordinatorDriver::Claude, None),
+            CoordinatorBackend::Chat,
+            (Some("gen-phone"), None, Some("idle_reap")),
+        )
+        .unwrap();
+        db.set_coordinator_idle_reap_handoff("- secondary fact", "token-phone", "device:phone", 1_756_800_100)
+            .unwrap();
+        let prompt = prepare_session_start_brief_for_instance(
+            &db,
+            "device:phone",
+            dir.path(),
+            Some(&PreviousSession {
+                spawn_token: "token-phone".to_owned(),
+                spawned_at: Some(1_756_800_000),
+            }),
+            CoordinatorStartReason::IdleReap,
+            SessionStartGuidance {
+                views: &[],
+                error: None,
+            },
+            BriefCredential {
+                spawn_token: "token-new",
+                codex_inline_handoff_write: true,
+                threads_enabled: true,
+            },
+        );
+        assert!(prompt.contains("- secondary fact"), "{prompt}");
+        assert!(!prompt.contains("- main fact"), "{prompt}");
+        assert!(
+            prompt.contains("stopped after sitting idle with no attached watchers"),
+            "{prompt}"
         );
     }
 }

@@ -53,7 +53,13 @@ pub const DELIVERY_FAILED_PREFIX: &str = "coordinator did not receive the handof
 /// the engine (`boss handoff verify`) before acting. An id stops being pending
 /// as soon as `request_and_wait` returns, whatever the outcome, so a message
 /// that Claude Code releases after Boss gave up is refused.
-static PENDING_REQUESTS: std::sync::Mutex<Vec<(String, String)>> = std::sync::Mutex::new(Vec::new());
+struct PendingHandoffRequest {
+    id: String,
+    spawn_token: String,
+    idle_reap: bool,
+}
+
+static PENDING_REQUESTS: std::sync::Mutex<Vec<PendingHandoffRequest>> = std::sync::Mutex::new(Vec::new());
 
 /// Verify both the request purpose and the coordinator generation it targets.
 pub fn is_request_pending_for(request_id: &str, spawn_token: &str) -> bool {
@@ -61,7 +67,19 @@ pub fn is_request_pending_for(request_id: &str, spawn_token: &str) -> bool {
         && PENDING_REQUESTS.lock().is_ok_and(|pending| {
             pending
                 .iter()
-                .any(|(id, token)| id == request_id && token == spawn_token)
+                .any(|req| req.id == request_id && req.spawn_token == spawn_token)
+        })
+}
+
+/// True while this spawn has an in-flight idle-reap handoff request. The write
+/// handler uses this to skip sibling broadcasts and to store a secondary's
+/// body on its own metadata key instead of overwriting main.
+pub fn is_idle_reap_pending_for(spawn_token: &str) -> bool {
+    !spawn_token.is_empty()
+        && PENDING_REQUESTS.lock().is_ok_and(|pending| {
+            pending
+                .iter()
+                .any(|req| req.spawn_token == spawn_token && req.idle_reap)
         })
 }
 
@@ -69,12 +87,16 @@ pub fn is_request_pending_for(request_id: &str, spawn_token: &str) -> bool {
 struct PendingRequest(String);
 
 impl PendingRequest {
-    fn register(spawn_token: &str) -> Result<Self> {
+    fn register(spawn_token: &str, idle_reap: bool) -> Result<Self> {
         let id = boss_engine_utils::token::generate_secure_token()?;
         PENDING_REQUESTS
             .lock()
             .map_err(|_| anyhow!("handoff request id table poisoned"))?
-            .push((id.clone(), spawn_token.to_owned()));
+            .push(PendingHandoffRequest {
+                id: id.clone(),
+                spawn_token: spawn_token.to_owned(),
+                idle_reap,
+            });
         Ok(Self(id))
     }
 }
@@ -82,7 +104,7 @@ impl PendingRequest {
 impl Drop for PendingRequest {
     fn drop(&mut self) {
         if let Ok(mut pending) = PENDING_REQUESTS.lock() {
-            pending.retain(|(id, _)| id != &self.0);
+            pending.retain(|req| req.id != self.0);
         }
     }
 }
@@ -274,7 +296,7 @@ pub async fn request_and_wait(request: HandoffRequest<'_>) -> Result<HandoffWait
         });
     }
     let requested_at = boss_engine_utils::epoch_time::now_epoch_secs();
-    let previous_write = match work_db.coordinator_handoff_state() {
+    let previous_write = match wait_handoff_state(work_db, instance_id, idle_reap) {
         HandoffState::Present(h) => h.write_id,
         _ => String::new(),
     };
@@ -300,7 +322,7 @@ pub async fn request_and_wait(request: HandoffRequest<'_>) -> Result<HandoffWait
         CoordinatorBackend::Terminal => ("inbox_delivery", "inbox delivery"),
         CoordinatorBackend::Chat => ("chat_delivery", "chat delivery"),
     };
-    let pending = PendingRequest::register(expected_token)?;
+    let pending = PendingRequest::register(expected_token, idle_reap)?;
     let prompt = if idle_reap {
         idle_reap_handoff_request_prompt(
             &pending.0,
@@ -363,7 +385,14 @@ pub async fn request_and_wait(request: HandoffRequest<'_>) -> Result<HandoffWait
             let notified = written.notified();
             tokio::pin!(notified);
             notified.as_mut().enable();
-            if fresh_write(work_db, expected_token, requested_at, &previous_write) {
+            if fresh_write(
+                work_db,
+                expected_token,
+                requested_at,
+                &previous_write,
+                instance_id,
+                idle_reap,
+            ) {
                 break;
             }
             notified.await;
@@ -388,7 +417,7 @@ pub async fn request_and_wait(request: HandoffRequest<'_>) -> Result<HandoffWait
             }
         }
         () = &mut turn_ended => {
-            if fresh_write(work_db, expected_token, requested_at, &previous_write) {
+            if fresh_write(work_db, expected_token, requested_at, &previous_write, instance_id, idle_reap) {
                 GraceOutcome::Written
             } else {
                 GraceOutcome::TurnEndedWithoutWrite
@@ -397,7 +426,7 @@ pub async fn request_and_wait(request: HandoffRequest<'_>) -> Result<HandoffWait
         () = tokio::time::sleep_until(deadline) => {
             // A persisted write and the deadline can both be ready when this
             // task is polled. Selection order must not label that write stale.
-            if fresh_write(work_db, expected_token, requested_at, &previous_write) {
+            if fresh_write(work_db, expected_token, requested_at, &previous_write, instance_id, idle_reap) {
                 if require_fresh {
                     tokio::select! {
                         biased;
@@ -472,7 +501,22 @@ enum GraceOutcome {
     Expired,
 }
 
-fn fresh_write(work_db: &WorkDb, expected_token: &str, requested_at: i64, previous_write: &str) -> bool {
-    matches!(work_db.coordinator_handoff_state(), HandoffState::Present(h)
+fn wait_handoff_state(work_db: &WorkDb, instance_id: &str, idle_reap: bool) -> HandoffState {
+    if idle_reap {
+        work_db.coordinator_handoff_state_for_instance(instance_id)
+    } else {
+        work_db.coordinator_handoff_state()
+    }
+}
+
+fn fresh_write(
+    work_db: &WorkDb,
+    expected_token: &str,
+    requested_at: i64,
+    previous_write: &str,
+    instance_id: &str,
+    idle_reap: bool,
+) -> bool {
+    matches!(wait_handoff_state(work_db, instance_id, idle_reap), HandoffState::Present(h)
         if h.writer_spawn_token == expected_token && h.written_at >= requested_at && h.write_id != previous_write)
 }

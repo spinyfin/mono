@@ -650,6 +650,54 @@ async fn a_finished_reset_withdraws_the_request_id() {
     assert!(!super::reset_handoff::is_request_pending_for(&id, "token"));
 }
 
+#[tokio::test]
+async fn idle_reap_pending_tracks_the_spawn_token_until_wait_returns() {
+    struct Captures(std::sync::Mutex<Option<String>>);
+    #[async_trait::async_trait]
+    impl crate::coordinator_tmux::inbox::HandoffDelivery for Captures {
+        async fn deliver(&self, _: &Tmux, _: &CoordinatorTmuxRecord, prompt: &str) -> Result<()> {
+            *self.0.lock().unwrap() = Some(prompt.to_owned());
+            Ok(())
+        }
+    }
+    let (db, tmux, _server, _dir) = fixture(FakeTmux::new(vec![COORDINATOR_SESSION_NAME], Some("token"), "0"));
+    record(&db);
+    let delivery = Captures(Default::default());
+    let lock = tokio::sync::Mutex::new(());
+    let written = Notify::new();
+    {
+        let request = crate::coordinator_tmux::reset_handoff::request_and_wait(
+            HandoffRequest::builder()
+                .work_db(&db)
+                .tmux(&tmux)
+                .lifecycle_lock(&lock)
+                .written(&written)
+                .expected_token("token")
+                .force(false)
+                .timeout(Duration::from_secs(5))
+                .delivery(&delivery)
+                .idle_reap(true)
+                .build(),
+        );
+        tokio::pin!(request);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(200), &mut request)
+                .await
+                .is_err(),
+            "idle-reap wait must still be waiting after delivery"
+        );
+        assert!(
+            super::reset_handoff::is_idle_reap_pending_for("token"),
+            "idle-reap must be pending while the wait is in flight"
+        );
+        assert!(
+            !super::reset_handoff::is_idle_reap_pending_for("other-token"),
+            "a different spawn must not look like an idle-reap write"
+        );
+    }
+    assert!(!super::reset_handoff::is_idle_reap_pending_for("token"));
+}
+
 #[tokio::test(start_paused = true)]
 async fn a_lifecycle_lock_held_too_long_fails_the_reset_loudly_instead_of_stalling() {
     let (db, tmux, server, _dir) = fixture(FakeTmux::new(vec![COORDINATOR_SESSION_NAME], Some("token"), "0"));

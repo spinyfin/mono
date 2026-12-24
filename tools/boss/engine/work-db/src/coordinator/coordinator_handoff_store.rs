@@ -8,6 +8,14 @@ use crate::*;
 /// Metadata key holding the JSON-encoded [`CoordinatorHandoff`].
 pub const HANDOFF_METADATA_KEY: &str = "coordinator.handoff";
 
+/// Metadata key for the handoff body belonging to `instance_id`. For `main`
+/// this is [`HANDOFF_METADATA_KEY`]; for a secondary it is
+/// `coordinator.instance.<id>.handoff` so an idle-reap write cannot overwrite
+/// main's record.
+pub fn instance_handoff_metadata_key(instance_id: &str) -> String {
+    super::coordinator_tmux::instance_handoff_key(instance_id)
+}
+
 /// Result of a compare-and-swap handoff write.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum HandoffWriteOutcome {
@@ -24,7 +32,30 @@ impl WorkDb {
     /// [`HandoffState`] variant so callers cannot accidentally treat a
     /// read failure as "nothing stored".
     pub fn coordinator_handoff_state(&self) -> HandoffState {
-        match self.get_metadata(HANDOFF_METADATA_KEY) {
+        self.coordinator_handoff_state_at(HANDOFF_METADATA_KEY)
+    }
+
+    /// Handoff stored under this instance's own key. For `main` that is the
+    /// global record; for a secondary it is the idle-reap body, or
+    /// [`HandoffState::Missing`] when this instance has never written one.
+    pub fn coordinator_handoff_state_for_instance(&self, instance_id: &str) -> HandoffState {
+        self.coordinator_handoff_state_at(&instance_handoff_metadata_key(instance_id))
+    }
+
+    /// Prefer this instance's own handoff, then the global record. A first
+    /// spawn of a secondary still sees main's facts; an idle-reap respawn
+    /// sees the body that instance wrote before it was stopped.
+    pub fn coordinator_handoff_state_preferring_instance(&self, instance_id: &str) -> HandoffState {
+        match self.coordinator_handoff_state_for_instance(instance_id) {
+            HandoffState::Missing if instance_id != crate::MAIN_COORDINATOR_INSTANCE_ID => {
+                self.coordinator_handoff_state()
+            }
+            other => other,
+        }
+    }
+
+    fn coordinator_handoff_state_at(&self, key: &str) -> HandoffState {
+        match self.get_metadata(key) {
             Ok(None) => HandoffState::Missing,
             Ok(Some(raw)) => match serde_json::from_str::<CoordinatorHandoff>(&raw) {
                 Ok(handoff) => HandoffState::Present(handoff),
@@ -77,15 +108,58 @@ impl WorkDb {
         now_epoch_secs: i64,
         expected_write_id: Option<&str>,
     ) -> Result<HandoffWriteOutcome> {
+        self.set_coordinator_handoff_at_key(
+            HANDOFF_METADATA_KEY,
+            body,
+            writer_spawn_token,
+            writer_instance_id,
+            now_epoch_secs,
+            expected_write_id,
+        )
+    }
+
+    /// Unconditional write of an idle-reap handoff onto this instance's own
+    /// key. A secondary does not replace [`HANDOFF_METADATA_KEY`], so main's
+    /// facts stay put. Skips compare-and-swap: idle-reap is not a sibling
+    /// merge.
+    pub fn set_coordinator_idle_reap_handoff(
+        &self,
+        body: &str,
+        writer_spawn_token: &str,
+        writer_instance_id: &str,
+        now_epoch_secs: i64,
+    ) -> Result<CoordinatorHandoff> {
+        match self.set_coordinator_handoff_at_key(
+            &instance_handoff_metadata_key(writer_instance_id),
+            body,
+            writer_spawn_token,
+            writer_instance_id,
+            now_epoch_secs,
+            None,
+        )? {
+            HandoffWriteOutcome::Written(handoff) => Ok(handoff),
+            HandoffWriteOutcome::Conflict { .. } => {
+                unreachable!("unconditional idle-reap handoff write cannot conflict")
+            }
+        }
+    }
+
+    fn set_coordinator_handoff_at_key(
+        &self,
+        metadata_key: &str,
+        body: &str,
+        writer_spawn_token: &str,
+        writer_instance_id: &str,
+        now_epoch_secs: i64,
+        expected_write_id: Option<&str>,
+    ) -> Result<HandoffWriteOutcome> {
         let mut conn = self.connect()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         if let Some(expected) = expected_write_id {
             let existing: Option<String> = tx
-                .query_row(
-                    "SELECT value FROM metadata WHERE key = ?1",
-                    [HANDOFF_METADATA_KEY],
-                    |row| row.get(0),
-                )
+                .query_row("SELECT value FROM metadata WHERE key = ?1", [metadata_key], |row| {
+                    row.get(0)
+                })
                 .optional()?;
             match existing {
                 None => {
@@ -125,7 +199,7 @@ impl WorkDb {
         tx.execute(
             "INSERT INTO metadata (key, value) VALUES (?1, ?2)
              ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-            params![HANDOFF_METADATA_KEY, raw],
+            params![metadata_key, raw],
         )
         .context("persisting coordinator handoff")?;
         if !writer_spawn_token.is_empty() {
@@ -228,6 +302,41 @@ mod tests {
         match db.coordinator_handoff_state() {
             HandoffState::Present(h) => assert_eq!(h.writer_instance_id, "main"),
             other => panic!("expected Present, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn idle_reap_handoff_does_not_overwrite_the_global_record() {
+        let db = crate::test_support::open_with_cached_schema(PathBuf::from(":memory:")).unwrap();
+        let global = db.set_coordinator_handoff("- main fact", "token-main", NOW).unwrap();
+        let secondary = db
+            .set_coordinator_idle_reap_handoff("- secondary fact", "token-phone", "device:phone", NOW + 1)
+            .unwrap();
+        assert_eq!(secondary.writer_instance_id, "device:phone");
+        assert_eq!(secondary.body, "- secondary fact");
+        assert_ne!(secondary.write_id, global.write_id);
+        match db.coordinator_handoff_state() {
+            HandoffState::Present(h) => {
+                assert_eq!(h.write_id, global.write_id);
+                assert_eq!(h.body, "- main fact");
+            }
+            other => panic!("global handoff must stay Present, got {other:?}"),
+        }
+        match db.coordinator_handoff_state_for_instance("device:phone") {
+            HandoffState::Present(h) => assert_eq!(h.write_id, secondary.write_id),
+            other => panic!("instance handoff must be Present, got {other:?}"),
+        }
+        match db.coordinator_handoff_state_preferring_instance("device:phone") {
+            HandoffState::Present(h) => assert_eq!(h.write_id, secondary.write_id),
+            other => panic!("preferring instance must return the idle-reap body, got {other:?}"),
+        }
+        match db.coordinator_handoff_state_preferring_instance("device:other") {
+            HandoffState::Present(h) => assert_eq!(h.write_id, global.write_id),
+            other => panic!("a secondary with no instance handoff must see main's, got {other:?}"),
+        }
+        match db.coordinator_handoff_state_preferring_instance(crate::MAIN_COORDINATOR_INSTANCE_ID) {
+            HandoffState::Present(h) => assert_eq!(h.write_id, global.write_id),
+            other => panic!("main preferring-instance must be the global record, got {other:?}"),
         }
     }
 }

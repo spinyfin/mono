@@ -24,6 +24,11 @@ pub struct SecondaryIdleActivity {
     pub quiescent: bool,
     pub last_wire_seq: u64,
     pub last_intent_seq: u64,
+    /// Sequence of the newest operator message. The engine's idle-handoff
+    /// prompt does not advance this, so a completed user turn during the
+    /// handoff window is still visible after the instance is quiescent again.
+    #[builder(default)]
+    pub last_operator_seq: u64,
     /// Number of open `WatchConversation` streams. A watched conversation is
     /// never reaped, so reconnecting to it cannot spawn a replacement.
     pub active_watchers: usize,
@@ -33,6 +38,24 @@ impl SecondaryIdleActivity {
     fn activity_marker(&self) -> (u64, u64) {
         (self.last_wire_seq, self.last_intent_seq)
     }
+}
+
+/// How many failed idle-handoff attempts a quiet secondary is allowed before
+/// the reaper stops prompting it. The instance stays running so its context is
+/// not discarded; a later user turn resets the window through [`SecondaryIdleTracker::observe`].
+pub const MAX_IDLE_HANDOFF_FAILURES: u32 = 3;
+
+/// Outcome of asking a quiet secondary to write a fresh handoff.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IdleHandoffResult {
+    /// A fresh handoff was written; the instance may be frozen and stopped.
+    Written,
+    /// No live tmux session or pane exists, so there is nothing to prompt.
+    /// Safe to stop (the record is still retained for the next ensure).
+    NoSession,
+    /// The session is alive but did not write a usable handoff. Leave it
+    /// running and retry, bounded by [`MAX_IDLE_HANDOFF_FAILURES`].
+    Failed,
 }
 
 /// Outcome of the engine's under-lock, atomic quiescence check.
@@ -66,9 +89,8 @@ pub trait SecondaryIdleRuntime: Send + Sync {
     /// Non-destructive DB/tmux preflight before asking the coordinator to
     /// write a handoff.
     async fn preflight_reap(&self, instance_id: &str) -> Result<(), String>;
-    /// Ask the outgoing session to write a fresh handoff. Returns false when
-    /// no fresh handoff was written; the caller must leave the session alive.
-    async fn request_idle_handoff(&self, instance_id: &str) -> Result<bool, String>;
+    /// Ask the outgoing session to write a fresh handoff.
+    async fn request_idle_handoff(&self, instance_id: &str) -> Result<IdleHandoffResult, String>;
 
     /// Recheck flags/generation and atomically freeze a quiescent service.
     async fn prepare_reap(&self, instance_id: &str, generation_id: &str) -> Result<ReapPreparation, String>;
@@ -91,6 +113,7 @@ struct SecondaryIdleEntry {
     generation_id: String,
     idle_since: Instant,
     activity_marker: (u64, u64),
+    handoff_failures: u32,
 }
 
 impl SecondaryIdleTracker {
@@ -131,6 +154,7 @@ impl SecondaryIdleTracker {
                 entry.generation_id.push_str(generation_id);
                 entry.idle_since = now;
                 entry.activity_marker = activity_marker;
+                entry.handoff_failures = 0;
                 false
             }
             None => {
@@ -140,6 +164,7 @@ impl SecondaryIdleTracker {
                         generation_id: generation_id.to_owned(),
                         idle_since: now,
                         activity_marker,
+                        handoff_failures: 0,
                     },
                 );
                 false
@@ -150,6 +175,21 @@ impl SecondaryIdleTracker {
     /// Removes a reaped instance so a later respawn starts a fresh idle window.
     pub fn remove(&mut self, instance_id: &str) {
         self.entries.remove(instance_id);
+    }
+
+    fn handoff_failures(&self, instance_id: &str) -> u32 {
+        self.entries
+            .get(instance_id)
+            .map(|entry| entry.handoff_failures)
+            .unwrap_or(0)
+    }
+
+    fn note_handoff_failure(&mut self, instance_id: &str) -> u32 {
+        let Some(entry) = self.entries.get_mut(instance_id) else {
+            return 0;
+        };
+        entry.handoff_failures = entry.handoff_failures.saturating_add(1);
+        entry.handoff_failures
     }
 
     pub fn tracked_count(&self) -> usize {
@@ -210,24 +250,16 @@ impl SecondaryIdleReaper {
                 continue;
             }
 
-            // A handoff is an actual model turn, so it must happen before the
-            // under-lock marker recheck: its wire/intent sequence advance is
-            // expected activity, not evidence of a user racing the reap.
-            if let Err(error) = runtime.preflight_reap(&activity.instance_id).await {
-                tracing::warn!(
-                    instance_id = %activity.instance_id,
-                    %error,
-                    "idle secondary coordinator reap preflight failed; will retry"
-                );
-                continue;
-            }
-            match runtime.request_idle_handoff(&activity.instance_id).await {
-                Ok(true) => {}
-                Ok(false) => {
-                    tracing::warn!(
-                        instance_id = %activity.instance_id,
-                        "idle secondary coordinator did not write a fresh handoff; leaving it running"
-                    );
+            // Recheck the flag and watchers before each handoff request so a
+            // flip or a newly attached watch during an earlier instance's
+            // handoff is seen before we prompt this one.
+            let Some(idle_timeout) = runtime.idle_timeout() else {
+                self.tracker.lock().expect("secondary idle tracker").clear();
+                return reaped;
+            };
+            let pre_handoff = match runtime.live_activity(&activity.instance_id).await {
+                Ok(Some(current)) => current,
+                Ok(None) => {
                     self.tracker
                         .lock()
                         .expect("secondary idle tracker")
@@ -238,12 +270,115 @@ impl SecondaryIdleReaper {
                     tracing::warn!(
                         instance_id = %activity.instance_id,
                         %error,
-                        "idle secondary coordinator handoff failed; leaving it running"
+                        "could not recheck idle secondary coordinator before handoff"
                     );
-                    self.tracker
+                    continue;
+                }
+            };
+            if pre_handoff.active_watchers > 0 {
+                self.tracker
+                    .lock()
+                    .expect("secondary idle tracker")
+                    .remove(&activity.instance_id);
+                continue;
+            }
+            let failures = self
+                .tracker
+                .lock()
+                .expect("secondary idle tracker")
+                .handoff_failures(&activity.instance_id);
+            if failures >= MAX_IDLE_HANDOFF_FAILURES {
+                tracing::warn!(
+                    instance_id = %activity.instance_id,
+                    failures,
+                    "idle secondary coordinator handoff gave up after repeated failures; leaving it running"
+                );
+                continue;
+            }
+
+            // A handoff is an actual model turn, so wire/intent sequence
+            // advance is expected. User activity is the last operator
+            // message, compared after the handoff returns.
+            let user_marker = pre_handoff.last_operator_seq;
+            if let Err(error) = runtime.preflight_reap(&activity.instance_id).await {
+                tracing::warn!(
+                    instance_id = %activity.instance_id,
+                    %error,
+                    "idle secondary coordinator reap preflight failed; will retry"
+                );
+                continue;
+            }
+            match runtime.request_idle_handoff(&activity.instance_id).await {
+                Ok(IdleHandoffResult::Written) => {}
+                Ok(IdleHandoffResult::NoSession) => {
+                    tracing::info!(
+                        instance_id = %activity.instance_id,
+                        "idle secondary coordinator has no live session; stopping without a handoff"
+                    );
+                    let lock = runtime.instance_lock(&activity.instance_id);
+                    let _guard = lock.lock().await;
+                    match runtime.stop_instance(&activity.instance_id).await {
+                        Ok(()) => {
+                            self.tracker
+                                .lock()
+                                .expect("secondary idle tracker")
+                                .remove(&activity.instance_id);
+                            self.pending_teardown
+                                .lock()
+                                .expect("pending secondary teardown")
+                                .remove(&activity.instance_id);
+                            tracing::info!(
+                                instance_id = %activity.instance_id,
+                                idle_timeout_secs = idle_timeout.as_secs(),
+                                "reaped idle secondary coordinator instance with no live session"
+                            );
+                            reaped += 1;
+                        }
+                        Err(error) => {
+                            self.tracker
+                                .lock()
+                                .expect("secondary idle tracker")
+                                .remove(&activity.instance_id);
+                            self.pending_teardown
+                                .lock()
+                                .expect("pending secondary teardown")
+                                .insert(activity.instance_id.clone());
+                            tracing::warn!(
+                                instance_id = %activity.instance_id,
+                                %error,
+                                "failed to kill tmux for session-less idle secondary coordinator instance; queued for retry"
+                            );
+                        }
+                    }
+                    continue;
+                }
+                Ok(IdleHandoffResult::Failed) => {
+                    let failures = self
+                        .tracker
                         .lock()
                         .expect("secondary idle tracker")
-                        .remove(&activity.instance_id);
+                        .note_handoff_failure(&activity.instance_id);
+                    tracing::warn!(
+                        instance_id = %activity.instance_id,
+                        failures,
+                        max_failures = MAX_IDLE_HANDOFF_FAILURES,
+                        "idle secondary coordinator did not write a fresh handoff; leaving it running"
+                    );
+                    continue;
+                }
+                Err(error) => {
+                    let failures = self
+                        .tracker
+                        .lock()
+                        .expect("secondary idle tracker")
+                        .note_handoff_failure(&activity.instance_id);
+                    tracing::warn!(
+                        instance_id = %activity.instance_id,
+                        %error,
+                        failures,
+                        max_failures = MAX_IDLE_HANDOFF_FAILURES,
+                        "idle secondary coordinator handoff failed; leaving it running"
+                    );
                     continue;
                 }
             }
@@ -289,6 +424,23 @@ impl SecondaryIdleReaper {
                     .lock()
                     .expect("secondary idle tracker")
                     .remove(&activity.instance_id);
+                continue;
+            }
+            if current.last_operator_seq != user_marker {
+                tracing::info!(
+                    instance_id = %activity.instance_id,
+                    before = user_marker,
+                    after = current.last_operator_seq,
+                    "user activity during idle handoff; leaving the instance running"
+                );
+                let _ = self.tracker.lock().expect("secondary idle tracker").observe(
+                    &activity.instance_id,
+                    &current.generation_id,
+                    current.quiescent,
+                    current.activity_marker(),
+                    now,
+                    idle_timeout,
+                );
                 continue;
             }
 
@@ -463,7 +615,9 @@ mod tests {
         timeout: Option<Duration>,
         live: BTreeMap<String, SecondaryIdleActivity>,
         locks: BTreeMap<String, Arc<Mutex<()>>>,
-        handoff_ok: bool,
+        handoff_result: Option<IdleHandoffResult>,
+        bump_operator_on_handoff: bool,
+        watchers_on_handoff: BTreeMap<String, usize>,
         prepare: Option<ReapPreparation>,
         preflight_error: bool,
         fail_stops: usize,
@@ -480,7 +634,7 @@ mod tests {
         fn new(timeout: Duration) -> Self {
             let runtime = Self::default();
             runtime.state.lock().unwrap().timeout = Some(timeout);
-            runtime.state.lock().unwrap().handoff_ok = true;
+            runtime.state.lock().unwrap().handoff_result = Some(IdleHandoffResult::Written);
             runtime
         }
 
@@ -530,10 +684,21 @@ mod tests {
             }
         }
 
-        async fn request_idle_handoff(&self, instance_id: &str) -> Result<bool, String> {
+        async fn request_idle_handoff(&self, instance_id: &str) -> Result<IdleHandoffResult, String> {
             let mut state = self.state.lock().unwrap();
             state.handoffs.push(instance_id.to_owned());
-            Ok(state.handoff_ok)
+            if state.bump_operator_on_handoff
+                && let Some(live) = state.live.get_mut(instance_id)
+            {
+                live.last_operator_seq = live.last_operator_seq.saturating_add(1);
+                live.last_wire_seq = live.last_wire_seq.saturating_add(2);
+            }
+            for (id, watchers) in state.watchers_on_handoff.clone() {
+                if let Some(live) = state.live.get_mut(&id) {
+                    live.active_watchers = watchers;
+                }
+            }
+            Ok(state.handoff_result.unwrap_or(IdleHandoffResult::Written))
         }
 
         async fn prepare_reap(&self, instance_id: &str, generation_id: &str) -> Result<ReapPreparation, String> {
@@ -571,6 +736,7 @@ mod tests {
             quiescent: true,
             last_wire_seq: 1,
             last_intent_seq: 1,
+            last_operator_seq: 0,
             active_watchers: 0,
         }
     }
@@ -704,7 +870,7 @@ mod tests {
     async fn handoff_failure_leaves_the_session_running_and_resets_its_window() {
         let runtime = FakeRuntime::new(Duration::from_secs(60));
         runtime.insert(activity("device:a", "gen-1"));
-        runtime.state.lock().unwrap().handoff_ok = false;
+        runtime.state.lock().unwrap().handoff_result = Some(IdleHandoffResult::Failed);
         let reaper = SecondaryIdleReaper::default();
         let now = Instant::now();
         assert_eq!(reaper.sweep(&runtime, now).await, 0);
@@ -713,7 +879,7 @@ mod tests {
         assert_eq!(state.handoffs, ["device:a"]);
         assert!(state.stopped.is_empty());
         assert!(state.live.contains_key("device:a"));
-        assert_eq!(reaper.tracked_count(), 0);
+        assert_eq!(reaper.tracked_count(), 1);
     }
 
     #[tokio::test]
@@ -811,5 +977,90 @@ mod tests {
         assert!(state.handoffs.is_empty());
         assert!(state.stopped.is_empty());
         assert!(state.live.contains_key("device:a"));
+    }
+
+    #[tokio::test]
+    async fn user_activity_during_handoff_prevents_reap() {
+        let runtime = FakeRuntime::new(Duration::from_secs(60));
+        runtime.insert(activity("device:a", "gen-1"));
+        runtime.state.lock().unwrap().bump_operator_on_handoff = true;
+        let reaper = SecondaryIdleReaper::default();
+        let now = Instant::now();
+        assert_eq!(reaper.sweep(&runtime, now).await, 0);
+        assert_eq!(reaper.sweep(&runtime, now + Duration::from_secs(61)).await, 0);
+        let state = runtime.state.lock().unwrap();
+        assert_eq!(state.handoffs, ["device:a"]);
+        assert!(state.stopped.is_empty());
+        assert!(state.live.contains_key("device:a"));
+    }
+
+    #[tokio::test]
+    async fn missing_session_is_stopped_without_a_fresh_handoff() {
+        let runtime = FakeRuntime::new(Duration::from_secs(60));
+        runtime.insert(activity("device:a", "gen-1"));
+        runtime.state.lock().unwrap().handoff_result = Some(IdleHandoffResult::NoSession);
+        let reaper = SecondaryIdleReaper::default();
+        let now = Instant::now();
+        assert_eq!(reaper.sweep(&runtime, now).await, 0);
+        assert_eq!(reaper.sweep(&runtime, now + Duration::from_secs(61)).await, 1);
+        let state = runtime.state.lock().unwrap();
+        assert_eq!(state.handoffs, ["device:a"]);
+        assert_eq!(state.stopped, ["device:a"]);
+        assert!(!state.live.contains_key("device:a"));
+    }
+
+    #[tokio::test]
+    async fn repeated_handoff_failures_stop_prompting_without_reaping() {
+        let runtime = FakeRuntime::new(Duration::from_secs(60));
+        runtime.insert(activity("device:a", "gen-1"));
+        runtime.state.lock().unwrap().handoff_result = Some(IdleHandoffResult::Failed);
+        let reaper = SecondaryIdleReaper::default();
+        let now = Instant::now();
+        assert_eq!(reaper.sweep(&runtime, now).await, 0);
+        for offset in 1..=MAX_IDLE_HANDOFF_FAILURES {
+            assert_eq!(
+                reaper
+                    .sweep(&runtime, now + Duration::from_secs(60 + offset as u64))
+                    .await,
+                0
+            );
+        }
+        let handoffs_after_cap = runtime.state.lock().unwrap().handoffs.len();
+        assert_eq!(handoffs_after_cap, MAX_IDLE_HANDOFF_FAILURES as usize);
+        assert_eq!(
+            reaper
+                .sweep(
+                    &runtime,
+                    now + Duration::from_secs(60 + MAX_IDLE_HANDOFF_FAILURES as u64 + 1)
+                )
+                .await,
+            0
+        );
+        let state = runtime.state.lock().unwrap();
+        assert_eq!(state.handoffs.len(), MAX_IDLE_HANDOFF_FAILURES as usize);
+        assert!(state.stopped.is_empty());
+        assert!(state.live.contains_key("device:a"));
+    }
+
+    #[tokio::test]
+    async fn watcher_attaching_during_earlier_handoff_skips_the_next_instance() {
+        let runtime = FakeRuntime::new(Duration::from_secs(60));
+        runtime.insert(activity("device:a", "gen-1"));
+        runtime.insert(activity("device:b", "gen-1"));
+        runtime
+            .state
+            .lock()
+            .unwrap()
+            .watchers_on_handoff
+            .insert("device:b".to_owned(), 1);
+        let reaper = SecondaryIdleReaper::default();
+        let now = Instant::now();
+        assert_eq!(reaper.sweep(&runtime, now).await, 0);
+        assert_eq!(reaper.sweep(&runtime, now + Duration::from_secs(61)).await, 1);
+        let state = runtime.state.lock().unwrap();
+        assert_eq!(state.handoffs, ["device:a"]);
+        assert_eq!(state.stopped, ["device:a"]);
+        assert!(state.live.contains_key("device:b"));
+        assert!(!state.live.contains_key("device:a"));
     }
 }

@@ -24,6 +24,9 @@ const HANDOFF_AUTHORIZATION_SUFFIX: &str = "handoff_authorization";
 /// or an engine restart is re-briefed from this marker, never by guessing.
 const HANDOFF_AUTHORIZATION_DELIVERED_SUFFIX: &str = "handoff_authorization_delivered_to";
 const HANDOFF_LAST_DELIVERED_SUFFIX: &str = "handoff_last_delivered";
+/// JSON-encoded [`crate::CoordinatorHandoff`] written by an idle-reap of this
+/// instance. For `main` this is the global `coordinator.handoff` key.
+const HANDOFF_BODY_SUFFIX: &str = "handoff";
 const SPAWN_TOKEN_SUFFIX: &str = "tmux_spawn_token";
 const SPAWN_STATE_SUFFIX: &str = "tmux_spawn_state";
 const MODEL_SUFFIX: &str = "tmux_model";
@@ -78,6 +81,10 @@ fn instance_metadata_key(instance_id: &str, suffix: &str) -> String {
 
 pub(crate) fn handoff_last_delivered_key(instance_id: &str) -> String {
     instance_metadata_key(instance_id, HANDOFF_LAST_DELIVERED_SUFFIX)
+}
+
+pub(crate) fn instance_handoff_key(instance_id: &str) -> String {
+    instance_metadata_key(instance_id, HANDOFF_BODY_SUFFIX)
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -312,6 +319,14 @@ impl WorkDb {
         // wildcards and match ASCII case-insensitively.
         conn.execute("DELETE FROM metadata WHERE substr(key, 1, length(?1)) = ?1", [prefix])?;
         Ok(())
+    }
+
+    /// Persist why the next recreate of this instance should start, without
+    /// changing spawn state. Idle-reap uses this so a later ensure is briefed
+    /// as an idle stop rather than an unexpected session loss.
+    pub fn set_coordinator_pending_start_reason_for_instance(&self, instance_id: &str, reason: &str) -> Result<()> {
+        anyhow::ensure!(!reason.trim().is_empty(), "pending start reason may not be empty");
+        self.set_metadata(&instance_metadata_key(instance_id, PENDING_START_REASON_SUFFIX), reason)
     }
 
     /// Return the live coordinator's handoff write credential, minting one
@@ -1164,6 +1179,27 @@ mod tests {
             Some("recreate_operator_reset"),
             "a retry of an unstarted intent must keep the original start reason"
         );
+    }
+
+    #[test]
+    fn pending_start_reason_can_be_set_without_changing_spawn_state() {
+        let db = crate::test_support::open_with_cached_schema(PathBuf::from(":memory:")).unwrap();
+        db.record_coordinator_tmux_spawn_intent_with_backend(
+            "boss-coordinator",
+            "token-a",
+            "opus",
+            None,
+            CoordinatorBackend::Chat,
+            (Some("gen-a"), None, Some("first_creation")),
+        )
+        .unwrap();
+        assert!(db.record_coordinator_tmux_session_created("token-a").unwrap());
+        db.set_coordinator_pending_start_reason_for_instance("main", "idle_reap")
+            .unwrap();
+        let record = db.coordinator_tmux_record().unwrap().unwrap();
+        assert_eq!(record.spawn_state, "created");
+        assert_eq!(record.spawn_token, "token-a");
+        assert_eq!(record.pending_start_reason.as_deref(), Some("idle_reap"));
     }
 
     #[test]

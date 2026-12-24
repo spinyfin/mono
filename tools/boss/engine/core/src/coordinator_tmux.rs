@@ -28,9 +28,9 @@ pub mod reset_handoff;
 pub mod size_rotation;
 pub mod version;
 pub use boss_engine_coordinator_instances::{
-    COORDINATOR_SESSION_NAME, CoordinatorInstanceId, CoordinatorInstancePaths, CoordinatorRegistry, InstanceSlot,
-    ReapPreparation, SecondaryIdleActivity, SecondaryIdleReaper, SecondaryIdleRuntime, SecondaryIdleTracker,
-    ensure_shared_memory_link,
+    COORDINATOR_SESSION_NAME, CoordinatorInstanceId, CoordinatorInstancePaths, CoordinatorRegistry, IdleHandoffResult,
+    InstanceSlot, ReapPreparation, SecondaryIdleActivity, SecondaryIdleReaper, SecondaryIdleRuntime,
+    SecondaryIdleTracker, ensure_shared_memory_link,
 };
 pub use version::coordinator_working_directory;
 
@@ -563,15 +563,12 @@ async fn recreate_missing_session(
     trigger: &'static str,
     supervisor_restart_churn_before: Option<u32>,
 ) -> Result<CoordinatorLifecycleOutcome> {
-    let reason = if record.spawn_state == "intended" {
-        record
-            .pending_start_reason
-            .as_deref()
-            .and_then(CoordinatorStartReason::from_audit_label)
-            .unwrap_or(CoordinatorStartReason::SessionMissing)
-    } else {
-        CoordinatorStartReason::SessionMissing
-    };
+    let reason = record
+        .pending_start_reason
+        .as_deref()
+        .and_then(CoordinatorStartReason::from_audit_label)
+        .filter(|reason| record.spawn_state == "intended" || *reason == CoordinatorStartReason::IdleReap)
+        .unwrap_or(CoordinatorStartReason::SessionMissing);
     recreate_and_record(
         spawn,
         CoordinatorRecreateContext {

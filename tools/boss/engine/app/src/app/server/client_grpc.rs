@@ -433,6 +433,7 @@ impl boss_engine_runtime::coordinator_tmux::SecondaryIdleRuntime for AppSecondar
                 quiescent: snapshot.is_quiescent(),
                 last_wire_seq: snapshot.last_wire_seq,
                 last_intent_seq: snapshot.last_intent_seq,
+                last_operator_seq: snapshot.last_operator_seq,
                 active_watchers: service.active_watchers(),
             });
         }
@@ -460,6 +461,7 @@ impl boss_engine_runtime::coordinator_tmux::SecondaryIdleRuntime for AppSecondar
             quiescent: snapshot.is_quiescent(),
             last_wire_seq: snapshot.last_wire_seq,
             last_intent_seq: snapshot.last_intent_seq,
+            last_operator_seq: snapshot.last_operator_seq,
             active_watchers: service.active_watchers(),
         }))
     }
@@ -476,7 +478,11 @@ impl boss_engine_runtime::coordinator_tmux::SecondaryIdleRuntime for AppSecondar
             .map_err(|error| format!("tmux unavailable while reaping idle secondary coordinator: {error:#}"))
     }
 
-    async fn request_idle_handoff(&self, instance_id: &str) -> Result<bool, String> {
+    async fn request_idle_handoff(
+        &self,
+        instance_id: &str,
+    ) -> Result<boss_engine_runtime::coordinator_tmux::IdleHandoffResult, String> {
+        use boss_engine_runtime::coordinator_tmux::IdleHandoffResult;
         use boss_engine_runtime::coordinator_tmux::reset_handoff::HandoffWaitOutcome;
 
         let record = self
@@ -517,7 +523,11 @@ impl boss_engine_runtime::coordinator_tmux::SecondaryIdleRuntime for AppSecondar
         )
         .await
         .map_err(|error| format!("{error:#}"))?;
-        Ok(matches!(outcome, HandoffWaitOutcome::Written))
+        Ok(match outcome {
+            HandoffWaitOutcome::Written => IdleHandoffResult::Written,
+            HandoffWaitOutcome::NoSession => IdleHandoffResult::NoSession,
+            HandoffWaitOutcome::NoWrite | HandoffWaitOutcome::TurnStillActive => IdleHandoffResult::Failed,
+        })
     }
 
     async fn prepare_reap(

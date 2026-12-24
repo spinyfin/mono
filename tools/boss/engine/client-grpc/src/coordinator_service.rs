@@ -13,6 +13,7 @@ use boss_protocol_client::v1::*;
 use boss_work_db::{CoordinatorHistoryCursor, MAIN_COORDINATOR_INSTANCE_ID};
 use futures::StreamExt;
 use futures::stream::BoxStream;
+use prost::Message;
 use tokio::sync::{broadcast, mpsc};
 use tonic::{Request, Response, Status};
 
@@ -81,6 +82,16 @@ enum WatchEvent {
     Push(Result<Box<ChatPush>, broadcast::error::RecvError>),
 }
 
+/// Access gate, kill switches, and frame budget for one `WatchConversation`.
+/// The idle poll loop and the attached stream share it, so revocation and the
+/// client network switch apply to both.
+#[derive(Clone)]
+struct WatchContext {
+    gate: RemoteStreamGate,
+    flags: Arc<boss_feature_flags::FeatureFlagsStore>,
+    max_frame_bytes: Option<usize>,
+}
+
 impl Coordinators {
     fn runtime(&self) -> Result<&Arc<dyn CoordinatorRuntime>, Box<Status>> {
         self.runtime
@@ -121,16 +132,15 @@ impl Coordinators {
         &self,
         service: ChatService,
         resume: Option<Cursor>,
-        mut gate: RemoteStreamGate,
-        flags: Arc<boss_feature_flags::FeatureFlagsStore>,
-        max_frame_bytes: Option<usize>,
+        mut ctx: WatchContext,
     ) -> Result<BoxStream<'static, Result<ConversationFrame, Status>>, Box<Status>> {
+        ctx.gate.check()?;
         // Count the watcher before catch-up starts so the idle reaper cannot
         // reap the generation while this stream is being established.
         let watcher = service.watch();
         let mut pushes = service.subscribe();
         let mut status = service.status();
-        let catch_up = catch_up_frames(&service, resume, max_frame_bytes)
+        let catch_up = catch_up_frames(&service, resume, ctx.max_frame_bytes)
             .await
             .map_err(|error| *error)?;
         let mut shutdown = self.shutdown.clone();
@@ -139,7 +149,8 @@ impl Coordinators {
             dedupe.observe_frame(frame);
         }
         let buffer_shutdown = shutdown.clone();
-        let catch_up_stream = gated_replay(catch_up, gate.clone(), shutdown.clone());
+        let catch_up_stream = gated_replay(catch_up, ctx.gate.clone(), shutdown.clone());
+        let flags = ctx.flags.clone();
         let live_stream = async_stream::try_stream! {
             loop {
                 if *shutdown.borrow() {
@@ -148,12 +159,12 @@ impl Coordinators {
                 if matches!(*status.borrow(), ConnectionStatus::Stopped { .. }) {
                     Err(Status::unavailable("the coordinator chat service is no longer running"))?;
                 }
-                gate.check().map_err(|error| *error)?;
+                ctx.gate.check().map_err(|error| *error)?;
                 let event = tokio::select! {
                     biased;
                     _ = shutdown.changed() => WatchEvent::Shutdown,
                     result = status.changed() => WatchEvent::Status(result),
-                    _ = gate.interrupted() => WatchEvent::Interrupt,
+                    _ = ctx.gate.interrupted() => WatchEvent::Interrupt,
                     push = pushes.recv() => WatchEvent::Push(push.map(Box::new)),
                 };
                 match event {
@@ -169,13 +180,13 @@ impl Coordinators {
                         }
                     }
                     WatchEvent::Push(Err(broadcast::error::RecvError::Lagged(_))) => {
-                        let frames = catch_up_snapshot(&service, ResetReason::CursorExpired, max_frame_bytes)
+                        let frames = catch_up_snapshot(&service, ResetReason::CursorExpired, ctx.max_frame_bytes)
                             .await
                             .map_err(|error| *error)?;
                         dedupe = LiveDedupe::default();
                         for frame in frames {
                             dedupe.observe_frame(&frame);
-                            gate.check().map_err(|error| *error)?;
+                            ctx.gate.check().map_err(|error| *error)?;
                             yield frame;
                         }
                     }
@@ -280,19 +291,26 @@ impl coordinator_service_server::CoordinatorService for Coordinators {
         let runtime = self.runtime().map_err(|error| *error)?.clone();
         let flags = self.auth.flags.clone();
         let max_frame_bytes = ClientApiLimits::for_flags(&flags).map(|limits| limits.max_frame_bytes);
+        let ctx = WatchContext {
+            gate,
+            flags,
+            max_frame_bytes,
+        };
 
         if let Some(service) = runtime.live(&instance_id).await.map_err(|error| *error)? {
             return self
-                .conversation_stream_for(service, input.resume_cursor, gate, flags, max_frame_bytes)
+                .conversation_stream_for(service, input.resume_cursor, ctx)
                 .await
                 .map(Response::new)
                 .map_err(|error| *error);
         }
 
-        if instance_id == MAIN_COORDINATOR_INSTANCE_ID {
+        if instance_id == MAIN_COORDINATOR_INSTANCE_ID
+            || !ctx.flags.is_enabled(boss_feature_flags::SECONDARY_IDLE_WATCH_FLAG)
+        {
             let service = runtime.live_or_ensure(&instance_id).await.map_err(|error| *error)?;
             return self
-                .conversation_stream_for(service, input.resume_cursor, gate, flags, max_frame_bytes)
+                .conversation_stream_for(service, input.resume_cursor, ctx)
                 .await
                 .map(Response::new)
                 .map_err(|error| *error);
@@ -302,29 +320,26 @@ impl coordinator_service_server::CoordinatorService for Coordinators {
         // an idle state without spawning a session; SendMessage/EnsureInstance
         // are the operations that create one. Once it exists, attach to its
         // stream (and become a counted watcher) automatically.
+        //
+        // Idle frames carry no cursor: an empty epoch_id is rejected on resume,
+        // and a Snapshot with no items would wipe the client's transcript.
+        // iOS ignores cursor-less frames, so history and the last real cursor
+        // stay put until a live generation attaches.
         let coordinators = self.clone();
         let mut shutdown = self.shutdown.clone();
+        let mut ctx = ctx;
         let stream = async_stream::try_stream! {
-            let epoch = String::new();
-            yield frame(
-                &epoch,
-                0,
-                conversation_frame::Body::Snapshot(ConversationSnapshot {
-                    items: Vec::new(),
-                    state: Some(ConversationState {
-                        phase: ConversationPhase::Idle as i32,
-                        ..ConversationState::default()
-                    }),
-                    in_progress: None,
-                    reset_reason: ResetReason::Unspecified as i32,
-                }),
-            );
-            yield frame(&epoch, 0, conversation_frame::Body::CaughtUp(CaughtUp {}));
+            yield cursorless_frame(conversation_frame::Body::State(ConversationState {
+                phase: ConversationPhase::Idle as i32,
+                ..ConversationState::default()
+            }));
+            yield cursorless_frame(conversation_frame::Body::CaughtUp(CaughtUp {}));
             loop {
                 let service = loop {
                     if *shutdown.borrow() {
                         return;
                     }
+                    ctx.gate.check().map_err(|error| *error)?;
                     match runtime.live(&instance_id).await {
                         Ok(Some(service)) => break service,
                         Ok(None) => {}
@@ -332,11 +347,13 @@ impl coordinator_service_server::CoordinatorService for Coordinators {
                     }
                     tokio::select! {
                         _ = shutdown.changed() => return,
+                        _ = ctx.gate.interrupted() => {}
                         _ = tokio::time::sleep(std::time::Duration::from_millis(250)) => {}
                     }
                 };
+                ctx.gate.check().map_err(|error| *error)?;
                 let mut live = coordinators
-                    .conversation_stream_for(service, None, gate.clone(), flags.clone(), max_frame_bytes)
+                    .conversation_stream_for(service, None, ctx.clone())
                     .await
                     .map_err(|error| *error)?;
                 while let Some(item) = live.next().await {
@@ -345,6 +362,12 @@ impl coordinator_service_server::CoordinatorService for Coordinators {
                 if *shutdown.borrow() {
                     return;
                 }
+                ctx.gate.check().map_err(|error| *error)?;
+                yield cursorless_frame(conversation_frame::Body::State(ConversationState {
+                    phase: ConversationPhase::Idle as i32,
+                    ..ConversationState::default()
+                }));
+                yield cursorless_frame(conversation_frame::Body::CaughtUp(CaughtUp {}));
             }
         };
         Ok(Response::new(stream.boxed()))
@@ -664,17 +687,23 @@ async fn catch_up_frames(
 /// remain available through `ListHistory`, so the oldest items are dropped
 /// first when a long-lived conversation outgrows `M_frame`.
 fn trim_snapshot_to_budget(mut snapshot: ConversationSnapshot, max_frame_bytes: usize) -> ConversationSnapshot {
-    use prost::Message;
-
     let budget = max_frame_bytes.saturating_sub(64 * 1024);
     if snapshot.encoded_len() <= budget {
         return snapshot;
     }
 
-    // Cap an oversized in-progress message first; it is ephemeral streaming
-    // state and must not crowd durable items out of the snapshot.
-    if let Some(in_progress) = &mut snapshot.in_progress {
-        truncate_utf8(&mut in_progress.text, 1024 * 1024);
+    // Drop an oversized in-progress prefix rather than truncating it: later
+    // deltas carry offsets into the full text, and a shortened prefix would
+    // force the client to reopen. Resume replay sends the untrimmed text.
+    if snapshot
+        .in_progress
+        .as_ref()
+        .is_some_and(|in_progress| in_progress.encoded_len() > 1024 * 1024 || snapshot.encoded_len() > budget)
+    {
+        snapshot.in_progress = None;
+    }
+    if snapshot.encoded_len() <= budget {
+        return snapshot;
     }
 
     let original_count = snapshot.items.len();
@@ -682,11 +711,14 @@ fn trim_snapshot_to_budget(mut snapshot: ConversationSnapshot, max_frame_bytes: 
     let mut total = snapshot.encoded_len();
     let mut kept = Vec::new();
     for item in items.into_iter().rev() {
-        let item_bytes = item.encoded_len().saturating_add(16);
+        let mut item = item;
+        let mut item_bytes = item.encoded_len().saturating_add(16);
         if item_bytes > budget {
-            // A single oversized item cannot be split. Leave it to
-            // ListHistory rather than failing the whole snapshot.
-            continue;
+            truncate_item_to_fit(&mut item, budget);
+            item_bytes = item.encoded_len().saturating_add(16);
+            if item_bytes > budget {
+                continue;
+            }
         }
         if total.saturating_add(item_bytes) > budget {
             break;
@@ -725,15 +757,36 @@ fn trim_snapshot_to_budget(mut snapshot: ConversationSnapshot, max_frame_bytes: 
     snapshot
 }
 
-fn truncate_utf8(text: &mut String, max_bytes: usize) {
-    if text.len() <= max_bytes {
+/// Keep an oversized item in the snapshot as a truncated placeholder so the
+/// client does not see a hole in history. Identity (`id` / `seq`) is preserved
+/// so ListHistory paging from this item still lands on the full turn.
+fn truncate_item_to_fit(item: &mut ChatItem, budget: usize) {
+    const PLACEHOLDER: &str = "[truncated: too large for snapshot]";
+    if item.encoded_len().saturating_add(16) <= budget {
         return;
     }
-    let mut end = max_bytes;
-    while end > 0 && !text.is_char_boundary(end) {
-        end -= 1;
+    match &mut item.body {
+        Some(chat_item::Body::Message(message)) => {
+            message.text = PLACEHOLDER.to_owned();
+        }
+        _ => {
+            item.body = Some(chat_item::Body::Message(ChatMessage {
+                role: MessageRole::Unspecified as i32,
+                text: PLACEHOLDER.to_owned(),
+                client_message_id: None,
+                images: Vec::new(),
+                sender: None,
+            }));
+            return;
+        }
     }
-    text.truncate(end);
+    if item.encoded_len().saturating_add(16) <= budget {
+        return;
+    }
+    if let Some(chat_item::Body::Message(message)) = &mut item.body {
+        message.text.clear();
+        message.images.clear();
+    }
 }
 
 async fn catch_up_snapshot(
@@ -923,6 +976,13 @@ fn frame(epoch_id: &str, seq: u64, body: conversation_frame::Body) -> Conversati
             epoch_id: epoch_id.to_owned(),
             seq,
         }),
+        body: Some(body),
+    }
+}
+
+fn cursorless_frame(body: conversation_frame::Body) -> ConversationFrame {
+    ConversationFrame {
+        cursor: None,
         body: Some(body),
     }
 }
@@ -1312,7 +1372,7 @@ mod live_frame_tests {
     }
 
     #[test]
-    fn snapshot_trim_skips_an_item_that_cannot_fit_in_any_frame() {
+    fn snapshot_trim_keeps_a_truncated_placeholder_for_an_item_that_cannot_fit() {
         let small = |seq: u64, text: &str| ChatItem {
             id: format!("msg-{seq}"),
             seq,
@@ -1351,7 +1411,47 @@ mod live_frame_tests {
 
         let trimmed = trim_snapshot_to_budget(snapshot, MAX_FRAME_BYTES);
         let ids: Vec<_> = trimmed.items.iter().map(|item| item.id.as_str()).collect();
-        assert_eq!(ids, ["msg-1", "msg-3"]);
+        assert_eq!(ids, ["msg-1", "huge", "msg-3"]);
+        match &trimmed.items[1].body {
+            Some(chat_item::Body::Message(message)) => {
+                assert!(message.text.len() < MAX_FRAME_BYTES);
+                assert_ne!(message.text.len(), MAX_FRAME_BYTES + 1);
+            }
+            other => panic!("expected a truncated message placeholder, got {other:?}"),
+        }
+        assert!(trimmed.encoded_len() <= MAX_FRAME_BYTES);
+    }
+
+    #[test]
+    fn snapshot_trim_drops_oversized_in_progress_instead_of_truncating_it() {
+        let snapshot = ConversationSnapshot {
+            items: vec![ChatItem {
+                id: "msg-1".into(),
+                seq: 1,
+                updated_seq: 1,
+                timestamp_ms: 0,
+                body: Some(chat_item::Body::Message(ChatMessage {
+                    role: MessageRole::Coordinator as i32,
+                    text: "ok".into(),
+                    client_message_id: None,
+                    images: Vec::new(),
+                    sender: None,
+                })),
+            }],
+            state: Some(ConversationState::default()),
+            in_progress: Some(InProgressMessage {
+                item_id: "msg-2".into(),
+                started_seq: 2,
+                updated_seq: 3,
+                role: MessageRole::Coordinator as i32,
+                text: "x".repeat(MAX_FRAME_BYTES),
+            }),
+            reset_reason: ResetReason::Unspecified as i32,
+        };
+        let trimmed = trim_snapshot_to_budget(snapshot, MAX_FRAME_BYTES);
+        assert!(trimmed.in_progress.is_none());
+        assert_eq!(trimmed.items.len(), 1);
+        assert!(trimmed.encoded_len() <= MAX_FRAME_BYTES);
     }
 
     #[test]

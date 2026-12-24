@@ -532,7 +532,15 @@ impl ServerState {
         // registry slot, so usage written since the last refresh is not lost.
         self.sync_coordinator_usage_best_effort(None).await;
         if !instance_id.is_main() {
-            if !preserve_secondary_record {
+            if preserve_secondary_record {
+                self.work_db
+                    .set_coordinator_pending_start_reason_for_instance(id_str, "idle_reap")
+                    .map_err(|err| {
+                        anyhow::anyhow!(
+                            "killed coordinator instance {id_str} but failed to record idle-reap start reason: {err:#}"
+                        )
+                    })?;
+            } else {
                 self.work_db
                     .clear_coordinator_instance_metadata(id_str)
                     .map_err(|err| {

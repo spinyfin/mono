@@ -12,5 +12,6 @@ pub use instance_id::{
 };
 pub use registry::{CoordinatorRegistry, InstanceSlot};
 pub use secondary_idle::{
-    ReapPreparation, SecondaryIdleActivity, SecondaryIdleReaper, SecondaryIdleRuntime, SecondaryIdleTracker,
+    IdleHandoffResult, ReapPreparation, SecondaryIdleActivity, SecondaryIdleReaper, SecondaryIdleRuntime,
+    SecondaryIdleTracker,
 };

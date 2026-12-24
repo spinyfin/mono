@@ -42,6 +42,8 @@ mod queue_tests;
 #[cfg(test)]
 mod redact_tests;
 #[cfg(test)]
+mod reducer_operator_seq_tests;
+#[cfg(test)]
 mod reducer_tests;
 #[cfg(test)]
 mod retention_tests;

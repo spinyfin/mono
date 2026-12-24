@@ -5,7 +5,7 @@ use boss_client_grpc::{
     ClientServer, ClientServerStart, CoordinatorRuntime, EngineHealth, EngineStatus, RunningServer,
 };
 use boss_client_grpc_test_support::{TestRuntime, connect_unix};
-use boss_feature_flags::FeatureFlagsStore;
+use boss_feature_flags::{CLIENT_NETWORK_API_FLAG, FeatureFlagsStore, SECONDARY_IDLE_WATCH_FLAG};
 use boss_protocol::{
     CoordinatorChatItem, CoordinatorChatItemKind, CoordinatorChatMessageItem, CoordinatorChatMessageRole,
     CoordinatorChatToolStatus,
@@ -34,6 +34,7 @@ struct Fixture {
     _directory: tempfile::TempDir,
     runtime: Arc<TestRuntime>,
     store: ClientAuthStore,
+    flags: Arc<FeatureFlagsStore>,
     server: RunningServer,
     coordinator: CoordinatorServiceClient<Channel>,
     session: SessionServiceClient<Channel>,
@@ -65,7 +66,7 @@ impl Fixture {
                 )
                 .fixture(true)
                 .auth(store.clone())
-                .flags(flags)
+                .flags(flags.clone())
                 .classify(Arc::new(|_| LocalPeerClass::Operator))
                 .status(receiver)
                 .coordinator(runtime.clone())
@@ -86,6 +87,7 @@ impl Fixture {
             _directory: directory,
             runtime,
             store,
+            flags,
             server,
             coordinator: CoordinatorServiceClient::new(local.clone()),
             session: SessionServiceClient::new(local),
@@ -234,21 +236,20 @@ async fn watch_on_a_reaped_secondary_serves_idle_without_spawning_until_ensured(
         .unwrap()
         .into_inner();
 
-    let snapshot = next_frame(&mut stream).await;
-    match snapshot.body {
-        Some(conversation_frame::Body::Snapshot(snapshot)) => {
-            assert!(snapshot.items.is_empty());
-            assert_eq!(
-                snapshot.state.as_ref().map(|state| state.phase),
-                Some(ConversationPhase::Idle as i32)
-            );
+    let idle = next_frame(&mut stream).await;
+    assert!(
+        idle.cursor.is_none(),
+        "idle frames must not carry a cursor the client would resume from"
+    );
+    match idle.body {
+        Some(conversation_frame::Body::State(state)) => {
+            assert_eq!(state.phase, ConversationPhase::Idle as i32);
         }
-        other => panic!("expected idle snapshot, got {other:?}"),
+        other => panic!("expected idle state, got {other:?}"),
     }
-    assert!(matches!(
-        next_frame(&mut stream).await.body,
-        Some(conversation_frame::Body::CaughtUp(_))
-    ));
+    let caught = next_frame(&mut stream).await;
+    assert!(caught.cursor.is_none());
+    assert!(matches!(caught.body, Some(conversation_frame::Body::CaughtUp(_))));
     assert!(
         fixture.runtime.live(instance_id).await.unwrap().is_none(),
         "opening WatchConversation must not spawn a secondary session"
@@ -262,6 +263,129 @@ async fn watch_on_a_reaped_secondary_serves_idle_without_spawning_until_ensured(
         }
         other => panic!("expected snapshot from the newly ensured session, got {other:?}"),
     }
+}
+
+#[tokio::test]
+async fn idle_watch_resume_with_returned_cursor_is_accepted() {
+    let mut fixture = Fixture::start().await;
+    let instance_id = "device:idle-resume";
+    let mut stream = fixture
+        .coordinator
+        .watch_conversation(request(
+            WatchConversationRequest {
+                instance_id: instance_id.into(),
+                resume_cursor: None,
+            },
+            None,
+        ))
+        .await
+        .unwrap()
+        .into_inner();
+    let first = next_frame(&mut stream).await;
+    assert!(first.cursor.is_none());
+    drop(stream);
+
+    let mut resumed = fixture
+        .coordinator
+        .watch_conversation(request(
+            WatchConversationRequest {
+                instance_id: instance_id.into(),
+                resume_cursor: first.cursor,
+            },
+            None,
+        ))
+        .await
+        .unwrap()
+        .into_inner();
+    let idle = next_frame(&mut resumed).await;
+    assert!(idle.cursor.is_none());
+    assert!(matches!(idle.body, Some(conversation_frame::Body::State(_))));
+    fixture.server.shutdown().await;
+}
+
+#[tokio::test]
+async fn idle_watch_flag_off_spawns_the_secondary() {
+    let mut fixture = Fixture::start().await;
+    fixture.flags.set(SECONDARY_IDLE_WATCH_FLAG, false).unwrap();
+    let instance_id = "device:spawn-on-watch";
+    let mut stream = fixture
+        .coordinator
+        .watch_conversation(request(
+            WatchConversationRequest {
+                instance_id: instance_id.into(),
+                resume_cursor: None,
+            },
+            None,
+        ))
+        .await
+        .unwrap()
+        .into_inner();
+    let snapshot = next_frame(&mut stream).await;
+    assert!(matches!(snapshot.body, Some(conversation_frame::Body::Snapshot(_))));
+    assert!(
+        fixture.runtime.live(instance_id).await.unwrap().is_some(),
+        "disabling secondary_idle_watch must restore spawn-on-watch"
+    );
+    fixture.server.shutdown().await;
+}
+
+#[tokio::test]
+async fn idle_watch_ends_when_the_device_is_revoked() {
+    let mut fixture = Fixture::start().await;
+    let paired = fixture.pair().await;
+    let instance_id = format!("device:{}", paired.device_id);
+    let mut stream = fixture
+        .remote_coordinator
+        .watch_conversation(request(
+            WatchConversationRequest {
+                instance_id: instance_id.clone(),
+                resume_cursor: None,
+            },
+            Some(&paired.bearer_token),
+        ))
+        .await
+        .unwrap()
+        .into_inner();
+    let idle = next_frame(&mut stream).await;
+    assert!(idle.cursor.is_none());
+    fixture
+        .session
+        .revoke_paired_device(request(
+            RevokePairedDeviceRequest {
+                device_id: paired.device_id.clone(),
+            },
+            None,
+        ))
+        .await
+        .unwrap();
+    let status = wait_stream_status(&mut stream).await;
+    assert_eq!(status.code(), Code::Unauthenticated);
+    fixture.server.shutdown().await;
+}
+
+#[tokio::test]
+async fn idle_watch_ends_when_client_network_api_is_disabled() {
+    let mut fixture = Fixture::start().await;
+    let paired = fixture.pair().await;
+    let instance_id = format!("device:{}", paired.device_id);
+    let mut stream = fixture
+        .remote_coordinator
+        .watch_conversation(request(
+            WatchConversationRequest {
+                instance_id,
+                resume_cursor: None,
+            },
+            Some(&paired.bearer_token),
+        ))
+        .await
+        .unwrap()
+        .into_inner();
+    let idle = next_frame(&mut stream).await;
+    assert!(idle.cursor.is_none());
+    fixture.flags.set(CLIENT_NETWORK_API_FLAG, false).unwrap();
+    let status = wait_stream_status(&mut stream).await;
+    assert_eq!(status.code(), Code::Unavailable);
+    fixture.server.shutdown().await;
 }
 
 #[tokio::test]
