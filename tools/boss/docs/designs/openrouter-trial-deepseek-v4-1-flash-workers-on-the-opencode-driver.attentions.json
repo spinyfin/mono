@@ -1,0 +1,7 @@
+[
+  {
+    "question_type": "yes_no",
+    "prompt": "Approve the initial provider list for DeepSeek V4.1 Flash: Morph, Doubleword, Parasail, DeepInfra and Cohere, each on its fp8 endpoint, all listed by OpenRouter as zero data retention? No means the list is revised before the driver is built; the design's table shows the candidates that were left out and why.",
+    "anchor": "provider-preferences-and-the-approved-list"
+  }
+]
