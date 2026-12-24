@@ -1018,13 +1018,15 @@ def _shell_nested_bodies_base(group):
             "or as a && / ; sequence instead of shell control flow or dynamic builtins"
         )
     if base in SHELL_PROGRAMS:
+        # A refused syntax check still yields any -c body: `-n` is ignored by
+        # interactive shells, and some guards inspect bodies but not reasons.
+        noexec_reason = None
         if base in NOEXEC_SHELL_PROGRAMS and not feature_flag_disabled("shell_noexec_and_literal_for"):
             noexec = _check_noexec_shell(group, rest, base)
             if noexec is not None:
-                allowed, reason = noexec
+                allowed, noexec_reason = noexec
                 if allowed:
                     return [], None
-                return [], reason
         index = 1
         while index < len(rest):
             token = rest[index]
@@ -1041,10 +1043,10 @@ def _shell_nested_bodies_base(group):
             else:
                 body, _ = _command_option_body(rest, index)
             if body is not None:
-                return [body], None
+                return [body], noexec_reason
             # These options consume a value rather than a script operand.
             index += 2 if token in ("--rcfile", "--init-file", "-o", "-O") else 1
-        return [], (
+        return [], noexec_reason or (
             "shell stdin or script execution cannot be inspected; "
             "use bash -n <file> / sh -n <file> / zsh -n <file> for a syntax check, or run the commands directly"
         )
@@ -2626,7 +2628,7 @@ assert "$OTHER" in cat_grp[1], cat_grp
 other_pos = cat_grp[1].index("$OTHER")
 assert cat_grp.literal_chars[1][other_pos] == "d", cat_grp.literal_chars[1]
 
-# Loop variable binding is emitted as a shell-quoted NAME=value prefix per iteration (C5).
+# Loop variable binding is emitted as a shell-quoted NAME=value prefix per iteration.
 assert command_groups(b_sq[0])[0] == ["v=a"], b_sq
 assert command_groups(b_sq[0])[2] == ["v=b"], b_sq
 
@@ -2647,7 +2649,7 @@ assert "v='a; sudo id'" in b_sep[0], b_sep
 b_redir = check_allowed("for v in a b; do echo \"$v\" > /outside/$v; done")
 assert has_redirect(b_redir[0]), b_redir
 
-# Attached redirects inside and outside a loop remain raw unquoted operators (C4).
+# Attached redirects inside and outside a loop remain raw unquoted operators.
 b_attached_in = check_allowed("for v in a b; do echo hi>/outside/$v; done")
 assert "hi>/outside/a" in b_attached_in[0] and "hi'>'" not in b_attached_in[0], b_attached_in
 b_attached_out = check_allowed("echo x>/dev/null; for v in a; do echo x>&2; done")
@@ -2656,13 +2658,13 @@ assert not has_redirect(b_attached_out[0]), b_attached_out
 b_quoted_gt = check_allowed("for v in a; do echo 'x>y'; done")
 assert "x>y" in command_groups(b_quoted_gt[0])[1][1] and "'x>y'" in b_quoted_gt[0] and not has_redirect(b_quoted_gt[0]), b_quoted_gt
 
-# Here-strings round-trip cleanly inside and outside loops (C3).
+# Here-strings round-trip cleanly inside and outside loops.
 b_herestr_in = check_allowed("for v in a b; do cat <<< \"$v\"; done")
 assert "<<<" in b_herestr_in[0] and "<<'<'" not in b_herestr_in[0], b_herestr_in
 b_herestr_out = check_allowed("cat <<< 'hi'; for v in a; do echo \"$v\"; done")
 assert "<<<" in b_herestr_out[0] and "<<'<'" not in b_herestr_out[0], b_herestr_out
 
-# Empty unquoted loop-variable expansion and custom IFS fail closed (C1).
+# Empty unquoted loop-variable expansion and custom IFS fail closed.
 check_denied("for v in \"\"; do $v bash -c 'sudo id'; done", "empty value")
 check_denied("for v in \"\"; do ${v} bash -c 'sudo id'; done", "empty value")
 check_allowed("for v in \"\" a; do echo \"$v\"; done")
@@ -2670,17 +2672,17 @@ check_denied("IFS=,; for c in 'git,push'; do $c; done", "IFS is modified")
 check_denied("for c in 'git,push'; do IFS=, $c; done", "IFS is modified")
 check_denied("for IFS in ,; do echo ok; done", "cannot shadow IFS")
 
-# Arithmetic (( )) and clustered wait -fp inside loop body are denied (C6).
+# Arithmetic (( )) and clustered wait -fp inside loop body are denied.
 check_denied("for x in 1 2; do (( x++ )); done", "arithmetic evaluation")
 check_denied("for x in 1 2; do (( x += 1 )); done", "arithmetic evaluation")
 check_denied("for x in 1 2; do wait -fp x; done", "reassigns loop variable")
 check_denied("for x in 1 2; do wait -fpx; done", "reassigns loop variable")
 check_allowed("for x in 1 2; do (echo $x); done")
 
-# Heredocs combined with a for loop refuse with actionable guidance (C3).
+# Heredocs combined with a for loop refuse with actionable guidance.
 check_denied("cat <<EOF\nhi\nEOF\nfor x in a b; do echo $x; done", "separate commands")
 
-# Disabled feature flag skips both _check_noexec_shell and expand_for_loops (C2).
+# Disabled feature flag skips both _check_noexec_shell and expand_for_loops.
 os.environ["BOSS_FEATURE_FLAGS_PATH"] = "/tmp/nonexistent-test-flags-$$"
 import tempfile
 with tempfile.NamedTemporaryFile("w", delete=False) as tf:

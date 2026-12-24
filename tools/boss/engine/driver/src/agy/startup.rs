@@ -48,7 +48,9 @@ pub fn verify_startup_authorization(input: &PermissionInput) -> anyhow::Result<A
     let installed: Value =
         serde_json::from_slice(&fs::read(hooks_file_path(&home)).context("reading agy startup hooks")?)
             .context("agy startup hooks are malformed")?;
-    if installed != json!({ HOOK_GROUP: authorization_hooks_map(&expected)? }) {
+    if installed
+        != json!({ HOOK_GROUP: authorization_hooks_map(&expected, interception.feature_flags_path.as_deref())? })
+    {
         bail!("agy startup hooks do not match the complete expected lifecycle wiring");
     }
     let settings_path = session_settings_path_for_run(&expected.run_id)?;
