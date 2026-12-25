@@ -494,3 +494,5 @@ fn archive_adoption_keeps_ambiguous_multi_project_efforts_without_a_primary() {
     assert!(changed.threads[0].primary_project_id.is_none());
     assert!(changed.removed.is_empty());
 }
+
+mod promotion_regressions;

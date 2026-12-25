@@ -172,8 +172,45 @@ fn backfill_turns(
     // Search perpetual history as well as the classifier's bounded lookback.
     for anchor in load_turns(tx, index, &extra_turn_uids.iter().cloned().collect())? {
         let phrase = anchor.owner_excerpt.trim();
-        if phrase.chars().count() >= 16 {
-            turns.extend(fts_turns(tx, &[phrase.to_owned()])?);
+        let words: BTreeSet<String> = phrase
+            .split(|c: char| !c.is_alphanumeric())
+            .filter(|word| word.chars().count() >= 4)
+            .map(str::to_lowercase)
+            .filter(|word| {
+                !matches!(
+                    word.as_str(),
+                    "please"
+                        | "what"
+                        | "status"
+                        | "ahead"
+                        | "thanks"
+                        | "thank"
+                        | "this"
+                        | "that"
+                        | "with"
+                        | "have"
+                        | "more"
+                        | "continue"
+                        | "going"
+                )
+            })
+            .collect();
+        if phrase.chars().count() < 16 || words.len() < 3 {
+            continue;
+        }
+        let mut stmt = tx.prepare(
+            "SELECT h.turn_uid FROM coordinator_history_turns h
+             WHERE trim(h.owner_excerpt)=?1 AND EXISTS (
+                 SELECT 1 FROM coordinator_history_turn_products p WHERE p.turn_uid=h.turn_uid
+                 AND p.product_id IN (SELECT value FROM json_each(?2))) LIMIT 6",
+        )?;
+        let matches = stmt
+            .query_map(params![phrase, serde_json::to_string(&thread.product_ids)?], |r| {
+                r.get::<_, String>(0)
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        if matches.len() <= 5 {
+            turns.extend(matches);
         }
     }
     turns.retain(|turn| {
@@ -201,6 +238,20 @@ fn tag_backfill(tx: &Connection, thread_id: &str, turns: &[String], now_ms: i64)
         )?;
     }
     Ok(turns.to_vec())
+}
+
+/// A terminal effort or explicit primary unlink is a durable owner decision.
+fn project_promotion_suppressed(tx: &Connection, project_id: &str) -> Result<bool> {
+    Ok(tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM coordinator_threads t WHERE t.creation_trigger='ongoing_effort'
+            AND t.status IN ('closed','resolved','expired') AND (t.primary_project_id=?1 OR (t.primary_project_id IS NULL AND EXISTS(
+                SELECT 1 FROM coordinator_thread_links l WHERE l.thread_id=t.id
+                AND l.target_kind='project' AND l.target_id=?1 AND l.derived=0)
+                AND (SELECT COUNT(*) FROM coordinator_thread_links l WHERE l.thread_id=t.id AND l.target_kind='project')=1))
+         UNION ALL SELECT 1 FROM coordinator_effort_removals WHERE kind='primary_project' AND target_id=?1)",
+            [project_id],
+            |r| r.get::<_, bool>(0),
+        )?)
 }
 
 fn promote_project(
@@ -234,17 +285,7 @@ fn promote_project(
         .transpose()?
         .flatten()
         .is_some_and(|thread| thread.creation_trigger == CoordinatorThreadCreationTrigger::OngoingEffort);
-    if !ongoing && tx.query_row(
-            "SELECT EXISTS(SELECT 1 FROM coordinator_threads t WHERE t.creation_trigger='ongoing_effort'
-            AND t.status IN ('closed','resolved','expired') AND (t.primary_project_id=?1 OR (t.primary_project_id IS NULL AND EXISTS(
-                SELECT 1 FROM coordinator_thread_links l WHERE l.thread_id=t.id
-                AND l.target_kind='project' AND l.target_id=?1 AND l.derived=0)
-                AND (SELECT COUNT(*) FROM coordinator_thread_links l WHERE l.thread_id=t.id AND l.target_kind='project')=1))
-         UNION ALL SELECT 1 FROM coordinator_effort_removals WHERE kind='primary_project' AND target_id=?1)",
-            [project_id],
-            |r| r.get::<_, bool>(0),
-        )?
-    {
+    if !ongoing && project_promotion_suppressed(tx, project_id)? {
         return Ok(None);
     }
     let substantive: Vec<&EffortTurn> = turns
@@ -487,6 +528,12 @@ impl WorkDb {
         let adopted = adopt_project(&tx, thread_id, project_id, now_ms)?;
         tx.commit()?;
         Ok(adopted)
+    }
+
+    /// Whether automatic promotion would replace a terminal or unlinked effort.
+    pub fn coordinator_project_effort_promotion_suppressed(&self, project_id: &str) -> Result<bool> {
+        let conn = self.connect()?;
+        project_promotion_suppressed(&conn, project_id)
     }
 
     /// Project ids referenced by these turns, including task/design-doc/PR
