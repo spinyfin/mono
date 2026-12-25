@@ -17,9 +17,11 @@ enum ExperimentReadoutComponentScene {
         },
         makeView: { context in
             let compact = context.arguments.contains("--compact-build")
-            let key = compact ? "compact_build_output_v1" : "investigation_routing"
+            let ciRelease = context.arguments.contains("--ci-release")
+            let key = ciRelease ? "free_workers_during_ci_v1" : compact ? "compact_build_output_v1" : "investigation_routing"
             var report = try ExperimentReadoutFixtures.report(state: context.state ?? "populated")
             if compact { ExperimentReadoutFixtures.compactBuild(&report, empty: context.state == "empty") }
+            if ciRelease { ExperimentReadoutFixtures.ciRelease(&report, state: context.state ?? "populated") }
             let snapshot = context.state == "error" ? nil : ExperimentComparisonBuilder.buildExperiment(
                 key: key, usageReport: nil, outcomesReport: report, estimateUsd: true
             )
@@ -62,6 +64,46 @@ enum ExperimentReadoutFixtures {
             "Compact build actual use (treatment, eligible implementation kinds; primary stage filed_work): \(empty ? 0 : 12) runs used the command; \(empty ? 0 : 18) invocations, \(empty ? 0 : 16) summaries, \(empty ? 0 : 2) original-output fallbacks, \(empty ? 0 : 3) full-log reads. Counts come from deduplicated tool-result receipts, not assignment; direct file reads have no receipt.",
             "Primary stage tokens include all retries, tool outputs, diagnostic reads and prompt overhead, whether or not a command was used.",
         ]
+    }
+
+    static func ciRelease(_ report: inout ExperimentOutcomesReport, state: String) {
+        let key = "free_workers_during_ci_v1"
+        let description = "Treatment finishes workers while CI runs; control keeps waiting."
+        var entry = ExperimentListEntry(key: key, state: "off", lane: "worker_prompt", splits: true,
+            applicableDrivers: [], primaryStage: "filed_work")
+        entry.description = description
+        report.experiments = [entry]
+        report.outcomes.experiment = key
+        report.outcomes.experimentDescription = description
+        report.outcomes.primaryStage = "filed_work"
+        report.outcomes.timing = ExperimentTiming(running: false, stateChangedInWindow: false)
+        guard let original = report.outcomes.readout?.metrics,
+              var cost = original.first(where: { $0.metric == "cost_per_merged_family" }),
+              var slots = original.first(where: { $0.metric == "time_to_merge" }),
+              var repairs = original.first(where: { $0.metric == "revisions_per_family" }),
+              var closed = original.first(where: { $0.metric == "merge_rate" }) else { return }
+        cost.metric = "mean_cost_per_merged_family"
+        cost.estimand = "mean estimated USD per merged family (all revisions and CI fixes)"
+        slots.metric = "worker_slot_seconds_per_merged_family"
+        slots.estimand = "mean recorded worker-slot seconds per merged family"
+        repairs.metric = "ci_fix_runs_per_family"
+        repairs.estimand = "mean CI-fix runs per PR family"
+        closed.metric = "closed_unmerged_rate"
+        closed.estimand = "share of PR families closed unmerged"
+        if state != "empty" {
+            slots.treatment = 6000; slots.control = 7200; slots.difference = -1200
+            slots.intervalLow = -1800; slots.intervalHigh = -600; slots.verdict = "treatment_better"
+            repairs.treatment = 0.2; repairs.control = 0.2; repairs.difference = 0
+            repairs.intervalLow = -0.1; repairs.intervalHigh = 0.1; repairs.verdict = "no_clear_difference"
+            closed.treatment = 0.05; closed.control = 0.05; closed.difference = 0
+            closed.intervalLow = -0.05; closed.intervalHigh = 0.05; closed.verdict = "no_clear_difference"
+        }
+        if state == "withheld" {
+            slots.verdict = "not_enough_data"
+            slots.difference = nil; slots.intervalLow = nil; slots.intervalHigh = nil
+            slots.reason = "Incomplete recorded worker-slot time coverage"
+        }
+        report.outcomes.readout?.metrics = [cost, slots, repairs, closed] + original
     }
 
     static func report(state: String) throws -> ExperimentOutcomesReport {
