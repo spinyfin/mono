@@ -5,7 +5,11 @@ import os
 final class EngineClient: @unchecked Sendable {
     var onEvent: (@MainActor @Sendable (EngineEvent) -> Void)?
     /// Optional stage-timing probe installed by diagnostics/tests; nil in production.
-    var applyStageProbe: BoardApplyStageProbe?
+    var applyStageProbe: BoardApplyStageProbe? {
+        get { applyStageProbeLock.withLock { $0 } }
+        set { applyStageProbeLock.withLock { $0 = newValue } }
+    }
+    private let applyStageProbeLock = OSAllocatedUnfairLock<BoardApplyStageProbe?>(initialState: nil)
 
     private let socketPaths: [String]
     private var socketIndex = 0
@@ -1063,20 +1067,7 @@ final class EngineClient: @unchecked Sendable {
                     doneCountsOnly = Set(changes.keys).isSubset(of: ["done_sections", "dependency_refs"])
                 }
             }
-            let parsers = ParsedWorkTreeDeltaCache.Parsers(
-                product: { self.parseProduct($0) },
-                project: { self.parseProject($0) },
-                task: { self.parseTask($0) },
-                runtime: { self.parseTaskRuntime($0) },
-                dependency: { self.parseWorkItemDependency($0) },
-                externalPeer: { self.decodeWire(ExternalDependencyPeer.self, from: $0) },
-                idea: { self.decodeWire(WorkIdea.self, from: $0) },
-                attentionItem: { self.parseAttentionItem($0) },
-                attentionGroup: { self.parseAttentionGroup($0) },
-                attentionMember: { self.parseAttention($0) },
-                plannerRun: { self.decodeWire(PlannerRunSummary.self, from: $0) },
-                doneSummary: { WorkDoneSummary($0) }
-            )
+            let parsers = workTreeParsers
             let deltaStart = applyStageProbe != nil ? PopulationTiming.now() : 0
             let appliedSnapshot: ParsedWorkTreeDeltaCache.Snapshot? = (payload["update"] as? [String: Any])
                 .flatMap { parsedWorkTreeCache.apply($0, parsers: parsers) }
@@ -2472,7 +2463,7 @@ final class EngineClient: @unchecked Sendable {
     /// Decode a `Codable` wire type from a `JSONSerialization` dict, mirroring
     /// the `parseAttentionItem` re-serialise-then-`JSONDecoder` pattern used for
     /// the other snake_cased engine payloads in this file.
-    private func decodeWire<T: Decodable>(_ type: T.Type, from payload: [String: Any]) -> T? {
+    func decodeWire<T: Decodable>(_ type: T.Type, from payload: [String: Any]) -> T? {
         guard let data = try? JSONSerialization.data(withJSONObject: payload),
               let value = try? JSONDecoder().decode(T.self, from: data)
         else {
@@ -2519,7 +2510,7 @@ final class EngineClient: @unchecked Sendable {
                     deltaApplyMs: ctx.deltaApplyMs,
                     decodePendingBytes: ctx.decodePendingBytes,
                     queueDepthAtEmit: state.pending.count + 1,
-                    observations: BoardApplyStageProbe.observations(in: event),
+                    observations: probe?.observations(in: event) ?? [],
                     invalidationClass: invalidationClass,
                     invalidatedItemIDs: invalidatedItemIDs
                 )

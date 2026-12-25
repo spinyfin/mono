@@ -1,84 +1,9 @@
 import Foundation
 
-/// Lives on EngineClient's serial decode queue. The UI receives the reconciled
-/// authoritative tree through its existing apply path, including cache eviction.
-struct WorkTreeDeltaCache {
-    private var sequence: UInt64?
-    private var tree: [String: Any]?
-    private var connectionGeneration: Int?
-
-    mutating func startConnection(_ generation: Int) {
-        guard connectionGeneration != generation else { return }
-        connectionGeneration = generation
-        resetBase()
-    }
-
-    mutating func resetBase() {
-        sequence = nil
-        tree = nil
-    }
-
-    /// The field each keyed collection is merged on; mirrors
-    /// `boss_protocol::work_tree_delta`. Every other keyed field uses `id`.
-    private static func recordKey(forField field: String) -> String {
-        switch field {
-        case "task_runtimes": return "work_item_id"
-        case "planner_runs": return "project_id"
-        default: return "id"
-        }
-    }
-
-    mutating func apply(_ update: [String: Any]) -> [String: Any]? {
-        guard let nextSequence = update["sequence"] as? UInt64,
-              let productID = update["product_id"] as? String,
-              let changes = update["changes"] as? [String: Any] else { return nil }
-        if let base = update["base_sequence"] as? UInt64 {
-            guard sequence == base, var next = tree,
-                  (next["product"] as? [String: Any])?["id"] as? String == productID else { return nil }
-            for (field, rawPatch) in changes {
-                guard let patch = rawPatch as? [String: Any] else { return nil }
-                if let replacement = patch["replace"] {
-                    next[field] = replacement
-                    continue
-                }
-                let key = Self.recordKey(forField: field)
-                // The engine omits an empty collection from a snapshot, so an
-                // absent field is an empty one.
-                guard let before = (next[field] ?? [[String: Any]]()) as? [[String: Any]],
-                      let upserts = patch["upserts"] as? [[String: Any]] else { return nil }
-                var records: [String: [String: Any]] = [:]
-                var oldOrder: [String] = []
-                for row in before {
-                    guard let id = row[key] as? String, records[id] == nil else { return nil }
-                    records[id] = row
-                    oldOrder.append(id)
-                }
-                for row in upserts {
-                    guard let id = row[key] as? String else { return nil }
-                    records[id] = row
-                }
-                let order = patch["order"] as? [String] ?? oldOrder
-                guard Set(order).count == order.count else { return nil }
-                var rows: [[String: Any]] = []
-                for id in order {
-                    guard let row = records[id] else { return nil }
-                    rows.append(row)
-                }
-                next[field] = rows
-            }
-            tree = next
-        } else {
-            guard (changes["product"] as? [String: Any])?["id"] as? String == productID else { return nil }
-            tree = changes
-        }
-        sequence = nextSequence
-        return tree
-    }
-}
-
 /// Maintains typed, parsed board collections on `EngineClient`'s serial decode
 /// queue so a `work_tree_update` delta only parses its `upserts` rather than
-/// re-parsing every unchanged row in the product.
+/// re-parsing every unchanged row in the product. The UI receives the
+/// reconciled tree through its existing apply path, including cache eviction.
 struct ParsedWorkTreeDeltaCache {
     struct Parsers {
         var product: ([String: Any]) -> WorkProduct?
@@ -132,11 +57,14 @@ struct ParsedWorkTreeDeltaCache {
         mutating func applyPatch(_ patch: [String: Any], key: String, parse: ([String: Any]) -> T?) -> Bool {
             guard let upserts = patch["upserts"] as? [[String: Any]] else { return false }
             parsedCount = 0
+            let nextOrder = patch["order"] as? [String]
             var changedIDs: [String] = []
             var needsRebuild = false
             for row in upserts {
                 guard let id = row[key] as? String else { return false }
                 let previous = byID[id]
+                // Membership only changes through `order`.
+                if previous == nil && nextOrder == nil { continue }
                 if let parsed = parse(row) {
                     byID[id] = .value(parsed)
                     parsedCount += 1
@@ -154,10 +82,13 @@ struct ParsedWorkTreeDeltaCache {
                     }
                 }
             }
-            if let nextOrder = patch["order"] as? [String] {
+            if let nextOrder {
                 guard Set(nextOrder).count == nextOrder.count else { return false }
                 for id in nextOrder where byID[id] == nil { return false }
                 order = nextOrder
+                // Ids left out of the order are tombstones.
+                let live = Set(nextOrder)
+                byID = byID.filter { live.contains($0.key) }
                 needsRebuild = true
             }
             if needsRebuild {
@@ -289,8 +220,8 @@ struct ParsedWorkTreeDeltaCache {
                   productID == nextProductID,
                   var nextProduct = product else { return nil }
 
-            // Save deltas? If a patch is malformed, reset so the caller
-            // fetches a clean full snapshot (same recovery contract as raw cache).
+            // A malformed patch resets the cache so that the caller fetches a
+            // clean full snapshot.
             var dependenciesDirty = false
             for (field, rawPatch) in changes {
                 guard let patch = rawPatch as? [String: Any] else {
@@ -390,6 +321,25 @@ struct ParsedWorkTreeDeltaCache {
             doneReferences: doneReferences.values,
             parsedTaskCount: tasks.parsedCount,
             parsedChoreCount: chores.parsedCount
+        )
+    }
+}
+
+extension EngineClient {
+    var workTreeParsers: ParsedWorkTreeDeltaCache.Parsers {
+        ParsedWorkTreeDeltaCache.Parsers(
+            product: { self.parseProduct($0) },
+            project: { self.parseProject($0) },
+            task: { self.parseTask($0) },
+            runtime: { self.parseTaskRuntime($0) },
+            dependency: { self.parseWorkItemDependency($0) },
+            externalPeer: { self.decodeWire(ExternalDependencyPeer.self, from: $0) },
+            idea: { self.decodeWire(WorkIdea.self, from: $0) },
+            attentionItem: { self.parseAttentionItem($0) },
+            attentionGroup: { self.parseAttentionGroup($0) },
+            attentionMember: { self.parseAttention($0) },
+            plannerRun: { self.decodeWire(PlannerRunSummary.self, from: $0) },
+            doneSummary: { WorkDoneSummary($0) }
         )
     }
 }

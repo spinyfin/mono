@@ -1,5 +1,29 @@
+import Darwin
 import Foundation
 import os
+
+/// CPU time consumed by one thread, readable from any other thread.
+struct ThreadCPUClock: Sendable {
+    let thread: thread_act_t
+
+    static func current() -> ThreadCPUClock {
+        ThreadCPUClock(thread: pthread_mach_thread_np(pthread_self()))
+    }
+
+    func nanos() -> UInt64 {
+        var info = thread_basic_info()
+        var count = mach_msg_type_number_t(MemoryLayout<thread_basic_info>.size / MemoryLayout<integer_t>.size)
+        let result = withUnsafeMutablePointer(to: &info) { pointer in
+            pointer.withMemoryRebound(to: integer_t.self, capacity: Int(count)) {
+                thread_info(thread, thread_flavor_t(THREAD_BASIC_INFO), $0, &count)
+            }
+        }
+        guard result == KERN_SUCCESS else { return 0 }
+        let seconds = UInt64(info.user_time.seconds) + UInt64(info.system_time.seconds)
+        let micros = UInt64(info.user_time.microseconds) + UInt64(info.system_time.microseconds)
+        return seconds * 1_000_000_000 + micros * 1_000
+    }
+}
 
 /// Per-event timing and queue metadata attached on the decode queue and
 /// consumed when the event finishes on the main actor. Only allocated when
@@ -85,6 +109,10 @@ final class BoardApplyStageProbe: @unchecked Sendable {
         let endNanos: UInt64
         let activeStageDuringWait: String
         let waitBreakdownMs: [String: Double]
+        /// Main-thread CPU time spent while the input waited. Close to `waitMs`
+        /// means the thread was busy; far below it means the thread was blocked,
+        /// idle or not scheduled.
+        let waitCPUMs: Double
         var waitMs: Double { BoardApplyStageProbe.ms(startNanos &- sentNanos) }
         var execMs: Double { BoardApplyStageProbe.ms(endNanos &- startNanos) }
         var totalMs: Double { BoardApplyStageProbe.ms(endNanos &- sentNanos) }
@@ -121,6 +149,16 @@ final class BoardApplyStageProbe: @unchecked Sendable {
     private let state = OSAllocatedUnfairLock(initialState: State())
     private static let maxMainHistory = 2048
 
+    /// Which updates count as load observations. The caller owns the fixture,
+    /// so it supplies both the row ids and how a description names its update.
+    private let observedItemIDs: Set<String>
+    private let observationTick: @Sendable (String) -> Int?
+
+    init(observedItemIDs: Set<String>, observationTick: @escaping @Sendable (String) -> Int?) {
+        self.observedItemIDs = observedItemIDs
+        self.observationTick = observationTick
+    }
+
     static func ms(_ nanos: UInt64) -> Double {
         Double(nanos) / 1_000_000.0
     }
@@ -128,30 +166,9 @@ final class BoardApplyStageProbe: @unchecked Sendable {
     func start() {
         let now = PopulationTiming.now()
         state.withLock { s in
+            s = State()
             s.recording = true
             s.baselineNanos = now
-            s.observations.removeAll(keepingCapacity: true)
-            s.latestTickByItemID.removeAll(keepingCapacity: true)
-            s.samples.removeAll(keepingCapacity: true)
-            s.mainHistory.removeAll(keepingCapacity: true)
-            s.currentMainStage = nil
-            s.inputs.removeAll(keepingCapacity: true)
-            s.drainYields = 0
-            s.maxQueueDepth = 0
-            s.maxDecodePendingBytes = 0
-            s.runtimePatchRequests = 0
-            s.workTreeRequests = 0
-            s.workTreeReqDeltaTrue = 0
-            s.workTreeReqDeltaFalse = 0
-            s.workTreeUpdateBaseNil = 0
-            s.workTreeUpdateCacheMiss = 0
-            s.workTreeResetBase = 0
-            s.workTreeAccepted = 0
-            s.workTreeRejected = 0
-            s.invalidationsRuntime = 0
-            s.invalidationsStructural = 0
-            s.fragmentedFrameCount = 0
-            s.frameFragmentSpanMaxMs = 0
         }
     }
 
@@ -162,7 +179,7 @@ final class BoardApplyStageProbe: @unchecked Sendable {
             guard let id = payload["id"] as? String,
                   let patch = payload["patch"] as? [String: Any],
                   let desc = patch["description"] as? String,
-                  let tick = Self.parseObservationTick(desc) else { return }
+                  let tick = observationTick(desc) else { return }
             state.withLock { s in
                 guard s.recording else { return }
                 s.observations[tick] = ObservationRecord(tick: tick, itemID: id, sendNanos: now)
@@ -332,7 +349,7 @@ final class BoardApplyStageProbe: @unchecked Sendable {
         }
     }
 
-    func recordInputProbe(sentNanos: UInt64, startNanos: UInt64, endNanos: UInt64) {
+    func recordInputProbe(sentNanos: UInt64, startNanos: UInt64, endNanos: UInt64, waitCPUNanos: UInt64) {
         state.withLock { s in
             guard s.recording else { return }
             var breakdown: [String: Double] = [:]
@@ -349,49 +366,38 @@ final class BoardApplyStageProbe: @unchecked Sendable {
                     breakdown[cur.label, default: 0] += Self.ms(startNanos &- overlapStart)
                 }
             }
-            let dominant = breakdown.max(by: { $0.value < $1.value })?.key ?? "idle_or_runloop"
+            let dominant = breakdown.max(by: { $0.value < $1.value })?.key ?? "unattributed"
             s.inputs.append(InputProbeRecord(
                 sentNanos: sentNanos,
                 startNanos: startNanos,
                 endNanos: endNanos,
                 activeStageDuringWait: dominant,
-                waitBreakdownMs: breakdown
+                waitBreakdownMs: breakdown,
+                waitCPUMs: Self.ms(waitCPUNanos)
             ))
         }
     }
 
-    static func parseObservationTick(_ description: String) -> Int? {
-        guard description.hasPrefix("Observation ") else { return nil }
-        return Int(description.dropFirst("Observation ".count))
-    }
-
-    static func observations(in event: EngineEvent) -> [Int] {
+    func observations(in event: EngineEvent) -> [Int] {
+        let items: [WorkItemPayload]
         switch event {
         case .workItemUpdated(let item, _):
-            if case .task(let task) = item, let tick = parseObservationTick(task.description) {
-                return [tick]
-            }
-            return []
+            items = [item]
         case .workRuntimePatch(_, let cards, _, _, _, _):
-            var result: [Int] = []
-            for card in cards {
-                if case .task(let task) = card.item, let tick = parseObservationTick(task.description) {
-                    result.append(tick)
-                }
-            }
-            return result
+            items = cards.map(\.item)
         case .workTree(_, _, let tasks, _, _, _, _, _, _, _, _, _, _, _):
-            var result: [Int] = []
-            for task in tasks where task.id.hasPrefix("task_card-") {
-                if let suffix = Int(task.id.dropFirst("task_card-".count)), suffix < 50,
-                   let tick = parseObservationTick(task.description) {
-                    result.append(tick)
-                }
-            }
-            return result
+            return tasks.compactMap { observedTick(for: $0) }
         default:
             return []
         }
+        return items.compactMap { item in
+            guard case .task(let task) = item else { return nil }
+            return observedTick(for: task)
+        }
+    }
+
+    private func observedTick(for task: WorkTask) -> Int? {
+        observedItemIDs.contains(task.id) ? observationTick(task.description) : nil
     }
 
     private static func percentile(_ values: [Double], _ p: Int) -> Double {
@@ -438,12 +444,14 @@ final class BoardApplyStageProbe: @unchecked Sendable {
             let slowestStage: String
             let slowestWaitMs: Double
             let slowestExecMs: Double
+            let slowestWaitCPUMs: Double
             let slowestTotalMs: Double
             let slowestBreakdown: String
             if let slowest {
                 slowestStage = slowest.activeStageDuringWait
                 slowestWaitMs = slowest.waitMs
                 slowestExecMs = slowest.execMs
+                slowestWaitCPUMs = slowest.waitCPUMs
                 slowestTotalMs = slowest.totalMs
                 slowestBreakdown = slowest.waitBreakdownMs
                     .sorted(by: { $0.value > $1.value })
@@ -454,6 +462,7 @@ final class BoardApplyStageProbe: @unchecked Sendable {
                 slowestStage = "none"
                 slowestWaitMs = 0
                 slowestExecMs = 0
+                slowestWaitCPUMs = 0
                 slowestTotalMs = 0
                 slowestBreakdown = "none"
             }
@@ -483,6 +492,7 @@ final class BoardApplyStageProbe: @unchecked Sendable {
                 + "followup_ms_p50=\(Self.fmt(Self.percentile(followup, 50))) followup_ms_max=\(Self.fmt(followup.max() ?? 0)) "
                 + "p95_input_ms=\(Self.fmt(p95Input)) max_input_ms=\(Self.fmt(slowestTotalMs)) "
                 + "slowest_input_wait_ms=\(Self.fmt(slowestWaitMs)) slowest_input_exec_ms=\(Self.fmt(slowestExecMs)) "
+                + "slowest_input_wait_cpu_ms=\(Self.fmt(slowestWaitCPUMs)) "
                 + "slowest_input_stage=\(slowestStage) slowest_input_breakdown=[\(slowestBreakdown)] "
                 + "first_shown_by=[\(eventTypeSummary)] lanes=[\(laneSummary)] "
                 + "inv_rt_before_shown=\(invRtBeforeShown) inv_st_before_shown=\(invStBeforeShown) "

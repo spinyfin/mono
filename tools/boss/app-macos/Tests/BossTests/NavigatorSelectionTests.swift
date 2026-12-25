@@ -148,31 +148,32 @@ final class NavigatorSelectionTests: XCTestCase {
                 ],
              ]]
         }
-        var cache = WorkTreeDeltaCache()
+        var cache = ParsedWorkTreeDeltaCache()
         cache.startConnection(1)
         let model = NavigatorTestFixture.model([])
-        func apply(_ tree: [String: Any]) throws {
-            let rows = try XCTUnwrap(tree["tasks"] as? [[String: Any]])
-            let tasks = rows.compactMap(model.engine.parseTask)
-            XCTAssertEqual(tasks.count, rows.count)
-            NavigatorTestFixture.snapshot(model, tasks)
+        let parsers = model.engine.workTreeParsers
+        func apply(_ snapshot: ParsedWorkTreeDeltaCache.Snapshot) {
+            XCTAssertEqual(snapshot.tasks.count, 1)
+            NavigatorTestFixture.snapshot(model, snapshot.tasks)
         }
         let initial: [String: Any] = ["product_id": "product", "sequence": UInt64(1), "changes": [
-            "product": ["id": "product"], "tasks": [wire("working", detail: "activity")],
+            "product": ["id": "product", "name": "Product", "slug": "product", "description": "",
+                        "status": "active", "created_at": "", "updated_at": ""],
+            "tasks": [wire("working", detail: "activity")],
         ]]
-        try apply(XCTUnwrap(cache.apply(initial)))
+        apply(try XCTUnwrap(cache.apply(initial, parsers: parsers)))
         model.selectWorkCard("root")
         model.navigator.tab = .history
         let patch: [String: Any] = ["product_id": "product", "sequence": UInt64(2), "base_sequence": UInt64(1),
                                    "changes": ["tasks": ["upserts": [wire("needs_attention", detail: "attention")]]]]
-        try apply(XCTUnwrap(cache.apply(patch)))
+        apply(try XCTUnwrap(cache.apply(patch, parsers: parsers)))
         XCTAssertEqual(model.navigatorSections.map(\.total), [0, 0, 1, 0, 0, 0])
         XCTAssertEqual(model.navigator.selectedRootID, "root")
         XCTAssertEqual(model.navigator.tab, .history)
         cache.startConnection(2)
-        XCTAssertNil(cache.apply(patch))
+        XCTAssertNil(cache.apply(patch, parsers: parsers))
         XCTAssertEqual(model.navigatorSelectedTask?.navigator?.root?.section, "needs_attention")
-        try apply(XCTUnwrap(cache.apply(initial)))
+        apply(try XCTUnwrap(cache.apply(initial, parsers: parsers)))
         XCTAssertEqual(model.navigatorSelectedTask?.navigator?.root?.section, "working")
         XCTAssertEqual(model.navigator.tab, .history)
     }
