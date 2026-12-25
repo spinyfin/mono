@@ -47,4 +47,4 @@ If the outgoing session was torn down and the incoming Codex session fails durin
 
 ## Return to Claude
 
-Select Claude in **Settings → Workers → Interactive driver** and confirm the existing reset flow. The current Codex session remains live until replacement is confirmed. Saved `coordinator.codex_model` and `coordinator.codex_effort` preferences remain intact for the next switch to Codex.
+Select Claude in **Settings → Workers → Interactive Coordinator → Driver** and confirm the existing reset flow. The current Codex session remains live until replacement is confirmed. Saved `coordinator.codex_model` and `coordinator.codex_effort` preferences remain intact for the next switch to Codex.

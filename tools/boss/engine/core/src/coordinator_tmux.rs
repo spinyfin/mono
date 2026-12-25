@@ -680,7 +680,7 @@ pub async fn recreate_after_confirmation(
 }
 
 /// Non-destructive target preflight called before disturbing a live coordinator
-/// during a driver switch or confirmed replacement. Validates flag/backend
+/// during a driver switch or confirmed replacement. Validates backend
 /// compatibility, binaries, instructions, and (for Codex) OAuth readiness without
 /// mutating source auth or creating a generation.
 pub async fn preflight_target_without_disturbing_source(spawn: &CoordinatorSpawn<'_>) -> Result<()> {

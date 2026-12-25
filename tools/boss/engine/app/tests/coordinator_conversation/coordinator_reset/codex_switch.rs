@@ -1430,6 +1430,26 @@ async fn saved_codex_selection_preserves_running_session_and_conversation_rpc_re
     assert_eq!(snap.running_driver.as_deref(), Some("codex"));
     assert!(snap.running);
     assert!(snap.restart_pending);
+    assert!(snap.native_chat_enabled);
+    assert_eq!(
+        state.settings.get_string(COORDINATOR_CODEX_MODEL_SETTING).as_deref(),
+        Some("gpt-6.2-sol")
+    );
+
+    // Disabling `coordinator_native_chat` resolves the effective driver back to
+    // Claude while keeping the configured Codex selection, running Codex session,
+    // and saved Codex model intact.
+    state
+        .feature_flags
+        .set(boss_feature_flags::COORDINATOR_NATIVE_CHAT_FLAG, false)
+        .unwrap();
+    let gated = state.coordinators_config_snapshot().interactive;
+    assert_eq!(gated.driver, "claude");
+    assert_eq!(gated.configured_driver, "codex");
+    assert_eq!(gated.running_driver.as_deref(), Some("codex"));
+    assert!(gated.running);
+    assert!(gated.restart_pending);
+    assert!(!gated.native_chat_enabled);
     assert_eq!(
         state.settings.get_string(COORDINATOR_CODEX_MODEL_SETTING).as_deref(),
         Some("gpt-6.2-sol")

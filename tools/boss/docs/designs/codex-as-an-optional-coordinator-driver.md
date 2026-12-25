@@ -309,11 +309,11 @@ Scope: in-scope
 
 ### Add owner-controlled switching with quota-safe continuity
 
-**Status: unblocked (depends on usage attribution).** Expose the driver and provider-specific model preferences in existing coordinator settings, and extend the current reset flow to apply a staged selection. Preserve handoff/history, drafts and attachments; support an explicit no-source-model-call switch when quota is exhausted. Keep the pane layout and rendering unchanged and gate all new routing on the engine flag.
+**Status: unblocked (depends on usage attribution).** Expose the driver and provider-specific model preferences in existing coordinator settings, and extend the current reset flow to apply a staged selection. Preserve handoff/history, drafts and attachments; support an explicit no-source-model-call switch when quota is exhausted. Keep the pane layout and rendering unchanged and require native chat for Codex routing.
 
 Major deliverables:
 
-1. Settings selection and active-versus-desired identity with Claude defaults, validation and runtime kill-switch behavior.
+1. Settings selection and active-versus-desired identity with Claude defaults, validation and native-chat gating behavior.
 2. Preflight, fresh-handoff normal switch (`session/close` orderly teardown) and explicit forced recovery path with sanitized prior conversation and generation fencing.
 3. Integration tests and actual UI captures for both directions, failed target startup, stale handoff and pending attachments.
 
@@ -352,7 +352,7 @@ Scope: in-scope
 
 ### Verify the integrated coordinator and publish comparison evidence
 
-**Status: unblocked (depends on owner-controlled switching).** Run the genuine isolated app/engine/host/adapter path for both drivers and the quota-escape matrix, using reusable scenarios in the repository. Record acceptance and qualitative comparison evidence before enabling the owner opt-in; leave the default-off flag unchanged. Acceptance scenarios explicitly verify root handoff writes and fresh-child (`fork_turns: "none"`) isolation against an isolated engine, overlapping owner responsiveness and post-completion reporting while delegated children run, and clean `session/close` adapter teardown without `SIGKILL`. This is the integration acceptance campaign, not a substitute for tests in earlier PRs.
+**Status: unblocked (depends on owner-controlled switching).** Run the genuine isolated app/engine/host/adapter path for both drivers and the quota-escape matrix, using reusable scenarios in the repository. Record acceptance and qualitative comparison evidence before enabling the owner opt-in; leave Claude as the default driver. Acceptance scenarios explicitly verify root handoff writes and fresh-child (`fork_turns: "none"`) isolation against an isolated engine, overlapping owner responsiveness and post-completion reporting while delegated children run, and clean `session/close` adapter teardown without `SIGKILL`. This is the integration acceptance campaign, not a substitute for tests in earlier PRs.
 
 Major deliverables:
 
