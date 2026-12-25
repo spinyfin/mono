@@ -296,6 +296,79 @@ sys.exit(0 if value in ("enabled", "active") else 1)
                 result = self._run_bash(code, UNIT_FILE_STATE=unit_file, ACTIVE_STATE=active)
                 self.assertEqual(result.returncode == 0, passes, result.stderr)
 
+    def test_j23_treats_sigterm_exit_143_as_clean_stop_but_rejects_real_failures(self) -> None:
+        base_unit = (NATIVELINK_DIR / "headcrash-worker/nativelink-worker.service").read_text()
+        j23_step = next(step for step in self.rb.steps if step.id == "j23")
+        j23_script = "\n".join(step_code_texts(j23_step))
+        dropin_match = re.search(
+            r"70-spot-ephemeral\.conf\"\s*<<'EOF'\n(.*?)\nEOF",
+            j23_script,
+            re.DOTALL,
+        )
+        self.assertIsNotNone(dropin_match, "J23 must write 70-spot-ephemeral.conf")
+
+        def parse_service_section(text: str) -> dict[str, str]:
+            section: str | None = None
+            values: dict[str, str] = {}
+            for raw in text.splitlines():
+                line = raw.strip()
+                if not line or line.startswith("#"):
+                    continue
+                if line.startswith("[") and line.endswith("]"):
+                    section = line[1:-1]
+                elif section == "Service" and "=" in line:
+                    key, value = line.split("=", 1)
+                    values[key.strip()] = value.strip()
+            return values
+
+        effective = {
+            **parse_service_section(base_unit),
+            **parse_service_section(dropin_match.group(1)),
+        }
+        success_statuses = set(effective.get("SuccessExitStatus", "").split())
+        prevent_restart = set(effective.get("RestartPreventExitStatus", "").split())
+        self.assertIn("143", success_statuses)
+        self.assertNotIn("78", success_statuses)
+        self.assertEqual(effective.get("Restart"), "always")
+        self.assertIn("78", prevent_restart)
+
+        j23_tail = self._step_tail("j23", "systemctl --user disable --now")
+        self.assertNotIn("reset-failed", j23_tail)
+        # Stub check-ephemeral-ready.py so the tail reaches the state assertions.
+        check_script = self.tmp / "nativelink/check-ephemeral-ready.py"
+        check_script.parent.mkdir(parents=True, exist_ok=True)
+        check_script.write_text("#!/bin/sh\nexit 0\n")
+        check_script.chmod(0o755)
+        self._fake_command("systemctl", """
+success_statuses = set(os.environ["SUCCESS_EXIT_STATUS"].split())
+exit_status = os.environ["EXIT_STATUS"]
+state = {"UnitFileState": "disabled", "ActiveState": "inactive" if exit_status in ("0", *success_statuses) else "failed"}
+if "disable" in sys.argv:
+    sys.exit(0)
+if "show" in sys.argv:
+    for name in sys.argv[sys.argv.index("-p") + 1].split(","):
+        print(state[name] if "--value" in sys.argv else f"{name}={state[name]}")
+    sys.exit(0)
+sys.exit(1)
+""")
+
+        for exit_status, passes in (
+            ("0", True),
+            ("143", True),   # clean SIGTERM stop
+            ("78", False),   # fail-closed configuration/admission refusal
+            ("1", False),    # unexpected error exit
+            ("139", False),  # SIGSEGV crash (128+11)
+        ):
+            with self.subTest(exit_status=exit_status):
+                result = self._run_bash(
+                    j23_tail,
+                    EXIT_STATUS=exit_status,
+                    SUCCESS_EXIT_STATUS=" ".join(sorted(success_statuses)),
+                )
+                self.assertEqual(result.returncode == 0, passes, result.stderr)
+                if not passes:
+                    self.assertIn("ActiveState=failed", result.stderr)
+
     def test_worker_start_waits_for_a_registration_from_this_start(self) -> None:
         self._fake_command("systemctl", """
 if "show" in sys.argv:

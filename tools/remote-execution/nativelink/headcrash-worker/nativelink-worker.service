@@ -7,6 +7,11 @@ ExecStart=%h/nativelink/nativelink %h/nativelink/worker.json5
 WorkingDirectory=%h/nativelink
 Restart=always
 RestartSec=5
+# NativeLink handles SIGTERM by exiting with status 143 (128+15). Without
+# SuccessExitStatus=143, systemd records a clean stop as failed instead of
+# inactive. Restart=always still restarts on unexpected exits, and
+# RestartPreventExitStatus=78 still prevents restarts on configuration refusal.
+SuccessExitStatus=143
 LimitNOFILE=65536
 # Build actions yield to the macOS hub on this host, and cannot take its
 # memory: if actions outgrow the limit they are killed, not the hub.
