@@ -1457,7 +1457,15 @@ pub(super) async fn handle_trunk_queue_merge(
                     let branch_gate = server_state
                         .feature_flags
                         .is_enabled(boss_feature_flags::DRAFT_PR_ADOPTION_BRANCH_GATE_FLAG);
-                    if hold_trunk_merge_for_draft(&work_db, &work_item_id, &pr_url, &active.id, branch_gate) {
+                    let head_branch = observed_draft_head_branch(&server_state, &work_db, &pr_url, branch_gate);
+                    if hold_trunk_merge_for_draft(
+                        &work_db,
+                        &work_item_id,
+                        &pr_url,
+                        &active.id,
+                        head_branch.as_deref(),
+                        branch_gate,
+                    ) {
                         server_state
                             .event_bus
                             .publish(Event::PrReconcileRequested { pr_url: pr_url.clone() });
@@ -1535,7 +1543,15 @@ pub(super) async fn handle_trunk_queue_merge(
     let branch_gate = server_state
         .feature_flags
         .is_enabled(boss_feature_flags::DRAFT_PR_ADOPTION_BRANCH_GATE_FLAG);
-    if hold_trunk_merge_for_draft(&work_db, &work_item_id, &pr_url, &intent.id, branch_gate) {
+    let head_branch = observed_draft_head_branch(&server_state, &work_db, &pr_url, branch_gate);
+    if hold_trunk_merge_for_draft(
+        &work_db,
+        &work_item_id,
+        &pr_url,
+        &intent.id,
+        head_branch.as_deref(),
+        branch_gate,
+    ) {
         record_after_rebase(&work_db, &work_item_id, &pr_url, after_rebase.as_ref());
         remember_merge_request(&work_db, &work_item_id, &pr_url, None);
         tracing::info!(
@@ -1844,11 +1860,31 @@ pub(super) async fn handle_trunk_queue_merge(
     });
 }
 
+/// Read the PR's observed head branch when this Merge press may adopt an
+/// unused draft intent. With the branch gate off, or when the intent was
+/// already adopted, no extra GitHub read is needed.
+fn observed_draft_head_branch(
+    server_state: &ServerState,
+    work_db: &WorkDb,
+    pr_url: &str,
+    branch_gate_enabled: bool,
+) -> Option<String> {
+    if !branch_gate_enabled || !work_db.draft_pr_adoption_pending(pr_url).unwrap_or(false) {
+        return None;
+    }
+    server_state
+        .pr_state_checker
+        .inspect(pr_url)
+        .ok()
+        .and_then(|inspect| inspect.head_ref_name)
+}
+
 fn hold_trunk_merge_for_draft(
     work_db: &WorkDb,
     work_item_id: &str,
     pr_url: &str,
     intent_id: &str,
+    head_branch: Option<&str>,
     branch_gate_enabled: bool,
 ) -> bool {
     let held = || -> anyhow::Result<bool> {
@@ -1857,7 +1893,7 @@ fn hold_trunk_merge_for_draft(
             .and_then(|snapshot| snapshot.head_sha)
             .unwrap_or_default();
         let now = boss_engine_utils::epoch_time::now_epoch_secs();
-        work_db.accept_draft_pr_for_merge_with_policy(pr_url, &head, None, branch_gate_enabled, now)?;
+        work_db.accept_draft_pr_for_merge_with_policy(pr_url, &head, head_branch, branch_gate_enabled, now)?;
         work_db.hold_trunk_intent_for_draft(intent_id, pr_url)
     };
     held().unwrap_or_else(|err| {

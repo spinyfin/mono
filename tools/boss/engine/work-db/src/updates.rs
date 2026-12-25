@@ -408,6 +408,15 @@ impl WorkDb {
     /// for passes that here; `update_task` is the unattributed default.
     pub fn update_task_with_basis(&self, id: &str, patch: WorkItemPatch, actor: &str, basis: &str) -> Result<WorkItem> {
         let mut conn = self.connect()?;
+        let was_deletion_signoff: bool = conn
+            .query_row(
+                "SELECT COALESCE(status = 'blocked' AND blocked_reason = 'deletion_signoff', 0)
+                 FROM tasks WHERE id = ?1",
+                [id],
+                |r| r.get(0),
+            )
+            .optional()?
+            .unwrap_or(false);
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let mut pending = PendingEvents::new();
         let item = self.update_task_in_tx(
@@ -421,6 +430,23 @@ impl WorkDb {
             },
         )?;
         commit_and_publish(tx, pending, self.event_bus())?;
+        drop(conn);
+        // Moving a deletion-signoff card back to Review is the person's
+        // approval of the halted mechanical push. Delivery carries forward
+        // to the head that push recorded, so the draft can still publish.
+        if was_deletion_signoff
+            && matches!(
+                &item,
+                WorkItem::Task(task) | WorkItem::Chore(task) if task.status == TaskStatus::InReview
+            )
+            && let Err(err) = self.advance_draft_pr_delivery_after_deletion_signoff(id)
+        {
+            tracing::warn!(
+                work_item_id = id,
+                ?err,
+                "could not carry draft delivery forward after deletion sign-off",
+            );
+        }
         Ok(item)
     }
 

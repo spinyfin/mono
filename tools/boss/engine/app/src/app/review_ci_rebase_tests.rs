@@ -1886,6 +1886,7 @@ async fn clean_ci_merge_rebase_does_not_emit_conflict_cleared_or_consume_churn_g
             &candidate,
             &probe,
             "ci_failure",
+            Default::default(),
         )
         .await;
         assert_eq!(

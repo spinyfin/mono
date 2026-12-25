@@ -208,6 +208,24 @@ pub(super) fn producer_state_in_tx(
     producer_state(conn, work_item_id, pr_url, declarations_required)
 }
 
+/// Whether `pr_url` still has an unadopted draft intent, so a Merge press
+/// would need the PR's observed head branch to decide adoption.
+pub fn draft_pr_adoption_pending(conn: &Connection, pr_url: &str) -> Result<bool> {
+    Ok(conn.query_row(
+        "SELECT EXISTS (
+             SELECT 1 FROM pr_draft_intents i
+             JOIN tasks t ON t.id = i.work_item_id
+             LEFT JOIN work_executions e ON e.id = i.execution_id
+             WHERE t.pr_url = ?1 AND t.deleted_at IS NULL
+               AND (i.execution_id IS NULL OR e.status NOT IN ('failed', 'cancelled', 'orphaned'))
+         ) AND NOT EXISTS (
+             SELECT 1 FROM pr_draft_publications WHERE pr_url = ?1
+         )",
+        params![pr_url],
+        |r| r.get(0),
+    )?)
+}
+
 /// The intent of the item bound to `pr_url`, if one was recorded and its
 /// requesting execution did not end in failure, cancellation, or orphanhood.
 /// When `branch_gate_enabled` is true and the intent/work-item has known
@@ -407,6 +425,13 @@ impl WorkDb {
                  WHERE pr_url = ?2 AND published_at IS NULL AND manual = 0)",
             params![intent_id, pr_url, TRUNK_INTENT_AWAITING_PUBLICATION, now_string()],
         )? == 1)
+    }
+
+    /// Whether `pr_url` has an unused draft intent, so adopting it needs the
+    /// PR's observed head branch.
+    pub fn draft_pr_adoption_pending(&self, pr_url: &str) -> Result<bool> {
+        let conn = self.connect()?;
+        draft_pr_adoption_pending(&conn, pr_url)
     }
 
     /// A person asked to merge `pr_url` while it is a draft. If the engine

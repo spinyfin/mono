@@ -338,17 +338,10 @@ impl ConflictRemediationJob for LadderRemediationJob {
                 RemediationDisposition::RetryAfterCooldown
             };
         }
-        let carry_policy = match self.feature_flags.get() {
-            Some(flags) => {
-                let policy = flags.worker_terminal_policy();
-                conflict_ladder::DraftCarryForwardPolicy {
-                    enabled: flags.is_enabled(boss_feature_flags::DRAFT_PR_ENGINE_REBASE_CARRY_FORWARD_FLAG),
-                    declarations_required: policy.run_done && policy.inference_recovery_only,
-                }
-            }
-            None => conflict_ladder::DraftCarryForwardPolicy::default(),
-        };
-        let outcome = conflict_ladder::try_mechanical_rungs_with_policy(
+        let carry_policy = conflict_ladder::DraftCarryForwardPolicy::from_feature_flags(
+            self.feature_flags.get().map(|flags| flags.as_ref()),
+        );
+        let outcome = conflict_ladder::try_mechanical_rungs(
             self.work_db.as_ref(),
             self.publisher.as_ref(),
             self.cube_client.as_ref(),

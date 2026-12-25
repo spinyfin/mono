@@ -632,6 +632,7 @@ async fn mechanical_refusal_under_a_foreign_blocker_keeps_the_blocker_and_shows_
             &ScriptCube::new(Script::GotoDivergence),
             &candidate,
             &attempt,
+            Default::default(),
         )
         .await;
         assert!(matches!(
@@ -741,11 +742,25 @@ fn persistent_rung1_lease_failure_fails_the_attempt_once_and_stops_spinning() {
         .unwrap();
     let bound = crate::work::MAX_RUNG1_LEASE_FAILURES;
     for pass in 1..bound {
-        let outcome = rt.block_on(try_mechanical_rungs(&db, &publisher, &cube, &candidate, &attempt));
+        let outcome = rt.block_on(try_mechanical_rungs(
+            &db,
+            &publisher,
+            &cube,
+            &candidate,
+            &attempt,
+            Default::default(),
+        ));
         assert_eq!(outcome, LadderOutcome::MechanicalRungsUnavailable, "pass {pass}");
         assert!(db.list_attention_items_for_work_item(&chore).unwrap().is_empty());
     }
-    let outcome = rt.block_on(try_mechanical_rungs(&db, &publisher, &cube, &candidate, &attempt));
+    let outcome = rt.block_on(try_mechanical_rungs(
+        &db,
+        &publisher,
+        &cube,
+        &candidate,
+        &attempt,
+        Default::default(),
+    ));
     assert_eq!(outcome, LadderOutcome::WorkspacePreparationFailed);
     let row = db.get_conflict_resolution(&attempt.id).unwrap().unwrap();
     assert!(crate::work::conflict_workspace_failed(&row), "{row:?}");
@@ -966,13 +981,13 @@ async fn retryable_goto_uses_the_bounded_mechanical_retry_budget() {
     let cube = ScriptCube::new(Script::GotoRetryable);
     for _ in 1..crate::work::MAX_RUNG1_LEASE_FAILURES {
         assert_eq!(
-            try_mechanical_rungs(&db, &publisher, &cube, &candidate, &attempt).await,
+            try_mechanical_rungs(&db, &publisher, &cube, &candidate, &attempt, Default::default()).await,
             LadderOutcome::MechanicalRungsUnavailable
         );
         assert!(db.list_attention_items_for_work_item(&chore).unwrap().is_empty());
     }
     assert_eq!(
-        try_mechanical_rungs(&db, &publisher, &cube, &candidate, &attempt).await,
+        try_mechanical_rungs(&db, &publisher, &cube, &candidate, &attempt, Default::default()).await,
         LadderOutcome::WorkspacePreparationFailed
     );
     assert!(
@@ -995,13 +1010,13 @@ async fn unclassified_goto_uses_the_bounded_mechanical_retry_budget() {
     let cube = ScriptCube::new(Script::GotoUnclassified);
     for _ in 1..crate::work::MAX_RUNG1_LEASE_FAILURES {
         assert_eq!(
-            try_mechanical_rungs(&db, &publisher, &cube, &candidate, &attempt).await,
+            try_mechanical_rungs(&db, &publisher, &cube, &candidate, &attempt, Default::default()).await,
             LadderOutcome::MechanicalRungsUnavailable
         );
         assert!(db.list_attention_items_for_work_item(&chore).unwrap().is_empty());
     }
     assert_eq!(
-        try_mechanical_rungs(&db, &publisher, &cube, &candidate, &attempt).await,
+        try_mechanical_rungs(&db, &publisher, &cube, &candidate, &attempt, Default::default()).await,
         LadderOutcome::WorkspacePreparationFailed
     );
     assert!(

@@ -513,6 +513,8 @@ impl ConflictHandling for CoreSweepHost {
         candidate: &PendingMergeCheck,
         probe: &PrLifecycleProbe,
     ) -> bool {
+        let carry_policy =
+            crate::conflict_ladder::DraftCarryForwardPolicy::from_feature_flags(self.feature_flags.as_deref());
         let mode = match (response.ladder_enabled, self.remediation.as_ref(), response.cube_client) {
             (false, Some(queue), _) => ConflictRemediationMode::WorkerOnly(queue),
             (false, None, _) => ConflictRemediationMode::Disabled,
@@ -520,7 +522,7 @@ impl ConflictHandling for CoreSweepHost {
             // No background remediator (tests, or a host built with
             // `with_remediation(None)`): run the ladder inline on the sweep task
             // when a cube client is supplied, rather than drop it.
-            (true, None, Some(cube)) => ConflictRemediationMode::Inline(cube),
+            (true, None, Some(cube)) => ConflictRemediationMode::Inline { cube, carry_policy },
             (true, None, None) => ConflictRemediationMode::Disabled,
         };
         let deferral = self

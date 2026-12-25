@@ -141,6 +141,8 @@ pub(crate) struct RungWorkspace<'a> {
     /// back to `<base_branch>@origin`.
     pub(crate) base_ref: Option<String>,
     pub(crate) refusal: WorkspaceRefusal,
+    /// Draft delivery carry-forward policy for this mechanical rung.
+    pub(crate) carry_policy: DraftCarryForwardPolicy,
 }
 
 /// The escalation-ladder rung a resolution was produced at, recorded in
@@ -380,18 +382,10 @@ pub(crate) enum WorkspaceRefusal {
     DropAttempt,
 }
 
-/// Attempt the mechanical rungs (rung 1 today) for a freshly-detected,
-/// live conflict attempt. Returns [`LadderOutcome::Retired`] when the
-/// conflict was resolved with no agent, or [`LadderOutcome::FellThrough`]
-/// when the caller should continue to the worker-spawn path.
-///
-/// Any error along the lease → position → rebase path is non-fatal: it is
-/// logged and treated as "rung 1 unavailable", so a transient cube/GitHub
-/// failure degrades to today's worker path rather than dropping the signal.
 /// Runtime policy controlling draft PR delivery carry-forward after a
 /// mechanical engine rebase.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct DraftCarryForwardPolicy {
+pub struct DraftCarryForwardPolicy {
     pub enabled: bool,
     pub declarations_required: bool,
 }
@@ -405,29 +399,42 @@ impl Default for DraftCarryForwardPolicy {
     }
 }
 
-tokio::task_local! {
-    static DRAFT_CARRY_FORWARD_POLICY: DraftCarryForwardPolicy;
+impl DraftCarryForwardPolicy {
+    /// Resolve the kill switch and run-terminal policy at a mechanical-rung
+    /// entry point. Callers pass the result explicitly so no path silently
+    /// falls back to the defaults.
+    pub fn from_feature_flags(flags: Option<&boss_feature_flags::FeatureFlagsStore>) -> Self {
+        match flags {
+            Some(flags) => {
+                let terminal = flags.worker_terminal_policy();
+                Self {
+                    enabled: flags.is_enabled(boss_feature_flags::DRAFT_PR_ENGINE_REBASE_CARRY_FORWARD_FLAG),
+                    declarations_required: terminal.run_done && terminal.inference_recovery_only,
+                }
+            }
+            None => Self::default(),
+        }
+    }
 }
 
-fn current_draft_carry_forward_policy() -> DraftCarryForwardPolicy {
-    DRAFT_CARRY_FORWARD_POLICY
-        .try_with(|policy| *policy)
-        .unwrap_or_default()
+/// How one mechanical-rung invocation treats a refused workspace and draft
+/// delivery carry-forward. Bundled so the rung internals stay under the
+/// argument-count lint.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct RungExecutionPolicy {
+    pub(crate) refusal: WorkspaceRefusal,
+    pub(crate) carry_policy: DraftCarryForwardPolicy,
 }
 
+/// Attempt the mechanical rungs (rung 1 today) for a freshly-detected,
+/// live conflict attempt. Returns [`LadderOutcome::Retired`] when the
+/// conflict was resolved with no agent, or [`LadderOutcome::FellThrough`]
+/// when the caller should continue to the worker-spawn path.
+///
+/// Any error along the lease → position → rebase path is non-fatal: it is
+/// logged and treated as "rung 1 unavailable", so a transient cube/GitHub
+/// failure degrades to today's worker path rather than dropping the signal.
 pub async fn try_mechanical_rungs(
-    work_db: &WorkDb,
-    publisher: &dyn ExecutionPublisher,
-    cube_client: &dyn CubeClient,
-    candidate: &PendingMergeCheck,
-    attempt: &ConflictResolution,
-) -> LadderOutcome {
-    let refusal = WorkspaceRefusal::StopRemediation;
-    try_mechanical_rungs_on_refusal(work_db, publisher, cube_client, candidate, attempt, refusal).await
-}
-
-/// [`try_mechanical_rungs`] with the caller's draft carry-forward policy.
-pub(crate) async fn try_mechanical_rungs_with_policy(
     work_db: &WorkDb,
     publisher: &dyn ExecutionPublisher,
     cube_client: &dyn CubeClient,
@@ -435,12 +442,8 @@ pub(crate) async fn try_mechanical_rungs_with_policy(
     attempt: &ConflictResolution,
     policy: DraftCarryForwardPolicy,
 ) -> LadderOutcome {
-    DRAFT_CARRY_FORWARD_POLICY
-        .scope(policy, async {
-            let refusal = WorkspaceRefusal::StopRemediation;
-            try_mechanical_rungs_on_refusal(work_db, publisher, cube_client, candidate, attempt, refusal).await
-        })
-        .await
+    let refusal = WorkspaceRefusal::StopRemediation;
+    try_mechanical_rungs_on_refusal(work_db, publisher, cube_client, candidate, attempt, refusal, policy).await
 }
 
 /// [`try_mechanical_rungs`] with the caller's choice of what a refused
@@ -452,6 +455,7 @@ pub(crate) async fn try_mechanical_rungs_on_refusal(
     candidate: &PendingMergeCheck,
     attempt: &ConflictResolution,
     refusal: WorkspaceRefusal,
+    policy: DraftCarryForwardPolicy,
 ) -> LadderOutcome {
     let rules = load_conflict_rules(work_db);
     if !rules.is_empty() {
@@ -462,7 +466,19 @@ pub(crate) async fn try_mechanical_rungs_on_refusal(
         );
     }
     let resolvers = |base_revision: &str| configured_resolvers(&rules, base_revision);
-    run_mechanical_rungs(work_db, publisher, cube_client, candidate, attempt, &resolvers, refusal).await
+    run_mechanical_rungs(
+        work_db,
+        publisher,
+        cube_client,
+        candidate,
+        attempt,
+        &resolvers,
+        RungExecutionPolicy {
+            refusal,
+            carry_policy: policy,
+        },
+    )
+    .await
 }
 
 /// [`try_mechanical_rungs`] with an injectable rung-0 resolver registry.
@@ -474,9 +490,22 @@ pub(crate) async fn try_mechanical_rungs_with(
     candidate: &PendingMergeCheck,
     attempt: &ConflictResolution,
     resolvers: ResolverFactory<'_>,
+    policy: DraftCarryForwardPolicy,
 ) -> LadderOutcome {
     let refusal = WorkspaceRefusal::StopRemediation;
-    run_mechanical_rungs(work_db, publisher, cube_client, candidate, attempt, resolvers, refusal).await
+    run_mechanical_rungs(
+        work_db,
+        publisher,
+        cube_client,
+        candidate,
+        attempt,
+        resolvers,
+        RungExecutionPolicy {
+            refusal,
+            carry_policy: policy,
+        },
+    )
+    .await
 }
 
 async fn run_mechanical_rungs(
@@ -486,7 +515,7 @@ async fn run_mechanical_rungs(
     candidate: &PendingMergeCheck,
     attempt: &ConflictResolution,
     resolvers: ResolverFactory<'_>,
-    refusal: WorkspaceRefusal,
+    policy: RungExecutionPolicy,
 ) -> LadderOutcome {
     let Some(pr_number) = stored_pr_number(&candidate.pr_url).filter(|n| *n > 0) else {
         tracing::debug!(
@@ -675,7 +704,7 @@ async fn run_mechanical_rungs(
                     "skip",
                     "rung-1 lease kept failing; attempt failed with the last Cube error",
                 );
-                halt_workspace_failure(work_db, publisher, candidate, attempt, &err, refusal).await;
+                halt_workspace_failure(work_db, publisher, candidate, attempt, &err, policy.refusal).await;
                 return LadderOutcome::WorkspacePreparationFailed;
             }
             log_routing_verdict(
@@ -726,7 +755,8 @@ async fn run_mechanical_rungs(
         lease: &lease,
         resolvers,
         base_ref: None,
-        refusal,
+        refusal: policy.refusal,
+        carry_policy: policy.carry_policy,
     };
     let outcome = run_rung1_in_lease_with(
         work_db,
@@ -914,6 +944,7 @@ pub(crate) async fn run_rung1_in_lease_with(
                         deletions: &deletions,
                         head: pushed_head.as_deref(),
                     },
+                    workspace.carry_policy,
                 )
                 .await;
                 return LadderOutcome::HaltedForSignoff { had_conflicts: false };
@@ -936,6 +967,7 @@ pub(crate) async fn run_rung1_in_lease_with(
                 RUNG_ENGINE_DIRECT_REBASE,
                 &[],
                 pushed_head.as_deref(),
+                workspace.carry_policy,
             )
             .await;
             tracing::info!(
@@ -1019,6 +1051,7 @@ pub(crate) async fn run_rung1_in_lease_with(
             resolvers: workspace.resolvers,
             base_ref: rebase.main_ref.clone().or_else(|| workspace.base_ref.clone()),
             refusal: workspace.refusal,
+            carry_policy: workspace.carry_policy,
         };
         let rung0_outcome = attempt_rung0_with(
             work_db,
@@ -1243,6 +1276,7 @@ pub(crate) async fn attempt_rung0(
         resolvers: &builtin_resolvers,
         base_ref: None,
         refusal: WorkspaceRefusal::StopRemediation,
+        carry_policy: DraftCarryForwardPolicy::default(),
     };
     attempt_rung0_with(
         work_db,
@@ -1434,6 +1468,7 @@ pub(crate) async fn attempt_rung0_with(
                 deletions: &deletions,
                 head: pushed_head.as_deref(),
             },
+            workspace.carry_policy,
         )
         .await;
         return LadderOutcome::HaltedForSignoff { had_conflicts: true };
@@ -1455,6 +1490,7 @@ pub(crate) async fn attempt_rung0_with(
         RUNG_DETERMINISTIC_RESOLVER,
         residual_paths,
         pushed_head.as_deref(),
+        workspace.carry_policy,
     )
     .await;
     tracing::info!(
@@ -1526,6 +1562,7 @@ async fn retire_attempt_at_rung(
     rung: i64,
     conflicted_files: &[String],
     pushed_head: Option<&str>,
+    carry_policy: DraftCarryForwardPolicy,
 ) {
     let is_ci_merge_rebase = attempt.event_source == crate::work::CONFLICT_EVENT_SOURCE_CI_MERGE_REBASE;
     let is_clean_ci_merge_rebase = is_ci_merge_rebase && conflicted_files.is_empty();
@@ -1607,7 +1644,6 @@ async fn retire_attempt_at_rung(
     // If this PR is an engine-owned draft whose previous head was already
     // delivered, carry that delivery forward to the head this engine rebase
     // just pushed so the draft is not stranded.
-    let carry_policy = current_draft_carry_forward_policy();
     if !carry_policy.enabled {
         tracing::info!(
             work_item_id = %candidate.work_item_id,
@@ -1806,6 +1842,7 @@ async fn halt_attempt_for_deletion_signoff(
     rung: i64,
     conflicted_files: &[String],
     flagged: FlaggedPush<'_>,
+    carry_policy: DraftCarryForwardPolicy,
 ) {
     let FlaggedPush {
         deletions,
@@ -1834,6 +1871,8 @@ async fn halt_attempt_for_deletion_signoff(
         deletions,
         had_conflicts,
         pushed_head,
+        carry_policy.enabled,
+        carry_policy.declarations_required,
     ) {
         tracing::error!(attempt_id = %attempt.id, ?err, "could not persist atomic deletion-signoff halt");
         return;
@@ -1847,6 +1886,11 @@ async fn halt_attempt_for_deletion_signoff(
         )
         .await;
 
+    let carry_note = if carry_policy.enabled {
+        "deferred until approval"
+    } else {
+        "disabled by flag"
+    };
     tracing::warn!(
         work_item_id = %candidate.work_item_id,
         pr_url = %candidate.pr_url,
@@ -1854,7 +1898,7 @@ async fn halt_attempt_for_deletion_signoff(
         removed = deletions.len(),
         pushed_head = ?pushed_head,
         "conflict_ladder: merge-parent deletion tripwire fired for a mechanical rung; halted in \
-         blocked:deletion_signoff pending operator sign-off (draft PR delivery carry-forward deferred until approval)",
+         blocked:deletion_signoff pending operator sign-off (draft PR delivery carry-forward {carry_note})",
     );
 }
 

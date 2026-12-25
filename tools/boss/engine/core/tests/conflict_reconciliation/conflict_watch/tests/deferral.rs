@@ -302,7 +302,10 @@ async fn a_released_conflict_goes_through_the_escalation_ladder() {
             on_conflict_detected_with(
                 db,
                 publisher,
-                ConflictRemediationMode::Inline(cube),
+                ConflictRemediationMode::Inline {
+                    cube,
+                    carry_policy: Default::default(),
+                },
                 &open_checker(),
                 &candidate,
                 &probe,

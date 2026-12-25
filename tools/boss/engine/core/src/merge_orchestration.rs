@@ -183,7 +183,11 @@ fn validate_probe(probe: &MergeProbe, head_sha: &str) -> Result<()> {
     }
     if probe.is_draft {
         let head_sha = head_sha.to_owned();
-        return Err(anyhow::Error::new(MergeFailure::Draft).context(DraftObserved { head_sha }));
+        let head_ref_name = probe.head_ref_name.clone();
+        return Err(anyhow::Error::new(MergeFailure::Draft).context(DraftObserved {
+            head_sha,
+            head_ref_name,
+        }));
     }
     if probe.review_decision.as_deref() == Some("CHANGES_REQUESTED") {
         return Err(MergeFailure::ChangesRequested.into());

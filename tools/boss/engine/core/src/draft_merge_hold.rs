@@ -12,6 +12,9 @@ use crate::work::WorkDb;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DraftObserved {
     pub head_sha: String,
+    /// GitHub's `headRefName`, when the probe reported it. The branch gate
+    /// compares this with the branch the draft intent was recorded for.
+    pub head_ref_name: Option<String>,
 }
 
 impl std::fmt::Display for DraftObserved {
@@ -20,17 +23,26 @@ impl std::fmt::Display for DraftObserved {
     }
 }
 
+/// Reads `draft_pr_adoption_branch_gate` at the moment a draft is adopted, so
+/// a flag change takes effect on the next Merge press without a restart.
+pub type AdoptionBranchGate = Arc<dyn Fn() -> bool + Send + Sync>;
+
 /// Reports a draft that Boss publishes as [`WaitingForChecks`], so every caller
 /// keeps the request standing and the merge poller carries it out after
 /// publication. Other drafts fail with [`MergeFailure::Draft`].
 pub struct DraftHoldingMergeExecutor {
     inner: Arc<dyn DirectMergeExecutor>,
     work_db: Arc<WorkDb>,
+    branch_gate: AdoptionBranchGate,
 }
 
 impl DraftHoldingMergeExecutor {
-    pub fn new(inner: Arc<dyn DirectMergeExecutor>, work_db: Arc<WorkDb>) -> Self {
-        Self { inner, work_db }
+    pub fn new(inner: Arc<dyn DirectMergeExecutor>, work_db: Arc<WorkDb>, branch_gate: AdoptionBranchGate) -> Self {
+        Self {
+            inner,
+            work_db,
+            branch_gate,
+        }
     }
 
     fn hold(&self, pr_url: &str, result: Result<DirectMergeSuccess>) -> Result<DirectMergeSuccess> {
@@ -38,11 +50,20 @@ impl DraftHoldingMergeExecutor {
             Ok(success) => return Ok(success),
             Err(err) => err,
         };
-        let Some(head_sha) = err.downcast_ref::<DraftObserved>().map(|draft| draft.head_sha.clone()) else {
+        let Some(draft) = err.downcast_ref::<DraftObserved>() else {
             return Err(err);
         };
+        let head_sha = draft.head_sha.clone();
+        let head_branch = draft.head_ref_name.clone();
         let now = boss_engine_utils::epoch_time::now_epoch_secs();
-        match self.work_db.accept_draft_pr_for_merge(pr_url, &head_sha, now) {
+        let branch_gate_enabled = (self.branch_gate)();
+        match self.work_db.accept_draft_pr_for_merge_with_policy(
+            pr_url,
+            &head_sha,
+            head_branch.as_deref(),
+            branch_gate_enabled,
+            now,
+        ) {
             Ok(true) => Err(WaitingForChecks { head_sha }.into()),
             Ok(false) => Err(err),
             Err(db_err) => {

@@ -327,6 +327,48 @@ impl WorkDb {
         Ok(false)
     }
 
+    /// Carry an unpublished draft's delivery forward after a person approves
+    /// the deletion sign-off for a mechanical rebase. The halted attempt
+    /// already recorded the pushed head; this advances `delivered_head` from
+    /// its pre-rebase head to that pushed head, exactly as if the rebase had
+    /// retired normally. The policy is read from the outcome recorded when
+    /// the push was halted, so a later flag change cannot alter the result.
+    /// Returns whether delivery moved.
+    pub fn advance_draft_pr_delivery_after_deletion_signoff(&self, work_item_id: &str) -> Result<bool> {
+        let conn = self.connect()?;
+        let attempt: Option<(String, String, String, Option<i64>, Option<i64>)> = conn
+            .query_row(
+                "SELECT cr.pr_url, cr.head_sha_before, cr.head_sha_after,
+                        json_extract(outcome.value, '$.carry_forward_enabled'),
+                        json_extract(outcome.value, '$.declarations_required')
+                 FROM conflict_resolutions cr,
+                      json_each(COALESCE(cr.ladder_outcomes, '[]')) outcome
+                 WHERE cr.work_item_id = ?1
+                   AND cr.status = 'succeeded'
+                   AND json_extract(outcome.value, '$.outcome') = 'halted_for_signoff'
+                   AND NULLIF(cr.head_sha_before, '') IS NOT NULL
+                   AND NULLIF(cr.head_sha_after, '') IS NOT NULL
+                 ORDER BY cr.created_at DESC, cr.id DESC, outcome.key DESC
+                 LIMIT 1",
+                params![work_item_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+            )
+            .optional()?;
+        drop(conn);
+        let Some((pr_url, previous_head, new_head, enabled, declarations_required)) = attempt else {
+            return Ok(false);
+        };
+        if enabled == Some(0) {
+            return Ok(false);
+        }
+        self.advance_draft_pr_delivery_for_engine_rebase(
+            &pr_url,
+            &previous_head,
+            &new_head,
+            declarations_required != Some(0),
+        )
+    }
+
     /// Why an attempt for `head` could not start now, without claiming one.
     pub fn draft_publication_blocker(
         &self,

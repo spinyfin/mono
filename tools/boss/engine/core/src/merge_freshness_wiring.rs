@@ -44,6 +44,7 @@ pub fn gate_merge_submissions(
         publisher: wiring.publisher,
         cube_client: wiring.cube_client,
         probe: wiring.probe,
+        feature_flags: wiring.feature_flags.clone(),
     };
     let gate = FreshnessGate::builder()
         .work_db(wiring.work_db)
@@ -116,6 +117,7 @@ pub(crate) struct EngineHost {
     pub(crate) publisher: Arc<dyn ExecutionPublisher>,
     pub(crate) cube_client: Arc<dyn CubeClient>,
     pub(crate) probe: Arc<dyn MergeProbe>,
+    pub(crate) feature_flags: Arc<FeatureFlagsStore>,
 }
 
 impl EngineHost {
@@ -163,6 +165,9 @@ impl QueueHost for EngineHost {
                 // The update is optional: a workspace that cannot be
                 // prepared must leave the card as it is.
                 refusal: WorkspaceRefusal::DropAttempt,
+                carry_policy: crate::conflict_ladder::DraftCarryForwardPolicy::from_feature_flags(Some(
+                    &self.feature_flags,
+                )),
             },
         )
         .await;

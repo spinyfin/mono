@@ -1902,3 +1902,84 @@ async fn findings_database_error_keeps_summary_rpc_available() {
     };
     assert!(summary.findings.is_none());
 }
+
+#[test]
+fn trunk_merge_hold_adopts_a_draft_only_on_the_intent_branch() {
+    let (state, _temp) = test_server_state(trunk_client_for("http://unused.invalid".to_owned()));
+    let pr_url = "https://github.com/brianduff/flunge/pull/2144";
+    let (_, work_item_id) = seed_trunk_queue_chore(&state.work_db, "draft-adoption", pr_url);
+    seed_active_trunk_intent(&state.work_db, &work_item_id, pr_url, None);
+    let intent = state
+        .work_db
+        .get_active_trunk_merge_intent(&work_item_id)
+        .unwrap()
+        .unwrap();
+    state
+        .work_db
+        .record_draft_pr_intent_for_execution(&work_item_id, false, None, Some("feature"))
+        .unwrap();
+
+    assert!(hold_trunk_merge_for_draft(
+        &state.work_db,
+        &work_item_id,
+        pr_url,
+        &intent.id,
+        Some("feature"),
+        true,
+    ));
+    assert!(state.work_db.draft_publication(pr_url).unwrap().is_some());
+}
+
+#[test]
+fn trunk_merge_hold_refuses_a_draft_on_another_branch() {
+    let (state, _temp) = test_server_state(trunk_client_for("http://unused.invalid".to_owned()));
+    let pr_url = "https://github.com/brianduff/flunge/pull/2145";
+    let (_, work_item_id) = seed_trunk_queue_chore(&state.work_db, "draft-branch", pr_url);
+    seed_active_trunk_intent(&state.work_db, &work_item_id, pr_url, None);
+    let intent = state
+        .work_db
+        .get_active_trunk_merge_intent(&work_item_id)
+        .unwrap()
+        .unwrap();
+    state
+        .work_db
+        .record_draft_pr_intent_for_execution(&work_item_id, false, None, Some("someone/else"))
+        .unwrap();
+
+    assert!(!hold_trunk_merge_for_draft(
+        &state.work_db,
+        &work_item_id,
+        pr_url,
+        &intent.id,
+        Some("feature"),
+        true,
+    ));
+    assert_eq!(state.work_db.draft_publication(pr_url).unwrap(), None);
+}
+
+#[test]
+fn trunk_merge_hold_with_branch_gate_off_adopts_any_branch() {
+    let (state, _temp) = test_server_state(trunk_client_for("http://unused.invalid".to_owned()));
+    let pr_url = "https://github.com/brianduff/flunge/pull/2146";
+    let (_, work_item_id) = seed_trunk_queue_chore(&state.work_db, "draft-gate-off", pr_url);
+    seed_active_trunk_intent(&state.work_db, &work_item_id, pr_url, None);
+    let intent = state
+        .work_db
+        .get_active_trunk_merge_intent(&work_item_id)
+        .unwrap()
+        .unwrap();
+    state
+        .work_db
+        .record_draft_pr_intent_for_execution(&work_item_id, false, None, Some("someone/else"))
+        .unwrap();
+
+    assert!(hold_trunk_merge_for_draft(
+        &state.work_db,
+        &work_item_id,
+        pr_url,
+        &intent.id,
+        Some("feature"),
+        false,
+    ));
+    assert!(state.work_db.draft_publication(pr_url).unwrap().is_some());
+}

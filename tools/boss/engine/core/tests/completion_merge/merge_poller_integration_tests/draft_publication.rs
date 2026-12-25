@@ -71,6 +71,7 @@ impl DirectMergeExecutor for Merges {
         if self.github.marked_ready.lock().unwrap().is_empty() {
             let draft = DraftObserved {
                 head_sha: HEAD.to_owned(),
+                head_ref_name: Some("feature".to_owned()),
             };
             return Err(anyhow::Error::new(MergeFailure::Draft).context(draft));
         }
@@ -121,11 +122,12 @@ struct Draft {
 }
 
 impl Draft {
-    /// `manual` leaves the draft for a person to publish.
-    fn open(manual: bool) -> Self {
+    fn unopened(manual: bool) -> Self {
         let db = Arc::new(boss_work_db::test_support::open_with_cached_schema(":memory:".into()).unwrap());
         let (_, work_item_id) = make_chore_in_review(&db, "Publish me", PR);
-        db.record_draft_pr_created(PR, &work_item_id, manual).unwrap();
+        if manual {
+            db.record_draft_pr_created(PR, &work_item_id, true).unwrap();
+        }
         let github = Arc::new(DraftGitHub::default());
         let merges = Arc::new(Merges {
             github: github.clone(),
@@ -139,6 +141,26 @@ impl Draft {
         }
     }
 
+    /// `manual` leaves the draft for a person to publish.
+    fn open(manual: bool) -> Self {
+        let draft = Self::unopened(false);
+        draft
+            .db
+            .record_draft_pr_created(PR, &draft.work_item_id, manual)
+            .unwrap();
+        draft
+    }
+
+    /// An engine-asked-for draft intent that no poller sweep has adopted yet.
+    fn awaiting_adoption(expected_branch: &str) -> Self {
+        let draft = Self::unopened(false);
+        draft
+            .db
+            .record_draft_pr_intent_for_execution(&draft.work_item_id, false, None, Some(expected_branch))
+            .unwrap();
+        draft
+    }
+
     fn host(&self) -> CoreSweepHost {
         core_host()
             .with_merge_executor(self.merges.clone())
@@ -147,7 +169,11 @@ impl Draft {
 
     /// The merge handler's executor.
     fn merge_button(&self) -> DraftHoldingMergeExecutor {
-        DraftHoldingMergeExecutor::new(self.merges.clone(), self.db.clone())
+        self.merge_button_with_branch_gate(true)
+    }
+
+    fn merge_button_with_branch_gate(&self, enabled: bool) -> DraftHoldingMergeExecutor {
+        DraftHoldingMergeExecutor::new(self.merges.clone(), self.db.clone(), Arc::new(move || enabled))
     }
 
     async fn poll(&self, host: &CoreSweepHost, draft: bool) {
@@ -274,4 +300,38 @@ async fn a_merge_that_still_reads_a_draft_just_after_publication_keeps_waiting()
     draft.github.marked_ready.lock().unwrap().push("PR_node".to_owned());
     draft.poll(&host, false).await;
     assert_eq!(draft.merged(), [HEAD], "the request was not paused");
+}
+
+#[tokio::test]
+async fn a_merge_press_adopts_a_draft_on_the_intent_branch() {
+    let draft = Draft::awaiting_adoption("feature");
+    let held = draft.merge_button().execute(PR).await.unwrap_err();
+    assert!(
+        held.is::<WaitingForChecks>(),
+        "the request is kept, not refused: {held:#}"
+    );
+    assert!(draft.db.draft_publication(PR).unwrap().is_some());
+}
+
+#[tokio::test]
+async fn a_merge_press_does_not_adopt_a_draft_on_another_branch() {
+    let draft = Draft::awaiting_adoption("someone/else");
+    let err = draft.merge_button().execute(PR).await.unwrap_err();
+    assert!(err.is::<MergeFailure>(), "a foreign draft is refused: {err:#}");
+    assert_eq!(draft.db.draft_publication(PR).unwrap(), None);
+}
+
+#[tokio::test]
+async fn branch_gate_off_restores_unconditional_merge_press_adoption() {
+    let draft = Draft::awaiting_adoption("someone/else");
+    let held = draft
+        .merge_button_with_branch_gate(false)
+        .execute(PR)
+        .await
+        .unwrap_err();
+    assert!(
+        held.is::<WaitingForChecks>(),
+        "with the gate off the merge is held for publication: {held:#}"
+    );
+    assert!(draft.db.draft_publication(PR).unwrap().is_some());
 }
