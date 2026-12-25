@@ -222,7 +222,13 @@ fn has_later_writer(conn: &Connection, row: &CiContinuation) -> Result<bool> {
                   WHERE accepted.id = ?1 AND later.id != accepted.id
                     AND later.work_item_id IN (SELECT value FROM json_each(?2))
                     AND later.kind NOT IN ({READ_ONLY_EXECUTION_KINDS_SQL})
-                    AND CAST(later.created_at AS INTEGER) > CAST(accepted.created_at AS INTEGER))"
+                    AND (
+                        CAST(later.created_at AS INTEGER) > CAST(accepted.created_at AS INTEGER)
+                        OR (
+                            CAST(later.created_at AS INTEGER) = CAST(accepted.created_at AS INTEGER)
+                            AND later.rowid > accepted.rowid
+                        )
+                    ))"
         ),
         params![row.execution_id, serde_json::to_string(&items)?],
         |r| r.get(0),
@@ -288,6 +294,30 @@ impl WorkDb {
             .query_row(&format!("SELECT {held}"), [work_item_id], |r| r.get(0))?)
     }
 
+    /// Whether `revision_id` is the delivering revision of an open CI
+    /// continuation whose runs have all reached a terminal state. Such a
+    /// revision is only waiting on CI to pass before its review gate and must
+    /// not block a follow-up CI fix.
+    pub fn is_delivered_ci_continuation_revision(&self, revision_id: &str) -> Result<bool> {
+        Ok(self.connect()?.query_row(
+            "SELECT EXISTS (
+                 SELECT 1 FROM pr_ci_continuations c
+                  WHERE c.delivering_item_id = ?1
+                    AND c.work_item_id != ?1
+                    AND c.state != 'released'
+                    AND NOT EXISTS (
+                        SELECT 1 FROM work_executions e
+                         WHERE e.work_item_id = ?1
+                           AND e.status NOT IN (
+                               'completed', 'failed', 'abandoned', 'cancelled', 'orphaned'
+                           )
+                    )
+             )",
+            [revision_id],
+            |r| r.get(0),
+        )?)
+    }
+
     pub fn ci_continuation(&self, pr_url: &str) -> Result<Option<CiContinuation>> {
         let conn = self.connect()?;
         load(&conn, pr_url)
@@ -343,7 +373,9 @@ impl WorkDb {
     pub fn observe_ci_continuation(&self, pr_url: &str, head: &str, state: CiContinuationState) -> Result<bool> {
         let changed = self.connect()?.execute(
             "UPDATE pr_ci_continuations SET head = ?2, state = ?3, state_changed_at = ?4
-              WHERE pr_url = ?1 AND state != 'released' AND (head != ?2 OR state != ?3)",
+              WHERE pr_url = ?1 AND state != 'released'
+                AND (head != ?2 OR state != ?3)
+                AND NOT (state = 'satisfied' AND head = ?2 AND ?3 = 'waiting')",
             params![
                 pr_url,
                 head,
@@ -371,6 +403,11 @@ impl WorkDb {
         let Some(card) = query_task(&tx, &row.work_item_id)? else {
             return Ok(None);
         };
+        let already_satisfied_in_review =
+            row.state == CiContinuationState::Satisfied && head == row.head && card.status == TaskStatus::InReview;
+        if already_satisfied_in_review {
+            return Ok(Some(row));
+        }
         if card.status != TaskStatus::Active
             || has_writer(&tx, &row)?
             || (head != row.accepted_head && has_later_writer(&tx, &row)?)
@@ -392,19 +429,35 @@ impl WorkDb {
                 boss_engine_utils::epoch_time::now_epoch_secs()
             ],
         )?;
+        let mut pending = PendingEvents::new();
         if !row.review_pending {
-            for item in [&row.work_item_id, &row.delivering_item_id] {
-                crate::task_status_audit::execute(
+            let now = now_string();
+            let mut items = vec![row.work_item_id.as_str()];
+            if row.delivering_item_id != row.work_item_id {
+                items.push(row.delivering_item_id.as_str());
+            }
+            for item in items {
+                let updated = crate::task_status_audit::execute(
                     &tx,
                     "release_ci_continuation",
                     "engine",
                     "UPDATE tasks SET status = 'in_review', last_status_actor = 'engine', updated_at = ?2
                       WHERE id = ?1 AND status = 'active' AND deleted_at IS NULL",
-                    params![item, now_string()],
+                    params![item, now],
                 )?;
+                if updated > 0 {
+                    cascade_dependents_after_prereq_status_change(&mut pending, &tx, item, "in_review", &now)?;
+                    let _ = crate::merge_intent::stage_wait_satisfied_if_active_in_tx(
+                        &tx,
+                        &mut pending,
+                        item,
+                        "ci_continuation_released",
+                        None,
+                    )?;
+                }
             }
         }
-        tx.commit()?;
+        commit_and_publish(tx, pending, &self.event_bus)?;
         Ok(Some(row))
     }
 

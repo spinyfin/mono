@@ -539,7 +539,10 @@ pub async fn on_ci_failure_detected(
     // back to `in_review` or no-op for an already-`in_review` parent, without
     // churning the flip / insert / budget path on every sweep.
     if let Ok(Some(active)) = work_db.active_ci_remediation_for_work_item(&candidate.work_item_id)
-        && active.revision_task_id.is_some()
+        && let Some(ref revision_task_id) = active.revision_task_id
+        && !work_db
+            .is_delivered_ci_continuation_revision(revision_task_id)
+            .unwrap_or(false)
     {
         if work_db
             .rearm_blocked_ci_failure_signal(&candidate.work_item_id)

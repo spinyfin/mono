@@ -81,6 +81,7 @@ impl DraftPrPublisher<'_> {
         now: i64,
         report: &mut ContinuationReport,
     ) -> Result<()> {
+        let mut passed_undelivered: Option<&str> = None;
         if let Some(probe) = probe
             && let PrLifecycleState::Open(open) = &probe.state
             && let Some(head) = probe.head_ref_oid.as_deref().filter(|head| !head.is_empty())
@@ -96,6 +97,9 @@ impl DraftPrPublisher<'_> {
                             report.review_due.push(released);
                         }
                         return Ok(());
+                    }
+                    if head != row.accepted_head {
+                        passed_undelivered = Some(head);
                     }
                     Some(CiContinuationState::Waiting)
                 }
@@ -116,7 +120,7 @@ impl DraftPrPublisher<'_> {
             && now.saturating_sub(row.state_changed_at) >= CI_STALL_SECS
             && self.db.is_ci_continuation_idle(&row.pr_url)?
         {
-            self.report_stall(row, report)?;
+            self.report_stall(row, passed_undelivered, report)?;
         } else {
             self.clear_stall(row, report);
         }
@@ -144,23 +148,37 @@ impl DraftPrPublisher<'_> {
         }
     }
 
-    fn report_stall(&self, row: &CiContinuation, report: &mut ContinuationReport) -> Result<()> {
+    fn report_stall(
+        &self,
+        row: &CiContinuation,
+        passed_undelivered: Option<&str>,
+        report: &mut ContinuationReport,
+    ) -> Result<()> {
         if self.has_stall(row)? {
             return Ok(());
         }
-        let what = if row.state == CiContinuationState::Failed {
-            "required checks failed and no run is working on a fix"
+        let body = if let Some(head) = passed_undelivered {
+            format!(
+                "{}: required checks passed on a newer head ({head}) that was never delivered by a run. \
+                 Review the pull request on GitHub and move the card forward manually if this head is ready.",
+                row.pr_url
+            )
         } else {
-            "required checks have not passed and may never have started"
+            let what = if row.state == CiContinuationState::Failed {
+                "required checks failed and no run is working on a fix"
+            } else {
+                "required checks have not passed and may never have started"
+            };
+            format!(
+                "{}: {what}. Check the pull request's checks on GitHub and rerun them if needed.",
+                row.pr_url
+            )
         };
         self.db.upsert_refreshing_work_item_attention(
             &row.work_item_id,
             PR_CI_CONTINUATION_STALLED,
             "CI has not finished",
-            &format!(
-                "{}: {what}. Check the pull request's checks on GitHub and rerun them if needed.",
-                row.pr_url
-            ),
+            &body,
         )?;
         report.changed(row);
         Ok(())

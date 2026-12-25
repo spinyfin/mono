@@ -75,7 +75,23 @@ pub fn live_chain_writer_sql(alias: &str) -> String {
         "live_chain_writer_sql alias must be a SQL identifier, got {alias:?}"
     );
     format!(
-        "({alias}.status IN ('todo', 'active')
+        "(({alias}.status IN ('todo', 'active')
+            AND NOT (
+                {alias}.status = 'active'
+                AND EXISTS (
+                    SELECT 1 FROM pr_ci_continuations c
+                     WHERE c.delivering_item_id = {alias}.id
+                       AND c.work_item_id != {alias}.id
+                       AND c.state != 'released'
+                )
+                AND NOT EXISTS (
+                    SELECT 1 FROM work_executions e
+                     WHERE e.work_item_id = {alias}.id
+                       AND e.status NOT IN (
+                           'completed', 'failed', 'abandoned', 'cancelled', 'orphaned'
+                       )
+                )
+            ))
           OR ({alias}.status = 'in_review' AND EXISTS (
               SELECT 1 FROM work_executions e
                WHERE e.work_item_id = {alias}.id

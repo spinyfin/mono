@@ -172,3 +172,173 @@ async fn an_unchanged_run_and_a_switched_off_opt_in_take_no_hold() {
         assert!(!scene.cube.release_calls.lock().await.is_empty());
     }
 }
+
+fn insert_test_revision(db: &WorkDb, parent_id: &str, name: &str) -> String {
+    let product_id = match db.get_work_item(parent_id).unwrap() {
+        WorkItem::Task(t) | WorkItem::Chore(t) => t.product_id,
+        other => panic!("unexpected item: {other:?}"),
+    };
+    let id = format!("task_rev_{name}");
+    db.connect()
+        .unwrap()
+        .execute(
+            "INSERT INTO tasks (id, product_id, parent_task_id, kind, name, status, priority, created_at, updated_at)
+             VALUES (?1, ?2, ?3, 'revision', ?4, 'active', 'medium', '1', '1')",
+            rusqlite::params![id, product_id, parent_id, name],
+        )
+        .unwrap();
+    id
+}
+
+#[tokio::test]
+async fn a_revision_delivering_with_in_review_target_stays_active_and_skips_early_cascade() {
+    let scene = delivery(true, true).await;
+    let root_id = scene.chore_id.clone();
+    let product_id = match scene.db.get_work_item(&root_id).unwrap() {
+        WorkItem::Task(t) | WorkItem::Chore(t) => t.product_id,
+        other => panic!("unexpected item: {other:?}"),
+    };
+    scene
+        .db
+        .connect()
+        .unwrap()
+        .execute(
+            "UPDATE tasks SET status = 'in_review', pr_url = ?2 WHERE id = ?1",
+            [root_id.as_str(), PR],
+        )
+        .unwrap();
+    let rev_id = insert_test_revision(&scene.db, &root_id, "c3");
+    let dep_id = "task_dep_c3".to_owned();
+    scene
+        .db
+        .connect()
+        .unwrap()
+        .execute(
+            "INSERT INTO tasks (id, product_id, kind, name, status, priority, created_at, updated_at)
+             VALUES (?1, ?2, 'chore', 'dep', 'todo', 'medium', '1', '1')",
+            rusqlite::params![dep_id, product_id],
+        )
+        .unwrap();
+    let dep_exec = scene
+        .db
+        .create_execution(
+            boss_protocol::CreateExecutionInput::builder()
+                .work_item_id(dep_id.clone())
+                .kind(boss_protocol::ExecutionKind::ChoreImplementation)
+                .status(ExecutionStatus::WaitingDependency)
+                .build(),
+        )
+        .unwrap();
+    scene
+        .db
+        .connect()
+        .unwrap()
+        .execute(
+            "INSERT INTO work_item_dependencies (dependent_id, prerequisite_id, relation, created_at)
+             VALUES (?1, ?2, 'blocks', '1')",
+            rusqlite::params![dep_id, rev_id],
+        )
+        .unwrap();
+    let rev_exec = scene
+        .db
+        .create_execution(
+            boss_protocol::CreateExecutionInput::builder()
+                .work_item_id(rev_id.clone())
+                .kind(boss_protocol::ExecutionKind::RevisionImplementation)
+                .status(ExecutionStatus::Running)
+                .build(),
+        )
+        .unwrap();
+
+    scene
+        .db
+        .record_worker_pr_completion_with_extras(
+            &rev_exec.id,
+            PR,
+            WorkerPrCompletionTarget::InReview,
+            crate::work::WorkerPrCompletionExtras::builder()
+                .pr_head_after("rev-head")
+                .ci_acceptance(crate::work::CiAcceptance {
+                    head: "rev-head",
+                    review_pending: false,
+                })
+                .build(),
+        )
+        .unwrap()
+        .unwrap();
+
+    let (WorkItem::Task(rev_after) | WorkItem::Chore(rev_after)) = scene.db.get_work_item(&rev_id).unwrap() else {
+        panic!("expected revision task");
+    };
+    assert_eq!(rev_after.status, TaskStatus::Active);
+    assert_eq!(scene.status(), TaskStatus::Active);
+    assert_eq!(
+        scene.db.get_execution(&dep_exec.id).unwrap().status,
+        ExecutionStatus::WaitingDependency
+    );
+}
+
+#[tokio::test]
+async fn a_skipped_revision_review_on_release_moves_the_root_card_to_in_review() {
+    let scene = delivery(true, true).await;
+    let root_id = scene.chore_id.clone();
+    scene
+        .db
+        .connect()
+        .unwrap()
+        .execute(
+            "UPDATE tasks SET status = 'in_review', pr_url = ?2 WHERE id = ?1",
+            [root_id.as_str(), PR],
+        )
+        .unwrap();
+    let rev_id = insert_test_revision(&scene.db, &root_id, "c4");
+    let rev_exec = scene
+        .db
+        .create_execution(
+            boss_protocol::CreateExecutionInput::builder()
+                .work_item_id(rev_id.clone())
+                .kind(boss_protocol::ExecutionKind::RevisionImplementation)
+                .status(ExecutionStatus::Running)
+                .build(),
+        )
+        .unwrap();
+    // Finish the initial chore execution from `delivery()` so `has_writer` does not block release.
+    scene
+        .db
+        .connect()
+        .unwrap()
+        .execute(
+            "UPDATE work_executions SET status = 'completed' WHERE id = ?1",
+            [scene.execution_id.as_str()],
+        )
+        .unwrap();
+    // Mark the parent card parked so `maybe_enqueue_declared_delivery_reviewer` skips review and releases only `rev_id`.
+    scene.db.park_work_item_as_actor(&root_id, true, None, "human").unwrap();
+    scene
+        .db
+        .record_worker_pr_completion_with_extras(
+            &rev_exec.id,
+            PR,
+            WorkerPrCompletionTarget::PendingReview,
+            crate::work::WorkerPrCompletionExtras::builder()
+                .pr_head_after("rev-head")
+                .ci_acceptance(crate::work::CiAcceptance {
+                    head: "rev-head",
+                    review_pending: true,
+                })
+                .build(),
+        )
+        .unwrap()
+        .unwrap();
+    assert_eq!(scene.status(), TaskStatus::Active);
+
+    let row = scene.db.satisfy_ci_continuation(PR, "rev-head").unwrap().unwrap();
+    scene.handler.release_ci_continuation(&row).await;
+
+    let (WorkItem::Task(rev_after) | WorkItem::Chore(rev_after)) = scene.db.get_work_item(&rev_id).unwrap() else {
+        panic!("expected revision task");
+    };
+    assert_eq!(rev_after.status, TaskStatus::InReview);
+    assert_eq!(scene.status(), TaskStatus::InReview);
+    assert_eq!(scene.hold(), Some(CiContinuationState::Released));
+}

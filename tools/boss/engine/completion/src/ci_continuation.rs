@@ -58,6 +58,30 @@ impl WorkerCompletionHandler {
             tracing::warn!(pr_url = %row.pr_url, ?err, "ci continuation: failed to close the hold");
             return;
         }
+        // When a revision's deferred review is skipped, `maybe_enqueue_declared_delivery_reviewer`
+        // releases only `delivering_item_id`, leaving the root card in `active`
+        // where `accept_in_tx` demoted it. Release the root card too unless a
+        // live review batch owns the cycle.
+        if row.work_item_id != row.delivering_item_id
+            && !self
+                .work_db
+                .has_live_pre_merge_review_batch(&row.work_item_id)
+                .unwrap_or(true)
+            && self.work_db.get_work_item(&row.delivering_item_id).is_ok_and(|item| {
+                matches!(
+                    item,
+                    crate::work::WorkItem::Task(t) | crate::work::WorkItem::Chore(t)
+                        if t.status == boss_protocol::TaskStatus::InReview
+                )
+            })
+            && let Err(err) = self.work_db.release_review_hold(&row.work_item_id, None)
+        {
+            tracing::warn!(
+                work_item_id = %row.work_item_id,
+                ?err,
+                "ci continuation: failed to release review hold on root card"
+            );
+        }
         self.reconcile_review_guide_source_for_execution(
             &row.execution_id,
             &row.pr_url,

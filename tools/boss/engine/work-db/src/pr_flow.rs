@@ -427,14 +427,34 @@ impl WorkDb {
                 || (task.status == TaskStatus::Blocked
                     && task.blocked_reason.as_deref() == Some("awaiting_operator_answer")
                     && crate::gatekeeper::has_open_worker_card(&tx, &task.id)?));
+        let ci_acceptance = match ci_acceptance {
+            None if matches!(
+                target,
+                WorkerPrCompletionTarget::PendingReview | WorkerPrCompletionTarget::InReview
+            ) =>
+            {
+                crate::ci_continuation::acceptance_for_held_pr(
+                    &tx,
+                    pr_url,
+                    pr_head_after,
+                    matches!(target, WorkerPrCompletionTarget::PendingReview),
+                )?
+            }
+            explicit => explicit,
+        };
+        let held_by_ci_continuation = !stale_merge && ci_acceptance.is_some();
         // Compute the new status. The chore can only advance — if it
         // is already past the target column (`done` / `archived`), we
         // keep the existing status. `PendingReview` holds the task in
         // its current status so the reviewer pass runs before human Review.
+        // A CI-continuation hold similarly leaves the delivering item in its
+        // current status until CI passes so comment/cascade side effects do
+        // not fire early.
         let new_status = match target {
             _ if stale_merge => task.status.clone(),
             _ if held_by_major_deferred_scope => TaskStatus::Blocked,
             _ if task.status == TaskStatus::Done || task.status == TaskStatus::Archived => task.status.clone(),
+            _ if held_by_ci_continuation => task.status.clone(),
             WorkerPrCompletionTarget::InReview if task.status == TaskStatus::InReview => task.status.clone(),
             WorkerPrCompletionTarget::InReview => TaskStatus::InReview,
             WorkerPrCompletionTarget::Done | WorkerPrCompletionTarget::DoneUnmerged => TaskStatus::Done,
@@ -495,21 +515,6 @@ impl WorkDb {
             family_outcomes::record_merge(&tx, &task.id, &now)?;
         }
 
-        let ci_acceptance = match ci_acceptance {
-            None if matches!(
-                target,
-                WorkerPrCompletionTarget::PendingReview | WorkerPrCompletionTarget::InReview
-            ) =>
-            {
-                crate::ci_continuation::acceptance_for_held_pr(
-                    &tx,
-                    pr_url,
-                    pr_head_after,
-                    matches!(target, WorkerPrCompletionTarget::PendingReview),
-                )?
-            }
-            explicit => explicit,
-        };
         if !stale_merge && let Some(acceptance) = ci_acceptance {
             crate::ci_continuation::accept_in_tx(&tx, &task, execution_id, pr_url, acceptance)?;
         }
