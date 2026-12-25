@@ -1465,6 +1465,20 @@ class HubInstallation:
             return False
         return True
 
+    def _hub_core_healthy_on_snapshot(self, record):
+        if not self._hub_core_matches_snapshot(record):
+            return False
+        try:
+            # One /status probe, no start-up wait: a hub that is not answering is not
+            # adopted, and the caller restarts it (rollback) or refuses (settle).
+            self._verify_hub_up_and_workers(
+                set(), self.runtime.main_pid(), status_timeout_seconds=0.0
+            )
+        except RuntimeError as error:
+            print(f"Running hub is not healthy yet: {error}", file=sys.stderr, flush=True)
+            return False
+        return True
+
     def _hub_already_on_snapshot(self, record):
         """True when the healthy running hub is exactly the installation in `record`.
 
@@ -1480,18 +1494,7 @@ class HubInstallation:
                 or digest(installed) != record["files"][name]
             ):
                 return False
-        if not self._hub_core_matches_snapshot(record):
-            return False
-        try:
-            # One /status probe, no start-up wait: a hub that is not answering is not
-            # adopted, and the caller restarts it (rollback) or refuses (settle).
-            self._verify_hub_up_and_workers(
-                set(), self.runtime.main_pid(), status_timeout_seconds=0.0
-            )
-        except RuntimeError as error:
-            print(f"Running hub is not healthy yet: {error}", file=sys.stderr, flush=True)
-            return False
-        return True
+        return self._hub_core_healthy_on_snapshot(record)
 
     def _restore_auxiliary_from_snapshot(self, record):
         """Restore auxiliary files present in `record` without restarting the hub."""
@@ -1708,7 +1711,7 @@ class HubInstallation:
             )
             if not self.runtime.exporter_active():
                 self.runtime.restart_exporter()
-        elif aux_only and self._hub_core_matches_snapshot(record):
+        elif aux_only and self._hub_core_healthy_on_snapshot(record):
             print(
                 "Hub core binary and config already match the recorded pre-aux installation; "
                 "restoring auxiliary files without restarting the hub.",
@@ -1716,6 +1719,15 @@ class HubInstallation:
             )
             self._restore_auxiliary_from_snapshot(record)
         else:
+            if aux_only and self.state.get("previous"):
+                print(
+                    "Hub is not healthy on the current core release; rolling back to the "
+                    "recorded previous core installation with a restart.",
+                    flush=True,
+                )
+                record = self.state["previous"]
+                aux_only = False
+                self.check_snapshot(record)
             expected_hosts = set()
             if not self.allow_zero_workers:
                 try:
@@ -1776,6 +1788,9 @@ class HubInstallation:
         self.state.pop("pending", None)
         pending_release = self.state.pop("pending_release", None)
         self.state.pop("tx_id", None)
+        if not was_pending:
+            self.state.pop("previous_aux", None)
+            self.state.pop("previous_aux_release", None)
         self.state["version"] = record["version"]
         self.state["binary_sha256"] = digest(self.root / "nativelink")
         self.state["binary_version"] = self._version(self.root / "nativelink")

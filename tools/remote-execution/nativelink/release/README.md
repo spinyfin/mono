@@ -282,7 +282,7 @@ sudo -u nativelink-publisher -H python3 -B \
   --known-hosts /tmp/nl-creds/nativelink-known-hosts --team APPLETEAM1
 ```
 
-To recover an interrupted hub rollout (`~nativelink-publisher/nativelink-release/hub-pending.json`) or explicitly roll the hub back to its saved `previous` snapshot (on a cold cache if CAS directories were retired):
+To recover an interrupted hub rollout (`~nativelink-publisher/nativelink-release/hub-pending.json`) or explicitly roll the hub back to its saved `previous` snapshot (after an auxiliary-only rollout, a healthy hub gets only the auxiliary files restored on the first run without a restart; an unhealthy hub falls back directly to `previous` with a restart, on a cold cache if CAS directories were retired):
 
 ```sh
 sudo -u nativelink-publisher -H python3 -B \

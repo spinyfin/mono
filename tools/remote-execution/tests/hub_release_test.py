@@ -667,23 +667,94 @@ class HubReleaseTests(unittest.TestCase):
         for name in hub_install.HUB_HEALTH_SCRIPTS:
             self.assertEqual((install_dir / name).read_text(), f"old {name}\n")
 
+    def test_rollback_after_aux_upgrade_recovers_previous_core_when_hub_unhealthy(self):
+        install_dir, data_dir, cfg, runtime, _ = self._setup_installed_hub(
+            binary_content="hub-bin-a", retirements=[],
+        )
+        script_path = install_dir / "hub-health.sh"
+        old_script_a = b"#!/bin/bash\necho health-a\n"
+        script_path.write_bytes(old_script_a)
+        script_path.chmod(0o755)
+        hub_unhealthy = False
+
+        def status_get(*_, **__):
+            if hub_unhealthy and (install_dir / "nativelink").read_text() == "hub-bin-b":
+                return (503, "unhealthy")
+            return (200, "ok")
+
+        def make_inst(release):
+            return hub_install.HubInstallation(
+                release, cfg, self.fleet, runtime, scheduler=self._mock_scheduler(),
+                run_probe=False,
+                status_get_fn=status_get,
+                statvfs_fn=lambda _: _fake_statvfs(3_936_818_806_784, 5_000_000_000),
+                st_dev_fn=lambda p: 1 if str(p).startswith(str(data_dir)) else 2,
+                version_fn=lambda _: "nativelink 1.8.6+test",
+                sleep_fn=lambda _: None,
+            )
+
+        # Core upgrade A -> B.
+        _, release_b = self._pack_linux(
+            version="36710-" + "b" * 40,
+            hub_bin_content="hub-bin-b",
+            hub_cfg_override=cfg,
+        )
+        make_inst(release_b).deploy()
+        self.assertEqual((install_dir / "nativelink").read_text(), "hub-bin-b")
+
+        # Script-only upgrade B -> C (same core binary, new health script).
+        _, release_c = self._pack_linux(
+            version="36711-" + "c" * 40,
+            hub_bin_content="hub-bin-b",
+            hub_cfg_override=cfg,
+        )
+        cand_c_script = release_c / "hub/hub-health.sh"
+        cand_c_script.chmod(0o755)
+        script_c = cand_c_script.read_bytes() + b"# c\n"
+        cand_c_script.write_bytes(script_c)
+        manifest_c = json.loads((release_c / "manifest.json").read_text())
+        manifest_c["files"]["hub/hub-health.sh"] = bundle.digest(cand_c_script)
+        (release_c / "manifest.json").write_text(json.dumps(manifest_c, indent=2) + "\n")
+        make_inst(release_c).deploy()
+        state_before_rb = json.loads((install_dir / "hub-release-state.json").read_text())
+        self.assertIn("previous_aux", state_before_rb)
+
+        # Hub becomes unhealthy while B is installed; rollback must reach A.
+        hub_unhealthy = True
+        runtime.events.clear()
+        make_inst(release_c).rollback()
+        self.assertEqual([e for e in runtime.events if e in ("stop", "start")], ["stop", "start"])
+        self.assertEqual((install_dir / "nativelink").read_text(), "hub-bin-a")
+        self.assertEqual(script_path.read_bytes(), old_script_a)
+        state_after_rb = json.loads((install_dir / "hub-release-state.json").read_text())
+        self.assertNotIn("previous_aux", state_after_rb)
+        self.assertNotIn("previous_aux_release", state_after_rb)
+
     def test_legacy_installation_and_snapshot_without_optional_files_are_accepted(self):
-        inst, _, install_dir = self._script_rollout()
-        for name in hub_install.HUB_OPTIONAL_SNAPSHOT_FILES:
-            (install_dir / name).unlink()
-        old_snapshot = inst.snapshot()
-        inst.check_snapshot(old_snapshot)
-        inst.deploy()
-        for name in hub_install.HUB_OPTIONAL_SNAPSHOT_FILES:
-            self.assertEqual((install_dir / name).read_bytes(), (inst.release / "hub" / name).read_bytes())
-        # Old snapshots cannot restore files they never recorded; retain the
-        # installed helper, as for worker_identity.py before health scripts.
-        inst.rollback()
-        self.assertEqual((install_dir / "nativelink").read_text(), "hub-bin-same")
-        for name in hub_install.HUB_OPTIONAL_SNAPSHOT_FILES:
-            path = install_dir / name
-            self.assertTrue(path.is_file(), f"Expected optional file retained: {name}")
-            self.assertEqual(path.read_bytes(), (inst.release / "hub" / name).read_bytes())
+        for restart in (False, True):
+            with self.subTest(restart=restart):
+                inst, runtime, install_dir = self._script_rollout(restart=restart)
+                for name in hub_install.HUB_OPTIONAL_SNAPSHOT_FILES:
+                    (install_dir / name).unlink()
+                old_snapshot = inst.snapshot()
+                inst.check_snapshot(old_snapshot)
+                inst.deploy()
+                for name in hub_install.HUB_OPTIONAL_SNAPSHOT_FILES:
+                    self.assertEqual((install_dir / name).read_bytes(), (inst.release / "hub" / name).read_bytes())
+                # Old snapshots cannot restore files they never recorded; retain the
+                # installed helper, as for worker_identity.py before health scripts.
+                runtime.events.clear()
+                inst.rollback()
+                if restart:
+                    self.assertEqual([e for e in runtime.events if e in ("stop", "start")], ["stop", "start"])
+                else:
+                    self.assertNotIn("stop", runtime.events)
+                    self.assertNotIn("start", runtime.events)
+                self.assertEqual((install_dir / "nativelink").read_text(), "hub-bin-same")
+                for name in hub_install.HUB_OPTIONAL_SNAPSHOT_FILES:
+                    path = install_dir / name
+                    self.assertTrue(path.is_file(), f"Expected optional file retained: {name}")
+                    self.assertEqual(path.read_bytes(), (inst.release / "hub" / name).read_bytes())
 
     def test_new_bundle_requires_health_scripts_and_verifies_their_checksums(self):
         for name in hub_install.HUB_HEALTH_SCRIPTS:
