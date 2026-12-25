@@ -100,13 +100,13 @@ class RunbookAuditAndInteractiveWalkthroughTest(unittest.TestCase):
         exporter_mod = importlib.util.module_from_spec(exporter_spec)
         exporter_spec.loader.exec_module(exporter_mod)
         metrics = exporter_mod.render_workers([
-            {"id": f"{first.name}-1111", "max_inflight_tasks": 16, "running_actions": 1,
+            {"id": f"{first.name}-1111", "max_inflight_tasks": 8, "running_actions": 1,
              "is_paused": False, "is_draining": False, "platform_properties": {"OSFamily": "linux"}},
-            {"id": f"{second.name}-2222", "max_inflight_tasks": 16, "running_actions": 0,
+            {"id": f"{second.name}-2222", "max_inflight_tasks": 8, "running_actions": 0,
              "is_paused": False, "is_draining": False, "platform_properties": {"OSFamily": "linux"}},
         ])
-        self.assertIn(f'nativelink_pool_worker_slots{{host="{first.name}",os="linux"}} 16', metrics)
-        self.assertIn(f'nativelink_pool_worker_slots{{host="{second.name}",os="linux"}} 16', metrics)
+        self.assertIn(f'nativelink_pool_worker_slots{{host="{first.name}",os="linux"}} 8', metrics)
+        self.assertIn(f'nativelink_pool_worker_slots{{host="{second.name}",os="linux"}} 8', metrics)
         self.assertNotIn('host="unknown"', metrics)
 
         first_ids = [s.id for s in self.rb.steps_for(first)]
@@ -1024,6 +1024,11 @@ print("horza-1")
 
         spot_hosts = [h.name for h in self.rb.hosts.values() if h.cls == "azure-spot"]
         vm1, vm2 = spot_hosts[0], spot_hosts[1]
+        source = self.tmp / "nativelink"
+        shutil.copytree(NATIVELINK_DIR, source)
+        inventory_path = source / "release/hosts.json"
+        inventory_path.chmod(0o644)
+        inventory = json.loads(inventory_path.read_text())
 
         home1 = self.tmp / "home1"
         (home1 / "nativelink").mkdir(parents=True)
@@ -1048,13 +1053,12 @@ print("horza-1")
                 env={
                     **os.environ,
                     "HOST": host_name,
-                    "SLOTS": "16",
                     "CAP": cap,
                     "ALLOW_PROVISIONAL_CAS_CAP": allow_provisional,
                     "DATA": "/mnt/ephemeral/nativelink-linux-worker/v1.8",
                     "PEER_IDENTITY_JSON": peer_json,
                     "NL_TEST_HOME": str(home_dir),
-                    "NL_REPO_NATIVELINK": str(NATIVELINK_DIR),
+                    "NL_REPO_NATIVELINK": str(source),
                     "NL_TEST_HOSTNAME": host_name,
                     "NL_TEST_MACHINE_ID": str(mid),
                     "NL_TEST_SSH_PUB": str(ssh_pub),
@@ -1067,10 +1071,10 @@ print("horza-1")
 
         r1 = run_render(vm1, home1, mid1, ssh1, "100.90.0.11")
         self.assertEqual(r1.returncode, 0, r1.stderr)
-        self.assertIn(f"SPOT_WORKER_CONFIG_OK {vm1} rbe.dubh.org 16 257698037760", r1.stdout)
+        self.assertIn(f"SPOT_WORKER_CONFIG_OK {vm1} rbe.dubh.org 8 257698037760", r1.stdout)
         worker_json5 = (home1 / "nativelink/worker.json5").read_text(encoding="utf-8")
-        self.assertIn("max_inflight_tasks: 16,", worker_json5)
-        self.assertIn('cpu_count: { values: ["16"] }', worker_json5)
+        self.assertIn("max_inflight_tasks: 8,", worker_json5)
+        self.assertIn('cpu_count: { values: ["8"] }', worker_json5)
         self.assertIn("max_bytes: 257698037760", worker_json5)
         self.assertIn("grpc://rbe.dubh.org:50051", worker_json5)
         self.assertIn("grpc://rbe.dubh.org:50061", worker_json5)
@@ -1078,6 +1082,24 @@ print("horza-1")
         self.assertIn("/mnt/ephemeral/nativelink-linux-worker/v1.8/content", worker_json5)
         self.assertIn(f'name: "{vm1}-"', worker_json5)
         self.assertIn(f'"worker-host": {{ values: ["{vm1}"] }}', worker_json5)
+
+        # A later inventory change drives both capacity fields without another runbook edit.
+        spec = next(h for h in inventory["ephemeral_hosts"] if h["name"] == vm1)
+        spec["slots"] = 6
+        inventory_path.write_text(json.dumps(inventory))
+        changed = run_render(vm1, home1, mid1, ssh1, "100.90.0.11")
+        self.assertEqual(changed.returncode, 0, changed.stderr)
+        changed_config = (home1 / "nativelink/worker.json5").read_text()
+        self.assertIn("max_inflight_tasks: 6,", changed_config)
+        self.assertIn('cpu_count: { values: ["6"] }', changed_config)
+        del spec["slots"]
+        inventory_path.write_text(json.dumps(inventory))
+        missing = run_render(vm1, home1, mid1, ssh1, "100.90.0.11")
+        self.assertNotEqual(missing.returncode, 0)
+        self.assertIn("needs a positive slot count", missing.stderr)
+        self.assertEqual((home1 / "nativelink/worker.json5").read_text(), changed_config)
+        spec["slots"] = 8
+        inventory_path.write_text(json.dumps(inventory))
 
         # Provisional 450 GiB cap on non-reflink ext4 is refused by default due to uncounted <content_path>.exec copies,
         # and accepted only when ALLOW_PROVISIONAL_CAS_CAP=1 is explicitly set (while >450 GiB still fails closed).
@@ -1113,6 +1135,14 @@ print("horza-1")
         ssh2 = self.tmp / "ssh2.pub"
         ssh2.write_text("ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAISecondVmKey vm2\n")
         peer_file = str(home1 / "nativelink/spot-identity.json")
+        unlisted = run_render(vm2, home2, mid2, ssh2, "100.90.0.12", peer_json=peer_file)
+        self.assertNotEqual(unlisted.returncode, 0)
+        self.assertIn("needs an approved Linux Spot entry", unlisted.stderr)
+        self.assertFalse((home2 / "nativelink/worker.json5").exists())
+        # Model the separately approved second VM; do not activate it in production.
+        inventory["ephemeral_hosts"].append(
+            {"name": vm2, "platform": "linux-x86_64", "tier": "spot", "slots": 8})
+        inventory_path.write_text(json.dumps(inventory))
         cloned = run_render(vm2, home2, mid1, ssh2, "100.90.0.12", peer_json=peer_file)
         self.assertNotEqual(cloned.returncode, 0)
         self.assertIn("Cloned VM collision with peer on machine_id", cloned.stderr)
@@ -1372,6 +1402,26 @@ print("horza-1")
         result = subprocess.run([sys.executable, str(dispatch_script), "--exec", "/worker"], env={**os.environ, **env}, capture_output=True, text=True)
         self.assertEqual(result.returncode, 78, result.stderr)
 
+    def test_spot_memory_budget_is_independent_of_slots_and_checks_ram(self) -> None:
+        step = self._step_by_marker("check-ephemeral-ready: REFUSED")
+        source = extract_python_heredocs(step)[1]
+        home = self.tmp / "memory-home"
+        dest = home / ".config/systemd/user/nativelink-worker.service.d/memory.conf"
+        dest.parent.mkdir(parents=True)
+        for slots in (8, 16):
+            with self.subTest(slots=slots), mock.patch.dict(os.environ, {"SLOTS": str(slots)}):
+                with mock.patch.object(Path, "home", return_value=home), mock.patch.object(
+                    Path, "read_text", return_value=f"MemTotal: {64 * 1024 * 1024} kB\n"
+                ):
+                    exec(compile(source, "J23-memory", "exec"), {})
+                self.assertEqual(dest.read_text(), "[Service]\nMemoryHigh=32G\nMemoryMax=36G\nOOMScoreAdjust=300\n")
+        dest.unlink()
+        with mock.patch.object(Path, "home", return_value=home), mock.patch.object(
+            Path, "read_text", return_value=f"MemTotal: {32 * 1024 * 1024} kB\n"
+        ), self.assertRaisesRegex(AssertionError, "MemoryMax=36G exceeds RAM budget"):
+            exec(compile(source, "J23-memory", "exec"), {})
+        self.assertFalse(dest.exists())
+
     def test_spot_render_refuses_wrong_tier_labels_without_writing_a_config(self) -> None:
         render_script = self.tmp / "render_spot.py"
         render_script.write_text(
@@ -1416,7 +1466,6 @@ def render(host, source):
                     env={
                         **os.environ,
                         "HOST": host,
-                        "SLOTS": "16",
                         "CAP": "257698037760",
                         "DATA": "/mnt/ephemeral/nativelink-linux-worker/v1.8",
                         "PEER_IDENTITY_JSON": "",
@@ -1454,7 +1503,7 @@ def render(host, source):
             "home": "/home/bduff",
             "hub_host": "rbe.dubh.org",
             "remote_cache_compression": True,
-            "slots": 16,
+            "slots": 8,
             "store_cap": 257698037760,
             "data": "/mnt/ephemeral/nativelink-linux-worker/v1.8",
         }

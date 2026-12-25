@@ -524,7 +524,7 @@ for idx, h in enumerate(fleet):
 if mode in ("approved-horza", "missing-approved-horza"):
     rows.append(row("horza", "linux", ephemeral_by_name["horza"]["slots"], running=3, tier="spot"))
 elif mode == "approved-balveda":
-    rows.append(row("balveda", "linux", 16, running=3, tier="spot"))
+    rows.append(row("balveda", "linux", 8, running=3, tier="spot"))
 elif mode in ("plus-two-spot", "missing-empiricist-two-spot"):
     rows.append(row("az-spot-1", "linux", 16, running=3, tier="spot"))
     rows.append(row("az-spot-2", "linux", 16, running=2, tier="spot", draining=True))
@@ -660,6 +660,13 @@ check_ephemeral \
   NL_HEALTH_EPHEMERAL_SPECS="$ephemeral_specs_csv"
 expect "real hosts.json: static workers plus horza are healthy" 0 \
   "healthy: ${static_count}/${static_count} workers, 0 of ${static_total_slots} slots busy (+1 spot: 3 of ${horza_slots} slots busy), 0 queued"
+
+# Reconnecting with the new capacity before rolling out hub.env is unhealthy.
+check_ephemeral \
+  NL_HEALTH_EPHEMERAL_WORKERS="$ephemeral_csv" \
+  NL_HEALTH_EPHEMERAL_SPECS="horza:linux-x86_64:16"
+expect "old hub expectations reject horza's reduced capacity" 1 \
+  "UNHEALTHY:" "Slot drift on ephemeral worker horza"
 
 reset_hub
 write_fleet_fixture approved-none

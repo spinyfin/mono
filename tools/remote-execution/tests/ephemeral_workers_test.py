@@ -128,7 +128,17 @@ class EphemeralWorkerFleetTests(unittest.TestCase):
         )
         self.assertEqual(env_map["NL_HEALTH_EPHEMERAL_WORKERS"], expected_ephemeral_csv)
         self.assertEqual(env_map["NL_HEALTH_EPHEMERAL_SPECS"], expected_specs_csv)
+        self.assertIn("horza:linux-x86_64:8", env_map["NL_HEALTH_EPHEMERAL_SPECS"].split(","))
         self.assertIn(f"NL_HEALTH_EXPECTED_WORKERS={len(static_hosts)}\n", rendered)
+
+        # Render the bootstrap worker with the same inventory declaration as hub.env.
+        horza_spec = next(h for h in ephemeral_hosts if h["name"] == "horza")
+        host = dict(horza_spec, user="bduff", home="/home/bduff", hub_host="rbe.dubh.org",
+                    remote_cache_compression=True, store_cap=257698037760,
+                    data="/mnt/ephemeral/nativelink-linux-worker/v1.8")
+        worker = config.render(host, SOURCE)["worker.json5"].decode()
+        self.assertIn("max_inflight_tasks: 8,", worker)
+        self.assertIn('cpu_count: { values: ["8"] }', worker)
 
     def test_real_horza_fleet_health_and_rollout_preflight(self):
         hosts = copy.deepcopy(self.prod_fleet["hosts"])
@@ -540,7 +550,7 @@ class EphemeralWorkerFleetTests(unittest.TestCase):
         fleet = copy.deepcopy(self.prod_fleet)
         # The hub admits only Spot workers that hub.json5 names in spot_hosts.
         fleet["ephemeral_hosts"] = [
-            {"name": name, "platform": "linux-x86_64", "tier": "spot", "slots": 16}
+            {"name": name, "platform": "linux-x86_64", "tier": "spot", "slots": 8}
             for name in ("horza", "balveda")
         ]
 
@@ -605,7 +615,7 @@ class EphemeralWorkerFleetTests(unittest.TestCase):
         # and drop horza after hub restart to prove Spot eviction does not fail hub deploy.
         empiricist = next(h for h in fleet["hosts"] if h["name"] == "empiricist")
         anaplian = next(h for h in fleet["hosts"] if h["name"] == "anaplian")
-        spot1 = self._spot_row("horza", slots=16, idx=401)
+        spot1 = self._spot_row("horza", slots=8, idx=401)
         static_subset = [
             self._static_row(empiricist, idx=1, tier="local"),
             self._static_row(anaplian, idx=2, tier="local"),
