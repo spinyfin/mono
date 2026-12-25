@@ -63,9 +63,11 @@ class AlertsSyncFailed(RuntimeError):
 HUB_MANAGED_FILES = ("nativelink", "hub.json5", "hub.env", "worker-slots-exporter.py")
 # Introduced after existing hubs; required in new bundles, optional in old snapshots.
 HUB_EXPORTER_LIBS = ("worker_identity.py",)
-HUB_INSTALL_FILES = HUB_MANAGED_FILES + HUB_EXPORTER_LIBS
+HUB_HEALTH_SCRIPTS = ("hub-health.sh", "hub-textfile-metrics.sh")
+HUB_OPTIONAL_SNAPSHOT_FILES = HUB_EXPORTER_LIBS + HUB_HEALTH_SCRIPTS
+HUB_INSTALL_FILES = HUB_MANAGED_FILES + HUB_OPTIONAL_SNAPSHOT_FILES
 HUB_CORE_FILES = ("nativelink", "hub.json5", "hub.env")
-HUB_EXECUTABLE_FILES = frozenset(("nativelink", "worker-slots-exporter.py"))
+HUB_EXECUTABLE_FILES = frozenset(("nativelink", "worker-slots-exporter.py") + HUB_HEALTH_SCRIPTS)
 _UNIT_OWNED_NL_ENV_VARS = frozenset(("NL_LOG",))
 # Keys intentionally superseded by rendered hub.env that may be dropped on upgrade.
 _RETIRED_HUB_ENV_KEYS = frozenset((
@@ -950,7 +952,9 @@ class HubInstallation:
             print(f"-installed: {inst_ver} (sha256={inst_sha})", flush=True)
             print(f"+candidate: {cand_ver} (sha256={cand_sha})", flush=True)
 
-        for name in ("hub.json5", "hub.env", "worker-slots-exporter.py", "worker_identity.py"):
+        for name in HUB_INSTALL_FILES:
+            if name == "nativelink":
+                continue
             installed = self.root / name
             old_text = installed.read_text() if installed.is_file() else None
             self._print_file_diff(name, old_text, (cand_dir / name).read_text(), f"installed:{installed}")
@@ -1037,7 +1041,7 @@ class HubInstallation:
             dst = directory / name
             shutil.copy2(src, dst)
             files[name] = digest(dst)
-        for name in HUB_EXPORTER_LIBS:
+        for name in HUB_OPTIONAL_SNAPSHOT_FILES:
             src = self.root / name
             if src.is_file() and not src.is_symlink():
                 dst = directory / name
@@ -1059,7 +1063,7 @@ class HubInstallation:
         ):
             raise RuntimeError("Invalid hub rollback snapshot directory")
         expected_core = set(HUB_MANAGED_FILES)
-        allowed = expected_core | set(HUB_EXPORTER_LIBS)
+        allowed = expected_core | set(HUB_OPTIONAL_SNAPSHOT_FILES)
         recorded = set(record["files"])
         on_disk = {p.name for p in directory.iterdir()}
         if not expected_core <= recorded or recorded != on_disk or not recorded <= allowed:
@@ -1074,7 +1078,7 @@ class HubInstallation:
         for name in HUB_INSTALL_FILES:
             src = Path(directory) / name
             if not src.is_file() or src.is_symlink():
-                if name in HUB_EXPORTER_LIBS:
+                if name in HUB_OPTIONAL_SNAPSHOT_FILES:
                     continue
                 raise RuntimeError(f"Missing hub file to install: {name}")
             mode = 0o755 if name in HUB_EXECUTABLE_FILES else 0o644
@@ -1442,7 +1446,7 @@ class HubInstallation:
         rollback already put the snapshot files back and the hub is serving them.
         """
         directory = self.check_snapshot(record)
-        for name in HUB_MANAGED_FILES:
+        for name in record["files"]:
             installed = self.root / name
             if (
                 not installed.is_file()
@@ -1479,47 +1483,51 @@ class HubInstallation:
         cand_dir = self._candidate_dir()
 
         if self._core_already_running_candidate(cand_dir, retirements):
-            exporter_changed = False
-            previous = {}
+            auxiliary_files = ("worker-slots-exporter.py",) + HUB_OPTIONAL_SNAPSHOT_FILES
+            changed = {
+                name for name in auxiliary_files
+                if not (self.root / name).is_file()
+                or (self.root / name).is_symlink()
+                or digest(self.root / name) != digest(cand_dir / name)
+            }
+            exporter_changed = bool(changed & {"worker-slots-exporter.py", *HUB_EXPORTER_LIBS})
+            old_state = copy.deepcopy(self.state)
+            previous = self.snapshot() if changed else None
+            if previous:
+                self.state["pending"] = previous
+                self.state["pending_release"] = str(self.release)
+                save(self.state_path, self.state)
             try:
-                for name in ("worker-slots-exporter.py",) + HUB_EXPORTER_LIBS:
+                for name in auxiliary_files:
                     src = cand_dir / name
                     dst = self.root / name
                     mode = 0o755 if name in HUB_EXECUTABLE_FILES else 0o644
-                    if (
-                        not dst.is_file()
-                        or dst.is_symlink()
-                        or digest(dst) != digest(src)
-                    ):
-                        exporter_changed = True
-                    if dst.is_file() and not dst.is_symlink():
-                        previous[name] = (dst.read_bytes(), stat.S_IMODE(dst.stat().st_mode))
                     atomic(dst, src.read_bytes(), mode)
                     if digest(dst) != digest(src):
                         raise RuntimeError(f"Installed hub file checksum mismatch: {name}")
-                if exporter_changed:
+                if exporter_changed or not self.runtime.exporter_active():
                     self.runtime.restart_exporter()
-                elif not self.runtime.exporter_active():
-                    self.runtime.restart_exporter()
+                pid = self.runtime.main_pid()
+                self._verify_hub_up_and_workers(expected_hosts, pid)
             except BaseException:
-                for name, (payload, mode) in previous.items():
-                    try:
-                        atomic(self.root / name, payload, mode)
-                    except Exception:
-                        pass
                 if previous:
-                    try:
+                    directory = self.check_snapshot(previous)
+                    for name in auxiliary_files:
+                        if name in previous["files"]:
+                            src = directory / name
+                            atomic(self.root / name, src.read_bytes(), stat.S_IMODE(src.stat().st_mode))
+                        else:
+                            (self.root / name).unlink(missing_ok=True)
+                    if exporter_changed:
                         self.runtime.restart_exporter()
-                    except Exception:
-                        pass
+                    self.state = old_state
+                    self._record_owned(self.state, snapshot=previous, release=self.release)
+                    save(self.state_path, self.state)
                 raise
-            pid = self.runtime.main_pid()
-            self._verify_hub_up_and_workers(expected_hosts, pid)
             build_number, commit = _parse_build_number(manifest["version"])
             applied = sorted(
                 set(self.state.get("applied_retirements", [])) | {r["id"] for r in retirements}
             )
-            old_state = copy.deepcopy(self.state)
             self.state = {
                 "version": manifest["version"],
                 "build_number": build_number,
@@ -1528,14 +1536,14 @@ class HubInstallation:
                 "binary_sha256": digest(self.root / "nativelink"),
                 "deployed_at": int(time.time()),
                 "release": str(self.release),
-                "previous_release": old_state.get("previous_release"),
-                "previous": old_state.get("previous"),
-                "tx_id": old_state.get("tx_id"),
+                "previous_release": old_state.get("release") if previous else old_state.get("previous_release"),
+                "previous": previous or old_state.get("previous"),
+                "tx_id": self.tx_id if previous else old_state.get("tx_id"),
                 "applied_retirements": applied,
                 "owned_snapshots": list(old_state.get("owned_snapshots", [])),
                 "owned_releases": list(old_state.get("owned_releases", [])),
             }
-            self._record_owned(self.state, release=self.release)
+            self._record_owned(self.state, snapshot=previous, release=self.release)
             save(self.state_path, self.state)
             print(
                 "Hub already running exact candidate binary, hub.json5, and hub.env with no "

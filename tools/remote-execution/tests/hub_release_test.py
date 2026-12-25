@@ -211,6 +211,9 @@ class HubReleaseTests(unittest.TestCase):
         (install_dir / "worker_identity.py").write_bytes(
             (SOURCE / "worker_identity.py").read_bytes()
         )
+        for name in hub_install.HUB_HEALTH_SCRIPTS:
+            (install_dir / name).write_bytes((SOURCE / name).read_bytes())
+            (install_dir / name).chmod(0o755)
         alerts_file = self.root / "grafana/nativelink-hub.yaml"
         alerts_file.parent.mkdir(parents=True, exist_ok=True)
         alerts_file.write_text(alerts_content)
@@ -508,6 +511,160 @@ class HubReleaseTests(unittest.TestCase):
         self.assertEqual(saved["version"], "36603-" + "a" * 40)
         self.assertEqual(saved["build_number"], 36603)
         self.assertIn("2026-12-14-raw-cas", saved["applied_retirements"])
+
+    def _script_rollout(self, *, restart=False):
+        self.script_release_number = getattr(self, "script_release_number", 36610) + 1
+        install_dir, data_dir, cfg, runtime, _ = self._setup_installed_hub(
+            binary_content="hub-bin-same", retirements=[],
+        )
+        _, release = self._pack_linux(
+            version=f"{self.script_release_number}-" + "a" * 40,
+            hub_bin_content="hub-bin-new" if restart else "hub-bin-same",
+            hub_cfg_override=cfg,
+        )
+        inst = hub_install.HubInstallation(
+            release, cfg, self.fleet, runtime, scheduler=self._mock_scheduler(),
+            run_probe=False,
+            status_get_fn=lambda *_, **__: (200, "ok"),
+            statvfs_fn=lambda _: _fake_statvfs(3_936_818_806_784, 5_000_000_000),
+            st_dev_fn=lambda p: 1 if str(p).startswith(str(data_dir)) else 2,
+            version_fn=lambda _: "nativelink 1.8.6+test",
+            sleep_fn=lambda _: None,
+        )
+        return inst, runtime, install_dir
+
+    def test_script_only_upgrade_is_executable_without_restarts_and_rolls_back(self):
+        for name in hub_install.HUB_HEALTH_SCRIPTS:
+            with self.subTest(script=name):
+                inst, runtime, install_dir = self._script_rollout()
+                path = install_dir / name
+                old = b"#!/bin/bash\necho old-installed-check\n"
+                path.write_bytes(old)
+                path.chmod(0o644)
+                stdout = io.StringIO()
+                with contextlib.redirect_stdout(stdout):
+                    inst.deploy()
+                self.assertIn(f"--- preflight hub diff ({name})", stdout.getvalue())
+                self.assertEqual(path.read_bytes(), (SOURCE / name).read_bytes())
+                self.assertEqual(path.stat().st_mode & 0o777, 0o755)
+                self.assertNotIn("stop", runtime.events)
+                self.assertNotIn("start", runtime.events)
+                self.assertNotIn("restart_exporter", runtime.events)
+                previous = inst.state["previous"]
+                self.assertEqual((Path(previous["directory"]) / name).read_bytes(), old)
+                # A retry must not replace the rollback point with the new scripts.
+                inst.deploy()
+                self.assertEqual(inst.state["previous"], previous)
+                inst.rollback()
+                self.assertEqual(path.read_bytes(), old)
+
+    def test_core_upgrade_and_rollback_restore_hand_installed_health_scripts(self):
+        inst, _, install_dir = self._script_rollout(restart=True)
+        for name in hub_install.HUB_HEALTH_SCRIPTS:
+            (install_dir / name).write_text(f"old {name}\n")
+        inst.deploy()
+        for name in hub_install.HUB_HEALTH_SCRIPTS:
+            self.assertEqual((install_dir / name).read_bytes(), (SOURCE / name).read_bytes())
+        inst.rollback()
+        for name in hub_install.HUB_HEALTH_SCRIPTS:
+            self.assertEqual((install_dir / name).read_text(), f"old {name}\n")
+
+    def test_legacy_installation_and_snapshot_without_optional_files_are_accepted(self):
+        inst, _, install_dir = self._script_rollout()
+        for name in hub_install.HUB_OPTIONAL_SNAPSHOT_FILES:
+            (install_dir / name).unlink()
+        old_snapshot = inst.snapshot()
+        inst.check_snapshot(old_snapshot)
+        inst.deploy()
+        for name in hub_install.HUB_OPTIONAL_SNAPSHOT_FILES:
+            self.assertEqual((install_dir / name).read_bytes(), (inst.release / "hub" / name).read_bytes())
+        # Old snapshots cannot restore files they never recorded; retain the
+        # installed helper, as for worker_identity.py before health scripts.
+        inst.rollback()
+        self.assertEqual((install_dir / "nativelink").read_text(), "hub-bin-same")
+
+    def test_new_bundle_requires_health_scripts_and_verifies_their_checksums(self):
+        for name in hub_install.HUB_HEALTH_SCRIPTS:
+            for missing in (False, True):
+                with self.subTest(script=name, missing=missing):
+                    inst, runtime, _ = self._script_rollout()
+                    path = inst.release / "hub" / name
+                    path.chmod(0o755)
+                    original = path.read_bytes()
+                    manifest_path = inst.release / "manifest.json"
+                    original_manifest = manifest_path.read_bytes()
+                    if missing:
+                        path.unlink()
+                        manifest = json.loads(original_manifest)
+                        del manifest["files"][f"hub/{name}"]
+                        manifest_path.write_text(json.dumps(manifest))
+                    else:
+                        path.write_bytes(original + b"# corrupted\n")
+                    with self.assertRaises((ValueError, RuntimeError)) as error:
+                        inst.deploy()
+                    self.assertIn(name, str(error.exception))
+                    self.assertNotIn("stop", runtime.events)
+                    path.write_bytes(original)
+                    manifest_path.write_bytes(original_manifest)
+
+    def test_script_only_verification_failure_restores_previous_copy(self):
+        inst, runtime, install_dir = self._script_rollout()
+        path = install_dir / "hub-health.sh"
+        old = b"#!/bin/bash\necho old\n"
+        path.write_bytes(old)
+        with patch.object(inst, "_verify_hub_up_and_workers", side_effect=RuntimeError("probe failed")):
+            with self.assertRaisesRegex(RuntimeError, "probe failed"):
+                inst.deploy()
+        self.assertEqual(path.read_bytes(), old)
+        self.assertNotIn("pending", json.loads(inst.state_path.read_text()))
+        self.assertNotIn("stop", runtime.events)
+        self.assertNotIn("start", runtime.events)
+
+    def test_installed_health_check_does_not_count_spot_as_missing_static_worker(self):
+        inst, _, install_dir = self._script_rollout()
+        (install_dir / "hub-health.sh").write_text("#!/bin/bash\necho 'healthy: 13/13 workers'\n")
+        inst.deploy()
+        fixtures = self.root / "health-fixtures"
+        fixtures.mkdir()
+        static_hosts = [f"static-{i}" for i in range(13)]
+        workers = self._mock_scheduler(hosts=static_hosts[:-1]).workers()
+        for worker in workers:
+            worker["platform_properties"]["OSFamily"] = "linux"
+        spot = copy.deepcopy(workers[0])
+        spot["id"] = "horza-worker-1"
+        spot["platform_properties"].update({"worker-host": "horza", "worker_tier": "spot", "local_only": "0"})
+        workers.append(spot)
+        (fixtures / "workers").write_text(json.dumps(workers))
+        (fixtures / "demand").write_text("[]")
+        (fixtures / "status").write_text('[{"status":{"Ok":{"message":"healthy"}}}]')
+        log = fixtures / "hub.log"
+        log.write_text("")
+        curl = fixtures / "curl"
+        curl.write_text(
+            "#!/usr/bin/env python3\n"
+            "import os, pathlib, sys\n"
+            "args = sys.argv[1:]\n"
+            "body = pathlib.Path(os.environ['HUB_FIXTURES']) / args[-1].rsplit('/', 1)[-1]\n"
+            "pathlib.Path(args[args.index('--output') + 1]).write_bytes(body.read_bytes())\n"
+            "print('200', end='')\n"
+        )
+        curl.chmod(0o755)
+        env = {k: v for k, v in os.environ.items() if not k.startswith("NL_HEALTH_")}
+        env.update(config.parse_hub_env((install_dir / "hub.env").read_text()))
+        env.update({
+            "PATH": f"{fixtures}:{env['PATH']}", "HUB_FIXTURES": str(fixtures),
+            "NL_HEALTH_STATIC_WORKERS": ",".join(static_hosts),
+            "NL_HEALTH_EXPECTED_WORKERS": "13", "NL_HEALTH_EPHEMERAL_WORKERS": "horza",
+            "NL_HEALTH_EPHEMERAL_SPECS": "horza:linux-x86_64:12",
+        })
+        result = subprocess.run(
+            [str(install_dir / "hub-health.sh"), "--log-file", str(log)],
+            env=env, capture_output=True, text=True, check=False,
+        )
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn("UNHEALTHY: 12 of 13 workers are connected (missing: static-12)", result.stdout)
+        self.assertIn("12/13 workers", result.stdout)
+        self.assertIn("(+1 spot:", result.stdout)
 
     def test_deploy_retires_declared_dirs_once_preserves_ac_and_commits(self):
         install_dir, data_dir, cfg, runtime, alerts_file = self._setup_installed_hub(
