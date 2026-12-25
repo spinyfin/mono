@@ -16,7 +16,7 @@ NODE_EXPORTER_DIR = HERE.parent / "node_exporter"
 sys.path.append(str(HERE.parent))
 
 import install
-from validate import load_inventory, run_promtool, validate_config
+from validate import REQUIRED_JOBS, load_inventory, run_promtool, validate_config
 
 
 def _extract_job_names(text):
@@ -50,19 +50,10 @@ class PrometheusConfigTest(unittest.TestCase):
     def test_versioned_config_is_valid(self):
         config = validate_config(self.valid_text)
         jobs = {job["job_name"]: job for job in config["scrape_configs"]}
-        self.assertEqual(
-            {
-                "prometheus",
-                "nativelink",
-                "nativelink-pool",
-                "node",
-                "nativelink-volume",
-                "fseventsd",
-                "buildkite",
-                "buildkite-agents",
-            },
-            set(jobs),
-        )
+        expected_jobs = set(REQUIRED_JOBS)
+        if load_inventory().get("ephemeral_hosts"):
+            expected_jobs.add("node-ephemeral")
+        self.assertEqual(expected_jobs, set(jobs))
         self.assertEqual(["127.0.0.1:9109"], jobs["buildkite"]["static_configs"][0]["targets"])
         self.assertEqual(
             ["127.0.0.1:9110"],
@@ -111,6 +102,94 @@ class PrometheusConfigTest(unittest.TestCase):
                 inventory["hosts"].append({"name": "new-worker", "platform": platform})
                 with self.assertRaisesRegex(ValueError, "missing=.*new-worker"):
                     validate_config(self.valid_text, inventory)
+
+    def _config_without_ephemeral_job(self):
+        return re.sub(
+            r"  - job_name: node-ephemeral\n.*?(?=  # Mac volume probe)",
+            "",
+            self.valid_text,
+            flags=re.DOTALL,
+        )
+
+    def _ephemeral_fixture(self, name="spot-a"):
+        entry = (
+            f'      - targets: ["{name}:9100"]\n'
+            "        labels:\n"
+            "          job: node\n"
+            f"          instance: {name}\n"
+            "          platform: linux\n"
+            f"          worker_id: {name}\n"
+            "          pool: linux\n"
+            "          tier: spot\n"
+        )
+        job = "  - job_name: node-ephemeral\n    static_configs:\n" + entry + "\n"
+        text = self._config_without_ephemeral_job().replace(
+            "  # Mac volume probe",
+            job + "  # Mac volume probe",
+        )
+        inventory = load_inventory()
+        inventory["ephemeral_hosts"] = [
+            {"name": name, "platform": "linux-x86_64", "tier": "spot", "slots": 16}
+        ]
+        return text, inventory, entry
+
+    def test_empty_or_omitted_ephemeral_hosts_validates_without_job(self):
+        text = self._config_without_ephemeral_job()
+        self.assertNotIn("node-ephemeral", text)
+
+        empty_inventory = load_inventory()
+        empty_inventory["ephemeral_hosts"] = []
+        validate_config(text, empty_inventory)
+
+        omitted_inventory = load_inventory()
+        omitted_inventory.pop("ephemeral_hosts", None)
+        validate_config(text, omitted_inventory)
+
+        with self.assertRaisesRegex(ValueError, "node-ephemeral:.*missing=.*spot-a"):
+            _, inventory_with_host, _ = self._ephemeral_fixture()
+            validate_config(text, inventory_with_host)
+
+    def test_new_ephemeral_host_requires_scrape_target(self):
+        base_text, inventory, _ = self._ephemeral_fixture("spot-a")
+        inventory["ephemeral_hosts"].append(
+            {"name": "second-spot", "platform": "linux-x86_64", "tier": "spot", "slots": 16}
+        )
+        with self.assertRaisesRegex(ValueError, "node-ephemeral:.*missing=.*second-spot"):
+            validate_config(base_text, inventory)
+
+        entry = ('      - targets: ["second-spot:9100"]\n'
+                 '        labels: { job: node, instance: second-spot, platform: linux, '
+                 'worker_id: second-spot, pool: linux, tier: spot }\n')
+        text = base_text.replace('  # Mac volume probe', entry + '\n  # Mac volume probe')
+        validate_config(text, inventory)
+
+    def test_ephemeral_target_requires_inventory_entry(self):
+        text, inventory, _ = self._ephemeral_fixture("spot-a")
+        inventory["ephemeral_hosts"] = []
+        with self.assertRaisesRegex(ValueError, "node-ephemeral:.*unexpected=.*spot-a"):
+            validate_config(text, inventory)
+
+        inventory.pop("ephemeral_hosts")
+        with self.assertRaisesRegex(ValueError, "node-ephemeral:.*unexpected=.*spot-a"):
+            validate_config(text, inventory)
+
+    def test_ephemeral_target_and_labels_must_match_inventory(self):
+        text, inventory, entry = self._ephemeral_fixture("spot-a")
+        mutations = [
+            (entry.replace("spot-a:9100", "other:9100"), "expected target"),
+            (entry.replace("9100", "9101"), "expected target"),
+            (entry.replace('["spot-a:9100"]', '["spot-a:9100", "other:9100"]'), "expected target"),
+            (entry + entry, "duplicate instance"),
+            (entry.replace("          instance: spot-a\n", ""), "entry missing instance label"),
+            (entry.replace("instance: spot-a", "instance: other"), "missing=.*spot-a.*unexpected=.*other"),
+        ]
+        for label in ("job: node", "platform: linux", "worker_id: spot-a", "pool: linux", "tier: spot"):
+            mutations.append((entry.replace(label, label.split(":")[0] + ": wrong"), "labels must match"))
+            mutations.append((entry.replace("          " + label + "\n", ""), "labels must match"))
+        for replacement, message in mutations:
+            with self.subTest(replacement=replacement):
+                with self.assertRaisesRegex(ValueError, message):
+                    validate_config(text.replace(entry, replacement), inventory)
 
     def test_each_mac_exporter_requires_every_host_and_matching_address(self):
         for port in (9111, 9112):

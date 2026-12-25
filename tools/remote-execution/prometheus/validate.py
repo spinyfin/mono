@@ -335,6 +335,8 @@ def validate_config(text, inventory=None):
                 f"missing={sorted(expected - actual)}, unexpected={sorted(actual - expected)}"
             )
 
+    _validate_ephemeral_job(jobs.get("node-ephemeral"), inventory.get("ephemeral_hosts", []))
+
     macos_inventory = []
     for sc in jobs["node"]["static_configs"]:
         labels = sc["labels"]
@@ -347,6 +349,41 @@ def validate_config(text, inventory=None):
         _validate_mac_exporter_job(jobs[name], name, spec, macos_inventory)
 
     return config
+
+
+def _validate_ephemeral_job(job, hosts):
+    expected = {host["name"]: host for host in hosts}
+    actual = {}
+    if job is not None:
+        for sc in job["static_configs"]:
+            labels = sc.get("labels")
+            if not isinstance(labels, dict) or not labels.get("instance"):
+                raise ValueError("node-ephemeral: entry missing instance label")
+            name = labels["instance"]
+            if name in actual:
+                raise ValueError(f"node-ephemeral: duplicate instance {name!r}")
+            actual[name] = sc
+    if actual.keys() != expected.keys():
+        raise ValueError(
+            "node-ephemeral: hosts must match release/hosts.json ephemeral_hosts; "
+            f"missing={sorted(expected.keys() - actual.keys())}, "
+            f"unexpected={sorted(actual.keys() - expected.keys())}"
+        )
+    for name, host in expected.items():
+        if not host["platform"].startswith("linux-") or host["tier"] != "spot":
+            raise ValueError(f"node-ephemeral {name!r}: expected a Linux Spot host")
+        labels = {
+            "job": "node",
+            "instance": name,
+            "platform": "linux",
+            "worker_id": name,
+            "pool": "linux",
+            "tier": host["tier"],
+        }
+        if actual[name]["targets"] != [f"{name}:9100"]:
+            raise ValueError(f"node-ephemeral {name!r}: expected target {name}:9100")
+        if actual[name]["labels"] != labels:
+            raise ValueError(f"node-ephemeral {name!r}: labels must match ephemeral_hosts: {labels}")
 
 
 def _validate_mac_exporter_job(job, name, spec, inventory):

@@ -1,6 +1,6 @@
 # NativeLink Prometheus config and node_exporter setup
 
-`prometheus.yml` is the versioned `/etc/prometheus/prometheus.yml` for `headcrash`, covering Prometheus self-scraping, NativeLink OTLP metrics (`nativelink`), hub admin pool metrics (`nativelink-pool`), per-host `node_exporter` targets (`node`), Mac volume probes (`nativelink-volume` on port 9111), the Mac fseventsd exporter (`fseventsd` on port 9112), and the Buildkite exporters on this host (`buildkite` on port 9109, `buildkite-agents` on port 9110). The validator checks the Mac and Linux targets against `../nativelink/release/hosts.json` and checks that both Mac exporter jobs use the same addresses as `node`. `grafana/dashboards/buildkite-pipelines.json` reads those Buildkite jobs; they are required in `validate.py` so a config without them fails before publish.
+`prometheus.yml` is the versioned `/etc/prometheus/prometheus.yml` for `headcrash`, covering Prometheus self-scraping, NativeLink OTLP metrics (`nativelink`), hub admin pool metrics (`nativelink-pool`), per-host `node_exporter` targets (`node` for the static fleet, `node-ephemeral` for Spot workers), Mac volume probes (`nativelink-volume` on port 9111), the Mac fseventsd exporter (`fseventsd` on port 9112), and the Buildkite exporters on this host (`buildkite` on port 9109, `buildkite-agents` on port 9110). The validator checks the Mac and Linux targets against `../nativelink/release/hosts.json` and checks that both Mac exporter jobs use the same addresses as `node`. `grafana/dashboards/buildkite-pipelines.json` reads those Buildkite jobs; they are required in `validate.py` so a config without them fails before publish.
 
 ## Publishing
 
@@ -40,7 +40,13 @@ The root-owned helper `install.py` validates the incoming config with both `vali
    bin/checkleft run
    ```
 
-   Merge to `main`; Buildkite validates with `promtool check config` and reloads Prometheus on `headcrash`. Confirm the new target shows `UP` in Prometheus (`http://127.0.0.1:9090/targets` on `headcrash`). For macOS workers, also confirm it appears on the `NativeLink Workers` Grafana dashboard (`NativeLink Workers` host-resource panels currently filter on `platform="macos"` or `instance="headcrash"`, so Ubuntu workers do not appear on those panels until those queries include `platform="linux"`).
+   Merge to `main`; Buildkite validates with `promtool check config` and reloads Prometheus on `headcrash`. Confirm the new target shows `UP` in Prometheus (`http://127.0.0.1:9090/targets` on `headcrash`). Also confirm it appears on the `NativeLink Workers` Grafana dashboard; its host-resource panels select `job="node"`.
+
+## Spot workers
+
+Register each `ephemeral_hosts` entry from `../nativelink/release/hosts.json` in the separate `node-ephemeral` job with target `<name>:9100` and labels `job: node`, `instance: <name>`, `platform: linux`, `worker_id: <name>`, `pool: linux`, and `tier: spot`. Validation rejects missing or extra hosts, incorrect targets, and label drift. Keep these VMs out of the static `hosts` list and static `node` job so an offline Spot worker cannot block fleet rollouts.
+
+The `job: node` label makes existing NativeLink Workers host panels include a running Spot worker. A stopped VM has `up=0` by design. Current host-down alerting selects `platform="macos"`; any future host-down rule must exclude `tier="spot"`. On hosts without swap, `Swap used` stays blank (it filters on `SwapTotal > 0`), while `Paging out to swap` reads zero (no swap filter).
 
 ## Migrating the 6 existing macOS hosts off `sh.brew.node_exporter`
 
