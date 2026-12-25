@@ -2739,6 +2739,43 @@ b_rm = check_allowed("for p in safe /tmp/x; do rm -rf $p; done")
 assert any(is_recursive_rm(strip_prefixes(g)) for g in command_groups(b_rm[0])), b_rm
 b_git = check_allowed("for sub in status push; do git $sub; done")
 assert any(vcs_mutation(strip_prefixes(g)) for g in command_groups(b_git[0])), b_git
+
+# Loop variable followed by identifier characters across quote or backslash boundaries expands.
+for cross_quote in (
+    'for v in su; do "$v"do id; done',
+    'for v in su; do $v"do" id; done',
+    r'for v in su; do $v\do id; done',
+):
+    b_cross = check_allowed(cross_quote)
+    assert ["sudo", "id"] in [list(g) for g in command_groups(b_cross[0])], (cross_quote, b_cross)
+
+# Missing quote_segments fails closed when expanding a loop variable.
+grp_no_segs = CommandGroup(["$vdo"], literal_chars=[["d", "d", False, False]], quote_segments=None)
+try:
+    _emit_expanded_group(grp_no_segs, "v", "su")
+except FailClosed:
+    pass
+else:
+    raise AssertionError("expected fail_closed when quote_segments is None")
+
+# Adjacent (( )) before or after a for loop stays intact so reject_trusted_rebinding refuses it.
+for arith_cmd in (
+    'for x in a; do :; done; (( HOME = 0 )); echo hi > "$HOME/f"',
+    '(( HOME = 0 )); echo hi > "$HOME/f"; for x in a; do :; done',
+):
+    bodies = check_allowed(arith_cmd)
+    assert "((" in bodies[0] and "))" in bodies[0], (arith_cmd, bodies)
+    try:
+        for body in bodies:
+            reject_trusted_rebinding(body, command_groups(body))
+    except FailClosed as err:
+        assert "arithmetic context" in str(err), (arith_cmd, str(err))
+    else:
+        raise AssertionError(f"expected reject_trusted_rebinding denial for {arith_cmd!r}")
+
+# Escaped backtick inside double quotes round-trips without triggering command substitution denial.
+b_bt = check_allowed(r'for v in a b; do echo "run \`make\` $v"; done')
+assert r"\`make\`" in b_bt[0], b_bt
 "#,
         );
         let output = std::process::Command::new("python3")

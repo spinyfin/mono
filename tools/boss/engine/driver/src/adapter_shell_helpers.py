@@ -449,7 +449,11 @@ def _emit_token_parts(parts):
             else:
                 out.append("'" + segment.replace("'", "'\\''") + "'")
         elif kind == "d":
-            out.append('"' + segment.replace("\\", "\\\\").replace('"', '\\"') + '"')
+            out.append(
+                '"'
+                + segment.replace("\\", "\\\\").replace('"', '\\"').replace(chr(96), "\\" + chr(96))
+                + '"'
+            )
         else:
             buf = []
             seg_index = 0
@@ -477,9 +481,14 @@ def _emit_token_parts(parts):
     return "".join(out) if out else "''"
 
 
-def _expand_for_token_parts(token, lit, var_name, value, ifs_modified=False):
+def _expand_for_token_parts(token, lit, var_name, value, ifs_modified=False, segs=None):
     if var_name is None:
         return [(ch, flag) for ch, flag in zip(token, lit)]
+    if segs is None or len(segs) != len(token):
+        fail_closed(
+            "for loop token quote segments could not be verified cleanly; "
+            "run the commands separately"
+        )
     parts = []
     index = 0
     while index < len(token):
@@ -520,7 +529,11 @@ def _expand_for_token_parts(token, lit, var_name, value, ifs_modified=False):
                             % (var_name, var_name, var_name)
                         )
             else:
-                match = re.match(r"[A-Za-z_][A-Za-z0-9_]*", token[index + 1 :])
+                seg = segs[index]
+                name_end = index + 1
+                while name_end < len(token) and segs[name_end] == seg:
+                    name_end += 1
+                match = re.match(r"[A-Za-z_][A-Za-z0-9_]*", token[index + 1 : name_end])
                 if match and match.group(0) == var_name:
                     if flag is False:
                         if value == "":
@@ -556,9 +569,15 @@ def _emit_expanded_group(group, var_name=None, value=None, ifs_modified=False):
     while index < len(tokens):
         token = tokens[index]
         lit = token_literal(group, index)
+        segs = token_segments(group, index)
         if len(lit) != len(token):
             fail_closed(
                 "for loop token syntax could not be verified cleanly; "
+                "run the commands separately"
+            )
+        if var_name is not None and (segs is None or len(segs) != len(token)):
+            fail_closed(
+                "for loop token quote segments could not be verified cleanly; "
                 "run the commands separately"
             )
         match = _REDIR_TOKEN_RE.match(token)
@@ -571,12 +590,24 @@ def _emit_expanded_group(group, var_name=None, value=None, ifs_modified=False):
                     if index + 1 < len(tokens):
                         next_tok = tokens[index + 1]
                         next_lit = token_literal(group, index + 1)
+                        next_segs = token_segments(group, index + 1)
                         if len(next_lit) != len(next_tok):
                             fail_closed(
                                 "for loop redirection syntax could not be verified cleanly; "
                                 "run the commands separately"
                             )
-                        rendered.append(_emit_token_parts(_expand_for_token_parts(next_tok, next_lit, var_name, value, ifs_modified)))
+                        if var_name is not None and (next_segs is None or len(next_segs) != len(next_tok)):
+                            fail_closed(
+                                "for loop redirection quote segments could not be verified cleanly; "
+                                "run the commands separately"
+                            )
+                        rendered.append(
+                            _emit_token_parts(
+                                _expand_for_token_parts(
+                                    next_tok, next_lit, var_name, value, ifs_modified, next_segs
+                                )
+                            )
+                        )
                         index += 2
                         continue
                     index += 1
@@ -584,12 +615,26 @@ def _emit_expanded_group(group, var_name=None, value=None, ifs_modified=False):
                 if attached == "&" and index + 1 < len(tokens):
                     next_tok = tokens[index + 1]
                     next_lit = token_literal(group, index + 1)
+                    next_segs = token_segments(group, index + 1)
                     if len(next_lit) != len(next_tok):
                         fail_closed(
                             "for loop redirection syntax could not be verified cleanly; "
                             "run the commands separately"
                         )
-                    rendered.append(op + "&" + _emit_token_parts(_expand_for_token_parts(next_tok, next_lit, var_name, value, ifs_modified)))
+                    if var_name is not None and (next_segs is None or len(next_segs) != len(next_tok)):
+                        fail_closed(
+                            "for loop redirection quote segments could not be verified cleanly; "
+                            "run the commands separately"
+                        )
+                    rendered.append(
+                        op
+                        + "&"
+                        + _emit_token_parts(
+                            _expand_for_token_parts(
+                                next_tok, next_lit, var_name, value, ifs_modified, next_segs
+                            )
+                        )
+                    )
                     index += 2
                     continue
                 if re.fullmatch(r"&(?:[0-9]+|-)", attached):
@@ -597,11 +642,20 @@ def _emit_expanded_group(group, var_name=None, value=None, ifs_modified=False):
                     index += 1
                     continue
                 op_len = len(op)
-                parts = [(op, "raw")] + _expand_for_token_parts(attached, lit[op_len:], var_name, value, ifs_modified)
+                parts = [(op, "raw")] + _expand_for_token_parts(
+                    attached,
+                    lit[op_len:],
+                    var_name,
+                    value,
+                    ifs_modified,
+                    segs[op_len:] if segs is not None else None,
+                )
                 rendered.append(_emit_token_parts(parts))
                 index += 1
                 continue
-        rendered.append(_emit_token_parts(_expand_for_token_parts(token, lit, var_name, value, ifs_modified)))
+        rendered.append(
+            _emit_token_parts(_expand_for_token_parts(token, lit, var_name, value, ifs_modified, segs))
+        )
         index += 1
     return " ".join(rendered)
 
@@ -878,7 +932,10 @@ def expand_for_loops(command, for_depth=0):
             last_boundary = None
         else:
             if rec.boundary:
-                pieces.append(rec.boundary)
+                if pieces and pieces[-1] == rec.boundary and rec.boundary in ("(", ")"):
+                    pieces[-1] += rec.boundary
+                else:
+                    pieces.append(rec.boundary)
                 last_boundary = rec.boundary
             index += 1
     return " ".join(pieces), True
