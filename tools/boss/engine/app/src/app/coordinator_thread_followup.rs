@@ -304,7 +304,7 @@ fn excerpt(turn: &CoordinatorTurnExcerpt) -> TurnExcerpt {
 /// `None` when there is nothing the turn could attach to, promote or open. With
 /// `per_request`, an unfinished request can open a thread, and resolved threads
 /// stay on offer longer because filing resolves them straight away.
-fn build_context(db: &WorkDb, turn: &PendingTurn, per_request: bool) -> Result<Option<Context>> {
+fn build_context(db: &WorkDb, turn: &PendingTurn, per_request: bool, ongoing_enabled: bool) -> Result<Option<Context>> {
     let resolved_window = if per_request {
         PRIOR_TURN_WINDOW_MS
     } else {
@@ -355,17 +355,21 @@ fn build_context(db: &WorkDb, turn: &PendingTurn, per_request: bool) -> Result<O
         turn.started_at_ms,
         MAX_PRIOR_TURNS,
     )?;
-    let mut ongoing_prior = db.coordinator_unthreaded_turns(
-        &turn.product_id,
-        &turn.turn_uid,
-        turn.started_at_ms - ONGOING_PRIOR_TURN_WINDOW_MS,
-        turn.started_at_ms,
-        MAX_ONGOING_TURNS,
-    )?;
-    // Offer a turn once. Recent turns remain valid for both promotions in
-    // the classifier, using the union of the two candidate lists.
-    ongoing_prior.retain(|candidate| !prior.iter().any(|recent| recent.turn_uid == candidate.turn_uid));
-    ongoing_prior.extend(prior.iter().cloned());
+    let ongoing_prior = if ongoing_enabled {
+        let mut candidates = db.coordinator_unthreaded_turns(
+            &turn.product_id,
+            &turn.turn_uid,
+            turn.started_at_ms - ONGOING_PRIOR_TURN_WINDOW_MS,
+            turn.started_at_ms,
+            MAX_ONGOING_TURNS,
+        )?;
+        // Recent turns are eligible for both actions but rendered only once.
+        candidates.retain(|candidate| !prior.iter().any(|recent| recent.turn_uid == candidate.turn_uid));
+        candidates.extend(prior.iter().cloned());
+        candidates
+    } else {
+        Vec::new()
+    };
     let allow_open_request = per_request && own.is_empty();
     if threads.is_empty() && prior.is_empty() && ongoing_prior.is_empty() && !allow_open_request {
         return Ok(None);
@@ -399,23 +403,15 @@ async fn classify_turn(state: &Arc<ServerState>, turn: &PendingTurn) {
     let pending = turn.clone();
     let per_request = coordinator_threads::filing_resolution_enabled(state);
     let ongoing_enabled = super::ongoing_effort_threads::enabled(state);
-    let context = match tokio::task::spawn_blocking(move || {
-        let mut context = build_context(&db, &pending, per_request)?;
-        if !ongoing_enabled && let Some(context) = &mut context {
-            context.ongoing_prior.clear();
-            context.input.ongoing_turns.clear();
-        }
-        Ok::<_, anyhow::Error>(context)
-    })
-    .await
-    {
-        Ok(Ok(Some(context))) => context,
-        Ok(Ok(None)) => return,
-        result => {
-            tracing::warn!(?result, turn = %turn.turn_uid, "could not gather follow-up classifier context");
-            return;
-        }
-    };
+    let context =
+        match tokio::task::spawn_blocking(move || build_context(&db, &pending, per_request, ongoing_enabled)).await {
+            Ok(Ok(Some(context))) => context,
+            Ok(Ok(None)) => return,
+            result => {
+                tracing::warn!(?result, turn = %turn.turn_uid, "could not gather follow-up classifier context");
+                return;
+            }
+        };
     let decision = match classifier::classify_followup(&call, &UtilityAttribution::unattributed(), &context.input).await
     {
         Ok(decision) => decision,
