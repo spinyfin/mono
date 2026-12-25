@@ -309,7 +309,9 @@ Run `bazel build //tools/remote-execution:release_files //tools/remote-execution
 
 ## Ephemeral elastic Spot workers
 
-Stoppable cloud VMs (such as Azure Spot Linux test workers; see `mono#5371`, [spinyfin/nativelink#6](https://github.com/spinyfin/nativelink/pull/6), and `mono#5381`) are never placed in `hosts.json`'s static `hosts` list, `prometheus/prometheus.yml`, `NATIVELINK_DEPLOY_KNOWN_HOSTS`, or `CI_LINUX_SANDBOX_STATUS_URLS`, and `hub.json`'s `expected_workers` continues to equal `len(hosts)` (the static required fleet only). Elastic-worker handling stays off until `ephemeral_hosts` is explicitly configured, but merging a change to these files is still a NativeLink release (see step 1 below).
+Stoppable cloud VMs (such as Azure Spot Linux test workers; see `mono#5371`, [spinyfin/nativelink#6](https://github.com/spinyfin/nativelink/pull/6), and `mono#5381`) are never placed in `hosts.json`'s static `hosts` list, the static Prometheus `node` job, `NATIVELINK_DEPLOY_KNOWN_HOSTS`, or `CI_LINUX_SANDBOX_STATUS_URLS`, and `hub.json`'s `expected_workers` continues to equal `len(hosts)` (the static required fleet only). Elastic-worker handling stays off until `ephemeral_hosts` is explicitly configured, but merging a change to these files is still a NativeLink release (see step 1 below).
+
+Prometheus scrapes these hosts separately through `node-ephemeral`, whose `<name>:9100` targets and labels must match `ephemeral_hosts` exactly. Its `job: node` label includes running Spot workers in the existing NativeLink Workers host panels without making them required for fleet rollout. `up=0` is expected while a VM is off; future host-down alerts must exclude `tier="spot"`.
 
 ### Configuration and identity contract
 

@@ -16,7 +16,7 @@ NODE_EXPORTER_DIR = HERE.parent / "node_exporter"
 sys.path.append(str(HERE.parent))
 
 import install
-from validate import load_inventory, run_promtool, validate_config
+from validate import REQUIRED_JOBS, load_inventory, run_promtool, validate_config
 
 
 def _extract_job_names(text):
@@ -50,19 +50,7 @@ class PrometheusConfigTest(unittest.TestCase):
     def test_versioned_config_is_valid(self):
         config = validate_config(self.valid_text)
         jobs = {job["job_name"]: job for job in config["scrape_configs"]}
-        self.assertEqual(
-            {
-                "prometheus",
-                "nativelink",
-                "nativelink-pool",
-                "node",
-                "nativelink-volume",
-                "fseventsd",
-                "buildkite",
-                "buildkite-agents",
-            },
-            set(jobs),
-        )
+        self.assertEqual(set(REQUIRED_JOBS), set(jobs))
         self.assertEqual(["127.0.0.1:9109"], jobs["buildkite"]["static_configs"][0]["targets"])
         self.assertEqual(
             ["127.0.0.1:9110"],
@@ -111,6 +99,54 @@ class PrometheusConfigTest(unittest.TestCase):
                 inventory["hosts"].append({"name": "new-worker", "platform": platform})
                 with self.assertRaisesRegex(ValueError, "missing=.*new-worker"):
                     validate_config(self.valid_text, inventory)
+
+    def test_new_ephemeral_host_requires_scrape_target(self):
+        inventory = load_inventory()
+        inventory["ephemeral_hosts"].append(
+            {"name": "second-spot", "platform": "linux-x86_64", "tier": "spot", "slots": 16}
+        )
+        with self.assertRaisesRegex(ValueError, "node-ephemeral:.*missing=.*second-spot"):
+            validate_config(self.valid_text, inventory)
+
+        entry = ('      - targets: ["second-spot:9100"]\n'
+                 '        labels: { job: node, instance: second-spot, platform: linux, '
+                 'worker_id: second-spot, pool: linux, tier: spot }\n')
+        text = self.valid_text.replace('  # Mac volume probe', entry + '\n  # Mac volume probe')
+        validate_config(text, inventory)
+
+    def test_ephemeral_target_requires_inventory_entry(self):
+        inventory = load_inventory()
+        inventory["ephemeral_hosts"] = []
+        with self.assertRaisesRegex(ValueError, "node-ephemeral:.*unexpected=.*horza"):
+            validate_config(self.valid_text, inventory)
+
+    def test_ephemeral_target_and_labels_must_match_inventory(self):
+        entry = (
+            '      - targets: ["horza:9100"]\n'
+            '        labels:\n'
+            '          job: node\n'
+            '          instance: horza\n'
+            '          platform: linux\n'
+            '          worker_id: horza\n'
+            '          pool: linux\n'
+            '          tier: spot\n'
+        )
+        self.assertIn(entry, self.valid_text)
+        mutations = [
+            (entry.replace("horza:9100", "other:9100"), "expected target"),
+            (entry.replace("9100", "9101"), "expected target"),
+            (entry.replace('["horza:9100"]', '["horza:9100", "other:9100"]'), "expected target"),
+            (entry + entry, "duplicate instance"),
+            (entry.replace("          instance: horza\n", ""), "entry missing instance label"),
+            (entry.replace("instance: horza", "instance: other"), "missing=.*horza.*unexpected=.*other"),
+        ]
+        for label in ("job: node", "platform: linux", "worker_id: horza", "pool: linux", "tier: spot"):
+            mutations.append((entry.replace(label, label.split(":")[0] + ": wrong"), "labels must match"))
+            mutations.append((entry.replace("          " + label + "\n", ""), "labels must match"))
+        for replacement, message in mutations:
+            with self.subTest(replacement=replacement):
+                with self.assertRaisesRegex(ValueError, message):
+                    validate_config(self.valid_text.replace(entry, replacement))
 
     def test_each_mac_exporter_requires_every_host_and_matching_address(self):
         for port in (9111, 9112):
