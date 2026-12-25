@@ -1,0 +1,18 @@
+[
+  {
+    "question_type": "multiple_choice",
+    "prompt": "Monthly spending cap for both Spot VMs together, disks included? Two disks cost about $26 a month before anything runs. $50 buys about 141 running hours, $75 about 288, $100 about 435. With horza alone ($13 fixed), $75 buys 365 hours. The doc recommends $75, to be reviewed once against horza's real hours before balveda is enabled.",
+    "choices": ["$50", "$75", "$100"],
+    "anchor": "spending-cap"
+  },
+  {
+    "question_type": "yes_no",
+    "prompt": "Set a fixed maximum Spot price of $0.20 an hour on both VMs and count spending at that price? Today the VMs use --max-price -1 (up to about $0.82/hour on-demand), so the ledger could undercount if the Spot price rises. Yes makes the cap a true ceiling at about 15 percent fewer running hours and eviction above $0.20. The doc recommends yes.",
+    "anchor": "spending-cap"
+  },
+  {
+    "question_type": "yes_no",
+    "prompt": "Accept leaving out automated alerts, automatic worker version catch-up, and the force-on-for-N-hours override (Decision S5)? These three were in the original brief and were not explicitly cut with the watchdog, staged modes, and replay tool. Without them, problems sit silently in spotctl status (and Azure budget emails) until checked, a paused VM left behind by a worker release may fail its check and stay paused until a person runs J20, and manual holds use spotctl off or a hand-started VM with no timed expiry. The doc recommends yes for this first three-PR version.",
+    "anchor": "scope-vs-the-ask"
+  }
+]
