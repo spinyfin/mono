@@ -156,6 +156,7 @@ mod metrics;
 mod mod_order_test;
 mod native_boundary;
 mod non_blocking_review_routing;
+mod ongoing_effort_threads;
 mod pane_delivery;
 mod pane_ops;
 mod pane_provider_limit;
@@ -1598,6 +1599,12 @@ impl ServerState {
                 .get(boss_feature_flags::AGY_HELIUM_DEFAULT_FLAG)
                 .unwrap_or(true),
         );
+        work_db.set_metadata(
+            boss_feature_flags::COORDINATOR_ONGOING_EFFORT_THREADS_FLAG,
+            &feature_flags
+                .is_enabled(boss_feature_flags::COORDINATOR_ONGOING_EFFORT_THREADS_FLAG)
+                .to_string(),
+        )?;
         work_db.set_metadata(
             boss_feature_flags::COORDINATOR_THREAD_PER_REQUEST_FLAG,
             &feature_flags

@@ -764,6 +764,7 @@ pub(super) async fn handle_set_feature_flag(ctx: Dispatch, req: FrontendRequest)
                 || name == boss_feature_flags::SPLIT_PREREQUISITE_RESUME_FLAG
                 || name == boss_feature_flags::MERGE_INTENT_SCOPE_HOLD_VETO_FLAG
                 || name == boss_feature_flags::COORDINATOR_THREAD_PER_REQUEST_FLAG
+                || name == boss_feature_flags::COORDINATOR_ONGOING_EFFORT_THREADS_FLAG
                 || name == boss_feature_flags::RECONCILE_FINAL_COST_CAPTURE_FLAG
                 || name == boss_feature_flags::TERMINAL_RUN_CLOSURE_FLAG
                 || name == boss_feature_flags::COORDINATOR_THREAD_TOPIC_GROUPING_FLAG)
@@ -1261,6 +1262,7 @@ pub(super) async fn handle_unset_feature_flag(ctx: Dispatch, req: FrontendReques
                 || name == boss_feature_flags::SPLIT_PREREQUISITE_RESUME_FLAG
                 || name == boss_feature_flags::MERGE_INTENT_SCOPE_HOLD_VETO_FLAG
                 || name == boss_feature_flags::COORDINATOR_THREAD_PER_REQUEST_FLAG
+                || name == boss_feature_flags::COORDINATOR_ONGOING_EFFORT_THREADS_FLAG
                 || name == boss_feature_flags::RECONCILE_FINAL_COST_CAPTURE_FLAG
                 || name == boss_feature_flags::TERMINAL_RUN_CLOSURE_FLAG
                 || name == boss_feature_flags::COORDINATOR_THREAD_TOPIC_GROUPING_FLAG)

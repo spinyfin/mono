@@ -27,6 +27,9 @@ use std::sync::{Arc, Mutex as TitleMutex};
 const HOUR_MS: i64 = 60 * 60 * 1000;
 /// How far back an unthreaded turn can still be promoted by a follow-up.
 const PRIOR_TURN_WINDOW_MS: i64 = 72 * HOUR_MS;
+/// How far back a sustained pre-project/cross-project effort can draw turns.
+const ONGOING_PRIOR_TURN_WINDOW_MS: i64 = 30 * 24 * HOUR_MS;
+const MAX_ONGOING_TURNS: u32 = 24;
 /// How long after its last activity a resolved or expired thread can still be
 /// continued. Manually closed threads are never offered.
 const RECENT_THREAD_WINDOW_MS: i64 = 24 * HOUR_MS;
@@ -293,6 +296,8 @@ struct Context {
     /// The offered earlier turns as stored, including the root work items each
     /// filed without a thread.
     prior: Vec<CoordinatorTurnExcerpt>,
+    /// The offered sustained-effort turns as stored, with session and time.
+    ongoing_prior: Vec<CoordinatorTurnExcerpt>,
 }
 
 fn excerpt(turn: &CoordinatorTurnExcerpt) -> TurnExcerpt {
@@ -306,7 +311,7 @@ fn excerpt(turn: &CoordinatorTurnExcerpt) -> TurnExcerpt {
 /// `None` when there is nothing the turn could attach to, promote or open. With
 /// `per_request`, an unfinished request can open a thread, and resolved threads
 /// stay on offer longer because filing resolves them straight away.
-fn build_context(db: &WorkDb, turn: &PendingTurn, per_request: bool) -> Result<Option<Context>> {
+fn build_context(db: &WorkDb, turn: &PendingTurn, per_request: bool, ongoing_enabled: bool) -> Result<Option<Context>> {
     let resolved_window = if per_request {
         PRIOR_TURN_WINDOW_MS
     } else {
@@ -357,8 +362,23 @@ fn build_context(db: &WorkDb, turn: &PendingTurn, per_request: bool) -> Result<O
         turn.started_at_ms,
         MAX_PRIOR_TURNS,
     )?;
+    let ongoing_prior = if ongoing_enabled {
+        let mut candidates = db.coordinator_unthreaded_turns(
+            &turn.product_id,
+            &turn.turn_uid,
+            turn.started_at_ms - ONGOING_PRIOR_TURN_WINDOW_MS,
+            turn.started_at_ms,
+            MAX_ONGOING_TURNS,
+        )?;
+        // Recent turns are eligible for both actions but rendered only once.
+        candidates.retain(|candidate| !prior.iter().any(|recent| recent.turn_uid == candidate.turn_uid));
+        candidates.extend(prior.iter().cloned());
+        candidates
+    } else {
+        Vec::new()
+    };
     let allow_open_request = per_request && own.is_empty();
-    if threads.is_empty() && prior.is_empty() && !allow_open_request {
+    if threads.is_empty() && prior.is_empty() && ongoing_prior.is_empty() && !allow_open_request {
         return Ok(None);
     }
     Ok(Some(Context {
@@ -370,9 +390,11 @@ fn build_context(db: &WorkDb, turn: &PendingTurn, per_request: bool) -> Result<O
             },
             threads,
             prior_turns: prior.iter().map(excerpt).collect(),
+            ongoing_turns: ongoing_prior.iter().map(excerpt).collect(),
             allow_open_request,
         },
         prior,
+        ongoing_prior,
     }))
 }
 
@@ -387,14 +409,16 @@ async fn classify_turn(state: &Arc<ServerState>, turn: &PendingTurn) {
     let db = state.work_db.clone();
     let pending = turn.clone();
     let per_request = coordinator_threads::filing_resolution_enabled(state);
-    let context = match tokio::task::spawn_blocking(move || build_context(&db, &pending, per_request)).await {
-        Ok(Ok(Some(context))) => context,
-        Ok(Ok(None)) => return,
-        result => {
-            tracing::warn!(?result, turn = %turn.turn_uid, "could not gather follow-up classifier context");
-            return;
-        }
-    };
+    let ongoing_enabled = super::ongoing_effort_threads::enabled(state);
+    let context =
+        match tokio::task::spawn_blocking(move || build_context(&db, &pending, per_request, ongoing_enabled)).await {
+            Ok(Ok(Some(context))) => context,
+            Ok(Ok(None)) => return,
+            result => {
+                tracing::warn!(?result, turn = %turn.turn_uid, "could not gather follow-up classifier context");
+                return;
+            }
+        };
     let decision = match classifier::classify_followup(&call, &UtilityAttribution::unattributed(), &context.input).await
     {
         Ok(decision) => decision,
@@ -403,7 +427,11 @@ async fn classify_turn(state: &Arc<ServerState>, turn: &PendingTurn) {
             return;
         }
     };
-    if matches!(decision, FollowupDecision::None) || !enabled(state) {
+    if matches!(decision, FollowupDecision::None)
+        || !enabled(state)
+        || (matches!(decision, FollowupDecision::PromoteOngoingEffort { .. })
+            && !super::ongoing_effort_threads::enabled(state))
+    {
         return;
     }
     let db = state.work_db.clone();
@@ -453,7 +481,7 @@ fn apply(
             // Anything that threaded the turn meanwhile already covers it.
             if db.coordinator_turn_threads(&turn.turn_uid)?.is_empty() {
                 let seed = new_thread(turn, "thr_request", title, status_line, turn.started_at_ms, now);
-                saved.push(save_tagged(db, seed, &tagged_turns, false, now)?);
+                saved.push(save_tagged(db, seed, &tagged_turns, false, TAG_SOURCE, now)?);
             }
         }
         FollowupDecision::AttachExisting { thread_ids } => {
@@ -469,7 +497,7 @@ fn apply(
                 seed.links = work_item_links(&filed);
                 seed.last_activity_at = seed.last_activity_at.max(turn.started_at_ms);
                 seed.updated_at = now;
-                saved.push(save_tagged(db, seed, &tagged_turns, true, now)?);
+                saved.push(save_tagged(db, seed, &tagged_turns, true, TAG_SOURCE, now)?);
             }
         }
         FollowupDecision::PromotePriorTurns {
@@ -500,7 +528,7 @@ fn apply(
                     seed.links = work_item_links(&filed);
                     seed.last_activity_at = seed.last_activity_at.max(turn.started_at_ms);
                     seed.updated_at = now;
-                    saved.push(save_tagged(db, seed, &tagged_turns, true, now)?);
+                    saved.push(save_tagged(db, seed, &tagged_turns, true, TAG_SOURCE, now)?);
                     return finish(db, turn, saved, &tagged_turns, switches, now);
                 }
             }
@@ -514,11 +542,91 @@ fn apply(
             let mut seed = new_thread(turn, "thr_followup", title, status_line, earliest, now);
             tagged_turns.extend(prior_turn_uids.iter().cloned());
             seed.links = work_item_links(&latent);
-            let thread = save_tagged(db, seed, &tagged_turns, false, now)?;
+            let thread = save_tagged(db, seed, &tagged_turns, false, TAG_SOURCE, now)?;
             // Opened to discuss earlier filings, so those do not resolve it.
             if per_request && filed.is_empty() {
                 db.acknowledge_coordinator_thread_filings(&thread.id)?;
             }
+            saved.push(thread);
+        }
+        FollowupDecision::PromoteOngoingEffort {
+            prior_turn_uids,
+            title,
+            status_line,
+        } => {
+            let mut chosen: Vec<&CoordinatorTurnExcerpt> = prior_turn_uids
+                .iter()
+                .filter_map(|uid| context.ongoing_prior.iter().find(|t| &t.turn_uid == uid))
+                .collect();
+            chosen.dedup_by(|a, b| a.turn_uid == b.turn_uid);
+            let current = db.coordinator_turn_excerpt(&turn.turn_uid)?;
+            let Some(current) = current else {
+                return Ok(Changes::default());
+            };
+            if chosen.len() < 2 || turn.owner.trim().is_empty() {
+                return Ok(Changes::default());
+            }
+            let mut sessions: BTreeSet<&str> = chosen.iter().map(|t| t.session_id.as_str()).collect();
+            sessions.insert(current.session_id.as_str());
+            let earliest = chosen
+                .iter()
+                .map(|t| t.started_at)
+                .chain([current.started_at])
+                .min()
+                .unwrap_or(turn.started_at_ms);
+            let latest = chosen
+                .iter()
+                .map(|t| t.started_at)
+                .chain([current.started_at])
+                .max()
+                .unwrap_or(turn.started_at_ms);
+            if latest.saturating_sub(earliest) < 30 * 60 * 1000 && sessions.len() < 2 {
+                tracing::debug!(turn = %turn.turn_uid, "ongoing-effort promotion lacks span");
+                return Ok(Changes::default());
+            }
+            let mut latent: Vec<String> = Vec::new();
+            for id in chosen.iter().flat_map(|t| &t.latent_work_item_ids).chain(&filed) {
+                if !latent.contains(id) && latent.len() < MAX_LINKED_WORK_ITEMS {
+                    latent.push(id.clone());
+                }
+            }
+            let mut all_turns: Vec<String> = chosen.iter().map(|t| t.turn_uid.clone()).collect();
+            all_turns.push(turn.turn_uid.clone());
+            for uid in &all_turns {
+                if !db.coordinator_turn_threads(uid)?.is_empty() {
+                    return Ok(Changes::default());
+                }
+            }
+            let mut seed = new_thread(turn, "thr_ongoing", title, status_line, earliest, now);
+            seed.creation_trigger = CoordinatorThreadCreationTrigger::OngoingEffort;
+            let project_ids = db.coordinator_turn_project_references(&all_turns)?;
+            for project_id in &project_ids {
+                if db.coordinator_project_effort_promotion_suppressed(project_id)? {
+                    return Ok(Changes::default());
+                }
+            }
+            let mut links = work_item_links(&latent);
+            links.extend(project_ids.iter().map(|id| CoordinatorThreadLink {
+                target_kind: CoordinatorThreadLinkKind::Project,
+                target_id: id.clone(),
+                product_id: None,
+            }));
+            seed.primary_project_id = (project_ids.len() == 1).then(|| project_ids[0].clone());
+            seed.links = links;
+            let mut thread = save_tagged(
+                db,
+                seed,
+                std::slice::from_ref(&turn.turn_uid),
+                false,
+                "utility_ongoing_effort",
+                now,
+            )?;
+            if thread.creation_trigger != CoordinatorThreadCreationTrigger::OngoingEffort {
+                thread.creation_trigger = CoordinatorThreadCreationTrigger::OngoingEffort;
+                thread.updated_at = now;
+                thread = db.save_coordinator_thread(&thread)?;
+            }
+            tagged_turns.extend(db.backfill_coordinator_thread_effort(&thread.id, &prior_turn_uids, now)?);
             saved.push(thread);
         }
     }
@@ -570,11 +678,12 @@ fn save_tagged(
     mut seed: CoordinatorThreadSummary,
     turns: &[String],
     reactivate: bool,
+    tag_source: &str,
     now: i64,
 ) -> Result<CoordinatorThreadSummary> {
     let linked = !seed.links.is_empty();
     let thread = db
-        .reconcile_coordinator_thread(&seed, turns, TAG_SOURCE, reactivate)
+        .reconcile_coordinator_thread(&seed, turns, tag_source, reactivate)
         .or_else(|err| {
             if !linked {
                 return Err(err);
@@ -583,8 +692,9 @@ fn save_tagged(
                 ?err,
                 "linking a follow-up thread to its work items failed; saving it without them"
             );
-            seed.links.clear();
-            db.reconcile_coordinator_thread(&seed, turns, TAG_SOURCE, reactivate)
+            seed.links
+                .retain(|link| link.target_kind != CoordinatorThreadLinkKind::WorkItem);
+            db.reconcile_coordinator_thread(&seed, turns, tag_source, reactivate)
         })?;
     if linked && !thread.links.is_empty() {
         db.refresh_coordinator_thread_status_line(&thread.id, now)?;
@@ -629,7 +739,14 @@ fn finish(
         removed.extend(combined.removed);
     }
     if switches.per_request && !threads.is_empty() {
-        db.track_coordinator_threads(&threads.keys().cloned().collect::<Vec<_>>())?;
+        let tracked: Vec<String> = threads
+            .values()
+            .filter(|thread| thread.creation_trigger != CoordinatorThreadCreationTrigger::OngoingEffort)
+            .map(|thread| thread.id.clone())
+            .collect();
+        if !tracked.is_empty() {
+            db.track_coordinator_threads(&tracked)?;
+        }
         let settled = db.settle_coordinator_threads(now)?;
         threads.extend(settled.into_iter().map(|thread| (thread.id.clone(), thread)));
         threads.retain(|id, _| !removed.contains(id));

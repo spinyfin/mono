@@ -513,6 +513,11 @@ pub(super) fn all() -> Vec<Migration> {
             apply: conflict_stop::migrate,
         },
         Migration {
+            id: "20261225_0915_coordinator_effort_removals".into(),
+            legacy_version: None,
+            apply: coordinator_threads::ongoing::migrate,
+        },
+        Migration {
             id: schema_coordinator_history::MIGRATION_ID.into(),
             legacy_version: None,
             apply: schema_coordinator_history::migrate,

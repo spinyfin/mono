@@ -14,6 +14,10 @@ mod status;
 mod followup;
 pub use followup::CoordinatorTurnExcerpt;
 
+#[path = "coordinator_ongoing_efforts.rs"]
+pub(crate) mod ongoing;
+pub use ongoing::CoordinatorOngoingEffortPromotion;
+
 #[path = "coordinator_thread_lifecycle.rs"]
 pub(crate) mod lifecycle;
 pub use lifecycle::{CoordinatorThreadFinish, CoordinatorThreadLifecycleFacts};
@@ -260,19 +264,48 @@ impl WorkDb {
         if let Some(thread) = new_thread {
             save_thread(&tx, thread)?;
         }
-        let thread_id = &canonical_id(&tx, thread_id)?;
+        let mut id = canonical_id(&tx, thread_id)?;
+        let mut extra_items = Vec::new();
         if let Some(link) = link {
-            link_target(&tx, thread_id, link, now_ms)?;
+            tx.execute(
+                "DELETE FROM coordinator_effort_removals WHERE thread_id=?1 AND kind=?2 AND target_id=?3",
+                params![id, link.target_kind.as_str(), link.target_id],
+            )?;
+            if link.target_kind == CoordinatorThreadLinkKind::Project {
+                tx.execute("DELETE FROM coordinator_effort_removals WHERE thread_id=?1 AND kind='primary_project' AND target_id=?2",
+                    params![id,link.target_id])?;
+            }
+            let linked = link_target(&tx, &id, link, now_ms)?;
+            if ongoing::enabled(&tx)? && linked.creation_trigger == CoordinatorThreadCreationTrigger::OngoingEffort {
+                let project = match link.target_kind {
+                    CoordinatorThreadLinkKind::Project => Some(link.target_id.clone()),
+                    CoordinatorThreadLinkKind::WorkItem => normalize_link(&tx, link)?.1,
+                    CoordinatorThreadLinkKind::Subagent => None,
+                };
+                if let Some(project) = project {
+                    let (adopted, _, moved) = ongoing::adopt_project(&tx, &id, &project, now_ms)?;
+                    id = adopted.id;
+                    extra_items.extend(moved);
+                }
+                extra_items.extend(ongoing::backfill_linked(&tx, &id, now_ms)?);
+            }
         }
+        let thread_id = &id;
         let tagged_items = if let Some(turn_uid) = turn_uid {
+            tx.execute(
+                "DELETE FROM coordinator_effort_removals WHERE thread_id=?1 AND kind='turn' AND target_id=?2",
+                params![thread_id, turn_uid],
+            )?;
             tag_turn(&tx, thread_id, turn_uid, tag_source, now_ms)?
         } else {
             0
         };
-        let item_threads = match turn_uid {
-            Some(turn_uid) => item_thread_tags(&tx, &history_turn_item_uids(&tx, turn_uid)?)?,
-            None => Vec::new(),
-        };
+        if let Some(turn_uid) = turn_uid {
+            extra_items.extend(history_turn_item_uids(&tx, turn_uid)?);
+        }
+        extra_items.sort();
+        extra_items.dedup();
+        let item_threads = item_thread_tags(&tx, &extra_items)?;
         let thread = read_thread(&tx, thread_id)?.context("tagged thread missing")?;
         tx.commit()?;
         Ok((thread, tagged_items, item_threads))
@@ -311,6 +344,14 @@ impl WorkDb {
         };
         // Unlink after untagging, so items removed here no longer justify a product.
         if let Some(link) = link {
+            let existing = read_thread(&tx, thread_id)?.context("unknown thread")?;
+            if existing.creation_trigger == CoordinatorThreadCreationTrigger::OngoingEffort
+                && link.target_kind == CoordinatorThreadLinkKind::Project
+                && existing.primary_project_id.as_deref() == Some(link.target_id.as_str())
+            {
+                ongoing::record_removal(&tx, thread_id, "primary_project", &link.target_id)?;
+            }
+            ongoing::record_removal(&tx, thread_id, link.target_kind.as_str(), &link.target_id)?;
             unlink_target(&tx, thread_id, link, now_ms)?;
         }
         let thread = read_thread(&tx, thread_id)?.context("untagged thread missing")?;
@@ -477,11 +518,16 @@ impl WorkDb {
     }
 
     pub fn untag_coordinator_thread_item(&self, thread_id: &str, item_uid: &str) -> Result<bool> {
-        let conn = self.connect()?;
-        Ok(conn.execute(
+        let mut conn = self.connect()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let id = canonical_id(&tx, thread_id)?;
+        ongoing::record_removal(&tx, &id, "item", item_uid)?;
+        let removed = tx.execute(
             "DELETE FROM coordinator_thread_items WHERE thread_id=?1 AND item_uid=?2",
-            params![canonical_id(&conn, thread_id)?, item_uid],
-        )? > 0)
+            params![id, item_uid],
+        )?;
+        tx.commit()?;
+        Ok(removed > 0)
     }
 
     /// Recover explicit filter attribution after a service restart without
@@ -572,6 +618,7 @@ fn tag_turn(tx: &Connection, thread_id: &str, turn_uid: &str, tag_source: &str, 
 
 fn untag_turn(tx: &Connection, thread_id: &str, turn_uid: &str) -> Result<usize> {
     anyhow::ensure!(thread_exists(tx, thread_id)?, "unknown thread: {thread_id}");
+    ongoing::record_removal(tx, thread_id, "turn", turn_uid)?;
     let removed = tx.execute(
         "DELETE FROM coordinator_thread_items WHERE thread_id=?1 AND turn_uid=?2",
         params![thread_id, turn_uid],
@@ -650,6 +697,10 @@ fn unlink_target(
     };
     let removed = tx.execute(
         "DELETE FROM coordinator_thread_links WHERE thread_id=?1 AND target_kind=?2 AND target_id=?3",
+        params![id, link.target_kind.as_str(), target_id],
+    )?;
+    tx.execute(
+        "DELETE FROM coordinator_effort_backfilled_links WHERE thread_id=?1 AND target_kind=?2 AND target_id=?3",
         params![id, link.target_kind.as_str(), target_id],
     )?;
     if link.target_kind == CoordinatorThreadLinkKind::Project {

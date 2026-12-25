@@ -769,6 +769,14 @@ const NOT_UPKEEP: &[(&str, &str)] = &[
         "fail-open kill-switch drain when bg_coordinator_followup_triage is disabled at runtime; leaves follow-up groups intact and mints no execution or upkeep",
     ),
     (
+        "promote_ongoing_effort_threads",
+        "promotes a coordinator chat thread from conversation history; it schedules no work-item upkeep",
+    ),
+    (
+        "promote_ongoing_effort_turns",
+        "promotes a coordinator chat thread from the turns just archived; it schedules no work-item upkeep",
+    ),
+    (
         "promote_active_candidate_review_events_unavailable",
         "fail-open kill-switch drain when candidate_tasks is disabled at runtime; leaves stored candidates unreviewed and mints no execution or upkeep",
     ),

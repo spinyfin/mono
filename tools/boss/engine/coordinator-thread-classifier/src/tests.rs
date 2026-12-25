@@ -35,6 +35,7 @@ fn input() -> FollowupInput {
         current: turn("gen:a:turn:9", "How is the batch going?", "Checking."),
         threads: vec![thread("thr_cache", "Cache rollout")],
         prior_turns: vec![turn("gen:a:turn:7", "File three cleanup chores", "Filed three chores.")],
+        ongoing_turns: vec![],
         allow_open_request: false,
     }
 }
@@ -158,6 +159,39 @@ fn promote_degrades_to_none_when_unsure_or_ungrounded() {
         r#"{"action":"promote_prior_turns","confidence":0.9,"prior_turn_uids":[],"new_thread":{"title":"T"}}"#,
     ] {
         assert_eq!(parse_followup_reply(reply, &input()).unwrap(), FollowupDecision::None);
+    }
+}
+
+#[test]
+fn ongoing_effort_requires_two_offered_turns_and_higher_confidence() {
+    let mut input = input();
+    input.ongoing_turns = vec![
+        turn("gen:a:turn:1", "Investigate the cache design", "Started tracing CAS."),
+        turn("gen:a:turn:2", "More cache design", "Mapped the failure modes."),
+    ];
+    let reply = |confidence: f64, ids: &str| {
+        format!(
+            r#"{{"action":"promote_ongoing_effort","confidence":{confidence},"prior_turn_uids":{ids},"new_thread":{{"title":"Cache redesign","status_line":"Tracing CAS"}}}}"#
+        )
+    };
+    assert_eq!(
+        parse_followup_reply(&reply(0.80, r#"["gen:a:turn:1","gen:a:turn:2"]"#), &input).unwrap(),
+        FollowupDecision::PromoteOngoingEffort {
+            prior_turn_uids: vec!["gen:a:turn:1".to_owned(), "gen:a:turn:2".to_owned()],
+            title: "Cache redesign".to_owned(),
+            status_line: "Tracing CAS".to_owned(),
+        }
+    );
+    for rejected in [
+        reply(0.79, r#"["gen:a:turn:1","gen:a:turn:2"]"#),
+        reply(0.95, r#"["gen:a:turn:1"]"#),
+        reply(0.95, r#"["gen:a:turn:1","gen:a:turn:404"]"#),
+    ] {
+        assert_eq!(
+            parse_followup_reply(&rejected, &input).unwrap(),
+            FollowupDecision::None,
+            "{rejected}"
+        );
     }
 }
 
@@ -418,4 +452,17 @@ async fn classify_followup_reports_usage_through_the_call_config() {
     );
     let tasks = sink.tasks.lock().unwrap().clone();
     assert_eq!(tasks, [UtilityTask::CoordinatorThread]);
+}
+
+#[test]
+fn ongoing_prompt_only_offers_available_actions_and_prints_each_turn_once() {
+    let mut context = input();
+    assert!(!build_followup_prompt(&context, "nonce").contains("promote_ongoing_effort"));
+    context.ongoing_turns = vec![
+        context.prior_turns[0].clone(),
+        turn("older", "Continue concrete cache investigation", "Investigating"),
+    ];
+    let prompt = build_followup_prompt(&context, "nonce");
+    assert!(prompt.contains("promote_ongoing_effort"));
+    assert_eq!(prompt.matches("File three cleanup chores").count(), 1);
 }

@@ -1,4 +1,5 @@
 use super::*;
+mod coordinator_ongoing_efforts_tests;
 mod coordinator_thread_merge_tests;
 mod coordinator_threads_tests;
 mod failed_conflict_badge_tests;

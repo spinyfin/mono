@@ -318,6 +318,17 @@ impl WorkDb {
 /// finished agent's report from being shown. Without topic grouping every
 /// non-terminal item counts.
 pub(super) fn has_open_work(conn: &Connection, thread_id: &str) -> Result<bool> {
+    let ongoing: bool = conn
+        .query_row(
+            "SELECT creation_trigger='ongoing_effort' FROM coordinator_threads WHERE id=?1",
+            [thread_id],
+            |r| r.get(0),
+        )
+        .optional()?
+        .unwrap_or(false);
+    if ongoing && super::ongoing::enabled(conn)? {
+        return super::lifecycle::has_open_effort(conn, thread_id);
+    }
     if per_request_enabled(conn)? && super::requests::is_tracked(conn, thread_id)? {
         return Ok(false);
     }
