@@ -454,14 +454,23 @@ impl WorkDb {
         now: i64,
     ) -> Result<bool> {
         if self.draft_publication(pr_url)?.is_none() {
-            let intent = {
+            let (intent, last_seen_draft) = {
                 let conn = self.connect()?;
-                intent_for_pr(&conn, pr_url, head_branch, branch_gate_enabled)?
+                (
+                    intent_for_pr(&conn, pr_url, head_branch, branch_gate_enabled)?,
+                    super::pr_draft_state::last_seen_is_draft(&conn, pr_url)?,
+                )
             };
             let Some((work_item_id, manual)) = intent else {
                 return Ok(false);
             };
-            self.record_draft_pr_created(pr_url, &work_item_id, manual)?;
+            // Do not adopt a PR already observed as ready as a draft from a
+            // leftover intent.
+            if last_seen_draft == Some(false) {
+                self.clear_draft_pr_intent(&work_item_id)?;
+                return Ok(false);
+            }
+            self.record_draft_pr_adopted(pr_url, &work_item_id, manual)?;
             self.clear_draft_pr_intent(&work_item_id)?;
         }
         let Some(row) = self.draft_publication(pr_url)? else {

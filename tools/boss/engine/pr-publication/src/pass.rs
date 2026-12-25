@@ -97,7 +97,7 @@ impl DraftPrPublisher<'_> {
                         }
                     }
                     self.db
-                        .record_draft_pr_created(url, &watch.work_item_id, watch.manual)?;
+                        .record_draft_pr_adopted(url, &watch.work_item_id, watch.manual)?;
                     self.db.clear_draft_pr_intent(&watch.work_item_id)?;
                 }
                 Some(false) => return self.db.clear_draft_pr_intent(&watch.work_item_id),

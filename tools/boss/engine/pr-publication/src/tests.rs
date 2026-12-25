@@ -159,7 +159,7 @@ fn fixture() -> Fixture {
 fn bound_task() -> Fixture {
     let (dir, db) = open_db();
     let product = create_test_product(&db);
-    let task = create_test_chore_manual(&db, product.id, "owner");
+    let task = create_test_chore_manual(&db, product.id.clone(), "owner");
     db.connect()
         .unwrap()
         .execute("UPDATE tasks SET pr_url = ?2 WHERE id = ?1", [task.id.as_str(), URL])
@@ -678,7 +678,7 @@ async fn a_claimed_attempt_is_not_duplicated_and_a_crashed_one_is_retried() {
 async fn state_survives_reopening_the_database() {
     let (dir, db) = open_db();
     let product = create_test_product(&db);
-    let task = create_test_chore_manual(&db, product.id, "owner");
+    let task = create_test_chore_manual(&db, product.id.clone(), "owner");
     db.record_draft_pr_created(URL, &task.id, false).unwrap();
     db.accept_draft_pr_delivery(URL, "a", None).unwrap();
     let path = db.path().to_path_buf();
@@ -1228,6 +1228,90 @@ async fn a_publication_whose_answer_was_lost_is_not_attributed_to_a_person() {
     f.run(&green("a"), NOW).await;
     let mut ready = green("a");
     ready.is_draft = Some(false);
-    f.run(&ready, LATER).await;
+    f.run(&ready, NOW + 60).await;
     assert_eq!(draft_ledger(&f)[1], row(DRAFT_PUBLISHED_PROPERTY, MARKED_READY_BASIS));
+}
+
+#[tokio::test]
+async fn a_person_publishing_an_owned_draft_is_recorded_as_observed() {
+    let f = fixture();
+    f.deliver("a");
+    let mut ready = green("a");
+    ready.is_draft = Some(false);
+    f.run(&ready, NOW).await;
+    assert_eq!(f.github.calls(), 0, "no mark-ready mutation should be attempted");
+    assert_eq!(draft_ledger(&f)[1], row(DRAFT_PUBLISHED_PROPERTY, OBSERVED_BASIS));
+}
+
+#[tokio::test]
+async fn transient_failure_then_later_draft_observation_credits_person_publication() {
+    let f = fixture();
+    f.deliver("a");
+    f.github.fail(GhRunnerError::transient("connection reset"));
+    f.run(&green("a"), NOW).await;
+    // Still a draft after the lag window: clear the unanswered mark-ready note.
+    observe(&f, true, LATER);
+    let mut ready = green("a");
+    ready.is_draft = Some(false);
+    f.run(&ready, LATER + 60).await;
+    assert_eq!(draft_ledger(&f)[1], row(DRAFT_PUBLISHED_PROPERTY, OBSERVED_BASIS));
+}
+
+#[tokio::test]
+async fn non_transient_failure_clears_mark_ready_and_credits_person_publication() {
+    let f = fixture();
+    f.deliver("a");
+    f.github.fail(GhRunnerError::paused());
+    f.run(&green("a"), NOW).await;
+    let mut ready = green("a");
+    ready.is_draft = Some(false);
+    f.run(&ready, NOW + 60).await;
+    assert_eq!(draft_ledger(&f)[1], row(DRAFT_PUBLISHED_PROPERTY, OBSERVED_BASIS));
+}
+
+#[test]
+fn observing_owned_unpublished_draft_as_ready_records_publication() {
+    let f = fixture();
+    observe(&f, false, NOW);
+    assert_eq!(draft_ledger(&f)[1], row(DRAFT_PUBLISHED_PROPERTY, OBSERVED_BASIS));
+    assert!(f.db.draft_publication(URL).unwrap().unwrap().published_at.is_some());
+}
+
+#[test]
+fn late_adoption_uses_first_pr_binding_time_and_skips_ready_prs() {
+    let (_dir, db) = open_db();
+    let product = create_test_product(&db);
+    let task = create_test_chore_manual(&db, product.id.clone(), "owner");
+    let conn = db.connect().unwrap();
+    conn.execute(
+        "INSERT INTO task_status_audit (work_item_id, property, new_value, actor, changed_at, basis)
+         VALUES (?1, 'pr_url', ?2, 'engine', '123456', 'test')",
+        rusqlite::params![task.id, URL],
+    )
+    .unwrap();
+    drop(conn);
+
+    assert!(db.record_draft_pr_adopted(URL, &task.id, false).unwrap());
+    let changed_at: String = db
+        .connect()
+        .unwrap()
+        .query_row(
+            "SELECT changed_at FROM task_status_audit WHERE work_item_id = ?1 AND property = ?2",
+            rusqlite::params![task.id, DRAFT_CREATED_PROPERTY],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(changed_at, "123456");
+
+    // A leftover intent for a PR already observed as ready must not be adopted.
+    let task2 = create_test_chore_manual(&db, product.id, "t2");
+    let url2 = "https://github.com/test/repo/pull/8";
+    db.connect()
+        .unwrap()
+        .execute("UPDATE tasks SET pr_url = ?2 WHERE id = ?1", [task2.id.as_str(), url2])
+        .unwrap();
+    db.record_draft_pr_intent(&task2.id, false).unwrap();
+    db.observe_pr_draft_states(&[(url2, false)], NOW).unwrap();
+    assert!(!db.accept_draft_pr_for_merge(url2, "a", NOW).unwrap());
+    assert!(db.draft_publication(url2).unwrap().is_none());
 }

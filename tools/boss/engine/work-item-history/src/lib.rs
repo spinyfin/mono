@@ -870,7 +870,9 @@ fn build_audit_event(
                 vec![pr_link(new_url)],
             )
         }
-        drafts::CREATED | drafts::PUBLISHED | drafts::RETURNED => {
+        boss_engine_storage_values::draft_publication::DRAFT_CREATED_PROPERTY
+        | boss_engine_storage_values::draft_publication::DRAFT_PUBLISHED_PROPERTY
+        | boss_engine_storage_values::draft_publication::DRAFT_RETURNED_PROPERTY => {
             let url = row.new_value.as_deref().filter(|s| !s.is_empty())?;
             metadata.insert("pr_url".into(), json!(url));
             let (kind, title) = drafts::describe(row, &short_pr_label(url));

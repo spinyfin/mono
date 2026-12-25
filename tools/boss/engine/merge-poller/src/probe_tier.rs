@@ -620,6 +620,9 @@ pub(crate) struct TieredProbe {
     /// What the walks read: every full probe result, plus the shallow
     /// probes that found their PR merged or closed.
     pub(crate) results: HashMap<String, std::result::Result<PrLifecycleProbe, String>>,
+    /// Draft state observed for open shallow-tier PRs, so changes made on
+    /// GitHub are recorded without promoting those PRs to full probes.
+    pub(crate) shallow_draft_states: HashMap<String, bool>,
     /// Shallow-tier PRs the walks have nothing to do for: still open, not due
     /// this pass, or not answered. A shallow probe says nothing about an open
     /// PR beyond that it is open, so no open-PR upkeep may run from it.
@@ -698,6 +701,7 @@ pub(crate) async fn probe_by_tier(probe: &dyn MergeProbe, request: TierRequest<'
     let observation = state.probe_order.lock().unwrap().observation.clone();
 
     let mut shallow_observed = 0;
+    let mut shallow_draft_states = HashMap::new();
     let mut terminal_shallow = HashSet::new();
     let ci_interests: HashSet<String> = crate::shared_ci::interested_urls(probe).into_iter().collect();
     {
@@ -723,6 +727,7 @@ pub(crate) async fn probe_by_tier(probe: &dyn MergeProbe, request: TierRequest<'
                     updated_at,
                     in_merge_queue,
                     auto_merge_enabled,
+                    is_draft,
                 }) => {
                     memory.observe_shallow_with_terminal(
                         &url,
@@ -731,6 +736,9 @@ pub(crate) async fn probe_by_tier(probe: &dyn MergeProbe, request: TierRequest<'
                         None,
                         observation.observed_at(&url),
                     );
+                    if let Some(is_draft) = is_draft {
+                        shallow_draft_states.insert(url, is_draft);
+                    }
                     shallow_observed += 1;
                 }
                 Ok(ShallowProbe::Terminal(terminal)) => {
@@ -800,6 +808,7 @@ pub(crate) async fn probe_by_tier(probe: &dyn MergeProbe, request: TierRequest<'
     drop(tiering);
     TieredProbe {
         results,
+        shallow_draft_states,
         unwalked,
         sequences,
         taken_at: observation.taken_at(),

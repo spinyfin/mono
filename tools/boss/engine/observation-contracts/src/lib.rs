@@ -397,6 +397,8 @@ pub enum ShallowProbe {
         in_merge_queue: bool,
         /// Non-null `autoMergeRequest`: auto-merge is armed.
         auto_merge_enabled: bool,
+        /// GitHub's `isDraft` for the PR, when the shallow query requested it.
+        is_draft: Option<bool>,
     },
     /// Merged or closed without merging. The probe carries what the
     /// merge/close transition reads (state, merge commit, head and base refs,
@@ -405,14 +407,15 @@ pub enum ShallowProbe {
 }
 
 impl ShallowProbe {
-    /// The shallow view of a full probe: an open PR keeps only its
-    /// `updatedAt`, a terminal one is kept whole.
+    /// The shallow view of a full probe: an open PR keeps its `updatedAt`,
+    /// queue/auto-merge flags, and `is_draft`; a terminal one is kept whole.
     pub fn from_full(probe: PrLifecycleProbe) -> Self {
         match probe.state {
             PrLifecycleState::Open(_) => Self::Open {
                 updated_at: probe.updated_at,
                 in_merge_queue: probe.in_merge_queue,
                 auto_merge_enabled: probe.auto_merge_enabled,
+                is_draft: probe.is_draft,
             },
             PrLifecycleState::Merged | PrLifecycleState::ClosedUnmerged => Self::Terminal(Box::new(probe)),
         }

@@ -115,6 +115,12 @@ impl CommandMergeProbe {
             .is_none_or(|flags| flags.is_enabled(boss_feature_flags::CI_ROLLUP_PAGINATION_COMPLETENESS_FLAG))
     }
 
+    fn observe_draft_states_enabled(&self) -> bool {
+        self.feature_flags
+            .as_ref()
+            .is_none_or(|flags| flags.is_enabled(boss_feature_flags::PR_DRAFT_STATE_OBSERVATION_FLAG))
+    }
+
     /// Fetch the live tip SHA of `base_ref_name` on the single-PR CLI probe
     /// path (`gh pr view --json` only exposes `baseRefOid`, which stays pinned
     /// to PR-open time). Best-effort: returns `None` on failure so the probe
@@ -344,10 +350,11 @@ pub(crate) const FULL_PROBE_CHUNK_SIZE: usize = 25;
 pub(crate) const SHALLOW_PROBE_CHUNK_SIZE: usize = 100;
 
 impl ProbeDepth {
-    fn fields(self) -> &'static str {
+    fn fields(self, include_shallow_draft: bool) -> &'static str {
         match self {
             Self::Full => PR_PROBE_FIELDS,
-            Self::Shallow => PR_SHALLOW_FIELDS,
+            Self::Shallow if include_shallow_draft => PR_SHALLOW_FIELDS,
+            Self::Shallow => PR_SHALLOW_FIELDS_WITHOUT_DRAFT,
         }
     }
 
@@ -476,6 +483,15 @@ const ROLLUP_CONTEXT_MAX_EXTRA_PAGES: u32 = 5;
 pub(crate) const PR_SHALLOW_FIELDS: &str = concat!(
     "repository { defaultBranchRef { name } } ",
     "state isDraft mergedAt closedAt baseRefOid headRefOid headRefName baseRefName ",
+    "mergeQueueEntry { state } autoMergeRequest { enabledAt } ",
+    "mergeCommit { oid } updatedAt",
+);
+
+/// [`PR_SHALLOW_FIELDS`] without `isDraft`, used when
+/// `pr_draft_state_observation` is disabled.
+pub(crate) const PR_SHALLOW_FIELDS_WITHOUT_DRAFT: &str = concat!(
+    "repository { defaultBranchRef { name } } ",
+    "state mergedAt closedAt baseRefOid headRefOid headRefName baseRefName ",
     "mergeQueueEntry { state } autoMergeRequest { enabledAt } ",
     "mergeCommit { oid } updatedAt",
 );
@@ -679,7 +695,7 @@ impl CommandMergeProbe {
             return out;
         }
 
-        let (query, alias_map) = build_batch_query(&order, &parsed, depth.fields());
+        let (query, alias_map) = build_batch_query(&order, &parsed, depth.fields(self.observe_draft_states_enabled()));
 
         tracing::debug!(
             pr_count = order.len(),

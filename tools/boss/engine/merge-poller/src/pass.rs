@@ -507,9 +507,10 @@ impl DraftWatches {
         work_db: &WorkDb,
         publisher: &dyn ExecutionPublisher,
         probes: &HashMap<String, Result<PrLifecycleProbe, String>>,
+        shallow_draft_states: &HashMap<String, bool>,
     ) {
         // Before publishing, so no observation is older than a publication.
-        record_draft_states(work_db, probes);
+        record_draft_states(work_db, publisher, probes, shallow_draft_states);
         if let (Some(host), Some(watches)) = (host, &self.0) {
             host.publish_ready_drafts(work_db, publisher, watches, probes).await;
         }
@@ -517,11 +518,24 @@ impl DraftWatches {
 }
 
 /// Keep the history's record of which PRs are drafts.
-fn record_draft_states(work_db: &WorkDb, probes: &HashMap<String, Result<PrLifecycleProbe, String>>) {
-    let observed: Vec<(&str, bool)> = probes
+pub(crate) fn record_draft_states(
+    work_db: &WorkDb,
+    publisher: &dyn ExecutionPublisher,
+    probes: &HashMap<String, Result<PrLifecycleProbe, String>>,
+    shallow_draft_states: &HashMap<String, bool>,
+) {
+    if !publisher.feature_flag_enabled(boss_feature_flags::PR_DRAFT_STATE_OBSERVATION_FLAG) {
+        return;
+    }
+    let mut observed: Vec<(&str, bool)> = probes
         .iter()
         .filter_map(|(url, probe)| Some((url.as_str(), probe.as_ref().ok()?.is_draft?)))
         .collect();
+    for (url, is_draft) in shallow_draft_states {
+        if !probes.contains_key(url) {
+            observed.push((url.as_str(), *is_draft));
+        }
+    }
     if observed.is_empty() {
         return;
     }
@@ -771,7 +785,9 @@ pub async fn run_one_pass_tracked(
         && drafts.awaited_urls().next().is_none()
         && !super::deferred_review_admission::has_pending_review_admission(work_db, completion_handler)
     {
-        drafts.publish(host, work_db, publisher, &HashMap::new()).await;
+        drafts
+            .publish(host, work_db, publisher, &HashMap::new(), &HashMap::new())
+            .await;
         // No candidates at all: an empty observation set, which retires every
         // remaining adaptive slot rather than leaving orphans behind, and clears
         // any previously active CI stall condition.
@@ -849,6 +865,7 @@ pub async fn run_one_pass_tracked(
     );
     let crate::probe_tier::TieredProbe {
         results,
+        shallow_draft_states,
         unwalked,
         sequences: source_observation_sequences,
         taken_at,
@@ -981,7 +998,9 @@ pub async fn run_one_pass_tracked(
     // Ahead of the rotated groups, so a full pass cannot leave a ready draft
     // unpublished.
     trace.enter(PassPhase::DraftPublication, 0);
-    drafts.publish(host, work_db, publisher, &snapshot.results).await;
+    drafts
+        .publish(host, work_db, publisher, &snapshot.results, &shallow_draft_states)
+        .await;
     if let Some(host) = host {
         let due = host
             .reconcile_ci_continuations(work_db, publisher, &snapshot.results)

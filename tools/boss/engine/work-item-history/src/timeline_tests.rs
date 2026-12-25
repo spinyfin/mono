@@ -599,7 +599,14 @@ fn event(at: i64, title: &str) -> (i64, String, String) {
 }
 
 /// The rows the engine writes when it opens a PR as a draft.
-const DRAFTED: [(i64, &str, &str); 2] = [(10, "pr_draft_created", "draft_pr_created"), (11, "pr_url", "test")];
+const DRAFTED: [(i64, &str, &str); 2] = [
+    (
+        10,
+        boss_engine_storage_values::draft_publication::DRAFT_CREATED_PROPERTY,
+        "draft_pr_created",
+    ),
+    (11, "pr_url", "test"),
+];
 
 #[test]
 fn a_pr_still_a_draft_reads_as_drafted_not_opened() {
@@ -609,7 +616,11 @@ fn a_pr_still_a_draft_reads_as_drafted_not_opened() {
 #[test]
 fn a_published_draft_keeps_both_times_through_the_merge() {
     let mut rows = DRAFTED.to_vec();
-    rows.push((900, "pr_draft_published", "draft_publication_marked_ready"));
+    rows.push((
+        900,
+        boss_engine_storage_values::draft_publication::DRAFT_PUBLISHED_PROPERTY,
+        boss_engine_storage_values::draft_publication::MARKED_READY_BASIS,
+    ));
     rows.push((900, "merge_intent", "test"));
     assert_eq!(
         pr_events(&rows),
@@ -632,8 +643,16 @@ fn a_pr_created_ready_keeps_opened() {
 #[test]
 fn changes_made_on_github_say_so() {
     let mut rows = DRAFTED.to_vec();
-    rows.push((100, "pr_draft_published", "draft_publication_observed"));
-    rows.push((200, "pr_draft_returned", "draft_publication_observed"));
+    rows.push((
+        100,
+        boss_engine_storage_values::draft_publication::DRAFT_PUBLISHED_PROPERTY,
+        boss_engine_storage_values::draft_publication::OBSERVED_BASIS,
+    ));
+    rows.push((
+        200,
+        boss_engine_storage_values::draft_publication::DRAFT_RETURNED_PROPERTY,
+        boss_engine_storage_values::draft_publication::OBSERVED_BASIS,
+    ));
     assert_eq!(
         pr_events(&rows),
         [

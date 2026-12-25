@@ -15,6 +15,7 @@
 use std::time::Duration;
 
 use anyhow::Result;
+use boss_engine_storage_values::draft_publication::{MARKED_READY_BASIS, OBSERVED_BASIS};
 use boss_github::gh_runner::{GhRunner, GhRunnerError};
 use boss_observation_contracts::{PrLifecycleProbe, PrLifecycleState};
 use boss_work_db::{DraftAttemptFailure, DraftBlocker, DraftClaim, WorkDb};
@@ -131,8 +132,7 @@ impl<'a> DraftPrPublisher<'a> {
         // Checked before anything else: this is how a publication that
         // succeeded on GitHub but was never recorded here is recovered.
         if probe.is_draft == Some(false) {
-            self.db
-                .record_draft_pr_published(url, head, "draft_publication_observed")?;
+            self.db.record_draft_pr_published_at(url, head, OBSERVED_BASIS, now)?;
             return Ok(PublicationOutcome::Published);
         }
         if row.published_at.is_some() {
@@ -188,7 +188,7 @@ impl<'a> DraftPrPublisher<'a> {
         if let Some((failure, reason)) = held {
             return self.release(url, token, failure, reason);
         }
-        self.note_mark_ready(url, true);
+        self.note_mark_ready(url, true, now);
         let marked = tokio::time::timeout(MARK_READY_TIMEOUT, github::mark_ready(self.github, node_id))
             .await
             .unwrap_or_else(|_| Err(CallError::Transient("the request timed out".to_owned())));
@@ -197,13 +197,13 @@ impl<'a> DraftPrPublisher<'a> {
                 // A failure here leaves the claim in place; the next
                 // observation shows a published PR and records it above.
                 self.db
-                    .record_draft_pr_published(url, Some(head), "draft_publication_marked_ready")?;
+                    .record_draft_pr_published_at(url, Some(head), MARKED_READY_BASIS, now)?;
                 Ok(PublicationOutcome::Published)
             }
             Err(error) => {
                 // A timeout or lost connection may still have published it.
                 if !matches!(error, CallError::Transient(_)) {
-                    self.note_mark_ready(url, false);
+                    self.note_mark_ready(url, false, now);
                 }
                 self.failed(url, token, attempt, now, Call::MarkReady, error)
             }
@@ -260,8 +260,8 @@ impl<'a> DraftPrPublisher<'a> {
     }
 
     /// Attribution for the history only, so a failure never stops publication.
-    fn note_mark_ready(&self, url: &str, sent: bool) {
-        if let Err(err) = self.db.note_draft_mark_ready(url, sent) {
+    fn note_mark_ready(&self, url: &str, sent: bool, now: i64) {
+        if let Err(err) = self.db.note_draft_mark_ready(url, sent, now) {
             tracing::warn!(%url, ?err, "failed to note the publication request");
         }
     }
