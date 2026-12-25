@@ -457,3 +457,90 @@ fn an_explicit_relink_backfills_new_history_without_undoing_untags() {
     );
     assert!(db.coordinator_turn_threads("a:turn:1").unwrap().is_empty());
 }
+
+#[test]
+fn unlinking_an_ordinary_request_does_not_suppress_a_separate_effort() {
+    let (_dir, db) = open_db();
+    let product = create_test_product(&db);
+    let project = make_project(&db, &product.id);
+    let mut request = request_thread("request", &product.id);
+    request.links = vec![link(LinkKind::Project, &project.id)];
+    db.save_coordinator_thread(&request).unwrap();
+    db.untag_coordinator_thread_cli(&request.id, Some(&link(LinkKind::Project, &project.id)), None, BASE)
+        .unwrap();
+    let id = sustained(&db, &product.id, &project.id);
+    assert_ne!(id, request.id);
+    assert_eq!(
+        db.get_coordinator_thread(&id)
+            .unwrap()
+            .unwrap()
+            .primary_project_id
+            .as_deref(),
+        Some(project.id.as_str())
+    );
+}
+
+#[test]
+fn companion_project_removals_and_closes_do_not_suppress_its_own_effort() {
+    for close in [false, true] {
+        let (_dir, db) = open_db();
+        let product = create_test_product(&db);
+        let primary = make_project(&db, &product.id);
+        let companion = make_project(&db, &product.id);
+        let mut cross = thread("cross_effort", &product.id);
+        cross.primary_project_id = Some(primary.id.clone());
+        cross.links = vec![
+            link(LinkKind::Project, &primary.id),
+            link(LinkKind::Project, &companion.id),
+        ];
+        db.save_coordinator_thread(&cross).unwrap();
+        if close {
+            db.set_coordinator_thread_closed(&cross.id, true, BASE).unwrap();
+        } else {
+            db.untag_coordinator_thread_cli(&cross.id, Some(&link(LinkKind::Project, &companion.id)), None, BASE)
+                .unwrap();
+        }
+        let id = sustained(&db, &product.id, &companion.id);
+        assert_ne!(id, cross.id);
+        assert_eq!(
+            db.get_coordinator_thread(&id)
+                .unwrap()
+                .unwrap()
+                .primary_project_id
+                .as_deref(),
+            Some(companion.id.as_str())
+        );
+    }
+}
+
+#[test]
+fn one_new_project_turn_does_not_assign_a_primary_to_an_ambiguous_effort() {
+    let (_dir, db) = open_db();
+    let product = create_test_product(&db);
+    let a = make_project(&db, &product.id);
+    let b = make_project(&db, &product.id);
+    let mut topic = thread("cross_effort", &product.id);
+    topic.links = vec![link(LinkKind::Project, &a.id), link(LinkKind::Project, &b.id)];
+    db.save_coordinator_thread(&topic).unwrap();
+    persist_turn(
+        &db,
+        "a",
+        1,
+        &product.id,
+        BASE + MINUTE,
+        "Coordinate cache",
+        &[format!("project:{}", b.id)],
+    );
+    assert!(
+        db.promote_ongoing_effort_turns(&["a:turn:1".into()], BASE + 2 * MINUTE)
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        db.get_coordinator_thread(&topic.id)
+            .unwrap()
+            .unwrap()
+            .primary_project_id
+            .is_none()
+    );
+}

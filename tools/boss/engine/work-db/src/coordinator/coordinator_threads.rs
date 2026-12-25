@@ -271,6 +271,10 @@ impl WorkDb {
                 "DELETE FROM coordinator_effort_removals WHERE thread_id=?1 AND kind=?2 AND target_id=?3",
                 params![id, link.target_kind.as_str(), link.target_id],
             )?;
+            if link.target_kind == CoordinatorThreadLinkKind::Project {
+                tx.execute("DELETE FROM coordinator_effort_removals WHERE thread_id=?1 AND kind='primary_project' AND target_id=?2",
+                    params![id,link.target_id])?;
+            }
             let linked = link_target(&tx, &id, link, now_ms)?;
             if ongoing::enabled(&tx)? && linked.creation_trigger == CoordinatorThreadCreationTrigger::OngoingEffort {
                 let project = match link.target_kind {
@@ -340,6 +344,13 @@ impl WorkDb {
         };
         // Unlink after untagging, so items removed here no longer justify a product.
         if let Some(link) = link {
+            let existing = read_thread(&tx, thread_id)?.context("unknown thread")?;
+            if existing.creation_trigger == CoordinatorThreadCreationTrigger::OngoingEffort
+                && link.target_kind == CoordinatorThreadLinkKind::Project
+                && existing.primary_project_id.as_deref() == Some(link.target_id.as_str())
+            {
+                ongoing::record_removal(&tx, thread_id, "primary_project", &link.target_id)?;
+            }
             ongoing::record_removal(&tx, thread_id, link.target_kind.as_str(), &link.target_id)?;
             unlink_target(&tx, thread_id, link, now_ms)?;
         }

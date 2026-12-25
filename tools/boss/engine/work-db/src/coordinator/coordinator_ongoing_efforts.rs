@@ -211,17 +211,7 @@ fn promote_project(
     backfill: &[String],
     now_ms: i64,
 ) -> Result<Option<CoordinatorOngoingEffortPromotion>> {
-    if !enabled(tx)?
-        || tx.query_row(
-            "SELECT EXISTS(SELECT 1 FROM coordinator_threads t WHERE t.creation_trigger='ongoing_effort'
-            AND t.status IN ('closed','resolved','expired') AND (t.primary_project_id=?1 OR EXISTS(
-                SELECT 1 FROM coordinator_thread_links l WHERE l.thread_id=t.id
-                AND l.target_kind='project' AND l.target_id=?1))
-         UNION ALL SELECT 1 FROM coordinator_effort_removals WHERE kind='project' AND target_id=?1)",
-            [project_id],
-            |r| r.get::<_, bool>(0),
-        )?
-    {
+    if !enabled(tx)? {
         return Ok(None);
     }
     let existing = tx
@@ -230,7 +220,9 @@ fn promote_project(
              JOIN coordinator_thread_links l ON l.thread_id=t.id
              WHERE t.status IN ('active','reported') AND t.creation_trigger!='manual'
                AND l.target_kind='project' AND l.target_id=?1
-               AND (t.primary_project_id=?1 OR (t.primary_project_id IS NULL AND l.derived=0))
+               AND (t.primary_project_id=?1 OR (t.primary_project_id IS NULL AND l.derived=0
+                    AND (t.creation_trigger!='ongoing_effort' OR (SELECT COUNT(*)
+                        FROM coordinator_thread_links p WHERE p.thread_id=t.id AND p.target_kind='project')=1)))
              ORDER BY (t.primary_project_id=?1) DESC, t.created_at, t.id LIMIT 1",
             [project_id],
             |r| r.get::<_, String>(0),
@@ -242,6 +234,19 @@ fn promote_project(
         .transpose()?
         .flatten()
         .is_some_and(|thread| thread.creation_trigger == CoordinatorThreadCreationTrigger::OngoingEffort);
+    if !ongoing && tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM coordinator_threads t WHERE t.creation_trigger='ongoing_effort'
+            AND t.status IN ('closed','resolved','expired') AND (t.primary_project_id=?1 OR (t.primary_project_id IS NULL AND EXISTS(
+                SELECT 1 FROM coordinator_thread_links l WHERE l.thread_id=t.id
+                AND l.target_kind='project' AND l.target_id=?1 AND l.derived=0)
+                AND (SELECT COUNT(*) FROM coordinator_thread_links l WHERE l.thread_id=t.id AND l.target_kind='project')=1))
+         UNION ALL SELECT 1 FROM coordinator_effort_removals WHERE kind='primary_project' AND target_id=?1)",
+            [project_id],
+            |r| r.get::<_, bool>(0),
+        )?
+    {
+        return Ok(None);
+    }
     let substantive: Vec<&EffortTurn> = turns
         .iter()
         .filter(|turn| substantive_for(turn, project_id, index))
