@@ -1366,6 +1366,14 @@ pub async fn compose_worker_spawn(
             .as_deref()
             .is_none_or(|flags| flags.is_enabled(crate::feature_flags::WORKER_CI_CONTINUATION_FLAG))
         && !experiment_arms.is_treated(crate::feature_flags::flags::ci_as_checkleft::KEY);
+    let ci_release_root_item = if ci_release && execution.kind == ExecutionKind::RevisionImplementation {
+        work_db
+            .get_revision_chain_root_task_id(&execution.work_item_id)
+            .filter(|root_id| root_id != &execution.work_item_id)
+            .and_then(|root_id| work_db.get_work_item(&root_id).ok())
+    } else {
+        None
+    };
     let ci_as_checkleft = experiment_arms.is_treated(crate::feature_flags::flags::ci_as_checkleft::KEY);
     let ci_fix_standard_tier_v2 = experiment_arms.is_treated(crate::feature_flags::CI_FIX_STANDARD_TIER_V2_EXPERIMENT);
     let ci_fix_detailed_brief = experiment_arms.is_treated(crate::feature_flags::CI_FIX_DETAILED_BRIEF_EXPERIMENT);
@@ -2187,6 +2195,7 @@ pub async fn compose_worker_spawn(
                 .ci_build_decision(&mut ci_build)
                 .ci_as_checkleft(ci_as_checkleft)
                 .ci_release(ci_release)
+                .maybe_ci_release_root_item(ci_release_root_item.as_ref())
                 .ci_fix_detailed_brief(ci_fix_detailed_brief)
                 .review_fix_evidence_v1(review_fix_evidence_v1)
                 .maybe_review_fix_evidence(review_fix_evidence.as_ref())

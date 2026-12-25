@@ -168,6 +168,30 @@ async fn an_opted_in_delivery_releases_the_run_and_holds_review_until_ci_passes(
 }
 
 #[tokio::test]
+async fn an_opted_in_delivery_finalizes_when_draft_publication_is_off_and_no_draft_row_exists() {
+    let scene = delivery(true, true).await;
+    scene
+        .flags
+        .set(boss_feature_flags::WORKER_PR_DRAFT_PUBLICATION_FLAG, false)
+        .unwrap();
+    assert!(scene.db.draft_publication(PR).unwrap().is_none());
+
+    scene.declare_delivered().await;
+    scene.settle().await;
+
+    let run = scene.db.get_execution(&scene.execution_id).unwrap();
+    assert_eq!(run.status, ExecutionStatus::Completed);
+    assert_eq!(run.pr_head_after.as_deref(), Some(HEAD));
+    assert!(!scene.cube.release_calls.lock().await.is_empty());
+    let row = scene.db.ci_continuation(PR).unwrap().unwrap();
+    assert_eq!(
+        (row.accepted_head.as_str(), row.execution_id.as_str()),
+        (HEAD, scene.execution_id.as_str())
+    );
+    assert_eq!(scene.status(), TaskStatus::Active);
+}
+
+#[tokio::test]
 async fn an_unchanged_run_and_a_switched_off_opt_in_take_no_hold() {
     for (opted_in, switch_on) in [(false, true), (true, false)] {
         let scene = delivery(opted_in, switch_on).await;

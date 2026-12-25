@@ -1,21 +1,27 @@
 //! Launch eligibility and completion wording for releasing workers during CI.
 
 use crate::work::WorkItem;
-use boss_protocol::ExecutionKind;
+use boss_protocol::{CREATED_VIA_CI_FIX_PREFIX, ExecutionKind};
 
 /// Fail closed for CI-related briefs: recognizing intent from arbitrary prose
-/// is unsafe, so even an incidental CI reference keeps the usual wait policy.
-pub(crate) fn eligible(kind: &ExecutionKind, item: &WorkItem) -> bool {
-    if !matches!(
-        kind,
-        ExecutionKind::TaskImplementation | ExecutionKind::ChoreImplementation | ExecutionKind::RevisionImplementation
-    ) {
-        return false;
-    }
+/// is unsafe, so explicit CI references keep the usual wait policy. Bare
+/// `"checks"` is excluded from word matching so ordinary verb use (e.g.
+/// "the handler checks the lease") stays eligible.
+const CI_PHRASES: &[&str] = &[
+    "continuous integration",
+    "required checks",
+    "ci checks",
+    "pr checks",
+    "status checks",
+    "buildkite checks",
+    "github checks",
+];
+
+fn brief_allows(item: &WorkItem) -> bool {
     let (WorkItem::Task(task) | WorkItem::Chore(task)) = item else {
         return false;
     };
-    if task.created_via.starts_with("ci-fix:") || task.created_via.starts_with("merge-queue") {
+    if task.created_via.starts_with(CREATED_VIA_CI_FIX_PREFIX) {
         return false;
     }
     let brief = format!(
@@ -24,16 +30,21 @@ pub(crate) fn eligible(kind: &ExecutionKind, item: &WorkItem) -> bool {
         task.description,
         super::super::work_item::work_item_details(item).unwrap_or_default()
     );
-    !brief.split(|c: char| !c.is_alphanumeric()).any(|word| {
-        ["ci", "buildkite", "checks"]
-            .iter()
-            .any(|term| word.eq_ignore_ascii_case(term))
-    }) && !brief.to_ascii_lowercase().contains("continuous integration")
+    let has_ci_word = brief
+        .split(|c: char| !c.is_alphanumeric())
+        .any(|word| ["ci", "buildkite"].iter().any(|term| word.eq_ignore_ascii_case(term)));
+    let lower = brief.to_ascii_lowercase();
+    !has_ci_word && !CI_PHRASES.iter().any(|phrase| lower.contains(phrase))
 }
 
-pub(super) fn build_gate() -> String {
-    "\n## CI is your build (Bazel workspace with Buildkite CI)\n\n\
-        This repository's PR CI supplies the full build and test gate. As in the usual CI build workflow, it replaces the full local build/test pass and the full rebuild after a rebase. Keep individual local builds and tests used during development, preserve every other local validation requirement, and report the commands and actual results. The cube push gate still runs checkleft; do not run a separate pass first. Never bypass a failed check.\n".to_owned()
+pub(crate) fn eligible(kind: &ExecutionKind, item: &WorkItem, root_item: Option<&WorkItem>) -> bool {
+    if !matches!(
+        kind,
+        ExecutionKind::TaskImplementation | ExecutionKind::ChoreImplementation | ExecutionKind::RevisionImplementation
+    ) {
+        return false;
+    }
+    brief_allows(item) && root_item.is_none_or(brief_allows)
 }
 
 pub(super) fn directive() -> &'static str {
