@@ -355,10 +355,13 @@ pub(super) fn is_unread(thread: &CoordinatorThreadSummary) -> bool {
 /// any of its work is unfinished.
 fn combined(keep: &CoordinatorThreadSummary, gone: &CoordinatorThreadSummary, now_ms: i64) -> CoordinatorThreadSummary {
     let mut thread = keep.clone();
-    // A thread keeps the name it was already shown with. The only automatic
-    // exception is a name the owner set by hand on the retired thread, which
-    // the survivor has not overridden.
-    if gone.title_source == "manual" && keep.title_source != "manual" {
+    // A thread keeps the name it was already shown with. A retired manual name
+    // overrides a non-manual survivor, and a retired settled name replaces an
+    // unsettled `seed` survivor so merging never hides a shown conversation or
+    // later renames it.
+    if (gone.title_source == "manual" && keep.title_source != "manual")
+        || (keep.title_source == "seed" && gone.title_source != "seed")
+    {
         thread.title = gone.title.clone();
         thread.title_source = gone.title_source.clone();
     }

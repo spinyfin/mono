@@ -4,9 +4,9 @@ use anyhow::Result;
 use boss_engine_coordinator_chat::{AttributionSnapshot, ImportedHistoryTurn, TurnKind, TurnSpan};
 use boss_protocol::{
     CoordinatorChatAgentLaunchMode as LaunchMode, CoordinatorChatAgentStatus as AgentStatus,
-    CoordinatorChatItemKind as ItemKind, CoordinatorChatItemThreadTags, CoordinatorChatMessageRole as Role,
-    CoordinatorChatTurnOrigin as Origin, CoordinatorThreadCreationTrigger as Trigger, CoordinatorThreadLink as Link,
-    CoordinatorThreadLinkKind as LinkKind, CoordinatorThreadStatus as ThreadStatus, CoordinatorThreadSummary as Thread,
+    CoordinatorChatItemThreadTags, CoordinatorChatTurnOrigin as Origin, CoordinatorThreadCreationTrigger as Trigger,
+    CoordinatorThreadLink as Link, CoordinatorThreadLinkKind as LinkKind, CoordinatorThreadStatus as ThreadStatus,
+    CoordinatorThreadSummary as Thread,
 };
 use boss_work_db::{CoordinatorThreadRpc, WorkDb};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -81,7 +81,6 @@ impl Reconciler {
             else {
                 continue;
             };
-            let owner = owner_text(turn);
             let seen = memo::fingerprint(span, turn, snapshot, &observations);
             if self.turns.get(&turn.turn_uid) == Some(&seen) {
                 continue;
@@ -120,10 +119,9 @@ impl Reconciler {
                                 discussing: questions::owner_discussing(turn),
                                 activity_at,
                             },
-                            &owner,
                         )?
                     } else {
-                        legacy_mention(db, &entity, &turn.turn_uid, activity_at, &owner)?
+                        legacy_mention(db, &entity, &turn.turn_uid, activity_at)?
                     };
                     let Some(mention) = mention else {
                         continue;
@@ -173,7 +171,7 @@ impl Reconciler {
                 if self.topic_grouping {
                     conversation.extend(by_id(db.coordinator_turn_topic_threads(&turn.turn_uid)?));
                 }
-                for saved in filing::attach(db, &turn.turn_uid, &filed, conversation, activity_at, &owner)? {
+                for saved in filing::attach(db, &turn.turn_uid, &filed, conversation, activity_at)? {
                     attached.insert(saved.id.clone(), saved);
                 }
             } else if !filed.is_empty() {
@@ -209,7 +207,6 @@ impl Reconciler {
                             &format!("thr_work_{}", entity.link.target_id),
                             Trigger::WorkItem,
                             activity_at,
-                            &owner,
                         )]
                     };
                     for mut seed in seeds {
@@ -264,7 +261,7 @@ impl Reconciler {
                         .first()
                         .filter(|a| !a.name.trim().is_empty())
                         .map_or("Background work", |a| a.name.as_str());
-                    let (title, title_source) = topic::named(&owner, fallback);
+                    let (title, title_source) = topic::named(fallback);
                     let seed = Thread::builder()
                         .id(format!("thr_agent_{generation}_{}", span.turn_id))
                         .primary_product_id(product)
@@ -435,7 +432,6 @@ fn legacy_mention(
     entity: &selectors::Entity,
     turn_uid: &str,
     activity_at: i64,
-    owner: &str,
 ) -> Result<Option<filing::Mention>> {
     let candidates = db.coordinator_thread_candidates(&entity.link)?;
     let mut anchors = db.coordinator_latent_turns(&entity.link.target_id)?;
@@ -448,7 +444,6 @@ fn legacy_mention(
             &format!("thr_followup_{}", entity.link.target_id),
             Trigger::Followup,
             activity_at,
-            owner,
         )]
     } else {
         candidates
@@ -459,19 +454,6 @@ fn legacy_mention(
         reopen: true,
         promoted: false,
     }))
-}
-
-/// The owner's full text for this turn. Naming must not use the 400-character
-/// excerpt: it has already collapsed line breaks and may end mid-word.
-fn owner_text(turn: &ImportedHistoryTurn) -> String {
-    turn.items
-        .iter()
-        .filter_map(|item| match &item.item.kind {
-            ItemKind::Message(message) if message.role == Role::Operator => Some(message.text.as_str()),
-            _ => None,
-        })
-        .collect::<Vec<_>>()
-        .join("\n")
 }
 
 fn by_id(threads: Vec<Thread>) -> BTreeMap<String, Thread> {

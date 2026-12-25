@@ -6,8 +6,8 @@
 //!   deterministic attribution left unthreaded continues an open or recently
 //!   active thread, or follows up on earlier unthreaded turns that deserve a
 //!   thread of their own (a one-shot question, a batch of filed chores).
-//! * [`refine_title`] rewrites a generic seed label ("Explore", "Agent") into a
-//!   short noun phrase.
+//! * [`refine_title`] names a new thread (carrying its work-item or agent
+//!   fallback label) as a short noun phrase.
 //!
 //! The crate only builds prompts and validates replies. It has no database or
 //! engine dependency: the caller supplies plain excerpts, resolves the
@@ -138,8 +138,8 @@ pub async fn classify_followup(
     call_and_parse(call, attribution, &prompt, |text| parse_followup_reply(text, input)).await
 }
 
-/// Rewrite a generic seed title as a short noun phrase using the exchanges
-/// already tagged to the thread.
+/// Name a thread carrying a `seed` fallback title as a short noun phrase using
+/// the exchanges already tagged to the thread.
 pub async fn refine_title(
     call: &UtilityCall,
     attribution: &UtilityAttribution,

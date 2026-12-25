@@ -182,7 +182,7 @@ fn threads_already_open_for_one_main_work_item_are_combined() {
     // Different turns: only the work item shows these are one topic.
     promote(&db, &p, "Skipped deployment", &[&file[0], &ask[0]], &[&rollout]);
     let entity = selectors::entity(&db, &rollout.id).unwrap().unwrap();
-    let work = entity.seed(&format!("thr_work_{}", rollout.id), Trigger::WorkItem, 300, "");
+    let work = entity.seed(&format!("thr_work_{}", rollout.id), Trigger::WorkItem, 300);
     db.reconcile_coordinator_thread(&work, &[start[0].turn_uid.clone()], "engine_work_item", false)
         .unwrap();
     assert_eq!(open_threads(&db, &p).len(), 2);

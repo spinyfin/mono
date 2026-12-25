@@ -858,6 +858,9 @@ pub(super) async fn handle_set_feature_flag(ctx: Dispatch, req: FrontendRequest)
             if name == boss_feature_flags::COORDINATOR_THREADS_FLAG {
                 super::coordinator_threads::publish(&server_state, Vec::new(), Vec::new()).await;
             }
+            if name == boss_feature_flags::COORDINATOR_THREAD_HIDE_UNTIL_NAMED_FLAG {
+                super::coordinator_threads::publish_seed_threads(&server_state).await;
+            }
             send_response(&sink, &request_id, FrontendEvent::FeatureFlagSet { name, enabled });
             push_feature_flag_replicas(&server_state);
             if broadcast_coordinator_config {
@@ -1353,6 +1356,9 @@ pub(super) async fn handle_unset_feature_flag(ctx: Dispatch, req: FrontendReques
                 server_state.publish_driver_availability_if_changed().await;
             }
             push_app_consumed_flag(&server_state, &name).await;
+            if name == boss_feature_flags::COORDINATOR_THREAD_HIDE_UNTIL_NAMED_FLAG {
+                super::coordinator_threads::publish_seed_threads(&server_state).await;
+            }
             send_response(&sink, &request_id, FrontendEvent::FeatureFlagSet { name, enabled });
             push_feature_flag_replicas(&server_state);
             if broadcast_coordinator_config {

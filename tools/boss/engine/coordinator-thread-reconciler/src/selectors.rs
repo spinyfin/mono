@@ -11,8 +11,8 @@ pub(super) struct Entity {
 }
 
 impl Entity {
-    pub fn seed(&self, id: &str, trigger: Trigger, now: i64, owner: &str) -> Thread {
-        let (title, title_source) = super::topic::named(owner, &self.name);
+    pub fn seed(&self, id: &str, trigger: Trigger, now: i64) -> Thread {
+        let (title, title_source) = super::topic::named(&self.name);
         Thread::builder()
             .id(id)
             .primary_product_id(&self.product)
