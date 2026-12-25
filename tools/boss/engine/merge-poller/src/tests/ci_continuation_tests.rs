@@ -122,17 +122,28 @@ async fn a_held_delivering_revision_does_not_block_a_follow_up_ci_fix() {
     );
 
     // Deliver the second CI-fix revision (`head-3`) while `rev_id` is still held `active`.
-    let rev2_exec = db
-        .create_execution(
-            boss_protocol::CreateExecutionInput::builder()
-                .work_item_id(new_rev_id.to_owned())
-                .kind(boss_protocol::ExecutionKind::RevisionImplementation)
-                .status(boss_protocol::ExecutionStatus::Running)
-                .build(),
+    let rev2_exec_id: String = db
+        .connect()
+        .unwrap()
+        .query_row(
+            "SELECT id FROM work_executions WHERE work_item_id = ?1 ORDER BY rowid DESC LIMIT 1",
+            [new_rev_id],
+            |r| r.get(0),
+        )
+        .unwrap();
+    db.connect()
+        .unwrap()
+        .execute("UPDATE tasks SET status = 'active' WHERE id = ?1", [new_rev_id])
+        .unwrap();
+    db.connect()
+        .unwrap()
+        .execute(
+            "UPDATE work_executions SET status = 'running' WHERE id = ?1",
+            [rev2_exec_id.as_str()],
         )
         .unwrap();
     db.record_worker_pr_completion_with_extras(
-        &rev2_exec.id,
+        &rev2_exec_id,
         PR,
         boss_work_db::WorkerPrCompletionTarget::PendingReview,
         boss_work_db::WorkerPrCompletionExtras::builder()
