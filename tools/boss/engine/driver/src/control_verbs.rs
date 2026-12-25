@@ -218,7 +218,8 @@ pub enum StopDelivery {
 /// owns the socket/journal/usage locations and the caller-supplied
 /// [`AcpSessionConfig`] assertions (agent version, model option, session
 /// title); the engine owns the connection and the worker's prompt lifecycle.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, bon::Builder)]
+#[builder(on(String, into))]
 pub struct AcpWorkerLaunch {
     /// `boss-agent-host` Unix socket for this worker.
     pub socket_path: PathBuf,
@@ -233,6 +234,10 @@ pub struct AcpWorkerLaunch {
     /// on runtimes such as opencode whose ACP `session/prompt` result reports
     /// `stopReason: "end_turn"` even after a Bedrock `max_tokens` stop.
     pub usage_jsonl_path: Option<PathBuf>,
+    /// Sidecar filename written beside `usage.jsonl` when the driver profile
+    /// feeds the Bedrock throttle monitor. `None` excludes the run from
+    /// throttle monitoring even when `usage_jsonl_path` is present.
+    pub throttle_sidecar_file: Option<&'static str>,
     /// `boss-agent-host` pid when the driver knows it. The engine otherwise
     /// fills this from the tmux pane pid it just spawned (or the durable
     /// pane pid during restart readoption).
@@ -244,10 +249,12 @@ pub struct AcpWorkerLaunch {
 pub const THROTTLE_EVENTS_FILE: &str = "throttle-events.jsonl";
 
 impl AcpWorkerLaunch {
-    /// Location of the run's [`THROTTLE_EVENTS_FILE`] sidecar, beside
-    /// `usage.jsonl`. `None` for runtimes that record no usage sidecar.
+    /// Location of the run's throttle telemetry sidecar, beside `usage.jsonl`,
+    /// when the driver profile declares one. `None` for runtimes without a
+    /// usage sidecar or without a declared throttle sidecar.
     pub fn throttle_events_path(&self) -> Option<PathBuf> {
-        Some(self.usage_jsonl_path.as_deref()?.parent()?.join(THROTTLE_EVENTS_FILE))
+        let file = self.throttle_sidecar_file?;
+        Some(self.usage_jsonl_path.as_deref()?.parent()?.join(file))
     }
 
     /// Build the socket endpoint for `peer_pid`, preferring the pid recorded

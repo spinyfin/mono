@@ -1,0 +1,115 @@
+//! Static provider profiles for the opencode ACP driver.
+//!
+//! Bedrock is currently the only profile. Keeping provider-specific metadata
+//! here lets future opencode providers reuse the driver, provisioning, config
+//! rendering, and launch-scope checks without changing Bedrock.
+
+use std::path::Path;
+
+use crate::{DriverDescriptor, HARNESS_OPENCODE, ModelMenu, ProviderLimitSignal, WorkerErrorClass};
+
+use super::config;
+
+/// Model metadata rendered into `opencode.json` and exposed through the driver
+/// model menu.
+pub struct OpencodeModelSpec {
+    pub id: &'static str,
+    pub option: &'static str,
+    pub display_name: &'static str,
+    pub context_limit: u64,
+    pub output_limit: u64,
+}
+
+/// Static configuration describing one opencode-hosted provider.
+#[derive(bon::Builder)]
+#[builder(on(String, into))]
+pub struct OpencodeProviderProfile {
+    pub slug: &'static str,
+    pub label: &'static str,
+    pub display_name: &'static str,
+    pub transcript_namespace: &'static str,
+    pub opencode_provider_id: &'static str,
+    pub sdk_package: Option<&'static str>,
+    pub model: OpencodeModelSpec,
+    pub plugin_filename: &'static str,
+    pub plugin_bytes: &'static [u8],
+    pub shared_plugin_filename: &'static str,
+    pub shared_plugin_bytes: &'static [u8],
+    pub credential_filename: &'static str,
+    pub credential_env_var: &'static str,
+    pub endpoint_env_var: &'static str,
+    pub default_api_base_url: Option<&'static str>,
+    pub aws_region: Option<&'static str>,
+    pub env_unset_prefixes: &'static [&'static str],
+    /// Sidecar filename recorded beside `usage.jsonl` when this profile feeds
+    /// the Bedrock throttle monitor. `None` excludes runs from monitoring.
+    pub throttle_sidecar_file: Option<&'static str>,
+    pub error_classifier: fn(&str) -> WorkerErrorClass,
+    pub provider_limit_extractor: fn(&str, i64) -> Option<ProviderLimitSignal>,
+    pub read_credential: fn() -> Option<String>,
+    pub read_credential_from: fn(&Path) -> Option<String>,
+    pub default_endpoint_override: fn() -> Option<String>,
+    pub descriptor: &'static DriverDescriptor,
+}
+
+static BEDROCK_DESCRIPTOR: DriverDescriptor = DriverDescriptor {
+    name: boss_protocol::DRIVER_SLUG_BEDROCK,
+    harness: HARNESS_OPENCODE,
+    label: boss_protocol::DRIVER_LABEL_BEDROCK,
+    binary: "opencode",
+    config_dir: ".opencode",
+    agent_rules_filename: "AGENTS.md",
+    initial_prompt_filename: "initial-prompt.txt",
+    model_menu: ModelMenu {
+        work_type_policy: None,
+        resolve_model_effort: None,
+        engine_default: config::MODEL,
+        effort_value_for_level: |_| None,
+        default_model_for_level: |_| config::MODEL,
+        model_for_reasoning: |_| config::MODEL,
+        review_model_for_tier: |_| config::MODEL,
+        design_investigation_model: None,
+        investigation_routing: None,
+        prompt_addendum_for_level: |level| match level {
+            boss_protocol::EffortLevel::Large | boss_protocol::EffortLevel::Max => {
+                Some(crate::LARGE_EFFORT_PROMPT_ADDENDUM)
+            }
+            _ => None,
+        },
+        model_requires_auto_permissions: |_| false,
+        model_belongs_to_driver: |model| model == config::MODEL || model == config::MODEL_OPTION,
+    },
+};
+
+pub static BEDROCK_PROFILE: OpencodeProviderProfile = OpencodeProviderProfile {
+    slug: boss_protocol::DRIVER_SLUG_BEDROCK,
+    label: boss_protocol::DRIVER_LABEL_BEDROCK,
+    display_name: "opencode Bedrock",
+    transcript_namespace: "bedrock",
+    opencode_provider_id: "amazon-bedrock",
+    sdk_package: None,
+    model: OpencodeModelSpec {
+        id: config::MODEL,
+        option: config::MODEL_OPTION,
+        display_name: "Amazon Ergo 1.0 (Global)",
+        context_limit: 1_048_568,
+        output_limit: 128_000,
+    },
+    plugin_filename: "boss-bedrock-plugin.mjs",
+    plugin_bytes: include_bytes!("../../../../opencode-acp/boss-bedrock-plugin.mjs"),
+    shared_plugin_filename: "boss-opencode-shared.mjs",
+    shared_plugin_bytes: include_bytes!("../../../../opencode-acp/boss-opencode-shared.mjs"),
+    credential_filename: "bedrock-token",
+    credential_env_var: crate::bedrock_credentials::AWS_BEARER_TOKEN_BEDROCK_ENV,
+    endpoint_env_var: config::BOSS_BEDROCK_ENDPOINT_ENV,
+    default_api_base_url: Some("https://bedrock-runtime.us-east-2.amazonaws.com"),
+    aws_region: Some(crate::bedrock_credentials::BEDROCK_AWS_REGION),
+    env_unset_prefixes: &["AWS_", "OPENCODE_"],
+    throttle_sidecar_file: Some(crate::THROTTLE_EVENTS_FILE),
+    error_classifier: super::classify_provider_error,
+    provider_limit_extractor: super::extract_bedrock_provider_limit,
+    read_credential: crate::read_bedrock_bearer_token,
+    read_credential_from: crate::read_bedrock_bearer_token_from,
+    default_endpoint_override: config::default_endpoint_override,
+    descriptor: &BEDROCK_DESCRIPTOR,
+};

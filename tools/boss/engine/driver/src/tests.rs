@@ -1376,6 +1376,7 @@ fn acp_worker_launch_endpoint_prefers_recorded_peer_pid() {
         session_config: config.clone(),
         journal_path: Some(PathBuf::from("/tmp/acp-journal.jsonl")),
         usage_jsonl_path: Some(PathBuf::from("/tmp/usage.jsonl")),
+        throttle_sidecar_file: Some(crate::THROTTLE_EVENTS_FILE),
         peer_pid: Some(4242),
     };
     assert_eq!(with_pid.endpoint(9999).peer_pid, 4242);
@@ -1385,6 +1386,7 @@ fn acp_worker_launch_endpoint_prefers_recorded_peer_pid() {
         session_config: config,
         journal_path: None,
         usage_jsonl_path: None,
+        throttle_sidecar_file: None,
         peer_pid: None,
     };
     assert_eq!(without_pid.endpoint(9999).peer_pid, 9999);

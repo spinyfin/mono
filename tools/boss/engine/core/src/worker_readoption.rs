@@ -389,6 +389,7 @@ mod tests {
                 .build(),
             journal_path: Some(std::path::PathBuf::from("/tmp/acp-journal.jsonl")),
             usage_jsonl_path: Some(std::path::PathBuf::from("/tmp/usage.jsonl")),
+            throttle_sidecar_file: None,
             peer_pid: None,
         };
         let plan = acp_worker_takeover(&launch, 7777);

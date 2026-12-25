@@ -384,6 +384,13 @@ fn private_provisioning_guards_and_teardown_preserve_the_durable_journal() {
             & 0o777,
         0o600
     );
+    for plugin in ["boss-opencode-shared.mjs", "boss-bedrock-plugin.mjs"] {
+        assert_eq!(
+            std::fs::metadata(home.join(plugin)).unwrap().permissions().mode() & 0o777,
+            0o600,
+            "{plugin} must be provisioned privately"
+        );
+    }
     assert_eq!(
         std::fs::metadata(config_path.parent().unwrap())
             .unwrap()
@@ -523,6 +530,18 @@ fn loopback_bedrock_endpoint_is_written_and_remote_urls_are_ignored() {
         rendered["provider"]["amazon-bedrock"]["options"]
             .get("endpoint")
             .is_none()
+    );
+}
+
+#[test]
+fn launch_scope_allows_only_local_standard_coding_workers() {
+    assert!(launch_scope::check_launch_scope("opencode Bedrock", WorkerKind::Standard, false).is_ok());
+    let remote = launch_scope::check_launch_scope("opencode Bedrock", WorkerKind::Standard, true).unwrap_err();
+    assert_eq!(remote.to_string(), "opencode Bedrock requires a local worker host");
+    let non_standard = launch_scope::check_launch_scope("opencode Bedrock", WorkerKind::Reviewer, false).unwrap_err();
+    assert_eq!(
+        non_standard.to_string(),
+        "opencode Bedrock supports standard coding workers only"
     );
 }
 

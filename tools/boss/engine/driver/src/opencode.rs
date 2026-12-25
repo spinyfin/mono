@@ -18,12 +18,16 @@ mod guard_replay_tests;
 pub mod home;
 #[cfg(test)]
 mod ingress_tests;
+pub mod launch_scope;
+pub mod profile;
 mod progress;
 #[cfg(test)]
 mod tests;
 mod transcript;
 
 pub use home::{OpencodeProvisionOptions, OpencodeRuntimeState};
+pub use launch_scope::check_launch_scope;
+pub use profile::{BEDROCK_PROFILE, OpencodeModelSpec, OpencodeProviderProfile};
 
 static DURABLE_PROGRESS_ROOT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
 
@@ -32,39 +36,17 @@ pub fn set_durable_progress_root_enabled(enabled: bool) {
     DURABLE_PROGRESS_ROOT.store(enabled, std::sync::atomic::Ordering::Release);
 }
 
-static DESCRIPTOR: DriverDescriptor = DriverDescriptor {
-    name: boss_protocol::DRIVER_SLUG_BEDROCK,
-    harness: HARNESS_OPENCODE,
-    label: boss_protocol::DRIVER_LABEL_BEDROCK,
-    binary: "opencode",
-    config_dir: ".opencode",
-    agent_rules_filename: "AGENTS.md",
-    initial_prompt_filename: "initial-prompt.txt",
-    model_menu: ModelMenu {
-        work_type_policy: None,
-        resolve_model_effort: None,
-        engine_default: config::MODEL,
-        effort_value_for_level: |_| None,
-        default_model_for_level: |_| config::MODEL,
-        model_for_reasoning: |_| config::MODEL,
-        review_model_for_tier: |_| config::MODEL,
-        design_investigation_model: None,
-        investigation_routing: None,
-        prompt_addendum_for_level: |level| match level {
-            boss_protocol::EffortLevel::Large | boss_protocol::EffortLevel::Max => {
-                Some(crate::LARGE_EFFORT_PROMPT_ADDENDUM)
-            }
-            _ => None,
-        },
-        model_requires_auto_permissions: |_| false,
-        model_belongs_to_driver: |model| model == config::MODEL || model == config::MODEL_OPTION,
-    },
-};
-
-#[derive(Default, Clone)]
+#[derive(Clone)]
 pub struct OpencodeBedrockDriver {
+    profile: &'static OpencodeProviderProfile,
     options: Option<OpencodeProvisionOptions>,
     durable_progress_root: Option<bool>,
+}
+
+impl Default for OpencodeBedrockDriver {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 pub(crate) fn resolve_runtime() -> Option<PathBuf> {
@@ -90,6 +72,7 @@ fn binaries() -> anyhow::Result<(PathBuf, PathBuf)> {
 impl OpencodeBedrockDriver {
     pub const fn new() -> Self {
         Self {
+            profile: &BEDROCK_PROFILE,
             options: None,
             durable_progress_root: None,
         }
@@ -99,9 +82,15 @@ impl OpencodeBedrockDriver {
     /// ambient process environment variables.
     pub fn with_provision_options(options: OpencodeProvisionOptions) -> Self {
         Self {
+            profile: &BEDROCK_PROFILE,
             options: Some(options),
             durable_progress_root: None,
         }
+    }
+
+    /// Provider profile driving this opencode worker instance.
+    pub const fn profile(&self) -> &'static OpencodeProviderProfile {
+        self.profile
     }
 
     fn progress_directory(&self, run: &str) -> anyhow::Result<PathBuf> {
@@ -118,7 +107,7 @@ impl OpencodeBedrockDriver {
             Some(options) => options.transcripts_root.clone(),
             None => crate::transcript_store::transcript_store_root()?,
         };
-        crate::transcript_store::durable_sessions_dir(&store, "bedrock", run)
+        crate::transcript_store::durable_sessions_dir(&store, self.profile.transcript_namespace, run)
     }
 
     fn home_for_run(&self, run_id: &str) -> anyhow::Result<PathBuf> {
@@ -134,12 +123,14 @@ impl OpencodeBedrockDriver {
 
     fn spawn(&self, request: SpawnRequest<'_>) -> anyhow::Result<SpawnPlan> {
         ensure!(
-            DESCRIPTOR.model_menu.accepts_model(request.model),
-            "unsupported Bedrock model"
+            self.profile.descriptor.model_menu.accepts_model(request.model),
+            "unsupported {} model",
+            self.profile.label
         );
         ensure!(
             request.effort.is_none(),
-            "opencode Bedrock does not expose a qualified effort knob"
+            "{} does not expose a qualified effort knob",
+            self.profile.display_name
         );
         let run = request.run_id.context("opencode requires a run id")?;
         let home = self.home_for_run(run)?;
@@ -148,16 +139,19 @@ impl OpencodeBedrockDriver {
             "opencode guards have not been provisioned"
         );
         ensure!(
-            home.join("bedrock-token").is_file(),
+            home.join(self.profile.credential_filename).is_file(),
             "opencode token has not been provisioned"
         );
         let (runtime, host) = binaries()?;
         let env = match &self.options {
             Some(opts) => {
                 let host_tools = crate::scoped_home::HostToolPaths::from_isolated_home(&opts.host_home);
-                config::environment_with(&home, &host_tools)
+                config::environment_with_for(self.profile, &home, &host_tools)
             }
-            None => config::environment(&home)?,
+            None => {
+                let host_tools = crate::scoped_home::HostToolPaths::resolve()?;
+                config::environment_with_for(self.profile, &home, &host_tools)
+            }
         };
         let quote = |p: &Path| boss_ssh_transport::shell_quote(&p.display().to_string());
         Ok(SpawnPlan {
@@ -176,13 +170,13 @@ impl OpencodeBedrockDriver {
 #[async_trait]
 impl AgentDriver for OpencodeBedrockDriver {
     fn descriptor(&self) -> &DriverDescriptor {
-        &DESCRIPTOR
+        self.profile.descriptor
     }
     fn natively_owns_model(&self, _: &str) -> bool {
         false
     }
     fn model_api_base_url(&self, _: &dyn Fn(&str) -> Option<String>) -> Option<String> {
-        Some("https://bedrock-runtime.us-east-2.amazonaws.com".to_owned())
+        self.profile.default_api_base_url.map(str::to_owned)
     }
     fn capabilities(&self) -> CapabilitySet {
         CapabilitySet::new([
@@ -227,8 +221,8 @@ impl AgentDriver for OpencodeBedrockDriver {
         run_id: &str,
     ) -> anyhow::Result<Option<DriverRuntimeState>> {
         let state = match &self.options {
-            Some(opts) => home::provision_with(workspace, run_id, opts)?,
-            None => home::provision(workspace, run_id)?,
+            Some(opts) => home::provision_with_for(self.profile, workspace, run_id, opts)?,
+            None => home::provision_for(self.profile, workspace, run_id)?,
         };
         Ok(Some(state.to_driver_runtime_state()))
     }
@@ -239,7 +233,8 @@ impl AgentDriver for OpencodeBedrockDriver {
         state: Option<&DriverRuntimeState>,
     ) -> anyhow::Result<()> {
         if let Some(state) = state {
-            home::teardown_with(
+            home::teardown_with_for(
+                self.profile,
                 &OpencodeRuntimeState::from_driver_runtime_state(state)?,
                 self.options.as_ref(),
             )?;
@@ -248,7 +243,7 @@ impl AgentDriver for OpencodeBedrockDriver {
     }
     async fn write_permission_config(&self, input: &PermissionInput, _: &Path) -> anyhow::Result<PermissionArtifacts> {
         let home = self.home_for_run(&input.run_id)?;
-        config::permissions_in(&home, input)
+        config::permissions_in_for(self.profile, &home, input)
     }
     fn agent_rules_destination(&self, workspace: &Path, run: &str) -> PathBuf {
         self.home_for_run(run)
@@ -320,10 +315,14 @@ impl AgentDriver for OpencodeBedrockDriver {
             Some(opts) => crate::transcript_store::durable_transcript_containment_root_in(
                 &link,
                 &opts.transcripts_root,
-                "bedrock",
+                self.profile.transcript_namespace,
                 run,
             ),
-            None => crate::transcript_store::durable_transcript_containment_root(&link, "bedrock", run),
+            None => crate::transcript_store::durable_transcript_containment_root(
+                &link,
+                self.profile.transcript_namespace,
+                run,
+            ),
         }
     }
     fn normalize_transcript_entry(&self, raw: Value) -> Value {
@@ -333,10 +332,10 @@ impl AgentDriver for OpencodeBedrockDriver {
         boss_engine_transient_error::extract_flagged_worker_error(lines)
     }
     fn classify_error(&self, text: &str) -> WorkerErrorClass {
-        classify_provider_error(text)
+        (self.profile.error_classifier)(text)
     }
     fn extract_provider_limit(&self, text: &str, now_epoch_s: i64) -> Option<ProviderLimitSignal> {
-        extract_bedrock_provider_limit(text, now_epoch_s)
+        (self.profile.provider_limit_extractor)(text, now_epoch_s)
     }
     fn structured_output_fallback(
         &self,
@@ -349,8 +348,14 @@ impl AgentDriver for OpencodeBedrockDriver {
         let directory = self.progress_directory(run).ok();
         Some(PaneConversation::ConversationFeed {
             journal: directory.as_ref().map(|directory| directory.join("acp-journal.jsonl")),
-            throttle_events: directory.map(|directory| directory.join(crate::THROTTLE_EVENTS_FILE)),
-            launch_credential: self.home_for_run(run).ok().map(|home| home.join("bedrock-token")),
+            throttle_events: self
+                .profile
+                .throttle_sidecar_file
+                .and_then(|file| directory.map(|directory| directory.join(file))),
+            launch_credential: self
+                .home_for_run(run)
+                .ok()
+                .map(|home| home.join(self.profile.credential_filename)),
         })
     }
 
@@ -393,12 +398,13 @@ impl AgentDriver for OpencodeBedrockDriver {
             socket_path: state.socket_path,
             journal_path: Some(state.journal_path),
             usage_jsonl_path: Some(usage_jsonl_path),
+            throttle_sidecar_file: self.profile.throttle_sidecar_file,
             peer_pid: None,
             session_config: boss_engine_acp_worker::AcpSessionConfig::builder()
                 .cwd(workspace.to_owned())
                 .session_title(format!("boss-{run}"))
                 .expected_agent_version(config::VERSION)
-                .expected_model_option(config::MODEL_OPTION)
+                .expected_model_option(self.profile.model.option)
                 .build(),
         })
     }

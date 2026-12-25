@@ -34,7 +34,7 @@ for bundled in claude-agent-acp codex-agent-acp codex-cli codex-code-mode-host o
     exit 1
   fi
 done
-for resource in opencode/boss-bedrock-plugin.mjs licenses/opencode/LICENSE; do
+for resource in opencode/boss-bedrock-plugin.mjs opencode/boss-opencode-shared.mjs licenses/opencode/LICENSE; do
   if [[ ! -s "${bin_dir}/../${resource}" ]]; then
     echo "expected bundled opencode resource: ${resource}" >&2
     exit 1
