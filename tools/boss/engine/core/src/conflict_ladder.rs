@@ -943,8 +943,8 @@ pub(crate) async fn run_rung1_in_lease_with(
                     FlaggedPush {
                         deletions: &deletions,
                         head: pushed_head.as_deref(),
+                        carry_policy: workspace.carry_policy,
                     },
-                    workspace.carry_policy,
                 )
                 .await;
                 return LadderOutcome::HaltedForSignoff { had_conflicts: false };
@@ -964,10 +964,12 @@ pub(crate) async fn run_rung1_in_lease_with(
                 publisher,
                 candidate,
                 attempt,
-                RUNG_ENGINE_DIRECT_REBASE,
-                &[],
-                pushed_head.as_deref(),
-                workspace.carry_policy,
+                RungRetirement {
+                    rung: RUNG_ENGINE_DIRECT_REBASE,
+                    conflicted_files: &[],
+                    pushed_head: pushed_head.as_deref(),
+                    carry_policy: workspace.carry_policy,
+                },
             )
             .await;
             tracing::info!(
@@ -1467,8 +1469,8 @@ pub(crate) async fn attempt_rung0_with(
             FlaggedPush {
                 deletions: &deletions,
                 head: pushed_head.as_deref(),
+                carry_policy: workspace.carry_policy,
             },
-            workspace.carry_policy,
         )
         .await;
         return LadderOutcome::HaltedForSignoff { had_conflicts: true };
@@ -1487,10 +1489,12 @@ pub(crate) async fn attempt_rung0_with(
         publisher,
         candidate,
         attempt,
-        RUNG_DETERMINISTIC_RESOLVER,
-        residual_paths,
-        pushed_head.as_deref(),
-        workspace.carry_policy,
+        RungRetirement {
+            rung: RUNG_DETERMINISTIC_RESOLVER,
+            conflicted_files: residual_paths,
+            pushed_head: pushed_head.as_deref(),
+            carry_policy: workspace.carry_policy,
+        },
     )
     .await;
     tracing::info!(
@@ -1547,6 +1551,14 @@ async fn pushed_head_after(
     None
 }
 
+/// Everything a mechanical rung produced before retiring its attempt.
+struct RungRetirement<'a> {
+    rung: i64,
+    conflicted_files: &'a [String],
+    pushed_head: Option<&'a str>,
+    carry_policy: DraftCarryForwardPolicy,
+}
+
 /// Retire a `conflict_resolutions` attempt a mechanical rung (0 or 1)
 /// resolved: clear the upfront `blocked: merge_conflict` flip back to
 /// `in_review`, mark the attempt `succeeded` stamped `resolved_by_rung =
@@ -1559,11 +1571,14 @@ async fn retire_attempt_at_rung(
     publisher: &dyn ExecutionPublisher,
     candidate: &PendingMergeCheck,
     attempt: &ConflictResolution,
-    rung: i64,
-    conflicted_files: &[String],
-    pushed_head: Option<&str>,
-    carry_policy: DraftCarryForwardPolicy,
+    retirement: RungRetirement<'_>,
 ) {
+    let RungRetirement {
+        rung,
+        conflicted_files,
+        pushed_head,
+        carry_policy,
+    } = retirement;
     let is_ci_merge_rebase = attempt.event_source == crate::work::CONFLICT_EVENT_SOURCE_CI_MERGE_REBASE;
     let is_clean_ci_merge_rebase = is_ci_merge_rebase && conflicted_files.is_empty();
     if is_ci_merge_rebase && !conflicted_files.is_empty() {
@@ -1819,6 +1834,8 @@ struct FlaggedPush<'a> {
     deletions: &'a [String],
     /// The head it pushed, when GitHub reported it.
     head: Option<&'a str>,
+    /// The carry-forward policy to record with the halted outcome.
+    carry_policy: DraftCarryForwardPolicy,
 }
 
 /// Halt a `conflict_resolutions` attempt a mechanical rung (0 or 1) pushed
@@ -1842,11 +1859,11 @@ async fn halt_attempt_for_deletion_signoff(
     rung: i64,
     conflicted_files: &[String],
     flagged: FlaggedPush<'_>,
-    carry_policy: DraftCarryForwardPolicy,
 ) {
     let FlaggedPush {
         deletions,
         head: pushed_head,
+        carry_policy,
     } = flagged;
     // A clean CI-merge rebase (no conflicted files) is not a conflict-routing
     // decision; only log the verdict when a conflict was actually resolved.
@@ -1871,8 +1888,10 @@ async fn halt_attempt_for_deletion_signoff(
         deletions,
         had_conflicts,
         pushed_head,
-        carry_policy.enabled,
-        carry_policy.declarations_required,
+        boss_work_db::DraftCarryForwardSettings {
+            enabled: carry_policy.enabled,
+            declarations_required: carry_policy.declarations_required,
+        },
     ) {
         tracing::error!(attempt_id = %attempt.id, ?err, "could not persist atomic deletion-signoff halt");
         return;

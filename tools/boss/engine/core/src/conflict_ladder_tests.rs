@@ -1678,10 +1678,12 @@ async fn retire_with_already_terminal_attempt_still_clears_signal_and_broadcasts
         pub_.as_ref(),
         &candidate,
         &attempt,
-        1,
-        &[],
-        None,
-        Default::default(),
+        RungRetirement {
+            rung: 1,
+            conflicted_files: &[],
+            pushed_head: None,
+            carry_policy: Default::default(),
+        },
     )
     .await;
 
@@ -1757,10 +1759,12 @@ async fn mechanical_retire_clears_a_label_left_by_an_earlier_stop() {
         pub_.as_ref(),
         &candidate,
         &attempt,
-        1,
-        &[],
-        None,
-        Default::default(),
+        RungRetirement {
+            rung: 1,
+            conflicted_files: &[],
+            pushed_head: None,
+            carry_policy: Default::default(),
+        },
     )
     .await;
 
@@ -2511,8 +2515,10 @@ async fn deletion_signoff_approval_carries_draft_delivery_to_the_halted_push() {
         &["gone.rs".to_owned()],
         false,
         Some(&pushed_head),
-        true,
-        true,
+        boss_work_db::DraftCarryForwardSettings {
+            enabled: true,
+            declarations_required: true,
+        },
     )
     .unwrap();
     assert_eq!(
@@ -2559,8 +2565,10 @@ async fn deletion_signoff_approval_honours_the_recorded_carry_forward_kill_switc
         &["gone.rs".to_owned()],
         false,
         Some("bbb"),
-        false,
-        true,
+        boss_work_db::DraftCarryForwardSettings {
+            enabled: false,
+            declarations_required: true,
+        },
     )
     .unwrap();
 

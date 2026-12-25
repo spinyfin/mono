@@ -191,6 +191,8 @@ fn blocker(
     })
 }
 
+type HaltedSignoffAttempt = (String, String, String, Option<i64>, Option<i64>);
+
 #[work_db_boundary::instrument]
 impl WorkDb {
     pub fn draft_publication(&self, pr_url: &str) -> Result<Option<DraftPublication>> {
@@ -336,7 +338,7 @@ impl WorkDb {
     /// Returns whether delivery moved.
     pub fn advance_draft_pr_delivery_after_deletion_signoff(&self, work_item_id: &str) -> Result<bool> {
         let conn = self.connect()?;
-        let attempt: Option<(String, String, String, Option<i64>, Option<i64>)> = conn
+        let attempt: Option<HaltedSignoffAttempt> = conn
             .query_row(
                 "SELECT cr.pr_url, cr.head_sha_before, cr.head_sha_after,
                         json_extract(outcome.value, '$.carry_forward_enabled'),

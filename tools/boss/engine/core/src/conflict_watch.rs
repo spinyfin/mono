@@ -397,6 +397,11 @@ pub fn ci_merge_rebase_busy_reason(work_db: &WorkDb, work_item_id: &str, pr_url:
 /// Reuses the exact conflict-watch rebase path and hands off to the existing
 /// conflict ladder if the rebase itself hits residual conflicts. An explicit
 /// Merge click always requests resolution now rather than deferring.
+pub struct CiMergeRebaseRequest<'a> {
+    pub blocked_reason: &'a str,
+    pub carry_policy: conflict_ladder::DraftCarryForwardPolicy,
+}
+
 pub async fn rebase_for_ci_failure_merge(
     work_db: &WorkDb,
     publisher: &dyn ExecutionPublisher,
@@ -404,9 +409,12 @@ pub async fn rebase_for_ci_failure_merge(
     pr_checker: &dyn PrStateChecker,
     candidate: &PendingMergeCheck,
     probe: &PrLifecycleProbe,
-    blocked_reason: &str,
-    carry_policy: conflict_ladder::DraftCarryForwardPolicy,
+    request: CiMergeRebaseRequest<'_>,
 ) -> CiMergeRebaseOutcome {
+    let CiMergeRebaseRequest {
+        blocked_reason,
+        carry_policy,
+    } = request;
     rebase_for_merge(
         work_db,
         publisher,
