@@ -164,7 +164,10 @@ async fn a_head_pushed_by_an_undelivered_run_is_not_released() {
     f.db.connect()
         .unwrap()
         .execute(
-            "UPDATE work_executions SET created_at = CAST(created_at AS INTEGER) + 100 WHERE id = ?1",
+            "UPDATE work_executions
+                SET created_at = CAST(created_at AS INTEGER) + 100,
+                    pr_head_after = 'b'
+              WHERE id = ?1",
             [&later],
         )
         .unwrap();
@@ -302,7 +305,10 @@ async fn an_owned_draft_delivered_ahead_of_ci_is_published_only_once_its_head_pa
     f.db.connect()
         .unwrap()
         .execute(
-            "UPDATE work_executions SET created_at = CAST(created_at AS INTEGER) + 100 WHERE id = ?1",
+            "UPDATE work_executions
+                SET created_at = CAST(created_at AS INTEGER) + 100,
+                    pr_head_after = 'b'
+              WHERE id = ?1",
             [&later],
         )
         .unwrap();
@@ -358,7 +364,10 @@ async fn a_passing_undelivered_head_reports_the_undelivered_reason_on_stall() {
     f.db.connect()
         .unwrap()
         .execute(
-            "UPDATE work_executions SET created_at = CAST(created_at AS INTEGER) + 100 WHERE id = ?1",
+            "UPDATE work_executions
+                SET created_at = CAST(created_at AS INTEGER) + 100,
+                    pr_head_after = 'b'
+              WHERE id = ?1",
             [&later],
         )
         .unwrap();
@@ -388,7 +397,8 @@ async fn a_writer_created_in_the_same_second_blocks_releasing_a_newer_head() {
         .unwrap()
         .execute(
             "UPDATE work_executions
-                SET created_at = (SELECT created_at FROM work_executions WHERE id = ?2)
+                SET created_at = (SELECT created_at FROM work_executions WHERE id = ?2),
+                    pr_head_after = 'b'
               WHERE id = ?1",
             rusqlite::params![&later, &accepted_id],
         )
@@ -398,6 +408,31 @@ async fn a_writer_created_in_the_same_second_blocks_releasing_a_newer_head() {
     assert_eq!(
         (f.status(), f.hold()),
         (TaskStatus::Active, Some(CiContinuationState::Waiting))
+    );
+}
+
+#[tokio::test]
+async fn a_later_failed_run_that_never_pushed_does_not_block_releasing_a_newer_head() {
+    let f = Fixture::delivered_ahead_of_ci(WorkerPrCompletionTarget::InReview);
+    for status in [
+        ExecutionStatus::Failed,
+        ExecutionStatus::Cancelled,
+        ExecutionStatus::Abandoned,
+    ] {
+        let later = f.execution(ExecutionKind::CiRemediation, status);
+        f.db.connect()
+            .unwrap()
+            .execute(
+                "UPDATE work_executions SET created_at = CAST(created_at AS INTEGER) + 100 WHERE id = ?1",
+                [&later],
+            )
+            .unwrap();
+    }
+
+    f.observe(Some(green("b")), now_epoch_secs()).await;
+    assert_eq!(
+        (f.status(), f.hold()),
+        (TaskStatus::InReview, Some(CiContinuationState::Released))
     );
 }
 

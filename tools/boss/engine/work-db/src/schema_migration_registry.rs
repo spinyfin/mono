@@ -409,6 +409,11 @@ pub(super) fn all() -> Vec<Migration> {
             apply: candidate_tasks::migrate,
         },
         Migration {
+            id: crate::ci_continuation::NO_REPAIR_REASON_MIGRATION_ID.into(),
+            legacy_version: None,
+            apply: crate::ci_continuation::migrate_no_repair_reason,
+        },
+        Migration {
             id: ci_coordinator_judgement::MIGRATION_ID.into(),
             legacy_version: None,
             apply: ci_coordinator_judgement::migrate,

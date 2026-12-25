@@ -14,6 +14,11 @@ extension WorkCardLiveStatus {
             if task.hasInProgressCiFixRevision { return "CI failed, fix in progress" }
             if ["failed", "abandoned"].contains(ciRepairStatus ?? "") { return "CI failed, automatic repair stopped" }
             return "CI failed, fix starting"
+        case "failed_needs_attention":
+            if task.ciFailureClassifications.first?.isAutoRetry == true { return "CI failed, retrying the build" }
+            if task.hasInProgressCiFixRevision { return "CI failed, fix in progress" }
+            if ["failed", "abandoned"].contains(ciRepairStatus ?? "") { return "CI failed, automatic repair stopped" }
+            return "CI failed, needs attention"
         default:
             return nil
         }

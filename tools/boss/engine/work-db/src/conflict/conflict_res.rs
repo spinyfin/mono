@@ -1940,10 +1940,12 @@ pub(crate) fn open_revisions_of_ended_attempts(
             AND t.created_via LIKE ?2 || '%'
             AND (t.status IN ('todo', 'active', 'blocked')
                  OR (t.status = 'in_review' AND {reconciliation_enabled} AND {undelivered}))
+            AND NOT {delivered_ci_revision}
             AND t.deleted_at IS NULL
           ORDER BY t.id",
         undelivered = undelivered_conflict_revision_sql("t.id"),
         reconciliation_enabled = crate::merge_intent::END_RECONCILIATION_ENABLED_SQL,
+        delivered_ci_revision = crate::ci_continuation::delivered_revision_sql("t.id"),
     ))?;
     let rows = stmt.query_map(params![work_item_id, created_via_prefix], |row| row.get::<_, String>(0))?;
     collect_rows(rows)
@@ -2155,6 +2157,11 @@ pub(crate) fn close_moot_revision_task_in_tx(
                 [revision_task_id],
                 |row| row.get::<_, bool>(0),
             )?)
+        || conn.query_row(
+            &format!("SELECT {}", crate::ci_continuation::delivered_revision_sql("?1")),
+            [revision_task_id],
+            |row| row.get::<_, bool>(0),
+        )?
     {
         return Ok(None);
     }

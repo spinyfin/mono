@@ -1740,6 +1740,7 @@ fn copy_derived_projection_fields(dst: &mut Task, src: &Task) {
     dst.in_progress_revision_status = src.in_progress_revision_status.clone();
     dst.blocked_status_summary = src.blocked_status_summary.clone();
     dst.has_in_progress_ci_fix_revision = src.has_in_progress_ci_fix_revision;
+    dst.ci_continuation = src.ci_continuation.clone();
     dst.has_attachments = src.has_attachments;
     dst.conflict_resolution_deferred = src.conflict_resolution_deferred;
     dst.merge_intent = src.merge_intent.clone();

@@ -19,6 +19,20 @@ use super::*;
 use crate::pr_terminal_watch::{READ_ONLY_EXECUTION_KINDS_SQL, has_unfinished_writer_in_tx};
 
 pub(crate) const MIGRATION_ID: &str = "20261225_1200_pr_ci_continuations";
+pub(crate) const NO_REPAIR_REASON_MIGRATION_ID: &str = "20261225_1300_ci_continuation_no_repair_reason";
+
+pub(crate) fn migrate_no_repair_reason(conn: &Connection) -> Result<()> {
+    let has_column: bool = conn
+        .prepare("PRAGMA table_info(pr_ci_continuations)")?
+        .query_map([], |row| row.get::<_, String>(1))?
+        .collect::<rusqlite::Result<Vec<_>>>()?
+        .iter()
+        .any(|name| name == "no_repair_reason");
+    if !has_column {
+        conn.execute_batch("ALTER TABLE pr_ci_continuations ADD COLUMN no_repair_reason TEXT;")?;
+    }
+    Ok(())
+}
 
 pub(crate) fn migrate(conn: &Connection) -> Result<()> {
     conn.execute_batch(
@@ -224,7 +238,7 @@ pub(crate) fn accept_in_tx(
          ON CONFLICT(pr_url) DO UPDATE SET
              work_item_id = ?2, delivering_item_id = ?3, execution_id = ?4, accepted_head = ?5, head = ?5,
              review_pending = ?6 OR (state != 'released' AND review_pending),
-             state = 'waiting', accepted_at = ?7, state_changed_at = ?7",
+             state = 'waiting', accepted_at = ?7, state_changed_at = ?7, no_repair_reason = NULL",
         params![
             pr_url,
             card,
@@ -269,7 +283,8 @@ pub(crate) fn acceptance_for_held_pr<'a>(
         .map(|_| CiAcceptance { head, review_pending }))
 }
 
-/// Whether a writer run of the chain was created after the accepted one.
+/// Whether a writer run of the chain created after the accepted one is still
+/// unfinished or recorded a pushed or contributed head.
 fn has_later_writer(conn: &Connection, row: &CiContinuation) -> Result<bool> {
     let mut items = collect_chain_revision_ids_including_deleted(conn, &row.work_item_id)?;
     items.push(row.work_item_id.clone());
@@ -280,6 +295,11 @@ fn has_later_writer(conn: &Connection, row: &CiContinuation) -> Result<bool> {
                   WHERE accepted.id = ?1 AND later.id != accepted.id
                     AND later.work_item_id IN (SELECT value FROM json_each(?2))
                     AND later.kind NOT IN ({READ_ONLY_EXECUTION_KINDS_SQL})
+                    AND (
+                        later.status NOT IN ('failed', 'abandoned', 'cancelled', 'orphaned')
+                        OR NULLIF(later.pr_head_after, '') IS NOT NULL
+                        OR NULLIF(later.revision_stop_contributed_head, '') IS NOT NULL
+                    )
                     AND (
                         CAST(later.created_at AS INTEGER) > CAST(accepted.created_at AS INTEGER)
                         OR (
@@ -468,7 +488,8 @@ impl WorkDb {
     /// state changes. Returns whether either did.
     pub fn observe_ci_continuation(&self, pr_url: &str, head: &str, state: CiContinuationState) -> Result<bool> {
         let changed = self.connect()?.execute(
-            "UPDATE pr_ci_continuations SET head = ?2, state = ?3, state_changed_at = ?4
+            "UPDATE pr_ci_continuations SET head = ?2, state = ?3, state_changed_at = ?4,
+                    no_repair_reason = CASE WHEN ?3 = 'failed' AND head = ?2 THEN no_repair_reason ELSE NULL END
               WHERE pr_url = ?1 AND state != 'released'
                 AND (head != ?2 OR state != ?3)
                 AND NOT (state = 'satisfied' AND head = ?2 AND ?3 = 'waiting')",
@@ -478,6 +499,21 @@ impl WorkDb {
                 state.as_str(),
                 boss_engine_utils::epoch_time::now_epoch_secs()
             ],
+        )?;
+        Ok(changed > 0)
+    }
+
+    /// Record or clear why CI watch will not start an automatic repair for a
+    /// held PR (for example `opt_out_label` or `maintenance_disabled`). Returns
+    /// whether the row changed.
+    pub fn set_ci_continuation_no_repair_reason(&self, pr_url: &str, reason: Option<&str>) -> Result<bool> {
+        let changed = self.connect()?.execute(
+            "UPDATE pr_ci_continuations
+                SET no_repair_reason = ?2
+              WHERE pr_url = ?1
+                AND state IN ('waiting', 'failed')
+                AND COALESCE(no_repair_reason, '') != COALESCE(?2, '')",
+            params![pr_url, reason],
         )?;
         Ok(changed > 0)
     }
@@ -573,12 +609,33 @@ impl WorkDb {
 }
 
 /// Stamp each held card with what it is waiting for.
+///
+/// A `failed` hold is projected as `failed_needs_attention` when no automatic
+/// repair will start (product opted out of `auto_pr_maintenance`, PR opted out
+/// by label, or an active conflict resolution is holding the slot).
 pub(crate) fn attach_ci_continuation_state<'a>(
     conn: &Connection,
     items: impl Iterator<Item = &'a mut Task>,
 ) -> Result<()> {
-    let mut statement =
-        conn.prepare("SELECT work_item_id, state FROM pr_ci_continuations WHERE state IN ('waiting', 'failed')")?;
+    let mut statement = conn.prepare(
+        "SELECT c.work_item_id,
+                CASE
+                    WHEN c.state = 'failed' AND (
+                        c.no_repair_reason IS NOT NULL
+                        OR COALESCE(p.auto_pr_maintenance_enabled, 1) = 0
+                        OR EXISTS (
+                            SELECT 1 FROM conflict_resolutions cr
+                             WHERE cr.work_item_id = c.work_item_id
+                               AND cr.status IN ('pending', 'running')
+                        )
+                    ) THEN 'failed_needs_attention'
+                    ELSE c.state
+                END
+           FROM pr_ci_continuations c
+           JOIN tasks t ON t.id = c.work_item_id
+           LEFT JOIN products p ON p.id = t.product_id
+          WHERE c.state IN ('waiting', 'failed')",
+    )?;
     let states = statement
         .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
         .collect::<rusqlite::Result<std::collections::HashMap<_, _>>>()?;

@@ -458,7 +458,36 @@ pub async fn on_ci_failure_detected(
     };
     if maintenance_disabled {
         log_ci_failure_deferred(candidate, "auto_pr_maintenance_disabled", None);
+        let reason = if pr_labels_opt_out(&probe.labels) {
+            "opt_out_label"
+        } else {
+            "maintenance_disabled"
+        };
+        if work_db
+            .set_ci_continuation_no_repair_reason(&candidate.pr_url, Some(reason))
+            .unwrap_or(false)
+        {
+            publisher
+                .publish_work_item_changed(
+                    &candidate.product_id,
+                    &candidate.work_item_id,
+                    "ci_continuation_no_repair",
+                )
+                .await;
+        }
         return false;
+    }
+    if work_db
+        .set_ci_continuation_no_repair_reason(&candidate.pr_url, None)
+        .unwrap_or(false)
+    {
+        publisher
+            .publish_work_item_changed(
+                &candidate.product_id,
+                &candidate.work_item_id,
+                "ci_continuation_repair_eligible",
+            )
+            .await;
     }
     // §Q7 composed ordering: a genuinely live conflict-resolution or
     // auto-rebase attempt owns the slot. A leftover `pending` conflict
