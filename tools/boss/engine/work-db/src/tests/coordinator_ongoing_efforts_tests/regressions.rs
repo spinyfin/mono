@@ -544,3 +544,86 @@ fn one_new_project_turn_does_not_assign_a_primary_to_an_ambiguous_effort() {
             .is_none()
     );
 }
+
+#[test]
+fn ongoing_promotion_counts_owner_short_ids_without_project_words() {
+    for kind in ["task", "project", "qualified_task"] {
+        let (_dir, db) = open_db();
+        let product = create_test_product(&db);
+        let project = make_project(&db, &product.id);
+        let child = db
+            .create_task(
+                CreateTaskInput::builder()
+                    .product_id(&product.id)
+                    .project_id(&project.id)
+                    .name("Repair")
+                    .autostart(false)
+                    .build(),
+            )
+            .unwrap();
+        let (reference, owner) = if kind == "project" {
+            (
+                format!("project:{}", project.id),
+                format!("P{} is failing again", project.short_id.unwrap()),
+            )
+        } else {
+            let short = format!("T{}", child.short_id.unwrap());
+            (
+                format!("task:{}", child.id),
+                format!(
+                    "{} is failing again",
+                    if kind == "qualified_task" {
+                        format!("{}/{}", product.slug, short)
+                    } else {
+                        short
+                    }
+                ),
+            )
+        };
+        for (seq, session) in [(1, "a"), (2, "b"), (3, "c")] {
+            persist_turn(
+                &db,
+                session,
+                seq,
+                &product.id,
+                BASE + seq * MINUTE,
+                &owner,
+                std::slice::from_ref(&reference),
+            );
+        }
+        let promoted = db.promote_ongoing_effort_threads(BASE + 10 * MINUTE).unwrap();
+        assert_eq!(promoted.len(), 1, "{kind}");
+        assert_eq!(
+            promoted[0].thread.primary_project_id.as_deref(),
+            Some(project.id.as_str())
+        );
+        assert_eq!(promoted[0].turn_uids.len(), 3);
+    }
+}
+
+#[test]
+fn topic_anchors_exclude_generic_prompts_and_reply_only_matches() {
+    let (_dir, db) = open_db();
+    let product = create_test_product(&db);
+    for (seq, phrase) in [(1, "yes, please go ahead"), (2, "what's the status?")] {
+        persist_turn(&db, "unrelated", seq, &product.id, BASE, phrase, &[]);
+        persist_turn(&db, "selected", seq, &product.id, BASE + MINUTE, phrase, &[]);
+    }
+    let phrase = "Investigate recurring CAS corruption";
+    persist_turn(&db, "selected", 3, &product.id, BASE + MINUTE, phrase, &[]);
+    persist_turn(&db, "reply_only", 1, &product.id, BASE, "Discuss release schedule", &[]);
+    db.connect()
+        .unwrap()
+        .execute(
+            "UPDATE coordinator_history_fts SET searchable_text=?1 WHERE turn_uid='reply_only:turn:1'",
+            [phrase],
+        )
+        .unwrap();
+    let effort = thread("topic", &product.id);
+    db.save_coordinator_thread(&effort).unwrap();
+    let selected: Vec<String> = (1..=3).map(|seq| format!("selected:turn:{seq}")).collect();
+    let turns = db
+        .backfill_coordinator_thread_effort(&effort.id, &selected, BASE + 2 * MINUTE)
+        .unwrap();
+    assert_eq!(turns, selected);
+}

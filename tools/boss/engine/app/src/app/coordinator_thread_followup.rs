@@ -593,6 +593,11 @@ fn apply(
             let mut seed = new_thread(turn, "thr_ongoing", title, status_line, earliest, now);
             seed.creation_trigger = CoordinatorThreadCreationTrigger::OngoingEffort;
             let project_ids = db.coordinator_turn_project_references(&all_turns)?;
+            for project_id in &project_ids {
+                if db.coordinator_project_effort_promotion_suppressed(project_id)? {
+                    return Ok(Changes::default());
+                }
+            }
             let mut links = work_item_links(&latent);
             links.extend(project_ids.iter().map(|id| CoordinatorThreadLink {
                 target_kind: CoordinatorThreadLinkKind::Project,

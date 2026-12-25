@@ -22,12 +22,13 @@ pub(super) struct ProjectInfo {
     short_id: Option<i64>,
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug, Default, bon::Builder)]
 pub(super) struct ProjectIndex {
     products: HashMap<String, String>,
     pub projects: HashMap<String, ProjectInfo>,
     pub task_project: HashMap<String, String>,
     pub tasks_by_project: HashMap<String, Vec<String>>,
+    task_short_ids: HashMap<String, i64>,
     pr_project: HashMap<(String, i64), BTreeSet<String>>,
 }
 
@@ -63,6 +64,10 @@ impl ProjectIndex {
                 },
             );
         }
+        let mut short_ids = conn.prepare("SELECT id, short_id FROM tasks WHERE short_id IS NOT NULL")?;
+        index.task_short_ids = short_ids
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<rusqlite::Result<_>>()?;
         let mut tasks = conn.prepare("SELECT id, project_id, parent_task_id, pr_url FROM tasks")?;
         let rows = tasks
             .query_map([], |r| {
@@ -152,6 +157,9 @@ impl ProjectIndex {
         };
         let owner = owner.to_lowercase();
         let mut aliases = vec![project_id.to_owned(), info.name.clone(), info.slug.clone()];
+        if let Some(short_id) = info.short_id {
+            aliases.push(format!("P{short_id}"));
+        }
         if let Some(product_slug) = self.products.get(&info.product_id) {
             aliases.push(format!("{product_slug}/{}", info.slug));
             if let Some(short_id) = info.short_id {
@@ -162,6 +170,21 @@ impl ProjectIndex {
             .into_iter()
             .filter(|alias| !alias.trim().is_empty())
             .any(|alias| token_match(&owner, &alias.to_lowercase()))
+    }
+
+    fn owner_mentions_ref(&self, owner: &str, reference: &str) -> bool {
+        let owner = owner.to_lowercase();
+        let Some((kind, value)) = reference.split_once(':') else {
+            return false;
+        };
+        if token_match(&owner, &value.to_lowercase()) {
+            return true;
+        }
+        kind == "task"
+            && self
+                .task_short_ids
+                .get(value)
+                .is_some_and(|id| token_match(&owner, &format!("t{id}")))
     }
 
     pub(super) fn projects_for_target(&self, target: &str) -> Option<String> {
@@ -336,9 +359,7 @@ pub(super) fn substantive_for(turn: &EffortTurn, project: &str, index: &ProjectI
         // A task/PR/doc reference must be present in the owner's own prompt.
         if !turn.refs.iter().any(|reference| {
             index.project_for_ref(reference, &turn.products).as_deref() == Some(project)
-                && reference
-                    .split_once(':')
-                    .is_some_and(|(_, value)| token_match(&turn.owner_excerpt.to_lowercase(), &value.to_lowercase()))
+                && index.owner_mentions_ref(&turn.owner_excerpt, reference)
         }) {
             return false;
         }
