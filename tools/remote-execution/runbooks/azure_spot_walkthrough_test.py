@@ -1069,12 +1069,13 @@ print("horza-1")
                 check=False,
             )
 
+        vm1_slots = next(h for h in inventory["ephemeral_hosts"] if h["name"] == vm1)["slots"]
         r1 = run_render(vm1, home1, mid1, ssh1, "100.90.0.11")
         self.assertEqual(r1.returncode, 0, r1.stderr)
-        self.assertIn(f"SPOT_WORKER_CONFIG_OK {vm1} rbe.dubh.org 8 257698037760", r1.stdout)
+        self.assertIn(f"SPOT_WORKER_CONFIG_OK {vm1} rbe.dubh.org {vm1_slots} 257698037760", r1.stdout)
         worker_json5 = (home1 / "nativelink/worker.json5").read_text(encoding="utf-8")
-        self.assertIn("max_inflight_tasks: 8,", worker_json5)
-        self.assertIn('cpu_count: { values: ["8"] }', worker_json5)
+        self.assertIn(f"max_inflight_tasks: {vm1_slots},", worker_json5)
+        self.assertIn(f'cpu_count: {{ values: ["{vm1_slots}"] }}', worker_json5)
         self.assertIn("max_bytes: 257698037760", worker_json5)
         self.assertIn("grpc://rbe.dubh.org:50051", worker_json5)
         self.assertIn("grpc://rbe.dubh.org:50061", worker_json5)
@@ -1098,7 +1099,7 @@ print("horza-1")
         self.assertNotEqual(missing.returncode, 0)
         self.assertIn("needs a positive slot count", missing.stderr)
         self.assertEqual((home1 / "nativelink/worker.json5").read_text(), changed_config)
-        spec["slots"] = 8
+        spec["slots"] = vm1_slots
         inventory_path.write_text(json.dumps(inventory))
 
         # Provisional 450 GiB cap on non-reflink ext4 is refused by default due to uncounted <content_path>.exec copies,

@@ -127,18 +127,22 @@ class EphemeralWorkerFleetTests(unittest.TestCase):
             for h in sorted(ephemeral_hosts, key=lambda item: item["name"])
         )
         self.assertEqual(env_map["NL_HEALTH_EPHEMERAL_WORKERS"], expected_ephemeral_csv)
+        horza_spec = next(h for h in ephemeral_hosts if h["name"] == "horza")
+        horza_slots = horza_spec["slots"]
         self.assertEqual(env_map["NL_HEALTH_EPHEMERAL_SPECS"], expected_specs_csv)
-        self.assertIn("horza:linux-x86_64:8", env_map["NL_HEALTH_EPHEMERAL_SPECS"].split(","))
+        self.assertIn(
+            f"horza:{horza_spec['platform']}:{horza_slots}",
+            env_map["NL_HEALTH_EPHEMERAL_SPECS"].split(","),
+        )
         self.assertIn(f"NL_HEALTH_EXPECTED_WORKERS={len(static_hosts)}\n", rendered)
 
         # Render the bootstrap worker with the same inventory declaration as hub.env.
-        horza_spec = next(h for h in ephemeral_hosts if h["name"] == "horza")
         host = dict(horza_spec, user="bduff", home="/home/bduff", hub_host="rbe.dubh.org",
                     remote_cache_compression=True, store_cap=257698037760,
                     data="/mnt/ephemeral/nativelink-linux-worker/v1.8")
         worker = config.render(host, SOURCE)["worker.json5"].decode()
-        self.assertIn("max_inflight_tasks: 8,", worker)
-        self.assertIn('cpu_count: { values: ["8"] }', worker)
+        self.assertIn(f"max_inflight_tasks: {horza_slots},", worker)
+        self.assertIn(f'cpu_count: {{ values: ["{horza_slots}"] }}', worker)
 
     def test_real_horza_fleet_health_and_rollout_preflight(self):
         hosts = copy.deepcopy(self.prod_fleet["hosts"])
