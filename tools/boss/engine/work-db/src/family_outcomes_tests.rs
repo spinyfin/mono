@@ -1690,5 +1690,15 @@ fn family_report_keeps_run_boundaries_and_uses_recorded_closed_disposition() {
     );
     sql(&db, "UPDATE tasks SET status='in_review' WHERE id=?1", [&root.id]);
     db.mark_chore_pr_closed_unmerged(&root.id, PR).unwrap();
+    // Completing a card is not evidence of how its PR ended. The poller
+    // separately records the observed terminal disposition.
+    assert_eq!(read()[0].pr_outcome.as_deref(), Some("unknown"));
+    db.cancel_live_pr_review_guides_on_first_terminal_observation(
+        &root.id,
+        PR,
+        crate::PrTerminalDisposition::ClosedUnmerged,
+        "observed closed PR",
+    )
+    .unwrap();
     assert_eq!(read()[0].pr_outcome.as_deref(), Some("closed_unmerged"));
 }
