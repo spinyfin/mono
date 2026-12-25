@@ -1439,14 +1439,10 @@ class HubInstallation:
             hosts_to_check, pid, status_timeout_seconds=self.recover_status_timeout_seconds
         )
 
-    def _hub_already_on_snapshot(self, record):
-        """True when the healthy running hub is exactly the installation in `record`.
-
-        Used to settle a leftover pending fence without another restart: an earlier
-        rollback already put the snapshot files back and the hub is serving them.
-        """
+    def _hub_core_matches_snapshot(self, record):
+        """True when the running hub's core files, binary, and env match `record`."""
         directory = self.check_snapshot(record)
-        for name in record["files"]:
+        for name in HUB_CORE_FILES:
             installed = self.root / name
             if (
                 not installed.is_file()
@@ -1467,6 +1463,25 @@ class HubInstallation:
         }
         if live_nl_env != parse_hub_env((directory / "hub.env").read_text()):
             return False
+        return True
+
+    def _hub_already_on_snapshot(self, record):
+        """True when the healthy running hub is exactly the installation in `record`.
+
+        Used to settle a leftover pending fence without another restart: an earlier
+        rollback already put the snapshot files back and the hub is serving them.
+        """
+        self.check_snapshot(record)
+        for name in record["files"]:
+            installed = self.root / name
+            if (
+                not installed.is_file()
+                or installed.is_symlink()
+                or digest(installed) != record["files"][name]
+            ):
+                return False
+        if not self._hub_core_matches_snapshot(record):
+            return False
         try:
             # One /status probe, no start-up wait: a hub that is not answering is not
             # adopted, and the caller restarts it (rollback) or refuses (settle).
@@ -1477,6 +1492,34 @@ class HubInstallation:
             print(f"Running hub is not healthy yet: {error}", file=sys.stderr, flush=True)
             return False
         return True
+
+    def _restore_auxiliary_from_snapshot(self, record):
+        """Restore auxiliary files present in `record` without restarting the hub."""
+        directory = self.check_snapshot(record)
+        auxiliary_files = ("worker-slots-exporter.py",) + HUB_OPTIONAL_SNAPSHOT_FILES
+        exporter_files = {"worker-slots-exporter.py", *HUB_EXPORTER_LIBS}
+        exporter_changed = False
+        for name in auxiliary_files:
+            if name not in record["files"]:
+                continue
+            src = directory / name
+            dst = self.root / name
+            if (
+                not dst.is_file()
+                or dst.is_symlink()
+                or digest(dst) != digest(src)
+            ):
+                if name in exporter_files:
+                    exporter_changed = True
+                mode = 0o755 if name in HUB_EXECUTABLE_FILES else 0o644
+                atomic(dst, src.read_bytes(), mode)
+                if digest(dst) != digest(src):
+                    raise RuntimeError(f"Restored hub file checksum mismatch: {name}")
+        if exporter_changed or not self.runtime.exporter_active():
+            self.runtime.restart_exporter()
+        self._verify_hub_up_and_workers(
+            set(), self.runtime.main_pid(), status_timeout_seconds=0.0
+        )
 
     def deploy(self):
         manifest, cand_ver, retirements, expected_hosts = self.preflight()
@@ -1492,9 +1535,9 @@ class HubInstallation:
             }
             exporter_changed = bool(changed & {"worker-slots-exporter.py", *HUB_EXPORTER_LIBS})
             old_state = copy.deepcopy(self.state)
-            previous = self.snapshot() if changed else None
-            if previous:
-                self.state["pending"] = previous
+            aux_snapshot = self.snapshot() if changed else None
+            if aux_snapshot:
+                self.state["pending"] = aux_snapshot
                 self.state["pending_release"] = str(self.release)
                 save(self.state_path, self.state)
             try:
@@ -1509,20 +1552,28 @@ class HubInstallation:
                     self.runtime.restart_exporter()
                 pid = self.runtime.main_pid()
                 self._verify_hub_up_and_workers(expected_hosts, pid)
-            except BaseException:
-                if previous:
-                    directory = self.check_snapshot(previous)
+            except BaseException as error:
+                if aux_snapshot:
+                    directory = self.check_snapshot(aux_snapshot)
                     for name in auxiliary_files:
-                        if name in previous["files"]:
+                        if name in aux_snapshot["files"]:
                             src = directory / name
                             atomic(self.root / name, src.read_bytes(), stat.S_IMODE(src.stat().st_mode))
                         else:
                             (self.root / name).unlink(missing_ok=True)
-                    if exporter_changed:
+                    if exporter_changed or not self.runtime.exporter_active():
                         self.runtime.restart_exporter()
+                    pid = self.runtime.main_pid()
+                    self._verify_hub_up_and_workers(
+                        expected_hosts,
+                        pid,
+                        status_timeout_seconds=self.recover_status_timeout_seconds,
+                    )
                     self.state = old_state
-                    self._record_owned(self.state, snapshot=previous, release=self.release)
+                    self._record_owned(self.state, snapshot=aux_snapshot, release=self.release)
                     save(self.state_path, self.state)
+                    if isinstance(error, Exception):
+                        raise RestoredAfterFailure(str(error)) from error
                 raise
             build_number, commit = _parse_build_number(manifest["version"])
             applied = sorted(
@@ -1536,15 +1587,27 @@ class HubInstallation:
                 "binary_sha256": digest(self.root / "nativelink"),
                 "deployed_at": int(time.time()),
                 "release": str(self.release),
-                "previous_release": old_state.get("release") if previous else old_state.get("previous_release"),
-                "previous": previous or old_state.get("previous"),
-                "tx_id": self.tx_id if previous else old_state.get("tx_id"),
+                "previous_release": old_state.get("previous_release"),
+                "previous": old_state.get("previous"),
+                "previous_aux_release": (
+                    old_state.get("release") if aux_snapshot else old_state.get("previous_aux_release")
+                ),
+                "previous_aux": aux_snapshot or old_state.get("previous_aux"),
+                "tx_id": old_state.get("tx_id"),
                 "applied_retirements": applied,
                 "owned_snapshots": list(old_state.get("owned_snapshots", [])),
                 "owned_releases": list(old_state.get("owned_releases", [])),
             }
-            self._record_owned(self.state, snapshot=previous, release=self.release)
+            self._record_owned(self.state, snapshot=aux_snapshot, release=self.release)
             save(self.state_path, self.state)
+            try:
+                self.cleanup()
+            except Exception as error:
+                print(
+                    f"WARNING: post-deploy hub cleanup failed (deployment succeeded): {error}",
+                    file=sys.stderr,
+                    flush=True,
+                )
             print(
                 "Hub already running exact candidate binary, hub.json5, and hub.env with no "
                 "data directories to retire; skipped hub restart.",
@@ -1627,7 +1690,13 @@ class HubInstallation:
     def rollback(self):
         verify(self.release)
         was_pending = bool(self.state.get("pending"))
-        record = self.state.get("pending") or self.state.get("previous")
+        aux_only = not was_pending and bool(self.state.get("previous_aux"))
+        if was_pending:
+            record = self.state.get("pending")
+        elif aux_only:
+            record = self.state.get("previous_aux")
+        else:
+            record = self.state.get("previous")
         if not record:
             raise RuntimeError("No previous hub installation recorded")
         self.check_snapshot(record)
@@ -1639,6 +1708,13 @@ class HubInstallation:
             )
             if not self.runtime.exporter_active():
                 self.runtime.restart_exporter()
+        elif aux_only and self._hub_core_matches_snapshot(record):
+            print(
+                "Hub core binary and config already match the recorded pre-aux installation; "
+                "restoring auxiliary files without restarting the hub.",
+                flush=True,
+            )
+            self._restore_auxiliary_from_snapshot(record)
         else:
             expected_hosts = set()
             if not self.allow_zero_workers:
@@ -1647,7 +1723,7 @@ class HubInstallation:
                 except (RuntimeError, OSError):
                     expected_hosts = set()
             self.recover(record, expected_hosts=expected_hosts)
-        self._finish_rollback_state(record, was_pending)
+        self._finish_rollback_state(record, was_pending, aux_only=aux_only)
 
     def settle_pending(self):
         """Clear a leftover pending fence without restarting the hub, or refuse.
@@ -1676,7 +1752,27 @@ class HubInstallation:
             flush=True,
         )
 
-    def _finish_rollback_state(self, record, was_pending):
+    def _finish_rollback_state(self, record, was_pending, aux_only=False):
+        if aux_only:
+            prev_release = self.state.pop("previous_aux_release", None)
+            self.state.pop("previous_aux", None)
+            self.state["version"] = record["version"]
+            self.state["binary_sha256"] = digest(self.root / "nativelink")
+            self.state["binary_version"] = self._version(self.root / "nativelink")
+            self.state["release"] = prev_release
+            if self.state["release"]:
+                try:
+                    build_number, commit = _parse_build_number(record["version"])
+                    self.state["build_number"] = build_number
+                    self.state["commit"] = commit
+                except ValueError:
+                    self.state["build_number"] = 0
+                    self.state["commit"] = ""
+            else:
+                self.state["build_number"] = 0
+                self.state["commit"] = ""
+            save(self.state_path, self.state)
+            return
         self.state.pop("pending", None)
         pending_release = self.state.pop("pending_release", None)
         self.state.pop("tx_id", None)
@@ -1734,9 +1830,13 @@ class HubInstallation:
             self._verify_hub_up_and_workers(set(), pid)
 
     def cleanup(self):
-        keep_snap = (self.state.get("previous") or {}).get("directory")
+        keep_snaps = {
+            s["directory"]
+            for s in (self.state.get("previous"), self.state.get("previous_aux"))
+            if s
+        }
         for record in list(self.state.get("owned_snapshots", [])):
-            if record["directory"] == keep_snap:
+            if record["directory"] in keep_snaps:
                 continue
             directory = Path(record["directory"])
             if directory.parent != self.root / "release-snapshots" or directory.is_symlink():
@@ -1749,7 +1849,11 @@ class HubInstallation:
                 if s["directory"] != record["directory"]
             ]
             save(self.state_path, self.state)
-        keep_releases = {self.state.get("release"), self.state.get("previous_release")}
+        keep_releases = {
+            self.state.get("release"),
+            self.state.get("previous_release"),
+            self.state.get("previous_aux_release"),
+        }
         for name in sorted(set(self.state.get("owned_releases", []))):
             if name in keep_releases:
                 continue

@@ -550,13 +550,111 @@ class HubReleaseTests(unittest.TestCase):
                 self.assertNotIn("stop", runtime.events)
                 self.assertNotIn("start", runtime.events)
                 self.assertNotIn("restart_exporter", runtime.events)
-                previous = inst.state["previous"]
-                self.assertEqual((Path(previous["directory"]) / name).read_bytes(), old)
+                previous_aux = inst.state["previous_aux"]
+                self.assertIsNone(inst.state["previous"])
+                self.assertEqual((Path(previous_aux["directory"]) / name).read_bytes(), old)
                 # A retry must not replace the rollback point with the new scripts.
                 inst.deploy()
-                self.assertEqual(inst.state["previous"], previous)
+                self.assertEqual(inst.state["previous_aux"], previous_aux)
                 inst.rollback()
                 self.assertEqual(path.read_bytes(), old)
+                self.assertNotIn("stop", runtime.events)
+                self.assertNotIn("start", runtime.events)
+
+    def test_core_upgrade_then_script_only_upgrade_preserves_core_rollback_and_cleans_old_aux(self):
+        install_dir, data_dir, cfg, runtime, _ = self._setup_installed_hub(
+            binary_content="hub-bin-a", retirements=[],
+        )
+        script_path = install_dir / "hub-health.sh"
+        old_script_a = b"#!/bin/bash\necho health-a\n"
+        script_path.write_bytes(old_script_a)
+        script_path.chmod(0o755)
+        def make_inst(release):
+            return hub_install.HubInstallation(
+                release, cfg, self.fleet, runtime, scheduler=self._mock_scheduler(),
+                run_probe=False,
+                status_get_fn=lambda *_, **__: (200, "ok"),
+                statvfs_fn=lambda _: _fake_statvfs(3_936_818_806_784, 5_000_000_000),
+                st_dev_fn=lambda p: 1 if str(p).startswith(str(data_dir)) else 2,
+                version_fn=lambda _: "nativelink 1.8.6+test",
+                sleep_fn=lambda _: None,
+            )
+
+        # Core upgrade A -> B.
+        _, release_b = self._pack_linux(
+            version="36700-" + "b" * 40,
+            hub_bin_content="hub-bin-b",
+            hub_cfg_override=cfg,
+        )
+        make_inst(release_b).deploy()
+        state_after_b = json.loads((install_dir / "hub-release-state.json").read_text())
+        core_prev = state_after_b["previous"]
+        self.assertTrue(Path(core_prev["directory"]).is_dir())
+        self.assertEqual((install_dir / "nativelink").read_text(), "hub-bin-b")
+
+        # Script-only upgrade B -> C (same core binary, new health script).
+        _, release_c = self._pack_linux(
+            version="36701-" + "c" * 40,
+            hub_bin_content="hub-bin-b",
+            hub_cfg_override=cfg,
+        )
+        cand_c_script = release_c / "hub/hub-health.sh"
+        cand_c_script.chmod(0o755)
+        script_c = cand_c_script.read_bytes() + b"# c\n"
+        cand_c_script.write_bytes(script_c)
+        manifest_c = json.loads((release_c / "manifest.json").read_text())
+        manifest_c["files"]["hub/hub-health.sh"] = bundle.digest(cand_c_script)
+        (release_c / "manifest.json").write_text(json.dumps(manifest_c, indent=2) + "\n")
+
+        runtime.events.clear()
+        make_inst(release_c).deploy()
+        self.assertNotIn("stop", runtime.events)
+        self.assertNotIn("start", runtime.events)
+        self.assertEqual(script_path.read_bytes(), script_c)
+        state_after_c = json.loads((install_dir / "hub-release-state.json").read_text())
+        self.assertEqual(state_after_c["previous"], core_prev)
+        self.assertTrue(Path(core_prev["directory"]).is_dir())
+        self.assertEqual(state_after_c["previous_aux_release"], str(release_b))
+        aux_snap_c = state_after_c["previous_aux"]
+
+        # Second script-only upgrade C -> D cleans up superseded aux snapshot from C.
+        _, release_d = self._pack_linux(
+            version="36702-" + "d" * 40,
+            hub_bin_content="hub-bin-b",
+            hub_cfg_override=cfg,
+        )
+        cand_d_script = release_d / "hub/hub-health.sh"
+        cand_d_script.chmod(0o755)
+        script_d = cand_c_script.read_bytes() + b"# d\n"
+        cand_d_script.write_bytes(script_d)
+        manifest_d = json.loads((release_d / "manifest.json").read_text())
+        manifest_d["files"]["hub/hub-health.sh"] = bundle.digest(cand_d_script)
+        (release_d / "manifest.json").write_text(json.dumps(manifest_d, indent=2) + "\n")
+
+        make_inst(release_d).deploy()
+        state_after_d = json.loads((install_dir / "hub-release-state.json").read_text())
+        self.assertEqual(state_after_d["previous"], core_prev)
+        self.assertTrue(Path(core_prev["directory"]).is_dir())
+        self.assertFalse(Path(aux_snap_c["directory"]).exists())
+        self.assertEqual(state_after_d["previous_aux_release"], str(release_c))
+
+        # First rollback restores C's script without restarting the hub.
+        runtime.events.clear()
+        make_inst(release_d).rollback()
+        self.assertNotIn("stop", runtime.events)
+        self.assertNotIn("start", runtime.events)
+        self.assertEqual(script_path.read_bytes(), script_c)
+        self.assertEqual((install_dir / "nativelink").read_text(), "hub-bin-b")
+        state_after_rb1 = json.loads((install_dir / "hub-release-state.json").read_text())
+        self.assertEqual(state_after_rb1["previous"], core_prev)
+        self.assertNotIn("previous_aux", state_after_rb1)
+
+        # Second rollback restores A's binary and script with a hub restart.
+        runtime.events.clear()
+        make_inst(release_c).rollback()
+        self.assertEqual([e for e in runtime.events if e in ("stop", "start")], ["stop", "start"])
+        self.assertEqual((install_dir / "nativelink").read_text(), "hub-bin-a")
+        self.assertEqual(script_path.read_bytes(), old_script_a)
 
     def test_core_upgrade_and_rollback_restore_hand_installed_health_scripts(self):
         inst, _, install_dir = self._script_rollout(restart=True)
@@ -582,6 +680,10 @@ class HubReleaseTests(unittest.TestCase):
         # installed helper, as for worker_identity.py before health scripts.
         inst.rollback()
         self.assertEqual((install_dir / "nativelink").read_text(), "hub-bin-same")
+        for name in hub_install.HUB_OPTIONAL_SNAPSHOT_FILES:
+            path = install_dir / name
+            self.assertTrue(path.is_file(), f"Expected optional file retained: {name}")
+            self.assertEqual(path.read_bytes(), (inst.release / "hub" / name).read_bytes())
 
     def test_new_bundle_requires_health_scripts_and_verifies_their_checksums(self):
         for name in hub_install.HUB_HEALTH_SCRIPTS:
@@ -612,8 +714,10 @@ class HubReleaseTests(unittest.TestCase):
         path = install_dir / "hub-health.sh"
         old = b"#!/bin/bash\necho old\n"
         path.write_bytes(old)
-        with patch.object(inst, "_verify_hub_up_and_workers", side_effect=RuntimeError("probe failed")):
-            with self.assertRaisesRegex(RuntimeError, "probe failed"):
+        with patch.object(
+            inst, "_verify_hub_up_and_workers", side_effect=[RuntimeError("probe failed"), []]
+        ):
+            with self.assertRaisesRegex(install.RestoredAfterFailure, "probe failed"):
                 inst.deploy()
         self.assertEqual(path.read_bytes(), old)
         self.assertNotIn("pending", json.loads(inst.state_path.read_text()))
