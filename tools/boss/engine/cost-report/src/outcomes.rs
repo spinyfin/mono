@@ -485,7 +485,9 @@ fn compute_deltas(
             treatment.median_ci_fix_loops_per_family,
             control.median_ci_fix_loops_per_family,
         ))
-        .maybe_worker_slot_minutes_per_merged_family(delta(
+        .maybe_worker_slot_minutes_per_merged_family(comparable_delta(
+            treatment.worker_slot_measured_families == Some(treatment.merged_families)
+                && control.worker_slot_measured_families == Some(control.merged_families),
             treatment.worker_slot_minutes_per_merged_family,
             control.worker_slot_minutes_per_merged_family,
         ))
@@ -867,12 +869,12 @@ fn metrics_scoped(
     // Credit-billed families have no token classes; they are counted apart.
     let token_billed_merged = merged_families - credit_billed_families;
     FamilyOutcomeMetrics::builder()
-        .closed_unmerged_families(
+        .maybe_closed_unmerged_families(experiment_read.then(|| {
             cohort
                 .iter()
                 .filter(|family| family.pr_outcome.as_deref() == Some("closed_unmerged"))
-                .count() as u64,
-        )
+                .count() as u64
+        }))
         .maybe_worker_slot_minutes_per_merged_family(cost::mean(&slot_seconds).map(|seconds| seconds / 60.0))
         .worker_slot_measured_families(slot_seconds.len() as u64)
         .families(families)

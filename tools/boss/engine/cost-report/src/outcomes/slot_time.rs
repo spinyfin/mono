@@ -131,4 +131,26 @@ mod tests {
         );
         assert_eq!(report.arms[1].outcomes.closed_unmerged_families, Some(1));
     }
+    #[test]
+    fn closure_and_deltas_do_not_invent_missing_evidence() {
+        let treatment = family("treatment", vec![run("first", "chore_implementation", 0, 60)]);
+        let report = super::super::build_experiment_outcomes(None, std::slice::from_ref(&treatment));
+        assert_eq!(report.arms[0].outcomes.closed_unmerged_families, None);
+        let control = family("control", vec![run("control", "chore_implementation", 0, 600)]);
+        let mut families: Vec<_> = [treatment, control]
+            .into_iter()
+            .flat_map(|family| {
+                (0..super::super::MIN_COMPARABLE_FAMILIES_PER_ARM).map(move |index| {
+                    let mut family = family.clone();
+                    family.family_root = format!("{}-{index}", family.family_root);
+                    family
+                })
+            })
+            .collect();
+        let report = super::super::build_experiment_outcomes(Some("free_workers_during_ci_v1"), &families);
+        assert_eq!(report.deltas.unwrap().worker_slot_minutes_per_merged_family, Some(-9.0));
+        families[0].runs[0].finished_at_epoch_s = None;
+        let report = super::super::build_experiment_outcomes(Some("free_workers_during_ci_v1"), &families);
+        assert_eq!(report.deltas.unwrap().worker_slot_minutes_per_merged_family, None);
+    }
 }
