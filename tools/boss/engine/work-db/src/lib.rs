@@ -74,24 +74,10 @@ pub fn live_chain_writer_sql(alias: &str) -> String {
         alias.chars().all(|c| c.is_ascii_alphabetic()),
         "live_chain_writer_sql alias must be a SQL identifier, got {alias:?}"
     );
+    let delivered_ci_revision = crate::ci_continuation::delivered_revision_sql(&format!("{alias}.id"));
     format!(
         "(({alias}.status IN ('todo', 'active')
-            AND NOT (
-                {alias}.status = 'active'
-                AND EXISTS (
-                    SELECT 1 FROM pr_ci_continuations c
-                     WHERE c.delivering_item_id = {alias}.id
-                       AND c.work_item_id != {alias}.id
-                       AND c.state != 'released'
-                )
-                AND NOT EXISTS (
-                    SELECT 1 FROM work_executions e
-                     WHERE e.work_item_id = {alias}.id
-                       AND e.status NOT IN (
-                           'completed', 'failed', 'abandoned', 'cancelled', 'orphaned'
-                       )
-                )
-            ))
+            AND NOT ({alias}.status = 'active' AND {delivered_ci_revision}))
           OR ({alias}.status = 'in_review' AND EXISTS (
               SELECT 1 FROM work_executions e
                WHERE e.work_item_id = {alias}.id

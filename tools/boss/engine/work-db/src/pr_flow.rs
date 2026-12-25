@@ -465,10 +465,12 @@ impl WorkDb {
         };
         // Revision tasks do not own a PR — their `pr_url` must stay NULL
         // (the chain root's `pr_url` is the source of truth), *except* for
-        // `PendingReview` / `BlockedDeletionSignoff` where we must stamp it so
-        // the reviewer / signing-off operator can find it.
+        // `PendingReview` / `BlockedDeletionSignoff` (or a CI-continuation hold,
+        // which may inherit `review_pending` from an earlier delivery) where we
+        // must stamp it so the reviewer / hold-release path can find it.
         let pr_url_for_task: Option<&str> = match target {
             WorkerPrCompletionTarget::PendingReview | WorkerPrCompletionTarget::BlockedDeletionSignoff => Some(pr_url),
+            _ if held_by_ci_continuation => Some(pr_url),
             _ if task.kind == TaskKind::Revision => task.pr_url.as_deref(),
             _ => Some(pr_url),
         };

@@ -41,13 +41,27 @@ pub(crate) fn migrate(conn: &Connection) -> Result<()> {
         CREATE INDEX IF NOT EXISTS pr_ci_continuations_by_item ON pr_ci_continuations (work_item_id);
         CREATE INDEX IF NOT EXISTS pr_ci_continuations_by_delivering_item
             ON pr_ci_continuations (delivering_item_id);
+        CREATE TABLE IF NOT EXISTS pr_ci_continuation_revisions (
+            pr_url TEXT NOT NULL,
+            revision_id TEXT NOT NULL,
+            PRIMARY KEY (pr_url, revision_id)
+        );
+        CREATE INDEX IF NOT EXISTS pr_ci_continuation_revisions_by_item
+            ON pr_ci_continuation_revisions (revision_id);
         CREATE TRIGGER IF NOT EXISTS pr_ci_continuation_holds_review
         AFTER UPDATE OF status ON tasks
         WHEN NEW.status = 'in_review' AND NEW.last_status_actor = 'engine'
              AND EXISTS (
                  SELECT 1 FROM pr_ci_continuations c
                   WHERE c.state IN ('waiting', 'failed')
-                    AND (c.work_item_id = NEW.id OR c.delivering_item_id = NEW.id)
+                    AND (
+                        c.work_item_id = NEW.id
+                        OR c.delivering_item_id = NEW.id
+                        OR EXISTS (
+                            SELECT 1 FROM pr_ci_continuation_revisions r
+                             WHERE r.pr_url = c.pr_url AND r.revision_id = NEW.id
+                        )
+                    )
              )
         BEGIN
             UPDATE tasks SET status = 'active' WHERE id = NEW.id;
@@ -62,7 +76,36 @@ pub(crate) fn held_sql(item_expr: &str) -> String {
         "(EXISTS (SELECT 1 FROM pr_ci_continuations held
                    WHERE held.work_item_id = {item_expr} AND held.state != 'released')
           OR EXISTS (SELECT 1 FROM pr_ci_continuations held
-                      WHERE held.delivering_item_id = {item_expr} AND held.state != 'released'))"
+                      WHERE held.delivering_item_id = {item_expr} AND held.state != 'released')
+          OR EXISTS (SELECT 1 FROM pr_ci_continuation_revisions hr
+                      JOIN pr_ci_continuations held ON held.pr_url = hr.pr_url
+                     WHERE hr.revision_id = {item_expr} AND held.state != 'released'))"
+    )
+}
+
+/// SQL predicate: `item_expr` is a revision whose delivery was accepted into an
+/// open CI continuation and that has no unfinished executions left.
+pub(crate) fn delivered_revision_sql(item_expr: &str) -> String {
+    format!(
+        "(EXISTS (
+              SELECT 1 FROM pr_ci_continuations c
+               WHERE c.state != 'released'
+                 AND c.work_item_id != {item_expr}
+                 AND (
+                     c.delivering_item_id = {item_expr}
+                     OR EXISTS (
+                         SELECT 1 FROM pr_ci_continuation_revisions r
+                          WHERE r.pr_url = c.pr_url AND r.revision_id = {item_expr}
+                     )
+                 )
+          )
+          AND NOT EXISTS (
+              SELECT 1 FROM work_executions e
+               WHERE e.work_item_id = {item_expr}
+                 AND e.status NOT IN (
+                     'completed', 'failed', 'abandoned', 'cancelled', 'orphaned'
+                 )
+          ))"
     )
 }
 
@@ -165,6 +208,14 @@ pub(crate) fn accept_in_tx(
         _ => None,
     }
     .unwrap_or_else(|| delivering.id.clone());
+    let existing_released: bool = conn.query_row(
+        "SELECT EXISTS (SELECT 1 FROM pr_ci_continuations WHERE pr_url = ?1 AND state = 'released')",
+        [pr_url],
+        |r| r.get(0),
+    )?;
+    if existing_released {
+        conn.execute("DELETE FROM pr_ci_continuation_revisions WHERE pr_url = ?1", [pr_url])?;
+    }
     let now = boss_engine_utils::epoch_time::now_epoch_secs();
     conn.execute(
         "INSERT INTO pr_ci_continuations (pr_url, work_item_id, delivering_item_id, execution_id,
@@ -184,6 +235,13 @@ pub(crate) fn accept_in_tx(
             now
         ],
     )?;
+    if delivering.id != card {
+        conn.execute(
+            "INSERT OR IGNORE INTO pr_ci_continuation_revisions (pr_url, revision_id)
+             VALUES (?1, ?2)",
+            params![pr_url, delivering.id],
+        )?;
+    }
     crate::task_status_audit::execute(
         conn,
         "hold_for_ci_continuation",
@@ -247,6 +305,43 @@ fn has_writer(conn: &Connection, row: &CiContinuation) -> Result<bool> {
     Ok(false)
 }
 
+fn collect_held_revisions(conn: &Connection, pr_url: &str) -> Result<Vec<String>> {
+    let mut statement =
+        conn.prepare("SELECT revision_id FROM pr_ci_continuation_revisions WHERE pr_url = ?1 ORDER BY rowid")?;
+    Ok(statement
+        .query_map([pr_url], |r| r.get(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?)
+}
+
+fn release_item_to_in_review_in_tx(
+    tx: &Connection,
+    pending: &mut PendingEvents,
+    item_id: &str,
+    now: &str,
+) -> Result<bool> {
+    let updated = crate::task_status_audit::execute(
+        tx,
+        "release_ci_continuation",
+        "engine",
+        "UPDATE tasks SET status = 'in_review', last_status_actor = 'engine', updated_at = ?2
+          WHERE id = ?1 AND status = 'active' AND deleted_at IS NULL",
+        params![item_id, now],
+    )?;
+    if updated > 0 {
+        crate::held_revision_release::resolve_unplaceable_attention_in_tx(tx, item_id)?;
+        crate::revision_comment_release::resolve_after_review_release_in_tx(tx, item_id, now)?;
+        cascade_dependents_after_prereq_status_change(pending, tx, item_id, "in_review", now)?;
+        let _ = crate::merge_intent::stage_wait_satisfied_if_active_in_tx(
+            tx,
+            pending,
+            item_id,
+            "ci_continuation_released",
+            None,
+        )?;
+    }
+    Ok(updated > 0)
+}
+
 #[work_db_boundary::instrument]
 impl WorkDb {
     /// Opt `execution_id` in to ending its run at delivery, before CI finishes.
@@ -280,8 +375,18 @@ impl WorkDb {
     /// and only the review admission is left.
     pub fn ci_continuation_blocks_review(&self, work_item_id: &str) -> Result<bool> {
         Ok(self.connect()?.query_row(
-            "SELECT EXISTS (SELECT 1 FROM pr_ci_continuations
-              WHERE state IN ('waiting', 'failed') AND (work_item_id = ?1 OR delivering_item_id = ?1))",
+            "SELECT EXISTS (
+                 SELECT 1 FROM pr_ci_continuations c
+                  WHERE c.state IN ('waiting', 'failed')
+                    AND (
+                        c.work_item_id = ?1
+                        OR c.delivering_item_id = ?1
+                        OR EXISTS (
+                            SELECT 1 FROM pr_ci_continuation_revisions r
+                             WHERE r.pr_url = c.pr_url AND r.revision_id = ?1
+                        )
+                    )
+             )",
             [work_item_id],
             |r| r.get(0),
         )?)
@@ -294,28 +399,15 @@ impl WorkDb {
             .query_row(&format!("SELECT {held}"), [work_item_id], |r| r.get(0))?)
     }
 
-    /// Whether `revision_id` is the delivering revision of an open CI
-    /// continuation whose runs have all reached a terminal state. Such a
-    /// revision is only waiting on CI to pass before its review gate and must
-    /// not block a follow-up CI fix.
+    /// Whether `revision_id` is a revision whose delivery was accepted into an
+    /// open CI continuation and whose runs have all reached a terminal state.
+    /// Such a revision is only waiting on CI to pass before its review gate and
+    /// must not block a follow-up CI fix.
     pub fn is_delivered_ci_continuation_revision(&self, revision_id: &str) -> Result<bool> {
-        Ok(self.connect()?.query_row(
-            "SELECT EXISTS (
-                 SELECT 1 FROM pr_ci_continuations c
-                  WHERE c.delivering_item_id = ?1
-                    AND c.work_item_id != ?1
-                    AND c.state != 'released'
-                    AND NOT EXISTS (
-                        SELECT 1 FROM work_executions e
-                         WHERE e.work_item_id = ?1
-                           AND e.status NOT IN (
-                               'completed', 'failed', 'abandoned', 'cancelled', 'orphaned'
-                           )
-                    )
-             )",
-            [revision_id],
-            |r| r.get(0),
-        )?)
+        let delivered = delivered_revision_sql("?1");
+        Ok(self
+            .connect()?
+            .query_row(&format!("SELECT {delivered}"), [revision_id], |r| r.get(0))?)
     }
 
     pub fn ci_continuation(&self, pr_url: &str) -> Result<Option<CiContinuation>> {
@@ -352,6 +444,10 @@ impl WorkDb {
         ))?;
         let rows = statement.query_map([], map)?.collect::<rusqlite::Result<Vec<_>>>()?;
         for row in &rows {
+            conn.execute(
+                "DELETE FROM pr_ci_continuation_revisions WHERE pr_url = ?1",
+                [&row.pr_url],
+            )?;
             conn.execute("DELETE FROM pr_ci_continuations WHERE pr_url = ?1", [&row.pr_url])?;
         }
         Ok(rows)
@@ -432,29 +528,17 @@ impl WorkDb {
         let mut pending = PendingEvents::new();
         if !row.review_pending {
             let now = now_string();
-            let mut items = vec![row.work_item_id.as_str()];
+            let mut items = vec![row.work_item_id.clone()];
             if row.delivering_item_id != row.work_item_id {
-                items.push(row.delivering_item_id.as_str());
+                items.push(row.delivering_item_id.clone());
             }
-            for item in items {
-                let updated = crate::task_status_audit::execute(
-                    &tx,
-                    "release_ci_continuation",
-                    "engine",
-                    "UPDATE tasks SET status = 'in_review', last_status_actor = 'engine', updated_at = ?2
-                      WHERE id = ?1 AND status = 'active' AND deleted_at IS NULL",
-                    params![item, now],
-                )?;
-                if updated > 0 {
-                    cascade_dependents_after_prereq_status_change(&mut pending, &tx, item, "in_review", &now)?;
-                    let _ = crate::merge_intent::stage_wait_satisfied_if_active_in_tx(
-                        &tx,
-                        &mut pending,
-                        item,
-                        "ci_continuation_released",
-                        None,
-                    )?;
+            for revision_id in collect_held_revisions(&tx, pr_url)? {
+                if !items.contains(&revision_id) {
+                    items.push(revision_id);
                 }
+            }
+            for item in &items {
+                release_item_to_in_review_in_tx(&tx, &mut pending, item, &now)?;
             }
         }
         commit_and_publish(tx, pending, &self.event_bus)?;
@@ -462,10 +546,28 @@ impl WorkDb {
     }
 
     pub fn finish_ci_continuation(&self, pr_url: &str) -> Result<()> {
-        self.connect()?.execute(
+        let mut conn = self.connect()?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let Some(row) = load(&tx, pr_url)? else {
+            return Ok(());
+        };
+        let updated = tx.execute(
             "UPDATE pr_ci_continuations SET state = 'released' WHERE pr_url = ?1 AND state = 'satisfied'",
             [pr_url],
         )?;
+        let mut pending = PendingEvents::new();
+        if updated > 0 {
+            let now = now_string();
+            for revision_id in collect_held_revisions(&tx, pr_url)? {
+                if revision_id == row.work_item_id || revision_id == row.delivering_item_id {
+                    continue;
+                }
+                if !has_unfinished_writer_in_tx(&tx, &revision_id)? {
+                    release_item_to_in_review_in_tx(&tx, &mut pending, &revision_id, &now)?;
+                }
+            }
+        }
+        commit_and_publish(tx, pending, &self.event_bus)?;
         Ok(())
     }
 }

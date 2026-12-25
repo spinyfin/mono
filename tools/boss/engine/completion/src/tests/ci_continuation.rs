@@ -208,6 +208,17 @@ async fn a_revision_delivering_with_in_review_target_stays_active_and_skips_earl
         )
         .unwrap();
     let rev_id = insert_test_revision(&scene.db, &root_id, "c3");
+    let comment_id = "cmt_c11".to_owned();
+    scene
+        .db
+        .connect()
+        .unwrap()
+        .execute(
+            "INSERT INTO work_comments (id, artifact_kind, artifact_id, doc_version, anchor_json, body, author, status, revise_task_id, created_at, updated_at)
+             VALUES (?1, 'pr_doc', 'art_c11', '1', '{}', 'fix this', 'human', 'in_revision', ?2, '1', '1')",
+            rusqlite::params![comment_id, rev_id],
+        )
+        .unwrap();
     let dep_id = "task_dep_c3".to_owned();
     scene
         .db
@@ -276,6 +287,86 @@ async fn a_revision_delivering_with_in_review_target_stays_active_and_skips_earl
         scene.db.get_execution(&dep_exec.id).unwrap().status,
         ExecutionStatus::WaitingDependency
     );
+    assert_eq!(
+        scene.db.get_comment(&comment_id).unwrap().unwrap().status,
+        "in_revision"
+    );
+
+    // Finish the initial chore execution from `delivery()` so `has_writer` does not block release.
+    scene
+        .db
+        .connect()
+        .unwrap()
+        .execute(
+            "UPDATE work_executions SET status = 'completed' WHERE id = ?1",
+            [scene.execution_id.as_str()],
+        )
+        .unwrap();
+    let released = scene.db.satisfy_ci_continuation(PR, "rev-head").unwrap().unwrap();
+    assert_eq!(released.state, CiContinuationState::Released);
+    let (WorkItem::Task(rev_released) | WorkItem::Chore(rev_released)) = scene.db.get_work_item(&rev_id).unwrap()
+    else {
+        panic!("expected revision task");
+    };
+    assert_eq!(rev_released.status, TaskStatus::InReview);
+    assert_eq!(scene.status(), TaskStatus::InReview);
+    assert_eq!(scene.db.get_comment(&comment_id).unwrap().unwrap().status, "resolved");
+}
+
+#[tokio::test]
+async fn an_in_review_revision_inheriting_review_pending_gets_pr_url_for_release() {
+    let scene = delivery(true, true).await;
+    let root_id = scene.chore_id.clone();
+    scene
+        .db
+        .connect()
+        .unwrap()
+        .execute(
+            "UPDATE tasks SET status = 'in_review', pr_url = ?2 WHERE id = ?1",
+            [root_id.as_str(), PR],
+        )
+        .unwrap();
+    // Root holds the PR with review_pending = true.
+    scene.declare_delivered().await;
+    scene.settle().await;
+    let rev_id = insert_test_revision(&scene.db, &root_id, "c11_inherit");
+    let rev_exec = scene
+        .db
+        .create_execution(
+            boss_protocol::CreateExecutionInput::builder()
+                .work_item_id(rev_id.clone())
+                .kind(boss_protocol::ExecutionKind::RevisionImplementation)
+                .status(ExecutionStatus::Running)
+                .build(),
+        )
+        .unwrap();
+
+    scene
+        .db
+        .record_worker_pr_completion_with_extras(
+            &rev_exec.id,
+            PR,
+            WorkerPrCompletionTarget::InReview,
+            crate::work::WorkerPrCompletionExtras::builder()
+                .pr_head_after("rev-head-2")
+                .build(),
+        )
+        .unwrap()
+        .unwrap();
+
+    let (WorkItem::Task(rev_after) | WorkItem::Chore(rev_after)) = scene.db.get_work_item(&rev_id).unwrap() else {
+        panic!("expected revision task");
+    };
+    assert_eq!(rev_after.status, TaskStatus::Active);
+    assert_eq!(rev_after.pr_url.as_deref(), Some(PR));
+    let satisfied = scene.db.satisfy_ci_continuation(PR, "rev-head-2").unwrap().unwrap();
+    assert_eq!(satisfied.state, CiContinuationState::Satisfied);
+    assert!(scene.db.release_review_hold(&rev_id, None).unwrap());
+    let (WorkItem::Task(rev_released) | WorkItem::Chore(rev_released)) = scene.db.get_work_item(&rev_id).unwrap()
+    else {
+        panic!("expected revision task");
+    };
+    assert_eq!(rev_released.status, TaskStatus::InReview);
 }
 
 #[tokio::test]

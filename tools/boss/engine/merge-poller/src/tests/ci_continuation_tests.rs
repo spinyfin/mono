@@ -120,6 +120,81 @@ async fn a_held_delivering_revision_does_not_block_a_follow_up_ci_fix() {
         .all(|d| d.prerequisite_id != rev_id),
         "new fix revision must not be blocked behind the held delivering revision"
     );
+
+    // Deliver the second CI-fix revision (`head-3`) while `rev_id` is still held `active`.
+    let rev2_exec = db
+        .create_execution(
+            boss_protocol::CreateExecutionInput::builder()
+                .work_item_id(new_rev_id.to_owned())
+                .kind(boss_protocol::ExecutionKind::RevisionImplementation)
+                .status(boss_protocol::ExecutionStatus::Running)
+                .build(),
+        )
+        .unwrap();
+    db.record_worker_pr_completion_with_extras(
+        &rev2_exec.id,
+        PR,
+        boss_work_db::WorkerPrCompletionTarget::PendingReview,
+        boss_work_db::WorkerPrCompletionExtras::builder()
+            .pr_head_after("head-3")
+            .build(),
+    )
+    .unwrap()
+    .unwrap();
+    // Both the superseded revision (`rev_id`) and the latest (`new_rev_id`) remain exempt.
+    assert!(db.is_delivered_ci_continuation_revision(&rev_id).unwrap());
+    assert!(db.is_delivered_ci_continuation_revision(new_rev_id).unwrap());
+    assert!(!db.has_in_flight_ci_fix_revision(&chore).unwrap());
+
+    // head-3 fails CI: a third dispatchable fix must be created and not gated on rev1 or rev2.
+    probe.set_probe(PR, probe_ci_failing(PR, "head-3"));
+    run_one_pass(&db, probe.as_ref(), &publisher, None, None, None).await;
+    let remediations = db.list_ci_remediations(None, &[], Some(&chore), None).unwrap();
+    assert_eq!(remediations.len(), 3, "expected third fix for head-3");
+    let third_rev_id = remediations
+        .iter()
+        .find(|r| r.head_sha_at_trigger == "head-3")
+        .and_then(|r| r.revision_task_id.as_deref())
+        .expect("third fix revision for head-3");
+    assert_ne!(third_rev_id, rev_id);
+    assert_ne!(third_rev_id, new_rev_id);
+    let third_prereqs = db
+        .list_dependencies(boss_protocol::ListDependenciesInput {
+            work_item: third_rev_id.to_owned(),
+            direction: None,
+        })
+        .unwrap()
+        .prerequisites;
+    assert!(
+        third_prereqs
+            .iter()
+            .all(|d| d.prerequisite_id != rev_id && d.prerequisite_id != new_rev_id),
+        "third fix revision must not be blocked behind earlier held revisions"
+    );
+
+    // Cancel the unstarted third fix so passing CI can release the continuation.
+    db.connect()
+        .unwrap()
+        .execute("UPDATE tasks SET status = 'done' WHERE id = ?1", [third_rev_id])
+        .unwrap();
+    db.connect()
+        .unwrap()
+        .execute(
+            "UPDATE work_executions SET status = 'cancelled' WHERE work_item_id = ?1",
+            [third_rev_id],
+        )
+        .unwrap();
+    // Simulate a pass on head-3 and finish the continuation: neither rev1 nor rev2 stays active.
+    let satisfied = db.satisfy_ci_continuation(PR, "head-3").unwrap().unwrap();
+    assert_eq!(satisfied.state, CiContinuationState::Satisfied);
+    db.finish_ci_continuation(PR).unwrap();
+    db.release_review_hold(new_rev_id, None).unwrap();
+    for id in [&rev_id, &new_rev_id.to_owned()] {
+        let (WorkItem::Task(t) | WorkItem::Chore(t)) = db.get_work_item(id).unwrap() else {
+            panic!("expected task {id}");
+        };
+        assert_ne!(t.status, TaskStatus::Active, "revision {id} must not stay active");
+    }
 }
 
 struct ReconcileContinuationHost;
