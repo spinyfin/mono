@@ -63,14 +63,14 @@ hosts:
       class: azure-spot,
       os: linux,
       status: planned,
-      notes: "First D16ads v5 Spot Linux worker (16 slots, 600 GiB disposable NVMe, 240 GiB initial ext4 CAS cap / provisional 450 GiB target; test-only routing gate, no Buildkite agent)",
+      notes: "First D16ads v5 Spot Linux worker (8 slots, 600 GiB disposable NVMe, 240 GiB initial ext4 CAS cap / provisional 450 GiB target; test-only routing gate, no Buildkite agent)",
     }
   balveda:
     {
       class: azure-spot,
       os: linux,
       status: planned,
-      notes: "Second D16ads v5 Spot Linux worker (onboard only after horza passes test-only routing, drain, and eviction/rejoin gates)",
+      notes: "Second D16ads v5 Spot Linux worker (8 slots; onboard only after horza passes test-only routing, drain, and eviction/rejoin gates)",
     }
 ---
 
@@ -178,10 +178,10 @@ Common to every local Linux host (`beelink-ser`, `nuc11`):
 
 Azure Spot Linux worker hosts (`azure-spot`, remote-execution worker only):
 
-| Host      | Hardware                                                                              | Role                                                                | Worker slots                    | Local CAS cap (`max_bytes`)                                                                     | Worker data                                   | Hub address in worker config                    | Buildkite agents |
-| --------- | ------------------------------------------------------------------------------------- | ------------------------------------------------------------------- | ------------------------------- | ----------------------------------------------------------------------------------------------- | --------------------------------------------- | ----------------------------------------------- | ---------------- |
-| `horza`   | Azure Spot `Standard_D16ads_v5` (16 vCPUs, 64 GiB RAM, 600 GiB disposable local NVMe) | Planned first cloud Linux worker (gated on verified test-only pool) | 16 (`MemoryHigh=32G`/`Max=36G`) | Provisional 450 GiB (`483183820800` B); start at 240 GiB (`257698037760` B) on non-reflink ext4 | `/mnt/ephemeral/nativelink-linux-worker/v1.8` | Private endpoint (`rbe.dubh.org` via Tailscale) | none             |
-| `balveda` | Azure Spot `Standard_D16ads_v5` (16 vCPUs, 64 GiB RAM, 600 GiB disposable local NVMe) | Planned second cloud Linux worker (only after `horza` L10)          | 16 (`MemoryHigh=32G`/`Max=36G`) | Provisional 450 GiB (`483183820800` B); start at 240 GiB (`257698037760` B) on non-reflink ext4 | `/mnt/ephemeral/nativelink-linux-worker/v1.8` | Private endpoint (`rbe.dubh.org` via Tailscale) | none             |
+| Host      | Hardware                                                                              | Role                                                                | Worker slots                   | Local CAS cap (`max_bytes`)                                                                     | Worker data                                   | Hub address in worker config                    | Buildkite agents |
+| --------- | ------------------------------------------------------------------------------------- | ------------------------------------------------------------------- | ------------------------------ | ----------------------------------------------------------------------------------------------- | --------------------------------------------- | ----------------------------------------------- | ---------------- |
+| `horza`   | Azure Spot `Standard_D16ads_v5` (16 vCPUs, 64 GiB RAM, 600 GiB disposable local NVMe) | Planned first cloud Linux worker (gated on verified test-only pool) | 8 (`MemoryHigh=32G`/`Max=36G`) | Provisional 450 GiB (`483183820800` B); start at 240 GiB (`257698037760` B) on non-reflink ext4 | `/mnt/ephemeral/nativelink-linux-worker/v1.8` | Private endpoint (`rbe.dubh.org` via Tailscale) | none             |
+| `balveda` | Azure Spot `Standard_D16ads_v5` (16 vCPUs, 64 GiB RAM, 600 GiB disposable local NVMe) | Planned second cloud Linux worker (only after `horza` L10)          | 8 (`MemoryHigh=32G`/`Max=36G`) | Provisional 450 GiB (`483183820800` B); start at 240 GiB (`257698037760` B) on non-reflink ext4 | `/mnt/ephemeral/nativelink-linux-worker/v1.8` | Private endpoint (`rbe.dubh.org` via Tailscale) | none             |
 
 Azure Spot boundaries:
 
@@ -572,7 +572,7 @@ Azure Spot boundaries:
      - `NATIVELINK_COMMIT` in `nativelink/build-worker.sh` is a fork commit that contains `466e6c9d54ef`, and the hub and every worker run that release. An older hub rejects the `spot_spillover` field.
      - Every static worker, Linux and macOS, registers `worker_tier=local`, `local_only=1` and its own non-empty `worker-host`. Roll this out before the hub gets `spot_spillover`.
      - `nativelink/hub.json5` declares `OSFamily`, `local_only`, `worker_tier` and `worker-host` as `exact`, and its `MAIN_SCHEDULER` simple scheduler has `spot_spillover` with `spot_hosts` listing the exact Spot `worker-host` names and `quarantine_on_connect: true`. `enabled` starts `false`. If it is bound to an environment variable, `release/hub.json` must render that variable; the hub rollout rejects unmanaged `hub.env` keys.
-     - `release/hosts.json` lists this host in `ephemeral_hosts` (initially `horza` only; do not add `balveda` until L10) with `platform: "linux-x86_64"`, `tier: "spot"` and `slots: 16`, with the matching `node-ephemeral` target added to `prometheus/prometheus.yml` in the same change (`prometheus/validate.py` rejects a mismatch), and the approved `nativelink-hub-deploy` has rendered `NL_HEALTH_STATIC_WORKERS` and `NL_HEALTH_EPHEMERAL_WORKERS` (including this host) into `headcrash`'s deployed `hub.env`. Merging the entry is a NativeLink release, but the entry takes effect only after that hub rollout. J24 refuses to start the worker until the deployed list includes it.
+     - `release/hosts.json` lists this host in `ephemeral_hosts` (initially `horza` only; do not add `balveda` until L10) with `platform: "linux-x86_64"`, `tier: "spot"` and `slots: 8`, with the matching `node-ephemeral` target added to `prometheus/prometheus.yml` in the same change (`prometheus/validate.py` rejects a mismatch), and the approved `nativelink-hub-deploy` has rendered `NL_HEALTH_STATIC_WORKERS` and `NL_HEALTH_EPHEMERAL_WORKERS` (including this host) into `headcrash`'s deployed `hub.env`. Merging the entry selects a new NativeLink release (versioned by build number and commit), but the entry takes effect only after that hub rollout. Deploy the hub before reconnecting horza with 8 slots: the rendered `NL_HEALTH_EPHEMERAL_SPECS` must contain `horza:linux-x86_64:8`. If horza connects first while the hub still expects 16, hub health reports `Slot drift on ephemeral worker horza` and the exporter counts it as unexpected. J24 refuses to start the worker until the deployed identity list includes it; that identity check alone does not verify its slot count.
      - The worker renderer produces a Spot `worker.json5` with `worker_tier=spot`, `OSFamily=linux`, the exact `worker-host` and **no** `local_only`.
      - The routing attestation command defined in J24 exists on `main`.
 
@@ -1197,7 +1197,7 @@ Azure Spot boundaries:
 
 - [ ] Tune swappiness and keep swap off the disposable SSD (Azure Spot) {#c26 who=claude hosts=azure-spot}
 
-  `Standard_D16ads_v5` provides 64 GiB RAM for a 16-slot worker capped at `MemoryHigh=32G`/`MemoryMax=36G` with zero Buildkite agents, leaving ~26 GiB for the OS, page cache, and per-action tmpfs peaks. Lower `vm.swappiness` to 10, keep large swap files off the persistent OS disk, and never place swap on the disposable local SSD (where preemption wipes the device).
+  `Standard_D16ads_v5` provides 64 GiB RAM for an 8-slot worker capped at `MemoryHigh=32G`/`MemoryMax=36G` with zero Buildkite agents, leaving ~26 GiB for the OS, page cache, and per-action tmpfs peaks. Lower `vm.swappiness` to 10, keep large swap files off the persistent OS disk, and never place swap on the disposable local SSD (where preemption wipes the device).
 
   ```sh
   printf 'vm.swappiness = 10\n' | sudo tee /etc/sysctl.d/90-ci-swappiness.conf
@@ -2509,7 +2509,7 @@ Slots: start at the value for the host's class and raise only after a day of rea
 | 12-core M6 mini, 16 GB    | 10                                                                                                 | 40 GB                                                                           | determinist was cut from 18 on 2026-12-02                                                                                        |
 | 18-core Mac Studio, 64 GB | 22, then 28                                                                                        | 40 GB                                                                           | cores are the limit, not memory                                                                                                  |
 | Linux                     | by RAM: reserve 3 GiB OS + 2 GiB/agent (+ 8 GiB on headcrash), then 1 slot per 2 GiB (matches J14) | 150 GB                                                                          | headcrash 16, empiricist 20, zoologist 3, diziet 2, ethicsgradient 24 (J14 36G/40G exception)                                    |
-| Azure Spot `D16ads_v5`    | 16 (1 per vCPU; 0 Buildkite agents → `MemoryHigh=32G`, `MemoryMax=36G`)                            | 240 GiB initial ext4 (`257698037760` B); 450 GiB (`483183820800` B) provisional | `/mnt/ephemeral` 600 GiB disposable NVMe; non-reflink ext4 duplicates uncounted `content.exec` up to `2x` `max_bytes` (F11, J21) |
+| Azure Spot `D16ads_v5`    | 8 (1 per physical core; 0 Buildkite agents; fixed `MemoryHigh=32G`, `MemoryMax=36G`)               | 240 GiB initial ext4 (`257698037760` B); 450 GiB (`483183820800` B) provisional | `/mnt/ephemeral` 600 GiB disposable NVMe; non-reflink ext4 duplicates uncounted `content.exec` up to `2x` `max_bytes` (F11, J21) |
 
 ### macOS
 
@@ -2890,12 +2890,14 @@ Slots: start at the value for the host's class and raise only after a day of rea
 
 - [ ] Verify unique worker identity and render persistent `worker.json5` (Azure Spot) {#j21 who=claude hosts=azure-spot}
 
-  Confirm `<host>` has a unique `^[a-z]+$` short hostname, does not collide with `release/hosts.json` or any sibling Spot VM (`/etc/machine-id`, SSH host key, and Tailscale IPv4 must all differ when bringing up `balveda` alongside `horza`), and render `/home/bduff/nativelink/worker.json5` on the persistent OS disk using `E8`'s verified private `NL_SPOT_HUB_HOST`, `SLOTS=16`, `remote_cache_compression=True`, `DATA=/mnt/ephemeral/nativelink-linux-worker/v1.8`, and the conservative non-reflink `ext4` cap `CAP=257698037760` (`240 GiB`). Because `FilesystemStore` `<content_path>.exec` `0o555` copies are uncounted by `max_bytes` and allocate full blocks on non-reflink `ext4` (up to `2 * max_bytes`), the proposed `450 GiB` (`483183820800` B) CAS figure is **provisional** and is refused by default on `ext4` unless `ALLOW_PROVISIONAL_CAS_CAP=1` is explicitly passed after verifying `content.exec / content` headroom or CoW reflink sharing (F11, `mono#5371`). Keep `nativelink-worker.service` stopped and disabled here.
+  Confirm `<host>` has a unique `^[a-z]+$` short hostname, does not collide with `release/hosts.json` or any sibling Spot VM (`/etc/machine-id`, SSH host key, and Tailscale IPv4 must all differ when bringing up `balveda` alongside `horza`), and render `/home/bduff/nativelink/worker.json5` on the persistent OS disk using `E8`'s verified private `NL_SPOT_HUB_HOST`, the slot count from this host's `ephemeral_hosts` entry in `release/hosts.json` (currently 8), `remote_cache_compression=True`, `DATA=/mnt/ephemeral/nativelink-linux-worker/v1.8`, and the conservative non-reflink `ext4` cap `CAP=257698037760` (`240 GiB`). Because `FilesystemStore` `<content_path>.exec` `0o555` copies are uncounted by `max_bytes` and allocate full blocks on non-reflink `ext4` (up to `2 * max_bytes`), the proposed `450 GiB` (`483183820800` B) CAS figure is **provisional** and is refused by default on `ext4` unless `ALLOW_PROVISIONAL_CAS_CAP=1` is explicitly passed after verifying `content.exec / content` headroom or CoW reflink sharing (F11, `mono#5371`). Keep `nativelink-worker.service` stopped and disabled here.
 
-  The rendered file must also carry `worker_tier=spot` and no `local_only`. That comes from the reviewed renderer (A15), which the block selects with `tier='spot'`, never from a hand edit. Before writing anything, the block runs the routing attestation's own worker-config check (J24) on the rendered bytes. A wrong label, including `local_only`, exits non-zero without writing `worker.json5` or printing `SPOT_WORKER_CONFIG_OK`. A `~/mono-re` older than the Spot-aware renderer is refused this way: update it to current `main` and rerun.
+  The rendered file must also carry `worker_tier=spot` and no `local_only`. That comes from the reviewed renderer (A15), which the block selects with `tier='spot'`, never from a hand edit. Before writing anything, the block runs the routing attestation's own worker-config check (J24) on the rendered bytes. A wrong label, including `local_only`, exits non-zero without writing `worker.json5` or printing `SPOT_WORKER_CONFIG_OK`. A `~/mono-re` older than the Spot-aware renderer is refused this way, while a stale `release/hosts.json` checkout would silently render the previous slot count; the command below pulls `~/mono-re` first and prints the commit before rendering. Changing slots on an existing Spot host requires pulling `~/mono-re`, re-running J21, restarting `nativelink-worker.service`, and requalifying (J24–J27).
 
   ```sh
-  HOST='<host>' SLOTS='16' CAP='257698037760' DATA='/mnt/ephemeral/nativelink-linux-worker/v1.8' PEER_IDENTITY_JSON='' python3 - <<'PY'
+  git -C ~/mono-re pull --ff-only
+  git -C ~/mono-re rev-parse --short HEAD
+  HOST='<host>' CAP='257698037760' DATA='/mnt/ephemeral/nativelink-linux-worker/v1.8' PEER_IDENTITY_JSON='' python3 - <<'PY'
   import json, os, re, socket, subprocess, sys
   from pathlib import Path
   home = Path(os.environ.get('NL_TEST_HOME', str(Path.home())))
@@ -2907,8 +2909,13 @@ Slots: start at the value for the host's class and raise only after a day of rea
   static_host = os.environ.get('NL_TEST_HOSTNAME') or socket.gethostname().split('.', 1)[0]
   assert re.fullmatch(r'[a-z]+', name), f'Spot worker name {name!r} must match ^[a-z]+$'
   assert static_host == name, f'Runtime hostname {static_host!r} does not match {name!r}'
-  fleet = {h['name'] for h in json.loads((source / 'release/hosts.json').read_text())['hosts']}
+  inventory = config.inventory(source / 'release/hosts.json')
+  fleet = {h['name'] for h in inventory['hosts']}
   assert name not in fleet, f'{name!r} collides with release/hosts.json'
+  approved = next((h for h in inventory.get('ephemeral_hosts', []) if h['name'] == name), None)
+  assert approved and approved['platform'] == 'linux-x86_64' and approved['tier'] == 'spot', f'{name!r} needs an approved Linux Spot entry in release/hosts.json'
+  slots = approved.get('slots')
+  assert type(slots) is int and slots > 0, f'{name!r} needs a positive slot count in release/hosts.json'
   dest = home / 'nativelink'
   env_lines = dict(
       line.split('=', 1)
@@ -2929,8 +2936,8 @@ Slots: start at the value for the host's class and raise only after a day of rea
           assert my_identity[field] != peer[field], f'Cloned VM collision with peer on {field}: {my_identity[field]!r}'
   SAFE_EXT4_MAX_BYTES = 257_698_037_760    # 240 GiB: 2*240 + 36 GiB work/tmp = 516 GiB <= ~588 GiB ext4
   PROVISIONAL_MAX_BYTES = 483_183_820_800  # 450 GiB provisional ceiling
-  slots, cap = int(os.environ['SLOTS']), int(os.environ['CAP'])
-  assert slots == 16 and 100_000_000_000 <= cap <= PROVISIONAL_MAX_BYTES, (slots, cap)
+  cap = int(os.environ['CAP'])
+  assert 100_000_000_000 <= cap <= PROVISIONAL_MAX_BYTES, cap
   if cap > SAFE_EXT4_MAX_BYTES and os.environ.get('ALLOW_PROVISIONAL_CAS_CAP') != '1':
       raise RuntimeError(
           f'CAP={cap} exceeds conservative non-reflink ext4 cap {SAFE_EXT4_MAX_BYTES} (240 GiB): '
@@ -2960,7 +2967,7 @@ Slots: start at the value for the host's class and raise only after a day of rea
   PY
   ```
 
-  When onboarding `balveda`, first copy `horza:nativelink/spot-identity.json` to `/tmp/peer-spot-identity.json` on `balveda` and pass `PEER_IDENTITY_JSON=/tmp/peer-spot-identity.json` so a cloned OS image is caught immediately.
+  When onboarding `balveda`, first merge its approved 8-slot `ephemeral_hosts` entry and deploy the hub as required by A15; J21 refuses an unlisted host. Then copy `horza:nativelink/spot-identity.json` to `/tmp/peer-spot-identity.json` on `balveda` and pass `PEER_IDENTITY_JSON=/tmp/peer-spot-identity.json` so a cloned OS image is caught immediately.
 
 - [ ] Install the isolated action sandbox, sync timer, and Tailscale-bound status reporter (Azure Spot) {#j22 who=claude hosts=azure-spot}
 
@@ -2993,7 +3000,9 @@ Slots: start at the value for the host's class and raise only after a day of rea
 
 - [ ] Install the worker user unit, `32G`/`36G` memory cap, and fail-closed ephemeral launcher (keep disabled) (Azure Spot) {#j23 who=claude hosts=azure-spot}
 
-  Install `nativelink-worker.service` (which sets `SuccessExitStatus=143` so a normal `SIGTERM` stop leaves the unit `inactive` rather than `failed`, while `Restart=always` and `RestartPreventExitStatus=78` still apply), `60-v1.8.conf`, `memory.conf` (`AGENTS=0`, `SLOTS=16` on 64 GiB RAM → `MemoryHigh=32G`, `MemoryMax=36G`, `OOMScoreAdjust=300`), and `70-spot-ephemeral.conf` (ordered after `60-v1.8.conf`) plus `/home/bduff/nativelink/check-ephemeral-ready.py` on the persistent OS disk. `[Unit]` `AssertPathIsMountPoint=/mnt/ephemeral` refuses to start the unit at all when unmounted, and `check-ephemeral-ready.py --exec` runs as the main `ExecStart` process before `os.execv`ing `nativelink`: if `/mnt/ephemeral` shares `st_dev` with `/`, `.ready` or `v1.8/{content,tmp,work}` is missing/unwritable, or `action-sandbox.sh` is missing/non-executable, the main process exits `78` so `RestartPreventExitStatus=78` stops `Restart=always` fail-closed without crash-looping (`RestartPreventExitStatus=` applies only to `ExecStart=`, not `ExecStartPre=`). Keep `nativelink-worker.service` **disabled and stopped** until J24 verifies test-only routing.
+  The 8-slot limit matches the VM's physical cores to reduce CPU contention. Keep the existing 32G/36G memory budget: the dedicated VM has 64 GiB RAM, runs no Buildkite agents, and showed no memory pressure at 16 slots. Halving concurrency must not halve available memory. The RAM guard still refuses a machine too small for this budget.
+
+  Install `nativelink-worker.service` (which sets `SuccessExitStatus=143` so a normal `SIGTERM` stop leaves the unit `inactive` rather than `failed`, while `Restart=always` and `RestartPreventExitStatus=78` still apply), `60-v1.8.conf`, `memory.conf` (fixed budget on 64 GiB RAM with no Buildkite agents: `MemoryHigh=32G`, `MemoryMax=36G`, `OOMScoreAdjust=300`), and `70-spot-ephemeral.conf` (ordered after `60-v1.8.conf`) plus `/home/bduff/nativelink/check-ephemeral-ready.py` on the persistent OS disk. `[Unit]` `AssertPathIsMountPoint=/mnt/ephemeral` refuses to start the unit at all when unmounted, and `check-ephemeral-ready.py --exec` runs as the main `ExecStart` process before `os.execv`ing `nativelink`: if `/mnt/ephemeral` shares `st_dev` with `/`, `.ready` or `v1.8/{content,tmp,work}` is missing/unwritable, or `action-sandbox.sh` is missing/non-executable, the main process exits `78` so `RestartPreventExitStatus=78` stops `Restart=always` fail-closed without crash-looping (`RestartPreventExitStatus=` applies only to `ExecStart=`, not `ExecStartPre=`). Keep `nativelink-worker.service` **disabled and stopped** until J24 verifies test-only routing.
 
   ```sh
   W="$HOME/mono-re/tools/remote-execution/nativelink/headcrash-worker"
@@ -3068,16 +3077,13 @@ Slots: start at the value for the host's class and raise only after a day of rea
   ExecStart=/usr/bin/python3 %h/nativelink/check-ephemeral-ready.py --exec %h/nativelink/nativelink %h/nativelink/worker.json5
   RestartPreventExitStatus=78
   EOF
-  AGENTS=0 SLOTS=16 python3 - <<'PY'
-  import os, re
+  python3 - <<'PY'
+  import re
   from pathlib import Path
-  slots, agents = int(os.environ['SLOTS']), int(os.environ['AGENTS'])
   mem_kb = int(re.search(r'^MemTotal:\s+(\d+)\s+kB$', Path('/proc/meminfo').read_text(), re.M).group(1))
   ram_gib = mem_kb // (1024 * 1024)
-  reserve = 3 + 2 * agents
-  budget = ram_gib - reserve
-  high = 2 * slots
-  hard = high + min(4, max(2, slots // 4))
+  budget = ram_gib - 3  # OS reserve; Spot workers run no Buildkite agents.
+  high, hard = 32, 36  # Independent of CPU slots on the dedicated 64 GiB VM.
   assert hard <= budget, f'MemoryMax={hard}G exceeds RAM budget {budget}G'
   conf = Path.home() / '.config/systemd/user/nativelink-worker.service.d/memory.conf'
   conf.write_text(f'[Service]\nMemoryHigh={high}G\nMemoryMax={hard}G\nOOMScoreAdjust=300\n')

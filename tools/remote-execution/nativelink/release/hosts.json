@@ -162,7 +162,7 @@
       "name": "horza",
       "platform": "linux-x86_64",
       "tier": "spot",
-      "slots": 16
+      "slots": 8
     }
   ]
 }
