@@ -139,9 +139,9 @@ fn classify_review_section_for_family(
                 REVIEW_GATE_OUTCOME_SKIPPED_CYCLE_CAP | REVIEW_GATE_OUTCOME_SKIPPED_NOOP
             )
         });
-    // Keep Pending only while the engine still owes a revision or a verdict.
-    // When `unscheduled_wait` already determined who acts next, follow it so
-    // a card waiting for a person can never sit in Pending.
+    // Keep Pending only while the engine still owes a revision or a verdict,
+    // or while required CI is not yet green. When `unscheduled_wait` already
+    // determined a person acts next and required CI is green, move out of Pending.
     let engine_owes_review_step = match (ai_state, wait_next_actor) {
         // Kill switch off: findings and unreviewed heads always wait in Pending.
         (Some(AI_REVIEW_STATE_REVIEWED_WITH_FINDINGS | AI_REVIEW_STATE_NOT_REVIEWED), _) if !waiting_in_ready => true,
@@ -160,7 +160,10 @@ fn classify_review_section_for_family(
     if task.ready_for_review || is_conflicting_ready(task) {
         return Some(ReviewSection::Ready);
     }
-    if waiting_in_ready && wait_next_actor == ReviewNextActor::Human {
+    if waiting_in_ready
+        && wait_next_actor == ReviewNextActor::Human
+        && task.ci_required_state.as_deref() == Some("success")
+    {
         return Some(ReviewSection::Ready);
     }
     Some(ReviewSection::Pending)
@@ -601,7 +604,7 @@ mod tests {
     }
 
     #[test]
-    fn human_next_actor_never_lands_in_pending() {
+    fn human_next_actor_respects_required_ci_gate() {
         for ai_state in [
             None,
             Some("not_reviewed"),
@@ -631,16 +634,135 @@ mod tests {
                             t.ready_for_review = ci == Some("success") && mergeable == Some("mergeable");
                             let section =
                                 classify_review_section_for_family(&t, false, true, ReviewNextActor::Human, true);
-                            assert_ne!(
-                                section,
-                                Some(ReviewSection::Pending),
-                                "human next_actor landed in Pending for ai={ai_state:?} ci={ci:?} mergeable={mergeable:?} deferred={deferred} rev={findings_rev:?}"
-                            );
+                            if ci == Some("success") {
+                                assert_ne!(
+                                    section,
+                                    Some(ReviewSection::Pending),
+                                    "human next_actor landed in Pending with green CI for ai={ai_state:?} mergeable={mergeable:?} deferred={deferred} rev={findings_rev:?}"
+                                );
+                            } else if ci != Some("fail") && !matches!(ai_state, Some("reviewing" | "review_queued")) {
+                                assert_eq!(
+                                    section,
+                                    Some(ReviewSection::Pending),
+                                    "human next_actor bypassed CI gate for ai={ai_state:?} ci={ci:?} mergeable={mergeable:?} deferred={deferred} rev={findings_rev:?}"
+                                );
+                            }
                         }
                     }
                 }
             }
         }
+    }
+
+    #[test]
+    fn required_review_with_in_progress_ci_waits_in_pending() {
+        let dir = std::env::temp_dir().join(format!(
+            "boss-review-section-ci-gate-{}-{}",
+            std::process::id(),
+            boss_engine_utils::epoch_time::now_epoch_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = crate::test_support::open_with_cached_schema(dir.join("work.db")).unwrap();
+        let product = crate::test_support::create_test_product(&db);
+        let item = crate::test_support::create_test_chore(&db, &product.id, "required review with ci running");
+        db.connect()
+            .unwrap()
+            .execute(
+                "UPDATE tasks SET status = 'in_review',
+                                  pr_url = 'https://github.com/spinyfin/mono/pull/9901',
+                                  pr_head_sha = 'head9901',
+                                  pr_mergeable_state = 'mergeable',
+                                  ci_required_state = 'in_progress',
+                                  review_required_state = 'required'
+                 WHERE id = ?1",
+                [&item.id],
+            )
+            .unwrap();
+        let tree = db.get_work_tree(&product.id).unwrap();
+        let task = tree
+            .chores
+            .iter()
+            .find(|c| c.id == item.id)
+            .expect("chore present in work tree");
+        let runtime = tree
+            .task_runtimes
+            .iter()
+            .find(|rt| rt.work_item_id == item.id)
+            .expect("runtime present in work tree");
+        assert_eq!(task.review_section, Some(ReviewSection::Pending));
+        assert_eq!(
+            runtime.dispatch_wait_reason.as_deref(),
+            Some(boss_engine_storage_values::dispatch_wait::DISPATCH_WAIT_REASON_REVIEW_COMPLETE)
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn non_findings_human_review_waits_name_required_action() {
+        let dir = std::env::temp_dir().join(format!(
+            "boss-review-human-labels-{}-{}",
+            std::process::id(),
+            boss_engine_utils::epoch_time::now_epoch_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = crate::test_support::open_with_cached_schema(dir.join("work.db")).unwrap();
+        let product = crate::test_support::create_test_product(&db);
+        let required = crate::test_support::create_test_chore(&db, &product.id, "review required");
+        let changes = crate::test_support::create_test_chore(&db, &product.id, "changes requested");
+        let cycle_hold = crate::test_support::create_test_chore(&db, &product.id, "cycle bound hold");
+        for (id, review_state, pr) in [
+            (&required.id, "required", 9910),
+            (&changes.id, "changes_requested", 9911),
+            (&cycle_hold.id, "unknown", 9912),
+        ] {
+            db.connect()
+                .unwrap()
+                .execute(
+                    "UPDATE tasks SET status = 'in_review',
+                                      pr_url = ?2,
+                                      pr_head_sha = ?3,
+                                      pr_mergeable_state = 'mergeable',
+                                      ci_required_state = 'success',
+                                      review_required_state = ?4
+                     WHERE id = ?1",
+                    rusqlite::params![
+                        id,
+                        format!("https://github.com/spinyfin/mono/pull/{pr}"),
+                        format!("head{pr}"),
+                        review_state,
+                    ],
+                )
+                .unwrap();
+        }
+        db.connect()
+            .unwrap()
+            .execute(
+                "INSERT INTO work_attention_items (
+                    id, execution_id, work_item_id, kind, status, title, body_markdown, created_at, resolved_at,
+                    last_raised_at
+                 ) VALUES ('att-cycle-hold', NULL, ?1, 'pr_review_cycle_bound', 'open', 'limit', '', '0', NULL, '0')",
+                rusqlite::params![cycle_hold.id],
+            )
+            .unwrap();
+        let tree = db.get_work_tree(&product.id).unwrap();
+        let label_of = |id: &str| {
+            tree.task_runtimes
+                .iter()
+                .find(|rt| rt.work_item_id == id)
+                .and_then(|rt| rt.dispatch_wait_label.as_deref())
+                .unwrap_or("")
+                .to_owned()
+        };
+        assert_eq!(
+            label_of(&required.id),
+            crate::unscheduled_wait::REVIEW_REQUIRED_WAIT_LABEL
+        );
+        assert_eq!(
+            label_of(&changes.id),
+            crate::unscheduled_wait::CHANGES_REQUESTED_WAIT_LABEL
+        );
+        assert_eq!(label_of(&cycle_hold.id), crate::unscheduled_wait::HUMAN_HOLD_WAIT_LABEL);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
