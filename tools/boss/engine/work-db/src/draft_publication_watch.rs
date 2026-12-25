@@ -7,8 +7,10 @@
 //! for is never adopted.
 use super::draft_publication::{DraftBlocker, DraftPublication, load, pushes_commits};
 use super::*;
+use crate::schema_init::table_has_column;
 
 pub(crate) const MIGRATION_ID: &str = "20261223_1827_pr_draft_intents";
+pub(crate) const INTENT_EXECUTION_MIGRATION_ID: &str = "20261224_2335_pr_draft_intent_execution";
 
 /// Trunk intent state: merge requested while the PR was a draft the engine has
 /// yet to publish.
@@ -37,6 +39,16 @@ pub(crate) fn migrate(conn: &Connection) -> Result<()> {
     Ok(())
 }
 
+pub(crate) fn migrate_intent_execution(conn: &Connection) -> Result<()> {
+    if !table_has_column(conn, "pr_draft_intents", "execution_id")? {
+        conn.execute_batch("ALTER TABLE pr_draft_intents ADD COLUMN execution_id TEXT;")?;
+    }
+    if !table_has_column(conn, "pr_draft_intents", "expected_branch")? {
+        conn.execute_batch("ALTER TABLE pr_draft_intents ADD COLUMN expected_branch TEXT;")?;
+    }
+    Ok(())
+}
+
 /// One PR whose draft state the engine still has something to learn about.
 #[derive(Debug, Clone, PartialEq, Eq, bon::Builder)]
 #[builder(on(String, into))]
@@ -50,6 +62,9 @@ pub struct DraftWatch {
     pub manual: bool,
     /// Ownership is recorded. Otherwise only an intent exists.
     pub owned: bool,
+    /// When only an intent exists, the branch the requesting run was expected
+    /// to push. A draft on any other branch is not adopted.
+    pub expected_branch: Option<String>,
 }
 
 /// What the PR-writing executions of one PR say about its delivery.
@@ -184,27 +199,97 @@ fn producer_state(
     })
 }
 
-/// The intent of the item bound to `pr_url`, if one was recorded.
-fn intent_for_pr(conn: &Connection, pr_url: &str) -> Result<Option<(String, bool)>> {
-    Ok(conn
-        .query_row(
-            "SELECT i.work_item_id, i.manual FROM pr_draft_intents i
+pub(super) fn producer_state_in_tx(
+    conn: &Connection,
+    work_item_id: &str,
+    pr_url: &str,
+    declarations_required: bool,
+) -> Result<DraftProducers> {
+    producer_state(conn, work_item_id, pr_url, declarations_required)
+}
+
+/// Whether `pr_url` still has an unadopted draft intent, so a Merge press
+/// would need the PR's observed head branch to decide adoption.
+pub fn draft_pr_adoption_pending(conn: &Connection, pr_url: &str) -> Result<bool> {
+    Ok(conn.query_row(
+        "SELECT EXISTS (
+             SELECT 1 FROM pr_draft_intents i
              JOIN tasks t ON t.id = i.work_item_id
-             WHERE t.pr_url = ?1 AND t.deleted_at IS NULL",
+             LEFT JOIN work_executions e ON e.id = i.execution_id
+             WHERE t.pr_url = ?1 AND t.deleted_at IS NULL
+               AND (i.execution_id IS NULL OR e.status NOT IN ('failed', 'cancelled', 'orphaned'))
+         ) AND NOT EXISTS (
+             SELECT 1 FROM pr_draft_publications WHERE pr_url = ?1
+         )",
+        params![pr_url],
+        |r| r.get(0),
+    )?)
+}
+
+/// The intent of the item bound to `pr_url`, if one was recorded and its
+/// requesting execution did not end in failure, cancellation, or orphanhood.
+/// When `branch_gate_enabled` is true and the intent/work-item has known
+/// expected branches, only adopts when `head_branch` is provided and matches
+/// one of those branches via [`boss_engine_storage_values::branch_identity::head_identifies_any_branch`].
+fn intent_for_pr(
+    conn: &Connection,
+    pr_url: &str,
+    head_branch: Option<&str>,
+    branch_gate_enabled: bool,
+) -> Result<Option<(String, bool)>> {
+    let row: Option<(String, bool, Option<String>)> = conn
+        .query_row(
+            "SELECT i.work_item_id, i.manual, i.expected_branch FROM pr_draft_intents i
+             JOIN tasks t ON t.id = i.work_item_id
+             LEFT JOIN work_executions e ON e.id = i.execution_id
+             WHERE t.pr_url = ?1 AND t.deleted_at IS NULL
+               AND (i.execution_id IS NULL OR e.status NOT IN ('failed', 'cancelled', 'orphaned'))",
             params![pr_url],
-            |r| Ok((r.get(0)?, r.get(1)?)),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         )
-        .optional()?)
+        .optional()?;
+    let Some((work_item_id, manual, expected_branch)) = row else {
+        return Ok(None);
+    };
+    if branch_gate_enabled && let Some(expected) = expected_branch.filter(|s| !s.is_empty()) {
+        let mut branches = crate::pr_binding::query_primary_execution_branches(conn, &work_item_id)?;
+        if !branches.contains(&expected) {
+            branches.push(expected);
+        }
+        let matches = head_branch.is_some_and(|head| {
+            boss_engine_storage_values::branch_identity::head_identifies_any_branch(head, &branches)
+        });
+        if !matches {
+            return Ok(None);
+        }
+    }
+    Ok(Some((work_item_id, manual)))
 }
 
 #[work_db_boundary::instrument]
 impl WorkDb {
     /// Remember that `work_item_id`'s run was told to open its PR as a draft.
     pub fn record_draft_pr_intent(&self, work_item_id: &str, manual: bool) -> Result<()> {
+        self.record_draft_pr_intent_for_execution(work_item_id, manual, None, None)
+    }
+
+    /// Remember that `execution_id` on `work_item_id` was told to open its PR
+    /// as a draft on `expected_branch`.
+    pub fn record_draft_pr_intent_for_execution(
+        &self,
+        work_item_id: &str,
+        manual: bool,
+        execution_id: Option<&str>,
+        expected_branch: Option<&str>,
+    ) -> Result<()> {
         self.connect()?.execute(
-            "INSERT INTO pr_draft_intents (work_item_id, manual, created_at) VALUES (?1, ?2, ?3)
-             ON CONFLICT(work_item_id) DO UPDATE SET manual = excluded.manual",
-            params![work_item_id, manual, now_string()],
+            "INSERT INTO pr_draft_intents (work_item_id, manual, created_at, execution_id, expected_branch)
+             VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT(work_item_id) DO UPDATE SET
+                 manual = excluded.manual,
+                 execution_id = excluded.execution_id,
+                 expected_branch = excluded.expected_branch",
+            params![work_item_id, manual, now_string(), execution_id, expected_branch],
         )?;
         Ok(())
     }
@@ -255,12 +340,12 @@ impl WorkDb {
     pub fn draft_publication_watches(&self) -> Result<Vec<DraftWatch>> {
         let conn = self.connect()?;
         let mut statement = conn.prepare(
-            "SELECT p.pr_url, p.work_item_id, t.pr_head_observation_generation, p.manual, 1, t.product_id
+            "SELECT p.pr_url, p.work_item_id, t.pr_head_observation_generation, p.manual, 1, t.product_id, NULL
              FROM pr_draft_publications p JOIN tasks t ON t.id = p.work_item_id
              WHERE p.published_at IS NULL AND t.deleted_at IS NULL AND t.status NOT IN ('done', 'archived')
                AND COALESCE(t.pr_url, p.pr_url) IN ('', p.pr_url)
              UNION ALL
-             SELECT t.pr_url, t.id, t.pr_head_observation_generation, i.manual, 0, t.product_id
+             SELECT t.pr_url, t.id, t.pr_head_observation_generation, i.manual, 0, t.product_id, i.expected_branch
              FROM pr_draft_intents i JOIN tasks t ON t.id = i.work_item_id
              WHERE COALESCE(t.pr_url, '') != '' AND t.deleted_at IS NULL AND t.status NOT IN ('done', 'archived')
                AND NOT EXISTS (SELECT 1 FROM pr_draft_publications p WHERE p.pr_url = t.pr_url)",
@@ -274,6 +359,7 @@ impl WorkDb {
                     manual: r.get(3)?,
                     owned: r.get(4)?,
                     product_id: r.get(5)?,
+                    expected_branch: r.get(6)?,
                 })
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?)
@@ -341,15 +427,36 @@ impl WorkDb {
         )? == 1)
     }
 
+    /// Whether `pr_url` has an unused draft intent, so adopting it needs the
+    /// PR's observed head branch.
+    pub fn draft_pr_adoption_pending(&self, pr_url: &str) -> Result<bool> {
+        let conn = self.connect()?;
+        draft_pr_adoption_pending(&conn, pr_url)
+    }
+
     /// A person asked to merge `pr_url` while it is a draft. If the engine
     /// publishes it, take the request as accepting `head` once no run is left to
     /// deliver it, and allow another attempt after a refusal. Returns whether
     /// the merge must wait for publication.
     pub fn accept_draft_pr_for_merge(&self, pr_url: &str, head: &str, now: i64) -> Result<bool> {
+        self.accept_draft_pr_for_merge_with_policy(pr_url, head, None, true, now)
+    }
+
+    /// Variant of [`Self::accept_draft_pr_for_merge`] that verifies the draft's
+    /// observed `head_branch` against the intent and work item's execution
+    /// branches when `branch_gate_enabled` is true.
+    pub fn accept_draft_pr_for_merge_with_policy(
+        &self,
+        pr_url: &str,
+        head: &str,
+        head_branch: Option<&str>,
+        branch_gate_enabled: bool,
+        now: i64,
+    ) -> Result<bool> {
         if self.draft_publication(pr_url)?.is_none() {
             let intent = {
                 let conn = self.connect()?;
-                intent_for_pr(&conn, pr_url)?
+                intent_for_pr(&conn, pr_url, head_branch, branch_gate_enabled)?
             };
             let Some((work_item_id, manual)) = intent else {
                 return Ok(false);

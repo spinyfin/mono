@@ -135,7 +135,26 @@ pub(super) enum DeclaredPrResolution {
     Transient { detail: String },
 }
 
+fn needs_primary_head_for(
+    work_db: &WorkDb,
+    feature_flags: &crate::feature_flags::FeatureFlagsStore,
+    pr_url: &str,
+) -> bool {
+    feature_flags.is_enabled(boss_feature_flags::WORKER_PR_DRAFT_PUBLICATION_FLAG)
+        || work_db
+            .draft_publication(pr_url)
+            .ok()
+            .flatten()
+            .is_some_and(|row| row.published_at.is_none() && !row.manual)
+}
+
 impl WorkerCompletionHandler {
+    /// Whether a primary execution's delivery must read the live PR head so
+    /// draft publication knows which commit was delivered.
+    fn needs_primary_head(&self, pr_url: &str) -> bool {
+        needs_primary_head_for(&self.work_db, &self.feature_flags, pr_url)
+    }
+
     /// Finalize delivered/blocked declarations at submit; defer no-op
     /// declarations until the driver terminal boundary. This is the
     /// counterpart to `on_stop`/`on_stop_inner` for every other completion
@@ -698,6 +717,7 @@ impl WorkerCompletionHandler {
         // path does: draft publication uses that head when a push did not
         // print one, so forgetting the create-time published head cannot
         // leave a delivered chore with nothing to publish.
+        let needs_primary_head = self.needs_primary_head(&pr_url);
         let delivered_head = if closed_unmerged {
             None
         } else if matches!(
@@ -705,8 +725,10 @@ impl WorkerCompletionHandler {
             ExecutionKind::RevisionImplementation | ExecutionKind::CiRemediation
         ) {
             self.delivered_revision_head(execution, &pr_url, verified_head).await
-        } else {
+        } else if needs_primary_head {
             self.fetch_pr_head_after(execution, &pr_url).await
+        } else {
+            None
         };
         // A revision hold is keyed on the delivered head, so a hold with no
         // head is one nothing can release: a delivery whose head cannot be
@@ -2384,5 +2406,45 @@ mod main_red_finalize_tests {
             "expected loud failure diagnostic on task, got: {:?}",
             rev.blocked_detail
         );
+    }
+
+    #[tokio::test]
+    async fn needs_primary_head_gates_on_flag_or_unpublished_owned_draft() {
+        let (db, _harness, parent_id, _revision_id, _exec) = setup_ci_fix_declared_main_red();
+        let dir = tempfile::tempdir().unwrap();
+        let flags = crate::feature_flags::FeatureFlagsStore::new(dir.path().join("feature-flags.toml"));
+        let pr_url = "https://github.com/spinyfin/mono/pull/999";
+
+        // Flag on -> always true.
+        flags
+            .set(boss_feature_flags::WORKER_PR_DRAFT_PUBLICATION_FLAG, true)
+            .unwrap();
+        assert!(needs_primary_head_for(&db, &flags, pr_url));
+
+        // Flag off with neither owned draft nor intent -> false.
+        flags
+            .set(boss_feature_flags::WORKER_PR_DRAFT_PUBLICATION_FLAG, false)
+            .unwrap();
+        assert!(!needs_primary_head_for(&db, &flags, pr_url));
+
+        // Flag off with intent only -> false (no owned publication row yet).
+        db.record_draft_pr_intent(&parent_id, false).unwrap();
+        assert!(!needs_primary_head_for(&db, &flags, pr_url));
+        db.clear_draft_pr_intent(&parent_id).unwrap();
+
+        // Flag off with owned unpublished non-manual draft -> true.
+        db.record_draft_pr_created(pr_url, &parent_id, false).unwrap();
+        assert!(needs_primary_head_for(&db, &flags, pr_url));
+
+        // Flag off with owned manual draft -> false.
+        db.require_manual_draft_publication(pr_url).unwrap();
+        assert!(!needs_primary_head_for(&db, &flags, pr_url));
+
+        // Flag off with owned already-published draft -> false.
+        let published_url = "https://github.com/spinyfin/mono/pull/1000";
+        db.record_draft_pr_created(published_url, &parent_id, false).unwrap();
+        db.record_draft_pr_published(published_url, Some("abc"), "test")
+            .unwrap();
+        assert!(!needs_primary_head_for(&db, &flags, published_url));
     }
 }

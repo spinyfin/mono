@@ -256,6 +256,7 @@ async fn rung1_defers_while_a_worker_is_live_and_leaves_the_store_untouched() {
         &fx.cube,
         &fx.candidate,
         &fx.attempt,
+        Default::default(),
     )
     .await;
     // The ladder returned while the worker was still mid-edit, and left the
@@ -270,6 +271,7 @@ async fn rung1_defers_while_a_worker_is_live_and_leaves_the_store_untouched() {
         &fx.cube,
         &fx.candidate,
         &fx.attempt,
+        Default::default(),
     )
     .await;
 
@@ -305,6 +307,7 @@ async fn rung1_still_runs_when_no_worker_is_live() {
         &fx.cube,
         &fx.candidate,
         &fx.attempt,
+        Default::default(),
     )
     .await;
 
@@ -349,6 +352,7 @@ async fn a_live_review_does_not_defer_the_ladder() {
         &fx.cube,
         &fx.candidate,
         &fx.attempt,
+        Default::default(),
     )
     .await;
     assert_eq!(outcome, LadderOutcome::Retired);

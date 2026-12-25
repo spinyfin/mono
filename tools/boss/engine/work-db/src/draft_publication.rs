@@ -191,6 +191,8 @@ fn blocker(
     })
 }
 
+type HaltedSignoffAttempt = (String, String, String, Option<i64>, Option<i64>);
+
 #[work_db_boundary::instrument]
 impl WorkDb {
     pub fn draft_publication(&self, pr_url: &str) -> Result<Option<DraftPublication>> {
@@ -253,6 +255,120 @@ impl WorkDb {
         )?;
         tx.commit()?;
         Ok(true)
+    }
+
+    /// Carry an unpublished draft's delivery forward when the engine itself
+    /// moved the PR head (for example a mechanical conflict rebase). Only
+    /// advances when `previous_head` matches the delivered head; heads pushed
+    /// by hand are never adopted. `declarations_required` is false only when
+    /// runs are not asked to declare delivery.
+    pub fn advance_draft_pr_delivery_for_engine_rebase(
+        &self,
+        pr_url: &str,
+        previous_head: &str,
+        new_head: &str,
+        declarations_required: bool,
+    ) -> Result<bool> {
+        if previous_head.is_empty() || new_head.is_empty() || previous_head == new_head {
+            return Ok(false);
+        }
+        let mut conn = self.connect()?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let Some(row) = load(&tx, pr_url)? else {
+            return Ok(false);
+        };
+        if row.published_at.is_some() || row.manual {
+            return Ok(false);
+        }
+        let now = now_string();
+        if row.delivered_head.as_deref() == Some(previous_head) {
+            tx.execute(
+                "UPDATE pr_draft_publications
+                 SET delivered_head = ?2, attempts = 0, claim_token = claim_token + 1,
+                     next_attempt_at = NULL, stopped = 0, reason = NULL, updated_at = ?3
+                 WHERE pr_url = ?1 AND published_at IS NULL AND manual = 0 AND delivered_head = ?4",
+                params![pr_url, new_head, now, previous_head],
+            )?;
+            if let Some(execution_id) = row.delivered_execution_id.as_deref() {
+                tx.execute(
+                    "UPDATE pr_draft_published_heads SET head = ?3
+                     WHERE pr_url = ?1 AND execution_id = ?2 AND head = ?4",
+                    params![pr_url, execution_id, new_head, previous_head],
+                )?;
+            }
+            tx.commit()?;
+            return Ok(true);
+        }
+        if row.delivered_head.is_none() {
+            let producers = super::draft_publication_watch::producer_state_in_tx(
+                &tx,
+                &row.work_item_id,
+                pr_url,
+                declarations_required,
+            )?;
+            if let Some(execution_id) = producers.delivered_by.as_deref()
+                && producers.delivered_head.as_deref() == Some(previous_head)
+            {
+                tx.execute(
+                    "UPDATE pr_draft_publications
+                     SET delivered_head = ?2, delivered_execution_id = ?3, delivered_at = ?4,
+                         attempts = 0, claim_token = claim_token + 1, next_attempt_at = NULL,
+                         stopped = 0, reason = NULL, updated_at = ?4
+                     WHERE pr_url = ?1 AND published_at IS NULL AND manual = 0 AND delivered_head IS NULL",
+                    params![pr_url, new_head, execution_id, now],
+                )?;
+                tx.execute(
+                    "INSERT OR REPLACE INTO pr_draft_published_heads (pr_url, execution_id, head)
+                     VALUES (?1, ?2, ?3)",
+                    params![pr_url, execution_id, new_head],
+                )?;
+                tx.commit()?;
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// Carry an unpublished draft's delivery forward after a person approves
+    /// the deletion sign-off for a mechanical rebase. The halted attempt
+    /// already recorded the pushed head; this advances `delivered_head` from
+    /// its pre-rebase head to that pushed head, exactly as if the rebase had
+    /// retired normally. The policy is read from the outcome recorded when
+    /// the push was halted, so a later flag change cannot alter the result.
+    /// Returns whether delivery moved.
+    pub fn advance_draft_pr_delivery_after_deletion_signoff(&self, work_item_id: &str) -> Result<bool> {
+        let conn = self.connect()?;
+        let attempt: Option<HaltedSignoffAttempt> = conn
+            .query_row(
+                "SELECT cr.pr_url, cr.head_sha_before, cr.head_sha_after,
+                        json_extract(outcome.value, '$.carry_forward_enabled'),
+                        json_extract(outcome.value, '$.declarations_required')
+                 FROM conflict_resolutions cr,
+                      json_each(COALESCE(cr.ladder_outcomes, '[]')) outcome
+                 WHERE cr.work_item_id = ?1
+                   AND cr.status = 'succeeded'
+                   AND json_extract(outcome.value, '$.outcome') = 'halted_for_signoff'
+                   AND NULLIF(cr.head_sha_before, '') IS NOT NULL
+                   AND NULLIF(cr.head_sha_after, '') IS NOT NULL
+                 ORDER BY cr.created_at DESC, cr.id DESC, outcome.key DESC
+                 LIMIT 1",
+                params![work_item_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+            )
+            .optional()?;
+        drop(conn);
+        let Some((pr_url, previous_head, new_head, enabled, declarations_required)) = attempt else {
+            return Ok(false);
+        };
+        if enabled == Some(0) {
+            return Ok(false);
+        }
+        self.advance_draft_pr_delivery_for_engine_rebase(
+            &pr_url,
+            &previous_head,
+            &new_head,
+            declarations_required != Some(0),
+        )
     }
 
     /// Why an attempt for `head` could not start now, without claiming one.

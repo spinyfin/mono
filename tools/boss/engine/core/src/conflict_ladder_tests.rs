@@ -288,7 +288,7 @@ async fn rung1_clean_rebase_retires_attempt_at_rung_1_with_no_worker() {
     let pub_ = Arc::new(RecordingPublisher::default());
     let cube = ScriptCube::new(Script::CleanPushed);
 
-    let outcome = try_mechanical_rungs(&db, pub_.as_ref(), &cube, &candidate, &attempt).await;
+    let outcome = try_mechanical_rungs(&db, pub_.as_ref(), &cube, &candidate, &attempt, Default::default()).await;
 
     assert_eq!(
         pub_.pr_reconcile_requests.lock().await.as_slice(),
@@ -340,7 +340,7 @@ async fn rung1_deletion_tripwire_hit_halts_for_signoff_instead_of_retiring() {
         vec!["`components/RecommendationBadge.tsx` — added by a merged parent, removed by this resolution".to_owned()],
     );
 
-    let outcome = try_mechanical_rungs(&db, pub_.as_ref(), &cube, &candidate, &attempt).await;
+    let outcome = try_mechanical_rungs(&db, pub_.as_ref(), &cube, &candidate, &attempt, Default::default()).await;
 
     assert_eq!(outcome, LadderOutcome::HaltedForSignoff { had_conflicts: false });
     // The attempt still gets stamped rung 1 / succeeded — it did push a
@@ -387,7 +387,7 @@ async fn rung1_residual_conflicts_falls_through_and_releases() {
     let pub_ = Arc::new(RecordingPublisher::default());
     let cube = ScriptCube::new(Script::Conflicts(vec!["src/lib.rs 2-sided conflict".to_owned()]));
 
-    let outcome = try_mechanical_rungs(&db, pub_.as_ref(), &cube, &candidate, &attempt).await;
+    let outcome = try_mechanical_rungs(&db, pub_.as_ref(), &cube, &candidate, &attempt, Default::default()).await;
 
     assert_eq!(
         outcome,
@@ -423,7 +423,7 @@ async fn rung1_residual_conflicts_beyond_rung2_bound_declines_rung2() {
         "src/b.rs 2-sided conflict".to_owned(),
     ]));
 
-    let outcome = try_mechanical_rungs(&db, pub_.as_ref(), &cube, &candidate, &attempt).await;
+    let outcome = try_mechanical_rungs(&db, pub_.as_ref(), &cube, &candidate, &attempt, Default::default()).await;
 
     assert_eq!(
         outcome,
@@ -447,7 +447,7 @@ async fn rung1_rebase_error_falls_through_and_releases() {
     let pub_ = Arc::new(RecordingPublisher::default());
     let cube = ScriptCube::new(Script::RebaseErrors);
 
-    let outcome = try_mechanical_rungs(&db, pub_.as_ref(), &cube, &candidate, &attempt).await;
+    let outcome = try_mechanical_rungs(&db, pub_.as_ref(), &cube, &candidate, &attempt, Default::default()).await;
 
     assert_eq!(
         outcome,
@@ -470,7 +470,7 @@ async fn rung1_clean_but_unpushed_falls_through() {
     let pub_ = Arc::new(RecordingPublisher::default());
     let cube = ScriptCube::new(Script::CleanUnpushed);
 
-    let outcome = try_mechanical_rungs(&db, pub_.as_ref(), &cube, &candidate, &attempt).await;
+    let outcome = try_mechanical_rungs(&db, pub_.as_ref(), &cube, &candidate, &attempt, Default::default()).await;
 
     // Never retire on an unpushed branch — the PR wasn't updated.
     assert_eq!(
@@ -495,7 +495,7 @@ async fn rung1_ensure_repo_error_falls_through_without_lease() {
     let pub_ = Arc::new(RecordingPublisher::default());
     let cube = ScriptCube::new(Script::EnsureRepoErrors);
 
-    let outcome = try_mechanical_rungs(&db, pub_.as_ref(), &cube, &candidate, &attempt).await;
+    let outcome = try_mechanical_rungs(&db, pub_.as_ref(), &cube, &candidate, &attempt, Default::default()).await;
 
     assert_eq!(
         outcome,
@@ -522,7 +522,7 @@ async fn rung1_lease_fails_once_then_retry_succeeds_and_proceeds() {
     let pub_ = Arc::new(RecordingPublisher::default());
     let cube = ScriptCube::with_lease_failures(Script::CleanPushed, 1);
 
-    let outcome = try_mechanical_rungs(&db, pub_.as_ref(), &cube, &candidate, &attempt).await;
+    let outcome = try_mechanical_rungs(&db, pub_.as_ref(), &cube, &candidate, &attempt, Default::default()).await;
 
     assert_eq!(outcome, LadderOutcome::Retired);
     assert_eq!(*cube.lease_calls.lock().await, 2, "one failure, then one retry");
@@ -545,7 +545,7 @@ async fn rung1_lease_fails_twice_reports_mechanical_rungs_unavailable() {
     let pub_ = Arc::new(RecordingPublisher::default());
     let cube = ScriptCube::with_lease_failures(Script::CleanPushed, 2);
 
-    let outcome = try_mechanical_rungs(&db, pub_.as_ref(), &cube, &candidate, &attempt).await;
+    let outcome = try_mechanical_rungs(&db, pub_.as_ref(), &cube, &candidate, &attempt, Default::default()).await;
 
     assert_eq!(outcome, LadderOutcome::MechanicalRungsUnavailable);
     assert_eq!(
@@ -624,7 +624,16 @@ async fn rung0_live_resolves_a_lockfile_only_residue_including_on_a_second_confl
     );
 
     // First conflict.
-    let outcome = try_mechanical_rungs_with(&db, pub_.as_ref(), &cube, &candidate, &attempt, &hermetic_resolvers).await;
+    let outcome = try_mechanical_rungs_with(
+        &db,
+        pub_.as_ref(),
+        &cube,
+        &candidate,
+        &attempt,
+        &hermetic_resolvers,
+        Default::default(),
+    )
+    .await;
     assert_eq!(
         outcome,
         LadderOutcome::Retired,
@@ -659,8 +668,16 @@ async fn rung0_live_resolves_a_lockfile_only_residue_including_on_a_second_confl
     // rather than ever reusing the first (already-succeeded) one.
     let (candidate2, attempt2) = second_conflict_attempt(&db, &candidate.product_id, &chore_id);
 
-    let outcome2 =
-        try_mechanical_rungs_with(&db, pub_.as_ref(), &cube, &candidate2, &attempt2, &hermetic_resolvers).await;
+    let outcome2 = try_mechanical_rungs_with(
+        &db,
+        pub_.as_ref(),
+        &cube,
+        &candidate2,
+        &attempt2,
+        &hermetic_resolvers,
+        Default::default(),
+    )
+    .await;
     assert_eq!(
         outcome2,
         LadderOutcome::Retired,
@@ -785,6 +802,7 @@ async fn attempt_rung0_hermetic(
         resolvers: &hermetic_resolvers,
         base_ref: None,
         refusal: WorkspaceRefusal::StopRemediation,
+        carry_policy: DraftCarryForwardPolicy::default(),
     };
     attempt_rung0_with(
         work_db,
@@ -872,7 +890,16 @@ async fn module_lock_absent_on_base_regenerates_and_retires_without_an_agent() {
         ));
         registry
     };
-    let outcome = try_mechanical_rungs_with(&db, &publisher, &cube, &candidate, &attempt, &factory).await;
+    let outcome = try_mechanical_rungs_with(
+        &db,
+        &publisher,
+        &cube,
+        &candidate,
+        &attempt,
+        &factory,
+        Default::default(),
+    )
+    .await;
     assert_eq!(outcome, LadderOutcome::Retired);
     let row = db.get_conflict_resolution(&attempt.id).unwrap().unwrap();
     assert_eq!(row.status, "succeeded");
@@ -972,7 +999,16 @@ async fn module_lock_present_on_base_regenerates_and_retires_without_an_agent() 
         ));
         registry
     };
-    let outcome = try_mechanical_rungs_with(&db, &publisher, &cube, &candidate, &attempt, &factory).await;
+    let outcome = try_mechanical_rungs_with(
+        &db,
+        &publisher,
+        &cube,
+        &candidate,
+        &attempt,
+        &factory,
+        Default::default(),
+    )
+    .await;
     assert_eq!(outcome, LadderOutcome::Retired);
     let row = db.get_conflict_resolution(&attempt.id).unwrap().unwrap();
     assert_eq!(row.status, "succeeded");
@@ -1015,7 +1051,16 @@ async fn cargo_lock_present_on_base_regenerates_and_retires_without_an_agent() {
         ));
         registry
     };
-    let outcome = try_mechanical_rungs_with(&db, &publisher, &cube, &candidate, &attempt, &factory).await;
+    let outcome = try_mechanical_rungs_with(
+        &db,
+        &publisher,
+        &cube,
+        &candidate,
+        &attempt,
+        &factory,
+        Default::default(),
+    )
+    .await;
     assert_eq!(outcome, LadderOutcome::Retired);
     let row = db.get_conflict_resolution(&attempt.id).unwrap().unwrap();
     assert_eq!(row.status, "succeeded");
@@ -1092,7 +1137,16 @@ async fn ci_merge_rebase_rung0_resolved_lockfile_reclassifies_as_conflict_and_co
         registry
     };
 
-    let outcome = try_mechanical_rungs_with(&db, &publisher, &cube, &candidate, &attempt, &factory).await;
+    let outcome = try_mechanical_rungs_with(
+        &db,
+        &publisher,
+        &cube,
+        &candidate,
+        &attempt,
+        &factory,
+        Default::default(),
+    )
+    .await;
     assert_eq!(outcome, LadderOutcome::Retired);
 
     let row = db.get_conflict_resolution(&attempt.id).unwrap().unwrap();
@@ -1162,7 +1216,7 @@ async fn mechanical_exits_persist_reasons_and_list_json_survives_reopen() {
         let (candidate, attempt, _) = blocked_with_attempt(&db);
         let publisher = RecordingPublisher::default();
         let cube = ScriptCube::new(script);
-        try_mechanical_rungs(&db, &publisher, &cube, &candidate, &attempt).await;
+        try_mechanical_rungs(&db, &publisher, &cube, &candidate, &attempt, Default::default()).await;
         drop(db);
         let reopened = boss_work_db::test_support::open_with_cached_schema(path).unwrap();
         // This is the query and serialization used by conflicts list --json.
@@ -1431,7 +1485,7 @@ async fn lockfile_only_tool_failure_fails_the_attempt_loudly_without_pushing_or_
         Script::Conflicts(vec!["MODULE.bazel.lock".into()]),
         workspace.path().to_path_buf(),
     );
-    let outcome = try_mechanical_rungs(&db, publisher.as_ref(), &cube, &candidate, &attempt).await;
+    let outcome = try_mechanical_rungs(&db, publisher.as_ref(), &cube, &candidate, &attempt, Default::default()).await;
     assert_eq!(outcome, LadderOutcome::LockfileRegenerationFailed);
     assert!(cube.pushes.lock().await.is_empty());
     let row = db.get_conflict_resolution(&attempt.id).unwrap().unwrap();
@@ -1579,6 +1633,7 @@ async fn rung0_seeds_resolvers_from_the_remote_cube_rebased_onto() {
             resolvers: &factory,
             base_ref,
             refusal: WorkspaceRefusal::StopRemediation,
+            carry_policy: DraftCarryForwardPolicy::default(),
         };
         attempt_rung0_with(
             &db,
@@ -1618,7 +1673,19 @@ async fn retire_with_already_terminal_attempt_still_clears_signal_and_broadcasts
     // A concurrent abandon wins the race: the succeeded mark becomes a no-op.
     db.mark_conflict_resolution_abandoned(&attempt.id, "raced").unwrap();
 
-    retire_attempt_at_rung(&db, pub_.as_ref(), &candidate, &attempt, 1, &[], None).await;
+    retire_attempt_at_rung(
+        &db,
+        pub_.as_ref(),
+        &candidate,
+        &attempt,
+        RungRetirement {
+            rung: 1,
+            conflicted_files: &[],
+            pushed_head: None,
+            carry_policy: Default::default(),
+        },
+    )
+    .await;
 
     assert_eq!(
         pub_.pr_reconcile_requests.lock().await.as_slice(),
@@ -1687,7 +1754,19 @@ async fn mechanical_retire_clears_a_label_left_by_an_earlier_stop() {
         .expect("fresh attempt for the new conflict");
     let mut sub = db.event_bus().subscribe(TopicFilter::kind(EventKind::WorkItemChanged));
 
-    retire_attempt_at_rung(&db, pub_.as_ref(), &candidate, &attempt, 1, &[], None).await;
+    retire_attempt_at_rung(
+        &db,
+        pub_.as_ref(),
+        &candidate,
+        &attempt,
+        RungRetirement {
+            rung: 1,
+            conflicted_files: &[],
+            pushed_head: None,
+            carry_policy: Default::default(),
+        },
+    )
+    .await;
 
     assert_eq!(
         chore_merge_queue_detail(&db, &chore_id),
@@ -1714,7 +1793,7 @@ async fn mechanical_rung_marker_is_persisted_during_rung1_and_cleared_after_reti
     // The peek double snapshots the marker mid-rebase (rung 1 in flight).
     let cube = ScriptCube::with_peek(db_path.clone(), attempt.id.clone());
 
-    let outcome = try_mechanical_rungs(&db, pub_.as_ref(), &cube, &candidate, &attempt).await;
+    let outcome = try_mechanical_rungs(&db, pub_.as_ref(), &cube, &candidate, &attempt, Default::default()).await;
     assert_eq!(outcome, LadderOutcome::Retired);
 
     // Requirement 1: while the mechanical rung ran, the attempt durably
@@ -1748,7 +1827,7 @@ async fn mechanical_rung_marker_is_cleared_on_fall_through() {
     let pub_ = Arc::new(RecordingPublisher::default());
     let cube = ScriptCube::new(Script::Conflicts(vec!["src/lib.rs 2-sided conflict".to_owned()]));
 
-    let outcome = try_mechanical_rungs(&db, pub_.as_ref(), &cube, &candidate, &attempt).await;
+    let outcome = try_mechanical_rungs(&db, pub_.as_ref(), &cube, &candidate, &attempt, Default::default()).await;
     assert!(matches!(outcome, LadderOutcome::FellThrough { .. }));
 
     // The attempt is handed to the worker path still pending, and carries no
@@ -1967,7 +2046,16 @@ async fn lockfile_only_conflict_with_failing_resolver_never_falls_through_to_a_w
         ws.path().to_path_buf(),
     );
 
-    let outcome = try_mechanical_rungs_with(&db, pub_.as_ref(), &cube, &candidate, &attempt, &failing_resolvers).await;
+    let outcome = try_mechanical_rungs_with(
+        &db,
+        pub_.as_ref(),
+        &cube,
+        &candidate,
+        &attempt,
+        &failing_resolvers,
+        Default::default(),
+    )
+    .await;
 
     assert_eq!(outcome, LadderOutcome::LockfileRegenerationFailed);
     assert!(cube.pushes.lock().await.is_empty());
@@ -2018,7 +2106,7 @@ async fn rung0_applies_a_per_path_rule_from_the_recipes_file_beside_the_database
         ws.path().to_path_buf(),
     );
 
-    let outcome = try_mechanical_rungs(&db, pub_.as_ref(), &cube, &candidate, &attempt).await;
+    let outcome = try_mechanical_rungs(&db, pub_.as_ref(), &cube, &candidate, &attempt, Default::default()).await;
 
     assert_eq!(outcome, LadderOutcome::Retired);
     assert_eq!(
@@ -2053,7 +2141,7 @@ async fn rung0_without_a_rule_leaves_the_same_conflict_to_a_worker() {
         ws.path().to_path_buf(),
     );
 
-    let outcome = try_mechanical_rungs(&db, pub_.as_ref(), &cube, &candidate, &attempt).await;
+    let outcome = try_mechanical_rungs(&db, pub_.as_ref(), &cube, &candidate, &attempt, Default::default()).await;
 
     assert!(
         matches!(
@@ -2090,7 +2178,7 @@ async fn rung0_keep_both_resolution_is_still_halted_by_the_deletion_tripwire() {
         ..ScriptCube::new(Script::Conflicts(vec!["registry.list".to_owned()]))
     };
 
-    let outcome = try_mechanical_rungs(&db, pub_.as_ref(), &cube, &candidate, &attempt).await;
+    let outcome = try_mechanical_rungs(&db, pub_.as_ref(), &cube, &candidate, &attempt, Default::default()).await;
 
     assert_eq!(outcome, LadderOutcome::HaltedForSignoff { had_conflicts: true });
     let (status, reason) = chore_state(&db, &chore_id);
@@ -2125,7 +2213,7 @@ async fn an_invalid_recipes_file_applies_none_of_its_rules() {
         ws.path().to_path_buf(),
     );
 
-    let outcome = try_mechanical_rungs(&db, pub_.as_ref(), &cube, &candidate, &attempt).await;
+    let outcome = try_mechanical_rungs(&db, pub_.as_ref(), &cube, &candidate, &attempt, Default::default()).await;
 
     assert!(matches!(outcome, LadderOutcome::FellThrough { .. }), "{outcome:?}");
     assert!(cube.pushes.lock().await.is_empty());
@@ -2185,5 +2273,337 @@ fn conflict_rules_view_delivers_configured_recipes_and_keep_both_rules() {
     assert_eq!(conflict_rules_view(&db), ConflictRulesView::default());
 }
 
+struct ReadyDraftGhRunner {
+    head: String,
+    marked_ready: std::sync::atomic::AtomicBool,
+}
+
+#[async_trait::async_trait]
+impl boss_github::gh_runner::GhRunner for ReadyDraftGhRunner {
+    async fn graphql(
+        &self,
+        query: &str,
+        _vars: &[(&str, &str)],
+        _repo: Option<&str>,
+    ) -> std::result::Result<serde_json::Value, boss_github::gh_runner::GhRunnerError> {
+        if query == boss_engine_pr_publication::PR_TARGET_QUERY {
+            return Ok(serde_json::json!({
+                "data": {
+                    "node": {
+                        "headRefOid": self.head,
+                        "baseRefName": "main",
+                        "baseRepository": { "nameWithOwner": "spinyfin/mono" }
+                    }
+                }
+            }));
+        }
+        self.marked_ready.store(true, std::sync::atomic::Ordering::SeqCst);
+        Ok(serde_json::json!({
+            "data": { "markPullRequestReadyForReview": { "pullRequest": { "isDraft": false } } }
+        }))
+    }
+
+    async fn rest_get(
+        &self,
+        path: &str,
+        _repo: Option<&str>,
+    ) -> std::result::Result<boss_github::gh_runner::GhResponse, boss_github::gh_runner::GhRunnerError> {
+        let body = if path.contains("/rules/") {
+            serde_json::json!([])
+        } else {
+            serde_json::json!({
+                "protected": true,
+                "protection": {
+                    "required_status_checks": { "enforcement_level": "non_admins", "contexts": ["build"] }
+                }
+            })
+        };
+        Ok(boss_github::gh_runner::GhResponse { body })
+    }
+
+    async fn rest_patch(
+        &self,
+        _path: &str,
+        _fields: &[(&str, &str)],
+        _repo: Option<&str>,
+    ) -> std::result::Result<boss_github::gh_runner::GhResponse, boss_github::gh_runner::GhRunnerError> {
+        unimplemented!()
+    }
+
+    async fn rest_post(
+        &self,
+        _path: &str,
+        _body: &serde_json::Value,
+        _repo: Option<&str>,
+    ) -> std::result::Result<boss_github::gh_runner::GhResponse, boss_github::gh_runner::GhRunnerError> {
+        unimplemented!()
+    }
+}
+
+fn green_draft_probe(pr_url: &str, head: &str) -> boss_observation_contracts::PrLifecycleProbe {
+    boss_observation_contracts::PrLifecycleProbe::builder()
+        .url(pr_url)
+        .node_id("PR_node")
+        .state(boss_observation_contracts::PrLifecycleState::Open(
+            boss_observation_contracts::OpenPrStatus::clean(),
+        ))
+        .review(boss_observation_contracts::PrReviewState::Unknown)
+        .labels(Vec::new())
+        .head_ref_oid(head)
+        .head_ref_name("boss/exec-1")
+        .is_draft(true)
+        .ci_checks(boss_observation_contracts::ci_observations::CiChecks {
+            completeness: boss_observation_contracts::ci_observations::CiCompleteness::Complete,
+            required_status: boss_observation_contracts::OpenPrCiStatus::Clean,
+            checks: vec![boss_observation_contracts::ci_observations::CiCheck {
+                name: "build".to_owned(),
+                verdict: boss_github::LeafVerdict::Pass,
+                details_url: None,
+                required: true,
+                role: boss_observation_contracts::ci_observations::CheckRole::Ci,
+                status: None,
+                conclusion: None,
+            }],
+        })
+        .build()
+}
+
+#[tokio::test]
+async fn engine_rebase_carries_delivered_draft_forward_to_pushed_head() {
+    let dir = tempdir().unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap();
+    let (candidate, attempt, _product_id) = blocked_with_attempt(&db);
+    let head_before = attempt.head_sha_before.clone().unwrap_or_else(|| "aaa".to_owned());
+    let pushed_head = "bbb".to_owned();
+
+    // Mark the PR as an engine-owned draft already delivered at `head_before`.
+    db.record_draft_pr_created(&candidate.pr_url, &candidate.work_item_id, false)
+        .unwrap();
+    db.accept_draft_pr_delivery(&candidate.pr_url, &head_before, Some("exec-1"))
+        .unwrap();
+    db.record_draft_pr_published_head(&candidate.pr_url, "exec-1", &head_before)
+        .unwrap();
+
+    let mut cube = ScriptCube::new(Script::CleanPushed);
+    cube.pushed_head = Some(pushed_head.clone());
+    let publisher = RecordingPublisher::default();
+
+    let outcome = try_mechanical_rungs(&db, &publisher, &cube, &candidate, &attempt, Default::default()).await;
+    assert_eq!(outcome, LadderOutcome::Retired);
+
+    let draft = db.draft_publication(&candidate.pr_url).unwrap().unwrap();
+    assert_eq!(draft.delivered_head.as_deref(), Some(pushed_head.as_str()));
+    assert_eq!(draft.delivered_execution_id.as_deref(), Some("exec-1"));
+
+    // Run publication with a green draft probe at the pushed head and confirm it publishes.
+    let gh = ReadyDraftGhRunner {
+        head: pushed_head.clone(),
+        marked_ready: std::sync::atomic::AtomicBool::new(false),
+    };
+    let watches = db.draft_publication_watches().unwrap();
+    let mut probes = std::collections::HashMap::new();
+    probes.insert(
+        candidate.pr_url.clone(),
+        Ok(green_draft_probe(&candidate.pr_url, &pushed_head)),
+    );
+    let report = boss_engine_pr_publication::DraftPrPublisher::new(&db, &gh)
+        .publish_ready(&watches, &probes, true, 1_000_000)
+        .await;
+    assert_eq!(report.published, vec![candidate.pr_url.clone()]);
+    assert!(gh.marked_ready.load(std::sync::atomic::Ordering::SeqCst));
+    assert!(
+        db.draft_publication(&candidate.pr_url)
+            .unwrap()
+            .unwrap()
+            .published_at
+            .is_some()
+    );
+
+    // A rebase whose previous head does not match the delivered head must not adopt it.
+    assert!(
+        !db.advance_draft_pr_delivery_for_engine_rebase(&candidate.pr_url, "different-head", "ccc", true)
+            .unwrap()
+    );
+}
+
+#[tokio::test]
+async fn engine_rebase_carries_forward_when_delivered_head_not_yet_recorded() {
+    let dir = tempdir().unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap();
+    let (candidate, attempt, _product_id) = blocked_with_attempt(&db);
+    let head_before = attempt.head_sha_before.clone().unwrap_or_else(|| "aaa".to_owned());
+    let pushed_head = "bbb".to_owned();
+
+    // Seed an execution that finished delivering `head_before` without a
+    // `delivered_head` recorded yet on `pr_draft_publications`.
+    let exec = db
+        .create_execution(
+            boss_protocol::CreateExecutionInput::builder()
+                .work_item_id(candidate.work_item_id.clone())
+                .kind(boss_protocol::ExecutionKind::ChoreImplementation)
+                .repo_remote_url("https://github.com/spinyfin/mono.git")
+                .build(),
+        )
+        .unwrap();
+    db.connect()
+        .unwrap()
+        .execute(
+            "UPDATE work_executions
+             SET status = 'completed', run_done_outcome = 'delivered', started_at = '100', pr_head_after = ?2
+             WHERE id = ?1",
+            rusqlite::params![exec.id, head_before],
+        )
+        .unwrap();
+    db.record_draft_pr_created(&candidate.pr_url, &candidate.work_item_id, false)
+        .unwrap();
+    db.record_draft_pr_published_head(&candidate.pr_url, &exec.id, &head_before)
+        .unwrap();
+    assert_eq!(
+        db.draft_publication(&candidate.pr_url).unwrap().unwrap().delivered_head,
+        None
+    );
+
+    let mut cube = ScriptCube::new(Script::CleanPushed);
+    cube.pushed_head = Some(pushed_head.clone());
+    let publisher = RecordingPublisher::default();
+
+    let outcome = try_mechanical_rungs(&db, &publisher, &cube, &candidate, &attempt, Default::default()).await;
+    assert_eq!(outcome, LadderOutcome::Retired);
+
+    let draft = db.draft_publication(&candidate.pr_url).unwrap().unwrap();
+    assert_eq!(draft.delivered_head.as_deref(), Some(pushed_head.as_str()));
+    assert_eq!(draft.delivered_execution_id.as_deref(), Some(exec.id.as_str()));
+
+    let gh = ReadyDraftGhRunner {
+        head: pushed_head.clone(),
+        marked_ready: std::sync::atomic::AtomicBool::new(false),
+    };
+    let watches = db.draft_publication_watches().unwrap();
+    let mut probes = std::collections::HashMap::new();
+    probes.insert(
+        candidate.pr_url.clone(),
+        Ok(green_draft_probe(&candidate.pr_url, &pushed_head)),
+    );
+    let report = boss_engine_pr_publication::DraftPrPublisher::new(&db, &gh)
+        .publish_ready(&watches, &probes, true, 1_000_000)
+        .await;
+    assert_eq!(report.published, vec![candidate.pr_url.clone()]);
+    assert!(gh.marked_ready.load(std::sync::atomic::Ordering::SeqCst));
+}
+
 #[path = "conflict_ladder_merge_safety_tests.rs"]
 mod merge_safety;
+
+#[tokio::test]
+async fn deletion_signoff_approval_carries_draft_delivery_to_the_halted_push() {
+    let dir = tempdir().unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap();
+    let (candidate, attempt, _product_id) = blocked_with_attempt(&db);
+    let head_before = attempt.head_sha_before.clone().unwrap_or_else(|| "aaa".to_owned());
+    let pushed_head = "bbb".to_owned();
+
+    db.record_draft_pr_created(&candidate.pr_url, &candidate.work_item_id, false)
+        .unwrap();
+    db.accept_draft_pr_delivery(&candidate.pr_url, &head_before, Some("exec-1"))
+        .unwrap();
+    db.record_draft_pr_published_head(&candidate.pr_url, "exec-1", &head_before)
+        .unwrap();
+
+    db.halt_conflict_resolution_for_deletion_signoff_with_reclassify(
+        &attempt.id,
+        1,
+        &["gone.rs".to_owned()],
+        false,
+        Some(&pushed_head),
+        boss_work_db::DraftCarryForwardSettings {
+            enabled: true,
+            declarations_required: true,
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        db.draft_publication(&candidate.pr_url)
+            .unwrap()
+            .unwrap()
+            .delivered_head
+            .as_deref(),
+        Some(head_before.as_str()),
+        "the halt itself must not carry delivery"
+    );
+
+    // Moving the card back to Review approves the sign-off. The ordinary
+    // WorkDb update path performs the deferred carry-forward.
+    db.update_work_item(
+        &candidate.work_item_id,
+        WorkItemPatch {
+            status: Some("in_review".into()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    let draft = db.draft_publication(&candidate.pr_url).unwrap().unwrap();
+    assert_eq!(draft.delivered_head.as_deref(), Some(pushed_head.as_str()));
+    assert_eq!(draft.delivered_execution_id.as_deref(), Some("exec-1"));
+}
+
+#[tokio::test]
+async fn deletion_signoff_approval_honours_the_recorded_carry_forward_kill_switch() {
+    let dir = tempdir().unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap();
+    let (candidate, attempt, _product_id) = blocked_with_attempt(&db);
+    let head_before = attempt.head_sha_before.clone().unwrap_or_else(|| "aaa".to_owned());
+
+    db.record_draft_pr_created(&candidate.pr_url, &candidate.work_item_id, false)
+        .unwrap();
+    db.accept_draft_pr_delivery(&candidate.pr_url, &head_before, Some("exec-1"))
+        .unwrap();
+
+    db.halt_conflict_resolution_for_deletion_signoff_with_reclassify(
+        &attempt.id,
+        1,
+        &["gone.rs".to_owned()],
+        false,
+        Some("bbb"),
+        boss_work_db::DraftCarryForwardSettings {
+            enabled: false,
+            declarations_required: true,
+        },
+    )
+    .unwrap();
+
+    db.update_work_item(
+        &candidate.work_item_id,
+        WorkItemPatch {
+            status: Some("in_review".into()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    let draft = db.draft_publication(&candidate.pr_url).unwrap().unwrap();
+    assert_eq!(draft.delivered_head.as_deref(), Some(head_before.as_str()));
+}
+
+#[test]
+fn draft_carry_policy_comes_from_feature_flags_at_each_entry_point() {
+    let dir = tempdir().unwrap();
+    let flags = boss_feature_flags::FeatureFlagsStore::new(dir.path().join("flags.toml"));
+    flags.load().unwrap();
+    let policy = DraftCarryForwardPolicy::from_feature_flags(Some(&flags));
+    assert!(policy.enabled);
+    assert!(policy.declarations_required);
+
+    flags
+        .set(boss_feature_flags::DRAFT_PR_ENGINE_REBASE_CARRY_FORWARD_FLAG, false)
+        .unwrap();
+    flags.set("worker_terminal_protocol", false).unwrap();
+    let policy = DraftCarryForwardPolicy::from_feature_flags(Some(&flags));
+    assert!(!policy.enabled);
+    assert!(!policy.declarations_required);
+
+    flags.set("worker_terminal_protocol", true).unwrap();
+    flags.set("pr_inference_recovery_only", false).unwrap();
+    let policy = DraftCarryForwardPolicy::from_feature_flags(Some(&flags));
+    assert!(!policy.declarations_required);
+}

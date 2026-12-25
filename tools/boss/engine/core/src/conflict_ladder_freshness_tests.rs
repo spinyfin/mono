@@ -57,6 +57,9 @@ fn host(db: &Arc<WorkDb>, cube: ScriptCube) -> EngineHost {
         publisher: Arc::new(RecordingPublisher::default()),
         cube_client: Arc::new(cube),
         probe: Arc::new(Probe),
+        feature_flags: Arc::new(boss_feature_flags::FeatureFlagsStore::new(
+            std::env::temp_dir().join("unused-freshness-flags.toml"),
+        )),
     }
 }
 
@@ -150,4 +153,45 @@ async fn a_rung0_resolved_update_reports_the_head_it_pushed() {
             new_head_sha: Some(PUSHED.into())
         }
     );
+}
+
+fn flags_with_carry_forward(dir: &tempfile::TempDir, enabled: bool) -> Arc<boss_feature_flags::FeatureFlagsStore> {
+    let flags = Arc::new(boss_feature_flags::FeatureFlagsStore::new(
+        dir.path().join("feature-flags.toml"),
+    ));
+    flags.load().unwrap();
+    flags
+        .set(boss_feature_flags::DRAFT_PR_ENGINE_REBASE_CARRY_FORWARD_FLAG, enabled)
+        .unwrap();
+    flags
+}
+
+#[tokio::test]
+async fn queue_rebase_honours_the_carry_forward_kill_switch() {
+    for (enabled, expected) in [(true, PUSHED), (false, "head222")] {
+        let dir = tempdir().unwrap();
+        let (db, candidate) = requested(&dir);
+        db.record_draft_pr_created(PR, &candidate.work_item_id, false).unwrap();
+        db.accept_draft_pr_delivery(PR, "head222", Some("exec-1")).unwrap();
+        db.record_draft_pr_published_head(PR, "exec-1", "head222").unwrap();
+        let flags = flags_with_carry_forward(&dir, enabled);
+        let host = EngineHost {
+            feature_flags: flags,
+            ..host(&db, pushing(Script::CleanPushed))
+        };
+
+        let outcome = host.update(&candidate, "head222").await;
+
+        assert_eq!(
+            outcome,
+            UpdateOutcome::Pushed {
+                new_head_sha: Some(PUSHED.into())
+            }
+        );
+        assert_eq!(
+            db.draft_publication(PR).unwrap().unwrap().delivered_head.as_deref(),
+            Some(expected),
+            "carry_forward enabled={enabled}"
+        );
+    }
 }

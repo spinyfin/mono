@@ -139,6 +139,9 @@ pub(super) async fn handle_ci_failure_merge_rebase(ctx: CiFailureMergeRebaseCont
     let mechanical_rebase_enabled = server_state
         .feature_flags
         .is_enabled("conflict_ladder_mechanical_rebase");
+    let carry_policy = boss_engine_runtime::conflict_ladder::DraftCarryForwardPolicy::from_feature_flags(Some(
+        server_state.feature_flags.as_ref(),
+    ));
 
     boss_task_scope::spawn(async move {
         let probe = match merge_probe.probe(&pr_url).await {
@@ -384,7 +387,10 @@ pub(super) async fn handle_ci_failure_merge_rebase(ctx: CiFailureMergeRebaseCont
             &pr_checker,
             &candidate,
             &probe,
-            &blocked_reason,
+            boss_engine_runtime::conflict_watch::CiMergeRebaseRequest {
+                blocked_reason: &blocked_reason,
+                carry_policy,
+            },
         )
         .await;
 

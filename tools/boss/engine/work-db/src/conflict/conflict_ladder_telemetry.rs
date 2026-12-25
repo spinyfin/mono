@@ -117,6 +117,29 @@ pub(crate) fn append_ladder_outcome_in_tx(
     Ok(())
 }
 
+/// Attach the draft carry-forward policy to the most recent ladder outcome,
+/// so a later sign-off approval uses the policy that was in force when the
+/// push was halted rather than whatever the flags say later.
+pub(crate) fn annotate_latest_ladder_outcome_in_tx(
+    conn: &Connection,
+    attempt_id: &str,
+    carry_forward_enabled: bool,
+    declarations_required: bool,
+) -> Result<()> {
+    let changed = conn.execute(
+        "UPDATE conflict_resolutions
+            SET ladder_outcomes = json_set(
+                ladder_outcomes,
+                '$[#-1].carry_forward_enabled', ?2,
+                '$[#-1].declarations_required', ?3
+            )
+          WHERE id = ?1",
+        params![attempt_id, carry_forward_enabled, declarations_required],
+    )?;
+    anyhow::ensure!(changed == 1, "unknown conflict resolution: {attempt_id}");
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

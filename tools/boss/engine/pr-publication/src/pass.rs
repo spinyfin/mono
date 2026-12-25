@@ -74,8 +74,28 @@ impl DraftPrPublisher<'_> {
         let open = matches!(probe.state, PrLifecycleState::Open(_));
         if !watch.owned {
             match probe.is_draft {
-                // The run that opened it never reported it.
+                // The run that opened it never reported it. When the branch
+                // gate is enabled, adopt only when the PR head branch matches
+                // the intent's expected branch or any primary execution branch
+                // of the work item. Leave the intent untouched when GitHub did
+                // not report a head branch.
                 Some(true) if open => {
+                    if self.adopt_branch_gate
+                        && let Some(expected) = watch.expected_branch.as_deref().filter(|s| !s.is_empty())
+                    {
+                        let mut branches = self.db.primary_execution_branches(&watch.work_item_id)?;
+                        if !branches.iter().any(|b| b == expected) {
+                            branches.push(expected.to_owned());
+                        }
+                        let Some(head_ref) = probe.head_ref_name.as_deref().filter(|s| !s.is_empty()) else {
+                            return Ok(());
+                        };
+                        if !boss_engine_storage_values::branch_identity::head_identifies_any_branch(head_ref, &branches)
+                        {
+                            self.db.clear_draft_pr_intent(&watch.work_item_id)?;
+                            return Ok(());
+                        }
+                    }
                     self.db
                         .record_draft_pr_created(url, &watch.work_item_id, watch.manual)?;
                     self.db.clear_draft_pr_intent(&watch.work_item_id)?;

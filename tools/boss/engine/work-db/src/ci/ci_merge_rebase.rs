@@ -691,6 +691,10 @@ mod tests {
                 &["gone.rs".to_owned()],
                 true,
                 None,
+                crate::DraftCarryForwardSettings {
+                    enabled: true,
+                    declarations_required: true,
+                },
             )
             .unwrap()
             .expect("task should transition to deletion_signoff atomically");

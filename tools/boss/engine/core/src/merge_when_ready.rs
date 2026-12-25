@@ -879,6 +879,8 @@ impl std::fmt::Display for MergeConflictObserved {
 struct MergeProbe {
     head_ref_oid: String,
     #[serde(default)]
+    head_ref_name: Option<String>,
+    #[serde(default)]
     base_ref_name: Option<String>,
     merge_state_status: String,
     mergeable: String,
@@ -917,7 +919,7 @@ async fn probe_merge_state(pr_url: &str) -> Result<MergeProbe> {
             "view",
             pr_url,
             "--json",
-            "headRefOid,baseRefName,mergeStateStatus,mergeable,state,isDraft,reviewDecision",
+            "headRefOid,headRefName,baseRefName,mergeStateStatus,mergeable,state,isDraft,reviewDecision",
         ]),
     )
     .await

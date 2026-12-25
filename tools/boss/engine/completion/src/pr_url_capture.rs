@@ -68,7 +68,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Mutex;
 use std::time::Instant;
 
-use boss_engine_gh_invocation::{GhNoun, classify};
+use boss_engine_gh_invocation::{GhNoun, classify, peel_shell_c_payload};
 use boss_engine_structured_output::pr_url::{find_all_pr_urls, find_first_pr_url};
 
 pub use boss_github::pr_url::{parse_product_slug, validate_pr_url};
@@ -175,11 +175,7 @@ impl StagedRevisionPushCache {
 /// - `jj git push …` or `git push …` (excluding `--dry-run`) — kept for
 ///   defence-in-depth when older worker prompts still push directly.
 pub fn is_revision_push_command_str(command: &str) -> bool {
-    if names_cube_pr(command, "update") || names_cube_pr(command, "ensure") || names_cube_pr(command, "push") {
-        return true;
-    }
-    let command = peel_shell_c_payload(command).unwrap_or(command);
-    boss_engine_gh_invocation::is_git_push(command)
+    boss_engine_gh_invocation::is_push_command(command)
 }
 
 /// Whether `command` invokes `cube pr <verb>`, including every `$CUBE_BIN`
@@ -201,84 +197,6 @@ pub fn is_revision_push_command(tool_input: &serde_json::Value) -> bool {
         return false;
     };
     is_revision_push_command_str(command)
-}
-
-/// If `command` is a single shell `-c` / `-lc` wrapper whose remainder is
-/// one quoted script argument, return the script payload. Otherwise `None`.
-///
-/// Codex-shaped normalisers commonly emit `/bin/zsh -lc '…'` (or
-/// `bash -c "…"`). The shared [`classify`] matcher strips quoted string
-/// contents before matching so a `gh pr create` phrase inside a
-/// commit-message argument does not false-positive — but that same strip
-/// empties a payload that lives entirely inside the `-lc` argument. Peeling
-/// the envelope first lets Layer-1 gates classify the inner command.
-///
-/// Matched shapes (whole command, optional leading whitespace):
-/// - `/bin/zsh -lc 'gh pr create …'`
-/// - `/usr/bin/bash -c "cube pr update …"`
-/// - `zsh -lc '…'` / `bash -c '…'` / `sh -c '…'`
-///
-/// Flags must contain `c` (`-c`, `-lc`, `-cl`, …). Anything after the
-/// closing quote (other than trailing whitespace) rejects the peel so we
-/// do not mis-handle compound commands.
-fn peel_shell_c_payload(command: &str) -> Option<&str> {
-    let s = command.trim();
-    // Optional absolute path prefix for the shell binary.
-    let after_path = s
-        .strip_prefix("/usr/bin/")
-        .or_else(|| s.strip_prefix("/bin/"))
-        .unwrap_or(s);
-    // Shell name as a whole token (try longer names before `sh` so
-    // `shadow` / `bashful` do not false-match).
-    let mut after_shell = None;
-    for name in ["zsh", "bash", "sh"] {
-        if let Some(rest) = after_path.strip_prefix(name)
-            && (rest.is_empty() || rest.starts_with(char::is_whitespace))
-        {
-            after_shell = Some(rest);
-            break;
-        }
-    }
-    let after_shell = after_shell?.trim_start();
-    // Flag group starting with `-` that includes the `-c` option letter.
-    if !after_shell.starts_with('-') {
-        return None;
-    }
-    let flags_end = after_shell[1..].find(|c: char| c.is_whitespace()).map(|i| i + 1)?;
-    let flags = &after_shell[..flags_end];
-    // `flags` is like `-lc` / `-c` / `-cl`; require a `c` option letter.
-    if !flags.as_bytes().get(1..).is_some_and(|b| b.contains(&b'c')) {
-        return None;
-    }
-    let after_flags = after_shell[flags_end..].trim_start();
-    if after_flags.len() < 2 {
-        return None;
-    }
-    let quote = after_flags.as_bytes()[0];
-    if quote != b'\'' && quote != b'"' {
-        return None;
-    }
-    let inner = &after_flags[1..];
-    let close = if quote == b'\'' {
-        // POSIX single quotes: no escapes; first `'` closes.
-        inner.find('\'')?
-    } else {
-        // Double quotes: honour `\"` so a title with quotes still peels.
-        let mut chars = inner.char_indices();
-        loop {
-            let (i, ch) = chars.next()?;
-            if ch == '\\' {
-                chars.next(); // skip escaped char
-            } else if ch == '"' {
-                break i;
-            }
-        }
-    };
-    let after_close = inner[close + 1..].trim();
-    if !after_close.is_empty() {
-        return None;
-    }
-    Some(&inner[..close])
 }
 
 /// Check whether a shell command string is a deliberate `gh pr` / `cube pr`

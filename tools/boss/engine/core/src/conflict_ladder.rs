@@ -141,6 +141,8 @@ pub(crate) struct RungWorkspace<'a> {
     /// back to `<base_branch>@origin`.
     pub(crate) base_ref: Option<String>,
     pub(crate) refusal: WorkspaceRefusal,
+    /// Draft delivery carry-forward policy for this mechanical rung.
+    pub(crate) carry_policy: DraftCarryForwardPolicy,
 }
 
 /// The escalation-ladder rung a resolution was produced at, recorded in
@@ -380,6 +382,50 @@ pub(crate) enum WorkspaceRefusal {
     DropAttempt,
 }
 
+/// Runtime policy controlling draft PR delivery carry-forward after a
+/// mechanical engine rebase.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DraftCarryForwardPolicy {
+    pub enabled: bool,
+    pub declarations_required: bool,
+}
+
+impl Default for DraftCarryForwardPolicy {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            declarations_required: true,
+        }
+    }
+}
+
+impl DraftCarryForwardPolicy {
+    /// Resolve the kill switch and run-terminal policy at a mechanical-rung
+    /// entry point. Callers pass the result explicitly so no path silently
+    /// falls back to the defaults.
+    pub fn from_feature_flags(flags: Option<&boss_feature_flags::FeatureFlagsStore>) -> Self {
+        match flags {
+            Some(flags) => {
+                let terminal = flags.worker_terminal_policy();
+                Self {
+                    enabled: flags.is_enabled(boss_feature_flags::DRAFT_PR_ENGINE_REBASE_CARRY_FORWARD_FLAG),
+                    declarations_required: terminal.run_done && terminal.inference_recovery_only,
+                }
+            }
+            None => Self::default(),
+        }
+    }
+}
+
+/// How one mechanical-rung invocation treats a refused workspace and draft
+/// delivery carry-forward. Bundled so the rung internals stay under the
+/// argument-count lint.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct RungExecutionPolicy {
+    pub(crate) refusal: WorkspaceRefusal,
+    pub(crate) carry_policy: DraftCarryForwardPolicy,
+}
+
 /// Attempt the mechanical rungs (rung 1 today) for a freshly-detected,
 /// live conflict attempt. Returns [`LadderOutcome::Retired`] when the
 /// conflict was resolved with no agent, or [`LadderOutcome::FellThrough`]
@@ -394,9 +440,10 @@ pub async fn try_mechanical_rungs(
     cube_client: &dyn CubeClient,
     candidate: &PendingMergeCheck,
     attempt: &ConflictResolution,
+    policy: DraftCarryForwardPolicy,
 ) -> LadderOutcome {
     let refusal = WorkspaceRefusal::StopRemediation;
-    try_mechanical_rungs_on_refusal(work_db, publisher, cube_client, candidate, attempt, refusal).await
+    try_mechanical_rungs_on_refusal(work_db, publisher, cube_client, candidate, attempt, refusal, policy).await
 }
 
 /// [`try_mechanical_rungs`] with the caller's choice of what a refused
@@ -408,6 +455,7 @@ pub(crate) async fn try_mechanical_rungs_on_refusal(
     candidate: &PendingMergeCheck,
     attempt: &ConflictResolution,
     refusal: WorkspaceRefusal,
+    policy: DraftCarryForwardPolicy,
 ) -> LadderOutcome {
     let rules = load_conflict_rules(work_db);
     if !rules.is_empty() {
@@ -418,7 +466,19 @@ pub(crate) async fn try_mechanical_rungs_on_refusal(
         );
     }
     let resolvers = |base_revision: &str| configured_resolvers(&rules, base_revision);
-    run_mechanical_rungs(work_db, publisher, cube_client, candidate, attempt, &resolvers, refusal).await
+    run_mechanical_rungs(
+        work_db,
+        publisher,
+        cube_client,
+        candidate,
+        attempt,
+        &resolvers,
+        RungExecutionPolicy {
+            refusal,
+            carry_policy: policy,
+        },
+    )
+    .await
 }
 
 /// [`try_mechanical_rungs`] with an injectable rung-0 resolver registry.
@@ -430,9 +490,22 @@ pub(crate) async fn try_mechanical_rungs_with(
     candidate: &PendingMergeCheck,
     attempt: &ConflictResolution,
     resolvers: ResolverFactory<'_>,
+    policy: DraftCarryForwardPolicy,
 ) -> LadderOutcome {
     let refusal = WorkspaceRefusal::StopRemediation;
-    run_mechanical_rungs(work_db, publisher, cube_client, candidate, attempt, resolvers, refusal).await
+    run_mechanical_rungs(
+        work_db,
+        publisher,
+        cube_client,
+        candidate,
+        attempt,
+        resolvers,
+        RungExecutionPolicy {
+            refusal,
+            carry_policy: policy,
+        },
+    )
+    .await
 }
 
 async fn run_mechanical_rungs(
@@ -442,7 +515,7 @@ async fn run_mechanical_rungs(
     candidate: &PendingMergeCheck,
     attempt: &ConflictResolution,
     resolvers: ResolverFactory<'_>,
-    refusal: WorkspaceRefusal,
+    policy: RungExecutionPolicy,
 ) -> LadderOutcome {
     let Some(pr_number) = stored_pr_number(&candidate.pr_url).filter(|n| *n > 0) else {
         tracing::debug!(
@@ -631,7 +704,7 @@ async fn run_mechanical_rungs(
                     "skip",
                     "rung-1 lease kept failing; attempt failed with the last Cube error",
                 );
-                halt_workspace_failure(work_db, publisher, candidate, attempt, &err, refusal).await;
+                halt_workspace_failure(work_db, publisher, candidate, attempt, &err, policy.refusal).await;
                 return LadderOutcome::WorkspacePreparationFailed;
             }
             log_routing_verdict(
@@ -682,7 +755,8 @@ async fn run_mechanical_rungs(
         lease: &lease,
         resolvers,
         base_ref: None,
-        refusal,
+        refusal: policy.refusal,
+        carry_policy: policy.carry_policy,
     };
     let outcome = run_rung1_in_lease_with(
         work_db,
@@ -869,6 +943,7 @@ pub(crate) async fn run_rung1_in_lease_with(
                     FlaggedPush {
                         deletions: &deletions,
                         head: pushed_head.as_deref(),
+                        carry_policy: workspace.carry_policy,
                     },
                 )
                 .await;
@@ -889,9 +964,12 @@ pub(crate) async fn run_rung1_in_lease_with(
                 publisher,
                 candidate,
                 attempt,
-                RUNG_ENGINE_DIRECT_REBASE,
-                &[],
-                pushed_head.as_deref(),
+                RungRetirement {
+                    rung: RUNG_ENGINE_DIRECT_REBASE,
+                    conflicted_files: &[],
+                    pushed_head: pushed_head.as_deref(),
+                    carry_policy: workspace.carry_policy,
+                },
             )
             .await;
             tracing::info!(
@@ -975,6 +1053,7 @@ pub(crate) async fn run_rung1_in_lease_with(
             resolvers: workspace.resolvers,
             base_ref: rebase.main_ref.clone().or_else(|| workspace.base_ref.clone()),
             refusal: workspace.refusal,
+            carry_policy: workspace.carry_policy,
         };
         let rung0_outcome = attempt_rung0_with(
             work_db,
@@ -1199,6 +1278,7 @@ pub(crate) async fn attempt_rung0(
         resolvers: &builtin_resolvers,
         base_ref: None,
         refusal: WorkspaceRefusal::StopRemediation,
+        carry_policy: DraftCarryForwardPolicy::default(),
     };
     attempt_rung0_with(
         work_db,
@@ -1389,6 +1469,7 @@ pub(crate) async fn attempt_rung0_with(
             FlaggedPush {
                 deletions: &deletions,
                 head: pushed_head.as_deref(),
+                carry_policy: workspace.carry_policy,
             },
         )
         .await;
@@ -1408,9 +1489,12 @@ pub(crate) async fn attempt_rung0_with(
         publisher,
         candidate,
         attempt,
-        RUNG_DETERMINISTIC_RESOLVER,
-        residual_paths,
-        pushed_head.as_deref(),
+        RungRetirement {
+            rung: RUNG_DETERMINISTIC_RESOLVER,
+            conflicted_files: residual_paths,
+            pushed_head: pushed_head.as_deref(),
+            carry_policy: workspace.carry_policy,
+        },
     )
     .await;
     tracing::info!(
@@ -1458,7 +1542,21 @@ async fn pushed_head_after(
             tokio::time::sleep(std::time::Duration::from_millis(200)).await;
         }
     }
+    tracing::warn!(
+        work_item_id = %candidate.work_item_id,
+        pr = pr_number,
+        head_before = ?head_before,
+        "conflict_ladder: could not observe pushed PR head after 5 attempts; draft delivery carry-forward will be skipped",
+    );
     None
+}
+
+/// Everything a mechanical rung produced before retiring its attempt.
+struct RungRetirement<'a> {
+    rung: i64,
+    conflicted_files: &'a [String],
+    pushed_head: Option<&'a str>,
+    carry_policy: DraftCarryForwardPolicy,
 }
 
 /// Retire a `conflict_resolutions` attempt a mechanical rung (0 or 1)
@@ -1473,10 +1571,14 @@ async fn retire_attempt_at_rung(
     publisher: &dyn ExecutionPublisher,
     candidate: &PendingMergeCheck,
     attempt: &ConflictResolution,
-    rung: i64,
-    conflicted_files: &[String],
-    pushed_head: Option<&str>,
+    retirement: RungRetirement<'_>,
 ) {
+    let RungRetirement {
+        rung,
+        conflicted_files,
+        pushed_head,
+        carry_policy,
+    } = retirement;
     let is_ci_merge_rebase = attempt.event_source == crate::work::CONFLICT_EVENT_SOURCE_CI_MERGE_REBASE;
     let is_clean_ci_merge_rebase = is_ci_merge_rebase && conflicted_files.is_empty();
     if is_ci_merge_rebase && !conflicted_files.is_empty() {
@@ -1553,6 +1655,75 @@ async fn retire_attempt_at_rung(
             None
         }
     };
+
+    // If this PR is an engine-owned draft whose previous head was already
+    // delivered, carry that delivery forward to the head this engine rebase
+    // just pushed so the draft is not stranded.
+    if !carry_policy.enabled {
+        tracing::info!(
+            work_item_id = %candidate.work_item_id,
+            pr_url = %candidate.pr_url,
+            rung,
+            "conflict_ladder: draft PR engine-rebase carry-forward disabled by flag; skipping",
+        );
+    } else if let (Some(previous_head), Some(new_head)) = (attempt.head_sha_before.as_deref(), pushed_head) {
+        match work_db.advance_draft_pr_delivery_for_engine_rebase(
+            &candidate.pr_url,
+            previous_head,
+            new_head,
+            carry_policy.declarations_required,
+        ) {
+            Ok(true) => tracing::info!(
+                work_item_id = %candidate.work_item_id,
+                pr_url = %candidate.pr_url,
+                previous_head,
+                new_head,
+                rung,
+                "conflict_ladder: carried draft PR delivery forward to engine-rebased head",
+            ),
+            Ok(false) => {
+                if work_db
+                    .draft_publication(&candidate.pr_url)
+                    .ok()
+                    .flatten()
+                    .is_some_and(|row| row.published_at.is_none() && !row.manual)
+                {
+                    tracing::warn!(
+                        work_item_id = %candidate.work_item_id,
+                        pr_url = %candidate.pr_url,
+                        previous_head,
+                        new_head,
+                        rung,
+                        declarations_required = carry_policy.declarations_required,
+                        "conflict_ladder: draft PR delivery was not carried forward after engine rebase",
+                    );
+                }
+            }
+            Err(err) => tracing::warn!(
+                work_item_id = %candidate.work_item_id,
+                pr_url = %candidate.pr_url,
+                previous_head,
+                new_head,
+                rung,
+                ?err,
+                "conflict_ladder: failed to carry draft PR delivery forward after engine rebase",
+            ),
+        }
+    } else if work_db
+        .draft_publication(&candidate.pr_url)
+        .ok()
+        .flatten()
+        .is_some_and(|row| row.published_at.is_none() && !row.manual)
+    {
+        tracing::warn!(
+            work_item_id = %candidate.work_item_id,
+            pr_url = %candidate.pr_url,
+            head_before = ?attempt.head_sha_before,
+            pushed_head = ?pushed_head,
+            rung,
+            "conflict_ladder: skipped draft PR delivery carry-forward because pre-push or post-push head was unknown",
+        );
+    }
 
     // Clear the in-flight merge_conflict signal so `maybe_clear_blocked` does
     // not re-fire on the next probe. No-op when no signal row exists.
@@ -1663,6 +1834,8 @@ struct FlaggedPush<'a> {
     deletions: &'a [String],
     /// The head it pushed, when GitHub reported it.
     head: Option<&'a str>,
+    /// The carry-forward policy to record with the halted outcome.
+    carry_policy: DraftCarryForwardPolicy,
 }
 
 /// Halt a `conflict_resolutions` attempt a mechanical rung (0 or 1) pushed
@@ -1690,6 +1863,7 @@ async fn halt_attempt_for_deletion_signoff(
     let FlaggedPush {
         deletions,
         head: pushed_head,
+        carry_policy,
     } = flagged;
     // A clean CI-merge rebase (no conflicted files) is not a conflict-routing
     // decision; only log the verdict when a conflict was actually resolved.
@@ -1714,6 +1888,10 @@ async fn halt_attempt_for_deletion_signoff(
         deletions,
         had_conflicts,
         pushed_head,
+        boss_work_db::DraftCarryForwardSettings {
+            enabled: carry_policy.enabled,
+            declarations_required: carry_policy.declarations_required,
+        },
     ) {
         tracing::error!(attempt_id = %attempt.id, ?err, "could not persist atomic deletion-signoff halt");
         return;
@@ -1727,13 +1905,19 @@ async fn halt_attempt_for_deletion_signoff(
         )
         .await;
 
+    let carry_note = if carry_policy.enabled {
+        "deferred until approval"
+    } else {
+        "disabled by flag"
+    };
     tracing::warn!(
         work_item_id = %candidate.work_item_id,
         pr_url = %candidate.pr_url,
         rung,
         removed = deletions.len(),
+        pushed_head = ?pushed_head,
         "conflict_ladder: merge-parent deletion tripwire fired for a mechanical rung; halted in \
-         blocked:deletion_signoff pending operator sign-off",
+         blocked:deletion_signoff pending operator sign-off (draft PR delivery carry-forward {carry_note})",
     );
 }
 

@@ -1885,7 +1885,10 @@ async fn clean_ci_merge_rebase_does_not_emit_conflict_cleared_or_consume_churn_g
             &pr_checker,
             &candidate,
             &probe,
-            "ci_failure",
+            boss_engine_runtime::conflict_watch::CiMergeRebaseRequest {
+                blocked_reason: "ci_failure",
+                carry_policy: Default::default(),
+            },
         )
         .await;
         assert_eq!(

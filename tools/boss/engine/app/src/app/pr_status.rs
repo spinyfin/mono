@@ -207,17 +207,31 @@ fn resolve_effective_pr(work_db: &WorkDb, task: &Task, execution: &boss_work_db:
 /// Whether a PR this run opens should start as a draft. A run with no PR yet
 /// also leaves an intent behind, so the engine can adopt the draft even if the
 /// publication announcement never reaches it.
-fn draft_creation_policy(server_state: &ServerState, work_db: &WorkDb, effective: &EffectivePr) -> bool {
+fn draft_creation_policy(
+    server_state: &ServerState,
+    work_db: &WorkDb,
+    effective: &EffectivePr,
+    execution: &boss_work_db::WorkExecution,
+) -> bool {
     let manual = server_state.settings.is_enabled("default_pr_draft_mode");
     let create_draft = manual
         || server_state
             .feature_flags
             .is_enabled(boss_feature_flags::WORKER_PR_DRAFT_PUBLICATION_FLAG);
-    if create_draft
-        && effective.pr_url.is_none()
-        && let Err(err) = work_db.record_draft_pr_intent(&effective.status_task_id, manual)
-    {
-        tracing::warn!(work_item_id = %effective.status_task_id, ?err, "failed to record draft PR intent");
+    if create_draft && effective.pr_url.is_none() {
+        let expected_branch = boss_engine_completion::expected_branch_name(
+            &execution.id,
+            &execution.branch_naming,
+            execution.worker_branch_prefix.as_deref(),
+        );
+        if let Err(err) = work_db.record_draft_pr_intent_for_execution(
+            &effective.status_task_id,
+            manual,
+            Some(&execution.id),
+            Some(&expected_branch),
+        ) {
+            tracing::warn!(work_item_id = %effective.status_task_id, ?err, "failed to record draft PR intent");
+        }
     }
     create_draft
 }
@@ -320,7 +334,7 @@ pub(super) async fn handle_get_pr_status(ctx: Dispatch, req: FrontendRequest) {
         }
     };
     let effective = resolve_effective_pr(&work_db, &task, &execution);
-    let create_draft = draft_creation_policy(&server_state, &work_db, &effective);
+    let create_draft = draft_creation_policy(&server_state, &work_db, &effective, &execution);
     let append_only = execution.kind == ExecutionKind::RevisionImplementation
         && server_state
             .feature_flags
@@ -774,93 +788,21 @@ pub fn forget_superseded_publication(work_db: &WorkDb, execution_id: &str, comma
 }
 
 /// A command that actually invokes a push, not text that merely names one.
+/// Used to narrow published-head forgetting so quoted mentions do not drop a
+/// confirmed head.
 pub(super) fn is_superseding_push_command(command: &str) -> bool {
-    if !boss_engine_completion::pr_url_capture::is_revision_push_command_str(command) {
-        return false;
-    }
+    boss_engine_gh_invocation::is_push_command(command)
+}
+
+/// Deliberately broad check for CI-observation invalidation: where parsing is
+/// uncertain, err toward clearing the cached observation rather than leaving a
+/// stale head live.
+pub(super) fn may_be_push_command(command: &str) -> bool {
     let normalized = boss_engine_gh_invocation::with_named_binaries_as_bare_names(command);
-    boss_engine_gh_invocation::is_git_push(&normalized)
-        || cube_pr_push_unquoted(&normalized)
-        || cube_pr_push_in_shell_c(&normalized)
-}
-
-fn cube_pr_push_unquoted(command: &str) -> bool {
-    ["update", "ensure", "push"]
-        .iter()
-        .any(|verb| unquoted_contains(command, &format!("cube pr {verb}")))
-}
-
-/// Whole-command `bash`/`zsh`/`sh -c` wrapper whose quoted payload is a Cube push.
-fn cube_pr_push_in_shell_c(command: &str) -> bool {
-    let s = command.trim();
-    let after_path = s
-        .strip_prefix("/usr/bin/")
-        .or_else(|| s.strip_prefix("/bin/"))
-        .unwrap_or(s);
-    let mut rest = None;
-    for name in ["zsh", "bash", "sh"] {
-        if let Some(tail) = after_path.strip_prefix(name)
-            && (tail.is_empty() || tail.starts_with(char::is_whitespace))
-        {
-            rest = Some(tail.trim_start());
-            break;
-        }
-    }
-    let Some(rest) = rest else {
-        return false;
-    };
-    if !rest.starts_with('-') {
-        return false;
-    }
-    let Some((flags, after)) = rest.split_once(char::is_whitespace) else {
-        return false;
-    };
-    if !flags.contains('c') {
-        return false;
-    }
-    let after = after.trim();
-    let payload = after
-        .strip_prefix('\'')
-        .and_then(|inner| inner.strip_suffix('\''))
-        .or_else(|| after.strip_prefix('"').and_then(|inner| inner.strip_suffix('"')));
-    payload.is_some_and(cube_pr_push_unquoted)
-}
-
-fn unquoted_contains(haystack: &str, needle: &str) -> bool {
-    let mut in_single = false;
-    let mut in_double = false;
-    let mut escaped = false;
-    let bytes = haystack.as_bytes();
-    let needle_b = needle.as_bytes();
-    let mut i = 0;
-    while i + needle_b.len() <= bytes.len() {
-        let c = bytes[i];
-        if escaped {
-            escaped = false;
-            i += 1;
-            continue;
-        }
-        if c == b'\\' && in_double {
-            escaped = true;
-            i += 1;
-            continue;
-        }
-        if c == b'\'' && !in_double {
-            in_single = !in_single;
-            i += 1;
-            continue;
-        }
-        if c == b'"' && !in_single {
-            in_double = !in_double;
-            i += 1;
-            continue;
-        }
-        if !in_single && !in_double && bytes[i..].starts_with(needle_b) {
-            return true;
-        }
-        i += 1;
-    }
-    false
+    normalized.contains("git push")
+        || normalized.contains("cube pr update")
+        || normalized.contains("cube pr ensure")
+        || normalized.contains("cube pr push")
 }
 
 pub fn invalidate_unverified_push(

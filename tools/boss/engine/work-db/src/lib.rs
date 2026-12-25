@@ -679,6 +679,15 @@ pub struct PrPollStateInput<'a> {
     pub preserve_merge_queue_state: bool,
 }
 
+/// The draft delivery carry-forward policy captured when a mechanical push
+/// was halted for deletion sign-off, so approval uses the policy that was in
+/// force at halt time.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DraftCarryForwardSettings {
+    pub enabled: bool,
+    pub declarations_required: bool,
+}
+
 /// Result of [`crate::WorkDb::get_pr_status_snapshot`] — the columns the merge
 /// poller (or a `boss pr status --refresh` call) last observed for a task's
 /// PR. Every field beyond `pr_url` is `None` until at least one probe has

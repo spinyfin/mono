@@ -2019,10 +2019,14 @@ impl ServerState {
                     .build(),
             )
         });
+        let adoption_gate_flags = feature_flags.clone();
         let direct_merge_executor_for_state: Arc<dyn merge_when_ready::DirectMergeExecutor> =
             Arc::new(boss_engine_runtime::draft_merge_hold::DraftHoldingMergeExecutor::new(
                 inner_merge_executor,
                 work_db.clone(),
+                Arc::new(move || {
+                    adoption_gate_flags.is_enabled(boss_feature_flags::DRAFT_PR_ADOPTION_BRANCH_GATE_FLAG)
+                }),
             ));
 
         // Create the live per-slot worker registry and the operator-hold

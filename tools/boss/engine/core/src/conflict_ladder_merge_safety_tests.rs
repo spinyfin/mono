@@ -76,7 +76,7 @@ async fn clean_sweeps_wait_for_tripwire_and_only_resume_approved_resolution_once
             crate::merge_poller_adapters::CoreSweepHost::with_remediation(None).with_merge_executor(executor.clone());
         let probe = StubProbe::new();
         probe.set(&candidate.pr_url, PrLifecycleState::Open(OpenPrStatus::clean()));
-        let ladder = try_mechanical_rungs(&db, &publisher, &cube, &candidate, &attempt);
+        let ladder = try_mechanical_rungs(&db, &publisher, &cube, &candidate, &attempt, Default::default());
         tokio::pin!(ladder);
         // Poll the real ladder until its tripwire future is pending.
         tokio::select! {

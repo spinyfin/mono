@@ -20,7 +20,7 @@ Each merge poller pass publishes every watched draft whose conditions hold, usin
 - The PR head is the head that delivery was accepted for.
 - Every required check on that head passed, or the base branch requires none.
 
-The delivered head is the one Cube reported to that run when it published, or failing that the head GitHub showed when the run declared delivery. A head that arrives any other way, whether pushed by hand or moved by the engine itself, is never adopted: the draft stays, the item says so, and pressing Merge accepts that head.
+The delivered head is the one Cube reported to that run when it published, or failing that the head GitHub showed when the run declared delivery. When the engine itself moves that head (for example a mechanical conflict rebase), delivery carries forward to the pushed head. If a mechanical rebase is halted for deletion sign-off, its pushed head is recorded and delivery carries forward when a person moves the card back to Review. A head pushed by hand is never adopted: the draft stays, the item says so, and pressing Merge accepts that head.
 
 The order does not matter: a delivery declared before checks finish is published when they pass. State is stored in the database, so an engine restart changes nothing.
 

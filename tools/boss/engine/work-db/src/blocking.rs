@@ -653,7 +653,17 @@ impl WorkDb {
         rung: i64,
         deletions: &[String],
     ) -> Result<Option<Task>> {
-        self.halt_conflict_resolution_for_deletion_signoff_with_reclassify(attempt_id, rung, deletions, false, None)
+        self.halt_conflict_resolution_for_deletion_signoff_with_reclassify(
+            attempt_id,
+            rung,
+            deletions,
+            false,
+            None,
+            crate::DraftCarryForwardSettings {
+                enabled: true,
+                declarations_required: true,
+            },
+        )
     }
 
     /// Like [`Self::halt_conflict_resolution_for_deletion_signoff`], and when
@@ -671,6 +681,7 @@ impl WorkDb {
         deletions: &[String],
         reclassify_ci_merge_rebase: bool,
         pushed_head: Option<&str>,
+        carry_forward: crate::DraftCarryForwardSettings,
     ) -> Result<Option<Task>> {
         let attempt = self
             .get_conflict_resolution(attempt_id)?
@@ -697,6 +708,12 @@ impl WorkDb {
             "halted_for_signoff",
             &reason,
             deletions,
+        )?;
+        crate::conflict_ladder_telemetry::annotate_latest_ladder_outcome_in_tx(
+            &tx,
+            attempt_id,
+            carry_forward.enabled,
+            carry_forward.declarations_required,
         )?;
         crate::conflict_res::mark_conflict_resolution_succeeded_at_rung_in_tx(&tx, attempt_id, pushed_head, rung)?;
         let updated = mark_deletion_signoff_with_takeover_in_tx(

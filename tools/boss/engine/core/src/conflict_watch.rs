@@ -226,7 +226,10 @@ pub async fn on_conflict_detected(
     probe: &PrLifecycleProbe,
 ) -> bool {
     let mode = match cube_client {
-        Some(cube) => ConflictRemediationMode::Inline(cube),
+        Some(cube) => ConflictRemediationMode::Inline {
+            cube,
+            carry_policy: conflict_ladder::DraftCarryForwardPolicy::default(),
+        },
         None => ConflictRemediationMode::Disabled,
     };
     on_conflict_detected_with(
@@ -394,6 +397,11 @@ pub fn ci_merge_rebase_busy_reason(work_db: &WorkDb, work_item_id: &str, pr_url:
 /// Reuses the exact conflict-watch rebase path and hands off to the existing
 /// conflict ladder if the rebase itself hits residual conflicts. An explicit
 /// Merge click always requests resolution now rather than deferring.
+pub struct CiMergeRebaseRequest<'a> {
+    pub blocked_reason: &'a str,
+    pub carry_policy: conflict_ladder::DraftCarryForwardPolicy,
+}
+
 pub async fn rebase_for_ci_failure_merge(
     work_db: &WorkDb,
     publisher: &dyn ExecutionPublisher,
@@ -401,8 +409,12 @@ pub async fn rebase_for_ci_failure_merge(
     pr_checker: &dyn PrStateChecker,
     candidate: &PendingMergeCheck,
     probe: &PrLifecycleProbe,
-    blocked_reason: &str,
+    request: CiMergeRebaseRequest<'_>,
 ) -> CiMergeRebaseOutcome {
+    let CiMergeRebaseRequest {
+        blocked_reason,
+        carry_policy,
+    } = request;
     rebase_for_merge(
         work_db,
         publisher,
@@ -413,6 +425,7 @@ pub async fn rebase_for_ci_failure_merge(
         MergeRebaseTerms {
             blocked_reason,
             refusal: conflict_ladder::WorkspaceRefusal::StopRemediation,
+            carry_policy,
         },
     )
     .await
@@ -424,6 +437,8 @@ pub(crate) struct MergeRebaseTerms<'a> {
     /// The block a foreign takeover puts on the card.
     pub(crate) blocked_reason: &'a str,
     pub(crate) refusal: conflict_ladder::WorkspaceRefusal,
+    /// Draft delivery carry-forward policy for the mechanical rung.
+    pub(crate) carry_policy: conflict_ladder::DraftCarryForwardPolicy,
 }
 
 /// [`rebase_for_ci_failure_merge`] with the caller's choice of what a refused
@@ -441,6 +456,7 @@ pub(crate) async fn rebase_for_merge(
     let MergeRebaseTerms {
         blocked_reason,
         refusal,
+        carry_policy,
     } = terms;
     let base_branch = probe
         .base_ref_name
@@ -455,9 +471,16 @@ pub(crate) async fn rebase_for_merge(
         Err(reason) => return (CiMergeRebaseOutcome::Failed(reason), None),
     };
     let attempt_id = attempt.id.clone();
-    let ladder =
-        conflict_ladder::try_mechanical_rungs_on_refusal(work_db, publisher, cube_client, candidate, &attempt, refusal)
-            .await;
+    let ladder = conflict_ladder::try_mechanical_rungs_on_refusal(
+        work_db,
+        publisher,
+        cube_client,
+        candidate,
+        &attempt,
+        refusal,
+        carry_policy,
+    )
+    .await;
     let outcome = match ladder {
         conflict_ladder::LadderOutcome::Retired => CiMergeRebaseOutcome::RebasedAndPushed,
         conflict_ladder::LadderOutcome::FellThrough {
@@ -552,7 +575,10 @@ pub enum ConflictRemediationMode<'a> {
     /// Run the ladder inline, on the caller's task. The call does not return
     /// until the ladder finishes. Correct for callers that are not the
     /// detection loop (tests, one-shot tools).
-    Inline(&'a dyn CubeClient),
+    Inline {
+        cube: &'a dyn CubeClient,
+        carry_policy: conflict_ladder::DraftCarryForwardPolicy,
+    },
     /// Hand the ladder to the bounded background remediator and return
     /// immediately, spawning nothing on this tick. The detection path uses
     /// this: `merge_poller::run_one_pass` must stay pure detect-and-publish.
@@ -693,7 +719,7 @@ pub async fn on_conflict_detected_with(
             ConflictRemediationMode::Deferred(queue) | ConflictRemediationMode::WorkerOnly(queue) => {
                 queue.try_enqueue(candidate, &attempt, probe) == EnqueueOutcome::Enqueued
             }
-            ConflictRemediationMode::Inline(cube) => {
+            ConflictRemediationMode::Inline { cube, .. } => {
                 crate::conflict_workspace::recover(work_db, publisher, cube, None, candidate, &attempt, probe).await
             }
             ConflictRemediationMode::Disabled => false,
@@ -1522,8 +1548,9 @@ pub async fn on_conflict_detected_with(
                         );
                     }
                 }
-            } else if let ConflictRemediationMode::Inline(cube) = remediation {
-                match conflict_ladder::try_mechanical_rungs(work_db, publisher, cube, candidate, a).await {
+            } else if let ConflictRemediationMode::Inline { cube, carry_policy } = remediation {
+                match conflict_ladder::try_mechanical_rungs(work_db, publisher, cube, candidate, a, carry_policy).await
+                {
                     conflict_ladder::LadderOutcome::Retired => {
                         tracing::info!(
                             work_item_id = %candidate.work_item_id,

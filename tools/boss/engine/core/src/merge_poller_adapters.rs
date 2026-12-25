@@ -36,6 +36,8 @@ use crate::stacked_pr_structuring::{self, GhPrChangedFiles, StackingSchedule};
 use crate::work::{DraftWatch, PendingMergeCheck, PrStateChecker, WorkDb};
 
 /// The sweep host a production merge-poller loop runs against.
+#[derive(bon::Builder)]
+#[builder(on(String, into), builder_type(vis = ""))]
 pub struct CoreSweepHost {
     /// Conflict remediation runs HERE — on its own bounded tasks — not on the
     /// detection path. See [`crate::conflict_remediation`] for why: the escalation
@@ -46,6 +48,8 @@ pub struct CoreSweepHost {
     /// Filled once the execution coordinator's host adapters exist; lets the
     /// remediation job probe a failed workspace on the host that refused it.
     host_adapters: Option<Arc<std::sync::OnceLock<Arc<dyn boss_execution_contracts::HostAdapterProvider>>>>,
+    /// Shared slot giving the remediation job live access to feature flags.
+    remediation_feature_flags: Option<Arc<std::sync::OnceLock<Arc<FeatureFlagsStore>>>>,
     design: CoreDocDetection,
     merge: MergeServices,
     /// Where the just-in-time conflict-resolution flags are read on every
@@ -390,8 +394,10 @@ impl CoreSweepHost {
         let verifier_cube = cube_client.clone();
         let job = LadderRemediationJob::new(work_db, publisher, cube_client);
         let slot = job.host_adapter_slot();
+        let flags_slot = job.feature_flags_slot();
         let mut host = Self::with_remediation(Some(ConflictRemediationQueue::new(Arc::new(job))));
         host.host_adapters = Some(slot);
+        host.remediation_feature_flags = Some(flags_slot);
         let verifier = Arc::new(CubeLockfileVerifier::new(verifier_cube));
         host.merge.lockfile_verifier = Some(verifier.clone());
         host.merge.main_snapshot_source = Some(verifier);
@@ -414,6 +420,7 @@ impl CoreSweepHost {
         Self {
             remediation,
             host_adapters: None,
+            remediation_feature_flags: None,
             design: CoreDocDetection,
             merge: MergeServices {
                 executor: Arc::new(crate::merge_when_ready::CommandDirectMergeExecutor),
@@ -487,6 +494,9 @@ impl CoreSweepHost {
     /// probe or assessment without restarting the engine.
     pub fn with_feature_flags(mut self, feature_flags: Arc<FeatureFlagsStore>) -> Self {
         self.merge.rebuild_live_review(Some(&feature_flags));
+        if let Some(slot) = &self.remediation_feature_flags {
+            let _ = slot.set(feature_flags.clone());
+        }
         self.feature_flags = Some(feature_flags);
         self
     }
@@ -503,6 +513,8 @@ impl ConflictHandling for CoreSweepHost {
         candidate: &PendingMergeCheck,
         probe: &PrLifecycleProbe,
     ) -> bool {
+        let carry_policy =
+            crate::conflict_ladder::DraftCarryForwardPolicy::from_feature_flags(self.feature_flags.as_deref());
         let mode = match (response.ladder_enabled, self.remediation.as_ref(), response.cube_client) {
             (false, Some(queue), _) => ConflictRemediationMode::WorkerOnly(queue),
             (false, None, _) => ConflictRemediationMode::Disabled,
@@ -510,7 +522,7 @@ impl ConflictHandling for CoreSweepHost {
             // No background remediator (tests, or a host built with
             // `with_remediation(None)`): run the ladder inline on the sweep task
             // when a cube client is supplied, rather than drop it.
-            (true, None, Some(cube)) => ConflictRemediationMode::Inline(cube),
+            (true, None, Some(cube)) => ConflictRemediationMode::Inline { cube, carry_policy },
             (true, None, None) => ConflictRemediationMode::Disabled,
         };
         let deferral = self
@@ -772,7 +784,12 @@ impl boss_engine_merge_poller::SweepHost for CoreSweepHost {
             let policy = flags.worker_terminal_policy();
             policy.run_done && policy.inference_recovery_only
         });
+        let adopt_branch_gate = self
+            .feature_flags
+            .as_deref()
+            .is_none_or(|flags| flags.is_enabled(boss_feature_flags::DRAFT_PR_ADOPTION_BRANCH_GATE_FLAG));
         let report = DraftPrPublisher::new(work_db, self.merge.draft_github.as_ref())
+            .with_adopt_branch_gate(adopt_branch_gate)
             .publish_ready(
                 watches,
                 probes,
