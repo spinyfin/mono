@@ -388,6 +388,33 @@ pub(crate) enum WorkspaceRefusal {
 /// Any error along the lease → position → rebase path is non-fatal: it is
 /// logged and treated as "rung 1 unavailable", so a transient cube/GitHub
 /// failure degrades to today's worker path rather than dropping the signal.
+/// Runtime policy controlling draft PR delivery carry-forward after a
+/// mechanical engine rebase.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct DraftCarryForwardPolicy {
+    pub enabled: bool,
+    pub declarations_required: bool,
+}
+
+impl Default for DraftCarryForwardPolicy {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            declarations_required: true,
+        }
+    }
+}
+
+tokio::task_local! {
+    static DRAFT_CARRY_FORWARD_POLICY: DraftCarryForwardPolicy;
+}
+
+fn current_draft_carry_forward_policy() -> DraftCarryForwardPolicy {
+    DRAFT_CARRY_FORWARD_POLICY
+        .try_with(|policy| *policy)
+        .unwrap_or_default()
+}
+
 pub async fn try_mechanical_rungs(
     work_db: &WorkDb,
     publisher: &dyn ExecutionPublisher,
@@ -397,6 +424,23 @@ pub async fn try_mechanical_rungs(
 ) -> LadderOutcome {
     let refusal = WorkspaceRefusal::StopRemediation;
     try_mechanical_rungs_on_refusal(work_db, publisher, cube_client, candidate, attempt, refusal).await
+}
+
+/// [`try_mechanical_rungs`] with the caller's draft carry-forward policy.
+pub(crate) async fn try_mechanical_rungs_with_policy(
+    work_db: &WorkDb,
+    publisher: &dyn ExecutionPublisher,
+    cube_client: &dyn CubeClient,
+    candidate: &PendingMergeCheck,
+    attempt: &ConflictResolution,
+    policy: DraftCarryForwardPolicy,
+) -> LadderOutcome {
+    DRAFT_CARRY_FORWARD_POLICY
+        .scope(policy, async {
+            let refusal = WorkspaceRefusal::StopRemediation;
+            try_mechanical_rungs_on_refusal(work_db, publisher, cube_client, candidate, attempt, refusal).await
+        })
+        .await
 }
 
 /// [`try_mechanical_rungs`] with the caller's choice of what a refused
@@ -1458,6 +1502,12 @@ async fn pushed_head_after(
             tokio::time::sleep(std::time::Duration::from_millis(200)).await;
         }
     }
+    tracing::warn!(
+        work_item_id = %candidate.work_item_id,
+        pr = pr_number,
+        head_before = ?head_before,
+        "conflict_ladder: could not observe pushed PR head after 5 attempts; draft delivery carry-forward will be skipped",
+    );
     None
 }
 
@@ -1557,8 +1607,21 @@ async fn retire_attempt_at_rung(
     // If this PR is an engine-owned draft whose previous head was already
     // delivered, carry that delivery forward to the head this engine rebase
     // just pushed so the draft is not stranded.
-    if let (Some(previous_head), Some(new_head)) = (attempt.head_sha_before.as_deref(), pushed_head) {
-        match work_db.advance_draft_pr_delivery_for_engine_rebase(&candidate.pr_url, previous_head, new_head) {
+    let carry_policy = current_draft_carry_forward_policy();
+    if !carry_policy.enabled {
+        tracing::info!(
+            work_item_id = %candidate.work_item_id,
+            pr_url = %candidate.pr_url,
+            rung,
+            "conflict_ladder: draft PR engine-rebase carry-forward disabled by flag; skipping",
+        );
+    } else if let (Some(previous_head), Some(new_head)) = (attempt.head_sha_before.as_deref(), pushed_head) {
+        match work_db.advance_draft_pr_delivery_for_engine_rebase(
+            &candidate.pr_url,
+            previous_head,
+            new_head,
+            carry_policy.declarations_required,
+        ) {
             Ok(true) => tracing::info!(
                 work_item_id = %candidate.work_item_id,
                 pr_url = %candidate.pr_url,
@@ -1567,7 +1630,24 @@ async fn retire_attempt_at_rung(
                 rung,
                 "conflict_ladder: carried draft PR delivery forward to engine-rebased head",
             ),
-            Ok(false) => {}
+            Ok(false) => {
+                if work_db
+                    .draft_publication(&candidate.pr_url)
+                    .ok()
+                    .flatten()
+                    .is_some_and(|row| row.published_at.is_none() && !row.manual)
+                {
+                    tracing::warn!(
+                        work_item_id = %candidate.work_item_id,
+                        pr_url = %candidate.pr_url,
+                        previous_head,
+                        new_head,
+                        rung,
+                        declarations_required = carry_policy.declarations_required,
+                        "conflict_ladder: draft PR delivery was not carried forward after engine rebase",
+                    );
+                }
+            }
             Err(err) => tracing::warn!(
                 work_item_id = %candidate.work_item_id,
                 pr_url = %candidate.pr_url,
@@ -1578,6 +1658,20 @@ async fn retire_attempt_at_rung(
                 "conflict_ladder: failed to carry draft PR delivery forward after engine rebase",
             ),
         }
+    } else if work_db
+        .draft_publication(&candidate.pr_url)
+        .ok()
+        .flatten()
+        .is_some_and(|row| row.published_at.is_none() && !row.manual)
+    {
+        tracing::warn!(
+            work_item_id = %candidate.work_item_id,
+            pr_url = %candidate.pr_url,
+            head_before = ?attempt.head_sha_before,
+            pushed_head = ?pushed_head,
+            rung,
+            "conflict_ladder: skipped draft PR delivery carry-forward because pre-push or post-push head was unknown",
+        );
     }
 
     // Clear the in-flight merge_conflict signal so `maybe_clear_blocked` does
@@ -1758,8 +1852,9 @@ async fn halt_attempt_for_deletion_signoff(
         pr_url = %candidate.pr_url,
         rung,
         removed = deletions.len(),
+        pushed_head = ?pushed_head,
         "conflict_ladder: merge-parent deletion tripwire fired for a mechanical rung; halted in \
-         blocked:deletion_signoff pending operator sign-off",
+         blocked:deletion_signoff pending operator sign-off (draft PR delivery carry-forward deferred until approval)",
     );
 }
 

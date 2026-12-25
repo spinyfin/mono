@@ -258,12 +258,14 @@ impl WorkDb {
     /// Carry an unpublished draft's delivery forward when the engine itself
     /// moved the PR head (for example a mechanical conflict rebase). Only
     /// advances when `previous_head` matches the delivered head; heads pushed
-    /// by hand are never adopted.
+    /// by hand are never adopted. `declarations_required` is false only when
+    /// runs are not asked to declare delivery.
     pub fn advance_draft_pr_delivery_for_engine_rebase(
         &self,
         pr_url: &str,
         previous_head: &str,
         new_head: &str,
+        declarations_required: bool,
     ) -> Result<bool> {
         if previous_head.is_empty() || new_head.is_empty() || previous_head == new_head {
             return Ok(false);
@@ -296,7 +298,12 @@ impl WorkDb {
             return Ok(true);
         }
         if row.delivered_head.is_none() {
-            let producers = super::draft_publication_watch::producer_state_in_tx(&tx, &row.work_item_id, pr_url, true)?;
+            let producers = super::draft_publication_watch::producer_state_in_tx(
+                &tx,
+                &row.work_item_id,
+                pr_url,
+                declarations_required,
+            )?;
             if let Some(execution_id) = producers.delivered_by.as_deref()
                 && producers.delivered_head.as_deref() == Some(previous_head)
             {

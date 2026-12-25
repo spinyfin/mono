@@ -949,6 +949,83 @@ async fn stale_intent_does_not_adopt_a_draft_on_another_branch() {
 }
 
 #[tokio::test]
+async fn completed_run_intent_does_not_adopt_draft_on_another_branch_on_merge_press() {
+    let f = bound_task();
+    let completed = f.execution(ExecutionKind::ChoreImplementation, ExecutionStatus::Completed);
+    f.db.record_draft_pr_intent_for_execution(&f.task_id, false, Some(&completed), Some(&format!("boss/{completed}")))
+        .unwrap();
+
+    // Unknown branch on Merge press must not adopt a draft when the intent expects a branch.
+    assert!(
+        !f.db
+            .accept_draft_pr_for_merge_with_policy(URL, "a", None, true, NOW)
+            .unwrap()
+    );
+    assert_eq!(f.db.draft_publication(URL).unwrap(), None);
+
+    // A draft on a foreign branch must not be adopted on Merge press either.
+    assert!(
+        !f.db
+            .accept_draft_pr_for_merge_with_policy(URL, "a", Some("alice/my-draft"), true, NOW)
+            .unwrap()
+    );
+    assert_eq!(f.db.draft_publication(URL).unwrap(), None);
+
+    // A draft on the matching branch IS adopted on Merge press.
+    assert!(
+        f.db.accept_draft_pr_for_merge_with_policy(URL, "a", Some(&format!("boss/{completed}")), true, NOW)
+            .unwrap()
+    );
+    assert!(f.db.draft_publication(URL).unwrap().is_some());
+}
+
+#[tokio::test]
+async fn adoption_matches_expected_predecessor_and_prefix_variant_branches() {
+    // 1. Expected branch matches.
+    let f = bound_task();
+    let exec = f.execution(ExecutionKind::ChoreImplementation, ExecutionStatus::Completed);
+    let expected = format!("boss/{exec}");
+    f.db.record_draft_pr_intent_for_execution(&f.task_id, false, Some(&exec), Some(&expected))
+        .unwrap();
+    let mut matching = green("a");
+    matching.head_ref_name = Some(expected);
+    f.pass(&matching).await;
+    assert!(f.db.draft_publication(URL).unwrap().is_some());
+
+    // 2. Predecessor branch matches even when the latest intent names a retry execution.
+    let f = bound_task();
+    let predecessor = f.execution(ExecutionKind::ChoreImplementation, ExecutionStatus::Failed);
+    let retry = f.execution(ExecutionKind::ChoreImplementation, ExecutionStatus::Completed);
+    f.db.record_draft_pr_intent_for_execution(&f.task_id, false, Some(&retry), Some(&format!("boss/{retry}")))
+        .unwrap();
+    let mut pred_probe = green("a");
+    pred_probe.head_ref_name = Some(format!("boss/{predecessor}"));
+    f.pass(&pred_probe).await;
+    assert!(f.db.draft_publication(URL).unwrap().is_some());
+
+    // 3. Prefix-variant branch matches (same execution id suffix, different prefix).
+    let f = bound_task();
+    let exec = f.execution(ExecutionKind::ChoreImplementation, ExecutionStatus::Completed);
+    f.db.record_draft_pr_intent_for_execution(&f.task_id, false, Some(&exec), Some(&format!("boss/{exec}")))
+        .unwrap();
+    let mut prefix_variant = green("a");
+    prefix_variant.head_ref_name = Some(format!("alice/{exec}"));
+    f.pass(&prefix_variant).await;
+    assert!(f.db.draft_publication(URL).unwrap().is_some());
+
+    // 4. Probe with head_ref_name = None leaves the intent untouched without adopting.
+    let f = bound_task();
+    let exec = f.execution(ExecutionKind::ChoreImplementation, ExecutionStatus::Completed);
+    f.db.record_draft_pr_intent_for_execution(&f.task_id, false, Some(&exec), Some(&format!("boss/{exec}")))
+        .unwrap();
+    let mut unknown = green("a");
+    unknown.head_ref_name = None;
+    f.pass(&unknown).await;
+    assert_eq!(f.db.draft_publication(URL).unwrap(), None);
+    assert_eq!(f.db.draft_pr_intent(&f.task_id).unwrap(), Some(false));
+}
+
+#[tokio::test]
 async fn asking_to_merge_a_stranded_draft_publishes_it() {
     let f = fixture();
     f.ran(ExecutionStatus::Failed, None);

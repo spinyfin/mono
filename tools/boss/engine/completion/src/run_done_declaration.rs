@@ -136,6 +136,19 @@ pub(super) enum DeclaredPrResolution {
 }
 
 impl WorkerCompletionHandler {
+    /// Whether a primary execution's delivery must read the live PR head so
+    /// draft publication knows which commit was delivered.
+    fn needs_primary_head(&self, pr_url: &str) -> bool {
+        self.feature_flags
+            .is_enabled(boss_feature_flags::WORKER_PR_DRAFT_PUBLICATION_FLAG)
+            || self
+                .work_db
+                .draft_publication(pr_url)
+                .ok()
+                .flatten()
+                .is_some_and(|row| row.published_at.is_none() && !row.manual)
+    }
+
     /// Finalize delivered/blocked declarations at submit; defer no-op
     /// declarations until the driver terminal boundary. This is the
     /// counterpart to `on_stop`/`on_stop_inner` for every other completion
@@ -698,15 +711,7 @@ impl WorkerCompletionHandler {
         // path does: draft publication uses that head when a push did not
         // print one, so forgetting the create-time published head cannot
         // leave a delivered chore with nothing to publish.
-        let needs_primary_head = self
-            .feature_flags
-            .is_enabled(boss_feature_flags::WORKER_PR_DRAFT_PUBLICATION_FLAG)
-            || self
-                .work_db
-                .draft_publication(&pr_url)
-                .ok()
-                .flatten()
-                .is_some_and(|row| row.published_at.is_none() && !row.manual);
+        let needs_primary_head = self.needs_primary_head(&pr_url);
         let delivered_head = if closed_unmerged {
             None
         } else if matches!(
@@ -2395,5 +2400,47 @@ mod main_red_finalize_tests {
             "expected loud failure diagnostic on task, got: {:?}",
             rev.blocked_detail
         );
+    }
+
+    #[tokio::test]
+    async fn needs_primary_head_gates_on_flag_or_unpublished_owned_draft() {
+        let (db, harness, parent_id, _revision_id, _exec) = setup_ci_fix_declared_main_red();
+        let pr_url = "https://github.com/spinyfin/mono/pull/999";
+
+        // Flag on -> always true.
+        harness
+            .handler
+            .feature_flags
+            .set(boss_feature_flags::WORKER_PR_DRAFT_PUBLICATION_FLAG, true)
+            .unwrap();
+        assert!(harness.handler.needs_primary_head(pr_url));
+
+        // Flag off with neither owned draft nor intent -> false.
+        harness
+            .handler
+            .feature_flags
+            .set(boss_feature_flags::WORKER_PR_DRAFT_PUBLICATION_FLAG, false)
+            .unwrap();
+        assert!(!harness.handler.needs_primary_head(pr_url));
+
+        // Flag off with intent only -> false (no owned publication row yet).
+        db.record_draft_pr_intent(&parent_id, false).unwrap();
+        assert!(!harness.handler.needs_primary_head(pr_url));
+        db.clear_draft_pr_intent(&parent_id).unwrap();
+
+        // Flag off with owned unpublished non-manual draft -> true.
+        db.record_draft_pr_created(pr_url, &parent_id, false).unwrap();
+        assert!(harness.handler.needs_primary_head(pr_url));
+
+        // Flag off with owned manual draft -> false.
+        db.require_manual_draft_publication(pr_url).unwrap();
+        assert!(!harness.handler.needs_primary_head(pr_url));
+
+        // Flag off with owned already-published draft -> false.
+        let published_url = "https://github.com/spinyfin/mono/pull/1000";
+        db.record_draft_pr_created(published_url, &parent_id, false).unwrap();
+        db.record_draft_pr_published(published_url, Some("abc"), "test")
+            .unwrap();
+        assert!(!harness.handler.needs_primary_head(published_url));
     }
 }

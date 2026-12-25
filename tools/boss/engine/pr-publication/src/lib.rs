@@ -81,11 +81,23 @@ enum Call {
 pub struct DraftPrPublisher<'a> {
     db: &'a WorkDb,
     github: &'a dyn GhRunner,
+    adopt_branch_gate: bool,
 }
 
 impl<'a> DraftPrPublisher<'a> {
     pub fn new(db: &'a WorkDb, github: &'a dyn GhRunner) -> Self {
-        Self { db, github }
+        Self {
+            db,
+            github,
+            adopt_branch_gate: true,
+        }
+    }
+
+    /// Control whether intent adoption requires the PR head branch to match the
+    /// requesting run's branch identity. Defaults to `true`.
+    pub fn with_adopt_branch_gate(mut self, enabled: bool) -> Self {
+        self.adopt_branch_gate = enabled;
+        self
     }
 
     /// Reconcile the PR `probe` describes with its stored publication state.

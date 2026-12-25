@@ -47,61 +47,135 @@ use std::sync::LazyLock;
 
 use regex::Regex;
 
+/// Discard the bodies of POSIX heredocs (`<<TAG ... TAG`, `<<-TAG`, `<<'TAG'`,
+/// `<<"TAG"`) when a matching terminator line exists. Preserves the command line
+/// containing the redirection operator and any trailing shell tokens (such as
+/// `)` closing a `$(...)` substitution) on the terminator line.
+fn strip_heredoc_bodies(cmd: &str) -> Cow<'_, str> {
+    if !cmd.contains("<<") || !cmd.contains('\n') {
+        return Cow::Borrowed(cmd);
+    }
+    static HEREDOC_OP_RE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r#"<<(-?)\s*(?:'([^']+)'|"([^"]+)"|([A-Za-z_][A-Za-z0-9_]*))"#)
+            .expect("heredoc operator regex compiles")
+    });
+
+    let lines: Vec<&str> = cmd.split('\n').collect();
+    let mut out = String::with_capacity(cmd.len());
+    let mut i = 0usize;
+    let mut changed = false;
+
+    while i < lines.len() {
+        let line = lines[i];
+        if i > 0 {
+            out.push('\n');
+        }
+        out.push_str(line);
+        i += 1;
+
+        let mut pending: Vec<(&str, bool)> = Vec::new();
+        for caps in HEREDOC_OP_RE.captures_iter(line) {
+            let strip_tabs = !caps[1].is_empty();
+            let tag = caps
+                .get(2)
+                .or_else(|| caps.get(3))
+                .or_else(|| caps.get(4))
+                .map(|m| m.as_str())
+                .unwrap_or("");
+            if !tag.is_empty() {
+                pending.push((tag, strip_tabs));
+            }
+        }
+
+        for (tag, strip_tabs) in pending {
+            let mut found = None;
+            for (j, candidate) in lines.iter().enumerate().skip(i) {
+                let normalized = if strip_tabs {
+                    candidate.trim_start_matches('\t')
+                } else {
+                    *candidate
+                };
+                if normalized == tag {
+                    found = Some((j, ""));
+                    break;
+                }
+                if let Some(rest) = normalized.strip_prefix(tag)
+                    && (rest.starts_with(')') || rest.starts_with('"') || rest.starts_with('\''))
+                {
+                    found = Some((j, rest));
+                    break;
+                }
+            }
+            if let Some((term_idx, rest)) = found {
+                changed = true;
+                i = term_idx + 1;
+                if !rest.is_empty() {
+                    out.push('\n');
+                    out.push_str(rest);
+                }
+            }
+        }
+    }
+
+    if changed { Cow::Owned(out) } else { Cow::Borrowed(cmd) }
+}
+
 /// Strip the CONTENT of single- and double-quoted strings from `cmd`,
 /// preserving the quote characters themselves. Command substitutions
-/// (`$(...)`) inside double quotes are kept because POSIX shells execute
-/// them. This prevents phrases like `cube pr ensure` that appear inside a
-/// quoted commit-message argument (`-m "...cube pr ensure..."`) from
-/// matching the command-detection regexes — only the actual invoked program
-/// and its verb/subcommand tokens are visible after stripping.
+/// (`$(...)`) inside double quotes are kept and stripped recursively because
+/// POSIX shells execute them. Heredoc bodies are discarded before matching so
+/// prose inside commit messages or scripts never reads as commands.
 ///
 /// Examples:
 /// - `jj describe -m "cube pr ensure"` → `jj describe -m ""`
 /// - `gh pr create --title "Foo"` → `gh pr create --title ""`
 /// - `OUT="$(cube pr update --branch b)"` → `OUT="$(cube pr update --branch b)"`
+/// - `out="$(rg 'run cube pr update' docs)"` → `out="$(rg '' docs)"`
 /// - `cube pr ensure --branch foo` → `cube pr ensure --branch foo` (unchanged)
 fn strip_quoted_string_contents(cmd: &str) -> Cow<'_, str> {
+    let without_heredocs = strip_heredoc_bodies(cmd);
+    let owned_heredoc = matches!(without_heredocs, Cow::Owned(_));
+    let input = without_heredocs.as_ref();
     // Fast path: if the command has no quotes at all, return it as-is.
-    if !cmd.contains('"') && !cmd.contains('\'') {
-        return Cow::Borrowed(cmd);
+    if !input.contains('"') && !input.contains('\'') {
+        return without_heredocs;
     }
-    let mut out = String::with_capacity(cmd.len());
-    let mut chars = cmd.chars().peekable();
-    while let Some(c) = chars.next() {
+    let mut out = String::with_capacity(input.len());
+    let mut chars = input.char_indices().peekable();
+    while let Some((_, c)) = chars.next() {
         out.push(c);
         match c {
             '"' => {
                 // Skip content until closing '"', honouring backslash escapes,
-                // except keep executable `$(...)` command substitutions.
-                while let Some(ch) = chars.next() {
+                // except keep executable `$(...)` command substitutions with
+                // their own quoted contents and heredocs stripped recursively.
+                while let Some((_, ch)) = chars.next() {
                     if ch == '\\' {
                         chars.next(); // consume the escaped character
-                    } else if ch == '$' && chars.peek() == Some(&'(') {
+                    } else if ch == '$' && chars.peek().is_some_and(|(_, next)| *next == '(') {
                         out.push(ch);
-                        out.push(chars.next().expect("peeked '('"));
+                        let (open_idx, open_paren) = chars.next().expect("peeked '('");
+                        out.push(open_paren);
+                        let inner_start = open_idx + open_paren.len_utf8();
+                        let mut inner_end = input.len();
                         let mut depth = 1usize;
                         let mut sub_single = false;
                         let mut sub_double = false;
-                        while let Some(sc) = chars.next() {
-                            out.push(sc);
+                        while let Some((sc_idx, sc)) = chars.next() {
                             if sub_single {
                                 if sc == '\'' {
                                     sub_single = false;
                                 }
                             } else if sub_double {
                                 if sc == '\\' {
-                                    if let Some(esc) = chars.next() {
-                                        out.push(esc);
-                                    }
+                                    chars.next();
                                 } else if sc == '"' {
                                     sub_double = false;
                                 }
                             } else {
                                 match sc {
                                     '\\' => {
-                                        if let Some(esc) = chars.next() {
-                                            out.push(esc);
-                                        }
+                                        chars.next();
                                     }
                                     '\'' => sub_single = true,
                                     '"' => sub_double = true,
@@ -109,12 +183,18 @@ fn strip_quoted_string_contents(cmd: &str) -> Cow<'_, str> {
                                     ')' => {
                                         depth -= 1;
                                         if depth == 0 {
+                                            inner_end = sc_idx;
                                             break;
                                         }
                                     }
                                     _ => {}
                                 }
                             }
+                        }
+                        let stripped_inner = strip_quoted_string_contents(&input[inner_start..inner_end]);
+                        out.push_str(&stripped_inner);
+                        if inner_end < input.len() {
+                            out.push(')');
                         }
                     } else if ch == '"' {
                         out.push('"');
@@ -124,7 +204,7 @@ fn strip_quoted_string_contents(cmd: &str) -> Cow<'_, str> {
             }
             '\'' => {
                 // POSIX single-quoted strings have no escape sequences inside.
-                for ch in chars.by_ref() {
+                for (_, ch) in chars.by_ref() {
                     if ch == '\'' {
                         out.push('\'');
                         break;
@@ -134,6 +214,7 @@ fn strip_quoted_string_contents(cmd: &str) -> Cow<'_, str> {
             _ => {}
         }
     }
+    let _ = owned_heredoc;
     Cow::Owned(out)
 }
 
@@ -198,6 +279,14 @@ fn peel_eval_payload(command: &str) -> Option<&str> {
     peel_single_quoted_arg(rest.trim_start())
 }
 
+fn is_only_redirections(s: &str) -> bool {
+    static REDIR_RE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"^(?:\s*(?:[0-9]*>&[0-9-]+|[0-9]*<&[0-9-]+|&>>?\s*\S+|[0-9]*>>?\s*\S+|[0-9]*<\s*\S+))*\s*$")
+            .expect("redirection regex compiles")
+    });
+    REDIR_RE.is_match(s)
+}
+
 fn peel_single_quoted_arg(after_flags: &str) -> Option<&str> {
     if after_flags.len() < 2 {
         return None;
@@ -223,7 +312,7 @@ fn peel_single_quoted_arg(after_flags: &str) -> Option<&str> {
         }
     };
     let after_close = inner[close + 1..].trim();
-    if !after_close.is_empty() {
+    if !after_close.is_empty() && !is_only_redirections(after_close) {
         return None;
     }
     Some(&inner[..close])
@@ -262,6 +351,14 @@ fn split_unquoted_segments(command: &str) -> Vec<&str> {
             continue;
         }
         if !in_single && !in_double && matches!(c, b';' | b'&' | b'|' | b'\n') {
+            // Do not split on `&` inside a shell redirection (`2>&1`, `<&0`, `&>/dev/null`).
+            let is_redirection_amp = c == b'&'
+                && (matches!(i.checked_sub(1).and_then(|idx| bytes.get(idx)), Some(b'>' | b'<'))
+                    || bytes.get(i + 1) == Some(&b'>'));
+            if is_redirection_amp {
+                i += 1;
+                continue;
+            }
             let seg = command[start..i].trim();
             if !seg.is_empty() {
                 segments.push(seg);
@@ -298,10 +395,13 @@ pub fn is_git_push(command: &str) -> bool {
     })
 }
 
-/// Matches a pushing `cube pr` invocation (`update`, `ensure`, or `push`).
+/// Matches a pushing `cube pr` invocation (`update`, `ensure`, or `push`)
+/// in command position, allowing leading env assignments and a path prefix.
 static CUBE_PR_PUSH_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?:^|[\s;&|()])(?:[A-Za-z_][A-Za-z0-9_]*=\S+\s+)*cube\s+pr\s+(?:update|ensure|push)\b")
-        .expect("cube pr push regex compiles")
+    Regex::new(
+        r"(?:^|[;&|()\n])\s*(?:[A-Za-z_][A-Za-z0-9_]*=\S+\s+)*(?:[^\s;&|()=]+/)?cube\s+pr\s+(?:update|ensure|push)\b",
+    )
+    .expect("cube pr push regex compiles")
 });
 
 /// Recognize a pushing `cube pr` invocation (`update`, `ensure`, or `push`)
@@ -831,6 +931,10 @@ mod tests {
         for command in [
             "bash -lc 'git push origin branch'",
             "bash -lc 'cube pr update --branch b'",
+            "bash -lc 'cube pr update' 2>&1 | tail",
+            "bash -lc 'git push' 2>&1 | tail",
+            "bin/cube pr update --branch b",
+            "/usr/local/bin/cube pr update --branch b",
             r#"OUT="$(cube pr update --branch b)""#,
             "cd x && bash -lc 'cube pr update'",
             r#"eval "cube pr update""#,
@@ -842,6 +946,10 @@ mod tests {
             r#"rg "cube pr update" docs/"#,
             r#"grep -c 'cube pr update' file"#,
             r#"jj describe -m "cube pr update fix""#,
+            "echo cube pr update --branch b",
+            r#"out="$(rg 'run cube pr update' docs)""#,
+            "git commit -m \"$(cat <<'EOF'\nrun cube pr update\ngit push\nEOF)\"",
+            "git commit -m \"$(cat <<'EOF'\nrun cube pr update\ngit push\nEOF\n)\"",
             "git push --dry-run origin main",
         ] {
             assert!(!is_push_command(command), "expected non-push: {command}");

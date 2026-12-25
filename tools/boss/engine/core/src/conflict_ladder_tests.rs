@@ -2185,6 +2185,70 @@ fn conflict_rules_view_delivers_configured_recipes_and_keep_both_rules() {
     assert_eq!(conflict_rules_view(&db), ConflictRulesView::default());
 }
 
+struct ReadyDraftGhRunner {
+    head: String,
+    marked_ready: std::sync::atomic::AtomicBool,
+}
+
+#[async_trait::async_trait]
+impl boss_github::gh_runner::GhRunner for ReadyDraftGhRunner {
+    async fn output(
+        &self,
+        args: &[&str],
+        _timeout: std::time::Duration,
+    ) -> std::result::Result<boss_github::gh_runner::GhResponse, boss_github::gh_runner::GhRunnerError> {
+        let joined = args.join(" ");
+        let body = if joined.contains("markPullRequestReadyForReview") {
+            self.marked_ready.store(true, std::sync::atomic::Ordering::SeqCst);
+            serde_json::json!({
+                "data": { "markPullRequestReadyForReview": { "pullRequest": { "isDraft": false } } }
+            })
+        } else if joined.contains("graphql") {
+            serde_json::json!({
+                "data": { "node": { "isDraft": true, "state": "OPEN", "baseRefName": "main", "headRefOid": self.head } }
+            })
+        } else if joined.contains("/branches/") {
+            serde_json::json!({
+                "protected": true,
+                "protection": { "required_status_checks": { "enforcement_level": "non_admins", "contexts": ["build"] } }
+            })
+        } else {
+            serde_json::json!([])
+        };
+        Ok(boss_github::gh_runner::GhResponse {
+            status: 0,
+            stdout: body.to_string(),
+            stderr: String::new(),
+        })
+    }
+}
+
+fn green_draft_probe(pr_url: &str, head: &str) -> boss_observation_contracts::PrLifecycleProbe {
+    boss_observation_contracts::PrLifecycleProbe {
+        url: pr_url.to_owned(),
+        node_id: Some("PR_node".to_owned()),
+        state: boss_observation_contracts::PrLifecycleState::Open(boss_observation_contracts::OpenPrStatus {
+            mergeable: boss_observation_contracts::OpenPrMergeability::Mergeable,
+            review: boss_observation_contracts::PrReviewState::Unknown,
+            ci: boss_observation_contracts::OpenPrCiStatus::Success,
+            merge_state_status: Some("CLEAN".to_owned()),
+        }),
+        head_ref_oid: Some(head.to_owned()),
+        head_ref_name: Some("boss/exec-1".to_owned()),
+        is_draft: Some(true),
+        ci_checks: Some(boss_observation_contracts::ci_observations::CiChecks {
+            head_sha: head.to_owned(),
+            completeness: boss_observation_contracts::ci_observations::CiCompleteness::Complete,
+            checks: vec![boss_observation_contracts::ci_observations::CiCheck {
+                name: "build".to_owned(),
+                verdict: boss_github::LeafVerdict::Success,
+                role: boss_observation_contracts::ci_observations::CheckRole::Unknown,
+            }],
+        }),
+        ..boss_observation_contracts::PrLifecycleProbe::default()
+    }
+}
+
 #[tokio::test]
 async fn engine_rebase_carries_delivered_draft_forward_to_pushed_head() {
     let dir = tempdir().unwrap();
@@ -2212,13 +2276,100 @@ async fn engine_rebase_carries_delivered_draft_forward_to_pushed_head() {
     assert_eq!(draft.delivered_head.as_deref(), Some(pushed_head.as_str()));
     assert_eq!(draft.delivered_execution_id.as_deref(), Some("exec-1"));
 
+    // Run publication with a green draft probe at the pushed head and confirm it publishes.
+    let gh = ReadyDraftGhRunner {
+        head: pushed_head.clone(),
+        marked_ready: std::sync::atomic::AtomicBool::new(false),
+    };
+    let watches = db.draft_publication_watches().unwrap();
+    let mut probes = std::collections::HashMap::new();
+    probes.insert(
+        candidate.pr_url.clone(),
+        Ok(green_draft_probe(&candidate.pr_url, &pushed_head)),
+    );
+    let report = boss_engine_pr_publication::DraftPrPublisher::new(&db, &gh)
+        .publish_ready(&watches, &probes, true, 1_000_000)
+        .await;
+    assert_eq!(report.published, vec![candidate.pr_url.clone()]);
+    assert!(gh.marked_ready.load(std::sync::atomic::Ordering::SeqCst));
+    assert!(
+        db.draft_publication(&candidate.pr_url)
+            .unwrap()
+            .unwrap()
+            .published_at
+            .is_some()
+    );
+
     // A rebase whose previous head does not match the delivered head must not adopt it.
     assert!(
-        !db.advance_draft_pr_delivery_for_engine_rebase(&candidate.pr_url, "different-head", "ccc")
+        !db.advance_draft_pr_delivery_for_engine_rebase(&candidate.pr_url, "different-head", "ccc", true)
             .unwrap()
     );
+}
+
+#[tokio::test]
+async fn engine_rebase_carries_forward_when_delivered_head_not_yet_recorded() {
+    let dir = tempdir().unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap();
+    let (candidate, attempt, _product_id) = blocked_with_attempt(&db);
+    let head_before = attempt.head_sha_before.clone().unwrap_or_else(|| "aaa".to_owned());
+    let pushed_head = "bbb".to_owned();
+
+    // Seed an execution that finished delivering `head_before` without a
+    // `delivered_head` recorded yet on `pr_draft_publications`.
+    let exec = db
+        .create_execution(
+            &boss_protocol::CreateExecutionInput::builder()
+                .work_item_id(candidate.work_item_id.clone())
+                .kind(boss_protocol::ExecutionKind::ChoreImplementation)
+                .repo_remote_url("https://github.com/spinyfin/mono.git")
+                .build(),
+        )
+        .unwrap();
+    db.connect()
+        .unwrap()
+        .execute(
+            "UPDATE work_executions
+             SET status = 'completed', run_done_outcome = 'delivered', started_at = '100', pr_head_after = ?2
+             WHERE id = ?1",
+            rusqlite::params![exec.id, head_before],
+        )
+        .unwrap();
+    db.record_draft_pr_created(&candidate.pr_url, &candidate.work_item_id, false)
+        .unwrap();
+    db.record_draft_pr_published_head(&candidate.pr_url, &exec.id, &head_before)
+        .unwrap();
+    assert_eq!(
+        db.draft_publication(&candidate.pr_url).unwrap().unwrap().delivered_head,
+        None
+    );
+
+    let mut cube = ScriptCube::new(Script::CleanPushed);
+    cube.pushed_head = Some(pushed_head.clone());
+    let publisher = RecordingPublisher::default();
+
+    let outcome = try_mechanical_rungs(&db, &publisher, &cube, &candidate, &attempt).await;
+    assert_eq!(outcome, LadderOutcome::Retired);
+
     let draft = db.draft_publication(&candidate.pr_url).unwrap().unwrap();
     assert_eq!(draft.delivered_head.as_deref(), Some(pushed_head.as_str()));
+    assert_eq!(draft.delivered_execution_id.as_deref(), Some(exec.id.as_str()));
+
+    let gh = ReadyDraftGhRunner {
+        head: pushed_head.clone(),
+        marked_ready: std::sync::atomic::AtomicBool::new(false),
+    };
+    let watches = db.draft_publication_watches().unwrap();
+    let mut probes = std::collections::HashMap::new();
+    probes.insert(
+        candidate.pr_url.clone(),
+        Ok(green_draft_probe(&candidate.pr_url, &pushed_head)),
+    );
+    let report = boss_engine_pr_publication::DraftPrPublisher::new(&db, &gh)
+        .publish_ready(&watches, &probes, true, 1_000_000)
+        .await;
+    assert_eq!(report.published, vec![candidate.pr_url.clone()]);
+    assert!(gh.marked_ready.load(std::sync::atomic::Ordering::SeqCst));
 }
 
 #[path = "conflict_ladder_merge_safety_tests.rs"]

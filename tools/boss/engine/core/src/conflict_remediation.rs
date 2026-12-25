@@ -167,6 +167,8 @@ pub trait ConflictRemediationJob: Send + Sync {
 
 /// Production job: the escalation ladder, plus the worker-revision spawn the
 /// ladder falls through to.
+#[derive(bon::Builder)]
+#[builder(on(String, into))]
 pub struct LadderRemediationJob {
     work_db: Arc<WorkDb>,
     publisher: Arc<dyn ExecutionPublisher>,
@@ -175,6 +177,8 @@ pub struct LadderRemediationJob {
     /// coordinator is built, after this job. A failed workspace on a remote
     /// host is probed through its adapter, never this engine's own Cube.
     host_adapters: Arc<OnceLock<Arc<dyn HostAdapterProvider>>>,
+    /// Late-bound feature flags store for reading runtime carry-forward policy.
+    feature_flags: Arc<OnceLock<Arc<boss_feature_flags::FeatureFlagsStore>>>,
     /// Checked immediately before the fall-through revision spawn.
     /// Deliberately the **live** checker rather than the detection pass's
     /// `StaticPrStateChecker(Open)` snapshot: minutes elapse between the
@@ -192,6 +196,7 @@ impl LadderRemediationJob {
             publisher,
             cube_client,
             host_adapters: Arc::new(OnceLock::new()),
+            feature_flags: Arc::new(OnceLock::new()),
             pr_checker: Arc::new(GhPrStateChecker),
         }
     }
@@ -199,6 +204,11 @@ impl LadderRemediationJob {
     /// Share the slot the production wiring fills with the host adapters.
     pub fn host_adapter_slot(&self) -> Arc<OnceLock<Arc<dyn HostAdapterProvider>>> {
         Arc::clone(&self.host_adapters)
+    }
+
+    /// Share the slot the production wiring fills with the feature flags store.
+    pub fn feature_flags_slot(&self) -> Arc<OnceLock<Arc<boss_feature_flags::FeatureFlagsStore>>> {
+        Arc::clone(&self.feature_flags)
     }
 
     /// Install the host adapters used to probe a remote host's refusal.
@@ -328,12 +338,23 @@ impl ConflictRemediationJob for LadderRemediationJob {
                 RemediationDisposition::RetryAfterCooldown
             };
         }
-        let outcome = conflict_ladder::try_mechanical_rungs(
+        let carry_policy = match self.feature_flags.get() {
+            Some(flags) => {
+                let policy = flags.worker_terminal_policy();
+                conflict_ladder::DraftCarryForwardPolicy {
+                    enabled: flags.is_enabled(boss_feature_flags::DRAFT_PR_ENGINE_REBASE_CARRY_FORWARD_FLAG),
+                    declarations_required: policy.run_done && policy.inference_recovery_only,
+                }
+            }
+            None => conflict_ladder::DraftCarryForwardPolicy::default(),
+        };
+        let outcome = conflict_ladder::try_mechanical_rungs_with_policy(
             self.work_db.as_ref(),
             self.publisher.as_ref(),
             self.cube_client.as_ref(),
             &candidate,
             &attempt,
+            carry_policy,
         )
         .await;
         match outcome {

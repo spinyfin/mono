@@ -788,8 +788,21 @@ pub fn forget_superseded_publication(work_db: &WorkDb, execution_id: &str, comma
 }
 
 /// A command that actually invokes a push, not text that merely names one.
+/// Used to narrow published-head forgetting so quoted mentions do not drop a
+/// confirmed head.
 pub(super) fn is_superseding_push_command(command: &str) -> bool {
     boss_engine_gh_invocation::is_push_command(command)
+}
+
+/// Deliberately broad check for CI-observation invalidation: where parsing is
+/// uncertain, err toward clearing the cached observation rather than leaving a
+/// stale head live.
+pub(super) fn may_be_push_command(command: &str) -> bool {
+    let normalized = boss_engine_gh_invocation::with_named_binaries_as_bare_names(command);
+    normalized.contains("git push")
+        || normalized.contains("cube pr update")
+        || normalized.contains("cube pr ensure")
+        || normalized.contains("cube pr push")
 }
 
 pub fn invalidate_unverified_push(

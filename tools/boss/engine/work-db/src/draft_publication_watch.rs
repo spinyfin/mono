@@ -210,18 +210,42 @@ pub(super) fn producer_state_in_tx(
 
 /// The intent of the item bound to `pr_url`, if one was recorded and its
 /// requesting execution did not end in failure, cancellation, or orphanhood.
-fn intent_for_pr(conn: &Connection, pr_url: &str) -> Result<Option<(String, bool)>> {
-    Ok(conn
+/// When `branch_gate_enabled` is true and the intent/work-item has known
+/// expected branches, only adopts when `head_branch` is provided and matches
+/// one of those branches via [`boss_engine_storage_values::branch_identity::head_identifies_any_branch`].
+fn intent_for_pr(
+    conn: &Connection,
+    pr_url: &str,
+    head_branch: Option<&str>,
+    branch_gate_enabled: bool,
+) -> Result<Option<(String, bool)>> {
+    let row: Option<(String, bool, Option<String>)> = conn
         .query_row(
-            "SELECT i.work_item_id, i.manual FROM pr_draft_intents i
+            "SELECT i.work_item_id, i.manual, i.expected_branch FROM pr_draft_intents i
              JOIN tasks t ON t.id = i.work_item_id
              LEFT JOIN work_executions e ON e.id = i.execution_id
              WHERE t.pr_url = ?1 AND t.deleted_at IS NULL
                AND (i.execution_id IS NULL OR e.status NOT IN ('failed', 'cancelled', 'orphaned'))",
             params![pr_url],
-            |r| Ok((r.get(0)?, r.get(1)?)),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         )
-        .optional()?)
+        .optional()?;
+    let Some((work_item_id, manual, expected_branch)) = row else {
+        return Ok(None);
+    };
+    if branch_gate_enabled && let Some(expected) = expected_branch.filter(|s| !s.is_empty()) {
+        let mut branches = crate::pr_binding::query_primary_execution_branches(conn, &work_item_id)?;
+        if !branches.contains(&expected) {
+            branches.push(expected);
+        }
+        let matches = head_branch.is_some_and(|head| {
+            boss_engine_storage_values::branch_identity::head_identifies_any_branch(head, &branches)
+        });
+        if !matches {
+            return Ok(None);
+        }
+    }
+    Ok(Some((work_item_id, manual)))
 }
 
 #[work_db_boundary::instrument]
@@ -390,10 +414,24 @@ impl WorkDb {
     /// deliver it, and allow another attempt after a refusal. Returns whether
     /// the merge must wait for publication.
     pub fn accept_draft_pr_for_merge(&self, pr_url: &str, head: &str, now: i64) -> Result<bool> {
+        self.accept_draft_pr_for_merge_with_policy(pr_url, head, None, true, now)
+    }
+
+    /// Variant of [`Self::accept_draft_pr_for_merge`] that verifies the draft's
+    /// observed `head_branch` against the intent and work item's execution
+    /// branches when `branch_gate_enabled` is true.
+    pub fn accept_draft_pr_for_merge_with_policy(
+        &self,
+        pr_url: &str,
+        head: &str,
+        head_branch: Option<&str>,
+        branch_gate_enabled: bool,
+        now: i64,
+    ) -> Result<bool> {
         if self.draft_publication(pr_url)?.is_none() {
             let intent = {
                 let conn = self.connect()?;
-                intent_for_pr(&conn, pr_url)?
+                intent_for_pr(&conn, pr_url, head_branch, branch_gate_enabled)?
             };
             let Some((work_item_id, manual)) = intent else {
                 return Ok(false);
