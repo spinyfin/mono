@@ -345,6 +345,42 @@ async fn infra_match_retries_job_without_consuming_attempt_and_records_decision(
 }
 
 #[tokio::test]
+async fn a_card_waiting_on_ci_gets_its_infra_rebuild_before_any_fix_run() {
+    let (_dir, db) = open_temp_db();
+    let pr_url = "https://github.com/spinyfin/mono/pull/4300";
+    let candidate = setup_in_review_chore(&db, pr_url, "sha-1");
+    crate::test_support::hold_for_ci(&db, &candidate.work_item_id, pr_url, "sha-1");
+    let mock = install_mock(MockBuildkiteState {
+        build: Some(BuildkiteBuild {
+            commit: String::new(),
+            number: 32157,
+            branch: "feature/test".into(),
+            state: "failed".into(),
+            web_url: "https://buildkite.com/spinyfin/mono/builds/32157".into(),
+            jobs: vec![failed_job("job-1", "bazel-build-test", "rascal")],
+        }),
+        logs: HashMap::from([("job-1".into(), DISK_FULL_LOG.into())]),
+        ..Default::default()
+    });
+
+    let (probe, failures) = failing_probe(pr_url, "sha-1", bk_failure(32157, "job-1"));
+    let flagged = on_ci_failure_detected(
+        &db,
+        &FlagPublisher::infra(true),
+        &StaticPrStateChecker(PrOpenState::Open),
+        &candidate,
+        &probe,
+        &failures,
+    )
+    .await;
+    crate::ci_watch::ci_log_reader_hooks::reset();
+
+    assert!(!flagged, "infra retry must not spawn a CI-fix revision");
+    assert_eq!(mock.lock().unwrap().retried_jobs, vec!["job-1"]);
+    assert_eq!(db.get_ci_attempts_used(&candidate.work_item_id).unwrap(), 0);
+}
+
+#[tokio::test]
 async fn one_retry_bound_falls_back_and_flags_same_host_retry() {
     let (_dir, db) = open_temp_db();
     let pr_url = "https://github.com/spinyfin/mono/pull/4299";

@@ -730,6 +730,27 @@ impl WorkerCompletionHandler {
         } else {
             None
         };
+        let waits_for_ci = matches!(
+            target,
+            WorkerPrCompletionTarget::PendingReview | WorkerPrCompletionTarget::InReview
+        ) && self.ci_continuation_applies(&execution.id, &pr_url);
+        // The hold is for one published head. With none to name, the run stays
+        // live and the declared-delivery finalize retry asks again.
+        if waits_for_ci && delivered_head.is_none() {
+            tracing::warn!(
+                execution_id = %execution.id,
+                pr_url,
+                "run_done finalize (delivered): no confirmed head to wait on CI for; retrying",
+            );
+            return StopOutcome::DbError;
+        }
+        let ci_acceptance = delivered_head
+            .as_deref()
+            .filter(|_| waits_for_ci)
+            .map(|head| crate::work::CiAcceptance {
+                head,
+                review_pending: matches!(target, WorkerPrCompletionTarget::PendingReview),
+            });
         // A revision hold is keyed on the delivered head, so a hold with no
         // head is one nothing can release: a delivery whose head cannot be
         // read fails visibly instead of taking it.
@@ -781,6 +802,7 @@ impl WorkerCompletionHandler {
                     target,
                     crate::work::WorkerPrCompletionExtras::builder()
                         .maybe_pr_head_after(delivered_head.as_deref())
+                        .maybe_ci_acceptance(ci_acceptance)
                         .completion_source(boss_protocol::execution_completion_source::PROPOSAL)
                         .build(),
                 )
@@ -1711,6 +1733,11 @@ pub(super) async fn maybe_enqueue_declared_delivery_reviewer(
     repo_remote_url: &str,
     pr_url: &str,
 ) {
+    // The PR's CI is still being waited for; `release_ci_continuation` calls
+    // back here once it passes.
+    if work_db.ci_continuation_blocks_review(work_item_id).unwrap_or(false) {
+        return;
+    }
     if reviewer_suppressed_by_park(work_db, work_item_id) {
         tracing::info!(
             work_item_id,

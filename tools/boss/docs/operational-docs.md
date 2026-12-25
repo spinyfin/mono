@@ -39,6 +39,10 @@
   engine mark it ready for review, the GitHub calls it costs, and why a PR
   is still a draft):
   [`tools/boss/docs/draft-pr-publication.md`](draft-pr-publication.md)
+- CI continuation (runs that deliver a PR before CI finishes, how a launch
+  opts in, what holds the card, and what happens when checks pass, fail or
+  never start):
+  [`tools/boss/docs/ci-continuation.md`](ci-continuation.md)
 - Execution recovery pointers (the three bookmarks per execution, how they
   get damaged, and how dispatch reconciles or retires them):
   [`tools/boss/docs/execution-recovery-pointers.md`](execution-recovery-pointers.md)

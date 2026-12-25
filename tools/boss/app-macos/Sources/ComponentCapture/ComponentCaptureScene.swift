@@ -103,6 +103,7 @@ enum ComponentCaptureRegistry {
         DesignPlanReviewComponentScene.scene,
         WorkHistoryComponentScene.scene,
         DoneHistoryComponentScene.scene,
+        CIContinuationComponentScene.scene,
         FriendlyDatesComponentScene.scene,
         ParkUntilComponentScene.scene,
         FindingDecisionComponentScene.scene,

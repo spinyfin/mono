@@ -1,6 +1,24 @@
 import Foundation
 
 extension WorkCardLiveStatus {
+    /// What happens next on a PR delivered ahead of its CI. `nil` once the
+    /// card is no longer held, including when it has moved to a blocked state
+    /// with its own explanation.
+    static func ciContinuationCaption(task: WorkTask, ciRepairStatus: String? = nil) -> String? {
+        guard task.status == "active" else { return nil }
+        switch task.ciContinuation {
+        case "waiting":
+            return "Worker finished, CI running"
+        case "failed":
+            if task.ciFailureClassifications.first?.isAutoRetry == true { return "CI failed, retrying the build" }
+            if task.hasInProgressCiFixRevision { return "CI failed, fix in progress" }
+            if ["failed", "abandoned"].contains(ciRepairStatus ?? "") { return "CI failed, automatic repair stopped" }
+            return "CI failed, fix starting"
+        default:
+            return nil
+        }
+    }
+
     static func declaredIncompleteCaption(task: WorkTask) -> String? {
         let marker = "Worker could not finish:\n"
         let summary: String?

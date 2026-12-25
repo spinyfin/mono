@@ -664,6 +664,8 @@ pub fn probe_with(
 #[cfg(test)]
 mod adaptive_tests;
 #[cfg(test)]
+mod ci_continuation_tests;
+#[cfg(test)]
 mod ci_stall_tests;
 #[cfg(test)]
 mod classify_tests;

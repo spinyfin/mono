@@ -548,6 +548,7 @@ extension ChatViewModel {
             runtime: runtime,
             liveState: liveState,
             isNextUp: queuedDispatchByID[task.id]?.nextUp ?? false,
+            ciRepairStatus: statusInputs.ciRepairStatus,
             now: now
         )
 

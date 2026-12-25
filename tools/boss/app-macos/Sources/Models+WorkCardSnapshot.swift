@@ -196,6 +196,7 @@ struct WorkCardSnapshot: Equatable {
     let inProgressRevisionStatus: StatusReasonSummary?
     let blockedStatusSummary: StatusReasonSummary?
     let hasInProgressCiFixRevision: Bool
+    let ciContinuation: String?
     let hasAttachments: Bool
     let sourceAutomationId: String?
     let automationBadge: AutomationProvenancePresentation?
@@ -538,6 +539,7 @@ struct WorkCardSnapshot: Equatable {
             inProgressRevisionStatus: task.inProgressRevisionStatus,
             blockedStatusSummary: task.blockedStatusSummary,
             hasInProgressCiFixRevision: task.hasInProgressCiFixRevision,
+            ciContinuation: task.ciContinuation,
             hasAttachments: task.hasAttachments,
             sourceAutomationId: task.sourceAutomationId,
             automationBadge: context.automationBadge,
@@ -687,6 +689,7 @@ enum WorkCardLiveStatus {
         runtime: WorkTaskRuntime?,
         liveState: WorkerLiveState?,
         isNextUp: Bool = false,
+        ciRepairStatus: String? = nil,
         now: Date = Date()
     ) -> String? {
         resolveDetail(
@@ -695,6 +698,7 @@ enum WorkCardLiveStatus {
             runtime: runtime,
             liveState: liveState,
             isNextUp: isNextUp,
+            ciRepairStatus: ciRepairStatus,
             now: now
         )?.text
     }
@@ -707,11 +711,18 @@ enum WorkCardLiveStatus {
         runtime: WorkTaskRuntime?,
         liveState: WorkerLiveState?,
         isNextUp: Bool = false,
+        ciRepairStatus: String? = nil,
         now: Date = Date()
     ) -> Resolved? {
-        if !["running", "claimed", "waiting_human"].contains(runtime?.executionStatus ?? ""),
-           let caption = declaredIncompleteCaption(task: task) {
-            return Resolved(text: caption, timestamp: nil)
+        if !["running", "claimed", "waiting_human"].contains(runtime?.executionStatus ?? "") {
+            if let caption = declaredIncompleteCaption(task: task) {
+                return Resolved(text: caption, timestamp: nil)
+            }
+            // A card held for CI has no worker to describe; without this it
+            // would read as one that is waiting for a slot.
+            if column == .doing, let caption = ciContinuationCaption(task: task, ciRepairStatus: ciRepairStatus) {
+                return Resolved(text: caption, timestamp: nil)
+            }
         }
         guard column == .doing || (column == .review && isQueued(task: task, runtime: runtime)) else { return nil }
 

@@ -613,6 +613,12 @@ pub async fn run_one_pass_tracked(
             Vec::new()
         }
     };
+    // Delivered ahead of CI: `active`, but owed the same upkeep as a PR in
+    // review, so conflicts, failures and passes are all seen.
+    let ci_waiting = work_db.list_ci_continuation_candidates().unwrap_or_else(|err| {
+        tracing::warn!(?err, "merge poller: failed to list rows waiting on CI");
+        Vec::new()
+    });
     let orphaned_chains = match work_db.list_orphaned_in_review_revision_chains() {
         Ok(items) => items,
         Err(err) => {
@@ -690,6 +696,7 @@ pub async fn run_one_pass_tracked(
         + blocked_ci.len()
         + blocked_other.len()
         + held_active.len()
+        + ci_waiting.len()
         + orphaned_chains.len()
         + pending_pr_recheck.len()
         + pending_background_nudges.len()
@@ -705,6 +712,7 @@ pub async fn run_one_pass_tracked(
         .chain(blocked_conflict.iter())
         .chain(blocked_ci.iter())
         .chain(blocked_other.iter())
+        .chain(ci_waiting.iter())
         .chain(held_active.iter())
         .filter(|candidate| seen.insert(candidate.work_item_id.as_str()))
         .collect();
@@ -714,7 +722,8 @@ pub async fn run_one_pass_tracked(
             .iter()
             .chain(blocked_conflict.iter())
             .chain(blocked_ci.iter())
-            .chain(blocked_other.iter()),
+            .chain(blocked_other.iter())
+            .chain(ci_waiting.iter()),
     );
     {
         // Keep the rotation memory the size of the live candidate set.
@@ -781,6 +790,7 @@ pub async fn run_one_pass_tracked(
         .chain(blocked_ci.iter())
         .chain(blocked_other.iter())
         .chain(stranded_blocked.iter())
+        .chain(ci_waiting.iter())
         .chain(held_active.iter())
         .map(|candidate| candidate.pr_url.clone())
         .chain(orphaned_chains.iter().map(|chain| chain.pr_url.clone()))
@@ -805,6 +815,7 @@ pub async fn run_one_pass_tracked(
         .chain(blocked_other.iter())
         .chain(stranded_blocked.iter())
         .chain(awaiting_ci.iter())
+        .chain(ci_waiting.iter())
         .map(|candidate| candidate.pr_url.as_str())
         .chain(drafts.awaited_urls())
         .collect();
@@ -816,6 +827,7 @@ pub async fn run_one_pass_tracked(
             .chain(blocked_ci.iter())
             .chain(blocked_other.iter())
             .chain(stranded_blocked.iter())
+            .chain(ci_waiting.iter())
             .chain(held_active.iter()),
     );
     let crate::probe_tier::TieredProbe {
@@ -953,6 +965,16 @@ pub async fn run_one_pass_tracked(
     // unpublished.
     trace.enter(PassPhase::DraftPublication, 0);
     drafts.publish(host, work_db, publisher, &snapshot.results).await;
+    if let Some(host) = host {
+        let due = host
+            .reconcile_ci_continuations(work_db, publisher, &snapshot.results)
+            .await;
+        if let Some(handler) = completion_handler {
+            for row in &due {
+                handler.release_ci_continuation(row).await;
+            }
+        }
+    }
 
     // Advance before any rotated group runs so a pass dropped in the open
     // walk still rotates: next pass starts with a later group.

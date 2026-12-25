@@ -18,6 +18,7 @@ impl WorkDb {
         let family = crate::review_badge::review_family_cte("?1", crate::review_badge::ReviewKey::Owner);
         let upkeep = crate::parking::upkeep_eligible_task_sql("root");
         let authorizes = crate::merge_request_review_policy::authorizes_head_review_sql("root.id", Some("?3"));
+        let held = crate::ci_continuation::held_sql("root.id");
         let sql = format!(
             "{family}
              SELECT v.execution_id, root.review_cycle
@@ -34,7 +35,7 @@ impl WorkDb {
                  ORDER BY latest.created_at DESC, latest.id DESC LIMIT 1)
              WHERE root.id = ?1 AND root.pr_url = ?2 AND root.pr_head_sha = ?3
                AND ?3 != '' AND v.head_sha != ?3
-               AND root.status IN ('active', 'in_review', 'blocked') AND {upkeep}
+               AND root.status IN ('active', 'in_review', 'blocked') AND {upkeep} AND NOT {held}
                AND NOT EXISTS (SELECT 1 FROM family f
                    JOIN pr_review_verdicts settled ON settled.work_item_id = f.id
                    WHERE f.root = root.id AND settled.head_sha = ?3

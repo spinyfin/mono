@@ -246,6 +246,7 @@ pub(crate) async fn reconcile_batch_unlocked(
     let lists = load_reconcile_lists(work_db, &wanted);
     let [in_review, blocked_conflict, blocked_ci, blocked_other] = &lists.merge;
     let stranded_blocked = &lists.stranded_blocked;
+    let ci_waiting = &lists.ci_waiting;
     let held_active = &lists.held_active;
     let orphaned_chains = &lists.orphaned_chains;
 
@@ -260,6 +261,7 @@ pub(crate) async fn reconcile_batch_unlocked(
         .chain(blocked_ci.iter())
         .chain(blocked_other.iter())
         .chain(stranded_blocked.iter())
+        .chain(ci_waiting.iter())
         .chain(held_active.iter())
         .map(|candidate| candidate.pr_url.clone())
         .chain(orphaned_chains.iter().map(|chain| chain.pr_url.clone()))
@@ -287,7 +289,8 @@ pub(crate) async fn reconcile_batch_unlocked(
             .chain(blocked_conflict.iter())
             .chain(blocked_ci.iter())
             .chain(blocked_other.iter())
-            .chain(stranded_blocked.iter()),
+            .chain(stranded_blocked.iter())
+            .chain(ci_waiting.iter()),
         merge_in_flight.as_ref(),
     );
     let mut skipped_backed_off = std::collections::HashSet::new();
@@ -330,6 +333,7 @@ pub(crate) async fn reconcile_batch_unlocked(
             .chain(blocked_conflict.iter())
             .chain(blocked_ci.iter())
             .chain(blocked_other.iter())
+            .chain(ci_waiting.iter())
             .chain(held_active.iter()),
     );
     let probe_results = crate::shared_ci::probe_full_batch_with_lifecycle(probe, &probe_urls, &lifecycle_urls).await;
@@ -364,6 +368,7 @@ pub(crate) async fn reconcile_batch_unlocked(
         .chain(blocked_conflict.iter())
         .chain(blocked_ci.iter())
         .chain(blocked_other.iter())
+        .chain(ci_waiting.iter())
     {
         if skipped_backed_off.contains(&candidate.pr_url) || !seen.insert(candidate.work_item_id.clone()) {
             continue;
@@ -436,6 +441,16 @@ pub(crate) async fn reconcile_batch_unlocked(
         .await;
     }
     drafts.publish(host, work_db, publisher, &probe_results).await;
+    if let Some(host) = host {
+        let due = host
+            .reconcile_ci_continuations(work_db, publisher, &probe_results)
+            .await;
+        if let Some(handler) = completion_handler {
+            for row in &due {
+                handler.release_ci_continuation(row).await;
+            }
+        }
+    }
     // On sub-sweep adaptive / shared-CI wakes, only query merge-queue dequeue
     // timelines for `in_review` rows that actually have a merge request/queue
     // state (or test stubs without `updatedAt`); the periodic full sweep covers
@@ -697,6 +712,7 @@ struct ReconcileLists {
     /// in_review, blocked_conflict, blocked_ci, blocked_other
     merge: [Vec<PendingMergeCheck>; 4],
     stranded_blocked: Vec<PendingMergeCheck>,
+    ci_waiting: Vec<PendingMergeCheck>,
     held_active: Vec<PendingMergeCheck>,
     orphaned_chains: Vec<crate::work::OrphanedRevisionChain>,
 }
@@ -723,6 +739,7 @@ fn load_reconcile_lists(work_db: &WorkDb, wanted: &std::collections::HashSet<&st
             candidates_for_pr_urls(work_db.list_chores_blocked_other_with_pr(), wanted),
         ],
         stranded_blocked: candidates_for_pr_urls(work_db.list_chores_stranded_blocked_remediation(), wanted),
+        ci_waiting: candidates_for_pr_urls(work_db.list_ci_continuation_candidates(), wanted),
         held_active: candidates_for_pr_urls(work_db.list_chores_held_active_with_pr(), wanted),
         orphaned_chains,
     }

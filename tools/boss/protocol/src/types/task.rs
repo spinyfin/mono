@@ -978,6 +978,12 @@ pub struct Task {
     #[builder(default)]
     pub has_in_progress_ci_fix_revision: bool,
 
+    /// Set while the run delivered this PR ahead of CI and the item waits for
+    /// required checks: `waiting` while they run, `failed` once they have
+    /// failed and a fix is due. Derived at read time.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ci_continuation: Option<String>,
+
     /// `true` when this row's own `work_attachments` (or, for a chain-root
     /// task, any direct revision child's own attachments) are non-empty.
     /// Derived projection, not stored — gates the kanban card's screenshot

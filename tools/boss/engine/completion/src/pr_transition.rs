@@ -855,7 +855,10 @@ impl WorkerCompletionHandler {
         // to the normal InReview path so the task is never left stuck.
         let mut noop_skip_for_merge_intent: Option<(String, String, &'static str)> = None;
         let mut kick_reviewer = false;
-        let enqueued_reviewer = if !merged && matches!(target, WorkerPrCompletionTarget::InReview) {
+        let enqueued_reviewer = if !merged
+            && matches!(target, WorkerPrCompletionTarget::InReview)
+            && !self.is_waiting_on_ci(&pr_url)
+        {
             match &execution {
                 // A parked row atrophies: the run that was in flight when the
                 // owner parked it records its PR and advances to `in_review`,
