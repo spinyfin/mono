@@ -46,7 +46,7 @@ The root-owned helper `install.py` validates the incoming config with both `vali
 
 Register each `ephemeral_hosts` entry from `../nativelink/release/hosts.json` in the separate `node-ephemeral` job with target `<name>:9100` and labels `job: node`, `instance: <name>`, `platform: linux`, `worker_id: <name>`, `pool: linux`, and `tier: spot`. Validation rejects missing or extra hosts, incorrect targets, and label drift. Keep these VMs out of the static `hosts` list and static `node` job so an offline Spot worker cannot block fleet rollouts.
 
-The `job: node` label makes existing NativeLink Workers host panels include a running Spot worker. A stopped VM has `up=0` by design. Current host-down alerting selects `platform="macos"`; any future host-down rule must exclude `tier="spot"`. Swap panels stay blank on hosts without swap.
+The `job: node` label makes existing NativeLink Workers host panels include a running Spot worker. A stopped VM has `up=0` by design. Current host-down alerting selects `platform="macos"`; any future host-down rule must exclude `tier="spot"`. On hosts without swap, `Swap used` stays blank (it filters on `SwapTotal > 0`), while `Paging out to swap` reads zero (no swap filter).
 
 ## Migrating the 6 existing macOS hosts off `sh.brew.node_exporter`
 

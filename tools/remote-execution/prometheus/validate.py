@@ -15,7 +15,6 @@ REQUIRED_JOBS = (
     "nativelink",
     "nativelink-pool",
     "node",
-    "node-ephemeral",
     "nativelink-volume",
     "fseventsd",
     "buildkite",
@@ -336,7 +335,7 @@ def validate_config(text, inventory=None):
                 f"missing={sorted(expected - actual)}, unexpected={sorted(actual - expected)}"
             )
 
-    _validate_ephemeral_job(jobs["node-ephemeral"], inventory.get("ephemeral_hosts", []))
+    _validate_ephemeral_job(jobs.get("node-ephemeral"), inventory.get("ephemeral_hosts", []))
 
     macos_inventory = []
     for sc in jobs["node"]["static_configs"]:
@@ -355,14 +354,15 @@ def validate_config(text, inventory=None):
 def _validate_ephemeral_job(job, hosts):
     expected = {host["name"]: host for host in hosts}
     actual = {}
-    for sc in job["static_configs"]:
-        labels = sc.get("labels")
-        if not isinstance(labels, dict) or not labels.get("instance"):
-            raise ValueError("node-ephemeral: entry missing instance label")
-        name = labels["instance"]
-        if name in actual:
-            raise ValueError(f"node-ephemeral: duplicate instance {name!r}")
-        actual[name] = sc
+    if job is not None:
+        for sc in job["static_configs"]:
+            labels = sc.get("labels")
+            if not isinstance(labels, dict) or not labels.get("instance"):
+                raise ValueError("node-ephemeral: entry missing instance label")
+            name = labels["instance"]
+            if name in actual:
+                raise ValueError(f"node-ephemeral: duplicate instance {name!r}")
+            actual[name] = sc
     if actual.keys() != expected.keys():
         raise ValueError(
             "node-ephemeral: hosts must match release/hosts.json ephemeral_hosts; "
