@@ -105,7 +105,10 @@ struct WorkItemDetailSheet: View {
                     StatusBadgeView(badge: ciBadge)
                 }
             }
-            if let mergeBadge = WorkPresentation.mergeBadge(displayCard.mergeReadiness) {
+            if let mergeBadge = WorkPresentation.mergeBadge(
+                displayCard.mergeReadiness,
+                tone: displayCard.mergeReadinessTone
+            ) {
                 HStack {
                     Text("Merge readiness")
                         .font(.subheadline)
@@ -135,10 +138,12 @@ struct WorkItemDetailSheet: View {
                     Text(activity.label.isEmpty ? "Active" : activity.label)
                         .font(.subheadline)
                     Spacer()
-                    if let elapsed = WorkPresentation.elapsedLabel(startedAtMs: activity.startedAtMs) {
-                        Text(elapsed)
-                            .font(.caption.monospacedDigit())
-                            .foregroundStyle(.secondary)
+                    ElapsedTimelineView(startedAtMs: activity.startedAtMs) { elapsed in
+                        if let elapsed {
+                            Text(elapsed)
+                                .font(.caption.monospacedDigit())
+                                .foregroundStyle(.secondary)
+                        }
                     }
                 }
             }

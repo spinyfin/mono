@@ -95,6 +95,7 @@ fn synthetic_navigator_card(idx: u64, section: NavigatorSection, title_len: usiz
         pr_url: Some(format!("https://github.com/spinyfin/mono/pull/{idx}")),
         ci_status: "SUCCESS".into(),
         merge_readiness: "READY".into(),
+        merge_readiness_tone: "good".into(),
         short_id: Some(idx),
     }
 }
