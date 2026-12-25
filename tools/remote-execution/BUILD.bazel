@@ -30,6 +30,7 @@ filegroup(
     ]) + [
         "nativelink/action-env.sh",
         "nativelink/com.brianduff.nativelink.plist",
+        "nativelink/headcrash-worker/nativelink-worker.service",
         "nativelink/headcrash-worker/worker.json5",
         "nativelink/hub.json5",
         "nativelink/macos-worker-info.plist",
