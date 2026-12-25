@@ -428,14 +428,14 @@ async fn shell_guard_deadline_denies_a_stalled_policy_guard() {
         Err(error) => fail_with_diag(test_name, started_at, &started_file, None, true, &error, None),
     };
     let stderr = String::from_utf8_lossy(&result.stderr);
-    if result.status.code() != Some(2) || !stderr.contains("DENY") {
+    if result.status.code() != Some(2) || !stderr.contains("DENY") || !stderr.contains("TimeoutExpired") {
         fail_with_diag(
             test_name,
             started_at,
             &started_file,
             None,
             true,
-            "unexpected exit status or missing DENY",
+            "unexpected exit status or missing DENY/TimeoutExpired",
             Some(&result),
         );
     }
@@ -571,14 +571,14 @@ async fn shell_guard_deadline_denies_when_detached_descendant_retains_output_pip
         ),
     };
     let stderr = String::from_utf8_lossy(&result.stderr);
-    if result.status.code() != Some(2) || !stderr.contains("DENY") {
+    if result.status.code() != Some(2) || !stderr.contains("DENY") || !stderr.contains("TimeoutExpired") {
         fail_with_diag(
             test_name,
             started_at,
             &started_file,
             Some(&pid_file),
             true,
-            "unexpected exit status or missing DENY",
+            "unexpected exit status or missing DENY/TimeoutExpired",
             Some(&result),
         );
     }
