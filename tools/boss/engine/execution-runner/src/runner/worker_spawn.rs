@@ -11,6 +11,8 @@ mod compact_build;
 #[cfg(test)]
 mod agy_helium_review_flag_tests;
 #[cfg(test)]
+mod ci_release_tests;
+#[cfg(test)]
 mod experiment_arm_tests;
 #[cfg(test)]
 mod post_merge_slim_tests;
@@ -1359,6 +1361,11 @@ pub async fn compose_worker_spawn(
     )?;
     let blocking_waits = experiment_arms.is_treated(crate::feature_flags::BLOCKING_WAITS_EXPERIMENT);
     let exploration_subagent = experiment_arms.is_treated(crate::feature_flags::EXPLORATION_SUBAGENT_EXPERIMENT);
+    let ci_release = experiment_arms.is_treated(crate::feature_flags::FREE_WORKERS_DURING_CI_EXPERIMENT)
+        && feature_flags
+            .as_deref()
+            .is_none_or(|flags| flags.is_enabled(crate::feature_flags::WORKER_CI_CONTINUATION_FLAG))
+        && !experiment_arms.is_treated(crate::feature_flags::flags::ci_as_checkleft::KEY);
     let ci_as_checkleft = experiment_arms.is_treated(crate::feature_flags::flags::ci_as_checkleft::KEY);
     let ci_fix_standard_tier_v2 = experiment_arms.is_treated(crate::feature_flags::CI_FIX_STANDARD_TIER_V2_EXPERIMENT);
     let ci_fix_detailed_brief = experiment_arms.is_treated(crate::feature_flags::CI_FIX_DETAILED_BRIEF_EXPERIMENT);
@@ -2179,6 +2186,7 @@ pub async fn compose_worker_spawn(
                 .remote_workspace(remote_workspace)
                 .ci_build_decision(&mut ci_build)
                 .ci_as_checkleft(ci_as_checkleft)
+                .ci_release(ci_release)
                 .ci_fix_detailed_brief(ci_fix_detailed_brief)
                 .review_fix_evidence_v1(review_fix_evidence_v1)
                 .maybe_review_fix_evidence(review_fix_evidence.as_ref())
@@ -2187,6 +2195,14 @@ pub async fn compose_worker_spawn(
             &mut applications,
         )
     };
+    if applications
+        .get(crate::feature_flags::FREE_WORKERS_DURING_CI_EXPERIMENT)
+        .is_some_and(crate::work::TreatmentApplication::is_applied)
+    {
+        work_db.opt_in_ci_continuation(&execution.id)?;
+    } else {
+        work_db.clear_ci_continuation_opt_in(&execution.id)?;
+    }
     let prompt_text = if matches!(
         execution.kind,
         ExecutionKind::PrReviewGuide | ExecutionKind::Progression

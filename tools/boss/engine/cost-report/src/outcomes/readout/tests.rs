@@ -314,3 +314,33 @@ fn a_qualifying_condition_headlines_qualifying_families_and_keeps_the_rest_secon
     assert_eq!(whole.population, Population::AllFamilies);
     assert_eq!((whole.treatment_families, whole.control_families), (20, 21));
 }
+
+#[test]
+fn ci_release_readout_includes_whole_family_cost_slot_time_and_quality() {
+    let mut families = arm(TREATMENT, 20, 20, 1000);
+    families.extend(arm(CONTROL, 20, 20, 1000));
+    for (index, family) in families.iter_mut().enumerate() {
+        let seconds = if index < 20 { 60 } else { 600 };
+        family.merged_at_epoch_s = Some(1000);
+        family.first_ci = Some(index != 0);
+        family.ci_fix_loops = u64::from(index == 0);
+        family.runs[0].started_at_epoch_s = Some(0);
+        family.runs[0].finished_at_epoch_s = Some(seconds);
+    }
+    let options = ExperimentOutcomesOptions {
+        experiment: Some("free_workers_during_ci_v1"),
+        ..options()
+    };
+    let (readout, _) = read(&families, &options);
+    let slots = metric(&readout, "worker_slot_seconds_per_merged_family");
+    assert_eq!((slots.treatment, slots.control), (Some(60.0), Some(600.0)));
+    assert_eq!(slots.verdict, Verdict::TreatmentBetter);
+    assert_eq!(metric(&readout, "ci_fix_runs_per_family").treatment, Some(0.05));
+    assert_eq!(metric(&readout, "first_ci_pass_rate").treatment, Some(0.95));
+    assert_eq!(metric(&readout, "closed_unmerged_rate").treatment, Some(0.0));
+    assert!(
+        metric(&readout, "mean_cost_per_merged_family")
+            .estimand
+            .contains("all revisions and CI fixes")
+    );
+}

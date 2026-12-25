@@ -145,7 +145,15 @@ async fn an_opted_in_delivery_releases_the_run_and_holds_review_until_ci_passes(
     assert!(scene.capture_guide_source().is_none());
     assert_eq!(scene.captures.load(Ordering::SeqCst), 0);
 
-    // Turning the switch off later must not drop what is already held.
+    // Stopping the instruction experiment after accepted delivery cannot drop
+    // its durable continuation, even if a later launch revokes the opt-in.
+    scene
+        .flags
+        .set(boss_feature_flags::FREE_WORKERS_DURING_CI_EXPERIMENT, false)
+        .unwrap();
+    scene.db.clear_ci_continuation_opt_in(&scene.execution_id).unwrap();
+    assert!(scene.handler.ci_continuation_applies(&scene.execution_id, PR));
+    // Turning the continuation switch off later must not drop the hold either.
     scene
         .flags
         .set(boss_feature_flags::WORKER_CI_CONTINUATION_FLAG, false)

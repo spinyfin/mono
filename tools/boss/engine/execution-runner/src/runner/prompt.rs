@@ -25,6 +25,7 @@ pub(crate) mod ci_as_build;
 pub(crate) mod ci_as_checkleft;
 #[path = "prompt/ci_fix_detailed.rs"]
 mod ci_fix_detailed;
+pub(crate) mod ci_release;
 use ci_fix_detailed::render_failed_checks_markdown;
 
 mod ci_log;
@@ -146,6 +147,8 @@ pub(super) struct ExecutionPromptParams<'a> {
     /// it is ignored.
     #[builder(default)]
     ci_as_checkleft: bool,
+    #[builder(default)]
+    ci_release: bool,
     /// When true, a CI-fix revision prompt uses the launch-time detailed
     /// failure brief alongside the complete check list. Set from
     /// the `ci_fix_detailed_brief` arm recorded at launch.
@@ -294,6 +297,7 @@ fn compose_execution_prompt_body(
         remote_workspace,
         ci_build_decision,
         ci_as_checkleft,
+        ci_release,
         ci_fix_detailed_brief,
         review_fix_evidence_v1,
         review_fix_evidence,
@@ -324,6 +328,18 @@ fn compose_execution_prompt_body(
         );
     }
     let standard_worker = worker_kind_for_execution(&execution.kind) == WorkerKind::Standard;
+    let ci_release = ci_release
+        && run_done_proposals_seam_enabled
+        && !remote_workspace
+        && ci_attempt.is_none()
+        && ci_release::eligible(&execution.kind, work_item);
+    super::worker_spawn::application::decision(
+        applications,
+        crate::feature_flags::FREE_WORKERS_DURING_CI_EXPERIMENT,
+        ci_release,
+        Some("prompt_and_durable_ci_hold"),
+        "worker_kind_brief_or_continuation_disabled",
+    );
     let repo_eligible = ci_as_build::eligible(workspace_path, bazel_workspace, remote_workspace);
     let ci_as_build = standard_worker && repo_eligible;
     if let Some(decision) = ci_build_decision {
@@ -489,6 +505,7 @@ fn compose_execution_prompt_body(
                     .remote_workspace(remote_workspace)
                     .ci_as_build(ci_as_build)
                     .ci_as_checkleft(ci_as_checkleft)
+                    .ci_release(ci_release)
                     .ci_fix_detailed_brief(ci_fix_detailed_brief)
                     .review_fix_evidence_v1(review_fix_evidence_v1)
                     .maybe_review_fix_evidence(review_fix_evidence)
@@ -573,13 +590,17 @@ fn compose_execution_prompt_body(
         execution.kind,
         ExecutionKind::TaskImplementation | ExecutionKind::ChoreImplementation
     ) {
-        prompt.push_str(&prepush_gate_text(
-            bazel_workspace,
-            (!remote_workspace).then_some(workspace_path),
-            false,
-            (ci_as_build, ci_as_checkleft),
-            run_done_proposals_seam_enabled,
-        ));
+        prompt.push_str(&if ci_release && ci_as_build {
+            ci_release::build_gate()
+        } else {
+            prepush_gate_text(
+                bazel_workspace,
+                (!remote_workspace).then_some(workspace_path),
+                false,
+                (ci_as_build, ci_as_checkleft),
+                run_done_proposals_seam_enabled,
+            )
+        });
     }
     // Task, chore, and revision prompts that receive the CI build workflow and checkleft treatment get one
     // combined gate from `prepush_gate_text`. Other Standard kinds that can
@@ -717,6 +738,9 @@ fn compose_execution_prompt_body(
     ));
     if !review_finding_ids.is_empty() {
         prompt.push_str(&format!("\nThis run is assigned review findings [{}]. Submit every id exactly once using `\"$BOSS_BIN\" propose review-outcomes --body-file /absolute/path/outcomes.json` after publishing the fix and before `propose done`. The JSON is {{\"outcomes\":[{{\"finding_id\":\"C1\",\"outcome\":\"fixed\",\"commit_sha\":\"<full published commit SHA>\"}}]}}. Outcomes are fixed, not_fixed, or not_applicable. A non-fixed outcome requires a nonempty reason; fixed requires a full commit SHA on your remediation PR branch. A finding with a `Required changes` list of two or more also needs `changes`, one entry per item by its number, for example {{\"change\":1,\"outcome\":\"fixed\"}},{{\"change\":2,\"outcome\":\"not_fixed\",\"reason\":\"...\"}}; do each item, and before reporting one that is not fixed declare it with `\"$BOSS_BIN\" propose deferred-scope --finding <id>` (left undone) or `\"$BOSS_BIN\" propose finding-disposition --finding <id>` (does not apply). A finding cannot be `fixed` while one of its changes is `not_fixed`. Include all ids even when nothing was changed. Unknown, duplicate, or missing ids are errors. Completion without a complete set is refused. This structured record replaces the legacy findings-status comment for findings with ids; do not post that template for them. Legacy findings without ids retain the comment instructions.\n", review_finding_ids.join(", ")));
+    }
+    if ci_release {
+        prompt.push_str(ci_release::directive());
     }
     if let Some(details) = work_item_details(work_item) {
         prompt.push_str("\nThe task you were assigned follows.\n\n## Task description\n\n- details:\n");
@@ -1366,6 +1390,8 @@ struct RevisionDirectiveOpts<'a> {
     remote_workspace: bool,
     ci_as_build: bool,
     ci_as_checkleft: bool,
+    #[builder(default)]
+    ci_release: bool,
     ci_fix_detailed_brief: bool,
     #[builder(default)]
     review_fix_evidence_v1: bool,
@@ -1396,6 +1422,7 @@ fn compose_revision_directive(
         remote_workspace,
         ci_as_build,
         ci_as_checkleft,
+        ci_release,
         ci_fix_detailed_brief,
         review_fix_evidence_v1,
         review_fix_evidence,
@@ -1474,13 +1501,17 @@ fn compose_revision_directive(
     // stranded behind a slow/flaky full-suite run. Non-Bazel conflict
     // revisions require the repo's documented compile, type-check AND
     // test commands.
-    out.push_str(&prepush_gate_text(
-        bazel_workspace,
-        (!remote_workspace).then_some(workspace_path),
-        is_conflict_resolution,
-        (ci_as_build, ci_as_checkleft),
-        run_done_proposals_seam_enabled,
-    ));
+    out.push_str(&if ci_release && ci_as_build {
+        ci_release::build_gate()
+    } else {
+        prepush_gate_text(
+            bazel_workspace,
+            (!remote_workspace).then_some(workspace_path),
+            is_conflict_resolution,
+            (ci_as_build, ci_as_checkleft),
+            run_done_proposals_seam_enabled,
+        )
+    });
     out.push('\n');
     out.push_str("## Workspace state\n");
     // `pr_number != "?"` is equivalent to `execution.pr_url` being a parseable

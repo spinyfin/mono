@@ -879,6 +879,16 @@ pub struct ReviewRoundTokens {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, bon::Builder)]
 #[builder(on(String, into))]
 pub struct FamilyOutcomeMetrics {
+    /// Recorded closed-unmerged PRs; absent on older reports.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub closed_unmerged_families: Option<u64>,
+    /// Mean summed worker-run occupancy through merge, including all retries,
+    /// revisions and CI fixes. Utility calls do not consume worker slots.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worker_slot_minutes_per_merged_family: Option<f64>,
+    /// Merged families with complete recorded run-time coverage.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worker_slot_measured_families: Option<u64>,
     /// PR families in the set (an open PR counts). When
     /// [`ExperimentOutcomes::reached_stage`] is `true`, this is the count of
     /// qualifying families; [`Self::enrolled_families`] records the total
@@ -1184,6 +1194,8 @@ pub struct FamilyOutcomeMetrics {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, bon::Builder)]
 #[builder(on(String, into))]
 pub struct ExperimentOutcomeDeltas {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worker_slot_minutes_per_merged_family: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub escapes: Option<EscapeOutcomeDeltas>,
     #[serde(default)]

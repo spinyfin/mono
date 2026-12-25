@@ -367,6 +367,8 @@ pub struct FollowupSignals {
 #[derive(Debug, Clone, bon::Builder)]
 #[builder(on(String, into))]
 pub struct FamilyOutcomeRecord {
+    /// Current recorded PR disposition; absent when not read or unknown.
+    pub pr_outcome: Option<String>,
     /// Current product of the family root; absent when unavailable.
     pub product_id: Option<String>,
     pub product_name: Option<String>,

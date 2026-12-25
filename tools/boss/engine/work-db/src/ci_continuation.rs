@@ -379,6 +379,16 @@ impl WorkDb {
         Ok(())
     }
 
+    /// A stopped or ineligible retry must not inherit an earlier launch's opt-in.
+    /// Accepted PR holds are independent and are never removed here.
+    pub fn clear_ci_continuation_opt_in(&self, execution_id: &str) -> Result<()> {
+        self.connect()?.execute(
+            "DELETE FROM pr_ci_continuation_opt_ins WHERE execution_id = ?1",
+            [execution_id],
+        )?;
+        Ok(())
+    }
+
     pub fn is_ci_continuation_opted_in(&self, execution_id: &str) -> Result<bool> {
         Ok(self.connect()?.query_row(
             "SELECT EXISTS (SELECT 1 FROM pr_ci_continuation_opt_ins WHERE execution_id = ?1)",

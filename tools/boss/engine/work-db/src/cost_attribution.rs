@@ -207,42 +207,7 @@ fn execution_attribution(conn: &Connection, ids: &[&str]) -> Result<HashMap<Stri
     owner_tasks.dedup();
     let roots = chain_helpers::chain_roots(conn, &owner_tasks)?;
     let root_ids: Vec<_> = roots.values().map(String::as_str).collect();
-    let urls: Vec<(String, Option<String>, bool)> = conn
-        .prepare(
-            "SELECT id, pr_url, deleted_at IS NULL AND status NOT IN ('done','archived')
-             FROM tasks WHERE id IN (SELECT value FROM json_each(?1))",
-        )?
-        .query_map([query_ensure::id_array(&root_ids)], |r| {
-            Ok((
-                r.get::<_, String>(0)?,
-                r.get::<_, Option<String>>(1)?,
-                r.get::<_, bool>(2)?,
-            ))
-        })?
-        .collect::<rusqlite::Result<Vec<_>>>()?
-        .into_iter()
-        .map(|(id, url, live)| {
-            let url = url
-                .filter(|u| !u.is_empty())
-                .map(|u| boss_github::pr_url::canonical_pr_url(&u).unwrap_or(u));
-            (id, url, live)
-        })
-        .collect();
-    // A terminal observation alone does not say how the PR ended: only its
-    // recorded disposition does. Without one (or any observation on a finished
-    // task) the outcome is not known.
-    let outcomes: HashMap<String, String> = conn.prepare(
-        "SELECT root_id, CASE WHEN url IS NULL THEN 'none'
-            WHEN EXISTS(SELECT 1 FROM pr_merge_evidence WHERE root_task_id=root_id AND canonical_pr_url=url) THEN 'merged'
-            WHEN o.root_task_id IS NOT NULL THEN COALESCE(o.disposition, 'unknown')
-            WHEN live THEN 'open'
-            ELSE 'unknown' END
-         FROM (SELECT json_extract(value,'$[0]') AS root_id, json_extract(value,'$[1]') AS url,
-                      json_extract(value,'$[2]') AS live FROM json_each(?1))
-         LEFT JOIN pr_review_guide_terminal_observations o
-                ON o.root_task_id=root_id AND o.canonical_pr_url=url")?
-        .query_map([serde_json::to_string(&urls)?], |r| Ok((r.get(0)?,r.get(1)?)))?
-        .collect::<rusqlite::Result<_>>()?;
+    let outcomes = root_pr_outcomes(conn, &root_ids)?;
     let task_outcome = |task: &str| {
         roots
             .get(task)
@@ -726,4 +691,45 @@ mod tests {
             550
         );
     }
+}
+
+/// Recorded PR disposition shared by run and whole-family reports.
+pub(crate) fn root_pr_outcomes(conn: &Connection, root_ids: &[&str]) -> Result<HashMap<String, String>> {
+    let urls: Vec<(String, Option<String>, bool)> = conn
+        .prepare(
+            "SELECT id, pr_url, deleted_at IS NULL AND status NOT IN ('done','archived')
+             FROM tasks WHERE id IN (SELECT value FROM json_each(?1))",
+        )?
+        .query_map([query_ensure::id_array(root_ids)], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, Option<String>>(1)?,
+                r.get::<_, bool>(2)?,
+            ))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?
+        .into_iter()
+        .map(|(id, url, live)| {
+            let url = url
+                .filter(|u| !u.is_empty())
+                .map(|u| boss_github::pr_url::canonical_pr_url(&u).unwrap_or(u));
+            (id, url, live)
+        })
+        .collect();
+    // A terminal observation alone does not say how the PR ended: only its
+    // recorded disposition does. Without one (or any observation on a finished
+    // task) the outcome is not known.
+    let outcomes: HashMap<String, String> = conn.prepare(
+        "SELECT root_id, CASE WHEN url IS NULL THEN 'none'
+            WHEN EXISTS(SELECT 1 FROM pr_merge_evidence WHERE root_task_id=root_id AND canonical_pr_url=url) THEN 'merged'
+            WHEN o.root_task_id IS NOT NULL THEN COALESCE(o.disposition, 'unknown')
+            WHEN live THEN 'open'
+            ELSE 'unknown' END
+         FROM (SELECT json_extract(value,'$[0]') AS root_id, json_extract(value,'$[1]') AS url,
+                      json_extract(value,'$[2]') AS live FROM json_each(?1))
+         LEFT JOIN pr_review_guide_terminal_observations o
+                ON o.root_task_id=root_id AND o.canonical_pr_url=url")?
+        .query_map([serde_json::to_string(&urls)?], |r| Ok((r.get(0)?,r.get(1)?)))?
+        .collect::<rusqlite::Result<_>>()?;
+    Ok(outcomes)
 }

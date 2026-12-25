@@ -328,6 +328,14 @@ pub(super) fn token_first_readout_lines(report: &boss_protocol::ExperimentOutcom
             _ => format!("{} families", m.families),
         };
         lines.push(format!(
+            "  {}: worker-slot minutes/merged family {}; recorded run-time coverage {}/{} merged families; closed unmerged {}",
+            arm.arm,
+            format_optional_average(m.worker_slot_minutes_per_merged_family),
+            m.worker_slot_measured_families.map_or_else(|| "unknown".to_owned(), |count| count.to_string()),
+            m.merged_families,
+            m.closed_unmerged_families.map_or_else(|| "unknown".to_owned(), |count| count.to_string()),
+        ));
+        lines.push(format!(
             "  {}: {family_counts}, {} merged ({}); first CI passes {}/{} ({}); CI-fix loops/family {} (median {}); median time to merge {}; median time to ready {}; revisions/family {}; revisions/merged PR {}; review batches/PR {}; findings/PR {}; findings/review {}; post-merge follow-ups/merged PR {}; tokens/merged family {tokens} (median {}, trimmed mean {}); output tokens/merged family {output_tokens}; cache-read tokens/merged family {cache_read_tokens}; tokens/CI-fix run {}; median CI-fix wall {}; next-CI green {}; band-aid {}; CI-fix attempts {}; CI-fix unobserved {}; band-aid measured {}; band-aid unavailable {}; CI-fix retriggers {}; CI-fix rebases {}; CI-fix no-push {}; CI-fix fallbacks {}",
             arm.arm,
             m.merged_families,
