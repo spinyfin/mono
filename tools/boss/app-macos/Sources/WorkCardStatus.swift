@@ -325,7 +325,7 @@ struct WorkCardStatus: Equatable, Identifiable {
             case "fail":
                 let repair = resolveCiRepair(task, context: context)
                 let ciNeedsAttention = task.ciContinuation == "failed_needs_attention" && task.status == "active"
-                let needsAttention = repair.exhausted || repair.stopped || ciNeedsAttention
+                let needsAttention = repair.exhausted || repair.stopped || (ciNeedsAttention && !repair.repairing)
                 let fixStarting = task.ciContinuation == "failed" && task.status == "active"
                 result = Self(
                     id: .ci,

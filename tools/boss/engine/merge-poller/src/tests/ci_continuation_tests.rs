@@ -283,11 +283,23 @@ async fn a_delivered_held_ci_fix_revision_survives_in_flight_and_green_probes() 
         "delivered held revision must not be archived when head-2 is in flight"
     );
     assert_eq!(rev_after_inflight.status, TaskStatus::Active);
+    // Its spawning attempt is now abandoned; an execution reconcile must not
+    // settle it on that.
+    db.reconcile_product_executions(&rev_after_inflight.product_id).unwrap();
+    let (WorkItem::Task(t) | WorkItem::Chore(t)) = db.get_work_item(&rev_id).unwrap() else {
+        panic!("expected task");
+    };
+    assert_eq!(t.status, TaskStatus::Active);
 
     // Next probe sees head-2 green: signal retirement and moot-revision sweep must
     // leave the held revision intact so releasing the hold moves it to in_review.
     probe.set_probe(PR, probe_ci_clean(PR, "head-2"));
     run_one_pass(&db, probe.as_ref(), &publisher, None, None, Some(&host)).await;
+    db.reconcile_product_executions(&rev_after_inflight.product_id).unwrap();
+    let (WorkItem::Task(t) | WorkItem::Chore(t)) = db.get_work_item(&rev_id).unwrap() else {
+        panic!("expected task");
+    };
+    assert_eq!(t.status, TaskStatus::Active);
     db.finish_ci_continuation(PR).unwrap();
     db.release_review_hold(&rev_id, None).unwrap();
 
@@ -330,6 +342,82 @@ async fn a_held_failed_card_reports_needs_attention_when_opt_out_label_suppresse
         panic!("expected task");
     };
     assert_eq!(task.ci_continuation.as_deref(), Some("failed"));
+}
+
+#[tokio::test]
+async fn a_new_failing_head_keeps_the_no_repair_reason_recorded_for_it() {
+    let (_dir, db) = open_db();
+    let (_, chore) = make_chore_in_review(&db, "held-new-head", PR);
+    hold_for_ci(&db, &chore, PR, "head-1");
+    db.observe_ci_continuation(PR, "head-1", CiContinuationState::Failed)
+        .unwrap();
+
+    let mut failing = probe_ci_failing(PR, "head-2");
+    failing.labels = vec!["boss/no-auto-rebase".to_owned()];
+    let probe = StubProbe::new();
+    probe.set_probe(PR, failing);
+    run_one_pass(&db, probe.as_ref(), &RecordingPublisher::default(), None, None, None).await;
+    // The continuation pass observes the head after CI watch has run.
+    db.observe_ci_continuation(PR, "head-2", CiContinuationState::Failed)
+        .unwrap();
+
+    let (WorkItem::Task(task) | WorkItem::Chore(task)) = db.get_work_item(&chore).unwrap() else {
+        panic!("expected task");
+    };
+    assert_eq!(task.ci_continuation.as_deref(), Some("failed_needs_attention"));
+}
+
+#[tokio::test]
+async fn a_held_failed_card_deferred_on_a_main_red_wait_needs_attention() {
+    let (_dir, db) = open_db();
+    let (_, chore) = make_chore_in_review(&db, "held-main-red", PR);
+    hold_for_ci(&db, &chore, PR, "head-1");
+    db.observe_ci_continuation(PR, "head-1", CiContinuationState::Failed)
+        .unwrap();
+    let (_, other) = make_chore_in_review(&db, "main-red-waiter", "https://github.com/foo/bar/pull/901");
+    assert!(
+        db.record_parent_main_red_wait(&other, "foo/bar", "ci/test", "main-sha", None)
+            .unwrap()
+    );
+
+    let probe = StubProbe::new();
+    probe.set_probe(PR, probe_ci_failing(PR, "head-1"));
+    // The waiter keeps failing, so its wait stays active through the pass.
+    let other_pr = "https://github.com/foo/bar/pull/901";
+    probe.set_probe(other_pr, probe_ci_failing(other_pr, "other-head"));
+    run_one_pass(&db, probe.as_ref(), &MainRedWaitPublisher::default(), None, None, None).await;
+
+    assert!(
+        db.list_ci_remediations(None, &[], Some(&chore), None)
+            .unwrap()
+            .is_empty()
+    );
+    let (WorkItem::Task(task) | WorkItem::Chore(task)) = db.get_work_item(&chore).unwrap() else {
+        panic!("expected task");
+    };
+    assert_eq!(task.ci_continuation.as_deref(), Some("failed_needs_attention"));
+}
+
+#[derive(Default)]
+struct MainRedWaitPublisher(RecordingPublisher);
+
+#[async_trait::async_trait]
+impl boss_execution_contracts::ExecutionPublisher for MainRedWaitPublisher {
+    async fn publish(&self, execution_id: &str, work_item_id: &str, status: &str, reason: &str) {
+        self.0.publish(execution_id, work_item_id, status, reason).await;
+    }
+    async fn publish_work_item_changed(&self, product_id: &str, work_item_id: &str, reason: &str) {
+        self.0.publish_work_item_changed(product_id, work_item_id, reason).await;
+    }
+    async fn publish_frontend_event_on_product(&self, product_id: &str, event: boss_protocol::FrontendEvent) {
+        self.0.publish_frontend_event_on_product(product_id, event).await;
+    }
+    fn kick_scheduler(&self) {
+        self.0.kick_scheduler();
+    }
+    fn feature_flag_enabled(&self, flag: &str) -> bool {
+        flag == boss_feature_flags::CI_FIX_MAIN_RED_WAIT_FLAG
+    }
 }
 
 struct ReconcileContinuationHost;

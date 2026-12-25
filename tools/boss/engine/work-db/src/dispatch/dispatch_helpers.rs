@@ -1301,6 +1301,19 @@ pub(crate) fn reconcile_revision_execution_with_limit(
         return Ok(());
     }
 
+    // A delivered revision held for CI has nothing left to run. CI release
+    // moves it to `in_review`, so neither settle it on its retired attempt nor
+    // mint it another execution.
+    if task.status == TaskStatus::Active
+        && conn.query_row(
+            &format!("SELECT {}", crate::ci_continuation::delivered_revision_sql("?1")),
+            [&task.id],
+            |r| r.get::<_, bool>(0),
+        )?
+    {
+        return Ok(());
+    }
+
     // Engine-spawned conflict / CI-fix revisions self-terminate once the
     // attempt that spawned them has retired. The gates above only consult
     // the chain root's `pr_url` / `status`, neither of which reflects a

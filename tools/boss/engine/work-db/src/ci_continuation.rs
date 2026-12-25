@@ -283,8 +283,13 @@ pub(crate) fn acceptance_for_held_pr<'a>(
         .map(|_| CiAcceptance { head, review_pending }))
 }
 
-/// Whether a writer run of the chain created after the accepted one is still
-/// unfinished or recorded a pushed or contributed head.
+/// Whether a writer run of the chain created after the accepted one could own a
+/// newer head. A run that ended `failed`, `abandoned`, `cancelled` or
+/// `orphaned` counts only if it recorded a pushed or contributed head; every
+/// other run counts, including a `completed` one with no recorded head.
+///
+/// Trade-off: a run that pushed and then died before any head was recorded does
+/// not block release.
 fn has_later_writer(conn: &Connection, row: &CiContinuation) -> Result<bool> {
     let mut items = collect_chain_revision_ids_including_deleted(conn, &row.work_item_id)?;
     items.push(row.work_item_id.clone());
@@ -489,7 +494,7 @@ impl WorkDb {
     pub fn observe_ci_continuation(&self, pr_url: &str, head: &str, state: CiContinuationState) -> Result<bool> {
         let changed = self.connect()?.execute(
             "UPDATE pr_ci_continuations SET head = ?2, state = ?3, state_changed_at = ?4,
-                    no_repair_reason = CASE WHEN ?3 = 'failed' AND head = ?2 THEN no_repair_reason ELSE NULL END
+                    no_repair_reason = CASE WHEN ?3 = 'failed' THEN no_repair_reason ELSE NULL END
               WHERE pr_url = ?1 AND state != 'released'
                 AND (head != ?2 OR state != ?3)
                 AND NOT (state = 'satisfied' AND head = ?2 AND ?3 = 'waiting')",
@@ -504,8 +509,8 @@ impl WorkDb {
     }
 
     /// Record or clear why CI watch will not start an automatic repair for a
-    /// held PR (for example `opt_out_label` or `maintenance_disabled`). Returns
-    /// whether the row changed.
+    /// held PR (for example `opt_out_label`, `suppressed` or
+    /// `waiting_main_ci`). Returns whether the row changed.
     pub fn set_ci_continuation_no_repair_reason(&self, pr_url: &str, reason: Option<&str>) -> Result<bool> {
         let changed = self.connect()?.execute(
             "UPDATE pr_ci_continuations
@@ -611,8 +616,8 @@ impl WorkDb {
 /// Stamp each held card with what it is waiting for.
 ///
 /// A `failed` hold is projected as `failed_needs_attention` when no automatic
-/// repair will start (product opted out of `auto_pr_maintenance`, PR opted out
-/// by label, or an active conflict resolution is holding the slot).
+/// repair is scheduled: CI watch recorded why it started none, the product opted
+/// out of `auto_pr_maintenance`, or a conflict resolution is holding the slot.
 pub(crate) fn attach_ci_continuation_state<'a>(
     conn: &Connection,
     items: impl Iterator<Item = &'a mut Task>,
