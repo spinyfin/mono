@@ -827,6 +827,7 @@ pub mod candidate_tasks;
 mod chain_helpers;
 mod churn_split_exemption;
 mod ci;
+mod ci_rerun_binding;
 mod comment_thread_entries;
 mod comments;
 mod conflict;
@@ -1248,6 +1249,8 @@ use schema_init::table_has_column;
 mod answer_proposed_edit_tests;
 #[cfg(test)]
 mod creation_triggers_tests;
+#[cfg(test)]
+mod gatekeeper_resolution_scoped_notes_tests;
 #[cfg(test)]
 mod read_only_tests;
 #[cfg(test)]

@@ -183,7 +183,7 @@ pub(super) async fn handle_operator_question(ctx: Dispatch, req: FrontendRequest
         .feature_flags
         .is_enabled(boss_feature_flags::OWNER_APPROVED_CI_RERUN_FLAG);
     let mut ci_rerun_touched_work_item_ids: Vec<String> = Vec::new();
-    if !is_dismissal && answered_yes_no == Some(true) {
+    if let Some(chosen) = answer.as_ref().filter(|_| !is_dismissal) {
         let open_target = match work_db.find_open_operator_question_for_answer(&id) {
             Ok(target) => target,
             Err(err) => {
@@ -191,7 +191,21 @@ pub(super) async fn handle_operator_question(ctx: Dispatch, req: FrontendRequest
                 return;
             }
         };
-        if let Some((open_question, open_task)) = open_target
+        // Every answer that does not approve the card's re-run takes the
+        // ordinary path below.
+        let approved_rerun = match open_target {
+            Some((question, task)) if question.ci_rerun_on_yes.is_some() => {
+                match work_db.answer_approves_ci_rerun(&question.question.answer_type, chosen) {
+                    Ok(approves) => approves.then_some((question, task)),
+                    Err(err) => {
+                        send_work_error(&sink, &request_id, &err);
+                        return;
+                    }
+                }
+            }
+            _ => None,
+        };
+        if let Some((open_question, open_task)) = approved_rerun
             && let Some(spec) = open_question.ci_rerun_on_yes.clone()
         {
             if actor != boss_protocol::LAST_STATUS_ACTOR_HUMAN {

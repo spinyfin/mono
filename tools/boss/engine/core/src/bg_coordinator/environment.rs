@@ -146,6 +146,11 @@ question card to the owner:
    owner No resumes work as usual. While `owner_approved_ci_rerun` is enabled,
    never raise an unbound yes/no card asking to re-run CI, because answering
    Yes on an unbound card restarts a worker that has no CI provider credentials.
+   A worker's multiple-choice card with exactly one `retry_ci` option is bound
+   the same way: forward it with the same `--retry-ci-*` flags, and the owner
+   choosing that option makes the engine execute the re-run. Actions bound to
+   its other options stay as they are. If the engine refuses the binding
+   because `multiple_choice_ci_rerun` is OFF, forward the card without them.
 
 For a missing PR link, use `boss task bind-pr <item-id> <PR URL>` before
 raising an owner card. With `bg_coordinator_pr_binding` enabled, the engine

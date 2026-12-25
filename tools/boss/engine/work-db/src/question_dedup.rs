@@ -1247,15 +1247,23 @@ pub(super) fn apply_item_answer_in_tx(
             )?;
             cascade_dependents_after_prereq_status_change(pending, tx, &task.id, "done", ctx.now)?;
         }
-        (OperatorAnswer::YesNo { value: true }, OperatorAnswerType::YesNo | OperatorAnswerType::YesNoWait { .. })
-            if ctx.owner_approved_ci_rerun && question.ci_rerun_on_yes.is_some() && ctx.is_canonical =>
+        (answer, answer_type)
+            if ctx.owner_approved_ci_rerun
+                && question.ci_rerun_on_yes.is_some()
+                && ctx.is_canonical
+                && crate::ci_rerun_binding::answer_approves(tx, answer_type, answer)? =>
         {
             anyhow::ensure!(
                 ctx.actor == boss_protocol::LAST_STATUS_ACTOR_HUMAN,
                 "Approving a CI check re-run requires the repo owner."
             );
             let spec = question.ci_rerun_on_yes.as_ref().expect("guarded");
-            let block = authorization_block(&question.question, &timestamp, ctx.actor);
+            let block = match answer {
+                OperatorAnswer::MultipleChoice { value } => {
+                    choice_block(&question.question, value, &timestamp, ctx.actor)
+                }
+                _ => authorization_block(&question.question, &timestamp, ctx.actor),
+            };
             let description = format!("{}{block}", task.description);
             crate::description_guard::validate_description_update(&task.description, &description, false)?;
             let mut exec_id = question.question.execution_id.clone();
