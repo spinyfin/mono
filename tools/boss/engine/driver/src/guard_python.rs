@@ -2776,6 +2776,17 @@ for arith_cmd in (
 # Escaped backtick inside double quotes round-trips without triggering command substitution denial.
 b_bt = check_allowed(r'for v in a b; do echo "run \`make\` $v"; done')
 assert r"\`make\`" in b_bt[0], b_bt
+
+# A quote in a preceding comment must not hide quoted or unquoted backtick substitutions.
+for bt_cmd in (
+    "for v in a; do\n  : # don't\n  echo \"`sudo id`\"\ndone",
+    "for v in a; do\n  : # don't\n  echo `sudo id`\ndone",
+):
+    check_denied(bt_cmd, "command substitution")
+
+# An escaped space before # does not start a comment, so a following substitution is still caught.
+assert has_substitution(r"echo foo\ #$(id)")
+assert not has_substitution(r"echo foo\\ #$(id)")
 "#,
         );
         let output = std::process::Command::new("python3")

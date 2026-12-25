@@ -345,8 +345,12 @@ def has_substitution(command):
     masked, expanded = mask_heredoc_bodies(command, True)
     if any(expanding_body_substitutes(body) for body in expanded):
         return True
-    quote, escaped, skip = None, False, False
+    quote, escaped, skip, comment = None, False, False, False
     for index, char in enumerate(masked):
+        if comment:
+            if char == chr(10):
+                comment = False
+            continue
         if skip:
             skip = False
             continue
@@ -368,6 +372,20 @@ def has_substitution(command):
                 quote = None
             elif quote is None:
                 quote = char
+        elif (
+            quote is None
+            and char == "#"
+            and (index == 0 or masked[index - 1].isspace() or masked[index - 1] in ";|&()<>")
+        ):
+            slashes = 0
+            j = index - 2
+            while j >= 0 and masked[j] == chr(92):
+                slashes += 1
+                j -= 1
+            escaped_space = index > 0 and masked[index - 1].isspace() and slashes % 2 == 1
+            if not escaped_space:
+                comment = True
+                continue
         if quote != chr(39) and (char == chr(96) or masked[index : index + 2] == "$("):
             return True
     return False
