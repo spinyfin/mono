@@ -14,6 +14,7 @@ mod credential_failures;
 mod dispatch;
 mod execution_bookmarks;
 mod execution_contracts;
+mod local_only_driver_placement;
 mod post_merge_review_dispatch;
 mod pre_start_streak;
 mod progression_spawn;

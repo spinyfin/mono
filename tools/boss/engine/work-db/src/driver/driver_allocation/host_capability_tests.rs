@@ -151,15 +151,45 @@ fn driver_traffic_pane_names_the_unhosted_exclusion() {
 fn disabled_host_does_not_count_as_able_to_run_a_driver() {
     let (_dir, db) = open_db();
     db.set_driver_traffic_split(claude_bedrock_split()).unwrap();
+    db.add_host("anaplian", "anaplian", 1, &[]).unwrap();
+    insert_host_capability(&db, "anaplian", "drivers-probed=true", "auto");
+    insert_host_capability(&db, "anaplian", "driver=claude", "auto");
+    db.set_host_enabled("anaplian", false).unwrap();
+    let product = create_test_product(&db);
+    let task = create_test_chore(&db, &product.id, "disabled remote claude");
+    // Product/chore fixtures stamp `driver=claude` on local, so replace after.
+    db.replace_auto_host_capabilities(
+        "local",
+        &["drivers-probed=true".to_owned(), "driver=bedrock".to_owned()],
+    )
+    .unwrap();
+    let execution = create_ready_chore_execution(&db, &task.id);
+    let decision = db.get_execution_driver_decision(&execution.id).unwrap().unwrap();
+    assert_eq!(decision.driver.as_deref(), Some(DRIVER_SLUG_BEDROCK));
+    assert_eq!(decision.reason, REASON_ALLOCATION);
+}
+
+#[test]
+fn split_skips_a_local_only_driver_reported_only_by_a_remote_host() {
+    let (_dir, db) = open_db();
+    db.set_driver_traffic_split(claude_bedrock_split()).unwrap();
     mark_local_probed(&db, &[DRIVER_SLUG_CLAUDE]);
     db.add_host("anaplian", "anaplian", 1, &[]).unwrap();
     insert_host_capability(&db, "anaplian", "drivers-probed=true", "auto");
     insert_host_capability(&db, "anaplian", "driver=bedrock", "auto");
-    db.set_host_enabled("anaplian", false).unwrap();
     let product = create_test_product(&db);
-    let task = create_test_chore(&db, &product.id, "disabled remote bedrock");
-    let execution = create_ready_chore_execution(&db, &task.id);
-    let decision = db.get_execution_driver_decision(&execution.id).unwrap().unwrap();
-    assert_eq!(decision.driver.as_deref(), Some(DRIVER_SLUG_CLAUDE));
-    assert_eq!(decision.reason, REASON_ALLOCATION);
+    for index in 0..24 {
+        let task = create_test_chore(&db, &product.id, format!("remote-only bedrock {index}"));
+        let execution = create_ready_chore_execution(&db, &task.id);
+        let decision = db.get_execution_driver_decision(&execution.id).unwrap().unwrap();
+        assert_eq!(decision.driver.as_deref(), Some(DRIVER_SLUG_CLAUDE), "item {index}");
+    }
+    let availability = db.driver_availability().unwrap();
+    assert!(
+        availability
+            .exclusions
+            .contains(&host_capability_exclusion(DRIVER_SLUG_BEDROCK)),
+        "got {:?}",
+        availability.exclusions
+    );
 }

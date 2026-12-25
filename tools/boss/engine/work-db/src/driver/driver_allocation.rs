@@ -148,6 +148,12 @@ pub(crate) fn traffic_split_host_capability_enabled(conn: &Connection) -> Result
     metadata_flag_enabled(conn, "traffic_split_host_capability")
 }
 
+/// Live kill switch for keeping drivers that cannot launch remotely off remote
+/// hosts. Absent or anything other than `"false"` is on.
+pub(crate) fn local_only_driver_host_placement_enabled(conn: &Connection) -> Result<bool> {
+    metadata_flag_enabled(conn, "local_only_driver_host_placement")
+}
+
 pub(crate) fn host_capability_exclusion(driver: &str) -> String {
     format!("{driver} excluded: no enabled host can run it")
 }

@@ -81,6 +81,13 @@ allocation is refused because every eligible driver is at 0%.
   `traffic_split_host_capability` kill switch restores the previous pick.
   Before any enabled host has been probed the split fails open so startup
   does not starve work.
+- **A driver that cannot launch remotely stays on the local host.** Only
+  Claude launches on a remote worker host. Every other driver is placed on
+  `local` only, even when a remote host has its binary or is named by a pin
+  or a host request, and the hold reason says it requires a local host. A
+  remote host does not count as able to run such a driver for the split.
+  The `local_only_driver_host_placement` kill switch restores placement by
+  installed binary alone; the launcher still refuses the remote launch.
 - **Allocation is deterministic per work item** — the same row under the
   same split always lands on the same driver.
 - **With the levels control, raising or lowering one driver does not

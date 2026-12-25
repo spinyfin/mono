@@ -53,6 +53,7 @@ mod tests {
             required_capabilities: ["os=macos".into()].into_iter().collect(),
             pinned_host_id: None,
             requested_host_id: None,
+            driver_requires_local_host: false,
         };
         let slots = vec![slot("local", 4, 0, &["os=macos", "bazel"])];
         let (picked, report) = select_host(&reqs, &slots);
@@ -67,6 +68,7 @@ mod tests {
             required_capabilities: ["xcode=15".into()].into_iter().collect(),
             pinned_host_id: None,
             requested_host_id: None,
+            driver_requires_local_host: false,
         };
         let slots = vec![
             slot("local", 4, 0, &["os=macos"]),
@@ -124,6 +126,7 @@ mod tests {
             required_capabilities: ["xcode=15".into()].into_iter().collect(),
             pinned_host_id: Some("local".to_owned()),
             requested_host_id: None,
+            driver_requires_local_host: false,
         };
         let slots = vec![
             slot("local", 4, 0, &["os=macos"]), // pinned, doesn't have xcode
@@ -139,6 +142,7 @@ mod tests {
             required_capabilities: ["xcode=15".into()].into_iter().collect(),
             pinned_host_id: None,
             requested_host_id: Some("local".to_owned()),
+            driver_requires_local_host: false,
         };
         let slots = vec![slot("local", 4, 0, &["os=macos"]), slot("zakalwe", 4, 0, &["xcode=15"])];
         let (picked, report) = select_host(&reqs, &slots);
@@ -160,6 +164,7 @@ mod tests {
             required_capabilities: BTreeSet::new(),
             pinned_host_id: Some("not-registered".to_owned()),
             requested_host_id: None,
+            driver_requires_local_host: false,
         };
         let slots = vec![slot("local", 4, 0, &[])];
         let (picked, report) = select_host(&reqs, &slots);
@@ -177,6 +182,7 @@ mod tests {
             required_capabilities: ["os=macos".into(), "xcode=15".into()].into_iter().collect(),
             pinned_host_id: None,
             requested_host_id: None,
+            driver_requires_local_host: false,
         };
         let slots = vec![slot("linux-host", 4, 0, &["os=linux"])];
         let (picked, report) = select_host(&reqs, &slots);
@@ -218,6 +224,7 @@ mod tests {
             required_capabilities: ["os=macos".into()].into_iter().collect(),
             pinned_host_id: None,
             requested_host_id: None,
+            driver_requires_local_host: false,
         };
         let (picked, report) = select_host(&one_requirement, &slots);
         assert!(picked.is_none());
@@ -258,6 +265,7 @@ mod tests {
             required_capabilities: ["driver=codex".into()].into_iter().collect(),
             pinned_host_id: None,
             requested_host_id: None,
+            driver_requires_local_host: false,
         };
         let slots = vec![
             slot("local", 4, 0, &["os=macos", "driver=claude", "drivers-probed=true"]),
@@ -283,6 +291,7 @@ mod tests {
             required_capabilities: ["driver=claude".into()].into_iter().collect(),
             pinned_host_id: None,
             requested_host_id: None,
+            driver_requires_local_host: false,
         };
         // Pre-change remote host: os/arch/gh only, never re-probed.
         let slots = vec![slot("anaplian", 3, 0, &["os=macos", "arch=arm64", "gh-authed=true"])];
@@ -301,6 +310,7 @@ mod tests {
             required_capabilities: ["driver=claude".into(), "os=linux".into()].into_iter().collect(),
             pinned_host_id: None,
             requested_host_id: None,
+            driver_requires_local_host: false,
         };
         let slots = vec![slot("anaplian", 3, 0, &[])];
         let (picked, report) = select_host(&reqs, &slots);
@@ -322,6 +332,7 @@ mod tests {
             required_capabilities: ["driver=codex".into()].into_iter().collect(),
             pinned_host_id: None,
             requested_host_id: None,
+            driver_requires_local_host: false,
         };
         let slots = vec![
             slot("local", 4, 0, &["driver=claude", "drivers-probed=true"]),

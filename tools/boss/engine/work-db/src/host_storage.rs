@@ -14,6 +14,7 @@ use boss_event_bus::Event;
 use rusqlite::{Connection, OptionalExtension, params, params_from_iter};
 
 use super::WorkDb;
+use crate::driver::driver_allocation::local_only_driver_host_placement_enabled;
 
 // ── Public types ─────────────────────────────────────────────────────────────
 
@@ -77,11 +78,29 @@ impl WorkDb {
         )?;
         Ok(())
     }
+
+    /// Whether placement must keep `driver` on the local host: the
+    /// `local_only_driver_host_placement` kill switch is on and the driver
+    /// declares that it cannot launch remotely.
+    pub fn driver_requires_local_host(&self, driver: &str) -> Result<bool> {
+        let conn = self.connect()?;
+        Ok(local_only_driver_host_placement_enabled(&conn)? && declares_local_spawn_only(driver))
+    }
 }
 
-/// Drivers reported on at least one enabled host, or `None` when no enabled
-/// host has finished a driver probe. `None` is fail-open: allocation must
-/// not starve work before the first probe writes `drivers-probed=true`.
+/// Whether `driver` declares that it cannot launch on a remote host. An
+/// unregistered slug declares nothing and is left to capability matching.
+fn declares_local_spawn_only(driver: &str) -> bool {
+    boss_engine_driver::DriverRegistry::shared()
+        .get(driver)
+        .is_some_and(|driver| !driver.remote_spawn_host_independent())
+}
+
+/// Drivers reported on at least one enabled host that can launch them, or
+/// `None` when no enabled host has finished a driver probe. `None` is
+/// fail-open: allocation must not starve work before the first probe writes
+/// `drivers-probed=true`. A remote host's `driver=` tag does not count for a
+/// driver that only launches locally.
 pub(crate) fn hosted_drivers_on_enabled_hosts(conn: &Connection) -> Result<Option<BTreeSet<String>>> {
     let probed: i64 = conn.query_row(
         "SELECT COUNT(*) FROM host_capabilities hc
@@ -93,16 +112,20 @@ pub(crate) fn hosted_drivers_on_enabled_hosts(conn: &Connection) -> Result<Optio
     if probed == 0 {
         return Ok(None);
     }
+    let local_only_placement = local_only_driver_host_placement_enabled(conn)?;
     let mut stmt = conn.prepare(
-        "SELECT DISTINCT hc.capability FROM host_capabilities hc
+        "SELECT hc.capability, h.id != 'local' OR h.ssh_target IS NOT NULL
+         FROM host_capabilities hc
          JOIN hosts h ON h.id = hc.host_id
          WHERE h.enabled = 1 AND hc.capability LIKE 'driver=%'",
     )?;
-    let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
+    let rows = stmt.query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, bool>(1)?)))?;
     let mut hosted = BTreeSet::new();
-    for cap in rows {
-        let cap = cap?;
-        if let Some(slug) = cap.strip_prefix("driver=") {
+    for row in rows {
+        let (cap, remote) = row?;
+        if let Some(slug) = cap.strip_prefix("driver=")
+            && !(remote && local_only_placement && declares_local_spawn_only(slug))
+        {
             hosted.insert(slug.to_owned());
         }
     }
@@ -1103,14 +1126,32 @@ mod tests {
     fn hosted_drivers_ignore_disabled_hosts() {
         let db = open_db();
         insert_host_capability(&db, "local", "drivers-probed=true", "auto");
-        insert_host_capability(&db, "local", "driver=claude", "auto");
+        insert_host_capability(&db, "local", "driver=codex", "auto");
         db.add_host("anaplian", "anaplian", 1, &[]).unwrap();
         insert_host_capability(&db, "anaplian", "drivers-probed=true", "auto");
-        insert_host_capability(&db, "anaplian", "driver=bedrock", "auto");
+        // Remote-capable, so only the host being disabled can exclude it.
+        insert_host_capability(&db, "anaplian", "driver=claude", "auto");
         db.set_host_enabled("anaplian", false).unwrap();
         let conn = db.connect().unwrap();
         let hosted = hosted_drivers_on_enabled_hosts(&conn).unwrap().expect("probed");
-        assert_eq!(hosted, BTreeSet::from(["claude".to_owned()]));
+        assert_eq!(hosted, BTreeSet::from(["codex".to_owned()]));
+    }
+
+    #[test]
+    fn hosted_drivers_count_a_remote_host_only_for_remote_capable_drivers() {
+        let db = open_db();
+        insert_host_capability(&db, "local", "drivers-probed=true", "auto");
+        db.add_host("anaplian", "anaplian", 1, &[]).unwrap();
+        insert_host_capability(&db, "anaplian", "driver=claude", "auto");
+        insert_host_capability(&db, "anaplian", "driver=bedrock", "auto");
+        let hosted = || {
+            let conn = db.connect().unwrap();
+            hosted_drivers_on_enabled_hosts(&conn).unwrap().expect("probed")
+        };
+        assert_eq!(hosted(), BTreeSet::from(["claude".to_owned()]));
+
+        db.set_metadata("local_only_driver_host_placement", "false").unwrap();
+        assert_eq!(hosted(), BTreeSet::from(["bedrock".to_owned(), "claude".to_owned()]));
     }
 
     #[test]
