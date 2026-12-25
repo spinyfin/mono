@@ -1,15 +1,14 @@
 # Runbook: Switching the Interactive Coordinator Between Claude and Codex
 
-The interactive coordinator defaults to Claude. Codex is an opt-in interactive driver gated by two engine feature flags: `coordinator_native_chat` and `coordinator_codex` (default off).
+The interactive coordinator defaults to Claude. Codex is an opt-in interactive driver available when `coordinator_native_chat` is enabled.
 
-Before enabling the owner opt-in, review the [integrated acceptance ledger](../designs/codex-coordinator-acceptance-ledger.md). Its isolated-engine scenarios and quiet app capture plan distinguish integrated evidence from direct adapter qualification. Leave the installed instance's flag off while acceptance remains unverified.
+Before enabling the owner opt-in, review the [integrated acceptance ledger](../designs/codex-coordinator-acceptance-ledger.md). Its isolated-engine scenarios and quiet app capture plan distinguish integrated evidence from direct adapter qualification. Keep Claude selected in the installed instance while acceptance remains unverified.
 
 ## Prerequisites
 
 1. Native coordinator chat enabled: **Settings → Feature Flags → `coordinator_native_chat` = ON**.
-2. Codex coordinator kill switch enabled: **Settings → Feature Flags → `coordinator_codex` = ON**.
-3. Valid Codex login on the host (`codex login` in a terminal) so `~/.codex/auth.json` exists and passes auth-shape validation.
-4. Packaged runtime binaries (`boss-agent-host`, qualified `codex-acp` `2.14.1-boss.2` or the compatible `2.14.1-boss.1`, and `codex-cli`) present in the Boss bundle.
+2. Valid Codex login on the host (`codex login` in a terminal) so `~/.codex/auth.json` exists and passes auth-shape validation.
+3. Packaged runtime binaries (`boss-agent-host`, qualified `codex-acp` `2.14.1-boss.2` or the compatible `2.14.1-boss.1`, and `codex-cli`) present in the Boss bundle.
 
 ## Switching Drivers (Claude ↔ Codex)
 
@@ -27,7 +26,7 @@ Before enabling the owner opt-in, review the [integrated acceptance ledger](../d
 
 ### Preflight failure before switch
 
-If Codex auth is missing, `AGENTS.md` is missing, `coordinator_codex` is off, or a packaged binary is unavailable, preflight fails before disturbing the running session. The existing coordinator stays live and untouched. Run `codex login` (or fix the reported error) and retry.
+If Codex auth is missing, `AGENTS.md` is missing, or a packaged binary is unavailable, preflight fails before disturbing the running session. The existing coordinator stays live and untouched. Run `codex login` (or fix the reported error) and retry.
 
 ### Normal switch handoff timeout
 
@@ -46,11 +45,6 @@ If the outgoing session was torn down and the incoming Codex session fails durin
 - To complete sign-in and continue on Codex: run `codex login` in a terminal, then click **Retry**.
 - To go back to Claude with retained continuity: click **Return to Claude** (sets `coordinator.driver = claude` and launches Claude with the retained handoff and recovery context).
 
-## Emergency Rollback (Kill Switch)
+## Return to Claude
 
-To immediately disable Codex routing without losing saved Codex preferences:
-
-1. Toggle **Settings → Feature Flags → `coordinator_codex` = OFF** (or unset it via `bossctl flags`).
-2. Any currently running Codex session stays alive until you confirm replacement or it exits; it is not killed mid-turn.
-3. Desired identity immediately reverts to Claude (`restart_pending` becomes true if Codex is still running), and any failed Codex startup or subsequent reset launches Claude automatically.
-4. Saved `coordinator.codex_model` and `coordinator.codex_effort` settings remain intact for when `coordinator_codex` is re-enabled.
+Select Claude in **Settings → Workers → Interactive driver** and confirm the existing reset flow. The current Codex session remains live until replacement is confirmed. Saved `coordinator.codex_model` and `coordinator.codex_effort` preferences remain intact for the next switch to Codex.

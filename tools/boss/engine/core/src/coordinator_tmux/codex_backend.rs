@@ -39,14 +39,6 @@ pub(super) struct PreparedCodex {
 
 pub use boss_engine_coordinator_chat::reducer::is_codex_agent;
 
-pub(super) fn validate_selection(driver: CoordinatorDriver, ctx: Option<&chat::ChatLaunchContext>) -> Result<()> {
-    ensure!(
-        driver != CoordinatorDriver::Codex || ctx.is_some_and(|ctx| ctx.codex_enabled),
-        "Codex coordinator requires the coordinator_codex engine flag"
-    );
-    Ok(())
-}
-
 fn resolve_runtime_paths(ctx: Option<&chat::ChatLaunchContext>) -> Result<CodexRuntimePaths> {
     match ctx.and_then(|ctx| ctx.codex_runtime.clone()) {
         Some(paths) => Ok(paths),
@@ -85,12 +77,11 @@ async fn probe_cli_version(cli: &Path) -> Result<String> {
 }
 
 /// Non-destructive preflight run before disturbing a running Claude session
-/// during a driver switch. Validates the `coordinator_codex` flag, packaged
+/// during a driver switch. Validates packaged
 /// binaries, `AGENTS.md`, `codex-cli --version`, and operator Codex OAuth
 /// readiness (by snapshotting into a throwaway private directory without
 /// mutating the source auth file or creating a generation).
 pub(super) async fn preflight_target(cwd: &Path, ctx: Option<&chat::ChatLaunchContext>) -> Result<()> {
-    validate_selection(CoordinatorDriver::Codex, ctx)?;
     let paths = resolve_runtime_paths(ctx)?;
     for (path, label) in [
         (&paths.host, "boss-agent-host"),

@@ -99,7 +99,7 @@ Private authorization remains bound to the root coordinator generation using the
 
 Use registered engine settings `coordinator.driver = claude|codex` (default `claude`), `coordinator.codex_model`, and `coordinator.codex_effort`, leaving `coordinator.model`/`coordinator.effort` as Claude preferences. Expose them in the existing coordinator settings view; keep the pane and titlebar layout. The active model label must report the running generation, not a newly saved preference.
 
-Add default-off engine feature flag `coordinator_codex`, visible through `bossctl flags`. All new routing, Codex admission and switch-specific gating is conditional on it. Disabled means the effective next-launch driver is Claude regardless of saved preference. It must not kill an active Codex session: the owner can switch back through the same reset action; the next explicit replacement uses Claude. Disabling native chat similarly requires an owner-confirmed return to Claude terminal, never launching Codex terminal by accident. Existing Claude gates retain their current behavior.
+Codex admission is permanently available when selected through the native chat host; there is no separate Codex admission flag. The saved driver preference controls the next explicit replacement. Disabling native chat requires an owner-confirmed return to Claude terminal, never launching Codex terminal by accident. Existing Claude gates retain their current behavior.
 
 A setting change is staged until the owner applies it through the existing coordinator reset/confirmation flow. No app restart is needed; a fresh coordinator generation is required. Extend existing settings and reset requests rather than inventing a new RPC family. Switching follows this order:
 
@@ -238,11 +238,11 @@ Scope: in-scope
 
 ### Integrate Codex into the engine chat lifecycle
 
-**Status: unblocked (depends on packaging and instruction/permission rendering).** Launch the packaged adapter through `boss-agent-host` and `ChatService` with driver-aware initialization, identity, event interpretation, teardown, and recovery. Introduce the default-off `coordinator_codex` engine flag and internal driver selection exercised by isolated fixtures; owner-facing switching is a later consumer. Keep Claude's `REQUIRED_AIR_CAPABILITIES` (`backgroundSubagents`) untouched while validating Codex with driver-specific capabilities, send `session/close` before closing stdin on orderly teardown, normalize `_meta.codex.threadStatus` and rejected-permission `cancelled` stop reasons in `reducer/codex.rs`, wire post-turn child-completion waking (consuming either the packaged subagent patch or `"Complete subagent …"` idle harvest queueing), and reuse the existing root handoff authorization flow.
+**Status: unblocked (depends on packaging and instruction/permission rendering).** Launch the packaged adapter through `boss-agent-host` and `ChatService` with driver-aware initialization, identity, event interpretation, teardown, and recovery. Use internal driver selection exercised by isolated fixtures; owner-facing switching is a later consumer. Keep Claude's `REQUIRED_AIR_CAPABILITIES` (`backgroundSubagents`) untouched while validating Codex with driver-specific capabilities, send `session/close` before closing stdin on orderly teardown, normalize `_meta.codex.threadStatus` and rejected-permission `cancelled` stop reasons in `reducer/codex.rs`, wire post-turn child-completion waking (consuming either the packaged subagent patch or `"Complete subagent …"` idle harvest queueing), and reuse the existing root handoff authorization flow.
 
 Major deliverables:
 
-1. Driver-aware launch/adoption, isolated `CODEX_HOME` / `boss_codex_auth` snapshotting, `INITIAL_AGENT_MODE=read-only`, `session/close` orderly teardown, active metadata, and instruction nudges under `coordinator_codex`.
+1. Driver-aware launch/adoption, isolated `CODEX_HOME` / `boss_codex_auth` snapshotting, `INITIAL_AGENT_MODE=read-only`, `session/close` orderly teardown, active metadata, and instruction nudges through native chat.
 2. Codex event projection into existing chat/permission/image/agent items (`reducer/codex.rs`), post-turn child-completion wake handling, and replay/turn-boundary tests.
 3. Root-authorized handoff delivery and provider-specific health/version handling (disabling Claude-only auto-upgrade restarts for Codex) through the genuine host path.
 
@@ -262,7 +262,6 @@ Likely changed files:
 - `tools/boss/engine/coordinator-chat/src/reducer_tests.rs`
 - `tools/boss/engine/coordinator-chat/BUILD.bazel`
 - `tools/boss/engine/feature-flags/src/lib.rs`
-- `tools/boss/engine/feature-flags/src/flags/coordinator_codex.rs` (new)
 - `tools/boss/engine/work-db/src/coordinator_tmux.rs`
 - `tools/boss/engine/app/src/app/coordinator_state.rs`
 - `tools/boss/engine/app/src/app/coordinator_auto_upgrade.rs`

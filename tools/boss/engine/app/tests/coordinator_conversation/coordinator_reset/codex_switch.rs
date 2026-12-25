@@ -665,10 +665,6 @@ async fn setup_switch_fixture(
         .feature_flags
         .set(boss_feature_flags::COORDINATOR_NATIVE_CHAT_FLAG, true)
         .unwrap();
-    state
-        .feature_flags
-        .set(boss_feature_flags::COORDINATOR_CODEX_FLAG, true)
-        .unwrap();
     let (init_model, init_effort) = match source_driver {
         CoordinatorDriver::Claude => ("opus", None),
         CoordinatorDriver::Codex => ("gpt-6.3-astra", Some("medium")),
@@ -773,7 +769,6 @@ async fn claude_to_codex_fresh_handoff_switch_updates_driver_identity_and_preser
     assert_eq!(staged.effort, "high");
     assert_eq!(staged.running_driver.as_deref(), Some("claude"));
     assert!(staged.restart_pending);
-    assert!(staged.codex_flag_enabled);
     assert!(staged.native_chat_enabled);
 
     // Start normal switch (require fresh handoff).
@@ -1417,7 +1412,7 @@ async fn routine_access_switch_is_sampled_without_replacing_live_session() {
 }
 
 #[tokio::test]
-async fn kill_switch_preserves_running_codex_and_conversation_rpc_remains_background_only() {
+async fn saved_codex_selection_preserves_running_session_and_conversation_rpc_remains_background_only() {
     let (state, sink, _session_dir, _gen, _src_claude, _src_codex, _target_codex, _target_claude, _store, _temp) =
         setup_switch_fixture(CoordinatorDriver::Codex, true, false, true, Duration::from_secs(5)).await;
     state
@@ -1429,20 +1424,12 @@ async fn kill_switch_preserves_running_codex_and_conversation_rpc_remains_backgr
         .set_string(COORDINATOR_CODEX_MODEL_SETTING, "gpt-6.2-sol")
         .unwrap();
 
-    // Disable the runtime kill switch `coordinator_codex`: must NOT kill the running Codex session,
-    // must keep saved Codex preferences intact, and must mark restart_pending toward Claude.
-    state
-        .feature_flags
-        .set(boss_feature_flags::COORDINATOR_CODEX_FLAG, false)
-        .unwrap();
-
     let snap = state.coordinators_config_snapshot().interactive;
-    assert_eq!(snap.driver, "claude");
+    assert_eq!(snap.driver, "codex");
     assert_eq!(snap.configured_driver, "codex");
     assert_eq!(snap.running_driver.as_deref(), Some("codex"));
     assert!(snap.running);
     assert!(snap.restart_pending);
-    assert!(!snap.codex_flag_enabled);
     assert_eq!(
         state.settings.get_string(COORDINATOR_CODEX_MODEL_SETTING).as_deref(),
         Some("gpt-6.2-sol")

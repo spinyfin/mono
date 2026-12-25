@@ -1374,7 +1374,7 @@ fn happy_codex_acp_responder(request: &Value, replies: &mut Vec<Value>) {
     }
 }
 
-struct FlagOffCodexHost {
+struct LiveCodexHost {
     _temp_and_server: (tempfile::TempDir, MockHostServer),
     session_dir: PathBuf,
     db: WorkDb,
@@ -1382,7 +1382,7 @@ struct FlagOffCodexHost {
     docs: Arc<boss_engine_design_docs::DesignDocsService>,
 }
 
-async fn live_codex_host_with_flag_off() -> (FlagOffCodexHost, ChatLaunchContext, ChatService) {
+async fn live_codex_host() -> (LiveCodexHost, ChatLaunchContext, ChatService) {
     let temp = tempfile::tempdir().unwrap();
     let session_dir = temp.path().join("boss-session");
     std::fs::create_dir_all(&session_dir).unwrap();
@@ -1439,7 +1439,7 @@ async fn live_codex_host_with_flag_off() -> (FlagOffCodexHost, ChatLaunchContext
         .await
         .unwrap();
     (
-        FlagOffCodexHost {
+        LiveCodexHost {
             _temp_and_server: (temp, server),
             session_dir,
             db,
@@ -1451,7 +1451,7 @@ async fn live_codex_host_with_flag_off() -> (FlagOffCodexHost, ChatLaunchContext
     )
 }
 
-fn spawn_with_chat<'a>(host: &'a FlagOffCodexHost, chat: &'a ChatLaunchContext) -> CoordinatorSpawn<'a> {
+fn spawn_with_chat<'a>(host: &'a LiveCodexHost, chat: &'a ChatLaunchContext) -> CoordinatorSpawn<'a> {
     CoordinatorSpawn::builder()
         .work_db(&host.db)
         .tmux(&host.tmux.0)
@@ -1465,7 +1465,7 @@ fn spawn_with_chat<'a>(host: &'a FlagOffCodexHost, chat: &'a ChatLaunchContext) 
         .build()
 }
 
-fn assert_host_not_closed_or_killed(host: &FlagOffCodexHost) {
+fn assert_host_not_closed_or_killed(host: &LiveCodexHost) {
     assert!(
         !host
             .tmux
@@ -1473,7 +1473,7 @@ fn assert_host_not_closed_or_killed(host: &FlagOffCodexHost) {
             .calls()
             .iter()
             .any(|call| call.get(2).map(String::as_str) == Some("if-shell")),
-        "healthy Codex host must not be killed when coordinator_codex is off"
+        "healthy Codex host must not be killed during health checks"
     );
     assert!(
         !host
@@ -1482,7 +1482,7 @@ fn assert_host_not_closed_or_killed(host: &FlagOffCodexHost) {
             .calls()
             .iter()
             .any(|call| call.get(2).map(String::as_str) == Some("new-session")),
-        "healthy Codex host must not be replaced when coordinator_codex is off"
+        "healthy Codex host must not be replaced during health checks"
     );
     assert!(
         !host
@@ -1491,13 +1491,13 @@ fn assert_host_not_closed_or_killed(host: &FlagOffCodexHost) {
             .client_lines()
             .iter()
             .any(|line| line["method"] == "session/close"),
-        "healthy Codex host must not receive session/close when coordinator_codex is off"
+        "healthy Codex host must not receive session/close during health checks"
     );
 }
 
 #[tokio::test]
-async fn supervisor_pass_with_codex_flag_off_keeps_healthy_host() {
-    let (host, ctx, service) = live_codex_host_with_flag_off().await;
+async fn supervisor_pass_with_codex_keeps_healthy_host() {
+    let (host, ctx, service) = live_codex_host().await;
     let mut supervisor_ctx = ctx.clone();
     supervisor_ctx.live_service = Some(service.clone());
     let outcome = restart_if_dead_with_chat(&spawn_with_chat(&host, &supervisor_ctx), 0)
@@ -1505,7 +1505,7 @@ async fn supervisor_pass_with_codex_flag_off_keeps_healthy_host() {
         .unwrap();
     assert!(
         matches!(outcome, CoordinatorSupervisorOutcome::Healthy),
-        "expected Healthy with the flag off, got {outcome:?}"
+        "expected Healthy for the recorded Codex session, got {outcome:?}"
     );
     assert_eq!(inspect_chat_health(&service).await, ChatHealth::Healthy);
     assert_host_not_closed_or_killed(&host);
@@ -1513,8 +1513,8 @@ async fn supervisor_pass_with_codex_flag_off_keeps_healthy_host() {
 }
 
 #[tokio::test]
-async fn restart_adoption_with_codex_flag_off_keeps_healthy_host() {
-    let (host, ctx, service) = live_codex_host_with_flag_off().await;
+async fn restart_adoption_with_codex_keeps_healthy_host() {
+    let (host, ctx, service) = live_codex_host().await;
     service.shutdown().await;
     let outcome = restart_if_dead_with_chat(&spawn_with_chat(&host, &ctx), 0)
         .await
@@ -1524,7 +1524,7 @@ async fn restart_adoption_with_codex_flag_off_keeps_healthy_host() {
             assert_eq!(record.driver, CoordinatorDriver::Codex);
             chat_service
         }
-        other => panic!("expected AdoptedChat with the flag off, got {other:?}"),
+        other => panic!("expected AdoptedChat for the recorded Codex session, got {other:?}"),
     };
     assert_eq!(inspect_chat_health(&adopted).await, ChatHealth::Healthy);
     assert_host_not_closed_or_killed(&host);

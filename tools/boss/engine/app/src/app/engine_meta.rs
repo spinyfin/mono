@@ -743,11 +743,7 @@ pub(super) async fn handle_set_feature_flag(ctx: Dispatch, req: FrontendRequest)
             let recover_terminal = name == boss_feature_flags::COORDINATOR_NATIVE_CHAT_FLAG
                 && !enabled
                 && should_recover_terminal_after_disabling_chat(&server_state);
-            let recover_claude_driver = name == boss_feature_flags::COORDINATOR_CODEX_FLAG
-                && !enabled
-                && should_recover_coordinator_after_driver_change(&server_state);
-            let broadcast_coordinator_config = name == boss_feature_flags::COORDINATOR_CODEX_FLAG
-                || name == boss_feature_flags::COORDINATOR_NATIVE_CHAT_FLAG;
+            let broadcast_coordinator_config = name == boss_feature_flags::COORDINATOR_NATIVE_CHAT_FLAG;
             if name == boss_feature_flags::CROSS_PRODUCT_DEPENDENCIES_FLAG
                 && let Err(err) = server_state.work_db.set_cross_product_dependencies_enabled(enabled)
             {
@@ -867,7 +863,7 @@ pub(super) async fn handle_set_feature_flag(ctx: Dispatch, req: FrontendRequest)
             if broadcast_coordinator_config {
                 server_state.broadcast_engine_pool_config().await;
             }
-            if (recover_terminal || recover_claude_driver) && server_state.app_session.lock().await.is_some() {
+            if recover_terminal && server_state.app_session.lock().await.is_some() {
                 let state = server_state.clone();
                 boss_task_scope::spawn(async move {
                     sessions::attach_coordinator_to_registered_app(state).await;
@@ -1348,11 +1344,7 @@ pub(super) async fn handle_unset_feature_flag(ctx: Dispatch, req: FrontendReques
                 server_state.execution_coordinator.kick();
                 server_state.publish_driver_availability_if_changed().await;
             }
-            let recover_claude_driver = name == boss_feature_flags::COORDINATOR_CODEX_FLAG
-                && !enabled
-                && should_recover_coordinator_after_driver_change(&server_state);
-            let broadcast_coordinator_config = name == boss_feature_flags::COORDINATOR_CODEX_FLAG
-                || name == boss_feature_flags::COORDINATOR_NATIVE_CHAT_FLAG;
+            let broadcast_coordinator_config = name == boss_feature_flags::COORDINATOR_NATIVE_CHAT_FLAG;
             if name == boss_feature_flags::AGY_CREDIT_AWARE_FLAG {
                 server_state.execution_coordinator.kick();
                 server_state.publish_driver_availability_if_changed().await;
@@ -1365,12 +1357,6 @@ pub(super) async fn handle_unset_feature_flag(ctx: Dispatch, req: FrontendReques
             push_feature_flag_replicas(&server_state);
             if broadcast_coordinator_config {
                 server_state.broadcast_engine_pool_config().await;
-            }
-            if recover_claude_driver && server_state.app_session.lock().await.is_some() {
-                let state = server_state.clone();
-                boss_task_scope::spawn(async move {
-                    sessions::attach_coordinator_to_registered_app(state).await;
-                });
             }
         }
         Err(err) => send_work_error(&sink, &request_id, &err),

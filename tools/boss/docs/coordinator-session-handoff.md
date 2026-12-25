@@ -139,7 +139,7 @@ Prior sessions' Claude Code transcripts exist on disk under `~/.claude/projects/
 
 ### Driver switching and quota-safe continuity
 
-When `coordinator_codex` and `coordinator_native_chat` are enabled, the owner can switch the interactive coordinator between Claude and Codex through Settings ▸ Workers (`coordinator.driver`, `coordinator.codex_model`, `coordinator.codex_effort`) and the existing confirmed reset flow:
+When `coordinator_native_chat` is enabled, the owner can switch the interactive coordinator between Claude and Codex through Settings ▸ Workers (`coordinator.driver`, `coordinator.codex_model`, `coordinator.codex_effort`) and the existing confirmed reset flow:
 
 - **Non-destructive preflight.** Before requesting a handoff or disturbing the running session, the engine validates the target driver's feature flags, backend, executables, instructions (`AGENTS.md` or `CLAUDE.md`), CLI probe, and (for Codex) OAuth readiness using a temporary snapshot without modifying the source auth file.
 - **Normal switch (fresh handoff).** Requests a fresh handoff from the running session and requires both a fresh `write_id` and clean turn completion before replacing the session. If delivery fails or the handoff does not land before timeout, the running session is left intact and the UI offers the explicit forced path. When tearing down a Codex session, the engine sends ACP `session/close` and adopts any OAuth token refresh before starting the replacement.

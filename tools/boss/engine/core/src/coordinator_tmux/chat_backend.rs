@@ -186,9 +186,6 @@ pub struct ChatLaunchContext {
     /// Internal selection; the app continues to select Claude by default.
     #[builder(default)]
     pub driver: CoordinatorDriver,
-    /// Runtime value of the default-off coordinator_codex feature flag.
-    #[builder(default)]
-    pub codex_enabled: bool,
     /// Runtime value of the default-on `codex_coordinator_inline_handoff_write`
     /// kill switch: a Codex session's start brief names the inline write.
     #[builder(default = true)]
@@ -1618,7 +1615,6 @@ pub(super) async fn prepare_chat_launch(
     chat_ctx: Option<&ChatLaunchContext>,
 ) -> Result<PreparedChatLaunch> {
     let driver = chat_ctx.map(|ctx| ctx.driver).unwrap_or_default();
-    codex_backend::validate_selection(driver, chat_ctx)?;
     let claude_preflight = if driver == CoordinatorDriver::Claude {
         reject_claude_temp_session_dir(working_directory)?;
         Some(run_preflight(chat_ctx).await?)
@@ -1779,9 +1775,6 @@ pub(super) async fn evaluate_live_chat_session(
     working_directory: &Path,
     chat_ctx: Option<&ChatLaunchContext>,
 ) -> LiveChatCheck {
-    // The coordinator_codex flag gates new Codex admissions only. A recorded
-    // live Codex session is health-checked and adopted even when the flag is
-    // off; its replacement (crash recovery or explicit reset) uses Claude.
     let matching_live = chat_ctx.and_then(|ctx| ctx.live_service.as_ref()).filter(|service| {
         record
             .chat_generation_id

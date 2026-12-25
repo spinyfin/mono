@@ -143,7 +143,7 @@ async fn setting(app: &mut App, key: &str, value: &str) {
 }
 
 async fn configure(app: &mut App, driver: &str) {
-    for name in ["coordinator_native_chat", "coordinator_codex"] {
+    for name in ["coordinator_native_chat"] {
         assert!(matches!(
             app.request(FrontendRequest::SetFeatureFlag {
                 name: name.into(),
