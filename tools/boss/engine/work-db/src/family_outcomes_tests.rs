@@ -398,6 +398,14 @@ fn without_an_experiment_every_family_with_a_pr_is_read_with_no_arms() {
     let open_record = records.iter().find(|record| record.family_root == open.id).unwrap();
     assert!(!open_record.merged);
     assert_eq!(open_record.merged_at_epoch_s, None);
+    // Experiment comparisons reuse the observed merge already in the ledger,
+    // even when there is no separate terminal PR observation.
+    let experiment_records = db.family_outcome_records(Some("alpha"), None, None).unwrap();
+    let merged_record = experiment_records
+        .iter()
+        .find(|record| record.family_root == merged.id)
+        .unwrap();
+    assert_eq!(merged_record.pr_outcome.as_deref(), Some("merged"));
 }
 
 #[test]

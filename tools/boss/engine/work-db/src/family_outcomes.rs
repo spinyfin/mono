@@ -549,10 +549,21 @@ impl WorkDb {
 
 /// What only an experiment comparison reads, shared by both family readers.
 fn attach_experiment_facts(conn: &Connection, records: &mut [FamilyOutcomeRecord]) -> Result<()> {
-    let roots: Vec<_> = records.iter().map(|record| record.family_root.as_str()).collect();
+    // The family ledger already records observed merges. Only unmerged
+    // families need the terminal-disposition lookup; rereading merged roots
+    // duplicates work across the full historical cohort.
+    let roots: Vec<_> = records
+        .iter()
+        .filter(|record| !record.merged)
+        .map(|record| record.family_root.as_str())
+        .collect();
     let mut outcomes = crate::cost_report_db::attribution::root_pr_outcomes(conn, &roots)?;
     for record in records.iter_mut() {
-        record.pr_outcome = outcomes.remove(&record.family_root);
+        record.pr_outcome = if record.merged {
+            Some("merged".to_owned())
+        } else {
+            outcomes.remove(&record.family_root)
+        };
     }
     escape_signals::attach(conn, records, boss_engine_utils::epoch_time::now_epoch_secs())?;
     crate::cost_report_db::attribution::fill_family_review_rounds(conn, records)

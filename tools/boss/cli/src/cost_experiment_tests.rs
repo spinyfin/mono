@@ -1493,6 +1493,9 @@ fn review_fix_evidence_v1_exposes_primary_stage_review_finding_revision_and_fami
 #[test]
 fn ci_release_report_shows_slot_time_coverage_and_closure_for_both_arms() {
     let mut report = experiment_report(Some("free_workers_during_ci_v1"), true);
+    let mut control = report.outcomes.arms[0].clone();
+    control.arm = "control".to_owned();
+    report.outcomes.arms.push(control);
     for (index, arm) in report.outcomes.arms.iter_mut().enumerate() {
         arm.outcomes.worker_slot_minutes_per_merged_family = Some(30.0 + index as f64 * 10.0);
         arm.outcomes.worker_slot_measured_families = Some(2);
