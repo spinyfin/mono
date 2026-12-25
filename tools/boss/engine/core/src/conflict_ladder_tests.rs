@@ -2192,61 +2192,92 @@ struct ReadyDraftGhRunner {
 
 #[async_trait::async_trait]
 impl boss_github::gh_runner::GhRunner for ReadyDraftGhRunner {
-    async fn output(
+    async fn graphql(
         &self,
-        args: &[&str],
-        _timeout: std::time::Duration,
+        query: &str,
+        _vars: &[(&str, &str)],
+        _repo: Option<&str>,
+    ) -> std::result::Result<serde_json::Value, boss_github::gh_runner::GhRunnerError> {
+        if query == boss_engine_pr_publication::PR_TARGET_QUERY {
+            return Ok(serde_json::json!({
+                "data": {
+                    "node": {
+                        "headRefOid": self.head,
+                        "baseRefName": "main",
+                        "baseRepository": { "nameWithOwner": "spinyfin/mono" }
+                    }
+                }
+            }));
+        }
+        self.marked_ready.store(true, std::sync::atomic::Ordering::SeqCst);
+        Ok(serde_json::json!({
+            "data": { "markPullRequestReadyForReview": { "pullRequest": { "isDraft": false } } }
+        }))
+    }
+
+    async fn rest_get(
+        &self,
+        path: &str,
+        _repo: Option<&str>,
     ) -> std::result::Result<boss_github::gh_runner::GhResponse, boss_github::gh_runner::GhRunnerError> {
-        let joined = args.join(" ");
-        let body = if joined.contains("markPullRequestReadyForReview") {
-            self.marked_ready.store(true, std::sync::atomic::Ordering::SeqCst);
-            serde_json::json!({
-                "data": { "markPullRequestReadyForReview": { "pullRequest": { "isDraft": false } } }
-            })
-        } else if joined.contains("graphql") {
-            serde_json::json!({
-                "data": { "node": { "isDraft": true, "state": "OPEN", "baseRefName": "main", "headRefOid": self.head } }
-            })
-        } else if joined.contains("/branches/") {
+        let body = if path.contains("/rules/") {
+            serde_json::json!([])
+        } else {
             serde_json::json!({
                 "protected": true,
-                "protection": { "required_status_checks": { "enforcement_level": "non_admins", "contexts": ["build"] } }
+                "protection": {
+                    "required_status_checks": { "enforcement_level": "non_admins", "contexts": ["build"] }
+                }
             })
-        } else {
-            serde_json::json!([])
         };
-        Ok(boss_github::gh_runner::GhResponse {
-            status: 0,
-            stdout: body.to_string(),
-            stderr: String::new(),
-        })
+        Ok(boss_github::gh_runner::GhResponse { body })
+    }
+
+    async fn rest_patch(
+        &self,
+        _path: &str,
+        _fields: &[(&str, &str)],
+        _repo: Option<&str>,
+    ) -> std::result::Result<boss_github::gh_runner::GhResponse, boss_github::gh_runner::GhRunnerError> {
+        unimplemented!()
+    }
+
+    async fn rest_post(
+        &self,
+        _path: &str,
+        _body: &serde_json::Value,
+        _repo: Option<&str>,
+    ) -> std::result::Result<boss_github::gh_runner::GhResponse, boss_github::gh_runner::GhRunnerError> {
+        unimplemented!()
     }
 }
 
 fn green_draft_probe(pr_url: &str, head: &str) -> boss_observation_contracts::PrLifecycleProbe {
-    boss_observation_contracts::PrLifecycleProbe {
-        url: pr_url.to_owned(),
-        node_id: Some("PR_node".to_owned()),
-        state: boss_observation_contracts::PrLifecycleState::Open(boss_observation_contracts::OpenPrStatus {
-            mergeable: boss_observation_contracts::OpenPrMergeability::Mergeable,
-            review: boss_observation_contracts::PrReviewState::Unknown,
-            ci: boss_observation_contracts::OpenPrCiStatus::Success,
-            merge_state_status: Some("CLEAN".to_owned()),
-        }),
-        head_ref_oid: Some(head.to_owned()),
-        head_ref_name: Some("boss/exec-1".to_owned()),
-        is_draft: Some(true),
-        ci_checks: Some(boss_observation_contracts::ci_observations::CiChecks {
-            head_sha: head.to_owned(),
+    boss_observation_contracts::PrLifecycleProbe::builder()
+        .url(pr_url)
+        .node_id("PR_node")
+        .state(boss_observation_contracts::PrLifecycleState::Open(
+            boss_observation_contracts::OpenPrStatus::clean(),
+        ))
+        .review(boss_observation_contracts::PrReviewState::Unknown)
+        .labels(Vec::new())
+        .head_ref_oid(head)
+        .head_ref_name("boss/exec-1")
+        .is_draft(true)
+        .ci_checks(boss_observation_contracts::ci_observations::CiChecks {
             completeness: boss_observation_contracts::ci_observations::CiCompleteness::Complete,
+            required_status: boss_observation_contracts::OpenPrCiStatus::Clean,
             checks: vec![boss_observation_contracts::ci_observations::CiCheck {
                 name: "build".to_owned(),
-                verdict: boss_github::LeafVerdict::Success,
-                role: boss_observation_contracts::ci_observations::CheckRole::Unknown,
+                verdict: boss_github::LeafVerdict::Pass,
+                details_url: None,
+                required: true,
+                role: boss_observation_contracts::ci_observations::CheckRole::Ci,
+                status: None,
+                conclusion: None,
             }],
-        }),
-        ..boss_observation_contracts::PrLifecycleProbe::default()
-    }
+        })
+        .build()
 }
 
 #[tokio::test]
@@ -2319,7 +2350,7 @@ async fn engine_rebase_carries_forward_when_delivered_head_not_yet_recorded() {
     // `delivered_head` recorded yet on `pr_draft_publications`.
     let exec = db
         .create_execution(
-            &boss_protocol::CreateExecutionInput::builder()
+            boss_protocol::CreateExecutionInput::builder()
                 .work_item_id(candidate.work_item_id.clone())
                 .kind(boss_protocol::ExecutionKind::ChoreImplementation)
                 .repo_remote_url("https://github.com/spinyfin/mono.git")

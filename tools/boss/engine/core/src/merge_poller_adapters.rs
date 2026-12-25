@@ -37,7 +37,7 @@ use crate::work::{DraftWatch, PendingMergeCheck, PrStateChecker, WorkDb};
 
 /// The sweep host a production merge-poller loop runs against.
 #[derive(bon::Builder)]
-#[builder(on(String, into))]
+#[builder(on(String, into), builder_type(vis = ""))]
 pub struct CoreSweepHost {
     /// Conflict remediation runs HERE — on its own bounded tasks — not on the
     /// detection path. See [`crate::conflict_remediation`] for why: the escalation
