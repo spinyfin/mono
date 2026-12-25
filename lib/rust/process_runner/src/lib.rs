@@ -148,30 +148,11 @@ pub fn output_blocking_timeout_in_group_with_lifecycle(
     )
 }
 
-/// Like [`output_blocking_timeout_in_group_with_lifecycle`], while mirroring
-/// stdout bytes into `partial_stdout` as they are read so callers can still
-/// inspect output emitted before a timeout or cancellation.
-#[cfg(unix)]
-pub fn output_blocking_timeout_in_group_with_partial_stdout(
-    command: &mut Command,
-    timeout: Duration,
-    partial_stdout: Arc<Mutex<Vec<u8>>>,
-    on_spawn: impl FnOnce(u32),
-    before_reap: impl FnOnce(),
-) -> std::io::Result<Output> {
-    output_blocking_timeout_in_group_with_partial_stdout_and_expire(
-        command,
-        timeout,
-        partial_stdout,
-        None,
-        on_spawn,
-        before_reap,
-    )
-}
-
-/// Like [`output_blocking_timeout_in_group_with_partial_stdout`], plus an
-/// optional external flag that expires the runner's own deadline through the
-/// same group-kill and `TimedOut` return path.
+/// Like [`output_blocking_timeout_in_group_with_lifecycle`], mirroring stdout
+/// bytes into `partial_stdout` as they are read so callers can still inspect
+/// output emitted before a timeout or cancellation, plus an optional external
+/// flag that expires the runner's own deadline through the same group-kill and
+/// `TimedOut` return path.
 #[cfg(unix)]
 pub fn output_blocking_timeout_in_group_with_partial_stdout_and_expire(
     command: &mut Command,

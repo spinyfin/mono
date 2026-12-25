@@ -23,8 +23,7 @@ pub use process_runner::retry_on_etxtbsy;
 #[cfg(unix)]
 pub use process_runner::{
     child_exited_without_reaping, kill_process_group, output_blocking_timeout_in_group,
-    output_blocking_timeout_in_group_with_lifecycle, output_blocking_timeout_in_group_with_partial_stdout,
-    output_blocking_timeout_in_group_with_partial_stdout_and_expire,
+    output_blocking_timeout_in_group_with_lifecycle, output_blocking_timeout_in_group_with_partial_stdout_and_expire,
 };
 
 /// Process-spawning seam for components that construct commands.
