@@ -474,7 +474,9 @@ item that now needs it), break the cycle yourself. Remove that edge with
 `boss task depend rm <dependent> <prerequisite> --reason "<why>"`, naming why
 the edge is spurious, then link the prerequisite. Do not ask the owner to drop
 such an edge. You may change only edges that touch the asking item or its pull request
-chain; the engine records each change with its before and after state, and it
+chain. You may remove such an edge even when its other end is in another product, for
+example the wait a cross-product follow-up was created with when it points the wrong
+way; name that other item by its full `task_...` id or `<product-slug>/<n>`. The engine records each change with its before and after state, and it
 still refuses any link that would form a cycle. Removing a wait that an open
 card offers as an owner choice stays the owner's decision; forward that card.
 When a worker's question really means "not yet: this waits until a person does

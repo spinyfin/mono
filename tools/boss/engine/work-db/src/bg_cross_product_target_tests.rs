@@ -1256,3 +1256,145 @@ fn coordinator_update_declares_repository_and_start_commits_the_hold() {
         Some(BLOCKED_REASON_REPO_MISMATCH)
     );
 }
+
+// --- removing cross-product waits --------------------------------------------
+
+fn remove_request(dependent: &str, prerequisite: &str) -> FrontendRequest {
+    FrontendRequest::RemoveDependency {
+        input: boss_protocol::RemoveDependencyInput {
+            dependent: dependent.to_owned(),
+            prerequisite: prerequisite.to_owned(),
+            relation: None,
+            reason: Some("The new item unblocks the origin, so the wait is backwards".into()),
+        },
+    }
+}
+
+/// Accept a follow-up into nativelink, which makes it wait on the origin.
+fn accepted_cross_product_followup(w: &World) -> (GatekeeperBinding, Task) {
+    let (binding, proposal) = followup_event(w, "Investigate the failure blocking the origin");
+    let result =
+        w.db.triage_followup_proposal(
+            &binding,
+            &proposal,
+            accept(FollowupMemberOverride {
+                product_id: Some(w.nativelink.id.clone()),
+                ..Default::default()
+            }),
+        )
+        .unwrap();
+    let created = read(&w.db, &result.created_task_id.unwrap());
+    assert_eq!(
+        w.db.gating_prereqs_for(&created.id).unwrap(),
+        std::slice::from_ref(&w.origin.id)
+    );
+    (binding, created)
+}
+
+#[test]
+fn the_wait_a_cross_product_followup_was_created_with_can_be_removed() {
+    let w = world();
+    let (binding, created) = accepted_cross_product_followup(&w);
+    assert_eq!(created.status, TaskStatus::Blocked);
+
+    apply(&w, &binding, remove_request(&created.id, &w.origin.id)).unwrap();
+
+    assert!(w.db.gating_prereqs_for(&created.id).unwrap().is_empty());
+    assert_eq!(read(&w.db, &created.id).status, TaskStatus::Todo);
+    let detail = w.db.gatekeeper_event_detail(&binding.event_id).unwrap();
+    let action = detail
+        .actions
+        .iter()
+        .find(|a| a.action_kind == boss_protocol::GatekeeperActionKind::RemoveDependency)
+        .expect("the removal is audited");
+    let audit: serde_json::Value = serde_json::from_str(&action.detail_json).unwrap();
+    assert_eq!(
+        audit["reason"],
+        "The new item unblocks the origin, so the wait is backwards"
+    );
+    assert_eq!(audit["before"]["edge_present"], true, "{audit}");
+    assert_eq!(audit["before"]["dependent_status"], "blocked", "{audit}");
+    assert_eq!(audit["after"]["edge_present"], false, "{audit}");
+    assert_eq!(audit["after"]["dependent_status"], "todo", "{audit}");
+    assert_eq!(audit["product_id"], w.nativelink.id.as_str(), "{audit}");
+}
+
+#[test]
+fn an_unrelated_cross_product_edge_cannot_be_removed() {
+    let w = world();
+    let native = create_test_chore(&w.db, w.nativelink.id.clone(), "Unrelated native work");
+    let other = create_test_chore(&w.db, w.mono.id.clone(), "Unrelated mono work");
+    w.db.add_dependency(AddDependencyInput {
+        dependent: native.id.clone(),
+        prerequisite: other.id.clone(),
+        relation: None,
+    })
+    .unwrap();
+    let (_event_id, binding) = setup_gatekeeper_event(&w.db, &w.mono.id, &w.origin);
+
+    let err = apply(&w, &binding, remove_request(&native.id, &other.id)).unwrap_err();
+
+    assert_eq!(
+        error_text(err),
+        "The edge does not touch the active event's item or its pull request chain."
+    );
+    assert_eq!(w.db.gating_prereqs_for(&native.id).unwrap(), [other.id]);
+}
+
+#[test]
+fn a_cross_product_wait_offered_on_an_open_card_stays_the_owners_choice() {
+    let w = world();
+    let (binding, created) = accepted_cross_product_followup(&w);
+    let question: OperatorQuestion = serde_json::from_value(serde_json::json!({
+        "text": "Drop the wait?",
+        "explanation": "Context:\nThe new item waits.\nRecommendation:\nDrop it.",
+        "answer_type": {"kind": "multiple_choice", "choices": ["Remove the wait", "Keep waiting"], "options": [
+            {"label": "Remove the wait", "disposition": "remove_dependency", "target": w.origin.id},
+            {"label": "Keep waiting", "disposition": "resume"}
+        ]},
+    }))
+    .unwrap();
+    w.db.connect()
+        .unwrap()
+        .execute(
+            "INSERT INTO operator_questions (id, work_item_id, question_json, status, created_at)
+             VALUES (?1, ?2, ?3, 'open', ?4)",
+            rusqlite::params![
+                next_id("oq"),
+                created.id,
+                serde_json::to_string(&question).unwrap(),
+                now_string()
+            ],
+        )
+        .unwrap();
+
+    let err = apply(&w, &binding, remove_request(&created.id, &w.origin.id)).unwrap_err();
+
+    assert_eq!(
+        error_text(err),
+        "An open card offers removing this wait as the owner's choice; forward it instead."
+    );
+    assert_eq!(
+        w.db.gating_prereqs_for(&created.id).unwrap(),
+        std::slice::from_ref(&w.origin.id)
+    );
+}
+
+#[test]
+fn turning_cross_product_removal_off_restores_the_refusal() {
+    let w = world();
+    let (binding, created) = accepted_cross_product_followup(&w);
+    w.db.set_metadata(
+        boss_feature_flags::BG_COORDINATOR_CROSS_PRODUCT_EDGE_REMOVAL_FLAG,
+        "false",
+    )
+    .unwrap();
+
+    let err = apply(&w, &binding, remove_request(&created.id, &w.origin.id)).unwrap_err();
+
+    assert_eq!(error_text(err), "Dependency changes must stay in the asking product.");
+    assert_eq!(
+        w.db.gating_prereqs_for(&created.id).unwrap(),
+        std::slice::from_ref(&w.origin.id)
+    );
+}

@@ -26,12 +26,24 @@ pub(crate) fn edge_state(conn: &Connection, dependent_id: &str, prerequisite_id:
     }))
 }
 
+/// Whether an in-scope edge may reach into another product. On unless the
+/// `bg_coordinator_cross_product_edge_removal` flag was turned off.
+fn cross_product_removal_enabled(conn: &Connection) -> Result<bool> {
+    Ok(conn.query_row(
+        "SELECT COALESCE((SELECT value != 'false' FROM metadata WHERE key = ?1), 1)",
+        [boss_feature_flags::BG_COORDINATOR_CROSS_PRODUCT_EDGE_REMOVAL_FLAG],
+        |row| row.get(0),
+    )?)
+}
+
 /// An edge is in scope when one endpoint is on the event item's PR chain (the
 /// item, its chain root, or another revision of that root). The edge then
-/// links that work to one of its own prerequisites or dependents; edges
-/// elsewhere in the graph stay out of reach.
+/// links that work to one of its own prerequisites or dependents, whichever
+/// product the other end belongs to; edges elsewhere in the graph stay out of
+/// reach.
 fn check_edge_scope(conn: &Connection, event: &GatekeeperEvent, dependent: &Task, prerequisite: &Task) -> Result<()> {
-    if dependent.product_id != event.product_id || prerequisite.product_id != event.product_id {
+    let crosses_products = dependent.product_id != event.product_id || prerequisite.product_id != event.product_id;
+    if crosses_products && !cross_product_removal_enabled(conn)? {
         return Err(refuse(
             Refusal::Scope,
             "Dependency changes must stay in the asking product.",
@@ -196,7 +208,7 @@ pub(crate) fn remove_edge_in_gatekeeper_tx(
     deps::delete_edge(tx, &dependent.id, &prerequisite.id, RELATION_BLOCKS)?;
     crate::dep_helpers::maybe_engine_unblock_dependent_as_actor(pending, tx, &dependent.id, &now_string(), ACTOR)?;
     let after = edge_state(tx, &dependent.id, &prerequisite.id)?;
-    let detail = json!({
+    let mut detail = json!({
         "type": "remove_dependency",
         "dependent": dependent.id,
         "prerequisite": prerequisite.id,
@@ -205,6 +217,13 @@ pub(crate) fn remove_edge_in_gatekeeper_tx(
         "before": before,
         "after": after,
     });
+    // The app refreshes the board of each product an action names.
+    if let Some(other) = [&dependent.product_id, &prerequisite.product_id]
+        .into_iter()
+        .find(|product| **product != event.product_id)
+    {
+        detail["product_id"] = json!(other);
+    }
     Ok((
         FrontendEvent::DependencyRemoved {
             dependent_id: dependent.id.clone(),
