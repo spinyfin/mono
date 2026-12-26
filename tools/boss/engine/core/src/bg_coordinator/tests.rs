@@ -2481,6 +2481,9 @@ fn system_prompt_answers_resume_type_owner_cards_instead_of_forwarding() {
         "Do not forward a\nresume-type choice to the human",
         "Park, hold, archive, drop, and discard remain\nowner-only",
         "destructive actions (including\npark/archive/discard)",
+        "when every option on a pending\nworker question is a plain resume",
+        "`--outcome re-brief` or\n`--outcome push-back`",
+        "bg_coordinator_resume_question_repair",
     ] {
         assert!(
             prompt.contains(instruction),

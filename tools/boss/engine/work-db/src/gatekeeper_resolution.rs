@@ -13,6 +13,9 @@ use boss_protocol::{
 /// Metadata key mirroring the `bg_coordinator_resume_answers` feature flag.
 const RESUME_ANSWERS_METADATA_KEY: &str = "bg_coordinator_resume_answers";
 
+/// Metadata key mirroring the `bg_coordinator_resume_question_repair` kill switch.
+const RESUME_QUESTION_REPAIR_METADATA_KEY: &str = "bg_coordinator_resume_question_repair";
+
 /// Metadata key mirroring the `gatekeeper_closed_item_card_guard` feature flag.
 const CLOSED_ITEM_CARD_GUARD_METADATA_KEY: &str = "gatekeeper_closed_item_card_guard";
 
@@ -33,6 +36,37 @@ fn resume_answers_enabled(conn: &Connection) -> Result<bool> {
         )
         .optional()?;
     Ok(value.as_deref() == Some("true"))
+}
+
+fn resume_question_repair_enabled(conn: &Connection) -> Result<bool> {
+    let value: Option<String> = conn
+        .query_row(
+            "SELECT value FROM metadata WHERE key = ?1",
+            [RESUME_QUESTION_REPAIR_METADATA_KEY],
+            |row| row.get(0),
+        )
+        .optional()?;
+    // Matches the flag's default-on value when no override has been mirrored yet.
+    Ok(value.as_deref() != Some("false"))
+}
+
+/// A multiple-choice card whose every option is a plain `resume` with no other
+/// bound effect (park, archive, retry-CI, scope deferral, empty options).
+fn all_plain_resume_options(answer_type: &OperatorAnswerType) -> bool {
+    match answer_type {
+        OperatorAnswerType::MultipleChoice {
+            options,
+            scope_deferral,
+            ..
+        } => {
+            scope_deferral.is_none()
+                && !options.is_empty()
+                && options
+                    .iter()
+                    .all(|option| option.disposition == ChoiceDisposition::Resume)
+        }
+        _ => false,
+    }
 }
 
 fn closed_item_card_guard_enabled(conn: &Connection) -> Result<bool> {
@@ -693,6 +727,37 @@ fn withdraw_unbound_question(conn: &Connection, event: &boss_protocol::Gatekeepe
     withdraw_pending_question(conn, event, false, false)
 }
 
+/// Withdraw a pending all-resume worker question so re-brief and push-back can
+/// start one new run. Raise-card, prerequisite-link, and CI-retry withdrawals
+/// keep the bound-card refusal.
+fn withdraw_resume_repair_question(conn: &Connection, event: &boss_protocol::GatekeeperEvent) -> Result<()> {
+    if event.operator_question_id.is_none() {
+        return Ok(());
+    }
+    let record = pending_question(conn, event)?;
+    if resume_question_repair_enabled(conn)? && all_plain_resume_options(&record.question.answer_type) {
+        if record.complete_item_on_yes || record.ci_rerun_on_yes.is_some() {
+            return Err(refuse(
+                Refusal::HumanOnly,
+                "A card with bound answers must retain its original decision.",
+            ));
+        }
+        if has_bound_proposal_answer_actions(conn, event)? {
+            return Err(refuse(
+                Refusal::HumanOnly,
+                "Bound owner actions must retain their original card.",
+            ));
+        }
+        conn.execute(
+            "UPDATE operator_questions SET status = 'withdrawn', withdrawn_reason = 'gatekeeper_replaced'
+            WHERE id = ?1",
+            [&record.question.id],
+        )?;
+        return Ok(());
+    }
+    withdraw_unbound_question(conn, event)
+}
+
 /// [`withdraw_unbound_question`] for a card that `raise-card` is replacing,
 /// which may also retire a card offering an option that can no longer be
 /// performed: `Forward` refuses such a card, so this is its only way out.
@@ -909,6 +974,26 @@ impl WorkDb {
             params![RESUME_ANSWERS_METADATA_KEY, enabled.to_string()],
         )?;
         Ok(())
+    }
+
+    /// Mirror `bg_coordinator_resume_question_repair` into the transactional
+    /// read model. Missing metadata defaults to `true` (matching the default-on
+    /// kill switch).
+    pub fn set_bg_coordinator_resume_question_repair(&self, enabled: bool) -> Result<()> {
+        let conn = self.connect()?;
+        conn.execute(
+            "INSERT INTO metadata(key, value) VALUES (?1, ?2)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            params![RESUME_QUESTION_REPAIR_METADATA_KEY, enabled.to_string()],
+        )?;
+        Ok(())
+    }
+
+    /// Read the mirrored `bg_coordinator_resume_question_repair` kill switch
+    /// from the transactional read model (defaults to `true` when absent).
+    pub fn bg_coordinator_resume_question_repair_enabled(&self) -> Result<bool> {
+        let conn = self.connect()?;
+        resume_question_repair_enabled(&conn)
     }
 
     /// Mirror `gatekeeper_closed_item_card_guard` into the transactional read
@@ -1967,8 +2052,9 @@ impl WorkDb {
             return Err(refuse(Refusal::InvalidResolution, "A new brief must be nonempty."));
         }
         // Retire the pending question before clearing the gate. No owner
-        // approval text is invented by a push-back or brief repair.
-        withdraw_unbound_question(tx, event)?;
+        // approval text is invented by a push-back or brief repair. All-resume
+        // cards are opt-in here; other withdrawals still refuse them.
+        withdraw_resume_repair_question(tx, event)?;
         self.update_task_in_tx(
             tx,
             pending,
