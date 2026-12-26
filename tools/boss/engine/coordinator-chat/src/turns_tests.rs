@@ -293,6 +293,22 @@ fn the_wire_header_is_one_line_and_cannot_be_forged_by_a_title() {
 }
 
 #[test]
+fn handoff_footer_quoted_in_diff_is_not_the_notice_boundary() {
+    let notice = format!(
+        "{}w-2 from=main]\n--- diff begins ---\n- {}\n+ changed\n--- diff ends ---\n{}\n\nhello",
+        crate::SIBLING_HANDOFF_DELTA_PREFIX,
+        crate::SIBLING_HANDOFF_DELTA_FOOTER,
+        crate::SIBLING_HANDOFF_DELTA_FOOTER,
+    );
+    assert_eq!(strip_wire_header(&notice), "hello");
+}
+
+#[test]
+fn header_without_newline_is_stripped() {
+    assert_eq!(strip_wire_header("[Active UI thread filter: thread-a]"), "");
+}
+
+#[test]
 fn consecutive_peer_reports_keep_all_senders_across_replay_and_recovery() {
     let journal: Vec<WireRecord> = [
         (

@@ -90,6 +90,17 @@ async fn spawn_live_session(
     spawn_token: &str,
     is_main: bool,
 ) -> LiveSession {
+    spawn_live_session_with_steering(state, dir, instance_id, spawn_token, is_main, false).await
+}
+
+async fn spawn_live_session_with_steering(
+    state: &Arc<ServerState>,
+    dir: &std::path::Path,
+    instance_id: &str,
+    spawn_token: &str,
+    is_main: bool,
+    steering: bool,
+) -> LiveSession {
     let (peer_pid, pid_child) = if is_main {
         let pid = std::process::id() as libc::pid_t;
         state.set_boss_pid(pid);
@@ -107,12 +118,14 @@ async fn spawn_live_session(
     let intent_path = generation.intent_path();
     let sock_dir = dir.join(format!("sock-{slug}"));
     std::fs::create_dir_all(&sock_dir).unwrap();
-    let host = MockHost::start(
-        &sock_dir,
-        generation.wire_path(),
-        session_established_records(&format!("sess-{slug}")),
-        true,
-    );
+    let mut records = session_established_records(&format!("sess-{slug}"));
+    if steering {
+        let mut response: serde_json::Value = serde_json::from_str(&records[1].line).unwrap();
+        response["result"]["agentInfo"]["name"] = serde_json::json!("codex-acp");
+        response["result"]["_meta"]["steering"] = serde_json::json!({"acknowledgedInput": true});
+        records[1].line = response.to_string();
+    }
+    let host = MockHost::start(&sock_dir, generation.wire_path(), records, true);
     state
         .work_db
         .record_coordinator_tmux_spawn_intent_with_driver_for_instance(
@@ -527,10 +540,7 @@ async fn large_handoff_change_is_summarized_on_next_operator_input() {
     let wire_text = &prompts[0].1;
     assert!(wire_text.contains("too large to inline"), "{wire_text}");
     assert!(wire_text.contains("boss handoff show"), "{wire_text}");
-    assert!(
-        wire_text.contains(&format!("--expected-write-id {}", w1.write_id)),
-        "{wire_text}"
-    );
+    assert!(!wire_text.contains("--expected-write-id"), "{wire_text}");
     assert!(
         !wire_text.contains("entry 0:") && !wire_text.contains("entry 59:"),
         "large handoff must be summarized instead of sent inline: {wire_text}"
@@ -541,5 +551,219 @@ async fn large_handoff_change_is_summarized_on_next_operator_input() {
     );
     assert!(wire_text.ends_with("status?"), "{wire_text}");
 
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let last = state
+                .work_db
+                .coordinator_last_delivered_handoff(&phone.instance_id, &phone.spawn_token)
+                .unwrap()
+                .unwrap();
+            if last.notified_write_id.as_deref() == Some(&w1.write_id) {
+                assert_eq!(last.write_id, w0.write_id);
+                assert_eq!(last.body.as_deref(), Some("- short initial"));
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(matches!(
+        write_handoff(&state, &phone, "- stale overwrite", None).await,
+        FrontendEvent::CoordinatorHandoffConflict { .. }
+    ));
+    send_operator_message(&phone.service, "cm-after-summary", "another question").await;
+    assert_eq!(phone.host.wait_for_prompt_count(2).await[1].1, "another question");
     state.shutdown_coordinator_chat().await;
+}
+
+#[tokio::test]
+async fn slash_command_leaves_handoff_notice_for_next_ordinary_input() {
+    let (state, dir) = test_server_state();
+    let main = spawn_live_session(&state, dir.path(), "main", "main-tok", true).await;
+    let phone = spawn_live_session(&state, dir.path(), "device:slash", "phone-tok", false).await;
+    let current = expect_handoff_written(&state, &main, "- new fact", None).await;
+    send_operator_message(&phone.service, "compact", "  /compact").await;
+    assert_eq!(phone.host.wait_for_prompt_count(1).await[0].1, "  /compact");
+    assert!(
+        state
+            .work_db
+            .coordinator_last_delivered_handoff(&phone.instance_id, &phone.spawn_token)
+            .unwrap()
+            .is_none()
+    );
+    send_operator_message(&phone.service, "ordinary", "status?").await;
+    let prompts = phone.host.wait_for_prompt_count(2).await;
+    assert!(prompts[1].1.starts_with("[Boss handoff update"));
+    wait_for_delivered_write_id(&state, &phone.instance_id, &phone.spawn_token, &current.write_id).await;
+    state.shutdown_coordinator_chat().await;
+}
+
+#[tokio::test]
+async fn own_handoff_write_between_prepare_and_confirmation_keeps_newer_baseline() {
+    let (state, dir) = test_server_state();
+    let main = spawn_live_session(&state, dir.path(), "main", "main-tok", true).await;
+    let phone = spawn_live_session(&state, dir.path(), "device:race", "phone-tok", false).await;
+    let sibling = expect_handoff_written(&state, &main, "- sibling fact", None).await;
+    let source = state.handoff_delta_source_for_instance(&phone.instance_id);
+    let pending = source.prepare(&phone.generation_id).unwrap();
+    let own = expect_handoff_written(&state, &phone, "- merged fact", Some(sibling.write_id)).await;
+    source.mark_delivered(&phone.generation_id, &pending);
+    assert_eq!(
+        state
+            .work_db
+            .coordinator_last_delivered_handoff_write_id(&phone.instance_id, &phone.spawn_token)
+            .unwrap(),
+        Some(own.write_id)
+    );
+    assert!(source.prepare(&phone.generation_id).is_none());
+    expect_handoff_written(&state, &phone, "- own next fact", None).await;
+    state.shutdown_coordinator_chat().await;
+}
+
+#[tokio::test]
+async fn undiffable_handoff_notice_preserves_legacy_baseline_and_conflicts() {
+    let (state, dir) = test_server_state();
+    let main = spawn_live_session(&state, dir.path(), "main", "main-tok", true).await;
+    let phone = spawn_live_session(&state, dir.path(), "device:legacy", "phone-tok", false).await;
+    let old = expect_handoff_written(&state, &main, "- old fact", None).await;
+    state
+        .work_db
+        .record_coordinator_handoff_delivered_for_instance(&phone.instance_id, &phone.spawn_token, &old.write_id, None)
+        .unwrap();
+    let current = expect_handoff_written(&state, &main, "- new fact", None).await;
+    let source = state.handoff_delta_source_for_instance(&phone.instance_id);
+    let pending = source.prepare(&phone.generation_id).unwrap();
+    assert!(pending.text.contains("could not be diffed"));
+    assert!(!pending.text.contains("--expected-write-id"));
+    assert!(pending.body.is_none());
+    source.mark_delivered(&phone.generation_id, &pending);
+    let baseline = state
+        .work_db
+        .coordinator_last_delivered_handoff(&phone.instance_id, &phone.spawn_token)
+        .unwrap()
+        .unwrap();
+    assert_eq!(baseline.write_id, old.write_id);
+    assert_eq!(baseline.body, None);
+    assert_eq!(baseline.notified_write_id, Some(current.write_id));
+    assert!(source.prepare(&phone.generation_id).is_none());
+    assert!(matches!(
+        write_handoff(&state, &phone, "- stale fact", None).await,
+        FrontendEvent::CoordinatorHandoffConflict { .. }
+    ));
+    state.shutdown_coordinator_chat().await;
+}
+
+async fn wait_for_steering_request(session: &LiveSession) -> serde_json::Value {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let records = boss_engine_coordinator_chat::read_wire_file_if_exists(
+                &GenerationStore::new(session.store_root.clone())
+                    .open(&session.generation_id)
+                    .unwrap()
+                    .wire_path(),
+            )
+            .unwrap();
+            for record in records {
+                if record.dir == boss_engine_coordinator_chat::Direction::ToAgent {
+                    let value: serde_json::Value = serde_json::from_str(&record.line).unwrap();
+                    if value["method"] == "_session/steering" {
+                        return value;
+                    }
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("steering request did not reach host")
+}
+
+async fn exercise_handoff_steering(inserted: bool) {
+    let (state, dir) = test_server_state();
+    let main = spawn_live_session(&state, dir.path(), "main", "main-tok", true).await;
+    let phone = spawn_live_session_with_steering(&state, dir.path(), "device:steer", "phone-tok", false, true).await;
+    phone.host.set_auto_reply(false);
+    send_operator_message(&phone.service, "work", "work").await;
+    let original = phone.host.wait_for_prompt_count(1).await[0].0;
+    phone.host.emit_from_agent(serde_json::json!({
+        "jsonrpc":"2.0", "method":"session/update", "params":{
+            "sessionId":"sess-device_steer", "update":{
+                "sessionUpdate":"session_info_update", "_meta":{"codex":{"activeTurnId":"copy-turn"}}
+            }
+        }
+    }));
+    let current = expect_handoff_written(&state, &main, "- sibling fact", None).await;
+    send_operator_message(&phone.service, "question", "question").await;
+    let request = wait_for_steering_request(&phone).await;
+    assert!(
+        request["params"]["prompt"][0]["text"]
+            .as_str()
+            .unwrap()
+            .starts_with("[Boss handoff update")
+    );
+    phone.host.emit_from_agent(serde_json::json!({
+        "jsonrpc":"2.0", "id":request["id"], "result": if inserted {
+            serde_json::json!({"outcome":"injected", "turnId":"copy-turn"})
+        } else {
+            serde_json::json!({"outcome":"promptRequired", "reason":"noRunningTurn"})
+        }
+    }));
+    if inserted {
+        wait_for_delivered_write_id(&state, &phone.instance_id, &phone.spawn_token, &current.write_id).await;
+    } else {
+        // Observe the durable rejection before checking that confirmation did not advance CAS.
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let records = read_intent_file_if_exists(&phone.intent_path).unwrap();
+                if records
+                    .iter()
+                    .any(|r| matches!(r.kind, boss_engine_coordinator_chat::IntentRecordKind::Requeued { .. }))
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert!(
+            state
+                .work_db
+                .coordinator_last_delivered_handoff_write_id(&phone.instance_id, &phone.spawn_token)
+                .unwrap()
+                .is_none()
+        );
+    }
+    phone.host.set_auto_reply(true);
+    phone.host.finish_prompt(original);
+    if inserted {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let fetched = phone.service.fetch(0).await.unwrap();
+                if fetched.items.iter().any(|item| matches!(&item.kind, CoordinatorChatItemKind::TurnBoundary(boundary) if boundary.stop_reason.is_some())) {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }).await.unwrap();
+        send_operator_message(&phone.service, "next", "next question").await;
+        assert_eq!(phone.host.wait_for_prompt_count(2).await[1].1, "next question");
+    } else {
+        let prompts = phone.host.wait_for_prompt_count(2).await;
+        assert!(prompts[1].1.starts_with("[Boss handoff update"));
+        assert!(prompts[1].1.ends_with("question"));
+        wait_for_delivered_write_id(&state, &phone.instance_id, &phone.spawn_token, &current.write_id).await;
+    }
+    state.shutdown_coordinator_chat().await;
+}
+
+#[tokio::test]
+async fn inserted_steering_confirms_handoff_baseline() {
+    exercise_handoff_steering(true).await;
+}
+
+#[tokio::test]
+async fn rejected_steering_keeps_handoff_pending_for_resent_prompt() {
+    exercise_handoff_steering(false).await;
 }

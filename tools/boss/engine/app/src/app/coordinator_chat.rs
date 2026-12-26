@@ -985,36 +985,38 @@ impl ServerState {
                     .coordinator_last_delivered_handoff(&prepare_instance_id, &record.spawn_token)
                     .ok()
                     .flatten();
-                if last
-                    .as_ref()
-                    .is_some_and(|delivered| delivered.write_id == current.write_id)
-                {
+                if last.as_ref().is_some_and(|delivered| {
+                    delivered.write_id == current.write_id
+                        || delivered.notified_write_id.as_deref() == Some(current.write_id.as_str())
+                }) {
                     return None;
                 }
                 let now = boss_engine_utils::epoch_time::now_epoch_secs();
-                let text = boss_engine_runtime::coordinator_handoff::compose_sibling_handoff_delta(
+                let (text, carries_changes) = boss_engine_runtime::coordinator_handoff::compose_sibling_handoff_delta(
                     last.as_ref(),
                     &current,
                     now,
                 );
                 Some(boss_engine_coordinator_chat::PendingHandoffDelta {
                     write_id: current.write_id,
-                    body: current.body,
+                    baseline_write_id: last.map(|last| last.write_id),
+                    body: carries_changes.then_some(current.body),
                     text,
                 })
             },
-            move |generation_id, write_id, body| {
+            move |generation_id, pending| {
                 let Ok(Some(record)) = mark_db.coordinator_tmux_record_for_instance(&mark_instance_id) else {
                     return;
                 };
                 if record.chat_generation_id.as_deref() != Some(generation_id) {
                     return;
                 }
-                if let Err(err) = mark_db.record_coordinator_handoff_delivered_for_instance(
+                if let Err(err) = mark_db.confirm_coordinator_handoff_notice(
                     &mark_instance_id,
                     &record.spawn_token,
-                    write_id,
-                    Some(body),
+                    pending.baseline_write_id.as_deref(),
+                    &pending.write_id,
+                    pending.body.as_deref(),
                 ) {
                     tracing::warn!(
                         instance_id = %mark_instance_id,

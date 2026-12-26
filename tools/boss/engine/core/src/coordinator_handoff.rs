@@ -527,7 +527,7 @@ pub fn compose_sibling_handoff_delta(
     previous: Option<&crate::work::DeliveredHandoff>,
     handoff: &CoordinatorHandoff,
     now_epoch_secs: i64,
-) -> String {
+) -> (String, bool) {
     let written = when(handoff.written_at, now_epoch_secs);
     let prefix = boss_engine_coordinator_chat::SIBLING_HANDOFF_DELTA_PREFIX;
     let footer = boss_engine_coordinator_chat::SIBLING_HANDOFF_DELTA_FOOTER;
@@ -542,46 +542,60 @@ pub fn compose_sibling_handoff_delta(
         "Read the full handoff with `boss handoff show`. If you write the handoff later, \
          pass `--expected-write-id {write_id}` (or merge on conflict). {footer}"
     );
+    let summary_tail =
+        format!("Before writing, read the full handoff with `boss handoff show` and merge its changes. {footer}");
     let baseline_body = match previous {
         None => Some(""),
         Some(prev) if prev.write_id.is_empty() => Some(prev.body.as_deref().unwrap_or("")),
         Some(prev) => prev.body.as_deref(),
     };
     let Some(prev_body) = baseline_body else {
-        return format!(
-            "{prefix}{write_id} from={instance_id}]\n\
+        return (
+            format!(
+                "{prefix}{write_id} from={instance_id}]\n\
              Another coordinator instance ({instance_id}) updated `coordinator.handoff` ({written}). \
              Changes since the version you last received ({prev_label}) could not be diffed (new size: {} bytes).\n\
-             {tail}",
-            handoff.body.trim_end().len(),
+             {summary_tail}",
+                handoff.body.trim_end().len(),
+            ),
+            false,
         );
     };
     match diff_handoff_lines(prev_body, &handoff.body) {
-        LineDiff::NoChanges => format!(
-            "{prefix}{write_id} from={instance_id}]\n\
+        LineDiff::NoChanges => (
+            format!(
+                "{prefix}{write_id} from={instance_id}]\n\
              Another coordinator instance ({instance_id}) rewrote `coordinator.handoff` ({written}) with no line \
              changes since the version you last received ({prev_label}).\n\
              {tail}"
+            ),
+            true,
         ),
-        LineDiff::Inline(lines) => format!(
-            "{prefix}{write_id} from={instance_id}]\n\
+        LineDiff::Inline(lines) => (
+            format!(
+                "{prefix}{write_id} from={instance_id}]\n\
              Another coordinator instance ({instance_id}) updated `coordinator.handoff` ({written}). \
              Changes since the version you last received ({prev_label}):\n\
              --- diff begins ---\n{}\n--- diff ends ---\n\
              {tail}",
-            lines.join("\n"),
+                lines.join("\n"),
+            ),
+            true,
         ),
         LineDiff::Summary {
             added,
             removed,
             prev_bytes,
             new_bytes,
-        } => format!(
-            "{prefix}{write_id} from={instance_id}]\n\
+        } => (
+            format!(
+                "{prefix}{write_id} from={instance_id}]\n\
              Another coordinator instance ({instance_id}) updated `coordinator.handoff` ({written}). \
              Changes since the version you last received ({prev_label}): +{added}/-{removed} lines \
              ({prev_bytes} -> {new_bytes} bytes; too large to inline).\n\
-             {tail}"
+             {summary_tail}"
+            ),
+            false,
         ),
     }
 }
@@ -1698,6 +1712,7 @@ mod tests {
         let prev = crate::work::DeliveredHandoff {
             write_id: "w-1".to_owned(),
             body: Some(format!("{unchanged}\n- old bullet")),
+            notified_write_id: None,
         };
         let next = CoordinatorHandoff {
             write_id: "w-2".to_owned(),
@@ -1706,7 +1721,8 @@ mod tests {
             writer_spawn_token: "tok-phone".to_owned(),
             writer_instance_id: "device:iphone-1".to_owned(),
         };
-        let notice = compose_sibling_handoff_delta(Some(&prev), &next, NOW);
+        let (notice, carries_changes) = compose_sibling_handoff_delta(Some(&prev), &next, NOW);
+        assert!(carries_changes);
         assert!(
             notice.contains("[Boss handoff update write_id=w-2 from=device:iphone-1]"),
             "{notice}"
@@ -1736,7 +1752,8 @@ mod tests {
             writer_spawn_token: "tok-phone".to_owned(),
             writer_instance_id: "device:iphone-1".to_owned(),
         };
-        let large_notice = compose_sibling_handoff_delta(Some(&prev), &large, NOW);
+        let (large_notice, carries_changes) = compose_sibling_handoff_delta(Some(&prev), &large, NOW);
+        assert!(!carries_changes);
         assert!(large_notice.contains("too large to inline"), "{large_notice}");
         assert!(large_notice.contains("boss handoff show"), "{large_notice}");
         assert!(
@@ -1755,15 +1772,18 @@ mod tests {
             writer_spawn_token: "tok-phone".to_owned(),
             writer_instance_id: "device:iphone-1".to_owned(),
         };
-        let reverted_notice = compose_sibling_handoff_delta(Some(&prev), &reverted, NOW);
+        let (reverted_notice, carries_changes) = compose_sibling_handoff_delta(Some(&prev), &reverted, NOW);
+        assert!(carries_changes);
         assert!(reverted_notice.contains("no line changes"), "{reverted_notice}");
         assert!(reverted_notice.contains("write_id=w-4"), "{reverted_notice}");
 
         let legacy_prev = crate::work::DeliveredHandoff {
             write_id: "w-legacy".to_owned(),
             body: None,
+            notified_write_id: None,
         };
-        let legacy_notice = compose_sibling_handoff_delta(Some(&legacy_prev), &next, NOW);
+        let (legacy_notice, carries_changes) = compose_sibling_handoff_delta(Some(&legacy_prev), &next, NOW);
+        assert!(!carries_changes);
         assert!(legacy_notice.contains("could not be diffed"), "{legacy_notice}");
         assert!(legacy_notice.contains("boss handoff show"), "{legacy_notice}");
         assert!(!legacy_notice.contains("stable fact A"), "{legacy_notice}");

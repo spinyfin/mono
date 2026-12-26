@@ -361,6 +361,7 @@ mod tests {
             Some(super::super::DeliveredHandoff {
                 write_id: second.write_id.clone(),
                 body: Some("- merged".to_owned()),
+                notified_write_id: None,
             })
         );
     }
@@ -378,6 +379,7 @@ mod tests {
             Some(super::super::DeliveredHandoff {
                 write_id: "w-legacy".to_owned(),
                 body: None,
+                notified_write_id: None,
             })
         );
         assert_eq!(

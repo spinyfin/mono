@@ -1401,7 +1401,7 @@ impl Actor {
                 && let Some(pending) = self.convo.in_flight_handoff_deltas.remove(&intent_id)
                 && let Some(source) = &self.wiring.tuning.handoff_delta_source
             {
-                source.mark_delivered(self.wiring.generation.id(), &pending.write_id, &pending.body);
+                source.mark_delivered(self.wiring.generation.id(), &pending);
             }
             if let Some(usage) = self.convo.reducer.state().usage.as_ref() {
                 self.convo.peak_context_tokens = self.convo.peak_context_tokens.max(usage.used);
@@ -1662,6 +1662,7 @@ impl Actor {
                 _ => next.text().to_owned(),
             };
             if next.origin == PromptOrigin::Operator
+                && !next.text().trim_start().starts_with('/')
                 && let Some(source) = &self.wiring.tuning.handoff_delta_source
                 && let Some(handoff_delta) = source.prepare(self.wiring.generation.id())
             {

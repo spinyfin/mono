@@ -161,15 +161,16 @@ pub struct ServiceTuning {
 pub struct PendingHandoffDelta {
     /// The `coordinator.handoff` write id represented by this delta.
     pub write_id: String,
-    /// Full body corresponding to `write_id`, passed back on wire confirmation
-    /// so later notices diff against the exact version delivered.
-    pub body: String,
+    /// Baseline observed at preparation; confirmation must not overwrite a newer cursor.
+    pub baseline_write_id: Option<String>,
+    /// Full resulting body only when the notice carries all changes.
+    pub body: Option<String>,
     /// Formatted notice text prepended to the outbound wire prompt only.
     pub text: String,
 }
 
 type PrepareHandoffDeltaFn = Arc<dyn Fn(&str) -> Option<PendingHandoffDelta> + Send + Sync>;
-type MarkHandoffDeltaDeliveredFn = Arc<dyn Fn(&str, &str, &str) + Send + Sync>;
+type MarkHandoffDeltaDeliveredFn = Arc<dyn Fn(&str, &PendingHandoffDelta) + Send + Sync>;
 
 /// Callback consulted before dispatching an operator prompt and acknowledged
 /// once the host echoes or injects that prompt.
@@ -182,7 +183,7 @@ pub struct HandoffDeltaSource {
 impl HandoffDeltaSource {
     pub fn new(
         prepare: impl Fn(&str) -> Option<PendingHandoffDelta> + Send + Sync + 'static,
-        mark_delivered: impl Fn(&str, &str, &str) + Send + Sync + 'static,
+        mark_delivered: impl Fn(&str, &PendingHandoffDelta) + Send + Sync + 'static,
     ) -> Self {
         Self {
             prepare: Arc::new(prepare),
@@ -194,8 +195,8 @@ impl HandoffDeltaSource {
         (self.prepare)(generation_id)
     }
 
-    pub fn mark_delivered(&self, generation_id: &str, write_id: &str, body: &str) {
-        (self.mark_delivered)(generation_id, write_id, body);
+    pub fn mark_delivered(&self, generation_id: &str, pending: &PendingHandoffDelta) {
+        (self.mark_delivered)(generation_id, pending);
     }
 }
 

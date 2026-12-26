@@ -94,7 +94,7 @@ fn strip_thread_filter_header(text: &str) -> Option<&str> {
     if !text.starts_with(HEADER_PREFIX) {
         return None;
     }
-    let (first, rest) = text.split_once('\n')?;
+    let (first, rest) = text.split_once('\n').unwrap_or((text, ""));
     first.ends_with(']').then_some(rest)
 }
 
@@ -102,8 +102,18 @@ fn strip_sibling_handoff_delta(text: &str) -> Option<&str> {
     if !text.starts_with(SIBLING_HANDOFF_DELTA_PREFIX) {
         return None;
     }
-    let footer_idx = text.find(SIBLING_HANDOFF_DELTA_FOOTER)?;
-    let after_footer = &text[footer_idx + SIBLING_HANDOFF_DELTA_FOOTER.len()..];
+    let first_footer = text.find(SIBLING_HANDOFF_DELTA_FOOTER)?;
+    let footer_search = if let Some(begin) = text.find("\n--- diff begins ---\n")
+        && begin < first_footer
+    {
+        let end = "\n--- diff ends ---\n";
+        let diff = &text[begin..];
+        &diff[diff.find(end)? + end.len()..]
+    } else {
+        text
+    };
+    let footer_idx = footer_search.find(SIBLING_HANDOFF_DELTA_FOOTER)?;
+    let after_footer = &footer_search[footer_idx + SIBLING_HANDOFF_DELTA_FOOTER.len()..];
     if let Some(rest) = after_footer.strip_prefix("\n\n") {
         Some(rest)
     } else if let Some(rest) = after_footer.strip_prefix('\n') {
