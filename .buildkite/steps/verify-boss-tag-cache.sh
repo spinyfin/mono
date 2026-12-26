@@ -56,10 +56,10 @@ echo "--- :arrow_up: [verify-boss-tag-cache] uploading cache evidence"
 cp bazel-out/stable-status.txt "${evidence_dir}/bazel-stable-status.txt"
 cp bazel-out/volatile-status.txt "${evidence_dir}/bazel-volatile-status.txt"
 # The two files every test action takes from the machine that submits it: the
-# audited runtime's tool paths and its host fingerprint (OS build and a digest
-# of each tool; tools/test-sandbox/README.md, "The fingerprint"). Two agents
-# can share a test result only when these match, so a test that the second
-# agent runs again is explained by comparing them.
+# audited runtime's tool paths and its host fingerprint (a digest of each tool,
+# plus the OS build on macOS; tools/test-sandbox/README.md, "The fingerprint").
+# Two agents can share a test result only when these match, so a test that the
+# second agent runs again is explained by comparing them.
 external="$(cd -P bazel-out/../../.. && pwd)/external"
 for runtime in test_runtime_tools timeout_capture_tools; do
   for file in fingerprint manifest; do
