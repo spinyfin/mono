@@ -35,16 +35,9 @@ pub(super) fn loopback_bedrock_endpoint(value: Option<&str>) -> Option<String> {
     }
 }
 
-pub(super) fn default_endpoint_override() -> Option<String> {
-    if let Some(inputs) = crate::test_support::bedrock::inputs() {
-        return inputs.endpoint;
-    }
-    std::env::var(BOSS_BEDROCK_ENDPOINT_ENV).ok()
-}
-
 #[cfg(test)]
 pub fn render(home: &Path) -> Value {
-    render_with_endpoint(home, default_endpoint_override().as_deref())
+    render_with_endpoint(home, BEDROCK_PROFILE.default_endpoint_override().as_deref())
 }
 
 #[cfg(test)]

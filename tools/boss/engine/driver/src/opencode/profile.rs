@@ -37,6 +37,8 @@ pub struct OpencodeProviderProfile {
     pub shared_plugin_bytes: &'static [u8],
     pub credential_filename: &'static str,
     pub credential_env_var: &'static str,
+    /// Env var whose value is a loopback ConverseStream override. Production
+    /// leaves this unset. Read by [`Self::default_endpoint_override`].
     pub endpoint_env_var: &'static str,
     pub default_api_base_url: Option<&'static str>,
     pub aws_region: Option<&'static str>,
@@ -48,8 +50,19 @@ pub struct OpencodeProviderProfile {
     pub provider_limit_extractor: fn(&str, i64) -> Option<ProviderLimitSignal>,
     pub read_credential: fn() -> Option<String>,
     pub read_credential_from: fn(&Path) -> Option<String>,
-    pub default_endpoint_override: fn() -> Option<String>,
     pub descriptor: &'static DriverDescriptor,
+}
+
+impl OpencodeProviderProfile {
+    /// Isolated-engine / mock ConverseStream override. Test-support Bedrock
+    /// inputs take precedence when present; otherwise this reads
+    /// [`Self::endpoint_env_var`].
+    pub fn default_endpoint_override(&self) -> Option<String> {
+        if let Some(inputs) = crate::test_support::bedrock::inputs() {
+            return inputs.endpoint;
+        }
+        std::env::var(self.endpoint_env_var).ok()
+    }
 }
 
 static BEDROCK_DESCRIPTOR: DriverDescriptor = DriverDescriptor {
@@ -110,6 +123,5 @@ pub static BEDROCK_PROFILE: OpencodeProviderProfile = OpencodeProviderProfile {
     provider_limit_extractor: super::extract_bedrock_provider_limit,
     read_credential: crate::read_bedrock_bearer_token,
     read_credential_from: crate::read_bedrock_bearer_token_from,
-    default_endpoint_override: config::default_endpoint_override,
     descriptor: &BEDROCK_DESCRIPTOR,
 };
