@@ -20,6 +20,44 @@ pub fn sweep_enabled() -> bool {
     SWEEP_ENABLED.load(Ordering::Relaxed)
 }
 
+/// Runtime switch for per-URL error backoff, terminal demotion, idle dequeue
+/// throttling, CI-only Hot-to-Cold demotion, and stranded-blocked terminal
+/// retirement. Mirrored from `merge_poller_error_backoff`. Read on every
+/// consumer check so flipping the flag restores the previous behaviour
+/// without a restart.
+static ERROR_BACKOFF_ENABLED: AtomicBool = AtomicBool::new(true);
+
+#[cfg(test)]
+thread_local! {
+    /// Per-test override so flag-off unit tests do not race with parallel
+    /// tests that need the default-on AtomicBool.
+    static ERROR_BACKOFF_OVERRIDE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Turn the merge poller's error-backoff and related throttles on or off.
+pub fn set_error_backoff_enabled(enabled: bool) {
+    #[cfg(test)]
+    {
+        ERROR_BACKOFF_OVERRIDE.with(|cell| cell.set(Some(enabled)));
+    }
+    #[cfg(not(test))]
+    {
+        let was = ERROR_BACKOFF_ENABLED.swap(enabled, Ordering::Relaxed);
+        if was != enabled {
+            tracing::info!(enabled, "merge poller: error backoff and related throttles toggled");
+        }
+    }
+}
+
+/// Whether per-URL error backoff and the related throttles are on.
+pub fn error_backoff_enabled() -> bool {
+    #[cfg(test)]
+    if let Some(overridden) = ERROR_BACKOFF_OVERRIDE.with(|cell| cell.get()) {
+        return overridden;
+    }
+    ERROR_BACKOFF_ENABLED.load(Ordering::Relaxed)
+}
+
 /// Which GitHub-polling arms of [`spawn_loop`] run. With the sweep off, the
 /// periodic full sweep, the adaptive per-PR timer and the shared CI
 /// observation timer stand down; keyed reconcile requests (which carry
