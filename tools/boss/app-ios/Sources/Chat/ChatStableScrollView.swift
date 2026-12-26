@@ -11,6 +11,20 @@ final class ChatImageViewport {
     var rect: CGRect = .zero
 }
 
+/// Carries the measured timeline height straight to the scroll controller so
+/// layout never waits on a SwiftUI state round trip.
+@MainActor
+final class ChatContentMetrics {
+    private(set) var height: CGFloat = 0
+    var onChange: ((CGFloat) -> Void)?
+
+    func update(height newHeight: CGFloat) {
+        guard newHeight > 0, abs(newHeight - height) > 0.5 else { return }
+        height = newHeight
+        onChange?(newHeight)
+    }
+}
+
 enum ChatTimelineCoordinate {
     static let name = "chat-timeline"
 }
@@ -54,21 +68,30 @@ struct ChatScrollPositionPolicy {
         return previousFirst != rowIDs.first && rowIDs.contains(previousFirst)
     }
 
+    /// Reader positions within this many points of the end count as the end.
+    static let atEndTolerance = 40.0
+
     private static func isAtEnd(
         offset: Double, contentHeight: Double, viewportHeight: Double
     ) -> Bool {
-        offset + viewportHeight >= contentHeight - 0.5
+        offset + viewportHeight >= contentHeight - atEndTolerance
+    }
+
+    /// The height delta of a pending history prepend. The prepend stays pending
+    /// until a layout pass actually sees a new content height.
+    mutating func takePrependDelta(oldHeight: Double, newHeight: Double) -> Double {
+        guard historyWasPrepended, newHeight != oldHeight else { return 0 }
+        historyWasPrepended = false
+        return newHeight - oldHeight
     }
 
     mutating func offsetAfterLayout(
         offset: Double, oldHeight: Double, newHeight: Double, viewportHeight: Double
     ) -> Double {
         let maximum = max(0, newHeight - viewportHeight)
-        let prepended = historyWasPrepended
-        historyWasPrepended = false
+        let delta = takePrependDelta(oldHeight: oldHeight, newHeight: newHeight)
         if followsTail { return maximum }
-        let preserved = offset + (prepended ? newHeight - oldHeight : 0)
-        return min(maximum, max(0, preserved))
+        return min(maximum, max(0, offset + delta))
     }
 }
 
@@ -84,17 +107,17 @@ struct ChatStableScrollView<Content: View>: UIViewControllerRepresentable {
     let loadOlder: (() -> Void)?
     @Binding var followsTail: Bool
     let newestRequest: Int
-    @Binding var contentHeight: CGFloat
+    let metrics: ChatContentMetrics
     let imageViewport: ChatImageViewport
     @ViewBuilder var content: () -> Content
 
     func makeUIViewController(context: Context) -> ChatScrollController<Content> {
-        let controller = ChatScrollController(content: content(), imageViewport: imageViewport)
+        let controller = ChatScrollController(
+            content: content(), imageViewport: imageViewport, metrics: metrics)
         controller.onFollowChanged = { followsTail = $0 }
         controller.update(
             content: content(), rowIDs: rowIDs, pendingCount: pendingCount,
-            loadOlder: loadOlder, newestRequest: newestRequest,
-            contentHeight: contentHeight)
+            loadOlder: loadOlder, newestRequest: newestRequest)
         return controller
     }
 
@@ -102,8 +125,7 @@ struct ChatStableScrollView<Content: View>: UIViewControllerRepresentable {
         controller.onFollowChanged = { followsTail = $0 }
         controller.update(
             content: content(), rowIDs: rowIDs, pendingCount: pendingCount,
-            loadOlder: loadOlder, newestRequest: newestRequest,
-            contentHeight: contentHeight)
+            loadOlder: loadOlder, newestRequest: newestRequest)
     }
 }
 
@@ -111,10 +133,15 @@ final class ChatScrollController<Content: View>: UIViewController, UIScrollViewD
     private let scroll = UIScrollView()
     private let host: UIHostingController<Content>
     private let imageViewport: ChatImageViewport
+    private let metrics: ChatContentMetrics
     private var policy = ChatScrollPositionPolicy() {
         didSet {
             if oldValue.followsTail != policy.followsTail {
-                onFollowChanged?(policy.followsTail)
+                // Never write SwiftUI state while a view update may be running.
+                DispatchQueue.main.async { [weak self] in
+                    guard let self else { return }
+                    self.onFollowChanged?(self.policy.followsTail)
+                }
             }
         }
     }
@@ -132,10 +159,16 @@ final class ChatScrollController<Content: View>: UIViewController, UIScrollViewD
 
     var onFollowChanged: ((Bool) -> Void)?
 
-    init(content: Content, imageViewport: ChatImageViewport) {
+    init(content: Content, imageViewport: ChatImageViewport, metrics: ChatContentMetrics) {
         host = UIHostingController(rootView: content)
         self.imageViewport = imageViewport
+        self.metrics = metrics
+        measuredContentHeight = metrics.height
         super.init(nibName: nil, bundle: nil)
+        metrics.onChange = { [weak self] height in
+            self?.measuredContentHeight = height
+            self?.view.setNeedsLayout()
+        }
     }
 
     @available(*, unavailable)
@@ -157,7 +190,7 @@ final class ChatScrollController<Content: View>: UIViewController, UIScrollViewD
 
     func update(
         content: Content, rowIDs: [String], pendingCount: Int,
-        loadOlder: (() -> Void)?, newestRequest: Int, contentHeight: CGFloat
+        loadOlder: (() -> Void)?, newestRequest: Int
     ) {
         self.loadOlder = loadOlder
         policy.contentChanged(
@@ -166,7 +199,6 @@ final class ChatScrollController<Content: View>: UIViewController, UIScrollViewD
         let structuralChange = rowIDs != self.rowIDs || pendingCount != self.pendingCount
         self.rowIDs = rowIDs
         self.pendingCount = pendingCount
-        if contentHeight > 0 { measuredContentHeight = contentHeight }
         if structuralChange || newestRequest != self.newestRequest {
             contentFlushTask?.cancel()
             contentFlushTask = nil
@@ -220,12 +252,20 @@ final class ChatScrollController<Content: View>: UIViewController, UIScrollViewD
         }
         host.view.frame = CGRect(x: 0, y: 0, width: width, height: newHeight)
         scroll.contentSize = CGSize(width: width, height: newHeight)
+        let hadPendingPrepend = policy.historyWasPrepended
         let target = policy.offsetAfterLayout(
             offset: offset, oldHeight: oldHeight, newHeight: newHeight,
             viewportHeight: scroll.bounds.height)
+        let prependApplied = hadPendingPrepend && !policy.historyWasPrepended
         let userIsScrolling = scroll.isTracking || scroll.isDragging || scroll.isDecelerating
-        if !userIsScrolling, abs(scroll.contentOffset.y - target) > 0.5 {
+        if !userIsScrolling {
+            if abs(scroll.contentOffset.y - target) > 0.5 {
+                scroll.setContentOffset(CGPoint(x: 0, y: target), animated: false)
+            }
+        } else if prependApplied, !policy.followsTail {
+            // Keep the reader's place even mid-drag: shift by the prepended height only.
             scroll.setContentOffset(CGPoint(x: 0, y: target), animated: false)
+            if let start = dragStartOffset { dragStartOffset = start + (target - offset) }
         }
         updateImageViewport()
     }
@@ -242,9 +282,11 @@ final class ChatScrollController<Content: View>: UIViewController, UIScrollViewD
     private func resumeFollowingAndScroll() {
         policy.resumeFollowing()
         view.setNeedsLayout()
-        guard !scroll.isTracking, !scroll.isDragging, !scroll.isDecelerating else { return }
         let target = max(0, scroll.contentSize.height - scroll.bounds.height)
         applyingLayout = true
+        // Stop any fling and forget the drag so the jump is not read as a drag up.
+        scroll.setContentOffset(scroll.contentOffset, animated: false)
+        dragStartOffset = nil
         scroll.setContentOffset(CGPoint(x: 0, y: target), animated: false)
         applyingLayout = false
     }
