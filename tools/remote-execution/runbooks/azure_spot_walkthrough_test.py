@@ -776,11 +776,11 @@ print("horza-1")
         os_rel = self.tmp / "os-release"
         os_rel.write_text('ID=ubuntu\nVERSION_ID="26.04"\n', encoding="utf-8")
         meminfo = self.tmp / "meminfo"
-        meminfo.write_text(f"MemTotal:       {64 * 1024 * 1024} kB\n", encoding="utf-8")
+        meminfo.write_text(f"MemTotal:       {126 * 1024 * 1024} kB\n", encoding="utf-8")
         adapted = (
             "import platform as _p, os as _o\n"
             "_p.machine = lambda: 'x86_64'\n"
-            "_o.cpu_count = lambda: 16\n"
+            "_o.cpu_count = lambda: 32\n"
             + snippet.replace("'/etc/os-release'", repr(str(os_rel))).replace("'/proc/meminfo'", repr(str(meminfo)))
         )
         script = self.tmp / "vm_preflight.py"
@@ -797,22 +797,24 @@ print("horza-1")
                 check=False,
             )
 
-        ok = run_imds({"vmSize": "Standard_D16ads_v5", "priority": "Spot", "evictionPolicy": "Deallocate"})
+        ok = run_imds({"vmSize": "Standard_F32ads_v7", "priority": "Spot", "evictionPolicy": "Deallocate"})
         self.assertEqual(ok.returncode, 0, ok.stderr)
         self.assertIn("AZURE_SPOT_VM_OK", ok.stdout)
 
         # Eviction policy Delete would wipe persistent OS disk config; must fail closed.
-        bad_evict = run_imds({"vmSize": "Standard_D16ads_v5", "priority": "Spot", "evictionPolicy": "Delete"})
+        bad_evict = run_imds({"vmSize": "Standard_F32ads_v7", "priority": "Spot", "evictionPolicy": "Delete"})
         self.assertNotEqual(bad_evict.returncode, 0)
         self.assertIn("evictionPolicy=Deallocate", bad_evict.stderr)
 
-        # SKU without local disposable SSD (D16as_v5 vs D16ads_v5) must fail closed.
-        bad_sku = run_imds({"vmSize": "Standard_D16as_v5", "priority": "Spot", "evictionPolicy": "Deallocate"})
-        self.assertNotEqual(bad_sku.returncode, 0)
-        self.assertIn("Standard_D16ads_v5", bad_sku.stderr)
+        # The previous size, and one without local disposable SSD, must fail closed.
+        for wrong_size in ("Standard_D16ads_v5", "Standard_F32as_v7"):
+            with self.subTest(size=wrong_size):
+                bad_sku = run_imds({"vmSize": wrong_size, "priority": "Spot", "evictionPolicy": "Deallocate"})
+                self.assertNotEqual(bad_sku.returncode, 0)
+                self.assertIn("Standard_F32ads_v7", bad_sku.stderr)
 
         # Non-Spot VM fails closed on the Spot path.
-        bad_pri = run_imds({"vmSize": "Standard_D16ads_v5", "priority": "Regular", "evictionPolicy": "Deallocate"})
+        bad_pri = run_imds({"vmSize": "Standard_F32ads_v7", "priority": "Regular", "evictionPolicy": "Deallocate"})
         self.assertNotEqual(bad_pri.returncode, 0)
         self.assertIn("priority=Spot", bad_pri.stderr)
 
@@ -892,9 +894,9 @@ print("horza-1")
         # 1. Fresh post-provisioning disk with stock Azure "Temporary Storage" partition -> format_and_mount.
         fresh_inv = {
             "blockdevices": os_nvme0 + [
-                {"name": "nvme1n1", "path": "/dev/nvme1n1", "pkname": None, "size": 600 * GIB,
+                {"name": "nvme1n1", "path": "/dev/nvme1n1", "pkname": None, "size": 880 * GIB,
                  "type": "disk", "fstype": None, "label": None, "mountpoints": [], "model": "Microsoft NVMe Direct Disk"},
-                {"name": "nvme1n1p1", "path": "/dev/nvme1n1p1", "pkname": "nvme1n1", "size": 600 * GIB,
+                {"name": "nvme1n1p1", "path": "/dev/nvme1n1p1", "pkname": "nvme1n1", "size": 880 * GIB,
                  "type": "part", "fstype": "ntfs", "label": "Temporary Storage", "mountpoints": [], "model": None},
             ],
             "swaps": [],
@@ -917,7 +919,7 @@ print("horza-1")
             return value
         def output(argv, **kwargs):
             return "/dev/nvme1n1\n" if argv[0] == "findmnt" else "Filesystem features: large_dir\n"
-        with mock.patch.object(mod.subprocess, "run") as commands, mock.patch.object(mod.subprocess, "check_output", side_effect=output), mock.patch.object(mod.os, "stat", side_effect=mounted_stat), mock.patch.object(mod.os, "statvfs", return_value=types.SimpleNamespace(f_blocks=600 * GIB, f_frsize=1)), mock.patch.object(mod.pwd, "getpwnam", return_value=types.SimpleNamespace(pw_uid=123, pw_gid=456)), mock.patch.object(mod.os, "chown") as ownership:
+        with mock.patch.object(mod.subprocess, "run") as commands, mock.patch.object(mod.subprocess, "check_output", side_effect=output), mock.patch.object(mod.os, "stat", side_effect=mounted_stat), mock.patch.object(mod.os, "statvfs", return_value=types.SimpleNamespace(f_blocks=880 * GIB, f_frsize=1)), mock.patch.object(mod.pwd, "getpwnam", return_value=types.SimpleNamespace(pw_uid=123, pw_gid=456)), mock.patch.object(mod.os, "chown") as ownership:
             mod.apply_plan(plan, apply_cfg)
         called = [call.args[0] for call in commands.call_args_list]
         self.assertLess(called.index(["wipefs", "-a", "/dev/nvme1n1p1"]), called.index(["wipefs", "-a", "/dev/nvme1n1"]))
@@ -928,10 +930,10 @@ print("horza-1")
             self.assertTrue(directory.is_dir())
             self.assertIn(mock.call(directory, 123, 456), ownership.call_args_list)
 
-        # 2. Post-eviction reallocated completely blank 600 GiB NVMe + swapped nvme0/nvme1 order!
+        # 2. Post-eviction reallocated completely blank 880 GiB NVMe + swapped nvme0/nvme1 order!
         swapped_inv = {
             "blockdevices": [
-                {"name": "nvme0n1", "path": "/dev/nvme0n1", "pkname": None, "size": 600 * GIB,
+                {"name": "nvme0n1", "path": "/dev/nvme0n1", "pkname": None, "size": 880 * GIB,
                  "type": "disk", "fstype": None, "label": None, "mountpoints": [], "model": "Microsoft NVMe Direct Disk v2"},
                 {"name": "nvme1n1", "path": "/dev/nvme1n1", "pkname": None, "size": 128 * GIB,
                  "type": "disk", "fstype": None, "label": None, "mountpoints": [], "model": "Microsoft NVMe Managed Disk"},
@@ -947,7 +949,7 @@ print("horza-1")
         # 3. Warm in-place reboot: existing ext4 nl_ephemeral unmounted -> fsck_and_mount (warm CAS kept).
         warm_inv = {
             "blockdevices": os_nvme0 + [
-                {"name": "nvme1n1", "path": "/dev/nvme1n1", "pkname": None, "size": 600 * GIB,
+                {"name": "nvme1n1", "path": "/dev/nvme1n1", "pkname": None, "size": 880 * GIB,
                  "type": "disk", "fstype": "ext4", "label": "nl_ephemeral", "mountpoints": [],
                  "model": "Microsoft NVMe Direct Disk"},
             ],
@@ -964,7 +966,7 @@ print("horza-1")
         # 5. Azure resource symlink target fallback (/dev/sdb) works when SCSI resource disk is presented.
         scsi_inv = {
             "blockdevices": os_nvme0 + [
-                {"name": "sdb", "path": "/dev/sdb", "pkname": None, "size": 600 * GIB,
+                {"name": "sdb", "path": "/dev/sdb", "pkname": None, "size": 880 * GIB,
                  "type": "disk", "fstype": None, "label": None, "mountpoints": [], "model": "Virtual Disk"},
             ],
             "swaps": [],
@@ -972,22 +974,9 @@ print("horza-1")
         }
         self.assertEqual(mod.plan_ephemeral(scsi_inv, cfg)["device"], "/dev/sdb")
 
-        # 6. Failure cases: missing disk, ambiguous disks, undersized disk, /mnt conflict, unknown label/fstype, swap holder.
+        # 6. Failure cases: missing disk, undersized disk, /mnt conflict, unknown label/fstype, swap holder.
         with self.assertRaisesRegex(RuntimeError, "No Azure ephemeral local SSD candidate"):
             mod.plan_ephemeral({"blockdevices": os_nvme0, "swaps": [], "resource_targets": []}, cfg)
-
-        ambiguous_inv = {
-            "blockdevices": os_nvme0 + [
-                {"name": "nvme1n1", "path": "/dev/nvme1n1", "pkname": None, "size": 600 * GIB,
-                 "type": "disk", "fstype": None, "label": None, "mountpoints": [], "model": "Microsoft NVMe Direct Disk"},
-                {"name": "nvme2n1", "path": "/dev/nvme2n1", "pkname": None, "size": 600 * GIB,
-                 "type": "disk", "fstype": None, "label": None, "mountpoints": [], "model": "Microsoft NVMe Direct Disk"},
-            ],
-            "swaps": [],
-            "resource_targets": [],
-        }
-        with self.assertRaisesRegex(RuntimeError, "Ambiguous ephemeral SSD candidates"):
-            mod.plan_ephemeral(ambiguous_inv, cfg)
 
         small_inv = json.loads(json.dumps(swapped_inv))
         small_inv["blockdevices"][0]["size"] = 150 * GIB
@@ -1009,6 +998,61 @@ print("horza-1")
         swap_protected["swaps"] = ["/dev/nvme0n1"]
         with self.assertRaisesRegex(RuntimeError, "No Azure ephemeral local SSD candidate"):
             mod.plan_ephemeral(swap_protected, cfg)
+
+    def test_one_of_four_local_disks_is_selected_beside_an_nvme_os_disk(self) -> None:
+        step = self._step_by_marker("def plan_ephemeral(")
+        mod = _load_module_from_source("ephemeral_init_multi", extract_python_heredocs(step)[0], self.tmp)
+        cfg = {"mountpoint": "/mnt/ephemeral", "min_bytes": 550 * GIB, "fs_label": "nl_ephemeral"}
+        local_model = "Microsoft NVMe Direct Disk v2"
+
+        def disk(name, model=local_model, **fields):
+            return {"name": name, "path": f"/dev/{name}", "pkname": None, "size": 880 * GIB, "type": "disk",
+                    "fstype": None, "label": None, "mountpoints": [], "model": model, **fields}
+
+        def os_disk(name, model="Microsoft NVMe Managed Disk"):
+            root = disk(f"{name}p1", None, pkname=name, type="part", fstype="ext4", mountpoints=["/"])
+            return [disk(name, model), root]
+
+        def plan(*nodes):
+            return mod.plan_ephemeral({"blockdevices": list(nodes), "swaps": [], "resource_targets": []}, cfg)
+
+        # The OS disk may take any name and be listed in any order. Even one that
+        # reports the local disk model is protected by its mounted file system.
+        names = [f"nvme{i}n1" for i in range(5)]
+        for os_name in names:
+            locals_ = [name for name in names if name != os_name]
+            for os_model in ("Microsoft NVMe Managed Disk", local_model):
+                nodes = os_disk(os_name, os_model) + [disk(name) for name in locals_]
+                for ordered in (nodes, nodes[::-1]):
+                    chosen = plan(*ordered)
+                    self.assertEqual(chosen["action"], "format_and_mount")
+                    self.assertIn(chosen["device"], [f"/dev/{name}" for name in locals_])
+
+        root = os_disk("nvme0n1", local_model)
+        with self.assertRaisesRegex(RuntimeError, "No Azure ephemeral local SSD candidate"):
+            plan(*root)
+
+        # A disk holding a mounted file system, or someone else's data, is never taken.
+        busy = disk("nvme1n1", fstype="ext4", mountpoints=["/data"])
+        foreign = disk("nvme1n1", fstype="xfs", label="persistent_data")
+        for unusable, reason in ((busy, "mounted at '/data'"), (foreign, "unexpected filesystem")):
+            self.assertEqual(plan(*root, unusable, disk("nvme2n1"))["device"], "/dev/nvme2n1")
+            with self.assertRaisesRegex(RuntimeError, reason):
+                plan(*root, unusable)
+        stray = disk("nvme1n1", fstype="ext4", mountpoints=["/mnt/ephemeral"])
+        with self.assertRaisesRegex(RuntimeError, "holds a mounted file system"):
+            plan(*root, stray)
+        with self.assertRaisesRegex(RuntimeError, "already mounted from another device"):
+            plan(*root, stray, disk("nvme2n1"))
+
+        # A warm reboot keeps our disk wherever it moved; after a deallocation every
+        # local disk is blank again and one of them is set up afresh.
+        blanks = [disk(f"nvme{i}n1") for i in range(1, 4)]
+        ours = disk("nvme4n1", fstype="ext4", label="nl_ephemeral")
+        warm = plan(*root, *blanks, ours)
+        self.assertEqual((warm["action"], warm["device"]), ("fsck_and_mount", "/dev/nvme4n1"))
+        cold = plan(*root, *blanks, disk("nvme4n1"))
+        self.assertEqual((cold["action"], cold["device"]), ("format_and_mount", "/dev/nvme1n1"))
 
     def test_worker_identity_render_ephemeral_guard_and_test_only_routing_gate(self) -> None:
         render_step = self._step_by_marker("SPOT_WORKER_CONFIG_OK")
@@ -1070,6 +1114,7 @@ print("horza-1")
             )
 
         vm1_slots = next(h for h in inventory["ephemeral_hosts"] if h["name"] == vm1)["slots"]
+        self.assertEqual(vm1_slots, 32)  # One test slot per physical core of the F32ads_v7.
         r1 = run_render(vm1, home1, mid1, ssh1, "100.90.0.11")
         self.assertEqual(r1.returncode, 0, r1.stderr)
         self.assertIn(f"SPOT_WORKER_CONFIG_OK {vm1} rbe.dubh.org {vm1_slots} 257698037760", r1.stdout)
@@ -1409,19 +1454,41 @@ print("horza-1")
         home = self.tmp / "memory-home"
         dest = home / ".config/systemd/user/nativelink-worker.service.d/memory.conf"
         dest.parent.mkdir(parents=True)
-        for slots in (8, 16):
+        for slots in (8, 32):
             with self.subTest(slots=slots), mock.patch.dict(os.environ, {"SLOTS": str(slots)}):
                 with mock.patch.object(Path, "home", return_value=home), mock.patch.object(
-                    Path, "read_text", return_value=f"MemTotal: {64 * 1024 * 1024} kB\n"
+                    Path, "read_text", return_value=f"MemTotal: {126 * 1024 * 1024} kB\n"
                 ):
                     exec(compile(source, "J23-memory", "exec"), {})
-                self.assertEqual(dest.read_text(), "[Service]\nMemoryHigh=32G\nMemoryMax=36G\nOOMScoreAdjust=300\n")
+                self.assertEqual(dest.read_text(), "[Service]\nMemoryHigh=112G\nMemoryMax=120G\nOOMScoreAdjust=300\n")
         dest.unlink()
         with mock.patch.object(Path, "home", return_value=home), mock.patch.object(
-            Path, "read_text", return_value=f"MemTotal: {32 * 1024 * 1024} kB\n"
-        ), self.assertRaisesRegex(AssertionError, "MemoryMax=36G exceeds RAM budget"):
+            Path, "read_text", return_value=f"MemTotal: {64 * 1024 * 1024} kB\n"
+        ), self.assertRaisesRegex(AssertionError, "MemoryMax=120G exceeds RAM budget"):
             exec(compile(source, "J23-memory", "exec"), {})
         self.assertFalse(dest.exists())
+
+    def test_session_slot_override_changes_only_the_cpu_count(self) -> None:
+        step = self._step_by_marker("check-ephemeral-ready: REFUSED")
+        source = extract_python_heredocs(step)[2]
+        home = self.tmp / "override-home"
+        worker = home / "nativelink/worker.json5"
+        worker.parent.mkdir(parents=True)
+        rendered = 'max_inflight_tasks: 32,\ncpu_count: { values: ["32"] },\n'
+        worker.write_text(rendered, encoding="utf-8")
+
+        def lower(slots: str) -> None:
+            with mock.patch.object(Path, "home", return_value=home), mock.patch.object(sys, "argv", ["-", slots]):
+                exec(compile(source, "J23-slots", "exec"), {})
+
+        lower("24")
+        self.assertEqual(worker.read_text(encoding="utf-8"), rendered.replace('["32"]', '["24"]'))
+        for bad in ("0", "33"):
+            with self.subTest(slots=bad), self.assertRaisesRegex(AssertionError, "slots must be 1-32"):
+                lower(bad)
+        worker.write_text("max_inflight_tasks: 32,\n", encoding="utf-8")
+        with self.assertRaisesRegex(AssertionError, "expected one cpu_count value"):
+            lower("24")
 
     def test_spot_render_refuses_wrong_tier_labels_without_writing_a_config(self) -> None:
         render_script = self.tmp / "render_spot.py"

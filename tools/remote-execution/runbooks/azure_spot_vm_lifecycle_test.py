@@ -203,7 +203,7 @@ class AzureVmLifecycleTest(unittest.TestCase):
             ({"account": {"name": "Other", "id": "x", "state": "Enabled"}}, "expected the enabled subscription"),
             ({"account": {"name": "Boss", "id": "x", "state": "Disabled"}}, "expected the enabled subscription"),
             ({"limit": 3}, "limit is 3"),
-            ({"used": 20}, "only 12 Spot vCPUs free"),
+            ({"used": 16}, "only 16 Spot vCPUs free, one VM needs 32"),
             ({"restrictions": [{"type": "Location"}]}, "not available"),
             ({"architecture": "Arm64"}, "not x86_64"),
             ({"groups": {"ci-spot-horza": {}}}, "already exists"),
@@ -273,7 +273,8 @@ class AzureVmLifecycleTest(unittest.TestCase):
 
         (vm,) = [call for call in creates if call[:2] == ["vm", "create"]]
         for option, value in (("--priority", "Spot"), ("--eviction-policy", "Deallocate"), ("--computer-name", "horza"),
-                              ("--size", "Standard_D16ads_v5"), ("--admin-username", "bduff")):
+                              ("--size", "Standard_F32ads_v7"), ("--admin-username", "bduff"),
+                              ("--disk-controller-type", "NVMe")):
             self.assertEqual(vm[vm.index(option) + 1], value)
         self.assertNotIn("--assign-identity", vm)
         self.assertNotIn("--custom-data", vm)
@@ -317,9 +318,10 @@ class AzureVmLifecycleTest(unittest.TestCase):
             ref = lambda name: {"id": f"/x/{name}"}
             return {
                 "vm show": {
-                    "location": "eastus", "hardwareProfile": {"vmSize": "Standard_D16ads_v5"},
+                    "location": "eastus", "hardwareProfile": {"vmSize": "Standard_F32ads_v7"},
                     "priority": "Spot", "evictionPolicy": "Deallocate", "identity": None,
-                    "storageProfile": {"imageReference": {"publisher": "Canonical", "offer": "ubuntu-26_04-lts", "sku": "server"}},
+                    "storageProfile": {"diskControllerType": "NVMe",
+                                       "imageReference": {"publisher": "Canonical", "offer": "ubuntu-26_04-lts", "sku": "server"}},
                     "osProfile": {"computerName": "horza", "adminUsername": "bduff", "linuxConfiguration": {
                         "disablePasswordAuthentication": True, "ssh": {"publicKeys": [{"keyData": "ssh-ed25519 AAAAFIXTURE laptop"}]}}},
                     "networkProfile": {"networkInterfaces": [ref("horza-nic")]},
@@ -345,7 +347,8 @@ class AzureVmLifecycleTest(unittest.TestCase):
 
         open_ssh = {"name": "ssh", "direction": "Inbound", "access": "Allow", "sourceAddressPrefix": "*"}
         for command, path, value in (
-            ("vm show", ("hardwareProfile", "vmSize"), "Standard_D8ads_v5"),
+            ("vm show", ("hardwareProfile", "vmSize"), "Standard_D16ads_v5"),
+            ("vm show", ("storageProfile", "diskControllerType"), "SCSI"),
             ("vm show", ("priority",), None),
             ("vm show", ("evictionPolicy",), "Delete"),
             ("vm show", ("storageProfile", "imageReference", "offer"), "ubuntu-24_04-lts"),
