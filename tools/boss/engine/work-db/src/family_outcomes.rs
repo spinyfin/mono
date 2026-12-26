@@ -213,6 +213,22 @@ pub(crate) fn ledger_observe_ci(
 ) -> Result<()> {
     debug_assert_outcome_ledger(table);
     let Some(head) = head else { return Ok(()) };
+    ledger_pin_first_head(conn, table, item, head)?;
+    let root = chain_helpers::chain_root(conn, item)?;
+    conn.execute(
+        &format!(
+            "UPDATE {table} SET first_ci = ?3
+             WHERE work_item_id = ?1 AND first_ci IS NULL AND first_head = ?2 AND ?3 IN ('success', 'fail')"
+        ),
+        params![root, head, state],
+    )?;
+    Ok(())
+}
+
+/// Pin `head` as the family's first published head when none is pinned yet and
+/// it is not the head that existed at the first launch. Idempotent.
+pub(crate) fn ledger_pin_first_head(conn: &Connection, table: &'static str, item: &str, head: &str) -> Result<()> {
+    debug_assert_outcome_ledger(table);
     let root = chain_helpers::chain_root(conn, item)?;
     conn.execute(
         &format!(
@@ -221,13 +237,6 @@ pub(crate) fn ledger_observe_ci(
              WHERE work_item_id = ?1 AND first_ci IS NULL"
         ),
         params![root, head],
-    )?;
-    conn.execute(
-        &format!(
-            "UPDATE {table} SET first_ci = ?3
-             WHERE work_item_id = ?1 AND first_ci IS NULL AND first_head = ?2 AND ?3 IN ('success', 'fail')"
-        ),
-        params![root, head, state],
     )?;
     Ok(())
 }
@@ -326,6 +335,15 @@ struct LedgerFamily {
 
 #[work_db_boundary::instrument]
 impl WorkDb {
+    /// Record a terminal required-CI result (`success` or `fail`) a worker
+    /// observed for `head` through `boss pr checks`. Feeds the same ledger as the
+    /// merge poller, so the family's first CI does not depend on which path sees
+    /// the first head's result first. Only the family's first head counts.
+    pub fn record_family_ci_observation(&self, work_item_id: &str, head: &str, state: &str) -> Result<()> {
+        let conn = self.connect()?;
+        observe_ci(&conn, work_item_id, Some(head), state)
+    }
+
     /// Creation time of the first run ever launched with a treatment or control
     /// arm for `experiment`. `None` when no such launch was recorded. An arm
     /// later rewritten to `stopped` still counts: only those two become it.

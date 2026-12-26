@@ -293,6 +293,59 @@ fn first_ci_is_the_first_terminal_result_on_the_first_head_after_the_first_launc
     assert_eq!(first_head(&db, &root.id).as_deref(), Some("first"));
 }
 
+/// Drive one family through: worker publishes a head that fails CI, then (while
+/// still live) pushes a passing head. `observer` is how first CI reaches the
+/// ledger for the failing head: the worker's own `pr checks --wait`, or the
+/// merge poller, which in the treatment arm sees the delivered head.
+fn first_ci_after_fix_pushed_while_worker_live(poller_sees_failing_head: bool) -> (Option<String>, Option<String>) {
+    let (_dir, db) = open_db();
+    let product = create_product(&db);
+    let root = create_test_chore(&db, &product, "root");
+    sql(&db, "UPDATE tasks SET pr_head_sha='before' WHERE id=?1", [&root.id]);
+    let execution = create_ready_chore_execution(&db, &root.id);
+    launch(&db, &execution, "claude", None);
+
+    db.record_pr_head_published(&root.id, "bad").unwrap();
+    if poller_sees_failing_head {
+        let conn = db.connect().unwrap();
+        observe_ci(&conn, &root.id, Some("bad"), "fail").unwrap();
+    } else {
+        db.record_family_ci_observation(&root.id, "bad", "fail").unwrap();
+    }
+    db.record_pr_head_published(&root.id, "fixed").unwrap();
+    db.record_family_ci_observation(&root.id, "fixed", "success").unwrap();
+    {
+        let conn = db.connect().unwrap();
+        observe_ci(&conn, &root.id, Some("fixed"), "success").unwrap();
+    }
+    (ledger(&db, &root.id).unwrap().first_ci, first_head(&db, &root.id))
+}
+
+#[test]
+fn first_ci_records_the_failed_first_head_whichever_path_observes_it() {
+    // Control: the live worker's wait observes the failing head, then it pushes a fix.
+    let control = first_ci_after_fix_pushed_while_worker_live(false);
+    // Treatment: the poller observes the delivered failing head.
+    let treatment = first_ci_after_fix_pushed_while_worker_live(true);
+    assert_eq!(control, (Some("fail".to_owned()), Some("bad".to_owned())));
+    assert_eq!(treatment, control);
+}
+
+#[test]
+fn a_fix_pushed_before_any_observation_cannot_replace_the_first_head() {
+    let (_dir, db) = open_db();
+    let product = create_product(&db);
+    let root = create_test_chore(&db, &product, "root");
+    let execution = create_ready_chore_execution(&db, &root.id);
+    launch(&db, &execution, "claude", None);
+    db.record_pr_head_published(&root.id, "bad").unwrap();
+    db.record_pr_head_published(&root.id, "fixed").unwrap();
+    // Only the fixed head's green result is ever observed: first CI stays unobserved.
+    db.record_family_ci_observation(&root.id, "fixed", "success").unwrap();
+    assert_eq!(first_head(&db, &root.id).as_deref(), Some("bad"));
+    assert_eq!(ledger(&db, &root.id).unwrap().first_ci, None);
+}
+
 #[test]
 fn ci_is_observed_through_a_revision_and_ignored_for_unknown_families() {
     let (_dir, db) = open_db();

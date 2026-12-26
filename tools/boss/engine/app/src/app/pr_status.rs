@@ -1022,6 +1022,14 @@ pub(super) async fn handle_get_pr_checks(ctx: Dispatch, req: FrontendRequest) {
                         let view = view_from_observation(&pr_url, &observation);
                         last_view = Some(view.clone());
                         if matches!(view.outcome, PrChecksOutcome::Pass | PrChecksOutcome::Fail) {
+                            let state = if matches!(view.outcome, PrChecksOutcome::Pass) {
+                                "success"
+                            } else {
+                                "fail"
+                            };
+                            if let Err(err) = work_db.record_family_ci_observation(&caller.work_item_id, head, state) {
+                                tracing::warn!(?err, "get_pr_checks: could not record family first CI");
+                            }
                             let announced_now = expected_head();
                             if announced_now != announced {
                                 continue;
