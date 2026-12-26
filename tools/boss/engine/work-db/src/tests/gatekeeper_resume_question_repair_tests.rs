@@ -5,9 +5,9 @@ use super::*;
 use crate::gatekeeper_guard::{GatekeeperBinding, GatekeeperError};
 use crate::test_support::{create_test_chore, create_test_product};
 use boss_protocol::{
-    ChoiceDisposition, ExecutionStatus, FileCountBypassSpec, GatekeeperDisposition, GatekeeperRefusal,
-    GatekeeperResolution, OperatorAnswerType, OperatorChoiceOption, OperatorQuestion, OperatorQuestionStatus,
-    TaskStatus, WorkItemPatch,
+    AddDependencyInput, ChoiceDisposition, ExecutionStatus, FileCountBypassSpec, FrontendRequest, GatekeeperActionKind,
+    GatekeeperDisposition, GatekeeperRefusal, GatekeeperResolution, OperatorAnswerType, OperatorChoiceOption,
+    OperatorQuestion, OperatorQuestionStatus, ScopeDeferralStatus, TaskStatus, WorkItemPatch,
 };
 
 const BOUND_CARD_REFUSAL: &str = "A card with bound answers must retain its original decision.";
@@ -195,68 +195,109 @@ fn flag_off_refuses_rebrief_and_push_back_on_an_all_resume_card() {
     );
 }
 
+fn bind_targets(db: &WorkDb, chore_id: &str, question: &mut OperatorQuestion) {
+    if let OperatorAnswerType::MultipleChoice { options, .. } = &mut question.answer_type {
+        for option in options.iter_mut().filter(|option| option.disposition.requires_target()) {
+            option.target = Some(match option.disposition {
+                ChoiceDisposition::RemoveDependency => {
+                    let prerequisite = create_test_chore(db, load_task(db, chore_id).product_id, "Prerequisite");
+                    crate::deps::insert_edge(&db.connect().unwrap(), chore_id, &prerequisite.id, "blocks", "1")
+                        .unwrap();
+                    prerequisite.id
+                }
+                ChoiceDisposition::ArchiveRevision => {
+                    super::insert_revision_row(db, &load_task(db, chore_id).product_id, chore_id)
+                }
+                other => panic!("{} requires a target fixture", other.as_str()),
+            });
+        }
+    }
+    if let OperatorAnswerType::LinkPrerequisiteTask {
+        existing_id,
+        work_item_id,
+        name,
+        ..
+    } = &mut question.answer_type
+    {
+        let existing = create_test_chore(db, load_task(db, chore_id).product_id, "Existing wait");
+        *existing_id = Some(existing.id.clone());
+        *work_item_id = existing.id;
+        *name = "Existing wait".into();
+    }
+}
+
+fn assert_rebrief_and_push_back_refused(label: &str, mut question: OperatorQuestion) {
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("resume-repair-refuse")).unwrap();
+    let product = create_test_product(&db);
+    let chore = create_test_chore(&db, product.id, label);
+    db.update_work_item(
+        &chore.id,
+        WorkItemPatch::builder()
+            .description("Choose an approach and continue the work.")
+            .build(),
+    )
+    .unwrap();
+    let execution_id = start_chore_execution(&db, &chore.id);
+    bind_targets(&db, &chore.id, &mut question);
+    submit_run_done_question(&db, &execution_id, &chore.id, &question, true, label);
+    db.record_worker_awaiting_operator_answer(&execution_id, "Waiting for a decision", &question)
+        .unwrap()
+        .unwrap();
+    let event = db.get_active_gatekeeper_event_for_item(&chore.id).unwrap().unwrap();
+    db.mark_gatekeeper_event_evaluating(&event.id, Some("session"))
+        .unwrap()
+        .unwrap();
+    let binding = GatekeeperBinding {
+        event_id: event.id.clone(),
+        spawn_token: "session".into(),
+    };
+    for resolution in [
+        GatekeeperResolution::ReBrief {
+            description: "Repair the brief.".into(),
+        },
+        GatekeeperResolution::PushBack {
+            feedback: "Try a third approach.".into(),
+        },
+    ] {
+        let err = db
+            .resolve_gatekeeper_event(&binding, "Repair the brief and continue", resolution)
+            .unwrap_err();
+        let message = human_only_message(err);
+        assert!(message.contains(BOUND_CARD_REFUSAL), "{label}: {message}");
+    }
+    assert_eq!(
+        db.list_operator_questions(&chore.id).unwrap()[0].status,
+        OperatorQuestionStatus::PendingGatekeeper,
+        "{label}"
+    );
+}
+
+fn assert_all_resume_card_stays_pending(card: &PendingCard, err: anyhow::Error) {
+    let message = human_only_message(err);
+    assert!(message.contains(BOUND_CARD_REFUSAL), "{message}");
+    assert_eq!(
+        card.db.list_operator_questions(&card.chore_id).unwrap()[0].status,
+        OperatorQuestionStatus::PendingGatekeeper
+    );
+}
+
 #[test]
 fn cards_with_other_bound_options_keep_the_human_only_refusal() {
-    let product_setup = |db: &WorkDb, chore_id: &str, question: &mut OperatorQuestion| {
-        if let OperatorAnswerType::MultipleChoice { options, .. } = &mut question.answer_type
-            && let Some(option) = options
-                .iter_mut()
-                .find(|option| option.disposition == ChoiceDisposition::RemoveDependency)
-        {
-            let prerequisite = create_test_chore(db, load_task(db, chore_id).product_id, "Prerequisite");
-            crate::deps::insert_edge(&db.connect().unwrap(), chore_id, &prerequisite.id, "blocks", "1").unwrap();
-            option.target = Some(prerequisite.id);
+    for disposition in ChoiceDisposition::ALL {
+        if disposition == ChoiceDisposition::Resume {
+            continue;
         }
-        if let OperatorAnswerType::LinkPrerequisiteTask {
-            existing_id,
-            work_item_id,
-            name,
-            ..
-        } = &mut question.answer_type
-        {
-            let existing = create_test_chore(db, load_task(db, chore_id).product_id, "Existing wait");
-            *existing_id = Some(existing.id.clone());
-            *work_item_id = existing.id;
-            *name = "Existing wait".into();
-        }
-    };
+        let label = disposition.as_str();
+        assert_rebrief_and_push_back_refused(
+            label,
+            question_with(OperatorAnswerType::multiple_choice(vec![
+                OperatorChoiceOption::resume("Coordinated maintenance window"),
+                OperatorChoiceOption::new(label, disposition),
+            ])),
+        );
+    }
 
-    let cases: [(&str, OperatorAnswerType); 8] = [
-        (
-            "park",
-            OperatorAnswerType::multiple_choice(vec![
-                OperatorChoiceOption::resume("Coordinated maintenance window"),
-                OperatorChoiceOption::park("Park"),
-            ]),
-        ),
-        (
-            "archive",
-            OperatorAnswerType::multiple_choice(vec![
-                OperatorChoiceOption::resume("Coordinated maintenance window"),
-                OperatorChoiceOption::archive("Archive"),
-            ]),
-        ),
-        (
-            "restart",
-            OperatorAnswerType::multiple_choice(vec![
-                OperatorChoiceOption::resume("Coordinated maintenance window"),
-                OperatorChoiceOption::restart("Restart"),
-            ]),
-        ),
-        (
-            "retry_ci",
-            OperatorAnswerType::multiple_choice(vec![
-                OperatorChoiceOption::resume("Coordinated maintenance window"),
-                OperatorChoiceOption::retry_ci("Retry CI"),
-            ]),
-        ),
-        (
-            "remove_dependency",
-            OperatorAnswerType::multiple_choice(vec![
-                OperatorChoiceOption::resume("Coordinated maintenance window"),
-                OperatorChoiceOption::remove_dependency("Drop the wait", "placeholder"),
-            ]),
-        ),
+    for (label, answer_type) in [
         (
             "create_prerequisite",
             OperatorAnswerType::CreatePrerequisiteTask {
@@ -289,52 +330,79 @@ fn cards_with_other_bound_options_keep_the_human_only_refusal() {
                 pr_url: None,
             },
         ),
-    ];
+    ] {
+        assert_rebrief_and_push_back_refused(label, question_with(answer_type));
+    }
 
-    for (label, answer_type) in cases {
-        let mut question = question_with(answer_type);
-        let db = crate::test_support::open_with_cached_schema(temp_db_path("resume-repair-refuse")).unwrap();
-        let product = create_test_product(&db);
-        let chore = create_test_chore(&db, product.id, label);
-        db.update_work_item(
-            &chore.id,
-            WorkItemPatch::builder()
-                .description("Choose an approach and continue the work.")
-                .build(),
+    assert_rebrief_and_push_back_refused(
+        "scope_deferral",
+        question_with(
+            OperatorAnswerType::multiple_choice(vec![
+                OperatorChoiceOption::resume("Coordinated maintenance window"),
+                OperatorChoiceOption::resume("Shared locking in jj"),
+            ])
+            .with_scope_deferral(
+                ScopeDeferralStatus::builder()
+                    .confirm_effect("Confirm leaves this work untracked.")
+                    .build(),
+            ),
+        ),
+    );
+}
+
+#[test]
+fn raise_card_refuses_to_replace_an_all_resume_worker_question() {
+    let card = pending_card("Raise-card all-resume", &all_resume_question());
+    let err = card
+        .db
+        .resolve_gatekeeper_event(
+            &card.binding,
+            "Ask a different question",
+            GatekeeperResolution::RaiseCard {
+                on_item: card.chore_id.clone(),
+                question: Box::new(sample_question("Take a different approach?")),
+                complete_item_on_yes: false,
+                retry_ci_on_yes: None,
+            },
+        )
+        .unwrap_err();
+    assert_all_resume_card_stays_pending(&card, err);
+}
+
+#[test]
+fn answer_without_answer_after_add_dependency_refuses_an_all_resume_card() {
+    let card = pending_card("Link all-resume", &all_resume_question());
+    let prerequisite = create_test_chore(&card.db, load_task(&card.db, &card.chore_id).product_id, "Prerequisite");
+    card.db
+        .apply_gatekeeper_mutation(
+            &card.binding,
+            FrontendRequest::AddDependency {
+                input: AddDependencyInput {
+                    dependent: card.chore_id.clone(),
+                    prerequisite: prerequisite.id,
+                    relation: Some("blocks".into()),
+                },
+            },
+            |_| false,
         )
         .unwrap();
-        let execution_id = start_chore_execution(&db, &chore.id);
-        product_setup(&db, &chore.id, &mut question);
-        submit_run_done_question(&db, &execution_id, &chore.id, &question, true, label);
-        db.record_worker_awaiting_operator_answer(&execution_id, "Waiting for a decision", &question)
-            .unwrap()
-            .unwrap();
-        let event = db.get_active_gatekeeper_event_for_item(&chore.id).unwrap().unwrap();
-        db.mark_gatekeeper_event_evaluating(&event.id, Some("session"))
-            .unwrap()
-            .unwrap();
-        let binding = GatekeeperBinding {
-            event_id: event.id.clone(),
-            spawn_token: "session".into(),
-        };
-        for resolution in [
-            GatekeeperResolution::ReBrief {
-                description: "Repair the brief.".into(),
-            },
-            GatekeeperResolution::PushBack {
-                feedback: "Try a third approach.".into(),
-            },
-        ] {
-            let err = db
-                .resolve_gatekeeper_event(&binding, "Repair the brief and continue", resolution)
-                .unwrap_err();
-            let message = human_only_message(err);
-            assert!(message.contains(BOUND_CARD_REFUSAL), "{label}: {message}");
-        }
-        assert_eq!(
-            db.list_operator_questions(&chore.id).unwrap()[0].status,
-            OperatorQuestionStatus::PendingGatekeeper,
-            "{label}"
-        );
-    }
+    let err = repair(&card, GatekeeperResolution::Answer { answer: None }).unwrap_err();
+    assert_all_resume_card_stays_pending(&card, err);
+}
+
+#[test]
+fn ci_retry_with_infra_rerun_off_refuses_an_all_resume_card() {
+    let card = pending_card("CI-retry all-resume", &all_resume_question());
+    card.db.set_bg_coordinator_infra_ci_rerun(false).unwrap();
+    card.db
+        .record_gatekeeper_action(
+            &card.event_id,
+            GatekeeperActionKind::RetryCiJob,
+            &card.chore_id,
+            &serde_json::json!({"status": "succeeded", "pr_url": "https://github.com/example/repo/pull/1", "job_key": "build"})
+                .to_string(),
+        )
+        .unwrap();
+    let err = repair(&card, GatekeeperResolution::Answer { answer: None }).unwrap_err();
+    assert_all_resume_card_stays_pending(&card, err);
 }

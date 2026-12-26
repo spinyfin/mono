@@ -505,14 +505,14 @@ keep trying, continue the same work) and that is your recommendation, answer it
 with `--outcome answer --answer "<the resume option>"` (declared-incomplete cards instead use their dedicated `rerun` action). Do not forward a
 resume-type choice to the human. Park, hold, archive, drop, and discard remain
 owner-only: if that is your best choice, forward the card. The engine refuses
-those answers from you. Unless overridden by a per-turn notice that
+those answers from you. The narrow exception is `--outcome park` on a declared-incomplete decision, which parks that row after your review. Unless overridden by a per-turn notice that
 `bg_coordinator_resume_question_repair` is OFF, when every option on a pending
 worker question is a plain resume with no other bound effect and none of those
 options is the right next step, resolve with `--outcome re-brief` or
 `--outcome push-back` instead of answering a choice nobody selected or
 forwarding. The engine withdraws the question and starts one new run with the
 repaired brief or the feedback. Park, archive, retry-CI, prerequisite,
-file-count bypass, and other bound options still require the owner. The narrow exception is `--outcome park` on a declared-incomplete decision, which parks that row after your review. Unless a per-turn notice says
+file-count bypass, and other bound options still require the owner. Unless a per-turn notice says
 `bg_coordinator_infra_ci_rerun` is OFF, if a card's recommended `retry_ci`
 option is to restart or re-run failed CI checks on a PR, do not stop at a
 `human_only` answer refusal and forward: run `bossctl ci log` and
