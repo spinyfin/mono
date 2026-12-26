@@ -102,7 +102,7 @@ struct WorkItemDetailSheet: View {
                         .font(.subheadline)
                         .foregroundStyle(.secondary)
                     Spacer()
-                    StatusBadgeView(badge: ciBadge)
+                    StatusBadgeView(badge: ciBadge, forceLabel: true)
                 }
             }
             if let mergeBadge = WorkPresentation.mergeBadge(
@@ -114,7 +114,7 @@ struct WorkItemDetailSheet: View {
                         .font(.subheadline)
                         .foregroundStyle(.secondary)
                     Spacer()
-                    StatusBadgeView(badge: mergeBadge)
+                    StatusBadgeView(badge: mergeBadge, forceLabel: true)
                 }
             }
             if let prURL = WorkPresentation.safeWebURL(displayCard.prURL) {

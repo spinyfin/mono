@@ -38,6 +38,7 @@ swift_library(
     }),
     deps = [
         "//lib/swift/chat-image",
+        "//lib/swift/flow-layout",
         "//lib/swift/friendly-date",
         "//tools/boss/app-ios/ClientKit:boss_client_kit",
         "//tools/boss/protocol-client:client_v1_swift_proto",
