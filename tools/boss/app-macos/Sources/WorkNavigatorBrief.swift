@@ -241,7 +241,7 @@ struct WorkNavigatorBrief: View {
                 remoteChanged: model.navigatorBriefChangedRemotely(document),
                 readOnly: context.isReadOnly || !model.navigatorBriefCanEdit(document),
                 showsAgentNotice: model.navigatorSection(for: root) == .working,
-                saveLabel: document.blockedReason == "awaiting_brief_edit" ? "Save and re-run" : "Save",
+                saveLabel: document.blockedReason == "awaiting_brief_edit" ? "Save and continue" : "Save",
                 headerLeading: hasMultipleDocuments ? AnyView(documentPicker) : nil,
                 preparedDocument: prepared,
                 isLoadingPreview: isLoading,

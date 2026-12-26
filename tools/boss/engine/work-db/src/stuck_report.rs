@@ -499,6 +499,17 @@ pub(super) fn classification(conn: &Connection, task: &Task, wait: Option<&str>)
         };
         return Ok(format!("{kind}:{reason}"));
     }
+    let missing: bool = conn.query_row(
+        &format!(
+            "SELECT {} FROM tasks t WHERE t.id = ?1",
+            crate::stopped_work_continuation::missing_continuation_sql("t")
+        ),
+        [&task.id],
+        |row| row.get(0),
+    )?;
+    if missing {
+        return Ok("S24_missing_continuation".into());
+    }
     // A queued execution means a start was already requested, so the item is
     // waiting on dispatch even when autostart is off.
     if let Some(wait) = wait {

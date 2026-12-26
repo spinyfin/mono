@@ -1838,10 +1838,12 @@ impl WorkDb {
                     let task = query_task(tx, &event.work_item_id)?.context("asking item missing")?;
                     let description = format!("{}\n\nCoordinator feedback:\n{}", task.description, feedback);
                     self.gatekeeper_rebrief_in_tx(tx, pending, event, description)?;
+                    kick = crate::stopped_work_continuation::enabled(tx)?;
                     (Disposition::PushedBack, None, Kind::ResolveEvent, event.work_item_id.clone())
                 }
                 GatekeeperResolution::ReBrief { description } => {
                     self.gatekeeper_rebrief_in_tx(tx, pending, event, description)?;
+                    kick = crate::stopped_work_continuation::enabled(tx)?;
                     (Disposition::ReBriefed, None, Kind::ResolveEvent, event.work_item_id.clone())
                 }
                 GatekeeperResolution::RetryWorkspace {
@@ -1966,6 +1968,17 @@ impl WorkDb {
         if description.trim().is_empty() {
             return Err(refuse(Refusal::InvalidResolution, "A new brief must be nonempty."));
         }
+        // A live worker can consume a corrected brief in its existing run.
+        // A terminal attempt needs a replacement before its question retires.
+        let checked_continuation = crate::stopped_work_continuation::enabled(tx)?
+            && query_execution(tx, &event.execution_id)?.is_some_and(|execution| execution.status.is_terminal());
+        if checked_continuation {
+            let before = query_task(tx, &event.work_item_id)?.context("Work item is missing")?;
+            anyhow::ensure!(
+                before.description.trim() != description.trim(),
+                "Re-briefing must change the instructions; the stopped attempt cannot be restarted unchanged."
+            );
+        }
         // Retire the pending question before clearing the gate. No owner
         // approval text is invented by a push-back or brief repair.
         withdraw_unbound_question(tx, event)?;
@@ -1990,7 +2003,21 @@ impl WorkDb {
         let Some(task) = query_task(tx, &event.work_item_id)? else {
             return Ok(());
         };
+        if checked_continuation && crate::stopped_work_continuation::needs_revision(tx, &task)? {
+            crate::stopped_work_continuation::queue_revision(
+                tx,
+                pending,
+                &task,
+                self.pr_state_checker.as_ref(),
+                ACTOR,
+            )?;
+            return Ok(());
+        }
         if !parking::upkeep_eligible(tx, &task.id)? {
+            anyhow::ensure!(
+                !checked_continuation,
+                "Work is parked or otherwise ineligible for continuation."
+            );
             return Ok(());
         }
         // A re-brief that lifts the hold is a recorded decision: re-open a
@@ -2004,6 +2031,9 @@ impl WorkDb {
             maybe_engine_block_dependent(pending, tx, &task.id, &now)?;
             let task = query_task(tx, &task.id).require("task", &task.id)?;
             ensure_gated_continuation(tx, pending, event, &task, &now)?;
+            if checked_continuation {
+                crate::stopped_work_continuation::require_queued(tx, &task.id, &event.execution_id)?;
+            }
             return Ok(());
         }
         if task.kind == TaskKind::Revision {
@@ -2013,6 +2043,9 @@ impl WorkDb {
         } else {
             let view = continuation_view(event, &now);
             crate::prerequisite_question::queue_ready_execution(tx, &task, &view)?;
+        }
+        if checked_continuation {
+            crate::stopped_work_continuation::require_queued(tx, &task.id, &event.execution_id)?;
         }
         Ok(())
     }

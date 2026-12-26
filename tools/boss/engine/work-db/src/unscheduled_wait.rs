@@ -765,12 +765,15 @@ fn classify_queued(
     let remintable = abandoned_never_started_among(conn, &abandoned)?;
     let cap_full = !crate::dispatch_admission::interactive_admission_slots_available(conn)?;
     let (mut revisions, mut unowned) = (Vec::new(), Vec::new());
+    let continuation = crate::stopped_work_continuation::enabled(conn)?;
     for card in cards {
         let task = card.task;
         let code = if let Some(code) = holds.of(task) {
             code
         } else if task.deferred || holds.deferred.contains(&task.id) {
             DISPATCH_WAIT_REASON_DEFERRED
+        } else if continuation && crate::dispatch_admission::owns_delivered_pr(&task.kind, task.pr_url.as_deref()) {
+            DISPATCH_WAIT_REASON_PR_OPEN
         } else if card.latest.is_some() && !remintable.contains(&task.id) {
             // The reconciler never mints a replacement after a finished run.
             // A never-started abandoned row is reminted once the item is

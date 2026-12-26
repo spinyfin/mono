@@ -406,6 +406,7 @@ fn classify_sql(a: &str, root: &str, attention: ClassifyAttention<'_>, include_c
     } else {
         String::new()
     };
+    let missing_continuation = crate::stopped_work_continuation::missing_continuation_sql(a);
     let trunk_queue = attention_open("wa.kind LIKE 'trunk_queue_%'");
     let abandoned = attention_open("wa.kind = 'abandoned_branch_no_pr'");
     let recovery = attention_open("wa.kind IN ('worker_recovery_permanent_error', 'worker_recovery_exhausted')");
@@ -433,6 +434,7 @@ fn classify_sql(a: &str, root: &str, attention: ClassifyAttention<'_>, include_c
                END
            WHEN CAST({a}.deferred AS INTEGER) = 1
                 OR ({a}.status = 'todo' AND CAST({a}.autostart AS INTEGER) = 0) THEN NULL
+           WHEN {missing_continuation} THEN 'S24_missing_continuation'
            WHEN {trunk_queue} THEN NULL
            WHEN {a}.pr_url IS NULL AND {abandoned} THEN 'S22_abandoned_branch'
            WHEN {recovery} THEN 'S14_worker_recovery'
