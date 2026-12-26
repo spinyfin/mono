@@ -1021,6 +1021,7 @@ pub(crate) fn dispatch_admission_facts_on(conn: &Connection, work_item_id: &str)
                     Some(refusal.to_string())
                 } else if !bounced_todo_with_pr
                     && primary_pr_awaits_review(conn, &resolved_work_item_id)?
+                    && !crate::project_plans::bound_pr_owes_a_run(conn, &resolved_work_item_id)?
                     && query_live_execution_for_work_item(conn, &resolved_work_item_id)?.is_none()
                     && query_latest_execution_for_work_item(conn, &resolved_work_item_id)?
                         .is_none_or(|execution| execution.status.is_terminal())

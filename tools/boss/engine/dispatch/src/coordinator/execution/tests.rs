@@ -175,3 +175,117 @@ fn revision_review_positions_on_chain_root_pr() {
         Some(9)
     );
 }
+
+#[test]
+fn a_returned_design_positions_on_the_pr_it_already_opened() {
+    use crate::work::WorkDbTestCreators as _;
+    use boss_protocol::{
+        CreateProjectInput, EffortLevel, GatekeeperOutcome, GatekeeperResolution, ProjectPlan, ProjectPlanEntry,
+        ProjectPlanProposalPayload, ProjectPlanReviewVerdict, ProposalKind, TaskKind,
+    };
+
+    let (_dir, db) = open_db();
+    let product = create_product(&db);
+    let project = db
+        .create_project(CreateProjectInput {
+            product_id: product.clone(),
+            name: "Project plan".to_owned(),
+            description: None,
+            goal: None,
+            autostart: true,
+            no_design_task: false,
+            design_reasoning_effort_xhigh: false,
+        })
+        .unwrap();
+    let design = db
+        .list_tasks(&product, Some(&project.id), None, false)
+        .unwrap()
+        .into_iter()
+        .find(|task| task.kind == TaskKind::Design)
+        .unwrap()
+        .id;
+    let pr_url = "https://github.com/acme/widget/pull/7";
+    db.update_work_item(
+        &design,
+        WorkItemPatch {
+            pr_url: Some(pr_url.to_owned()),
+            ..WorkItemPatch::default()
+        },
+    )
+    .unwrap();
+    let execution = db
+        .create_execution(
+            crate::work::CreateExecutionInput::builder()
+                .work_item_id(design.clone())
+                .kind(ExecutionKind::ProjectDesign)
+                .status(ExecutionStatus::Running)
+                .build(),
+        )
+        .unwrap();
+    let work_item = db.get_work_item(&design).unwrap();
+    assert_eq!(pr_number_for_workspace_goto(&db, &execution, &work_item), None);
+
+    let payload = ProjectPlanProposalPayload {
+        design_task_id: design.clone(),
+        submitted_execution_id: execution.id.clone(),
+        pr_url: Some(pr_url.to_owned()),
+        pr_head_sha: Some("head-1".to_owned()),
+        plan: ProjectPlan {
+            entries: vec![ProjectPlanEntry {
+                handle: None,
+                title: "Capability".to_owned(),
+                kind: TaskKind::ProjectTask,
+                deliverables: vec!["Ship it".to_owned()],
+                likely_changed_files: vec!["src/lib.rs".to_owned()],
+                estimated_changed_files: 1,
+                estimated_changed_lines: 100,
+                generated_deletions: None,
+                effort: EffortLevel::Small,
+                reasoning: "One reviewable unit.".to_owned(),
+                description: "Implement it.".to_owned(),
+                ordinal: None,
+                deferred: false,
+            }],
+            edges: vec![],
+            merge_order_hints: vec![],
+            confidence: Default::default(),
+            notes: "One bounded unit.".to_owned(),
+        },
+    };
+    db.submit_worker_proposal_with_apply_flags(
+        crate::work::SubmitWorkerProposalInput {
+            execution_id: &execution.id,
+            work_item_id: &design,
+            kind: ProposalKind::ProjectPlan,
+            payload_json: &serde_json::to_string(&payload).unwrap(),
+            idempotency_key: "plan-1",
+        },
+        crate::work::ProposalApplyFlags::default().with_background_coordinator(true),
+    )
+    .unwrap()
+    .unwrap();
+    let event = db.get_active_gatekeeper_event_for_item(&design).unwrap().unwrap();
+    db.mark_gatekeeper_event_evaluating(&event.id, Some("tok"))
+        .unwrap()
+        .unwrap();
+    db.resolve_structured_gatekeeper_event(
+        &crate::work::gatekeeper_guard::GatekeeperBinding {
+            event_id: event.id,
+            spawn_token: "tok".to_owned(),
+        },
+        &GatekeeperOutcome {
+            situation: "A plan was submitted.".into(),
+            decision: "Return it.".into(),
+            reason: "Too large.".into(),
+            actions: vec!["Recorded the verdict.".into()],
+        },
+        GatekeeperResolution::ProjectPlanReview {
+            verdict: ProjectPlanReviewVerdict::RequestChanges,
+            findings: vec!["Split it.".into()],
+            question: None,
+        },
+    )
+    .unwrap();
+
+    assert_eq!(pr_number_for_workspace_goto(&db, &execution, &work_item), Some(7));
+}

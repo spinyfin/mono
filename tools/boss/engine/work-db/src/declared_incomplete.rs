@@ -260,6 +260,35 @@ fn without_summary(diagnostic: &str, summary: &str) -> String {
     rest
 }
 
+/// Settle the stop of `work_item_id`'s latest run with `question_id`, a
+/// decision that was pending when the run declared itself blocked: once it is
+/// made there is nothing left to ask about that stop. Records the run on the
+/// question, which both paths that raise a stop card check. Returns the run.
+pub(crate) fn settle_stop_with_question_in_tx(
+    conn: &Connection,
+    work_item_id: &str,
+    question_id: &str,
+) -> Result<Option<String>> {
+    let stopped: Option<String> = conn
+        .query_row(
+            "SELECT CASE WHEN status = 'failed' AND run_done_outcome = 'blocked' THEN id END
+             FROM work_executions
+             WHERE work_item_id = ?1 AND kind <> 'progression'
+             ORDER BY created_at DESC, id DESC LIMIT 1",
+            [work_item_id],
+            |row| row.get(0),
+        )
+        .optional()?
+        .flatten();
+    if let Some(execution_id) = &stopped {
+        conn.execute(
+            "UPDATE operator_questions SET execution_id = ?2 WHERE id = ?1 AND COALESCE(execution_id, '') = ''",
+            params![question_id, execution_id],
+        )?;
+    }
+    Ok(stopped)
+}
+
 /// Returns the hold reason when a decision was created. The terminal write and
 /// decision share a transaction, so a crash cannot leave a failed run without it.
 pub(crate) fn raise_in_tx(

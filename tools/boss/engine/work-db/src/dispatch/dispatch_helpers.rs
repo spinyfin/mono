@@ -645,7 +645,9 @@ pub(crate) fn reconcile_work_item_execution_with_limit(
         if effective_status == ExecutionStatus::Queued {
             return Ok(());
         }
-        if primary_pr_awaits_review(conn, work_item_id)? {
+        let bound_pr_owes = primary_pr_awaits_review(conn, work_item_id)?
+            && crate::project_plans::bound_pr_owes_a_run(conn, work_item_id)?;
+        if primary_pr_awaits_review(conn, work_item_id)? && !bound_pr_owes {
             return Ok(());
         }
         if work_item_is_deliberately_parked(conn, work_item_id)? {
@@ -680,6 +682,13 @@ pub(crate) fn reconcile_work_item_execution_with_limit(
             })
             .and_then(|execution| execution.preferred_workspace_id.clone());
         let recovering_merge_cancel = merge_cancelled_workspace.is_some();
+        let pr_url = if kind == ExecutionKind::ProjectDesign && bound_pr_owes {
+            query_task(conn, work_item_id)?
+                .and_then(|task| task.pr_url)
+                .filter(|url| !url.is_empty())
+        } else {
+            None
+        };
         let created = insert_execution(
             conn,
             CreateExecutionInput::builder()
@@ -688,6 +697,7 @@ pub(crate) fn reconcile_work_item_execution_with_limit(
                 .status(effective_status.clone())
                 .repo_remote_url(repo_remote_url)
                 .maybe_preferred_workspace_id(merge_cancelled_workspace)
+                .maybe_pr_url(pr_url)
                 .allow_dirty(recovering_merge_cancel)
                 .prefer_is_soft(recovering_merge_cancel)
                 .build(),
@@ -1731,6 +1741,28 @@ pub(crate) fn stamp_owner_or_board_start(conn: &Connection, execution_id: &str) 
     Ok(())
 }
 
+pub(crate) fn request_execution_in_tx_with_live_check_and_bound_pr_design<F: FnOnce(&str) -> bool>(
+    pending: &mut PendingEvents,
+    conn: &Connection,
+    input: RequestExecutionInput,
+    is_live: F,
+    allow_bound_pr_design_restart: bool,
+) -> Result<WorkExecution> {
+    let actor = input
+        .audit_actor
+        .clone()
+        .unwrap_or_else(|| boss_protocol::LAST_STATUS_ACTOR_ENGINE.to_owned());
+    request_execution_in_tx_with_pr_checker_inner(
+        pending,
+        conn,
+        input,
+        is_live,
+        &actor,
+        &GhPrStateChecker,
+        allow_bound_pr_design_restart,
+    )
+}
+
 pub(crate) fn request_execution_in_tx_with_pr_checker<F: FnOnce(&str) -> bool>(
     pending: &mut PendingEvents,
     conn: &Connection,
@@ -1738,6 +1770,18 @@ pub(crate) fn request_execution_in_tx_with_pr_checker<F: FnOnce(&str) -> bool>(
     is_live: F,
     actor: &str,
     pr_checker: &dyn PrStateChecker,
+) -> Result<WorkExecution> {
+    request_execution_in_tx_with_pr_checker_inner(pending, conn, input, is_live, actor, pr_checker, false)
+}
+
+fn request_execution_in_tx_with_pr_checker_inner<F: FnOnce(&str) -> bool>(
+    pending: &mut PendingEvents,
+    conn: &Connection,
+    input: RequestExecutionInput,
+    is_live: F,
+    actor: &str,
+    pr_checker: &dyn PrStateChecker,
+    allow_bound_pr_design_restart: bool,
 ) -> Result<WorkExecution> {
     if let Some(mismatch) = crate::bg_cross_product_target::repo_mismatch(conn, &input.work_item_id)? {
         crate::bg_cross_product_target::hold_for_repo_mismatch(conn, pending, &input.work_item_id, &mismatch)?;
@@ -1750,7 +1794,18 @@ pub(crate) fn request_execution_in_tx_with_pr_checker<F: FnOnce(&str) -> bool>(
         input.explicit_start && crate::dispatch_review_recovery::is_bounced_review_in(conn, &input.work_item_id)?;
     let work_item_id = input.work_item_id.clone();
     let explicit_start = input.explicit_start;
-    let execution = request_execution_in_tx_body(pending, conn, input, is_live, actor, false, pr_checker)?;
+    let execution = request_execution_in_tx_body(
+        pending,
+        conn,
+        input,
+        is_live,
+        RequestExecutionOptions {
+            actor,
+            defer_start_effects: false,
+            pr_checker,
+            allow_bound_pr_design_restart,
+        },
+    )?;
     if explicit_start && actor != boss_protocol::LAST_STATUS_ACTOR_PROGRESSION {
         // An owner or board start labels only rows with no provenance or a
         // reconcile stamp. A reused pending row already stamped
@@ -1826,15 +1881,26 @@ fn clear_ci_failure_block_on_start(conn: &Connection, work_item_id: &str, actor:
     Ok(())
 }
 
+pub(crate) struct RequestExecutionOptions<'a> {
+    pub(crate) actor: &'a str,
+    pub(crate) defer_start_effects: bool,
+    pub(crate) pr_checker: &'a dyn PrStateChecker,
+    pub(crate) allow_bound_pr_design_restart: bool,
+}
+
 pub(crate) fn request_execution_in_tx_body<F: FnOnce(&str) -> bool>(
     pending: &mut PendingEvents,
     conn: &Connection,
     input: RequestExecutionInput,
     is_live: F,
-    actor: &str,
-    defer_start_effects: bool,
-    pr_checker: &dyn PrStateChecker,
+    options: RequestExecutionOptions<'_>,
 ) -> Result<WorkExecution> {
+    let RequestExecutionOptions {
+        actor,
+        defer_start_effects,
+        pr_checker,
+        allow_bound_pr_design_restart,
+    } = options;
     let RequestExecutionInput {
         restore_review: _,
         work_item_id,
@@ -2431,7 +2497,9 @@ pub(crate) fn request_execution_in_tx_body<F: FnOnce(&str) -> bool>(
 
     // Existing live work, queued reviews and CI-remediation retries above
     // remain reusable. Only minting a fresh primary implementation is wrong.
-    if primary_pr_awaits_review(conn, &work_item_id)? {
+    let primary_pr = primary_pr_awaits_review(conn, &work_item_id)?;
+    let bound_pr_owes = primary_pr && crate::project_plans::bound_pr_owes_a_run(conn, &work_item_id)?;
+    if primary_pr && !bound_pr_owes && !allow_bound_pr_design_restart {
         if bounced_todo_with_pr {
             let batch_owns_recovery: bool = conn.query_row(
                 &format!(
@@ -2459,8 +2527,16 @@ pub(crate) fn request_execution_in_tx_body<F: FnOnce(&str) -> bool>(
     // re-create the execution with the same `pr_url` the original dispatch
     // carried.  The chain root's `pr_url` is the authoritative source
     // because revision tasks themselves never own a `pr_url` column value.
+    //
+    // Likewise, a design re-running on its already-open PR (either because
+    // its plan was returned or because the owner restarted a stop card) must
+    // carry that PR URL so dispatch positions the run on it.
     let revision_pr_url: Option<String> = if kind == ExecutionKind::RevisionImplementation {
         get_chain_root_task(conn, &work_item_id)?
+            .and_then(|t| t.pr_url)
+            .filter(|u| !u.is_empty())
+    } else if kind == ExecutionKind::ProjectDesign && (bound_pr_owes || allow_bound_pr_design_restart) {
+        query_task(conn, &work_item_id)?
             .and_then(|t| t.pr_url)
             .filter(|u| !u.is_empty())
     } else {

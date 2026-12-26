@@ -60,6 +60,22 @@ pub(crate) fn pr_number_for_workspace_goto(
             .pr_url_for_review(work_item)
             .as_deref()
             .and_then(boss_github::pr_url::pr_number_from_url),
+        // A returned design, or a design re-run on its open PR, revises the
+        // pull request it already opened.
+        ExecutionKind::ProjectDesign => match work_item {
+            WorkItem::Task(task) | WorkItem::Chore(task) => execution
+                .pr_url
+                .as_deref()
+                .and_then(boss_github::pr_url::pr_number_from_url)
+                .or_else(|| {
+                    work_db
+                        .project_plan_returned_for_revision(&task.id)
+                        .unwrap_or(false)
+                        .then(|| task.pr_url.as_deref().and_then(boss_github::pr_url::pr_number_from_url))
+                        .flatten()
+                }),
+            _ => None,
+        },
         ExecutionKind::AnswerAgent => {
             let comment = work_db.get_comment(&execution.work_item_id).ok().flatten()?;
             match work_db

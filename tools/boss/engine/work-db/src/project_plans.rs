@@ -14,6 +14,7 @@ use super::*;
 mod cards;
 mod keep_approved;
 pub(crate) mod merge_signoff;
+mod owner_decision;
 mod submission_gate;
 
 use self::cards::{
@@ -40,6 +41,10 @@ pub(super) const MIGRATION_ID: &str = "20261211_2132_project_plan_proposals";
 pub(super) const EDITORIAL_REVIEW_MIGRATION_ID: &str = "20261212_1900_project_plan_editorial_review";
 pub(super) const REVIEW_ATTEMPTS_MIGRATION_ID: &str = "20261213_0000_project_plan_review_attempts";
 pub(crate) const PROJECT_PLAN_REVIEW_DELIVERY_METADATA_KEY: &str = "project_plan_review_delivery";
+
+pub(crate) use self::owner_decision::{
+    PlanCardAnswer, bound_pr_owes_a_run, enabled as design_plan_answer_restart_enabled, has_live_revision_writer,
+};
 
 pub(crate) fn project_plan_review_delivery_enabled(conn: &Connection) -> Result<bool> {
     let raw: Option<String> = conn
@@ -1078,13 +1083,14 @@ fn last_project_plan_review_resolved_at(tx: &Connection, design_task_id: &str) -
     Ok(resolved)
 }
 
-/// On owner Yes with no live run, restore the item from its PR state rather
-/// than queueing a worker that could submit a replacement plan and override
-/// the owner's approval.
+/// On owner Yes (or a No handled without queueing a design run) with no live
+/// run, restore the item from its PR state rather than queueing a worker that
+/// could submit a replacement plan and override the owner's decision.
 fn restore_plan_approval_from_pr_state_in_tx(
     tx: &Connection,
     pending: &mut PendingEvents,
     target_work_item_id: &str,
+    approved: bool,
     actor: &str,
     now: &str,
 ) -> Result<()> {
@@ -1134,9 +1140,14 @@ fn restore_plan_approval_from_pr_state_in_tx(
              {autostart_sql}
          WHERE id = ?1 AND status NOT IN ('done', 'archived')"
     );
+    let basis = if approved {
+        "project_plan_escalation_owner_approved_restore"
+    } else {
+        "project_plan_escalation_owner_rejected_restore"
+    };
     crate::task_status_audit::execute(
         tx,
-        "project_plan_escalation_owner_approved_restore",
+        basis,
         actor,
         &sql,
         params![target_work_item_id, status, now, now, actor],
@@ -2472,17 +2483,18 @@ pub(crate) fn resolve_project_plan_review_in_tx(
 }
 
 /// Apply the owner's Yes/No answer to an escalated project-plan review card.
-/// Returns `Ok(false)` when `question_id` does not belong to an escalated plan.
+/// Returns `Ok(None)` when the question does not belong to an escalated plan.
 /// - `yes = true`: approve the stored plan as-is (owner override) and unblock the owning work item.
 /// - `yes = false`: reset the round budget, return the findings (or prior review summary) to the owning work item, and either keep a still-live worker in progress (to be probed) or re-dispatch cleanly.
 pub(crate) fn answer_escalation_in_tx(
     pending: &mut PendingEvents,
-    tx: &Connection,
-    question_id: &str,
-    yes: bool,
-    actor: &str,
-    now: &str,
-) -> Result<bool> {
+    tx: &rusqlite::Transaction<'_>,
+    answer: PlanCardAnswer<'_>,
+) -> Result<Option<crate::pr_flow::question_restart::RestartAfterAnswer>> {
+    let question_id = answer.question.id.as_str();
+    let yes = answer.yes;
+    let actor = answer.attribution.actor;
+    let now = answer.options.now;
     let row: Option<(String, String)> = tx
         .query_row(
             "SELECT p.design_task_id, q.work_item_id
@@ -2494,7 +2506,7 @@ pub(crate) fn answer_escalation_in_tx(
         )
         .optional()?;
     let Some((design_task_id, target_work_item_id)) = row else {
-        return Ok(false);
+        return Ok(None);
     };
     let stored = load_project_plan_in_tx(tx, &design_task_id)?.context("escalated project plan missing")?;
     let prior_summary = stored
@@ -2503,6 +2515,7 @@ pub(crate) fn answer_escalation_in_tx(
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty());
+    let routed = owner_decision::enabled(tx)?;
     let mut history = stored.review.history.clone();
     let (new_status, new_verdict, new_round, summary) = if yes {
         (
@@ -2572,31 +2585,35 @@ pub(crate) fn answer_escalation_in_tx(
         ],
     )?;
 
-    if !yes {
-        let note = if !stored.review.findings.is_empty() {
-            let bullets = stored
-                .review
-                .findings
-                .iter()
-                .map(|finding| format!("- {finding}"))
-                .collect::<Vec<_>>()
-                .join("\n");
-            format!(
-                "\n\nEditorial review findings returned by owner decision:\n{bullets}\nRevise the implementation plan and resubmit via `boss propose project-plan`."
-            )
-        } else if let Some(prior) = prior_summary {
-            format!(
-                "\n\nEditorial review escalation returned by owner decision:\n{prior}\nRevise the implementation plan and resubmit via `boss propose project-plan`."
-            )
-        } else {
-            "\n\nEditorial review escalation returned by owner decision. Revise the implementation plan and resubmit via `boss propose project-plan`."
-                .to_owned()
-        };
-        tx.execute(
-            "UPDATE tasks SET description = description || ?2, updated_at = ?3 WHERE id = ?1",
-            params![target_work_item_id, note, now],
-        )?;
-    }
+    let brief = if yes {
+        String::new()
+    } else if routed {
+        crate::answer_blocks::plan_returned_block(
+            answer.question,
+            &stored.review.findings,
+            prior_summary,
+            answer.timestamp,
+            actor,
+        )
+    } else if !stored.review.findings.is_empty() {
+        let bullets = stored
+            .review
+            .findings
+            .iter()
+            .map(|finding| format!("- {finding}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        format!(
+            "\n\nEditorial review findings returned by owner decision:\n{bullets}\nRevise the implementation plan and resubmit via `boss propose project-plan`."
+        )
+    } else if let Some(prior) = prior_summary {
+        format!(
+            "\n\nEditorial review escalation returned by owner decision:\n{prior}\nRevise the implementation plan and resubmit via `boss propose project-plan`."
+        )
+    } else {
+        "\n\nEditorial review escalation returned by owner decision. Revise the implementation plan and resubmit via `boss propose project-plan`."
+            .to_owned()
+    };
 
     let submitting_exec_live: bool = tx
         .query_row(
@@ -2608,6 +2625,12 @@ pub(crate) fn answer_escalation_in_tx(
             |row| row.get(0),
         )
         .unwrap_or(false);
+    // A stopped run is handled with the whole decision, brief included, so
+    // that a restart appends it through the restart-after-answer path.
+    if submitting_exec_live || !routed {
+        owner_decision::append_to_description(tx, &target_work_item_id, &brief, now)?;
+    }
+    let mut restart = crate::pr_flow::question_restart::RestartAfterAnswer::none();
     if submitting_exec_live {
         crate::task_status_audit::execute(
             tx,
@@ -2625,11 +2648,13 @@ pub(crate) fn answer_escalation_in_tx(
                AND status NOT IN ('done', 'archived')",
             params![target_work_item_id, now, actor],
         )?;
+    } else if routed {
+        restart = owner_decision::apply_without_live_run_in_tx(pending, tx, &target_work_item_id, &brief, answer)?;
     } else if yes {
         // The owner approved the stored plan; do not queue a worker that
         // could submit a replacement and restart review. Finalize or restore
         // the item from its PR state instead.
-        restore_plan_approval_from_pr_state_in_tx(tx, pending, &target_work_item_id, actor, now)?;
+        restore_plan_approval_from_pr_state_in_tx(tx, pending, &target_work_item_id, true, actor, now)?;
     } else {
         crate::task_status_audit::execute(
             tx,
@@ -2654,7 +2679,7 @@ pub(crate) fn answer_escalation_in_tx(
     if target_work_item_id != design_task_id {
         stage_task_board_change(pending, tx, &design_task_id)?;
     }
-    Ok(true)
+    Ok(Some(restart))
 }
 
 /// Clean up an escalated project plan when the owner dismisses its decision
@@ -2668,18 +2693,23 @@ pub(crate) fn dismiss_escalation_in_tx(
     actor: &str,
     now: &str,
 ) -> Result<bool> {
-    let design_task_id: Option<String> = tx
+    let row: Option<(String, String)> = tx
         .query_row(
-            "SELECT design_task_id
-             FROM project_plan_proposals
-             WHERE escalation_question_id = ?1 AND review_status = 'escalated'",
+            "SELECT p.design_task_id, q.work_item_id
+             FROM project_plan_proposals p
+             JOIN operator_questions q ON q.id = p.escalation_question_id
+             WHERE p.escalation_question_id = ?1 AND p.review_status = 'escalated'",
             [question_id],
-            |row| row.get(0),
+            |row| Ok((row.get(0)?, row.get(1)?)),
         )
         .optional()?;
-    let Some(design_task_id) = design_task_id else {
+    let Some((design_task_id, target_work_item_id)) = row else {
         return Ok(false);
     };
+    if owner_decision::enabled(tx)? {
+        // Dismissal is a decision too: the stop that waited for it is settled.
+        crate::declared_incomplete::settle_stop_with_question_in_tx(tx, &target_work_item_id, question_id)?;
+    }
     let stored = load_project_plan_in_tx(tx, &design_task_id)?.context("escalated project plan missing")?;
     let dismissal_note = note.map(str::trim).filter(|s| !s.is_empty());
     let prior_summary = stored
