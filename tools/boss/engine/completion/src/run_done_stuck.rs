@@ -117,6 +117,12 @@ impl WorkerCompletionHandler {
                 .clear_pending_declaration_probes(&execution.id, "worker escalation pending");
             return StopOutcome::EscalationPending { reason };
         }
+        if let Some(reason) = self.awaiting_project_plan_decision_reason(execution) {
+            self.stuck_asks.forget(&execution.id);
+            self.probe_queuer
+                .clear_pending_declaration_probes(&execution.id, "awaiting project-plan decision");
+            return StopOutcome::EscalationPending { reason };
+        }
         let now = (self.now_fn)();
         if let Some(ask) = self.stuck_asks.current(&execution.id, activity_at) {
             let waited = now.saturating_duration_since(ask.asked_at);

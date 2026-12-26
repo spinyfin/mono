@@ -262,6 +262,7 @@ pub(super) fn project_plan_submission_block() -> String {
   3. Publish the complete document in its PR and report that PR with `{boss} propose pr-created` before submitting the plan. The plan review reads the whole document at the PR's current head, so a plan submitted before the design task has a readable PR is rejected, and so is one that changes neither the plan nor the document after a review returned findings. Neither rejection uses a review round.
   4. Submit with `{boss} propose project-plan --file <plan.json>`. Wait for acceptance and fix every validation error before proceeding. Submission stores a plan; it does not create implementation tasks. Re-submitting replaces the design task's previous plan, including from a revision.
   5. If the plan changes, whether to fix a validation error or during review, edit the JSON, regenerate the section, push the updated document, and submit the JSON again. Then declare completion normally. A missing stored plan rejects both `delivered` and `no-changes-needed`; blocked and prerequisite-wait outcomes remain available.
+  6. If `{boss} propose done --outcome delivered` is refused because the submitted plan is awaiting editorial review or an owner decision, do not sleep or poll, and do not declare yourself blocked; end your turn now, and the decision will be sent to you.
 "#
     )
 }
@@ -273,7 +274,7 @@ pub(super) const PROJECT_PLAN_VALUE_REQUIREMENTS: &str = "- **The plan review al
 /// How a revision of a design treats an unchanged plan while
 /// `project_plan_keep_approved_entries` is on. Appended after
 /// [`project_plan_submission_block`] on design revisions only.
-pub(super) const PROJECT_PLAN_REVISION_UNCHANGED_ENTRIES: &str = "- **On this revision, skip resubmission only for an approved, unchanged plan.** If the stored plan is approved and your revision leaves its entries, edges and merge-order hints unchanged (for example it only edits the document's prose), do not run `propose project-plan` again: that approval stays approved. If the plan is pending, changes-requested or missing, publish the revised document and submit the plan as above even when its entries are unchanged, so it can be reviewed. If the plan is escalated, wait for the owner's decision before resubmitting; the engine rejects replacements during escalation. Otherwise, if you change any entry, edge or merge-order hint, regenerate the breakdown and resubmit as above; the changed plan is reviewed again.\n";
+pub(super) const PROJECT_PLAN_REVISION_UNCHANGED_ENTRIES: &str = "- **On this revision, skip resubmission only for an approved, unchanged plan.** If the stored plan is approved and your revision leaves its entries, edges and merge-order hints unchanged (for example it only edits the document's prose), do not run `propose project-plan` again: that approval stays approved. If the plan is pending, changes-requested or missing, publish the revised document and submit the plan as above even when its entries are unchanged, so it can be reviewed. If the plan is escalated, wait for the owner's decision before resubmitting; the engine rejects replacements during escalation. Do not sleep or poll, and do not declare yourself blocked; end your turn now, and the decision will be sent to you. Otherwise, if you change any entry, edge or merge-order hint, regenerate the breakdown and resubmit as above; the changed plan is reviewed again.\n";
 
 /// Mandatory first section after the title in `kind = 'design'` docs while
 /// `project_plan_scope_review` is on.
@@ -302,6 +303,12 @@ mod plan_prompt_tests {
         assert!(directive.contains(&format!("{boss} propose project-plan --file <plan.json>")));
         assert!(directive.contains("--render-markdown <breakdown.md>"));
         assert!(directive.contains("same JSON"));
+        assert!(directive.contains(
+            "do not sleep or poll, and do not declare yourself blocked; end your turn now, and the decision will be sent to you."
+        ));
+        assert!(PROJECT_PLAN_REVISION_UNCHANGED_ENTRIES.contains(
+            "Do not sleep or poll, and do not declare yourself blocked; end your turn now, and the decision will be sent to you."
+        ));
         assert!(directive.contains(SCOPE_VS_ASK_SECTION_REQUIREMENT));
         assert!(!compose_design_directive(None, None, false).contains(SCOPE_VS_ASK_SECTION_REQUIREMENT));
         assert!(
