@@ -460,6 +460,7 @@ struct RowHolds {
     human_driven: HashSet<String>,
     parked: HashSet<String>,
     deferred: HashSet<String>,
+    stopped_work_continuation: bool,
 }
 
 impl RowHolds {
@@ -470,14 +471,17 @@ impl RowHolds {
             human_driven: HashSet::new(),
             parked: HashSet::new(),
             deferred: HashSet::new(),
+            stopped_work_continuation: true,
         };
         let sql = format!(
             "SELECT t.id,
                     t.deleted_at IS NULL AND COALESCE(t.human_driven, 0) != 0,
                     {parked},
-                    t.deleted_at IS NULL AND COALESCE(t.deferred, 0) != 0
+                    t.deleted_at IS NULL AND COALESCE(t.deferred, 0) != 0,
+                    {continuation}
              FROM tasks t WHERE t.id IN (SELECT value FROM json_each(?1))",
             parked = parking::parked_task_sql("t"),
+            continuation = crate::stopped_work_continuation::enabled_sql(),
         );
         let mut stmt = conn.prepare(&sql)?;
         let rows = stmt.query_map([id_array(ids)], |row| {
@@ -486,10 +490,12 @@ impl RowHolds {
                 row.get::<_, bool>(1)?,
                 row.get::<_, bool>(2)?,
                 row.get::<_, bool>(3)?,
+                row.get::<_, bool>(4)?,
             ))
         })?;
         for row in rows {
-            let (id, human_driven, parked, deferred) = row?;
+            let (id, human_driven, parked, deferred, continuation) = row?;
+            holds.stopped_work_continuation = continuation;
             // Each single-item read answers `false` for an id that is not a
             // task id.
             if !id.starts_with("task_") {
@@ -608,21 +614,20 @@ fn abandoned_never_started_among(conn: &Connection, ids: &[&str]) -> Result<Hash
     if ids.is_empty() {
         return Ok(HashSet::new());
     }
-    let mut stmt = conn.prepare(
+    let mut stmt = conn.prepare(&format!(
         "SELECT e.work_item_id
          FROM work_executions e
          WHERE e.work_item_id IN (SELECT value FROM json_each(?1))
            AND e.kind <> 'progression'
-           AND e.status = 'abandoned'
-           AND e.started_at IS NULL
-           AND NOT EXISTS (SELECT 1 FROM work_runs r WHERE r.execution_id = e.id)
+           AND {remintable}
            AND e.id = (
              SELECT e2.id FROM work_executions e2
              WHERE e2.work_item_id = e.work_item_id AND e2.kind <> 'progression'
              ORDER BY e2.created_at DESC, e2.id DESC
              LIMIT 1
            )",
-    )?;
+        remintable = crate::stopped_work_continuation::abandoned_never_started_sql("e"),
+    ))?;
     let found = stmt
         .query_map([id_array(ids)], |row| row.get::<_, String>(0))?
         .collect::<rusqlite::Result<_>>()?;
@@ -765,12 +770,15 @@ fn classify_queued(
     let remintable = abandoned_never_started_among(conn, &abandoned)?;
     let cap_full = !crate::dispatch_admission::interactive_admission_slots_available(conn)?;
     let (mut revisions, mut unowned) = (Vec::new(), Vec::new());
+    let continuation = holds.stopped_work_continuation;
     for card in cards {
         let task = card.task;
         let code = if let Some(code) = holds.of(task) {
             code
         } else if task.deferred || holds.deferred.contains(&task.id) {
             DISPATCH_WAIT_REASON_DEFERRED
+        } else if continuation && crate::dispatch_admission::owns_delivered_pr(&task.kind, task.pr_url.as_deref()) {
+            DISPATCH_WAIT_REASON_PR_OPEN
         } else if card.latest.is_some() && !remintable.contains(&task.id) {
             // The reconciler never mints a replacement after a finished run.
             // A never-started abandoned row is reminted once the item is

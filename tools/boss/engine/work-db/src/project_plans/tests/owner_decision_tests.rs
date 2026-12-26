@@ -39,6 +39,8 @@ fn escalated() -> (tempfile::TempDir, WorkDb, String, String, String) {
 
 /// The run declares itself blocked and ends.
 fn stop(db: &WorkDb, work_item_id: &str, execution_id: &str) {
+    // Exercise the legacy design restart policy when PR continuations are disabled.
+    db.set_metadata("stopped_work_continuation", "false").unwrap();
     let payload = serde_json::to_string(&RunDoneProposalPayload {
         outcome: RunDoneOutcome::Blocked,
         summary: "Waited for the owner's decision.".into(),

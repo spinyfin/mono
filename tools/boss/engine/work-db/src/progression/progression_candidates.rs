@@ -406,6 +406,11 @@ fn classify_sql(a: &str, root: &str, attention: ClassifyAttention<'_>, include_c
     } else {
         String::new()
     };
+    // Live continuation state cannot be replayed over historical task snapshots.
+    let missing_continuation = match attention {
+        ClassifyAttention::Live => crate::stopped_work_continuation::missing_continuation_sql(a),
+        ClassifyAttention::At(_) => "0".into(),
+    };
     let trunk_queue = attention_open("wa.kind LIKE 'trunk_queue_%'");
     let abandoned = attention_open("wa.kind = 'abandoned_branch_no_pr'");
     let recovery = attention_open("wa.kind IN ('worker_recovery_permanent_error', 'worker_recovery_exhausted')");
@@ -436,6 +441,7 @@ fn classify_sql(a: &str, root: &str, attention: ClassifyAttention<'_>, include_c
            WHEN {trunk_queue} THEN NULL
            WHEN {a}.pr_url IS NULL AND {abandoned} THEN 'S22_abandoned_branch'
            WHEN {recovery} THEN 'S14_worker_recovery'
+           WHEN {missing_continuation} THEN 'S24_missing_continuation'
            WHEN {a}.status = 'in_review' AND {a}.pr_mergeable_state = 'conflicting'
                 AND NOT ({open_deferral}) THEN 'S5_merge_conflict'
            WHEN {a}.status = 'in_review' AND {a}.ci_required_state = 'fail'
@@ -525,6 +531,12 @@ fn stuck_since_sql(a: &str) -> String {
     format!(
         "CASE WHEN ({current_kind}) IS NULL THEN COALESCE(CAST({a}.updated_at AS INTEGER), {NOW})
          WHEN ({current_kind}) = 'S4_dependency_cycle' THEN {cycle_since}
+         WHEN ({current_kind}) = 'S24_missing_continuation' THEN
+           MAX(COALESCE(NULLIF(CAST({a}.updated_at AS INTEGER), 0), {NOW}),
+               COALESCE((SELECT COALESCE(CAST(e.finished_at AS INTEGER), {NOW})
+                         FROM work_executions e WHERE e.work_item_id = {a}.id
+                           AND e.kind != 'progression'
+                         ORDER BY e.created_at DESC, e.id DESC LIMIT 1), {NOW}))
          ELSE COALESCE((WITH current AS MATERIALIZED (
              SELECT ({current_kind}) AS kind
          ), {ITEM_ATTENTION_CTE} AS MATERIALIZED (

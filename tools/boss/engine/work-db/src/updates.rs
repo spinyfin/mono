@@ -959,7 +959,15 @@ impl WorkDb {
             crate::merge_conflict_merging::clear_stopped(tx, id)?;
         }
         let current = query_task(tx, id).require("task", id)?;
-        crate::declared_incomplete::resume_after_edit(tx, pending, &before, &current, actor, brief_submitted)?;
+        crate::declared_incomplete::resume_after_edit(
+            tx,
+            pending,
+            &before,
+            &current,
+            actor,
+            brief_submitted,
+            self.pr_state_checker.as_ref(),
+        )?;
         let mut updated = query_task(tx, id).require("task", id)?;
         // Audit the stored status before applying the board presentation.
         boothby::capture_task_update(tx, self, actor, &before, &updated, &task.updated_at)?;

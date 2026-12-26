@@ -115,6 +115,8 @@ fn resolve(db: &WorkDb, id: &str, resolution: GatekeeperResolution) -> boss_prot
 #[test]
 fn coordinator_rerun_records_outcome_and_repeated_unchanged_brief_escalates() {
     let (_dir, db) = open_db();
+    // The kill switch preserves the legacy bounded same-brief retry policy.
+    db.set_metadata("stopped_work_continuation", "false").unwrap();
     let product = create_test_product(&db);
     let original = work(&db, product.id, "Repair import");
     let exec = create_ready_chore_execution(&db, original.id.clone());
@@ -288,6 +290,8 @@ fn coordinator_park_never_queues_work() {
 #[test]
 fn rerun_preserves_a_title_only_items_empty_brief() {
     let (_dir, db) = open_db();
+    // The kill switch preserves the legacy bounded same-brief retry policy.
+    db.set_metadata("stopped_work_continuation", "false").unwrap();
     let product = create_test_product(&db);
     let original = create_test_chore(&db, product.id, "Repair import");
     let exec = create_ready_chore_execution(&db, original.id.clone());
@@ -324,6 +328,8 @@ fn stranded_autostart_recovery_is_idempotent_and_flagged() {
 #[test]
 fn changed_brief_allows_review_again_and_flag_off_refuses_coordinator_rerun() {
     let (_dir, db) = open_db();
+    // The kill switch preserves the legacy bounded same-brief retry policy.
+    db.set_metadata("stopped_work_continuation", "false").unwrap();
     let product = create_test_product(&db);
     let original = work(&db, product.id, "Repair import requirements");
     let exec = create_ready_chore_execution(&db, original.id.clone());
@@ -361,6 +367,8 @@ fn changed_brief_allows_review_again_and_flag_off_refuses_coordinator_rerun() {
 #[test]
 fn repeated_blocker_with_a_structured_question_goes_straight_to_the_owner() {
     let (_dir, db) = open_db();
+    // The kill switch preserves the legacy bounded same-brief retry policy.
+    db.set_metadata("stopped_work_continuation", "false").unwrap();
     let product = create_test_product(&db);
     let original = work(&db, product.id, "Repair import fixture");
     let exec = create_ready_chore_execution(&db, original.id.clone());
@@ -844,3 +852,6 @@ fn independent_cards_do_not_replace_or_block_the_worker_stop_decision() {
         assert_eq!(independent_status, "open");
     }
 }
+
+#[path = "stopped_work_continuation_tests.rs"]
+mod continuation;

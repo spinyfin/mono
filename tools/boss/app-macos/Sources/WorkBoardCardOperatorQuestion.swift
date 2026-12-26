@@ -86,6 +86,7 @@ struct OperatorQuestionBody: View {
             OperatorQuestionFullView(
                 question: question,
                 itemAnswers: answers ?? $itemAnswers,
+                stoppedReasonExpanded: true,
                 onAnswer: onAnswer,
                 onDismiss: {
                     showingDetail = false
@@ -421,6 +422,14 @@ struct OperatorQuestionFullView: View {
         _showingOriginalQuestion = State(initialValue: originalExpanded)
     }
 
+    private var runSummaryAlreadyShown: Bool {
+        guard let summary = question.runSummary else { return false }
+        if summary == question.provenance?.originalQuestion?.runSummary { return true }
+        return summary == question.stoppedReason
+            && FindingDecisionExplanation(question.explanation, choices: question.choices) == nil
+            && OperatorQuestionExplanation(question.explanation, optionLabels: question.optionLabels, choices: question.choices) != nil
+    }
+
     static let size = CGSize(width: 560, height: 640)
 
     var body: some View {
@@ -484,7 +493,7 @@ struct OperatorQuestionFullView: View {
                                let notes = question.provenance?.decisionSummary {
                                 section("Internal notes", notes, markdown: true)
                             }
-                            if let summary = question.runSummary {
+                            if let summary = question.runSummary, !runSummaryAlreadyShown {
                                 section("Run summary", summary, markdown: true)
                             }
                         }

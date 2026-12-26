@@ -405,6 +405,9 @@ struct RestartOpts<'a> {
     created_via: &'a str,
     stuck_kind: Option<&'a str>,
     brief_addendum: Option<(&'a str, &'a str)>,
+    /// The caller verified that conditions changed since the stop (for example
+    /// a recovered network failure), so an unchanged retry is intended.
+    conditions_changed: bool,
 }
 
 fn restart_in_review_ci_remediation_revision(
@@ -538,6 +541,7 @@ pub(super) fn redispatch(
             .brief_addendum
             .as_deref()
             .map(|addendum| (ctx.execution_id.as_str(), addendum)),
+        conditions_changed: false,
     };
     let execution = restart_item_inner(conn, pending, item, &opts, pr_checker, verb)?;
     Ok(Applied {
@@ -616,6 +620,7 @@ pub(crate) fn restart_item(
         created_via,
         stuck_kind: None,
         brief_addendum: None,
+        conditions_changed: true,
     };
     restart_item_inner(conn, pending, item, &opts, pr_checker, verb)
 }
@@ -628,6 +633,26 @@ fn restart_item_inner(
     pr_checker: &dyn PrStateChecker,
     verb: ProposalKind,
 ) -> VerbResult<WorkExecution> {
+    let checked_stop = crate::stopped_work_continuation::enabled(conn)?;
+    if checked_stop
+        && !opts.conditions_changed
+        && conn.query_row(
+            &format!(
+                "SELECT {}",
+                crate::stopped_work_continuation::unaddressed_blocked_stop_sql("?1")
+            ),
+            [&item.id],
+            |row| row.get::<_, bool>(0),
+        )?
+        && opts
+            .brief_addendum
+            .is_none_or(|(_, text)| text.trim().is_empty() || item.description.contains(text.trim()))
+    {
+        return Err(ProgressionVerbRefusal::Precondition {
+            verb: verb.to_string(),
+            message: "The worker declared the attempt incomplete; new instructions addressing its stop reason are required before retrying unchanged work.".into(),
+        }.into());
+    }
     let execution = if item.status == TaskStatus::InReview {
         if opts.stuck_kind == Some("S6_ci_failure") {
             restart_in_review_ci_remediation_revision(conn, pending, item, opts, pr_checker, verb)?
@@ -641,7 +666,8 @@ fn restart_item_inner(
             resolve_attention_kind_in_tx(conn, &item.id, CHURN_GUARD_PARKED_ATTENTION_KIND)?;
             via_engine_path(verb, request_pr_review_in_tx(conn, &item.id, pr_checker))?
         }
-    } else if item.status == TaskStatus::Blocked && crate::dispatch_admission::primary_pr_awaits_review(conn, &item.id)?
+    } else if (item.status == TaskStatus::Blocked || (checked_stop && item.status == TaskStatus::Todo))
+        && crate::dispatch_admission::primary_pr_awaits_review(conn, &item.id)?
     {
         if let Some((execution_id, addendum)) = opts.brief_addendum {
             append_progression_note(conn, item, execution_id, addendum, verb)?;

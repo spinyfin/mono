@@ -1226,6 +1226,18 @@ mod tests {
     }
 
     #[test]
+    fn a_verified_retry_is_not_refused_as_an_unchanged_retry_of_a_declared_stop() {
+        let fx = fx();
+        let (item, execution) = fx.failed("Flaky uplink", ERROR, 3);
+        fx.sql(
+            "UPDATE work_executions SET run_done_outcome = 'blocked' WHERE id = ?1",
+            [&execution],
+        );
+        let outcome = fx.retry(&fx.observation(&item, &execution, ENDPOINT, 1_000_000));
+        assert!(matches!(outcome, NetworkRetryOutcome::Retried { .. }), "{outcome:?}");
+    }
+
+    #[test]
     fn completed_work_starts_a_fresh_retry_budget() {
         let fx = fx();
         let (item, execution) = fx.failed("Recovered in between", ERROR, 3);
