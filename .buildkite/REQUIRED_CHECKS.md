@@ -165,7 +165,9 @@ recovers. The public job-data lookup needs no additional credential; a private
 pipeline would need an authenticated job lookup before using this recovery path.
 
 **When it cannot tell.** If the merge base, the changed files or Bazel's answer
-cannot be had, the step fails with the reason rather than passing. The affected
+cannot be had, the step fails with the reason rather than passing. The fetch of
+the base branch is retried with bounded backoff on timeout or failure before
+giving up, and never falls back to a stale local copy. The affected
 targets are recorded as `error`, and a later build of the commit decides them
 again, so a transient fault is cleared by rebuilding once it is gone. A failure
 to read or write the records also fails the step; reads and writes are retried

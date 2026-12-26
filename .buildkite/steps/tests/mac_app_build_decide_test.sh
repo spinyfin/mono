@@ -44,6 +44,7 @@ mkdir -p "${work}/.buildkite/steps" "${work}/tools/boss/app-macos" "${work}/tool
   "${work}/tools/capture-service/macos"
 cp "${workspace}/.buildkite/steps/mac-app-build-decide.sh" \
   "${workspace}/.buildkite/steps/mac_app_build_decision.py" \
+  "${workspace}/.buildkite/steps/exec_with_timeout.py" \
   "${workspace}/.buildkite/steps/bazel-startup-flags.sh" \
   "${workspace}/.buildkite/steps/bazel-server-lock.sh" "${work}/.buildkite/steps/"
 cp "${workspace}/.buildkite/pipeline-mac-app-build.yml" \

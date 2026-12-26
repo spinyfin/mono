@@ -43,9 +43,14 @@ import os
 import posixpath
 import re
 import shlex
+import signal
 import subprocess
 import sys
 import tempfile
+import threading
+import time
+
+from exec_with_timeout import TERM_GRACE_SECS, terminate_group
 
 # The target patterns mac-app-build.sh builds and tests. A test compares this
 # with that script.
@@ -71,11 +76,20 @@ SKIP_SUMMARY = 'skipped: no macOS app/installer targets affected'
 
 BUILD_FILE_NAMES = ('BUILD.bazel', 'BUILD')
 
-# How long one bazel query, and one git command, may take before the step runs
-# in full instead. Three queries and three git commands at these limits still
-# fit in the step's timeout_in_minutes (pipeline.yml: 15 min).
+# How long one bazel query, one git command, and one git fetch attempt may take
+# before the step runs in full instead. The fetch is retried on timeout,
+# non-zero exit, or start failure with FETCH_RETRY_DELAYS_SECS between attempts
+# (3 attempts total). Worst case inside mac-app-build-decide's 15-minute (900s)
+# timeout_in_minutes (pipeline.yml):
+#   3 queries * 200s                   = 600s
+#   3 fetch attempts * (40s + 5s)      = 135s  (40s timeout + TERM_GRACE_SECS)
+#   fetch delays (5s + 15s)            =  20s
+#   2 other git cmds * 60s             = 120s  (merge-base, diff)
+#   total                              = 875s  (25s headroom under 900s)
 QUERY_TIMEOUT_SECS = 200
 GIT_TIMEOUT_SECS = 60
+FETCH_TIMEOUT_SECS = 40
+FETCH_RETRY_DELAYS_SECS = (5, 15)
 
 # Every label in MODULE.bazel that names something in this repository.
 _MAIN_LABEL = re.compile(r'''["'](?:@@|@)?//([^"':\s]*)(?::([^"'\s]*))?["']''')
@@ -211,16 +225,81 @@ def pattern_directory(pattern):
     return pattern[2:-len('/...')]
 
 
+def _cleanup_process_group(process):
+    """Terminate `process`'s group with SIGTERM->SIGKILL and drain pipes with a bound."""
+    terminate_group(process)
+    try:
+        process.communicate(timeout=1)
+    except (subprocess.TimeoutExpired, OSError, ValueError):
+        for stream in (process.stdout, process.stderr):
+            if stream is not None:
+                try:
+                    stream.close()
+                except OSError:
+                    pass
+
+
+def _run_with_process_group(argv, cwd, timeout):
+    """Run `argv` in its own session so timeouts and interrupts kill its children."""
+    restore_sigterm = False
+    previous_sigterm = None
+    if threading.current_thread() is threading.main_thread():
+        previous_sigterm = signal.getsignal(signal.SIGTERM)
+        if previous_sigterm == signal.SIG_DFL:
+            def _handle_sigterm(signum, _frame):
+                raise SystemExit(128 + signum)
+            signal.signal(signal.SIGTERM, _handle_sigterm)
+            restore_sigterm = True
+    try:
+        process = subprocess.Popen(
+            argv,
+            cwd=cwd,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            start_new_session=True,
+        )
+        try:
+            stdout, stderr = process.communicate(timeout=timeout)
+        except BaseException:
+            _cleanup_process_group(process)
+            raise
+        return subprocess.CompletedProcess(argv, process.returncode, stdout, stderr)
+    finally:
+        if restore_sigterm:
+            signal.signal(signal.SIGTERM, previous_sigterm)
+
+
+def _remove_stale_fetch_locks(root, ref):
+    """Remove lock files a timed-out `git fetch` may have left behind."""
+    git_dir = os.path.join(root, '.git')
+    if not os.path.isdir(git_dir):
+        return
+    candidates = [
+        os.path.join(git_dir, 'FETCH_HEAD.lock'),
+        os.path.join(git_dir, 'shallow.lock'),
+        os.path.join(git_dir, 'packed-refs.lock'),
+        os.path.join(git_dir, 'refs', 'remotes', 'origin', ref + '.lock'),
+    ]
+    for path in candidates:
+        try:
+            os.unlink(path)
+        except OSError:
+            pass
+
+
 class Workspace:
     """The checkout, git and bazel. Tests replace `run` and point `root` at a fixture."""
 
     def __init__(self, root, bazel=('bazel',), run=subprocess.run,
-                 query_timeout=QUERY_TIMEOUT_SECS, log=None):
+                 query_timeout=QUERY_TIMEOUT_SECS, log=None,
+                 sleep=time.sleep, clock=time.monotonic):
         self.root = root
         self.bazel = list(bazel)
         self.run = run
         self.query_timeout = query_timeout
         self.log = log or (lambda message: print(message, flush=True))
+        self.sleep = sleep
+        self.clock = clock
 
     def read_text(self, path):
         try:
@@ -265,6 +344,48 @@ class Workspace:
     def git(self, *args):
         return self._command(['git'] + list(args), 'git ' + args[0], GIT_TIMEOUT_SECS)
 
+    def fetch(self, ref, timeout=FETCH_TIMEOUT_SECS, retry_delays=FETCH_RETRY_DELAYS_SECS):
+        """Fetch `ref` from `origin` with bounded retries and per-attempt logging."""
+        argv = ['git', 'fetch', '--no-tags', '--quiet', 'origin', ref]
+        delays = list(retry_delays)
+        total_attempts = len(delays) + 1
+        last_error = None
+        for attempt in range(1, total_attempts + 1):
+            started = self.clock()
+            self.log('$ ' + ' '.join(shlex.quote(arg) for arg in argv))
+            timed_out = False
+            try:
+                if self.run is subprocess.run:
+                    result = _run_with_process_group(argv, cwd=self.root, timeout=timeout)
+                else:
+                    result = self.run(argv, cwd=self.root, stdout=subprocess.PIPE,
+                                      stderr=subprocess.PIPE, timeout=timeout)
+            except subprocess.TimeoutExpired:
+                timed_out = True
+                outcome = 'timeout'
+                last_error = 'git fetch did not finish within %ss' % timeout
+            except OSError as error:
+                outcome = 'oserror'
+                last_error = 'git fetch could not be started: %s' % error
+            else:
+                if result.returncode == 0:
+                    duration = self.clock() - started
+                    self.log('[git-fetch] attempt=%d/%d duration=%.1fs outcome=ok'
+                             % (attempt, total_attempts, duration))
+                    return result.stdout
+                outcome = 'exit:%s' % result.returncode
+                tail = result.stderr.decode('utf-8', 'replace').strip().splitlines()[-15:]
+                last_error = 'git fetch failed with exit status %s:\n%s' % (
+                    result.returncode, '\n'.join(tail))
+            duration = self.clock() - started
+            self.log('[git-fetch] attempt=%d/%d duration=%.1fs outcome=%s'
+                     % (attempt, total_attempts, duration, outcome))
+            if timed_out:
+                _remove_stale_fetch_locks(self.root, ref)
+            if attempt < total_attempts:
+                self.sleep(delays[attempt - 1])
+        raise CannotDecide('%s (after %d attempts)' % (last_error, total_attempts))
+
     def query(self, expression, *options):
         """Run `bazel query` on `expression` and return its standard output."""
         with tempfile.NamedTemporaryFile('w', suffix='.query', delete=False) as handle:
@@ -285,7 +406,7 @@ def changed_files(workspace, default_branch):
     and so a larger diff, which is safe but would run the step for changes that
     are already on the default branch; fetch it first.
     """
-    workspace.git('fetch', '--no-tags', '--quiet', 'origin', default_branch)
+    workspace.fetch(default_branch)
     base = workspace.git('merge-base', 'FETCH_HEAD', 'HEAD').decode('ascii', 'replace').strip()
     if not base:
         raise CannotDecide('no merge base with origin/%s' % default_branch)
