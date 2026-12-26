@@ -55,7 +55,9 @@ mod review_guide_guard;
 pub use review_guide_guard::{review_guide_allow_rules, review_guide_deny_rules};
 mod reviewer_publish_guard;
 mod rollout_calls;
-pub use rollout_calls::batch::{apply_batched_command_results_flag, set_batched_command_results_enabled};
+pub use rollout_calls::batch::{
+    apply_batched_command_results_flag, batched_command_results_switch_enabled, set_batched_command_results_enabled,
+};
 mod tool_surface_guard;
 
 #[cfg(test)]
@@ -2587,13 +2589,17 @@ impl AgentDriver for CodexDriver {
         } else {
             canonical_rollout_tool_output(tool_response)
         };
-        if output.is_error {
+        // A batch response's exit code is the first nonzero sibling's, not
+        // the status of the command that printed a PR URL. Keep scanning it:
+        // the command gates and per-candidate branch verification downstream
+        // still decide which URL, if any, binds.
+        if output.is_error && !boss_engine_codex_rollout::batch::is_batch_response(tool_response) {
             return None;
         }
         // Unwrap the shell result before publication parsing, so the verified
         // `head` line is not hidden inside a JSON-escaped output field.
         Some(PrUrlCaptureFeed {
-            output_text: output.body,
+            output_text: boss_engine_codex_rollout::batch::capture_text(tool_response).unwrap_or(output.body),
             command,
         })
     }

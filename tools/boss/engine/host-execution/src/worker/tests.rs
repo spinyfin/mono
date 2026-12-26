@@ -971,8 +971,11 @@ async fn grok_spawn_stops_waiting_once_the_delivered_marker_appears() {
     );
 }
 
+static REPLICA_SWITCH_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 #[tokio::test]
 async fn replica_kill_switch_stops_the_buildkite_cli_link_on_a_remote_host() {
+    let _switch_lock = REPLICA_SWITCH_LOCK.lock().await;
     let root = tempfile::tempdir().unwrap();
     let host_bk = Path::new(&std::env::var_os("HOME").unwrap()).join(".config/bk.yaml");
     std::fs::create_dir_all(host_bk.parent().unwrap()).unwrap();
@@ -1010,8 +1013,9 @@ async fn replica_kill_switch_stops_the_buildkite_cli_link_on_a_remote_host() {
     assert!(links[1].as_ref().is_some_and(|source| source.ends_with("bk.yaml")));
 }
 
-#[test]
-fn replica_switches_apply_codex_batched_command_results_flag() {
+#[tokio::test]
+async fn replica_switches_apply_codex_batched_command_results_flag() {
+    let _switch_lock = REPLICA_SWITCH_LOCK.lock().await;
     let root = tempfile::tempdir().unwrap();
     let socket = root.path().join("events.sock");
     let mut env = BTreeMap::from([(
@@ -1023,6 +1027,7 @@ fn replica_switches_apply_codex_batched_command_results_flag() {
     let path = boss_engine_driver::github_repo_admin_guard::replica_path(&socket);
     let flags = boss_feature_flags::FeatureFlagsStore::new(path);
     assert!(!flags.peek_enabled(boss_feature_flags::CODEX_BATCHED_COMMAND_RESULTS_FLAG));
+    assert!(!boss_engine_driver::codex::batched_command_results_switch_enabled());
 
     // Restore default on for the process.
     let mut env_on = BTreeMap::from([(
@@ -1031,6 +1036,7 @@ fn replica_switches_apply_codex_batched_command_results_flag() {
     )]);
     super::materialise_feature_flags_replica(&mut env_on, Some(&socket), None).unwrap();
     super::apply_replica_switches(&env_on);
+    assert!(boss_engine_driver::codex::batched_command_results_switch_enabled());
 }
 
 #[test]

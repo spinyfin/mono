@@ -118,6 +118,20 @@ fn a_script_whose_block_order_cannot_be_trusted_has_no_plan() {
 }
 
 #[test]
+fn the_plan_parser_uses_the_shared_lexer_for_regex_and_template_literals() {
+    let script = r#"const results = await Promise.all([
+  tools.exec_command({cmd: "a"}), tools.exec_command({cmd: "b"})
+]);
+const pattern = /}/;
+const note = `outer ${`inner ${/}/.source}`} ${"}"}`;
+for (const result of results) text(result);"#;
+    assert_eq!(
+        exits(&plan(script), &[exited(0), exited(3)]),
+        [(0, Some(0)), (1, Some(3))]
+    );
+}
+
+#[test]
 fn a_poll_plan_names_the_session_each_result_belongs_to() {
     let script = r#"const results = await Promise.all([
   tools.write_stdin({session_id: 11, chars: ""}), tools.write_stdin({session_id: 12, chars: ""})
@@ -142,4 +156,19 @@ fn printed_blocks_drop_the_header_and_split_concatenated_documents() {
 
     let prose = Value::String(format!("{header}{}\ndone", exited(0)));
     assert_eq!(printed_blocks(&prose).len(), 1);
+}
+
+#[test]
+fn malformed_literals_and_comments_fail_closed() {
+    for suffix in [
+        "'unfinished",
+        "\"unfinished",
+        "/* unfinished",
+        "/unfinished",
+        "`unfinished",
+        "`x${'unfinished}`",
+    ] {
+        let source = format!("{RUN_TWO}for (const r of results) text(r); {suffix}");
+        assert!(plan_cell_script(&source).is_none(), "accepted {source}");
+    }
 }

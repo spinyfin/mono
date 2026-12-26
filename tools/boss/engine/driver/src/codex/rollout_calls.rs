@@ -89,7 +89,8 @@ pub(super) const MAX_TRACKED_TRANSCRIPT_TOOL_CALLS: usize = 4096;
 /// Serialisable because an open call is part of what a readopted progress
 /// session has to carry forward: dropping it turns the matching output record
 /// into an unpaired one. See [`RolloutCallSnapshot`].
-#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize, bon::Builder)]
+#[builder(on(String, into))]
 pub(super) struct RolloutToolCall {
     pub(super) tool_name: String,
     pub(super) tool_input: Value,
@@ -114,6 +115,14 @@ pub(super) struct RolloutToolCall {
     /// blocks can be attributed to them. See [`batch`].
     #[serde(default)]
     pub(super) batch: Option<batch::CallBatch>,
+    /// Blocks a multi-origin poll printed before it yielded, kept so the
+    /// wait that finishes it can read the whole planned print sequence.
+    #[serde(default)]
+    pub(super) poll_printed: Vec<String>,
+    /// Whether this poll was classified as spanning several origins. Only
+    /// then does its wait bypass the single-result correlator.
+    #[serde(default)]
+    pub(super) multi_origin_poll: bool,
 }
 
 /// A write_stdin poll that stayed open at a turn boundary.
@@ -193,6 +202,8 @@ pub(super) enum OutputDisposition {
     /// output — `call` is the call that issued the command, which for a
     /// continuation is *not* the call this output's `call_id` names.
     Completed(RolloutToolCall),
+    /// Results from a poll of several origins, each paired with its own output.
+    Origins(Vec<(RolloutToolCall, Value)>),
     /// The cell forwarded output, but omitted the command's terminal signal.
     /// Report this record so downstream consumers retain its body, while
     /// keeping the call open for abandoned-command detection at the boundary.
@@ -827,6 +838,8 @@ mod tests {
             tool_input: json!({"command": command}),
             issues_command: true,
             open_poll: None,
+            poll_printed: Vec::new(),
+            multi_origin_poll: false,
             batch: None,
         }
     }
@@ -837,6 +850,8 @@ mod tests {
             tool_input: json!({"cell_id": cell_id, "yield_time_ms": 30000}),
             issues_command: true,
             open_poll: None,
+            poll_printed: Vec::new(),
+            multi_origin_poll: false,
             batch: None,
         }
     }
@@ -861,6 +876,8 @@ mod tests {
             tool_input: canonical.tool_input,
             issues_command: canonical.issues_command,
             open_poll: None,
+            poll_printed: Vec::new(),
+            multi_origin_poll: false,
             batch: None,
         }
     }
@@ -890,6 +907,8 @@ mod tests {
             tool_input: canonical.tool_input,
             issues_command: canonical.issues_command,
             open_poll: None,
+            poll_printed: Vec::new(),
+            multi_origin_poll: false,
             batch: None,
         }
     }
@@ -1219,6 +1238,8 @@ mod tests {
                     tool_input: json!({"yield_time_ms": 30000}),
                     issues_command: true,
                     open_poll: None,
+                    poll_printed: Vec::new(),
+                    multi_origin_poll: false,
                     batch: None,
                 },
             )
@@ -1819,6 +1840,8 @@ mod tests {
             tool_input: exec_canonical.tool_input,
             issues_command: exec_canonical.issues_command,
             open_poll: None,
+            poll_printed: Vec::new(),
+            multi_origin_poll: false,
             batch: None,
         };
         tracker.observe_call("exec", exec_call).unwrap();

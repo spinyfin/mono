@@ -30,6 +30,8 @@ fn rollout_call(item_type: &str, payload: Value) -> RolloutToolCall {
         tool_input: canonical.tool_input,
         issues_command: canonical.issues_command,
         open_poll: None,
+        poll_printed: Vec::new(),
+        multi_origin_poll: false,
         batch: canonical.cell_plan.map(|plan| match plan {
             boss_engine_codex_rollout::batch::CellScriptPlan::Planned(plan) => batch::CallBatch::from_plan(plan),
             boss_engine_codex_rollout::batch::CellScriptPlan::UnplannedMultiCommand => {
@@ -143,16 +145,33 @@ fn a_nonzero_exit_completes_the_command_and_is_reported_as_an_error() {
     assert!(open_commands(&mut tracker).is_empty());
 }
 
-/// One finished, one holding session 7.
+/// One finished, one holding session 7. The finished result is reported even
+/// though the sibling keeps the batch open.
 fn one_still_running() -> RolloutCallTracker {
     let (tracker, disposition) = observe(&two_blocks(), &[exited(0), running(7)]);
-    assert!(matches!(disposition, OutputDisposition::StillRunning { cell_id: None }));
+    assert!(matches!(disposition, OutputDisposition::UnconfirmedResult(_)));
     tracker
 }
 
 #[test]
 fn a_finished_command_does_not_complete_its_running_sibling() {
     assert_eq!(open_commands(&mut one_still_running()), ["bazel test //b"]);
+}
+
+#[test]
+fn finished_output_is_reported_while_a_sibling_is_still_running() {
+    let (mut tracker, disposition) = observe(&two_blocks(), &[exited(0), running(7)]);
+    let OutputDisposition::UnconfirmedResult(call) = &disposition else {
+        panic!("finished output was withheld: {disposition:?}");
+    };
+    let response = call.batch_response().expect("a batch response");
+    assert!(
+        response["output"]
+            .as_str()
+            .is_some_and(|output| output.contains(&exited(0))),
+        "{response}"
+    );
+    assert_eq!(open_commands(&mut tracker), ["bazel test //b"]);
 }
 
 #[test]
@@ -200,7 +219,7 @@ fn a_batched_poll_finishes_each_session_on_its_own_result() {
 for (const poll of polls) text(poll);"#;
     let blocks = completed_blocks(&[exited(0), running(8)]);
     let disposition = step(&mut tracker, "poll", exec_cell("poll", script), blocks);
-    assert!(matches!(disposition, OutputDisposition::StillRunning { .. }));
+    assert!(matches!(disposition, OutputDisposition::UnconfirmedResult(_)));
     assert_eq!(open_commands(&mut tracker), ["bazel test //b"]);
 }
 
@@ -346,7 +365,7 @@ text(b);"#;
 }
 
 #[test]
-fn poll_spanning_two_batches_leaves_both_batches_open() {
+fn poll_spanning_two_batches_applies_only_the_result_it_printed() {
     let mut tracker = RolloutCallTracker::default();
     let script_a = r#"const results = await Promise.all([
   tools.exec_command({cmd: "cmd a1"}), tools.exec_command({cmd: "cmd a2"}),
@@ -380,11 +399,79 @@ text(a);"#;
         exec_cell("poll", poll),
         completed_blocks(&[exited(0)]),
     );
-    assert!(
-        matches!(disp_poll, OutputDisposition::UnconfirmedResult(_)),
-        "got {disp_poll:?}"
+    assert!(matches!(disp_poll, OutputDisposition::Origins(_)), "got {disp_poll:?}");
+    assert_eq!(open_commands(&mut tracker), ["cmd a2", "cmd b1\ncmd b2"]);
+}
+
+#[test]
+fn a_planned_poll_spanning_two_batches_closes_every_reported_command() {
+    let mut tracker = RolloutCallTracker::default();
+    let script_a = r#"const results = await Promise.all([
+  tools.exec_command({cmd: "cmd a1"}), tools.exec_command({cmd: "cmd a2"}),
+]);
+for (const result of results) text(result);"#;
+    let script_b = r#"const results = await Promise.all([
+  tools.exec_command({cmd: "cmd b1"}), tools.exec_command({cmd: "cmd b2"}),
+]);
+for (const result of results) text(result);"#;
+    step(
+        &mut tracker,
+        "a",
+        exec_cell("a", script_a),
+        completed_blocks(&[running(7), running(8)]),
     );
-    assert_eq!(open_commands(&mut tracker), ["cmd a1\ncmd a2", "cmd b1\ncmd b2"]);
+    step(
+        &mut tracker,
+        "b",
+        exec_cell("b", script_b),
+        completed_blocks(&[running(9), running(10)]),
+    );
+
+    let poll = r#"const a = await tools.write_stdin({session_id: 7, chars: ""});
+const b = await tools.write_stdin({session_id: 8, chars: ""});
+const c = await tools.write_stdin({session_id: 9, chars: ""});
+const d = await tools.write_stdin({session_id: 10, chars: ""});
+text(a); text(b); text(c); text(d);"#;
+    let disp_poll = step(
+        &mut tracker,
+        "poll",
+        exec_cell("poll", poll),
+        completed_blocks(&[exited(0), exited(0), exited(0), exited(0)]),
+    );
+    assert!(matches!(disp_poll, OutputDisposition::Origins(_)), "got {disp_poll:?}");
+    assert!(open_commands(&mut tracker).is_empty());
+}
+
+#[test]
+fn a_planned_poll_spanning_a_batch_and_a_single_command_closes_both() {
+    let mut tracker = RolloutCallTracker::default();
+
+    // An ordinary single command that yielded session 11.
+    let single = r#"text(await tools.exec_command({cmd: "cmd single"}));"#;
+    let disp = step(&mut tracker, "single", exec_cell("single", single), yielded("3"));
+    assert!(matches!(disp, OutputDisposition::StillRunning { .. }));
+    let wait = function_call("wait", "single-w", json!({"cell_id": "3"}));
+    let disp = step(&mut tracker, "single-w", wait, completed_blocks(&[running(11)]));
+    assert!(matches!(disp, OutputDisposition::StillRunning { .. }));
+
+    // A batch with one finished command and one still on session 9.
+    let disp = step(
+        &mut tracker,
+        "batch",
+        exec_cell("batch", &two_blocks()),
+        completed_blocks(&[exited(0), running(9)]),
+    );
+    assert!(matches!(disp, OutputDisposition::UnconfirmedResult(_)));
+
+    let poll = r#"const a = await tools.write_stdin({session_id: 11, chars: ""});
+const b = await tools.write_stdin({session_id: 9, chars: ""});
+text(a); text(b);"#;
+    let disp_poll = step(&mut tracker, "poll", exec_cell("poll", poll), yielded("9"));
+    assert!(matches!(disp_poll, OutputDisposition::StillRunning { .. }));
+    let wait = function_call("wait", "poll-w", json!({"cell_id": "9"}));
+    let disp_poll = step(&mut tracker, "poll-w", wait, completed_blocks(&[exited(0), exited(0)]));
+    assert!(matches!(disp_poll, OutputDisposition::Origins(_)), "got {disp_poll:?}");
+    assert!(open_commands(&mut tracker).is_empty());
 }
 
 #[test]
@@ -401,10 +488,10 @@ for (const poll of polls) text(poll);"#;
         exec_cell("poll", poll),
         completed_blocks(&[exited(0), running(99)]),
     );
-    assert!(matches!(disp, OutputDisposition::UnconfirmedResult(_)), "got {disp:?}");
+    assert!(matches!(disp, OutputDisposition::Origins(_)), "got {disp:?}");
     assert_eq!(
         open_commands(&mut tracker),
-        [BOTH, "write_stdin session 99 (no terminal result observed)"]
+        ["bazel test //b", "write_stdin session 99 (no terminal result observed)"]
     );
 }
 
@@ -432,7 +519,7 @@ fn repeated_wait_on_still_running_batch_cell_resolves() {
     // First wait returns Script completed with one command still running.
     let wait1 = function_call("wait", "w1", json!({"cell_id": "3"}));
     let disp = step(&mut tracker, "w1", wait1, completed_blocks(&[exited(0), running(7)]));
-    assert!(matches!(disp, OutputDisposition::StillRunning { cell_id: Some(ref id) } if id == "3"));
+    assert!(matches!(disp, OutputDisposition::UnconfirmedResult(_)));
 
     // Second wait on the same cell id resolves instead of UnresolvableWait.
     let wait2 = function_call("wait", "w2", json!({"cell_id": "3"}));

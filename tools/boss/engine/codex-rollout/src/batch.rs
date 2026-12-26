@@ -25,6 +25,20 @@ use serde_json::{Value, json};
 
 use crate::cell::parse_cell_output;
 
+/// Marker on the synthesized tool response for a multi-command cell. It lets
+/// consumers that gate on a single command's exit status (PR-URL capture)
+/// tell a batch response from an ordinary failed command, whose nonzero
+/// status really does make its output unreliable.
+pub const BATCH_RESPONSE_MARKER: &str = "boss_batched";
+
+/// Whether `value` is the synthesized tool response for a multi-command cell.
+pub fn is_batch_response(value: &Value) -> bool {
+    value
+        .get(BATCH_RESPONSE_MARKER)
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+}
+
 /// What one result block says about a command.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Status {
@@ -40,6 +54,8 @@ pub struct Reading {
     pub call: usize,
     pub session_id: Option<String>,
     pub status: Status,
+    /// The unwrapped result belonging to this call.
+    pub output: Value,
 }
 
 /// The blocks a cell's script printed: the output content blocks without the
@@ -71,6 +87,34 @@ pub fn printed_blocks(output: &Value) -> Vec<String> {
         }
         _ => Vec::new(),
     }
+}
+
+/// Capture text from a batch, unwrapping each shell result independently.
+/// Preserve diagnostics that are not structured result chunks.
+pub fn capture_text(response: &Value) -> Option<String> {
+    if !is_batch_response(response) {
+        return None;
+    }
+    let blocks = response.get("output_blocks").and_then(Value::as_array);
+    let fallback;
+    let texts = if let Some(blocks) = blocks {
+        blocks.iter().filter_map(Value::as_str).collect::<Vec<_>>()
+    } else {
+        fallback = printed_blocks(&Value::String(response.get("output")?.as_str()?.to_owned()));
+        fallback.iter().map(String::as_str).collect()
+    };
+    Some(
+        texts
+            .into_iter()
+            .map(|block| {
+                serde_json::from_str::<Value>(block)
+                    .ok()
+                    .and_then(|value| value.get("output").and_then(Value::as_str).map(str::to_owned))
+                    .unwrap_or_else(|| block.to_owned())
+            })
+            .collect::<Vec<_>>()
+            .join("\n"),
+    )
 }
 
 /// The status a structured harness result reports, with its session id.
@@ -198,6 +242,16 @@ impl Batch {
             .all(|command| matches!(command.state, CommandState::Exited(_)))
     }
 
+    /// How many commands have a terminal result. The driver compares this
+    /// before and after one output record to tell whether the record carried
+    /// a newly finished command.
+    pub fn exited_count(&self) -> usize {
+        self.commands
+            .iter()
+            .filter(|command| matches!(command.state, CommandState::Exited(_)))
+            .count()
+    }
+
     /// The commands not yet exited, one per line, when that is a strict and
     /// fully named subset of the cell's commands.
     pub fn open_commands(&self) -> Option<String> {
@@ -227,10 +281,12 @@ impl Batch {
         });
         let failed = codes.clone().find(|code| *code != 0);
         let all_known = codes.count() == self.commands.len();
-        Some(match failed.or(all_known.then_some(0)) {
-            Some(exit_code) => json!({"output": output, "exit_code": exit_code}),
-            None => json!({"output": output}),
-        })
+        let mut response = json!({"output": output, "output_blocks": self.body});
+        response[BATCH_RESPONSE_MARKER] = json!(true);
+        if let Some(exit_code) = failed.or(all_known.then_some(0)) {
+            response["exit_code"] = json!(exit_code);
+        }
+        Some(response)
     }
 }
 

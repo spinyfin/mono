@@ -1,5 +1,6 @@
 //! Spoke daemon: durable workspace execution, token-identified workers, mTLS stream.
 mod network_probe;
+mod replica_switches;
 mod commands {
     use anyhow::Result;
     use boss_host_execution::{
@@ -209,7 +210,7 @@ mod commands {
                     Some(command::Body::Upgrade(upgrade)) => {
                         apply_upgrade(&gateway.state_dir, &command.command_id, upgrade)
                     }
-                    Some(command::Body::FeatureFlags(flags)) => apply_feature_flags(
+                    Some(command::Body::FeatureFlags(flags)) => super::replica_switches::apply_feature_flags(
                         &gateway.state_dir,
                         &command.command_id,
                         flags,
@@ -278,37 +279,6 @@ mod commands {
         let (config, _) = super::install_status_paths();
         let etc = config.parent();
         etc.is_some_and(|etc| etc.join("update-claimed.json").is_file() || etc.join("upgrade-active").is_file())
-    }
-
-    fn apply_feature_flags(
-        state_dir: &Path,
-        command_id: &str,
-        flags: &boss_protocol_spoke::v1::FeatureFlags,
-        last_generation: &std::sync::atomic::AtomicU64,
-    ) -> CommandResult {
-        let path = boss_engine_driver::github_repo_admin_guard::replica_path(&state_dir.join("events.sock"));
-        match boss_engine_driver::github_repo_admin_guard::apply_replica_if_fresh(
-            &path,
-            &flags.toml,
-            flags.generation,
-            Some(last_generation),
-        ) {
-            Ok(_) => {
-                boss_engine_driver::codex::apply_batched_command_results_flag(&path);
-                CommandResult {
-                    command_id: command_id.into(),
-                    code: ResultCode::Ok.into(),
-                    reason: String::new(),
-                    value: None,
-                }
-            }
-            Err(error) => CommandResult {
-                command_id: command_id.into(),
-                code: ResultCode::Rejected.into(),
-                reason: format!("cannot write feature-flags replica: {error}"),
-                value: None,
-            },
-        }
     }
 
     fn apply_upgrade(state_dir: &Path, command_id: &str, upgrade: &boss_protocol_spoke::v1::Upgrade) -> CommandResult {
@@ -590,9 +560,7 @@ async fn serve(args: Args, homes_root: PathBuf) -> Result<()> {
         host_id: args.host_id.clone(),
     };
     let hook_path = args.state_dir.join("events.sock");
-    boss_engine_driver::codex::apply_batched_command_results_flag(
-        &boss_engine_driver::github_repo_admin_guard::replica_path(&hook_path),
-    );
+    replica_switches::apply_startup_replica(&args.state_dir);
     let hooks = boss_spoke_ingress::hooks::bind(&hook_path)?;
     let worker_path = args.state_dir.join("worker.sock");
     let workers = boss_spoke_ingress::hooks::bind(&worker_path)?;

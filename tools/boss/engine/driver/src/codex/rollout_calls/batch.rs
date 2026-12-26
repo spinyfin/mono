@@ -9,7 +9,7 @@ use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use boss_engine_codex_rollout::batch::{Batch, CellPlan, PlannedCall, Status, printed_blocks};
+use boss_engine_codex_rollout::batch::{Batch, CellPlan, PlannedCall, Reading, Status, printed_blocks};
 use boss_engine_codex_rollout::cell::{
     CellOutcome, CellOutput, payload_session_id, write_stdin_call_count, write_stdin_session_id,
     write_stdin_session_ids_from_script,
@@ -29,6 +29,12 @@ pub fn set_batched_command_results_enabled(enabled: bool) {
     BATCHED_RESULTS_ENABLED.store(enabled, Ordering::Release);
 }
 
+/// The process-wide switch, without the per-test thread override. This is
+/// the value a host or spoke's replica apply actually changed.
+pub fn batched_command_results_switch_enabled() -> bool {
+    BATCHED_RESULTS_ENABLED.load(Ordering::Acquire)
+}
+
 /// Apply the kill switch from a feature-flags file. A spoke host has no live
 /// flag store, only the replica the engine pushes to it.
 pub fn apply_batched_command_results_flag(path: &Path) {
@@ -40,7 +46,7 @@ pub fn apply_batched_command_results_flag(path: &Path) {
 thread_local! {
     /// Stands in for the process-wide switch on one test thread, so a test of
     /// the off state cannot change what a parallel test observes.
-    pub(super) static TEST_OVERRIDE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    pub(super) static TEST_OVERRIDE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(Some(true)) };
 }
 
 pub(super) fn batched_command_results_enabled() -> bool {
@@ -48,7 +54,7 @@ pub(super) fn batched_command_results_enabled() -> bool {
     if let Some(enabled) = TEST_OVERRIDE.get() {
         return enabled;
     }
-    BATCHED_RESULTS_ENABLED.load(Ordering::Acquire)
+    batched_command_results_switch_enabled()
 }
 
 /// What a multi-call cell is, carried on its [`RolloutToolCall`].
@@ -154,6 +160,24 @@ impl RolloutCallTracker {
         parsed: Option<&CellOutput>,
         binding: Option<&WaitBinding>,
     ) -> Option<OutputDisposition> {
+        // A planned poll that touched several origins keeps its own call as
+        // the origin of the cell it yielded. Route the wait's output back
+        // through the same multi-origin reading instead of letting the
+        // single-result correlator see a payload it cannot attribute.
+        if let Some(binding) = binding {
+            let poll = self.calls.get(&binding.origin).and_then(|call| {
+                (call.multi_origin_poll && call.poll_plan().is_some()).then(|| {
+                    let untracked = match &call.open_poll {
+                        Some(OpenPoll::Session(session)) => vec![session.clone()],
+                        _ => Vec::new(),
+                    };
+                    (binding.origin.clone(), untracked)
+                })
+            });
+            if let Some((origin, untracked)) = poll {
+                return Some(self.observe_multi_or_partial_poll(&origin, output, parsed, untracked));
+            }
+        }
         let origin = match binding {
             Some(binding) => binding.origin.clone(),
             None => {
@@ -164,7 +188,7 @@ impl RolloutCallTracker {
                     match self.classify_poll_target(call_id, output, parsed) {
                         PollTarget::SingleOrigin(origin) => origin,
                         PollTarget::MultiOrPartial { untracked } => {
-                            return Some(self.observe_multi_or_partial_poll(call_id, parsed, untracked));
+                            return Some(self.observe_multi_or_partial_poll(call_id, output, parsed, untracked));
                         }
                         PollTarget::Untracked => return None,
                     }
@@ -197,6 +221,7 @@ impl RolloutCallTracker {
             None => None,
         };
         let before = commands.batch.running_sessions();
+        let exited_before = commands.batch.exited_count();
         let mut commands = commands.clone();
         let removed_poll = binding.and_then(|binding| commands.polls.remove(&binding.cell_id));
         self.last_call_id = Some(origin.clone());
@@ -279,6 +304,7 @@ impl RolloutCallTracker {
         } else {
             None
         };
+        let finished_result = exited_before < commands.batch.exited_count();
         if let Some(call) = self.calls.get_mut(&origin)
             && let Some(slot) = call.command_batch_mut()
         {
@@ -293,7 +319,10 @@ impl RolloutCallTracker {
         if done {
             return self.calls.remove(&origin).map(OutputDisposition::Completed);
         }
-        if running.is_empty() {
+        if running.is_empty() || finished_result {
+            // A completed cell that finished at least one command still owes
+            // its output to capture / denial scanning, even while a sibling
+            // keeps the call open. The session bindings were re-armed above.
             self.calls
                 .get(&origin)
                 .cloned()
@@ -330,37 +359,114 @@ impl RolloutCallTracker {
     }
 
     /// A poll touching multiple tracked origins (at least one with batch
-    /// state), or a tracked batch plus an untracked session: leave every
-    /// affected batch open and keep the poll call open for any untracked
-    /// session instead of falling back to the single-result correlator.
+    /// state), or a tracked batch plus an untracked session. A fully planned
+    /// poll is authoritative about which session each result belongs to, so
+    /// apply every reading to its origin and keep only readings with no
+    /// certain session unapplied. The poll call itself stays open when a
+    /// session is untracked.
     fn observe_multi_or_partial_poll(
         &mut self,
         call_id: &str,
+        output: &Value,
         parsed: Option<&CellOutput>,
         untracked: Vec<String>,
     ) -> OutputDisposition {
         self.last_call_id = Some(call_id.to_owned());
-        if let Some(call) = self.calls.get_mut(call_id)
-            && let Some(first_untracked) = untracked.first()
-        {
-            call.open_poll = Some(OpenPoll::Session(first_untracked.clone()));
+        if let Some(call) = self.calls.get_mut(call_id) {
+            call.multi_origin_poll = true;
+            if let Some(first_untracked) = untracked.first() {
+                call.open_poll = Some(OpenPoll::Session(first_untracked.clone()));
+            }
         }
         if let Some(CellOutput {
             outcome: CellOutcome::Yielded { cell_id },
             ..
         }) = parsed
         {
+            if let Some(call) = self.calls.get_mut(call_id) {
+                call.poll_printed.extend(printed_blocks(output));
+            }
             self.cells.insert(cell_id.clone(), call_id.to_owned());
             return OutputDisposition::StillRunning {
                 cell_id: Some(cell_id.clone()),
             };
         }
-        if untracked.is_empty() {
-            let call = self.calls.remove(call_id).expect("poll call exists");
-            return OutputDisposition::UnconfirmedResult(call);
+        let mut results = Vec::new();
+        if matches!(
+            parsed,
+            Some(CellOutput {
+                outcome: CellOutcome::Completed,
+                ..
+            })
+        ) && let Some((plan, already_printed)) = self
+            .calls
+            .get(call_id)
+            .and_then(|call| call.poll_plan().map(|plan| (plan.clone(), call.poll_printed.clone())))
+        {
+            let printed: Vec<String> = already_printed.into_iter().chain(printed_blocks(output)).collect();
+            results = self.apply_poll_readings(plan.readings(&printed));
         }
-        let call = self.calls.get(call_id).expect("poll call exists").clone();
+        let call = if untracked.is_empty() {
+            self.calls.remove(call_id).expect("poll call exists")
+        } else {
+            self.calls.get(call_id).expect("poll call exists").clone()
+        };
+        if !results.is_empty() {
+            return OutputDisposition::Origins(results);
+        }
         OutputDisposition::UnconfirmedResult(call)
+    }
+
+    /// Apply readings and return every affected origin with its own output,
+    /// retaining still-running origins for subsequent polls.
+    fn apply_poll_readings(&mut self, readings: Vec<Reading>) -> Vec<(RolloutToolCall, Value)> {
+        let mut origins: BTreeMap<String, Vec<Reading>> = BTreeMap::new();
+        for reading in readings {
+            if let Some(origin) = reading
+                .session_id
+                .as_ref()
+                .and_then(|session| self.sessions.get(session))
+            {
+                origins.entry(origin.clone()).or_default().push(reading);
+            }
+        }
+        let mut results = Vec::new();
+        for (origin, readings) in origins {
+            let Some(call) = self.calls.get_mut(&origin) else {
+                continue;
+            };
+            let (response, done, running) = if let Some(commands) = call.command_batch_mut() {
+                for reading in &readings {
+                    commands.batch.record_body(&[reading.output.to_string()]);
+                    if let Some(session) = &reading.session_id {
+                        commands.batch.observe_session(session, reading.status);
+                    }
+                }
+                (
+                    commands.batch.response(),
+                    commands.batch.all_exited(),
+                    commands.batch.running_sessions(),
+                )
+            } else {
+                let done = readings
+                    .iter()
+                    .any(|reading| matches!(reading.status, Status::Exited(_)));
+                (readings.last().map(|reading| reading.output.clone()), done, Vec::new())
+            };
+            if let Some(response) = response {
+                results.push((call.clone(), response));
+            }
+            let sessions = self.sessions.entries_in_order();
+            for (session, mapped) in sessions {
+                if mapped == origin && (done || (call.has_command_batch() && !running.contains(&session))) {
+                    self.sessions.remove(&session);
+                }
+            }
+            if done {
+                self.calls.remove(&origin);
+            }
+        }
+        results
     }
 
     /// Classify which origin(s) a poll cell references.
