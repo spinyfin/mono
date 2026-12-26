@@ -1,12 +1,15 @@
 //! Continuations promised by a worker-stop decision must exist before commit.
 use super::*;
 
+pub(crate) fn enabled_sql() -> String {
+    format!(
+        "COALESCE((SELECT value != 'false' FROM metadata WHERE key = '{}'), 1)",
+        boss_feature_flags::STOPPED_WORK_CONTINUATION_FLAG,
+    )
+}
+
 pub(crate) fn enabled(conn: &Connection) -> Result<bool> {
-    Ok(conn.query_row(
-        "SELECT COALESCE((SELECT value != 'false' FROM metadata WHERE key = ?1), 1)",
-        [boss_feature_flags::STOPPED_WORK_CONTINUATION_FLAG],
-        |row| row.get(0),
-    )?)
+    Ok(conn.query_row(&format!("SELECT {}", enabled_sql()), [], |row| row.get(0))?)
 }
 
 /// A terminal attempt is not a dispatch wait. Automatic work with no successor
@@ -15,7 +18,7 @@ pub(crate) fn missing_continuation_sql(item: &str) -> String {
     format!(
         "({item}.status = 'todo' AND CAST({item}.autostart AS INTEGER) = 1
           AND COALESCE({item}.deferred, 0) = 0 AND {item}.blocked_reason IS NULL
-          AND COALESCE((SELECT value != 'false' FROM metadata WHERE key = 'stopped_work_continuation'), 1)
+          AND {enabled}
           AND EXISTS(SELECT 1 FROM work_executions ended WHERE ended.work_item_id = {item}.id
                      AND ended.kind != 'progression' AND ended.status IN ('failed', 'completed', 'abandoned', 'cancelled'))
           AND NOT EXISTS(SELECT 1 FROM work_executions live JOIN tasks owner ON owner.id = live.work_item_id
@@ -24,9 +27,10 @@ pub(crate) fn missing_continuation_sql(item: &str) -> String {
                            AND live.status IN ('ready', 'queued', 'claimed', 'running', 'waiting_human', 'waiting_dependency'))
           AND NOT EXISTS(SELECT 1 FROM operator_questions q WHERE q.work_item_id = {item}.id
                          AND q.status IN ('open', 'pending_gatekeeper'))
-          AND NOT EXISTS(SELECT 1 FROM work_item_dependencies d JOIN tasks p ON p.id = d.prerequisite_id
+          AND NOT EXISTS(SELECT 1 FROM work_item_dependencies d CROSS JOIN tasks p ON p.id = d.prerequisite_id
                          WHERE d.dependent_id = {item}.id AND d.relation = 'blocks'
-                           AND p.deleted_at IS NULL AND p.status NOT IN ('done', 'archived')))"
+                           AND p.deleted_at IS NULL AND p.status NOT IN ('done', 'archived')))",
+        enabled = enabled_sql(),
     )
 }
 

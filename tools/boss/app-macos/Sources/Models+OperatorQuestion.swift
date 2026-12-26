@@ -67,6 +67,7 @@ struct OperatorQuestion: Hashable {
     /// The run that asked; the answer restarts the task in a new run.
     let executionID: String
     var runSummary: String? = nil
+    var recordedRunSummary: String? { runSummary ?? provenance?.originalQuestion?.runSummary }
     var isDeclaredIncomplete: Bool { id.hasPrefix("oq_incomplete_") }
     /// The proposed or existing task, present when `answerType` is
     /// `.createPrerequisiteTask` or `.linkPrerequisiteTask`, which the card
@@ -458,8 +459,8 @@ struct OperatorQuestionPresentation: Equatable {
 
     /// The reason is the recorded completion summary, never inferred from card prose.
     var stoppedReason: String? {
-        guard questionID.hasPrefix("oq_incomplete_"), provenance?.forwardedRewrite != true else { return nil }
-        guard let reason = runSummary, !reason.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        guard questionID.hasPrefix("oq_incomplete_") else { return nil }
+        guard let reason = runSummary ?? provenance?.originalQuestion?.runSummary, !reason.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         else { return "The worker gave no reason" }
         return reason
     }
@@ -486,7 +487,7 @@ extension OperatorQuestionPresentation {
             askedAt: question.askedAt,
             answerInFlight: answerInFlight,
             errorMessage: errorMessage,
-            runSummary: question.runSummary,
+            runSummary: question.recordedRunSummary,
             prerequisiteTask: question.prerequisiteTask,
             choices: question.choices,
             choiceItems: question.choiceItems,

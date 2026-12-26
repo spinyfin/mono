@@ -20,7 +20,7 @@ Declared-incomplete and per-item scope decision cards keep the engine's options
 and the worker's raw report. When you forward either kind, `--outcome forward`
 sends your `--question` and `--explanation-file` to the owner as the card headline
 and body, with the engine's options kept.
-The worker's raw report is shown collapsed. Write `--question` as one
+The worker's raw report is available in full in Details. Write `--question` as one
 plain-language line and `--explanation-file` with
 Context, one labelled section per button, Recommendation, optional Details. The structured outcome is the coordinator audit, not the
 card the owner reads. Rewrite `--question` and `--explanation` to the real decision, your
@@ -44,7 +44,7 @@ retry per unchanged brief when `declared_incomplete_decisions` is on.
 When forwarding, keep the engine's options: a PR owner offers Continue on PR,
 which opens the brief editor and creates a revision when changed instructions
 are saved. Name the actual decision and recommend an option. Put the assessment
-of why the worker stopped and how the instructions address it in Recommendation.
+of why the worker stopped and how the instructions address it inside Recommendation.
 Worker evidence remains in the audit original and the card's stopped reason.
 
 A fleet_episode event is engine-observed infrastructure, CI or merge-detection state,

@@ -1885,34 +1885,14 @@ impl ServerState {
         work_db.set_reconcile_parent_on_active_revision(
             feature_flags.is_enabled(boss_feature_flags::RECONCILE_PARENT_ON_ACTIVE_REVISION_FLAG),
         )?;
-        work_db.set_metadata(
+        for flag in [
             boss_feature_flags::DESIGN_PLAN_ANSWER_RESTART_FLAG,
-            &feature_flags
-                .is_enabled(boss_feature_flags::DESIGN_PLAN_ANSWER_RESTART_FLAG)
-                .to_string(),
-        )?;
-        work_db.set_metadata(
             boss_feature_flags::STOPPED_WORK_CONTINUATION_FLAG,
-            &feature_flags
-                .is_enabled(boss_feature_flags::STOPPED_WORK_CONTINUATION_FLAG)
-                .to_string(),
-        )?;
-        work_db.set_metadata(
             boss_feature_flags::DECLARED_INCOMPLETE_DECISIONS_FLAG,
-            if feature_flags.is_enabled(boss_feature_flags::DECLARED_INCOMPLETE_DECISIONS_FLAG) {
-                "true"
-            } else {
-                "false"
-            },
-        )?;
-        work_db.set_metadata(
             boss_feature_flags::BG_COORDINATOR_EVIDENCE_PARKING_POLICY_FLAG,
-            if feature_flags.is_enabled(boss_feature_flags::BG_COORDINATOR_EVIDENCE_PARKING_POLICY_FLAG) {
-                "true"
-            } else {
-                "false"
-            },
-        )?;
+        ] {
+            work_db.set_metadata(flag, &feature_flags.is_enabled(flag).to_string())?;
+        }
         work_db.set_bg_coordinator_workspace_retry(
             feature_flags.is_enabled(boss_feature_flags::BG_COORDINATOR_WORKSPACE_RETRY_FLAG),
         )?;
