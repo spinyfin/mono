@@ -1,0 +1,24 @@
+{
+  "subscription": "Boss",
+  "azure_config_dir": "~/.config/nativelink-spot/az",
+  "azure_credentials_file": "~/.config/nativelink-spot/azure-sp.json",
+  "state_dir": "~/.local/state/nativelink-spot",
+  "off_marker": "~/.local/state/nativelink-spot/off",
+  "hub_dir": "~/nativelink-macos-hub",
+  "repo_dir": "~/mono-re",
+  "ssh_user": "bduff",
+  "ssh_timeout_s": 200,
+  "ssh_poll_interval_s": 10,
+  "register_timeout_s": 90,
+  "register_poll_interval_s": 2,
+  "drain_timeout_s": 2700,
+  "drain_poll_interval_s": 2,
+  "leave_timeout_s": 60,
+  "hosts": [
+    {
+      "name": "horza",
+      "resource_group": "ci-spot-horza",
+      "enabled": true
+    }
+  ]
+}

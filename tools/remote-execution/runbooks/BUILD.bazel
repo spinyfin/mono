@@ -68,6 +68,7 @@ py_test(
         "//tools/remote-execution:nativelink/build-worker.sh",
         "//tools/remote-execution:nativelink/spot_routing_attestation.py",
         "//tools/remote-execution:release_files",
+        "//tools/remote-execution/nativelink/spot:scripts",
     ],
     imports = ["."],
     main = "azure_spot_walkthrough_test.py",

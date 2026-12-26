@@ -3181,113 +3181,10 @@ Slots: start at the value for the host's class and raise only after a day of rea
 
   Before running the check, confirm that every A15 prerequisite is deployed and that E9 passed. Leave `CI_LINUX_SANDBOX_STATUS_URLS` on production Linux Buildkite agents untouched: a preemptible host in that fail-closed list would fail every production Linux CI step whenever Azure evicts the VM.
 
-  Then, on `<host>` as `bduff`:
+  Then, on `<host>` as `bduff`, install `check-spot-admission.py` from the repository checkout (`tools/remote-execution/nativelink/spot/check-spot-admission.py`):
 
   ```sh
-  cat > "$HOME/nativelink/check-spot-admission.py" <<'PY'
-  #!/usr/bin/env python3
-  """Refuse (exit 78) to start an Azure Spot worker that is not confined to Linux tests."""
-  import hashlib, json, os, re, sys
-  from pathlib import Path
-
-  EX_CONFIG = 78
-  PRODUCER = "mono-re/tools/remote-execution/nativelink/spot_routing_attestation.py"
-  EXACT_KEYS = ("OSFamily", "local_only", "worker_tier", "worker-host")
-
-  def _parse_json5(text):
-      stripped = re.sub(
-          r'"(?:\\.|[^"\\])*"|(//[^\n]*)',
-          lambda m: "" if m.group(1) else m.group(0),
-          text,
-      )
-      quoted = re.sub(
-          r'"(?:\\.|[^"\\])*"|([\{,]\s*)([a-zA-Z_][a-zA-Z_0-9]*)(\s*:)',
-          lambda m: f'{m.group(1)}"{m.group(2)}"{m.group(3)}' if m.group(2) else m.group(0),
-          stripped,
-      )
-      return json.loads(
-          re.sub(
-              r'"(?:\\.|[^"\\])*"|,\s*([}\]])',
-              lambda m: m.group(1) if m.group(1) else m.group(0),
-              quoted,
-          )
-      )
-
-  def need(ok, message):
-      if not ok:
-          raise RuntimeError(message)
-
-  def sha256(path):
-      return hashlib.sha256(Path(path).read_bytes()).hexdigest()
-
-  def check_worker(cfg, host):
-      need(re.fullmatch(r"[a-z]+", host), f"invalid Spot hostname {host!r}; expected ^[a-z]+$ until mono#5401 is deployed")
-      workers = cfg.get("workers") or []
-      need(len(workers) == 1 and "local" in workers[0], "expected exactly one local worker entry in worker.json5")
-      local = workers[0]["local"]
-      need(local.get("name") == f"{host}-", f"worker name prefix {local.get('name')!r} must be '{host}-'")
-      need(local.get("entrypoint", "").endswith("/nativelink/action-sandbox.sh"), "worker entrypoint is not action-sandbox.sh")
-      uri = (local.get("worker_api_endpoint") or {}).get("uri", "")
-      need(uri.startswith(("grpc://", "grpcs://")) and ".local:" not in uri and "127.0.0.1" not in uri,
-           f"worker_api_endpoint {uri!r} must use the private non-LAN hub endpoint")
-      props = local.get("platform_properties") or {}
-      for key, want in (("worker-host", host), ("OSFamily", "linux"), ("worker_tier", "spot")):
-          got = (props.get(key) or {}).get("values")
-          need(got == [want], f"{key} property {got!r} must equal [{want!r}]; the worker would not be confined to Linux tests")
-      need("local_only" not in props, "a Spot worker must not declare local_only")
-      return uri
-
-  def check_attestation(att, host, uri, worker_config, producer, version):
-      for key, want in (
-          ("schema", "nativelink-spot-routing/v1"),
-          ("host", host),
-          ("scheduler", "MAIN_SCHEDULER"),
-          ("worker_api_uri", uri),
-          ("worker_config_sha256", sha256(worker_config)),
-          ("producer_sha256", sha256(producer)),
-          ("hub_version", version),
-          ("property_types", {key: "exact" for key in EXACT_KEYS}),
-      ):
-          need(att.get(key) == want, f"routing attestation {key} is {att.get(key)!r}, expected {want!r}; produce a new attestation")
-      need(re.fullmatch(r"[0-9a-f]{40}", str(att.get("mono_commit"))), "routing attestation has no 40-hex mono_commit")
-      need(re.fullmatch(r"[0-9a-f]{64}", str(att.get("hub_config_sha256"))), "routing attestation has no hub_config_sha256")
-      spot = att.get("spot_spillover") or {}
-      hosts, held = spot.get("spot_hosts"), spot.get("quarantined_hosts")
-      need(isinstance(spot.get("enabled"), bool), "spot_spillover.enabled is not recorded")
-      need(isinstance(hosts, list) and host in hosts, f"{host!r} is not an exact entry in spot_hosts {hosts!r}")
-      need(isinstance(held, list) and set(held) <= set(hosts), "quarantined_hosts must be a subset of spot_hosts")
-      need(spot.get("quarantine_on_connect") is True, "quarantine_on_connect must be true")
-      static = att.get("static_workers")
-      need(isinstance(static, list) and static, "routing attestation lists no static workers")
-      for row in static:
-          name = row.get("worker-host")
-          need(name and name not in hosts and row.get("worker_tier") == "local" and row.get("local_only") == "1",
-               f"static worker {row!r} is not marked worker_tier=local, local_only=1 with its own worker-host")
-
-  def check_upload(record):
-      need(record.get("received_mbps", 0) >= record.get("required_mbps", 0) >= 155, "sustained upload gate (E9) has not passed")
-
-  def verify(home, host):
-      base = home / "nativelink"
-      uri = check_worker(_parse_json5((base / "worker.json5").read_text()), host)
-      check_upload(json.loads((base / "upload-gate.json").read_text()))
-      need((home / PRODUCER).is_file(), "routing attestation producer is missing from ~/mono-re; pull that checkout to the attesting commit before admission")
-      need((base / "test-only-routing.json").is_file(), "missing routing attestation; Spot admission stays blocked")
-      check_attestation(
-          json.loads((base / "test-only-routing.json").read_text()), host, uri, base / "worker.json5",
-          home / PRODUCER, json.loads((base / "release-state.json").read_text())["nativelink_version"])
-
-  if __name__ == "__main__":
-      home = Path(os.environ.get("NL_CHECK_HOME", str(Path.home())))
-      host = os.environ.get("NL_CHECK_HOST", "<host>")
-      try:
-          verify(home, host)
-      except Exception as exc:
-          print(f"check-spot-admission: BLOCKED: {exc}", file=sys.stderr)
-          raise SystemExit(EX_CONFIG)
-      print(f"SPOT_TEST_ONLY_ADMISSION_OK host={host}")
-  PY
-  chmod 0755 "$HOME/nativelink/check-spot-admission.py"
+  install -m 0755 "$HOME/mono-re/tools/remote-execution/nativelink/spot/check-spot-admission.py" "$HOME/nativelink/check-spot-admission.py"
   "$HOME/nativelink/check-spot-admission.py" || exit 1
   systemctl --user enable --now nativelink-worker.service
   (
@@ -3310,74 +3207,13 @@ Slots: start at the value for the host's class and raise only after a day of rea
 
   Do this **before** the probe: while spillover is off, the hub sends a Spot worker nothing, so a pinned probe would wait and then fail. The host stays quarantined, so turning spillover on does not yet give it ordinary tests. The switch covers every Spot host.
 
-  This installs two laptop helpers in `~/.config/ci-runbook/` that J25, J27, L7–L9 and N9 reuse. `spot-admin.py` runs on `headcrash` over SSH and talks to the loopback admin endpoint. `spot-requalify.sh` probes a quarantined host and releases it only if the probe passed and the same worker connection is still there.
+  This installs the two repository helpers (`tools/remote-execution/nativelink/spot/spot-admin.py` and `spot-requalify.sh`) into `~/.config/ci-runbook/` so J25, J27, L7–L9, and N9 share the single reviewed copy. `spot-admin.py` runs on `headcrash` over SSH and talks to the loopback admin endpoint (supporting `enable`, `disable`, `quarantined`, `quarantine`, `release`, `drain`, `undrain`, and `workers`). `spot-requalify.sh` probes a quarantined host and releases it only if the probe passed and the same worker connection is still there.
 
   ```sh
+  SPOT_SRC="${SPOT_SRC:-tools/remote-execution/nativelink/spot}"
   mkdir -p ~/.config/ci-runbook
-  cat > ~/.config/ci-runbook/spot-admin.py <<'PY'
-  """Usage on headcrash: python3 - {enable|disable|quarantined|quarantine|release} HOST [WORKER_ID]"""
-  import json, os, sys, urllib.request
-  action, host = sys.argv[1], sys.argv[2]
-  with open(os.path.expanduser('~/nativelink-macos-hub/hub.env')) as f:
-      env = dict(line.strip().split('=', 1) for line in f if '=' in line and not line.startswith('#'))
-  base = f"http://{env['NL_HUB_ADMIN_LISTEN']}/admin/scheduler/MAIN_SCHEDULER"
-  opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
-
-  def post(path):
-      opener.open(urllib.request.Request(base + path, data=b'', method='POST'), timeout=10).read()
-
-  def quarantined_worker():
-      with opener.open(base + '/workers', timeout=10) as r:
-          rows = json.load(r)
-      found = [w for w in rows if (w.get('platform_properties') or {}).get('worker-host') == host]
-      if len(found) != 1:
-          sys.exit(f'Expected 1 registered worker for {host}, got {len(found)}')
-      props = found[0]['platform_properties']
-      if props.get('worker_tier') != 'spot' or props.get('OSFamily') != 'linux' or 'local_only' in props:
-          sys.exit(f'{host} is not registered as a Linux Spot worker: {props}')
-      # The hub omits is_quarantined when it is false.
-      return found[0]['id'], found[0].get('is_quarantined', False)
-
-  if action == 'disable':
-      post('/set_spot_spillover/0')
-      print('SPOT_SPILLOVER_OFF')
-  elif action == 'quarantine':
-      post(f'/set_spot_quarantine/{host}/1')
-      print('SPOT_QUARANTINED', host)
-  elif action in ('enable', 'quarantined', 'release'):
-      wid, held = quarantined_worker()
-      if not held:
-          sys.exit(f'{host} is not quarantined; refusing to {action}')
-      if action == 'enable':
-          post('/set_spot_spillover/1')
-          print('SPOT_SPILLOVER_ON')
-      elif action == 'quarantined':
-          print(wid)
-      else:
-          if len(sys.argv) != 4 or sys.argv[3] != wid:
-              sys.exit(f'{host} reconnected as {wid} since the probe; probe it again')
-          post(f'/set_spot_quarantine/{host}/0')
-          now, held = quarantined_worker()
-          if now != wid or held:
-              post(f'/set_spot_quarantine/{host}/1')
-              sys.exit(f'{host} changed during release; quarantined again')
-          print('SPOT_QUARANTINE_RELEASED', wid)
-  else:
-      sys.exit(__doc__)
-  PY
-  cat > ~/.config/ci-runbook/spot-requalify.sh <<'SH'
-  #!/usr/bin/env bash
-  # Probe a quarantined Spot host with pinned tests, then release that same worker.
-  set -euo pipefail
-  host=${1:?usage: spot-requalify.sh HOST}
-  dir=$(cd "$(dirname "$0")" && pwd)
-  admin() { ssh headcrash "python3 - $*" < "$dir/spot-admin.py"; }
-  wid=$(admin quarantined "$host")
-  # Require the marker as well as exit 0: a truncated probe script would exit 0 too.
-  ssh "$host" 'nativelink/spot-probe.sh probe' < /dev/null | grep '^SPOT_PROBE_OK '
-  admin release "$host" "$wid"
-  SH
-  chmod 0755 ~/.config/ci-runbook/spot-requalify.sh
+  install -m 0644 "$SPOT_SRC/spot-admin.py" ~/.config/ci-runbook/spot-admin.py
+  install -m 0755 "$SPOT_SRC/spot-requalify.sh" ~/.config/ci-runbook/spot-requalify.sh
   ssh headcrash 'python3 - enable <host>' < ~/.config/ci-runbook/spot-admin.py
   ```
 
@@ -3395,83 +3231,10 @@ Slots: start at the value for the host's class and raise only after a day of rea
 
   The second mode sends a pinned Rust compile and requires the hub to refuse it. The compile stays queued until `unsatisfiable_action_timeout_s` (5 minutes) and then fails with `Action cannot be scheduled`. The wait is bounded (`NL_SPOT_REFUSAL_TIMEOUT_S`, default `420` seconds, allowed range `1..900`) so the negative check cannot hang. Any other outcome, including success, timeout, or a different error, fails the gate.
 
-  Install the script on `<host>` as `bduff`:
+  Install `spot-probe.sh` on `<host>` as `bduff` from the repository checkout (`tools/remote-execution/nativelink/spot/spot-probe.sh`):
 
   ```sh
-  cat > "$HOME/nativelink/spot-probe.sh" <<'SH'
-  #!/usr/bin/env bash
-  # Usage: spot-probe.sh {probe|refuse-compile}
-  set -euo pipefail
-  mode=${1:?probe or refuse-compile}
-  host=${NL_CHECK_HOST:-<host>}
-  . "$HOME/nativelink/hub-endpoint.env"
-  cd "$HOME/mono-re"
-  id="$(date +%s)_$$"
-  tmp=$(mktemp -d "${TMPDIR:-/tmp}/spot-probe.XXXXXX"); trap 'rm -rf "$tmp"' EXIT
-  startup=(--nohome_rc --output_user_root=/mnt/ephemeral/bazel-gate/output --bazelrc=.ci.bazelrc)
-  flags=(
-    --config=ci-linux --config=ci-remote-linux
-    --repository_cache=/mnt/ephemeral/bazel-gate/repo_cache
-    --disk_cache=/mnt/ephemeral/bazel-gate/disk_cache
-    --remote_executor="grpc://${NL_SPOT_HUB_HOST}:50051"
-    --remote_cache="grpc://${NL_SPOT_HUB_HOST}:50051"
-    --remote_default_exec_properties="worker-host=$host"
-  )
-  case "$mode" in
-  probe)
-    bazel "${startup[@]}" test "${flags[@]}" \
-      --spawn_strategy=local --strategy=TestRunner=remote \
-      --test_env="NL_SPOT_PROBE_ID=$id" --build_event_json_file="$tmp/bep.json" \
-      //tools/test-sandbox/...
-    python3 -c '
-  import json, sys
-  with open(sys.argv[1]) as f:
-      events = [json.loads(line) for line in f if line.strip()]
-  results = [(e["id"]["testResult"]["label"], e["testResult"]) for e in events if "testResult" in e]
-  bad = [label for label, r in results
-         if r.get("status") != "PASSED" or r.get("cachedLocally")
-         or (r.get("executionInfo") or {}).get("strategy") != "remote"
-         or (r.get("executionInfo") or {}).get("cachedRemotely")]
-  if not results or bad:
-      sys.exit(f"SPOT_PROBE_FAILED: {len(results)} results; not executed remotely: {bad}")
-  print(f"SPOT_PROBE_OK {len(results)} tests executed remotely")
-  ' "$tmp/bep.json"
-    ;;
-  refuse-compile)
-    # The unique --cfg gives the compile a new digest, so no cache can answer it.
-    # Bound the wait so a stalled hub or larger unsatisfiable_action_timeout_s cannot hang.
-    python3 -c '
-  import subprocess, sys
-  from collections import deque
-  log_path = sys.argv[1]
-  try:
-      timeout_s = int(sys.argv[2])
-  except ValueError:
-      sys.exit(f"ERROR: invalid NL_SPOT_REFUSAL_TIMEOUT_S={sys.argv[2]!r}; expected 1..900")
-  if not (1 <= timeout_s <= 900):
-      sys.exit(f"ERROR: NL_SPOT_REFUSAL_TIMEOUT_S={timeout_s} out of bounds (expected 1..900)")
-  try:
-      with open(log_path, "w") as log:
-          proc = subprocess.run(["bazel", *sys.argv[3:]], stdout=log, stderr=subprocess.STDOUT, timeout=timeout_s, check=False)
-  except subprocess.TimeoutExpired:
-      with open(log_path) as log:
-          sys.stderr.writelines(deque(log, maxlen=40))
-      sys.exit(f"ERROR: timed out waiting for the hub to refuse the compile after {timeout_s}s")
-  if proc.returncode == 0:
-      with open(log_path) as log:
-          sys.stderr.writelines(deque(log, maxlen=40))
-      sys.exit("ERROR: a compile pinned to the Spot host succeeded")
-  ' "$tmp/log" "${NL_SPOT_REFUSAL_TIMEOUT_S:-420}" "${startup[@]}" build "${flags[@]}" \
-      --spawn_strategy=remote \
-      --@rules_rust//rust/settings:extra_rustc_flag="--cfg=nl_spot_refusal_$id" \
-      //tools/test-sandbox:hermeticity_guard_test
-    grep 'Action cannot be scheduled' "$tmp/log" || { tail -40 "$tmp/log"; echo 'ERROR: inconclusive: the hub did not refuse the compile'; exit 1; }
-    echo "SPOT_COMPILE_REFUSED_OK $host"
-    ;;
-  *) echo "unknown mode $mode"; exit 2 ;;
-  esac
-  SH
-  chmod 0755 "$HOME/nativelink/spot-probe.sh"
+  install -m 0755 "$HOME/mono-re/tools/remote-execution/nativelink/spot/spot-probe.sh" "$HOME/nativelink/spot-probe.sh"
   ```
 
   Then, from the laptop, run both checks against one unbroken worker connection. Comparing the worker ID before and after rules out a compile that was "refused" only because the worker had gone:
@@ -4280,45 +4043,30 @@ Complete J and K, and M on Macs, before loading either agent queue. Keep Screen 
 
   ```sh
   set -euo pipefail
-  SCHEDULER='MAIN_SCHEDULER'
-  export SCHEDULER
-  # Laptop: drain <host> on headcrash's loopback admin endpoint
-  ssh headcrash "SCHEDULER='$SCHEDULER' HOST='<host>' python3 - <<'PY'
-  import json, os, time, urllib.parse, urllib.request
-  host = os.environ['HOST']
-  env = dict(line.split('=', 1) for line in open(os.path.expanduser('~/nativelink-macos-hub/hub.env')) if '=' in line and not line.startswith('#'))
-  base = f\"http://{env['NL_HUB_ADMIN_LISTEN'].strip()}/admin/scheduler/{os.environ['SCHEDULER']}\"
-  opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
-  def workers():
-      with opener.open(base + '/workers', timeout=10) as r:
-          return json.load(r)
-  matches = [w for w in workers() if (w.get('platform_properties') or {}).get('worker-host') == host]
-  assert len(matches) == 1, f'Expected 1 registered worker for {host}, got {len(matches)}'
-  wid = matches[0]['id']
-  path = f'/set_drain_worker/{urllib.parse.quote(wid, safe=\"\")}/1'
-  opener.open(urllib.request.Request(base + path, data=b'', method='POST'), timeout=10).read()
-  deadline = time.monotonic() + 2700
-  while time.monotonic() < deadline:
-      cur = [w for w in workers() if w['id'] == wid]
-      assert len(cur) == 1 and cur[0]['is_draining'], cur
-      if cur[0]['running_actions'] == 0:
-          print('DRAINED_OK', wid)
-          break
-      time.sleep(2)
-  else:
-      raise SystemExit('Timed out waiting 45m for worker drain')
-  PY"
+  ADMIN="$HOME/.config/ci-runbook/spot-admin.py"
+  # Laptop: drain <host> on headcrash's loopback admin endpoint via spot-admin.py
+  ssh headcrash 'python3 - drain <host>' < "$ADMIN"
+  deadline=$((SECONDS + 2700))
+  consecutive_zero=0
+  while [ "$SECONDS" -lt "$deadline" ]; do
+    running=$(ssh headcrash 'python3 - workers' < "$ADMIN" | jq -er '.[] | select(.platform_properties["worker-host"] == "<host>") | if .is_draining then .running_actions else error("worker is not draining") end')
+    if [ "$running" -eq 0 ]; then
+      consecutive_zero=$((consecutive_zero + 1))
+      if [ "$consecutive_zero" -ge 2 ]; then
+        echo "DRAINED_OK <host>"
+        break
+      fi
+    else
+      consecutive_zero=0
+    fi
+    sleep 2
+  done
+  test "$consecutive_zero" -ge 2 || { echo 'Timed out waiting 45m for worker drain' >&2; exit 1; }
   ssh <host> 'export XDG_RUNTIME_DIR=/run/user/$(id -u); systemctl --user stop nativelink-worker.service'
-  ssh headcrash "SCHEDULER='$SCHEDULER' bash -s" <<'SH'
-  set -euo pipefail
-  set -a; . ~/nativelink-macos-hub/hub.env; set +a; curl -fsS "http://$NL_HUB_ADMIN_LISTEN/admin/scheduler/$SCHEDULER/workers" | jq -e 'all(.[]; .platform_properties["worker-host"] != "<host>")'
-  SH
+  ssh headcrash 'python3 - workers' < "$ADMIN" | jq -e 'all(.[]; .platform_properties["worker-host"] != "<host>")'
   if [ "${RESUME:-1}" = 1 ]; then
   ssh <host> 'export XDG_RUNTIME_DIR=/run/user/$(id -u); systemctl --user start nativelink-worker.service'
-  ssh headcrash "SCHEDULER='$SCHEDULER' bash -s" <<'SH'
-  set -euo pipefail
-  set -a; . ~/nativelink-macos-hub/hub.env; set +a; curl -fsS "http://$NL_HUB_ADMIN_LISTEN/admin/scheduler/$SCHEDULER/workers" | jq -er '.[] | select(.platform_properties["worker-host"] == "<host>") | [.id, .is_draining, .running_actions] | @tsv'
-  SH
+  ssh headcrash 'python3 - workers' < "$ADMIN" | jq -er '.[] | select(.platform_properties["worker-host"] == "<host>") | [.id, .is_draining, .running_actions] | @tsv'
   ~/.config/ci-runbook/spot-requalify.sh <host>
   fi
   ```
@@ -4540,10 +4288,25 @@ What the rollout check does: after each Mac's deploy has gone healthy, it runs a
 
 Azure Spot workers (`horza`, `balveda`) are outside the static `hosts` list in `release/hosts.json`, the static `node` scrape job, `NATIVELINK_DEPLOY_KNOWN_HOSTS`, `NL_HEALTH_EXPECTED_WORKERS`, and `CI_LINUX_SANDBOX_STATUS_URLS`, and run no Buildkite agent. Their `node-ephemeral` scrape targets match `ephemeral_hosts` and may be down while the VMs are off.
 
-- **Planned maintenance or binary upgrade:** run the L7 shell block with `RESUME=0` (keep its `set -euo pipefail`), draining the worker via `headcrash`'s loopback admin API as in L7 (`POST /admin/scheduler/MAIN_SCHEDULER/set_drain_worker/<worker_id>/1`, wait for `running_actions == 0`), stop `nativelink-worker.service`, apply the update (for a NativeLink fleet upgrade, repeat J20 with the newly approved `<build>-<commit>` bundle while stopped), produce a new routing attestation and re-run J24's admission check, start `nativelink-worker.service`, then run `~/.config/ci-runbook/spot-requalify.sh <host>` to probe and release it.
-- **Involuntary Spot eviction recovery:** when Azure preempts (`Deallocate`) a Spot VM, `headcrash` evicts the silent worker after `worker_timeout_s` (30 s). Check `hub-health.sh` on `headcrash` (`forced evictions` must stay `<= 2` per 600 s; if repeated rapid preemption flaps the VM more than twice in 10 minutes, leave the VM deallocated until capacity stabilizes so `hub-health.sh` is not tripped). After starting/reallocating the VM, run L8's post-reallocation check (`findmnt /mnt/ephemeral`, `.ready`, active units), then `~/.config/ci-runbook/spot-requalify.sh <host>`. The rejoined worker stays quarantined, and takes no ordinary tests, until that passes.
-- **Hub restart or rollout:** the live spillover switch returns to its config default and every Spot worker reconnects quarantined. Produce a new routing attestation (J24), repeat J26, then run `~/.config/ci-runbook/spot-requalify.sh <host>` for each Spot host.
-- **Take Spot out of use quickly:** use J26's off switch. Tests stay on local workers, and the VMs can stay connected.
+- **Planned maintenance or binary upgrade:** run `spotctl pause <host>` on `headcrash` (or the L7 shell block with `RESUME=0`, keeping its `set -euo pipefail`), draining via `spot-admin.py drain <host>`, waiting for two consecutive `running_actions == 0` reads, stopping `nativelink-worker.service`, and confirming removal from `/workers`. Apply the update (for a NativeLink fleet upgrade, repeat J20 with the newly approved `<build>-<commit>` bundle while stopped), produce a new routing attestation and re-run J24's admission check, start `nativelink-worker.service`, then run `spotctl qualify <host>` (because the worker release/config changed; or run `~/.config/ci-runbook/spot-requalify.sh <host>` and post-release compile check).
+- **Involuntary Spot eviction recovery:** when Azure preempts (`Deallocate`) a Spot VM, `headcrash` evicts the silent worker after `worker_timeout_s` (30 s). Check `hub-health.sh` on `headcrash` (`forced evictions` must stay `<= 2` per 600 s; if repeated rapid preemption flaps the VM more than twice in 10 minutes, leave the VM deallocated until capacity stabilizes so `hub-health.sh` is not tripped). After starting/reallocating the VM, run `spotctl start <host>` (or L8's post-reallocation check followed by `spotctl clear <host>`). When a passing qualification record matches the current worker, hub, and VM identities, `spotctl` releases the worker without re-running Bazel; otherwise it leaves the worker quarantined, pauses it, and tells you to run `spotctl qualify <host>`.
+- **Hub restart or rollout:** the live spillover switch returns to its config default and every Spot worker reconnects quarantined. If hub release and config changed, run `spotctl qualify <host>` when CI is quiet. If only the process restarted with identical qualified identities, `spotctl clear <host>` refreshes the routing attestation, confirms live routing settings, and releases the quarantined worker without re-running Bazel.
+- **`spotctl` operator setup on `headcrash` (limited Azure role, mode `0600` credentials, SSH access):**
+  1. Create a custom Azure role allowing only four actions on `ci-spot-<host>`:
+     - `Microsoft.Compute/virtualMachines/read`
+     - `Microsoft.Compute/virtualMachines/instanceView/read`
+     - `Microsoft.Compute/virtualMachines/start/action`
+     - `Microsoft.Compute/virtualMachines/deallocate/action`
+  2. Assign a service principal that role on `ci-spot-<host>` only, and store its JSON (`clientId`, `clientSecret`, `tenantId`) on `headcrash` at `~/.config/nativelink-spot/azure-sp.json` with mode `0600` inside a mode `0700` directory (`AZURE_CONFIG_DIR=~/.config/nativelink-spot/az`, also mode `0700`). Keep no Azure credentials on the Spot VMs.
+  3. Verify the role refuses writes from `headcrash` (for example, `AZURE_CONFIG_DIR=~/.config/nativelink-spot/az az vm update --resource-group ci-spot-<host> --name <host> --subscription Boss --set tags.probe=denied` must fail with `AuthorizationFailed`).
+  4. Grant `bduff@headcrash` BatchMode SSH access to `<host>` over Tailscale (`ssh -o BatchMode=yes bduff@<host> true`).
+  5. Operator commands on `headcrash` (`~/mono-re/tools/remote-execution/nativelink/spot/spotctl.py`):
+     - `spotctl.py qualify <host>` — slow, rare qualification (pinned test probe + pre/post compile refusal). Writes a passing qualification record keyed by worker, hub, and persistent VM identities (never the ephemeral NVMe UUID). A failed qualification removes any existing passing record, leaves the worker quarantined, and pauses the VM.
+     - `spotctl.py start <host>` — start the VM, check ephemeral disk/units, and fast-clear using a matching qualification record (no Bazel run; prints stage timings and `RELEASED_AFTER_REGISTER`). Refuses to release, quarantines, and pauses if no matching passing record exists.
+     - `spotctl.py clear <host>` — fast-clear an already-running VM against its matching qualification record (checks the `off` marker at entry, before spillover, before release, and after release).
+     - `spotctl.py pause <host>` — drain via `spot-admin.py`, wait for two consecutive `running_actions == 0` reads (bounded by 2,700 s), stop `nativelink-worker.service`, confirm removal from `/workers`, deallocate, and confirm `VM deallocated` via `az vm get-instance-view`.
+     - `spotctl.py status [--json]` — live Azure power state via `az vm get-instance-view`, hub worker state, qualification record status, and `off` marker state.
+- **Take Spot out of use quickly:** use J26's off switch (`spot-admin.py disable <host>`). Tests stay on local workers, and the VMs can stay connected.
 - **Permanent teardown:**
   1. If the VM is online and registered with `headcrash`, run L7 with `RESUME=0` (`running_actions == 0` and removal verified); only after that shell succeeds, disable its user units so a late reboot cannot rejoin:
      ```sh
