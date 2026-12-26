@@ -49,7 +49,7 @@ impl CommandMergeProbe {
         if sha.is_empty() || !sha.bytes().all(|b| b.is_ascii_hexdigit()) {
             return Err(anyhow!("not a commit id: {sha:?}"));
         }
-        let query = commit_ci_query(&owner, &repo, number, sha);
+        let query = commit_ci_query(owner, repo, number, sha);
         let output = gh_scope(
             callers::MERGE_WHEN_READY,
             self.output(&["api", "graphql", "-f", &format!("query={query}")]),
@@ -67,7 +67,7 @@ impl CommandMergeProbe {
             let errors = body.get("errors").map(Value::to_string).unwrap_or_default();
             return Err(anyhow!("commit CI lookup returned no repository: {errors}"));
         }
-        Ok(parse_commit_ci(&body, &owner))
+        Ok(parse_commit_ci(&body, owner))
     }
 }
 

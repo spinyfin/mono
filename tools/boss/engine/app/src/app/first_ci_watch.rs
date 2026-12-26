@@ -212,10 +212,11 @@ pub(super) async fn watch(
             return;
         }
         match &mut interest {
-            Some(current) => match tokio::time::timeout_at(wake, current.changed()).await {
-                Ok(Err(_)) => return,
-                Ok(Ok(())) | Err(_) => {}
-            },
+            Some(current) => {
+                if let Ok(Err(_)) = tokio::time::timeout_at(wake, current.changed()).await {
+                    return;
+                }
+            }
             None => tokio::time::sleep_until((tokio::time::Instant::now() + bounds.retry).min(deadline)).await,
         }
     }
