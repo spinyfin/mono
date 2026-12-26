@@ -527,8 +527,14 @@ independent of `bedrock_concurrency_cap`:
   - Unreadable timestamps, negative token counts, or database read errors
   - A current-month Bedrock model missing from the pricing table (including
     `<mixed>`, `<synthetic>`, or unknown model id)
-  - A current-month launched run with no recorded tokens, incomplete token
-    classes, or `usage_unavailable` set (in progress or finished)
+  - A current-month run with incomplete token classes or `usage_unavailable`
+    set (in progress or finished), or an in-progress run that has recorded no
+    tokens 15 minutes after it started
+  - A launched run with no recorded tokens that is still inside that 15-minute
+    window, or that finished without reporting usage, is not a hold: it is
+    charged a conservative $5 reservation toward the month, so it is neither
+    free nor an unreleasable hold. The limit still applies; raising it or the
+    month rolling over releases the reservation.
     A run recorded as never having reached its provider
     (`work_runs.provider_never_reached`), with no transcript and no tokens,
     counts as `$0`. A run without that record is treated as possibly launched,

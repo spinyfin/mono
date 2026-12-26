@@ -2828,3 +2828,111 @@ async fn missing_lease_before_start_worker_marks_the_unfinished_run() {
 
 #[path = "spawn_confirmation_tests.rs"]
 mod spawn_confirmation_tests;
+
+/// A review that defers because GitHub traffic is paused never reaches a
+/// provider. Its run must be recorded as never-reached so the Bedrock monthly
+/// budget does not count it as a launched, unmeasured run.
+#[tokio::test(flavor = "current_thread")]
+async fn deferred_review_marks_the_run_never_reached_and_leaves_bedrock_eligible() {
+    use boss_protocol::{CreateProjectInput, CreateTaskInput, SetProjectDesignDocInput, WorkItemPatch};
+
+    struct RestoreThreadTraffic;
+    impl Drop for RestoreThreadTraffic {
+        fn drop(&mut self) {
+            boss_github::set_github_traffic_enabled_for_thread_for_test(None);
+        }
+    }
+    let _restore_traffic = RestoreThreadTraffic;
+    boss_github::set_github_traffic_enabled_for_thread_for_test(Some(false));
+
+    const PR_URL: &str = "https://github.com/org/repo/pull/42";
+    let workspace = TempDir::new().unwrap();
+    let (spawner, weak, cfg, db) = spawn_test_env(&workspace);
+    let product = create_test_product_with_repo(&db, "Boss", Some("git@github.com:org/repo.git"));
+    let project = db
+        .create_project(
+            CreateProjectInput::builder()
+                .product_id(product.id.clone())
+                .name("review-guides")
+                .no_design_task(true)
+                .build(),
+        )
+        .unwrap();
+    db.set_project_design_doc(SetProjectDesignDocInput {
+        project_id: project.id.clone(),
+        unset: false,
+        design_doc_path: Some("docs/design.md".into()),
+        design_doc_branch: Some("main".into()),
+        design_doc_repo_remote_url: None,
+    })
+    .unwrap();
+    let task = db
+        .create_task(
+            CreateTaskInput::builder()
+                .product_id(product.id.clone())
+                .project_id(project.id.clone())
+                .name("Review the PR")
+                .description("Review the implementation.")
+                .autostart(false)
+                .build(),
+        )
+        .unwrap();
+    db.update_work_item(
+        &task.id,
+        WorkItemPatch {
+            status: Some("in_review".into()),
+            pr_url: Some(PR_URL.into()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let ready = db
+        .create_execution(
+            crate::work::CreateExecutionInput::builder()
+                .work_item_id(task.id.clone())
+                .kind(ExecutionKind::PrReview)
+                .status(ExecutionStatus::Ready)
+                .pr_url(PR_URL)
+                .build(),
+        )
+        .unwrap();
+    db.connect()
+        .unwrap()
+        .execute(
+            "UPDATE work_executions SET driver = ?2 WHERE id = ?1",
+            rusqlite::params![ready.id, boss_protocol::DRIVER_SLUG_BEDROCK],
+        )
+        .unwrap();
+    let (execution, run) = db
+        .start_execution_run(
+            &ready.id,
+            "review-1",
+            "foo",
+            "lease-1",
+            "foo-agent-001",
+            workspace.path().to_str().unwrap(),
+        )
+        .unwrap();
+
+    let flags = std::sync::Arc::new(crate::feature_flags::FeatureFlagsStore::new(
+        workspace.path().join("feature-flags.toml"),
+    ));
+    let runner = PaneSpawnRunner::new(cfg, db.clone(), flags);
+    bind_runner(&runner, weak, &spawner);
+    let item = db.get_work_item(&task.id).unwrap();
+    let outcome = runner
+        .run_execution("review-1", &execution, &item, workspace.path(), Some("change-1"))
+        .await
+        .unwrap();
+    assert!(matches!(outcome.wait_state, RunWaitState::Deferred), "{outcome:?}");
+    drop(outcome);
+
+    assert!(
+        db.run_provider_never_reached(&run.id).unwrap(),
+        "a deferred review never reached its provider"
+    );
+    assert!(
+        !db.bedrock_monthly_budget_status().unwrap().held,
+        "a deferred review must leave Bedrock eligible"
+    );
+}

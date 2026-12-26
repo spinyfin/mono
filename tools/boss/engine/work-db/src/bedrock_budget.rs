@@ -10,8 +10,13 @@
 //! `bedrock_concurrency_cap`:
 //! - Unreadable budget metadata, disabled `bedrock_usage_capture`, database or
 //!   timestamp errors, unpriced Bedrock models, partial token records,
-//!   `usage_unavailable`, or any current-month launched run with no recorded
-//!   tokens all hold new Bedrock launches with an explicit reason.
+//!   `usage_unavailable`, or an in-progress run that has recorded no tokens
+//!   past `BEDROCK_PENDING_RUN_GRACE_SECS` all hold new Bedrock launches with
+//!   an explicit reason.
+//! - A launched run with no recorded tokens that is either still inside the
+//!   grace window or already finished is charged
+//!   `BEDROCK_UNMEASURED_RUN_RESERVATION_MICROUSD` toward the month, so it
+//!   neither counts as free nor holds Bedrock indefinitely.
 //! - Runs recorded as never having reached their provider
 //!   (`work_runs.provider_never_reached`), with no transcript and no tokens,
 //!   count as zero. Nothing else does: an execution's `started_at` is set before
@@ -44,6 +49,16 @@ pub const BEDROCK_MONTHLY_USAGE_MIGRATION_ID: &str = "20261223_1655_bedrock_mont
 /// waiting for the calendar month rollover (e.g. usage capture off).
 pub const BEDROCK_BUDGET_UNAVAILABLE_RECHECK_SECS: i64 = 60;
 const MAX_NAMED_RUNS: usize = 5;
+/// A live run with no recorded tokens yet is treated as pending for this long
+/// after it started: its first usage record only lands after its first
+/// completed model step. Past the window it fails closed.
+pub const BEDROCK_PENDING_RUN_GRACE_SECS: i64 = 15 * 60;
+/// Worst-case list-price estimate charged to the month for each launched run
+/// that has no recorded tokens: a pending run inside the grace window, or a
+/// finished run that ended before reporting any usage. The reservation keeps
+/// the dollar limit enforced without holding Bedrock for the rest of the month;
+/// raising the limit or a month rollover releases it.
+pub const BEDROCK_UNMEASURED_RUN_RESERVATION_MICROUSD: i64 = 5 * MICROUSD_PER_USD;
 
 pub(super) fn migrate(conn: &Connection) -> Result<()> {
     conn.execute_batch(
@@ -849,7 +864,16 @@ fn evaluate_inner(
             if has_any_tokens {
                 partial_run_ids.push(row.id.clone());
             } else {
-                unmeasured_run_ids.push(row.id.clone());
+                let launched_ts = started_ts.or(created_ts);
+                let stale_in_progress = in_progress
+                    && launched_ts.is_none_or(|ts| now_epoch_s.saturating_sub(ts) >= BEDROCK_PENDING_RUN_GRACE_SECS);
+                if stale_in_progress {
+                    unmeasured_run_ids.push(row.id.clone());
+                } else {
+                    // Pending (inside the grace window) or finished without
+                    // usage: charge the conservative reservation.
+                    spent_microusd = spent_microusd.saturating_add(BEDROCK_UNMEASURED_RUN_RESERVATION_MICROUSD);
+                }
             }
         } else if usage_unavailable.is_some() {
             unavailable_run_ids.push(row.id.clone());
@@ -900,7 +924,7 @@ fn evaluate_inner(
         }
         if !unmeasured_run_ids.is_empty() {
             parts.push(format!(
-                "{} launched run(s) have no recorded tokens ({})",
+                "{} in-progress run(s) have recorded no tokens past the grace window ({})",
                 unmeasured_run_ids.len(),
                 format_run_sample(&unmeasured_run_ids)
             ));
@@ -1735,27 +1759,24 @@ mod tests {
             db.record_execution_launch_config(&exec.id, DRIVER_SLUG_BEDROCK, ERGO_GLOBAL, None)
                 .unwrap();
 
+            // The pending run is charged a reservation instead of holding Bedrock.
             let status = db.bedrock_monthly_budget_status().unwrap();
-            assert_eq!(status.state, BedrockBudgetState::Unavailable);
-            assert!(status.held);
-            assert_eq!(status.unmeasured_runs, 1);
-            assert!(status.reason.as_deref().unwrap().contains(&run.id), "{status:?}");
-            assert!(
-                status.reason.as_deref().unwrap().contains("no recorded tokens"),
-                "{status:?}"
-            );
+            assert!(!status.held, "{status:?}");
+            assert_eq!(status.unmeasured_runs, 0);
+            assert_eq!(status.spent_microusd, Some(BEDROCK_UNMEASURED_RUN_RESERVATION_MICROUSD));
 
-            // A different execution is still held conservatively until tokens arrive.
+            // A different execution is still admitted while the first run is pending.
             let other_chore = test_support::create_test_chore_manual(&db, &product.id, "second bedrock");
             db.connect()
                 .unwrap()
                 .execute("UPDATE tasks SET driver='bedrock' WHERE id=?1", [&other_chore.id])
                 .unwrap();
             let other_exec = test_support::create_ready_chore_execution(&db, &other_chore.id);
-            assert!(db.refresh_execution_driver_decision(&other_exec.id).is_err());
+            assert!(budget_admits(&db, &other_exec.id));
 
-            // Once a transcript exists or an explicit usage_unavailable reason is set,
-            // even the execution's own revalidation fails closed.
+            // A transcript alone does not make the pending run unmeasurable, but an
+            // explicit usage_unavailable reason fails closed even on the execution's
+            // own revalidation.
             db.connect()
                 .unwrap()
                 .execute(
@@ -1763,7 +1784,7 @@ mod tests {
                     [&run.id],
                 )
                 .unwrap();
-            assert!(db.refresh_execution_driver_decision(&exec.id).is_err());
+            assert!(budget_admits(&db, &exec.id));
 
             db.connect()
                 .unwrap()
@@ -1774,15 +1795,19 @@ mod tests {
                 .unwrap();
             assert!(db.refresh_execution_driver_decision(&exec.id).is_err());
 
-            // A prior terminal run with no tokens also fails closed on revalidation.
+            // An in-progress run that stays tokenless past the grace window fails closed.
+            let stale = (now - BEDROCK_PENDING_RUN_GRACE_SECS - 60).to_string();
             db.connect()
                 .unwrap()
                 .execute(
-                    "UPDATE work_runs SET status='failed', finished_at=?2, usage_unavailable=?3 WHERE id=?1",
-                    params![run.id, now.to_string(), boss_protocol::DEFAULT_NO_TOKEN_USAGE_REASON],
+                    "UPDATE work_runs SET usage_unavailable=?3, started_at=?2, created_at=?2 WHERE id=?1",
+                    params![run.id, stale, boss_protocol::DEFAULT_NO_TOKEN_USAGE_REASON],
                 )
                 .unwrap();
-            assert!(db.refresh_execution_driver_decision(&exec.id).is_err());
+            assert!(!budget_admits(&db, &other_exec.id));
+            let stale_status = db.bedrock_monthly_budget_status().unwrap();
+            assert!(stale_status.held);
+            assert_eq!(stale_status.unmeasured_runs, 1);
         }
 
         // 3. Usage capture off fails closed and re-enabling releases held work.
@@ -1963,6 +1988,13 @@ mod tests {
         }
     }
 
+    /// Whether the monthly budget alone lets a launch of `execution_id` proceed.
+    fn budget_admits(db: &WorkDb, execution_id: &str) -> bool {
+        let conn = db.connect().unwrap();
+        let now = boss_engine_utils::epoch_time::now_epoch_secs();
+        active_wait(&conn, now, None, Some(execution_id)).is_none()
+    }
+
     fn bedrock_exec(db: &WorkDb, product_id: &str, name: &str) -> String {
         let chore = test_support::create_test_chore_manual(db, product_id, name.to_owned());
         db.connect()
@@ -2053,9 +2085,50 @@ mod tests {
             )
             .unwrap();
 
+        // A finished tokenless run is charged the reservation, not held forever.
         let status = db.bedrock_monthly_budget_status().unwrap();
-        assert_eq!(status.unmeasured_runs, 1);
-        assert!(status.held, "{status:?}");
+        assert_eq!(status.unmeasured_runs, 0);
+        assert!(!status.held, "{status:?}");
+        assert_eq!(status.spent_microusd, Some(BEDROCK_UNMEASURED_RUN_RESERVATION_MICROUSD));
+    }
+
+    #[test]
+    fn a_pending_run_with_no_usage_yet_does_not_hold_other_launches() {
+        let (_dir, db) = test_support::open_db();
+        let product = test_support::create_test_product(&db);
+        let first = bedrock_exec(&db, &product.id, "first");
+        start_bedrock_run(&db, &first);
+        let second = bedrock_exec(&db, &product.id, "second");
+
+        let status = db.bedrock_monthly_budget_status().unwrap();
+        assert!(!status.held, "{status:?}");
+        assert_eq!(status.state, BedrockBudgetState::Ok);
+        assert!(budget_admits(&db, &second));
+    }
+
+    #[test]
+    fn a_finished_tokenless_run_is_charged_and_the_limit_still_applies() {
+        let (_dir, db) = test_support::open_db();
+        let product = test_support::create_test_product(&db);
+        let first = bedrock_exec(&db, &product.id, "dies early");
+        let run = start_bedrock_run(&db, &first);
+        fail_run(&db, &first, &run);
+
+        let status = db.bedrock_monthly_budget_status().unwrap();
+        assert!(!status.held, "{status:?}");
+        let next = bedrock_exec(&db, &product.id, "next");
+        assert!(db.refresh_execution_driver_decision(&next).is_ok());
+
+        // The reservation counts toward the limit: a limit at or below it holds,
+        // and raising the limit releases the hold.
+        db.set_bedrock_monthly_budget_usd(5).unwrap();
+        let limited = db.bedrock_monthly_budget_status().unwrap();
+        assert_eq!(limited.state, BedrockBudgetState::LimitReached);
+        assert!(limited.held);
+        assert!(db.refresh_execution_driver_decision(&next).is_err());
+        db.set_bedrock_monthly_budget_usd(200).unwrap();
+        assert!(!db.bedrock_monthly_budget_status().unwrap().held);
+        assert!(db.refresh_execution_driver_decision(&next).is_ok());
     }
 
     fn fail_run(db: &WorkDb, execution_id: &str, run_id: &str) {
