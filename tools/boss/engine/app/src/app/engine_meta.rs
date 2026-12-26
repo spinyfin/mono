@@ -2937,3 +2937,24 @@ mod credit_sampler_tests;
 #[cfg(test)]
 #[path = "engine_meta_github_traffic_pause_tests.rs"]
 mod github_traffic_pause_tests;
+
+/// Apply the registered GitHub traffic flag at startup and return its pause timestamp.
+pub(super) fn initialize_github_traffic(feature_flags: &boss_feature_flags::FeatureFlagsStore) -> i64 {
+    // `is_enabled` treats an unregistered name as false. Stub test
+    // registries omit `github_api_traffic`; pausing the process-wide
+    // gate in that case holds every review dispatch in this process.
+    // Apply the gate only when the flag is actually in the store.
+    match feature_flags.get(boss_feature_flags::GITHUB_API_TRAFFIC_FLAG) {
+        Some(false) => {
+            boss_github::set_github_traffic_enabled(false);
+            boss_engine_utils::epoch_time::now_epoch_secs()
+        }
+        Some(true) => {
+            if feature_flags.is_overridden(boss_feature_flags::GITHUB_API_TRAFFIC_FLAG) == Some(true) {
+                boss_github::set_github_traffic_enabled(true);
+            }
+            0
+        }
+        None => 0,
+    }
+}
