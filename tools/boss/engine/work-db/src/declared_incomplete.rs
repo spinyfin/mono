@@ -647,6 +647,54 @@ pub(crate) fn resume_after_edit(
     Ok(())
 }
 
+/// Whether `work_item_id` is a design with an answered declared-incomplete
+/// `Restart` decision whose follow-up run has not yet completed. Used so
+/// recovery of a dead stop-card re-run on a PR-bound design stays permitted
+/// instead of being refused as a duplicate primary implementation.
+pub(crate) fn restart_decision_owes_a_run(conn: &Connection, work_item_id: &str) -> Result<bool> {
+    if !query_task(conn, work_item_id)?.is_some_and(|task| task.kind == TaskKind::Design) {
+        return Ok(false);
+    }
+    let record = conn
+        .query_row(
+            &format!(
+                "{} WHERE work_item_id = ?1 AND id LIKE ?2 || '%' AND status = 'answered'
+                 ORDER BY answered_at DESC, id DESC LIMIT 1",
+                crate::mappers::OPERATOR_QUESTION_RECORD_SELECT
+            ),
+            params![work_item_id, DECLARED_INCOMPLETE_QUESTION_ID_PREFIX],
+            crate::mappers::map_question,
+        )
+        .optional()?;
+    let Some(record) = record else {
+        return Ok(false);
+    };
+    let is_restart = match record.answer {
+        Some(boss_protocol::OperatorAnswer::MultipleChoice { ref value }) => {
+            record.question.answer_type.choice_disposition(value) == Some(ChoiceDisposition::Restart)
+        }
+        _ => false,
+    };
+    if !is_restart {
+        return Ok(false);
+    }
+    let Some(answered_at) = record.answered_at else {
+        return Ok(false);
+    };
+    let completed_after: bool = conn.query_row(
+        "SELECT EXISTS(
+             SELECT 1 FROM work_executions
+             WHERE work_item_id = ?1
+               AND kind = 'project_design'
+               AND status = 'completed'
+               AND COALESCE(finished_at, created_at) >= ?2
+         )",
+        params![work_item_id, answered_at],
+        |row| row.get(0),
+    )?;
+    Ok(!completed_after)
+}
+
 fn answered_decision(conn: &Connection, task_id: &str) -> Result<OperatorQuestionView> {
     let record = conn.query_row(
         &format!(

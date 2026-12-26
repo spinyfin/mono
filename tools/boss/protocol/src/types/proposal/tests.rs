@@ -524,4 +524,15 @@ fn no_section_stops_before_details() {
         ),
         Some("Keep one PR.".into())
     );
+    assert_eq!(
+        explanation_section(
+            "Context:\nDesign plan awaits review.\nYes:\nApprove.\nNo:\nRevise the plan.\nDetails:\nExtra detail.",
+            "Context:"
+        ),
+        Some("Design plan awaits review.".into())
+    );
+    assert_eq!(
+        explanation_section("No:\nRevise the plan.\nDetails:\nExtra detail.", "No:"),
+        Some("Revise the plan.".into())
+    );
 }

@@ -661,6 +661,77 @@ fn prerequisite_gated_rerun_as_is_on_pr_bound_design_queues_waiting_run_and_prom
     assert_eq!(promoted.pr_url.as_deref(), Some(expected_pr.as_str()));
 }
 
+#[test]
+fn rerun_as_is_on_parked_pr_bound_design_fails_visibly() {
+    let (_dir, db, design, execution) = fixture();
+    set_status(&db, &execution, "ready");
+    db.start_execution_run(&execution, "worker", "session", "lease", "workspace", "/tmp/workspace")
+        .unwrap();
+    stop(&db, &design, &execution);
+    db.reconcile_declared_incomplete_decisions(false).unwrap();
+    let card = declared_incomplete_card(&db, &design);
+
+    db.park_work_item_as_actor(&design, true, Some("parked for test"), "human")
+        .unwrap();
+
+    let err = answer_rerun_as_is(&db, &card).expect_err("parked PR-bound design Re-run as is must fail visibly");
+    assert!(
+        err.to_string().contains("not eligible for upkeep"),
+        "expected upkeep eligibility error, got {err:#}"
+    );
+    assert_eq!(pending_runs(&db, &design), Vec::<String>::new());
+    assert_eq!(open_questions(&db, &design).len(), 1, "stop card must remain open");
+    assert_eq!(task(&db, &design).status, TaskStatus::Blocked);
+}
+
+#[test]
+fn orphaned_rerun_as_is_on_pr_bound_design_recovers_on_pr() {
+    let (_dir, db, design, execution) = fixture();
+    let expected_pr = task(&db, &design).pr_url.expect("design has bound PR");
+    set_status(&db, &execution, "ready");
+    db.start_execution_run(&execution, "worker", "session", "lease", "workspace", "/tmp/workspace")
+        .unwrap();
+    stop(&db, &design, &execution);
+    db.reconcile_declared_incomplete_decisions(false).unwrap();
+    let card = declared_incomplete_card(&db, &design);
+
+    answer_rerun_as_is(&db, &card).unwrap();
+    let rerun = pending_runs(&db, &design).pop().expect("Re-run as is queues a run");
+    db.start_execution_run(&rerun, "worker", "session2", "lease2", "workspace2", "/tmp/workspace2")
+        .unwrap();
+    // Simulate the re-run dying before completion.
+    set_status(&db, &rerun, "orphaned");
+
+    assert!(
+        crate::project_plans::bound_pr_owes_a_run(&db.connect().unwrap(), &design).unwrap(),
+        "answered declared-incomplete Restart decision must keep bound_pr_owes_a_run true until completion"
+    );
+
+    // Orphan-sweep recovery calls request_execution without allow_bound_pr_design_restart.
+    let recovered = db
+        .request_execution(
+            boss_protocol::RequestExecutionInput::builder()
+                .work_item_id(&design)
+                .build(),
+        )
+        .expect("recovery of orphaned stop-card re-run must not be refused");
+    assert_eq!(recovered.kind, ExecutionKind::ProjectDesign);
+    assert_eq!(recovered.status, ExecutionStatus::Ready);
+    assert_eq!(recovered.pr_url.as_deref(), Some(expected_pr.as_str()));
+
+    // Once a project_design execution completes after the decision, it no longer owes a run.
+    let conn = db.connect().unwrap();
+    conn.execute(
+        "UPDATE work_executions SET status = 'completed', finished_at = '2099-01-01T00:00:00Z' WHERE id = ?1",
+        [&recovered.id],
+    )
+    .unwrap();
+    assert!(
+        !crate::project_plans::bound_pr_owes_a_run(&conn, &design).unwrap(),
+        "completed re-run must clear bound_pr_owes_a_run"
+    );
+}
+
 fn is_parked(item: boss_protocol::WorkItem) -> bool {
     match item {
         boss_protocol::WorkItem::Task(task) | boss_protocol::WorkItem::Chore(task) => task.is_parked(),
