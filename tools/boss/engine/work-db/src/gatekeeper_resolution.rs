@@ -2010,6 +2010,7 @@ impl WorkDb {
                 &task,
                 self.pr_state_checker.as_ref(),
                 ACTOR,
+                &event.execution_id,
             )?;
             return Ok(());
         }

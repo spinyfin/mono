@@ -994,16 +994,39 @@ pub(super) fn apply_item_answer_in_tx(
             );
             match question.question.answer_type.choice_disposition(value) {
                 Some(ChoiceDisposition::Restart) => {
-                    let restarted = crate::declared_incomplete::restart_in_tx(
-                        pending,
-                        tx,
-                        task,
-                        &question.question,
-                        ctx.actor,
-                        false,
-                    )?;
-                    effect.minted_execution = restarted.minted;
-                    effect.dispatch_work_item_id = restarted.dispatch_work_item_id;
+                    if crate::stopped_work_continuation::enabled(tx)?
+                        && crate::stopped_work_continuation::needs_revision(tx, task)?
+                    {
+                        let revision = crate::stopped_work_continuation::queue_revision(
+                            tx,
+                            pending,
+                            task,
+                            ctx.pr_checker,
+                            ctx.actor,
+                            &question.question.execution_id,
+                        )?;
+                        effect.minted_execution = query_latest_execution_for_work_item(tx, &revision)?
+                            .is_some_and(|e| e.status == ExecutionStatus::Ready);
+                        effect.dispatch_work_item_id = Some(revision);
+                    } else {
+                        let restarted = crate::declared_incomplete::restart_in_tx(
+                            pending,
+                            tx,
+                            task,
+                            &question.question,
+                            ctx.actor,
+                            false,
+                        )?;
+                        if crate::stopped_work_continuation::enabled(tx)? {
+                            crate::stopped_work_continuation::require_queued(
+                                tx,
+                                &task.id,
+                                &question.question.execution_id,
+                            )?;
+                        }
+                        effect.minted_execution = restarted.minted;
+                        effect.dispatch_work_item_id = restarted.dispatch_work_item_id;
+                    }
                 }
                 Some(ChoiceDisposition::Resume) => {
                     crate::declared_incomplete::begin_edit(tx, task, &question.question, ctx.actor)?

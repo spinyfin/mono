@@ -354,3 +354,320 @@ fn manual_restart_wording_agrees_with_start_admission_after_other_stops() {
         }
     }
 }
+
+#[test]
+fn legacy_pr_restart_queues_a_revision_or_retains_the_question() {
+    for state in [PrOpenState::Open, PrOpenState::ClosedUnmerged] {
+        let (_dir, db) = open_db();
+        let db = db.with_pr_state_checker(Arc::new(crate::pr_state::StaticPrStateChecker(state.clone())));
+        db.set_metadata("stopped_work_continuation", "false").unwrap();
+        let (original, _) = stopped(&db, true, false);
+        db.promote_all_active_gatekeeper_events_unavailable().unwrap();
+        let question = task(&db, &original.id).operator_question.unwrap();
+        assert_eq!(
+            question.answer_type.choice_disposition("Re-run as is"),
+            Some(ChoiceDisposition::Restart)
+        );
+        db.set_metadata("stopped_work_continuation", "true").unwrap();
+        let result = db.answer_operator_question_with(
+            &question.id,
+            OperatorAnswer::MultipleChoice {
+                value: "Re-run as is".into(),
+            },
+            &crate::pr_state::StaticPrStateChecker(state.clone()),
+        );
+        if state == PrOpenState::Open {
+            assert!(result.unwrap().minted_execution);
+            assert_no_card(&db, &original.id);
+            let conn = db.connect().unwrap();
+            let revision: String = conn
+                .query_row(
+                    "SELECT id FROM tasks WHERE parent_task_id = ?1 AND kind = 'revision'",
+                    [&original.id],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            drop(conn);
+            assert!(!queued(&db, &revision).is_empty());
+        } else {
+            assert!(result.unwrap_err().to_string().contains("closed"));
+            assert!(task(&db, &original.id).operator_question.is_some());
+        }
+    }
+}
+
+#[test]
+fn owner_closed_pr_continuation_saves_the_brief_and_explains_the_hold() {
+    for state in [PrOpenState::ClosedUnmerged, PrOpenState::Merged] {
+        let (_dir, db) = open_db();
+        let db = db.with_pr_state_checker(Arc::new(crate::pr_state::StaticPrStateChecker(state.clone())));
+        let (original, _) = stopped(&db, true, false);
+        db.promote_all_active_gatekeeper_events_unavailable().unwrap();
+        let question = task(&db, &original.id).operator_question.unwrap();
+        db.answer_operator_question(
+            &question.id,
+            OperatorAnswer::MultipleChoice {
+                value: "Continue on PR".into(),
+            },
+        )
+        .unwrap();
+        let brief = "Use the existing service fixture to finish validation.";
+        db.update_work_item(&original.id, WorkItemPatch::builder().description(brief).build())
+            .unwrap();
+        let retained = task(&db, &original.id);
+        assert_eq!(retained.description, brief);
+        let question = retained.operator_question.unwrap();
+        assert!(question.explanation.contains("Continuation is unavailable"));
+        assert_eq!(question.answer_type.choice_disposition("Continue on PR"), None);
+        assert_eq!(
+            question.answer_type.choice_disposition("Park"),
+            Some(ChoiceDisposition::Park)
+        );
+    }
+}
+
+#[test]
+fn missing_continuation_excludes_owner_holds_and_remintable_attempts() {
+    let (_dir, db) = open_db();
+    let product = create_test_product(&db);
+    let item = work(&db, product.id, "Finish import");
+    let execution = create_ready_chore_execution(&db, item.id.clone());
+    let conn = db.connect().unwrap();
+    conn.execute(
+        "UPDATE tasks SET status = 'todo', autostart = 1, blocked_reason = NULL WHERE id = ?1",
+        [&item.id],
+    )
+    .unwrap();
+    conn.execute(
+        "UPDATE work_executions SET status = 'cancelled' WHERE id = ?1",
+        [&execution.id],
+    )
+    .unwrap();
+    drop(conn);
+    let missing = || {
+        let conn = db.connect().unwrap();
+        conn.query_row(
+            &format!(
+                "SELECT {} FROM tasks t WHERE id = ?1",
+                crate::stopped_work_continuation::missing_continuation_sql("t")
+            ),
+            [&item.id],
+            |r| r.get::<_, bool>(0),
+        )
+        .unwrap()
+    };
+    assert!(missing());
+    assert_eq!(
+        {
+            let conn = db.connect().unwrap();
+            let task = query_task(&conn, &item.id).unwrap().unwrap();
+            crate::stuck_report::classification(&conn, &task, Some("dispatch_paused")).unwrap()
+        },
+        "S23_global_hold:dispatch_paused"
+    );
+    for (kind, expected, progression) in [
+        (
+            boss_engine_storage_values::attention_kinds::TRUNK_QUEUE_ENTRY_CANCELLED_ATTENTION_KIND,
+            "S17_merge_queue",
+            None,
+        ),
+        (
+            "abandoned_branch_no_pr",
+            "S22_abandoned_branch",
+            Some("S22_abandoned_branch"),
+        ),
+        (
+            "worker_recovery_exhausted",
+            "S14_worker_recovery",
+            Some("S14_worker_recovery"),
+        ),
+    ] {
+        db.create_attention_item(
+            CreateAttentionItemInput::builder()
+                .work_item_id(&item.id)
+                .kind(kind)
+                .title("Specific continuation hold")
+                .body_markdown("Waiting for recovery.")
+                .build(),
+        )
+        .unwrap();
+        assert_eq!(
+            {
+                let conn = db.connect().unwrap();
+                let task = query_task(&conn, &item.id).unwrap().unwrap();
+                crate::stuck_report::classification(&conn, &task, Some("run_ended")).unwrap()
+            },
+            expected
+        );
+        assert_eq!(
+            db.progression_clauses(&item.id).unwrap().unwrap().stuck_kind.as_deref(),
+            progression
+        );
+        db.connect()
+            .unwrap()
+            .execute(
+                "UPDATE work_attention_items SET status = 'resolved' WHERE work_item_id = ?1",
+                [&item.id],
+            )
+            .unwrap();
+    }
+    db.connect()
+        .unwrap()
+        .execute("UPDATE tasks SET parked_at = '100' WHERE id = ?1", [&item.id])
+        .unwrap();
+    assert!(!missing());
+    db.connect()
+        .unwrap()
+        .execute(
+            "UPDATE tasks SET parked_at = NULL, human_driven = 1 WHERE id = ?1",
+            [&item.id],
+        )
+        .unwrap();
+    assert!(!missing());
+    db.connect()
+        .unwrap()
+        .execute("UPDATE tasks SET human_driven = 0 WHERE id = ?1", [&item.id])
+        .unwrap();
+    db.connect()
+        .unwrap()
+        .execute(
+            "UPDATE work_executions SET status = 'abandoned', started_at = NULL WHERE id = ?1",
+            [&execution.id],
+        )
+        .unwrap();
+    assert!(!missing());
+}
+
+#[test]
+fn missing_continuation_age_starts_after_the_execution_ends() {
+    let (_dir, db) = open_db();
+    let product = create_test_product(&db);
+    let item = work(&db, product.id, "Finish import");
+    let execution = create_ready_chore_execution(&db, item.id.clone());
+    let conn = db.connect().unwrap();
+    conn.execute(
+        "UPDATE tasks SET status = 'todo', autostart = 1, blocked_reason = NULL, updated_at = '100' WHERE id = ?1",
+        [&item.id],
+    )
+    .unwrap();
+    conn.execute(
+        "UPDATE work_executions SET status = 'cancelled', created_at = '100', finished_at = '10000' WHERE id = ?1",
+        [&execution.id],
+    )
+    .unwrap();
+    drop(conn);
+    let conn = db.connect().unwrap();
+    conn.execute("DELETE FROM task_status_audit WHERE work_item_id = ?1", [&item.id])
+        .unwrap();
+    conn.execute(
+        "INSERT INTO task_status_audit (work_item_id, property, old_value, new_value, actor, changed_at, basis)
+        VALUES (?1, 'status', 'todo', 'todo', 'engine', '100', 'test'),
+               (?1, 'autostart', '0', '1', 'engine', '100', 'test')",
+        [&item.id],
+    )
+    .unwrap();
+    drop(conn);
+    let clauses = db.progression_clauses(&item.id).unwrap().unwrap();
+    assert_eq!(clauses.stuck_kind.as_deref(), Some("S24_missing_continuation"));
+    assert!(clauses.stuck_since >= 10000, "{clauses:?}");
+}
+
+#[test]
+fn revision_explanation_belongs_to_the_execution_being_continued() {
+    let (_dir, db) = open_db();
+    let db = db.with_pr_state_checker(Arc::new(crate::pr_state::StaticPrStateChecker(PrOpenState::Open)));
+    let (original, _) = stopped(&db, true, false);
+    let conn = db.connect().unwrap();
+    conn.execute(
+        "INSERT INTO work_executions (id, work_item_id, kind, status, repo_remote_url, created_at)
+        VALUES ('earlier-attempt', ?1, 'chore_implementation', 'failed', 'https://github.com/example/repo', '1')",
+        [&original.id],
+    )
+    .unwrap();
+    conn.execute("INSERT INTO worker_proposals (id, execution_id, work_item_id, kind, payload_json, idempotency_key, state, created_at)
+        VALUES ('earlier-stop', 'earlier-attempt', ?1, 'run_done', ?2, 'earlier-stop', 'applied', '9999999999')",
+        params![original.id, r#"{"outcome":"blocked","summary":"Unrelated earlier stop"}"#]).unwrap();
+    drop(conn);
+    db.promote_all_active_gatekeeper_events_unavailable().unwrap();
+    let question = task(&db, &original.id).operator_question.unwrap();
+    db.answer_operator_question(
+        &question.id,
+        OperatorAnswer::MultipleChoice {
+            value: "Continue on PR".into(),
+        },
+    )
+    .unwrap();
+    db.update_work_item(
+        &original.id,
+        WorkItemPatch::builder()
+            .description("Use the fixture and finish validation.")
+            .build(),
+    )
+    .unwrap();
+    let conn = db.connect().unwrap();
+    let revision: String = conn
+        .query_row(
+            "SELECT description FROM tasks WHERE parent_task_id = ?1 AND kind = 'revision'",
+            [&original.id],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert!(revision.contains(BLOCKER.trim_end()));
+    assert!(!revision.contains("Unrelated earlier stop"));
+}
+
+#[test]
+fn parked_owner_pr_continuation_retains_saved_instructions() {
+    let (_dir, db) = open_db();
+    let (original, _) = stopped(&db, true, false);
+    db.promote_all_active_gatekeeper_events_unavailable().unwrap();
+    let question = task(&db, &original.id).operator_question.unwrap();
+    db.answer_operator_question(
+        &question.id,
+        OperatorAnswer::MultipleChoice {
+            value: "Continue on PR".into(),
+        },
+    )
+    .unwrap();
+    db.connect()
+        .unwrap()
+        .execute("UPDATE tasks SET parked_at = '100' WHERE id = ?1", [&original.id])
+        .unwrap();
+    db.update_work_item(
+        &original.id,
+        WorkItemPatch::builder()
+            .description("Use the fixture after the hold is lifted.")
+            .build(),
+    )
+    .unwrap();
+    let retained = task(&db, &original.id);
+    assert_eq!(retained.description, "Use the fixture after the hold is lifted.");
+    assert!(retained.operator_question.unwrap().explanation.contains("parked"));
+    assert!(queued(&db, &original.id).is_empty());
+}
+
+#[test]
+fn legacy_ordinary_restart_keeps_the_question_when_admission_cannot_queue() {
+    let (_dir, db) = open_db();
+    let (original, _) = stopped(&db, false, false);
+    db.promote_all_active_gatekeeper_events_unavailable().unwrap();
+    let question = task(&db, &original.id).operator_question.unwrap();
+    db.connect()
+        .unwrap()
+        .execute(
+            "UPDATE products SET repo_remote_url = NULL WHERE id = ?1",
+            [&original.product_id],
+        )
+        .unwrap();
+    let error = db
+        .answer_operator_question(
+            &question.id,
+            OperatorAnswer::MultipleChoice {
+                value: "Re-run as is".into(),
+            },
+        )
+        .unwrap_err();
+    assert!(error.to_string().contains("could not be queued"), "{error:#}");
+    assert!(task(&db, &original.id).operator_question.is_some());
+    assert!(queued(&db, &original.id).is_empty());
+}

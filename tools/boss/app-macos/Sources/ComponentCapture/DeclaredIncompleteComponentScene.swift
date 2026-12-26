@@ -22,7 +22,7 @@ enum DeclaredIncompleteComponentScene {
                 if ["details", "short", "long", "long-expanded", "no-reason", "assessment", "forwarded"].contains(state), let question = task.operatorQuestion {
                     OperatorQuestionFullView(
                         question: OperatorQuestionPresentation(question: question, answerInFlight: false, errorMessage: nil),
-                        detailsExpanded: state == "details", stoppedReasonExpanded: ["details", "long-expanded", "forwarded"].contains(state))
+                        detailsExpanded: ["details", "forwarded"].contains(state), originalExpanded: state == "forwarded", stoppedReasonExpanded: ["details", "long-expanded", "forwarded"].contains(state))
                 } else {
                     WorkBoardCardView(snapshot: WorkCardSnapshot.build(task: task, context: WorkCardSnapshotContext(
                         column: column, projectName: "Human attention", runtime: runtime,
@@ -74,7 +74,7 @@ enum DeclaredIncompleteComponentScene {
             task.operatorQuestion = OperatorQuestion(
                 id: "oq_incomplete_capture", text: "The worker could not finish. What should happen next?",
                 answerType: .multipleChoice,
-                explanation: "Context:\nRe-run as is queues a run with the current brief. Edit brief and re-run opens the editor; saving a changed brief queues the run. Park keeps the row without starting more work.\nRecommendation:\n\(recommendation)\nDetails:\nWorker explanation (verbatim):\n" + reason,
+                explanation: state == "forwarded" ? "Context:\nThe worker could not finish.\nRecommendation:\nClarify the intended audience before retrying." : "Context:\nRe-run as is queues a run with the current brief. Edit brief and re-run opens the editor; saving a changed brief queues the run. Park keeps the row without starting more work.\nRecommendation:\n\(recommendation)\nDetails:\nWorker explanation (verbatim):\n" + reason,
                 askedAt: "1797460000", executionID: "capture-worker", runSummary: reason,
                 choices: ["Re-run as is", "Edit brief and re-run", "Park"])
         }
@@ -83,9 +83,11 @@ enum DeclaredIncompleteComponentScene {
                 gatekeeperEventID: "capture-review", origin: .rewritten,
                 decisionSummary: "A re-run with the same brief is likely to stop again. Clarify the intended audience before retrying.",
                 originalQuestion: state == "forwarded"
-                    ? .init(text: original.text, explanation: original.explanation, runSummary: original.runSummary) : nil,
+                    ? .init(text: "The worker stopped.", explanation: "The intended audience is unspecified.", runSummary: original.runSummary) : nil,
                 forwardedRewrite: state == "forwarded")
-            if state == "forwarded" { task.operatorQuestion?.runSummary = nil }
+            if state == "forwarded" {
+                task.operatorQuestion?.runSummary = nil
+            }
         }
         return task
     }
