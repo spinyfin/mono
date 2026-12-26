@@ -2341,20 +2341,21 @@ async fn shutdown_finishes_in_flight_takeover_before_returning() {
         .unwrap();
     service_done_rx.await.unwrap();
 
-    let events = diag.events.lock().unwrap();
-    let position = |needle: &str| {
-        events
-            .iter()
-            .position(|event| event.contains(needle))
-            .unwrap_or_else(|| panic!("missing {needle} in {events:?}"))
-    };
-    assert!(
-        position("takeover_drain_started") < position("handshake_read"),
-        "{events:?}"
-    );
-    assert!(position("handshake_read") < position("boundary_sent"), "{events:?}");
-    assert!(position("boundary_sent") < position("shutdown_returned"), "{events:?}");
-    drop(events);
+    {
+        let events = diag.events.lock().unwrap();
+        let position = |needle: &str| {
+            events
+                .iter()
+                .position(|event| event.contains(needle))
+                .unwrap_or_else(|| panic!("missing {needle} in {events:?}"))
+        };
+        assert!(
+            position("takeover_drain_started") < position("handshake_read"),
+            "{events:?}"
+        );
+        assert!(position("handshake_read") < position("boundary_sent"), "{events:?}");
+        assert!(position("boundary_sent") < position("shutdown_returned"), "{events:?}");
+    }
 
     let mut raw = RawClient::connect_with_diag(&socket, 1, diag, "establish_session").await;
     raw_attached_rx.await.unwrap();
