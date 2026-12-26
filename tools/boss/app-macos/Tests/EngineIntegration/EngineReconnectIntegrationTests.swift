@@ -272,6 +272,7 @@ final class EngineReconnectIntegrationTests: XCTestCase {
                 payload["driver"] = "grok"
                 payload["level"] = "a_lot"
             }
+            if kind == "set_bedrock_routing_mode" { payload["mode"] = "share_of_split" }
             if kind == "set_bedrock_monthly_budget" {
                 payload["limit_usd"] = 200
             }

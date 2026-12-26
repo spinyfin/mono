@@ -269,6 +269,9 @@ fn render_with_audit(view: &TrafficSplitView, json: bool, audited: bool) -> Resu
         if let Some(budget) = &view.routing.bedrock_budget {
             result["bedrock_budget"] = bedrock_budget_json(budget)?;
         }
+        if let Some(routing) = &view.routing.bedrock_routing {
+            result["bedrock_routing"] = serde_json::to_value(routing)?;
+        }
         if !view.routing.pacing.is_empty() {
             result["pacing"] = serde_json::to_value(&view.routing.pacing)?;
         }
@@ -352,6 +355,9 @@ fn render_with_audit(view: &TrafficSplitView, json: bool, audited: bool) -> Resu
                 "Next increase: {}",
                 boss_engine_utils::iso8601::format_epoch_iso8601(cap.next_increase_epoch_s)
             ));
+        }
+        if let Some(routing) = &view.routing.bedrock_routing {
+            lines.extend(crate::bedrock_routing::lines(routing));
         }
         if let Some(cap) = &view.routing.bedrock_concurrency {
             lines.extend(bedrock_concurrency_lines(cap));
@@ -743,6 +749,7 @@ mod tests {
                 bedrock_concurrency: None,
                 bedrock_max_workers: None,
                 bedrock_budget: None,
+                bedrock_routing: None,
                 pacing: Vec::new(),
             },
             levels: DriverTrafficLevelsStatus::default(),
@@ -771,6 +778,7 @@ mod tests {
                 bedrock_concurrency: None,
                 bedrock_max_workers: None,
                 bedrock_budget: None,
+                bedrock_routing: None,
                 pacing: Vec::new(),
             },
             levels: DriverTrafficLevelsStatus::default(),
@@ -811,6 +819,7 @@ mod tests {
                 bedrock_concurrency: None,
                 bedrock_max_workers: None,
                 bedrock_budget: None,
+                bedrock_routing: None,
                 pacing: Vec::new(),
             },
             levels: DriverTrafficLevelsStatus::default(),
@@ -1261,6 +1270,7 @@ mod tests {
                 bedrock_concurrency: None,
                 bedrock_max_workers: None,
                 bedrock_budget: None,
+                bedrock_routing: None,
                 pacing: vec![status.clone()],
             },
             levels: DriverTrafficLevelsStatus::default(),
@@ -1318,6 +1328,7 @@ mod tests {
                         bedrock_concurrency: None,
                         bedrock_max_workers: None,
                         bedrock_budget: None,
+                        bedrock_routing: None,
                         pacing: vec![
                             DriverPacingStatus::builder()
                                 .driver("claude")

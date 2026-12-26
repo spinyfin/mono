@@ -398,6 +398,48 @@ struct BedrockMaxWorkersSetting: Equatable, Sendable {
     }
 }
 
+/// How Bedrock takes work, on `driver_traffic_split_result`: its share of the
+/// split, or only what exhausted subscriptions cannot. Absent from older
+/// engines.
+struct BedrockRoutingSetting: Equatable, Sendable {
+    enum Mode: String, CaseIterable, Sendable {
+        case shareOfSplit = "share_of_split"
+        case overflowOnly = "overflow_only"
+
+        var title: String {
+            switch self {
+            case .shareOfSplit: return "Share of split"
+            case .overflowOnly: return "Overflow only"
+            }
+        }
+    }
+
+    var mode: Mode
+    /// False while the `bedrock_subscription_overflow` kill switch is off.
+    var overflowEnabled: Bool
+
+    /// What the chosen mode does right now.
+    var note: String {
+        guard overflowEnabled else {
+            return "The bedrock_subscription_overflow flag is off, so Bedrock follows its share of the split whichever mode is stored."
+        }
+        switch mode {
+        case .shareOfSplit:
+            return "Bedrock takes its share of the split."
+        case .overflowOnly:
+            return "Bedrock's share is ignored. It takes routine work (standard reasoning, trivial to medium effort) only when every subscription that could run it is out of quota, credits included. A subscription that is only busy does not count."
+        }
+    }
+
+    static func decode(_ raw: [String: Any]) -> BedrockRoutingSetting? {
+        guard let mode = (raw["mode"] as? String).flatMap(Mode.init(rawValue:)),
+              let overflowEnabled = (raw["overflow_enabled"] as? NSNumber)?.boolValue else {
+            return nil
+        }
+        return BedrockRoutingSetting(mode: mode, overflowEnabled: overflowEnabled)
+    }
+}
+
 /// Monthly Bedrock dollar limit and estimated spend snapshot on
 /// `driver_traffic_split_result`. Figures are estimates at API list price,
 /// never the AWS bill.
@@ -484,6 +526,7 @@ struct DriverEffectiveRouting: Equatable, Sendable {
     var bedrockConcurrency: BedrockConcurrencyLimit? = nil
     var bedrockMaxWorkers: BedrockMaxWorkersSetting? = nil
     var bedrockBudget: BedrockMonthlyBudgetStatus? = nil
+    var bedrockRouting: BedrockRoutingSetting? = nil
 
     static let empty = DriverEffectiveRouting(effective: nil, exclusions: [], allUnavailable: false, pacing: [])
 
@@ -502,7 +545,9 @@ struct DriverEffectiveRouting: Equatable, Sendable {
             bedrockMaxWorkers: (payload["bedrock_max_workers"] as? [String: Any])
                 .flatMap(BedrockMaxWorkersSetting.decode),
             bedrockBudget: (payload["bedrock_budget"] as? [String: Any])
-                .flatMap(BedrockMonthlyBudgetStatus.decode)
+                .flatMap(BedrockMonthlyBudgetStatus.decode),
+            bedrockRouting: (payload["bedrock_routing"] as? [String: Any])
+                .flatMap(BedrockRoutingSetting.decode)
         )
     }
 }

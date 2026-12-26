@@ -135,6 +135,7 @@ fn resolve_task_bound_driver(
                 REASON_ALLOCATION
                     | REASON_ALLOCATION_OVERFLOW
                     | REASON_TRIAL
+                    | REASON_SUBSCRIPTION_OVERFLOW
                     | REASON_CAPABILITY
                     | REASON_LEGACY_PERCENTAGE
             )
