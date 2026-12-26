@@ -110,6 +110,7 @@ use crate::work::{TmuxRunHandle, WorkDb};
 use crate::worker_readoption::LiveWorkerConvergence;
 use boss_execution_contracts::slot_id_from_worker_id;
 
+mod coordinator_sessions;
 mod dead_pane;
 mod persist;
 pub use persist::persist_observed_pane_state;
@@ -629,6 +630,19 @@ where
         return outcome;
     }
 
+    let coordinator_sessions = match coordinator_sessions::coordinator_session_names(work_db) {
+        Ok(names) => names,
+        Err(err) => {
+            // Without the coordinator record we cannot tell a live
+            // coordinator from a leak, and destroying one is unrecoverable.
+            tracing::warn!(
+                error = %format!("{err:#}"),
+                "tmux session sweep: could not read coordinator instances; skipping the pass",
+            );
+            return outcome;
+        }
+    };
+
     // The authoritative token per session — never the `@boss_spawn_token`
     // option mirror `list_sessions` also returns. See the module doc.
     //
@@ -644,11 +658,13 @@ where
     let mut live_sessions = Vec::new();
     let mut session_schemas: HashMap<String, Option<Result<(), SchemaGuardFailure>>> = HashMap::new();
     for session in &sessions {
-        // The coordinator shares the private server but is represented by a
-        // metadata singleton rather than a worker run. Its lifecycle is
-        // reconciled by `coordinator_tmux`; never feed its token into the
-        // worker leaked-session path.
-        if session.name == crate::coordinator_tmux::COORDINATOR_SESSION_NAME {
+        // Coordinators share the private server but are represented by
+        // metadata records rather than worker runs. Their lifecycle is
+        // reconciled by `coordinator_tmux`; never feed their tokens into the
+        // worker leaked-session path. A device session whose device is
+        // missing or revoked is not in this set (even if its metadata
+        // lingers after a failed teardown) and is swept as a leak.
+        if coordinator_sessions.contains(&session.name) {
             continue;
         }
         match session_spawn_token(tmux, &session.name).await {
@@ -2968,4 +2984,7 @@ mod tests {
 
     #[path = "tmux_adoption_bg_coordinator_tests.rs"]
     mod bg_coordinator_tests;
+
+    #[path = "tmux_adoption_coordinator_instance_tests.rs"]
+    mod coordinator_instance_tests;
 }
