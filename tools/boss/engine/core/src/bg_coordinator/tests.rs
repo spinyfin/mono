@@ -2514,7 +2514,7 @@ fn system_prompt_tells_coordinator_forwarded_prose_is_the_owner_card() {
     let prompt = environment::SYSTEM_PROMPT;
     for instruction in [
         "sends your `--question` and `--explanation-file` to the owner",
-        "The worker's raw report is shown collapsed.",
+        "The worker's raw report is available in full in Details.",
         "Context, one labelled section per button, Recommendation, optional Details",
         "inside Recommendation",
         "The structured outcome is the coordinator audit, not the",

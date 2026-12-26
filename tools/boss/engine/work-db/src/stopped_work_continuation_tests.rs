@@ -102,7 +102,13 @@ fn rebrief_queues_the_new_instructions_on_the_same_pr_before_withdrawing_questio
         assert_eq!(continuation.pr_url.as_deref(), bound.then_some(PR));
         assert!(task(&db, &target).description.contains(brief));
         if bound {
-            assert!(task(&db, &target).description.contains(BLOCKER));
+            // Revision briefs normalize their surrounding whitespace, while
+            // retaining the complete worker explanation within the brief.
+            assert_eq!(
+                task(&db, &target).description,
+                format!("{brief}\n\n## Previous worker's explanation\n\n{}", BLOCKER.trim_end()),
+                "bound={bound}, draft={draft}, design={design}",
+            );
             assert_eq!(task(&db, &original.id).pr_url.as_deref(), Some(PR));
             assert_eq!(task(&db, &original.id).status, TaskStatus::InReview);
         }

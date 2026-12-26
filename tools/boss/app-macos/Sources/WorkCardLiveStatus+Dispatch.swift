@@ -28,7 +28,7 @@ extension WorkCardLiveStatus {
         let marker = "Worker could not finish:\n"
         let summary: String?
         if let question = task.operatorQuestion, question.isDeclaredIncomplete {
-            summary = question.runSummary
+            summary = question.recordedRunSummary
         } else if ["awaiting_gatekeeper", "awaiting_operator_answer", "awaiting_brief_edit"].contains(task.blockedReason ?? ""),
                   let detail = task.blockedDetail, detail.hasPrefix(marker) {
             summary = String(detail.dropFirst(marker.count))

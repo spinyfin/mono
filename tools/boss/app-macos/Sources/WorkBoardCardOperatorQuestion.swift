@@ -86,6 +86,7 @@ struct OperatorQuestionBody: View {
             OperatorQuestionFullView(
                 question: question,
                 itemAnswers: answers ?? $itemAnswers,
+                stoppedReasonExpanded: true,
                 onAnswer: onAnswer,
                 onDismiss: {
                     showingDetail = false

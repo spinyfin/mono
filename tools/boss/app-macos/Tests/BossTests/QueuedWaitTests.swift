@@ -16,6 +16,22 @@ final class QueuedWaitTests: XCTestCase {
         XCTAssertNil(WorkCardLiveStatus.declaredIncompleteCaption(task: stopped))
     }
 
+    func testForwardedStopCaptionUsesTheEnginesOriginalSummary() {
+        var stopped = task(status: "blocked")
+        stopped.operatorQuestion = OperatorQuestion(
+            id: "oq_incomplete_forward", text: "Which approach should we use?",
+            answerType: .multipleChoice, explanation: "Context:\nThe brief needs a decision.",
+            askedAt: "", executionID: "failed-worker", choices: ["Continue on PR", "Park"],
+            provenance: OperatorQuestionProvenance(
+                gatekeeperEventID: "forward-event", origin: .rewritten,
+                originalQuestion: .init(text: "Original", explanation: "Original explanation",
+                                        runSummary: "The CI service is unavailable.\nFull service details."),
+                forwardedRewrite: true))
+        XCTAssertNil(stopped.operatorQuestion?.runSummary)
+        XCTAssertEqual(WorkCardLiveStatus.declaredIncompleteCaption(task: stopped),
+                       "Worker could not finish — The CI service is unavailable.")
+    }
+
     /// Engine-selected copy is painted as given, including restart prefixes
     /// and the absolute hover times the engine sends with the first shape.
     func testEngineDisplayVariantsReachCardAndAbsoluteHover() throws {

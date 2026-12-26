@@ -460,6 +460,7 @@ struct RowHolds {
     human_driven: HashSet<String>,
     parked: HashSet<String>,
     deferred: HashSet<String>,
+    stopped_work_continuation: bool,
 }
 
 impl RowHolds {
@@ -470,14 +471,17 @@ impl RowHolds {
             human_driven: HashSet::new(),
             parked: HashSet::new(),
             deferred: HashSet::new(),
+            stopped_work_continuation: true,
         };
         let sql = format!(
             "SELECT t.id,
                     t.deleted_at IS NULL AND COALESCE(t.human_driven, 0) != 0,
                     {parked},
-                    t.deleted_at IS NULL AND COALESCE(t.deferred, 0) != 0
+                    t.deleted_at IS NULL AND COALESCE(t.deferred, 0) != 0,
+                    {continuation}
              FROM tasks t WHERE t.id IN (SELECT value FROM json_each(?1))",
             parked = parking::parked_task_sql("t"),
+            continuation = crate::stopped_work_continuation::enabled_sql(),
         );
         let mut stmt = conn.prepare(&sql)?;
         let rows = stmt.query_map([id_array(ids)], |row| {
@@ -486,10 +490,12 @@ impl RowHolds {
                 row.get::<_, bool>(1)?,
                 row.get::<_, bool>(2)?,
                 row.get::<_, bool>(3)?,
+                row.get::<_, bool>(4)?,
             ))
         })?;
         for row in rows {
-            let (id, human_driven, parked, deferred) = row?;
+            let (id, human_driven, parked, deferred, continuation) = row?;
+            holds.stopped_work_continuation = continuation;
             // Each single-item read answers `false` for an id that is not a
             // task id.
             if !id.starts_with("task_") {
@@ -765,7 +771,7 @@ fn classify_queued(
     let remintable = abandoned_never_started_among(conn, &abandoned)?;
     let cap_full = !crate::dispatch_admission::interactive_admission_slots_available(conn)?;
     let (mut revisions, mut unowned) = (Vec::new(), Vec::new());
-    let continuation = crate::stopped_work_continuation::enabled(conn)?;
+    let continuation = holds.stopped_work_continuation;
     for card in cards {
         let task = card.task;
         let code = if let Some(code) = holds.of(task) {
