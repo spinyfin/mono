@@ -103,6 +103,7 @@ extension ChatViewModel {
         let starved = coalesce && known
             && fence.starvedSince.map { $0.duration(to: .now) >= BoardReadFence.starvationBound } == true
         let accepted = (fresh || starved) && (known || revision != nil)
+        let alreadyWatching = fence.owesReplacement
         engine.applyStageProbe?.recordWorkTreeAccept(accepted: accepted)
         if accepted {
             if fresh {
@@ -131,9 +132,18 @@ extension ChatViewModel {
             } else {
                 refetchBoard(productID: productID, delta: false)
             }
-        } else if !fresh && fence.trees.isEmpty {
-            // Applied despite being stale: still converge once writes pause.
-            scheduleWorkTreeRefetch(productID: productID, flow: .invalidationRefetch)
+        } else if !fresh {
+            if fence.trees.isEmpty {
+                // Applied despite being stale: still converge once writes pause.
+                scheduleWorkTreeRefetch(productID: productID, flow: .invalidationRefetch)
+            } else {
+                // Other reads are still in flight, but they may fail or expire.
+                fence.owesReplacement = true
+                boardReadFences[productID] = fence
+                if !alreadyWatching {
+                    watchOwedTreeReplacement(productID: productID)
+                }
+            }
         }
         return accepted
     }

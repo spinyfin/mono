@@ -65,6 +65,24 @@ final class StaleTreeRecoveryTests: XCTestCase {
         XCTAssertEqual(model.boardReadFences["product"]?.revision, 10)
     }
 
+    func testStarvedStaleApplyWithOtherReadInFlightStillOwesReplacement() async throws {
+        let model = makeModel()
+        defer { tearDown(model) }
+        model.noteWorkTreeRequested(productID: "product", requestID: "req-1")
+        model.noteWorkTreeRequested(productID: "product", requestID: "req-2")
+        model.noteBoardRevision(10, productID: "product")
+        model.boardReadFences["product"]?.starvedSince = .now - BoardReadFence.starvationBound
+        requests.removeAll()
+
+        XCTAssertTrue(model.acceptWorkTree(productID: "product", requestID: "req-1", revision: 9))
+        XCTAssertEqual(model.boardReadFences["product"]?.owesReplacement, true)
+        XCTAssertTrue(treeRequests.isEmpty)
+
+        model.failBoardRead(requestID: "req-2")
+
+        try await assertOneDeltaReplacement(model)
+    }
+
     func testKillSwitchLeavesStaleSnapshotsOut() {
         let model = makeModel()
         defer { tearDown(model) }

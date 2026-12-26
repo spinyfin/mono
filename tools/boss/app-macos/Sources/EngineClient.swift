@@ -1180,93 +1180,78 @@ final class EngineClient: @unchecked Sendable {
             let projects = (payload["projects"] as? [[String: Any]] ?? []).compactMap(parseProject)
             emit(.projectsList(productId: productId, projects: projects))
         case "work_tree":
-            if let snapshot = predecodedSnapshot {
-                let repositoryHistory = doneRequests.takeRepositoryRequest(envelopeRequestId)
-                let doneMetadata = WorkDoneMetadata(
-                    selection: doneRequests.take(requestID: envelopeRequestId),
-                    summaries: snapshot.doneSummaries,
-                    references: snapshot.doneReferences,
-                    countsOnly: doneCountsOnly,
-                    deltaSequence: deltaSequence,
-                    deltaBaseSequence: deltaBaseSequence,
-                    repositoryURLs: nil
-                )
-                if doneCountsOnly || repositoryHistory {
-                    emit(.workTree(product: snapshot.product, projects: [], tasks: [], chores: [], taskRuntimes: [],
-                                   dependencies: [], ideas: [], requestId: envelopeRequestId,
-                                   revision: envelope["revision"] as? UInt64, doneMetadata: doneMetadata))
-                    return true
-                }
-                let decodeEndNanos = PopulationTiming.now()
-                populationTiming.workTreeDecoded(
-                    productId: snapshot.product.id,
-                    requestId: envelopeRequestId,
-                    lineRecvNanos: lineRecvNanos,
-                    decodeEndNanos: decodeEndNanos,
-                    payloadBytes: lineByteCount,
-                    projects: snapshot.projects.count,
-                    tasks: snapshot.tasks.count,
-                    revisions: snapshot.tasks.filter { $0.kind == "revision" }.count,
-                    chores: snapshot.chores.count,
-                    taskRuntimes: snapshot.taskRuntimes.count,
-                    dependencies: snapshot.dependencies.count
-                )
-                PopulationSignpost.signposter.emitEvent(
-                    PopulationSignpost.Name.decode,
-                    "product=\(snapshot.product.id) items=\(snapshot.tasks.count + snapshot.chores.count) bytes=\(lineByteCount)"
-                )
-                emit(.workTree(
-                    product: snapshot.product,
-                    projects: snapshot.projects,
-                    tasks: snapshot.tasks,
-                    chores: snapshot.chores,
-                    taskRuntimes: snapshot.taskRuntimes,
-                    dependencies: snapshot.dependencies,
-                    ideas: snapshot.ideas,
-                    attentionItems: snapshot.attentionItems,
-                    attentionGroups: snapshot.attentionGroups,
-                    attentionMembers: snapshot.attentionMembers,
-                    plannerRuns: snapshot.plannerRuns,
-                    requestId: envelopeRequestId, revision: envelope["revision"] as? UInt64, doneMetadata: doneMetadata
-                ))
-                return true
-            }
-            guard let productPayload = payload["product"] as? [String: Any],
-                  let product = parseProduct(productPayload)
-            else {
-                emit(.boardReadFailed(requestId: envelopeRequestId))
-                break
-            }
             let repositoryHistory = doneRequests.takeRepositoryRequest(envelopeRequestId)
+            let selection = doneRequests.take(requestID: envelopeRequestId)
+            let revision = envelope["revision"] as? UInt64
+            let snapshot: ParsedWorkTreeDeltaCache.Snapshot
+            let repositoryURLs: [String]?
+            if let predecodedSnapshot {
+                snapshot = predecodedSnapshot
+                repositoryURLs = nil
+            } else {
+                guard let productPayload = payload["product"] as? [String: Any],
+                      let product = parseProduct(productPayload)
+                else {
+                    emit(.boardReadFailed(requestId: envelopeRequestId))
+                    break
+                }
+                let doneSummaries = (payload["done_sections"] as? [[String: Any]] ?? []).compactMap(WorkDoneSummary.init)
+                let doneReferences = (payload["dependency_refs"] as? [[String: Any]] ?? []).compactMap {
+                    parseTask(ParsedWorkTreeDeltaCache.enrichReference($0, productID: product.id))
+                }
+                if doneCountsOnly || repositoryHistory {
+                    snapshot = ParsedWorkTreeDeltaCache.Snapshot(
+                        product: product, projects: [], tasks: [], chores: [], taskRuntimes: [],
+                        dependencies: [], ideas: [], attentionItems: [], attentionGroups: [],
+                        attentionMembers: [], plannerRuns: [], doneSummaries: doneSummaries,
+                        doneReferences: doneReferences, parsedTaskCount: 0, parsedChoreCount: 0
+                    )
+                    repositoryURLs = repositoryHistory ? Self.repositoryURLs(in: payload) : nil
+                } else {
+                    let projects = (payload["projects"] as? [[String: Any]] ?? []).compactMap(parseProject)
+                    let tasks = (payload["tasks"] as? [[String: Any]] ?? []).compactMap(parseTask)
+                    let chores = (payload["chores"] as? [[String: Any]] ?? []).compactMap(parseTask)
+                    let taskRuntimes = (payload["task_runtimes"] as? [[String: Any]] ?? [])
+                        .compactMap(parseTaskRuntime)
+                    let dependencies = parseWorkItemDependencies(payload)
+                    let ideas = (payload["ideas"] as? [[String: Any]] ?? [])
+                        .compactMap { decodeWire(WorkIdea.self, from: $0) }
+                    snapshot = ParsedWorkTreeDeltaCache.Snapshot(
+                        product: product,
+                        projects: projects,
+                        tasks: tasks,
+                        chores: chores,
+                        taskRuntimes: taskRuntimes,
+                        dependencies: dependencies,
+                        ideas: ideas,
+                        attentionItems: (payload["attention_items"] as? [[String: Any]] ?? []).compactMap(parseAttentionItem),
+                        attentionGroups: (payload["attention_groups"] as? [[String: Any]] ?? []).compactMap(parseAttentionGroup),
+                        attentionMembers: (payload["attention_members"] as? [[String: Any]] ?? []).compactMap(parseAttention),
+                        plannerRuns: (payload["planner_runs"] as? [[String: Any]] ?? [])
+                            .compactMap { decodeWire(PlannerRunSummary.self, from: $0) },
+                        doneSummaries: doneSummaries,
+                        doneReferences: doneReferences,
+                        parsedTaskCount: tasks.count,
+                        parsedChoreCount: chores.count
+                    )
+                    repositoryURLs = nil
+                }
+            }
             let doneMetadata = WorkDoneMetadata(
-                selection: doneRequests.take(requestID: envelopeRequestId),
-                summaries: (payload["done_sections"] as? [[String: Any]] ?? []).compactMap(WorkDoneSummary.init),
-                references: (payload["dependency_refs"] as? [[String: Any]] ?? []).compactMap { reference in
-                    var row = reference
-                    row["product_id"] = product.id
-                    row["description"] = ""
-                    row["created_at"] = ""
-                    row["updated_at"] = ""
-                    return parseTask(row)
-                }, countsOnly: doneCountsOnly,
+                selection: selection,
+                summaries: snapshot.doneSummaries,
+                references: snapshot.doneReferences,
+                countsOnly: doneCountsOnly,
                 deltaSequence: deltaSequence,
                 deltaBaseSequence: deltaBaseSequence,
-                repositoryURLs: repositoryHistory ? Self.repositoryURLs(in: payload) : nil
+                repositoryURLs: repositoryURLs
             )
             if doneCountsOnly || repositoryHistory {
-                emit(.workTree(product: product, projects: [], tasks: [], chores: [], taskRuntimes: [],
+                emit(.workTree(product: snapshot.product, projects: [], tasks: [], chores: [], taskRuntimes: [],
                                dependencies: [], ideas: [], requestId: envelopeRequestId,
-                               revision: envelope["revision"] as? UInt64, doneMetadata: doneMetadata))
+                               revision: revision, doneMetadata: doneMetadata))
                 return true
             }
-            let projects = (payload["projects"] as? [[String: Any]] ?? []).compactMap(parseProject)
-            let tasks = (payload["tasks"] as? [[String: Any]] ?? []).compactMap(parseTask)
-            let chores = (payload["chores"] as? [[String: Any]] ?? []).compactMap(parseTask)
-            let taskRuntimes = (payload["task_runtimes"] as? [[String: Any]] ?? [])
-                .compactMap(parseTaskRuntime)
-            let dependencies = parseWorkItemDependencies(payload)
-            let ideas = (payload["ideas"] as? [[String: Any]] ?? [])
-                .compactMap { decodeWire(WorkIdea.self, from: $0) }
             // Population-timing: this decode runs on the decode queue
             // (off main). `lineRecvNanos` is taken at framing time, so the
             // decode segment includes time the line waited behind earlier
@@ -1276,36 +1261,35 @@ final class EngineClient: @unchecked Sendable {
             // stashed FIFO per product for the upcoming @MainActor apply.
             let decodeEndNanos = PopulationTiming.now()
             populationTiming.workTreeDecoded(
-                productId: product.id,
+                productId: snapshot.product.id,
                 requestId: envelopeRequestId,
                 lineRecvNanos: lineRecvNanos,
                 decodeEndNanos: decodeEndNanos,
                 payloadBytes: lineByteCount,
-                projects: projects.count,
-                tasks: tasks.count,
-                revisions: tasks.filter { $0.kind == "revision" }.count,
-                chores: chores.count,
-                taskRuntimes: taskRuntimes.count,
-                dependencies: dependencies.count
+                projects: snapshot.projects.count,
+                tasks: snapshot.tasks.count,
+                revisions: snapshot.tasks.filter { $0.kind == "revision" }.count,
+                chores: snapshot.chores.count,
+                taskRuntimes: snapshot.taskRuntimes.count,
+                dependencies: snapshot.dependencies.count
             )
             PopulationSignpost.signposter.emitEvent(
                 PopulationSignpost.Name.decode,
-                "product=\(product.id) items=\(tasks.count + chores.count) bytes=\(lineByteCount)"
+                "product=\(snapshot.product.id) items=\(snapshot.tasks.count + snapshot.chores.count) bytes=\(lineByteCount)"
             )
             emit(.workTree(
-                product: product,
-                projects: projects,
-                tasks: tasks,
-                chores: chores,
-                taskRuntimes: taskRuntimes,
-                dependencies: dependencies,
-                ideas: ideas,
-                attentionItems: (payload["attention_items"] as? [[String: Any]] ?? []).compactMap(parseAttentionItem),
-                attentionGroups: (payload["attention_groups"] as? [[String: Any]] ?? []).compactMap(parseAttentionGroup),
-                attentionMembers: (payload["attention_members"] as? [[String: Any]] ?? []).compactMap(parseAttention),
-                plannerRuns: (payload["planner_runs"] as? [[String: Any]] ?? [])
-                    .compactMap { decodeWire(PlannerRunSummary.self, from: $0) },
-                requestId: envelopeRequestId, revision: envelope["revision"] as? UInt64, doneMetadata: doneMetadata
+                product: snapshot.product,
+                projects: snapshot.projects,
+                tasks: snapshot.tasks,
+                chores: snapshot.chores,
+                taskRuntimes: snapshot.taskRuntimes,
+                dependencies: snapshot.dependencies,
+                ideas: snapshot.ideas,
+                attentionItems: snapshot.attentionItems,
+                attentionGroups: snapshot.attentionGroups,
+                attentionMembers: snapshot.attentionMembers,
+                plannerRuns: snapshot.plannerRuns,
+                requestId: envelopeRequestId, revision: revision, doneMetadata: doneMetadata
             ))
         case "done_history_page":
             if let raw = payload["page"] as? [String: Any], let page = parseDoneHistoryPage(raw) {
@@ -2652,19 +2636,10 @@ extension EngineClient {
     /// A work tree's edges, each carrying the engine's description of an end
     /// that belongs to another product.
     func parseWorkItemDependencies(_ tree: [String: Any]) -> [WorkItemDependency] {
-        var peers: [String: ExternalDependencyPeer] = [:]
-        for reference in tree["external_dependency_refs"] as? [[String: Any]] ?? [] {
-            guard let data = try? JSONSerialization.data(withJSONObject: reference),
-                  let peer = try? JSONDecoder().decode(ExternalDependencyPeer.self, from: data)
-            else { continue }
-            peers[peer.id] = peer
-        }
-        return (tree["dependencies"] as? [[String: Any]] ?? [])
+        let peers = (tree["external_dependency_refs"] as? [[String: Any]] ?? [])
+            .compactMap { decodeWire(ExternalDependencyPeer.self, from: $0) }
+        let edges = (tree["dependencies"] as? [[String: Any]] ?? [])
             .compactMap(parseWorkItemDependency)
-            .map { edge in
-                var edge = edge
-                edge.externalPeer = peers[edge.prerequisiteID] ?? peers[edge.dependentID]
-                return edge
-            }
+        return ParsedWorkTreeDeltaCache.attachExternalPeers(to: edges, peers: peers)
     }
 }

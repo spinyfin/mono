@@ -183,7 +183,7 @@ struct ParsedWorkTreeDeltaCache {
         resolvedDependencies.removeAll()
     }
 
-    private static func enrichReference(_ row: [String: Any], productID: String) -> [String: Any] {
+    static func enrichReference(_ row: [String: Any], productID: String) -> [String: Any] {
         var copy = row
         copy["product_id"] = productID
         copy["description"] = ""
@@ -192,17 +192,27 @@ struct ParsedWorkTreeDeltaCache {
         return copy
     }
 
-    private mutating func rebuildDependencies(parseDependency: ([String: Any]) -> WorkItemDependency?) {
-        var peers: [String: ExternalDependencyPeer] = [:]
-        peers.reserveCapacity(externalDependencyRefs.values.count)
-        for peer in externalDependencyRefs.values {
-            peers[peer.id] = peer
+    static func attachExternalPeers(
+        to dependencies: [WorkItemDependency],
+        peers: [ExternalDependencyPeer]
+    ) -> [WorkItemDependency] {
+        var peersByID: [String: ExternalDependencyPeer] = [:]
+        peersByID.reserveCapacity(peers.count)
+        for peer in peers {
+            peersByID[peer.id] = peer
         }
-        resolvedDependencies = rawDependencies.compactMap(parseDependency).map { edge in
+        return dependencies.map { edge in
             var edge = edge
-            edge.externalPeer = peers[edge.prerequisiteID] ?? peers[edge.dependentID]
+            edge.externalPeer = peersByID[edge.prerequisiteID] ?? peersByID[edge.dependentID]
             return edge
         }
+    }
+
+    private mutating func rebuildDependencies(parseDependency: ([String: Any]) -> WorkItemDependency?) {
+        resolvedDependencies = Self.attachExternalPeers(
+            to: rawDependencies.compactMap(parseDependency),
+            peers: externalDependencyRefs.values
+        )
     }
 
     mutating func apply(_ update: [String: Any], parsers: Parsers) -> Snapshot? {

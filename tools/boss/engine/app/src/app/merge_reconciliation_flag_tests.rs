@@ -21,6 +21,11 @@ async fn cli_chat_bottom_visibility_switch_reaches_open_chat_without_reconnect()
     assert_cli_switch_reaches_app(boss_feature_flags::COORDINATOR_CHAT_BOTTOM_VISIBILITY_FLAG).await;
 }
 
+#[tokio::test]
+async fn cli_coalesce_rejected_work_tree_refetch_switch_reaches_the_registered_app() {
+    assert_cli_switch_reaches_app(boss_feature_flags::COALESCE_REJECTED_WORK_TREE_REFETCH_FLAG).await;
+}
+
 async fn assert_cli_switch_reaches_app(name: &str) {
     let (state, _dir) = test_server_state();
     let app = make_session_sink();

@@ -366,6 +366,12 @@ final class BoardApplyStageProbe: @unchecked Sendable {
                     breakdown[cur.label, default: 0] += Self.ms(startNanos &- overlapStart)
                 }
             }
+            let waitMs = startNanos > sentNanos ? Self.ms(startNanos &- sentNanos) : 0
+            let coveredMs = breakdown.values.reduce(0, +)
+            let unattributedMs = waitMs - coveredMs
+            if unattributedMs > 0 {
+                breakdown["unattributed", default: 0] += unattributedMs
+            }
             let dominant = breakdown.max(by: { $0.value < $1.value })?.key ?? "unattributed"
             s.inputs.append(InputProbeRecord(
                 sentNanos: sentNanos,
