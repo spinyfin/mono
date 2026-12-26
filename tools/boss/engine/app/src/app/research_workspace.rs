@@ -17,8 +17,7 @@ use super::*;
 
 const RESEARCH_LEASES_META_KEY: &str = "coordinator_research_leases";
 
-/// The instructions that applied before engine-mediated leases, returned when
-/// the kill switch is off so running sessions can follow them at once.
+/// Direct `cube` instructions returned when the kill switch is off.
 const DIRECT_CUBE_INSTRUCTIONS: &str = "Lease directly instead: run `cube workspace lease --json --task \"<summary>\" <repo>` \
      from `~`, then use the returned workspace path. Work read-only there: `jj git fetch`, then `jj new main` or check \
      out the PR revision; no file edits, pushes, or PRs. Release the lease with `cube workspace release --lease <uuid>` \

@@ -16,7 +16,8 @@ pub(crate) enum WorkspaceAction {
     /// for an interactive coordinator research subagent.
     Lease {
         /// Repository identifier (`mono`), `owner/repo` slug (`spinyfin/mono`),
-        /// or git remote URL.
+        /// or the git remote URL of a repository already registered with Cube.
+        /// Unregistered repositories are refused.
         repo: String,
         /// Short task summary recorded on the cube lease.
         #[arg(long = "task", value_name = "SUMMARY")]
