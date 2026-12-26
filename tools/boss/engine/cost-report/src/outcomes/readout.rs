@@ -175,6 +175,9 @@ struct ArmSamples {
     findings: Vec<f64>,
     followups: Vec<f64>,
     merge_secs: Vec<f64>,
+    slot_secs: Vec<f64>,
+    ci_fixes: Vec<f64>,
+    closed_unmerged: u64,
 }
 
 impl ArmSamples {
@@ -190,6 +193,12 @@ impl ArmSamples {
             }
         }
         Self {
+            slot_secs: super::slot_time::samples(measurable),
+            ci_fixes: cohort.iter().map(|family| family.ci_fix_loops as f64).collect(),
+            closed_unmerged: cohort
+                .iter()
+                .filter(|family| family.pr_outcome.as_deref() == Some("closed_unmerged"))
+                .count() as u64,
             families: cohort.len() as u64,
             merged: merged.len() as u64,
             ci_observed: cohort.iter().filter(|family| family.first_ci.is_some()).count() as u64,
@@ -258,6 +267,56 @@ fn build(
     };
     let token_coverage_hold = token_coverage_hold_reason(&t, &c);
     let metrics = [
+        withhold(
+            sampled(
+                metric(
+                    "mean_cost_per_merged_family",
+                    "mean estimated USD per merged family (all revisions and CI fixes)",
+                    Usd,
+                    Better::Lower,
+                ),
+                Statistic::Mean,
+                &t.usd,
+                &c.usd,
+            ),
+            cost_withheld.clone(),
+        ),
+        hold_back(
+            sampled(
+                metric(
+                    "worker_slot_seconds_per_merged_family",
+                    "mean recorded worker-slot seconds per merged family",
+                    Seconds,
+                    Better::Lower,
+                ),
+                Statistic::Mean,
+                &t.slot_secs,
+                &c.slot_secs,
+            ),
+            (t.slot_secs.len() != treatment_measurable.len() || c.slot_secs.len() != control_measurable.len())
+                .then(|| "Incomplete recorded worker-slot time coverage".to_owned()),
+        ),
+        sampled(
+            metric(
+                "ci_fix_runs_per_family",
+                "mean CI-fix runs per PR family",
+                Count,
+                Better::Lower,
+            ),
+            Statistic::Mean,
+            &t.ci_fixes,
+            &c.ci_fixes,
+        ),
+        proportion(
+            metric(
+                "closed_unmerged_rate",
+                "share of PR families closed unmerged",
+                Proportion,
+                Better::Lower,
+            ),
+            (t.closed_unmerged, t.families),
+            (c.closed_unmerged, c.families),
+        ),
         proportion(
             metric("merge_rate", "share of PR families merged", Proportion, Better::Higher),
             (t.merged, t.families),

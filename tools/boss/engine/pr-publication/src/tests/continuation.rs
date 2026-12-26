@@ -494,3 +494,108 @@ async fn a_no_review_release_cascades_dependents_in_review() {
     };
     assert_eq!(rev_b_after.status, TaskStatus::Todo);
 }
+
+#[tokio::test]
+async fn experiment_arms_keep_unfinished_heads_out_of_review_across_restart_and_new_push() {
+    for treated in [false, true] {
+        for state in ["pending", "missing", "cancelled", "failed", "no_required"] {
+            let f = bound_task();
+            f.set_status("active", "engine");
+            let execution = f.execution(ExecutionKind::ChoreImplementation, ExecutionStatus::Running);
+            let arm = if treated { "treatment" } else { "control" };
+            f.db.connect()
+                .unwrap()
+                .execute(
+                    "UPDATE work_executions SET experiment_arms=?2 WHERE id=?1",
+                    rusqlite::params![execution, format!(r#"{{"free_workers_during_ci_v1":"{arm}"}}"#)],
+                )
+                .unwrap();
+            if treated {
+                f.db.opt_in_ci_continuation(&execution).unwrap();
+                f.db.record_worker_pr_completion_with_extras(
+                    &execution,
+                    URL,
+                    WorkerPrCompletionTarget::InReview,
+                    WorkerPrCompletionExtras::builder()
+                        .pr_head_after("a")
+                        .ci_acceptance(CiAcceptance {
+                            head: "a",
+                            review_pending: false,
+                        })
+                        .build(),
+                )
+                .unwrap()
+                .unwrap();
+                // A stopped launch cannot remove an accepted hold.
+                f.db.clear_ci_continuation_opt_in(&execution).unwrap();
+            }
+            let observation = match state {
+                "pending" => probe("a", LeafVerdict::InFlight),
+                "missing" | "no_required" => no_checks("a"),
+                "cancelled" => probe(
+                    "a",
+                    LeafVerdict::Fail {
+                        conclusion: "CANCELLED".to_owned(),
+                    },
+                ),
+                _ => probe(
+                    "a",
+                    LeafVerdict::Fail {
+                        conclusion: "FAILURE".to_owned(),
+                    },
+                ),
+            };
+            if state == "no_required" {
+                f.require_nothing();
+            }
+            let path = f.db.connect().unwrap().path().unwrap().to_owned();
+            let reopened = WorkDb::open_existing(path.into()).unwrap();
+            let observations = HashMap::from([(URL.to_owned(), Ok(observation))]);
+            DraftPrPublisher::new(&reopened, f.github.as_ref())
+                .reconcile_ci_continuations(&observations, now_epoch_secs())
+                .await;
+            if state == "no_required" && treated {
+                assert_eq!(f.status(), TaskStatus::InReview);
+                continue;
+            }
+            assert_eq!(f.status(), TaskStatus::Active, "{arm}: {state}");
+            assert_eq!(f.hold().is_some(), treated);
+            if treated {
+                let later = f.execution(ExecutionKind::ChoreImplementation, ExecutionStatus::Running);
+                f.observe(Some(green("b")), now_epoch_secs()).await;
+                assert_eq!(
+                    f.status(),
+                    TaskStatus::Active,
+                    "new undelivered head must not inherit delivery"
+                );
+                // Rebase/push becomes accepted only when that exact head is delivered.
+                f.db.record_worker_pr_completion_with_extras(
+                    &later,
+                    URL,
+                    WorkerPrCompletionTarget::InReview,
+                    WorkerPrCompletionExtras::builder()
+                        .pr_head_after("b")
+                        .ci_acceptance(CiAcceptance {
+                            head: "b",
+                            review_pending: false,
+                        })
+                        .build(),
+                )
+                .unwrap()
+                .unwrap();
+                f.observe(Some(green("b")), now_epoch_secs()).await;
+            } else {
+                // Control completes only after its worker has seen passing CI.
+                f.db.record_worker_pr_completion_with_extras(
+                    &execution,
+                    URL,
+                    WorkerPrCompletionTarget::InReview,
+                    WorkerPrCompletionExtras::builder().pr_head_after("a").build(),
+                )
+                .unwrap()
+                .unwrap();
+            }
+            assert_eq!(f.status(), TaskStatus::InReview, "{arm}: {state}");
+        }
+    }
+}

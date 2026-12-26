@@ -398,6 +398,14 @@ fn without_an_experiment_every_family_with_a_pr_is_read_with_no_arms() {
     let open_record = records.iter().find(|record| record.family_root == open.id).unwrap();
     assert!(!open_record.merged);
     assert_eq!(open_record.merged_at_epoch_s, None);
+    // Experiment comparisons reuse the observed merge already in the ledger,
+    // even when there is no separate terminal PR observation.
+    let experiment_records = db.family_outcome_records(Some("alpha"), None, None).unwrap();
+    let merged_record = experiment_records
+        .iter()
+        .find(|record| record.family_root == merged.id)
+        .unwrap();
+    assert_eq!(merged_record.pr_outcome.as_deref(), Some("merged"));
 }
 
 #[test]
@@ -1655,4 +1663,50 @@ fn first_launch_survives_the_arm_being_rewritten_to_stopped() {
 
     assert!(earliest.is_some());
     assert_eq!(db.experiment_first_launch_epoch_s("alpha").unwrap(), earliest);
+}
+
+#[test]
+fn family_report_keeps_run_boundaries_and_uses_recorded_closed_disposition() {
+    let (_dir, db) = open_db();
+    let root = create_test_chore(&db, create_product(&db), "Widget import");
+    let execution = create_ready_chore_execution(&db, &root.id);
+    launch(
+        &db,
+        &execution,
+        "codex",
+        Some(r#"{"free_workers_during_ci_v1":"treatment"}"#),
+    );
+    publish_pr(&db, &root.id);
+    add_run(&db, &execution, 100, Some(10));
+    sql(
+        &db,
+        "UPDATE work_runs SET started_at='100', finished_at='220' WHERE execution_id=?1",
+        [&execution.id],
+    );
+    let read = || {
+        db.family_outcome_records(Some("free_workers_during_ci_v1"), None, None)
+            .unwrap()
+    };
+    let records = read();
+    assert_eq!(records[0].runs[0].started_at_epoch_s, Some(100));
+    assert_eq!(records[0].runs[0].finished_at_epoch_s, Some(220));
+    assert_ne!(records[0].pr_outcome.as_deref(), Some("closed_unmerged"));
+    sql(
+        &db,
+        "UPDATE work_executions SET status='completed' WHERE id=?1",
+        [&execution.id],
+    );
+    sql(&db, "UPDATE tasks SET status='in_review' WHERE id=?1", [&root.id]);
+    db.mark_chore_pr_closed_unmerged(&root.id, PR).unwrap();
+    // Completing a card is not evidence of how its PR ended. The poller
+    // separately records the observed terminal disposition.
+    assert_eq!(read()[0].pr_outcome.as_deref(), Some("unknown"));
+    db.cancel_live_pr_review_guides_on_first_terminal_observation(
+        &root.id,
+        PR,
+        crate::PrTerminalDisposition::ClosedUnmerged,
+        "observed closed PR",
+    )
+    .unwrap();
+    assert_eq!(read()[0].pr_outcome.as_deref(), Some("closed_unmerged"));
 }

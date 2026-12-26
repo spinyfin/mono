@@ -1489,3 +1489,30 @@ fn review_fix_evidence_v1_exposes_primary_stage_review_finding_revision_and_fami
         "{text}"
     );
 }
+
+#[test]
+fn ci_release_report_shows_slot_time_coverage_and_closure_for_both_arms() {
+    let mut report = experiment_report(Some("free_workers_during_ci_v1"), true);
+    let mut control = report.outcomes.arms[0].clone();
+    control.arm = "control".to_owned();
+    report.outcomes.arms.push(control);
+    for (index, arm) in report.outcomes.arms.iter_mut().enumerate() {
+        arm.outcomes.worker_slot_minutes_per_merged_family = Some(30.0 + index as f64 * 10.0);
+        arm.outcomes.worker_slot_measured_families = Some(2);
+        arm.outcomes.merged_families = 3;
+        arm.outcomes.closed_unmerged_families = Some(index as u64);
+    }
+    let text = experiment_outcome_lines(&report, &resolve_display_tz(true)).join("\n");
+    assert!(text.contains("treatment: worker-slot minutes/merged family 30"));
+    assert!(text.contains("control: worker-slot minutes/merged family 40"));
+    assert!(text.contains("recorded run-time coverage 2/3 merged families"));
+    assert!(text.contains("closed unmerged 1"));
+    for arm in &mut report.outcomes.arms {
+        arm.outcomes.worker_slot_minutes_per_merged_family = None;
+        arm.outcomes.worker_slot_measured_families = None;
+        arm.outcomes.closed_unmerged_families = None;
+    }
+    let text = experiment_outcome_lines(&report, &resolve_display_tz(true)).join("\n");
+    assert!(text.contains("coverage unknown/3"));
+    assert!(text.contains("closed unmerged unknown"));
+}

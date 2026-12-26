@@ -124,6 +124,15 @@ pub(super) fn experiment_outcome_lines(
             )
         ));
         lines.push(format!("    {}", family_token_line(&arm.outcomes)));
+        let m = &arm.outcomes;
+        lines.push(format!(
+            "  {}: worker-slot minutes/merged family {}; recorded run-time coverage {}/{} merged families; closed unmerged {}",
+            arm.arm,
+            format_optional_average(m.worker_slot_minutes_per_merged_family),
+            m.worker_slot_measured_families.map_or_else(|| "unknown".to_owned(), |count| count.to_string()),
+            m.merged_families,
+            m.closed_unmerged_families.map_or_else(|| "unknown".to_owned(), |count| count.to_string()),
+        ));
         if let Some(stage_runs) = arm.outcomes.affected_stage_runs.as_ref() {
             lines.push(format!(
                 "    {}",

@@ -779,11 +779,15 @@ impl WorkerCompletionHandler {
                 &execution.work_item_id,
                 self.max_review_cycles,
             );
+        let waits_for_ci = matches!(
+            target,
+            WorkerPrCompletionTarget::PendingReview | WorkerPrCompletionTarget::InReview
+        ) && self.ci_continuation_applies(&execution.id, &pr_url);
         // Revisions and CI remediations read the commit the run is held for.
-        // Primary kinds snapshot the current PR head the same way the Stop
-        // path does: draft publication uses that head when a push did not
-        // print one, so forgetting the create-time published head cannot
-        // leave a delivered chore with nothing to publish.
+        // Primary kinds snapshot the current PR head when draft publication
+        // needs it or when the delivery waits on CI: draft publication uses
+        // that head when a push did not print one, and a durable CI hold is
+        // keyed on the delivered head even when draft publication is off.
         let needs_primary_head = self.needs_primary_head(&pr_url);
         let delivered_head = if closed_unmerged {
             None
@@ -792,15 +796,11 @@ impl WorkerCompletionHandler {
             ExecutionKind::RevisionImplementation | ExecutionKind::CiRemediation
         ) {
             self.delivered_revision_head(execution, &pr_url, verified_head).await
-        } else if needs_primary_head {
+        } else if needs_primary_head || waits_for_ci {
             self.fetch_pr_head_after(execution, &pr_url).await
         } else {
             None
         };
-        let waits_for_ci = matches!(
-            target,
-            WorkerPrCompletionTarget::PendingReview | WorkerPrCompletionTarget::InReview
-        ) && self.ci_continuation_applies(&execution.id, &pr_url);
         // The hold is for one published head. With none to name, the run stays
         // live and the declared-delivery finalize retry asks again.
         if waits_for_ci && delivered_head.is_none() {
