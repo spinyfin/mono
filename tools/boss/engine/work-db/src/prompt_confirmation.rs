@@ -19,10 +19,13 @@ impl WorkDb {
     }
 
     pub fn finish_prompt_confirmation(&self, execution_id: &str) -> Result<()> {
-        let conn = self.connect()?;
-        if let Some(run) = resolve_run_id_for_execution_hooks(&conn, execution_id)? {
-            conn.execute("UPDATE work_runs SET prompt_confirmed = 1 WHERE id = ?1", params![run])?;
+        let mut conn = self.connect()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if let Some(run) = resolve_run_id_for_execution_hooks(&tx, execution_id)? {
+            tx.execute("UPDATE work_runs SET prompt_confirmed = 1 WHERE id = ?1", params![run])?;
+            boss_activity_ledger::record_review_started(&tx, &run)?;
         }
+        tx.commit()?;
         Ok(())
     }
 

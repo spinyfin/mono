@@ -92,6 +92,9 @@ impl WorkDb {
                     OR (?4 IS NOT NULL AND semantic_turn_condition IS NOT ?4))",
                     params![run_id, now, tool, turn],
                 )?;
+                if turn.is_some() {
+                    boss_activity_ledger::record_review_started(conn, &run_id)?;
+                }
                 Ok(true)
             })
     }
@@ -142,6 +145,9 @@ impl WorkDb {
              WHERE id = ?1",
                     params![run_id, progress_at, tool, turn],
                 )?;
+                if turn.is_some() {
+                    boss_activity_ledger::record_review_started(conn, &run_id)?;
+                }
                 Ok(true)
             })
     }

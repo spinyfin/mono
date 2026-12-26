@@ -11,6 +11,7 @@ test-support = []
 [dependencies]
 boss-engine-worker-bin = { path = "../worker-bin" }
 boss-write-batch = { path = "../write-batch" }
+boss-activity-ledger = { path = "../activity-ledger" }
 anyhow = { workspace = true }
 boss-backoff = { path = "../../backoff" }
 async-trait = { workspace = true }

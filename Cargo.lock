@@ -528,6 +528,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "boss-activity-ledger"
+version = "0.1.0"
+dependencies = [
+ "bon",
+ "boss-feature-flags",
+ "rusqlite",
+]
+
+[[package]]
 name = "boss-agent-host"
 version = "0.1.0"
 dependencies = [
@@ -3308,6 +3317,7 @@ dependencies = [
  "anyhow",
  "async-trait",
  "bon",
+ "boss-activity-ledger",
  "boss-backoff",
  "boss-board-projection",
  "boss-comment-anchor",

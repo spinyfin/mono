@@ -598,6 +598,7 @@ mod wait_root_tests;
 // t05 was split by functionality into the descriptively-named sibling
 // modules below (project design-doc/audit, resolve_repo, effort/model,
 // schema migrations, short_id allocator, work-item writes, CI remediation).
+mod activity_events_tests;
 mod ai_review_state_tests;
 mod answer_continuation;
 mod attention_group_closure_reason_tests;

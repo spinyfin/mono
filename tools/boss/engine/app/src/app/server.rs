@@ -2215,6 +2215,12 @@ async fn serve_scoped(
         server_state.event_bus.clone(),
         server_state.publisher.clone(),
     );
+    // Activity-feed ledger rows are written by writers that do not all emit
+    // an event, so their invalidations are driven off the commit itself.
+    let _activity_invalidations = boss_engine_runtime::board_notification_bridge::spawn_activity_invalidations(
+        server_state.work_db.clone(),
+        server_state.publisher.clone(),
+    )?;
 
     // Un-parks items parked until a date when their time arrives, including
     // any that came due while the engine was down.

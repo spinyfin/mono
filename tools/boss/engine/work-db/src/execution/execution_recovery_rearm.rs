@@ -675,6 +675,7 @@ mod tests {
         crate::progression_candidates::drop_views(conn).unwrap();
         crate::merge_intent_audit::drop_for_upgrade_test(conn);
         crate::schema_gatekeeper::restore_pre_audit_triggers_for_upgrade_test(conn);
+        boss_activity_ledger::drop_for_upgrade_test(conn).unwrap();
         for property in [
             "status",
             "blocked_reason",
