@@ -619,14 +619,14 @@ fn abandoned_never_started_among(conn: &Connection, ids: &[&str]) -> Result<Hash
          FROM work_executions e
          WHERE e.work_item_id IN (SELECT value FROM json_each(?1))
            AND e.kind <> 'progression'
-           AND {remintable}
+           AND ({remintable})
            AND e.id = (
              SELECT e2.id FROM work_executions e2
              WHERE e2.work_item_id = e.work_item_id AND e2.kind <> 'progression'
              ORDER BY e2.created_at DESC, e2.id DESC
              LIMIT 1
            )",
-        remintable = crate::stopped_work_continuation::abandoned_never_started_sql("e"),
+        remintable = crate::dispatch_helpers::abandoned_never_started_sql("e"),
     ))?;
     let found = stmt
         .query_map([id_array(ids)], |row| row.get::<_, String>(0))?

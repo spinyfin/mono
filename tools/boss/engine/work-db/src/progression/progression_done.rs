@@ -123,6 +123,7 @@ fn declared_blocker(conn: &Connection, task: &Task) -> Result<bool> {
         |row| row.get(0),
     )?;
     if !open_decision
+        && crate::stopped_work_continuation::enabled(conn)?
         && conn.query_row(
             &format!(
                 "SELECT {}",

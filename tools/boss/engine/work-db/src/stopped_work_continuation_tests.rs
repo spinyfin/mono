@@ -426,6 +426,47 @@ fn owner_closed_pr_continuation_saves_the_brief_and_explains_the_hold() {
     }
 }
 
+struct FailingPrStateChecker;
+
+impl crate::pr_state::PrStateChecker for FailingPrStateChecker {
+    fn check(&self, _pr_url: &str) -> Result<PrOpenState> {
+        anyhow::bail!("github unreachable")
+    }
+}
+
+#[test]
+fn a_failed_owner_retry_keeps_the_card_layout_and_reports_the_error_once() {
+    let (_dir, db) = open_db();
+    let db = db.with_pr_state_checker(Arc::new(FailingPrStateChecker));
+    let (original, _) = stopped(&db, true, false);
+    db.promote_all_active_gatekeeper_events_unavailable().unwrap();
+    for (attempt, brief) in ["First edited brief.", "Second edited brief."].into_iter().enumerate() {
+        let question = task(&db, &original.id).operator_question.unwrap();
+        db.answer_operator_question(
+            &question.id,
+            OperatorAnswer::MultipleChoice {
+                value: "Continue on PR".into(),
+            },
+        )
+        .unwrap();
+        db.update_work_item(&original.id, WorkItemPatch::builder().description(brief).build())
+            .unwrap();
+        let retained = task(&db, &original.id);
+        assert_eq!(retained.description, brief, "attempt {attempt}");
+        let question = retained.operator_question.unwrap();
+        assert_eq!(
+            question.answer_type.choice_disposition("Continue on PR"),
+            Some(ChoiceDisposition::Resume)
+        );
+        assert!(
+            question.explanation.starts_with("Context:\n"),
+            "{}",
+            question.explanation
+        );
+        assert_eq!(question.explanation.matches("github unreachable").count(), 1);
+    }
+}
+
 #[test]
 fn missing_continuation_excludes_owner_holds_and_remintable_attempts() {
     let (_dir, db) = open_db();
