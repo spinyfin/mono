@@ -502,6 +502,19 @@ expect_priority 0 BUILDKITE_BRANCH=release-next BUILDKITE_PULL_REQUEST=7
 expect_priority 0 BUILDKITE_BRANCH=my-feature BUILDKITE_PULL_REQUEST=false
 expect_priority 0
 
+# With nothing set in the environment the switch is on by default, and
+# CI_REMOTE_EXECUTION_PRIORITY=0 in the environment still turns it off.
+for os in darwin linux; do
+  default_flags="$(
+    unset CI_REMOTE_EXECUTION_PRIORITY
+    source "${workspace}/.buildkite/steps/remote-execution.sh"
+    CI_REMOTE_EXECUTION_PRIORITY="${CI_REMOTE_EXECUTION_PRIORITY}"
+    decide_build "$os" BUILDKITE_GITHUB_EVENT=merge_group BUILDKITE_BRANCH=any-name BUILDKITE_PULL_REQUEST=7
+    printf '%s' "$priority_flags"
+  )"
+  expect_equal "--remote_execution_priority=20" "$default_flags" "$os: default priority for a merge queue build"
+done
+
 # The switch does not send anything for a step that stays on the agent.
 CI_REMOTE_EXECUTION_PRIORITY=1
 decide linux 0 "$endpoint" 0 || fail "priority on, not opted in: decide failed"
