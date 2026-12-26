@@ -1733,7 +1733,8 @@ fn delete_and_restore_record_the_real_actor_and_a_mapped_reason() {
     db.delete_work_item_as_actor(&chore.id, "engine").unwrap();
     db.restore_work_item_as_actor(&chore.id, "human").unwrap();
     let conn = db.connect().unwrap();
-    let rows: Vec<(Option<String>, Option<String>, String, Option<String>)> = conn
+    type DeletedAtRow = (Option<String>, Option<String>, String, Option<String>);
+    let rows: Vec<DeletedAtRow> = conn
         .prepare(
             "SELECT old_value, new_value, actor, reason_code FROM task_status_audit
              WHERE work_item_id = ?1 AND property = 'deleted_at' ORDER BY id",
