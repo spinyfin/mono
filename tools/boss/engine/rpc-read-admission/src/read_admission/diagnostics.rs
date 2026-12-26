@@ -104,6 +104,20 @@ impl Diagnostics {
         }
     }
 
+    #[cfg(any(test, feature = "test-support"))]
+    pub(super) fn active_and_queued(&self) -> (usize, usize) {
+        let reads = self.reads.lock().unwrap();
+        let active = reads
+            .values()
+            .filter(|entry| matches!(entry.stage, "blocking queue" | "handler"))
+            .count();
+        let queued = reads
+            .values()
+            .filter(|entry| matches!(entry.stage, "admission" | "connection permit" | "engine permit"))
+            .count();
+        (active, queued)
+    }
+
     /// Logs the reads that were actually holding up the rejected one.
     /// Queue-full rejections happen before the read is tracked, so the
     /// caller passes its `identity` instead; `connection` scopes selection.

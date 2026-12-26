@@ -172,34 +172,49 @@ async fn cached_read_burst() {
             .build(),
     );
     let registry = state.design_doc_revalidation.clone();
+    let admission = state.read_admission.clone();
     let (client, server) = UnixStream::pair().unwrap();
     let handler = tokio::spawn(handle_frontend_connection(server, state, None));
     let (read, mut write) = client.into_split();
     let mut lines = BufReader::new(read).lines();
+    let started_at = tokio::time::Instant::now();
+    let diag = |failing_id: &str, replies: usize| -> String {
+        let (in_use, queued) = admission.active_and_queued_for_test();
+        let joined = registry.registered_requests(FLUNGE, PATH, GIT_REF);
+        let fetches = source.started.load(Ordering::SeqCst);
+        format!(
+            "CACHED_READ_BURST_DIAG request_id={failing_id} elapsed_ms={} replies={replies} joined={joined} fetches={fetches} in_use={in_use} queued={queued}",
+            started_at.elapsed().as_millis(),
+        )
+    };
     for index in 0..32 {
         send(&mut write, &format!("cached-{index}"), get(PATH, GIT_REF)).await;
     }
     let mut ids = std::collections::HashSet::new();
-    tokio::time::timeout(Duration::from_secs(5), async {
+    let response_result = tokio::time::timeout(Duration::from_secs(5), async {
         while ids.len() < 32 {
             let env: FrontendEventEnvelope = serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
             if let Some(id) = env.request_id {
-                assert!(
-                    matches!(env.payload, FrontendEvent::ProductDesignDocContent { .. }),
-                    "{id}: {:?}",
-                    env.payload
-                );
+                if !matches!(env.payload, FrontendEvent::ProductDesignDocContent { .. }) {
+                    let message = format!("{}: {:?}", diag(&id, ids.len()), env.payload);
+                    source.gate.add_permits(32);
+                    panic!("{message}");
+                }
                 assert!(ids.insert(id));
             }
         }
     })
-    .await
-    .unwrap();
+    .await;
+    if response_result.is_err() {
+        let message = format!("{} timed out waiting for responses", diag("<timeout>", ids.len()));
+        source.gate.add_permits(32);
+        panic!("{message}");
+    }
     wait_started(&source, 2).await;
     // Responses are queued before handlers register with the revalidation
     // ladder. Keep its fetch blocked until every request has joined; otherwise
     // the last handler can start a second ladder after the first one finishes.
-    tokio::time::timeout(Duration::from_secs(5), async {
+    let join_result = tokio::time::timeout(Duration::from_secs(5), async {
         loop {
             let registered = registry.registered_requests(FLUNGE, PATH, GIT_REF);
             if registered == 32 {
@@ -208,8 +223,35 @@ async fn cached_read_burst() {
             tokio::task::yield_now().await;
         }
     })
-    .await
-    .expect("not all cached reads joined the revalidation ladder");
+    .await;
+    if join_result.is_err() {
+        let message = format!(
+            "{} not all cached reads joined the revalidation ladder",
+            diag("<join-timeout>", ids.len())
+        );
+        source.gate.add_permits(32);
+        panic!("{message}");
+    }
+    // While the revalidation fetch is still blocked on `source.gate`, every
+    // cached read must have released its admission slot (none active or queued).
+    let drain_result = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let (in_use, queued) = admission.active_and_queued_for_test();
+            if in_use == 0 && queued == 0 {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await;
+    if drain_result.is_err() {
+        let message = format!(
+            "{} cached read held an admission slot while revalidation was blocked",
+            diag("<admission-drain>", ids.len())
+        );
+        source.gate.add_permits(32);
+        panic!("{message}");
+    }
     assert_eq!(
         source.started.load(Ordering::SeqCst),
         2,
