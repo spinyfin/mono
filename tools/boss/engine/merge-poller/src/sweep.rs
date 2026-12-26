@@ -249,8 +249,14 @@ pub(crate) async fn reconcile_batch_unlocked(
     let ci_waiting = &lists.ci_waiting;
     let held_active = &lists.held_active;
     let orphaned_chains = &lists.orphaned_chains;
-    let merge_lists: [&[PendingMergeCheck]; 6] =
-        [in_review, blocked_conflict, blocked_ci, blocked_other, stranded_blocked, ci_waiting];
+    let merge_lists: [&[PendingMergeCheck]; 6] = [
+        in_review,
+        blocked_conflict,
+        blocked_ci,
+        blocked_other,
+        stranded_blocked,
+        ci_waiting,
+    ];
 
     // Probe only the requested URLs that still have a live candidate row.
     // A URL that has dropped off every list costs nothing here and is
