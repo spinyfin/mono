@@ -24,6 +24,7 @@ use boss_client::{BossClient, Discovery};
 
 mod agents;
 mod bedrock_concurrency;
+mod bedrock_routing;
 mod ci;
 mod command_types;
 mod comments;
@@ -565,6 +566,12 @@ enum DispatchAction {
         /// Set the monthly limit in whole US dollars (`0` stops all new Bedrock launches; no unlimited value).
         #[arg(long, value_name = "USD")]
         set: Option<u32>,
+    },
+    /// Show or set how Bedrock takes work: its share of the split, or overflow only.
+    BedrockRouting {
+        /// `overflow-only` sends Bedrock routine work only when every subscription is exhausted.
+        #[arg(long, value_enum, value_name = "MODE")]
+        set: Option<bedrock_routing::ModeArg>,
     },
     /// Items without live work, grouped by the reason they are waiting.
     Stuck {
@@ -1730,6 +1737,9 @@ async fn dispatch(cli: Cli) -> Result<()> {
         Command::Dispatch {
             action: DispatchAction::BedrockBudget { set },
         } => traffic_split::run_bedrock_budget(&cli.socket_path, cli.json, set).await,
+        Command::Dispatch {
+            action: DispatchAction::BedrockRouting { set },
+        } => bedrock_routing::run(&cli.socket_path, cli.json, set).await,
         Command::Flags { action } => flags::run(&cli.socket_path, cli.json, action).await,
         Command::Devices { action } => devices::run(&cli.socket_path, cli.json, action).await,
         Command::Ci { action } => ci::run(&cli.socket_path, cli.json, action).await,

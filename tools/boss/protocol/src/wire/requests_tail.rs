@@ -474,6 +474,14 @@ macro_rules! remaining_requests {
                 limit_usd: u32,
             },
 
+            /// Choose whether Bedrock takes its share of the traffic split or
+            /// only overflow from exhausted subscriptions. Replies with
+            /// [`FrontendEvent::DriverTrafficSplitResult`] including the live
+            /// `bedrock_routing` setting.
+            SetBedrockRoutingMode {
+                mode: crate::BedrockRoutingMode,
+            },
+
             /// Set (or clear) a work item's per-PR `tasks.ci_attempt_budget`
             /// override. Pass `Some(n)` (clamped server-side to `0..=10`) or
             /// `None` (clear → product default applies). Backs

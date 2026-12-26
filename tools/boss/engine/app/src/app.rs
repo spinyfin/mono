@@ -85,6 +85,7 @@ mod attentions;
 mod automations;
 mod background_confinement;
 mod background_state;
+mod bedrock_routing;
 mod bedrock_throttle_sweep;
 mod bg_coordinator;
 mod blocking_dialog;
@@ -1710,19 +1711,12 @@ impl ServerState {
         work_db.set_driver_short_window_pacing(
             feature_flags.is_enabled(boss_feature_flags::DRIVER_SHORT_WINDOW_PACING_FLAG),
         )?;
-        work_db
-            .set_bedrock_concurrency_cap(feature_flags.is_enabled(boss_feature_flags::BEDROCK_CONCURRENCY_CAP_FLAG))?;
+        bedrock_routing::mirror_startup_flags(&work_db, &feature_flags)?;
         work_db.set_metadata(
             boss_feature_flags::BEDROCK_REQUEST_CONFIRMED_CREDITING_FLAG,
             &feature_flags
                 .is_enabled(boss_feature_flags::BEDROCK_REQUEST_CONFIRMED_CREDITING_FLAG)
                 .to_string(),
-        )?;
-        work_db.set_bedrock_monthly_budget_enforcement(
-            feature_flags.is_enabled(boss_feature_flags::BEDROCK_MONTHLY_BUDGET_FLAG),
-        )?;
-        work_db.set_bedrock_adaptive_concurrency(
-            feature_flags.is_enabled(boss_feature_flags::BEDROCK_ADAPTIVE_CONCURRENCY_FLAG),
         )?;
         work_db.set_metadata(
             boss_feature_flags::BEDROCK_THROTTLE_TELEMETRY_FLAG,

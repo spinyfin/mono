@@ -467,7 +467,11 @@ pub(super) fn aggregate_conditions(
 
     // 1. Active driver quota exhaustion holds vs auth-refusal holds.
     if let Some(availability) = inputs.availability {
-        let routing_note = if availability.all_unavailable {
+        let routing_note = if availability.all_unavailable && availability.bedrock_overflow_ready {
+            "No allocated subscription remains available; when all are out of quota, routine work overflows to \
+             Bedrock and other work waits for availability to recover."
+                .to_owned()
+        } else if availability.all_unavailable {
             "No allocated driver remains available; new work waits for availability to recover.".to_owned()
         } else {
             format!(
@@ -507,7 +511,10 @@ pub(super) fn aggregate_conditions(
                     boss_engine_utils::epoch_time::due_phrase(block.until_epoch_s, now_epoch_s)
                 )
             };
-            let handling = if availability.all_unavailable {
+            let handling = if availability.all_unavailable && availability.bedrock_overflow_ready {
+                "No allocated subscription is available. Routine work overflows to Bedrock on its own; let other \
+                 queued work wait for the next reset or re-probe, and do not override driver pins to bypass holds."
+            } else if availability.all_unavailable {
                 "No allocated driver is available. Let queued work wait for the next reset or \
                  re-probe; do not force-retry quota-failed runs, do not override driver pins to bypass \
                  holds, and do not escalate routine quota waits unless the human asked why work is waiting."

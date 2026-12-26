@@ -9,6 +9,7 @@ rust_library(
         "src/agents_experiments_tests.rs",
         "src/agents_tests.rs",
         "src/bedrock_concurrency.rs",
+        "src/bedrock_routing.rs",
         "src/ci.rs",
         "src/command_types.rs",
         "src/comments.rs",

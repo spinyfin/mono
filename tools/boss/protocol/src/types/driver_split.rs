@@ -266,6 +266,51 @@ pub struct BedrockMaxWorkersSetting {
     pub cap_enabled: bool,
 }
 
+/// How Bedrock, the pay-per-token driver, receives unpinned work. Set through
+/// [`crate::FrontendRequest::SetBedrockRoutingMode`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BedrockRoutingMode {
+    /// Bedrock takes its configured share of the traffic split.
+    #[default]
+    ShareOfSplit,
+    /// Bedrock takes no part in the split. It receives routine work only when
+    /// every funded, eligible subscription driver is exhausted.
+    OverflowOnly,
+}
+
+impl BedrockRoutingMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::ShareOfSplit => "share_of_split",
+            Self::OverflowOnly => "overflow_only",
+        }
+    }
+
+    /// Inverse of [`Self::as_str`].
+    pub fn parse(value: &str) -> Option<Self> {
+        [Self::ShareOfSplit, Self::OverflowOnly]
+            .into_iter()
+            .find(|mode| mode.as_str() == value)
+    }
+}
+
+/// The stored [`BedrockRoutingMode`] as the settings surfaces show it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BedrockRoutingSetting {
+    pub mode: BedrockRoutingMode,
+    /// Whether the `bedrock_subscription_overflow` kill switch is on. Off
+    /// ignores the stored mode and uses [`BedrockRoutingMode::ShareOfSplit`].
+    pub overflow_enabled: bool,
+}
+
+impl BedrockRoutingSetting {
+    /// Whether routing currently holds Bedrock back for overflow.
+    pub fn overflow_only(self) -> bool {
+        self.overflow_enabled && self.mode == BedrockRoutingMode::OverflowOnly
+    }
+}
+
 /// Additive routing snapshot on [`crate::FrontendEvent::DriverTrafficSplitResult`].
 /// Missing on older payloads; defaults keep those decoding.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default, bon::Builder)]
@@ -297,6 +342,10 @@ pub struct DriverEffectiveRouting {
     /// Monthly Bedrock dollar limit and list-price spend snapshot.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bedrock_budget: Option<BedrockMonthlyBudgetStatus>,
+    /// Whether Bedrock takes a share of the split or only overflow. Absent on
+    /// payloads from engines without overflow-only mode.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bedrock_routing: Option<BedrockRoutingSetting>,
     /// Per-driver short-window concurrency pacing state and reason.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     #[builder(default)]

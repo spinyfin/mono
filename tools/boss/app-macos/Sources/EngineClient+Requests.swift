@@ -72,6 +72,12 @@ extension EngineClient {
         sendLine(["type": "set_bedrock_max_workers", "max_workers": maxWorkers])
     }
 
+    /// Set whether Bedrock takes a share of the split or only overflow from
+    /// exhausted subscriptions. Replies with `driver_traffic_split_result`.
+    func sendSetBedrockRoutingMode(_ mode: BedrockRoutingSetting.Mode) {
+        sendLine(["type": "set_bedrock_routing_mode", "mode": mode.rawValue])
+    }
+
     func sendSetCodexSolPercentage(_ percentage: Int) {
         sendLine(["type": "set_codex_sol_percentage", "percentage": percentage])
     }

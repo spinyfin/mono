@@ -310,7 +310,7 @@ pub(super) async fn handle_list_feature_flags(ctx: Dispatch, req: FrontendReques
 
 /// Surface a flag change is attributed to when the request names none: the
 /// macOS Feature Flags pane, which predates the `source` field.
-const DEFAULT_FLAG_CHANGE_SOURCE: &str = "macos-app";
+pub(super) const DEFAULT_FLAG_CHANGE_SOURCE: &str = "macos-app";
 
 pub(super) async fn handle_set_experiment_state(ctx: Dispatch, req: FrontendRequest) {
     let FrontendRequest::SetExperimentState { name, state } = req else {
@@ -1295,6 +1295,11 @@ async fn apply_driver_flags(server_state: &Arc<ServerState>, name: &str, enabled
     }
     if name == boss_feature_flags::BEDROCK_MONTHLY_BUDGET_FLAG {
         server_state.work_db.set_bedrock_monthly_budget_enforcement(enabled)?;
+        server_state.execution_coordinator.kick();
+        server_state.publish_driver_availability_if_changed().await;
+    }
+    if name == boss_feature_flags::BEDROCK_SUBSCRIPTION_OVERFLOW_FLAG {
+        server_state.work_db.set_bedrock_overflow_enforcement(enabled)?;
         server_state.execution_coordinator.kick();
         server_state.publish_driver_availability_if_changed().await;
     }

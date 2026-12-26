@@ -821,6 +821,9 @@ pub fn request_contract(request: &FrontendRequest) -> RequestContract {
         R::SetBedrockMonthlyBudget { .. } => {
             ordered_replayable_human_only(WorkerAccess::Runtime, ProgressionAccess::Deny)
         }
+        R::SetBedrockRoutingMode { .. } => {
+            ordered_replayable_human_only(WorkerAccess::Runtime, ProgressionAccess::Deny)
+        }
         R::SetCiBudget { .. } => ordered_replayable(WorkerAccess::Coordinator, ProgressionAccess::Deny),
         R::SetCodexSolPercentage { .. } => ordered_replayable(WorkerAccess::Runtime, ProgressionAccess::Deny)
             .with_coordinator(CoordinatorAccess::InteractiveConditional),

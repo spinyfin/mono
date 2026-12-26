@@ -122,7 +122,9 @@ pub fn quota_health_issues(availability: &DriverAvailability, now_epoch_s: i64) 
                     boss_engine_utils::epoch_time::due_phrase(block.until_epoch_s, now_epoch_s)
                 )
             };
-            let routing = if availability.all_unavailable {
+            let routing = if availability.all_unavailable && availability.bedrock_overflow_ready {
+                "No allocated subscription remains available; when all are out of quota, routine work overflows to Bedrock and other work waits.".to_owned()
+            } else if availability.all_unavailable {
                 "No allocated driver remains available; new work waits until a quota is available again.".to_owned()
             } else {
                 format!(

@@ -35,7 +35,7 @@ use crate::effort::{
 use crate::structured_output::StructuredOutputKind;
 use crate::work::{
     PinSource, REASON_ALLOCATION, REASON_ALLOCATION_OVERFLOW, REASON_CAPABILITY, REASON_LEGACY_PERCENTAGE,
-    REASON_TRIAL, WorkDb, WorkExecution, WorkItem, resolve_honourable_pin,
+    REASON_SUBSCRIPTION_OVERFLOW, REASON_TRIAL, WorkDb, WorkExecution, WorkItem, resolve_honourable_pin,
 };
 use boss_execution_contracts::{PoolDispatchPolicy, REVIEW_GUIDE_DRIVER, pool_dispatch_policy_for_worker_id_with};
 use boss_protocol::{
@@ -1243,6 +1243,7 @@ pub async fn compose_worker_spawn(
                     REASON_ALLOCATION
                         | REASON_ALLOCATION_OVERFLOW
                         | REASON_TRIAL
+                        | REASON_SUBSCRIPTION_OVERFLOW
                         | REASON_CAPABILITY
                         | REASON_LEGACY_PERCENTAGE
                 )

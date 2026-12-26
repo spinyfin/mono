@@ -118,6 +118,10 @@ it overflows or falls back to another driver. Overflow of the current Bedrock
 concurrency limit (initially 1, adaptive by default) records `bedrock_overflow`
 and `overflow_from=bedrock`. These stamps have no automated trial readout or
 auto-pause consumer; use the [manual queries](bedrock-opencode-trial-manual-checks.md).
+Runs Bedrock took because every subscription was exhausted have decision reason
+`subscription_overflow` and list those subscriptions in
+`split_at_decision.exhausted_subscriptions`; see
+[overflow-only mode](driver-traffic-and-api-key-settings.md#overflow-only-mode).
 
 Two things still need the transcript:
 
