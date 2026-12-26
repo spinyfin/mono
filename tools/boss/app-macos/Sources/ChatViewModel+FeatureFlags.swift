@@ -137,4 +137,27 @@ extension ChatViewModel {
         }
         return engine.sendSetFeatureFlag(name: name, enabled: enabled)
     }
+
+    /// Clear a flag's stored override so it reads the registry default.
+    /// Optimistically patches the cached snapshot to `defaultEnabled`;
+    /// the engine's `feature_flag_set` echo reconciles the effective value.
+    @discardableResult
+    func unsetFeatureFlag(name: String) -> String? {
+        if let idx = featureFlags.firstIndex(where: { $0.name == name }) {
+            let prior = featureFlags[idx]
+            let enabled = prior.defaultEnabled
+            let valueChanged = enabled != prior.enabled
+            featureFlags[idx] = FeatureFlag(
+                name: prior.name,
+                description: prior.description,
+                category: prior.category,
+                defaultEnabled: prior.defaultEnabled,
+                enabled: enabled,
+                capabilityPresent: prior.capabilityPresent,
+                stateSinceEpochS: valueChanged ? Int64(Date().timeIntervalSince1970) : prior.stateSinceEpochS,
+                stateSinceExact: valueChanged ? true : prior.stateSinceExact
+            )
+        }
+        return engine.sendUnsetFeatureFlag(name: name)
+    }
 }

@@ -182,6 +182,7 @@ pub fn github_source_packet_collector() -> SourcePacketCollector {
         }),
         live_head: Arc::new(|url| {
             Box::pin(async move {
+                boss_github::check_github_traffic_allowed()?;
                 let (owner, repo, number) = boss_github::pr_url::parse_pr_url_parts(&url)
                     .with_context(|| format!("source capture requires a canonical PR URL: {url}"))?;
                 let slug = format!("{owner}/{repo}");
@@ -231,7 +232,9 @@ pub async fn capture_review_guide_source_manually(
         Ok(())
     })
     .await;
-    if let Err(error) = &result {
+    if let Err(error) = &result
+        && !boss_github::is_github_paused(error)
+    {
         record_capture_failure(work_db, root_task_id, pr_url, sequence, error);
     }
     result
@@ -483,6 +486,15 @@ pub fn reconcile_review_guide_source_with_collector(
             let metadata = match (collector.metadata)(pr_url.clone(), expected_head_branch.clone()).await {
                 Ok(metadata) => metadata,
                 Err(error) => {
+                    if boss_github::is_github_paused(&error) {
+                        tracing::debug!(
+                            root_task_id,
+                            pr_url,
+                            observation_sequence,
+                            "review-guide source capture deferred while GitHub traffic is paused",
+                        );
+                        return;
+                    }
                     // A revision that already recorded the delivered head still
                     // surfaces a durable failure. Any other completion without a
                     // confirmed REST identity defers to the poller.
@@ -920,6 +932,15 @@ fn apply_capture_result(
             }
         }
         Err(error) => {
+            if boss_github::is_github_paused(error) {
+                tracing::debug!(
+                    root_task_id,
+                    pr_url,
+                    observation_sequence,
+                    "review-guide source capture deferred while GitHub traffic is paused",
+                );
+                return;
+            }
             if let Err(count_error) = work_db.record_pr_review_guide_source_retry_error(pr_url, rest_identity) {
                 tracing::warn!(?count_error, "could not count failed source retry");
             }

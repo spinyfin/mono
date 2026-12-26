@@ -50,7 +50,10 @@ impl Github<'_> {
     async fn command(&self, query: &str, vars: &[(&str, &str)]) -> Result<serde_json::Value> {
         let value = gh_scope(callers::MERGE_WHEN_READY, self.runner.graphql(query, vars, None))
             .await
-            .map_err(|err: GhRunnerError| anyhow!("GitHub merge withdrawal failed: {}", err.message))?;
+            .map_err(|err: GhRunnerError| {
+                let msg = format!("GitHub merge withdrawal failed: {}", err.message);
+                anyhow::Error::new(err).context(msg)
+            })?;
         if let Some(errors) = value.get("errors") {
             anyhow::bail!("GitHub merge withdrawal failed: {errors}");
         }
@@ -354,6 +357,7 @@ mod tests {
                     Ok(missing),
                     Ok(errors),
                     Err(GhRunnerError::transient("network")),
+                    Err(GhRunnerError::paused()),
                 ]
                 .into(),
             ),
@@ -375,6 +379,8 @@ mod tests {
             "GraphQL errors fail the probe"
         );
         assert!(client.probe(PR).await.unwrap_err().to_string().contains("network"));
+        let paused_err = client.probe(PR).await.unwrap_err();
+        assert!(boss_github::is_github_paused(&paused_err));
         let probe = &runner.calls.lock().unwrap()[0];
         assert!(probe.0.contains(MERGE_QUEUE_PR_FIELDS), "{}", probe.0);
         assert!(probe.0.contains(boss_gh_telemetry::RATE_LIMIT_SELECTION), "{}", probe.0);

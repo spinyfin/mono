@@ -238,6 +238,46 @@ impl ServerState {
     pub(super) fn post_bind_startup_ledger(&self) -> Option<boss_protocol::StartupTimingLedger> {
         self.post_bind_startup.read().ok().and_then(|guard| guard.clone())
     }
+
+    pub(super) fn is_github_traffic_paused(&self) -> bool {
+        !self
+            .feature_flags
+            .is_enabled(boss_feature_flags::GITHUB_API_TRAFFIC_FLAG)
+    }
+
+    pub(super) fn github_traffic_paused_since_epoch_s(&self) -> Option<i64> {
+        let since = self
+            .github_traffic_paused_since_epoch_s
+            .load(std::sync::atomic::Ordering::Acquire);
+        (since > 0).then_some(since)
+    }
+
+    pub(super) fn note_github_traffic_enabled(&self, enabled: bool) {
+        // `app_test` shares one process across hundreds of cases. The
+        // scheduler reads the process-wide GitHub gate, so a pause here
+        // holds sibling review-dispatch tests at Ready. Production still
+        // updates the atomic; health, conditions, and merge pause via the
+        // per-server flag store.
+        if !cfg!(test) {
+            boss_github::set_github_traffic_enabled(enabled);
+        }
+        if enabled {
+            let prev = self
+                .github_traffic_paused_since_epoch_s
+                .swap(0, std::sync::atomic::Ordering::AcqRel);
+            if prev > 0 {
+                self.pr_reconciler_kick.notify_one();
+            }
+        } else {
+            let now = boss_engine_utils::epoch_time::now_epoch_secs();
+            let _ = self.github_traffic_paused_since_epoch_s.compare_exchange(
+                0,
+                now,
+                std::sync::atomic::Ordering::AcqRel,
+                std::sync::atomic::Ordering::Acquire,
+            );
+        }
+    }
 }
 
 pub(super) async fn handle_get_engine_health(ctx: Dispatch, req: FrontendRequest) {
@@ -486,6 +526,9 @@ pub(super) async fn handle_set_feature_flag(ctx: Dispatch, req: FrontendRequest)
             {
                 send_work_error(&sink, &request_id, &err);
                 return;
+            }
+            if name == boss_feature_flags::GITHUB_API_TRAFFIC_FLAG {
+                server_state.note_github_traffic_enabled(enabled);
             }
             if name == boss_feature_flags::BG_COORDINATOR_RESUME_ANSWERS_FLAG
                 && let Err(err) = server_state.work_db.set_bg_coordinator_resume_answers(enabled)
@@ -871,6 +914,9 @@ pub(super) async fn handle_set_feature_flag(ctx: Dispatch, req: FrontendRequest)
             if name == boss_feature_flags::COORDINATOR_THREAD_HIDE_UNTIL_NAMED_FLAG {
                 super::coordinator_threads::publish_seed_threads(&server_state).await;
             }
+            if name == boss_feature_flags::GITHUB_API_TRAFFIC_FLAG {
+                server_state.broadcast_engine_health().await;
+            }
             send_response(&sink, &request_id, FrontendEvent::FeatureFlagSet { name, enabled });
             push_feature_flag_replicas(&server_state);
             if broadcast_coordinator_config {
@@ -1032,6 +1078,9 @@ pub(super) async fn handle_unset_feature_flag(ctx: Dispatch, req: FrontendReques
             {
                 send_work_error(&sink, &request_id, &err);
                 return;
+            }
+            if name == boss_feature_flags::GITHUB_API_TRAFFIC_FLAG {
+                server_state.note_github_traffic_enabled(enabled);
             }
             if name == boss_feature_flags::BG_COORDINATOR_RESUME_ANSWERS_FLAG
                 && let Err(err) = server_state.work_db.set_bg_coordinator_resume_answers(enabled)
@@ -1378,6 +1427,9 @@ pub(super) async fn handle_unset_feature_flag(ctx: Dispatch, req: FrontendReques
             push_app_consumed_flag(&server_state, &name).await;
             if name == boss_feature_flags::COORDINATOR_THREAD_HIDE_UNTIL_NAMED_FLAG {
                 super::coordinator_threads::publish_seed_threads(&server_state).await;
+            }
+            if name == boss_feature_flags::GITHUB_API_TRAFFIC_FLAG {
+                server_state.broadcast_engine_health().await;
             }
             send_response(&sink, &request_id, FrontendEvent::FeatureFlagSet { name, enabled });
             push_feature_flag_replicas(&server_state);
@@ -2879,103 +2931,30 @@ pub(super) async fn sample_driver_quota(
 }
 
 #[cfg(test)]
-mod credit_sampler_tests {
-    use super::*;
-    use boss_engine_driver_quota::{DriverQuotaProbe, QuotaCache};
-    use boss_protocol::{DriverCreditState, DriverQuotaOutcome, DriverQuotaReading};
+#[path = "engine_meta_credit_sampler_tests.rs"]
+mod credit_sampler_tests;
 
-    struct CreditProbe;
-    #[async_trait::async_trait]
-    impl DriverQuotaProbe for CreditProbe {
-        fn driver(&self) -> &'static str {
-            "agy"
-        }
-        fn spends_model_tokens(&self) -> bool {
-            false
-        }
-        async fn probe(&self) -> DriverQuotaOutcome {
-            let mut reading = DriverQuotaReading::from_windows(
-                vec![
-                    boss_protocol::DriverQuotaLimit::builder()
-                        .id("gemini-weekly")
-                        .label("Weekly")
-                        .applies_to_dispatch(true)
-                        .used_percent(100.0)
-                        .window(boss_protocol::DriverQuotaWindow::Weekly)
-                        .resets_at_epoch_s(boss_engine_utils::epoch_time::now_epoch_secs() + 271020)
-                        .source("fixture")
-                        .build(),
-                ],
-                0,
-            );
-            reading.credits = Some(DriverCreditState {
-                codex: None,
-                enabled: Some(true),
-                remaining_credits: Some(20000),
-                claude: None,
-            });
-            DriverQuotaOutcome::Reading(reading)
-        }
-    }
+#[cfg(test)]
+#[path = "engine_meta_github_traffic_pause_tests.rs"]
+mod github_traffic_pause_tests;
 
-    #[tokio::test]
-    async fn background_credit_sample_readmits_parked_execution_without_client_request() {
-        use boss_work_db::test_support::{create_ready_chore_execution, create_test_chore, create_test_product};
-        let (state, _dir) = super::super::tests::test_server_state_with_fakes();
-        // The sample wakes dispatch; keep the recovered row ready for inspection
-        // instead of racing the fake runner's claim of the execution.
-        state.execution_coordinator.pause_dispatch(
-            1_700_000_000,
-            boss_engine_dispatch::coordinator::DispatchPauseOrigin::Operator,
-            boss_protocol::PauseReason::new("test: inspect quota readmission before dispatch").unwrap(),
-        );
-        let db = &state.work_db;
-        let product = create_test_product(db);
-        let task = create_test_chore(db, &product.id, "background credit recovery");
-        db.connect()
-            .unwrap()
-            .execute("UPDATE tasks SET driver='agy' WHERE id=?1", [&task.id])
-            .unwrap();
-        let execution = create_ready_chore_execution(db, &task.id);
-        let now = boss_engine_utils::epoch_time::now_epoch_secs();
-        db.record_driver_exhaustion(
-            "agy",
-            "old-worker",
-            &boss_engine_driver::ProviderLimitSignal {
-                provider_message: "HTTP 429 quota exhausted".into(),
-                reset_epoch_s: Some(now + 271020),
-                kind: boss_engine_driver::ProviderLimitKind::QuotaExhausted,
-                retry_after_secs: None,
-            },
-            now - 1,
-        )
-        .unwrap();
-        assert_eq!(
-            db.claim_execution_for_dispatch(&execution.id).unwrap(),
-            boss_work_db::DispatchClaimOutcome::Rejected
-        );
-        let quota = QuotaCache::new(vec![Arc::new(CreditProbe)]);
-        assert_eq!(sample_driver_quota(&state, &quota).await, 1);
-        assert_eq!(db.get_execution(&execution.id).unwrap().dispatch_not_before, None);
-        let conditions = super::super::conditions::build_current_conditions(&state);
-        assert!(
-            conditions
-                .iter()
-                .any(|c| c.kind == boss_protocol::ConditionKind::DriverCreditState
-                    && c.evidence.contains("Running on AI credits"))
-        );
-        assert!(
-            !conditions
-                .iter()
-                .any(|c| c.kind == boss_protocol::ConditionKind::DriverQuotaExhausted)
-        );
-        assert!(db.list_ready_executions().unwrap().iter().any(|e| e.id == execution.id));
-        assert!(
-            db.driver_availability()
-                .unwrap()
-                .blocked
-                .iter()
-                .all(|b| b.driver != "agy")
-        );
+/// Apply the registered GitHub traffic flag at startup and return its pause timestamp.
+pub(super) fn initialize_github_traffic(feature_flags: &boss_feature_flags::FeatureFlagsStore) -> i64 {
+    // `is_enabled` treats an unregistered name as false. Stub test
+    // registries omit `github_api_traffic`; pausing the process-wide
+    // gate in that case holds every review dispatch in this process.
+    // Apply the gate only when the flag is actually in the store.
+    match feature_flags.get(boss_feature_flags::GITHUB_API_TRAFFIC_FLAG) {
+        Some(false) => {
+            boss_github::set_github_traffic_enabled(false);
+            boss_engine_utils::epoch_time::now_epoch_secs()
+        }
+        Some(true) => {
+            if feature_flags.is_overridden(boss_feature_flags::GITHUB_API_TRAFFIC_FLAG) == Some(true) {
+                boss_github::set_github_traffic_enabled(true);
+            }
+            0
+        }
+        None => 0,
     }
 }

@@ -256,6 +256,15 @@ pub(super) async fn handle_merge_when_ready(ctx: Dispatch, req: FrontendRequest)
                 return;
             }
         };
+        if server_state.is_github_traffic_paused() {
+            refuse_merge_when_ready(
+                &sink,
+                &request_id,
+                &work_item_id,
+                merge_when_ready::GITHUB_PAUSED_MERGE_MESSAGE.to_owned(),
+            );
+            return;
+        }
         // When a merge press retries a parked conflict-fix revision, exclude
         // that very revision from the "Merge anyway?" confirmation prompt so
         // the owner is not asked to confirm merging past the fix being re-run.
@@ -1089,7 +1098,15 @@ pub(super) async fn arm_direct_github_merge(req: DirectMergeArmRequest) {
             // (carrying the probed base branch and head SHA) and an open
             // conflict deferral (carrying its stored base branch) record the
             // intent immediately without spawning a multi-subprocess probe.
-            let conflict_released = if !maintenance_disabled && (is_conflict || release_deferred_conflict_on_refusal) {
+            let is_unanswered_or_paused = err.downcast_ref::<merge_when_ready::MergeNotAnswered>().is_some()
+                || matches!(
+                    err.downcast_ref::<merge_when_ready::MergeFailure>(),
+                    Some(merge_when_ready::MergeFailure::Paused | merge_when_ready::MergeFailure::NotAnswered(_))
+                );
+            let conflict_released = if !maintenance_disabled
+                && !is_unanswered_or_paused
+                && (is_conflict || release_deferred_conflict_on_refusal)
+            {
                 start_conflict_resolution_for_merge(
                     &work_db,
                     publisher.as_ref(),
