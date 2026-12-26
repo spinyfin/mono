@@ -1825,6 +1825,16 @@ async fn every_kind_can_be_submitted() {
                 "disposition": "rejected_premise",
                 "evidence": "src/lib.rs:42 already guards null",
             }),
+            ProposalKind::MergeIntentReview => json!({
+                "approved_head": "approved",
+                "repaired_head": "repaired",
+                "comparison_digest": "digest",
+                "decision": "equivalent",
+                "verdict": "The approved behaviour is unchanged.",
+                "differences": [],
+                "primary_concern": "",
+                "files": ["src/lib.rs"],
+            }),
             ProposalKind::FindingDecision => json!({
                 "question_id": "oq_1",
                 "decisions": [{
@@ -1929,6 +1939,16 @@ async fn every_kind_can_be_submitted() {
             assert_eq!(error.code, ProposalErrorCode::NotAccepted);
             assert!(
                 error.message.contains("not a finding-decision run"),
+                "{}",
+                error.message
+            );
+            continue;
+        }
+        if kind == ProposalKind::MergeIntentReview {
+            let error = rejected(response);
+            assert_eq!(error.code, ProposalErrorCode::NotAccepted);
+            assert!(
+                error.message.contains("not a merge-intent review run"),
                 "{}",
                 error.message
             );

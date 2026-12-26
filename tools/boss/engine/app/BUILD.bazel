@@ -59,6 +59,7 @@ APP_DEPS = [
     "//tools/boss/engine/live-status-runtime",
     "//tools/boss/engine/live-worker-state",
     "//tools/boss/engine/merge-click-history",
+    "//tools/boss/engine/merge-intent-review",
     "//tools/boss/engine/merge-poller",
     "//tools/boss/engine/metrics",
     "//tools/boss/engine/observation-contracts",

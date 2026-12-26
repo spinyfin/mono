@@ -315,8 +315,12 @@ fn reconcile_batch_budget_grows_with_size_and_is_capped() {
     );
     assert_eq!(
         reconcile_batch_budget(500),
-        MIN_PASS_TIMEOUT,
-        "a large due set must not hold the wait loop as long as a full pass may",
+        MAX_RECONCILE_BATCH_TIMEOUT,
+        "a large due set must not hold the wait loop longer than a full pass may",
+    );
+    assert!(
+        reconcile_batch_budget(2) >= RECONCILE_ONE_TIMEOUT + RECONCILE_BATCH_TIMEOUT_PER_PR,
+        "one PR using the whole review budget must not consume the next PR's allowance",
     );
 }
 

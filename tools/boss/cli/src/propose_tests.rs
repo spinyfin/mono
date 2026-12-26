@@ -1546,6 +1546,20 @@ fn payload_for_finding_disposition_pins_wire_shapes() {
 }
 
 #[test]
+fn payload_for_merge_intent_review_reads_the_review_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("review.json");
+    std::fs::write(&path, r#"{"repaired_head":"abc","decision":"equivalent"}"#).unwrap();
+
+    let (kind, body, _) = payload_for(command_for(&["merge-intent-review", "--file", path.to_str().unwrap()])).unwrap();
+    assert_eq!(kind, ProposalKind::MergeIntentReview);
+    assert_eq!(
+        body,
+        serde_json::json!({"repaired_head": "abc", "decision": "equivalent"})
+    );
+}
+
+#[test]
 fn payload_for_finding_decision_reads_decisions_file_and_checks_question_id() {
     let dir = tempfile::tempdir().unwrap();
     let decisions_path = dir.path().join("decisions.json");

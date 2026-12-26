@@ -151,6 +151,7 @@ mod live_status;
 mod live_worker_board_projection;
 mod live_worker_broadcast;
 mod merge_click_history;
+mod merge_intent_review;
 mod metrics;
 #[cfg(test)]
 mod mod_order_test;
@@ -203,6 +204,7 @@ use boss_rpc_session_queue::session_queue;
 use boss_rpc_session_queue::session_write;
 mod session_writer;
 mod sessions;
+mod short_propose_run;
 mod shutdown;
 mod spoke_installation;
 #[cfg(test)]
@@ -2190,6 +2192,7 @@ impl ServerState {
         };
         let cube_client_for_state = cube_client.clone();
         let publisher_for_state = publisher.clone();
+        let repair_review_agent = Arc::new(merge_intent_review::EngineRepairReviewAgent::default());
         let sweep_host_for_state = Arc::new(
             boss_engine_runtime::merge_poller_adapters::CoreSweepHost::new(
                 work_db.clone(),
@@ -2198,7 +2201,8 @@ impl ServerState {
             )
             .with_merge_executor(direct_merge_executor_for_state.clone())
             .with_review_pool_size(cfg.work.review_pool_size)
-            .with_feature_flags(feature_flags.clone()),
+            .with_feature_flags(feature_flags.clone())
+            .with_repair_review_agent(repair_review_agent.clone()),
         );
 
         // The evidence blob store lands under the same root, next to
@@ -2336,6 +2340,7 @@ impl ServerState {
             let execution_coordinator = Arc::new(execution_coordinator_inner);
             completion_handler.set_host_adapter_provider(execution_coordinator.host_adapter_provider());
             sweep_host_for_state.set_host_adapter_provider(execution_coordinator.host_adapter_provider());
+            repair_review_agent.bind(weak_self.clone());
 
             ServerState::builder()
                 .work_db(work_db)

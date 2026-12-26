@@ -380,6 +380,11 @@ fn proposal_request(proposal: &v1::Proposal) -> ProposalRequest {
             "finding decisions run on the engine host and are not accepted from a spoke".into(),
         );
     }
+    if envelope.kind == ProposalKind::MergeIntentReview {
+        return ProposalRequest::Refused(
+            "merge-intent reviews run on the engine host and are not accepted from a spoke".into(),
+        );
+    }
     ProposalRequest::Standard {
         kind: envelope.kind,
         payload: envelope.payload,

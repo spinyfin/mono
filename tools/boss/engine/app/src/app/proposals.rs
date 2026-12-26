@@ -129,6 +129,11 @@ boss_metrics::register_counter!(
     "SubmitProposal accepted a proposal of kind `finding_decision`.",
 );
 boss_metrics::register_counter!(
+    PROPOSAL_SUBMITTED_MERGE_INTENT_REVIEW,
+    "worker_proposals.submitted.merge_intent_review",
+    "SubmitProposal accepted a proposal of kind `merge_intent_review`.",
+);
+boss_metrics::register_counter!(
     PROPOSAL_SUBMITTED_RUN_DONE,
     "worker_proposals.submitted.run_done",
     "SubmitProposal accepted a proposal of kind `run_done` — a worker declared its run finished.",
@@ -216,6 +221,7 @@ pub fn register_metrics(registry: &Registry) {
     registry.register_counter(&PROPOSAL_SUBMITTED_REVIEW_VERDICT);
     registry.register_counter(&PROPOSAL_SUBMITTED_FINDING_DISPOSITION);
     registry.register_counter(&PROPOSAL_SUBMITTED_FINDING_DECISION);
+    registry.register_counter(&PROPOSAL_SUBMITTED_MERGE_INTENT_REVIEW);
     registry.register_counter(&PROPOSAL_SUBMITTED_REVIEW_OUTCOMES);
     registry.register_counter(&PROPOSAL_SUBMITTED_RUN_DONE);
     registry.register_counter(&PROPOSAL_SUBMITTED_WAIT);
@@ -254,6 +260,7 @@ fn record_proposal_submitted(metrics: &Registry, kind: ProposalKind) {
         ProposalKind::ReviewVerdict => PROPOSAL_SUBMITTED_REVIEW_VERDICT.inc(metrics),
         ProposalKind::FindingDisposition => PROPOSAL_SUBMITTED_FINDING_DISPOSITION.inc(metrics),
         ProposalKind::FindingDecision => PROPOSAL_SUBMITTED_FINDING_DECISION.inc(metrics),
+        ProposalKind::MergeIntentReview => PROPOSAL_SUBMITTED_MERGE_INTENT_REVIEW.inc(metrics),
         ProposalKind::ReviewOutcomes => PROPOSAL_SUBMITTED_REVIEW_OUTCOMES.inc(metrics),
         ProposalKind::RunDone => PROPOSAL_SUBMITTED_RUN_DONE.inc(metrics),
         ProposalKind::Wait => PROPOSAL_SUBMITTED_WAIT.inc(metrics),

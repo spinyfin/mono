@@ -68,6 +68,8 @@ struct MergeServices {
     // `required` disables bon's implicit Option handling so the default is explicit.
     #[builder(required, default = None)]
     main_snapshot_source: Option<Arc<dyn boss_engine_merge_intent_review::MainSnapshotSource>>,
+    #[builder(required, default = None)]
+    repair_review_agent: Option<Arc<dyn boss_engine_merge_intent_review::RepairReviewAgent>>,
     custom_review: bool,
     /// Where draft publication reads required checks and marks PRs ready.
     draft_github: Arc<dyn GhRunner>,
@@ -105,6 +107,9 @@ impl MergeServices {
         }
         if let Some(source) = self.main_snapshot_source.clone() {
             live = live.with_main_snapshot_source(source);
+        }
+        if let Some(agent) = self.repair_review_agent.clone() {
+            live = live.with_repair_review_agent(agent);
         }
         let live = Arc::new(live);
         self.live = Some(live.clone());
@@ -431,6 +436,7 @@ impl CoreSweepHost {
                 live: None,
                 lockfile_verifier: None,
                 main_snapshot_source: None,
+                repair_review_agent: None,
                 custom_review: false,
                 draft_github: Arc::new(CommandGhRunner),
             },
@@ -448,6 +454,17 @@ impl CoreSweepHost {
     /// off, so the poller and the merge handler share one executor.
     pub fn with_merge_executor(mut self, executor: Arc<dyn crate::merge_when_ready::DirectMergeExecutor>) -> Self {
         self.merge.executor = executor;
+        self
+    }
+
+    /// Let live repair review answer through a short agent run while `agent`
+    /// reports itself enabled.
+    pub fn with_repair_review_agent(
+        mut self,
+        agent: Arc<dyn boss_engine_merge_intent_review::RepairReviewAgent>,
+    ) -> Self {
+        self.merge.repair_review_agent = Some(agent);
+        self.merge.rebuild_live_review(self.feature_flags.as_ref());
         self
     }
 

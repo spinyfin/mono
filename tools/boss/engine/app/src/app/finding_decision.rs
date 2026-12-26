@@ -1,15 +1,12 @@
 //! Background prose generation, separate from question answer effects and DB locks.
-use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
-use boss_engine_propose_agent::{
-    ObservedModelCall, ProposeAgentRequest, RunPidRegistry, execute_propose_run, resolve_boss_binary,
-};
 use boss_engine_utility_model::UtilityTask;
 use boss_feature_flags::FINDING_DECISION_PROPOSE_AGENT_FLAG;
 use boss_protocol::{FindingDecisionProposalPayload, ProposalErrorCode, ProposalKind, ProposalSubmissionError};
 
+use super::short_propose_run::{ShortProposeRun, run_short_propose_agent};
 use super::*;
 
 pub(super) fn spawn(state: Arc<ServerState>) -> tokio::task::JoinHandle<()> {
@@ -160,19 +157,6 @@ async fn explain(
     .await
 }
 
-#[derive(Clone)]
-struct WorkerRegistryPidAdapter(boss_engine_runtime::worker_registry::WorkerRegistry);
-
-impl RunPidRegistry for WorkerRegistryPidAdapter {
-    fn register_pid(&self, pid: libc::pid_t, run_id: &str) {
-        self.0.register(pid, run_id);
-    }
-
-    fn forget_run_pids(&self, run_id: &str) {
-        self.0.forget_run_pids(run_id);
-    }
-}
-
 async fn explain_via_propose_agent(
     state: &Arc<ServerState>,
     pending: &boss_work_db::finding_decision::PendingDecision,
@@ -180,79 +164,46 @@ async fn explain_via_propose_agent(
     #[cfg(test)] deadline_expire: Option<Arc<std::sync::atomic::AtomicBool>>,
     #[cfg(test)] observed_stdout: Option<Arc<std::sync::Mutex<Vec<u8>>>>,
 ) -> anyhow::Result<boss_protocol::OperatorQuestion> {
-    let boss_binary = resolve_boss_binary()?;
-    let socket_path = state
-        .frontend_socket_path
-        .lock()
-        .expect("frontend_socket_path mutex poisoned")
-        .clone()
-        .ok_or_else(|| anyhow::anyhow!("frontend socket path not set for finding decision agent"))?;
-
     let expected_question_id = pending.question_id.clone();
     let original = pending.original.clone();
     let context = pending.context.clone();
-    let ticket = state.propose_runs.register(
-        ProposalKind::FindingDecision,
-        &pending.owner_task_id,
-        move |canonical_json| {
-            let payload: FindingDecisionProposalPayload = serde_json::from_str(canonical_json).map_err(|err| {
-                ProposalSubmissionError::new(
-                    ProposalErrorCode::ValidationFailed,
-                    format!("invalid finding_decision payload: {err}"),
-                )
-            })?;
-            if payload.question_id != expected_question_id {
-                return Err(ProposalSubmissionError::new(
-                    ProposalErrorCode::NotAccepted,
-                    format!(
-                        "this run was started for finding batch `{expected_question_id}`, not `{}`",
-                        payload.question_id
-                    ),
-                ));
-            }
-            boss_finding_decision::validate_and_apply(&original, &payload.decisions, &context)
-                .map_err(ProposalSubmissionError::validation)
-        },
-    );
-
-    let run_id = ticket.run_id().to_owned();
     let input_json = boss_finding_decision::agent_input(&pending.question_id, &pending.original, &pending.context);
     let user_prompt = boss_finding_decision::compose_agent_user_prompt(&pending.question_id, &input_json);
-    let claude_program = state
-        .propose_agent_program
-        .clone()
-        .unwrap_or_else(|| PathBuf::from("claude"));
-
-    #[cfg(test)]
-    let (partial_stdout, expire) = (observed_stdout, deadline_expire);
-    #[cfg(not(test))]
-    let (partial_stdout, expire) = (None, None);
-    let request = ProposeAgentRequest::builder()
-        .claude_program(claude_program)
-        .boss_binary(boss_binary)
-        .socket_path(socket_path)
-        .run_id(run_id)
+    let builder = ShortProposeRun::builder()
+        .label("finding decision")
+        .kind(ProposalKind::FindingDecision)
         .allowed_subcommand("finding-decision")
+        .work_item_id(&pending.owner_task_id)
+        .usage_task(UtilityTask::FindingDecision)
         .system_prompt(boss_finding_decision::AGENT_SYSTEM_PROMPT)
         .user_prompt(user_prompt)
         .input_json(input_json)
-        .deadline(deadline)
-        .maybe_partial_stdout(partial_stdout)
-        .maybe_expire(expire)
-        .build();
-    let pid_registry = WorkerRegistryPidAdapter(state.worker_registry.clone());
-    let run = execute_propose_run(&pid_registry, ticket, request).await;
-
-    let reported_calls: Vec<_> = run.calls.iter().map(ObservedModelCall::to_reported_usage).collect();
-    boss_engine_utility_usage::record_propose_agent_usage(
-        &state.work_db,
-        &state.feature_flags,
-        UtilityTask::FindingDecision,
-        Some(&pending.owner_task_id),
-        &reported_calls,
-    );
-
-    run.accepted
+        .deadline(deadline);
+    #[cfg(test)]
+    let builder = builder
+        .maybe_expire(deadline_expire)
+        .maybe_partial_stdout(observed_stdout);
+    let request = builder.build();
+    run_short_propose_agent(state, request, move |canonical_json| {
+        let payload: FindingDecisionProposalPayload = serde_json::from_str(canonical_json).map_err(|err| {
+            ProposalSubmissionError::new(
+                ProposalErrorCode::ValidationFailed,
+                format!("invalid finding_decision payload: {err}"),
+            )
+        })?;
+        if payload.question_id != expected_question_id {
+            return Err(ProposalSubmissionError::new(
+                ProposalErrorCode::NotAccepted,
+                format!(
+                    "this run was started for finding batch `{expected_question_id}`, not `{}`",
+                    payload.question_id
+                ),
+            ));
+        }
+        boss_finding_decision::validate_and_apply(&original, &payload.decisions, &context)
+            .map_err(ProposalSubmissionError::validation)
+    })
+    .await
 }
 
 async fn fill_pr_snapshot(pending: &mut boss_work_db::finding_decision::PendingDecision, timeout: Duration) {
