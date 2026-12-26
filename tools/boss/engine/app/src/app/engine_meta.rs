@@ -1205,7 +1205,7 @@ pub(super) async fn handle_unset_feature_flag(ctx: Dispatch, req: FrontendReques
     }
 }
 
-async fn apply_driver_flags(server_state: &ServerState, name: &str, enabled: bool) -> anyhow::Result<()> {
+async fn apply_driver_flags(server_state: &Arc<ServerState>, name: &str, enabled: bool) -> anyhow::Result<()> {
     if name == boss_feature_flags::BEDROCK_USAGE_CAPTURE_FLAG {
         server_state.work_db.set_bedrock_usage_capture(enabled)?;
         server_state.execution_coordinator.kick();
