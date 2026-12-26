@@ -1,6 +1,6 @@
 # Rethink the coordinator handoff for several live coordinators
 
-When a Boss user runs the desktop coordinator alongside paired phone sessions, every session rewrites one shared 16 KiB `coordinator.handoff` blob mixing cross-session facts with private scratch notes. This design splits shared user-stated facts into discrete, revision-checked entries delivered invisibly on the next real turn, while keeping working notes private to each session's own replacement. Users get conflict-free continuity across devices and direct UI control over shared facts.
+When a Boss user runs the desktop coordinator alongside paired phone sessions, every session rewrites one shared 16 KiB `coordinator.handoff` blob mixing cross-session facts with private scratch notes. This design splits shared user-stated facts into discrete, revision-checked entries delivered invisibly on the next real turn, while keeping working notes private to each session's own replacement. Coordinator sessions get conflict-free continuity across devices without rewriting one shared document.
 
 - **Date:** 2026-12-26
 - **Status:** Proposed design for review
@@ -13,11 +13,11 @@ When a Boss user runs the desktop coordinator alongside paired phone sessions, e
 
 1. **What was asked** — Parent project goal: _"Separate shared facts from each session's own notes, and stop sessions rewriting one shared document."_ Design ask: _"Redesign how several live coordinator sessions (the desktop one, one per paired phone, and later clients) share what they know and hand over when one restarts."_ Specifically, assuming the two in-flight smaller fixes (update notices no longer start a turn and carry only what changed, and instructions limit the handoff to what is not tracked elsewhere), settle: (1) whether shared facts need new storage or fit an existing store such as shared memory files (including comparing against doing nothing further), (2) edit conflicts, contradictory entries, and cross-session removal authority, (3) phone working notes and unfinished work across inactivity stop, replacement, and unpairing, (4) expiry, review, limits, and stopping slow growth back to 16 KB, (5) whether and where the user can see and edit shared facts, (6) background coordinator reads, write credentials, and reset requests, and (7) zero-loss migration from today's document and runtime shutoff, leading with a one-page summary the owner can decide from and keeping the build as few small PRs as possible under roughly 1,500 changed lines each.
 
-2. **What this design solves** — Replaces whole-document handoff rewrites with discrete, revision-checked shared-fact entries delivered passively on each session's next real turn, isolates each session's private working notes so they go only to its own replacement (or once to desktop when a paired device is revoked on the engine), adds a compact Shared Facts viewer and editor to the `Boss.app` Coordinator Chat header, and preserves lossless round-trip switching with today's single document across three focused PRs.
+2. **What this design solves** — Replaces whole-document handoff rewrites with discrete, revision-checked shared-fact entries delivered passively on each session's next real turn, isolates each session's private working notes so they go only to its own replacement (or once to desktop when a paired device is revoked on the engine), settles question (5) as no human UI (the handoff is strictly internal coordinator memory), and preserves lossless round-trip switching with today's single document across two focused PRs.
 
-3. **Scope changes** — None. All seven requested design areas and the parent project goal are delivered in full without narrowing, widening, or reframing the ask.
+3. **Scope changes** — **Decision S1: No human UI for viewing or editing shared facts.** Per the repo owner's review on PR [#5615](https://github.com/spinyfin/mono/pull/5615), the handoff is an internal feature for coordinator memory and no human will look at or edit shared facts. This design therefore drops the previously proposed `Boss.app` Shared Facts viewer/editor and `registered_app_session` (`operator`) write authorization (the former third PR), leaving two sequential PRs.
 
-4. **Not delivered** — This design PR delivers only this specification and its validated implementation plan (zero production code edits). Consistent with the ask's constraints (_"Keep it small"_, _"No message sent only to keep sessions in step"_, and _"What the engine already tracks stays out"_), v1 omits a duplicate graphical editor on iOS (phone users steer facts in chat while `Boss.app` provides the visual editor), omits private working notes from the GUI, runs no background model turns to merge facts, and leaves engine-tracked work and durable personal memory in their existing stores.
+4. **Not delivered** — This design PR delivers only this specification and its validated implementation plan (zero production code edits). Consistent with the ask's constraints (_"Keep it small"_, _"No message sent only to keep sessions in step"_, and _"What the engine already tracks stays out"_) and Decision S1, this design omits any GUI viewer or editor on `Boss.app` or `BossIOS` and any app-session write authority over handoff state, runs no background model turns to merge facts, and leaves engine-tracked work and durable personal memory in their existing stores.
 
 ## One-page summary
 
@@ -27,19 +27,18 @@ When a Boss user runs the desktop coordinator alongside paired phone sessions, e
 - **Working notes belong strictly to one session** and go only to that session's own replacement.
 - **Updates never start a turn or post into chat.** Running sessions receive only changed shared facts (and any carry-over update), attached invisibly to their next real user message. The unattended background coordinator reads shared facts the same way on its next event turn and never sees private notes.
 
-**Conflicts, expiry, and staying small.** Adding a fact never conflicts. Editing or removing an entry checks its version; desktop, any paired phone, or you in `Boss.app` may update or remove another session's outdated fact, and contradictory prohibitions fail safe until confirmed. Reminders require an end date and expire automatically; undated entries older than 14 days carry a review badge on session start. Caps are set at **64 active entries and 8 KB of fact text** (768 B/entry, soft warning at 48 entries / 6 KB) plus **4 KB of working notes per session** — more than double today's trimmed ~30-bullet, ~4 KB baseline so migration completes with room to grow while preventing creep back to 16 KB.
+**Conflicts, expiry, and staying small.** Adding a fact never conflicts. Editing or removing an entry checks its version; desktop or any paired phone may update or remove another session's outdated fact, and contradictory prohibitions fail safe until confirmed. Reminders require an end date and expire automatically; undated entries older than 14 days carry a review badge on session start. Caps are set at **64 active entries and 8 KB of fact text** (768 B/entry, soft warning at 48 entries / 6 KB) plus **4 KB of working notes per session** — more than double today's trimmed ~30-bullet, ~4 KB baseline so migration completes with room to grow while preventing creep back to 16 KB.
 
 **Phone working notes and unfinished work.** Filed tasks, workers, PRs, and chat history live in the engine and keep running across any phone stop. When a phone is **stopped for inactivity**, the engine waits up to 60 minutes for any running background subagent to finish, asks the session to save its private notes, and on wake hands the new session **both** current shared facts and those notes. On **reset or replacement**, only that phone saves its notes (with sanitized interrupted-turn/subagent context on forced resets or crashes). **Revoking** a device on the engine stops its session immediately with zero model calls, keeps shared facts it authored, and hands any non-empty notes **once** to desktop; **unpairing on the phone alone** only forgets phone credentials, so the session sleeps on inactivity and its notes stay under that device until revoked (handing them to desktop) or expire after 30 days of inactivity.
 
-**Seeing and editing facts.** A **`Shared Facts (N)`** button in the **`Boss.app` Coordinator Chat header** on Mac opens a popover to view, add, edit, set expiry on, or delete shared facts (and view any unmigrated pre-upgrade text read-only), alongside `boss handoff show` in a terminal. On iPhone, you inspect or change facts in chat (no second GUI form in v1).
+**Seeing and editing facts.** **No human UI.** The handoff is an internal feature to give coordinators a better memory; no human views or edits shared facts in `Boss.app` or `BossIOS`, and app sessions carry no write authority over them. Shared facts are created, updated, and removed solely by interactive coordinator sessions (`main` and `device:<id>`).
 
-**Upgrade, off switch, and what we give up.** Today's handoff (and any sleeping phone's note) stays intact alongside new entries until split up and retired. Turning the runtime switch off restores both the single-document handoff and previous phone sleep/reset/revoke rules; editing while off and turning it back on supersedes old rows cleanly so lifted prohibitions never return and facts never duplicate. We skip fuzzy duplicate hints on writes, GUI display of private working notes, and an iOS editor form.
+**Upgrade, off switch, and what we give up.** Today's handoff (and any sleeping phone's note) stays intact alongside new entries until split up and retired. Turning the runtime switch off restores both the single-document handoff and previous phone sleep/reset/revoke rules; editing while off and turning it back on supersedes old rows cleanly so lifted prohibitions never return and facts never duplicate. We skip fuzzy duplicate hints on writes and any human-facing UI (on both `Boss.app` and `BossIOS`) for shared facts or private working notes.
 
-**The 3 PRs (~2,960 lines total including tests; PRs 2 and 3 run in parallel after PR 1):**
+**The 2 PRs (~2,400 lines total including tests; PR 2 follows PR 1):**
 
 1. **PR 1 (~1,310 lines) — Shared-fact entries, next-turn passive delivery, safe reset/off-switch round-trip, and CLI.**
 2. **PR 2 (~1,090 lines, after PR 1) — Private per-session working notes and reversible phone sleep, reset, and revoke handling.**
-3. **PR 3 (~560 lines, after PR 1, parallel with PR 2) — `Shared Facts (N)` viewer and editor in `Boss.app`.**
 
 ## Goals
 
@@ -47,15 +46,13 @@ When a Boss user runs the desktop coordinator alongside paired phone sessions, e
 - Deliver shared-fact additions, updates, removals, expirations, and carry-over changes to running interactive and background coordinators strictly alongside their next real input, with zero standalone sync turns, zero chat-timeline notice bubbles, and zero session polling.
 - Preserve a phone coordinator's working notes and surface interrupted local work cleanly across inactivity reaping, explicit or crash replacement, engine revocation, and abandoned local unpairs, with runtime reversibility behind the kill switch.
 - Bound handoff size with >2× headroom above today's trimmed ~30-bullet / ~4 KB baseline through mandatory reminder expiry, read-time TTL filtering, 14-day age markers on undated entries, calibrated caps, and start-brief query guidance.
-- Give the user direct visibility and one-click add/edit/expiry/remove control over shared facts in `Boss.app` without duplicating editor UI and gRPC CRUD surfaces on iOS in v1.
 - Guarantee zero-byte-loss, duplicate-free transitions across initial upgrade (`v1 -> v2`), PR 1 resets before and after carry-over retirement, runtime shutoff (`v2 -> off`), and re-enablement after off-mode edits (`off -> v1 write -> on`).
 
 ## Non-goals
 
 - **Background LLM reconciliation or summarization turns.** The engine never runs a model turn to merge contradictory facts, summarize working notes, or parse v1 markdown automatically.
 - **Duplicating engine-tracked state or durable personal memory.** Work items, PRs, worker runs, attention cards, `coordinator_threads`, `product_decisions` (`boss decision`), `BOSS_COORDINATOR.md`, and durable personal working-style notes (`MEMORY.md`) remain in their authoritative stores.
-- **A native graphical CRUD editor in `BossIOS` in v1.** `Boss.app` provides the visual editor over `engine.sock`; iPhone users steer facts conversationally through their paired coordinator until `Boss.app` migrates Coordinator Chat onto `BossClientKit` in Phase 2 of [Engine as a Service](engine-as-a-service-networked-engine-api-with-a-remote-coordinator-chat.md).
-- **Surfacing private per-session working notes in the GUI.** Working notes are ephemeral scratch context for one session's own successor (inspectable via `boss handoff show` on the laptop terminal), not user-curated state in `Boss.app`.
+- **Any human-facing UI for viewing or editing shared facts or private working notes.** The handoff is an internal coordinator-memory feature: neither `Boss.app` nor `BossIOS` displays or edits shared facts or working notes, and app sessions receive no write authority over handoff state.
 
 ## Current behaviour and why one document fails across live sessions
 
@@ -66,7 +63,7 @@ Baseline PR [#5611](https://github.com/spinyfin/mono/pull/5611) trims prompt ins
 1. **Whole-document CAS conflicts and full-blob rewrites on every 1-line edit.** `SetCoordinatorHandoff` checks `expected_write_id` against the entire `coordinator.handoff` string (`coordinator_handoff_store.rs:186-219`). Whenever `main` and `device:<id>` write independent updates before the sibling's next user turn advances its cursor, the second writer fails with `CoordinatorHandoffConflict { current_write_id, current_body }` (`tools/boss/cli/src/handoff.rs:144-152`) and must hand-merge ~30 bullets. Even without a race, adding one line requires the model to re-emit all ~4 KiB verbatim (escaping every `'` as `'"'"'` on Codex inline writes), risking silent line drops (`coordinator_handoff_shrink_warning` at `app/coordinator_handoff.rs:747` warns only past an 80% drop).
 2. **Split-brain blindness when an idle-reaped phone wakes up.** When `device:phone` idle-reaps, its body lands in `metadata["coordinator.instance.device:phone.handoff"]`. If `main` updates `metadata["coordinator.handoff"]` while the phone sleeps, `WorkDb::coordinator_successor_handoff("device:phone", Some(replaced_token))` (`coordinator_handoff_store.rs:58-70`) returns **only** the phone's pre-sleep `coordinator.instance.device:phone.handoff` and hides `metadata["coordinator.handoff"]` — pinned by `session_start_brief_prefers_an_instance_idle_reap_handoff` (`tools/boss/engine/core/src/coordinator_tmux/session_start.rs:703-743`). The woken phone starts blind to prohibitions recorded on desktop while it slept.
 3. **Secondary lifecycle gaps (subagents, phone resets, and revocation).** `ChatService::activity_snapshot().is_quiescent()` ignores background subagents still running from an earlier turn, letting `SecondaryIdleReaper` (`tools/boss/engine/coordinator-instances/src/secondary_idle.rs:265-456`) kill a screen-locked phone's tmux pane mid-subagent; `recreate_coordinator_instance` skips handoff collection for `device:<id>` (`tools/boss/engine/app/src/app/coordinator_chat.rs:565,634-642`); and `stop_coordinator_instance_locked_inner` deletes `device:<id>` metadata immediately on revocation (`app/coordinator_chat.rs:547-552`).
-4. **No per-entry expiry or safe human editing.** Dated reminders and temporary outage notes never expire automatically, and editing one free-text blob from a GUI races whole-blob coordinator writes.
+4. **No per-entry expiry or age tracking.** Dated reminders and temporary outage notes never expire automatically, and undated entries carry no age marker so stale operational facts linger until a session notices and rewrites the whole blob.
 
 ## Alternatives considered
 
@@ -85,7 +82,6 @@ Move per-instance working notes into `coordinator_working_notes[instance_id]` (f
   1. **Independent shared facts still collide on whole-blob CAS:** Whenever desktop and a phone each record an unrelated user statement before the other session's next user prompt, the second write still fails CAS and forces an LLM merge of the whole shared document.
   2. **Every 1-line addition or removal still rewrites ~30 bullets (~4 KiB):** Both Claude and Codex must reproduce every untouched prohibition and reminder verbatim on every write (with full single-quote shell escaping on Codex), so one omitted bullet silently erases an active prohibition.
   3. **No automatic expiry on reminders or temporary facts:** Removing an expired reminder still requires an LLM to notice and rewrite the whole blob.
-  4. **Whole-document race with human UI edits:** Editing one fact in `Boss.app` while a coordinator turn is in flight conflicts with any concurrent fact write across the entire document rather than isolating version checks per entry.
 
 ### Alternative 3: Store shared facts in the shared Claude/Codex memory directory (`~/.claude/projects/<encoded-main>/memory/`)
 
@@ -109,7 +105,6 @@ flowchart LR
     subgraph Writers["Authorized writers"]
         Main["main coordinator\n(ancestry + --authorization)"]
         Phone["device:<id> coordinator\n(ancestry + --authorization)"]
-        App["Boss.app Shared Facts UI\n(registered_app_session)"]
     end
 
     subgraph Storage["WorkDb"]
@@ -126,7 +121,6 @@ flowchart LR
 
     Main -->|"fact add/update/remove"| Facts
     Phone -->|"fact add/update/remove"| Facts
-    App -->|"operator add/update/remove"| Facts
     Main -->|"notes write [--none]"| Notes
     Phone -->|"notes write [--none]"| Notes
     Facts <--> Carry
@@ -152,9 +146,9 @@ CREATE TABLE coordinator_shared_facts (
     updated_seq             INTEGER NOT NULL,          -- allocated from persistent metadata["coordinator.shared_facts.next_seq"]
     created_at              INTEGER NOT NULL,          -- Unix epoch seconds
     updated_at              INTEGER NOT NULL,
-    created_by_instance     TEXT NOT NULL,             -- "main" | "device:<id>" | "operator"
+    created_by_instance     TEXT NOT NULL,             -- "main" | "device:<id>"
     updated_by_instance     TEXT NOT NULL,
-    updated_by_spawn_token  TEXT NOT NULL DEFAULT '',  -- empty for "operator" or "v1_supersede"
+    updated_by_spawn_token  TEXT NOT NULL DEFAULT '',  -- empty for "v1_supersede"
     expires_at              INTEGER,                   -- Unix epoch seconds; NOT NULL when kind = 'reminder'
     removed_at              INTEGER,                   -- soft tombstone timestamp
     removed_by_instance     TEXT,
@@ -191,11 +185,11 @@ CREATE TABLE coordinator_working_notes (
 
 ### 2. Conflicts, contradictions, and cross-session removal
 
-1. **Disjoint additions never conflict.** `boss handoff fact add` inserts a new `fact_<8-alnum>` row (`revision = 1`, fresh `updated_seq`). Concurrent additions from `main`, phones, and `Boss.app` always succeed without retries.
+1. **Disjoint additions never conflict.** `boss handoff fact add` inserts a new `fact_<8-alnum>` row (`revision = 1`, fresh `updated_seq`). Concurrent additions from `main` and phones always succeed without retries.
 2. **Per-entry `revision` CAS on updates and removals.** `fact update <id>` and `fact remove <id>` check `--expected-revision <n>` (defaulting, when omitted by a coordinator CLI call, to `<id>`'s `revision` as of the caller's `last_seen_seq`, or refusing if `<id>` was created after `last_seen_seq` and not yet read). On mismatch, the engine audits `coordinator_handoff_conflict` and returns only `<id>`'s current `revision`, `kind`, `body`, `expires_at`, `updated_by_instance`, and `updated_at` (≤768 B).
 3. **Causal delta cursor without self-echo or skipped sibling writes.** Inside a write transaction producing `new_seq`, the writer's own `coordinator_fact_cursors.last_seen_seq` advances to `new_seq` **only** when `last_seen_seq == new_seq - 1`. On next-turn delta reads for `(consumer_id, spawn_token)`, the engine queries `WHERE updated_seq > :last_seen_seq AND NOT (updated_by_instance = :consumer_id AND updated_by_spawn_token = :spawn_token) ORDER BY updated_seq ASC` and advances `last_seen_seq` on confirmed wire dispatch. Concurrent writers therefore receive each other's intervening facts without seeing echoes of their own writes.
 4. **Contradictory entries (no fuzzy word-overlap heuristic).** Because every interactive session already holds the active shared-facts set in context (from its start brief plus next-turn deltas), write-time lexical overlap heuristics are omitted. Every rendered fact carries `[id · rev · kind · writer · updated_at]`. Prompt rules require: when user-stated facts supersede an active entry, update or remove that entry by `id` in the same turn; if two active entries ever contradict, **`prohibition` fails closed** (obey the prohibition until confirmed with the user), while on `world_fact` or `decision` the newer `updated_at` entry governs.
-5. **Symmetric removal authority across owner sessions.** Every interactive coordinator (`main` and `device:<id>`) and the local `Boss.app` UI (`operator`) act for the single human owner and may update or soft-remove any shared fact regardless of creator. Removals set `removed_at`, `removed_by_instance`, and optional `removal_reason`, bump `updated_seq` so siblings receive `- REMOVED <id>`, and log `coordinator_fact_removed` with the prior body in `engine-audit.log`. Workers, progression agents, coordinator subagents, and `boss-bg-coordinator` cannot add, edit, or remove facts.
+5. **Symmetric removal authority across owner sessions.** Every interactive coordinator (`main` and `device:<id>`) acts for the single human owner and may update or soft-remove any shared fact regardless of creator. Removals set `removed_at`, `removed_by_instance`, and optional `removal_reason`, bump `updated_seq` so siblings receive `- REMOVED <id>`, and log `coordinator_fact_removed` with the prior body in `engine-audit.log`. App sessions, workers, progression agents, coordinator subagents, and `boss-bg-coordinator` cannot add, edit, or remove facts.
 
 ### 3. Working notes and phone session lifecycle (inactivity, replacement, revocation, and local unpairing)
 
@@ -220,17 +214,17 @@ CREATE TABLE coordinator_working_notes (
      - **Per-entry body cap (`MAX_SHARED_FACT_BODY_BYTES`):** **`768` bytes** (~70% margin above ~450 B multi-sentence bullets).
      - **Aggregate active shared-facts cap (`MAX_ACTIVE_SHARED_FACTS` / `MAX_SHARED_FACTS_BODY_BYTES`):** **`64` active entries** and **`8,192` bytes (8 KiB) of entry bodies** (soft compaction warning at 75%: **`48` entries or `6,144` body bytes**). At 30 bullets / ~4,096 B, migration finishes at **47% of entry count and 50% of byte cap**, leaving 34 entries and 4 KiB of growth headroom before the hard cap (and 18 entries / 2 KiB before even the soft warning).
      - **Per-instance working-notes cap (`MAX_WORKING_NOTES_BYTES`):** **`4,096` bytes (4 KiB)** per `instance_id` for v2 `boss handoff notes write`.
-   - **When caps fire:** At ≥75%, `fact add` succeeds and appends the 5 oldest undated entries so the coordinator can prune stale items. At 100%, `fact add` **never auto-evicts** existing facts; it returns a structured refusal listing active entries oldest-first so the coordinator removes or updates an obsolete entry (`fact remove` and shrinking/size-neutral `fact update` always succeed at 100%). `Boss.app` displays inline form banners, never modal dialogs (`tools/boss/app-macos/AGENTS.md`).
+   - **When caps fire:** At ≥75%, `fact add` succeeds and appends the 5 oldest undated entries so the coordinator can prune stale items. At 100%, `fact add` **never auto-evicts** existing facts; it returns a structured refusal listing active entries oldest-first so the coordinator removes or updates an obsolete entry (`fact remove` and shrinking/size-neutral `fact update` always succeed at 100%).
 2. **Automatic read-time expiry (`expires_at`, mandatory on `reminder`):**
    - `fact add` and `fact update` accept `--expires-in <30m|4h|2d|14d>` or `--expires-at <RFC3339|YYYY-MM-DD>` (plus `--no-expiry` on non-reminder updates). `kind = reminder` requires `expires_at`.
    - Active reads filter `removed_at IS NULL AND (expires_at IS NULL OR expires_at > :now)` with zero timers or model turns. Running sessions receive `- EXPIRED <id>` on their next turn for entries where `expires_at > :last_delivered_at AND expires_at <= :now`. Tombstones and expired rows older than 7 days (`604_800` s) are purged opportunistically on writes (safe because `next_seq` is persisted separately).
 3. **14-day age marker on undated entries:**
-   - Undated active entries (`expires_at IS NULL`) with `updated_at <= now - 14 days` render `[14d+ old — remove or update if obsolete]` in start briefs and `Boss.app` (no separate `fact touch` verb needed).
+   - Undated active entries (`expires_at IS NULL`) with `updated_at <= now - 14 days` render `[14d+ old — remove or update if obsolete]` in start briefs (no separate `fact touch` verb needed).
 
-### 5. User visibility and editing (`Boss.app` in v1)
+### 5. User visibility and editing (none — internal coordinator memory)
 
-- **Why `Boss.app` only in v1:** `Boss.app` already speaks `FrontendRequest` over `engine.sock` as the authenticated `registered_app_session`. Adding a **`Shared Facts (N)`** pill and popover/sheet in `CoordinatorChatPanel.swift` takes ~9 files (~560 lines including tests and `component_capture` scenes) with zero `.proto` or `client-grpc` churn. Building a second visual CRUD editor in `BossIOS` would require new `boss.client.v1` gRPC methods, `BossClientKit` reducers, and duplicate SwiftUI forms before `Boss.app` migrates Coordinator Chat onto `BossClientKit` in Phase 2; on iPhone, users already view or edit shared facts conversationally in chat, and on a laptop terminal `boss handoff show` remains available to any non-agent user shell.
-- **What `Boss.app` exposes:** Grouped list of active shared facts (`Prohibitions`, `World facts`, `Decisions`, `Pending questions`, `Reminders`) with author, timestamp, expiry badge, and 14-day review badge; **Add**, inline **Edit** (text, kind, expiry), and **Remove** actions stamped `updated_by_instance = "operator"` with per-entry `revision` CAS; plus a collapsed **read-only** disclosure showing any active unretired `v1_carryover` block supplied by PR 1 (omitting private per-session working notes, so PR 3 depends strictly on PR 1 and runs in parallel with PR 2).
+- **No human UI on `Boss.app` or `BossIOS`.** The handoff is strictly an internal feature for coordinator memory; no human views or edits shared facts directly. Adding a Shared Facts popover in `Boss.app`, a graphical editor in `BossIOS`, or `registered_app_session` (`operator`) write authorization is excluded (Decision S1).
+- **No app-session write surface.** Only authenticated interactive coordinator sessions (`main` and `device:<id>`) create, update, or remove shared facts via `boss handoff fact ...`. Existing `boss handoff show` remains a CLI read-back tool for coordinator recovery and engine internals, not a human-facing UI.
 
 ### 6. Passive delivery, background coordinator access, write credentials, and resets
 
@@ -261,7 +255,7 @@ The default-on `coordinator_structured_handoff` flag (`bossctl flags`) governs a
 
 1. **Separate `v1_carryover` key and immediate archive so v2 writes never overwrite unretired v1 text:**
    - On first v2 bootstrap from an existing `metadata["coordinator.handoff"]`, `WorkDb` copies that JSON untouched into **both** `metadata["coordinator.handoff.v1_carryover"]` (`v1_carryover_state = "active"`) **and** `metadata["coordinator.handoff.v1_archive"]` immediately (not waiting for `retire-legacy`).
-   - Adding v2 facts updates `metadata["coordinator.handoff"]` (the rollback mirror) while leaving `v1_carryover` untouched. Start briefs, `boss handoff show`, and `Boss.app` render `v1_carryover` verbatim alongside v2 facts until `boss handoff retire-legacy` archives the retired copy to `v1_archive` and sets `v1_carryover_state = "retired"` (requiring at least one active v2 fact unless `--confirm-empty` is passed).
+   - Adding v2 facts updates `metadata["coordinator.handoff"]` (the rollback mirror) while leaving `v1_carryover` untouched. Start briefs and `boss handoff show` render `v1_carryover` verbatim alongside v2 facts until `boss handoff retire-legacy` archives the retired copy to `v1_archive` and sets `v1_carryover_state = "retired"` (requiring at least one active v2 fact unless `--confirm-empty` is passed).
    - **Full rollback mirror without 16 KiB read truncation:** Every v2 write composes `metadata["coordinator.handoff"]` from (i) active `coordinator_shared_facts`, (ii) `main`'s private notes (`coordinator.working_notes.main` in PR 1; `coordinator_working_notes["main"]` in PR 2), **and** (iii) when `v1_carryover_state == "active"`, the entire `v1_carryover.body` verbatim, stamping `metadata["coordinator.handoff.last_v2_mirror_write_id"]`. `WorkDb::coordinator_handoff_state()` reads the full stored JSON with no 16 KiB read cap (`16 KiB` in `validate_handoff_body` gates new v1 writes only), so even a full 16 KiB unretired v1 document plus new v2 facts rolls back with **zero bytes lost**.
 2. **`off -> write -> on` reconciliation (no resurrected prohibitions, no duplicate facts):**
    - While `coordinator_structured_handoff` is `off`, sessions edit `metadata["coordinator.handoff"]` directly (which started from the last v2 rollback mirror containing all previously active facts).
@@ -293,20 +287,15 @@ The default-on `coordinator_structured_handoff` flag (`bossctl flags`) governs a
     1. `work-db` migration (`coordinator_working_notes` with `orphaned_for_main_at`), `working_notes.rs` (including 30-day unrevoked inactive `device:*` cleanup), and bidirectional metadata import/mirror: ~195 impl + ~155 test = ~350 lines (7 files).
     2. `protocol`, `app/coordinator_handoff.rs`, `cli/src/handoff.rs` (`notes write [--none]`), `core/{coordinator_handoff,session_start,reset_handoff}`, and prompt/golden/doc updates: ~220 impl + ~140 test/goldens = ~360 lines (15 files).
     3. Flag-gated `secondary_idle.rs` (60-min running-subagent quiescence guard), `app/{coordinator_chat.rs,server/client_grpc.rs}` (30 s phone `RecreateInstance` wait + `SwitchRecoveryBrief`), and `session_service.rs` (revocation `orphaned_for_main_at` handover + flag-off suppression): ~210 impl + ~170 test = ~380 lines (5 files).
-  - **PR 3 (~10 files / ~560 lines = ~335 impl + ~225 tests/capture; depends on PR 1, parallel with PR 2):**
-    1. `app/coordinator_handoff.rs` (`registered_app_session` operator auth on shared-fact mutations): ~35 impl + ~45 test = ~80 lines (1 file).
-    2. `app-macos` (`BUILD.bazel`, `EngineClient+Parsers.swift`, `ChatViewModel+CoordinatorHandoff.swift`, `CoordinatorChatPanel.swift`, `CoordinatorSharedFactsModel.swift`, `CoordinatorSharedFactsSheet.swift` showing shared facts + read-only `v1_carryover`): ~300 impl (6 files).
-    3. `CoordinatorSharedFactsComponentScene.swift` + `CoordinatorSharedFactsModelTests.swift`: ~180 test/capture (2 files).
 
 ## Risks / open questions
 
-- **Durable product rules placed in `coordinator_shared_facts` instead of `BOSS_COORDINATOR.md` or `boss decision`:** Mitigated by the 14-day review badge on undated entries, prompt guidance directing product rules to `BOSS_COORDINATOR.md` / `boss decision`, and direct visibility in the `Boss.app` `Shared Facts (N)` popover.
+- **Durable product rules placed in `coordinator_shared_facts` instead of `BOSS_COORDINATOR.md` or `boss decision`:** Mitigated by the 14-day review badge on undated entries and prompt guidance directing product rules to `BOSS_COORDINATOR.md` / `boss decision`.
 - **Transient >16 KiB rollback payload while a nearly full 16 KiB `v1_carryover` remains unretired:** `WorkDb::coordinator_handoff_state()` and `compose_start_brief` have no 16 KiB read truncation, so rolling back before `retire-legacy` preserves 100% of both the 16 KiB `v1_carryover`, new v2 entries, and `main` notes; once `v1_carryover` is retired, the maximum mirror (`8 KiB` facts + ~1.5 KiB mirror prefixes + `4 KiB` `main` notes ≈ `13.8 KiB`) fits inside v1's 16 KiB write cap as well.
-- **Wanting graphical fact editing from `BossIOS` later:** Deferred deliberately out of v1 so `CoordinatorService` gRPC CRUD lands once when `Boss.app` migrates Coordinator Chat onto `BossClientKit`, avoiding duplicate wire and UI implementations today.
 
 ## Proposed implementation task breakdown
 
-Breakdown size: 3 entries (3 in-scope, 0 deferred) — The design totals ~2,960 changed lines (~1,745 implementation + ~1,215 tests/goldens) across ~53 unique file touches — exceeding mono's 45-file hard gate (40-file planning target) and the 1,500-line ceiling in 1 or 2 PRs — and decomposes into 3 vertical capability PRs with Entry 2 and Entry 3 running in parallel after Entry 1: (1) discrete coordinator_shared_facts with persistent monotonic next_seq, 64-entry/8 KiB calibrated caps (>2x above today's ~30-bullet/~4 KB baseline), per-instance PR 1 reset isolation, lossless v1_carryover + v1_supersede off/write/on round-trip mirror, 4 CLI write subcommands, and same-PR passive next-turn fact & carry-over deltas to ChatService and BgCoordinatorDispatcher (~36 files / ~1,310 lines: ~785 impl + ~525 test/goldens); (2) per-instance coordinator_working_notes, bidirectional phone notes migration/mirror, 30-day inactive unrevoked device note cleanup, and flag-gated subagent-safe idle reaping, 30 s phone RecreateInstance handoff, and one-time revoked-phone note handover to main (~27 files / ~1,090 lines: ~625 impl + ~465 test/goldens); and (3) the Boss.app Coordinator Chat Shared Facts inspector and editor (~10 files / ~560 lines: ~335 impl + ~225 test/capture). Success is measured against the 2026-12-26 failure: with main and a paired phone live concurrently, both add shared facts and write working notes in the same window with zero CAS conflicts, zero unsolicited model turns or chat notices, each receives only changed facts invisibly on its next real user turn, an idle-reaped phone wakes with both main's new facts and its own notes, revoking a phone on the engine hands non-empty notes once to main with zero model calls, migrating a full 16 KiB or ~4 KB/30-bullet v1 document and toggling the kill switch off->write->on loses zero bytes and resurrects zero lifted prohibitions, and Boss.app edits appear on the next turn.
+Breakdown size: 2 entries (2 in-scope, 0 deferred) — The design totals ~2,400 changed lines (~1,410 implementation + ~990 tests/goldens) across ~40 unique listed files — exceeding the 1,500-line ceiling in a single PR — and decomposes into 2 sequential vertical capability PRs (no human UI PR is included because the handoff is strictly an internal coordinator-memory feature, Decision S1): (1) discrete coordinator_shared_facts with persistent monotonic next_seq, 64-entry/8 KiB calibrated caps (>2x above today's ~30-bullet/~4 KB baseline), per-instance PR 1 reset isolation, lossless v1_carryover + v1_supersede off/write/on round-trip mirror, 4 CLI write subcommands, and same-PR passive next-turn fact & carry-over deltas to ChatService and BgCoordinatorDispatcher (~36 files / ~1,310 lines: ~785 impl + ~525 test/goldens); and (2) per-instance coordinator_working_notes, bidirectional phone notes migration/mirror, 30-day inactive unrevoked device note cleanup, and flag-gated subagent-safe idle reaping, 30 s phone RecreateInstance handoff, and one-time revoked-phone note handover to main (~27 files / ~1,090 lines: ~625 impl + ~465 test/goldens). Success is measured against the 2026-12-26 failure: with main and a paired phone live concurrently, both add shared facts and write working notes in the same window with zero CAS conflicts, zero unsolicited model turns or chat notices, each receives only changed facts invisibly on its next real user turn, an idle-reaped phone wakes with both main's new facts and its own notes, revoking a phone on the engine hands non-empty notes once to main with zero model calls, and migrating a full 16 KiB or ~4 KB/30-bullet v1 document and toggling the kill switch off->write->on loses zero bytes and resurrects zero lifted prohibitions.
 
 ### Replace shared handoff rewrites with discrete shared facts, passive next-turn deltas, and lossless v1 round-trip
 
@@ -405,48 +394,10 @@ Likely changed files:
 
 Estimated size: ~27 files / ~1090 changed lines
 
-Reasoning: Delivers the private-notes and phone-continuity half of "Separate shared facts from each session's own notes" in parallel with Entry 3, with every lifecycle behavior reversible at runtime via coordinator_structured_handoff. Estimated ~1,090 lines (~625 impl + ~465 tests/goldens): WorkDb working_notes migration + 30-day inactive cleanup + bidirectional metadata mirror (~195 impl + ~155 test), CLI/RPC `notes write` + split start brief + reset_handoff + prompt/goldens (~220 impl + ~140 test/goldens), and flag-gated secondary subagent quiescence + 30 s phone RecreateInstance + revocation handover (~210 impl + ~170 test).
+Reasoning: Delivers the private-notes and phone-continuity half of "Separate shared facts from each session's own notes" after Entry 1, with every lifecycle behavior reversible at runtime via coordinator_structured_handoff. Estimated ~1,090 lines (~625 impl + ~465 tests/goldens): WorkDb working_notes migration + 30-day inactive cleanup + bidirectional metadata mirror (~195 impl + ~155 test), CLI/RPC `notes write` + split start brief + reset_handoff + prompt/goldens (~220 impl + ~140 test/goldens), and flag-gated secondary subagent quiescence + 30 s phone RecreateInstance + revocation handover (~210 impl + ~170 test).
 
 Scope: in-scope
 
 Effort: medium
 
 Dependencies: Replace shared handoff rewrites with discrete shared facts, passive next-turn deltas, and lossless v1 round-trip
-
-### Add Shared Facts inspector and editor in Boss.app Coordinator Chat
-
-Let the user inspect, add, edit, set expiry on, and remove shared coordinator facts directly from a `Shared Facts (N)` popover/sheet in `Boss.app`'s Coordinator Chat header (plus a read-only disclosure of unretired `v1_carryover` when present, omitting private working notes), advancing "Separate shared facts from each session's own notes, and stop sessions rewriting one shared document". Stamp GUI edits with `updated_by_instance = "operator"` and per-entry `revision` CAS so an in-flight coordinator turn cannot clobber a human edit and live desktop/phone sessions receive the user's change passively on their next turn. Runs in parallel with Entry 2 against Entry 1's shared-facts and `v1_carryover` RPC contract; keeps v1 small by placing the GUI editor in `Boss.app` only.
-
-Task kind: project_task
-
-Major deliverables:
-
-1. Authorize the registered local Boss.app session (`updated_by_instance = "operator"`) on GetCoordinatorHandoff and structured SetCoordinatorHandoff shared-fact mutations over engine.sock with per-entry revision CAS.
-2. Add a `Shared Facts (N)` header control and popover/sheet in Boss.app's Coordinator Chat panel supporting grouped viewing, adding, inline editing, expiry setting, and removal of shared facts, read-only disclosure of unretired v1 carry-over when active, and inline validation banners (no modal dialogs).
-3. Add unit tests for operator CAS/limit states and attach light/dark headless screenshots across empty, populated (with expiring and >14-day review-badged entries), inline-edit, and unretired-carryover states via `//tools/boss/app-macos:component_capture`.
-
-Likely changed files:
-
-- `tools/boss/engine/app/src/app/coordinator_handoff.rs`
-- `tools/boss/app-macos/BUILD.bazel`
-- `tools/boss/app-macos/Sources/EngineClient+Parsers.swift`
-- `tools/boss/app-macos/Sources/ChatViewModel+CoordinatorHandoff.swift`
-- `tools/boss/app-macos/Sources/CoordinatorChat/CoordinatorChatPanel.swift`
-- `tools/boss/app-macos/Sources/CoordinatorChat/CoordinatorSharedFactsModel.swift`
-- `tools/boss/app-macos/Sources/CoordinatorChat/CoordinatorSharedFactsSheet.swift`
-- `tools/boss/app-macos/Sources/ComponentCapture/CoordinatorSharedFactsComponentScene.swift`
-- `tools/boss/app-macos/Tests/BossTests/CoordinatorSharedFactsModelTests.swift`
-
-Estimated size: ~10 files / ~560 changed lines
-
-Reasoning: Gives the user direct inspection and editing of shared facts (plus read-only unretired v1 carry-over supplied by Entry 1, with zero dependency on Entry 2's working notes) in Boss.app in parallel with Entry 2, advancing "Separate shared facts from each session's own notes, and stop sessions rewriting one shared document". Estimated ~560 lines (~335 impl + ~225 tests/capture): registered_app_session operator auth in app/coordinator_handoff.rs (~35 impl + ~45 test), EngineClient + CoordinatorSharedFactsModel + CoordinatorSharedFactsSheet + header button (~300 impl), and component_capture scene + model unit tests (~180 test/capture).
-
-Scope: in-scope
-
-Effort: small
-
-Dependencies: Replace shared handoff rewrites with discrete shared facts, passive next-turn deltas, and lossless v1 round-trip
-
-Non-blocking merge-order hints:
-
-- Separate per-session working notes and harden phone inactivity, reset, and unpair lifecycle / Add Shared Facts inspector and editor in Boss.app Coordinator Chat: Both entries touch tools/boss/engine/app/src/app/coordinator_handoff.rs (working-notes dispatch vs registered_app_session operator authorization on shared-fact mutations); whichever merges second preserves both branches.
