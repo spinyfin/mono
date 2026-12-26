@@ -381,7 +381,13 @@ fn jj_gate(invocation: &CommandInvocation, wait: Duration) -> Result<Option<JjGa
     let is_jj = Path::new(&invocation.program)
         .file_name()
         .is_some_and(|name| name == "jj");
-    if !is_jj || invocation.env.iter().any(|(k, _)| k == JJ_GATE_HELD_ENV) {
+    if !is_jj {
+        return Ok(None);
+    }
+    for directory in crate::app::store_gc_quiet::target_dirs(&invocation.args, &invocation.cwd) {
+        crate::app::store_gc_index::recover_before_jj(&directory)?;
+    }
+    if invocation.env.iter().any(|(k, _)| k == JJ_GATE_HELD_ENV) {
         return Ok(None);
     }
     let data_dir = match invocation.env.iter().rev().find(|(key, _)| key == "CUBE_DATA_DIR") {

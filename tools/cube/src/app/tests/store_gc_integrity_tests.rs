@@ -159,6 +159,7 @@ fn store_gc_warmup_can_outlast_the_exclusive_rewrite_deadline() {
         ps_command(&source, ""),
         gc_index_command(&source, &["util", "gc", "--expire", "now"]),
         fresh_index_command(&source),
+        ps_command(&source, ""),
     ]);
     let report = crate::app::store_gc::gc_repo_store_with_deadline(
         &fake,
@@ -292,7 +293,11 @@ fn collection_checks_linear_progress_and_refuses_a_merge_with_abandoned_history(
             root_op.result = Ok("Operation { parents: [], metadata: {} }".into());
             expected.extend([merged, root_op]);
         } else {
-            expected.extend([parents(&collected, &forward), verify(&collected)]);
+            expected.extend([
+                parents(&collected, &forward),
+                verify(&collected),
+                ps_command(&source, ""),
+            ]);
         }
         let fake = FakeRunner::new(expected);
         struct Forward<'a> {

@@ -4324,6 +4324,7 @@ dependencies = [
  "boss-pr-template",
  "clap",
  "console",
+ "cube-index-gc",
  "fs4",
  "git-utils",
  "md-5",
@@ -4341,6 +4342,15 @@ dependencies = [
  "uuid",
  "which",
  "workspace-procs",
+]
+
+[[package]]
+name = "cube-index-gc"
+version = "0.1.0"
+dependencies = [
+ "bon",
+ "serde",
+ "tempfile",
 ]
 
 [[package]]

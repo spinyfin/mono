@@ -1,0 +1,28 @@
+load("@mono_crates_rs//cube-index-gc:data.bzl", "all_crate_deps")
+load("@rules_rust//rust:defs.bzl", "rust_library", "rust_test")
+
+exports_files(["Cargo.toml"])
+
+rust_library(
+    name = "index-gc",
+    srcs = glob(["src/**/*.rs"]),
+    crate_name = "cube_index_gc",
+    crate_root = "src/lib.rs",
+    edition = "2024",
+    visibility = ["//tools/cube:__pkg__"],
+    deps = all_crate_deps(
+        cargo_only = True,
+        normal = True,
+    ),
+)
+
+rust_test(
+    name = "index_gc_test",
+    size = "large",
+    crate = ":index-gc",
+    deps = all_crate_deps(
+        cargo_only = True,
+        normal = True,
+        normal_dev = True,
+    ),
+)

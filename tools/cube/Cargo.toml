@@ -5,6 +5,7 @@ edition.workspace = true
 workspace = "../.."
 
 [dependencies]
+cube-index-gc = { path = "index-gc" }
 boss-pr-template = { path = "../boss/engine/pr-template" }
 process-runner = { path = "../../lib/rust/process_runner" }
 process-single-flight = { path = "../../lib/rust/process_single_flight" }

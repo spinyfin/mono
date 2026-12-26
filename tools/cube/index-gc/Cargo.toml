@@ -1,0 +1,11 @@
+[package]
+name = "cube-index-gc"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+bon = { workspace = true }
+serde = { workspace = true, features = ["derive"] }
+
+[dev-dependencies]
+tempfile = { workspace = true }

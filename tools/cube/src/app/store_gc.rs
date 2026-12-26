@@ -736,6 +736,8 @@ pub(super) struct StoreGcReport {
     pub exclusive_ms: u128,
     /// Wall time in jj's collector, which does not exclude readers.
     pub collection_ms: u128,
+    #[builder(default)]
+    pub index: cube_index_gc::Report,
 }
 
 impl StoreGcReport {
@@ -758,7 +760,7 @@ impl StoreGcReport {
             Collection::Deferred => "; collection deferred to jj's two-week threshold (jj never went quiet)",
         };
         format!(
-            "{}: {cut}{collected}; op store {} operations / {} views / {} -> {} operations / {} views / {}; {} stale pr/* git ref(s) {}; {} ms",
+            "{}: {cut}{collected}; op store {} operations / {} views / {} -> {} operations / {} views / {}; {} stale pr/* git ref(s) {}; {} ms; index: {} entries / {} segments removed, {} freed, {} restored, {} unreadable, deferred={}; {}",
             self.repo,
             self.before.operations,
             self.before.views,
@@ -769,6 +771,13 @@ impl StoreGcReport {
             self.stale_pr_refs_removed.len(),
             if self.dry_run { "found" } else { "removed" },
             self.duration_ms,
+            self.index.entries_removed,
+            self.index.segments_removed,
+            crate::app::disk::human_bytes(self.index.bytes_freed),
+            self.index.restored,
+            self.index.unreadable,
+            self.index.deferred,
+            self.index.errors.join("; "),
         )
     }
 }
@@ -870,6 +879,9 @@ pub(super) fn gc_repo_store_with_deadline(
             record.repo,
             source.display()
         )));
+    }
+    if !dry_run {
+        super::store_gc_index::recover_before_jj(&source)?;
     }
     let before = measure_op_store(&source);
 
@@ -1203,6 +1215,13 @@ pub(super) fn gc_repo_store_with_deadline(
         }
     }
 
+    // Independent of the exclusive abandon/warmup path. Failure is reported
+    // alongside the completed operation collection, never hidden or rolled back.
+    let index_report = if matches!(collection, Collection::Immediate | Collection::Deferred) {
+        super::store_gc_index::collect(runner, &source, processes)
+    } else {
+        cube_index_gc::Report::default()
+    };
     let mut stale_pr_refs_removed = Vec::new();
     if source.join(".git").is_dir() {
         let git_refs = runner.run(&RealCommandRunner::invocation(
@@ -1252,6 +1271,7 @@ pub(super) fn gc_repo_store_with_deadline(
         duration_ms: started.elapsed().as_millis(),
         exclusive_ms,
         collection_ms,
+        index: index_report,
     };
     audit!(
         database_path,
@@ -1270,6 +1290,7 @@ pub(super) fn gc_repo_store_with_deadline(
         duration_ms = report.duration_ms as u64,
         exclusive_ms = report.exclusive_ms as u64,
         collection_ms = report.collection_ms as u64,
+        index = report.index,
         per_store_quiet = processes.is_some(),
         collector_jj_version = collector_jj,
         fresh_index_verified = matches!(report.collection, Collection::Immediate | Collection::Deferred),

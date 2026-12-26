@@ -217,6 +217,8 @@ pub(super) fn run_repo_with_process_table(
                     CONCURRENT_RETRY_SECS, Collection, STORE_GC_INTERVAL_SECS, StoreGcOutcome, record_store_gc_outcome,
                 };
                 let outcome = match &result {
+                    Ok(report) if report.index.unreadable > 0 => StoreGcOutcome::Failed,
+                    Ok(report) if report.index.deferred => StoreGcOutcome::Concurrent,
                     Ok(report) if report.collection == Collection::Skipped => StoreGcOutcome::Skipped,
                     Ok(report) if report.collection == Collection::Concurrent => StoreGcOutcome::Concurrent,
                     Ok(_) => StoreGcOutcome::Maintained,
@@ -232,6 +234,7 @@ pub(super) fn run_repo_with_process_table(
                 // back to jj's two-week default) is retried within the hour,
                 // not in a day. A failed pass keeps the stamp its spawn wrote.
                 let retry_soon = match &result {
+                    Ok(report) if report.index.deferred || report.index.unreadable > 0 => Some(true),
                     Ok(report) => match report.collection {
                         Collection::Concurrent | Collection::Skipped | Collection::Deferred => Some(true),
                         Collection::None | Collection::Immediate => Some(false),

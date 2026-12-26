@@ -21,6 +21,7 @@ rust_library(
         "//lib/rust/process_single_flight",
         "//lib/rust/workspace_procs",
         "//tools/boss/engine/pr-template",
+        "//tools/cube/index-gc",
     ] + all_crate_deps(
         cargo_only = True,
         normal = True,

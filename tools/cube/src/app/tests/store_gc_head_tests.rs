@@ -178,6 +178,7 @@ fn collect_then_publish_a_head(descends: bool) -> (tempfile::TempDir, Result<Col
     ];
     if descends {
         expected.push(verify(&raced));
+        expected.push(ps_command(&source, ""));
     }
     let fake = FakeRunner::new(expected);
     let result = crate::app::store_gc::gc_repo_store(
