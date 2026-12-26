@@ -780,15 +780,17 @@ mod followup_prompt_tests {
         use boss_work_db::project_plans::{
             EDITORIAL_REVIEW_MERGE_SIGNOFF_VERDICT_CLAUSE, EDITORIAL_REVIEW_SCOPE_APPROVE_CLAUSE,
             EDITORIAL_REVIEW_UNREQUESTED_SCOPE_APPROVE_CLAUSE, EDITORIAL_REVIEW_VALUE_APPROVE_CLAUSE,
-            editorial_review_guidance, editorial_review_guidance_with_flags,
-            editorial_review_guidance_with_merge_approval,
+            editorial_review_guidance_with_flags,
         };
-        assert!(prompt.contains(&editorial_review_guidance(true, true)));
+        assert!(prompt.contains(&editorial_review_guidance_with_flags(true, true, true, true)));
         assert!(prompt.contains("Goal traceability:"));
         assert!(prompt.contains(EDITORIAL_REVIEW_VALUE_APPROVE_CLAUSE));
         assert!(prompt.contains("Also check `## Scope vs. the ask`"));
         assert!(prompt.contains(EDITORIAL_REVIEW_UNREQUESTED_SCOPE_APPROVE_CLAUSE));
         assert!(prompt.contains("A question in the brief (\"whether X\", \"should we X\") is not a request for X"));
+        assert!(prompt.contains(
+            "Something the user asked for later (quoted in the doc with where they asked) is not unrequested and is not removed by this rule"
+        ));
         assert!(prompt.contains(EDITORIAL_REVIEW_MERGE_SIGNOFF_VERDICT_CLAUSE));
         db.set_project_plan_unrequested_scope_review(false).unwrap();
         let unrequested_off_prompt = compose_turn_prompt(&db, &event, None, None).unwrap();
@@ -797,24 +799,25 @@ mod followup_prompt_tests {
         assert!(unrequested_off_prompt.contains(EDITORIAL_REVIEW_SCOPE_APPROVE_CLAUSE));
         assert!(!unrequested_off_prompt.contains(EDITORIAL_REVIEW_UNREQUESTED_SCOPE_APPROVE_CLAUSE));
         assert!(!unrequested_off_prompt.contains("A question in the brief"));
+        assert!(!unrequested_off_prompt.contains("Something the user asked for later"));
         db.set_project_plan_unrequested_scope_review(true).unwrap();
         db.set_project_plan_merge_approval(false).unwrap();
         let merge_off_prompt = compose_turn_prompt(&db, &event, None, None).unwrap();
-        assert!(merge_off_prompt.contains(&editorial_review_guidance_with_merge_approval(true, true, false)));
+        assert!(merge_off_prompt.contains(&editorial_review_guidance_with_flags(true, true, false, true)));
         assert!(merge_off_prompt.contains("use `--verdict escalate` with a yes/no question"));
         assert!(merge_off_prompt.contains("**raise them to the owner**"));
         assert!(!merge_off_prompt.contains(EDITORIAL_REVIEW_MERGE_SIGNOFF_VERDICT_CLAUSE));
         db.set_project_plan_merge_approval(true).unwrap();
         db.set_project_plan_value_review(false).unwrap();
         let value_off_prompt = compose_turn_prompt(&db, &event, None, None).unwrap();
-        assert!(value_off_prompt.contains(&editorial_review_guidance(false, true)));
+        assert!(value_off_prompt.contains(&editorial_review_guidance_with_flags(false, true, true, true)));
         assert!(!value_off_prompt.contains("Goal traceability:"));
         assert!(!value_off_prompt.contains(EDITORIAL_REVIEW_VALUE_APPROVE_CLAUSE));
         assert!(value_off_prompt.contains("Also check `## Scope vs. the ask`"));
         assert!(value_off_prompt.contains(EDITORIAL_REVIEW_UNREQUESTED_SCOPE_APPROVE_CLAUSE));
         db.set_project_plan_scope_review(false).unwrap();
         let both_off_prompt = compose_turn_prompt(&db, &event, None, None).unwrap();
-        assert!(both_off_prompt.contains(&editorial_review_guidance(false, false)));
+        assert!(both_off_prompt.contains(&editorial_review_guidance_with_flags(false, false, true, true)));
         assert!(!both_off_prompt.contains("Also check `## Scope vs. the ask`"));
         assert!(!both_off_prompt.contains(EDITORIAL_REVIEW_SCOPE_APPROVE_CLAUSE));
         assert!(!both_off_prompt.contains(EDITORIAL_REVIEW_UNREQUESTED_SCOPE_APPROVE_CLAUSE));

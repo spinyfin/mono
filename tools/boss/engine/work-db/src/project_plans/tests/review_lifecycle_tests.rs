@@ -1963,7 +1963,7 @@ fn merge_observed_without_head_sha_clears_approval_and_falls_back_to_owner_card(
 fn project_plan_merge_approval_kill_switch_restores_legacy_behavior_and_converts_in_flight_rows() {
     let (_dir, db, design, execution) = fixture();
     assert!(db.project_plan_merge_approval_enabled().unwrap());
-    assert!(editorial_review_guidance_with_merge_approval(true, true, true).contains("--verdict merge-signoff"));
+    assert!(editorial_review_guidance_with_flags(true, true, true, true).contains("--verdict merge-signoff"));
 
     submit_with_bg(&db, &design, &execution, &plan("In-flight signoff"), "ks-1");
     let binding = claim_review_event(&db, &design);
@@ -1993,7 +1993,7 @@ fn project_plan_merge_approval_kill_switch_restores_legacy_behavior_and_converts
     // back into an Escalated owner Yes/No decision card and blocks the design until answered.
     db.set_project_plan_merge_approval(false).unwrap();
     assert!(!db.project_plan_merge_approval_enabled().unwrap());
-    let legacy_guidance = editorial_review_guidance_with_merge_approval(true, true, false);
+    let legacy_guidance = editorial_review_guidance_with_flags(true, true, false, true);
     assert!(!legacy_guidance.contains("--verdict merge-signoff"));
     assert!(legacy_guidance.contains("use `--verdict escalate` with a yes/no question"));
     assert!(legacy_guidance.contains("**raise them to the owner** as a card using `--verdict escalate`"));
@@ -2070,9 +2070,9 @@ fn merge_gates_follow_kill_switches_for_unapproved_plans() {
 
 #[test]
 fn editorial_escalation_examples_follow_merge_approval_mode() {
-    let current = editorial_review_guidance_with_merge_approval(true, true, true);
+    let current = editorial_review_guidance_with_flags(true, true, true, true);
     assert!(current.contains("unresolved non-size/scope blocker"));
-    let legacy = editorial_review_guidance_with_merge_approval(true, true, false);
+    let legacy = editorial_review_guidance_with_flags(true, true, false, true);
     assert!(legacy.contains("such as plan size, scope decisions, or an ambiguous brief"));
     assert!(!legacy.contains("non-size/scope blocker"));
 }
@@ -2084,9 +2084,15 @@ fn unrequested_scope_review_guidance_covers_open_questions_removals_and_kill_swi
     assert!(on.contains("option not taken"));
     assert!(on.contains("including one introduced to answer an open question in the brief or placed in its own PR"));
     assert!(on.contains("return `request-changes` so the design worker removes it; do not pass it to the owner"));
+    assert!(on.contains(
+        "Something the user asked for later (quoted in the doc with where they asked) is not unrequested and is not removed by this rule"
+    ));
+    assert!(on.contains("it stays listed as a scope decision and goes to signoff as before"));
+    assert!(on.contains("That later ask is not itself approval"));
     assert!(
         on.contains("yet states \"Scope changes: None\" or omits it as a scope addition explaining why it is required")
     );
+    assert!(on.contains("removing an unrequested addition from an earlier draft"));
     assert!(on.contains("removing something nobody asked for is not a scope change, needs no approval, and must not be listed as a decision"));
     assert!(
         on.contains("removing something the user did ask for still is a scope change and still requires a decision")
@@ -2099,6 +2105,7 @@ fn unrequested_scope_review_guidance_covers_open_questions_removals_and_kill_swi
     assert!(off.contains(EDITORIAL_REVIEW_SCOPE_APPROVE_CLAUSE));
     assert!(!off.contains(EDITORIAL_REVIEW_UNREQUESTED_SCOPE_APPROVE_CLAUSE));
     assert!(!off.contains("A question in the brief"));
+    assert!(!off.contains("Something the user asked for later"));
     assert!(!off.contains("removing something nobody asked for"));
 
     let on_no_merge = editorial_review_guidance_with_flags(true, true, false, true);
