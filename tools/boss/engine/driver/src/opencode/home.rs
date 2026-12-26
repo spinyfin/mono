@@ -341,7 +341,7 @@ impl ProvisionContext {
             scoped_jj_repo_config_dir: None,
             transcripts_root: crate::transcript_store::transcript_store_root()?,
             scoped_socket_homes_root: None,
-            endpoint_override: (profile.default_endpoint_override)(),
+            endpoint_override: profile.default_endpoint_override(),
         })
     }
 }

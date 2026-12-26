@@ -534,6 +534,23 @@ fn loopback_bedrock_endpoint_is_written_and_remote_urls_are_ignored() {
 }
 
 #[test]
+fn default_endpoint_override_reads_profile_endpoint_env_var_after_test_inputs() {
+    let _guard = test_support::bedrock_inputs_override(
+        std::path::Path::new("/tmp/unused-token"),
+        Some("http://127.0.0.1:18791"),
+    );
+    assert_eq!(
+        BEDROCK_PROFILE.default_endpoint_override().as_deref(),
+        Some("http://127.0.0.1:18791")
+    );
+    let rendered = config::render(std::path::Path::new("/tmp/opencode-home"));
+    assert_eq!(
+        rendered["provider"]["amazon-bedrock"]["options"]["endpoint"].as_str(),
+        Some("http://127.0.0.1:18791")
+    );
+}
+
+#[test]
 fn launch_scope_allows_only_local_standard_coding_workers() {
     assert!(launch_scope::check_launch_scope("opencode Bedrock", WorkerKind::Standard, false).is_ok());
     let remote = launch_scope::check_launch_scope("opencode Bedrock", WorkerKind::Standard, true).unwrap_err();
