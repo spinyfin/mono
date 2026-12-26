@@ -289,9 +289,8 @@ test_runtime_repository_impl_for_testing = _test_runtime_repository_impl
 def _remote_worker_runtime(repository_ctx):
     """Returns the shared worker-pool identity, or None to describe this host.
 
-    CI leaves the identity empty for a whole step when it could not read every
-    worker that can take work. That step's keys then come from the submitting
-    host, whose `scope=repository-client` fingerprint cannot equal a pool one.
+    CI leaves the identity empty when it could not read every worker that can
+    take work. Keys then come from the submitting host, whose `scope=repository-client` fingerprint cannot equal a pool one.
     """
     if repository_ctx.os.name != "linux" or repository_ctx.getenv("MONO_TEST_RUNTIME_MODE", "local") != "remote":
         return None
@@ -325,7 +324,9 @@ def host_tool_symlink(repository_ctx, name, path, visibility, subdir = "", extra
     """
     remote = _remote_worker_runtime(repository_ctx) if worker_runtime else None
     if remote:
-        if remote["tools"].get(name) != path:
+        # A tool no worker has leaves the link dangling, as on a host without it.
+        audited = remote["tools"].get(name) or remote.get("absent", {}).get(name)
+        if audited != path:
             fail("single-tool path is not audited by the Linux worker runtime: " + name + "=" + path)
         fingerprint = _worker_fingerprint(remote)
     elif repository_ctx.path(path).exists:
@@ -492,7 +493,11 @@ def _host_tmux_repository_impl(repository_ctx):
         "@@//tools/boss/engine/spoke:__pkg__",
         "@@//tools/boss/spoke-package:__pkg__",
     ]
-    if _remote_worker_runtime(repository_ctx):
+    remote = _remote_worker_runtime(repository_ctx)
+    if remote:
+        if "tmux" in remote.get("absent", {}):
+            _write_tmux_stub(repository_ctx, visibility)
+            return
         host_tool_symlink(repository_ctx, "tmux", "/usr/bin/tmux", visibility)
 
         # This target is selected away on Linux, just as in the local layout.
@@ -545,8 +550,11 @@ host_tmux(
             )
             return
 
-    # Keep analysis deterministic on hosts without tmux. The integration
-    # target fails with a direct diagnostic if it is selected there.
+    _write_tmux_stub(repository_ctx, visibility)
+
+def _write_tmux_stub(repository_ctx, visibility):
+    # Keep analysis deterministic without tmux. The integration target fails
+    # with a direct diagnostic if it is selected there.
     repository_ctx.file(
         "tmux",
         content = "#!/bin/sh\nprintf '%s\\n' 'tmux is not installed on this host' >&2\nexit 127\n",

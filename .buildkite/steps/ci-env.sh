@@ -334,7 +334,7 @@ _ci_run_bazel() {
   local tmplog="$1" subcommand="$2"
   shift 2
   if [[ -n "${CI_LINUX_RUNTIME_CHECK:-}" ]]; then
-    python3 "$CI_LINUX_RUNTIME_CHECK" check || return $?
+    ci_linux_runtime_check || return $?
   fi
   # Absolute interpreter captured by _ci_execlog_setup so this hop does not
   # re-enter the PATH bazel shim (the shim covers Command::new("bazel") and

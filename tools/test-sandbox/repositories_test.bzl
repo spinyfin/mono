@@ -140,6 +140,43 @@ def _single_remote_tool_impl(ctx):
     asserts.equals(env, outputs[2]["fingerprint"], tmux_files["fingerprint"])
     return unittest.end(env)
 
+def _remote_absent_extra_tool_impl(ctx):
+    env = unittest.begin(ctx)
+
+    # No worker has tmux or zsh, so the pool lists their paths as absent.
+    pool = _pool("c")
+    pool["absent"] = {name: pool["tools"].pop(name) for name in ["tmux", "zsh"]}
+    settings = {"MONO_TEST_RUNTIME_MODE": "remote", "MONO_LINUX_WORKER_RUNTIME": json.encode(pool)}
+
+    tmux_files = {}
+
+    def tmux_file(name, content, **_kwargs):
+        tmux_files[name] = content
+
+    # As on a host without tmux: a stub that says so, and no link.
+    host_tmux_repository_impl_for_testing(struct(
+        os = struct(name = "linux"),
+        getenv = settings.get,
+        file = tmux_file,
+    ))
+    asserts.true(env, "exit 127" in tmux_files["tmux"])
+    asserts.false(env, "target_path" in tmux_files["BUILD.bazel"])
+
+    # As on a host without zsh: a dangling link.
+    zsh_files = {}
+
+    def zsh_file(name, content, **_kwargs):
+        zsh_files[name] = content
+
+    host_tool_symlink(struct(
+        os = struct(name = "linux"),
+        getenv = settings.get,
+        file = zsh_file,
+    ), "zsh", "/bin/zsh", ["//visibility:private"])
+    asserts.true(env, 'target_path = "/bin/zsh"' in zsh_files["BUILD.bazel"])
+    asserts.true(env, zsh_files["fingerprint"].startswith("scope=linux-worker-pool\n"))
+    return unittest.end(env)
+
 def _linux_impl(ctx):
     env = unittest.begin(ctx)
     for implementation in ["/usr/bin/gawk", "/usr/bin/mawk"]:
@@ -175,3 +212,4 @@ remote_linux_runtime_repository_test = unittest.make(_remote_impl)
 remote_linux_fallback_repository_test = unittest.make(_remote_fallback_impl)
 local_runtime_updates_test = unittest.make(_local_updates_impl)
 remote_single_tool_repository_test = unittest.make(_single_remote_tool_impl)
+remote_absent_extra_tool_repository_test = unittest.make(_remote_absent_extra_tool_impl)

@@ -2703,6 +2703,7 @@ Slots: start at the value for the host's class and raise only after a day of rea
   checkout="$HOME/mono-re"; private_ip='<LAN-IPv4>'
   install -d -m 755 "$HOME/nativelink" "$HOME/.config/systemd/user"
   install -m 755 "$checkout/tools/remote-execution/nativelink/sandbox-sync.py" "$checkout/tools/remote-execution/nativelink/sandbox-status.py" "$HOME/nativelink/"
+  install -m 644 "$checkout"/tools/remote-execution/nativelink/{linux_worker_runtime.py,linux_runtime_tools.json,worker_identity.py} "$HOME/nativelink/"
   install -m 644 "$checkout"/tools/remote-execution/nativelink/nativelink-sandbox-{sync.service,sync.timer,status.service} "$HOME/.config/systemd/user/"
   printf 'NL_SANDBOX_STATUS_BIND=%s\n' "$private_ip" > "$HOME/.config/nativelink-sandbox-status.env"
   systemctl --user daemon-reload
@@ -2979,6 +2980,7 @@ Slots: start at the value for the host's class and raise only after a day of rea
   python3 -c "import ipaddress,sys; assert ipaddress.ip_address(sys.argv[1]) in ipaddress.ip_network('100.64.0.0/10')" "$ts_ip"
   install -d -m 755 "$HOME/nativelink" "$HOME/.config/systemd/user" "$HOME/.config"
   install -m 755 "$checkout/tools/remote-execution/nativelink/sandbox-sync.py" "$checkout/tools/remote-execution/nativelink/sandbox-status.py" "$HOME/nativelink/"
+  install -m 644 "$checkout"/tools/remote-execution/nativelink/{linux_worker_runtime.py,linux_runtime_tools.json,worker_identity.py} "$HOME/nativelink/"
   install -m 644 "$checkout"/tools/remote-execution/nativelink/nativelink-sandbox-{sync.service,sync.timer,status.service} "$HOME/.config/systemd/user/"
   printf 'NL_SANDBOX_STATUS_BIND=%s\n' "$ts_ip" > "$HOME/.config/nativelink-sandbox-status.env"
   systemctl --user daemon-reload

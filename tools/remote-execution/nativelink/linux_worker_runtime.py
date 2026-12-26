@@ -2,10 +2,11 @@
 """Measure Linux workers and collect a deterministic, live pool identity.
 
 Installed beside sandbox-status.py and linux_runtime_tools.json on workers.
-CI calls collect once before Bazel. If it fails, the step uses the submitting
-host's own fingerprint from start to end. If it succeeds, CI calls check before
-each Bazel invocation. Neither operation is a Bazel action, so cached tests
-cannot skip drift detection.
+CI calls collect before a step's first Bazel call. If it fails, the step uses
+the submitting host's own fingerprint. If it succeeds, CI calls check before
+each Bazel invocation, which stops on drift and derives a new identity when a
+worker it had not recorded joins. Neither operation is a Bazel action, so cached
+tests cannot skip them.
 """
 
 import argparse
@@ -96,6 +97,10 @@ def is_digest(value):
     return isinstance(value, str) and re.fullmatch(r"[0-9a-f]{64}", value) is not None
 
 
+# `check` answers this when the rest of the step must use the per-host key.
+PER_HOST = "per-host"
+
+
 class NoAnswer(Exception):
     """Nothing answered: the host is off, rebooting, or has no reporter."""
 
@@ -162,11 +167,15 @@ def configuration(environ):
     return workers_url, urls
 
 
+class Unconfigured(ValueError):
+    """The scheduler can use a worker that CI has no reporter URL for."""
+
+
 def observe(hosts, urls, spec):
     """Read each host once. Values are a report, or the exception that replaced it."""
     def read_one(host):
         if host not in urls:
-            return host, ValueError("it can take work but is missing from CI_LINUX_RUNTIME_URLS")
+            return host, Unconfigured("it can take work but is missing from CI_LINUX_RUNTIME_URLS")
         try:
             return host, fetch_runtime(host, urls[host], spec)
         except (NoAnswer, ValueError) as error:
@@ -186,19 +195,20 @@ def pool_identity(reports, spec):
     # Fixed paths, independent of the submitting host's PATH and filesystem.
     # A tool missing on only some workers is refused, so that a test's result
     # never depends on scheduler placement. Missing on every worker is stable.
-    paths = tool_paths(spec)
+    paths, absent = tool_paths(spec), {}
     for name in tool_paths(spec):
         missing = [host for host, report in reports.items() if report["tools"][name].get("absent")]
         if missing and len(missing) != len(reports):
             raise ValueError(f"{name} is absent only on {', '.join(sorted(missing))}")
-        if missing and name in spec["common"]:
-            del paths[name]
+        if missing:
+            absent[name] = paths.pop(name)
     runtimes = {canonical(report): report for report in reports.values()}
-    return {"schema": 1, "tools": paths, "runtimes": [runtimes[key] for key in sorted(runtimes)]}
+    return {"schema": 1, "tools": paths, "absent": absent,
+            "runtimes": [runtimes[key] for key in sorted(runtimes)]}
 
 
 def collect(environ, spec):
-    """Identify the pool, or raise with the one-line reason it cannot be shared."""
+    """Return (observed hosts, pool identity), or raise with the reason it cannot be shared."""
     workers_url, urls = configuration(environ)
     try:
         hosts = fetch_workers(workers_url)
@@ -210,36 +220,65 @@ def collect(environ, spec):
         raise ValueError("cannot identify every Linux worker that can take work: " + "; ".join(failed))
     identity = pool_identity(observed, spec)
     describe(identity, observed)
-    return identity
+    return sorted(observed), identity
 
 
-def check(recorded, environ, spec):
-    """Return warnings; raise if a worker now differs from the recorded identity.
+def check(recorded, seen, environ, spec):
+    """Compare the workers with this step's shared key, before a Bazel call.
 
-    Only an answer can show drift. A worker that left the scheduler is not
-    read, and one that stopped answering (a crashed worker stays listed until
-    the scheduler evicts it) is a warning: this step keeps its one identity.
+    `seen` names the hosts that reported when the key was derived. Returns
+    (warnings, change): change is None to keep the key, (hosts, identity) for a
+    newly derived one, or PER_HOST when the pool can no longer be identified.
+
+    Raises only for drift: a host in `seen` now reports a runtime outside the
+    key, or a worker that can take work has no configured reporter. A host that
+    was not there to be recorded has not changed, so it never fails the step.
     """
     workers_url, urls = configuration(environ)
     warnings = []
     try:
-        hosts = fetch_workers(workers_url)
+        hosts, listed = fetch_workers(workers_url), True
     except (NoAnswer, ValueError) as error:
         warnings.append(f"the scheduler's worker list could not be read: {error}; checking every configured worker")
-        hosts = sorted(urls)
+        hosts, listed = sorted(urls), False
     known = {canonical(report) for report in recorded["runtimes"]}
-    drifted = []
-    for host, result in observe(hosts, urls, spec).items():
-        if isinstance(result, NoAnswer):
-            warnings.append(f"{host}: {result}; keeping the identity recorded for this step")
-        elif isinstance(result, Exception):
+    observed = observe(hosts, urls, spec)
+    drifted, joined, unverified = [], [], []
+    for host, result in observed.items():
+        if isinstance(result, Unconfigured):
             drifted.append(f"{host} ({result})")
+        elif isinstance(result, Exception):
+            warnings.append(f"{host}: could not be verified: {result}")
+            if host not in seen:
+                unverified.append(host)
         elif canonical(result) not in known:
-            drifted.append(f"{host} (its tools, packages or kernel differ)")
+            if host in seen:
+                drifted.append(f"{host} (its tools, packages or kernel differ)")
+            else:
+                joined.append(host)
     if drifted:
         raise ValueError("Linux worker runtime drift since this step started: " + ", ".join(drifted)
                          + ". Restart the CI step to derive a new key.")
-    return warnings
+    # Without the scheduler's list, a silent configured host may simply be off.
+    if not joined and not (listed and unverified):
+        return warnings, None
+    newcomers = ", ".join(joined or unverified)
+    try:
+        if not listed or any(isinstance(result, Exception) for result in observed.values()):
+            raise ValueError("not every worker that can take work could be read")
+        identity = pool_identity(observed, spec)
+    except ValueError as error:
+        warnings.append(f"{newcomers}: not in this step's shared key, and no new one can be derived ({error}); "
+                        "using this agent's own fingerprint")
+        return warnings, PER_HOST
+    warnings.append(f"{newcomers}: joined with a runtime not in this step's shared key; derived a new key")
+    describe(identity, observed)
+    return warnings, (sorted(observed), identity)
+
+
+def recording(hosts, identity):
+    """The two lines the CI shell records: who was observed, then the key."""
+    return json.dumps(hosts) + "\n" + canonical(identity)
 
 
 def describe(identity, reports):
@@ -256,20 +295,28 @@ def describe(identity, reports):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("command", choices=("collect", "check"))
+    parser.add_argument("--with-hosts", action="store_true",
+                        help="collect: print the observed host names on a line before the identity")
     args = parser.parse_args()
     if args.command == "collect":
         # Stdout carries the identity on success and the reason on failure,
         # so the caller can report why keys are not shared.
         try:
-            print(canonical(collect(os.environ, json.loads(SPEC.read_text()))))
+            hosts, identity = collect(os.environ, json.loads(SPEC.read_text()))
         except Exception as error:
             print(" ".join(str(error).split()))
             return 1
+        print(recording(hosts, identity) if args.with_hosts else canonical(identity))
         return 0
+    # Stdout is empty to keep the key, else what the shell must record instead.
     try:
         recorded = json.loads(os.environ["MONO_LINUX_WORKER_RUNTIME"])
-        for warning in check(recorded, os.environ, json.loads(SPEC.read_text())):
+        seen = json.loads(os.environ["CI_LINUX_RUNTIME_HOSTS"])
+        warnings, change = check(recorded, seen, os.environ, json.loads(SPEC.read_text()))
+        for warning in warnings:
             print(f"Linux worker runtime warning: {warning}", file=sys.stderr)
+        if change is not None:
+            print(change if change == PER_HOST else recording(*change))
     except Exception as error:
         print(f"Linux worker runtime check FAILED: {error}", file=sys.stderr)
         return 1

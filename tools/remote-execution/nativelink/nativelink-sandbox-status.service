@@ -4,6 +4,8 @@ Description=Report the installed NativeLink action sandbox hash
 [Service]
 ExecStart=/usr/bin/python3 %h/nativelink/sandbox-status.py
 EnvironmentFile=%h/.config/nativelink-sandbox-status.env
+# The hub's host only. Separate, so rewriting the file above keeps it.
+EnvironmentFile=-%h/.config/nativelink-sandbox-status-hub.env
 Restart=on-failure
 RestartSec=5
 NoNewPrivileges=true

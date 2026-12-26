@@ -86,7 +86,10 @@ _ci_execlog_flag_for() {
 # flags, and the caller's own arguments pass through unchanged.
 _ci_execlog_wrap_main() {
   if [[ -n "${CI_LINUX_RUNTIME_CHECK:-}" ]]; then
-    python3 "$CI_LINUX_RUNTIME_CHECK" check || return $?
+    # This runs in its own process, which has not sourced ci-env.sh.
+    # shellcheck source=linux-runtime-identity.sh
+    source "$(dirname "${BASH_SOURCE[0]}")/linux-runtime-identity.sh"
+    ci_linux_runtime_check || return $?
   fi
   local subcommand flag arg
   subcommand="$(_ci_execlog_subcommand "$@")"

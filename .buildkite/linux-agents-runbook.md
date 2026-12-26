@@ -331,14 +331,14 @@ Manual fallback, from a verified main checkout while the timer/service are stopp
 
 ### Shared Linux test keys
 
-A Linux test that runs on a worker can be keyed by the worker pool's tools, so that one agent's result is reused by the others, or by the submitting agent's own tools, so that it is not. Each remote Linux CI step chooses once, before its first Bazel call, and prints the choice:
+A Linux test that runs on a worker can be keyed by the worker pool's tools, so that one agent's result is reused by the others, or by the submitting agent's own tools, so that it is not. Each remote Linux CI step chooses before its first Bazel call, and prints the choice:
 
 ```text
 [ci-env] shared Linux test keys are ON: every Linux worker that can take work reported its tools.
 [ci-env] shared Linux test keys are OFF for this step: <reason>. Using this agent's own fingerprint.
 ```
 
-OFF is safe: it is how CI worked before sharing existed. It never fails a step, and it also posts a Buildkite warning annotation. Sharing is on when the scheduler's worker list can be read and every Linux worker on it answers with a complete report. An offline worker drops off that list (within about 30 seconds) and does not matter. [Worker tools and shared test keys](../tools/test-sandbox/README.md#worker-tools-and-shared-test-keys) describes what is in the key.
+OFF is safe: it is how CI worked before sharing existed. It never fails a step, and it also posts a Buildkite warning annotation. Sharing is on when the scheduler's worker list can be read and every Linux worker on it answers with a complete report. An offline worker drops off that list (within about 30 seconds) and does not stop sharing. Each worker's report includes its kernel release and a digest of its installed packages, so a worker leaving or returning normally changes the shared key. [Worker tools and shared test keys](../tools/test-sandbox/README.md#worker-tools-and-shared-test-keys) describes what is in the key.
 
 **Until the repo owner does the steps below, every step prints OFF.** Do them one host at a time, in this order. No step needs a pause, a worker restart or a drain, and stopping half way leaves CI working with sharing off. Nothing has to be switched on at the end: sharing starts with the first step that finds every worker reporting. As checked on 2026-12-26, no host runs the reporter yet, and `tmux` is missing on empiricist, zoologist and diziet.
 
@@ -364,19 +364,19 @@ Allow TCP 9787 from the CI agents only. The reporter is read-only, unauthenticat
 
 Check, from a _different_ Linux agent: `curl --fail http://PRIVATE_IP:9787/runtime` prints one JSON object with `"host"` set to that worker's short name, and `"tmux"` has a `sha256`.
 
-Undo: `systemctl --user disable --now nativelink-sandbox-status.service`, then delete the unit, `~/.config/nativelink-sandbox-status.env` and the four files. If `CI_LINUX_SANDBOX_STATUS_URLS` is set on the agents, remove it first, because that gate fails when a reporter is gone.
+Undo: `systemctl --user disable --now nativelink-sandbox-status.service`, then delete the unit, `~/.config/nativelink-sandbox-status.env` (and on headcrash `nativelink-sandbox-status-hub.env`) and the four files. If `CI_LINUX_SANDBOX_STATUS_URLS` is set on the agents, remove it first, because that gate fails when a reporter is gone.
 
-**2. Worker list, on headcrash only.** Headcrash also runs the hub. The hub's own worker list is on a loopback-only port because that port can also drain workers, so the reporter reads it there and passes on just the names of the Linux workers that can take work:
+**2. Worker list, on headcrash only.** Headcrash also runs the hub. The hub's own worker list is on a loopback-only port because that port can also drain workers, so the reporter reads it there and passes on just the names of the Linux workers that can take work. The setting goes in its own file, which the sandbox install blocks do not rewrite:
 
 ```bash
 . "$HOME/nativelink-macos-hub/hub.env"
-printf 'NL_HUB_ADMIN_LISTEN=%s\n' "${NL_HUB_ADMIN_LISTEN:-127.0.0.1:50071}" >> "$HOME/.config/nativelink-sandbox-status.env"
+printf 'NL_HUB_ADMIN_LISTEN=%s\n' "${NL_HUB_ADMIN_LISTEN:-127.0.0.1:50071}" > "$HOME/.config/nativelink-sandbox-status-hub.env"
 systemctl --user restart nativelink-sandbox-status.service
 ```
 
 Check, from a different Linux agent: `curl --fail http://HEADCRASH_PRIVATE_IP:9787/workers` prints `{"schema": 1, "workers": [...]}` naming every connected Linux worker and no Mac.
 
-Undo: delete the `NL_HUB_ADMIN_LISTEN` line from that file and restart the service.
+Undo: delete that file and restart the service.
 
 **3. Settings, on each Linux agent.** Add both lines to `/etc/buildkite-agent/hooks/environment`, with the real addresses and the same values on every agent. Use the private address for headcrash on headcrash too:
 
@@ -391,10 +391,10 @@ Undo: delete the two lines. The agent's next job uses its own fingerprint again.
 
 **Afterwards:**
 
-- **Upgrading a worker's packages or kernel:** drain it first ([Safe maintenance procedure](#safe-maintenance-procedure)), let running builds finish, then upgrade. A step that recorded the old tools fails with `Linux worker runtime drift since this step started`; restart it and it uses the new key. The upgrade itself needs no change here.
-- **A worker goes offline:** nothing to do. Running steps keep their key and later steps ignore it. If it is still connected to the scheduler but its reporter is down, running steps print a warning and new steps print OFF until the reporter is back.
-- **Adding a worker:** do step 1 on it and add it to `CI_LINUX_RUNTIME_URLS` on every agent before it connects to the hub. Otherwise running steps fail once with the drift message and new steps print OFF.
-- **When `linux_runtime_tools.json`, `linux_worker_runtime.py` or `sandbox-status.py` changes on `main`:** repeat the step 1 `install` and `restart` commands on each worker. The sync timer does not update them. Steps print OFF until every worker matches.
+- **Upgrading a worker's packages or kernel:** drain it first ([Safe maintenance procedure](#safe-maintenance-procedure)), let running builds finish, then upgrade. A step that recorded that worker's old tools and reads it again fails with `Linux worker runtime drift since this step started`; restart it and it uses the new key. The upgrade itself needs no change here.
+- **A worker goes offline, or comes back:** nothing to do. Running steps keep their key and later steps ignore an offline worker. A running step that did not record a returning worker derives a new shared key that includes it, or uses its agent's own fingerprint if it cannot, and carries on. Only a recorded worker that reports something different fails a step. If it is still connected to the scheduler but its reporter is down, running steps print a warning and new steps print OFF until the reporter is back.
+- **Adding a worker:** do step 1 on it, add it to `CI_LINUX_RUNTIME_URLS` on every agent, wait for the jobs that started before that edit to finish, then connect it to the hub. A job that does not have it in the setting fails with the drift message once the worker can take work, and until the setting is updated new steps print OFF.
+- **When `linux_runtime_tools.json`, `linux_worker_runtime.py`, `worker_identity.py` or `sandbox-status.py` changes on `main`:** repeat the step 1 `install` and `restart` commands on each worker. The sync timer does not update them. Steps print OFF until every worker matches.
 
 ## Other configuration observed
 

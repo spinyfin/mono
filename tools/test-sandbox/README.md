@@ -296,7 +296,7 @@ On Linux the repository records the first available stable path (`/usr/bin/<tool
 
 The source-file symlinks carried each tool's content digest into every test action's cache key, so a host OS update invalidated cached test results. A declared symlink carries only its target path. `fingerprint` restores the property explicitly: the repository rule writes the OS build and a sha256 for every resolved tool, and the file is one of the runtime's inputs. Nothing executes or parses it. The repository rule also `watch`es each resolved tool, so replacing one under a running Bazel server refetches the repository and rewrites the file.
 
-Local execution and macOS explicitly record `scope=repository-client`: the fingerprint describes the machine that configured the repository. Local host updates therefore still invalidate results. macOS behaviour is unchanged, including its existing limitation that worker updates are not represented by the client fingerprint. Remote Linux execution uses the worker-pool identity described below.
+Local execution and macOS explicitly record `scope=repository-client`: the fingerprint describes the machine that configured the repository. Local host updates therefore still invalidate results. macOS behaviour is unchanged, including its existing limitation that worker updates are not represented by the client fingerprint. When shared keys are on, remote Linux execution uses the worker-pool identity described below. In per-host mode it records the submitting host's fingerprint, also `scope=repository-client`.
 
 ### The gate
 
@@ -358,7 +358,7 @@ The wrapper is unchanged and does the same three things inside the worker's sand
 
 ### Worker tools and shared test keys
 
-A test that executes on a Linux worker uses that worker's tools, so its result depends on the workers, not on the machine that ran Bazel. Each remote Linux CI step picks one of two keys before its first Bazel call and keeps it to the end:
+A test that executes on a Linux worker uses that worker's tools, so its result depends on the workers, not on the machine that ran Bazel. Each remote Linux CI step picks one of two keys before its first Bazel call, and changes it only as described under "Changes during a step":
 
 - **Shared.** Every Linux worker that can take work reported its tools. The runtime repositories describe the worker pool, and every agent gets the same test inputs.
 - **Per-host.** The pool could not be identified, for example because no reporter is configured or one did not answer. The repositories describe the submitting machine, exactly as for a local build. Results are correct but not shared between agents. The step prints one line and an annotation with the reason, and does not fail.
@@ -367,11 +367,17 @@ A test that executes on a Linux worker uses that worker's tools, so its result d
 
 `remote-tests` selects `MONO_TEST_RUNTIME_MODE=remote` through `--repo_env`. On Linux, the repositories then read the identity from `MONO_LINUX_WORKER_RUNTIME`; empty means per-host. The two keys cannot match: a shared fingerprint begins `scope=linux-worker-pool` and a per-host one begins `scope=repository-client`, or for a tool the machine lacks, consists of one `absent` line.
 
-**What the shared key contains.** Each worker's reporter hashes the tools listed in `tools/remote-execution/nativelink/linux_runtime_tools.json` afresh on every request, following its own alternatives. It also reports its kernel and a digest of its installed Debian packages and versions. The key is the set of distinct reports, without host names, so it does not change when a worker goes offline and another has the same runtime. Workers may differ, for example mawk on one and gawk on another: both are in the key, which does not claim that they behave alike. A tool that only some workers have turns sharing off, because a test that needs it would depend on where it ran. A tool that no worker has is recorded as absent. Edits to library files outside the package manager are not detected.
+**What the shared key contains.** Each worker's reporter hashes the tools listed in `tools/remote-execution/nativelink/linux_runtime_tools.json` afresh on every request, following its own alternatives. It also reports its kernel and a digest of its installed Debian packages and versions. The key is the set of distinct reports, without host names, so it does not change when a worker goes offline and another has the same runtime. Workers may differ, for example mawk on one and gawk on another: both are in the key, which does not claim that they behave alike. A tool that only some workers have turns sharing off, because a test that needs it would depend on where it ran. A tool that no worker has is recorded as absent, and the repositories lay it out as on a machine without it: a required tool fails, `host_tmux` writes its exit-127 stub, and any other declared link dangles. Edits to library files outside the package manager are not detected.
 
 **Which workers count.** The hub's scheduler decides: the Linux workers connected to it that are not paused, draining or quarantined.
 
-**Changes during a step.** In a shared step, each Bazel call first reads the workers again, outside Bazel, so a cached test cannot skip it. If a worker answers with a runtime that is not in the recorded key, the step fails and must be restarted. A worker that has left the scheduler is not read. One that is still listed but does not answer is a warning, because a crashed worker stays listed for about 30 seconds. A worker that changed its tools and also stopped answering would therefore be missed until the next step, which is per-host while that lasts. The check is not a snapshot for an action that is already running, so drain a worker before upgrading it.
+**Changes during a step.** In a shared step, each Bazel call first reads the workers again, outside Bazel, so a cached test cannot skip it. The step records which workers it read, outside the key, and treats a difference according to whether the worker was one of them:
+
+- A recorded worker that now reports a runtime outside the key has changed: the step fails and must be restarted. So does any worker that can take work and is missing from `CI_LINUX_RUNTIME_URLS`.
+- A worker that was not recorded (it was offline, rebooting, drained, paused or quarantined, or is new) and has a runtime outside the key does not fail the step. A new shared key is derived before the Bazel call, or the step becomes per-host if not every worker can be described.
+- An answer that cannot be read (no answer, an HTTP error, invalid JSON or a different tool list) is a warning. From a recorded worker it leaves the key unchanged, so updating the reporters does not fail running steps. From an unrecorded worker it makes the step per-host.
+
+A worker that has left the scheduler is not read. A recorded worker that changed its tools and cannot be read is missed until it can be, or until the next step, which is per-host while that lasts. The check covers neither an action that is already running nor a worker that joins during a Bazel call, whose actions run under the key that call started with. Drain a worker before upgrading it.
 
 For a manual remote run, `MONO_LINUX_WORKER_RUNTIME` is unset, so the per-host key applies. To use the shared key, export the two settings from the runbook and collect first:
 
@@ -455,7 +461,7 @@ Inspect `systemctl --user status nativelink-sandbox-sync.timer nativelink-sandbo
 - **The test runs as the worker's login user**, in a user namespace that maps that one user. Files owned by anyone else show up as owned by `nobody`.
 - **Runfiles are real files in a real tree**, not symlinks into an execroot.
 - **Timers and CPU are shared with whatever else the worker is running**, which includes other tests and compiles up to its slot count, and the CI agent on the same host.
-- **Live-probe capabilities can remain client-specific.** `host_claude` and `host_grok` copy client binaries, and the manual Codex probe retains client login-shell and CA discovery. The shared audited runtime and `host_tmux` instead use worker paths and the pool identity.
+- **Live-probe capabilities can remain client-specific.** `host_claude` and `host_grok` copy client binaries, and the manual Codex probe retains client login-shell and CA discovery. When shared keys are on, the shared audited runtime and `host_tmux` instead use worker paths and the pool identity. In per-host mode they describe the submitting host, and `host_tmux` ships that host's `tmux` binary, or the exit-127 stub if it has none.
 
 ## Remote execution from a developer's Mac
 
