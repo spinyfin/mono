@@ -284,35 +284,148 @@ struct CoordinatorChatTurnSource: Equatable {
 struct CoordinatorChatTurnSourceView: View {
     let source: CoordinatorChatTurnSource
     var hasResponse = true
+    var entryID: String? = nil
     var threadBadges: [CoordinatorChatThreadBadge] = []
     var showsJumpToFullChat = false
+    var isExpanded: Bool? = nil
+    var onSetExpanded: ((Bool) -> Void)? = nil
     var onSelectThread: (String) -> Void = { _ in }
     var onShowInFullChat: () -> Void = {}
     @Environment(\.coordinatorChatDetailsStartExpanded) private var startsExpanded
+    @Environment(\.coordinatorChatTailFollowControl) private var tailFollowControl
     @State private var expansion: Bool?
-    private var expanded: Bool { expansion ?? startsExpanded }
+
+    private var presentation: CoordinatorChatLargeMessagePresentation {
+        CoordinatorChatLargeMessagePresentation(text: source.content, role: .peer)
+    }
+
+    private var expanded: Bool {
+        if let isExpanded { return isExpanded }
+        if let expansion { return expansion }
+        if presentation.isCompactAutomatic && onSetExpanded != nil {
+            return false
+        }
+        return startsExpanded
+    }
+
+    private func setExpanded(_ next: Bool) {
+        guard next != expanded else { return }
+        if next {
+            tailFollowControl?.willExpandMessage(entryID)
+        } else {
+            tailFollowControl?.willCollapseMessage(entryID)
+        }
+        onSetExpanded?(next)
+        if isExpanded == nil {
+            expansion = next
+        }
+    }
+
+    private var compactTitle: String {
+        guard presentation.isCompactAutomatic,
+              presentation.title != CoordinatorChatLargeMessagePresentation.fallbackTitle,
+              !source.label.localizedCaseInsensitiveContains(presentation.title)
+        else {
+            return source.label
+        }
+        return "\(source.label) · \(presentation.title)"
+    }
+
+    private var tooltipText: String {
+        if presentation.isCompactAutomatic {
+            return compactTitle
+        }
+        let clipped = source.content.count > 400
+            ? String(source.content.prefix(400)) + "…"
+            : source.content
+        return "\(source.label)\n\n\(clipped)"
+    }
 
     var body: some View {
+        let isCompact = presentation.isCompactAutomatic
+        let isOpen = expanded
         VStack(alignment: .leading, spacing: 6) {
-            FullRowDisclosureHeader(isExpanded: Binding(get: { expanded }, set: { expansion = $0 })) {
+            if isCompact {
                 HStack(spacing: 6) {
-                    Image(systemName: "person.crop.rectangle.stack")
-                    Text(source.label)
-                        .multilineTextAlignment(.leading)
-                        .lineLimit(hasResponse ? 2 : 1)
-                    if hasResponse { VStack { Divider() } }
+                    HStack(spacing: 6) {
+                        Image(systemName: "person.crop.rectangle.stack")
+                        Text(compactTitle)
+                            .multilineTextAlignment(.leading)
+                            .lineLimit(1)
+                            .truncationMode(.tail)
+                        if hasResponse { VStack { Divider() } }
+                        Spacer(minLength: 4)
+                        Text(presentation.sizeLabel)
+                            .font(.caption2.monospacedDigit())
+                            .foregroundStyle(.secondary)
+                            .fixedSize()
+                    }
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .contentShape(Rectangle())
+                    .onTapGesture {
+                        setExpanded(!isOpen)
+                    }
+
+                    Button {
+                        setExpanded(!isOpen)
+                    } label: {
+                        HStack(spacing: 3) {
+                            Text(isOpen ? "Close" : "Open")
+                            Image(systemName: isOpen ? "chevron.up" : "chevron.down")
+                                .font(.system(size: 8.5, weight: .semibold))
+                        }
+                        .font(.caption2.weight(.medium))
+                        .foregroundStyle(Color.accentColor)
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 2.5)
+                        .background(
+                            RoundedRectangle(cornerRadius: 5, style: .continuous)
+                                .fill(Color.accentColor.opacity(0.09))
+                        )
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 5, style: .continuous)
+                                .stroke(Color.accentColor.opacity(0.24), lineWidth: 1)
+                        )
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .fixedSize()
+                    .accessibilityIdentifier("coordinator-chat-message-toggle")
+                    .accessibilityLabel(isOpen ? "Collapse message" : presentation.expandLabel)
                 }
-                .font(.caption)
-                .foregroundStyle(.secondary)
-                .contentShape(Rectangle())
+                .help(tooltipText)
+            } else {
+                FullRowDisclosureHeader(isExpanded: Binding(get: { isOpen }, set: { setExpanded($0) })) {
+                    HStack(spacing: 6) {
+                        Image(systemName: "person.crop.rectangle.stack")
+                        Text(source.label)
+                            .multilineTextAlignment(.leading)
+                            .lineLimit(hasResponse ? 2 : 1)
+                        if hasResponse { VStack { Divider() } }
+                    }
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .help(tooltipText)
             }
-            .buttonStyle(.plain)
-            .help("\(source.label)\n\n\(source.content)")
-            if expanded {
-                Text(source.content)
-                    .font(.callout)
-                    .textSelection(.enabled)
-                    .frame(maxWidth: .infinity, alignment: .leading)
+
+            if isOpen {
+                if isCompact {
+                    Divider()
+                    CoordinatorChatMarkdownBlockView(
+                        markdown: source.content,
+                        allowCodeBlockCopy: true
+                    )
+                    .equatable()
+                } else {
+                    Text(source.content)
+                        .font(.callout)
+                        .textSelection(.enabled)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
             }
             CoordinatorChatThreadBadgeStrip(
                 badges: threadBadges,
@@ -321,7 +434,8 @@ struct CoordinatorChatTurnSourceView: View {
                 onShowInFullChat: onShowInFullChat
             )
         }
-        .padding(10)
+        .padding(.horizontal, 10)
+        .padding(.vertical, (isCompact && !isOpen) ? 7 : 10)
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(.quaternary.opacity(0.5), in: RoundedRectangle(cornerRadius: 8))
     }

@@ -11,11 +11,14 @@ enum CoordinatorChatTimelineSegment: Identifiable {
     case mounted(CoordinatorChatTimelineEntry)
     case lazy([CoordinatorChatTimelineEntry], anchorAtEnd: Bool)
 
-    /// Messages longer than this many UTF-8 bytes or newline breaks stay
-    /// mounted so multi-screen markdown replies do not skew `LazyVStack`
-    /// height estimates across short tool-call and turn-boundary rows.
+    /// Messages longer than this many UTF-8 bytes, newline breaks, or wrapped
+    /// visual lines stay mounted so multi-screen markdown replies (including
+    /// 3–4 KB prose with few raw newlines) do not skew `LazyVStack` height
+    /// estimates across short tool-call and turn-boundary rows.
     static let mountedMessageBytes = 4 * 1024
     static let mountedMessageLines = 40
+    static let mountedVisualLines = 48
+    private static let assumedBytesPerVisualLine = 60
 
     /// A run this short that ends at an oversized message is mounted too:
     /// virtualizing it saves little, and an estimated height above the message
@@ -81,9 +84,26 @@ enum CoordinatorChatTimelineSegment: Identifiable {
             return true
         }
         var newlines = 0
-        for byte in message.text.utf8 where byte == UInt8(ascii: "\n") {
-            newlines += 1
-            if newlines > mountedMessageLines {
+        var visualLines = 0
+        var currentLineBytes = 0
+        for byte in message.text.utf8 {
+            if byte == UInt8(ascii: "\n") {
+                newlines += 1
+                if newlines > mountedMessageLines {
+                    return true
+                }
+                visualLines += max(1, (currentLineBytes + assumedBytesPerVisualLine - 1) / assumedBytesPerVisualLine)
+                if visualLines > mountedVisualLines {
+                    return true
+                }
+                currentLineBytes = 0
+            } else if byte != UInt8(ascii: "\r") {
+                currentLineBytes += 1
+            }
+        }
+        if currentLineBytes > 0 {
+            visualLines += max(1, (currentLineBytes + assumedBytesPerVisualLine - 1) / assumedBytesPerVisualLine)
+            if visualLines > mountedVisualLines {
                 return true
             }
         }
@@ -92,10 +112,11 @@ enum CoordinatorChatTimelineSegment: Identifiable {
 }
 
 /// Retains only messages in the current timeline. Session-qualified entry IDs
-/// isolate history/live generations; text equality also handles same-seq replays.
+/// isolate history/live generations; text and role equality also handle same-seq replays.
 final class CoordinatorChatMessageSizeCache {
     private struct Classification {
         let updatedSeq: UInt64
+        let role: CoordinatorChatMessageRole
         let text: String
         let oversized: Bool
     }
@@ -107,11 +128,16 @@ final class CoordinatorChatMessageSizeCache {
         let result = CoordinatorChatTimelineSegment.segments(of: entries) { entry, message in
             let classification: Classification
             if let cached = self.classifications[entry.id],
-               cached.updatedSeq == entry.item.updatedSeq, cached.text == message.text {
+               cached.updatedSeq == entry.item.updatedSeq,
+               cached.role == message.role,
+               cached.text == message.text
+            {
                 classification = cached
             } else {
                 classification = Classification(
-                    updatedSeq: entry.item.updatedSeq, text: message.text,
+                    updatedSeq: entry.item.updatedSeq,
+                    role: message.role,
+                    text: message.text,
                     oversized: CoordinatorChatTimelineSegment.isOversizedMessage(message)
                 )
             }
