@@ -23,6 +23,7 @@ rust_library(
         "//tools/boss/engine/core:__pkg__",
         "//tools/boss/engine/design-doc-fetcher:__pkg__",
         "//tools/boss/engine/design-docs:__pkg__",
+        "//tools/boss/engine/deterministic-resolvers:__pkg__",
         "//tools/boss/engine/execution-runner:__pkg__",
         "//tools/boss/engine/host-execution:__pkg__",
         "//tools/boss/engine/jj-divergence:__pkg__",

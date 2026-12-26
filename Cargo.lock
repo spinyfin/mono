@@ -483,6 +483,7 @@ dependencies = [
  "boss-cli-capture",
  "boss-client",
  "boss-deterministic-resolvers",
+ "boss-driver-model-compat",
  "boss-editorial",
  "boss-engine",
  "boss-engine-storage-values",
@@ -892,6 +893,7 @@ dependencies = [
  "async-trait",
  "boss-command-runner",
  "boss-conflict-diagnosis",
+ "git-utils",
  "globset",
  "serde",
  "tempfile",
@@ -932,6 +934,13 @@ dependencies = [
  "tempfile",
  "tokio",
  "tracing",
+]
+
+[[package]]
+name = "boss-driver-model-compat"
+version = "0.1.0"
+dependencies = [
+ "boss-protocol",
 ]
 
 [[package]]
@@ -1463,6 +1472,7 @@ dependencies = [
  "boss-acp-client",
  "boss-codex-auth",
  "boss-command-runner",
+ "boss-driver-model-compat",
  "boss-engine-acp-worker",
  "boss-engine-codex-hook-trust",
  "boss-engine-codex-rollout",

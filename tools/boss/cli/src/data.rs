@@ -2760,30 +2760,19 @@ pub(crate) fn compose_prompt_text(name: &str, description: Option<&str>) -> Stri
     }
 }
 
-/// Validate explicit driver/model pairs against the selected menu when the
-/// driver is known to this CLI binary (dispatchable or guard-only). Unknown
-/// driver slugs pass through so the engine remains authoritative under
-/// CLI/engine version skew, matching `--driver` without `--model`. Native
-/// ownership only controls driver selection when no driver was specified.
+/// Validate explicit driver/model pairs against the driver's model vocabulary
+/// when the driver is known to this CLI binary. Unknown driver slugs pass
+/// through so the engine remains authoritative under CLI/engine version skew,
+/// matching `--driver` without `--model`. Native ownership only controls
+/// driver selection when no driver was specified.
 pub(crate) fn validate_driver_model_pair(driver: Option<&str>, model: Option<&str>) -> Result<(), CliError> {
-    validate_driver_model_pair_in(boss_engine::driver::DriverRegistry::shared(), driver, model)
-}
-
-fn validate_driver_model_pair_in(
-    registry: &boss_engine::driver::DriverRegistry,
-    driver: Option<&str>,
-    model: Option<&str>,
-) -> Result<(), CliError> {
     let Some(d) = driver.map(str::trim).filter(|d| !d.is_empty()) else {
         return Ok(());
     };
     let Some(m) = model.map(str::trim).filter(|m| !m.is_empty()) else {
         return Ok(());
     };
-    let Some(selected) = registry.get_for_guard(&d.to_ascii_lowercase()) else {
-        return Ok(());
-    };
-    if !selected.descriptor().model_menu.accepts_model(m) {
+    if boss_driver_model_compat::driver_accepts_model(&d.to_ascii_lowercase(), m) == Some(false) {
         return Err(CliError::usage(format!(
             "model slug `{m}` is not valid for `--driver {d}`; pass a model slug valid for `{d}` or omit `--model`"
         )));
@@ -2794,18 +2783,14 @@ fn validate_driver_model_pair_in(
 #[cfg(test)]
 mod driver_model_pair_tests {
     use super::*;
-    use boss_engine::driver::{AgyDriver, DriverRegistry, agy::AgyQuotaGroup};
-    use std::sync::Arc;
 
     #[test]
     fn explicit_pairs_use_compatibility_instead_of_native_ownership() {
-        let registry =
-            DriverRegistry::default().with_driver("agy-3p", Arc::new(AgyDriver::new(AgyQuotaGroup::ThirdParty)));
         for model in ["opus", "sonnet", "claude-opus-5-5-high", "claude-sonnet-5-5-low"] {
-            assert!(validate_driver_model_pair_in(&registry, Some("agy-3p"), Some(model)).is_ok());
-            assert!(validate_driver_model_pair_in(&registry, Some("codex"), Some(model)).is_err());
-            assert!(validate_driver_model_pair_in(&registry, Some("agy"), Some(model)).is_err());
-            assert!(validate_driver_model_pair_in(&registry, None, Some(model)).is_ok());
+            assert!(validate_driver_model_pair(Some("agy-3p"), Some(model)).is_ok());
+            assert!(validate_driver_model_pair(Some("codex"), Some(model)).is_err());
+            assert!(validate_driver_model_pair(Some("agy"), Some(model)).is_err());
+            assert!(validate_driver_model_pair(None, Some(model)).is_ok());
         }
         for model in [
             "fable",
@@ -2814,17 +2799,17 @@ mod driver_model_pair_tests {
             "gemini-4-neon",
             "claude-opus-5-5-xhigh",
         ] {
-            let error = validate_driver_model_pair_in(&registry, Some("agy-3p"), Some(model)).unwrap_err();
+            let error = validate_driver_model_pair(Some("agy-3p"), Some(model)).unwrap_err();
             assert!(error.to_string().contains(model));
             assert!(error.to_string().contains("agy-3p"));
         }
-        assert!(validate_driver_model_pair_in(&registry, Some("claude"), Some("gpt-6-astra")).is_err());
+        assert!(validate_driver_model_pair(Some("claude"), Some("gpt-6-astra")).is_err());
         // Guard-only drivers are validated against their compiled model menu.
-        assert!(validate_driver_model_pair_in(&registry, Some("kiro"), Some("claude-sonnet-5.5")).is_ok());
-        assert!(validate_driver_model_pair_in(&registry, Some("kiro"), Some("gpt-6-astra")).is_err());
+        assert!(validate_driver_model_pair(Some("kiro"), Some("claude-sonnet-5.5")).is_ok());
+        assert!(validate_driver_model_pair(Some("kiro"), Some("gpt-6-astra")).is_err());
         // Unknown / unregistered slugs fall through so the engine decides.
-        assert!(validate_driver_model_pair_in(&registry, Some("missing"), Some("opus")).is_ok());
-        assert!(validate_driver_model_pair_in(&registry, Some(" AGY-3P "), Some(" OpUs ")).is_ok());
+        assert!(validate_driver_model_pair(Some("missing"), Some("opus")).is_ok());
+        assert!(validate_driver_model_pair(Some(" AGY-3P "), Some(" OpUs ")).is_ok());
         assert!(validate_driver_model_pair(Some("agy-3p"), Some("opus")).is_ok());
     }
 }

@@ -1,5 +1,6 @@
 load("@mono_crates_rs//boss:data.bzl", "all_crate_deps")
 load("@rules_rust//rust:defs.bzl", "rust_binary", "rust_library", "rust_test")
+load("@rules_shell//shell:sh_test.bzl", "sh_test")
 load("//tools/test-sandbox:defs.bzl", "twin_test")
 
 exports_files(["Cargo.toml"])
@@ -50,12 +51,14 @@ rust_library(
     crate_root = "src/lib.rs",
     rustc_env = {"BOSS_CAPTURE_PROFILE": "$(execpath //tools/capture-service:profiles/boss.json)"},
     visibility = ["//tools/boss/engine/core:__pkg__"],
+    # No engine core, app, or work database crate: `boss` reaches the engine
+    # over its socket. `:dependency_boundary_test` keeps it that way.
     deps = [
         "//lib/rust/git_utils",
         "//tools/boss/cli-capture:cli_capture",
         "//tools/boss/client",
-        "//tools/boss/engine/core:engine_lib",
         "//tools/boss/engine/deterministic-resolvers",
+        "//tools/boss/engine/driver-model-compat",
         "//tools/boss/engine/editorial",
         "//tools/boss/engine/jj-divergence",
         "//tools/boss/engine/utils",
@@ -126,8 +129,11 @@ rust_test(
         "//lib/rust/git_utils",
         "//tools/boss/cli-capture:cli_capture",
         "//tools/boss/client",
+        # Test-only: the unit tests build engine cost-report and handoff
+        # fixtures. The production library above does not link the engine.
         "//tools/boss/engine/core:engine_lib",
         "//tools/boss/engine/deterministic-resolvers",
+        "//tools/boss/engine/driver-model-compat",
         "//tools/boss/engine/editorial",
         "//tools/boss/engine/jj-divergence",
         "//tools/boss/engine/test-git",
@@ -908,4 +914,61 @@ rust_test(
         normal = True,
         normal_dev = True,
     ),
+)
+
+# Guard that the `boss` library and binary never link the engine core, app, or
+# work database crates. `boss` reaches the engine over its socket; linking the
+# engine makes almost every engine change rebuild it, last in the build. Only
+# the two production targets are roots: `boss_test` and the integration tests
+# may depend on the engine to start a real one. Uses streamed_jsonproto with
+# locations disabled and only compile attributes so outputs stay small and
+# identical across checkouts. The companion srcs query emits `srcs` for every
+# rule that can reach a main-repo target directly or through external
+# rules/aliases.
+_BOUNDARY_ROOTS = [
+    "//tools/boss/cli:boss_lib",
+    "//tools/boss/cli:boss",
+]
+
+_BOUNDARY_QUERY_BASE_OPTS = [
+    "--output=streamed_jsonproto",
+    "--proto:locations=false",
+    "--proto:rule_inputs_and_outputs=false",
+    "--proto:default_values=false",
+    "--proto:include_starlark_rule_env=false",
+    "--proto:flatten_selects=false",
+]
+
+genquery(
+    name = "dependency_boundary_graph",
+    expression = 'kind("rule", deps(set(%s)))' % " ".join(_BOUNDARY_ROOTS),
+    opts = _BOUNDARY_QUERY_BASE_OPTS + [
+        "--proto:output_rule_attrs=deps,proc_macro_deps,compile_data,crate,crate_root,actual",
+    ],
+    scope = _BOUNDARY_ROOTS,
+)
+
+genquery(
+    name = "dependency_boundary_srcs",
+    expression = 'let all = deps(set(%s)) in kind("rule", rdeps($all, filter("^@?@?//", $all)))' % " ".join(_BOUNDARY_ROOTS),
+    opts = _BOUNDARY_QUERY_BASE_OPTS + [
+        "--proto:output_rule_attrs=srcs",
+    ],
+    scope = _BOUNDARY_ROOTS,
+)
+
+sh_test(
+    name = "dependency_boundary_test",
+    size = "small",
+    srcs = ["tests/dependency_boundary_test.sh"],
+    args = [
+        "$(location :dependency_boundary_graph)",
+        "$(location :dependency_boundary_srcs)",
+    ],
+    data = [
+        "tests/dependency_boundary_test.py",
+        ":dependency_boundary_graph",
+        ":dependency_boundary_srcs",
+        "//tools/boss/engine/compile-query-graph:compile_query_graph.py",
+    ],
 )

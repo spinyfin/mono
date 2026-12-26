@@ -29,7 +29,11 @@ CI/conflict-remediation state directly.
 Conceptually the dependency chain is `boss` → `boss-client` →
 `boss-protocol`, with the engine reached over a Unix socket. `boss` does
 not link the engine in production; it only depends on `boss-engine` as a
-dev-dependency for integration tests.
+dev-dependency for integration tests. `//tools/boss/cli:dependency_boundary_test`
+fails if the `boss` library or binary starts depending on the engine core, app,
+or work database crates again, so engine changes do not rebuild `boss`. Code the
+CLI needs from the engine side lives in small crates it can depend on directly
+(`boss-protocol`, `boss-deterministic-resolvers`, `boss-driver-model-compat`).
 
 A handful of commands are self-contained and bypass the engine entirely,
 talking directly to external services instead:

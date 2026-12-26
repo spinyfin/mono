@@ -345,8 +345,7 @@ fn codex_model_requires_auto_permissions(_model: &str) -> bool {
 /// deliberate so a catalog SKU such as `gpt-reserve` or a later
 /// generation (`gpt-7-*`) is not silently swapped for `engine_default`.
 fn codex_model_belongs_to_driver(model: &str) -> bool {
-    let lower = model.to_ascii_lowercase();
-    lower.starts_with("gpt-") || lower == "codex-auto-review"
+    boss_driver_model_compat::codex::accepts_model(model)
 }
 
 /// Session-scoped tmux config sourced into every codex worker's tmux session

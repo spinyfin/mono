@@ -1,5 +1,4 @@
-//! Engine-owned regeneration of conflicted generated lockfiles in a worker's
-//! own workspace.
+//! Regeneration of conflicted generated lockfiles in a worker's own workspace.
 //!
 //! Rung 0 regenerates lockfiles deterministically when *every* residual
 //! conflict is a lockfile. When a conflict also touches source files the
@@ -7,12 +6,15 @@
 //! or chosen by a model. `boss engine conflicts regenerate-lockfiles` runs
 //! this module: the same [`ResolverRegistry`] rung 0 uses, restricted to the
 //! conflicted generated lockfiles, seeded from the PR base's version.
+//!
+//! Lives beside the resolvers it drives so the `boss` command line can run it
+//! without linking the engine.
 
 use std::path::Path;
 
-use boss_deterministic_resolvers::{ConflictedFile, RegistryResolution, ResolverRegistry, is_generated_lockfile};
-
 use git_utils::jj_compat::strip_jj_conflict_descriptor;
+
+use crate::{ConflictedFile, RegistryResolution, ResolverRegistry, is_generated_lockfile};
 
 /// Result of one regeneration pass.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -119,7 +121,7 @@ fn restore_originals(originals: &[(std::path::PathBuf, Option<Vec<u8>>)]) {
 
 #[cfg(test)]
 mod tests {
-    use boss_deterministic_resolvers::{ConflictClass, DeterministicResolver, ResolveOutcome};
+    use crate::{ConflictClass, DeterministicResolver, ResolveOutcome};
 
     use super::*;
 
