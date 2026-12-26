@@ -14,12 +14,19 @@ struct WorkItemDetailSheet: View {
     @State private var isLoading = true
     @State private var errorMessage: String?
     @State private var hasCapability = false
-    @State private var guide: Boss_Client_V1_ReviewGuide?
-    @State private var guideFindings: Boss_Client_V1_ReviewGuideFindings?
-    @State private var guideError: String?
-    @State private var isLoadingGuide = false
-    @State private var pendingGuideOpen = true
+    @State private var guideLoader: ReviewGuideLoader
     @State private var secondaryGuideExpanded = false
+
+    init(
+        card: Boss_Client_V1_NavigatorCard,
+        board: WorkBoardViewModel,
+        onAskCoordinator: @escaping (String) -> Void
+    ) {
+        self.card = card
+        self.board = board
+        self.onAskCoordinator = onAskCoordinator
+        _guideLoader = State(initialValue: ReviewGuideLoader(board: board, workItemID: card.rootID))
+    }
 
     var body: some View {
         NavigationStack {
@@ -50,6 +57,9 @@ struct WorkItemDetailSheet: View {
                     }
                     if WorkPresentation.isGuideWriting(summary) {
                         generatingSection
+                    }
+                    if WorkPresentation.isGuideFailedWithoutVersion(summary) {
+                        failedSection
                     }
                     briefSection
                     if offersSecondaryGuide {
@@ -101,12 +111,15 @@ struct WorkItemDetailSheet: View {
         WorkPresentation.reviewGuideSummary(from: workItem)
     }
 
+    /// The guide leads only while the engine still serves one: if the load
+    /// succeeded with no guide, the brief layout takes over.
     private var leadsWithGuide: Bool {
-        WorkPresentation.detailLead(
-            section: displayCard.section,
-            hasCapability: hasCapability,
-            summary: summary
-        ) == .reviewGuide
+        !guideLoader.loadedWithoutGuide
+            && WorkPresentation.detailLead(
+                section: displayCard.section,
+                hasCapability: hasCapability,
+                summary: summary
+            ) == .reviewGuide
     }
 
     private var offersSecondaryGuide: Bool {
@@ -298,6 +311,14 @@ struct WorkItemDetailSheet: View {
         }
     }
 
+    private var failedSection: some View {
+        Section {
+            Text("The review guide could not be generated.")
+                .font(.subheadline)
+                .foregroundStyle(.secondary)
+        }
+    }
+
     private var guideSection: some View {
         Section("Review guide") {
             guideBody
@@ -311,13 +332,13 @@ struct WorkItemDetailSheet: View {
             }
             .onChange(of: secondaryGuideExpanded) { _, expanded in
                 guard expanded else { return }
-                Task { await loadGuide() }
+                Task { await guideLoader.load() }
             }
         }
     }
 
     @ViewBuilder private var guideBody: some View {
-        if isLoadingGuide && guide == nil {
+        if guideLoader.isLoading && guideLoader.guide == nil {
             HStack(spacing: 8) {
                 ProgressView().controlSize(.small)
                 Text("Loading review guide…")
@@ -325,29 +346,29 @@ struct WorkItemDetailSheet: View {
                     .foregroundStyle(.secondary)
             }
             .padding(.vertical, 4)
-        } else if let guideError, guide == nil {
+        } else if let guideError = guideLoader.errorMessage, guideLoader.guide == nil {
             VStack(alignment: .leading, spacing: 8) {
                 Text(guideError)
                     .font(.subheadline)
                     .foregroundStyle(.red)
                 Button("Retry") {
-                    Task { await loadGuide() }
+                    Task { await guideLoader.load() }
                 }
             }
             .padding(.vertical, 4)
-        } else if let guide {
+        } else if let guide = guideLoader.guide {
             if !guide.current {
                 Label("This guide describes an earlier version of the pull request.", systemImage: "clock")
                     .font(.subheadline)
                     .foregroundStyle(.secondary)
                     .padding(.vertical, 2)
             }
-            if let findings = guideFindings, !findings.statusText.isEmpty {
+            if let findings = guideLoader.findings, !findings.statusText.isEmpty {
                 Text(findings.statusText)
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
-            ChatMarkdownText(text: displayedGuideMarkdown(guide, findings: guideFindings))
+            ChatMarkdownText(text: displayedGuideMarkdown(guide, findings: guideLoader.findings))
                 .padding(.vertical, 4)
         }
     }
@@ -405,34 +426,11 @@ struct WorkItemDetailSheet: View {
                 hasCapability: hasCapability,
                 summary: summary
             ) == .onAppear {
-                await loadGuide()
+                await guideLoader.load()
             }
         } catch {
             errorMessage = WorkPresentation.describe(error)
         }
         isLoading = false
-    }
-
-    private func loadGuide() async {
-        guard !isLoadingGuide else { return }
-        isLoadingGuide = true
-        guideError = nil
-        var pending = pendingGuideOpen
-        let onOpen = WorkPresentation.consumePendingGuideOpen(pending: &pending, succeeded: false)
-        do {
-            let response = try await board.loadReviewGuide(workItemID: card.rootID, onOpen: onOpen)
-            _ = WorkPresentation.consumePendingGuideOpen(pending: &pending, succeeded: true)
-            pendingGuideOpen = pending
-            if response.hasGuide {
-                guide = response.guide
-            } else {
-                guide = nil
-            }
-            guideFindings = response.hasFindings ? response.findings : nil
-        } catch {
-            pendingGuideOpen = pending
-            guideError = WorkPresentation.describeReviewGuide(error)
-        }
-        isLoadingGuide = false
     }
 }

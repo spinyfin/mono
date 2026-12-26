@@ -143,7 +143,7 @@ impl BoardRuntime for AppBoardRuntime {
             let mut item = board_service::work_item_from_task(&task, root_card);
             if runtime.state.feature_flags.is_enabled(CLIENT_REVIEW_GUIDE_FLAG) {
                 let root_id = item.root_id.clone();
-                match runtime.state.work_db.lookup_review_guide(&root_id, None) {
+                match runtime.state.work_db.lookup_review_guide_summary(&root_id, None) {
                     Ok(snapshot) => client_review_guide::attach_review_guide_summary(&mut item, &snapshot),
                     Err(error) => {
                         tracing::warn!(
@@ -183,19 +183,16 @@ impl BoardRuntime for AppBoardRuntime {
             if on_open && let Some(version) = snapshot.version.as_ref() {
                 record_review_guide_opened(
                     &runtime.state,
-                    &ReviewGuideOpenObservation {
-                        found_current_guide: snapshot.current,
-                        root_task_id: snapshot.root_task_id.clone(),
-                        version_id: version.id.clone(),
-                        series_id: version.series_id.clone(),
-                        comparison_id: version.comparison_id.clone(),
-                        pr_url: snapshot
+                    &ReviewGuideOpenObservation::for_version(
+                        &runtime.state.work_db,
+                        snapshot.root_task_id.clone(),
+                        version,
+                        snapshot.current,
+                        snapshot
                             .summary
                             .as_ref()
-                            .map(|summary| summary.canonical_pr_url.clone())
-                            .filter(|url| !url.is_empty()),
-                        head_sha: snapshot.head_sha.clone(),
-                    },
+                            .map(|summary| summary.canonical_pr_url.clone()),
+                    ),
                 );
             }
             Ok(response)
@@ -1081,6 +1078,63 @@ mod board_runtime_tests {
         assert_eq!(refused.code(), tonic::Code::ResourceExhausted);
     }
 
+    /// The Mac viewer's two handlers, driven through their real dispatch path.
+    async fn mac_guide(
+        state: &Arc<ServerState>,
+        root: &str,
+    ) -> (boss_protocol::ReviewGuideSummary, boss_protocol::ReviewGuideVersion) {
+        use crate::app::review_guide::{handle_get_review_guide_content, handle_get_review_guide_summary};
+        use crate::app::tests::make_session_sink;
+        use crate::app::{Dispatch, FrontendEvent, FrontendRequest};
+
+        async fn sole_response(sink: &crate::app::SessionSink) -> FrontendEvent {
+            sink.close();
+            let response = sink.next().await.expect("handler must send a response").payload;
+            assert!(sink.next().await.is_none(), "handler must send exactly one response");
+            response
+        }
+        let dispatch = |sink: &Arc<crate::app::SessionSink>| {
+            Dispatch::builder()
+                .server_state(state.clone())
+                .work_db(state.work_db.clone())
+                .sink(sink.clone())
+                .session_id("session-test")
+                .request_id("req-1")
+                .recv_instant(std::time::Instant::now())
+                .decode_ms(0.0)
+                .build()
+        };
+
+        let sink = make_session_sink();
+        handle_get_review_guide_summary(
+            dispatch(&sink),
+            FrontendRequest::GetReviewGuideSummary {
+                root_task_id: root.to_owned(),
+                series_id: None,
+            },
+        )
+        .await;
+        let FrontendEvent::ReviewGuideSummary { summary } = sole_response(&sink).await else {
+            panic!("expected ReviewGuideSummary");
+        };
+        let summary = summary.expect("Mac summary");
+        let version_id = summary.readable_version_id.clone().expect("readable version");
+
+        let sink = make_session_sink();
+        handle_get_review_guide_content(
+            dispatch(&sink),
+            FrontendRequest::GetReviewGuideContent {
+                version_id,
+                on_open: false,
+            },
+        )
+        .await;
+        let FrontendEvent::ReviewGuideContent { content, .. } = sole_response(&sink).await else {
+            panic!("expected ReviewGuideContent");
+        };
+        (summary, content.expect("Mac content"))
+    }
+
     #[tokio::test]
     async fn phone_and_mac_return_the_same_guide_by_root_and_revision() {
         use boss_work_db::{CreateRevisionInput, FakePrStateChecker, PrOpenState};
@@ -1097,27 +1151,64 @@ mod board_runtime_tests {
             )
             .unwrap();
         let (runtime, _changes_tx, _watch_rx) = test_runtime(&state);
+        let (mac_summary, mac_content) = mac_guide(&state, &root).await;
 
         for id in [&root, &revision.id] {
             let phone = runtime.get_review_guide(id, false).await.unwrap();
-            let snapshot = state.work_db.lookup_review_guide(id, None).unwrap();
-            let mac_version = snapshot.version.as_ref().expect("Mac readable version");
             let phone_guide = phone.guide.as_ref().expect("phone guide");
-            assert_eq!(phone_guide.version_id, mac_version.id);
-            assert_eq!(phone_guide.markdown, mac_version.markdown);
-            assert_eq!(phone_guide.current, snapshot.current);
+            assert_eq!(
+                Some(phone_guide.version_id.as_str()),
+                mac_summary.readable_version_id.as_deref()
+            );
+            assert_eq!(phone_guide.version_id, mac_content.id);
+            assert_eq!(phone_guide.markdown, mac_content.markdown);
+            assert!(phone_guide.current, "the seeded guide is current");
             assert_eq!(
                 phone
                     .findings
                     .as_ref()
                     .map(|findings| (findings.status_text.as_str(), findings.addendum_markdown.as_str())),
-                snapshot
+                mac_summary
                     .findings
                     .as_ref()
                     .map(|findings| (findings.status_text.as_str(), findings.addendum_markdown.as_str()))
             );
-            assert_eq!(snapshot.root_task_id, root);
+            let item = runtime.get_work_item(id).await.unwrap();
+            assert!(item.review_guide.expect("WorkItem summary").current);
         }
+    }
+
+    #[tokio::test]
+    async fn phone_serves_an_outdated_guide_marked_not_current() {
+        let (state, _dir) = test_server_state();
+        let (root, _) = boss_work_db::test_support::seed_published_guide(&state.work_db, 25);
+        // A later capture moves the series to a newer comparison while the
+        // published version stays readable.
+        state
+            .work_db
+            .persist_pr_review_guide_source_capture(
+                &root,
+                2,
+                boss_work_db::PrSourceCaptureTrigger::Poller,
+                &boss_work_db::test_support::review_guide_source_packet("base2", "head2"),
+            )
+            .unwrap();
+        let (runtime, _changes_tx, _watch_rx) = test_runtime(&state);
+        let (mac_summary, mac_content) = mac_guide(&state, &root).await;
+
+        let phone = runtime.get_review_guide(&root, false).await.unwrap();
+        let guide = phone.guide.as_ref().expect("an outdated guide is still readable");
+        assert!(!guide.current);
+        assert_eq!(guide.markdown, mac_content.markdown);
+        assert_eq!(
+            Some(guide.version_id.as_str()),
+            mac_summary.readable_version_id.as_deref()
+        );
+
+        let item = runtime.get_work_item(&root).await.unwrap();
+        let summary = item.review_guide.expect("WorkItem summary");
+        assert!(!summary.current);
+        assert_eq!(Some(guide.version_id.as_str()), summary.readable_version_id.as_deref());
     }
 }
 

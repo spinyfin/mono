@@ -219,23 +219,10 @@ enum WorkPresentation {
             : .onExpand
     }
 
-    /// Fetch the body only when a readable version exists and the engine
-    /// advertised the capability. Generating with no readable version is not fetched.
-    static func shouldFetchReviewGuide(
-        hasCapability: Bool,
-        summary: Boss_Client_V1_ReviewGuideSummary?
-    ) -> Bool {
-        hasCapability && hasReadableGuide(summary)
-    }
-
-    /// Keep `on_open` pending until a load succeeds so Retry after a failure
-    /// still counts as the opening, and a later refresh does not.
-    static func consumePendingGuideOpen(pending: inout Bool, succeeded: Bool) -> Bool {
-        let onOpen = pending
-        if succeeded {
-            pending = false
-        }
-        return onOpen
+    /// The latest attempt failed and no earlier version is readable.
+    static func isGuideFailedWithoutVersion(_ summary: Boss_Client_V1_ReviewGuideSummary?) -> Bool {
+        guard let summary, !hasReadableGuide(summary) else { return false }
+        return summary.state == .failed
     }
 
     /// Transport retry is unsafe for a counted open: a lost reply would record twice.

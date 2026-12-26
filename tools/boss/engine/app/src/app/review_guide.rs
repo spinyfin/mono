@@ -295,7 +295,7 @@ pub(super) async fn handle_get_review_guide_summary(ctx: Dispatch, req: Frontend
     else {
         unreachable!()
     };
-    match work_db.lookup_review_guide(&root_task_id, series_id.as_deref()) {
+    match work_db.lookup_review_guide_summary(&root_task_id, series_id.as_deref()) {
         Ok(snapshot) => {
             let summary = snapshot.summary.map(|summary| {
                 let mut wire = boss_work_db::to_wire_review_guide_summary(summary);
@@ -331,11 +331,6 @@ pub(super) async fn handle_get_review_guide_content(ctx: Dispatch, req: Frontend
                 && let Ok(Some(root_task_id)) = work_db.root_task_id_for_review_guide_series(&version.series_id)
             {
                 let current = work_db.review_guide_is_current(&root_task_id).unwrap_or(false);
-                let head_sha = work_db
-                    .get_pr_review_guide_comparison_by_id(&version.comparison_id)
-                    .ok()
-                    .flatten()
-                    .map(|c| c.packet.head_sha);
                 let pr_url = work_db
                     .get_pr_review_guide_summary_for_root(&root_task_id)
                     .ok()
@@ -343,15 +338,7 @@ pub(super) async fn handle_get_review_guide_content(ctx: Dispatch, req: Frontend
                     .map(|s| s.canonical_pr_url);
                 record_review_guide_opened(
                     &server_state,
-                    &ReviewGuideOpenObservation {
-                        found_current_guide: current,
-                        root_task_id,
-                        version_id: version.id.clone(),
-                        series_id: version.series_id.clone(),
-                        comparison_id: version.comparison_id.clone(),
-                        pr_url,
-                        head_sha,
-                    },
+                    &ReviewGuideOpenObservation::for_version(&work_db, root_task_id, version, current, pr_url),
                 );
             }
             send_response(
@@ -383,6 +370,33 @@ pub(crate) struct ReviewGuideOpenObservation {
     pub comparison_id: String,
     pub pr_url: Option<String>,
     pub head_sha: Option<String>,
+}
+
+impl ReviewGuideOpenObservation {
+    /// Observation for one opened `version`. The head commit comes from the
+    /// version's comparison row, which both the Mac content handler and the
+    /// phone `GetReviewGuide` path read the same way.
+    pub(crate) fn for_version(
+        work_db: &boss_work_db::WorkDb,
+        root_task_id: String,
+        version: &boss_work_db::PrReviewGuideVersion,
+        found_current_guide: bool,
+        pr_url: Option<String>,
+    ) -> Self {
+        let head_sha = work_db
+            .review_guide_comparison_head_sha(&version.comparison_id)
+            .ok()
+            .flatten();
+        Self {
+            found_current_guide,
+            root_task_id,
+            version_id: version.id.clone(),
+            series_id: version.series_id.clone(),
+            comparison_id: version.comparison_id.clone(),
+            pr_url: pr_url.filter(|url| !url.is_empty()),
+            head_sha,
+        }
+    }
 }
 
 /// Count one person-opened review guide, and one that found no current guide

@@ -5,12 +5,14 @@
 
 use anyhow::Error as AnyhowError;
 
+use super::review_guide_sources::comparison_root_and_head_on;
 use crate::*;
 
 /// One lookup of a work item's review-guide series.
 ///
 /// `summary` is `None` when the item exists but has no series. `version` is
-/// `None` when there is no readable version yet (none / generating / failed).
+/// `None` when there is no readable version yet (none / generating / failed),
+/// and always `None` from [`WorkDb::lookup_review_guide_summary`].
 #[derive(Debug, Clone, bon::Builder)]
 #[builder(on(String, into))]
 pub struct ReviewGuideSnapshot {
@@ -19,7 +21,6 @@ pub struct ReviewGuideSnapshot {
     pub version: Option<PrReviewGuideVersion>,
     pub current: bool,
     pub findings: Option<boss_protocol::ReviewGuideFindings>,
-    pub head_sha: Option<String>,
     /// Set when live findings could not be loaded. The rest of the snapshot
     /// is still present so Mac summary can stay available; the phone RPC
     /// maps this to an internal error instead of omitting findings.
@@ -52,12 +53,16 @@ impl std::fmt::Display for ReviewGuideLookupError {
 impl std::error::Error for ReviewGuideLookupError {}
 
 impl WorkDb {
-    /// Resolve `work_item_id` to its chain root and load the series, readable
-    /// version, currentness, and live findings. `series_id` scopes the series
-    /// the same way [`Self::get_pr_review_guide_summary_for_root_scoped`] does.
+    /// Resolve `work_item_id` to its chain root and load the series summary,
+    /// currentness, and live findings, without the version markdown. This is
+    /// the cheap path for callers that poll or only need state. `series_id`
+    /// scopes the series the same way
+    /// [`Self::get_pr_review_guide_summary_for_root_scoped`] does.
     ///
-    /// Findings errors propagate. Unknown or non-task ids are [`ReviewGuideLookupError::NotFound`].
-    pub fn lookup_review_guide(
+    /// A failure to load findings does not fail the lookup; it is reported in
+    /// [`ReviewGuideSnapshot::findings_error`]. Unknown or non-task ids are
+    /// [`ReviewGuideLookupError::NotFound`].
+    pub fn lookup_review_guide_summary(
         &self,
         work_item_id: &str,
         series_id: Option<&str>,
@@ -66,22 +71,15 @@ impl WorkDb {
         if !matches!(kind, ItemKind::Task) {
             return Err(ReviewGuideLookupError::NotFound);
         }
-        let item = self.get_work_item(work_item_id).map_err(|error| {
-            if matches!(self.work_item_row_missing(work_item_id), Ok(true)) {
-                ReviewGuideLookupError::NotFound
-            } else {
-                ReviewGuideLookupError::storage(error)
-            }
-        })?;
-        let task = match item {
-            boss_protocol::WorkItem::Task(task) | boss_protocol::WorkItem::Chore(task) => task,
-            boss_protocol::WorkItem::Product(_) | boss_protocol::WorkItem::Project(_) => {
-                return Err(ReviewGuideLookupError::NotFound);
-            }
-        };
+        if self
+            .work_item_row_missing(work_item_id)
+            .map_err(ReviewGuideLookupError::storage)?
+        {
+            return Err(ReviewGuideLookupError::NotFound);
+        }
         let root_task_id = {
             let conn = self.connect().map_err(ReviewGuideLookupError::storage)?;
-            chain_root(&conn, &task.id).map_err(ReviewGuideLookupError::storage)?
+            chain_root(&conn, work_item_id).map_err(ReviewGuideLookupError::storage)?
         };
         let summary = self
             .get_pr_review_guide_summary_for_root_scoped(&root_task_id, series_id)
@@ -93,7 +91,6 @@ impl WorkDb {
                 version: None,
                 current: false,
                 findings: None,
-                head_sha: None,
                 findings_error: None,
             });
         };
@@ -112,27 +109,41 @@ impl WorkDb {
                     (None, Some(error.to_string()))
                 }
             };
-        let version = match summary.readable_version_id.as_deref() {
-            Some(version_id) => self
-                .get_pr_review_guide_version(version_id)
-                .map_err(ReviewGuideLookupError::storage)?,
-            None => None,
-        };
-        let head_sha = version.as_ref().and_then(|version| {
-            self.get_pr_review_guide_comparison_by_id(&version.comparison_id)
-                .ok()
-                .flatten()
-                .map(|capture| capture.packet.head_sha)
-        });
         Ok(ReviewGuideSnapshot {
             root_task_id,
             summary: Some(summary),
-            version,
+            version: None,
             current,
             findings,
-            head_sha,
             findings_error,
         })
+    }
+
+    /// [`Self::lookup_review_guide_summary`] plus the readable version's
+    /// markdown, for callers that return the guide body.
+    pub fn lookup_review_guide(
+        &self,
+        work_item_id: &str,
+        series_id: Option<&str>,
+    ) -> Result<ReviewGuideSnapshot, ReviewGuideLookupError> {
+        let mut snapshot = self.lookup_review_guide_summary(work_item_id, series_id)?;
+        let version_id = snapshot
+            .summary
+            .as_ref()
+            .and_then(|summary| summary.readable_version_id.as_deref());
+        if let Some(version_id) = version_id {
+            snapshot.version = self
+                .get_pr_review_guide_version(version_id)
+                .map_err(ReviewGuideLookupError::storage)?;
+        }
+        Ok(snapshot)
+    }
+
+    /// Head commit recorded for a comparison, for the open-audit row. Reads
+    /// one column; it does not touch the captured source packet.
+    pub fn review_guide_comparison_head_sha(&self, comparison_id: &str) -> anyhow::Result<Option<String>> {
+        let conn = self.connect()?;
+        Ok(comparison_root_and_head_on(&conn, comparison_id)?.map(|root| root.head_sha))
     }
 }
 

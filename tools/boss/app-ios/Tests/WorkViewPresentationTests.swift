@@ -333,15 +333,13 @@ final class WorkPresentationTests: XCTestCase {
             .brief)
     }
 
-    func testShouldFetchReviewGuideRequiresCapabilityAndReadableVersion() {
-        let ready = readySummary(state: .generating)
-        XCTAssertTrue(WorkPresentation.shouldFetchReviewGuide(hasCapability: true, summary: ready))
-        XCTAssertFalse(WorkPresentation.shouldFetchReviewGuide(hasCapability: false, summary: ready))
-
+    func testGuideWritingAndReadableAreDistinct() {
         let writing = readySummary(state: .generating, version: nil)
-        XCTAssertFalse(WorkPresentation.shouldFetchReviewGuide(hasCapability: true, summary: writing))
         XCTAssertTrue(WorkPresentation.isGuideWriting(writing))
         XCTAssertFalse(WorkPresentation.hasReadableGuide(writing))
+        XCTAssertFalse(WorkPresentation.isGuideFailedWithoutVersion(writing))
+        XCTAssertTrue(WorkPresentation.isGuideFailedWithoutVersion(readySummary(state: .failed, version: nil)))
+        XCTAssertFalse(WorkPresentation.isGuideFailedWithoutVersion(readySummary(state: .failed)))
     }
 
     func testGuideFetchMomentDefersInProgressUntilExpand() {
@@ -359,16 +357,6 @@ final class WorkPresentationTests: XCTestCase {
             WorkPresentation.guideFetchMoment(
                 section: .ready, hasCapability: true, summary: readySummary(state: .failed, version: nil)),
             .never)
-    }
-
-    func testConsumePendingGuideOpenSurvivesFailureThenClearsOnSuccess() {
-        var pending = true
-        XCTAssertTrue(WorkPresentation.consumePendingGuideOpen(pending: &pending, succeeded: false))
-        XCTAssertTrue(pending)
-        XCTAssertTrue(WorkPresentation.consumePendingGuideOpen(pending: &pending, succeeded: true))
-        XCTAssertFalse(pending)
-        XCTAssertFalse(WorkPresentation.consumePendingGuideOpen(pending: &pending, succeeded: false))
-        XCTAssertFalse(WorkPresentation.consumePendingGuideOpen(pending: &pending, succeeded: true))
     }
 
     func testReviewGuideRetryPolicyNeverWhenOnOpen() {
@@ -565,66 +553,73 @@ final class WorkBoardViewModelTests: XCTestCase {
         }
     }
 
-    func testLoadReviewGuideRetryAfterFailure() async throws {
+    func testLoaderFailedLoadThenRetryRecordsExactlyOneOpen() async throws {
         let attempts = Mutex(0)
         let transport = StubBoardTransport(
             hasCapability: { _ in true },
-            getReviewGuide: { _, onOpen in
+            getReviewGuide: { _, _ in
                 let attempt = attempts.withLock { value in value += 1; return value }
                 if attempt == 1 {
-                    XCTAssertTrue(onOpen)
                     throw RPCError(code: .unavailable, message: "down")
                 }
-                if attempt == 2 {
-                    XCTAssertTrue(onOpen)
-                    return guideResponse(versionID: "ver-retry", markdown: "ok")
-                }
-                XCTAssertFalse(onOpen)
                 return guideResponse(versionID: "ver-retry", markdown: "ok")
             }
         )
-        let board = WorkBoardViewModel(transport: transport)
-        var pending = true
-        do {
-            let onOpen = WorkPresentation.consumePendingGuideOpen(pending: &pending, succeeded: false)
-            _ = try await board.loadReviewGuide(workItemID: "task-1", onOpen: onOpen)
-            XCTFail("expected unavailable")
-        } catch let error as RPCError {
-            XCTAssertEqual(error.code, .unavailable)
-        }
-        let onOpen = WorkPresentation.consumePendingGuideOpen(pending: &pending, succeeded: false)
-        let recovered = try await board.loadReviewGuide(workItemID: "task-1", onOpen: onOpen)
-        _ = WorkPresentation.consumePendingGuideOpen(pending: &pending, succeeded: true)
-        XCTAssertEqual(recovered.guide.versionID, "ver-retry")
+        let loader = ReviewGuideLoader(board: WorkBoardViewModel(transport: transport), workItemID: "task-1")
+        await loader.load()
+        XCTAssertNil(loader.guide)
+        XCTAssertNotNil(loader.errorMessage)
+        XCTAssertEqual(transport.recordedGuideOpens, [true])
+
+        await loader.load()
+        XCTAssertEqual(loader.guide?.versionID, "ver-retry")
+        XCTAssertNil(loader.errorMessage)
         XCTAssertEqual(transport.recordedGuideOpens, [true, true])
-        XCTAssertFalse(pending)
-        let refresh = WorkPresentation.consumePendingGuideOpen(pending: &pending, succeeded: false)
-        _ = try await board.loadReviewGuide(workItemID: "task-1", onOpen: refresh)
+
+        await loader.load()
         XCTAssertEqual(transport.recordedGuideOpens, [true, true, false])
     }
 
-    func testInProgressLoadRecordsNoOpenAndExpandRecordsOne() async throws {
+    func testLoaderRecordsNoOpenUntilExpandAndOneOpenOnExpand() async throws {
         let transport = StubBoardTransport(
             hasCapability: { _ in true },
             getReviewGuide: { _, _ in guideResponse(versionID: "ver-working") }
         )
-        let board = WorkBoardViewModel(transport: transport)
-        let summary = readySummary()
+        let loader = ReviewGuideLoader(board: WorkBoardViewModel(transport: transport), workItemID: "task-working")
+        // An in-progress item appears: nothing is fetched until the guide is expanded.
         XCTAssertEqual(
-            WorkPresentation.guideFetchMoment(section: .working, hasCapability: true, summary: summary),
+            WorkPresentation.guideFetchMoment(section: .working, hasCapability: true, summary: readySummary()),
             .onExpand)
         XCTAssertTrue(transport.recordedGuideOpens.isEmpty)
+        XCTAssertNil(loader.guide)
 
-        var pending = true
-        let onOpen = WorkPresentation.consumePendingGuideOpen(pending: &pending, succeeded: false)
-        let loaded = try await board.loadReviewGuide(workItemID: "task-working", onOpen: onOpen)
-        _ = WorkPresentation.consumePendingGuideOpen(pending: &pending, succeeded: true)
-        XCTAssertEqual(loaded.guide.versionID, "ver-working")
+        await loader.load()
+        XCTAssertEqual(loader.guide?.versionID, "ver-working")
         XCTAssertEqual(transport.recordedGuideOpens, [true])
 
-        let secondExpand = WorkPresentation.consumePendingGuideOpen(pending: &pending, succeeded: false)
-        _ = try await board.loadReviewGuide(workItemID: "task-working", onOpen: secondExpand)
+        await loader.load()
         XCTAssertEqual(transport.recordedGuideOpens, [true, false])
+    }
+
+    func testLoaderResponseWithoutGuideKeepsTheOpenPending() async throws {
+        let responses = Mutex<[Boss_Client_V1_GetReviewGuideResponse]>([
+            Boss_Client_V1_GetReviewGuideResponse(),
+            guideResponse(versionID: "ver-late"),
+        ])
+        let transport = StubBoardTransport(
+            hasCapability: { _ in true },
+            getReviewGuide: { _, _ in responses.withLock { $0.removeFirst() } }
+        )
+        let loader = ReviewGuideLoader(board: WorkBoardViewModel(transport: transport), workItemID: "task-1")
+        await loader.load()
+        XCTAssertNil(loader.guide)
+        XCTAssertTrue(loader.loadedWithoutGuide)
+        XCTAssertNil(loader.errorMessage)
+
+        await loader.load()
+        XCTAssertEqual(loader.guide?.versionID, "ver-late")
+        XCTAssertFalse(loader.loadedWithoutGuide)
+        XCTAssertEqual(transport.recordedGuideOpens, [true, true])
     }
 
     func testAskCoordinatorPrefillPreservesExistingDraft() {

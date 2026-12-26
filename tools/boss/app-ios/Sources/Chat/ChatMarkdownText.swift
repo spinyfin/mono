@@ -1,3 +1,4 @@
+import BossTableLayout
 import Foundation
 import SwiftUI
 import Textual
@@ -208,15 +209,18 @@ enum PhoneMarkdown {
 }
 
 /// Horizontal-only scroll so a wide fence stays readable without clipping.
+/// Built on Textual's `Overflow` container: with text selection enabled the
+/// selection overlay claims every touch except the frames `Overflow`
+/// publishes, so a bare horizontal `ScrollView` could not be swiped.
 struct PhoneCodeBlockStyle: StructuredText.CodeBlockStyle {
     func makeBody(configuration: Configuration) -> some View {
-        ScrollView(.horizontal, showsIndicators: true) {
+        Overflow {
             configuration.label
                 .monospaced()
                 .textual.fontScale(0.85)
                 .textual.lineSpacing(.fontScaled(0.225))
                 .padding(12)
-                .fixedSize(horizontal: true, vertical: true)
+                .fixedSize(horizontal: false, vertical: true)
         }
         .background(
             RoundedRectangle(cornerRadius: 8)
@@ -231,62 +235,32 @@ struct PhoneCodeBlockStyle: StructuredText.CodeBlockStyle {
 }
 
 /// Wide tables scroll when they cannot fit. Wrapping cells wrap because the
-/// table is proposed the container width: a bare horizontal `ScrollView`
-/// proposes `nil`, which makes every cell take its full single-line width.
+/// table is proposed the container width that `Overflow` measures: a bare
+/// horizontal `ScrollView` proposes `nil`, which makes every cell take its
+/// full single-line width. Keeps the default style's cell spacing, dividers
+/// and padding.
 struct PhoneTableStyle: StructuredText.TableStyle {
+    private static let borderWidth: CGFloat = 1
+
     func makeBody(configuration: Configuration) -> some View {
-        AvailableWidthReader { availableWidth in
-            ScrollView(.horizontal, showsIndicators: true) {
-                ProposeWidthLayout(width: availableWidth) {
-                    configuration.label
-                        .fixedSize(horizontal: false, vertical: true)
-                }
+        Overflow { state in
+            ProposeWidthLayout(width: state.containerWidth) {
+                configuration.label
+                    .fixedSize(horizontal: false, vertical: true)
+                    .textual.tableOverlay { layout in
+                        Canvas { context, _ in
+                            for divider in layout.dividers() {
+                                context.fill(
+                                    Path(divider),
+                                    with: .color(Color.secondary.opacity(0.3))
+                                )
+                            }
+                        }
+                    }
+                    .padding(Self.borderWidth)
             }
         }
+        .textual.tableCellSpacing(horizontal: Self.borderWidth, vertical: Self.borderWidth)
         .textual.blockSpacing(.init(top: 0, bottom: 12))
-    }
-}
-
-/// Proposes a fixed width to its subview and reports the subview's real size
-/// without clamping. Same rule as the Mac markdown table style: cells that
-/// can wrap do wrap, and a table that cannot fit keeps a real scroll extent.
-private struct ProposeWidthLayout: Layout {
-    var width: CGFloat?
-
-    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
-        subviews.reduce(into: CGSize.zero) { result, subview in
-            let size = subview.sizeThatFits(childProposal(proposal))
-            result.width = max(result.width, size.width)
-            result.height = max(result.height, size.height)
-        }
-    }
-
-    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
-        for subview in subviews {
-            subview.place(
-                at: CGPoint(x: bounds.minX, y: bounds.minY),
-                anchor: .topLeading,
-                proposal: childProposal(proposal)
-            )
-        }
-    }
-
-    private func childProposal(_ proposal: ProposedViewSize) -> ProposedViewSize {
-        ProposedViewSize(width: width ?? proposal.width, height: proposal.height)
-    }
-}
-
-/// Measures the parent's proposal before entering the horizontal scroll view.
-private struct AvailableWidthReader<Content: View>: View {
-    @State private var availableWidth: CGFloat?
-    @ViewBuilder let content: (CGFloat?) -> Content
-
-    var body: some View {
-        content(availableWidth)
-            .frame(minWidth: 0, maxWidth: .infinity)
-            .onGeometryChange(for: CGFloat.self, of: \.size.width) { width in
-                guard width > 0, availableWidth != width else { return }
-                availableWidth = width
-            }
     }
 }

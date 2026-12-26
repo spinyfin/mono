@@ -84,9 +84,11 @@ pub fn response_from_snapshot(snapshot: &ReviewGuideSnapshot) -> Result<GetRevie
         status_text: findings.status_text.clone(),
         addendum_markdown: findings.addendum_markdown.clone(),
     });
+    // `error` is documented as set for FAILED only.
     let error = snapshot
         .summary
         .as_ref()
+        .filter(|_| state == ReviewGuideState::Failed)
         .and_then(|summary| summary.error.clone())
         .filter(|text| !text.is_empty());
     Ok(GetReviewGuideResponse {
@@ -147,7 +149,6 @@ mod tests {
                 status_text: "No open findings".into(),
                 addendum_markdown: "- none".into(),
             }),
-            head_sha: Some("abc".into()),
             findings_error: None,
         }
     }
@@ -171,7 +172,6 @@ mod tests {
             version: None,
             current: false,
             findings: None,
-            head_sha: None,
             findings_error: None,
         };
         let response = response_from_snapshot(&snapshot).unwrap();
@@ -201,7 +201,6 @@ mod tests {
                 version: None,
                 current: false,
                 findings: None,
-                head_sha: None,
                 findings_error: None,
             };
             let response = response_from_snapshot(&snapshot).unwrap();
@@ -250,7 +249,6 @@ mod tests {
             version: None,
             current: false,
             findings: None,
-            head_sha: None,
             findings_error: None,
         };
         let response = response_from_snapshot(&snapshot).unwrap();
