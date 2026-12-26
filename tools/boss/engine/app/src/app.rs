@@ -1922,6 +1922,9 @@ impl ServerState {
         work_db.set_project_plan_scope_review(
             feature_flags.is_enabled(boss_feature_flags::PROJECT_PLAN_SCOPE_REVIEW_FLAG),
         )?;
+        work_db.set_project_plan_unrequested_scope_review(
+            feature_flags.is_enabled(boss_feature_flags::PROJECT_PLAN_UNREQUESTED_SCOPE_REVIEW_FLAG),
+        )?;
         work_db.set_project_plan_merge_approval(
             feature_flags.is_enabled(boss_feature_flags::PROJECT_PLAN_MERGE_APPROVAL_FLAG),
         )?;

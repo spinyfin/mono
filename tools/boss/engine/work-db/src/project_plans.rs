@@ -62,25 +62,22 @@ pub(crate) fn project_plan_review_delivery_enabled(conn: &Connection) -> Result<
 
 pub(crate) const PROJECT_PLAN_VALUE_REVIEW_METADATA_KEY: &str = "project_plan_value_review";
 pub(crate) const PROJECT_PLAN_SCOPE_REVIEW_METADATA_KEY: &str = "project_plan_scope_review";
-
-/// Turn guidance for a `project_plan_review` event with `project_plan_merge_approval`
-/// enabled (the default). See [`editorial_review_guidance_with_merge_approval`]
-/// for the runtime kill-switch control.
-pub fn editorial_review_guidance(value_review: bool, scope_review: bool) -> String {
-    editorial_review_guidance_with_merge_approval(value_review, scope_review, true)
-}
+pub(crate) const PROJECT_PLAN_UNREQUESTED_SCOPE_REVIEW_METADATA_KEY: &str = "project_plan_unrequested_scope_review";
 
 /// Turn guidance for a `project_plan_review` event. `value_review` is the
 /// `project_plan_value_review` kill switch; `scope_review` is the
 /// `project_plan_scope_review` kill switch; `merge_approval` is the
-/// `project_plan_merge_approval` kill switch. Off leaves only the base shape
-/// checks (or, when only `merge_approval` is off, restores pre-Review Yes/No
-/// escalation for plan size and scope decisions). The coordinator reviews only;
-/// it never rewrites the plan or generates tasks itself.
-pub fn editorial_review_guidance_with_merge_approval(
+/// `project_plan_merge_approval` kill switch; `unrequested_scope_review` is the
+/// `project_plan_unrequested_scope_review` kill switch. Off restores the
+/// previous scope guidance while leaving `project_plan_scope_review` active.
+/// The coordinator reviews only; it never rewrites the plan or generates tasks
+/// itself. Pass every kill switch from the live metadata so a caller cannot
+/// silently ignore one.
+pub fn editorial_review_guidance_with_flags(
     value_review: bool,
     scope_review: bool,
     merge_approval: bool,
+    unrequested_scope_review: bool,
 ) -> String {
     let value_checks = if value_review {
         editorial_review_value_checks(merge_approval)
@@ -88,7 +85,7 @@ pub fn editorial_review_guidance_with_merge_approval(
         String::new()
     };
     let scope_checks = if scope_review {
-        editorial_review_scope_checks(merge_approval)
+        editorial_review_scope_checks(merge_approval, unrequested_scope_review)
     } else {
         String::new()
     };
@@ -98,7 +95,11 @@ pub fn editorial_review_guidance_with_merge_approval(
         ""
     };
     let scope_approve = if scope_review {
-        EDITORIAL_REVIEW_SCOPE_APPROVE_CLAUSE
+        if unrequested_scope_review {
+            EDITORIAL_REVIEW_UNREQUESTED_SCOPE_APPROVE_CLAUSE
+        } else {
+            EDITORIAL_REVIEW_SCOPE_APPROVE_CLAUSE
+        }
     } else {
         ""
     };
@@ -175,14 +176,15 @@ pub const EDITORIAL_REVIEW_VALUE_APPROVE_CLAUSE: &str =
     ", including all six value checks; the summary states the result of each value check by name";
 
 /// Shared scope checks with mode-specific owner decision instructions.
-fn editorial_review_scope_checks(merge_approval: bool) -> String {
+fn editorial_review_scope_checks(merge_approval: bool, unrequested_scope_review: bool) -> String {
     let scope_decision_check = if merge_approval {
         r#"- When every shape, value, and scope defect check passes and the `## Scope vs. the ask` section lists one or more scope decisions, record them for the owner's Review + Merge decision using `--verdict merge-signoff --scope-decision "<verbatim Decision S1: ...>"` (one `--scope-decision` per decision, or `--scope-decisions-file scratch/scope-decisions.txt`, one decision per line; add `--size-signoff` as well if Plan size also requires signoff). Never approve the plan on the owner's behalf with `--verdict approve`, and do not raise a separate `--verdict escalate` question for size/scope-only signoff. (If any `request-changes` finding also exists, return `request-changes` first so the design worker fixes all defects before advancing to Review.)"#
     } else {
         r#"- When the `## Scope vs. the ask` section lists one or more scope decisions, you must **raise them to the owner** as a card using `--verdict escalate` (`--question "<yes/no decision>" --explanation-file scratch/explanation.txt`), quoting each decision verbatim. Never approve the plan on the owner's behalf. (If `request-changes` findings also exist, return `request-changes` first so the design worker fixes them before escalating.)"#
     };
-    format!(
-        r#"
+    if !unrequested_scope_review {
+        return format!(
+            r#"
 Also check `## Scope vs. the ask` against the project goal or design brief:
 - Push back with `request-changes` when:
   - the design doc lacks the `## Scope vs. the ask` section (placed first after the title);
@@ -191,11 +193,37 @@ Also check `## Scope vs. the ask` against the project goal or design brief:
   - plan rows deliver work outside the stated scope.
 {scope_decision_check}
 "#
+        );
+    }
+    let no_owner_pass_clause = if merge_approval {
+        "do not pass it to the owner via `--verdict escalate` or `--verdict merge-signoff`"
+    } else {
+        "do not pass it to the owner via `--verdict escalate`"
+    };
+    format!(
+        r#"
+Also check `## Scope vs. the ask` against the project goal or design brief (the original ask, never an earlier draft of the design):
+- A question in the brief ("whether X", "should we X") is not a request for X. A new feature, screen, command or setting that nobody asked for belongs out of the design and plan by default; the doc may mention it in one line as an option not taken.
+- Push back with `request-changes` when:
+  - the design doc lacks the `## Scope vs. the ask` section (placed first after the title);
+  - the section's quoted ask ("What was asked") does not match the project goal or design brief;
+  - the doc plainly narrows, widens or reframes the ask (for example, non-goals that exclude part of the stated goal) without listing it as a scope decision ("Decision S1: ...");
+  - the doc or plan adds an unrequested feature, screen, command or setting (including one introduced to answer an open question in the brief or placed in its own PR) that is not required for the requested outcome — return `request-changes` so the design worker removes it; {no_owner_pass_clause}. Something the user asked for later (quoted in the doc with where they asked) is not unrequested and is not removed by this rule; it stays listed as a scope decision and goes to signoff as before. That later ask is not itself approval;
+  - the doc or plan includes an unrequested addition that the requested outcome genuinely cannot work without, yet states "Scope changes: None" or omits it as a scope addition explaining why it is required;
+  - a revision lists removing an unrequested addition from an earlier draft as a scope change or decision (scope is measured against the original ask, so removing something nobody asked for is not a scope change, needs no approval, and must not be listed as a decision — removing something the user did ask for still is a scope change and still requires a decision);
+  - plan rows deliver work outside the stated scope.
+{scope_decision_check}
+"#
     )
 }
 
-/// Extra condition on `approve` while the scope review is on.
+/// Extra condition on `approve` while the scope review is on and
+/// `project_plan_unrequested_scope_review` is off.
 pub const EDITORIAL_REVIEW_SCOPE_APPROVE_CLAUSE: &str = ", and confirms `## Scope vs. the ask` is present, matches the ask, has no unlisted scope changes or out-of-scope rows, and lists no scope decisions";
+
+/// Extra condition on `approve` while both `project_plan_scope_review` and
+/// `project_plan_unrequested_scope_review` are on.
+pub const EDITORIAL_REVIEW_UNREQUESTED_SCOPE_APPROVE_CLAUSE: &str = ", and confirms `## Scope vs. the ask` is present, matches the original ask, has no unlisted scope changes, unneeded unrequested additions, false removal decisions, or out-of-scope rows, and lists no scope decisions";
 
 /// Verdict clause documenting `--verdict merge-signoff` while `project_plan_merge_approval` is on.
 pub const EDITORIAL_REVIEW_MERGE_SIGNOFF_VERDICT_CLAUSE: &str = r#".
@@ -1604,6 +1632,19 @@ impl WorkDb {
     /// `true` when absent).
     pub fn project_plan_scope_review_enabled(&self) -> Result<bool> {
         let raw = self.get_metadata(PROJECT_PLAN_SCOPE_REVIEW_METADATA_KEY)?;
+        Ok(!matches!(raw.as_deref(), Some("false" | "0" | "off")))
+    }
+
+    /// Mirror the `project_plan_unrequested_scope_review` kill switch into
+    /// metadata.
+    pub fn set_project_plan_unrequested_scope_review(&self, enabled: bool) -> Result<()> {
+        self.set_metadata(PROJECT_PLAN_UNREQUESTED_SCOPE_REVIEW_METADATA_KEY, &enabled.to_string())
+    }
+
+    /// Read the mirrored `project_plan_unrequested_scope_review` kill switch
+    /// (defaults to `true` when absent).
+    pub fn project_plan_unrequested_scope_review_enabled(&self) -> Result<bool> {
+        let raw = self.get_metadata(PROJECT_PLAN_UNREQUESTED_SCOPE_REVIEW_METADATA_KEY)?;
         Ok(!matches!(raw.as_deref(), Some("false" | "0" | "off")))
     }
 

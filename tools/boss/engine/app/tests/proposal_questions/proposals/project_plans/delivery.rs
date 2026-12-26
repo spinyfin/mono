@@ -615,6 +615,48 @@ async fn project_plan_scope_review_flag_is_mirrored_for_prompt_composition() {
     assert!(!fx.server_state.work_db.project_plan_scope_review_enabled().unwrap());
 }
 
+#[tokio::test]
+async fn project_plan_unrequested_scope_review_flag_is_mirrored_for_prompt_composition() {
+    let fx = design_doc_read::published_design_fixture();
+    assert!(
+        fx.server_state
+            .work_db
+            .project_plan_unrequested_scope_review_enabled()
+            .unwrap()
+    );
+    call_plan_verb(
+        &fx.server_state,
+        None,
+        FrontendRequest::SetFeatureFlag {
+            name: boss_feature_flags::PROJECT_PLAN_UNREQUESTED_SCOPE_REVIEW_FLAG.into(),
+            enabled: false,
+            source: Some("test".into()),
+        },
+    )
+    .await;
+    assert!(
+        !fx.server_state
+            .work_db
+            .project_plan_unrequested_scope_review_enabled()
+            .unwrap()
+    );
+    call_plan_verb(
+        &fx.server_state,
+        None,
+        FrontendRequest::UnsetFeatureFlag {
+            name: boss_feature_flags::PROJECT_PLAN_UNREQUESTED_SCOPE_REVIEW_FLAG.into(),
+            source: Some("test".into()),
+        },
+    )
+    .await;
+    assert!(
+        fx.server_state
+            .work_db
+            .project_plan_unrequested_scope_review_enabled()
+            .unwrap()
+    );
+}
+
 struct RecordingDirectMergeExecutor {
     next_result: std::sync::Mutex<Result<String, String>>,
     calls: std::sync::Mutex<Vec<(String, Option<String>)>>,

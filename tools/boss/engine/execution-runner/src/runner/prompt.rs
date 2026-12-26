@@ -70,6 +70,11 @@ pub(super) struct ExecutionPromptParams<'a> {
     /// checks require.
     #[builder(default)]
     project_plan_scope_review: bool,
+    /// The `project_plan_unrequested_scope_review` kill switch: instruct design
+    /// authors/revisions to leave out unrequested additions and measure scope
+    /// against the original ask rather than earlier drafts.
+    #[builder(default = true)]
+    project_plan_unrequested_scope_review: bool,
     /// The `project_plan_keep_approved_entries` kill switch: tell revisions of
     /// a design to resubmit the plan only when its entries change.
     #[builder(default)]
@@ -272,6 +277,7 @@ fn compose_execution_prompt_body(
         revision_parent_is_design,
         project_plan_value_review,
         project_plan_scope_review,
+        project_plan_unrequested_scope_review,
         project_plan_keep_approved_entries,
         execution,
         work_item,
@@ -459,6 +465,7 @@ fn compose_execution_prompt_body(
                     parent_project,
                     design_guidance,
                     project_plan_scope_review,
+                    project_plan_unrequested_scope_review,
                 ));
                 if project_plan_value_review {
                     prompt.push_str(design::PROJECT_PLAN_VALUE_REQUIREMENTS);
@@ -482,6 +489,7 @@ fn compose_execution_prompt_body(
                     .revision_parent_is_design(revision_parent_is_design)
                     .project_plan_value_review(project_plan_value_review)
                     .project_plan_scope_review(project_plan_scope_review)
+                    .project_plan_unrequested_scope_review(project_plan_unrequested_scope_review)
                     .project_plan_keep_approved_entries(project_plan_keep_approved_entries)
                     .recovered_work(bookmark_recovery.is_some_and(|(_, has_work)| *has_work))
                     .run_done_proposals_seam_enabled(run_done_proposals_seam_enabled)
@@ -1358,6 +1366,8 @@ struct RevisionDirectiveOpts<'a> {
     revision_parent_is_design: bool,
     project_plan_value_review: bool,
     project_plan_scope_review: bool,
+    #[builder(default = true)]
+    project_plan_unrequested_scope_review: bool,
     #[builder(default)]
     project_plan_keep_approved_entries: bool,
     recovered_work: bool,
@@ -1389,6 +1399,7 @@ fn compose_revision_directive(
         revision_parent_is_design,
         project_plan_value_review,
         project_plan_scope_review,
+        project_plan_unrequested_scope_review,
         project_plan_keep_approved_entries,
         recovered_work,
         run_done_proposals_seam_enabled,
@@ -1432,7 +1443,11 @@ fn compose_revision_directive(
             out.push_str(design::PROJECT_PLAN_VALUE_REQUIREMENTS);
         }
         if project_plan_scope_review {
-            out.push_str(design::PROJECT_PLAN_SCOPE_REQUIREMENTS);
+            if project_plan_unrequested_scope_review {
+                out.push_str(design::PROJECT_PLAN_SCOPE_REQUIREMENTS_WITH_UNREQUESTED_CHECK);
+            } else {
+                out.push_str(design::PROJECT_PLAN_SCOPE_REQUIREMENTS);
+            }
         }
         if project_plan_keep_approved_entries {
             out.push_str(design::PROJECT_PLAN_REVISION_UNCHANGED_ENTRIES);

@@ -92,6 +92,7 @@ pub(super) fn compose_design_directive(
     parent_project: Option<&Project>,
     design_guidance: Option<&str>,
     project_plan_scope_review: bool,
+    project_plan_unrequested_scope_review: bool,
 ) -> String {
     let mut out = String::new();
     out.push_str(&design_guidance_block(design_guidance));
@@ -104,7 +105,11 @@ pub(super) fn compose_design_directive(
     out.push_str(&doc_structure_conventions_block());
     out.push_str("- the design must cover, at minimum, these sections (use these as headings unless the parent project's description specifies a different shape):\n");
     if project_plan_scope_review {
-        out.push_str(SCOPE_VS_ASK_SECTION_REQUIREMENT);
+        if project_plan_unrequested_scope_review {
+            out.push_str(SCOPE_VS_ASK_SECTION_REQUIREMENT_WITH_UNREQUESTED_CHECK);
+        } else {
+            out.push_str(SCOPE_VS_ASK_SECTION_REQUIREMENT);
+        }
     }
     out.push_str("  - **Goals** — what this project is trying to achieve, pulled from the parent project's goal/description above.\n");
     out.push_str("  - **Non-goals** — what is explicitly out of scope so reviewers don't have to guess.\n");
@@ -276,7 +281,8 @@ pub(super) const PROJECT_PLAN_VALUE_REQUIREMENTS: &str = "- **The plan review al
 pub(super) const PROJECT_PLAN_REVISION_UNCHANGED_ENTRIES: &str = "- **On this revision, skip resubmission only for an approved, unchanged plan.** If the stored plan is approved and your revision leaves its entries, edges and merge-order hints unchanged (for example it only edits the document's prose), do not run `propose project-plan` again: that approval stays approved. If the plan is pending, changes-requested or missing, publish the revised document and submit the plan as above even when its entries are unchanged, so it can be reviewed. If the plan is escalated, wait for the owner's decision before resubmitting; the engine rejects replacements during escalation. Otherwise, if you change any entry, edge or merge-order hint, regenerate the breakdown and resubmit as above; the changed plan is reviewed again.\n";
 
 /// Mandatory first section after the title in `kind = 'design'` docs while
-/// `project_plan_scope_review` is on.
+/// `project_plan_scope_review` is on and
+/// `project_plan_unrequested_scope_review` is off.
 pub(super) const SCOPE_VS_ASK_SECTION_REQUIREMENT: &str = r#"  - **Scope vs. the ask** (`## Scope vs. the ask`) — **mandatory, placed first after the title** (even if the parent project's description specifies a different shape). Use this structure (if there are no scope changes, the section says so explicitly):
     ```markdown
     ## Scope vs. the ask
@@ -287,9 +293,28 @@ pub(super) const SCOPE_VS_ASK_SECTION_REQUIREMENT: &str = r#"  - **Scope vs. the
     ```
 "#;
 
+/// Mandatory first section after the title in `kind = 'design'` docs while
+/// both `project_plan_scope_review` and
+/// `project_plan_unrequested_scope_review` are on.
+pub(super) const SCOPE_VS_ASK_SECTION_REQUIREMENT_WITH_UNREQUESTED_CHECK: &str = r#"  - **Scope vs. the ask** (`## Scope vs. the ask`) — **mandatory, placed first after the title** (even if the parent project's description specifies a different shape). Measure scope against the original ask, never against an earlier draft. A question in a brief ("whether X", "should we X") is not a request for X: leave out any new feature, screen, command or setting that nobody asked for (you may mention it in one line as an option not taken). Do not ask the user whether to add it, either in the questions manifest or under Risks / open questions. Something the user asked for later (quoted in the doc with where they asked) is not unrequested and is not removed by this rule; list it as a scope decision for owner signoff. That later ask is not itself approval. If the requested outcome cannot work without such an addition, you may include it, but you must list it as an addition to scope and say why — "Scope changes: None" is wrong in that case. Removing something the user never asked for from an earlier draft is not a scope change, needs no approval, and is not listed as a decision; removing something the user did ask for still is. Use this structure (if there are no scope changes, the section says so explicitly):
+    ```markdown
+    ## Scope vs. the ask
+    1. What was asked — the project goal / brief, quoted verbatim.
+    2. What this design solves — one or two sentences.
+    3. Scope changes — a numbered list of every way the design narrows, widens or reframes the original ask (including any unrequested addition required for the outcome to work, with why it is required), each phrased as a decision for the owner to approve or reject ("Decision S1: ..."). Non-goals that exclude part of the original ask belong here, not only in a non-goals list. Do not list removing an unrequested addition from an earlier draft as a decision.
+    4. Not delivered — the parts of the original ask this design will not deliver, and why.
+    ```
+"#;
+
 /// What the plan review's scope-vs-ask checks require on a design revision
-/// while `project_plan_scope_review` is on.
+/// while `project_plan_scope_review` is on and
+/// `project_plan_unrequested_scope_review` is off.
 pub(super) const PROJECT_PLAN_SCOPE_REQUIREMENTS: &str = "- **The plan review also enforces `## Scope vs. the ask`.** Ensure `## Scope vs. the ask` appears first after the title with all four items (What was asked quoted verbatim from the project goal/brief, What this design solves, Scope changes phrased as `Decision S1: ...` or an explicit statement that there are none, and Not delivered), and keep every plan row within the stated scope.\n";
+
+/// What the plan review's scope-vs-ask checks require on a design revision
+/// while both `project_plan_scope_review` and
+/// `project_plan_unrequested_scope_review` are on.
+pub(super) const PROJECT_PLAN_SCOPE_REQUIREMENTS_WITH_UNREQUESTED_CHECK: &str = "- **The plan review also enforces `## Scope vs. the ask`.** Ensure `## Scope vs. the ask` appears first after the title with all four items (What was asked quoted verbatim from the project goal/brief, What this design solves, Scope changes phrased as `Decision S1: ...` or an explicit statement that there are none, and Not delivered), and keep every plan row within the stated scope. Measure scope against the original ask, not an earlier draft. A question in the brief (\"whether X\", \"should we X\") is not a request for X: leave out any new feature, screen, command or setting nobody asked for (at most one line noting it as an option not taken); include one only if the requested outcome cannot work without it, listing it as an addition to scope and saying why (\"Scope changes: None\" is wrong in that case). Do not ask the user whether to add it, either in the questions manifest or under Risks / open questions. Something the user asked for later (quoted in the doc with where they asked) is not unrequested and is not removed by this rule; list it as a scope decision for owner signoff. That later ask is not itself approval. Removing something the user never asked for from an earlier draft is not a scope change, needs no approval, and must not be listed as a decision; removing something the user did ask for still is.\n";
 
 #[cfg(test)]
 mod plan_prompt_tests {
@@ -297,13 +322,29 @@ mod plan_prompt_tests {
 
     #[test]
     fn design_requires_submission_and_rendering_but_postmortem_does_not() {
-        let directive = compose_design_directive(None, None, true);
+        let directive = compose_design_directive(None, None, true, true);
         let boss = boss_engine_worker_bin::WORKER_BOSS_INVOCATION;
         assert!(directive.contains(&format!("{boss} propose project-plan --file <plan.json>")));
         assert!(directive.contains("--render-markdown <breakdown.md>"));
         assert!(directive.contains("same JSON"));
-        assert!(directive.contains(SCOPE_VS_ASK_SECTION_REQUIREMENT));
-        assert!(!compose_design_directive(None, None, false).contains(SCOPE_VS_ASK_SECTION_REQUIREMENT));
+        assert!(directive.contains(SCOPE_VS_ASK_SECTION_REQUIREMENT_WITH_UNREQUESTED_CHECK));
+        assert!(directive.contains(
+            "Do not ask the user whether to add it, either in the questions manifest or under Risks / open questions"
+        ));
+        assert!(directive.contains(
+            "Something the user asked for later (quoted in the doc with where they asked) is not unrequested and is not removed by this rule"
+        ));
+        assert!(directive.contains("That later ask is not itself approval"));
+        assert!(!directive.contains(SCOPE_VS_ASK_SECTION_REQUIREMENT));
+
+        let legacy_directive = compose_design_directive(None, None, true, false);
+        assert!(legacy_directive.contains(SCOPE_VS_ASK_SECTION_REQUIREMENT));
+        assert!(!legacy_directive.contains(SCOPE_VS_ASK_SECTION_REQUIREMENT_WITH_UNREQUESTED_CHECK));
+        assert!(!legacy_directive.contains("Do not ask the user whether to add it"));
+        assert!(!legacy_directive.contains("Something the user asked for later"));
+
+        assert!(!compose_design_directive(None, None, false, true).contains("## Scope vs. the ask"));
+        assert!(!compose_design_directive(None, None, false, false).contains("## Scope vs. the ask"));
         assert!(
             !compose_design_postmortem_directive(None, "/tmp/followups.json", None).contains("propose project-plan")
         );
