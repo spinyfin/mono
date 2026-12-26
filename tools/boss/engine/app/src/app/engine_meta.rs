@@ -7,6 +7,9 @@
 
 #[path = "flag_cleanup.rs"]
 pub(super) mod flag_cleanup;
+#[path = "router_flag_snapshot.rs"]
+mod router_flag_snapshot;
+pub(super) use router_flag_snapshot::push_router_flags;
 
 use super::*;
 
@@ -311,15 +314,6 @@ pub(super) async fn handle_list_feature_flags(ctx: Dispatch, req: FrontendReques
 /// Surface a flag change is attributed to when the request names none: the
 /// macOS Feature Flags pane, which predates the `source` field.
 const DEFAULT_FLAG_CHANGE_SOURCE: &str = "macos-app";
-
-/// Push the router flags into storage, which holds no flag store of its own.
-pub(super) fn push_router_flags(
-    work_db: &boss_work_db::WorkDb,
-    feature_flags: &boss_feature_flags::FeatureFlagsStore,
-) -> anyhow::Result<()> {
-    let flags = feature_flags.snapshot_all(None);
-    work_db.set_router_flags(flags.iter().map(|flag| (flag.name.as_str(), flag.enabled)))
-}
 
 pub(super) async fn handle_set_experiment_state(ctx: Dispatch, req: FrontendRequest) {
     let FrontendRequest::SetExperimentState { name, state } = req else {
