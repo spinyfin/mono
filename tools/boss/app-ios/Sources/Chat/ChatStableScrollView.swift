@@ -54,7 +54,16 @@ struct ChatScrollPositionPolicy {
         if offset < dragStartOffset - 0.5 { followsTail = false }
     }
 
-    mutating func readerSettled(offset: Double, contentHeight: Double, viewportHeight: Double) {
+    mutating func readerSettled(
+        offset: Double, startingAt dragStartOffset: Double,
+        contentHeight: Double, viewportHeight: Double
+    ) {
+        // A short drag up from the end is still a leave; the 40-point resume
+        // window only applies when the gesture did not finish above its start.
+        if offset < dragStartOffset - 0.5 {
+            followsTail = false
+            return
+        }
         followsTail = Self.isAtEnd(
             offset: offset, contentHeight: contentHeight, viewportHeight: viewportHeight)
     }
@@ -297,6 +306,7 @@ final class ChatScrollController<Content: View>: UIViewController, UIScrollViewD
         } else {
             policy.readerSettled(
                 offset: scrollView.contentOffset.y,
+                startingAt: Double(dragStartOffset ?? scrollView.contentOffset.y),
                 contentHeight: scrollView.contentSize.height,
                 viewportHeight: scrollView.bounds.height)
         }
