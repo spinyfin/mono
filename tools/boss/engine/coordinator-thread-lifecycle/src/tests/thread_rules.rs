@@ -275,3 +275,46 @@ fn image_only_owner_turns_count_when_finished_without_per_request_exchanges() {
     chat.persist_with_boundary("session:image-2", "", START + 3 * MINUTE, &["bbbb.png"], true);
     assert_eq!(chat.sweep(START + 5 * MINUTE)[0].status, Status::Resolved);
 }
+
+#[test]
+fn with_per_request_off_open_work_keeps_its_thread_until_finished() {
+    let mut chat = Chat::new();
+    chat.db.set_metadata("coordinator_thread_per_request", "false").unwrap();
+    let task = chat
+        .db
+        .fixture_chore(
+            CreateChoreInput::builder()
+                .product_id(&chat.product.id)
+                .name("Retry uploads")
+                .autostart(false)
+                .build(),
+        )
+        .unwrap();
+    chat.open("thr_work", Trigger::Followup, START);
+    chat.db
+        .tag_coordinator_thread_cli(
+            None,
+            "thr_work",
+            Some(&boss_protocol::CoordinatorThreadLink {
+                target_kind: boss_protocol::CoordinatorThreadLinkKind::WorkItem,
+                target_id: task.id.clone(),
+                product_id: Some(chat.product.id.clone()),
+            }),
+            None,
+            "manual",
+            START + MINUTE,
+        )
+        .unwrap();
+    chat.move_item(&task, "active");
+    chat.elsewhere(START + 2 * MINUTE);
+    chat.elsewhere(START + 3 * MINUTE);
+
+    assert!(chat.sweep(START + 4 * MINUTE).is_empty());
+    assert!(chat.sweep(START + INACTIVITY + DAY).is_empty());
+    assert_eq!(chat.status("thr_work"), Status::Active);
+
+    chat.move_item(&task, "done");
+    let finished = chat.sweep(START + 5 * MINUTE);
+    assert_eq!(finished.len(), 1);
+    assert_eq!(finished[0].status, Status::Resolved);
+}

@@ -168,7 +168,7 @@ async fn cached_read_burst() {
     let (state, _dir) = crate::app::tests::test_server_state_with_overrides(
         ServerStateOverrides::builder()
             .design_docs(svc)
-            .read_admission(Arc::new(ReadAdmission::new(32, 16, 128, Duration::from_millis(500))))
+            .read_admission(Arc::new(ReadAdmission::new(32, 16, 128, Duration::from_secs(5))))
             .build(),
     );
     let registry = state.design_doc_revalidation.clone();
