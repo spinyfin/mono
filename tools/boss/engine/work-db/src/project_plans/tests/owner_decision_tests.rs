@@ -721,14 +721,216 @@ fn orphaned_rerun_as_is_on_pr_bound_design_recovers_on_pr() {
 
     // Once a project_design execution completes after the decision, it no longer owes a run.
     let conn = db.connect().unwrap();
+    let answered_at: i64 = conn
+        .query_row(
+            "SELECT CAST(answered_at AS INTEGER) FROM operator_questions WHERE id = ?1",
+            [&card],
+            |row| row.get(0),
+        )
+        .unwrap();
     conn.execute(
-        "UPDATE work_executions SET status = 'completed', finished_at = '2099-01-01T00:00:00Z' WHERE id = ?1",
-        [&recovered.id],
+        "UPDATE work_executions SET status = 'completed', finished_at = ?2 WHERE id = ?1",
+        params![recovered.id, (answered_at - 1).to_string()],
+    )
+    .unwrap();
+    assert!(
+        crate::project_plans::bound_pr_owes_a_run(&conn, &design).unwrap(),
+        "completed run stamped before answered_at must not clear bound_pr_owes_a_run"
+    );
+    conn.execute(
+        "UPDATE work_executions SET status = 'completed', finished_at = ?2 WHERE id = ?1",
+        params![recovered.id, (answered_at + 1).to_string()],
     )
     .unwrap();
     assert!(
         !crate::project_plans::bound_pr_owes_a_run(&conn, &design).unwrap(),
         "completed re-run must clear bound_pr_owes_a_run"
+    );
+}
+
+#[test]
+fn rerun_as_is_on_parked_non_pr_design_succeeds_without_queueing() {
+    let (_dir, db, design, execution) = fixture();
+    db.connect()
+        .unwrap()
+        .execute("UPDATE tasks SET pr_url = NULL WHERE id = ?1", [&design])
+        .unwrap();
+    set_status(&db, &execution, "ready");
+    db.start_execution_run(&execution, "worker", "session", "lease", "workspace", "/tmp/workspace")
+        .unwrap();
+    stop(&db, &design, &execution);
+    db.reconcile_declared_incomplete_decisions(false).unwrap();
+    let card = declared_incomplete_card(&db, &design);
+
+    db.park_work_item_as_actor(&design, true, Some("parked for test"), "human")
+        .unwrap();
+
+    answer_rerun_as_is(&db, &card).expect("parked non-PR design Re-run as is must be accepted");
+    assert_eq!(pending_runs(&db, &design), Vec::<String>::new());
+    let updated = task(&db, &design);
+    assert_eq!(updated.status, TaskStatus::Todo);
+    assert!(updated.autostart);
+    assert!(updated.parked_at.is_some());
+}
+
+#[test]
+fn saving_edited_brief_on_parked_pr_bound_design_keeps_edit_and_reopens_decision() {
+    let (_dir, db, design, execution) = fixture();
+    set_status(&db, &execution, "ready");
+    db.start_execution_run(&execution, "worker", "session", "lease", "workspace", "/tmp/workspace")
+        .unwrap();
+    stop(&db, &design, &execution);
+    db.reconcile_declared_incomplete_decisions(false).unwrap();
+    let card = declared_incomplete_card(&db, &design);
+
+    db.answer_operator_question_from(
+        &card,
+        OperatorAnswer::MultipleChoice {
+            value: "Edit brief and re-run".into(),
+        },
+        db.pr_state_checker.as_ref(),
+        "human",
+        None,
+        false,
+    )
+    .unwrap();
+    db.park_work_item_as_actor(&design, true, Some("parked while editing"), "human")
+        .unwrap();
+
+    let new_brief = "Updated brief saved while parked.";
+    db.update_task(
+        &design,
+        boss_protocol::WorkItemPatch {
+            description: Some(new_brief.into()),
+            ..Default::default()
+        },
+        "human",
+    )
+    .expect("saving an edited brief on a parked PR-bound design must not roll back");
+
+    let updated = task(&db, &design);
+    assert_eq!(updated.description, new_brief);
+    assert_eq!(updated.blocked_reason.as_deref(), Some("awaiting_operator_answer"));
+    assert!(updated.parked_at.is_some());
+    assert_eq!(pending_runs(&db, &design), Vec::<String>::new());
+    assert_eq!(open_questions(&db, &design).len(), 1, "decision card must reopen");
+}
+
+#[test]
+fn orphaned_edit_brief_and_rerun_on_pr_bound_design_recovers_on_pr() {
+    let (_dir, db, design, execution) = fixture();
+    let expected_pr = task(&db, &design).pr_url.expect("design has bound PR");
+    set_status(&db, &execution, "ready");
+    db.start_execution_run(&execution, "worker", "session", "lease", "workspace", "/tmp/workspace")
+        .unwrap();
+    stop(&db, &design, &execution);
+    db.reconcile_declared_incomplete_decisions(false).unwrap();
+    let card = declared_incomplete_card(&db, &design);
+
+    db.answer_operator_question_from(
+        &card,
+        OperatorAnswer::MultipleChoice {
+            value: "Edit brief and re-run".into(),
+        },
+        db.pr_state_checker.as_ref(),
+        "human",
+        None,
+        false,
+    )
+    .unwrap();
+    assert!(
+        !crate::project_plans::bound_pr_owes_a_run(&db.connect().unwrap(), &design).unwrap(),
+        "awaiting_brief_edit must not owe a run before a changed brief is saved"
+    );
+
+    db.update_task(
+        &design,
+        boss_protocol::WorkItemPatch {
+            description: Some("Rewritten brief after stop card.".into()),
+            ..Default::default()
+        },
+        "human",
+    )
+    .unwrap();
+    let rerun = pending_runs(&db, &design)
+        .pop()
+        .expect("saving a changed brief queues a run");
+    db.start_execution_run(&rerun, "worker", "session2", "lease2", "workspace2", "/tmp/workspace2")
+        .unwrap();
+    set_status(&db, &rerun, "orphaned");
+
+    assert!(
+        crate::project_plans::bound_pr_owes_a_run(&db.connect().unwrap(), &design).unwrap(),
+        "orphaned Edit brief and re-run must keep bound_pr_owes_a_run true"
+    );
+    let recovered = db
+        .request_execution(
+            boss_protocol::RequestExecutionInput::builder()
+                .work_item_id(&design)
+                .build(),
+        )
+        .expect("recovery of orphaned edited-brief re-run must not be refused");
+    assert_eq!(recovered.kind, ExecutionKind::ProjectDesign);
+    assert_eq!(recovered.status, ExecutionStatus::Ready);
+    assert_eq!(recovered.pr_url.as_deref(), Some(expected_pr.as_str()));
+}
+
+#[test]
+fn cancelled_rerun_clears_bound_pr_owes_a_run() {
+    let (_dir, db, design, execution) = fixture();
+    set_status(&db, &execution, "ready");
+    db.start_execution_run(&execution, "worker", "session", "lease", "workspace", "/tmp/workspace")
+        .unwrap();
+    stop(&db, &design, &execution);
+    db.reconcile_declared_incomplete_decisions(false).unwrap();
+    let card = declared_incomplete_card(&db, &design);
+
+    answer_rerun_as_is(&db, &card).unwrap();
+    let rerun = pending_runs(&db, &design).pop().expect("Re-run as is queues a run");
+    db.start_execution_run(&rerun, "worker", "session2", "lease2", "workspace2", "/tmp/workspace2")
+        .unwrap();
+    set_status(&db, &rerun, "cancelled");
+
+    assert!(
+        !crate::project_plans::bound_pr_owes_a_run(&db.connect().unwrap(), &design).unwrap(),
+        "cancelled re-run must clear bound_pr_owes_a_run"
+    );
+}
+
+#[test]
+fn dismissed_second_stop_card_clears_bound_pr_owes_a_run() {
+    let (_dir, db, design, execution) = fixture();
+    set_status(&db, &execution, "ready");
+    db.start_execution_run(&execution, "worker", "session", "lease", "workspace", "/tmp/workspace")
+        .unwrap();
+    stop(&db, &design, &execution);
+    db.reconcile_declared_incomplete_decisions(false).unwrap();
+    let card = declared_incomplete_card(&db, &design);
+
+    answer_rerun_as_is(&db, &card).unwrap();
+    let rerun = pending_runs(&db, &design).pop().expect("Re-run as is queues a run");
+    db.start_execution_run(&rerun, "worker", "session2", "lease2", "workspace2", "/tmp/workspace2")
+        .unwrap();
+    stop(&db, &design, &rerun);
+    db.reconcile_declared_incomplete_decisions(false).unwrap();
+    let second_card = declared_incomplete_card(&db, &design);
+    assert_ne!(second_card, card);
+
+    assert!(
+        !crate::project_plans::bound_pr_owes_a_run(&db.connect().unwrap(), &design).unwrap(),
+        "newer open stop card must clear bound_pr_owes_a_run"
+    );
+
+    db.connect()
+        .unwrap()
+        .execute(
+            "UPDATE operator_questions SET status = 'withdrawn', withdrawn_reason = 'dismissed' WHERE id = ?1",
+            [&second_card],
+        )
+        .unwrap();
+    assert!(
+        !crate::project_plans::bound_pr_owes_a_run(&db.connect().unwrap(), &design).unwrap(),
+        "dismissed second stop card must still clear bound_pr_owes_a_run"
     );
 }
 

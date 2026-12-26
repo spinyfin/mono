@@ -1425,7 +1425,7 @@ pub struct ReviewGuideProposalPayload {
     pub body_markdown: String,
 }
 
-/// Body of a labelled `No:` section, stopping at `Recommendation:`.
+/// Body of a labelled `No:` section, stopping at the next known card section heading.
 pub fn explanation_no_section(explanation: &str) -> Option<String> {
     explanation_section(explanation, "No:")
 }

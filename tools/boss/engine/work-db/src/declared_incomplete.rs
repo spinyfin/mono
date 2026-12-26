@@ -633,7 +633,7 @@ pub(crate) fn resume_after_edit(
     if before.description == task.description {
         // Saving the brief unchanged is how the editor is cancelled.
         if brief_submitted {
-            reopen_decision(tx, pending, task, actor)?;
+            reopen_decision(tx, pending, task, actor, "declared_incomplete_edit_cancelled")?;
         }
         return Ok(());
     }
@@ -641,6 +641,16 @@ pub(crate) fn resume_after_edit(
         !task.description.trim().is_empty(),
         "The edited brief must not be empty."
     );
+    if !parking::upkeep_eligible(tx, &task.id)?
+        && task.kind == TaskKind::Design
+        && crate::dispatch_admission::primary_pr_awaits_review(tx, &task.id)?
+        && crate::project_plans::design_plan_answer_restart_enabled(tx)?
+    {
+        // Keep the owner's edited brief instead of rolling back update_task,
+        // and put the decision back in front of the owner until un-parked.
+        reopen_decision(tx, pending, task, actor, "declared_incomplete_edit_parked")?;
+        return Ok(());
+    }
     let question = answered_decision(tx, &task.id)?;
     restart_in_tx(pending, tx, task, &question, actor, false)?;
     stage_task_board_change(pending, tx, &task.id)?;
@@ -648,11 +658,14 @@ pub(crate) fn resume_after_edit(
 }
 
 /// Whether `work_item_id` is a design with an answered declared-incomplete
-/// `Restart` decision whose follow-up run has not yet completed. Used so
-/// recovery of a dead stop-card re-run on a PR-bound design stays permitted
-/// instead of being refused as a duplicate primary implementation.
+/// `Restart` or brief-saved `Resume` decision that still owes a follow-up run.
+/// Used so recovery of a dead stop-card re-run on a PR-bound design stays
+/// permitted instead of being refused as a duplicate primary implementation.
 pub(crate) fn restart_decision_owes_a_run(conn: &Connection, work_item_id: &str) -> Result<bool> {
-    if !query_task(conn, work_item_id)?.is_some_and(|task| task.kind == TaskKind::Design) {
+    let Some(task) = query_task(conn, work_item_id)? else {
+        return Ok(false);
+    };
+    if task.kind != TaskKind::Design || task.blocked_reason.as_deref() == Some(EDITING_BRIEF) {
         return Ok(false);
     }
     let record = conn
@@ -669,30 +682,73 @@ pub(crate) fn restart_decision_owes_a_run(conn: &Connection, work_item_id: &str)
     let Some(record) = record else {
         return Ok(false);
     };
-    let is_restart = match record.answer {
+    let disposition = match record.answer {
         Some(boss_protocol::OperatorAnswer::MultipleChoice { ref value }) => {
-            record.question.answer_type.choice_disposition(value) == Some(ChoiceDisposition::Restart)
+            record.question.answer_type.choice_disposition(value)
         }
-        _ => false,
+        _ => None,
     };
-    if !is_restart {
-        return Ok(false);
-    }
+    let requires_queued_run = match disposition {
+        Some(ChoiceDisposition::Restart) => false,
+        Some(ChoiceDisposition::Resume) => true,
+        _ => return Ok(false),
+    };
     let Some(answered_at) = record.answered_at else {
         return Ok(false);
     };
-    let completed_after: bool = conn.query_row(
+    // A newer declared-incomplete card (open, pending gatekeeper, answered, or
+    // dismissed/withdrawn) supersedes the earlier decision.
+    let superseded: bool = conn.query_row(
         "SELECT EXISTS(
-             SELECT 1 FROM work_executions
+             SELECT 1 FROM operator_questions
              WHERE work_item_id = ?1
-               AND kind = 'project_design'
-               AND status = 'completed'
-               AND COALESCE(finished_at, created_at) >= ?2
+               AND id LIKE ?2 || '%'
+               AND id != ?3
+               AND (
+                   created_at > ?4
+                   OR (
+                       created_at = ?4
+                       AND rowid > (SELECT rowid FROM operator_questions WHERE id = ?3)
+                   )
+               )
          )",
-        params![work_item_id, answered_at],
+        params![
+            work_item_id,
+            DECLARED_INCOMPLETE_QUESTION_ID_PREFIX,
+            record.question.id,
+            answered_at,
+        ],
         |row| row.get(0),
     )?;
-    Ok(!completed_after)
+    if superseded {
+        return Ok(false);
+    }
+    let latest_run: Option<(String, Option<String>)> = conn
+        .query_row(
+            "SELECT status, run_done_outcome
+             FROM work_executions
+             WHERE work_item_id = ?1
+               AND kind = 'project_design'
+               AND id != ?3
+               AND COALESCE(finished_at, created_at) >= ?2
+             ORDER BY created_at DESC, rowid DESC
+             LIMIT 1",
+            params![work_item_id, answered_at, record.question.execution_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()?;
+    match latest_run {
+        None => Ok(!requires_queued_run),
+        Some((status, run_done_outcome)) => {
+            let parsed = status.parse::<boss_protocol::ExecutionStatus>().ok();
+            match parsed {
+                Some(boss_protocol::ExecutionStatus::Orphaned) => Ok(true),
+                Some(boss_protocol::ExecutionStatus::Failed) => Ok(run_done_outcome.as_deref() != Some("blocked")),
+                Some(s) if !s.is_terminal() => Ok(true),
+                _ => Ok(false),
+            }
+        }
+    }
 }
 
 fn answered_decision(conn: &Connection, task_id: &str) -> Result<OperatorQuestionView> {
@@ -708,17 +764,19 @@ fn answered_decision(conn: &Connection, task_id: &str) -> Result<OperatorQuestio
     Ok(record.question)
 }
 
-/// Put the decision back in front of the owner after a cancelled brief edit.
+/// Put the decision back in front of the owner after a cancelled brief edit
+/// or a brief edit saved while the design is parked.
 fn reopen_decision(
     tx: &rusqlite::Transaction<'_>,
     pending: &mut PendingEvents,
     task: &Task,
     actor: &str,
+    basis: &str,
 ) -> Result<()> {
     let question = answered_decision(tx, &task.id)?;
     crate::task_status_audit::execute(
         tx,
-        "declared_incomplete_edit_cancelled",
+        basis,
         actor,
         "UPDATE tasks SET blocked_reason = 'awaiting_operator_answer', last_status_actor = ?2, updated_at = ?3
          WHERE id = ?1",
