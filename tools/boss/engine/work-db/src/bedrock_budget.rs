@@ -658,11 +658,19 @@ struct RunAuditRow {
     has_curr_month_row: bool,
 }
 
+/// Spend charged as per-run reservations (tokenless runs) rather than measured.
+#[derive(Clone, Copy, Debug, Default)]
+struct Reserved {
+    runs: u32,
+    microusd: i64,
+}
+
 fn evaluate_inner(
     conn: &Connection,
     now_epoch_s: i64,
     tz: MonthZone,
     exclude_unstarted_execution_id: Option<&str>,
+    reserved: &mut Reserved,
 ) -> Result<BedrockMonthlyBudgetStatus> {
     let window = month_window_in_tz(now_epoch_s, tz)?;
     let limit_usd = match load_limit_usd(conn) {
@@ -837,9 +845,10 @@ fn evaluate_inner(
         // Right after `start_execution_run` inserts a fresh `active` run row,
         // `worker_spawn` revalidates the execution's own driver decision before
         // spawning the pane (before any transcript or token hook can exist).
-        // Skip only that unstarted self row; other unmeasured runs, prior
-        // terminal runs, transcript-bearing runs, and explicit unavailable
-        // reasons still fail closed.
+        // Skip only that unstarted self row, so it is not even charged a
+        // reservation; stale unmeasured runs, transcript-bearing runs, and
+        // explicit unavailable reasons still fail closed, while other tokenless
+        // runs are charged a reservation rather than held.
         let is_self_unstarted = exclude_unstarted_execution_id.is_some_and(|exec_id| exec_id == row.execution_id)
             && in_progress
             && non_empty(row.transcript_path.as_deref()).is_none()
@@ -873,6 +882,10 @@ fn evaluate_inner(
                     // Pending (inside the grace window) or finished without
                     // usage: charge the conservative reservation.
                     spent_microusd = spent_microusd.saturating_add(BEDROCK_UNMEASURED_RUN_RESERVATION_MICROUSD);
+                    reserved.runs = reserved.runs.saturating_add(1);
+                    reserved.microusd = reserved
+                        .microusd
+                        .saturating_add(BEDROCK_UNMEASURED_RUN_RESERVATION_MICROUSD);
                 }
             }
         } else if usage_unavailable.is_some() {
@@ -965,14 +978,23 @@ fn evaluate_inner(
     let spent_wide = i128::from(spent_microusd);
     let spent_text = BedrockMonthlyBudgetStatus::format_microusd(spent_microusd);
     let reset_text = format_epoch_iso8601(window.resets_at_epoch_s);
+    let reserved_text = if reserved.runs > 0 {
+        format!(
+            " includes {} reserved for {} run(s) with no reported usage;",
+            BedrockMonthlyBudgetStatus::format_microusd(reserved.microusd),
+            reserved.runs
+        )
+    } else {
+        String::new()
+    };
     if spent_wide >= limit_microusd {
         let reason = if limit_usd == 0 {
             format!(
-                "Bedrock monthly dollar limit is $0.00 (no new Bedrock launches allowed; {spent_text} estimated at list price, not the AWS bill, this month)."
+                "Bedrock monthly dollar limit is $0.00 (no new Bedrock launches allowed; {spent_text} estimated at list price, not the AWS bill, this month;{reserved_text} resets {reset_text})."
             )
         } else {
             format!(
-                "Bedrock monthly dollar limit reached ({spent_text} / ${limit_usd}.00 estimate at list price, not the AWS bill); resets {reset_text}."
+                "Bedrock monthly dollar limit reached ({spent_text} / ${limit_usd}.00 estimate at list price, not the AWS bill;{reserved_text} resets {reset_text})."
             )
         };
         return Ok(BedrockMonthlyBudgetStatus::builder()
@@ -998,7 +1020,7 @@ fn evaluate_inner(
             .state(BedrockBudgetState::NearLimit)
             .held(false)
             .reason(format!(
-                "Bedrock spend is at {pct}% of the monthly dollar limit ({spent_text} / ${limit_usd}.00 estimate at list price, not the AWS bill); resets {reset_text}."
+                "Bedrock spend is at {pct}% of the monthly dollar limit ({spent_text} / ${limit_usd}.00 estimate at list price, not the AWS bill;{reserved_text} resets {reset_text})."
             ))
             .resets_at_epoch_s(window.resets_at_epoch_s)
             .legacy_attributed_runs(legacy_attributed_runs)
@@ -1033,7 +1055,17 @@ fn evaluate_in_tz_with_exclusion(
     tz: MonthZone,
     exclude_unstarted_execution_id: Option<&str>,
 ) -> BedrockMonthlyBudgetStatus {
-    let status = match evaluate_inner(conn, now_epoch_s, tz, exclude_unstarted_execution_id) {
+    evaluate_with_reserved(conn, now_epoch_s, tz, exclude_unstarted_execution_id).0
+}
+
+fn evaluate_with_reserved(
+    conn: &Connection,
+    now_epoch_s: i64,
+    tz: MonthZone,
+    exclude_unstarted_execution_id: Option<&str>,
+) -> (BedrockMonthlyBudgetStatus, Reserved) {
+    let mut reserved = Reserved::default();
+    let status = match evaluate_inner(conn, now_epoch_s, tz, exclude_unstarted_execution_id, &mut reserved) {
         Ok(status) => status,
         Err(err) => {
             let (month_key, resets_at_epoch_s) = month_window_in_tz(now_epoch_s, tz)
@@ -1054,15 +1086,18 @@ fn evaluate_in_tz_with_exclusion(
         }
     };
     if enforcement_enabled(conn) {
-        return status;
+        return (status, reserved);
     }
     // Switched off: keep the spend figures, report and enforce no hold.
-    BedrockMonthlyBudgetStatus {
-        state: BedrockBudgetState::Ok,
-        held: false,
-        reason: None,
-        ..status
-    }
+    (
+        BedrockMonthlyBudgetStatus {
+            state: BedrockBudgetState::Ok,
+            held: false,
+            reason: None,
+            ..status
+        },
+        reserved,
+    )
 }
 
 /// The `bedrock_monthly_budget` kill switch as mirrored into metadata. An
@@ -1096,12 +1131,25 @@ pub(crate) fn active_wait(
     split: Option<boss_protocol::DriverTrafficSplit>,
     exclude_unstarted_execution_id: Option<&str>,
 ) -> Option<DriverAllocationWait> {
-    let status = evaluate_in_tz_with_exclusion(conn, now_epoch_s, MonthZone::Local, exclude_unstarted_execution_id);
+    let (status, reserved) =
+        evaluate_with_reserved(conn, now_epoch_s, MonthZone::Local, exclude_unstarted_execution_id);
     if !status.held {
         return None;
     }
+    let limit_microusd = status
+        .limit_usd
+        .map(|limit| i128::from(limit) * i128::from(MICROUSD_PER_USD));
+    // Measured spend alone is below the limit: the hold exists only because of
+    // pending-run reservations, which disappear once usage lands or the run
+    // finishes, so recheck soon instead of parking until the month resets.
+    let reservation_only = status.spent_microusd.is_some_and(|spent| {
+        reserved.microusd > 0
+            && limit_microusd.is_some_and(|limit| i128::from(spent.saturating_sub(reserved.microusd)) < limit)
+    });
     let until_epoch_s = match status.state {
-        BedrockBudgetState::LimitReached if status.limit_usd != Some(0) => status.resets_at_epoch_s,
+        BedrockBudgetState::LimitReached if status.limit_usd != Some(0) && !reservation_only => {
+            status.resets_at_epoch_s
+        }
         // Zero limit or fail-closed unavailability: recheck periodically, while
         // config/flag updates still wake waiters immediately.
         _ => now_epoch_s.saturating_add(BEDROCK_BUDGET_UNAVAILABLE_RECHECK_SECS),
@@ -1734,8 +1782,9 @@ mod tests {
             assert!(!status.held);
         }
 
-        // 2. Launched run with no recorded tokens fails closed (never treated as free),
-        //    while its own unstarted launch revalidation does not self-block.
+        // 2. Launched run with no recorded tokens is charged the reservation (never
+        //    treated as free, not a hold), while its own unstarted launch
+        //    revalidation does not self-block.
         {
             let (_dir, db) = test_support::open_db();
             let product = test_support::create_test_product(&db);
@@ -2071,7 +2120,7 @@ mod tests {
     }
 
     #[test]
-    fn an_unmarked_unmeasured_run_still_holds_when_the_execution_start_time_is_cleared() {
+    fn an_unmarked_unmeasured_run_is_charged_the_reservation_when_the_execution_start_time_is_cleared() {
         let (_dir, db) = test_support::open_db();
         let product = test_support::create_test_product(&db);
         let execution_id = bedrock_exec(&db, &product.id, "worker may exist");
@@ -2104,6 +2153,33 @@ mod tests {
         assert!(!status.held, "{status:?}");
         assert_eq!(status.state, BedrockBudgetState::Ok);
         assert!(budget_admits(&db, &second));
+    }
+
+    #[test]
+    fn a_limit_hold_caused_only_by_a_reservation_is_rechecked_and_releases_when_usage_lands() {
+        let (_dir, db) = test_support::open_db();
+        let product = test_support::create_test_product(&db);
+        db.set_bedrock_monthly_budget_usd(5).unwrap();
+        let exec = bedrock_exec(&db, &product.id, "in flight");
+        start_bedrock_run(&db, &exec);
+
+        let now = boss_engine_utils::epoch_time::now_epoch_secs();
+        let wait = {
+            let conn = db.connect().unwrap();
+            active_wait(&conn, now, None, None).expect("reservation reaches the limit")
+        };
+        assert_eq!(wait.until_epoch_s, now + BEDROCK_BUDGET_UNAVAILABLE_RECHECK_SECS);
+        let status = db.bedrock_monthly_budget_status().unwrap();
+        assert_eq!(status.state, BedrockBudgetState::LimitReached);
+        assert!(
+            status.reason.as_deref().unwrap().contains("reserved for 1 run(s)"),
+            "{status:?}"
+        );
+
+        // Real usage far below the reservation lands; no limit or flag change.
+        db.set_run_cost_snapshot(&exec, snapshot(ERGO_GLOBAL, 1000)).unwrap();
+        let conn = db.connect().unwrap();
+        assert!(active_wait(&conn, now + BEDROCK_BUDGET_UNAVAILABLE_RECHECK_SECS, None, None).is_none());
     }
 
     #[test]

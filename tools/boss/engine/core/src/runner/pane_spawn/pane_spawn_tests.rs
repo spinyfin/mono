@@ -2931,8 +2931,11 @@ async fn deferred_review_marks_the_run_never_reached_and_leaves_bedrock_eligible
         db.run_provider_never_reached(&run.id).unwrap(),
         "a deferred review never reached its provider"
     );
-    assert!(
-        !db.bedrock_monthly_budget_status().unwrap().held,
-        "a deferred review must leave Bedrock eligible"
+    let status = db.bedrock_monthly_budget_status().unwrap();
+    assert!(!status.held, "a deferred review must leave Bedrock eligible");
+    assert_eq!(
+        status.spent_microusd,
+        Some(0),
+        "a deferred review must not be charged a reservation: {status:?}"
     );
 }
