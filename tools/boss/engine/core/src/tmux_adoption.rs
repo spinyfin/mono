@@ -630,18 +630,6 @@ where
         return outcome;
     }
 
-    // The authoritative token per session — never the `@boss_spawn_token`
-    // option mirror `list_sessions` also returns. See the module doc.
-    //
-    // The schema guard is read here too, once per live session, rather than
-    // only for sessions that match an adoptable row: a live token that
-    // matches no adoptable row can still resolve to a *terminal* execution
-    // below, and that branch must be guarded exactly the same way — a
-    // version-skewed session is equally unsafe to hand to
-    // `LiveWorkerConvergence::converge_live_worker` as it is to `adopt_one`.
-    // `None` means the schema itself could not be read (a `show-environment`
-    // failure distinct from "unset"); both branches below leave that session
-    // alone for a later sweep rather than guessing.
     let coordinator_sessions = match coordinator_sessions::coordinator_session_names(work_db) {
         Ok(names) => names,
         Err(err) => {
@@ -654,14 +642,28 @@ where
             return outcome;
         }
     };
+
+    // The authoritative token per session — never the `@boss_spawn_token`
+    // option mirror `list_sessions` also returns. See the module doc.
+    //
+    // The schema guard is read here too, once per live session, rather than
+    // only for sessions that match an adoptable row: a live token that
+    // matches no adoptable row can still resolve to a *terminal* execution
+    // below, and that branch must be guarded exactly the same way — a
+    // version-skewed session is equally unsafe to hand to
+    // `LiveWorkerConvergence::converge_live_worker` as it is to `adopt_one`.
+    // `None` means the schema itself could not be read (a `show-environment`
+    // failure distinct from "unset"); both branches below leave that session
+    // alone for a later sweep rather than guessing.
     let mut live_sessions = Vec::new();
     let mut session_schemas: HashMap<String, Option<Result<(), SchemaGuardFailure>>> = HashMap::new();
     for session in &sessions {
         // Coordinators share the private server but are represented by
         // metadata records rather than worker runs. Their lifecycle is
         // reconciled by `coordinator_tmux`; never feed their tokens into the
-        // worker leaked-session path. A device session whose record was
-        // cleared (unpair) is no longer in this set and is swept as a leak.
+        // worker leaked-session path. A device session whose device is
+        // missing or revoked is not in this set (even if its metadata
+        // lingers after a failed teardown) and is swept as a leak.
         if coordinator_sessions.contains(&session.name) {
             continue;
         }
