@@ -74,7 +74,7 @@ private struct ChatMessageRowView: View {
                 ChatLargeMessageSheet(text: message.text, title: message.largeMessage?.title ?? "Full message", author: author)
             }
             .task {
-                if captureFlags.presentLargeMessage, message.text.hasPrefix("# Coordinator session started") {
+                if captureFlags.presentLargeMessage, message.largeMessage?.title == "Handoff updated" {
                     showsFullMessage = true
                 }
             }

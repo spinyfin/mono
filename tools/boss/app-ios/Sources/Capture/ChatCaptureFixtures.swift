@@ -260,6 +260,25 @@ struct FixtureChatTransport: CoordinatorChatTransport {
         "## Section \($0)\n\nKeep the complete session context, decisions, and verification notes available.\n\n"
     }.joined()
 
+    /// About 8 KB — above the automatic 1,536-byte / 25-line cap and below the
+    /// conversational 16 KB / 300-line cap, so it collapses on iPhone and Mac.
+    static let handoffUpdate: String = {
+        let header = """
+        [Boss handoff update write_id=hw_8k from=main]
+        Another coordinator instance (main) updated `coordinator.handoff`. Treat this as the current operator-stated handoff:
+        --- handoff begins ---
+        ## Current session handoff
+
+        """
+        var body = ""
+        var index = 1
+        while header.utf8.count + body.utf8.count < 8 * 1024 {
+            body += "- Handoff bullet \(index): active branch status and verification notes for the current session.\n"
+            index += 1
+        }
+        return header + body + "--- handoff ends ---\n"
+    }()
+
     private static func largeMessageItems(longReplies: Bool) -> [Boss_Client_V1_ChatItem] {
         let ordinary = "The brief is available. What should we work on next?"
         let reply = (1...100).map {
@@ -268,8 +287,10 @@ struct FixtureChatTransport: CoordinatorChatTransport {
         }.joined()
         var bodies: [Boss_Client_V1_ChatItem.OneOf_Body] = [
             message(.user, "What changed since the last session?"),
-            message(.engine, largeBrief),
+            message(.engine, handoffUpdate),
             message(.coordinator, ordinary),
+            message(.user, "Keep the handoff notes current."),
+            message(.coordinator, "Will do. Watching CI and updating the handoff."),
         ]
         if longReplies {
             for index in 1...3 {

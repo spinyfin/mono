@@ -8,7 +8,7 @@ import XCTest
 final class ChatLargeMessageTests: XCTestCase {
     private let long = String(repeating: "context ", count: 2200)
 
-    func testOnlyLongNonConversationalMessagesCollapse() {
+    func testOnlyAutomaticSendersCollapse() {
         XCTAssertNotNil(ChatLargeMessage(role: .engine, text: long))
         XCTAssertNotNil(ChatLargeMessage(role: .peer, text: long))
         XCTAssertNotNil(ChatLargeMessage(role: .unspecified, text: long))
@@ -26,20 +26,55 @@ final class ChatLargeMessageTests: XCTestCase {
         XCTAssertEqual(ChatMessageRow(role: .UNRECOGNIZED(99), text: long).author, "Unknown sender")
     }
 
-    func testSharedThresholdBoundariesAndUnicode() {
-        XCTAssertFalse(ChatMessageSize.isLarge(String(repeating: "a", count: 16 * 1024)))
-        XCTAssertTrue(ChatMessageSize.isLarge(String(repeating: "a", count: 16 * 1024 + 1)))
-        XCTAssertTrue(ChatMessageSize.isLarge(String(repeating: "🦊", count: 5000)))
-        XCTAssertFalse(ChatMessageSize.isLarge(String(repeating: "x\n", count: 300)))
-        XCTAssertTrue(ChatMessageSize.isLarge(String(repeating: "x\n", count: 301)))
-        XCTAssertEqual(ChatMessageSize.countLines(in: "a\r\nb\rc\nd"), 4)
+    func testEightKilobyteHandoffCollapsesLiveAndFromHistory() throws {
+        let handoff = eightKilobyteHandoff()
+        XCTAssertGreaterThan(handoff.utf8.count, 7 * 1024)
+        XCTAssertLessThan(handoff.utf8.count, ChatMessageSize.conversationalByteThreshold)
+
+        for role in [Boss_Client_V1_MessageRole.engine, .peer, .unspecified, .UNRECOGNIZED(99)] {
+            XCTAssertEqual(ChatLargeMessage(role: role, text: handoff)?.title, "Handoff updated")
+        }
+        XCTAssertNil(ChatLargeMessage(role: .user, text: handoff))
+        XCTAssertNil(ChatLargeMessage(role: .coordinator, text: handoff))
+
+        let item = ChatItems.message("handoff", seq: 1, role: .engine, handoff)
+        var snapshot = Boss_Client_V1_ConversationSnapshot()
+        snapshot.items = [item]
+        var frame = Boss_Client_V1_ConversationFrame()
+        frame.cursor.epochID = "generation"
+        frame.cursor.seq = 1
+        frame.body = .snapshot(snapshot)
+        var projection = ConversationProjection()
+        _ = projection.apply(frame)
+        let live = try message(in: ChatTimeline.liveRows(projection))
+        var pages = ChatHistory()
+        pages.merge(ChatItems.page(session: "earlier", startedAtMs: 1, [item]))
+        let history = try message(in: pages.rows(excluding: []).filter { $0.content != .sessionStarted })
+        projection.prepareForSubscription()
+        _ = projection.apply(frame)
+        let reconnected = try message(in: ChatTimeline.liveRows(projection))
+        XCTAssertEqual(live.largeMessage?.title, "Handoff updated")
+        XCTAssertEqual(history.largeMessage?.title, "Handoff updated")
+        XCTAssertEqual(reconnected.largeMessage?.title, "Handoff updated")
+        XCTAssertEqual(live.largeMessage, history.largeMessage)
+        XCTAssertEqual(live.text, item.message.text)
+        XCTAssertEqual(history.text, item.message.text)
     }
 
-    func testTitleIsPlainBoundedHeadingOrFallback() {
-        XCTAssertEqual(ChatLargeMessage(role: .engine, text: "# **Session** `brief`\n" + long)?.title, "Session brief")
+    func testTitleIsSharedKnownHeaderHeadingOrFallback() {
+        XCTAssertEqual(
+            ChatLargeMessage(role: .engine, text: "# **Session** `brief`\n" + long)?.title,
+            "Session brief"
+        )
         XCTAssertEqual(ChatLargeMessage(role: .peer, text: long)?.title, "Full message")
-        XCTAssertEqual(ChatLargeMessage(role: .engine, text: "```\n# Not a heading\n```\n" + long)?.title, "Full message")
-        XCTAssertLessThanOrEqual(ChatLargeMessage(role: .engine, text: "# " + long)?.title.count ?? 0, 120)
+        XCTAssertEqual(
+            ChatLargeMessage(role: .engine, text: "```\n# Not a heading\n```\n" + long)?.title,
+            "Full message"
+        )
+        XCTAssertLessThanOrEqual(
+            ChatLargeMessage(role: .engine, text: "# " + long)?.title.count ?? 0,
+            ChatMessageSize.maxTitleLength
+        )
     }
 
     func testLiveHistoryAndReconnectMakeTheSamePresentationAndKeepAllText() throws {
@@ -65,6 +100,23 @@ final class ChatLargeMessageTests: XCTestCase {
         XCTAssertEqual(live.text, item.message.text)
         XCTAssertEqual(history.text, item.message.text)
         XCTAssertEqual(reconnected.text, item.message.text)
+    }
+
+    private func eightKilobyteHandoff() -> String {
+        let header = """
+        [Boss handoff update write_id=hw_8k from=main]
+        Another coordinator instance (main) updated `coordinator.handoff`. Treat this as the current operator-stated handoff:
+        --- handoff begins ---
+        ## Current session handoff
+
+        """
+        var body = ""
+        var index = 1
+        while header.utf8.count + body.utf8.count < 8 * 1024 {
+            body += "- Handoff bullet \(index): active branch status and verification notes for the current session.\n"
+            index += 1
+        }
+        return header + body + "--- handoff ends ---\n"
     }
 
     private func message(in rows: [ChatRow]) throws -> ChatMessageRow {

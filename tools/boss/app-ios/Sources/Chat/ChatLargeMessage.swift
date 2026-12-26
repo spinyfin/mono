@@ -12,29 +12,9 @@ struct ChatLargeMessage: Equatable {
         case .user, .coordinator: return nil
         default: break
         }
-        guard ChatMessageSize.isLarge(text) else { return nil }
+        guard ChatMessageSize.isLarge(text, kind: .automatic) else { return nil }
         byteCount = text.utf8.count
-        title = Self.heading(in: text) ?? "Full message"
-    }
-
-    private static func heading(in text: String) -> String? {
-        // Bound title work independently of document size. Never parse the full
-        // Markdown document just to draw a collapsed row.
-        var inFence = false
-        for line in text.prefix(2048).split(whereSeparator: \.isNewline) {
-            let trimmed = line.trimmingCharacters(in: .whitespaces)
-            if trimmed.hasPrefix("```") || trimmed.hasPrefix("~~~") { inFence.toggle(); continue }
-            guard !inFence else { continue }
-            let hashes = trimmed.prefix(while: { $0 == "#" }).count
-            guard (1...6).contains(hashes), trimmed.dropFirst(hashes).first == " " else { continue }
-            let heading = String(trimmed.dropFirst(hashes).prefix(120))
-                .trimmingCharacters(in: CharacterSet.whitespaces.union(CharacterSet(charactersIn: "#")))
-            guard !heading.isEmpty else { continue }
-            let plain = (try? AttributedString(
-                markdown: heading, options: .init(interpretedSyntax: .inlineOnlyPreservingWhitespace)))
-            return plain.map { String($0.characters) } ?? heading
-        }
-        return nil
+        title = ChatMessageSize.extractTitle(from: text)
     }
 }
 
