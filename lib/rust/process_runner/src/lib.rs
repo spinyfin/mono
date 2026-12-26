@@ -1,6 +1,7 @@
 //! Bounded synchronous process execution shared by command-line tools.
 use std::io::Read;
 use std::process::{Command, Output, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -119,6 +120,7 @@ pub fn output_blocking_timeout_in_group_with_stall(
         |_| {},
         || {},
         None,
+        None,
     )
 }
 
@@ -142,17 +144,21 @@ pub fn output_blocking_timeout_in_group_with_lifecycle(
         |_| {},
         before_reap,
         None,
+        None,
     )
 }
 
-/// Like [`output_blocking_timeout_in_group_with_lifecycle`], while mirroring
-/// stdout bytes into `partial_stdout` as they are read so callers can still
-/// inspect output emitted before a timeout or cancellation.
+/// Like [`output_blocking_timeout_in_group_with_lifecycle`], mirroring stdout
+/// bytes into `partial_stdout` as they are read so callers can still inspect
+/// output emitted before a timeout or cancellation, plus an optional external
+/// flag that expires the runner's own deadline through the same group-kill and
+/// `TimedOut` return path.
 #[cfg(unix)]
-pub fn output_blocking_timeout_in_group_with_partial_stdout(
+pub fn output_blocking_timeout_in_group_with_partial_stdout_and_expire(
     command: &mut Command,
     timeout: Duration,
     partial_stdout: Arc<Mutex<Vec<u8>>>,
+    expire: Option<Arc<AtomicBool>>,
     on_spawn: impl FnOnce(u32),
     before_reap: impl FnOnce(),
 ) -> std::io::Result<Output> {
@@ -168,6 +174,7 @@ pub fn output_blocking_timeout_in_group_with_partial_stdout(
         |_| {},
         before_reap,
         Some(partial_stdout),
+        expire,
     )
 }
 
@@ -222,6 +229,7 @@ pub fn output_bounded(
         on_poll,
         || {},
         None,
+        None,
     )
 }
 
@@ -232,6 +240,7 @@ fn output_with_lifecycle(
     mut on_poll: impl FnMut(Duration),
     before_reap: impl FnOnce(),
     partial_stdout: Option<Arc<Mutex<Vec<u8>>>>,
+    expire: Option<Arc<AtomicBool>>,
 ) -> std::io::Result<Output> {
     let Lifecycle {
         timeout,
@@ -266,11 +275,12 @@ fn output_with_lifecycle(
     let started = Instant::now();
     let deadline = started + timeout;
     let mut poll_delay = Duration::from_millis(1);
+    let is_expired = || expire.as_deref().is_some_and(|flag| flag.load(Ordering::Acquire));
     loop {
         on_poll(started.elapsed());
         match exited_without_reaping(&mut child) {
             Ok(true) => break,
-            Ok(false) if Instant::now() < deadline => {
+            Ok(false) if !is_expired() && Instant::now() < deadline => {
                 if stalled(last_progress.as_ref(), stall) {
                     kill(&mut child);
                     return Err(timed_out(&stall_reason(stall)));
@@ -294,7 +304,7 @@ fn output_with_lifecycle(
             let remaining = deadline.saturating_duration_since(Instant::now());
             match rx.recv_timeout(remaining.min(Duration::from_millis(20))) {
                 Ok(result) => return result,
-                Err(std::sync::mpsc::RecvTimeoutError::Timeout) if Instant::now() < deadline => {}
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) if !is_expired() && Instant::now() < deadline => {}
                 Err(_) => return Err(timed_out(&format!("exceeded {timeout:?} timeout"))),
             }
         }
