@@ -46,6 +46,9 @@ struct CoordinatorChatScrollFollowing: ViewModifier {
                     }
                     requestTarget(trigger: "layout")
                 }
+                follow.realizeUnmountedAnchorRow = { rowID in
+                    wakeLazyAnchorRow(rowID)
+                }
                 follow.renderProbe = renderProbe
                 renderProbe?.isFollowing = { follow.isFollowing }
                 renderProbe?.scrollToEdge = { edge in
@@ -55,11 +58,19 @@ struct CoordinatorChatScrollFollowing: ViewModifier {
                 onFollowStateChanged(follow.isFollowing)
                 if let pendingJump {
                     applyJump(pendingJump)
+                } else if follow.needsRemountScrollRestore {
+                    follow.needsRemountScrollRestore = false
+                    if follow.shouldFollowLayout {
+                        // Position synchronously on panel remount so the scroll
+                        // view never flashes minY = 0 while waiting for async catch-up.
+                        position.scrollTo(id: bottomTarget, anchor: .bottom)
+                    }
                 }
             }
             .onDisappear {
                 follow.onNearTop = nil
                 follow.layoutChanged = nil
+                follow.realizeUnmountedAnchorRow = nil
                 follow.renderProbe = nil
                 renderProbe?.isFollowing = nil
                 renderProbe?.scrollToEdge = nil
@@ -87,6 +98,12 @@ struct CoordinatorChatScrollFollowing: ViewModifier {
                 }
             }
             .onChange(of: follow.isFollowing) { _, isFollowing in
+                if !isFollowing {
+                    pendingMessageTarget = nil
+                    pendingEdgeCatchUp = false
+                    followsMeasuredEdge = false
+                    catchUpAtMeasuredEdge = false
+                }
                 onFollowStateChanged(isFollowing)
             }
             .onChange(of: contentVersion, initial: true) { _, next in
@@ -95,6 +112,7 @@ struct CoordinatorChatScrollFollowing: ViewModifier {
                     applyJump(pendingJump)
                     return
                 }
+                guard follow.shouldFollowLayout else { return }
                 pendingMessageTarget = appendedMessageTarget
                 requestTarget(trigger: "content", resetToTarget: true)
             }
@@ -179,6 +197,15 @@ struct CoordinatorChatScrollFollowing: ViewModifier {
                     catchUpAtMeasuredEdge = true
                 }
             }
+        }
+    }
+
+    private func wakeLazyAnchorRow(_ rowID: String) {
+        guard !follow.isFollowing, pendingJump == nil else { return }
+        position.scrollTo(id: rowID, anchor: .top)
+        DispatchQueue.main.async {
+            guard !follow.isFollowing, pendingJump == nil else { return }
+            position = ScrollPosition(idType: String.self)
         }
     }
 }

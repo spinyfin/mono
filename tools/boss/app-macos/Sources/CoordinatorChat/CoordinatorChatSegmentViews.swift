@@ -33,6 +33,7 @@ struct CoordinatorChatRenderedTimelineRow: Identifiable, Equatable {
     let canAnswerPermission: Bool
     var threadBadges: [CoordinatorChatThreadBadge] = []
     var showsJumpToFullChat = false
+    var isMessageExpanded: Bool? = nil
 
     var id: String { entry.id }
 
@@ -44,6 +45,7 @@ struct CoordinatorChatRenderedTimelineRow: Identifiable, Equatable {
                 && lhs.generation == rhs.generation
                 && lhs.threadBadges == rhs.threadBadges
                 && lhs.showsJumpToFullChat == rhs.showsJumpToFullChat
+                && lhs.isMessageExpanded == rhs.isMessageExpanded
         }
         guard lhs.entry == rhs.entry
             && lhs.liveAgentBox === rhs.liveAgentBox
@@ -55,6 +57,7 @@ struct CoordinatorChatRenderedTimelineRow: Identifiable, Equatable {
             && lhs.permissionAnswer == rhs.permissionAnswer
             && lhs.threadBadges == rhs.threadBadges
             && lhs.showsJumpToFullChat == rhs.showsJumpToFullChat
+            && lhs.isMessageExpanded == rhs.isMessageExpanded
         else { return false }
         if case let .item(timelineItem) = lhs.entry,
            case .permissionRequest = timelineItem.item.kind
@@ -97,6 +100,7 @@ struct CoordinatorChatSegmentActions {
     var onSwitchToTerminalCoordinator: () -> Void
     var onSelectThread: (String, String) -> Void = { _, _ in }
     var onShowInFullChat: (String) -> Void = { _ in }
+    var onSetMessageExpanded: (String, Bool) -> Void = { _, _ in }
 }
 
 /// Renders one virtualized `.lazy` transcript segment.
@@ -153,7 +157,7 @@ struct CoordinatorChatLazySegmentView: View, @MainActor Equatable {
                 }
             }
         }
-        .modifier(CoordinatorChatRowFrameProbe(id: segmentID))
+        .modifier(CoordinatorChatRowFrameProbe(id: segmentID, tracksScrollAnchor: false))
     }
 
     private func rowView(_ row: CoordinatorChatRenderedTimelineRow) -> some View {
@@ -161,7 +165,8 @@ struct CoordinatorChatLazySegmentView: View, @MainActor Equatable {
             row: row,
             onAnswerPermission: actions.onAnswerPermission,
             onSelectThread: actions.onSelectThread,
-            onShowInFullChat: actions.onShowInFullChat
+            onShowInFullChat: actions.onShowInFullChat,
+            onSetMessageExpanded: actions.onSetMessageExpanded
         )
     }
 }
@@ -171,6 +176,7 @@ struct CoordinatorChatTimelineRowView: View, @MainActor Equatable {
     var onAnswerPermission: (String, String) -> Void
     var onSelectThread: (String, String) -> Void = { _, _ in }
     var onShowInFullChat: (String) -> Void = { _ in }
+    var onSetMessageExpanded: (String, Bool) -> Void = { _, _ in }
 
     static func == (lhs: Self, rhs: Self) -> Bool {
         lhs.row == rhs.row
@@ -186,6 +192,7 @@ struct CoordinatorChatTimelineRowView: View, @MainActor Equatable {
         case let .compactionDivider(id, _):
             CoordinatorChatCompactionDividerView(id: id)
                 .equatable()
+                .modifier(CoordinatorChatRowFrameProbe(id: row.entry.id))
                 .id(row.entry.id)
         case let .item(timelineItem):
             if let liveAgentBox = row.liveAgentBox {
@@ -206,6 +213,7 @@ struct CoordinatorChatTimelineRowView: View, @MainActor Equatable {
             } else {
                 CoordinatorChatItemRow(
                     item: timelineItem.item,
+                    entryID: timelineItem.id,
                     agentItems: row.agentItems,
                     peerAgent: row.peerAgent,
                     coordinatorIsWaiting: row.coordinatorIsWaiting,
@@ -215,6 +223,8 @@ struct CoordinatorChatTimelineRowView: View, @MainActor Equatable {
                     onAnswerPermission: onAnswerPermission,
                     threadBadges: row.threadBadges,
                     showsJumpToFullChat: row.showsJumpToFullChat,
+                    isExpanded: row.isMessageExpanded,
+                    onSetExpanded: { onSetMessageExpanded(timelineItem.id, $0) },
                     onSelectThread: { threadId in onSelectThread(threadId, timelineItem.id) },
                     onShowInFullChat: { onShowInFullChat(timelineItem.id) }
                 )

@@ -18,7 +18,7 @@ struct CoordinatorChatPanel: View {
     @Environment(\.coordinatorChatRenderProbe) private var renderProbe
     @ObservedObject var model: CoordinatorChatModel
 
-    @State private var follow = CoordinatorChatFollowState()
+    private var follow: CoordinatorChatFollowState { model.followState }
 
     private static let bottomAnchorID = "coordinator-chat-bottom"
     private static let bottomPadding: CGFloat = 12
@@ -133,7 +133,8 @@ struct CoordinatorChatPanel: View {
                                     row: renderedRow(for: entry, waitingAgentIds: waitingAgentIds),
                                     onAnswerPermission: actions.onAnswerPermission,
                                     onSelectThread: actions.onSelectThread,
-                                    onShowInFullChat: actions.onShowInFullChat
+                                    onShowInFullChat: actions.onShowInFullChat,
+                                    onSetMessageExpanded: actions.onSetMessageExpanded
                                 )
                                 .equatable()
                             case let .lazy(entries, anchorAtEnd):
@@ -166,7 +167,12 @@ struct CoordinatorChatPanel: View {
                 .background(CoordinatorChatScrollLayoutCapture(
                     follow: follow,
                     historyPrependVersion: model.historyPrependVersion,
-                    contentVersion: model.scrollVersion
+                    contentVersion: model.scrollVersion,
+                    tailTargetID: currentTailRowTargetID,
+                    hasPendingEntryJump: {
+                        if case .entry = model.pendingScrollJump { return true }
+                        return false
+                    }()
                 ))
                 .background(CoordinatorChatSelectionQuoteCapture())
             }
@@ -208,6 +214,19 @@ struct CoordinatorChatPanel: View {
               case let .item(entry)? = model.timelineEntries.last,
               entry.isLive, case .message = entry.item.kind else { return nil }
         return entry.id
+    }
+
+    private var currentTailRowTargetID: String? {
+        if model.failureReason != nil {
+            return "coordinator-chat-failure"
+        }
+        if let lastOutgoing = model.visibleOutgoing.last {
+            return "outgoing-\(lastOutgoing.clientMessageId)"
+        }
+        if let streaming = model.visibleStreamingDisplay {
+            return "streaming-\(streaming.itemId)"
+        }
+        return model.timelineEntries.last?.id
     }
 
     /// Keep streaming replies and pending sends in the final lazy run so
@@ -268,6 +287,9 @@ struct CoordinatorChatPanel: View {
             },
             onShowInFullChat: { entryId in
                 model.showInFullChat(itemUid: entryId)
+            },
+            onSetMessageExpanded: { entryId, expanded in
+                model.setMessageExpanded(entryId, expanded)
             }
         )
     }
@@ -277,7 +299,7 @@ struct CoordinatorChatPanel: View {
     private func bottomAnchor(height: CGFloat) -> some View {
         Color.clear
             .frame(height: height)
-            .modifier(CoordinatorChatRowFrameProbe(id: Self.bottomAnchorID))
+            .modifier(CoordinatorChatRowFrameProbe(id: Self.bottomAnchorID, tracksScrollAnchor: false))
             .id(Self.bottomAnchorID)
     }
 
@@ -393,7 +415,8 @@ struct CoordinatorChatPanel: View {
             permissionAnswer: timelineItem.isLive ? permissionAnswer(for: timelineItem.item) : nil,
             canAnswerPermission: timelineItem.isLive && canAnswerPermission(for: timelineItem.item),
             threadBadges: model.threadBadges(forItemUid: timelineItem.id),
-            showsJumpToFullChat: model.activeFilterThreadID != nil
+            showsJumpToFullChat: model.activeFilterThreadID != nil,
+            isMessageExpanded: model.messageExpansionOverride(for: timelineItem.id)
         )
     }
 
