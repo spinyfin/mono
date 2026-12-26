@@ -97,6 +97,7 @@ pub(crate) fn last_delivered_record_for(raw: &str, spawn_token: &str) -> Option<
         write_id: parsed.write_id,
         body: parsed.body,
         notified_write_id: parsed.notified_write_id,
+        notified_body: parsed.notified_body,
     })
 }
 
@@ -113,6 +114,21 @@ pub struct DeliveredHandoff {
     pub body: Option<String>,
     /// Last confirmed notice, which may have omitted the actual changes.
     pub notified_write_id: Option<String>,
+    /// Body of `notified_write_id` when recorded so subsequent notices diff
+    /// only against what changed since the last notice (even after a summary
+    /// or undiffable notice) without advancing the CAS cursor.
+    pub notified_body: Option<String>,
+}
+
+impl DeliveredHandoff {
+    /// Whether the CAS cursor (`write_id`) is caught up with the last
+    /// confirmed notice. False after a summary or undiffable notice left
+    /// unseen content between the CAS cursor and the latest notification.
+    pub fn cas_cursor_is_current(&self) -> bool {
+        self.notified_write_id
+            .as_deref()
+            .is_none_or(|notified| notified == self.write_id)
+    }
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -123,6 +139,8 @@ struct LastDeliveredHandoff {
     body: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     notified_write_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    notified_body: Option<String>,
 }
 
 pub(crate) fn encode_last_delivered_handoff(spawn_token: &str, write_id: &str, body: Option<&str>) -> Result<String> {
@@ -131,6 +149,7 @@ pub(crate) fn encode_last_delivered_handoff(spawn_token: &str, write_id: &str, b
         write_id: write_id.to_owned(),
         body: body.map(str::to_owned),
         notified_write_id: None,
+        notified_body: None,
     })?)
 }
 
@@ -319,15 +338,22 @@ impl WorkDb {
         Ok(true)
     }
 
-    /// Confirm a notice only if the spawn and received baseline still match preparation.
-    /// A summary records notification without granting permission to overwrite unseen content.
+    /// Confirm a notice only if the spawn, CAS cursor, and notification baseline
+    /// still match preparation. Always advances the notification baseline
+    /// (`notified_write_id`, `notified_body`) so subsequent notices diff only
+    /// what changed since this notice; advances the CAS cursor (`write_id`,
+    /// `body`) only when `body` is `Some`, so a summary or undiffable notice
+    /// never grants permission to overwrite unseen content.
+    #[allow(clippy::too_many_arguments)]
     pub fn confirm_coordinator_handoff_notice(
         &self,
         instance_id: &str,
         spawn_token: &str,
         baseline_write_id: Option<&str>,
+        baseline_notified_write_id: Option<&str>,
         write_id: &str,
         body: Option<&str>,
+        notified_body: &str,
     ) -> Result<bool> {
         let mut conn = self.connect()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -348,7 +374,9 @@ impl WorkDb {
         let last = raw
             .as_deref()
             .and_then(|raw| last_delivered_record_for(raw, spawn_token));
-        if last.as_ref().map(|last| last.write_id.as_str()) != baseline_write_id {
+        let current_cas = last.as_ref().map(|last| last.write_id.as_str());
+        let current_notified = last.as_ref().and_then(|last| last.notified_write_id.as_deref());
+        if current_cas != baseline_write_id || current_notified != baseline_notified_write_id {
             return Ok(false);
         }
         let (received_id, received_body) = match body {
@@ -363,6 +391,7 @@ impl WorkDb {
             write_id: received_id.to_owned(),
             body: received_body.map(str::to_owned),
             notified_write_id: Some(write_id.to_owned()),
+            notified_body: Some(notified_body.to_owned()),
         })?;
         tx.execute(
             "INSERT INTO metadata (key, value) VALUES (?1, ?2)

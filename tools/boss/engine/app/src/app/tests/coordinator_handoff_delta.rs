@@ -191,6 +191,33 @@ async fn write_handoff(
     response
 }
 
+async fn read_handoff(state: &Arc<ServerState>, session: &LiveSession) -> CoordinatorHandoffView {
+    let sink = make_session_sink();
+    super::coordinator_handoff::handle_get_coordinator_handoff(
+        Dispatch::builder()
+            .work_db(state.work_db.clone())
+            .server_state(state.clone())
+            .sink(sink.clone())
+            .session_id("session-test")
+            .request_id("req-handoff-read")
+            .recv_instant(std::time::Instant::now())
+            .decode_ms(0.0)
+            .peer_pid(session.peer_pid)
+            .build(),
+        FrontendRequest::GetCoordinatorHandoff { redeliver: false },
+    )
+    .await;
+    sink.close();
+    let response = sink.next().await.expect("handoff read response").payload;
+    assert!(sink.next().await.is_none(), "handler must send exactly one response");
+    match response {
+        FrontendEvent::CoordinatorHandoffResult {
+            handoff: Some(handoff), ..
+        } => handoff,
+        other => panic!("expected CoordinatorHandoffResult(Some), got {other:?}"),
+    }
+}
+
 async fn expect_handoff_written(
     state: &Arc<ServerState>,
     session: &LiveSession,
@@ -561,6 +588,7 @@ async fn large_handoff_change_is_summarized_on_next_operator_input() {
             if last.notified_write_id.as_deref() == Some(&w1.write_id) {
                 assert_eq!(last.write_id, w0.write_id);
                 assert_eq!(last.body.as_deref(), Some("- short initial"));
+                assert_eq!(last.notified_body.as_deref(), Some(large_body.as_str()));
                 break;
             }
             tokio::time::sleep(Duration::from_millis(10)).await;
@@ -574,6 +602,57 @@ async fn large_handoff_change_is_summarized_on_next_operator_input() {
     ));
     send_operator_message(&phone.service, "cm-after-summary", "another question").await;
     assert_eq!(phone.host.wait_for_prompt_count(2).await[1].1, "another question");
+
+    // Read the handoff as advised by the summary notice, then make a one-line edit
+    // in the sibling session. The next notice must inline only that one line instead
+    // of repeating a cumulative summary, while keeping the CAS cursor stale until an
+    // explicit write merges the unread content.
+    let shown = read_handoff(&state, &phone).await;
+    assert_eq!(shown.write_id, w1.write_id);
+    let updated_body = format!("{large_body}\n- one line edit after summary");
+    let w2 = expect_handoff_written(&state, &main, &updated_body, Some(w1.write_id.clone())).await;
+    send_operator_message(&phone.service, "cm-one-line-after-summary", "next?").await;
+    let prompts = phone.host.wait_for_prompt_count(3).await;
+    let follow_up_wire = &prompts[2].1;
+    assert!(
+        follow_up_wire.contains("+ - one line edit after summary"),
+        "expected inline diff of only the one-line edit: {follow_up_wire}"
+    );
+    assert!(
+        !follow_up_wire.contains("too large to inline"),
+        "follow-up edit must not repeat summary: {follow_up_wire}"
+    );
+    assert!(
+        !follow_up_wire.contains("entry 0:") && !follow_up_wire.contains("entry 59:"),
+        "unchanged lines from the summarized handoff must not appear: {follow_up_wire}"
+    );
+    assert!(
+        !follow_up_wire.contains("--expected-write-id"),
+        "must not invite an unmerged overwrite after a skipped summary: {follow_up_wire}"
+    );
+    assert!(follow_up_wire.ends_with("next?"), "{follow_up_wire}");
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let last = state
+                .work_db
+                .coordinator_last_delivered_handoff(&phone.instance_id, &phone.spawn_token)
+                .unwrap()
+                .unwrap();
+            if last.notified_write_id.as_deref() == Some(&w2.write_id) {
+                assert_eq!(last.write_id, w0.write_id);
+                assert_eq!(last.body.as_deref(), Some("- short initial"));
+                assert_eq!(last.notified_body.as_deref(), Some(updated_body.as_str()));
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(matches!(
+        write_handoff(&state, &phone, "- still stale overwrite", None).await,
+        FrontendEvent::CoordinatorHandoffConflict { .. }
+    ));
     state.shutdown_coordinator_chat().await;
 }
 
@@ -645,10 +724,49 @@ async fn undiffable_handoff_notice_preserves_legacy_baseline_and_conflicts() {
         .unwrap();
     assert_eq!(baseline.write_id, old.write_id);
     assert_eq!(baseline.body, None);
-    assert_eq!(baseline.notified_write_id, Some(current.write_id));
+    assert_eq!(baseline.notified_write_id, Some(current.write_id.clone()));
+    assert_eq!(baseline.notified_body.as_deref(), Some("- new fact"));
     assert!(source.prepare(&phone.generation_id).is_none());
     assert!(matches!(
         write_handoff(&state, &phone, "- stale fact", None).await,
+        FrontendEvent::CoordinatorHandoffConflict { .. }
+    ));
+
+    // After reading the handoff, a one-line sibling edit must produce an inline
+    // diff of only that line instead of repeating "could not be diffed".
+    let shown = read_handoff(&state, &phone).await;
+    assert_eq!(shown.write_id, current.write_id);
+    let next_body = "- new fact\n- one line after legacy";
+    let next = expect_handoff_written(&state, &main, next_body, Some(current.write_id)).await;
+    let follow_up = source.prepare(&phone.generation_id).unwrap();
+    assert!(
+        follow_up.text.contains("+ - one line after legacy"),
+        "expected inline diff after legacy notice: {}",
+        follow_up.text
+    );
+    assert!(
+        !follow_up.text.contains("could not be diffed"),
+        "follow-up must not repeat undiffable notice: {}",
+        follow_up.text
+    );
+    assert!(
+        !follow_up.text.contains("--expected-write-id"),
+        "must not invite an unmerged overwrite after legacy baseline: {}",
+        follow_up.text
+    );
+    assert!(follow_up.body.is_none());
+    source.mark_delivered(&phone.generation_id, &follow_up);
+    let after = state
+        .work_db
+        .coordinator_last_delivered_handoff(&phone.instance_id, &phone.spawn_token)
+        .unwrap()
+        .unwrap();
+    assert_eq!(after.write_id, old.write_id);
+    assert_eq!(after.body, None);
+    assert_eq!(after.notified_write_id, Some(next.write_id));
+    assert_eq!(after.notified_body.as_deref(), Some(next_body));
+    assert!(matches!(
+        write_handoff(&state, &phone, "- still stale fact", None).await,
         FrontendEvent::CoordinatorHandoffConflict { .. }
     ));
     state.shutdown_coordinator_chat().await;

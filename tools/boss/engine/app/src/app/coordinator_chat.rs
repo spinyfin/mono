@@ -1001,12 +1001,20 @@ impl ServerState {
                     &current,
                     now,
                 );
-                Some(boss_engine_coordinator_chat::PendingHandoffDelta {
-                    write_id: current.write_id,
-                    baseline_write_id: last.map(|last| last.write_id),
-                    body: carries_changes.then_some(current.body),
-                    text,
-                })
+                let (baseline_write_id, baseline_notified_write_id) = match last.as_ref() {
+                    Some(last) => (Some(last.write_id.clone()), last.notified_write_id.clone()),
+                    None => (None, None),
+                };
+                Some(
+                    boss_engine_coordinator_chat::PendingHandoffDelta::builder()
+                        .write_id(current.write_id)
+                        .maybe_baseline_write_id(baseline_write_id)
+                        .maybe_baseline_notified_write_id(baseline_notified_write_id)
+                        .maybe_body(carries_changes.then(|| current.body.clone()))
+                        .notified_body(current.body)
+                        .text(text)
+                        .build(),
+                )
             },
             move |generation_id, pending| {
                 let Ok(Some(record)) = mark_db.coordinator_tmux_record_for_instance(&mark_instance_id) else {
@@ -1019,8 +1027,10 @@ impl ServerState {
                     &mark_instance_id,
                     &record.spawn_token,
                     pending.baseline_write_id.as_deref(),
+                    pending.baseline_notified_write_id.as_deref(),
                     &pending.write_id,
                     pending.body.as_deref(),
+                    &pending.notified_body,
                 ) {
                     tracing::warn!(
                         instance_id = %mark_instance_id,
