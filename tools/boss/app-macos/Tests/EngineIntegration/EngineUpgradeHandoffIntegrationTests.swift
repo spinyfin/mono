@@ -8,6 +8,16 @@ import XCTest
 /// atomic with respect to `boss` CLI auto-start, driving real OS processes
 /// (`engine_fixture_test` and `boss`).
 final class EngineUpgradeHandoffIntegrationTests: XCTestCase {
+    private var orderDiagnostics: EngineHandoffOrderDiagnostics?
+
+    override func record(_ issue: XCTIssue) {
+        if let orderDiagnostics {
+            self.orderDiagnostics = nil
+            print(orderDiagnostics.line())
+        }
+        super.record(issue)
+    }
+
     func testCLIAutoStartDuringAppUpgradeGapWaitsForAppEngineAndSucceeds() throws {
         let env = ProcessInfo.processInfo.environment
         let runfiles = try XCTUnwrap(env["TEST_SRCDIR"])
@@ -185,6 +195,9 @@ final class EngineUpgradeHandoffIntegrationTests: XCTestCase {
         )
         defer { terminateIfRunning(oldEngine.process) }
 
+        let diagnostics = EngineHandoffOrderDiagnostics(auditPath: auditPath, pidPath: pidPath)
+        orderDiagnostics = diagnostics
+
         let productJSON = try runCLISync(
             bossBin: bossBin,
             engineBin: engineBin,
@@ -209,6 +222,7 @@ final class EngineUpgradeHandoffIntegrationTests: XCTestCase {
             controlTokenPath: tokenPath
         )
         XCTAssertFalse(EngineHandoffGuard.isGateEnabled(featureFlagsPath: paths.featureFlagsPath))
+        let heldEngineCommand = try makeHeldEngineCommand(engineBin: engineBin, directory: dir)
 
         defer {
             // Reap whatever standalone engine the CLI auto-started in the gap.
@@ -245,8 +259,10 @@ final class EngineUpgradeHandoffIntegrationTests: XCTestCase {
                     engineBin: engineBin,
                     socketPath: launchSocket,
                     auditPath: auditPath,
-                    arguments: ["--json", "product", "list"]
+                    arguments: ["--json", "product", "list"],
+                    extraEnvironment: ["BOSS_ENGINE_CMD": "\(heldEngineCommand) --socket-path '\(launchSocket)'"]
                 )
+                diagnostics.cliExited()
                 XCTAssertTrue(String(data: out, encoding: .utf8)?.contains(productID) == true)
 
                 let controllerRef = try XCTUnwrap(controllerBox.get())
@@ -255,14 +271,18 @@ final class EngineUpgradeHandoffIntegrationTests: XCTestCase {
                     baseEnvironment: self.baseCleanEnvironment(from: env, auditPath: auditPath, appPID: nil)
                 )
                 launchEnv["BOSS_ENGINE_AUDIT_PATH"] = auditPath
-                let replacement = try self.spawnEngineProcess(
-                    engineBin: engineBin,
-                    socketPath: launchSocket,
-                    auditPath: auditPath,
-                    stderrPath: dir.appendingPathComponent("app-engine.stderr").path,
-                    environment: launchEnv
-                )
-                return replacement.process.processIdentifier
+                diagnostics.appEngineStarting()
+                let result = Result {
+                    try self.spawnEngineProcess(
+                        engineBin: engineBin,
+                        socketPath: launchSocket,
+                        auditPath: auditPath,
+                        stderrPath: dir.appendingPathComponent("app-engine.stderr").path,
+                        environment: launchEnv
+                    ).process.processIdentifier
+                }
+                diagnostics.appEngineStartFinished(result)
+                return try result.get()
             }
         )
         controllerBox.set(controller)
@@ -404,7 +424,8 @@ final class EngineUpgradeHandoffIntegrationTests: XCTestCase {
         engineBin: String,
         socketPath: String,
         auditPath: String,
-        arguments: [String]
+        arguments: [String],
+        extraEnvironment: [String: String] = [:]
     ) throws -> RunningCLI {
         let proc = Process()
         proc.executableURL = URL(fileURLWithPath: bossBin)
@@ -412,6 +433,7 @@ final class EngineUpgradeHandoffIntegrationTests: XCTestCase {
         var env = baseCleanEnvironment(from: ProcessInfo.processInfo.environment, auditPath: auditPath, appPID: nil)
         env["BOSS_SOCKET_PATH"] = socketPath
         env["BOSS_ENGINE_BIN"] = engineBin
+        env.merge(extraEnvironment) { _, extra in extra }
         proc.environment = env
         let stdout = Pipe()
         let stderr = Pipe()
@@ -423,19 +445,40 @@ final class EngineUpgradeHandoffIntegrationTests: XCTestCase {
         return RunningCLI(process: proc, stdout: stdout, stderr: stderr)
     }
 
+    /// A `BOSS_ENGINE_CMD` prefix that keeps a CLI-auto-started fixture engine
+    /// alive after the CLI exits. A fixture engine shuts down within a second of
+    /// its parent exiting, so the parent here is a shell that lasts as long as
+    /// both the engine and this test process.
+    private func makeHeldEngineCommand(engineBin: String, directory: URL) throws -> String {
+        let script = directory.appendingPathComponent("hold-engine.sh")
+        try Data(
+            """
+            '\(engineBin)' "$@" &
+            engine=$!
+            while kill -0 "$engine" 2>/dev/null && kill -0 \(getpid()) 2>/dev/null; do
+                sleep 0.1
+            done
+
+            """.utf8
+        ).write(to: script)
+        return "/bin/sh '\(script.path)'"
+    }
+
     private func runCLISync(
         bossBin: String,
         engineBin: String,
         socketPath: String,
         auditPath: String,
-        arguments: [String]
+        arguments: [String],
+        extraEnvironment: [String: String] = [:]
     ) throws -> Data {
         let running = try spawnCLIAsync(
             bossBin: bossBin,
             engineBin: engineBin,
             socketPath: socketPath,
             auditPath: auditPath,
-            arguments: arguments
+            arguments: arguments,
+            extraEnvironment: extraEnvironment
         )
         let result = running.wait()
         guard result.status == 0 else {
