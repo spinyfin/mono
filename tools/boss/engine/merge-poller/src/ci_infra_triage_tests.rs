@@ -1,4 +1,5 @@
 use boss_work_db::WorkDbTestCreators;
+mod ci_infra_retry_policy_tests;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 

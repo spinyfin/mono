@@ -401,6 +401,8 @@ pub async fn on_ci_failure_detected(
         log_ci_failure_deferred(candidate, "empty_failures", None);
         return false;
     }
+    let captured_failures = crate::ci_infra_triage::capture_durable_failures(work_db, probe, failures);
+    let failures = captured_failures.as_slice();
     let maintenance_disabled = auto_pr_maintenance_disabled(work_db, candidate, &probe.labels);
     let post_rebase_reason = match work_db.get_ci_merge_rebase(&candidate.work_item_id, &candidate.pr_url) {
         Ok(Some(rebase)) => {
@@ -671,14 +673,33 @@ pub async fn on_ci_failure_detected(
         record_repair(work_db, publisher, candidate, None).await;
         return false;
     }
+    let repair_after_retry = work_db.ci_retry_requires_repair_enabled().unwrap_or(true);
+    let durable_flake = repair_after_retry
+        && failures
+            .iter()
+            .any(|f| boss_github::check_runs::is_failed_flaky_changed_test(&f.name, &f.conclusion));
     let excluded_checks = infra_outcome.excluded_check_names();
     let failures: Vec<RequiredCheckFailure> = failures
         .iter()
         .filter(|f| !excluded_checks.iter().any(|name| name == &f.name))
+        .filter(|f| !durable_flake || boss_github::check_runs::is_failed_flaky_changed_test(&f.name, &f.conclusion))
         .cloned()
         .collect();
     let failures = failures.as_slice();
     if failures.is_empty() {
+        return false;
+    }
+    let already_retried = repair_after_retry
+        && work_db
+            .ci_head_was_retried(&candidate.work_item_id, head_sha)
+            .unwrap_or(false);
+    if already_retried
+        && !durable_flake
+        && !work_db
+            .ci_retry_has_failed_again(&candidate.work_item_id, head_sha, &encode_failed_checks(failures))
+            .unwrap_or(false)
+    {
+        log_ci_failure_deferred(candidate, "waiting_for_retried_ci_result", None);
         return false;
     }
 
@@ -730,7 +751,7 @@ pub async fn on_ci_failure_detected(
     // Work on one distinct failing check at a time. Include terminal attempts
     // in deduplication so re-observing a failure cannot mint another revision.
     // The budget gate above still surfaces genuine exhaustion on a red head.
-    let attempt_kind = if coordinator_extra_grant.is_some() {
+    let attempt_kind = if coordinator_extra_grant.is_some() || already_retried {
         "fix"
     } else {
         classify_pre_triage(failures)
@@ -747,7 +768,7 @@ pub async fn on_ci_failure_detected(
                 selected = Some(failure);
                 break;
             }
-            if classify_pre_triage(std::slice::from_ref(failure)) == "retrigger" {
+            if !already_retried && classify_pre_triage(std::slice::from_ref(failure)) == "retrigger" {
                 continue;
             }
             match work_db.ci_check_attempted(&candidate.work_item_id, head_sha, &failure.name) {

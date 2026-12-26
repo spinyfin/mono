@@ -2,6 +2,19 @@
 
 use super::*;
 
+#[test]
+fn durable_flake_brief_requires_a_real_fix_and_names_the_test() {
+    let mut attempt = sample_ci_attempt();
+    attempt.failed_checks = r#"[{"name":"flaky-changed-test: //example:race_test","conclusion":"FAILURE","target_url":"https://buildkite.com/org/repo/builds/7","provider":"buildkite"}]"#.into();
+    let prompt = treated_prompt(&attempt);
+    assert!(prompt.contains("//example:race_test"));
+    assert!(prompt.contains("Re-running the same commit cannot help"));
+    assert!(prompt.contains("An empty commit or weakening the check is not a fix"));
+    assert!(prompt.contains("already fixed on `main`"));
+    attempt.failed_checks = attempt.failed_checks.replace("FAILURE", "ERROR");
+    assert!(!treated_prompt(&attempt).contains("### A new commit is required"));
+}
+
 fn treated_prompt_with_bazel(attempt: &crate::work::CiRemediation, bazel_workspace: Option<bool>) -> String {
     let work_item = revision_task_with_created_via(None, "ci-fix:crm_frag_01");
     compose_execution_prompt(

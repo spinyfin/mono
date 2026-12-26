@@ -77,6 +77,38 @@ impl InfraTriageOutcome {
     }
 }
 
+/// Include durable commit statuses even when GitHub marks them optional.
+pub(crate) fn capture_durable_failures(
+    work_db: &WorkDb,
+    probe: &crate::PrLifecycleProbe,
+    failures: &[RequiredCheckFailure],
+) -> Vec<RequiredCheckFailure> {
+    // The flaky-test record is a commit status, often marked optional by
+    // GitHub. It still makes the required Buildkite check fail permanently.
+    let mut captured_failures = failures.to_vec();
+    if work_db.ci_retry_requires_repair_enabled().unwrap_or(true) {
+        for check in &probe.pr_checks {
+            let conclusion = check.conclusion.as_deref().unwrap_or("");
+            if boss_github::check_runs::is_failed_flaky_changed_test(&check.name, conclusion)
+                && !captured_failures.iter().any(|f| f.name == check.name)
+            {
+                let target_url = check.target_url.clone().unwrap_or_default();
+                let provider = boss_github::check_runs::provider_for_url(&target_url);
+                let provider_job_id = boss_github::check_runs::parse_provider_job_id(provider, &target_url);
+                captured_failures.push(RequiredCheckFailure {
+                    job_key: None,
+                    name: check.name.clone(),
+                    conclusion: conclusion.to_owned(),
+                    target_url,
+                    provider,
+                    provider_job_id,
+                });
+            }
+        }
+    }
+    captured_failures
+}
+
 fn build_log_excerpt(verdict: &Verdict, cleaned_log: Option<&str>) -> Option<String> {
     let raw = match verdict {
         Verdict::Transient { evidence, .. }
@@ -241,9 +273,42 @@ pub(crate) async fn triage_infra_failures_before_dispatch(
     failures: &[RequiredCheckFailure],
     make_reader: CiLogReaderFactory,
 ) -> InfraTriageOutcome {
-    let infra_retry_enabled = publisher.feature_flag_enabled(CI_INFRA_FAILURE_RETRY_FLAG);
+    if work_db.ci_retry_requires_repair_enabled().unwrap_or(true) {
+        let durable: Vec<_> = failures
+            .iter()
+            .filter(|f| boss_github::check_runs::is_failed_flaky_changed_test(&f.name, &f.conclusion))
+            .collect();
+        if !durable.is_empty() {
+            for failure in durable {
+                let result = work_db.record_ci_failure_classification(
+                    CiFailureClassificationInsertInput::builder()
+                        .product_id(&candidate.product_id)
+                        .work_item_id(&candidate.work_item_id)
+                        .pr_url(&candidate.pr_url)
+                        .head_sha(head_sha)
+                        .check_name(&failure.name)
+                        .job_id(format!("commit-status:{}", failure.name))
+                        .verdict("code")
+                        .decision("dispatch_fix")
+                        .signal_label("Changed test was flaky; this commit cannot pass on retry")
+                        .provider_url(&failure.target_url)
+                        .build(),
+                );
+                if let Err(err) = result {
+                    tracing::warn!(?err, "could not record durable flaky-test classification");
+                }
+            }
+            // No provider retry on a head that the durable gate already rejects.
+            return InfraTriageOutcome::fallback_empty();
+        }
+    }
+    let worker_already_retried = work_db.ci_retry_requires_repair_enabled().unwrap_or(true)
+        && work_db
+            .ci_head_was_retried(&candidate.work_item_id, head_sha)
+            .unwrap_or(false);
+    let infra_retry_enabled = publisher.feature_flag_enabled(CI_INFRA_FAILURE_RETRY_FLAG) && !worker_already_retried;
     let coordinator_enabled = publisher.feature_flag_enabled(CI_BG_COORDINATOR_JUDGEMENT_FLAG);
-    if !infra_retry_enabled && !coordinator_enabled {
+    if !infra_retry_enabled && !coordinator_enabled && !worker_already_retried {
         return InfraTriageOutcome::fallback_empty();
     }
     if failures.is_empty() {
@@ -289,6 +354,7 @@ pub(crate) async fn triage_infra_failures_before_dispatch(
                 Ok(Some(existing)) => {
                     if (!existing.is_auto_retry() || !is_fresh_epoch_secs(&existing.created_at))
                         && existing.verdict != "indeterminate"
+                        && !worker_already_retried
                     {
                         record_settled_existing_verdict(&existing, &mut saw_concrete_code_failure, &mut unclear_jobs);
                         unclassifiable_or_prior_fallback += 1;

@@ -2243,6 +2243,8 @@ fn compose_ci_remediation_fragment_with_evidence(
     ));
     out.push_str(&format!("**Attempt id**: `{}`\n\n", attempt.id));
 
+    ci_fix_detailed::push_durable_flake_guidance(&mut out, attempt);
+
     let captured_checks = render_failed_checks_markdown(&attempt.failed_checks);
     // A Trunk eviction with nothing captured is the shape that destroyed
     // flunge#1137: the engine could not name a failing build, the prompt

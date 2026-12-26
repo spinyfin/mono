@@ -177,6 +177,12 @@ pub struct RequiredCheckFailure {
     pub provider_job_id: Option<String>,
 }
 
+/// A durable changed-test flake record cannot pass on this commit. `error`
+/// records are deliberately excluded: they request classification on retry.
+pub fn is_failed_flaky_changed_test(name: &str, conclusion: &str) -> bool {
+    name.starts_with("flaky-changed-test:") && conclusion.eq_ignore_ascii_case("failure")
+}
+
 /// Infer the CI provider from a check's `targetUrl` host.
 pub fn provider_for_url(url: &str) -> CiProvider {
     if url.is_empty() {
