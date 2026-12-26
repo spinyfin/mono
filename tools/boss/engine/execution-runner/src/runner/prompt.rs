@@ -151,6 +151,8 @@ pub(super) struct ExecutionPromptParams<'a> {
     /// the `ci_fix_detailed_brief` arm recorded at launch.
     #[builder(default)]
     ci_fix_detailed_brief: bool,
+    #[builder(default = true)]
+    ci_retry_requires_repair: bool,
     /// When true, a pre-merge review-finding revision prompt includes pinned
     /// review-fix evidence from [`Self::review_fix_evidence`]. Set from the
     /// `review_fix_evidence_v1` arm recorded at launch.
@@ -295,6 +297,7 @@ fn compose_execution_prompt_body(
         ci_build_decision,
         ci_as_checkleft,
         ci_fix_detailed_brief,
+        ci_retry_requires_repair,
         review_fix_evidence_v1,
         review_fix_evidence,
         review_finding_ids,
@@ -490,6 +493,7 @@ fn compose_execution_prompt_body(
                     .ci_as_build(ci_as_build)
                     .ci_as_checkleft(ci_as_checkleft)
                     .ci_fix_detailed_brief(ci_fix_detailed_brief)
+                    .ci_retry_requires_repair(ci_retry_requires_repair)
                     .review_fix_evidence_v1(review_fix_evidence_v1)
                     .maybe_review_fix_evidence(review_fix_evidence)
                     .worker_terminal_protocol(worker_terminal_protocol)
@@ -1367,6 +1371,8 @@ struct RevisionDirectiveOpts<'a> {
     ci_as_build: bool,
     ci_as_checkleft: bool,
     ci_fix_detailed_brief: bool,
+    #[builder(default = true)]
+    ci_retry_requires_repair: bool,
     #[builder(default)]
     review_fix_evidence_v1: bool,
     review_fix_evidence: Option<&'a boss_review_fix_brief::ReviewFixEvidence>,
@@ -1397,6 +1403,7 @@ fn compose_revision_directive(
         ci_as_build,
         ci_as_checkleft,
         ci_fix_detailed_brief,
+        ci_retry_requires_repair,
         review_fix_evidence_v1,
         review_fix_evidence,
         worker_terminal_protocol,
@@ -1676,6 +1683,7 @@ fn compose_revision_directive(
             ci_fix_detailed_brief,
             run_done_proposals_seam_enabled,
             append_fix,
+            ci_retry_requires_repair,
             applications,
         ));
         if let WorkItem::Task(task) | WorkItem::Chore(task) = work_item
@@ -2172,6 +2180,7 @@ fn compose_ci_remediation_fragment(attempt: &CiRemediation, bazel_workspace: Opt
         detailed,
         true,
         false,
+        true,
         &mut Default::default(),
     )
 }
@@ -2182,6 +2191,7 @@ fn compose_ci_remediation_fragment_with_evidence(
     detailed: bool,
     run_done_proposals_seam_enabled: bool,
     append_fix: bool,
+    ci_retry_requires_repair: bool,
     applications: &mut crate::work::TreatmentApplications,
 ) -> String {
     if crate::work::queue_ci_evidence::queue_ci_verification_required(attempt) {
@@ -2242,6 +2252,10 @@ fn compose_ci_remediation_fragment_with_evidence(
         crate::work::merge_queue_rebounce_pr_head(&attempt.head_sha_at_trigger),
     ));
     out.push_str(&format!("**Attempt id**: `{}`\n\n", attempt.id));
+
+    if ci_retry_requires_repair {
+        ci_fix_detailed::push_durable_flake_guidance(&mut out, attempt);
+    }
 
     let captured_checks = render_failed_checks_markdown(&attempt.failed_checks);
     // A Trunk eviction with nothing captured is the shape that destroyed

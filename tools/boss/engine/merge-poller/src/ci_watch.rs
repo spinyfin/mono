@@ -55,31 +55,7 @@ use crate::{
 };
 use boss_execution_contracts::{CubeClient, ExecutionPublisher};
 
-/// Pre-spawn classification (design §Q4 "pre-triage"): if every failure
-/// has `conclusion ∈ {STARTUP_FAILURE, CANCELLED}` (engine-discernible
-/// infra signals) the attempt is a `retrigger` — the engine doesn't
-/// need to read the log, doesn't burn a fix-budget slot. Everything
-/// else routes to `fix`, where the worker reads the log and (per the
-/// reconciled 2026-05-17 design call) rebases onto base HEAD before
-/// attempting any code change.
-///
-/// Pulled out as a free function so the unit tests can drive every
-/// conclusion-set permutation without standing up a publisher / DB.
-/// Returns `"retrigger"` or `"fix"` — the exact strings stored in
-/// `ci_remediations.attempt_kind`.
-pub fn classify_pre_triage(failures: &[RequiredCheckFailure]) -> &'static str {
-    if failures.is_empty() {
-        // Defensive: an empty failure set isn't an actionable trigger,
-        // but the caller already filters on this — return `fix` so a
-        // future caller that hands us an empty slice still produces a
-        // budgeted attempt rather than silently retriggering.
-        return "fix";
-    }
-    let all_infra = failures
-        .iter()
-        .all(|f| matches!(f.conclusion.as_str(), "STARTUP_FAILURE" | "CANCELLED"));
-    if all_infra { "retrigger" } else { "fix" }
-}
+pub use crate::ci_retry_policy::classify_pre_triage;
 
 /// Buckets for the Phase 12 #39 never-starts soft alert. The engine
 /// emits a `warn`-level log when CI has been `InFlight` continuously
@@ -401,6 +377,8 @@ pub async fn on_ci_failure_detected(
         log_ci_failure_deferred(candidate, "empty_failures", None);
         return false;
     }
+    let captured_failures = crate::ci_infra_triage::capture_durable_failures(work_db, probe, failures);
+    let failures = captured_failures.as_slice();
     let maintenance_disabled = auto_pr_maintenance_disabled(work_db, candidate, &probe.labels);
     let post_rebase_reason = match work_db.get_ci_merge_rebase(&candidate.work_item_id, &candidate.pr_url) {
         Ok(Some(rebase)) => {
@@ -671,14 +649,22 @@ pub async fn on_ci_failure_detected(
         record_repair(work_db, publisher, candidate, None).await;
         return false;
     }
-    let excluded_checks = infra_outcome.excluded_check_names();
-    let failures: Vec<RequiredCheckFailure> = failures
-        .iter()
-        .filter(|f| !excluded_checks.iter().any(|name| name == &f.name))
-        .cloned()
-        .collect();
+    let crate::ci_retry_policy::ReadyChecks {
+        failures,
+        already_retried,
+        overdue,
+        durable_flake,
+    } = crate::ci_retry_policy::checks_ready_for_repair(
+        work_db,
+        &candidate.work_item_id,
+        head_sha,
+        failures,
+        infra_outcome.excluded_check_names(),
+    );
     let failures = failures.as_slice();
     if failures.is_empty() {
+        log_ci_failure_deferred(candidate, "waiting_for_retried_ci_result", None);
+        record_repair(work_db, publisher, candidate, overdue.then_some("retry_result_overdue")).await;
         return false;
     }
 
@@ -730,7 +716,7 @@ pub async fn on_ci_failure_detected(
     // Work on one distinct failing check at a time. Include terminal attempts
     // in deduplication so re-observing a failure cannot mint another revision.
     // The budget gate above still surfaces genuine exhaustion on a red head.
-    let attempt_kind = if coordinator_extra_grant.is_some() {
+    let attempt_kind = if coordinator_extra_grant.is_some() || already_retried {
         "fix"
     } else {
         classify_pre_triage(failures)
@@ -747,7 +733,7 @@ pub async fn on_ci_failure_detected(
                 selected = Some(failure);
                 break;
             }
-            if classify_pre_triage(std::slice::from_ref(failure)) == "retrigger" {
+            if !already_retried && classify_pre_triage(std::slice::from_ref(failure)) == "retrigger" {
                 continue;
             }
             match work_db.ci_check_attempted(&candidate.work_item_id, head_sha, &failure.name) {
@@ -764,7 +750,7 @@ pub async fn on_ci_failure_detected(
             }
         }
     }
-    let failures = if attempt_kind == "fix" {
+    let failures = if attempt_kind == "fix" && !durable_flake {
         selected.map(std::slice::from_ref).unwrap_or(failures)
     } else {
         failures

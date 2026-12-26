@@ -51,7 +51,39 @@ pub(crate) fn insert_ci_remediation_row(
 ) -> Result<Option<CiRemediation>> {
     let id = next_id("cir");
     let now = now_string();
-    let automatic_check = automatic_failure_check(&input.failure_kind, &input.attempt_kind, &input.failed_checks);
+    let mut automatic_check = automatic_failure_check(&input.failure_kind, &input.attempt_kind, &input.failed_checks);
+    if matches!(kind, CiRemediationInsertKind::Automatic)
+        && input.failure_kind == "pr_branch_ci"
+        && input.attempt_kind == "fix"
+        && super::ci_failure_identity::retry_requires_repair_enabled(tx)?
+    {
+        let retried: Option<String> = tx
+            .query_row(
+                "SELECT id FROM ci_remediations WHERE work_item_id = ?1
+             AND head_sha_at_trigger = ?2 AND status = 'retriggered'
+             ORDER BY created_at DESC, id DESC LIMIT 1",
+                params![input.work_item_id, input.head_sha_at_trigger],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if let Some(retried) = retried {
+            // Preserve the retry receipt and use one stable successor key. The
+            // immediate transaction also protects against concurrent observers.
+            let active: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM ci_remediations WHERE work_item_id = ?1
+                 AND status IN ('pending', 'running')) OR EXISTS(
+                   SELECT 1 FROM work_executions e WHERE e.work_item_id = ?1
+                   AND e.kind = 'ci_remediation'
+                   AND e.status IN ('queued', 'ready', 'claimed', 'running', 'waiting_human'))",
+                [&input.work_item_id],
+                |r| r.get(0),
+            )?;
+            if active {
+                return Ok(None);
+            }
+            automatic_check = format!("after-retry:{retried}:{automatic_check}");
+        }
+    }
     let coordinator_check =
         coordinator_extra_failure_check(&input.failure_kind, &input.attempt_kind, &input.failed_checks);
     let (or_ignore, failure_check, human_granted): (&str, &str, i64) = match &kind {

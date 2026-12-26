@@ -2368,6 +2368,9 @@ impl WorkDb {
     ) -> Result<Option<CiRemediation>> {
         let mut conn = self.connect()?;
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        if triage_class == "flaky_or_infra" {
+            crate::ci::ci_failure_identity::reject_durable_flake_retry(&tx, attempt_id)?;
+        }
         let rows = tx.execute(
             "UPDATE ci_remediations
                 SET triage_class = ?2
@@ -2399,6 +2402,7 @@ impl WorkDb {
     pub fn mark_ci_remediation_retriggered(&self, attempt_id: &str) -> Result<Option<CiRemediation>> {
         let mut conn = self.connect()?;
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        crate::ci::ci_failure_identity::reject_durable_flake_retry(&tx, attempt_id)?;
         let now = now_string();
         let rows = tx.execute(
             "UPDATE ci_remediations

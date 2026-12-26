@@ -29,7 +29,9 @@ pub(crate) async fn record_repair(
     } else {
         "ci_continuation_repair_eligible"
     };
-    match work_db.set_ci_continuation_no_repair_reason(&candidate.pr_url, reason) {
+    let withheld = work_db.set_ci_repair_withheld_reason(&candidate.work_item_id, reason);
+    let continuation = work_db.set_ci_continuation_no_repair_reason(&candidate.pr_url, reason);
+    match withheld.and_then(|changed| continuation.map(|other| changed || other)) {
         Ok(true) => {
             publisher
                 .publish_work_item_changed(&candidate.product_id, &candidate.work_item_id, change)
