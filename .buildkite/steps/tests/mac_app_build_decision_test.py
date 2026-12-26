@@ -12,13 +12,16 @@ import os
 from pathlib import Path
 import re
 import shutil
+import signal
 import subprocess
+import sys
 import tempfile
 import unittest
 from unittest import mock
 
 WORKSPACE = Path(os.environ['TEST_SRCDIR']) / os.environ['TEST_WORKSPACE']
 BUILDKITE = WORKSPACE / '.buildkite'
+sys.path.insert(0, str(BUILDKITE / 'steps'))
 
 spec = importlib.util.spec_from_file_location(
     'decision', BUILDKITE / 'steps' / 'mac_app_build_decision.py')
@@ -632,11 +635,90 @@ class DecisionTest(unittest.TestCase):
         fetch_attempts = len(decision.FETCH_RETRY_DELAYS_SECS) + 1
         worst_case = (
             3 * decision.QUERY_TIMEOUT_SECS
-            + fetch_attempts * decision.FETCH_TIMEOUT_SECS
+            + fetch_attempts * (decision.FETCH_TIMEOUT_SECS + decision.TERM_GRACE_SECS)
             + sum(decision.FETCH_RETRY_DELAYS_SECS)
             + 2 * decision.GIT_TIMEOUT_SECS
         )
         self.assertLessEqual(worst_case, limit_secs)
+
+    def test_run_with_process_group_timeout_terminates_and_drains(self):
+        process = mock.Mock()
+        process.pid = 4321
+        process.stdout = mock.Mock()
+        process.stderr = mock.Mock()
+        process.communicate.side_effect = [
+            subprocess.TimeoutExpired(['git', 'fetch'], 40),
+            (b'', b''),
+        ]
+        with mock.patch.object(decision.subprocess, 'Popen', return_value=process) as popen, \
+                mock.patch.object(decision, 'terminate_group') as terminate_group:
+            with self.assertRaises(subprocess.TimeoutExpired):
+                decision._run_with_process_group(['git', 'fetch'], str(self.root), timeout=40)
+        self.assertTrue(popen.call_args.kwargs['start_new_session'])
+        terminate_group.assert_called_once_with(process)
+        self.assertEqual(process.communicate.call_args_list, [
+            mock.call(timeout=40),
+            mock.call(timeout=1),
+        ])
+
+    def test_run_with_process_group_closes_pipes_if_drain_times_out(self):
+        process = mock.Mock()
+        process.pid = 4321
+        process.stdout = mock.Mock()
+        process.stderr = mock.Mock()
+        process.communicate.side_effect = [
+            subprocess.TimeoutExpired(['git', 'fetch'], 40),
+            subprocess.TimeoutExpired(['git', 'fetch'], 1),
+        ]
+        with mock.patch.object(decision.subprocess, 'Popen', return_value=process), \
+                mock.patch.object(decision, 'terminate_group') as terminate_group:
+            with self.assertRaises(subprocess.TimeoutExpired):
+                decision._run_with_process_group(['git', 'fetch'], str(self.root), timeout=40)
+        terminate_group.assert_called_once_with(process)
+        process.stdout.close.assert_called_once()
+        process.stderr.close.assert_called_once()
+
+    def test_run_with_process_group_interrupt_terminates_and_restores_sigterm(self):
+        process = mock.Mock()
+        process.pid = 4321
+        process.stdout = mock.Mock()
+        process.stderr = mock.Mock()
+        process.communicate.side_effect = [
+            KeyboardInterrupt(),
+            (b'', b''),
+        ]
+        registered = []
+
+        def fake_signal(signum, handler):
+            registered.append((signum, handler))
+
+        with mock.patch.object(decision.subprocess, 'Popen', return_value=process), \
+                mock.patch.object(decision, 'terminate_group') as terminate_group, \
+                mock.patch.object(decision.signal, 'getsignal', return_value=signal.SIG_DFL), \
+                mock.patch.object(decision.signal, 'signal', side_effect=fake_signal):
+            with self.assertRaises(KeyboardInterrupt):
+                decision._run_with_process_group(['git', 'fetch'], str(self.root), timeout=40)
+        terminate_group.assert_called_once_with(process)
+        self.assertEqual(process.communicate.call_args_list, [
+            mock.call(timeout=40),
+            mock.call(timeout=1),
+        ])
+        self.assertEqual(len(registered), 2)
+        self.assertEqual(registered[0][0], signal.SIGTERM)
+        self.assertTrue(callable(registered[0][1]))
+        self.assertEqual(registered[1], (signal.SIGTERM, signal.SIG_DFL))
+        with self.assertRaises(SystemExit) as exit_info:
+            registered[0][1](signal.SIGTERM, None)
+        self.assertEqual(exit_info.exception.code, 128 + signal.SIGTERM)
+
+    def test_remove_stale_fetch_locks_ignores_git_file(self):
+        git_dir = self.root / 'linked-gitdir'
+        git_dir.mkdir()
+        lock = git_dir / 'FETCH_HEAD.lock'
+        lock.write_text('stale')
+        (self.root / '.git').write_text('gitdir: %s\n' % git_dir)
+        decision._remove_stale_fetch_locks(str(self.root), 'main')
+        self.assertTrue(lock.exists())
 
     def test_no_changed_files_runs(self):
         self.assert_undecided([], 'HEAD changes no file relative to its merge base')

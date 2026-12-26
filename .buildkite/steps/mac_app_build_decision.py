@@ -47,7 +47,10 @@ import signal
 import subprocess
 import sys
 import tempfile
+import threading
 import time
+
+from exec_with_timeout import TERM_GRACE_SECS, terminate_group
 
 # The target patterns mac-app-build.sh builds and tests. A test compares this
 # with that script.
@@ -78,11 +81,11 @@ BUILD_FILE_NAMES = ('BUILD.bazel', 'BUILD')
 # non-zero exit, or start failure with FETCH_RETRY_DELAYS_SECS between attempts
 # (3 attempts total). Worst case inside mac-app-build-decide's 15-minute (900s)
 # timeout_in_minutes (pipeline.yml):
-#   3 queries * 200s          = 600s
-#   3 fetch attempts * 40s    = 120s
-#   fetch delays (5s + 15s)   =  20s
-#   2 other git cmds * 60s    = 120s  (merge-base, diff)
-#   total                     = 860s  (40s headroom under 900s)
+#   3 queries * 200s                   = 600s
+#   3 fetch attempts * (40s + 5s)      = 135s  (40s timeout + TERM_GRACE_SECS)
+#   fetch delays (5s + 15s)            =  20s
+#   2 other git cmds * 60s             = 120s  (merge-base, diff)
+#   total                              = 875s  (25s headroom under 900s)
 QUERY_TIMEOUT_SECS = 200
 GIT_TIMEOUT_SECS = 60
 FETCH_TIMEOUT_SECS = 40
@@ -222,40 +225,53 @@ def pattern_directory(pattern):
     return pattern[2:-len('/...')]
 
 
-def _run_with_process_group(argv, cwd, timeout):
-    """Run `argv` in its own session so a timeout kills child processes too."""
-    process = subprocess.Popen(
-        argv,
-        cwd=cwd,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        start_new_session=True,
-    )
+def _cleanup_process_group(process):
+    """Terminate `process`'s group with SIGTERM->SIGKILL and drain pipes with a bound."""
+    terminate_group(process)
     try:
-        stdout, stderr = process.communicate(timeout=timeout)
-    except subprocess.TimeoutExpired:
+        process.communicate(timeout=1)
+    except (subprocess.TimeoutExpired, OSError, ValueError):
+        for stream in (process.stdout, process.stderr):
+            if stream is not None:
+                try:
+                    stream.close()
+                except OSError:
+                    pass
+
+
+def _run_with_process_group(argv, cwd, timeout):
+    """Run `argv` in its own session so timeouts and interrupts kill its children."""
+    restore_sigterm = False
+    previous_sigterm = None
+    if threading.current_thread() is threading.main_thread():
+        previous_sigterm = signal.getsignal(signal.SIGTERM)
+        if previous_sigterm == signal.SIG_DFL:
+            def _handle_sigterm(signum, _frame):
+                raise SystemExit(128 + signum)
+            signal.signal(signal.SIGTERM, _handle_sigterm)
+            restore_sigterm = True
+    try:
+        process = subprocess.Popen(
+            argv,
+            cwd=cwd,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            start_new_session=True,
+        )
         try:
-            os.killpg(process.pid, signal.SIGKILL)
-        except ProcessLookupError:
-            pass
-        process.communicate()
-        raise
-    return subprocess.CompletedProcess(argv, process.returncode, stdout, stderr)
+            stdout, stderr = process.communicate(timeout=timeout)
+        except BaseException:
+            _cleanup_process_group(process)
+            raise
+        return subprocess.CompletedProcess(argv, process.returncode, stdout, stderr)
+    finally:
+        if restore_sigterm:
+            signal.signal(signal.SIGTERM, previous_sigterm)
 
 
 def _remove_stale_fetch_locks(root, ref):
     """Remove lock files a timed-out `git fetch` may have left behind."""
     git_dir = os.path.join(root, '.git')
-    if os.path.isfile(git_dir):
-        try:
-            with open(git_dir, encoding='utf-8', errors='replace') as handle:
-                first = handle.readline().strip()
-        except OSError:
-            return
-        if not first.startswith('gitdir:'):
-            return
-        target = first[len('gitdir:'):].strip()
-        git_dir = target if os.path.isabs(target) else os.path.join(root, target)
     if not os.path.isdir(git_dir):
         return
     candidates = [
