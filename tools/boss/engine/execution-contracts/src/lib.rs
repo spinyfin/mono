@@ -29,6 +29,7 @@ pub use worker_kind::{WorkerKind, worker_kind_for_execution};
 mod pre_start_streak;
 pub use pre_start_streak::{
     FailureEffect, PRE_START_FAILURE_STREAK_THRESHOLD, PreStartStreakTracker, StreakKey, UNRESOLVED_DRIVER_LABEL,
+    WithdrawStandardOutcome,
 };
 mod lifecycle;
 #[cfg(feature = "test-support")]

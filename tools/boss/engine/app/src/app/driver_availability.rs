@@ -245,16 +245,144 @@ impl ServerState {
         let _ = self.publish_and_traffic_split_event().await;
     }
 
+    fn has_active_route_trial_for_driver(&self, driver: &str) -> bool {
+        if driver == boss_protocol::DRIVER_SLUG_BEDROCK
+            && !self
+                .feature_flags
+                .is_enabled(boss_feature_flags::BEDROCK_OPENCODE_ACP_FLAG)
+        {
+            return false;
+        }
+        let flag = |name: &str| self.feature_flags.is_enabled(name);
+        boss_feature_flags::ROUTE_TRIAL_REGISTRY.iter().any(|spec| {
+            let candidate = match spec.candidate {
+                boss_feature_flags::TrialCandidate::Driver(slug)
+                | boss_feature_flags::TrialCandidate::Model { driver: slug, .. } => slug,
+            };
+            candidate == driver
+                && boss_feature_flags::trial_state(boss_feature_flags::ROUTE_TRIAL_REGISTRY.as_slice(), spec.key, &flag)
+                    == boss_feature_flags::ExperimentState::Split
+        })
+    }
+
+    /// Withdraw `WorkerKind::Standard` pre-start spawn-failure streaks for
+    /// drivers currently persisted at 0% traffic share when no independently
+    /// enabled standard dispatch path remains. Re-reads the persisted traffic
+    /// split so a concurrent re-enable cannot be clobbered by a stale caller
+    /// snapshot, and retries when another pre-start failure updates the streak
+    /// between snapshot and removal. Returns `true` if at least one active
+    /// threshold-reaching alert was withdrawn.
+    pub(super) fn withdraw_disabled_traffic_pre_start_streaks(
+        &self,
+        before: Option<DriverTrafficSplit>,
+        explicit_off_driver: Option<&str>,
+    ) -> bool {
+        const MAX_WITHDRAW_ATTEMPTS: usize = 8;
+        if !self
+            .feature_flags
+            .is_enabled(boss_feature_flags::ZERO_SHARE_SPAWN_FAILURE_STREAK_RESET_FLAG)
+        {
+            return false;
+        }
+        let tracker = self.execution_coordinator.pre_start_streaks();
+        let mut active_withdrawn = false;
+        for driver in DriverTrafficSplit::DRIVERS_IN_BUCKET_ORDER {
+            let switched_off = before.is_none_or(|prev| prev.share_for(driver).unwrap_or(0) > 0)
+                || explicit_off_driver == Some(driver);
+            if !switched_off {
+                continue;
+            }
+            for attempt in 0..MAX_WITHDRAW_ATTEMPTS {
+                let current_split = match self.work_db.get_driver_traffic_split() {
+                    Ok(split) => split,
+                    Err(error) => {
+                        tracing::warn!(
+                            driver,
+                            ?error,
+                            "driver_traffic_split: could not re-read persisted split; retaining pre-start streak"
+                        );
+                        break;
+                    }
+                };
+                if current_split.share_for(driver) != Some(0) {
+                    break;
+                }
+                let Some(latest_execution_id) = tracker.standard_latest_execution_id(driver) else {
+                    break;
+                };
+                if self.has_active_route_trial_for_driver(driver) {
+                    break;
+                }
+                match self.work_db.standard_path_independently_enabled_at_zero_share(
+                    driver,
+                    current_split,
+                    &latest_execution_id,
+                ) {
+                    Ok(true) => break,
+                    Ok(false) => {}
+                    Err(error) => {
+                        tracing::warn!(
+                            driver,
+                            ?error,
+                            "driver_traffic_split: could not inspect independent standard paths; retaining pre-start streak"
+                        );
+                        break;
+                    }
+                }
+                match tracker.try_withdraw_standard_if_latest(driver, &latest_execution_id) {
+                    boss_engine_runtime::pre_start_streak::WithdrawStandardOutcome::Absent => break,
+                    boss_engine_runtime::pre_start_streak::WithdrawStandardOutcome::Removed(alert) => {
+                        if alert.is_some() {
+                            tracing::info!(
+                                driver,
+                                latest_execution_id,
+                                attempt,
+                                "driver_traffic_split: withdrew standard pre-start spawn-failure streak after traffic set to off"
+                            );
+                            active_withdrawn = true;
+                        }
+                        break;
+                    }
+                    boss_engine_runtime::pre_start_streak::WithdrawStandardOutcome::Stale => {
+                        tracing::debug!(
+                            driver,
+                            latest_execution_id,
+                            attempt,
+                            "driver_traffic_split: pre-start streak updated during withdrawal; retrying"
+                        );
+                    }
+                }
+            }
+        }
+        active_withdrawn
+    }
+
+    pub(super) async fn reconcile_zero_share_pre_start_streaks(self: &Arc<Self>) {
+        if self.withdraw_disabled_traffic_pre_start_streaks(None, None) {
+            let _ = self.publish_and_traffic_split_event_with_health(true).await;
+        }
+    }
+
     /// Evaluate availability once, publish to subscribers only when the
     /// fingerprint changed, and return the traffic-split event built from that
     /// same snapshot so callers reply and broadcast cannot drift across a
     /// clock tick.
     pub(super) async fn publish_and_traffic_split_event(self: &Arc<Self>) -> FrontendEvent {
+        self.publish_and_traffic_split_event_with_health(false).await
+    }
+
+    pub(super) async fn publish_and_traffic_split_event_with_health(
+        self: &Arc<Self>,
+        force_health_broadcast: bool,
+    ) -> FrontendEvent {
         let levels = self.driver_traffic_levels_status_if_enabled();
         let availability = match self.work_db.driver_availability() {
             Ok(availability) => availability,
             Err(error) => {
                 tracing::warn!(?error, "driver availability: could not load routing snapshot");
+                if force_health_broadcast {
+                    self.broadcast_engine_health().await;
+                }
                 return self.traffic_split_fallback(levels);
             }
         };
@@ -294,6 +422,9 @@ impl ServerState {
         };
         self.reschedule_reset_deadline(&availability);
         let Some(credit_presentation_changed) = changed else {
+            if force_health_broadcast {
+                self.broadcast_engine_health().await;
+            }
             self.publish_quota_snapshot(false).await;
             return event;
         };

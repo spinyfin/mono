@@ -484,6 +484,11 @@ impl ServerState {
                             let Some(state) = weak_state.upgrade() else {
                                 return;
                             };
+                            let state_for_reconcile = Arc::clone(&state);
+                            let _ = tokio::task::spawn_blocking(move || {
+                                state_for_reconcile.withdraw_disabled_traffic_pre_start_streaks(None, None)
+                            })
+                            .await;
                             tracing::debug!(
                                 active_alerts = state.execution_coordinator.pre_start_streaks().active_alerts().len(),
                                 "pre-start spawn failure streak changed — broadcasting engine health to \

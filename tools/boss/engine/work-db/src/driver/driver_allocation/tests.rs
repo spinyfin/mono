@@ -1645,3 +1645,249 @@ fn bedrock_defaults_to_zero_and_can_be_funded_without_changing_saved_legacy_shar
             .all(|driver| driver.as_deref() == Some("bedrock"))
     );
 }
+
+#[test]
+fn standard_path_independently_enabled_distinguishes_runnable_pins_and_capability_fallbacks_from_dormant_history() {
+    use crate::test_support::create_test_chore_manual;
+    let (_dir, db) = open_db();
+    let claude_only = DriverTrafficSplit::new(0, 100, 0, 0);
+    let codex_only = DriverTrafficSplit::new(0, 0, 100, 0);
+    db.set_driver_traffic_split(DriverTrafficSplit {
+        bedrock: 100,
+        ..DriverTrafficSplit::new(0, 0, 0, 0)
+    })
+    .unwrap();
+
+    let product = create_test_product(&db);
+    let allocated_item = create_test_chore_manual(&db, &product.id, "Allocated item");
+    let allocated_exec = db
+        .create_execution(
+            CreateExecutionInput::builder()
+                .work_item_id(&allocated_item.id)
+                .kind(ExecutionKind::TaskImplementation)
+                .status(ExecutionStatus::Failed)
+                .build(),
+        )
+        .unwrap();
+    assert!(
+        !db.standard_path_independently_enabled_at_zero_share("bedrock", claude_only, &allocated_exec.id)
+            .unwrap()
+    );
+
+    // A dormant manual/bounced todo card (`autostart = 0`) pinned to bedrock does not self-dispatch.
+    let dormant_pinned = create_test_chore_manual(&db, &product.id, "Dormant pinned");
+    db.connect()
+        .unwrap()
+        .execute(
+            "UPDATE tasks SET driver = 'bedrock' WHERE id = ?1",
+            [&dormant_pinned.id],
+        )
+        .unwrap();
+    assert!(
+        !db.standard_path_independently_enabled_at_zero_share("bedrock", claude_only, &allocated_exec.id)
+            .unwrap()
+    );
+
+    // Turning autostart on makes that pinned card runnable independently of traffic share.
+    db.connect()
+        .unwrap()
+        .execute("UPDATE tasks SET autostart = 1 WHERE id = ?1", [&dormant_pinned.id])
+        .unwrap();
+    assert!(
+        db.standard_path_independently_enabled_at_zero_share("bedrock", claude_only, &allocated_exec.id)
+            .unwrap()
+    );
+
+    // Archiving or clearing the runnable pin removes the independent path again.
+    db.connect()
+        .unwrap()
+        .execute("UPDATE tasks SET status = 'done' WHERE id = ?1", [&dormant_pinned.id])
+        .unwrap();
+    assert!(
+        !db.standard_path_independently_enabled_at_zero_share("bedrock", claude_only, &allocated_exec.id)
+            .unwrap()
+    );
+
+    // Zero-share capability fallback (`ConflictResolution` when claude=bedrock=0 and codex=100)
+    // stays independently enabled on claude while all capable drivers remain at 0%, and clears
+    // once another capable driver is funded.
+    db.set_driver_traffic_split(codex_only).unwrap();
+    let conflict_item = create_test_chore_manual(&db, &product.id, "Conflict item");
+    let conflict_exec = db
+        .create_execution(
+            CreateExecutionInput::builder()
+                .work_item_id(&conflict_item.id)
+                .kind(ExecutionKind::ConflictResolution)
+                .status(ExecutionStatus::Failed)
+                .build(),
+        )
+        .unwrap();
+    assert_eq!(
+        db.get_execution_driver_decision(&conflict_exec.id)
+            .unwrap()
+            .unwrap()
+            .reason,
+        REASON_CAPABILITY
+    );
+    assert!(
+        db.standard_path_independently_enabled_at_zero_share("claude", codex_only, &conflict_exec.id)
+            .unwrap()
+    );
+    let bedrock_funded = DriverTrafficSplit {
+        bedrock: 100,
+        ..DriverTrafficSplit::new(0, 0, 0, 0)
+    };
+    assert!(
+        !db.standard_path_independently_enabled_at_zero_share("claude", bedrock_funded, &conflict_exec.id)
+            .unwrap()
+    );
+}
+
+#[test]
+fn standard_path_independently_enabled_ignores_historical_explicit_and_covers_active_statuses() {
+    use crate::test_support::create_test_chore_manual;
+    let (_dir, db) = open_db();
+    let claude_only = DriverTrafficSplit::new(0, 100, 0, 0);
+    db.set_driver_traffic_split(DriverTrafficSplit {
+        bedrock: 100,
+        ..DriverTrafficSplit::new(0, 0, 0, 0)
+    })
+    .unwrap();
+
+    let product = create_test_product(&db);
+    let item = create_test_chore_manual(&db, &product.id, "Pinned then cleared");
+    db.connect()
+        .unwrap()
+        .execute("UPDATE tasks SET driver = 'bedrock' WHERE id = ?1", [&item.id])
+        .unwrap();
+    let failed_explicit = db
+        .create_execution(
+            CreateExecutionInput::builder()
+                .work_item_id(&item.id)
+                .kind(ExecutionKind::TaskImplementation)
+                .status(ExecutionStatus::Failed)
+                .build(),
+        )
+        .unwrap();
+    assert_eq!(
+        db.get_execution_driver_decision(&failed_explicit.id)
+            .unwrap()
+            .unwrap()
+            .reason,
+        REASON_EXPLICIT
+    );
+    // Clear the pin: the historical REASON_EXPLICIT row on the failed execution
+    // must NOT keep the path enabled at 0% traffic share.
+    db.connect()
+        .unwrap()
+        .execute("UPDATE tasks SET driver = NULL WHERE id = ?1", [&item.id])
+        .unwrap();
+    assert!(
+        !db.standard_path_independently_enabled_at_zero_share("bedrock", claude_only, &failed_explicit.id)
+            .unwrap()
+    );
+
+    // Active explicit executions in queued, claimed, and waiting_human DO keep the path enabled.
+    for status in [
+        ExecutionStatus::Queued,
+        ExecutionStatus::Claimed,
+        ExecutionStatus::WaitingHuman,
+    ] {
+        let other = create_test_chore_manual(&db, &product.id, format!("Active {}", status.as_str()));
+        db.connect()
+            .unwrap()
+            .execute("UPDATE tasks SET driver = 'bedrock' WHERE id = ?1", [&other.id])
+            .unwrap();
+        let active_exec = db
+            .create_execution(
+                CreateExecutionInput::builder()
+                    .work_item_id(&other.id)
+                    .kind(ExecutionKind::TaskImplementation)
+                    .status(status.clone())
+                    .build(),
+            )
+            .unwrap();
+        db.connect()
+            .unwrap()
+            .execute("UPDATE tasks SET driver = NULL WHERE id = ?1", [&other.id])
+            .unwrap();
+        assert!(
+            db.standard_path_independently_enabled_at_zero_share("bedrock", claude_only, &failed_explicit.id)
+                .unwrap(),
+            "explicit execution in status {} must keep path enabled",
+            status.as_str()
+        );
+        db.connect()
+            .unwrap()
+            .execute(
+                "UPDATE work_executions SET status = 'completed' WHERE id = ?1",
+                [&active_exec.id],
+            )
+            .unwrap();
+    }
+    assert!(
+        !db.standard_path_independently_enabled_at_zero_share("bedrock", claude_only, &failed_explicit.id)
+            .unwrap()
+    );
+}
+
+#[test]
+fn standard_path_independently_enabled_evaluates_capability_fallback_regardless_of_stored_reason_and_hosts() {
+    use crate::test_support::create_test_chore_manual;
+    let (_dir, db) = open_db();
+    let claude_only = DriverTrafficSplit::new(0, 100, 0, 0);
+    let codex_only = DriverTrafficSplit::new(0, 0, 100, 0);
+    db.set_driver_traffic_split(claude_only).unwrap();
+
+    let product = create_test_product(&db);
+    let conflict_item = create_test_chore_manual(&db, &product.id, "Allocated conflict");
+    let conflict_exec = db
+        .create_execution(
+            CreateExecutionInput::builder()
+                .work_item_id(&conflict_item.id)
+                .kind(ExecutionKind::ConflictResolution)
+                .status(ExecutionStatus::Failed)
+                .build(),
+        )
+        .unwrap();
+    // Recorded REASON_ALLOCATION when claude was funded.
+    assert_eq!(
+        db.get_execution_driver_decision(&conflict_exec.id)
+            .unwrap()
+            .unwrap()
+            .reason,
+        REASON_ALLOCATION
+    );
+
+    // Switching to codex=100 (claude=bedrock=0) activates zero-share capability fallback
+    // for ConflictResolution on claude even though the failed execution recorded REASON_ALLOCATION.
+    assert!(
+        db.standard_path_independently_enabled_at_zero_share("claude", codex_only, &conflict_exec.id)
+            .unwrap()
+    );
+
+    // With host-capability filtering enabled and claude absent from enabled hosts,
+    // claude is no longer an eligible fallback target.
+    db.set_metadata("traffic_split_host_capability", "true").unwrap();
+    db.replace_auto_host_capabilities("local", &["drivers-probed=true".into(), "driver=codex".into()])
+        .unwrap();
+    assert!(
+        !db.standard_path_independently_enabled_at_zero_share("claude", codex_only, &conflict_exec.id)
+            .unwrap()
+    );
+
+    // Re-adding claude on the enabled host restores eligibility.
+    db.replace_auto_host_capabilities(
+        "local",
+        &[
+            "drivers-probed=true".into(),
+            "driver=codex".into(),
+            "driver=claude".into(),
+        ],
+    )
+    .unwrap();
+    assert!(
+        db.standard_path_independently_enabled_at_zero_share("claude", codex_only, &conflict_exec.id)
+            .unwrap()
+    );
+}
