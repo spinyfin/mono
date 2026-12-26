@@ -395,20 +395,195 @@ pub fn handoff_view(
         .build()
 }
 
-/// Format the `[Boss handoff update ...]` notice queued onto sibling live
-/// coordinator instances when another instance advances `coordinator.handoff`.
-pub fn compose_sibling_handoff_delta(handoff: &CoordinatorHandoff, now_epoch_secs: i64) -> String {
+/// Maximum total bytes of rendered changed lines included inline in a sibling
+/// handoff delta notice before falling back to a size summary.
+pub const MAX_INLINE_HANDOFF_DIFF_BYTES: usize = 2 * 1024;
+/// Maximum number of changed lines included inline in a sibling handoff delta
+/// notice before falling back to a size summary.
+pub const MAX_INLINE_HANDOFF_DIFF_LINES: usize = 40;
+/// Bounds the LCS DP table so a large rewrite falls back immediately to a size
+/// summary instead of allocating heavily.
+const MAX_DIFF_LCS_CELLS: usize = 100_000;
+
+enum LineDiff {
+    NoChanges,
+    Inline(Vec<String>),
+    Summary {
+        added: usize,
+        removed: usize,
+        prev_bytes: usize,
+        new_bytes: usize,
+    },
+}
+
+fn diff_handoff_lines(old: &str, new: &str) -> LineDiff {
+    let old_trim = old.trim_end();
+    let new_trim = new.trim_end();
+    if old_trim == new_trim {
+        return LineDiff::NoChanges;
+    }
+    let old_lines: Vec<&str> = if old_trim.is_empty() {
+        Vec::new()
+    } else {
+        old_trim.lines().collect()
+    };
+    let new_lines: Vec<&str> = if new_trim.is_empty() {
+        Vec::new()
+    } else {
+        new_trim.lines().collect()
+    };
+    let mut prefix = 0;
+    while prefix < old_lines.len() && prefix < new_lines.len() && old_lines[prefix] == new_lines[prefix] {
+        prefix += 1;
+    }
+    let mut suffix = 0;
+    while suffix < old_lines.len().saturating_sub(prefix)
+        && suffix < new_lines.len().saturating_sub(prefix)
+        && old_lines[old_lines.len() - 1 - suffix] == new_lines[new_lines.len() - 1 - suffix]
+    {
+        suffix += 1;
+    }
+    let old_mid = &old_lines[prefix..old_lines.len() - suffix];
+    let new_mid = &new_lines[prefix..new_lines.len() - suffix];
+    let m = old_mid.len();
+    let n = new_mid.len();
+    if m == 0 && n == 0 {
+        return LineDiff::NoChanges;
+    }
+    if m.saturating_mul(n) > MAX_DIFF_LCS_CELLS {
+        return LineDiff::Summary {
+            added: n,
+            removed: m,
+            prev_bytes: old_trim.len(),
+            new_bytes: new_trim.len(),
+        };
+    }
+    let cols = n + 1;
+    let mut dp = vec![0u32; (m + 1) * cols];
+    for i in (0..m).rev() {
+        for j in (0..n).rev() {
+            dp[i * cols + j] = if old_mid[i] == new_mid[j] {
+                dp[(i + 1) * cols + (j + 1)] + 1
+            } else {
+                dp[(i + 1) * cols + j].max(dp[i * cols + (j + 1)])
+            };
+        }
+    }
+    let mut out = Vec::new();
+    let mut added = 0usize;
+    let mut removed = 0usize;
+    let mut rendered_bytes = 0usize;
+    let (mut i, mut j) = (0usize, 0usize);
+    while i < m && j < n {
+        if old_mid[i] == new_mid[j] {
+            i += 1;
+            j += 1;
+        } else if dp[(i + 1) * cols + j] >= dp[i * cols + (j + 1)] {
+            let line = format!("- {}", old_mid[i]);
+            rendered_bytes += line.len() + 1;
+            out.push(line);
+            removed += 1;
+            i += 1;
+        } else {
+            let line = format!("+ {}", new_mid[j]);
+            rendered_bytes += line.len() + 1;
+            out.push(line);
+            added += 1;
+            j += 1;
+        }
+    }
+    while i < m {
+        let line = format!("- {}", old_mid[i]);
+        rendered_bytes += line.len() + 1;
+        out.push(line);
+        removed += 1;
+        i += 1;
+    }
+    while j < n {
+        let line = format!("+ {}", new_mid[j]);
+        rendered_bytes += line.len() + 1;
+        out.push(line);
+        added += 1;
+        j += 1;
+    }
+    if added == 0 && removed == 0 {
+        LineDiff::NoChanges
+    } else if added + removed > MAX_INLINE_HANDOFF_DIFF_LINES || rendered_bytes > MAX_INLINE_HANDOFF_DIFF_BYTES {
+        LineDiff::Summary {
+            added,
+            removed,
+            prev_bytes: old_trim.len(),
+            new_bytes: new_trim.len(),
+        }
+    } else {
+        LineDiff::Inline(out)
+    }
+}
+
+/// Format the bounded `[Boss handoff update ...]` notice delivered alongside a
+/// sibling coordinator's next real input when another instance advanced
+/// `coordinator.handoff`. Never embeds the full unchanged body.
+pub fn compose_sibling_handoff_delta(
+    previous: Option<&crate::work::DeliveredHandoff>,
+    handoff: &CoordinatorHandoff,
+    now_epoch_secs: i64,
+) -> String {
     let written = when(handoff.written_at, now_epoch_secs);
-    format!(
-        "[Boss handoff update write_id={write_id} from={instance_id}]\n\
-         Another coordinator instance ({instance_id}) updated `coordinator.handoff` ({written}). \
-         Treat this as the current operator-stated handoff and pass `--expected-write-id {write_id}` \
-         on your next `boss handoff write`:\n\
-         --- handoff begins ---\n{body}\n--- handoff ends ---\n",
-        write_id = handoff.write_id,
-        instance_id = handoff.writer_instance_id,
-        body = handoff.body.trim_end(),
-    )
+    let prefix = boss_engine_coordinator_chat::SIBLING_HANDOFF_DELTA_PREFIX;
+    let footer = boss_engine_coordinator_chat::SIBLING_HANDOFF_DELTA_FOOTER;
+    let write_id = &handoff.write_id;
+    let instance_id = &handoff.writer_instance_id;
+    let prev_label = match previous {
+        None => "none received yet".to_owned(),
+        Some(prev) if prev.write_id.is_empty() => "empty handoff".to_owned(),
+        Some(prev) => format!("write_id={}", prev.write_id),
+    };
+    let tail = format!(
+        "Read the full handoff with `boss handoff show`. If you write the handoff later, \
+         pass `--expected-write-id {write_id}` (or merge on conflict). {footer}"
+    );
+    let baseline_body = match previous {
+        None => Some(""),
+        Some(prev) if prev.write_id.is_empty() => Some(prev.body.as_deref().unwrap_or("")),
+        Some(prev) => prev.body.as_deref(),
+    };
+    let Some(prev_body) = baseline_body else {
+        return format!(
+            "{prefix}{write_id} from={instance_id}]\n\
+             Another coordinator instance ({instance_id}) updated `coordinator.handoff` ({written}). \
+             Changes since the version you last received ({prev_label}) could not be diffed (new size: {} bytes).\n\
+             {tail}",
+            handoff.body.trim_end().len(),
+        );
+    };
+    match diff_handoff_lines(prev_body, &handoff.body) {
+        LineDiff::NoChanges => format!(
+            "{prefix}{write_id} from={instance_id}]\n\
+             Another coordinator instance ({instance_id}) rewrote `coordinator.handoff` ({written}) with no line \
+             changes since the version you last received ({prev_label}).\n\
+             {tail}"
+        ),
+        LineDiff::Inline(lines) => format!(
+            "{prefix}{write_id} from={instance_id}]\n\
+             Another coordinator instance ({instance_id}) updated `coordinator.handoff` ({written}). \
+             Changes since the version you last received ({prev_label}):\n\
+             --- diff begins ---\n{}\n--- diff ends ---\n\
+             {tail}",
+            lines.join("\n"),
+        ),
+        LineDiff::Summary {
+            added,
+            removed,
+            prev_bytes,
+            new_bytes,
+        } => format!(
+            "{prefix}{write_id} from={instance_id}]\n\
+             Another coordinator instance ({instance_id}) updated `coordinator.handoff` ({written}). \
+             Changes since the version you last received ({prev_label}): +{added}/-{removed} lines \
+             ({prev_bytes} -> {new_bytes} bytes; too large to inline).\n\
+             {tail}"
+        ),
+    }
 }
 
 /// Everything [`compose_start_brief`] needs; kept as a struct so the
@@ -1515,6 +1690,83 @@ mod tests {
             entries,
             vec![std::ffi::OsString::from(SWITCH_RECOVERY_METADATA_FILENAME)]
         );
+    }
+
+    #[test]
+    fn sibling_handoff_delta_includes_only_changed_lines_and_handles_large_rewrites() {
+        let unchanged = "- 2026-12-26: stable fact A\n- 2026-12-26: stable fact B\n- 2026-12-26: stable fact C";
+        let prev = crate::work::DeliveredHandoff {
+            write_id: "w-1".to_owned(),
+            body: Some(format!("{unchanged}\n- old bullet")),
+        };
+        let next = CoordinatorHandoff {
+            write_id: "w-2".to_owned(),
+            body: format!("{unchanged}\n- new bullet"),
+            written_at: NOW - 10,
+            writer_spawn_token: "tok-phone".to_owned(),
+            writer_instance_id: "device:iphone-1".to_owned(),
+        };
+        let notice = compose_sibling_handoff_delta(Some(&prev), &next, NOW);
+        assert!(
+            notice.contains("[Boss handoff update write_id=w-2 from=device:iphone-1]"),
+            "{notice}"
+        );
+        assert!(notice.contains("write_id=w-1"), "{notice}");
+        assert!(notice.contains("- - old bullet"), "{notice}");
+        assert!(notice.contains("+ - new bullet"), "{notice}");
+        assert!(
+            !notice.contains("stable fact A") && !notice.contains("stable fact B"),
+            "unchanged lines must not be embedded in the sibling delta: {notice}"
+        );
+        assert!(notice.contains("boss handoff show"), "{notice}");
+        assert!(notice.contains("--expected-write-id w-2"), "{notice}");
+        assert!(
+            notice.contains(boss_engine_coordinator_chat::SIBLING_HANDOFF_DELTA_FOOTER),
+            "{notice}"
+        );
+
+        let large_body = (0..60)
+            .map(|i| format!("- line {i}: {}", "x".repeat(40)))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let large = CoordinatorHandoff {
+            write_id: "w-3".to_owned(),
+            body: large_body,
+            written_at: NOW,
+            writer_spawn_token: "tok-phone".to_owned(),
+            writer_instance_id: "device:iphone-1".to_owned(),
+        };
+        let large_notice = compose_sibling_handoff_delta(Some(&prev), &large, NOW);
+        assert!(large_notice.contains("too large to inline"), "{large_notice}");
+        assert!(large_notice.contains("boss handoff show"), "{large_notice}");
+        assert!(
+            !large_notice.contains("line 0:") && !large_notice.contains("line 59:"),
+            "large rewrite must be summarized, not inlined: {large_notice}"
+        );
+        assert!(
+            large_notice.contains(boss_engine_coordinator_chat::SIBLING_HANDOFF_DELTA_FOOTER),
+            "{large_notice}"
+        );
+
+        let reverted = CoordinatorHandoff {
+            write_id: "w-4".to_owned(),
+            body: prev.body.clone().unwrap(),
+            written_at: NOW,
+            writer_spawn_token: "tok-phone".to_owned(),
+            writer_instance_id: "device:iphone-1".to_owned(),
+        };
+        let reverted_notice = compose_sibling_handoff_delta(Some(&prev), &reverted, NOW);
+        assert!(reverted_notice.contains("no line changes"), "{reverted_notice}");
+        assert!(reverted_notice.contains("write_id=w-4"), "{reverted_notice}");
+
+        let legacy_prev = crate::work::DeliveredHandoff {
+            write_id: "w-legacy".to_owned(),
+            body: None,
+        };
+        let legacy_notice = compose_sibling_handoff_delta(Some(&legacy_prev), &next, NOW);
+        assert!(legacy_notice.contains("could not be diffed"), "{legacy_notice}");
+        assert!(legacy_notice.contains("boss handoff show"), "{legacy_notice}");
+        assert!(!legacy_notice.contains("stable fact A"), "{legacy_notice}");
     }
 
     #[test]

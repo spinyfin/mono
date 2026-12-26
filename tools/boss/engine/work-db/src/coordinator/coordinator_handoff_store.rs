@@ -274,8 +274,11 @@ impl WorkDb {
         }
         if writes_global && !writer_spawn_token.is_empty() {
             let delivered_key = super::coordinator_tmux::handoff_last_delivered_key(writer_instance_id);
-            let delivered_value =
-                super::coordinator_tmux::encode_last_delivered_handoff(writer_spawn_token, &handoff.write_id)?;
+            let delivered_value = super::coordinator_tmux::encode_last_delivered_handoff(
+                writer_spawn_token,
+                &handoff.write_id,
+                Some(&handoff.body),
+            )?;
             tx.execute(
                 "INSERT INTO metadata (key, value) VALUES (?1, ?2)
                  ON CONFLICT(key) DO UPDATE SET value = excluded.value",
@@ -354,10 +357,34 @@ mod tests {
         assert_eq!(second.writer_instance_id, "device:phone");
         assert_ne!(second.write_id, first.write_id);
         assert_eq!(
-            db.coordinator_last_delivered_handoff_write_id("device:phone", "tok-b")
+            db.coordinator_last_delivered_handoff("device:phone", "tok-b").unwrap(),
+            Some(super::super::DeliveredHandoff {
+                write_id: second.write_id.clone(),
+                body: Some("- merged".to_owned()),
+            })
+        );
+    }
+
+    #[test]
+    fn legacy_last_delivered_without_body_keeps_write_id_with_none_body() {
+        let db = crate::test_support::open_with_cached_schema(PathBuf::from(":memory:")).unwrap();
+        db.set_metadata(
+            &super::super::coordinator_tmux::handoff_last_delivered_key("main"),
+            r#"{"spawn_token":"tok-a","write_id":"w-legacy"}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            db.coordinator_last_delivered_handoff("main", "tok-a").unwrap(),
+            Some(super::super::DeliveredHandoff {
+                write_id: "w-legacy".to_owned(),
+                body: None,
+            })
+        );
+        assert_eq!(
+            db.coordinator_last_delivered_handoff_write_id("main", "tok-a")
                 .unwrap()
                 .as_deref(),
-            Some(second.write_id.as_str())
+            Some("w-legacy")
         );
     }
 

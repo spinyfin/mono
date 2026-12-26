@@ -20,6 +20,10 @@ use serde::{Deserialize, Serialize};
 use crate::history_import::{build_segments_with_redaction, is_work_notice};
 
 const HEADER_PREFIX: &str = "[Active UI thread filter: ";
+/// Prefix of a sibling handoff delta header attached to an outbound wire prompt.
+pub const SIBLING_HANDOFF_DELTA_PREFIX: &str = "[Boss handoff update write_id=";
+/// Closing sentence of a sibling handoff delta notice.
+pub const SIBLING_HANDOFF_DELTA_FOOTER: &str = "This notice needs no reply and is not a reason to write the handoff.";
 const MAX_HEADER_TITLE_CHARS: usize = 120;
 const MAX_HEADER_REF_CHARS: usize = 80;
 const MAX_HEADER_LINKS: usize = 8;
@@ -69,14 +73,46 @@ fn sanitize(value: &str, max_chars: usize) -> String {
     collapsed.chars().take(max_chars).collect()
 }
 
-/// Removes a leading filter header from text read back out of a driver
+/// Removes leading engine-injected wire headers (active thread filter and/or
+/// sibling handoff delta notice) from text read back out of a driver
 /// transcript, which records the wire prompt rather than the operator's text.
-pub fn strip_wire_header(text: &str) -> &str {
-    if !text.starts_with(HEADER_PREFIX) {
+pub fn strip_wire_header(mut text: &str) -> &str {
+    loop {
+        if let Some(rest) = strip_thread_filter_header(text) {
+            text = rest;
+            continue;
+        }
+        if let Some(rest) = strip_sibling_handoff_delta(text) {
+            text = rest;
+            continue;
+        }
         return text;
     }
-    let (first, rest) = text.split_once('\n').unwrap_or((text, ""));
-    if first.ends_with(']') { rest } else { text }
+}
+
+fn strip_thread_filter_header(text: &str) -> Option<&str> {
+    if !text.starts_with(HEADER_PREFIX) {
+        return None;
+    }
+    let (first, rest) = text.split_once('\n')?;
+    first.ends_with(']').then_some(rest)
+}
+
+fn strip_sibling_handoff_delta(text: &str) -> Option<&str> {
+    if !text.starts_with(SIBLING_HANDOFF_DELTA_PREFIX) {
+        return None;
+    }
+    let footer_idx = text.find(SIBLING_HANDOFF_DELTA_FOOTER)?;
+    let after_footer = &text[footer_idx + SIBLING_HANDOFF_DELTA_FOOTER.len()..];
+    if let Some(rest) = after_footer.strip_prefix("\n\n") {
+        Some(rest)
+    } else if let Some(rest) = after_footer.strip_prefix('\n') {
+        Some(rest)
+    } else if after_footer.is_empty() {
+        Some("")
+    } else {
+        None
+    }
 }
 
 /// Runtime switch consulted at dispatch, including for already queued input.

@@ -34,7 +34,7 @@ use super::lines::{self, PermissionAnswer};
 use super::push::{ChatPush, PushQueue};
 use super::{
     CancelOutcome, ChatActivitySnapshot, ChatError, ConnectionStatus, EnginePromptDelivery, EnginePromptWaitReason,
-    EngineWithdrawal, ReplacementPreparation, ReturnedDraft, ServiceTuning,
+    EngineWithdrawal, PendingHandoffDelta, ReplacementPreparation, ReturnedDraft, ServiceTuning,
 };
 use super::{ConnectError, HostConnection, HostEndpoint, HostFrame, LinkError};
 use crate::intent::{IntentLog, WithdrawReason};
@@ -213,6 +213,10 @@ struct Conversation {
     /// Tracked engine prompts awaiting wire dispatch and/or prompt response.
     #[builder(default)]
     prompt_watchers: HashMap<u64, PromptWatcher>,
+    /// Pending sibling handoff deltas attached to outbound operator prompts,
+    /// keyed by `intent_id` until the host echoes or injects that prompt.
+    #[builder(default)]
+    in_flight_handoff_deltas: HashMap<u64, PendingHandoffDelta>,
     /// Highest `usage_update.used` observed in this generation.
     #[builder(default)]
     peak_context_tokens: u64,
@@ -1382,6 +1386,7 @@ impl Actor {
             if self.link_state.catch_up.caught_up
                 && let Some(intent_id) = delta.rejected_steering_intent_id
             {
+                self.convo.in_flight_handoff_deltas.remove(&intent_id);
                 match self.convo.intent.append_requeued(intent_id) {
                     Ok(requeued) => {
                         self.convo.reducer.apply_intent_record(&requeued);
@@ -1391,6 +1396,12 @@ impl Actor {
                         return;
                     }
                 }
+            }
+            if let Some(intent_id) = delta.sent_intent_id.or(delta.inserted_steering_intent_id)
+                && let Some(pending) = self.convo.in_flight_handoff_deltas.remove(&intent_id)
+                && let Some(source) = &self.wiring.tuning.handoff_delta_source
+            {
+                source.mark_delivered(self.wiring.generation.id(), &pending.write_id, &pending.body);
             }
             if let Some(usage) = self.convo.reducer.state().usage.as_ref() {
                 self.convo.peak_context_tokens = self.convo.peak_context_tokens.max(usage.used);
@@ -1509,6 +1520,7 @@ impl Actor {
             }
         }
         for prompt in self.convo.reducer.reconcile_unsent_dispatches() {
+            self.convo.in_flight_handoff_deltas.remove(&prompt.intent_id);
             match self.convo.intent.append_requeued(prompt.intent_id) {
                 Ok(record) => {
                     self.convo.reducer.apply_intent_record(&record);
@@ -1643,12 +1655,21 @@ impl Actor {
                 }
             };
             self.convo.reducer.apply_intent_record(&record);
-            let wire_text = match &next.thread_filter {
+            let mut wire_text = match &next.thread_filter {
                 Some(filter) if self.wiring.tuning.thread_filter_gate.enabled() => {
                     format!("{}\n{}", filter.wire_header(), next.text())
                 }
                 _ => next.text().to_owned(),
             };
+            if next.origin == PromptOrigin::Operator
+                && let Some(source) = &self.wiring.tuning.handoff_delta_source
+                && let Some(handoff_delta) = source.prepare(self.wiring.generation.id())
+            {
+                wire_text = format!("{}\n\n{}", handoff_delta.text.trim_end(), wire_text);
+                self.convo
+                    .in_flight_handoff_deltas
+                    .insert(next.intent_id, handoff_delta);
+            }
             let line = match turn_id {
                 Some(turn_id) => lines::steering_line(id, &session_id, &turn_id, &wire_text, blocks),
                 None => lines::prompt_line(id, &session_id, &wire_text, blocks),

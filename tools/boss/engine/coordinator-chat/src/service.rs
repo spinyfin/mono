@@ -149,6 +149,60 @@ pub struct ServiceTuning {
     /// restart). Matching prompts are withdrawn with
     /// [`WithdrawReason::StaleOnRestart`].
     pub stale_prompt_filter: Option<StalePromptFilter>,
+    /// Optional source consulted immediately before dispatching a real operator
+    /// prompt on the wire so pending sibling handoff deltas ride along without
+    /// starting a turn or appearing in the chat timeline.
+    pub handoff_delta_source: Option<HandoffDeltaSource>,
+}
+
+/// A pending sibling handoff delta prepared to ride along with the next real
+/// operator prompt on the wire.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingHandoffDelta {
+    /// The `coordinator.handoff` write id represented by this delta.
+    pub write_id: String,
+    /// Full body corresponding to `write_id`, passed back on wire confirmation
+    /// so later notices diff against the exact version delivered.
+    pub body: String,
+    /// Formatted notice text prepended to the outbound wire prompt only.
+    pub text: String,
+}
+
+type PrepareHandoffDeltaFn = Arc<dyn Fn(&str) -> Option<PendingHandoffDelta> + Send + Sync>;
+type MarkHandoffDeltaDeliveredFn = Arc<dyn Fn(&str, &str, &str) + Send + Sync>;
+
+/// Callback consulted before dispatching an operator prompt and acknowledged
+/// once the host echoes or injects that prompt.
+#[derive(Clone)]
+pub struct HandoffDeltaSource {
+    prepare: PrepareHandoffDeltaFn,
+    mark_delivered: MarkHandoffDeltaDeliveredFn,
+}
+
+impl HandoffDeltaSource {
+    pub fn new(
+        prepare: impl Fn(&str) -> Option<PendingHandoffDelta> + Send + Sync + 'static,
+        mark_delivered: impl Fn(&str, &str, &str) + Send + Sync + 'static,
+    ) -> Self {
+        Self {
+            prepare: Arc::new(prepare),
+            mark_delivered: Arc::new(mark_delivered),
+        }
+    }
+
+    pub fn prepare(&self, generation_id: &str) -> Option<PendingHandoffDelta> {
+        (self.prepare)(generation_id)
+    }
+
+    pub fn mark_delivered(&self, generation_id: &str, write_id: &str, body: &str) {
+        (self.mark_delivered)(generation_id, write_id, body);
+    }
+}
+
+impl fmt::Debug for HandoffDeltaSource {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("HandoffDeltaSource(..)")
+    }
 }
 
 /// Test hook invoked when shutdown starts waiting for the host's takeover

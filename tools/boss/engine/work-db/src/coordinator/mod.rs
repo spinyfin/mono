@@ -31,7 +31,7 @@ pub use coordinator_threads::{
     CoordinatorThreadTurn, CoordinatorTurnExcerpt,
 };
 pub use coordinator_tmux::{
-    CoordinatorDriver, CoordinatorSpawnTarget, CoordinatorTmuxRecord, MAIN_COORDINATOR_INSTANCE_ID,
+    CoordinatorDriver, CoordinatorSpawnTarget, CoordinatorTmuxRecord, DeliveredHandoff, MAIN_COORDINATOR_INSTANCE_ID,
 };
 pub use coordinator_usage::{
     COORDINATOR_EXECUTION_ID_PREFIX, COORDINATOR_UNREADABLE_SPAWN_PREFIX, CoordinatorSessionSnapshot,

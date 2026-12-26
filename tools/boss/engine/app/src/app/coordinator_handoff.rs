@@ -17,7 +17,6 @@ use super::*;
 use std::collections::HashMap;
 
 use boss_engine_runtime::coordinator_handoff::{handoff_view, validate_handoff_body};
-use boss_engine_runtime::coordinator_tmux::inbox::HandoffDelivery;
 use boss_engine_storage_values::HandoffState;
 use boss_protocol::CoordinatorBackend;
 use boss_work_db::MAIN_COORDINATOR_INSTANCE_ID;
@@ -801,9 +800,11 @@ pub(super) async fn handle_set_coordinator_handoff(ctx: Dispatch, req: FrontendR
                 write_id = %handoff.write_id,
                 "coordinator handoff written"
             );
-            if cas_enabled && !idle_reap {
-                broadcast_handoff_delta(server_state.clone(), &handoff, now).await;
-            }
+            // Do not push unsolicited wakeup prompts to sibling sessions: chat
+            // siblings pull the collapsed diff against their last-delivered
+            // baseline when their next real operator input is dispatched, and
+            // terminal siblings have no hook to attach without starting a turn
+            // (they observe updates via `boss handoff show` or a CAS conflict).
             send_response(
                 &sink,
                 &request_id,
@@ -818,152 +819,6 @@ pub(super) async fn handle_set_coordinator_handoff(ctx: Dispatch, req: FrontendR
                 &sink,
                 &request_id,
                 format!("failed to persist coordinator handoff: {err:#}"),
-            );
-        }
-    }
-}
-
-/// Fan out a `[Boss handoff update ...]` notice to every other live interactive
-/// coordinator instance. Chat siblings are queued immediately and have their
-/// CAS cursor advanced only after `session/prompt` is confirmed sent; terminal
-/// siblings go through [`ServerHandoffDelivery`] (inbox) on a background task.
-/// The write handler never awaits send confirmation.
-async fn broadcast_handoff_delta(
-    server_state: Arc<ServerState>,
-    handoff: &boss_engine_storage_values::CoordinatorHandoff,
-    now_epoch_secs: i64,
-) {
-    let sibling_ids = match server_state.work_db.list_coordinator_instance_ids() {
-        Ok(ids) => ids,
-        Err(err) => {
-            tracing::warn!(
-                error = %format!("{err:#}"),
-                "failed to list coordinator instances for sibling handoff delta"
-            );
-            return;
-        }
-    };
-    let delta = boss_engine_runtime::coordinator_handoff::compose_sibling_handoff_delta(handoff, now_epoch_secs);
-    let tmux = server_state.preflight_tmux().ok();
-    for sibling_id in sibling_ids {
-        if sibling_id == handoff.writer_instance_id {
-            continue;
-        }
-        let Ok(Some(record)) = server_state.work_db.coordinator_tmux_record_for_instance(&sibling_id) else {
-            continue;
-        };
-        let spawn_token = record.spawn_token.clone();
-        match record.backend {
-            CoordinatorBackend::Chat => {
-                enqueue_chat_sibling_handoff_delta(
-                    &server_state,
-                    &sibling_id,
-                    &record,
-                    &spawn_token,
-                    &handoff.write_id,
-                    delta.clone(),
-                )
-                .await;
-            }
-            CoordinatorBackend::Terminal => {
-                let Some(tmux) = tmux.clone() else {
-                    tracing::warn!(
-                        sibling_id = %sibling_id,
-                        "cannot deliver terminal sibling handoff delta: tmux is unavailable"
-                    );
-                    continue;
-                };
-                let delivery = ServerHandoffDelivery::for_instance(server_state.clone(), sibling_id.clone());
-                let work_db = server_state.work_db.clone();
-                let write_id = handoff.write_id.clone();
-                let prompt = delta.clone();
-                boss_task_scope::spawn(async move {
-                    match delivery.deliver(&tmux, &record, &prompt).await {
-                        Ok(()) => {
-                            if let Err(err) = work_db.record_coordinator_handoff_write_id_delivered(
-                                &sibling_id,
-                                &spawn_token,
-                                &write_id,
-                            ) {
-                                tracing::warn!(
-                                    sibling_id = %sibling_id,
-                                    error = %format!("{err:#}"),
-                                    "failed to advance sibling delivered handoff write_id"
-                                );
-                            }
-                        }
-                        Err(err) => {
-                            tracing::warn!(
-                                sibling_id = %sibling_id,
-                                error = %format!("{err:#}"),
-                                "failed to deliver terminal sibling handoff delta notice"
-                            );
-                        }
-                    }
-                });
-            }
-        }
-    }
-}
-
-async fn enqueue_chat_sibling_handoff_delta(
-    server_state: &ServerState,
-    sibling_id: &str,
-    record: &boss_work_db::CoordinatorTmuxRecord,
-    spawn_token: &str,
-    write_id: &str,
-    delta: String,
-) {
-    let Some(service) = server_state.live_coordinator_chat_service_for_instance(sibling_id) else {
-        tracing::warn!(
-            sibling_id = %sibling_id,
-            "no live chat service for sibling handoff delta"
-        );
-        return;
-    };
-    if record.chat_generation_id.as_deref() != Some(service.generation_id()) {
-        tracing::warn!(
-            sibling_id = %sibling_id,
-            live_generation = %service.generation_id(),
-            record_generation = ?record.chat_generation_id,
-            "skipping sibling handoff delta: chat generation does not match the live record"
-        );
-        return;
-    }
-    match service.queue_engine_prompt_tracked(delta).await {
-        Ok(mut tracked) => {
-            let work_db = server_state.work_db.clone();
-            let sibling_id = sibling_id.to_owned();
-            let spawn_token = spawn_token.to_owned();
-            let write_id = write_id.to_owned();
-            boss_task_scope::spawn(async move {
-                match tracked.wait_sent().await {
-                    Ok(()) => {
-                        if let Err(err) =
-                            work_db.record_coordinator_handoff_write_id_delivered(&sibling_id, &spawn_token, &write_id)
-                        {
-                            tracing::warn!(
-                                sibling_id = %sibling_id,
-                                error = %format!("{err:#}"),
-                                "failed to advance sibling delivered handoff write_id"
-                            );
-                        }
-                    }
-                    Err(err) => {
-                        tracing::warn!(
-                            sibling_id = %sibling_id,
-                            error = %format!("{err:#}"),
-                            "sibling handoff delta was queued but not confirmed sent"
-                        );
-                    }
-                }
-            });
-        }
-        Err(err) => {
-            tracing::warn!(
-                sibling_id = %sibling_id,
-                error = %format!("{err:#}"),
-                "failed to queue sibling handoff delta notice"
             );
         }
     }

@@ -1604,6 +1604,7 @@ impl ServerState {
 }
 
 mod codex_handoff_transport;
+mod coordinator_handoff_delta;
 
 use boss_engine_app_test_support::worker_shared as worker_probe_dispatch;
 
