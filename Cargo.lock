@@ -1351,6 +1351,7 @@ name = "boss-engine-coordinator-instances"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "async-trait",
  "bon",
  "boss-engine-coordinator-prompt",
  "boss-protocol",
@@ -1358,6 +1359,7 @@ dependencies = [
  "sha2",
  "tempfile",
  "tokio",
+ "tracing",
 ]
 
 [[package]]

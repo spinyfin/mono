@@ -24,6 +24,9 @@ const HANDOFF_AUTHORIZATION_SUFFIX: &str = "handoff_authorization";
 /// or an engine restart is re-briefed from this marker, never by guessing.
 const HANDOFF_AUTHORIZATION_DELIVERED_SUFFIX: &str = "handoff_authorization_delivered_to";
 const HANDOFF_LAST_DELIVERED_SUFFIX: &str = "handoff_last_delivered";
+/// JSON-encoded [`crate::CoordinatorHandoff`] written by an idle-reap of this
+/// instance. For `main` this is the global `coordinator.handoff` key.
+const HANDOFF_BODY_SUFFIX: &str = "handoff";
 const SPAWN_TOKEN_SUFFIX: &str = "tmux_spawn_token";
 const SPAWN_STATE_SUFFIX: &str = "tmux_spawn_state";
 const MODEL_SUFFIX: &str = "tmux_model";
@@ -78,6 +81,19 @@ fn instance_metadata_key(instance_id: &str, suffix: &str) -> String {
 
 pub(crate) fn handoff_last_delivered_key(instance_id: &str) -> String {
     instance_metadata_key(instance_id, HANDOFF_LAST_DELIVERED_SUFFIX)
+}
+
+pub(crate) fn handoff_seen_global_key(instance_id: &str) -> String {
+    instance_metadata_key(instance_id, "handoff_seen_global")
+}
+
+pub(crate) fn last_delivered_for(raw: &str, spawn_token: &str) -> Option<String> {
+    let parsed = serde_json::from_str::<LastDeliveredHandoff>(raw).ok()?;
+    (parsed.spawn_token == spawn_token).then_some(parsed.write_id)
+}
+
+pub(crate) fn instance_handoff_key(instance_id: &str) -> String {
+    instance_metadata_key(instance_id, HANDOFF_BODY_SUFFIX)
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -173,7 +189,7 @@ pub struct CoordinatorTmuxRecord {
     /// `spawned_at` of [`Self::previous_spawn_token`], when known.
     pub previous_spawned_at: Option<i64>,
     /// Audit label of the in-flight start reason, present while
-    /// `spawn_state == "intended"`.
+    /// `spawn_state == "intended"`, or `"reaped"` after an idle reap.
     pub pending_start_reason: Option<String>,
 }
 
@@ -230,13 +246,7 @@ impl WorkDb {
         let Some(raw) = self.get_metadata(&handoff_last_delivered_key(instance_id))? else {
             return Ok(None);
         };
-        if raw.is_empty() {
-            return Ok(None);
-        }
-        let Ok(parsed) = serde_json::from_str::<LastDeliveredHandoff>(&raw) else {
-            return Ok(None);
-        };
-        Ok((parsed.spawn_token == spawn_token).then_some(parsed.write_id))
+        Ok(last_delivered_for(&raw, spawn_token))
     }
 
     /// Record the latest `coordinator.handoff` write id delivered to
@@ -311,6 +321,27 @@ impl WorkDb {
         // An exact prefix comparison: LIKE would treat `_` / `%` in the id as
         // wildcards and match ASCII case-insensitively.
         conn.execute("DELETE FROM metadata WHERE substr(key, 1, length(?1)) = ?1", [prefix])?;
+        Ok(())
+    }
+
+    /// Record that the engine stopped this instance's session for sitting
+    /// idle, so a later ensure is briefed as an idle stop rather than an
+    /// unexpected session loss. The `reaped` spawn state makes the marker
+    /// one-shot: the next spawn intent overwrites it.
+    pub fn mark_coordinator_idle_reaped_for_instance(&self, instance_id: &str) -> Result<()> {
+        let mut conn = self.connect()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        for (suffix, value) in [
+            (SPAWN_STATE_SUFFIX, "reaped"),
+            (PENDING_START_REASON_SUFFIX, "idle_reap"),
+        ] {
+            tx.execute(
+                "INSERT INTO metadata (key, value) VALUES (?1, ?2)
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                params![instance_metadata_key(instance_id, suffix), value],
+            )?;
+        }
+        tx.commit()?;
         Ok(())
     }
 
@@ -1164,6 +1195,26 @@ mod tests {
             Some("recreate_operator_reset"),
             "a retry of an unstarted intent must keep the original start reason"
         );
+    }
+
+    #[test]
+    fn idle_reap_marker_keeps_the_spawn_token() {
+        let db = crate::test_support::open_with_cached_schema(PathBuf::from(":memory:")).unwrap();
+        db.record_coordinator_tmux_spawn_intent_with_backend(
+            "boss-coordinator",
+            "token-a",
+            "opus",
+            None,
+            CoordinatorBackend::Chat,
+            (Some("gen-a"), None, Some("first_creation")),
+        )
+        .unwrap();
+        assert!(db.record_coordinator_tmux_session_created("token-a").unwrap());
+        db.mark_coordinator_idle_reaped_for_instance("main").unwrap();
+        let record = db.coordinator_tmux_record().unwrap().unwrap();
+        assert_eq!(record.spawn_state, "reaped");
+        assert_eq!(record.spawn_token, "token-a");
+        assert_eq!(record.pending_start_reason.as_deref(), Some("idle_reap"));
     }
 
     #[test]

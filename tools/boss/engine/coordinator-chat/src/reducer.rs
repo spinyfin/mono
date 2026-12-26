@@ -281,6 +281,22 @@ impl ConversationReducer {
         self.queue_state.last_intent_seq
     }
 
+    /// Sequence of the newest operator message, ignoring engine control turns
+    /// such as an idle-reap handoff prompt. `0` when the operator has never
+    /// spoken in this generation.
+    pub fn last_operator_seq(&self) -> u64 {
+        self.items()
+            .iter()
+            .rev()
+            .find_map(|item| match &item.kind {
+                CoordinatorChatItemKind::Message(message) if message.role == CoordinatorChatMessageRole::Operator => {
+                    Some(item.updated_seq.max(item.seq))
+                }
+                _ => None,
+            })
+            .unwrap_or(0)
+    }
+
     /// True when a coordinator turn is currently in flight (a `session/prompt`
     /// request awaiting its response or an open agent-started turn).
     pub fn has_active_turn_now(&self) -> bool {

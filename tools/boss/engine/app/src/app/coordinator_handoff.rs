@@ -98,14 +98,23 @@ pub(super) async fn handle_get_coordinator_handoff(ctx: Dispatch, req: FrontendR
     } else {
         None
     };
-    let current = match current_spawn_token_for_instance(&work_db, &caller_instance_id) {
-        Ok(current) => current,
-        Err(message) => {
-            tracing::error!(%message, "get_coordinator_handoff failed");
-            return send_work_error(&sink, &request_id, message);
+    let record = match work_db.coordinator_tmux_record_for_instance(&caller_instance_id) {
+        Ok(record) => record,
+        Err(err) => {
+            tracing::error!(?err, "get_coordinator_handoff failed");
+            return send_work_error(
+                &sink,
+                &request_id,
+                format!("failed to read the coordinator session record: {err:#}"),
+            );
         }
     };
-    match work_db.coordinator_handoff_state() {
+    let replaced = record.as_ref().and_then(|r| r.previous_spawn_token.as_deref());
+    let current = record.as_ref().map(|r| r.spawn_token.clone());
+    match work_db
+        .coordinator_successor_handoff(&caller_instance_id, replaced)
+        .state
+    {
         HandoffState::Missing => {
             send_response(
                 &sink,
@@ -678,6 +687,7 @@ pub(super) async fn handle_set_coordinator_handoff(ctx: Dispatch, req: FrontendR
     };
     let now = boss_engine_utils::epoch_time::now_epoch_secs();
     let writer = current.as_deref().unwrap_or_default();
+    let idle_reap = boss_engine_runtime::coordinator_tmux::reset_handoff::is_idle_reap_pending_for(writer);
     let cas_enabled = server_state
         .feature_flags
         .is_enabled(boss_feature_flags::COORDINATOR_HANDOFF_CAS_FLAG);
@@ -709,7 +719,12 @@ pub(super) async fn handle_set_coordinator_handoff(ctx: Dispatch, req: FrontendR
     } else {
         None
     };
-    if let HandoffState::Present(previous) = work_db.coordinator_handoff_state()
+    let previous_state = if idle_reap {
+        work_db.coordinator_handoff_state_for_instance(&instance_id)
+    } else {
+        work_db.coordinator_handoff_state()
+    };
+    if let HandoffState::Present(previous) = previous_state
         && body.len().saturating_mul(5) < previous.body.len()
     {
         boss_engine_runtime::audit::record_event(
@@ -727,7 +742,14 @@ pub(super) async fn handle_set_coordinator_handoff(ctx: Dispatch, req: FrontendR
             "coordinator handoff shrank by over 80 percent"
         );
     }
-    match work_db.set_coordinator_handoff_for_instance(&body, writer, &instance_id, now, cas_expected) {
+    let write_outcome = if idle_reap {
+        work_db
+            .set_coordinator_idle_reap_handoff(&body, writer, &instance_id, now)
+            .map(boss_work_db::HandoffWriteOutcome::Written)
+    } else {
+        work_db.set_coordinator_handoff_for_instance(&body, writer, &instance_id, now, cas_expected)
+    };
+    match write_outcome {
         Ok(boss_work_db::HandoffWriteOutcome::Conflict {
             current_write_id,
             current_body,
@@ -758,7 +780,7 @@ pub(super) async fn handle_set_coordinator_handoff(ctx: Dispatch, req: FrontendR
             );
         }
         Ok(boss_work_db::HandoffWriteOutcome::Written(handoff)) => {
-            if instance_id == boss_work_db::MAIN_COORDINATOR_INSTANCE_ID {
+            if instance_id == boss_work_db::MAIN_COORDINATOR_INSTANCE_ID || idle_reap {
                 server_state.coordinator.handoff_written.notify_waiters();
             }
             boss_engine_runtime::audit::record_event(
@@ -779,7 +801,7 @@ pub(super) async fn handle_set_coordinator_handoff(ctx: Dispatch, req: FrontendR
                 write_id = %handoff.write_id,
                 "coordinator handoff written"
             );
-            if cas_enabled {
+            if cas_enabled && !idle_reap {
                 broadcast_handoff_delta(server_state.clone(), &handoff, now).await;
             }
             send_response(

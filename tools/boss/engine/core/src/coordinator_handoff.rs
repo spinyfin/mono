@@ -202,6 +202,8 @@ pub(crate) enum CoordinatorStartReason {
     /// The recorded tmux session no longer exists (tmux server restart,
     /// session killed, or a crash window between intent and creation).
     SessionMissing,
+    /// A secondary was stopped by the idle reaper after writing a handoff.
+    IdleReap,
     /// The tmux session survived but its `claude` process exited — a
     /// crash, `/exit`, or a Claude Code update that ended the process.
     PaneDead,
@@ -228,6 +230,7 @@ impl CoordinatorStartReason {
                 "the previous coordinator's tmux session no longer existed (tmux server restart, session \
                  killed, or an engine crash mid-create)"
             }
+            Self::IdleReap => "the previous coordinator was stopped after sitting idle with no attached watchers",
             Self::PaneDead => {
                 "the previous coordinator's claude process exited (a crash, `/exit`, or a Claude Code update \
                  ending the process) while its tmux session survived"
@@ -278,6 +281,7 @@ impl CoordinatorStartReason {
             }
             Self::FirstCreation => "first_creation",
             Self::SessionMissing => "session_missing",
+            Self::IdleReap => "idle_reap",
             Self::PaneDead => "pane_dead",
             Self::Recreate(CoordinatorRecreateReason::ModelMismatch) => "recreate_model_mismatch",
             Self::Recreate(CoordinatorRecreateReason::OperatorReset) => "recreate_operator_reset",
@@ -290,6 +294,7 @@ impl CoordinatorStartReason {
         match label {
             "first_creation" => Some(Self::FirstCreation),
             "session_missing" => Some(Self::SessionMissing),
+            "idle_reap" => Some(Self::IdleReap),
             "pane_dead" => Some(Self::PaneDead),
             "recreate_model_mismatch" => Some(Self::Recreate(CoordinatorRecreateReason::ModelMismatch)),
             "recreate_operator_reset" => Some(Self::Recreate(CoordinatorRecreateReason::OperatorReset)),
@@ -1117,6 +1122,7 @@ mod tests {
         for reason in [
             CoordinatorStartReason::FirstCreation,
             CoordinatorStartReason::SessionMissing,
+            CoordinatorStartReason::IdleReap,
             CoordinatorStartReason::PaneDead,
             CoordinatorStartReason::Recreate(CoordinatorRecreateReason::OperatorReset),
             CoordinatorStartReason::Recreate(CoordinatorRecreateReason::AutoUpgrade),
@@ -1131,6 +1137,19 @@ mod tests {
             );
         }
         assert_eq!(CoordinatorStartReason::from_audit_label("not-a-reason"), None);
+    }
+
+    #[test]
+    fn brief_describes_an_idle_reap_as_an_idle_stop_not_a_crash() {
+        let state = present(NOW - 30, "token-a");
+        let prev = previous("token-a", Some(NOW - 3600));
+        let text = brief(&state, Some(&prev), CoordinatorStartReason::IdleReap);
+        assert!(
+            text.contains("stopped after sitting idle with no attached watchers"),
+            "{text}"
+        );
+        assert!(!text.contains("tmux server restart"), "{text}");
+        assert!(text.contains("HANDOFF PRESENT:"), "{text}");
     }
 
     #[test]
