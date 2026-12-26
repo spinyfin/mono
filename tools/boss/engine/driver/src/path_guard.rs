@@ -446,6 +446,7 @@ def emit(decision, reason=None):
 "#,
         crate::render_conversation_scratch!(),
         crate::render_command_tokenizer!("", ""),
+        include_str!("guard_feature_flags.py"),
         crate::render_nested_shell_bodies!(),
         crate::render_scratch_safe_programs!(),
         crate::render_placement_commands!(),

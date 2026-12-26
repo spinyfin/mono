@@ -682,6 +682,18 @@ pub(crate) mod tests {
         }
     }
 
+    /// Bash ignores `-n` in an interactive shell, so the `-c` body runs.
+    #[test]
+    fn interactive_noexec_command_bodies_are_still_inspected() {
+        for cmd in [
+            "bash -n -i -c 'gh repo delete owner/repo --yes'",
+            "bash -i -n -c 'gh repo delete owner/repo --yes'",
+        ] {
+            let (decision, reason) = run_guard_with_flags(cmd, None, None);
+            assert_eq!(decision, "block", "`{cmd}` should be blocked, got {reason:?}");
+        }
+    }
+
     #[test]
     fn table_allowed_commands_pass() {
         for (label, cmd) in allowed_cases() {

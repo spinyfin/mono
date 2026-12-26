@@ -178,11 +178,22 @@ pub(crate) fn permissions_in(home: &Path, input: &PermissionInput) -> anyhow::Re
     )?;
     let adapter = home.join("guard-adapter.py");
     crate::initial_prompt::write_private(&adapter, structural_guard().as_bytes())?;
+    let mut argv = vec!["/usr/bin/env".to_owned()];
+    if let Some(flags_path) = input.feature_flags_path.as_deref() {
+        argv.push(format!(
+            "{}={}",
+            crate::github_repo_admin_guard::FEATURE_FLAGS_PATH_ENV,
+            flags_path.display()
+        ));
+    }
+    argv.push("python3".to_owned());
+    argv.push(adapter.display().to_string());
+    argv.push(policy.display().to_string());
     let path = home.join("guards.json");
     crate::initial_prompt::write_private(
         &path,
         &serde_json::to_vec(&json!([{
-            "name": "opencode-structural", "argv": ["/usr/bin/env", "python3", adapter, policy], "matcher": "*", "timeout_sec": timeout_sec
+            "name": "opencode-structural", "argv": argv, "matcher": "*", "timeout_sec": timeout_sec
         }]))?,
     )?;
     Ok(PermissionArtifacts {
@@ -199,6 +210,7 @@ EXPORTED_PATH_VARS = ('BOSS_BIN', 'CUBE_BIN', 'CHECKLEFT_BIN', 'HOME')
 def fail_closed(reason):
     print(json.dumps({'decision': 'block', 'reason': str(reason)}))
     sys.exit(2)
+# FEATURE_FLAG_READER_FRAGMENT
 # COMMAND_TOKENIZER_FRAGMENT
 # NESTED_SHELL_BODIES_FRAGMENT
 # ADAPTER_SHELL_HELPERS_FRAGMENT

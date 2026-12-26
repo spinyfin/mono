@@ -193,25 +193,43 @@ fn artifact_write_paths_json(worker_kind: WorkerKind, run_id: &str) -> Value {
     }
 }
 
-fn authorization_command(process_home: &Path, config: &ProgressObservationConfig) -> String {
+/// The adapter reads runtime kill switches in its own process, and the guards it
+/// runs inherit its environment, so the command carries the flags path. Remote
+/// workers pass `None`; their pane environment supplies the path.
+fn authorization_command(
+    process_home: &Path,
+    config: &ProgressObservationConfig,
+    feature_flags_path: Option<&Path>,
+) -> String {
     let adapter_config = ProgressObservationConfig {
         forwarder_binary: adapter_path(process_home),
         ..config.clone()
     };
+    let flags = feature_flags_path.map_or_else(String::new, |path| {
+        format!(
+            "{}={} ",
+            crate::github_repo_admin_guard::FEATURE_FLAGS_PATH_ENV,
+            shell_quote(&path.display().to_string())
+        )
+    });
     format!(
-        "BOSS_AGY_FORWARDER={} BOSS_AGY_POLICY={} {}",
+        "{flags}BOSS_AGY_FORWARDER={} BOSS_AGY_POLICY={} {}",
         shell_quote(&config.forwarder_binary.display().to_string()),
         shell_quote(&policy_path(process_home).display().to_string()),
         forwarder_command(&adapter_config)
     )
 }
 
-fn pre_tool_use_entry(process_home: &Path, obs: &ProgressObservationConfig) -> Value {
+fn pre_tool_use_entry(
+    process_home: &Path,
+    obs: &ProgressObservationConfig,
+    feature_flags_path: Option<&Path>,
+) -> Value {
     json!({
         "matcher": "*",
         "hooks": [{
             "type": "command",
-            "command": authorization_command(process_home, obs),
+            "command": authorization_command(process_home, obs, feature_flags_path),
             "timeout": AUTHORIZATION_HOOK_TIMEOUT_SEC,
         }],
     })
@@ -220,13 +238,16 @@ fn pre_tool_use_entry(process_home: &Path, obs: &ProgressObservationConfig) -> V
 /// Returns the six-event forwarder map with its PreToolUse entry replaced by
 /// the authorization adapter. Fails when the run's private home cannot be
 /// resolved, rather than declaring a path that does not exist.
-pub fn authorization_hooks_map(config: &ProgressObservationConfig) -> anyhow::Result<serde_json::Map<String, Value>> {
+pub fn authorization_hooks_map(
+    config: &ProgressObservationConfig,
+    feature_flags_path: Option<&Path>,
+) -> anyhow::Result<serde_json::Map<String, Value>> {
     let process_home = process_home_for_run(&config.run_id)?;
     let config = private_forwarder_config(&process_home, config);
     let mut hooks = forwarder_hooks_map(&config);
     hooks.insert(
         "PreToolUse".to_owned(),
-        json!([pre_tool_use_entry(&process_home, &config)]),
+        json!([pre_tool_use_entry(&process_home, &config, feature_flags_path)]),
     );
     Ok(hooks)
 }
@@ -340,7 +361,7 @@ pub(super) fn expected_authorization_policy(
         .with_context(|| format!("deriving agy command grants for {worker_kind:?}"))?;
     Ok(json!({
         "version": 1,
-        "authorization_command": authorization_command(process_home, obs),
+        "authorization_command": authorization_command(process_home, obs, interception.feature_flags_path.as_deref()),
         "hook_timeout_sec": AUTHORIZATION_HOOK_TIMEOUT_SEC,
         "required_artifacts": required_artifacts,
         "run_id": obs.run_id,
@@ -400,7 +421,14 @@ pub fn install_authorization(
     let hooks_path = hooks_file_path(process_home);
     write_json_atomic(&policy_file, &policy)?;
     let mut hooks = forwarder_hooks_map(obs);
-    hooks.insert("PreToolUse".into(), json!([pre_tool_use_entry(process_home, obs)]));
+    hooks.insert(
+        "PreToolUse".into(),
+        json!([pre_tool_use_entry(
+            process_home,
+            obs,
+            interception.feature_flags_path.as_deref()
+        )]),
+    );
     write_hooks_document(process_home, &json!({ HOOK_GROUP: hooks }))?;
     validate_configuration(process_home, &policy)?;
 

@@ -817,6 +817,8 @@ macro_rules! render_nested_shell_bodies {
     () => {
         r#"
 SHELL_PROGRAMS = ("sh", "bash", "zsh", "dash", "ksh")
+NOEXEC_SHELL_PROGRAMS = ("sh", "bash", "zsh")
+NOEXEC_STDIN_PATH_RE = re.compile(r"^/(?:private/)?dev/(?:stdin|fd(?:/|$))|^/proc/[^/]+/fd(?:/|$)")
 UNINSPECTABLE_CONTROL_WORDS = {
     "if", "then", "elif", "else", "fi", "while", "until", "do", "done", "for",
     "case", "esac", "{", "}", "!", "eval", "source", ".", "trap", "alias",
@@ -836,6 +838,123 @@ def _command_option_body(tokens, index):
             return attached, 1
         return (tokens[index + 1] if index + 1 < len(tokens) else None), 2
     return None, 1
+
+
+def _has_noexec_disqualifying_redirect(group):
+    literal_list = getattr(group, "literal_chars", None) or []
+    for index, token in enumerate(group):
+        lit = literal_list[index] if index < len(literal_list) else []
+        def is_unquoted(pos):
+            return pos >= len(lit) or lit[pos] is False
+        match = re.match(r"^(?:[0-9]+|&)?(>\||>>?|<>|<<-?|<<<|<&|<)(.*)$", token)
+        if not match:
+            continue
+        op_start = match.start(1)
+        if not is_unquoted(op_start):
+            continue
+        op, attached = match.group(1), match.group(2)
+        if "<" in op:
+            return True
+        # Process substitution `>(...)` splits before `(` leaving a bare
+        # trailing output-redirect token with no target in this group.
+        if attached == "" and index == len(group) - 1:
+            return True
+    return False
+
+
+def _check_noexec_shell(group, rest, base):
+    # Return None if this call is not a -n/noexec syntax check (let existing
+    # -c / script-execution handling run). Return (True, None) when it is a
+    # strict no-execute syntax check over literal file paths, or (False, msg)
+    # when -n is present with anything that could execute code or read stdin.
+    saw_noexec = False
+    saw_c = False
+    bad_opt = None
+    index = 1
+    while index < len(rest):
+        token = rest[index]
+        if token == "--":
+            index += 1
+            break
+        if token == "-" or (not token.startswith("-") and not token.startswith("+")):
+            break
+        if token == "-n" or (base == "zsh" and token == "--noexec"):
+            saw_noexec = True
+            index += 1
+            continue
+        if token == "-o" and index + 1 < len(rest) and rest[index + 1] == "noexec":
+            saw_noexec = True
+            index += 2
+            continue
+        if not token.startswith("--") and token.startswith("-"):
+            if "n" in token[1:]:
+                saw_noexec = True
+            if "c" in token[1:]:
+                saw_c = True
+                break
+        elif token == "--command" or token.startswith("--command="):
+            saw_c = True
+            break
+        if bad_opt is None:
+            bad_opt = token
+        index += 2 if token in ("--rcfile", "--init-file", "-o", "-O") else 1
+    if not saw_noexec:
+        return None
+    if saw_c:
+        return False, (
+            "syntax check (-n) cannot be combined with -c/--command; "
+            "pass literal script file paths after -n (use -- before a file starting with '-'), or drop -n"
+        )
+    if bad_opt is not None:
+        return False, (
+            "syntax check (-n) only accepts -n (or -o noexec / zsh --noexec) with literal script file paths; "
+            "remove extra option %r (options like +n can execute the script)" % (bad_opt,)
+        )
+    if getattr(group, "pipe_sources", None):
+        return False, (
+            "syntax check (-n) cannot accept piped stdin; pass literal script file paths directly after -n"
+        )
+    if _has_noexec_disqualifying_redirect(group):
+        return False, (
+            "syntax check (-n) cannot use stdin redirection, heredocs, or process substitution; "
+            "pass literal script file paths directly after -n"
+        )
+    operands = rest[index:]
+    if not operands:
+        return False, (
+            "syntax check (-n) requires literal script file paths (stdin cannot be inspected); "
+            "pass the file path(s) after -n"
+        )
+    rest_indices = strip_prefix_indices(group)
+    literal_list = getattr(group, "literal_chars", None)
+    for offset, operand in enumerate(operands):
+        if not operand or operand == "-" or NOEXEC_STDIN_PATH_RE.match(operand):
+            return False, (
+                "syntax check (-n) requires literal script file paths (no stdin or fd streams); "
+                "pass explicit file path(s) after -n"
+            )
+        arg_pos = index + offset
+        orig_idx = rest_indices[arg_pos] if arg_pos < len(rest_indices) else None
+        lit = literal_list[orig_idx] if literal_list is not None and orig_idx is not None and orig_idx < len(literal_list) else None
+        if lit is not None and len(lit) == len(operand):
+            for ch_idx, (ch, lflag) in enumerate(zip(operand, lit)):
+                if lflag is not True and ch in ("$", chr(96)):
+                    return False, (
+                        "syntax check (-n) requires literal script file paths; "
+                        "replace variables or substitutions with explicit paths"
+                    )
+                if lflag is False and (ch in ("*", "?", "[", "{") or (ch_idx == 0 and ch == "~")):
+                    return False, (
+                        "syntax check (-n) requires literal script file paths; "
+                        "replace globs, brace expansions, or tilde with explicit paths"
+                    )
+        else:
+            if any(ch in operand for ch in ("$", chr(96), "*", "?", "[", "{")) or operand.startswith("~"):
+                return False, (
+                    "syntax check (-n) requires literal script file paths; "
+                    "replace variables, globs, brace expansions, or tilde with explicit paths"
+                )
+    return True, None
 
 
 def wrapper_command_strings(group):
@@ -881,16 +1000,33 @@ def _shell_nested_bodies_base(group):
                 option.startswith("--split-string") or
                 (option.startswith("-") and not option.startswith("--") and "S" in option)
                 for option in normalized[index + 1:]):
-            return [], "env split-string execution cannot be inspected"
+            return [], "env split-string execution cannot be inspected; pass the command directly without env -S"
     rest = strip_prefixes(group)
     if rest and os.path.basename(rest[0]) in ("jobs", "shopt"):
-        return [], "shell execution and option builtins cannot be inspected"
+        return [], "shell execution and option builtins cannot be inspected; run the commands directly"
     if rest and any(c in rest[0] for c in "<>"):
-        return [], "unsupported redirection attached to an executable"
+        return [], "unsupported redirection attached to an executable; separate the redirection with spaces"
     base = os.path.basename(rest[0]) if rest else ""
     if base in UNINSPECTABLE_CONTROL_WORDS:
-        return [], "unsupported shell control or dynamic execution"
+        if base in ("for", "do", "done"):
+            return [], (
+                "unsupported shell control or dynamic execution: use a single-level "
+                "for NAME in word1 word2; do ...; done with literal words, or run the commands separately"
+            )
+        return [], (
+            "unsupported shell control or dynamic execution: run the commands directly "
+            "or as a && / ; sequence instead of shell control flow or dynamic builtins"
+        )
     if base in SHELL_PROGRAMS:
+        # A refused syntax check still yields any -c body: `-n` is ignored by
+        # interactive shells, and some guards inspect bodies but not reasons.
+        noexec_reason = None
+        if base in NOEXEC_SHELL_PROGRAMS and not feature_flag_disabled("shell_noexec_and_literal_for"):
+            noexec = _check_noexec_shell(group, rest, base)
+            if noexec is not None:
+                allowed, noexec_reason = noexec
+                if allowed:
+                    return [], None
         index = 1
         while index < len(rest):
             token = rest[index]
@@ -907,10 +1043,13 @@ def _shell_nested_bodies_base(group):
             else:
                 body, _ = _command_option_body(rest, index)
             if body is not None:
-                return [body], None
+                return [body], noexec_reason
             # These options consume a value rather than a script operand.
             index += 2 if token in ("--rcfile", "--init-file", "-o", "-O") else 1
-        return [], "shell stdin or script execution cannot be inspected"
+        return [], noexec_reason or (
+            "shell stdin or script execution cannot be inspected; "
+            "use bash -n <file> / sh -n <file> / zsh -n <file> for a syntax check, or run the commands directly"
+        )
     if base == "find":
         bodies = []
         for index, arg in enumerate(rest):
@@ -2187,6 +2326,7 @@ assert records[2][:1] == ["rg"], records
         let script = super::with_command_tokenizer(
             r#"
 import os, re, shlex
+# FEATURE_FLAG_READER_FRAGMENT
 # COMMAND_TOKENIZER_FRAGMENT
 # NESTED_SHELL_BODIES_FRAGMENT
 # SCRATCH_SAFE_PROGRAMS_FRAGMENT
@@ -2221,7 +2361,10 @@ assert shell_nested_bodies(['bash', '-cgh pr checks --watch'])[0] == ['gh pr che
 assert shell_nested_bodies(['bash', '--command', 'gh run watch'])[0] == ['gh run watch']
 for argv in (['bash', 'scripts/check.sh'], ['bash', '-x', 'src/run.sh'],
              ['bash', './sync', 'echo'], ['bash', '--', '-c', 'echo hi']):
-    assert shell_nested_bodies(argv) == ([], 'shell stdin or script execution cannot be inspected'), argv
+    bodies, reason = shell_nested_bodies(argv)
+    assert bodies == [], (argv, bodies)
+    assert reason.startswith('shell stdin or script execution cannot be inspected'), (argv, reason)
+    assert 'bash -n' in reason, (argv, reason)
 for flag in ('-ce', '-cl', '-ec'):
     assert shell_nested_bodies(['bash', flag, 'gh run watch']) == (['gh run watch'], None)
 assert shell_nested_bodies(['bash', '--rcfile', '/etc/bashrc', '-c', 'echo hi']) == (['echo hi'], None)
@@ -2315,6 +2458,7 @@ class FailClosed(Exception):
 def fail_closed(reason):
     raise FailClosed(reason)
 
+# FEATURE_FLAG_READER_FRAGMENT
 # COMMAND_TOKENIZER_FRAGMENT
 # NESTED_SHELL_BODIES_FRAGMENT
 # ADAPTER_SHELL_HELPERS_FRAGMENT
@@ -2365,6 +2509,284 @@ def expand(token, lit, segs):
     return token.replace("$BOSS_BIN", "/opt/boss")
 assert command_grant_covers_with('"$BOSS_BIN" propose done', ['"$BOSS_BIN" propose'], expand)
 assert not command_grant_covers_with('"$BOSS_BIN" propose done && echo x', ['"$BOSS_BIN" propose'], expand)
+"#,
+        );
+        let output = std::process::Command::new("python3")
+            .args(["-c", &script])
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    #[test]
+    fn noexec_shell_syntax_checks_and_literal_for_loops() {
+        let script = super::with_command_tokenizer(
+            r#"
+import json, os, re, shlex, signal, subprocess, sys
+
+EXPORTED_PATH_VARS = ("BOSS_BIN", "CUBE_BIN", "HOME")
+
+class FailClosed(Exception):
+    pass
+
+def fail_closed(reason):
+    raise FailClosed(reason)
+
+# FEATURE_FLAG_READER_FRAGMENT
+# COMMAND_TOKENIZER_FRAGMENT
+# NESTED_SHELL_BODIES_FRAGMENT
+# ADAPTER_SHELL_HELPERS_FRAGMENT
+
+def check_allowed(command):
+    bodies = list(inspected_commands(command))
+    assert bodies, f"no inspected bodies for {command!r}"
+    return bodies
+
+def check_denied(command, expected_substring):
+    try:
+        list(inspected_commands(command))
+    except FailClosed as err:
+        msg = str(err)
+        assert expected_substring in msg, f"for {command!r}: expected {expected_substring!r} in {msg!r}"
+        return msg
+    raise AssertionError(f"expected denial for {command!r}")
+
+# Allowed syntax checks.
+for ok in (
+    "bash -n tools/remote-execution/nativelink/hub-health.sh && bash -n tools/remote-execution/tests/hub_health_test.sh && echo OK",
+    "bash -n .buildkite/steps/tests/remote_execution_test.sh && bash -n tools/remote-execution/tests/config_test.sh",
+    "sh -n tools/check.sh",
+    "zsh -n tools/check.sh",
+    "zsh --noexec tools/check.sh",
+    "bash -o noexec tools/check.sh",
+    "bash -n -- -c",
+    "bash -n tools/check.sh 2>/dev/null",
+    "bash -n tools/check.sh 2>&1",
+    "env bash -n tools/check.sh",
+    "bash -c 'echo hi' -n",
+):
+    check_allowed(ok)
+
+# Hostile / disallowed syntax checks.
+for bad, needle in (
+    ("bash -n -c 'echo hi'", "-c"),
+    ("bash -n -c", "-c"),
+    ("bash -n -nc 'echo hi'", "-c"),
+    ("bash -n --command 'echo hi'", "-c"),
+    ("bash -n +n tools/check.sh", "extra option"),
+    ("sh -n +n tools/check.sh", "extra option"),
+    ("zsh -n +n tools/check.sh", "extra option"),
+    ("bash -n -o xtrace +n tools/check.sh", "extra option"),
+    ("bash -n -o xtrace tools/check.sh", "extra option"),
+    ("bash -n --rcfile /tmp/rc tools/check.sh", "extra option"),
+    ("bash -n -l tools/check.sh", "extra option"),
+    ("bash -n -s tools/check.sh", "extra option"),
+    ("bash -n", "requires literal script file paths"),
+    ("bash -n -", "stdin"),
+    ("bash -n /dev/stdin", "stdin"),
+    ("bash -n /dev/fd/0", "stdin"),
+    ("bash -n --", "requires literal script file paths"),
+    ("bash -n <(echo id)", "stdin redirection"),
+    ("bash -n tools/check.sh <(echo id)", "stdin redirection"),
+    ("bash -n tools/check.sh >(echo id)", "stdin redirection"),
+    ("bash -n < tools/check.sh", "stdin redirection"),
+    ("bash -n <<< 'id'", "stdin redirection"),
+    ("echo hi | bash -n tools/check.sh", "piped stdin"),
+    ("bash -n \"$f\"", "literal script file paths"),
+    ("bash -n *.sh", "literal script file paths"),
+    ("bash -n {a,b}.sh", "literal script file paths"),
+    ("bash -n ~/check.sh", "literal script file paths"),
+    ("dash -n tools/check.sh", "bash -n"),
+    ("ksh -n tools/check.sh", "bash -n"),
+    ("set +n; bash tools/check.sh", "bash -n"),
+):
+    check_denied(bad, needle)
+
+# Allowed literal for loops (including both reported examples).
+ex1 = "for t in BossTestsShard3 BossTestsShard4; do echo \"== $t\"; bazel query \"labels(srcs, //tools/boss/app-macos:$t)\" 2>/dev/null | rg 'CoordinatorThreads'; done"
+b1 = check_allowed(ex1)
+assert "BossTestsShard3" in b1[0] and "BossTestsShard4" in b1[0], b1
+assert "2>/dev/null" in b1[0], b1
+
+ex2 = "for v in none false exact all true; do echo \"=== $v\"; jj --ignore-working-copy diff --config \"diff.renames=\\\"$v\\\"\" --types; done"
+b2 = check_allowed(ex2)
+for val in ("none", "false", "exact", "all", "true"):
+    assert val in b2[0], (val, b2)
+
+# Single-quoted loop variable remains literal; unrelated double-quoted variable remains expandable.
+b_sq = check_allowed("for v in a b; do echo '$v'; done")
+echo_grp = next(g for g in command_groups(b_sq[0]) if g and g[0] == "echo")
+assert "$v" in b_sq[0] and "a" not in echo_grp, b_sq
+b_other = check_allowed("for v in a b; do cat \"$v/$OTHER\"; done")
+cat_grp = next(g for g in command_groups(b_other[0]) if g and g[0] == "cat")
+assert "$OTHER" in cat_grp[1], cat_grp
+other_pos = cat_grp[1].index("$OTHER")
+assert cat_grp.literal_chars[1][other_pos] == "d", cat_grp.literal_chars[1]
+
+# Loop variable binding is emitted as a shell-quoted NAME=value prefix per iteration.
+assert command_groups(b_sq[0])[0] == ["v=a"], b_sq
+assert command_groups(b_sq[0])[2] == ["v=b"], b_sq
+
+# Space in value allowed when loop variable is double-quoted; refused when unquoted.
+check_allowed("for v in \"a b\" c; do echo \"$v\"; done")
+check_denied("for v in \"a b\" c; do echo $v; done", "word-split")
+
+# Quoted value containing shell separator stays a single literal argument.
+b_sep = check_allowed("for v in 'a; sudo id' ok; do echo \"$v\"; done")
+assert all(
+    os.path.basename(g[0]) == "echo"
+    for g in command_groups(b_sep[0])
+    if not (len(g) == 1 and g[0].startswith("v="))
+), b_sep
+assert "v='a; sudo id'" in b_sep[0], b_sep
+
+# Redirect inside loop body stays a real redirect for has_redirect.
+b_redir = check_allowed("for v in a b; do echo \"$v\" > /outside/$v; done")
+assert has_redirect(b_redir[0]), b_redir
+
+# Attached redirects inside and outside a loop remain raw unquoted operators.
+b_attached_in = check_allowed("for v in a b; do echo hi>/outside/$v; done")
+assert "hi>/outside/a" in b_attached_in[0] and "hi'>'" not in b_attached_in[0], b_attached_in
+b_attached_out = check_allowed("echo x>/dev/null; for v in a; do echo x>&2; done")
+assert "x>/dev/null" in b_attached_out[0] and "x>&2" in b_attached_out[0], b_attached_out
+assert not has_redirect(b_attached_out[0]), b_attached_out
+b_quoted_gt = check_allowed("for v in a; do echo 'x>y'; done")
+assert "x>y" in command_groups(b_quoted_gt[0])[1][1] and "'x>y'" in b_quoted_gt[0] and not has_redirect(b_quoted_gt[0]), b_quoted_gt
+
+# Here-strings round-trip cleanly inside and outside loops.
+b_herestr_in = check_allowed("for v in a b; do cat <<< \"$v\"; done")
+assert "<<<" in b_herestr_in[0] and "<<'<'" not in b_herestr_in[0], b_herestr_in
+b_herestr_out = check_allowed("cat <<< 'hi'; for v in a; do echo \"$v\"; done")
+assert "<<<" in b_herestr_out[0] and "<<'<'" not in b_herestr_out[0], b_herestr_out
+
+# Empty unquoted loop-variable expansion and custom IFS fail closed.
+check_denied("for v in \"\"; do $v bash -c 'sudo id'; done", "empty value")
+check_denied("for v in \"\"; do ${v} bash -c 'sudo id'; done", "empty value")
+check_allowed("for v in \"\" a; do echo \"$v\"; done")
+check_denied("IFS=,; for c in 'git,push'; do $c; done", "IFS is modified")
+check_denied("for c in 'git,push'; do IFS=, $c; done", "IFS is modified")
+check_denied("for IFS in ,; do echo ok; done", "cannot shadow IFS")
+
+# Arithmetic (( )) and clustered wait -fp inside loop body are denied.
+check_denied("for x in 1 2; do (( x++ )); done", "arithmetic evaluation")
+check_denied("for x in 1 2; do (( x += 1 )); done", "arithmetic evaluation")
+check_denied("for x in 1 2; do wait -fp x; done", "reassigns loop variable")
+check_denied("for x in 1 2; do wait -fpx; done", "reassigns loop variable")
+check_allowed("for x in 1 2; do (echo $x); done")
+
+# Heredocs combined with a for loop refuse with actionable guidance.
+check_denied("cat <<EOF\nhi\nEOF\nfor x in a b; do echo $x; done", "separate commands")
+
+# Disabled feature flag skips both _check_noexec_shell and expand_for_loops.
+os.environ["BOSS_FEATURE_FLAGS_PATH"] = "/tmp/nonexistent-test-flags-$$"
+import tempfile
+with tempfile.NamedTemporaryFile("w", delete=False) as tf:
+    tf.write("shell_noexec_and_literal_for = false\n")
+    flags_file = tf.name
+try:
+    os.environ["BOSS_FEATURE_FLAGS_PATH"] = flags_file
+    check_denied("bash -n tools/check.sh", "shell stdin or script execution cannot be inspected")
+    assert expand_for_loops("for x in a b; do echo $x; done") == ("for x in a b; do echo $x; done", False)
+    check_denied("for x in a b; do echo $x; done", "unsupported shell control")
+finally:
+    os.environ.pop("BOSS_FEATURE_FLAGS_PATH", None)
+    os.unlink(flags_file)
+
+# Loop over literal script files for bash -n works; sneaking -c fails.
+check_allowed("for f in tools/a.sh tools/b.sh; do bash -n \"$f\"; done")
+check_denied("for f in tools/a.sh -c; do bash -n \"$f\"; done", "-c")
+
+# Nested / dynamic / malformed / over-bound loops are denied with actionable messages.
+many = " ".join(f"item{i}" for i in range(33))
+for bad, needle in (
+    ("for x in $(echo a b); do echo $x; done", "command substitution"),
+    ("for x in $ITEMS; do echo $x; done", "literal words"),
+    ("for x in \"$ITEMS\"; do echo $x; done", "literal words"),
+    ("for x in *.sh; do echo $x; done", "literal words"),
+    ("for x in {a,b}; do echo $x; done", "literal words"),
+    ("for x in ~/a; do echo $x; done", "literal words"),
+    ("for a in x y; do for b in 1 2; do echo $a$b; done; done", "nested for loops"),
+    ("for a in x y; do bash -c \"for b in 1 2; do echo $b; done\"; done", "nested for loops"),
+    (f"for x in {many}; do echo $x; done", "maximum of 32"),
+    ("for x in; do echo $x; done", "empty"),
+    ("for x; do echo $x; done", "explicit literal word list"),
+    ("for ((i=0; i<3; i++)); do echo $i; done", "malformed for loop"),
+    ("for x in a b; do echo $x", "unclosed for loop"),
+    ("for x in a b; do x=other; echo $x; done", "reassigns loop variable"),
+    ("for x in a b; do read x; done", "reassigns loop variable"),
+    ("for x in a b; do printf -v x %s hi; done", "reassigns loop variable"),
+    ("for BOSS_BIN in a b; do echo $BOSS_BIN; done", "cannot shadow"),
+    ("for PROMPT_COMMAND in a b; do echo ok; done", "variables that bash later executes"),
+    ("for x in a b; do echo $x; done > /outside/file", "redirections on for/done"),
+    ("for x in a b; do echo $x; done | rg a", "piping directly"),
+    ("for x in a b; do echo ${x:-fallback}; done", "unsupported parameter expansion"),
+    ("for x in a b; do echo ${!x}; done", "unsupported parameter expansion"),
+    ("for x in a b; do cat <<EOF\n$x\nEOF\ndone", "separate commands"),
+    ("if true; then echo ok; fi", "&& / ; sequence"),
+    ("eval 'echo hi'", "&& / ; sequence"),
+):
+    check_denied(bad, needle)
+
+# Loop hiding a refused command in one value exposes that command after expansion.
+b_sudo = check_allowed("for cmd in echo sudo; do $cmd id; done")
+assert ["sudo", "id"] in [list(g) for g in command_groups(b_sudo[0])], b_sudo
+b_rm = check_allowed("for p in safe /tmp/x; do rm -rf $p; done")
+assert any(is_recursive_rm(strip_prefixes(g)) for g in command_groups(b_rm[0])), b_rm
+b_git = check_allowed("for sub in status push; do git $sub; done")
+assert any(vcs_mutation(strip_prefixes(g)) for g in command_groups(b_git[0])), b_git
+
+# Loop variable followed by identifier characters across quote or backslash boundaries expands.
+for cross_quote in (
+    'for v in su; do "$v"do id; done',
+    'for v in su; do $v"do" id; done',
+    r'for v in su; do $v\do id; done',
+):
+    b_cross = check_allowed(cross_quote)
+    assert ["sudo", "id"] in [list(g) for g in command_groups(b_cross[0])], (cross_quote, b_cross)
+
+# Missing quote_segments fails closed when expanding a loop variable.
+grp_no_segs = CommandGroup(["$vdo"], literal_chars=[["d", "d", False, False]], quote_segments=None)
+try:
+    _emit_expanded_group(grp_no_segs, "v", "su")
+except FailClosed:
+    pass
+else:
+    raise AssertionError("expected fail_closed when quote_segments is None")
+
+# Adjacent (( )) before or after a for loop stays intact so reject_trusted_rebinding refuses it.
+for arith_cmd in (
+    'for x in a; do :; done; (( HOME = 0 )); echo hi > "$HOME/f"',
+    '(( HOME = 0 )); echo hi > "$HOME/f"; for x in a; do :; done',
+):
+    bodies = check_allowed(arith_cmd)
+    assert "((" in bodies[0] and "))" in bodies[0], (arith_cmd, bodies)
+    try:
+        for body in bodies:
+            reject_trusted_rebinding(body, command_groups(body))
+    except FailClosed as err:
+        assert "arithmetic context" in str(err), (arith_cmd, str(err))
+    else:
+        raise AssertionError(f"expected reject_trusted_rebinding denial for {arith_cmd!r}")
+
+# Escaped backtick inside double quotes round-trips without triggering command substitution denial.
+b_bt = check_allowed(r'for v in a b; do echo "run \`make\` $v"; done')
+assert r"\`make\`" in b_bt[0], b_bt
+
+# A quote in a preceding comment must not hide quoted or unquoted backtick substitutions.
+for bt_cmd in (
+    "for v in a; do\n  : # don't\n  echo \"`sudo id`\"\ndone",
+    "for v in a; do\n  : # don't\n  echo `sudo id`\ndone",
+):
+    check_denied(bt_cmd, "command substitution")
+
+# An escaped space before # does not start a comment, so a following substitution is still caught.
+assert has_substitution(r"echo foo\ #$(id)")
+assert not has_substitution(r"echo foo\\ #$(id)")
 "#,
         );
         let output = std::process::Command::new("python3")

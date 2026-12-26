@@ -346,6 +346,7 @@ def authorized(policy, canonical, overwrite=None):
 # and post-check background actions are outside scope; untrusted agents would
 # need runtime enforcement. See tools/boss/docs/designs/
 # antigravity-driver-fourth-driver-google-gemini-cli.md#hook-adapter-fail-closed-on-anything-unrecognised.
+# FEATURE_FLAG_READER_FRAGMENT
 # REVIEWER_BLOCKED_FRAGMENT
 # COMMAND_TOKENIZER_FRAGMENT
 # NESTED_SHELL_BODIES_FRAGMENT
@@ -1143,17 +1144,19 @@ def path_operand_positions(group):
 FILE_FLAGS = SCRATCH_PATTERN_FILE_FLAGS
 
 
-def nested_command_groups(group):
+def nested_command_groups(group, for_depth=0):
     nested = []
     for body in nested_shell_bodies(group):
+        body, expanded_for = expand_for_loops(body, for_depth=for_depth)
+        inner_depth = for_depth + 1 if expanded_for else for_depth
         inner = command_groups(body)
         nested.extend(inner)
         for child in inner:
-            nested.extend(nested_command_groups(child))
+            nested.extend(nested_command_groups(child, inner_depth))
     return nested
 
 
-def other_groups_are_scratch_safe(groups, index, include_own_nested=True):
+def other_groups_are_scratch_safe(groups, index, include_own_nested=True, for_depth=0):
     # `include_own_nested` False judges only the siblings (and their nested
     # bodies): what a group's own nested `-c` body inherits as its enclosing
     # trust must not be lowered by that body itself.
@@ -1162,7 +1165,7 @@ def other_groups_are_scratch_safe(groups, index, include_own_nested=True):
         if i != index:
             others.append(group)
         if i != index or include_own_nested:
-            others.extend(nested_command_groups(group))
+            others.extend(nested_command_groups(group, for_depth=for_depth))
     return all(group_is_scratch_safe(group) for group in others)
 
 
@@ -1251,7 +1254,10 @@ def operand_touches_protected(candidate, policy, current, program, is_redirect, 
     return path_is_protected(expanded, policy, current, pre_expanded=True, trust_missing_scratch=trust_missing_scratch)
 
 
-def command_touches_protected(command, policy, cwd, enclosing_trust=True):
+def command_touches_protected(command, policy, cwd, enclosing_trust=True, for_depth=0):
+    command, expanded_for = expand_for_loops(command, for_depth=for_depth)
+    if expanded_for:
+        for_depth += 1
     current = cwd
     groups = command_groups(command)
     reject_trusted_rebinding(command, groups)
@@ -1266,7 +1272,7 @@ def command_touches_protected(command, policy, cwd, enclosing_trust=True):
         # Python `-c` / heredoc / piped-stdin bodies are Python source, not
         # shell. Protected-root spellings in those bodies are scanned by
         # python_body_touches_protected.
-        python_trust = enclosing_trust and other_groups_are_scratch_safe(groups, group_index)
+        python_trust = enclosing_trust and other_groups_are_scratch_safe(groups, group_index, for_depth=for_depth)
         for body in python_group_source_bodies(group):
             if python_body_touches_protected(body, policy, current, python_trust):
                 return True
@@ -1275,9 +1281,9 @@ def command_touches_protected(command, policy, cwd, enclosing_trust=True):
         # time is not trust: an earlier group can replace the path. Nested
         # `-c` bodies inherit this group's distrust so a one-group inner
         # command cannot reset the allowance.
-        trust_missing_scratch = enclosing_trust and other_groups_are_scratch_safe(groups, group_index)
+        trust_missing_scratch = enclosing_trust and other_groups_are_scratch_safe(groups, group_index, for_depth=for_depth)
         sibling_trust = enclosing_trust and other_groups_are_scratch_safe(
-            groups, group_index, include_own_nested=False)
+            groups, group_index, include_own_nested=False, for_depth=for_depth)
         nested_bodies = nested_shell_bodies(group)
         rest_ids = strip_prefix_indices(group)
         program_index = rest_ids[0] if rest_ids else None
@@ -1352,7 +1358,7 @@ def command_touches_protected(command, policy, cwd, enclosing_trust=True):
                 if within_conversation_scratch(resolved_cwd, policy):
                     return True
         for body in nested_bodies:
-            if command_touches_protected(body, policy, current, enclosing_trust=sibling_trust):
+            if command_touches_protected(body, policy, current, enclosing_trust=sibling_trust, for_depth=for_depth):
                 return True
     return False
 
