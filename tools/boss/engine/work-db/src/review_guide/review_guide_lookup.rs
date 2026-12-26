@@ -20,6 +20,10 @@ pub struct ReviewGuideSnapshot {
     pub current: bool,
     pub findings: Option<boss_protocol::ReviewGuideFindings>,
     pub head_sha: Option<String>,
+    /// Set when live findings could not be loaded. The rest of the snapshot
+    /// is still present so Mac summary can stay available; the phone RPC
+    /// maps this to an internal error instead of omitting findings.
+    pub findings_error: Option<String>,
 }
 
 /// Lookup failed because the id is not a task or does not exist, or because
@@ -90,14 +94,24 @@ impl WorkDb {
                 current: false,
                 findings: None,
                 head_sha: None,
+                findings_error: None,
             });
         };
         let current = self
             .review_guide_is_current(&root_task_id)
             .map_err(ReviewGuideLookupError::storage)?;
-        let findings = self
-            .review_guide_findings(&summary.root_task_id, &summary.canonical_pr_url)
-            .map_err(ReviewGuideLookupError::storage)?;
+        let (findings, findings_error) =
+            match self.review_guide_findings(&summary.root_task_id, &summary.canonical_pr_url) {
+                Ok(findings) => (findings, None),
+                Err(error) => {
+                    tracing::warn!(
+                        %error,
+                        root_task_id = %root_task_id,
+                        "review guide findings unavailable"
+                    );
+                    (None, Some(error.to_string()))
+                }
+            };
         let version = match summary.readable_version_id.as_deref() {
             Some(version_id) => self
                 .get_pr_review_guide_version(version_id)
@@ -117,6 +131,7 @@ impl WorkDb {
             current,
             findings,
             head_sha,
+            findings_error,
         })
     }
 }
@@ -259,5 +274,19 @@ mod tests {
         );
         assert_eq!(from_revision.current, from_root.current);
         assert_eq!(from_revision.findings, from_root.findings);
+    }
+
+    #[test]
+    fn findings_storage_error_keeps_the_rest_of_the_snapshot() {
+        let (_dir, db) = open_db();
+        let (root, _) = seed_published_guide(&db, 32);
+        db.connect()
+            .unwrap()
+            .execute("DROP TABLE pr_review_verdicts", [])
+            .unwrap();
+        let snapshot = db.lookup_review_guide(&root, None).unwrap();
+        assert!(snapshot.version.is_some());
+        assert!(snapshot.findings.is_none());
+        assert!(snapshot.findings_error.is_some());
     }
 }

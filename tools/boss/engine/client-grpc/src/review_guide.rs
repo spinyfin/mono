@@ -76,6 +76,10 @@ pub fn response_from_snapshot(snapshot: &ReviewGuideSnapshot) -> Result<GetRevie
         }
         None => None,
     };
+    if let Some(error) = snapshot.findings_error.as_deref() {
+        tracing::error!(error, work_item_id = %snapshot.root_task_id, "review guide findings unavailable");
+        return Err(Box::new(Status::internal("review guide storage is unavailable")));
+    }
     let findings = snapshot.findings.as_ref().map(|findings| ReviewGuideFindings {
         status_text: findings.status_text.clone(),
         addendum_markdown: findings.addendum_markdown.clone(),
@@ -144,6 +148,7 @@ mod tests {
                 addendum_markdown: "- none".into(),
             }),
             head_sha: Some("abc".into()),
+            findings_error: None,
         }
     }
 
@@ -167,6 +172,7 @@ mod tests {
             current: false,
             findings: None,
             head_sha: None,
+            findings_error: None,
         };
         let response = response_from_snapshot(&snapshot).unwrap();
         assert_eq!(response.state, i32::from(ReviewGuideState::None));
@@ -196,6 +202,7 @@ mod tests {
                 current: false,
                 findings: None,
                 head_sha: None,
+                findings_error: None,
             };
             let response = response_from_snapshot(&snapshot).unwrap();
             assert_eq!(response.state, i32::from(expected));
@@ -244,8 +251,18 @@ mod tests {
             current: false,
             findings: None,
             head_sha: None,
+            findings_error: None,
         };
         let response = response_from_snapshot(&snapshot).unwrap();
         assert_eq!(response.state, i32::from(ReviewGuideState::Unspecified));
+    }
+
+    #[test]
+    fn findings_error_is_internal_not_omitted() {
+        let mut snapshot = ready_snapshot("guide".into());
+        snapshot.findings = None;
+        snapshot.findings_error = Some("no such table: pr_review_verdicts".into());
+        let error = response_from_snapshot(&snapshot).unwrap_err();
+        assert_eq!(error.code(), tonic::Code::Internal);
     }
 }
