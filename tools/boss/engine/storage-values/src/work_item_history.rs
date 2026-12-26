@@ -78,6 +78,12 @@ pub struct HistoryTaskRecord {
     pub doc_path: Option<String>,
     pub doc_repo_remote_url: Option<String>,
     pub doc_branch: Option<String>,
+    /// Activity-feed context. Per-item history leaves these unset.
+    pub product_id: Option<String>,
+    pub product_name: Option<String>,
+    pub product_slug: Option<String>,
+    #[builder(default)]
+    pub human_driven: bool,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, bon::Builder)]
@@ -265,4 +271,23 @@ pub struct HistoryDecisionRecord {
     pub detail: Option<String>,
     pub created_at: String,
     pub answered_at: Option<String>,
+}
+
+/// Raw inputs for one Activity-feed page. `rows` is the bounded ledger window
+/// (newest first); `context_rows` adds the relevant history of the work-item
+/// families those rows belong to, so grouping is independent of where a page
+/// boundary falls. `scan_first_id`/`scan_last_id` delimit the window that
+/// produced `next_cursor`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, bon::Builder)]
+#[builder(on(String, into))]
+pub struct ActivityFeedSnapshot {
+    #[builder(default)]
+    pub rows: Vec<HistoryAuditRow>,
+    #[builder(default)]
+    pub context_rows: Vec<HistoryAuditRow>,
+    #[builder(default)]
+    pub tasks: Vec<HistoryTaskRecord>,
+    pub scan_first_id: Option<i64>,
+    pub scan_last_id: Option<i64>,
+    pub next_cursor: Option<i64>,
 }

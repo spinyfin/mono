@@ -1,0 +1,150 @@
+//! `boss activity` — the engine's cross-item Activity feed.
+
+use crate::*;
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+pub(crate) enum ActivityImportanceArg {
+    Key,
+    Normal,
+}
+
+impl From<ActivityImportanceArg> for boss_protocol::ActivityImportance {
+    fn from(value: ActivityImportanceArg) -> Self {
+        match value {
+            ActivityImportanceArg::Key => Self::Key,
+            ActivityImportanceArg::Normal => Self::Normal,
+        }
+    }
+}
+
+#[derive(Debug, Args)]
+pub(crate) struct ActivityArgs {
+    /// Product id or slug. Defaults to every product.
+    #[arg(long)]
+    product: Option<String>,
+    /// Event kind to include (for example work_item_started, pr_opened).
+    /// Repeat or comma-separate for several.
+    #[arg(long, value_delimiter = ',')]
+    kind: Vec<String>,
+    /// Show only `key` or `normal` events.
+    #[arg(long, value_enum)]
+    importance: Option<ActivityImportanceArg>,
+    /// Maximum events to print from this page.
+    #[arg(long, default_value_t = 50)]
+    limit: u32,
+    /// Continue from a previous page's `next_cursor.seq`.
+    #[arg(long)]
+    cursor: Option<i64>,
+}
+
+fn parse_kind(raw: &str) -> Result<boss_protocol::WorkItemHistoryEventKind, CliError> {
+    let normalized = raw.trim().to_ascii_lowercase();
+    serde_json::from_value(serde_json::Value::String(normalized.clone())).map_err(|_| {
+        CliError::usage(format!(
+            "unknown activity kind `{raw}`; use a snake_case event kind such as `pr_opened`"
+        ))
+    })
+}
+
+pub(crate) async fn run_activity_command(args: ActivityArgs, ctx: &RunContext) -> Result<(), CliError> {
+    let kinds = args
+        .kind
+        .iter()
+        .map(|kind| parse_kind(kind))
+        .collect::<Result<Vec<_>, _>>()?;
+    let mut client = connect_for_work(ctx).await?;
+    let feed = rpc_call!(
+        client,
+        FrontendRequest::GetActivityFeed {
+            product: args.product,
+            kinds,
+            importance: args.importance.map(Into::into),
+            limit: Some(args.limit),
+            cursor: args.cursor.map(|seq| boss_protocol::ActivityCursor {
+                epoch_id: boss_protocol::ACTIVITY_CURSOR_EPOCH.to_owned(),
+                seq,
+            }),
+        },
+        "activity",
+        FrontendEvent::ActivityFeed { feed } => feed
+    )?;
+    print_entity(ctx, &feed, || {
+        if feed.events.is_empty() {
+            println!("No activity.");
+            return;
+        }
+        for event in &feed.events {
+            let when = event
+                .event
+                .occurred_at_epoch_s
+                .map(|epoch| format_stored_epoch(&epoch.to_string()))
+                .unwrap_or_else(|| "unknown time".to_owned());
+            let item = event
+                .event
+                .links
+                .iter()
+                .find(|link| link.kind == boss_protocol::WorkItemHistoryLinkKind::WorkItem)
+                .map(|link| {
+                    let short = event
+                        .event
+                        .work_item_short_id
+                        .map(|id| format!("#{id} "))
+                        .unwrap_or_default();
+                    format!("{short}{}", link.label)
+                })
+                .unwrap_or_else(|| event.event.work_item_id.clone());
+            let importance = match event.importance {
+                boss_protocol::ActivityImportance::Key => "key",
+                boss_protocol::ActivityImportance::Normal => "normal",
+            };
+            println!(
+                "{when}  {importance:<6}  {:<16}  {}  {}",
+                event.product.slug, item, event.event.title
+            );
+        }
+        if let Some(cursor) = &feed.next_cursor {
+            eprintln!(
+                "More activity available; continue with --cursor {} (repeat the filters).",
+                cursor.seq
+            );
+        }
+    })?;
+    Ok(())
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn activity_kinds_parse_from_snake_case() {
+        assert_eq!(
+            parse_kind("pr_opened").unwrap(),
+            boss_protocol::WorkItemHistoryEventKind::PrOpened
+        );
+        assert!(parse_kind("not_a_kind").is_err());
+    }
+
+    #[test]
+    fn activity_args_parse_from_the_top_level_command() {
+        let cli = Cli::try_parse_from([
+            "boss",
+            "activity",
+            "--product",
+            "mono",
+            "--kind",
+            "pr_opened,work_item_failed",
+            "--importance",
+            "key",
+            "--limit",
+            "5",
+        ])
+        .unwrap();
+        let Commands::Activity(args) = cli.command else {
+            panic!("expected activity command");
+        };
+        assert_eq!(args.product.as_deref(), Some("mono"));
+        assert_eq!(args.kind, vec!["pr_opened", "work_item_failed"]);
+        assert!(matches!(args.importance, Some(ActivityImportanceArg::Key)));
+        assert_eq!(args.limit, 5);
+    }
+}

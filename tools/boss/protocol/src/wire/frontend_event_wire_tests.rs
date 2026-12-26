@@ -18,6 +18,8 @@
 
 #[path = "frontend_event_capture_cases.rs"]
 mod capture_cases;
+#[path = "frontend_event_extra_cases.rs"]
+mod extra_cases;
 #[path = "frontend_event_wire_fixtures.rs"]
 mod fixtures;
 
@@ -55,6 +57,7 @@ fn tag_cases() -> Vec<TagCase> {
         tag_cases_6(),
         tag_cases_7(),
         tag_cases_8(),
+        extra_cases::tag_cases(),
         capture_cases::tag_cases(),
     ]
     .into_iter()
@@ -66,14 +69,6 @@ fn tag_cases() -> Vec<TagCase> {
 // stack slots: one `vec!` of every case overflows the 2 MiB test thread.
 fn tag_cases_1() -> Vec<TagCase> {
     vec![
-        TagCase {
-            label: "CandidatesList",
-            event: FrontendEvent::CandidatesList {
-                product_id: "prod_1".into(),
-                candidates: vec![candidate_details()],
-            },
-            expected_tag: "candidates_list",
-        },
         TagCase {
             label: "CandidateUpdated",
             event: FrontendEvent::CandidateUpdated {
@@ -2568,7 +2563,8 @@ fn tag_cases_8() -> Vec<TagCase> {
 #[allow(dead_code)]
 fn every_variant_is_pinned(e: &FrontendEvent) {
     match e {
-        FrontendEvent::CandidatesList { .. }
+        FrontendEvent::ActivityFeed { .. }
+        | FrontendEvent::CandidatesList { .. }
         | FrontendEvent::CandidateUpdated { .. }
         | FrontendEvent::CaptureJob { .. }
         | FrontendEvent::CaptureLocalFallbackAuthorized { .. }

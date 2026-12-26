@@ -177,6 +177,9 @@ async fn dispatch_attributed(mut ctx: Dispatch, request: FrontendRequest, bulk_r
         r @ FrontendRequest::GenerateReviewGuide { .. } => {
             on_heap(|| review_guide::handle_generate_review_guide(ctx, r))
         }
+        r @ FrontendRequest::GetActivityFeed { .. } => {
+            on_heap(|| activity::handle_get_activity_feed(ctx.into_reporting(), r))
+        }
         r @ FrontendRequest::GetAttentionGroup { .. } => on_heap(|| attentions::handle_get_attention_group(ctx, r)),
         r @ FrontendRequest::GetAttentionItem { .. } => on_heap(|| attentions::handle_get_attention_item(ctx, r)),
         r @ FrontendRequest::GetAttentionReport { .. } => {

@@ -103,7 +103,9 @@ history_event_kinds! {
    CiResult,
    DecisionRecorded,
    ExecutionAbandoned,
+   MergeCancelled,
    MergeDeferred,
+   MergeDequeued,
    MergeEnded,
    MergeNote,
    MergeQueued,
@@ -116,6 +118,7 @@ history_event_kinds! {
    PrPublished,
    PrReturnedToDraft,
    ReviewCompleted,
+   ReviewStarted,
    ReviewGuideFailed,
    ReviewGuideGenerated,
    ReviewGuideViewed,
@@ -125,7 +128,11 @@ history_event_kinds! {
    RunStarted,
    WorkItemArchived,
    WorkItemCreated,
+   WorkItemDeleted,
+   WorkItemFailed,
+   WorkItemResumed,
    WorkItemRestored,
+   WorkItemStarted,
 }
 
 /// Typed deep link attached to a timeline event.
@@ -172,4 +179,74 @@ pub struct WorkItemHistorySummary {
     /// unknown/malformed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub elapsed_secs: Option<i64>,
+}
+
+/// Cursor epoch for the task-status ledger. The shape matches the
+/// `boss.client.v1` `{epoch_id, seq}` cursor; a future gRPC surface can map
+/// this value straight through.
+pub const ACTIVITY_CURSOR_EPOCH: &str = "task_status_audit_v1";
+
+/// Whether an Activity-feed event is one of the few things a person must not
+/// miss (`key`) or routine progress (`normal`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ActivityImportance {
+    Key,
+    Normal,
+}
+
+/// The product an Activity-feed event belongs to.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ActivityProduct {
+    pub id: String,
+    pub name: String,
+    pub slug: String,
+}
+
+/// One Activity-feed entry: the shared work-item history event plus the
+/// cross-item context a feed needs. The engine owns selection, grouping,
+/// importance and wording; clients only display these fields.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ActivityEvent {
+    #[serde(flatten)]
+    pub event: WorkItemHistoryEvent,
+    /// The ledger row this event is identified by. For a grouped event this
+    /// is the oldest row in the group, so the id stays stable as later
+    /// duplicate observations arrive.
+    pub ledger_id: i64,
+    pub importance: ActivityImportance,
+    pub product: ActivityProduct,
+}
+
+/// Resume a feed read after `seq`, in the ledger epoch `epoch_id`.
+///
+/// The shape mirrors the `boss.client.v1` `Cursor { epoch_id, seq }` so the
+/// same paged feed can be exposed over gRPC later without remapping.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ActivityCursor {
+    pub epoch_id: String,
+    pub seq: i64,
+}
+
+/// One newest-first page of the Activity feed.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ActivityFeed {
+    #[serde(default)]
+    pub events: Vec<ActivityEvent>,
+    /// Present when older ledger rows remain. A sparse page still returns it:
+    /// callers keep reading until it is absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_cursor: Option<ActivityCursor>,
+}
+
+/// Filters and paging for the engine's Activity feed query. `product_id` is
+/// the canonical product id; the RPC resolves slug/id selectors before
+/// building this.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ActivityFeedQuery {
+    pub product_id: Option<String>,
+    pub kinds: Vec<WorkItemHistoryEventKind>,
+    pub importance: Option<ActivityImportance>,
+    /// Maximum events to return. The scan limit is independent.
+    pub limit: usize,
 }

@@ -56,7 +56,7 @@ use boss_protocol::{
     TOPIC_WORKER_LIVE_STATES, TopicEventPayload, comment_topic, editorial_actions_topic, probe_topic,
     work_product_topic,
 };
-use boss_rpc_reporting::{attention_report, cost, history};
+use boss_rpc_reporting::{activity, attention_report, cost, history};
 use boss_rpc_work_catalog::{dependencies, design_docs, ideas, products, projects};
 use boss_work_db::{
     ANSWER_AGENT_RUN_STATUS_FAILED, ActionedAttentionGroup, DuplicateTaskError, ExecutionKind, ExecutionStatus,

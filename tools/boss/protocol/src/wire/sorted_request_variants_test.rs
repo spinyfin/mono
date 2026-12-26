@@ -72,7 +72,7 @@ fn frontend_event_variants_are_alphabetically_sorted() {
         })
         .collect();
 
-    assert_eq!(variants.first(), Some(&"AnswerAgentRunsList"));
+    assert_eq!(variants.first(), Some(&"ActivityFeed"));
     assert_eq!(variants.last(), Some(&"WorkTreeUpdate"));
     assert!(variants.contains(&"GatekeeperEvent"));
     assert!(variants.contains(&"IdeaGraduated"));

@@ -144,6 +144,9 @@ fn scenario(kind: WorkItemHistoryEventKind) -> WorkItemHistorySnapshot {
                 .withdrawn_at(OCCURRED)
                 .build(),
         ),
+        // Activity-only classifications: the per-item timeline has no
+        // separate row for these, so there is no scenario to build.
+        _ => {}
     }
     s
 }
@@ -151,6 +154,18 @@ fn scenario(kind: WorkItemHistoryEventKind) -> WorkItemHistorySnapshot {
 #[test]
 fn every_event_kind_produced_from_current_records_has_an_occurrence_time() {
     for &kind in WorkItemHistoryEventKind::ALL {
+        if matches!(
+            kind,
+            WorkItemHistoryEventKind::MergeCancelled
+                | WorkItemHistoryEventKind::MergeDequeued
+                | WorkItemHistoryEventKind::ReviewStarted
+                | WorkItemHistoryEventKind::WorkItemDeleted
+                | WorkItemHistoryEventKind::WorkItemFailed
+                | WorkItemHistoryEventKind::WorkItemResumed
+                | WorkItemHistoryEventKind::WorkItemStarted
+        ) {
+            continue;
+        }
         let history = build_work_item_history(&scenario(kind), false, 1_800_000_000);
         assert!(
             history.events.iter().any(|e| e.kind == kind),

@@ -20,6 +20,9 @@ use boss_protocol::{
 };
 use serde_json::{Value, json};
 
+pub use activity::{ACTIVITY_CURSOR_EPOCH, build_activity_feed};
+
+mod activity;
 mod attempts;
 mod drafts;
 mod merge;
@@ -521,6 +524,7 @@ fn kind_priority(kind: WorkItemHistoryEventKind) -> u8 {
         WorkItemHistoryEventKind::RevisionDelivered => 7,
         WorkItemHistoryEventKind::CiResult => 8,
         WorkItemHistoryEventKind::ReviewCompleted => 9,
+        WorkItemHistoryEventKind::ReviewStarted => 9,
         WorkItemHistoryEventKind::ReviewGuideGenerated => 10,
         WorkItemHistoryEventKind::ReviewGuideFailed => 11,
         WorkItemHistoryEventKind::ReviewGuideViewed => 12,
@@ -528,13 +532,19 @@ fn kind_priority(kind: WorkItemHistoryEventKind) -> u8 {
         WorkItemHistoryEventKind::DecisionRecorded => 14,
         WorkItemHistoryEventKind::AttentionResolved => 15,
         WorkItemHistoryEventKind::MergeRequested => 16,
+        WorkItemHistoryEventKind::MergeCancelled => 18,
         WorkItemHistoryEventKind::MergeDeferred => 17,
+        WorkItemHistoryEventKind::MergeDequeued => 17,
         WorkItemHistoryEventKind::MergeEnded => 18,
         WorkItemHistoryEventKind::MergeQueued => 16,
         WorkItemHistoryEventKind::MergeNote => 18,
         WorkItemHistoryEventKind::PrMerged => 19,
         WorkItemHistoryEventKind::WorkItemArchived => 20,
+        WorkItemHistoryEventKind::WorkItemDeleted => 20,
+        WorkItemHistoryEventKind::WorkItemFailed => 13,
+        WorkItemHistoryEventKind::WorkItemResumed => 2,
         WorkItemHistoryEventKind::WorkItemRestored => 21,
+        WorkItemHistoryEventKind::WorkItemStarted => 2,
         WorkItemHistoryEventKind::ParkScheduleChanged => 22,
     }
 }
@@ -911,6 +921,108 @@ fn build_audit_event(
                 ci_state_sentence(state),
                 row.detail.clone(),
                 Some(state.to_owned()),
+                links,
+            )
+        }
+        "review_batch" => {
+            let payload: Value = row
+                .detail
+                .as_deref()
+                .and_then(|s| serde_json::from_str(s).ok())
+                .unwrap_or(Value::Null);
+            let findings = payload.get("findings_count").and_then(Value::as_i64).unwrap_or(0);
+            let revision = payload.get("revision_task_id").and_then(Value::as_str);
+            if let Some(batch_id) = payload.get("batch_id").and_then(Value::as_str) {
+                metadata.insert("batch_id".into(), json!(batch_id));
+            }
+            metadata.insert("findings_count".into(), json!(findings));
+            if let Some(rev) = revision {
+                metadata.insert("revision_task_id".into(), json!(rev));
+            }
+            let state = row.new_value.as_deref().unwrap_or_default();
+            let mut links = Vec::new();
+            if let Some(url) = root_pr_url {
+                links.push(pr_link(url));
+            }
+            if let Some(rev) = revision {
+                links.push(WorkItemHistoryLink {
+                    kind: WorkItemHistoryLinkKind::WorkItem,
+                    label: "Revision".to_owned(),
+                    target: rev.to_owned(),
+                });
+            }
+            let (kind, title, outcome) = match state {
+                "started" => (
+                    WorkItemHistoryEventKind::ReviewStarted,
+                    "Review started".to_owned(),
+                    "started",
+                ),
+                "failed" => (
+                    WorkItemHistoryEventKind::ReviewCompleted,
+                    "Review failed".to_owned(),
+                    "failed",
+                ),
+                _ => {
+                    let findings_label = match findings {
+                        0 => "no findings".to_owned(),
+                        1 => "1 finding".to_owned(),
+                        n => format!("{n} findings"),
+                    };
+                    let mut title = format!("Review completed: {findings_label}");
+                    if revision.is_some() {
+                        title.push_str(", revision created");
+                    }
+                    (WorkItemHistoryEventKind::ReviewCompleted, title, "completed")
+                }
+            };
+            (kind, title, None, Some(outcome.to_owned()), links)
+        }
+        "owner_question" => {
+            let payload: Value = row
+                .detail
+                .as_deref()
+                .and_then(|s| serde_json::from_str(s).ok())
+                .unwrap_or(Value::Null);
+            if let Some(question_id) = payload.get("question_id").and_then(Value::as_str) {
+                metadata.insert("question_id".into(), json!(question_id));
+            }
+            let answered = row.new_value.as_deref() == Some("answered");
+            let (kind, title, outcome) = if answered {
+                (
+                    WorkItemHistoryEventKind::DecisionRecorded,
+                    "Owner answered".to_owned(),
+                    "answered",
+                )
+            } else {
+                (
+                    WorkItemHistoryEventKind::AttentionRaised,
+                    "Needs your answer".to_owned(),
+                    "needed",
+                )
+            };
+            (kind, title, None, Some(outcome.to_owned()), Vec::new())
+        }
+        "required_ci_failure" => {
+            let payload: Value = row
+                .detail
+                .as_deref()
+                .and_then(|s| serde_json::from_str(s).ok())
+                .unwrap_or(Value::Null);
+            if let Some(pr_url) = payload.get("pr_url").and_then(Value::as_str) {
+                metadata.insert("pr_url".into(), json!(pr_url));
+            }
+            if let Some(head) = payload.get("head_sha").and_then(Value::as_str) {
+                metadata.insert("head_sha".into(), json!(head));
+            }
+            let mut links = Vec::new();
+            if let Some(url) = payload.get("pr_url").and_then(Value::as_str).or(root_pr_url) {
+                links.push(pr_link(url));
+            }
+            (
+                WorkItemHistoryEventKind::CiResult,
+                "Required CI checks failed".to_owned(),
+                None,
+                Some("failed".to_owned()),
                 links,
             )
         }
@@ -2530,3 +2642,6 @@ mod tests {
 
 #[cfg(test)]
 mod timestamp_tests;
+
+#[cfg(test)]
+mod activity_tests;

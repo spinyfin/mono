@@ -66,6 +66,10 @@ fn map_history_task(row: &rusqlite::Row<'_>) -> rusqlite::Result<HistoryTaskReco
         doc_repo_remote_url: row.get(27)?,
         doc_branch: row.get(28)?,
         revision_delivered_at: row.get(29)?,
+        product_id: None,
+        product_name: None,
+        product_slug: None,
+        human_driven: false,
     })
 }
 
