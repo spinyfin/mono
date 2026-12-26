@@ -236,6 +236,7 @@ struct Harness {
     generation: Generation,
     host: Child,
     socket: PathBuf,
+    conn_diag: Arc<HostConnDiag>,
 }
 
 impl Harness {
@@ -255,6 +256,7 @@ impl Harness {
             generation,
             host,
             socket,
+            conn_diag: Arc::new(HostConnDiag::default()),
         }
     }
 
@@ -322,7 +324,8 @@ impl Harness {
     /// Plays the coordinator lifecycle: sends `initialize` and `session/new`
     /// over a connection of its own, which it closes once both are answered.
     async fn establish_session(&self) {
-        let mut client = RawClient::connect(&self.socket, 1).await;
+        let mut client =
+            RawClient::connect_with_diag(&self.socket, 1, self.conn_diag.clone(), "establish_session").await;
         client.send(&initialize_request()).await;
         client.wait_for_response(1).await;
         client.send(&session_new_request()).await;
@@ -348,25 +351,154 @@ fn tuning() -> ServiceTuning {
     }
 }
 
+/// Low-overhead record of client attach/detach order and service liveness
+/// transitions, printed with a stable marker when a raw client loses its
+/// connection to the host.
+#[derive(Default)]
+struct HostConnDiag {
+    events: Mutex<Vec<String>>,
+    second_live_before_shutdown: Mutex<Option<bool>>,
+}
+
+impl HostConnDiag {
+    fn record(&self, event: impl std::fmt::Display) {
+        let mut events = self.events.lock().unwrap();
+        let seq = events.len() + 1;
+        events.push(format!("#{seq} {event}"));
+    }
+
+    fn track_service(self: &Arc<Self>, label: &str, service: &ChatService) -> ServiceDiag {
+        let label = label.to_owned();
+        let mut status = service.status();
+        let initial = status.borrow_and_update().clone();
+        let saw_live = Arc::new(AtomicBool::new(initial == ConnectionStatus::Live));
+        self.record(format!("service:{label}:attach({})", connection_status_label(&initial)));
+        let watcher = if matches!(initial, ConnectionStatus::Stopped { .. }) {
+            None
+        } else {
+            let diag = self.clone();
+            let label = label.clone();
+            let saw_live = saw_live.clone();
+            Some(tokio::spawn(async move {
+                while status.changed().await.is_ok() {
+                    let current = status.borrow_and_update().clone();
+                    if current == ConnectionStatus::Live {
+                        saw_live.store(true, Ordering::Release);
+                    }
+                    let stopped = matches!(current, ConnectionStatus::Stopped { .. });
+                    diag.record(format!("service:{label}:status({})", connection_status_label(&current)));
+                    if stopped {
+                        break;
+                    }
+                }
+            }))
+        };
+        ServiceDiag {
+            diag: self.clone(),
+            label,
+            saw_live,
+            watcher,
+        }
+    }
+
+    fn format_line(&self) -> String {
+        let second_live = match *self.second_live_before_shutdown.lock().unwrap() {
+            Some(true) => "true",
+            Some(false) => "false",
+            None => "unknown",
+        };
+        let events = self.events.lock().unwrap().join(", ");
+        format!("COORD_CHAT_HOST_CONN_DIAG second_live_before_shutdown={second_live} events=[{events}]")
+    }
+}
+
+struct ServiceDiag {
+    diag: Arc<HostConnDiag>,
+    label: String,
+    saw_live: Arc<AtomicBool>,
+    watcher: Option<tokio::task::JoinHandle<()>>,
+}
+
+impl ServiceDiag {
+    async fn shutdown(mut self, service: &ChatService) {
+        let current = service.status().borrow().clone();
+        let live_now = current == ConnectionStatus::Live;
+        let went_live = live_now || self.saw_live.load(Ordering::Acquire);
+        if let Some(watcher) = self.watcher.take() {
+            watcher.abort();
+        }
+        if self.label == "second" {
+            *self.diag.second_live_before_shutdown.lock().unwrap() = Some(went_live);
+        }
+        self.diag.record(format!(
+            "service:{}:shutdown_requested(live_now={live_now},went_live={went_live},status={})",
+            self.label,
+            connection_status_label(&current)
+        ));
+        service.shutdown().await;
+        self.diag.record(format!("service:{}:detach", self.label));
+    }
+}
+
+impl Drop for ServiceDiag {
+    fn drop(&mut self) {
+        if let Some(watcher) = self.watcher.take() {
+            watcher.abort();
+        }
+    }
+}
+
+fn connection_status_label(status: &ConnectionStatus) -> &'static str {
+    match status {
+        ConnectionStatus::Connecting => "Connecting",
+        ConnectionStatus::CatchingUp => "CatchingUp",
+        ConnectionStatus::Live => "Live",
+        ConnectionStatus::Reconnecting { .. } => "Reconnecting",
+        ConnectionStatus::Stopped { .. } => "Stopped",
+    }
+}
+
 /// A client that speaks the host's wire contract directly, without any of
 /// the service: the part of the coordinator lifecycle that sets a session up,
 /// and, by connecting, a way to displace the service's own connection.
 struct RawClient {
     lines: tokio::io::Lines<BufReader<tokio::net::unix::OwnedReadHalf>>,
     write: tokio::net::unix::OwnedWriteHalf,
+    diag: Option<(Arc<HostConnDiag>, String)>,
 }
 
 impl RawClient {
     async fn connect(socket: &std::path::Path, replay_from: u64) -> Self {
+        Self::connect_inner(socket, replay_from, None).await
+    }
+
+    async fn connect_with_diag(
+        socket: &std::path::Path,
+        replay_from: u64,
+        diag: Arc<HostConnDiag>,
+        label: &str,
+    ) -> Self {
+        Self::connect_inner(socket, replay_from, Some((diag, label.to_owned()))).await
+    }
+
+    async fn connect_inner(
+        socket: &std::path::Path,
+        replay_from: u64,
+        diag: Option<(Arc<HostConnDiag>, String)>,
+    ) -> Self {
         let stream = UnixStream::connect(socket).await.unwrap();
         let (read, mut write) = stream.into_split();
         write
             .write_all(format!("{}\n", Handshake::new(replay_from).line()).as_bytes())
             .await
             .unwrap();
+        if let Some((diag, label)) = &diag {
+            diag.record(format!("raw:{label}:attach"));
+        }
         Self {
             lines: BufReader::new(read).lines(),
             write,
+            diag,
         }
     }
 
@@ -377,12 +509,19 @@ impl RawClient {
     async fn wait_for_response(&mut self, id: i64) {
         tokio::time::timeout(STEP_TIMEOUT, async {
             loop {
-                let line = self
-                    .lines
-                    .next_line()
-                    .await
-                    .unwrap()
-                    .expect("the host closed the connection");
+                let line = match self.lines.next_line().await.unwrap() {
+                    Some(line) => line,
+                    None => {
+                        let message = match &self.diag {
+                            Some((diag, label)) => {
+                                diag.record(format!("raw:{label}:closed"));
+                                format!("the host closed the connection\n{}", diag.format_line())
+                            }
+                            None => "the host closed the connection".to_owned(),
+                        };
+                        panic!("{message}");
+                    }
+                };
                 let record: WireRecord = serde_json::from_str(&line).unwrap();
                 let message: Value = serde_json::from_str(&record.line).unwrap();
                 if record.dir == Direction::FromAgent && message["id"] == json!(id) && message.get("result").is_some() {
@@ -392,6 +531,14 @@ impl RawClient {
         })
         .await
         .unwrap_or_else(|_| panic!("timed out waiting for the response to request {id}"));
+    }
+}
+
+impl Drop for RawClient {
+    fn drop(&mut self) {
+        if let Some((diag, label)) = &self.diag {
+            diag.record(format!("raw:{label}:detach"));
+        }
     }
 }
 
@@ -2017,6 +2164,204 @@ async fn stays_live_when_replay_trickles_past_takeover_timeout() {
     assert_eq!(*service.status().borrow(), ConnectionStatus::Live);
 
     service.shutdown().await;
+    server.abort();
+}
+
+#[tokio::test]
+async fn shutdown_finishes_in_flight_takeover_before_returning() {
+    use tokio::net::UnixListener;
+    use tokio::sync::{Mutex as AsyncMutex, oneshot};
+
+    struct ActiveClient {
+        id: u64,
+        kick: oneshot::Sender<()>,
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    let store = GenerationStore::new(dir.path().join("chat"));
+    let generation = store.create().unwrap();
+    let socket = dir.path().join("h.sock");
+    let listener = UnixListener::bind(&socket).unwrap();
+
+    let (service_accepted_tx, service_accepted_rx) = oneshot::channel::<()>();
+    let (release_service_tx, release_service_rx) = oneshot::channel::<()>();
+    let (service_done_tx, service_done_rx) = oneshot::channel::<()>();
+    let (raw_attached_tx, raw_attached_rx) = oneshot::channel::<()>();
+    let (reply_gate_tx, reply_gate_rx) = oneshot::channel::<()>();
+    let active: Arc<AsyncMutex<Option<ActiveClient>>> = Arc::new(AsyncMutex::new(None));
+
+    let server = tokio::spawn(async move {
+        // First accepted connection is ChatService.
+        let (service_stream, _) = listener.accept().await.unwrap();
+        let _ = service_accepted_tx.send(());
+        let active_for_service = active.clone();
+        let service_task = tokio::spawn(async move {
+            let _ = release_service_rx.await;
+            let (read, mut write) = service_stream.into_split();
+            let mut lines = BufReader::new(read).lines();
+            let handshake = lines.next_line().await.unwrap().expect("service handshake line");
+            let parsed: Handshake = serde_json::from_str(&handshake).unwrap();
+            assert!(parsed.takeover, "service must opt into takeover fencing");
+            if let Some(older) = active_for_service.lock().await.take() {
+                let _ = older.kick.send(());
+            }
+            let (kick_tx, _kick_rx) = oneshot::channel();
+            *active_for_service.lock().await = Some(ActiveClient { id: 1, kick: kick_tx });
+            let _ = write.write_all(takeover_boundary_frame().as_bytes()).await;
+            let _ = write.flush().await;
+            let _ = service_done_tx.send(());
+            // Hold open until the service closes its socket.
+            while let Ok(Some(_)) = lines.next_line().await {}
+            let mut guard = active_for_service.lock().await;
+            if guard.as_ref().is_some_and(|c| c.id == 1) {
+                *guard = None;
+            }
+        });
+
+        // Second accepted connection is RawClient.
+        let (raw_stream, _) = listener.accept().await.unwrap();
+        let (read, mut write) = raw_stream.into_split();
+        let mut lines = BufReader::new(read).lines();
+        let _ = lines.next_line().await.unwrap().expect("raw handshake line");
+        if let Some(older) = active.lock().await.take() {
+            let _ = older.kick.send(());
+        }
+        let (kick_tx, mut kick_rx) = oneshot::channel();
+        *active.lock().await = Some(ActiveClient { id: 2, kick: kick_tx });
+        let _ = raw_attached_tx.send(());
+
+        tokio::select! {
+            _ = &mut kick_rx => {
+                // Displaced by the delayed service handshake: close immediately.
+                drop(write);
+            }
+            line = lines.next_line() => {
+                if let Ok(Some(req)) = line {
+                    let parsed: Value = serde_json::from_str(&req).unwrap();
+                    assert_eq!(parsed["method"], "initialize");
+                    tokio::select! {
+                        _ = &mut kick_rx => {
+                            drop(write);
+                        }
+                        _ = reply_gate_rx => {
+                            let record = wire_record_line(1, Direction::FromAgent, initialize_response());
+                            let _ = write.write_all(record.as_bytes()).await;
+                            let _ = write.flush().await;
+                        }
+                    }
+                }
+            }
+        }
+        let _ = service_task.await;
+    });
+
+    let diag = Arc::new(HostConnDiag::default());
+    let service = ChatService::start(ServiceConfig {
+        generation,
+        endpoint: HostEndpoint {
+            socket_path: socket.clone(),
+            peer_pid: i32::try_from(std::process::id()).unwrap(),
+        },
+        redactor: CredentialRedactor::new(CREDENTIAL),
+        tuning: ServiceTuning {
+            takeover_timeout: STEP_TIMEOUT,
+            ..tuning()
+        },
+    })
+    .await
+    .unwrap();
+    let service_diag = diag.track_service("second", &service);
+
+    // Wait until the host accepted the TCP/Unix connection (service has sent
+    // its handshake into the kernel buffer, before takeover is acknowledged).
+    tokio::time::timeout(STEP_TIMEOUT, service_accepted_rx)
+        .await
+        .unwrap()
+        .unwrap();
+    wait_status(&service, "service to enter CatchingUp", |status| {
+        *status == ConnectionStatus::CatchingUp
+    })
+    .await;
+
+    let mut shutdown_task = tokio::spawn({
+        let service = service.clone();
+        async move { service_diag.shutdown(&service).await }
+    });
+    if tokio::time::timeout(Duration::from_millis(100), &mut shutdown_task)
+        .await
+        .is_ok()
+    {
+        // Shutdown returned before the host processed the handshake. Attach
+        // RawClient first, then release the orphaned handshake so it displaces
+        // RawClient and reproduces `the host closed the connection`.
+        let mut raw = RawClient::connect_with_diag(&socket, 1, diag.clone(), "establish_session").await;
+        raw_attached_rx.await.unwrap();
+        raw.send(&initialize_request()).await;
+        let _ = release_service_tx.send(());
+        service_done_rx.await.unwrap();
+        let _ = reply_gate_tx.send(());
+        raw.wait_for_response(1).await;
+        panic!("expected orphaned handshake to displace RawClient");
+    }
+
+    // Fixed path: shutdown stays pending until the host sends TakeoverBoundary.
+    let _ = release_service_tx.send(());
+    tokio::time::timeout(STEP_TIMEOUT, shutdown_task)
+        .await
+        .expect("shutdown completes once the host confirms takeover")
+        .unwrap();
+    service_done_rx.await.unwrap();
+
+    let mut raw = RawClient::connect_with_diag(&socket, 1, diag, "establish_session").await;
+    raw_attached_rx.await.unwrap();
+    raw.send(&initialize_request()).await;
+    let _ = reply_gate_tx.send(());
+    raw.wait_for_response(1).await;
+    server.abort();
+}
+
+#[tokio::test]
+async fn host_conn_diag_reports_marker_order_and_second_liveness() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    let socket = dir.path().join("h.sock");
+    let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+    let server = tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.unwrap();
+        let (read, write) = stream.into_split();
+        let mut lines = BufReader::new(read).lines();
+        let _ = lines.next_line().await;
+        drop(write);
+    });
+
+    let diag = Arc::new(HostConnDiag::default());
+    diag.record("service:first:attach(Connecting)");
+    diag.record("service:first:status(Live)");
+    diag.record("service:first:shutdown_requested(live_now=true,went_live=true,status=Live)");
+    diag.record("service:first:detach");
+    diag.record("service:second:attach(CatchingUp)");
+    *diag.second_live_before_shutdown.lock().unwrap() = Some(false);
+    diag.record("service:second:shutdown_requested(live_now=false,went_live=false,status=CatchingUp)");
+    diag.record("service:second:detach");
+
+    let mut raw = RawClient::connect_with_diag(&socket, 1, diag, "establish_session").await;
+    let err = tokio::spawn(async move { raw.wait_for_response(1).await })
+        .await
+        .expect_err("closed host must panic");
+    let message = err
+        .into_panic()
+        .downcast::<String>()
+        .expect("panic payload is formatted string");
+    let diag_line = message
+        .lines()
+        .find(|line| line.starts_with("COORD_CHAT_HOST_CONN_DIAG"))
+        .expect("failure output must include a COORD_CHAT_HOST_CONN_DIAG line");
+    assert!(diag_line.contains("second_live_before_shutdown=false"), "{diag_line}");
+    assert!(diag_line.contains("service:first:attach(Connecting)"), "{diag_line}");
+    assert!(diag_line.contains("service:second:detach"), "{diag_line}");
+    assert!(diag_line.contains("raw:establish_session:attach"), "{diag_line}");
+    assert!(diag_line.contains("raw:establish_session:closed"), "{diag_line}");
     server.abort();
 }
 

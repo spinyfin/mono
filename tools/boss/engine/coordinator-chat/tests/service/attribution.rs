@@ -107,24 +107,27 @@ async fn queued_send_survives_restart(headers_enabled: bool) {
 
     // No session yet, so the send stays queued.
     let first = ChatService::start(config()).await.unwrap();
+    let first_diag = harness.conn_diag.track_service("first", &first);
     wait_live(&first).await;
     send(&first, "thread-a").await;
     assert_eq!(
         first.thread_bindings().await.unwrap().by_pending_message["cm-1"],
         "thread-a"
     );
-    first.shutdown().await;
+    first_diag.shutdown(&first).await;
 
     let second = ChatService::start(config()).await.unwrap();
+    let second_diag = harness.conn_diag.track_service("second", &second);
     send(&second, "thread-b").await;
     assert_eq!(
         second.thread_bindings().await.unwrap().by_pending_message["cm-1"],
         "thread-a"
     );
-    second.shutdown().await;
+    second_diag.shutdown(&second).await;
 
     harness.establish_session().await;
     let third = ChatService::start(config()).await.unwrap();
+    let third_diag = harness.conn_diag.track_service("third", &third);
     let done = wait_fetch(&third, "the turn to end", |fetched| turns_ended(fetched) == 1).await;
     assert_eq!(texts(&done, CoordinatorChatMessageRole::Operator), ["hello"]);
     send(&third, "thread-b").await;
@@ -141,7 +144,7 @@ async fn queued_send_survives_restart(headers_enabled: bool) {
         .filter(|kind| matches!(kind, IntentRecordKind::Queued { .. }))
         .count();
     assert_eq!(queued, 1);
-    third.shutdown().await;
+    third_diag.shutdown(&third).await;
 }
 
 #[tokio::test]
