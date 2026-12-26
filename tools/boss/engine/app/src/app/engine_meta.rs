@@ -8,6 +8,10 @@
 #[path = "flag_cleanup.rs"]
 pub(super) mod flag_cleanup;
 
+mod feature_flag_wire;
+
+use feature_flag_wire::{experiment_listings_to_wire, feature_flags_snapshot_to_wire, push_feature_flag_replicas};
+
 use super::*;
 
 use boss_protocol::{DriverTrafficSplit, PauseReason, ReviewDrivers};
@@ -1458,58 +1462,6 @@ pub(super) async fn handle_register_capabilities(ctx: Dispatch, req: FrontendReq
         &request_id,
         FrontendEvent::FeatureFlagsList { flags, experiments },
     );
-}
-
-fn experiment_listings_to_wire(server_state: &ServerState) -> Vec<boss_protocol::ExperimentListEntry> {
-    server_state
-        .feature_flags
-        .list_experiments()
-        .into_iter()
-        .map(boss_engine_runtime::cost_report::outcomes::experiment_list_entry)
-        .collect()
-}
-
-/// Best-effort replica push so already-running remote workers honour the
-/// latest override map at their next PreToolUse. No connected hub is a
-/// no-op (local workers already read the engine file).
-fn push_feature_flag_replicas(server_state: &ServerState) {
-    let Some(stream) = server_state.hub_stream() else {
-        return;
-    };
-    let flags = Arc::clone(&server_state.feature_flags);
-    boss_task_scope::spawn(async move {
-        stream
-            .push_feature_flags(move || match flags.snapshot_toml() {
-                Ok(snapshot) => Some(snapshot),
-                Err(err) => {
-                    tracing::warn!(?err, "feature-flags: could not snapshot overrides for remote replicas");
-                    None
-                }
-            })
-            .await;
-    });
-}
-
-/// Build the wire-protocol flag list from the live store + capability
-/// registry. Extracted so both `ListFeatureFlags` and
-/// `RegisterCapabilities` share the same mapping code.
-fn feature_flags_snapshot_to_wire(server_state: &ServerState) -> Vec<boss_protocol::FeatureFlagSnapshot> {
-    server_state
-        .feature_flags
-        .snapshot_all(Some(&server_state.capability_registry))
-        .into_iter()
-        .map(|snap| boss_protocol::FeatureFlagSnapshot {
-            name: snap.name,
-            description: snap.description,
-            category: snap.category,
-            default_enabled: snap.default_enabled,
-            enabled: snap.enabled,
-            capability_present: snap.capability_present,
-            overridden: snap.overridden,
-            state_since_epoch_s: snap.state_since_epoch_s,
-            state_since_exact: snap.state_since_exact,
-        })
-        .collect()
 }
 
 pub(super) async fn handle_get_settings(ctx: Dispatch, req: FrontendRequest) {
