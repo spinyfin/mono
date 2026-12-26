@@ -121,7 +121,7 @@ final class WorkPresentationTests: XCTestCase {
     func testShortIDLabel() {
         XCTAssertNil(WorkPresentation.shortIDLabel(nil))
         XCTAssertNil(WorkPresentation.shortIDLabel(0))
-        XCTAssertEqual(WorkPresentation.shortIDLabel(42), "#42")
+        XCTAssertEqual(WorkPresentation.shortIDLabel(42), "T42")
     }
 
     func testSafeWebURLAllowsOnlyHTTPAndHTTPSWithHost() {
@@ -148,21 +148,56 @@ final class WorkPresentationTests: XCTestCase {
 
     func testCIAndMergeBadges() {
         XCTAssertNil(WorkPresentation.ciBadge("  "))
-        XCTAssertEqual(WorkPresentation.ciBadge("passing")?.label, "CI passing")
-        XCTAssertEqual(WorkPresentation.ciBadge("passing")?.tone, .positive)
-        XCTAssertEqual(WorkPresentation.ciBadge("failure")?.label, "CI failing")
-        XCTAssertEqual(WorkPresentation.ciBadge("failure")?.tone, .negative)
-        XCTAssertEqual(WorkPresentation.ciBadge("running")?.label, "CI running")
-        XCTAssertEqual(WorkPresentation.ciBadge("running")?.tone, .warning)
-        XCTAssertEqual(WorkPresentation.ciBadge("skipped")?.tone, .neutral)
+
+        let ciPassing = WorkPresentation.ciBadge("passing")
+        XCTAssertEqual(ciPassing?.label, "CI passing")
+        XCTAssertEqual(ciPassing?.tone, .positive)
+        XCTAssertEqual(ciPassing?.isIconOnly, true)
+
+        let ciFailing = WorkPresentation.ciBadge("failure")
+        XCTAssertEqual(ciFailing?.label, "CI failing")
+        XCTAssertEqual(ciFailing?.tone, .negative)
+        XCTAssertEqual(ciFailing?.isIconOnly, false)
+
+        let ciRunning = WorkPresentation.ciBadge("running")
+        XCTAssertEqual(ciRunning?.label, "CI running")
+        XCTAssertEqual(ciRunning?.tone, .warning)
+        XCTAssertEqual(ciRunning?.isIconOnly, false)
+
+        let ciSkipped = WorkPresentation.ciBadge("skipped")
+        XCTAssertEqual(ciSkipped?.tone, .neutral)
+        XCTAssertEqual(ciSkipped?.isIconOnly, false)
+
+        // Unknown CI states must stay worded and never look like passing.
+        let ciUnknown = WorkPresentation.ciBadge("mystery")
+        XCTAssertEqual(ciUnknown?.label, "CI: mystery")
+        XCTAssertEqual(ciUnknown?.tone, .neutral)
+        XCTAssertEqual(ciUnknown?.isIconOnly, false)
 
         XCTAssertNil(WorkPresentation.mergeBadge("", tone: "good"))
+        XCTAssertNil(WorkPresentation.mergeBadge("Merge: not requested", tone: "neutral"))
+        XCTAssertNil(WorkPresentation.mergeBadge("  merge: not requested  ", tone: ""))
+
+        let mergeClean = WorkPresentation.mergeBadge("Merge: no conflicts", tone: "good")
+        XCTAssertEqual(mergeClean?.label, "Merge: no conflicts")
+        XCTAssertEqual(mergeClean?.tone, .positive)
+        XCTAssertEqual(mergeClean?.isIconOnly, true)
+        // Passing CI and clean merge use distinct symbols so icon-only states are distinguishable.
+        XCTAssertNotEqual(ciPassing?.systemImage, mergeClean?.systemImage)
+
         // The tone comes from the engine, never from the summary text.
         let waiting = WorkPresentation.mergeBadge("Merge: checks failed", tone: "progress")
         XCTAssertEqual(waiting?.label, "Merge: checks failed")
         XCTAssertEqual(waiting?.tone, .info)
-        XCTAssertEqual(WorkPresentation.mergeBadge("Merge: future summary", tone: "attention")?.tone, .negative)
-        XCTAssertEqual(WorkPresentation.mergeBadge("conflicting", tone: "")?.tone, .neutral)
+        XCTAssertEqual(waiting?.isIconOnly, false)
+
+        let attention = WorkPresentation.mergeBadge("Merge: future summary", tone: "attention")
+        XCTAssertEqual(attention?.tone, .negative)
+        XCTAssertEqual(attention?.isIconOnly, false)
+
+        let unknownMerge = WorkPresentation.mergeBadge("conflicting", tone: "")
+        XCTAssertEqual(unknownMerge?.tone, .neutral)
+        XCTAssertEqual(unknownMerge?.isIconOnly, false)
     }
 
     func testElapsedLabelFormatsUnits() {
@@ -186,7 +221,7 @@ final class WorkPresentationTests: XCTestCase {
                 shortID: 42,
                 workItemID: "task-1",
                 prURL: "https://github.com/spinyfin/mono/pull/99"),
-            "About #42 \"Ship streaming\" (task-1) (https://github.com/spinyfin/mono/pull/99): ")
+            "About T42 \"Ship streaming\" (task-1) (https://github.com/spinyfin/mono/pull/99): ")
         XCTAssertEqual(
             WorkPresentation.askCoordinatorPrompt(
                 title: "Draft task",

@@ -29,12 +29,26 @@ enum WorkPresentation {
         let label: String
         let systemImage: String
         let tone: BadgeTone
+        /// When true, compact list rows show only the symbol while keeping `label` for VoiceOver.
+        let isIconOnly: Bool
+
+        init(
+            label: String,
+            systemImage: String,
+            tone: BadgeTone,
+            isIconOnly: Bool = false
+        ) {
+            self.label = label
+            self.systemImage = systemImage
+            self.tone = tone
+            self.isIconOnly = isIconOnly
+        }
     }
 
-    /// Formats a card or work-item short id as `#123`. Returns `nil` when unset or zero.
+    /// Formats a card or work-item short id with a `T` prefix. Returns `nil` when unset or zero.
     static func shortIDLabel(_ shortID: UInt64?) -> String? {
         guard let shortID, shortID > 0 else { return nil }
-        return "#\(shortID)"
+        return "T\(shortID)"
     }
 
     /// Parses a PR URL only when it uses `http` or `https` with a host.
@@ -69,7 +83,12 @@ enum WorkPresentation {
         guard !value.isEmpty else { return nil }
         switch value.lowercased() {
         case "passing", "success", "green", "passed":
-            return StatusBadge(label: "CI passing", systemImage: "checkmark.circle.fill", tone: .positive)
+            return StatusBadge(
+                label: "CI passing",
+                systemImage: "checkmark.circle.fill",
+                tone: .positive,
+                isIconOnly: true
+            )
         case "failing", "failure", "failed", "error", "red":
             return StatusBadge(label: "CI failing", systemImage: "xmark.octagon.fill", tone: .negative)
         case "running", "pending", "in_progress", "queued", "yellow":
@@ -84,18 +103,27 @@ enum WorkPresentation {
     /// Compact merge readiness badge for `NavigatorCard.mergeReadiness`.
     /// The engine decides the tone (`NavigatorCard.mergeReadinessTone`); this
     /// only translates its vocabulary, and the summary is shown verbatim.
+    /// `"Merge: not requested"` is the default unrequested state and is hidden.
     static func mergeBadge(_ raw: String, tone: String) -> StatusBadge? {
         let value = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !value.isEmpty else { return nil }
-        let (badgeTone, systemImage): (BadgeTone, String) =
+        if value.lowercased() == "merge: not requested" {
+            return nil
+        }
+        let (badgeTone, systemImage, isIconOnly): (BadgeTone, String, Bool) =
             switch tone {
-            case "good": (.positive, "checkmark.circle.fill")
-            case "progress": (.info, "arrow.triangle.branch")
-            case "pending": (.warning, "hourglass")
-            case "attention": (.negative, "exclamationmark.triangle.fill")
-            default: (.neutral, "arrow.triangle.branch")
+            case "good": (.positive, "arrow.triangle.merge", true)
+            case "progress": (.info, "arrow.triangle.branch", false)
+            case "pending": (.warning, "hourglass", false)
+            case "attention": (.negative, "exclamationmark.triangle.fill", false)
+            default: (.neutral, "arrow.triangle.branch", false)
             }
-        return StatusBadge(label: value, systemImage: systemImage, tone: badgeTone)
+        return StatusBadge(
+            label: value,
+            systemImage: systemImage,
+            tone: badgeTone,
+            isIconOnly: isIconOnly
+        )
     }
 
     /// Friendly display label for `NavigatorSection`.

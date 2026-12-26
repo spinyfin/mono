@@ -7,58 +7,58 @@ struct WorkCardRowView: View {
     let card: Boss_Client_V1_NavigatorCard
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            HStack(alignment: .firstTextBaseline, spacing: 6) {
-                if let shortID = WorkPresentation.shortIDLabel(card.shortID) {
-                    Text(shortID)
-                        .font(.caption.monospacedDigit().weight(.semibold))
-                        .foregroundStyle(.secondary)
-                }
-                Text(card.title.isEmpty ? "Untitled" : card.title)
-                    .font(.body.weight(.medium))
-                    .foregroundStyle(.primary)
-                    .lineLimit(2)
-                Spacer(minLength: 0)
-            }
+        VStack(alignment: .leading, spacing: 3) {
+            Text(card.title.isEmpty ? "Untitled" : card.title)
+                .font(.body.weight(.medium))
+                .foregroundStyle(.primary)
+                .lineLimit(2)
+                .frame(maxWidth: .infinity, alignment: .leading)
 
-            if !card.reasonLabel.isEmpty {
-                Text(card.reasonLabel)
-                    .font(.subheadline)
-                    .foregroundStyle(.secondary)
-                    .lineLimit(2)
-            }
-
-            if hasMetadataRow {
-                ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(spacing: 6) {
-                        if let activity = card.activities.first {
-                            activityChip(activity, extraCount: max(0, card.activities.count - 1))
-                        }
-                        if let ciBadge = WorkPresentation.ciBadge(card.ciStatus) {
-                            StatusBadgeView(badge: ciBadge)
-                        }
-                        if let mergeBadge = WorkPresentation.mergeBadge(card.mergeReadiness, tone: card.mergeReadinessTone) {
-                            StatusBadgeView(badge: mergeBadge)
-                        }
-                        if WorkPresentation.safeWebURL(card.prURL) != nil {
-                            StatusBadgeView(
-                                badge: .init(
-                                    label: WorkPresentation.prLinkLabel(card.prURL),
-                                    systemImage: "arrow.up.right.square",
-                                    tone: .info
-                                )
-                            )
-                        }
+            if hasDetailsRow {
+                FlowLayout(horizontalSpacing: 6, verticalSpacing: 4) {
+                    if let lead = idAndReasonLabel {
+                        Text(lead)
+                            .font(.caption.monospacedDigit())
+                            .foregroundStyle(.secondary)
+                    }
+                    if let activity = card.activities.first {
+                        activityChip(activity, extraCount: max(0, card.activities.count - 1))
+                    }
+                    if let ciBadge = WorkPresentation.ciBadge(card.ciStatus) {
+                        StatusBadgeView(badge: ciBadge)
+                    }
+                    if let mergeBadge = WorkPresentation.mergeBadge(
+                        card.mergeReadiness,
+                        tone: card.mergeReadinessTone
+                    ) {
+                        StatusBadgeView(badge: mergeBadge)
+                    }
+                    if WorkPresentation.safeWebURL(card.prURL) != nil {
+                        Text(WorkPresentation.prLinkLabel(card.prURL))
+                            .font(.caption.monospacedDigit())
+                            .foregroundStyle(.secondary)
                     }
                 }
             }
         }
-        .padding(.vertical, 4)
+        .padding(.vertical, 2)
+        .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+        .contentShape(Rectangle())
         .accessibilityElement(children: .combine)
     }
 
-    private var hasMetadataRow: Bool {
-        !card.activities.isEmpty
+    private var idAndReasonLabel: String? {
+        let parts = [
+            WorkPresentation.shortIDLabel(card.shortID),
+            card.reasonLabel.isEmpty ? nil : card.reasonLabel,
+        ].compactMap { $0 }
+        guard !parts.isEmpty else { return nil }
+        return parts.joined(separator: " · ")
+    }
+
+    private var hasDetailsRow: Bool {
+        idAndReasonLabel != nil
+            || !card.activities.isEmpty
             || WorkPresentation.ciBadge(card.ciStatus) != nil
             || WorkPresentation.mergeBadge(card.mergeReadiness, tone: card.mergeReadinessTone) != nil
             || WorkPresentation.safeWebURL(card.prURL) != nil
@@ -90,6 +90,81 @@ struct WorkCardRowView: View {
     }
 }
 
+/// Wraps child views onto subsequent lines from the same leading edge without clipping or scrolling.
+struct FlowLayout: Layout {
+    var horizontalSpacing: CGFloat = 6
+    var verticalSpacing: CGFloat = 4
+
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        let maxWidth = proposal.width ?? .infinity
+        let rows = layoutRows(subviews: subviews, maxWidth: maxWidth)
+        guard !rows.isEmpty else { return .zero }
+        let width = rows.map(\.width).max() ?? 0
+        let height = rows.reduce(CGFloat(0)) { $0 + $1.height }
+            + CGFloat(max(0, rows.count - 1)) * verticalSpacing
+        return CGSize(width: min(width, maxWidth), height: height)
+    }
+
+    func placeSubviews(
+        in bounds: CGRect,
+        proposal: ProposedViewSize,
+        subviews: Subviews,
+        cache: inout ()
+    ) {
+        let rows = layoutRows(subviews: subviews, maxWidth: bounds.width)
+        var y = bounds.minY
+        for row in rows {
+            var x = bounds.minX
+            for item in row.items {
+                let itemY = y + (row.height - item.size.height) / 2
+                item.subview.place(
+                    at: CGPoint(x: x, y: itemY),
+                    anchor: .topLeading,
+                    proposal: ProposedViewSize(width: bounds.width, height: item.size.height)
+                )
+                x += item.size.width + horizontalSpacing
+            }
+            y += row.height + verticalSpacing
+        }
+    }
+
+    private struct RowItem {
+        let subview: LayoutSubview
+        let size: CGSize
+    }
+
+    private struct Row {
+        var items: [RowItem] = []
+        var width: CGFloat = 0
+        var height: CGFloat = 0
+    }
+
+    private func layoutRows(subviews: Subviews, maxWidth: CGFloat) -> [Row] {
+        var rows: [Row] = []
+        var current = Row()
+        let itemProposal = ProposedViewSize(width: maxWidth.isFinite ? maxWidth : nil, height: nil)
+
+        for subview in subviews {
+            let measured = subview.sizeThatFits(itemProposal)
+            let itemWidth = maxWidth.isFinite ? min(measured.width, maxWidth) : measured.width
+            let size = CGSize(width: itemWidth, height: measured.height)
+            let nextWidth = current.items.isEmpty ? size.width : current.width + horizontalSpacing + size.width
+            if !current.items.isEmpty && nextWidth > maxWidth {
+                rows.append(current)
+                current = Row(items: [RowItem(subview: subview, size: size)], width: size.width, height: size.height)
+            } else {
+                current.items.append(RowItem(subview: subview, size: size))
+                current.width = nextWidth
+                current.height = max(current.height, size.height)
+            }
+        }
+        if !current.items.isEmpty {
+            rows.append(current)
+        }
+        return rows
+    }
+}
+
 /// Re-renders its content every second so an elapsed time keeps advancing
 /// while the board itself is idle.
 struct ElapsedTimelineView<Content: View>: View {
@@ -105,19 +180,27 @@ struct ElapsedTimelineView<Content: View>: View {
 
 struct StatusBadgeView: View {
     let badge: WorkPresentation.StatusBadge
+    var forceLabel: Bool = false
 
     var body: some View {
-        HStack(spacing: 4) {
+        if badge.isIconOnly && !forceLabel {
             Image(systemName: badge.systemImage)
-                .font(.caption2)
-            Text(badge.label)
-                .font(.caption2.weight(.medium))
-                .lineLimit(1)
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(badge.tone.color)
+                .accessibilityLabel(badge.label)
+        } else {
+            HStack(spacing: 3) {
+                Image(systemName: badge.systemImage)
+                    .font(.caption2)
+                Text(badge.label)
+                    .font(.caption2.weight(.medium))
+                    .lineLimit(1)
+            }
+            .foregroundStyle(badge.tone.color)
+            .padding(.horizontal, 6)
+            .padding(.vertical, 2)
+            .background(badge.tone.color.opacity(0.12), in: .capsule)
         }
-        .foregroundStyle(badge.tone.color)
-        .padding(.horizontal, 8)
-        .padding(.vertical, 3)
-        .background(badge.tone.color.opacity(0.12), in: .capsule)
     }
 }
 
@@ -209,29 +292,6 @@ struct WorkSectionListView: View {
                 )
             } else {
                 List {
-                    if case .failed(let message) = board.status {
-                        Section {
-                            HStack(spacing: 8) {
-                                Image(systemName: "exclamationmark.triangle.fill")
-                                    .foregroundStyle(.orange)
-                                Text(message.isEmpty ? "Updates paused." : message)
-                                    .font(.caption)
-                                    .foregroundStyle(.secondary)
-                                Spacer(minLength: 0)
-                                Button("Retry") { board.resume() }
-                                    .font(.caption)
-                            }
-                        }
-                    } else if board.status == .connecting {
-                        Section {
-                            HStack(spacing: 8) {
-                                ProgressView().controlSize(.small)
-                                Text("Reconnecting…")
-                                    .font(.caption)
-                                    .foregroundStyle(.secondary)
-                            }
-                        }
-                    }
                     Section {
                         ForEach(cards) { card in
                             Button {
@@ -240,12 +300,45 @@ struct WorkSectionListView: View {
                                 WorkCardRowView(card: card)
                             }
                             .buttonStyle(.plain)
+                            .listRowInsets(EdgeInsets(top: 4, leading: 16, bottom: 4, trailing: 16))
                         }
                     }
                 }
 #if os(iOS)
                 .listStyle(.insetGrouped)
 #endif
+                .safeAreaInset(edge: .top, spacing: 0) {
+                    if case .failed(let message) = board.status {
+                        HStack(spacing: 8) {
+                            Image(systemName: "exclamationmark.triangle.fill")
+                                .foregroundStyle(.orange)
+                            Text(message.isEmpty ? "Updates paused." : message)
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                            Spacer(minLength: 0)
+                            Button("Retry") { board.resume() }
+                                .font(.caption.weight(.semibold))
+                        }
+                        .padding(.horizontal, 16)
+                        .padding(.vertical, 8)
+                        .background(.regularMaterial)
+                    }
+                }
+                .overlay(alignment: .bottom) {
+                    if board.status == .connecting {
+                        HStack(spacing: 6) {
+                            ProgressView().controlSize(.mini)
+                            Text("Reconnecting…")
+                                .font(.caption.weight(.medium))
+                                .foregroundStyle(.secondary)
+                        }
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 6)
+                        .background(.regularMaterial, in: .capsule)
+                        .shadow(color: .black.opacity(0.08), radius: 4, y: 2)
+                        .padding(.bottom, 12)
+                    }
+                }
             }
         }
     }
