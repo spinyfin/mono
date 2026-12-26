@@ -41,12 +41,8 @@
 
 use boss_protocol::{EffortLevel, ReasoningMode, ReviewModelTier};
 
-/// Primary standard-work model. Offers no effort picker.
-pub const KIRO_ERGO_MODEL: &str = "amazon-ergo";
-/// Qualified standard alternative with a five-rung effort ladder.
-pub const KIRO_SONNET_MODEL: &str = "claude-sonnet-5.5";
-/// Investigation and every review role; five-rung effort ladder.
-pub const KIRO_OPUS_MODEL: &str = "claude-opus-5.5";
+pub(super) use boss_driver_model_compat::kiro::canonicalize_model;
+pub use boss_driver_model_compat::kiro::{KIRO_ERGO_MODEL, KIRO_OPUS_MODEL, KIRO_SONNET_MODEL};
 
 /// Claude 5.5 effort rungs advertised on CLI 3.8.1. Ergo is not in this set.
 pub const KIRO_EFFORT_VALUES: [&str; 5] = ["low", "medium", "high", "xhigh", "max"];
@@ -56,15 +52,6 @@ pub const QUALIFIED_KIRO_MODELS: [&str; 3] = [KIRO_ERGO_MODEL, KIRO_SONNET_MODEL
 
 pub(super) fn is_auto_model(model: &str) -> bool {
     model.eq_ignore_ascii_case("auto")
-}
-
-pub(super) fn canonicalize_model(model: &str) -> Option<&'static str> {
-    match model.to_ascii_lowercase().as_str() {
-        "amazon-ergo" => Some(KIRO_ERGO_MODEL),
-        "claude-sonnet-5.5" => Some(KIRO_SONNET_MODEL),
-        "claude-opus-5.5" => Some(KIRO_OPUS_MODEL),
-        _ => None,
-    }
 }
 
 pub(super) fn model_offers_effort(model: &str) -> bool {
@@ -147,5 +134,5 @@ pub(super) fn model_requires_auto_permissions(_model: &str) -> bool {
 /// Returns `true` iff `model` is one of the three qualified Kiro catalogue ids.
 /// Case-insensitive. `auto` is rejected.
 pub fn model_belongs_to_driver(model: &str) -> bool {
-    canonicalize_model(model).is_some()
+    boss_driver_model_compat::kiro::accepts_model(model)
 }

@@ -77,7 +77,7 @@ static BEDROCK_DESCRIPTOR: DriverDescriptor = DriverDescriptor {
             _ => None,
         },
         model_requires_auto_permissions: |_| false,
-        model_belongs_to_driver: |model| model == config::MODEL || model == config::MODEL_OPTION,
+        model_belongs_to_driver: boss_driver_model_compat::opencode::accepts_model,
     },
 };
 

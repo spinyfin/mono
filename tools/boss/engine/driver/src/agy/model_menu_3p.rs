@@ -5,32 +5,14 @@
 
 use boss_protocol::{EffortLevel, ReasoningMode, ReviewModelTier};
 
-pub(super) const SONNET: &str = "claude-sonnet-5-5";
-pub(super) const OPUS: &str = "claude-opus-5-5";
-pub(super) const FAMILIES: [(&str, &str); 2] = [(SONNET, "sonnet"), (OPUS, "opus")];
-const RUNGS: [&str; 3] = ["low", "medium", "high"];
-
-fn entry(model: &str) -> Option<(&'static str, Option<&'static str>)> {
-    let lower = model.to_ascii_lowercase();
-    for (family, alias) in FAMILIES {
-        if lower == family || lower == alias {
-            return Some((family, None));
-        }
-        if let Some(suffix) = lower.strip_prefix(family).and_then(|rest| rest.strip_prefix('-'))
-            && let Some(rung) = RUNGS.into_iter().find(|rung| *rung == suffix)
-        {
-            return Some((family, Some(rung)));
-        }
-    }
-    None
-}
+pub(super) use boss_driver_model_compat::agy_third_party::{FAMILIES, OPUS, SONNET, entry};
 
 pub(super) fn model_id_rung(model: &str) -> Option<&'static str> {
     entry(model)?.1
 }
 
 pub(super) fn model_belongs_to_driver(model: &str) -> bool {
-    entry(model).is_some()
+    boss_driver_model_compat::agy_third_party::accepts_model(model)
 }
 
 /// Exact IDs keep their rung; aliases/families default to medium. Larger

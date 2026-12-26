@@ -3,6 +3,7 @@
 exports_files(
     ["compile_query_graph.py"],
     visibility = [
+        "//tools/boss/cli:__pkg__",
         "//tools/boss/engine/core:__pkg__",
         "//tools/boss/engine/live-status-runtime:__pkg__",
     ],

@@ -1,0 +1,39 @@
+load("@mono_crates_rs//boss-driver-model-compat:data.bzl", "all_crate_deps")
+load("@rules_rust//rust:defs.bzl", "rust_library", "rust_test")
+
+exports_files(["Cargo.toml"])
+
+rust_library(
+    name = "driver-model-compat",
+    srcs = glob(["src/**/*.rs"]),
+    crate_name = "boss_driver_model_compat",
+    crate_root = "src/lib.rs",
+    edition = "2024",
+    visibility = [
+        # `boss` validates an explicit `--driver` / `--model` pair before it
+        # files work, without linking the driver crate.
+        "//tools/boss/cli:__pkg__",
+        # The driver descriptors read their model vocabulary from here.
+        "//tools/boss/engine/driver:__pkg__",
+    ],
+    deps = [
+        "//tools/boss/protocol",
+    ] + all_crate_deps(
+        cargo_only = True,
+        normal = True,
+    ),
+)
+
+rust_test(
+    name = "driver_model_compat_test",
+    size = "small",
+    crate = ":driver-model-compat",
+    edition = "2024",
+    deps = [
+        "//tools/boss/protocol",
+    ] + all_crate_deps(
+        cargo_only = True,
+        normal = True,
+        normal_dev = True,
+    ),
+)

@@ -4,6 +4,7 @@ load("@rules_rust//rust:defs.bzl", "rust_binary", "rust_library", "rust_test")
 exports_files(["Cargo.toml"])
 
 DETERMINISTIC_RESOLVERS_DEPS = [
+    "//lib/rust/git_utils",
     "//tools/boss/command-runner",
     "//tools/boss/engine/conflict-diagnosis",
 ]
@@ -55,6 +56,7 @@ rust_test(
     crate = ":deterministic-resolvers",
     edition = "2024",
     deps = [
+        "//lib/rust/git_utils",
         "//tools/boss/command-runner",
         "//tools/boss/engine/conflict-diagnosis",
     ] + all_crate_deps(

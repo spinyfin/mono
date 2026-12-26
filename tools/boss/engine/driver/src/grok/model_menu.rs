@@ -111,5 +111,5 @@ pub(super) fn model_requires_auto_permissions(_model: &str) -> bool {
 /// Guards against a Claude/Codex family alias (e.g. `"opus"`) reaching the
 /// Grok CLI verbatim.
 pub(super) fn model_belongs_to_driver(model: &str) -> bool {
-    model.to_ascii_lowercase().starts_with("grok-")
+    boss_driver_model_compat::grok::accepts_model(model)
 }
