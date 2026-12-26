@@ -393,6 +393,9 @@ struct RestartOpts<'a> {
     created_via: &'a str,
     stuck_kind: Option<&'a str>,
     brief_addendum: Option<(&'a str, &'a str)>,
+    /// The caller verified that conditions changed since the stop (for example
+    /// a recovered network failure), so an unchanged retry is intended.
+    conditions_changed: bool,
 }
 
 fn restart_in_review_ci_remediation_revision(
@@ -526,6 +529,7 @@ pub(super) fn redispatch(
             .brief_addendum
             .as_deref()
             .map(|addendum| (ctx.execution_id.as_str(), addendum)),
+        conditions_changed: false,
     };
     let execution = restart_item_inner(conn, pending, item, &opts, pr_checker, verb)?;
     Ok(Applied {
@@ -604,6 +608,7 @@ pub(crate) fn restart_item(
         created_via,
         stuck_kind: None,
         brief_addendum: None,
+        conditions_changed: true,
     };
     restart_item_inner(conn, pending, item, &opts, pr_checker, verb)
 }
@@ -618,10 +623,12 @@ fn restart_item_inner(
 ) -> VerbResult<WorkExecution> {
     let checked_stop = crate::stopped_work_continuation::enabled(conn)?;
     if checked_stop
+        && !opts.conditions_changed
         && conn.query_row(
-            "SELECT COALESCE((SELECT run_done_outcome = 'blocked' FROM work_executions
-             WHERE work_item_id = ?1 AND kind != 'progression'
-             ORDER BY created_at DESC, id DESC LIMIT 1), 0)",
+            &format!(
+                "SELECT {}",
+                crate::stopped_work_continuation::unaddressed_blocked_stop_sql("?1")
+            ),
             [&item.id],
             |row| row.get::<_, bool>(0),
         )?

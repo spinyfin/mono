@@ -605,3 +605,25 @@ fn stranded_declared_stop_requires_new_instructions_and_continues_todo_pr_owner(
     assert_eq!(execution.kind, ExecutionKind::RevisionImplementation);
     assert_eq!(execution.pr_url, fx.task(&item).pr_url);
 }
+
+#[test]
+fn a_later_continuation_revision_supersedes_the_declared_stop() {
+    let fx = fx();
+    let item = fx.pr_item("Stopped PR", "success");
+    let attempt = crate::test_support::create_ready_chore_execution(&fx.db, item.clone());
+    fx.sql(&format!(
+        "UPDATE work_executions SET status = 'failed', run_done_outcome = 'blocked', created_at = '2000-01-01T00:00:00Z'
+         WHERE id = '{}';
+        UPDATE tasks SET status = 'todo', blocked_reason = NULL, autostart = 1 WHERE id = '{item}'",
+        attempt.id
+    ));
+    let revision = fx.revision_of(&item, "Continuation", "in_review");
+    let revision_attempt = crate::test_support::create_ready_chore_execution(&fx.db, revision);
+    fx.sql(&format!(
+        "UPDATE work_executions SET status = 'completed', created_at = '2001-01-01T00:00:00Z' WHERE id = '{}'",
+        revision_attempt.id
+    ));
+    let run = fx.run(&item, FINGERPRINT, "S24_missing_continuation");
+    // The stop was already continued, so the redispatch is not an unchanged retry.
+    fx.applied(&run, ProposalKind::Redispatch, json!({}));
+}
