@@ -934,6 +934,65 @@ fn dismissed_second_stop_card_clears_bound_pr_owes_a_run() {
     );
 }
 
+#[test]
+fn parking_a_queued_rerun_keeps_the_decision_owing_a_run() {
+    let (_dir, db, design, execution) = fixture();
+    set_status(&db, &execution, "ready");
+    db.start_execution_run(&execution, "worker", "session", "lease", "workspace", "/tmp/workspace")
+        .unwrap();
+    stop(&db, &design, &execution);
+    db.reconcile_declared_incomplete_decisions(false).unwrap();
+    let card = declared_incomplete_card(&db, &design);
+    answer_rerun_as_is(&db, &card).unwrap();
+    let rerun = pending_runs(&db, &design).pop().expect("Re-run as is queues a run");
+
+    db.park_work_item_as_actor(&design, true, Some("parked for test"), "human")
+        .unwrap();
+    let status: String = db
+        .connect()
+        .unwrap()
+        .query_row("SELECT status FROM work_executions WHERE id = ?1", [&rerun], |row| {
+            row.get(0)
+        })
+        .unwrap();
+    assert_eq!(status, "cancelled", "parking cancels the queued re-run");
+    db.park_work_item_as_actor(&design, false, None, "human").unwrap();
+
+    assert!(
+        crate::project_plans::bound_pr_owes_a_run(&db.connect().unwrap(), &design).unwrap(),
+        "a park-cancelled never-started re-run must still owe a run"
+    );
+    let replacement = db
+        .request_execution(
+            boss_protocol::RequestExecutionInput::builder()
+                .work_item_id(&design)
+                .build(),
+        )
+        .expect("the owner's answered decision must still mint a run after un-park");
+    assert_ne!(replacement.id, rerun);
+    assert_eq!(replacement.kind, ExecutionKind::ProjectDesign);
+}
+
+#[test]
+fn an_abandoned_never_started_rerun_keeps_the_decision_owing_a_run() {
+    let (_dir, db, design, execution) = fixture();
+    set_status(&db, &execution, "ready");
+    db.start_execution_run(&execution, "worker", "session", "lease", "workspace", "/tmp/workspace")
+        .unwrap();
+    stop(&db, &design, &execution);
+    db.reconcile_declared_incomplete_decisions(false).unwrap();
+    let card = declared_incomplete_card(&db, &design);
+    answer_rerun_as_is(&db, &card).unwrap();
+    let rerun = pending_runs(&db, &design).pop().expect("Re-run as is queues a run");
+
+    set_status(&db, &rerun, "abandoned");
+
+    assert!(
+        crate::project_plans::bound_pr_owes_a_run(&db.connect().unwrap(), &design).unwrap(),
+        "an engine-abandoned never-started re-run must still owe a run"
+    );
+}
+
 fn is_parked(item: boss_protocol::WorkItem) -> bool {
     match item {
         boss_protocol::WorkItem::Task(task) | boss_protocol::WorkItem::Chore(task) => task.is_parked(),

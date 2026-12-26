@@ -723,23 +723,34 @@ pub(crate) fn restart_decision_owes_a_run(conn: &Connection, work_item_id: &str)
     if superseded {
         return Ok(false);
     }
-    let latest_run: Option<(String, Option<String>)> = conn
+    // A never-started row the engine withdrew on its own (park cancel or
+    // deferral abandon) is not an owner decision; the re-run is still owed.
+    let latest_run: Option<(String, Option<String>, bool)> = conn
         .query_row(
-            "SELECT status, run_done_outcome
-             FROM work_executions
-             WHERE work_item_id = ?1
-               AND kind = 'project_design'
-               AND id != ?3
-               AND COALESCE(finished_at, created_at) >= ?2
-             ORDER BY created_at DESC, rowid DESC
+            "SELECT we.status, we.run_done_outcome,
+                    (we.status = 'cancelled'
+                       AND we.started_at IS NULL
+                       AND EXISTS (SELECT 1 FROM parking_cancelled_executions pce
+                                   WHERE pce.execution_id = we.id))
+                    OR (we.status = 'abandoned'
+                       AND we.started_at IS NULL
+                       AND NOT EXISTS (SELECT 1 FROM work_runs wr
+                                       WHERE wr.execution_id = we.id))
+             FROM work_executions we
+             WHERE we.work_item_id = ?1
+               AND we.kind = 'project_design'
+               AND we.id != ?3
+               AND COALESCE(we.finished_at, we.created_at) >= ?2
+             ORDER BY we.created_at DESC, we.rowid DESC
              LIMIT 1",
             params![work_item_id, answered_at, record.question.execution_id],
-            |row| Ok((row.get(0)?, row.get(1)?)),
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
         )
         .optional()?;
     match latest_run {
         None => Ok(!requires_queued_run),
-        Some((status, run_done_outcome)) => {
+        Some((_, _, true)) => Ok(true),
+        Some((status, run_done_outcome, false)) => {
             let parsed = status.parse::<boss_protocol::ExecutionStatus>().ok();
             match parsed {
                 Some(boss_protocol::ExecutionStatus::Orphaned) => Ok(true),
