@@ -127,7 +127,9 @@ extension TokenUsageFormatter {
         if report.truncated {
             notes.append("Showing the top \(report.limit) runs; more measured runs exist in this range.")
         }
-        if estimateRequested, !report.pricingGaps.isEmpty {
+        // The per-model notice says this in more detail when it can.
+        if estimateRequested, !report.pricingGaps.isEmpty,
+           TokenUsageUnpricedNotice.lines(report.driverCoverage).isEmpty {
             notes.append("USD estimate leaves out runs on: \(report.pricingGaps.joined(separator: ", ")) (no complete price).")
         }
         return notes
