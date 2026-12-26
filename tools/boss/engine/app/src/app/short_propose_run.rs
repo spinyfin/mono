@@ -87,7 +87,7 @@ where
     let socket_path =
         existing_socket.ok_or_else(|| anyhow::anyhow!("frontend socket path not set for {label} agent"))?;
 
-// The teardown margin is for reaping the process, not for answering.
+    // The teardown margin is for reaping the process, not for answering.
     let ticket = state
         .propose_runs
         .register_until(kind, &work_item_id, Instant::now() + deadline, validate);
@@ -99,6 +99,7 @@ where
         .claude_program(claude_program)
         .boss_binary(boss_binary)
         .socket_path(socket_path)
+        .run_id(ticket.run_id())
         .allowed_subcommand(allowed_subcommand)
         .system_prompt(system_prompt)
         .user_prompt(user_prompt)
@@ -106,15 +107,18 @@ where
         .input_json(input_json)
         .deadline(deadline);
     #[cfg(test)]
-    let builder = builder
-        .maybe_partial_stdout(partial_stdout)
-        .maybe_expire(expire);
+    let builder = builder.maybe_partial_stdout(partial_stdout).maybe_expire(expire);
     let request = builder.build();
     let run = execute_propose_run(&WorkerPidRegistry(state.worker_registry.clone()), ticket, request).await;
     let owner = Some(work_item_id.as_str());
     record_propose_agent_usage(&state.work_db, &state.feature_flags, usage_task, owner, &run.calls);
-    run.accepted
-        .map_err(|err| anyhow::anyhow!("{label} agent run failed: {err:#}"))
+    run.accepted.map_err(|err| {
+        let detail = format!("{err:#}");
+        match detail.strip_prefix("propose-agent ") {
+            Some(rest) => anyhow::anyhow!("{label} agent {rest}"),
+            None => anyhow::anyhow!("{label} agent run failed: {detail}"),
+        }
+    })
 }
 
 #[derive(Clone)]

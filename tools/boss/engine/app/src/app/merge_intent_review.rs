@@ -16,12 +16,18 @@ use boss_protocol::{ProposalErrorCode, ProposalFieldError, ProposalKind, Proposa
 use super::short_propose_run::{ShortProposeRun, run_short_propose_agent};
 use super::*;
 
-/// How long one review run may take before it counts as unavailable. Runs on
-/// recorded comparisons of 76-328 KB took 10-21 seconds. The merge reconcile
-/// that waits for it is cancelled after 60 seconds (`RECONCILE_ONE_TIMEOUT`);
-/// with the 5 second teardown margin, this leaves 20 seconds for the source
-/// fetch and everything else before the review.
-const DEADLINE: Duration = Duration::from_secs(35);
+/// How long one review run may take before it counts as unavailable.
+/// Replaying 39 recorded repairs, the median accepted answer took about 18
+/// seconds and the slowest 63.5 seconds; 4 of the 39 first runs and 8 of 91
+/// runs overall exceeded the old 35-second limit. The 708 KB input, the
+/// largest, went over both times. A run that passes this deadline is
+/// unavailable, never a pass.
+///
+/// The reconcile waiting for it allows 115 seconds
+/// (`RECONCILE_ONE_TIMEOUT`): this 90-second deadline, the 5-second teardown
+/// margin, and the same 20 seconds the old budget left for the source fetch
+/// and everything else before the review.
+pub(crate) const DEADLINE: Duration = Duration::from_secs(90);
 
 /// The [`RepairReviewAgent`] of a running engine. It is handed to the merge
 /// sweep before [`ServerState`] exists and bound to it once it does; until
@@ -124,4 +130,19 @@ impl RepairReviewAgent for EngineRepairReviewAgent {
 
 fn not_accepted(message: String) -> ProposalSubmissionError {
     ProposalSubmissionError::new(ProposalErrorCode::NotAccepted, message)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_reconcile_budget_outlasts_the_review_deadline() {
+        assert!(DEADLINE >= Duration::from_secs(90));
+        assert!(
+            boss_engine_merge_poller::RECONCILE_ONE_TIMEOUT
+                >= DEADLINE + boss_engine_propose_agent::SUBPROCESS_TEARDOWN_MARGIN + Duration::from_secs(20),
+            "the outer reconcile budget must include the deadline, teardown, and the source fetch"
+        );
+    }
 }
