@@ -253,7 +253,13 @@ impl WorkerCompletionHandler {
                     tracing::error!(execution_id = %execution.id, ?err,
                         "no-op declaration: failed to consume the refused declaration");
                 }
-                return on_heap(|| self.nudge_refused_no_op(execution, reason)).await;
+                let refusal = NoOpRefusal {
+                    reason,
+                    unconfirmed: Vec::new(),
+                    overflow: 0,
+                    running: false,
+                };
+                return on_heap(|| self.nudge_refused_no_op(execution, refusal)).await;
             }
             return on_heap(|| {
                 self.nudge_or_park(
