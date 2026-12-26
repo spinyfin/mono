@@ -65,12 +65,15 @@ pub(crate) fn authorizes_head_review_sql(cycle_root_expr: &str, head_expr: Optio
                     WHERE tmi.work_item_id = mr_root.id
                       AND tmi.pr_url = mr_intent.pr_url
                       AND tmi.status = 'active'
-                      AND COALESCE(tmi.last_trunk_state, '') != '{superseded_by_conflict}'
+                      AND COALESCE(tmi.last_trunk_state, '') NOT IN
+                          ('{superseded_by_conflict}', '{held}', '{held_cancelled}')
                 )
           ))",
         active = boss_protocol::MERGE_INTENT_ACTIVE,
         claimed = crate::MERGE_INTENT_CLAIMED_REASON,
         superseded_by_conflict = crate::TRUNK_INTENT_SUPERSEDED_BY_CONFLICT,
+        held = crate::TRUNK_INTENT_HELD_FOR_REVIEW,
+        held_cancelled = crate::TRUNK_INTENT_HELD_CANCELLED,
     )
 }
 

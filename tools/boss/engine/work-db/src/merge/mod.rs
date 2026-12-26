@@ -16,6 +16,7 @@ pub(crate) mod merge_intent_repair_evidence;
 pub(crate) mod merge_popover;
 pub mod merge_request_ended;
 pub(crate) mod merge_retry;
+pub(crate) mod review_hold_withdrawal;
 
 pub use merge_conflict_merging::human_reason as human_conflict_stop_reason;
 pub use merge_evidence::{MergeEvidence, MergeObservation};

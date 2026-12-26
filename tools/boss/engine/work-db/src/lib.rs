@@ -1208,8 +1208,9 @@ pub use task_status_audit::ReviewGuideViewedObservation;
 pub use task_targets::*;
 pub use trunk_merge_intents::{ActiveTrunkMergeIntent, TrunkMergeIntent, TrunkMergeIntentInsertInput};
 pub use trunk_merge_intents::{
-    TRUNK_INTENT_AWAITING_RESUBMIT, TRUNK_INTENT_SUBMIT_FAILED, TRUNK_INTENT_SUPERSEDED_BY_CONFLICT,
-    TRUNK_INTENT_WITHDRAW,
+    TRUNK_INTENT_AWAITING_RESUBMIT, TRUNK_INTENT_HELD_CANCELLED, TRUNK_INTENT_HELD_FOR_REVIEW,
+    TRUNK_INTENT_SUBMIT_FAILED, TRUNK_INTENT_SUPERSEDED_BY_CONFLICT, TRUNK_INTENT_WITHDRAW,
+    is_trunk_intent_held_for_review,
 };
 pub use turn_timing::{
     RunTurnTimingCapture, RunTurnTimingRecord, StoredRunTurnTiming, TURN_TIMING_SINCE_METADATA_KEY, TurnDurationSource,

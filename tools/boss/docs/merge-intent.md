@@ -15,6 +15,8 @@ One Merge click remains authorization to finish behavior-preserving automatic co
 | `trunk_merge_intents`                             | One Trunk queue submission, resubmitted by the poller after an eviction fix. | Until Trunk merges or cancels it, or the CI budget is exhausted.                                   |
 | `tasks.merge_queue_state = 'resolving_conflicts'` | A merge that hit a conflict the engine is resolving mechanically.            | Until the rebase lands and the merge is re-requested, or the resolution needs a revision or fails. |
 
+A [review-fix hold](#automatic-review-finding-fixes) takes a Trunk submission out of the queue but keeps its row, to be submitted again on release.
+
 The last three each track one submission to a merge mechanism. `merge_intents` is the request behind them. On a GitHub-native product it is the only record still standing once a submission has left the queue; a Trunk submission stays `active` through an eviction and its fix on its own.
 
 ## When an intent is recorded
@@ -28,7 +30,7 @@ Every accepted Merge When Ready records one, replacing any intent already standi
 
 A request refused for a reason other than pending checks or a deferred conflict creates no standing intent: the person saw the error. Its receipt remains in the lifecycle ledger. If the approved head cannot be read, the intent is recorded without one, and the item is later treated as changed (see below).
 
-**The Merge press is an intentional owner override of the AI review gate.** `handle_merge_when_ready` submits the pressed head without requiring a completed current AI review; the press is the person's explicit decision about the PR as it stands, not the engine re-authorizing itself. When it proceeds on a head whose review is still due or running, the engine records an `owner_override` / `ai_review_not_current` merge observation. Automatic continuation of a standing request is different: `review_section_allows_settle` is an engine action with no fresh human decision behind it, so it holds the merge until the current head's AI review clears. Do not "fix" the press by routing it through the settle gate without a product decision to add an explicit confirmation step; the distinction is deliberate.
+**The Merge press is an intentional owner override of the AI review gate.** `handle_merge_when_ready` submits the pressed head without requiring a completed current AI review; the press is the person's explicit decision about the PR as it stands, not the engine re-authorizing itself. When it proceeds on a head whose review is still due or running, the engine records an `owner_override` / `ai_review_not_current` merge observation. Automatic continuation of a standing request is different: `review_section_allows_settle` is an engine action with no fresh human decision behind it, so it holds the merge until the current head's AI review clears. Do not "fix" the press by routing it through the settle gate without a product decision to add an explicit confirmation step; the distinction is deliberate. The one exception is a Trunk submission held for a review fix: a press while it is held records the request, and the PR is submitted when the hold is released.
 
 ## What ends an intent
 
@@ -135,7 +137,7 @@ Repair publication, mechanical conflict resolution, and a committed review verdi
 On every clean probe of an open PR that is not parked, the merge poller's host settles the item's standing intent (`tools/boss/engine/core/src/merge_intent.rs`). It acts only when all of these hold:
 
 1. The card is in Review's **Ready** section, or would be Ready if its queue-rejection label were absent, and the PR is mergeable: in review, not blocked, no revision queued or running, no AI review pending or with unaddressed findings, required CI green. Ready can also hold a deferred-conflict card that is otherwise reviewable; settling still requires the PR to be mergeable, so those cards wait. A queue-rejection badge alone does not skip those Ready gates. A stale queue-rejection badge can place an otherwise-ready card in Blocked; settling ignores only that badge and preserves the other readiness gates.
-2. No submission is live: no active `github_merge_intents` row and no active `trunk_merge_intents` row. A live submission owns what happens next.
+2. No submission is live: no active `github_merge_intents` row and no active `trunk_merge_intents` row. A live submission owns what happens next. A Trunk submission parked for a conflict, or cancelled for a review-fix hold, is not live.
 3. No CI remediation or conflict resolution attempt is pending or running.
 4. No fix is owed. If the PR left the merge queue on failed checks, the intent waits until a CI remediation attempt exists for that merge-queue episode (the same identity as `ci_remediation_exists_for_merge_queue_episode`), including an older terminal attempt for the same head. If no attempt will be minted — automatic PR maintenance is off, the CI-fix budget is spent or zero, a person suppressed CI remediation, or the episode is already handled — the intent ends immediately as `needs_review` instead of standing. As a backstop, an owed fix older than ten minutes with no attempt is treated as no decision and the card returns to Review.
 
@@ -249,7 +251,7 @@ Linking a conflict revision calls `merge_conflict_merging::stop`, which retires 
 
 By default, an automatic PR review that creates a review-finding revision (`created_via = pr_review:<proposal_or_exec>`) ends a human's standing merge request immediately (`invalidated` / `non_remediation_revision`). Enabling the default-off engine feature flag `merge_intent_keep_minor_review_fix` (`bossctl flags set merge_intent_keep_minor_review_fix true`) changes this for **human-requested** merge intents only:
 
-1. **Hold and disarm.** When an automatic pre-merge review-finding revision is created (excluding scope-gate revisions `pr_review:scope*` and post-merge follow-ups `pr_review:post_merge:*`), the standing human merge intent stays `active` with `reason = 'waiting_for_review_fix'` instead of being invalidated, and any active `github_merge_intents` submission is marked `disarm_pending` in the same transaction so GitHub auto-merge cannot merge the revision's push before checks and review finish.
+1. **Hold and disarm.** When an automatic pre-merge review-finding revision is created (excluding scope-gate revisions `pr_review:scope*` and post-merge follow-ups `pr_review:post_merge:*`), the standing human merge intent stays `active` with `reason = 'waiting_for_review_fix'` instead of being invalidated, and any active `github_merge_intents` submission is marked `disarm_pending` in the same transaction so GitHub auto-merge cannot merge the revision's push before checks and review finish. A Trunk submission is withdrawn too, as [the next section](#trunk-submissions-under-a-hold) describes.
 2. **Wait for revision, CI, and re-review.** Settlement waits until all revisions finish, required checks are green, AI re-review is clean, the PR is mergeable, and any pending disarm is complete. A non-review revision (such as a human-requested revision) or a human cancellation (moving the card out of review, parking, rebinding the PR, or removing it from the merge queue) ends the held request immediately. A second automatic review-finding revision keeps the hold and is evaluated cumulatively against the original `approved_head_sha`.
 3. **Significance review (fail closed).** On clean probe, the engine reuses `tools/boss/engine/merge-intent-review` (`RepairReview::assess_review_fix`) to compare the updated PR patch against the head the human originally requested to merge (each against its own merge base). The change qualifies as **not significant** only when **every** deterministic rule and the semantic model check pass:
    - **Size thresholds** (defined in `tools/boss/engine/merge-intent-review/src/review_fix.rs`): at most **3 changed authored files** (`MAX_REVIEW_FIX_FILES = 3`) and at most **60 added+deleted authored lines** (`MAX_REVIEW_FIX_CHANGED_LINES = 60`), excluding verified generated lockfiles. The calibration below identifies review-finding revisions with a preceding human merge request; the broader follow-up sample is supplementary.
@@ -267,6 +269,27 @@ By default, an automatic PR review that creates a review-finding revision (`crea
    - **Significant or unclassifiable**: ends the request (`needs_review`) and attaches a structured `MergeRepairReview` listing the primary concern and every changed file with clickable GitHub diff links.
 5. **Kill switch.** Turning `merge_intent_keep_minor_review_fix` off takes effect immediately both for new review-finding revisions and for any already-held request at settlement, falling back to ending the request with the standard review-revision message. Requests that already passed significance review remain valid when the flag is turned off; a new review-finding revision still ends them.
 6. **Automatic merge intent boundary.** Automatic-origin merge intents (`auto-merge-intent-for-low-risk-prs.md`) never enter this hold or continuation path; every head change still revokes automatic authorization.
+
+### Trunk submissions under a hold
+
+A hold (`waiting_for_review_fix`, or `awaiting_delta_review` once that review has findings) takes the PR out of Trunk's queue as well:
+
+```mermaid
+stateDiagram-v2
+    Submitted --> CancelOwed: hold starts
+    CancelOwed --> CancelOwed: cancel failed, retried
+    CancelOwed --> Cancelled: Trunk confirms
+    Cancelled --> Submitted: hold released, gates pass
+    CancelOwed --> Retired: request ended or PR merged
+    Cancelled --> Retired: request ended or PR merged
+```
+
+- The hold stamps the active `trunk_merge_intents` row `boss:held_for_review` in its own transaction. The Trunk queue poller cancels the entry and then records `boss:held_for_review_cancelled`.
+- A submit that returns after the hold started leaves the held request in place, and the cancel is owed again. A cancel reply sent before that is not recorded.
+- A release parks the row as `boss:awaiting_resubmit`, and the poller submits the PR's current head once.
+- A request that ends during the hold is not resubmitted: the row is retired, or handed to the end-of-request withdrawal.
+- The default-on `review_fix_hold_withdraws_trunk_submission` runtime kill switch leaves the Trunk submission in the queue during a hold. Turned off, a cancel not yet confirmed is dropped; a submission already cancelled is still resubmitted on release.
+- CI-fix and conflict-fix revisions never start this hold.
 
 Worked example: in [PR #4330](https://github.com/spinyfin/mono/pull/4330), the review-finding revision commit `ede239efa2` modified 6 files with +268/-184 (452 changed lines) and changed the public `WorkDb` API (`end_merge_intent_after_structured_review` → `hold_merge_intent_after_structured_review`) and production settlement behavior. It is deterministically classified as **significant** (exceeds both the 3-file and 60-line limits and modifies a public API signature), so the merge request ends with a structured `Merge: review needed` explanation rather than reapplying automatically.
 

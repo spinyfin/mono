@@ -564,7 +564,8 @@ pub(crate) fn prepare_merge_intent_for_review_revision_in_tx(
              WHERE work_item_id = ?1 AND pr_url = ?2 AND status = 'active'",
             params![root_id, pr_url],
         )?;
-        if disarmed > 0 {
+        let held = crate::review_hold_withdrawal::hold_trunk_submission_in_tx(conn, root_id, pr_url)?;
+        if disarmed > 0 || held {
             let detail = serde_json::json!({
                 "source": "review_fix",
                 "status_label": "Merge requested: fixing issues found by automatic AI review",
@@ -605,7 +606,8 @@ pub(crate) fn prepare_merge_intent_for_review_revision_in_tx(
          WHERE work_item_id = ?1 AND pr_url = ?2 AND status = 'active'",
         params![root_id, pr_url],
     )?;
-    if disarmed > 0 {
+    let held = crate::review_hold_withdrawal::hold_trunk_submission_in_tx(conn, root_id, pr_url)?;
+    if disarmed > 0 || held {
         let detail = serde_json::json!({
             "source": "review_fix",
             "status_label": "Merge requested: waiting for automatic review fix",

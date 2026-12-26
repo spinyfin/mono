@@ -271,7 +271,8 @@ enum Outcome {
 }
 
 /// What the engine holds about the item when it decides.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, bon::Builder)]
+#[builder(on(String, into))]
 struct Facts {
     /// The fixes it started since the merge was requested.
     remediation: MergeIntentRemediation,
@@ -287,6 +288,9 @@ struct Facts {
     /// the merge again. A Trunk product is resubmitted by its own standing
     /// submission; once that has ended there is nothing here to resubmit it.
     can_remerge: bool,
+    /// The product's Trunk submission was cancelled for a review fix and is
+    /// kept until the hold is released, so there is something to resubmit.
+    held_submission: bool,
     /// Whether the kill switch `merge_intent_keep_minor_review_fix` is enabled.
     /// Default false falls back to ending the request on any review-finding revision.
     keep_minor_review_fix: bool,
@@ -308,7 +312,7 @@ fn decide(intent: &MergeIntent, current_head: Option<&str>, facts: Facts) -> Out
     if let Some(current) = current_head
         && intent.reason.as_deref() == Some(crate::work::merge_intent_decision::OWNER_APPROVED_REMERGE_REASON)
         && intent.decided_head_sha.as_deref() == Some(current)
-        && facts.can_remerge
+        && (facts.can_remerge || facts.held_submission)
     {
         if intent.automatic_merges >= MAX_AUTOMATIC_MERGES {
             return Outcome::Return(MergeIntentEnd {
@@ -372,6 +376,14 @@ fn decide(intent: &MergeIntent, current_head: Option<&str>, facts: Facts) -> Out
         });
     }
     let unchanged = approved == current;
+    // A submission taken out of the queue for a review fix goes back in even
+    // when the fix left the approved head as it was.
+    if facts.held_submission && unchanged {
+        return Outcome::Remerge {
+            head: current.to_owned(),
+            basis: RemergeBasis::Unchanged,
+        };
+    }
     let started = remediation.ci_fixes > 0
         || remediation.conflict_resolutions > 0
         || remediation.base_updates > 0
@@ -938,14 +950,20 @@ async fn settle_with_remediation_options(
         return Ok(None);
     }
     // Trunk's submission is parked when the queue rejects the PR for a
-    // conflict. It waits for a resolution, and once nothing is resolving it
-    // and the PR reads mergeable it would otherwise stay parked forever.
+    // conflict, or once it is cancelled for a review-fix hold. It waits here,
+    // and once nothing is resolving it and the PR reads mergeable it would
+    // otherwise stay parked forever.
     let trunk = db.get_active_trunk_merge_intent(&candidate.work_item_id)?;
     let live_trunk_submission = trunk.is_some();
     let parked_trunk = trunk.filter(|trunk| {
-        trunk.last_trunk_state.as_deref() == Some(crate::work::TRUNK_INTENT_SUPERSEDED_BY_CONFLICT)
-            && trunk.pr_url == candidate.pr_url
+        matches!(
+            trunk.last_trunk_state.as_deref(),
+            Some(crate::work::TRUNK_INTENT_SUPERSEDED_BY_CONFLICT | crate::work::TRUNK_INTENT_HELD_CANCELLED)
+        ) && trunk.pr_url == candidate.pr_url
     });
+    let held_submission = parked_trunk
+        .as_ref()
+        .is_some_and(|trunk| trunk.last_trunk_state.as_deref() == Some(crate::work::TRUNK_INTENT_HELD_CANCELLED));
     let review_fix_settlement = db.merge_intent_review_fix_settlement_enabled().unwrap_or(true);
     let waiting_in_ready = db.review_waiting_on_person_in_ready().unwrap_or(true);
     let non_holding_question = task.operator_question.is_some() && !db.operator_question_holds_merge_intent(&task)?;
@@ -1310,22 +1328,23 @@ async fn settle_with_remediation_options(
         }
     }
     let revision_generation = db.merge_intent_revision_generation(&intent.work_item_id)?;
-    let facts = Facts {
-        remediation: db.merge_intent_remediation(&intent)?,
-        head_accounted_for: match current_head.as_deref() {
+    let facts = Facts::builder()
+        .remediation(db.merge_intent_remediation(&intent)?)
+        .head_accounted_for(match current_head.as_deref() {
             Some(head) => {
                 db.merge_intent_repaired_head(&intent, head)?
                     || db.merge_intent_review_fix_head_accounted(&intent, head)?
             }
             None => false,
-        },
-        head_reapproved: match current_head.as_deref() {
+        })
+        .head_reapproved(match current_head.as_deref() {
             Some(head) => db.merge_intent_head_reapproved(&intent, head)?,
             None => false,
-        },
-        can_remerge: merges_directly(db, &candidate.product_id),
-        keep_minor_review_fix: options.keep_minor_review_fix,
-    };
+        })
+        .can_remerge(merges_directly(db, &candidate.product_id))
+        .held_submission(held_submission)
+        .keep_minor_review_fix(options.keep_minor_review_fix)
+        .build();
     match decide(&intent, current_head.as_deref(), facts) {
         Outcome::Wait => {
             observe_wait(db, &candidate.work_item_id, "waiting_for_ci_fix");
@@ -1339,7 +1358,9 @@ async fn settle_with_remediation_options(
             let held = db.hold_merge_intent_for_owner_decision(&intent.id, head.as_deref(), &detail, false)?;
             Ok(held.then_some(Settled::ReviewProgress))
         }
-        Outcome::Return(end) if end.reason == MERGE_INTENT_REASON_ATTEMPT_ENDED && parked_trunk.is_some() => {
+        Outcome::Return(end)
+            if end.reason == MERGE_INTENT_REASON_ATTEMPT_ENDED && parked_trunk.is_some() && !held_submission =>
+        {
             // The queue rejected this head for a conflict and nothing has
             // resolved it. That is owed to the request, not the end of it.
             let report = ConflictReport {
@@ -1417,18 +1438,8 @@ async fn settle_with_remediation_options(
             }
             if !facts.can_remerge {
                 if let Some(trunk) = parked_trunk.as_ref() {
-                    db.mark_active_trunk_intent_awaiting_resubmit(
-                        &candidate.work_item_id,
-                        &[crate::work::TRUNK_INTENT_SUPERSEDED_BY_CONFLICT],
-                    )?;
-                    let detail = boss_engine_merge_poller::trunk_merge::optimistic_pending_detail_json_for_task(
-                        db,
-                        &candidate.work_item_id,
-                        Some(&trunk.repo),
-                        Some(&trunk.target_branch),
-                    );
-                    db.set_task_merge_queue_state(&candidate.work_item_id, Some("queued"), Some(&detail))?;
-                    return Ok(Some(Settled::RecoveredParkedResubmit));
+                    let requeued = requeue_parked_submission(db, &candidate.work_item_id, trunk)?;
+                    return Ok(requeued.then_some(Settled::RecoveredParkedResubmit));
                 }
                 let end = MergeIntentEnd {
                     status: MERGE_INTENT_LAPSED,
@@ -1441,6 +1452,33 @@ async fn settle_with_remediation_options(
             remerge(db, candidate, executor, &intent, head, basis).await
         }
     }
+}
+
+/// Have the poller submit a parked Trunk submission again, and show the card
+/// as queued. Does neither, returning `false`, if the submission changed since
+/// it was read: a new hold or a withdrawal owns it now.
+fn requeue_parked_submission(
+    db: &WorkDb,
+    work_item_id: &str,
+    trunk: &crate::work::TrunkMergeIntent,
+) -> anyhow::Result<bool> {
+    let marked = db.mark_active_trunk_intent_awaiting_resubmit(
+        work_item_id,
+        &[
+            crate::work::TRUNK_INTENT_SUPERSEDED_BY_CONFLICT,
+            crate::work::TRUNK_INTENT_HELD_CANCELLED,
+        ],
+    )?;
+    if marked {
+        let detail = boss_engine_merge_poller::trunk_merge::optimistic_pending_detail_json_for_task(
+            db,
+            work_item_id,
+            Some(&trunk.repo),
+            Some(&trunk.target_branch),
+        );
+        db.set_task_merge_queue_state(work_item_id, Some("queued"), Some(&detail))?;
+    }
+    Ok(marked)
 }
 
 fn end_request(

@@ -386,6 +386,21 @@ pub(crate) fn try_resubmit_trunk_on_approval(conn: &Connection, parent: &Task, p
     let Some((owner, repo, number)) = boss_github::pr_url::parse_pr_url_parts(pr_url) else {
         return Ok(false);
     };
+    // A submission held for a review fix is left to the settle step, which
+    // submits it again once its cancel is confirmed and the gates pass.
+    let held: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM trunk_merge_intents
+          WHERE work_item_id = ?1 AND status = 'active' AND last_trunk_state IN (?2, ?3))",
+        params![
+            parent.id,
+            crate::trunk_merge_intents::TRUNK_INTENT_HELD_FOR_REVIEW,
+            crate::trunk_merge_intents::TRUNK_INTENT_HELD_CANCELLED
+        ],
+        |row| row.get(0),
+    )?;
+    if held {
+        return Ok(false);
+    }
     let now = now_string();
     let updated = conn.execute(
         "UPDATE trunk_merge_intents
