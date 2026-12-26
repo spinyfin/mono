@@ -96,10 +96,12 @@ pub static BEDROCK_PROFILE: OpencodeProviderProfile = OpencodeProviderProfile {
         option: config::MODEL_OPTION,
         display_name: "Amazon Ergo 1.0 (Global)",
         // Ergo returns encrypted reasoningContent.redactedContent on ConverseStream
-        // with no setting for readable reasoning or effort; setting reasoning=true
-        // makes opencode ACP synthesize Nova effort variants and inject
+        // with no setting for readable reasoning or effort. The default-on
+        // bedrock_opencode_skip_low_reasoning_effort kill switch renders this as
+        // false; turning it off restores true and opencode's old behavior of
+        // synthesizing Nova effort variants and injecting
         // additionalModelRequestFields.reasoningConfig.maxReasoningEffort="low".
-        reasoning: false,
+        reasoning: true,
         context_limit: 1_048_568,
         output_limit: 128_000,
     },

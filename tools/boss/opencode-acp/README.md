@@ -46,7 +46,8 @@ packages are needed.
   `OPENCODE_DISABLE_*` settings exercised in `acp_contract_test.py`. Disable
   LSP/formatters in config. Pin both `model` and `small_model` to
   `amazon-bedrock/global.amazon.ergo-1.0` with `"reasoning": false` on the
-  model entry (see [Reasoning, progress updates, and token cost](#reasoning-progress-updates-and-token-cost)).
+  model entry while the default-on `bedrock_opencode_skip_low_reasoning_effort`
+  engine flag is on (see [Reasoning, progress updates, and token cost](#reasoning-progress-updates-and-token-cost)).
 - Make the completed config directory read-only before launch, including a
   pre-created `.gitignore`. In 1.19.6 a writable config directory triggers an
   automatic npm dependency install even for a dependency-free local plugin.
@@ -132,14 +133,29 @@ streak. No authorization headers, request bodies, or response bodies are logged.
   documentation (`ConverseStreamRequest`, `ReasoningContentBlock`) nor
   `opencode` 1.19.6 / `@ai-sdk/amazon-bedrock` 4.0.166 documents a request
   parameter that returns readable `reasoningText` or a reasoning summary for
-  `global.amazon.ergo-1.0`. Boss sets `"reasoning": false` on the model entry in
-  `opencode.json` because `"reasoning": true` only causes `opencode` 1.19.6 to
-  synthesize Amazon Nova `{low, medium, high}` variants and default ACP sessions
-  to an unqualified `additionalModelRequestFields.reasoningConfig.maxReasoningEffort = "low"`.
-  With `"reasoning": false`, `opencode` omits that field while still forwarding
-  any readable `reasoningContent.text` deltas over ACP as `agent_thought_chunk`
-  (shown as thoughts in Boss, never as messages) and emitting no empty thought
-  when only `redactedContent` is present.
+  `global.amazon.ergo-1.0`. The default-on
+  `bedrock_opencode_skip_low_reasoning_effort` engine feature flag renders
+  `"reasoning": false` on the model entry in `opencode.json` because
+  `"reasoning": true` only causes `opencode` 1.19.6 to synthesize Amazon Nova
+  `{low, medium, high}` variants and default ACP sessions to an unqualified
+  `additionalModelRequestFields.reasoningConfig.maxReasoningEffort = "low"`.
+  Turning the flag off renders `"reasoning": true` for newly provisioned homes
+  and restores that previous request shape. With `"reasoning": false`,
+  `opencode` omits the field while still forwarding any readable
+  `reasoningContent.text` deltas over ACP as `agent_thought_chunk` (shown as
+  thoughts in Boss, never as messages) and emitting no empty thought when only
+  `redactedContent` is present.
+- **Output-token and cost effect of dropping `maxReasoningEffort: "low"`:**
+  With the flag on, root ConverseStream requests no longer carry
+  `additionalModelRequestFields.reasoningConfig.maxReasoningEffort = "low"`, so
+  the model runs at its own default. The effect on hidden reasoning output is
+  unmeasured: output tokens and cost can rise, and the 128,000-token output cap
+  can be reached sooner if the model spends more of its budget on reasoning.
+  The live comparison that would settle it is the same prompt sent to
+  ConverseStream once with
+  `additionalModelRequestFields.reasoningConfig.maxReasoningEffort = "low"`
+  and once without that field, comparing each response's `outputTokens` and
+  stop reason. This change does not make that live request.
 - **Multi-turn reasoning replay:** `@ai-sdk/amazon-bedrock` 4.0.166 attaches
   `providerMetadata.bedrock.redactedContent` (and `signature` / `redactedData`
   when present) to each reasoning part, and `opencode` 1.19.6 retains and sends

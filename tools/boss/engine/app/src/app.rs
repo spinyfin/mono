@@ -1610,8 +1610,9 @@ impl ServerState {
                 .get(boss_feature_flags::BEDROCK_OPENCODE_ACP_FLAG)
                 .unwrap_or(true),
         );
-        boss_engine_driver::opencode::set_durable_progress_root_enabled(
+        boss_engine_driver::opencode::set_runtime_flags(
             feature_flags.is_enabled(boss_feature_flags::OPENCODE_DURABLE_PROGRESS_ROOT_FLAG),
+            feature_flags.is_enabled(boss_feature_flags::BEDROCK_OPENCODE_SKIP_LOW_REASONING_EFFORT_FLAG),
         );
         boss_engine_driver::set_restricted_posture_gate_enabled(
             feature_flags.is_enabled(boss_feature_flags::RESTRICTED_POSTURE_DRIVER_GATE_FLAG),

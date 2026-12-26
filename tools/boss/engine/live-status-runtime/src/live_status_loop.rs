@@ -1661,6 +1661,70 @@ mod tests {
     }
 
     #[test]
+    fn bedrock_streamed_chunks_replace_in_place_per_segment_in_live_status_buffer() {
+        let driver = boss_engine_driver::OpencodeBedrockDriver::default();
+        let mut session = driver.transcript_session();
+        let mut buffer = Vec::new();
+        let mut generation = 0;
+        let update = |seq, update: Value| {
+            serde_json::json!({
+                "seq": seq,
+                "ts_ms": 1000 + seq,
+                "dir": "from_agent",
+                "line": serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "method": "session/update",
+                    "params": {"sessionId": "root", "update": update}
+                })
+                .to_string(),
+            })
+        };
+        let chunk = |seq, kind: &str, text: &str| {
+            update(
+                seq,
+                serde_json::json!({
+                    "sessionUpdate": kind,
+                    "messageId": "msg-1",
+                    "content": {"type": "text", "text": text},
+                }),
+            )
+        };
+        let lines = vec![
+            chunk(1, "agent_thought_chunk", "I should "),
+            chunk(2, "agent_thought_chunk", "check the tests."),
+            chunk(3, "agent_message_chunk", "Running "),
+            chunk(4, "agent_message_chunk", "the focused test."),
+            update(
+                5,
+                serde_json::json!({
+                    "sessionUpdate": "tool_call",
+                    "toolCallId": "call-1",
+                    "title": "bash",
+                    "status": "in_progress",
+                    "rawInput": {"command": "bazel test //tools/boss/engine/live-status-runtime:live_status_runtime_test"},
+                }),
+            ),
+            chunk(6, "agent_message_chunk", "All green."),
+        ];
+
+        ingest_transcript_generation(&driver, &mut session, &mut buffer, &mut generation, 1, lines);
+
+        assert_eq!(buffer.len(), 4, "one entry per streamed segment: {buffer:#?}");
+        assert_eq!(buffer[0]["content"][0]["type"], "thinking");
+        assert_eq!(buffer[0]["content"][0]["thinking"], "I should check the tests.");
+        assert_eq!(buffer[1]["content"][0]["type"], "text");
+        assert_eq!(buffer[1]["content"][0]["text"], "Running the focused test.");
+        assert_eq!(buffer[2]["content"][0]["type"], "tool_use");
+        assert_eq!(buffer[2]["content"][0]["name"], "Bash");
+        assert_eq!(buffer[3]["content"][0]["type"], "text");
+        assert_eq!(buffer[3]["content"][0]["text"], "All green.");
+        assert_ne!(
+            buffer[1]["content"][0]["id"], buffer[3]["content"][0]["id"],
+            "a tool call must start a new message segment"
+        );
+    }
+
+    #[test]
     fn kiro_rendering_keeps_evidence_without_keyed_credentials() {
         let driver = boss_engine_driver::DriverRegistry::shared()
             .require_for_transcript("kiro")
