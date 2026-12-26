@@ -72,7 +72,8 @@ _SHA256_COMMANDS = [
 
 # macOS system binaries live on the sealed system volume, so the build number
 # identifies all of them at once. Elsewhere the kernel release is the closest
-# equivalent.
+# equivalent, except on Linux: it describes the machine submitting a test, not
+# the remote worker that executes it, and would split otherwise identical keys.
 _OS_BUILD_COMMANDS = [
     ["/usr/bin/sw_vers", "-buildVersion"],
     ["/usr/bin/uname", "-sr"],
@@ -182,8 +183,10 @@ def _host_fingerprint(repository_ctx, tools):
     cache key. Source-file symlinks used to carry each tool's content digest,
     so an OS or Xcode update invalidated cached test results. This file keeps
     that property for client updates: it is an inert action input. Remote
-    workers resolve their own installed tools; their contents and OS build
-    cannot be measured here and are not represented by this fingerprint.
+    workers resolve their own installed tools; their contents, libc, and
+    `/bin/sh` cannot be measured here and are not represented by this
+    fingerprint. Linux deliberately records no kernel release: it would
+    describe the submitting machine rather than the worker running the test.
     """
     paths = sorted({path: None for path in tools.values()}.keys())
     digests = {}
@@ -209,8 +212,10 @@ def _host_fingerprint(repository_ctx, tools):
     lines = [
         "scope=repository-client",
         "os={} {}".format(repository_ctx.os.name, repository_ctx.os.arch),
-        "os_build=" + _os_build(repository_ctx),
-    ] + [
+    ]
+    if repository_ctx.os.name != "linux":
+        lines.append("os_build=" + _os_build(repository_ctx))
+    lines += [
         "{}={} sha256={}".format(name, tools[name], digests[tools[name]])
         for name in sorted(tools.keys())
     ]
