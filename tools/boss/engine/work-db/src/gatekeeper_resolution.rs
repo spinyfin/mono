@@ -13,6 +13,9 @@ use boss_protocol::{
 /// Metadata key mirroring the `bg_coordinator_resume_answers` feature flag.
 const RESUME_ANSWERS_METADATA_KEY: &str = "bg_coordinator_resume_answers";
 
+/// Metadata key mirroring the `bg_coordinator_resume_question_repair` kill switch.
+const RESUME_QUESTION_REPAIR_METADATA_KEY: &str = "bg_coordinator_resume_question_repair";
+
 /// Metadata key mirroring the `gatekeeper_closed_item_card_guard` feature flag.
 const CLOSED_ITEM_CARD_GUARD_METADATA_KEY: &str = "gatekeeper_closed_item_card_guard";
 
@@ -33,6 +36,37 @@ fn resume_answers_enabled(conn: &Connection) -> Result<bool> {
         )
         .optional()?;
     Ok(value.as_deref() == Some("true"))
+}
+
+fn resume_question_repair_enabled(conn: &Connection) -> Result<bool> {
+    let value: Option<String> = conn
+        .query_row(
+            "SELECT value FROM metadata WHERE key = ?1",
+            [RESUME_QUESTION_REPAIR_METADATA_KEY],
+            |row| row.get(0),
+        )
+        .optional()?;
+    // Matches the flag's default-on value when no override has been mirrored yet.
+    Ok(value.as_deref() != Some("false"))
+}
+
+/// A multiple-choice card whose every option is a plain `resume` with no other
+/// bound effect (park, archive, retry-CI, scope deferral, empty options).
+fn all_plain_resume_options(answer_type: &OperatorAnswerType) -> bool {
+    match answer_type {
+        OperatorAnswerType::MultipleChoice {
+            options,
+            scope_deferral,
+            ..
+        } => {
+            scope_deferral.is_none()
+                && !options.is_empty()
+                && options
+                    .iter()
+                    .all(|option| option.disposition == ChoiceDisposition::Resume)
+        }
+        _ => false,
+    }
 }
 
 fn closed_item_card_guard_enabled(conn: &Connection) -> Result<bool> {
@@ -721,7 +755,9 @@ fn refused_card_option(conn: &Connection, item: &str, answer_type: &OperatorAnsw
 /// The event's pending question, if a prerequisite may replace it. A
 /// `yes_no_wait` question declares the same wait a human gate enforces, so it
 /// is replaceable when `human_gate` is set; raise-card replacement and
-/// declared-incomplete cards keep the other replaceable reasons.
+/// declared-incomplete cards keep the other replaceable reasons. An all-resume
+/// multiple-choice card is replaceable for re-brief and push-back, not for a
+/// human gate: that gate does not pick any of the resume options.
 fn replaceable_question(
     conn: &Connection,
     event: &boss_protocol::GatekeeperEvent,
@@ -737,6 +773,12 @@ fn replaceable_question(
     let replaceable = match &record.question.answer_type {
         OperatorAnswerType::YesNo => true,
         OperatorAnswerType::YesNoWait { .. } if human_gate => true,
+        _ if !human_gate
+            && resume_question_repair_enabled(conn)?
+            && all_plain_resume_options(&record.question.answer_type) =>
+        {
+            true
+        }
         _ => {
             crate::declared_incomplete::is_decision(&record.question)
                 || (replacing
@@ -909,6 +951,26 @@ impl WorkDb {
             params![RESUME_ANSWERS_METADATA_KEY, enabled.to_string()],
         )?;
         Ok(())
+    }
+
+    /// Mirror `bg_coordinator_resume_question_repair` into the transactional
+    /// read model. Missing metadata defaults to `true` (matching the default-on
+    /// kill switch).
+    pub fn set_bg_coordinator_resume_question_repair(&self, enabled: bool) -> Result<()> {
+        let conn = self.connect()?;
+        conn.execute(
+            "INSERT INTO metadata(key, value) VALUES (?1, ?2)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            params![RESUME_QUESTION_REPAIR_METADATA_KEY, enabled.to_string()],
+        )?;
+        Ok(())
+    }
+
+    /// Read the mirrored `bg_coordinator_resume_question_repair` kill switch
+    /// from the transactional read model (defaults to `true` when absent).
+    pub fn bg_coordinator_resume_question_repair_enabled(&self) -> Result<bool> {
+        let conn = self.connect()?;
+        resume_question_repair_enabled(&conn)
     }
 
     /// Mirror `gatekeeper_closed_item_card_guard` into the transactional read
