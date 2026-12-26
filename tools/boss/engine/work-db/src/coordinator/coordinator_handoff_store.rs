@@ -362,6 +362,7 @@ mod tests {
                 write_id: second.write_id.clone(),
                 body: Some("- merged".to_owned()),
                 notified_write_id: None,
+                notified_body: None,
             })
         );
     }
@@ -380,6 +381,7 @@ mod tests {
                 write_id: "w-legacy".to_owned(),
                 body: None,
                 notified_write_id: None,
+                notified_body: None,
             })
         );
         assert_eq!(
