@@ -8,7 +8,7 @@ use boss_engine_storage_values::merge_ledger::MergeLedgerEvent;
 use boss_protocol::{WorkItemHistoryEvent, WorkItemHistoryEventKind as Kind};
 use serde_json::{Map, Value, json};
 
-use crate::{format_duration, humanize_code, short_pr_label};
+use crate::{format_duration, humanize_code, plain_merge_reason, short_pr_label};
 
 /// A wait shorter than this did not last.
 const LASTING_SECS: i64 = 60;
@@ -18,6 +18,8 @@ const RECORDS: &str = "merge_records";
 #[derive(Default)]
 struct Entries {
     asked: Option<usize>,
+    /// The first entry stays stable after the queue stay ends.
+    first: Option<usize>,
     queued: Option<usize>,
     /// The latest queue-removal entry, whose reason a later row may sharpen.
     dequeued: Option<usize>,
@@ -214,11 +216,13 @@ impl Folder {
         // Retitled by `finish`, once it is known how the request went.
         let index = self.push(event, Kind::MergeRequested, named("Merge requested".into(), pr));
         self.requests[r].entries.asked = Some(index);
+        self.requests[r].entries.first.get_or_insert(index);
         self.requests[r].entries.host = Some(index);
     }
 
     fn separate(&mut self, r: usize, event: WorkItemHistoryEvent, kind: Kind, title: String) {
         let index = self.push(event, kind, title);
+        self.requests[r].entries.first.get_or_insert(index);
         self.requests[r].entries.host = Some(index);
     }
 
@@ -254,6 +258,12 @@ impl Folder {
             String::new()
         } else {
             format!(" ({})", humanize_code(&reason))
+        };
+        let plain_reason = plain_merge_reason(&reason);
+        let plain_why = if plain_reason.is_empty() {
+            String::new()
+        } else {
+            format!(" ({plain_reason})")
         };
         let Some(mut name) = E::parse(&name) else {
             let title = format!("Merge record: {}", humanize_code(&name));
@@ -358,6 +368,7 @@ impl Folder {
                         let title = named("Added to the merge queue".into(), &pr);
                         let index = self.push(event, Kind::MergeQueued, title);
                         self.requests[r].entries.queued = Some(index);
+                        self.requests[r].entries.first.get_or_insert(index);
                         self.requests[r].entries.host = Some(index);
                     }
                 }
@@ -376,7 +387,7 @@ impl Folder {
                     && !is_generic_dequeue_reason(&reason)
                     && let Some(host) = self.out[index].as_mut()
                 {
-                    host.title = named(format!("Removed from the merge queue{why}"), &pr);
+                    host.title = named(format!("Removed from the merge queue{plain_why}"), &pr);
                     host.metadata.insert("reason_code".into(), json!(reason));
                     add_step(host, &event);
                 } else {
@@ -386,7 +397,7 @@ impl Folder {
             E::Dequeued => {
                 self.requests[r].seen.removed_from_queue = true;
                 self.requests[r].entries.queued = None;
-                let title = named(format!("Removed from the merge queue{why}"), &pr);
+                let title = named(format!("Removed from the merge queue{plain_why}"), &pr);
                 self.separate(r, event, Kind::MergeDeferred, title);
                 self.requests[r].entries.dequeued = self.requests[r].entries.host;
             }
@@ -399,6 +410,7 @@ impl Folder {
                         let title = named("Pull request merged".into(), &pr);
                         let index = self.push(event, Kind::PrMerged, title);
                         self.merged.insert(pr, index);
+                        self.requests[r].entries.first.get_or_insert(index);
                         self.requests[r].entries.host = Some(index);
                     }
                 }
@@ -413,7 +425,7 @@ impl Folder {
                     self.absorb(r, &pr, event);
                 } else {
                     self.requests[r].seen.ended = true;
-                    let title = named(format!("Merge request cancelled{why}"), &pr);
+                    let title = named(format!("Merge request cancelled{plain_why}"), &pr);
                     self.separate(r, event, Kind::MergeEnded, title);
                 }
             }
@@ -442,6 +454,15 @@ impl Folder {
         for r in 0..self.requests.len() {
             self.settle_stopped(r);
             let request = &self.requests[r];
+            // Acceptance belongs to the request, even when its ledger row was
+            // absorbed by a later queue entry. Keep the existing grouping and
+            // mark one representative for cross-item Activity selection.
+            if request.accepted
+                && let Some(index) = request.entries.asked.or(request.entries.first)
+                && let Some(event) = self.out[index].as_mut()
+            {
+                event.metadata.insert("merge_request_accepted".into(), json!(true));
+            }
             let Some(asked) = request.entries.asked else {
                 continue;
             };

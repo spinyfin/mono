@@ -17,7 +17,7 @@ use rusqlite::{Connection, OptionalExtension, params, params_from_iter};
 
 use crate::WorkDb;
 
-const TASK_SELECT_COLS: &str = "id, short_id, name, kind, status, blocked_reason, parent_task_id,
+pub(crate) const TASK_SELECT_COLS: &str = "id, short_id, name, kind, status, blocked_reason, parent_task_id,
     created_at, updated_at, completed_at, deleted_at, archived_at, archived_by, archived_reason,
     created_via, pr_url, pr_head_sha, ci_required_state, ci_required_detail,
     external_ref_kind, external_ref_canonical_id, external_ref_raw, external_ref_upstream_title,

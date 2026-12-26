@@ -370,22 +370,6 @@ fn merge_payload(row: &HistoryAuditRow) -> Value {
         .unwrap_or(Value::Null)
 }
 
-/// Whether a folded request entry includes a standing (accepted) request.
-fn has_standing_request(event: &WorkItemHistoryEvent) -> bool {
-    event
-        .metadata
-        .get("merge_records")
-        .and_then(Value::as_array)
-        .is_some_and(|records| {
-            records.iter().any(|record| {
-                matches!(
-                    record.get("event").and_then(Value::as_str),
-                    Some("accepted" | "historical_state")
-                )
-            })
-        })
-}
-
 fn append_merge_events(
     events: &mut Vec<ActivityEvent>,
     root: &HistoryTaskRecord,
@@ -439,10 +423,24 @@ fn append_merge_events(
             .get("merge_event")
             .and_then(Value::as_str)
             .unwrap_or_default();
+        // An imported request may start with enqueued, without a press or
+        // attempt row. Its queue entry then represents the accepted request.
+        if event.kind == WorkItemHistoryEventKind::MergeQueued
+            && event.metadata.get("merge_request_accepted") == Some(&json!(true))
+        {
+            event.kind = WorkItemHistoryEventKind::MergeRequested;
+            let pr = event.links.iter().find(|link| link.target.contains("/pull/"));
+            let label = pr.map(|link| short_pr_label(&link.target));
+            event.title = crate::merge_intent_title("accepted", label.as_deref(), "");
+        }
         let importance = match event.kind {
             WorkItemHistoryEventKind::PrMerged => ActivityImportance::Key,
             // A request the person asked Boss to hold, not a bare press.
-            WorkItemHistoryEventKind::MergeRequested if has_standing_request(&event) => ActivityImportance::Normal,
+            WorkItemHistoryEventKind::MergeRequested
+                if event.metadata.get("merge_request_accepted") == Some(&json!(true)) =>
+            {
+                ActivityImportance::Normal
+            }
             WorkItemHistoryEventKind::MergeEnded if host_event == "cleared" => ActivityImportance::Key,
             WorkItemHistoryEventKind::MergeDeferred if host_event == "dequeued" => ActivityImportance::Normal,
             _ => continue,

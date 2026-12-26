@@ -386,7 +386,7 @@ fn merge_rows_collapse_to_set_cancelled_and_one_merged() {
     assert_eq!(merge[0].ledger_id, 6);
     assert_eq!(merge[1].event.kind, Kind::MergeEnded);
     assert!(
-        merge[1].event.title.contains("task deleted"),
+        merge[1].event.title.contains("the task was deleted"),
         "{}",
         merge[1].event.title
     );
@@ -439,7 +439,7 @@ fn dequeue_rows_deduplicate_per_request_preferring_specific_reason() {
     for removal in &removals {
         assert_eq!(removal.event.kind, Kind::MergeDeferred);
         assert!(
-            removal.event.title.contains("failed checks"),
+            removal.event.title.contains("required checks failed"),
             "expected specific reason, got: {}",
             removal.event.title
         );
@@ -856,4 +856,174 @@ fn deliberate_parks_are_not_failures_and_filters_apply() {
         },
     );
     assert!(key_only.events.is_empty());
+}
+
+#[test]
+fn accepted_requests_survive_real_github_and_trunk_write_order() {
+    for (path, names) in [
+        (
+            "github",
+            vec!["requested", "merge_attempted", "enqueued", "accepted", "merged"],
+        ),
+        (
+            "trunk",
+            vec![
+                "requested",
+                "merge_attempted",
+                "attempt_recorded",
+                "enqueued",
+                "accepted",
+                "merged",
+            ],
+        ),
+        ("queue first", vec!["enqueued", "accepted", "merged"]),
+        (
+            "attempt first",
+            vec!["merge_attempted", "enqueued", "accepted", "merged"],
+        ),
+    ] {
+        let rows: Vec<_> = names
+            .iter()
+            .enumerate()
+            .map(|(index, name)| {
+                row(
+                    index as i64 + 10,
+                    "root",
+                    "merge_intent",
+                    None,
+                    Some(&json!({"event": name, "pr_url": PR}).to_string()),
+                )
+            })
+            .collect();
+        let root = task("root", "chore", None);
+        let history = build_work_item_history(
+            &WorkItemHistorySnapshot::builder()
+                .requested_work_item_id("root")
+                .root(root.clone())
+                .audit_rows(rows.clone())
+                .build(),
+            false,
+            1_790_001_000,
+        );
+        let feed = build(&snapshot(rows, vec![root]));
+        let requests: Vec<_> = feed
+            .events
+            .iter()
+            .filter(|e| e.event.kind == Kind::MergeRequested)
+            .collect();
+        assert_eq!(requests.len(), 1, "{path}: {:?}", kinds(&feed));
+        assert_eq!(
+            requests[0].ledger_id, 10,
+            "{path}: the first request fact keeps its identity"
+        );
+        assert_eq!(
+            feed.events.iter().filter(|e| e.event.kind == Kind::PrMerged).count(),
+            1,
+            "{path}"
+        );
+        assert_eq!(
+            history.events.iter().filter(|e| e.kind == Kind::MergeQueued).count(),
+            1,
+            "{path}: timeline keeps its queue entry"
+        );
+        let queue = history.events.iter().find(|e| e.kind == Kind::MergeQueued).unwrap();
+        assert!(
+            queue.metadata["merge_records"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|record| record["event"] == "accepted"),
+            "{path}: acceptance stays grouped with queue entry"
+        );
+    }
+}
+
+#[test]
+fn queue_first_request_stays_visible_after_removal_and_cancellation() {
+    let rows = ["enqueued", "accepted", "dequeued", "cleared"]
+        .iter()
+        .enumerate()
+        .map(|(i, event)| {
+            row(
+                i as i64 + 10,
+                "root",
+                "merge_intent",
+                None,
+                Some(&json!({"event": event, "pr_url": PR}).to_string()),
+            )
+        })
+        .collect();
+    let feed = build(&snapshot(rows, vec![task("root", "chore", None)]));
+    assert_eq!(
+        feed.events
+            .iter()
+            .filter(|e| e.event.kind == Kind::MergeRequested)
+            .count(),
+        1
+    );
+    assert!(feed.events.iter().any(|e| e.event.kind == Kind::MergeEnded));
+    assert!(feed.events.iter().any(|e| e.event.kind == Kind::MergeDeferred));
+}
+
+#[test]
+fn merge_endings_use_plain_reasons_in_both_surfaces() {
+    for (reason, phrase) in [
+        ("", ""),
+        ("dequeued", ""),
+        ("pr_rebound", "the pull request changed"),
+        ("non_remediation_revision", "a revision replaced the request"),
+        ("failed_checks", "required checks failed"),
+        ("test_failure", "required checks failed"),
+        ("head_conflict", "the pull request has merge conflicts"),
+        ("base_branch_mismatch", "the target branch changed"),
+    ] {
+        for (ending, title) in [
+            ("dequeued", "Removed from the merge queue"),
+            ("cleared", "Merge request cancelled"),
+        ] {
+            let rows = vec![
+                row(
+                    10,
+                    "root",
+                    "merge_intent",
+                    None,
+                    Some(&json!({"event":"accepted","pr_url":PR}).to_string()),
+                ),
+                HistoryAuditRow {
+                    reason_code: Some(reason.into()),
+                    ..row(
+                        11,
+                        "root",
+                        "merge_intent",
+                        None,
+                        Some(&json!({"event":ending,"pr_url":PR}).to_string()),
+                    )
+                },
+            ];
+            let root = task("root", "chore", None);
+            let history = build_work_item_history(
+                &WorkItemHistorySnapshot::builder()
+                    .requested_work_item_id("root")
+                    .root(root.clone())
+                    .audit_rows(rows.clone())
+                    .build(),
+                false,
+                1_790_001_000,
+            );
+            let feed = build(&snapshot(rows, vec![root]));
+            let expected = if phrase.is_empty() {
+                format!("{title}: PR #7")
+            } else {
+                format!("{title} ({phrase}): PR #7")
+            };
+            assert_eq!(
+                feed.events.iter().find(|e| e.ledger_id == 11).unwrap().event.title,
+                expected
+            );
+            assert_eq!(
+                history.events.iter().find(|e| e.id == "audit:11").unwrap().title,
+                expected
+            );
+        }
+    }
 }

@@ -9,7 +9,7 @@ use boss_engine_storage_values::work_item_history::{ActivityFeedSnapshot, Histor
 use rusqlite::{Connection, params, params_from_iter};
 
 use crate::WorkDb;
-use crate::work_item_history::{map_history_audit_row, map_history_task};
+use crate::work_item_history::{TASK_SELECT_COLS, map_history_audit_row, map_history_task};
 
 /// Ledger rows one feed page may examine. The feed reads newest-first by
 /// primary key, so this is a bounded page of the ledger, not a table walk.
@@ -156,28 +156,31 @@ fn placeholders(count: usize) -> String {
 
 fn map_activity_task(row: &rusqlite::Row<'_>) -> rusqlite::Result<HistoryTaskRecord> {
     let mut task = map_history_task(row)?;
-    task.product_id = row.get::<_, Option<String>>(30)?;
-    task.product_name = row.get::<_, Option<String>>(31)?;
-    task.product_slug = row.get::<_, Option<String>>(32)?;
-    task.source_automation_name = row.get::<_, Option<String>>(33)?;
+    task.product_id = row.get::<_, Option<String>>("activity_product_id")?;
+    task.product_name = row.get::<_, Option<String>>("activity_product_name")?;
+    task.product_slug = row.get::<_, Option<String>>("activity_product_slug")?;
+    task.source_automation_name = row.get::<_, Option<String>>("activity_source_automation_name")?;
     Ok(task)
 }
 
-const ACTIVITY_TASK_COLUMNS: &str = "t.id, t.short_id, t.name, t.kind, t.status, t.blocked_reason,
-    t.parent_task_id, t.created_at, t.updated_at, t.completed_at, t.deleted_at, t.archived_at,
-    t.archived_by, t.archived_reason, t.created_via, t.pr_url, t.pr_head_sha,
-    t.ci_required_state, t.ci_required_detail, t.external_ref_kind,
-    t.external_ref_canonical_id, t.external_ref_raw, t.external_ref_upstream_title,
-    t.origin_task_short_id, t.origin_pr_number, t.source_automation_id, t.doc_path,
-    t.doc_repo_remote_url, t.doc_branch, t.revision_delivered_at,
-    t.product_id, p.name, p.slug, a.name";
+fn activity_task_columns() -> String {
+    let task_columns = TASK_SELECT_COLS
+        .split(',')
+        .map(|column| format!("t.{}", column.trim()))
+        .collect::<Vec<_>>()
+        .join(", ");
+    format!(
+        "{task_columns}, t.product_id AS activity_product_id, p.name AS activity_product_name, p.slug AS activity_product_slug, a.name AS activity_source_automation_name"
+    )
+}
 
 fn load_task_rows(conn: &Connection, ids: &[String]) -> Result<Vec<HistoryTaskRecord>> {
     if ids.is_empty() {
         return Ok(Vec::new());
     }
+    let columns = activity_task_columns();
     let sql = format!(
-        "SELECT {ACTIVITY_TASK_COLUMNS} FROM tasks t
+        "SELECT {columns} FROM tasks t
          LEFT JOIN products p ON p.id = t.product_id
          LEFT JOIN automations a ON a.id = t.source_automation_id
          WHERE t.id IN ({})",
@@ -216,8 +219,9 @@ fn load_scan_tasks(conn: &Connection, rows: &[HistoryAuditRow]) -> Result<HashMa
             tasks.insert(task.id.clone(), task);
         }
         if !children_parents.is_empty() {
+            let columns = activity_task_columns();
             let sql = format!(
-                "SELECT {ACTIVITY_TASK_COLUMNS} FROM tasks t
+                "SELECT {columns} FROM tasks t
                  LEFT JOIN products p ON p.id = t.product_id
                  LEFT JOIN automations a ON a.id = t.source_automation_id
                  WHERE t.parent_task_id IN ({})",
@@ -363,7 +367,12 @@ mod tests {
         drop(conn);
         let snapshot = db.activity_feed_snapshot(None, 10, 100).unwrap();
         assert!(snapshot.tasks.iter().any(|task| task.id == "rev"));
-        assert!(snapshot.tasks.iter().any(|task| task.id == root.id));
+        let loaded_root = snapshot.tasks.iter().find(|task| task.id == root.id).unwrap();
+        assert_eq!(loaded_root.name, "Root");
+        assert_eq!(loaded_root.product_id.as_deref(), Some(product.id.as_str()));
+        assert_eq!(loaded_root.product_name.as_deref(), Some(product.name.as_str()));
+        assert_eq!(loaded_root.product_slug.as_deref(), Some(product.slug.as_str()));
+        assert_eq!(loaded_root.source_automation_name, None);
         assert!(snapshot.context_rows.iter().any(|row| row.id == 100));
     }
 

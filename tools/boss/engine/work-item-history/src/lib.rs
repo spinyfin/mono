@@ -870,7 +870,31 @@ pub(crate) fn plain_merge_reason(reason: &str) -> String {
         "changes_requested" => "changes were requested".to_owned(),
         "blocked" => "the task was blocked".to_owned(),
         "non_remediation_revision" => "a revision replaced the request".to_owned(),
-        "failed_checks" => "required checks failed".to_owned(),
+        "failed_checks" | "checks_failed" | "test_failure" | "failed" => "required checks failed".to_owned(),
+        "head_conflict" | "merge_conflict" => "the pull request has merge conflicts".to_owned(),
+        "base_branch_mismatch" => "the target branch changed".to_owned(),
+        "withdrawn_by_user" => "you withdrew the request".to_owned(),
+        "removed_from_merge_queue" => "the pull request left the merge queue".to_owned(),
+        "repair_outside_scope" => "the repair changed work outside its scope".to_owned(),
+        "repair_reversed_owner_decision" => "the repair reversed an owner decision".to_owned(),
+        "repair_missing_main_snapshot" => "the repair could not be compared with the main branch".to_owned(),
+        "awaiting_owner_decision" => "an owner decision is needed".to_owned(),
+        "awaiting_delta_review" => "the repair needs review".to_owned(),
+        "owner_declined" => "the owner declined to continue".to_owned(),
+        "resolution_stopped" => "conflict resolution was stopped".to_owned(),
+        "ci_fix_declined" => "automatic check repairs will not continue".to_owned(),
+        "ci_failure_exhausted" | "queue_ci_budget_exhausted" => {
+            "automatic check repairs reached their limit".to_owned()
+        }
+        "changed_outside_remediation" => "the pull request changed outside an automatic repair".to_owned(),
+        "waiting_for_review_fix" => "review findings need a fix".to_owned(),
+        "attempt_ended" => "the merge attempt ended".to_owned(),
+        "remerge_limit" => "automatic merge retries reached their limit".to_owned(),
+        "github_retry_exhausted" | "remerge_unanswered" => {
+            "GitHub could not be reached after repeated attempts".to_owned()
+        }
+        "remerge_refused" => "GitHub refused the merge".to_owned(),
+        "no_decision" => "a decision is needed before merging again".to_owned(),
         _ => "no reason was recorded".to_owned(),
     }
 }
