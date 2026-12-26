@@ -18,9 +18,16 @@ pub(crate) fn missing_continuation_sql(item: &str) -> String {
     format!(
         "({item}.status = 'todo' AND CAST({item}.autostart AS INTEGER) = 1
           AND COALESCE({item}.deferred, 0) = 0 AND {item}.blocked_reason IS NULL
+          AND {item}.parked_at IS NULL AND COALESCE({item}.human_driven, 0) = 0
           AND {enabled}
           AND EXISTS(SELECT 1 FROM work_executions ended WHERE ended.work_item_id = {item}.id
                      AND ended.kind != 'progression' AND ended.status IN ('failed', 'completed', 'abandoned', 'cancelled'))
+          AND NOT EXISTS(SELECT 1 FROM work_executions remint
+                         WHERE remint.id = (SELECT latest.id FROM work_executions latest
+                           WHERE latest.work_item_id = {item}.id AND latest.kind != 'progression'
+                           ORDER BY latest.created_at DESC, latest.id DESC LIMIT 1)
+                           AND remint.status = 'abandoned' AND remint.started_at IS NULL
+                           AND NOT EXISTS(SELECT 1 FROM work_runs r WHERE r.execution_id = remint.id))
           AND NOT EXISTS(SELECT 1 FROM work_executions live JOIN tasks owner ON owner.id = live.work_item_id
                          WHERE (owner.id = {item}.id OR owner.parent_task_id = {item}.id)
                            AND live.kind != 'progression'
@@ -90,6 +97,7 @@ pub(crate) fn queue_revision(
     task: &Task,
     checker: &dyn PrStateChecker,
     actor: &str,
+    stopped_execution: &str,
 ) -> Result<String> {
     anyhow::ensure!(
         parking::upkeep_eligible(conn, &task.id)?,
@@ -98,10 +106,10 @@ pub(crate) fn queue_revision(
     let reason: Option<String> = conn
         .query_row(
             "SELECT json_extract(payload_json, '$.summary') FROM worker_proposals
-         WHERE work_item_id = ?1 AND kind = 'run_done' AND state = 'applied'
+         WHERE work_item_id = ?1 AND execution_id = ?2 AND kind = 'run_done' AND state = 'applied'
            AND json_extract(payload_json, '$.outcome') = 'blocked'
          ORDER BY created_at DESC, id DESC LIMIT 1",
-            [&task.id],
+            params![task.id, stopped_execution],
             |row| row.get(0),
         )
         .optional()?
@@ -208,4 +216,42 @@ pub(crate) fn recover_stranded(conn: &Connection, pending: &mut PendingEvents) -
         count += 1;
     }
     Ok(count)
+}
+
+/// Preserve a saved owner brief even when continuation admission refuses it.
+pub(crate) fn resume_owner_revision(
+    tx: &rusqlite::Transaction<'_>,
+    pending: &mut PendingEvents,
+    task: &Task,
+    checker: &dyn PrStateChecker,
+    actor: &str,
+    question: &boss_protocol::OperatorQuestionView,
+) -> Result<()> {
+    tx.execute_batch("SAVEPOINT owner_continuation")?;
+    let mut staged = PendingEvents::new();
+    match queue_revision(tx, &mut staged, task, checker, actor, &question.execution_id) {
+        Ok(_) => {
+            tx.execute_batch("RELEASE owner_continuation")?;
+            pending.append(staged);
+        }
+        Err(error) => {
+            tx.execute_batch("ROLLBACK TO owner_continuation; RELEASE owner_continuation")?;
+            crate::declared_incomplete::reopen_decision(tx, pending, task, actor, "continuation_unavailable")?;
+            let mut question = question.clone();
+            question.answer_type =
+                boss_protocol::OperatorAnswerType::multiple_choice(vec![boss_protocol::OperatorChoiceOption::new(
+                    "Park",
+                    boss_protocol::ChoiceDisposition::Park,
+                )]);
+            question.explanation = format!(
+                "Context:\nYour edited brief was saved. Continuation is unavailable: {error:#}\nPark:\nKeep this work and its saved instructions without starting another run.\nRecommendation:\nPark until the continuation hold is resolved.\nDetails:\n{}",
+                question.explanation,
+            );
+            tx.execute(
+                "UPDATE operator_questions SET question_json = ?2 WHERE id = ?1",
+                params![question.id, serde_json::to_string(&question)?],
+            )?;
+        }
+    }
+    Ok(())
 }

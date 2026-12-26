@@ -616,6 +616,24 @@ fn restart_item_inner(
     pr_checker: &dyn PrStateChecker,
     verb: ProposalKind,
 ) -> VerbResult<WorkExecution> {
+    let checked_stop = crate::stopped_work_continuation::enabled(conn)?;
+    if checked_stop
+        && conn.query_row(
+            "SELECT COALESCE((SELECT run_done_outcome = 'blocked' FROM work_executions
+             WHERE work_item_id = ?1 AND kind != 'progression'
+             ORDER BY created_at DESC, id DESC LIMIT 1), 0)",
+            [&item.id],
+            |row| row.get::<_, bool>(0),
+        )?
+        && opts
+            .brief_addendum
+            .is_none_or(|(_, text)| text.trim().is_empty() || item.description.contains(text.trim()))
+    {
+        return Err(ProgressionVerbRefusal::Precondition {
+            verb: verb.to_string(),
+            message: "The worker declared the attempt incomplete; new instructions addressing its stop reason are required before retrying unchanged work.".into(),
+        }.into());
+    }
     let execution = if item.status == TaskStatus::InReview {
         if opts.stuck_kind == Some("S6_ci_failure") {
             restart_in_review_ci_remediation_revision(conn, pending, item, opts, pr_checker, verb)?
@@ -629,7 +647,8 @@ fn restart_item_inner(
             resolve_attention_kind_in_tx(conn, &item.id, CHURN_GUARD_PARKED_ATTENTION_KIND)?;
             via_engine_path(verb, request_pr_review_in_tx(conn, &item.id, pr_checker))?
         }
-    } else if item.status == TaskStatus::Blocked && crate::dispatch_admission::primary_pr_awaits_review(conn, &item.id)?
+    } else if (item.status == TaskStatus::Blocked || (checked_stop && item.status == TaskStatus::Todo))
+        && crate::dispatch_admission::primary_pr_awaits_review(conn, &item.id)?
     {
         if let Some((execution_id, addendum)) = opts.brief_addendum {
             append_progression_note(conn, item, execution_id, addendum, verb)?;

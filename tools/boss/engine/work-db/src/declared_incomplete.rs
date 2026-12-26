@@ -675,7 +675,8 @@ pub(crate) fn resume_after_edit(
         return Ok(());
     }
     if crate::stopped_work_continuation::enabled(tx)? && crate::stopped_work_continuation::needs_revision(tx, task)? {
-        crate::stopped_work_continuation::queue_revision(tx, pending, task, checker, actor)?;
+        let question = answered_decision(tx, &task.id)?;
+        crate::stopped_work_continuation::resume_owner_revision(tx, pending, task, checker, actor, &question)?;
         return Ok(());
     }
     let question = answered_decision(tx, &task.id)?;
@@ -807,7 +808,7 @@ fn answered_decision(conn: &Connection, task_id: &str) -> Result<OperatorQuestio
 
 /// Put the decision back in front of the owner after a cancelled brief edit
 /// or a brief edit saved while the design is parked.
-fn reopen_decision(
+pub(crate) fn reopen_decision(
     tx: &rusqlite::Transaction<'_>,
     pending: &mut PendingEvents,
     task: &Task,

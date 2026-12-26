@@ -210,7 +210,12 @@ pub(crate) fn declared_blocker_from(
     questions: &[OperatorQuestionRecord],
 ) -> Result<Option<DeclaredBlocker>> {
     let parked = item.dispatch_failed_reason.as_deref() == Some("deliberate_park");
-    if !parked && !matches!(failure_basis.as_deref(), Some("declared_blocked" | "nudge_breaker")) {
+    let latest_blocked = executions
+        .iter()
+        .rev()
+        .find(|e| e.work_item_id == item.id && e.kind != ExecutionKind::Progression.as_str())
+        .is_some_and(|e| e.run_done_outcome.as_deref() == Some("blocked"));
+    if !parked && !latest_blocked && !matches!(failure_basis.as_deref(), Some("declared_blocked" | "nudge_breaker")) {
         return Ok(None);
     }
     let nudge = attentions
