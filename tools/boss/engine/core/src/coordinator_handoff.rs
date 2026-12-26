@@ -53,7 +53,7 @@ use boss_protocol::{CoordinatorGuidanceView, CoordinatorHandoffView, Coordinator
 use crate::work::CoordinatorTmuxRecord;
 
 /// Upper bound on a handoff body. A handoff is a brief of untracked
-/// operator-stated facts, decisions, prohibitions, and pending questions —
+/// facts about the world, decisions, prohibitions, and pending questions —
 /// not a work-item list or a transcript replay. The prompt aims for about
 /// 4 KiB; this cap is the safety stop when a session is tempted to dump
 /// everything it knows.
@@ -1024,9 +1024,9 @@ pub(crate) fn compose_start_brief(inputs: StartBriefInputs<'_>) -> String {
          2. Treat every infrastructure, host, flag, tmux, or pause fact from the handoff as \"as of the time it was \
          written\". Before filing work, briefing an agent, or raising an alarm that depends on such a fact, \
          confirm it is still true (a fresh read, or ask the operator).\n\
-         3. Current work, PRs, and status are not in the handoff. Query them with `boss task list --all-products --json`, \
+         3. Current work, PRs, and status are not in the handoff. Query them with `boss task list --all-products --status backlog,doing,blocked,review --json`, \
          `boss execution list --since 24h`, `bossctl agents list`, `gh pr list --repo <owner/repo>`, and \
-         `boss chore list --json` and `boss project list --json` with `--product <slug>` for each product \
+         `boss project list --json` with `--product <slug>` for each product \
          (required when several are registered), as needed. Write a fresh handoff via `boss handoff write` only when an untracked fact, \
          decision, prohibition, or pending question changes, or before a requested restart or reset — not merely \
          because this session started. The \"Session handoff\" section of your instructions has the format.\n",
@@ -1287,7 +1287,11 @@ mod tests {
         let steps = &text[steps_at..];
         assert!(steps.contains("cached @ sha, read <time>"), "{text}");
         assert!(steps.contains("never as loaded"), "{text}");
-        assert!(steps.contains("boss task list --all-products --json"), "{text}");
+        assert!(
+            steps.contains("boss task list --all-products --status backlog,doing,blocked,review --json"),
+            "{text}"
+        );
+        assert!(!steps.contains("boss chore list"), "{text}");
         assert!(steps.contains("not merely because this session started"), "{text}");
     }
 

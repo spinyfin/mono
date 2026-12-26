@@ -137,7 +137,7 @@ Belongs: facts the operator stated about the world; decisions and prohibitions r
 
 Does not belong: work-item or PR lists and their status; what was filed or merged; history of finished work; measurements recorded elsewhere; anything already in memory or in a product's `BOSS_COORDINATOR.md`.
 
-A session that starts from a short handoff asks the engine for current work (`boss task list --all-products --json`, `boss execution list --since 24h`, `bossctl agents list`, `gh pr list --repo <owner/repo>`, plus `boss chore list --json` and `boss project list --json` with `--product <slug>` for each product, required when several are registered). The engine enforces a 16 KiB cap and rejects blank bodies (`validate_handoff_body`); the prompt aims for about 4 KiB.
+A session that starts from a short handoff asks the engine for current work (`boss task list --all-products --status backlog,doing,blocked,review --json`, `boss execution list --since 24h`, `bossctl agents list`, `gh pr list --repo <owner/repo>`, plus `boss project list --json` with `--product <slug>` for each product, required when several are registered). The engine enforces a 16 KiB cap and rejects blank bodies (`validate_handoff_body`); the prompt aims for about 4 KiB.
 
 ### Transcript fallback
 
@@ -167,7 +167,7 @@ Kill switch: `codex_coordinator_inline_handoff_write` (default on). Turning it o
 # Coordinator: rewrite the handoff (stdin, heredoc-friendly).
 boss handoff write --authorization '<credential from this session-start brief>' - <<'HANDOFF'
 ## World state (operator-stated; timestamp each)
-- 2026-09-02 19:22 PDT: greyarea CI host is shut down. Undo: operator says it is back.
+- 2026-09-02 19:22 PDT: greyarea CI host is shut down.
 ## Decisions / do not
 - Do not file chores about greyarea disk exhaustion; the host is down by choice.
 ## Pending (conversation only)
