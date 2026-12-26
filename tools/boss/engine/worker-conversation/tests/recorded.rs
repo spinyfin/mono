@@ -658,3 +658,292 @@ async fn a_journal_that_links_elsewhere_is_not_read() {
     let view = whole(source(dir.path())).await;
     assert!(view.items.is_empty() && view.unavailable.is_some(), "{view:?}");
 }
+
+fn wire_line(seq: u64, ts_ms: u64, dir: &str, frame: Value) -> String {
+    json!({
+        "seq": seq,
+        "ts_ms": ts_ms,
+        "dir": dir,
+        "line": frame.to_string(),
+    })
+    .to_string()
+}
+
+#[tokio::test]
+async fn streamed_chunks_join_verbatim_while_streaming_and_separate_around_tools() {
+    let dir = tempfile::tempdir().unwrap();
+    let journal_path = dir.path().join("acp-journal.jsonl");
+    let mut lines = vec![
+        wire_line(
+            1,
+            1_000,
+            "to_agent",
+            json!({"jsonrpc": "2.0", "id": 1, "method": "session/new", "params": {"cwd": "/ws"}}),
+        ),
+        wire_line(
+            2,
+            1_005,
+            "from_agent",
+            json!({"jsonrpc": "2.0", "id": 1, "result": {"sessionId": "ses_x"}}),
+        ),
+        wire_line(
+            3,
+            1_010,
+            "to_agent",
+            json!({"jsonrpc": "2.0", "id": 2, "method": "session/prompt", "params": {"sessionId": "ses_x", "prompt": [{"type": "text", "text": "Run validation."}]}}),
+        ),
+        // Exact recorded journal lines 630 and 631 while still streaming (turn 2 still open).
+        r#"{"seq":630,"ts_ms":1798266384081,"dir":"from_agent","line":"{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":\"ses_x\",\"update\":{\"sessionUpdate\":\"agent_message_chunk\",\"messageId\":\"msg_2b107658b001j0XjwO7QMxll8W\",\"content\":{\"type\":\"text\",\"text\":\"` field.\\n- Targeted Baz\"}}}}"}"#.to_owned(),
+        r#"{"seq":631,"ts_ms":1798266384092,"dir":"from_agent","line":"{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":\"ses_x\",\"update\":{\"sessionUpdate\":\"agent_message_chunk\",\"messageId\":\"msg_2b107658b001j0XjwO7QMxll8W\",\"content\":{\"type\":\"text\",\"text\":\"el tests passed; all required Buildkite\"}}}}"}"#.to_owned(),
+    ];
+    std::fs::write(&journal_path, lines.join("\n") + "\n").unwrap();
+
+    let mut live_source = source(dir.path());
+    live_source.live = true;
+    let engine = hub(live_source, Limits::default());
+    let mid_stream = engine.page(RUN, None, None).await;
+    let in_progress = mid_stream
+        .in_progress
+        .expect("streaming message must be visible in progress");
+    assert_eq!(
+        in_progress.text,
+        "` field.\n- Targeted Bazel tests passed; all required Buildkite"
+    );
+    assert!(
+        !mid_stream.items.iter().any(|item| matches!(
+            &item.kind,
+            Kind::Message(msg) if msg.role == CoordinatorChatMessageRole::Coordinator
+        )),
+        "in-progress message must not fragment into completed items before flush: {:?}",
+        mid_stream.items
+    );
+
+    // Append space-only chunk, continuation with leading/internal spaces, an intervening
+    // tool call, and a second message reusing the same messageId.
+    for (seq, chunk) in [
+        (632, " "),
+        (633, "checks are green.\n- No "),
+        (634, "findings\n  kept indentation"),
+    ] {
+        lines.push(wire_line(
+            seq,
+            1798266384100 + seq,
+            "from_agent",
+            json!({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {
+                    "sessionId": "ses_x",
+                    "update": {
+                        "sessionUpdate": "agent_message_chunk",
+                        "messageId": "msg_2b107658b001j0XjwO7QMxll8W",
+                        "content": {"type": "text", "text": chunk}
+                    }
+                }
+            }),
+        ));
+    }
+    lines.push(wire_line(
+        635,
+        1798266384800,
+        "from_agent",
+        json!({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "sessionId": "ses_x",
+                "update": {
+                    "sessionUpdate": "tool_call",
+                    "toolCallId": "call-between",
+                    "title": "bash",
+                    "kind": "execute",
+                    "status": "completed",
+                    "rawInput": {"command": "jj diff"},
+                    "rawOutput": {"output": ""}
+                }
+            }
+        }),
+    ));
+    for (seq, chunk) in [(636, "Final "), (637, "status.")] {
+        lines.push(wire_line(
+            seq,
+            1798266384900 + seq,
+            "from_agent",
+            json!({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {
+                    "sessionId": "ses_x",
+                    "update": {
+                        "sessionUpdate": "agent_message_chunk",
+                        "messageId": "msg_2b107658b001j0XjwO7QMxll8W",
+                        "content": {"type": "text", "text": chunk}
+                    }
+                }
+            }),
+        ));
+    }
+    lines.push(wire_line(
+        638,
+        1798266385600,
+        "from_agent",
+        json!({"jsonrpc": "2.0", "id": 2, "result": {"stopReason": "end_turn"}}),
+    ));
+    std::fs::write(&journal_path, lines.join("\n") + "\n").unwrap();
+
+    let finished = engine.page(RUN, None, None).await;
+    assert_eq!(finished.in_progress, None);
+    let summary: Vec<String> = finished
+        .items
+        .iter()
+        .filter_map(|item| match &item.kind {
+            Kind::Message(msg) if msg.role == CoordinatorChatMessageRole::Coordinator => {
+                Some(format!("msg:{}", msg.text))
+            }
+            Kind::ToolCall(call) => Some(format!("tool:{}", call.tool_call_id)),
+            Kind::Thought(thought) => Some(format!("thought:{}", thought.text)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        summary,
+        vec![
+            "msg:` field.\n- Targeted Bazel tests passed; all required Buildkite checks are green.\n- No findings\n  kept indentation".to_owned(),
+            "tool:call-between".to_owned(),
+            "msg:Final status.".to_owned(),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn blank_parts_show_nothing_and_thoughts_precede_messages_and_tools_in_order() {
+    let dir = tempfile::tempdir().unwrap();
+    let journal_path = dir.path().join("acp-journal.jsonl");
+    let lines = [
+        wire_line(
+            1,
+            1_000,
+            "to_agent",
+            json!({"jsonrpc": "2.0", "id": 1, "method": "session/new", "params": {"cwd": "/ws"}}),
+        ),
+        wire_line(
+            2,
+            1_005,
+            "from_agent",
+            json!({"jsonrpc": "2.0", "id": 1, "result": {"sessionId": "ses_y"}}),
+        ),
+        wire_line(
+            3,
+            1_010,
+            "to_agent",
+            json!({"jsonrpc": "2.0", "id": 2, "method": "session/prompt", "params": {"sessionId": "ses_y", "prompt": [{"type": "text", "text": "Start task."}]}}),
+        ),
+        // Whitespace-only thought and two-newline blank messages must show nothing while streaming or after flush.
+        wire_line(
+            4,
+            1_020,
+            "from_agent",
+            json!({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": "ses_y", "update": {"sessionUpdate": "agent_thought_chunk", "messageId": "t_blank", "content": {"type": "text", "text": "\n\n"}}}}),
+        ),
+        wire_line(
+            5,
+            1_025,
+            "from_agent",
+            json!({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": "ses_y", "update": {"sessionUpdate": "agent_message_chunk", "messageId": "m_blank", "content": {"type": "text", "text": "\n"}}}}),
+        ),
+        wire_line(
+            6,
+            1_026,
+            "from_agent",
+            json!({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": "ses_y", "update": {"sessionUpdate": "agent_message_chunk", "messageId": "m_blank", "content": {"type": "text", "text": "\n"}}}}),
+        ),
+    ];
+    std::fs::write(&journal_path, lines.join("\n") + "\n").unwrap();
+
+    let mut live_source = source(dir.path());
+    live_source.live = true;
+    let live_view = whole(live_source).await;
+    assert_eq!(
+        live_view.in_progress, None,
+        "blank chunks must not appear as in-progress prose"
+    );
+    assert!(
+        !live_view.items.iter().any(|item| {
+            matches!(&item.kind, Kind::Thought(_))
+                || matches!(&item.kind, Kind::Message(m) if m.role == CoordinatorChatMessageRole::Coordinator)
+        }),
+        "blank chunks must not create thought or coordinator message items: {:?}",
+        live_view.items
+    );
+
+    // Append encrypted-reasoning step (no thought chunk, text + tool call) followed by
+    // a readable-reasoning step (thought + text + tool call).
+    let mut full = lines.to_vec();
+    full.extend([
+        wire_line(
+            7,
+            1_030,
+            "from_agent",
+            json!({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": "ses_y", "update": {"sessionUpdate": "agent_message_chunk", "messageId": "m_step1", "content": {"type": "text", "text": "Inspecting driver config."}}}}),
+        ),
+        wire_line(
+            8,
+            1_035,
+            "from_agent",
+            json!({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": "ses_y", "update": {"sessionUpdate": "tool_call", "toolCallId": "call-step1", "title": "read", "kind": "read", "status": "completed", "rawInput": {"filePath": "/ws/config.rs"}}}}),
+        ),
+        wire_line(
+            9,
+            1_040,
+            "from_agent",
+            json!({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": "ses_y", "update": {"sessionUpdate": "agent_thought_chunk", "messageId": "t_step2", "content": {"type": "text", "text": "Config checked; "} }}}),
+        ),
+        wire_line(
+            10,
+            1_041,
+            "from_agent",
+            json!({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": "ses_y", "update": {"sessionUpdate": "agent_thought_chunk", "messageId": "t_step2", "content": {"type": "text", "text": "running tests."}}}}),
+        ),
+        wire_line(
+            11,
+            1_045,
+            "from_agent",
+            json!({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": "ses_y", "update": {"sessionUpdate": "agent_message_chunk", "messageId": "m_step2", "content": {"type": "text", "text": "Running targeted tests."}}}}),
+        ),
+        wire_line(
+            12,
+            1_050,
+            "from_agent",
+            json!({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": "ses_y", "update": {"sessionUpdate": "tool_call", "toolCallId": "call-step2", "title": "bash", "kind": "execute", "status": "completed", "rawInput": {"command": "bazel test //..."}}}}),
+        ),
+        wire_line(
+            13,
+            1_060,
+            "from_agent",
+            json!({"jsonrpc": "2.0", "id": 2, "result": {"stopReason": "end_turn"}}),
+        ),
+    ]);
+    std::fs::write(&journal_path, full.join("\n") + "\n").unwrap();
+
+    let view = whole(source(dir.path())).await;
+    let ordered: Vec<String> = view
+        .items
+        .iter()
+        .filter_map(|item| match &item.kind {
+            Kind::Thought(t) => Some(format!("thought:{}", t.text)),
+            Kind::Message(m) if m.role == CoordinatorChatMessageRole::Coordinator => Some(format!("msg:{}", m.text)),
+            Kind::ToolCall(c) => Some(format!("tool:{}", c.tool_call_id)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        ordered,
+        vec![
+            "msg:Inspecting driver config.".to_owned(),
+            "tool:call-step1".to_owned(),
+            "thought:Config checked; running tests.".to_owned(),
+            "msg:Running targeted tests.".to_owned(),
+            "tool:call-step2".to_owned(),
+        ]
+    );
+}

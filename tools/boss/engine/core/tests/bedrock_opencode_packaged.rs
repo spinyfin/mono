@@ -315,6 +315,154 @@ async fn packaged_opencode_enforces_provisioned_guards_and_scrubs_root_and_subag
     Ok(())
 }
 
+#[tokio::test]
+async fn packaged_opencode_streams_joined_messages_replays_encrypted_reasoning_and_projects_thoughts() -> Result<()> {
+    use boss_engine::transcript_markdown::TranscriptEventKind;
+    use boss_protocol::{CoordinatorChatItemKind, CoordinatorChatMessageRole};
+
+    let default_store = boss_engine_driver::transcript_store::transcript_store_root()?;
+    let fixture = provision_for(Scenario::Communication).await?;
+    let session = PackagedSession::start(&fixture.workspace, &fixture.state).await?;
+    let handle = session
+        .controller
+        .send_brief("Verify Bedrock worker communication.")
+        .await?;
+    let outcome = handle.wait_completed().await?;
+    assert_eq!(outcome.stop_reason, AcpStopReason::EndTurn);
+
+    let snapshot = fixture.mock.snapshot()?;
+    let requests = snapshot["requests"].as_array().context("mock requests")?;
+    assert_eq!(requests.len(), 2, "expected tool-use step then summary step");
+    assert!(
+        requests[0]
+            .pointer("/additionalModelRequestFields/reasoningConfig")
+            .is_none(),
+        "opencode must not send an unqualified Nova reasoningConfig on ConverseStream: {}",
+        requests[0]
+    );
+    let replayed_redacted = requests[1]["messages"]
+        .as_array()
+        .context("turn 2 messages")?
+        .iter()
+        .any(|msg| {
+            msg["role"] == "assistant"
+                && msg["content"].as_array().is_some_and(|blocks| {
+                    blocks.iter().any(|block| {
+                        block
+                            .pointer("/reasoningContent/redactedContent")
+                            .and_then(|v| v.as_str())
+                            == Some("ZW5jcnlwdGVkLXJlYXNvbmluZy1ibG9i")
+                    })
+                })
+        });
+    assert!(
+        replayed_redacted,
+        "opencode must send encrypted reasoningContent.redactedContent back unmodified on the next request: {}",
+        requests[1]
+    );
+
+    // 1. Worker conversation view (real engine RPC + ConversationReducer):
+    //    Step 1 has encrypted reasoning + multi-chunk text + tool call -> [Message, ToolCall] with no empty thought.
+    //    Step 2 has readable reasoning + multi-chunk summary -> [Thought, Message].
+    let engine = TestEngine::spawn_with(TestEngineOptions {
+        on_disk_db: true,
+        local_capabilities: Some(hosted_claude_and_bedrock_capabilities()),
+        ..Default::default()
+    })
+    .await?;
+    let db = WorkDb::open(engine.db_path.clone())?;
+    let mut app_client = BossClient::connect_socket(engine.socket_str()).await?;
+    set_flag(&mut app_client, boss_feature_flags::WORKER_CONVERSATION_FEED_FLAG, true).await?;
+    let product_id = create_product(&mut app_client).await?;
+    let chore = db.fixture_chore(
+        CreateChoreInput::builder()
+            .product_id(product_id)
+            .name("Bedrock communication")
+            .autostart(false)
+            .build(),
+    )?;
+    let execution = ready_chore(&db, &chore.id);
+    db.record_execution_launch_config(&execution.id, "bedrock", MODEL, None)?;
+    db.connect()?.execute(
+        "UPDATE work_executions SET driver_runtime_state=?1 WHERE id=?2",
+        [
+            serde_json::json!({"harness": HARNESS_OPENCODE}).to_string(),
+            execution.id.clone(),
+        ],
+    )?;
+    let engine_sessions =
+        boss_engine_driver::transcript_store::durable_sessions_dir(&default_store, "bedrock", &execution.id)?;
+    fs::create_dir_all(&engine_sessions)?;
+    fs::copy(&session.journal, engine_sessions.join("acp-journal.jsonl"))?;
+
+    match app_client.send_request(&FrontendRequest::RegisterAppSession).await? {
+        FrontendEvent::AppSessionRegistered => {}
+        other => anyhow::bail!("expected AppSessionRegistered, got {other:?}"),
+    }
+    let view = match app_client
+        .send_request(&FrontendRequest::WorkerConversation {
+            run_id: execution.id.clone(),
+            before_seq: None,
+            limit: None,
+        })
+        .await?
+    {
+        FrontendEvent::WorkerConversation { view, .. } => *view,
+        other => anyhow::bail!("expected WorkerConversation, got {other:?}"),
+    };
+    assert_eq!(view.unavailable, None, "{view:?}");
+    let view_items: Vec<String> = view
+        .items
+        .iter()
+        .filter_map(|item| match &item.kind {
+            CoordinatorChatItemKind::Thought(t) => Some(format!("thought:{}", t.text)),
+            CoordinatorChatItemKind::Message(m) if m.role == CoordinatorChatMessageRole::Coordinator => {
+                Some(format!("msg:{}", m.text))
+            }
+            CoordinatorChatItemKind::ToolCall(t) => {
+                Some(format!("tool:{}", t.tool_name.as_deref().unwrap_or(&t.title)))
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        view_items,
+        vec![
+            "msg:Inspecting workspace before running check.".to_owned(),
+            "tool:bash".to_owned(),
+            "thought:Workspace check succeeded; writing summary.".to_owned(),
+            "msg:` field.\n- Targeted Bazel tests passed; all required Buildkite checks are green.\n- No findings"
+                .to_owned(),
+        ]
+    );
+
+    // 2. Transcript normalizer + markdown renderer (`bossctl agents transcript` / ExecutionTranscript):
+    let journal_text = fs::read_to_string(&session.journal)?;
+    let driver = OpencodeBedrockDriver::default();
+    let transcript_events = boss_engine::driver_transcript::parse_transcript_with_driver(Some(&driver), &journal_text);
+    let transcript_summary: Vec<String> = transcript_events
+        .iter()
+        .filter_map(|event| match &event.kind {
+            TranscriptEventKind::AssistantText(text) => Some(format!("msg:{text}")),
+            TranscriptEventKind::Thinking(text) => Some(format!("thought:{text}")),
+            TranscriptEventKind::ToolUse { name, .. } => Some(format!("tool:{name}")),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        transcript_summary,
+        vec![
+            "msg:Inspecting workspace before running check.".to_owned(),
+            "tool:Bash".to_owned(),
+            "thought:Workspace check succeeded; writing summary.".to_owned(),
+            "msg:` field.\n- Targeted Bazel tests passed; all required Buildkite checks are green.\n- No findings"
+                .to_owned(),
+        ]
+    );
+    fixture.mock.assert_valid()?;
+    Ok(())
+}
+
 fn saw_guard_denial(snapshot: &serde_json::Value, marker: &str, prompt: &str) -> bool {
     snapshot["requests"].as_array().is_some_and(|requests| {
         requests.iter().any(|request| {

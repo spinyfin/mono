@@ -611,3 +611,76 @@ fn transcript_reader_handles_acp_and_codex_without_a_live_flag_store() {
         CodexDriver::default().normalize_transcript_entry(legacy)
     );
 }
+
+#[test]
+fn opencode_reasoning_kill_switch_controls_rendered_config() {
+    let tmp = tempfile::tempdir().unwrap();
+    let host_home = tmp.path().join("host");
+    std::fs::create_dir_all(&host_home).unwrap();
+    let _host = test_support::home_override(&host_home);
+    let _homes = test_support::opencode_homes_override(&tmp.path().join("homes"));
+    let _store = test_support::transcript_store_override(&tmp.path().join("transcripts"));
+    let workspace = tmp.path().join("workspace");
+    std::fs::create_dir_all(&workspace).unwrap();
+
+    let render = |run_id: &str| {
+        let home = home::home_for_run(run_id).unwrap();
+        std::fs::create_dir_all(&home).unwrap();
+        home::provision_in(&home, &workspace, run_id, "FAKE_TEST_TOKEN").unwrap();
+        let config: Value =
+            serde_json::from_slice(&std::fs::read(home.join("xdg/config/opencode/opencode.json")).unwrap()).unwrap();
+        config["provider"]["amazon-bedrock"]["models"][config::MODEL]["reasoning"].clone()
+    };
+
+    let _on = test_support::bedrock_opencode_skip_low_reasoning_effort_override(true);
+    assert_eq!(render("reasoning-kill-switch-on"), json!(false));
+    drop(_on);
+
+    let _off = test_support::bedrock_opencode_skip_low_reasoning_effort_override(false);
+    assert_eq!(render("reasoning-kill-switch-off"), json!(true));
+}
+
+#[test]
+fn opencode_config_and_instructions_enable_progress_updates_without_changing_other_drivers() {
+    let home = std::path::Path::new("/tmp/opencode-config-check");
+    let rendered = config::render_with_endpoint(home, None);
+    assert_eq!(
+        rendered["instructions"],
+        json!([home.join("AGENTS.md")]),
+        "opencode config must load the driver's per-run AGENTS.md instructions"
+    );
+    assert_eq!(
+        rendered["provider"]["amazon-bedrock"]["models"][config::MODEL]["reasoning"],
+        json!(false),
+        "Ergo returns encrypted redactedContent and exposes no ConverseStream effort knob"
+    );
+
+    let opencode_driver = OpencodeBedrockDriver::default();
+    for pinned in [true, false] {
+        let preamble = opencode_driver.agent_rules_preamble(pinned);
+        assert!(
+            preamble.contains("Write short progress updates in one or two sentences when starting, when changing direction, and at the end."),
+            "opencode preamble must instruct short progress updates: {preamble}"
+        );
+        assert!(
+            preamble.contains("do not write a message with every tool call"),
+            "opencode preamble must avoid per-tool-call chatter: {preamble}"
+        );
+
+        let other_drivers: [(&str, Box<dyn AgentDriver>); 6] = [
+            ("claude", Box::new(ClaudeDriver)),
+            ("codex", Box::new(CodexDriver::default())),
+            ("codex-bedrock", Box::new(CodexDriver::new(CodexProvider::Bedrock))),
+            ("grok", Box::new(GrokDriver::default())),
+            ("agy", Box::new(AgyDriver::default())),
+            ("kiro", Box::new(KiroDriver::default())),
+        ];
+        for (name, other) in other_drivers {
+            let other_preamble = other.agent_rules_preamble(pinned);
+            assert!(
+                !other_preamble.contains("Write short progress updates"),
+                "{name} driver preamble must remain unchanged: {other_preamble}"
+            );
+        }
+    }
+}

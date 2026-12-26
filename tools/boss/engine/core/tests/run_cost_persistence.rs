@@ -1332,3 +1332,118 @@ async fn recapture_if_present_is_noop_after_forget_and_does_not_share_tails() {
         Some(10)
     );
 }
+
+#[tokio::test]
+async fn bedrock_journal_records_whether_any_readable_text_arrived_per_run() {
+    let (dir, db) = open_db();
+    let product = create_product(&db);
+    let task = create_test_chore(&db, &product, "Bedrock readable text");
+    let execution = create_ready_chore_execution(&db, &task.id);
+    db.record_execution_launch_config(&execution.id, "bedrock", "global.amazon.ergo-1.0", None)
+        .unwrap();
+    db.create_run(
+        boss_protocol::CreateRunInput::builder()
+            .execution_id(&execution.id)
+            .agent_id("worker")
+            .status("running")
+            .build(),
+    )
+    .unwrap();
+    assert_eq!(
+        db.run_readable_text_arrived(&execution.id).unwrap(),
+        None,
+        "a fresh run starts with readable_text_arrived = NULL"
+    );
+
+    let journal = dir.path().join("acp-journal.jsonl");
+    let sidecar = dir.path().join("usage.jsonl");
+    std::fs::write(&sidecar, bedrock_step("ses_1", "step_1").to_string() + "\n").unwrap();
+
+    // 1. Sidecar alone (missing journal) leaves readable_text_arrived unknown (NULL).
+    let capture = RunCostCapture::new();
+    capture
+        .capture_and_persist(&db, &execution.id, &journal, Some(dir.path()))
+        .await
+        .unwrap();
+    assert_eq!(
+        db.run_readable_text_arrived(&execution.id).unwrap(),
+        None,
+        "usage sidecar without a journal must not claim readable text was absent"
+    );
+
+    // 2. Recorded journal with only two-newline blank messages and tool calls records Some(false).
+    let wire = |seq: u64, dir: &str, line: serde_json::Value| {
+        serde_json::json!({
+            "seq": seq,
+            "ts_ms": 1_798_266_384_000_u64 + seq,
+            "dir": dir,
+            "line": line.to_string(),
+        })
+        .to_string()
+    };
+    let mut blank_journal = vec![
+        wire(
+            1,
+            "to_agent",
+            serde_json::json!({"jsonrpc": "2.0", "id": 1, "method": "session/new", "params": {"cwd": "/ws"}}),
+        ),
+        wire(
+            2,
+            "from_agent",
+            serde_json::json!({"jsonrpc": "2.0", "id": 1, "result": {"sessionId": "ses_1"}}),
+        ),
+        wire(
+            3,
+            "to_agent",
+            serde_json::json!({"jsonrpc": "2.0", "id": 2, "method": "session/prompt", "params": {"sessionId": "ses_1", "prompt": [{"type": "text", "text": "Fix it."}]}}),
+        ),
+        wire(
+            4,
+            "from_agent",
+            serde_json::json!({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": "ses_1", "update": {"sessionUpdate": "agent_message_chunk", "messageId": "m1", "content": {"type": "text", "text": "\n\n"}}}}),
+        ),
+        wire(
+            5,
+            "from_agent",
+            serde_json::json!({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": "ses_1", "update": {"sessionUpdate": "tool_call", "toolCallId": "c1", "title": "bash", "status": "completed", "rawInput": {"command": "jj status"}}}}),
+        ),
+        wire(
+            6,
+            "from_agent",
+            serde_json::json!({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": "ses_1", "update": {"sessionUpdate": "agent_message_chunk", "messageId": "m2", "content": {"type": "text", "text": "\n\n"}}}}),
+        ),
+        wire(
+            7,
+            "from_agent",
+            serde_json::json!({"jsonrpc": "2.0", "id": 2, "result": {"stopReason": "end_turn"}}),
+        ),
+    ];
+    std::fs::write(&journal, blank_journal.join("\n") + "\n").unwrap();
+    capture.forget(&execution.id);
+    capture
+        .capture_and_persist(&db, &execution.id, &journal, Some(dir.path()))
+        .await
+        .unwrap();
+    assert_eq!(
+        db.run_readable_text_arrived(&execution.id).unwrap(),
+        Some(false),
+        "journal with only two-newline blank messages and tool calls must record false"
+    );
+
+    // 3. Appending a readable message chunk updates readable_text_arrived to Some(true).
+    blank_journal.push(wire(
+        8,
+        "from_agent",
+        serde_json::json!({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": "ses_1", "update": {"sessionUpdate": "agent_message_chunk", "messageId": "m3", "content": {"type": "text", "text": "All checks green."}}}}),
+    ));
+    std::fs::write(&journal, blank_journal.join("\n") + "\n").unwrap();
+    capture
+        .capture_and_persist(&db, &execution.id, &journal, Some(dir.path()))
+        .await
+        .unwrap();
+    assert_eq!(
+        db.run_readable_text_arrived(&execution.id).unwrap(),
+        Some(true),
+        "readable assistant message text must update readable_text_arrived to true"
+    );
+}

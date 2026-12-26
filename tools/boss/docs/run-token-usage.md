@@ -94,6 +94,14 @@ The classes, `no_tool_call` and `unattributed` always add up to the recorded tok
 
 `boss cost rows` prints a `Tokens by tool class:` line under the totals and every group, so `--group-by pipeline_stage` gives the figures per stage; `--json` carries them per run (`RunUsageRow::tool_class`) and per group, task and execution (`ToolCallStats::tool_class`). `boss cost window` prints a `BY TOOL CLASS` table (`WindowCostReport::by_tool_class`).
 
+### Readable assistant text arrival
+
+From the same parent-transcript pass, `engine/run-cost-capture/src/run_cost/readable_text.rs` records per run whether any non-whitespace assistant message text arrived (`work_runs.readable_text_arrived`, nullable `INTEGER` added by `20261226_1232_run_readable_text_arrived`):
+
+- **`1` (`Some(true)`)**: at least one root/parent assistant message carried non-whitespace text.
+- **`0` (`Some(false)`)**: the root/parent transcript or ACP journal recorded assistant turn activity (blank `"\n\n"` message chunks, thoughts, tool calls, or turn completions) with zero non-whitespace assistant message text — surfacing silent tool-only runs.
+- **`NULL` (`None`)**: pre-migration rows, transcripts with no observed assistant output yet, or runs whose primary journal was lost and recovered from a usage-only sidecar (`usage.jsonl` / `usage.json`). Subagent sidechain prose is excluded so delegated child output never masks a silent root worker.
+
 ## Coordinator sessions
 
 The coordinator is not an execution, so its usage is captured from its own transcript (and its subagents') on a low-rate cycle, into hourly `(session, UTC hour, model)` slices that the usage projection emits as taskless records of kind `coordinator_session` (stage `coordinator_session`, spend class overhead). They count in the window total and group like any other run. The same pass records the coordinator's context shape and which coordinator experiments applied, so the coordinator experiments can be read from the rows. None of these figures adds a token: the Coordinator row's total is still the sum of its sessions.

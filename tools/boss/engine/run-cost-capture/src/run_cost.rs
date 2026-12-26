@@ -23,6 +23,18 @@ use tool_classes::ToolCallAccumulator;
 
 pub use boss_engine_storage_values::RunCostSnapshot;
 
+/// Outcome of one [`RunCostCaptureCore::capture_and_persist_outcome_with`] poll.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct CapturePersistOutcome {
+    /// Whether any run row, attempt row, credit row, or turn-timing row was updated.
+    pub persisted: bool,
+    /// Whether the transcript yielded a usage observation (tokens, rounds,
+    /// active duration, provider credits, or a usage-unavailable marker), as
+    /// distinct from auxiliary-only columns (`tool_calls_json`,
+    /// `readable_text_arrived`).
+    pub has_usage: bool,
+}
+
 /// Outcome of persisting a captured run-cost snapshot.
 ///
 /// Transient failures (I/O, SQLite busy) must be retried so a later drain can
@@ -90,6 +102,7 @@ pub use active_time::TurnSettlement;
 mod active_time_tests;
 mod compact_build;
 mod native;
+mod readable_text;
 mod round_attribution;
 mod tool_classes;
 
@@ -233,6 +246,9 @@ struct CostAccumulator {
     /// yield / wall-clock gaps, and the tokens of the rounds those calls caused,
     /// for Claude, Codex and Antigravity transcripts.
     tool_calls: ToolCallAccumulator,
+    /// Whether any non-whitespace assistant message text arrived in this
+    /// transcript alone. Like `context`, never merged from subagent sidechains.
+    readable_text: readable_text::ReadableTextTracker,
     provider_usage: std::collections::BTreeMap<String, Value>,
     model: Option<String>,
     observed_models: BTreeSet<String>,
@@ -255,6 +271,7 @@ impl CostAccumulator {
         self.active_time.ingest(value);
         self.ingest_context_shape(value);
         self.tool_calls.ingest(transcript_path, value);
+        self.readable_text.ingest(transcript_path, value);
         // Raw provider objects are only consumed by pr_review_guide_attempts.
         // Ordinary executions still fold token totals below; skip the clone
         // and per-run cache of unused JSON.
@@ -410,9 +427,10 @@ impl CostAccumulator {
         let tool_calls_json = (!self.native.has_kiro_credits() && calls_captured)
             .then(|| self.tool_calls.snapshot_json())
             .flatten();
+        let readable_text_arrived = self.readable_text.verdict();
         let mut snapshot = match self.usage_snapshot() {
             Some(snapshot) => snapshot,
-            None if tool_calls_json.is_some() => RunCostSnapshot {
+            None if tool_calls_json.is_some() || readable_text_arrived.is_some() => RunCostSnapshot {
                 model_mixed: self.observed_models.len() > 1,
                 model: self.model.clone(),
                 ..Default::default()
@@ -425,6 +443,7 @@ impl CostAccumulator {
         snapshot.peak_context_tokens = figures.peak_context_tokens;
         snapshot.compactions = figures.compactions;
         snapshot.tool_calls_json = tool_calls_json;
+        snapshot.readable_text_arrived = readable_text_arrived;
         Some(snapshot)
     }
 
@@ -909,10 +928,11 @@ impl RunCostTail {
             && let Some(parent_state) = self.tails.get(parent_path)
         {
             combined.merge_from_scoped("", &parent_state.accumulator);
-            // Usage sums every transcript; the context shape is the parent
-            // session's alone, so a subagent's small or large prompt cannot
-            // become the run's first call or peak.
+            // Usage sums every transcript; the context shape and readable-text
+            // arrival belong to the parent session alone, so a subagent's
+            // prompt or sidechain prose never stands in for the worker's own.
             combined.context = parent_state.accumulator.context.clone();
+            combined.readable_text = parent_state.accumulator.readable_text.clone();
         }
         combined
     }
@@ -927,6 +947,13 @@ impl RunCostTail {
             }
         }
         snapshot
+    }
+
+    fn has_usage_observation(&self) -> bool {
+        let combined = self.combined_accumulator();
+        self.subagents_unreadable_reason.is_some()
+            || combined.usage_snapshot().is_some()
+            || !combined.provider_credit_records().is_empty()
     }
 
     fn provider_credit_records(&self) -> Vec<boss_engine_storage_values::provider_credits::ProviderCreditRecord> {
@@ -1187,8 +1214,29 @@ impl RunCostCaptureCore {
         subagent_source: SubagentSource,
         insert_missing: bool,
     ) -> Result<bool, CaptureError> {
+        self.capture_and_persist_outcome_with(
+            persistence,
+            execution_id,
+            transcript_path,
+            containment_root,
+            subagent_source,
+            insert_missing,
+        )
+        .await
+        .map(|outcome| outcome.persisted)
+    }
+
+    pub async fn capture_and_persist_outcome_with(
+        &self,
+        persistence: &dyn RunCostPersistence,
+        execution_id: &str,
+        transcript_path: &Path,
+        containment_root: Option<&Path>,
+        subagent_source: SubagentSource,
+        insert_missing: bool,
+    ) -> Result<CapturePersistOutcome, CaptureError> {
         if is_opencode_journal(transcript_path) && !persistence.bedrock_usage_capture_enabled()? {
-            return Ok(false);
+            return Ok(CapturePersistOutcome::default());
         }
         let custody_limit = persistence.transcript_read_limit(transcript_path)?;
         // Determine hub-copy provenance centrally from custody so hook-triggered
@@ -1211,7 +1259,7 @@ impl RunCostCaptureCore {
             } else {
                 match guard.get(execution_id) {
                     Some(state) => state.clone(),
-                    None => return Ok(false),
+                    None => return Ok(CapturePersistOutcome::default()),
                 }
             }
         };
@@ -1246,6 +1294,7 @@ impl RunCostCaptureCore {
         let (turn_timing_records, subagents_incomplete) = state.turn_timing_payload();
         let turn_timing_full_replacement = full_replacement || state.pending_turn_timing_replacement;
         let sync_turn_timings = !turn_timing_records.is_empty() || subagents_incomplete || turn_timing_full_replacement;
+        let has_usage = state.has_usage_observation();
         let mut wrote = false;
         if let Some(mut snapshot) = match state.snapshot() {
             Some(snapshot) => Some(snapshot),
@@ -1280,7 +1329,10 @@ impl RunCostCaptureCore {
             )?;
             state.pending_turn_timing_replacement = false;
         }
-        Ok(wrote)
+        Ok(CapturePersistOutcome {
+            persisted: wrote,
+            has_usage,
+        })
     }
 
     pub fn forget(&self, execution_id: &str) {
@@ -1916,6 +1968,86 @@ mod tests {
         }
         let transient = CaptureError::from(TailError::Io(io::Error::from(io::ErrorKind::TimedOut)));
         assert!(transient.is_transient());
+    }
+
+    #[tokio::test]
+    async fn acp_tool_call_without_turn_completed_persists_readable_text_without_claiming_usage() {
+        struct RecordingPersistence {
+            last_snapshot: StdMutex<Option<RunCostSnapshot>>,
+        }
+        impl RunCostPersistence for RecordingPersistence {
+            fn bedrock_usage_capture_enabled(&self) -> Result<bool, CaptureError> {
+                Ok(true)
+            }
+            fn transcript_read_limit(&self, _transcript_path: &Path) -> Result<Option<u64>, CaptureError> {
+                Ok(None)
+            }
+            fn should_capture_provider_usage(&self, _execution_id: &str) -> bool {
+                false
+            }
+            fn persist_run_cost_snapshot(
+                &self,
+                _execution_id: &str,
+                snapshot: RunCostSnapshot,
+            ) -> Result<bool, CaptureError> {
+                *self.last_snapshot.lock().unwrap() = Some(snapshot);
+                Ok(true)
+            }
+            fn sync_provider_credits(
+                &self,
+                _execution_id: &str,
+                _records: &[boss_engine_storage_values::provider_credits::ProviderCreditRecord],
+                _full_replacement: bool,
+            ) -> Result<bool, CaptureError> {
+                Ok(false)
+            }
+            fn sync_run_turn_timings(
+                &self,
+                _execution_id: &str,
+                _records: &[boss_engine_storage_values::turn_timing::RunTurnTimingRecord],
+                _subagents_incomplete: bool,
+                _full_replacement: bool,
+            ) -> Result<bool, CaptureError> {
+                Ok(false)
+            }
+        }
+
+        let dir = TempDir::new().unwrap();
+        let updates_path = dir.path().join("updates.jsonl");
+        std::fs::write(
+            &updates_path,
+            concat!(
+                r#"{"method":"session/update","params":{"sessionId":"sess-grok","update":{"sessionUpdate":"tool_call","toolCallId":"call-1","title":"run_terminal_command"}}}"#,
+                "\n",
+            ),
+        )
+        .unwrap();
+
+        let core = RunCostCaptureCore::new();
+        let persistence = RecordingPersistence {
+            last_snapshot: StdMutex::new(None),
+        };
+        let outcome = core
+            .capture_and_persist_outcome_with(
+                &persistence,
+                "exec-grok",
+                &updates_path,
+                Some(dir.path()),
+                SubagentSource::Local,
+                true,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            outcome,
+            CapturePersistOutcome {
+                persisted: true,
+                has_usage: false,
+            }
+        );
+        let stored = persistence.last_snapshot.lock().unwrap().clone().unwrap();
+        assert_eq!(stored.readable_text_arrived, Some(false));
+        assert_eq!(stored.input_tokens, None);
     }
 }
 

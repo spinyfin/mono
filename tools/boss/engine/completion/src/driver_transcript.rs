@@ -979,4 +979,130 @@ mod tests {
             vec!["retained after teardown".to_owned()],
         );
     }
+
+    #[test]
+    fn opencode_streamed_chunks_join_verbatim_in_transcript_while_streaming_and_around_tools() {
+        let driver = DriverRegistry::default()
+            .require_for_transcript("bedrock")
+            .expect("bedrock transcript driver");
+
+        // Exact recorded journal lines from a split summary, tested mid-stream (no turn end yet).
+        let two_lines = concat!(
+            r#"{"seq":630,"ts_ms":1798266384081,"dir":"from_agent","line":"{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":\"ses_x\",\"update\":{\"sessionUpdate\":\"agent_message_chunk\",\"messageId\":\"msg_2b107658b001j0XjwO7QMxll8W\",\"content\":{\"type\":\"text\",\"text\":\"` field.\\n- Targeted Baz\"}}}}"} "#,
+            "\n",
+            r#"{"seq":631,"ts_ms":1798266384092,"dir":"from_agent","line":"{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":\"ses_x\",\"update\":{\"sessionUpdate\":\"agent_message_chunk\",\"messageId\":\"msg_2b107658b001j0XjwO7QMxll8W\",\"content\":{\"type\":\"text\",\"text\":\"el tests passed; all required Buildkite\"}}}}"} "#,
+            "\n",
+        );
+        let mid_stream = parse_transcript_with_driver(Some(driver.as_ref()), two_lines);
+        assert_eq!(
+            assistant_texts(&mid_stream),
+            vec!["` field.\n- Targeted Bazel tests passed; all required Buildkite".to_owned()],
+            "streaming chunks sharing messageId must collapse into one assistant turn while still streaming"
+        );
+
+        // Longer multi-chunk message with space-only chunks, blank separator chunks,
+        // an intervening tool call sharing the same messageId, and a second message.
+        let make_line = |seq: u64, ts_ms: u64, update: serde_json::Value| {
+            serde_json::json!({
+                "seq": seq,
+                "ts_ms": ts_ms,
+                "dir": "from_agent",
+                "line": serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "method": "session/update",
+                    "params": {"sessionId": "ses_x", "update": update}
+                }).to_string()
+            })
+            .to_string()
+        };
+        let chunks = [
+            "` field.\n- Targeted Baz",
+            "el tests passed; all required Buildkite",
+            " ",
+            "checks are green.\n- No ",
+            "findings\n  indented detail",
+        ];
+        let mut lines = Vec::new();
+        // Blank "\n\n" message before real work must show nothing.
+        lines.push(make_line(
+            620,
+            1798266383000,
+            serde_json::json!({
+                "sessionUpdate": "agent_message_chunk",
+                "messageId": "msg_blank",
+                "content": {"type": "text", "text": "\n\n"}
+            }),
+        ));
+        for (idx, chunk) in chunks.iter().enumerate() {
+            lines.push(make_line(
+                630 + idx as u64,
+                1798266384081 + idx as u64 * 10,
+                serde_json::json!({
+                    "sessionUpdate": "agent_message_chunk",
+                    "messageId": "msg_2b107658b001j0XjwO7QMxll8W",
+                    "content": {"type": "text", "text": chunk}
+                }),
+            ));
+        }
+        lines.push(make_line(
+            640,
+            1798266384200,
+            serde_json::json!({
+                "sessionUpdate": "tool_call",
+                "toolCallId": "call_1",
+                "title": "bash",
+                "status": "in_progress",
+                "rawInput": {"command": "jj status"}
+            }),
+        ));
+        lines.push(make_line(
+            641,
+            1798266384250,
+            serde_json::json!({
+                "sessionUpdate": "tool_call_update",
+                "toolCallId": "call_1",
+                "status": "completed",
+                "rawOutput": {"output": "The working copy has no changes.", "metadata": {"exit": 0}}
+            }),
+        ));
+        lines.push(make_line(
+            642,
+            1798266384300,
+            serde_json::json!({
+                "sessionUpdate": "agent_message_chunk",
+                "messageId": "msg_2b107658b001j0XjwO7QMxll8W",
+                "content": {"type": "text", "text": "Workspace is ", }
+            }),
+        ));
+        lines.push(make_line(
+            643,
+            1798266384310,
+            serde_json::json!({
+                "sessionUpdate": "agent_message_chunk",
+                "messageId": "msg_2b107658b001j0XjwO7QMxll8W",
+                "content": {"type": "text", "text": "clean."}
+            }),
+        ));
+
+        let joined_jsonl = lines.join("\n");
+        let events = parse_transcript_with_driver(Some(driver.as_ref()), &joined_jsonl);
+        assert_eq!(
+            events.len(),
+            4,
+            "expected message, tool_use, tool_result, message: {events:?}"
+        );
+        assert_eq!(
+            assistant_texts(&events),
+            vec![
+                "` field.\n- Targeted Bazel tests passed; all required Buildkite checks are green.\n- No findings\n  indented detail".to_owned(),
+                "Workspace is clean.".to_owned(),
+            ]
+        );
+        let rendered_text = crate::transcript_markdown::render_text(&events, &Default::default());
+        assert_eq!(rendered_text.matches("=== Assistant").count(), 2, "{rendered_text}");
+        assert!(
+            rendered_text.contains("Targeted Bazel tests passed; all required Buildkite checks are green."),
+            "{rendered_text}"
+        );
+    }
 }

@@ -1186,7 +1186,7 @@ impl ConversationReducer {
                 self.flush_message(record.seq, delta);
                 if let ContentBlock::Text(text) = &chunk.content {
                     let message_id = chunk.message_id.as_ref().map(ToString::to_string);
-                    self.push_thought_chunk(record, &text.text, message_id);
+                    self.push_thought_chunk(record, &text.text, message_id, delta);
                 }
             }
             SessionUpdate::UserMessageChunk(_) => {
@@ -1336,18 +1336,35 @@ impl ConversationReducer {
         }
     }
 
-    fn push_thought_chunk(&mut self, record: &WireRecord, text: &str, message_id: Option<String>) {
+    fn push_thought_chunk(
+        &mut self,
+        record: &WireRecord,
+        text: &str,
+        message_id: Option<String>,
+        delta: &mut ReduceDelta,
+    ) {
+        let message_id_changed = match (&self.items.streaming.thought, &message_id) {
+            (Some(active), Some(incoming)) => active.meta.message_id.as_deref().is_some_and(|prev| prev != incoming),
+            _ => false,
+        };
+        if message_id_changed {
+            self.flush_thought(record.seq, delta);
+        }
+
         let active = self.items.streaming.thought.get_or_insert_with(|| ActiveStream {
             meta: StreamMeta {
                 item_id: format!("thought-{}", record.seq),
                 started_seq: record.seq,
                 updated_seq: record.seq,
                 ts_ms: record.ts_ms,
-                message_id,
+                message_id: message_id.clone(),
             },
             buffer: StreamingRedactor::new(self.redactor.clone()),
         });
         active.meta.updated_seq = record.seq;
+        if active.meta.message_id.is_none() {
+            active.meta.message_id = message_id;
+        }
         let room = self
             .items
             .bounds
@@ -1393,7 +1410,7 @@ impl ConversationReducer {
             return;
         };
         let (_offset, _flushed, text) = active.buffer.finish();
-        if text.is_empty() {
+        if is_blank(&text) {
             return;
         }
         let item_id = active.meta.item_id;
