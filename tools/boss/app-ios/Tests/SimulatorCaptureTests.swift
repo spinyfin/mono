@@ -35,6 +35,28 @@ final class SimulatorCaptureTests: XCTestCase {
         XCTAssertNil(SimulatorCapture.parse(["Boss"]))
     }
 
+    func testWorkDetailScenesSelectReadyTabAndPresentTheMatchingCard() {
+        let ready = SimulatorCapture(scene: .workDetailReadyGuide)
+        XCTAssertEqual(ready.flags.selectedTab, .ready)
+        XCTAssertEqual(ready.flags.presentWorkItemRootID, FixtureBoardTransport.readyGuideRootID)
+
+        let outdated = SimulatorCapture.parse([
+            "Boss", "--capture-scene", "work-detail-outdated-guide", "--capture-appearance", "dark",
+        ])
+        XCTAssertEqual(outdated?.scene, .workDetailOutdatedGuide)
+        XCTAssertEqual(outdated?.flags.colorScheme, .dark)
+        XCTAssertEqual(outdated?.flags.presentWorkItemRootID, FixtureBoardTransport.outdatedRootID)
+
+        let large = SimulatorCapture.parse([
+            "Boss", "--capture-scene", "work-detail-ready-guide", "--capture-dynamic-type", "accessibility3",
+        ])
+        XCTAssertEqual(large?.flags.dynamicTypeSize, .accessibility3)
+        XCTAssertEqual(large?.flags.presentWorkItemRootID, FixtureBoardTransport.readyGuideRootID)
+
+        let none = SimulatorCapture(scene: .workDetailNoGuide)
+        XCTAssertEqual(none.flags.presentWorkItemRootID, FixtureBoardTransport.noGuideRootID)
+    }
+
     func testAttachmentSceneLeavesOneSendableAndOneRefusedImage() async throws {
         let capture = SimulatorCapture(scene: .chatAttachments)
         let model = capture.makeModel()

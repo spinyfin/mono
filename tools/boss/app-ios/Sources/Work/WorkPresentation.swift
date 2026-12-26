@@ -168,6 +168,109 @@ enum WorkPresentation {
         return "\(summary): "
     }
 
+    /// Which body the work-item sheet should lead with.
+    enum DetailLead: Equatable, Sendable {
+        case reviewGuide
+        case brief
+    }
+
+    /// Ready items with a readable guide lead with that guide, including while
+    /// a newer version is being written. In-progress items, engines without
+    /// the capability, and items with no readable version keep the brief.
+    static func detailLead(
+        section: Boss_Client_V1_NavigatorSection,
+        hasCapability: Bool,
+        summary: Boss_Client_V1_ReviewGuideSummary?
+    ) -> DetailLead {
+        guard hasCapability, hasReadableGuide(summary) else {
+            return .brief
+        }
+        return section == .ready ? .reviewGuide : .brief
+    }
+
+    static func isGuideWriting(_ summary: Boss_Client_V1_ReviewGuideSummary?) -> Bool {
+        guard let summary else { return false }
+        switch summary.state {
+        case .queued, .generating: return true
+        default: return false
+        }
+    }
+
+    static func hasReadableGuide(_ summary: Boss_Client_V1_ReviewGuideSummary?) -> Bool {
+        guard let summary else { return false }
+        return summary.hasReadableVersionID && !summary.readableVersionID.isEmpty
+    }
+
+    /// When the sheet should fetch the guide body.
+    enum GuideFetchMoment: Equatable, Sendable {
+        case onAppear
+        case onExpand
+        case never
+    }
+
+    static func guideFetchMoment(
+        section: Boss_Client_V1_NavigatorSection,
+        hasCapability: Bool,
+        summary: Boss_Client_V1_ReviewGuideSummary?
+    ) -> GuideFetchMoment {
+        guard hasCapability, hasReadableGuide(summary) else { return .never }
+        return detailLead(section: section, hasCapability: hasCapability, summary: summary) == .reviewGuide
+            ? .onAppear
+            : .onExpand
+    }
+
+    /// Fetch the body only when a readable version exists and the engine
+    /// advertised the capability. Generating with no readable version is not fetched.
+    static func shouldFetchReviewGuide(
+        hasCapability: Bool,
+        summary: Boss_Client_V1_ReviewGuideSummary?
+    ) -> Bool {
+        hasCapability && hasReadableGuide(summary)
+    }
+
+    /// Keep `on_open` pending until a load succeeds so Retry after a failure
+    /// still counts as the opening, and a later refresh does not.
+    static func consumePendingGuideOpen(pending: inout Bool, succeeded: Bool) -> Bool {
+        let onOpen = pending
+        if succeeded {
+            pending = false
+        }
+        return onOpen
+    }
+
+    /// Transport retry is unsafe for a counted open: a lost reply would record twice.
+    static func reviewGuideRetryPolicy(onOpen: Bool) -> BackoffPolicy {
+        onOpen ? .never : .interactive
+    }
+
+    static func reviewGuideSummary(from item: Boss_Client_V1_WorkItem?) -> Boss_Client_V1_ReviewGuideSummary? {
+        guard let item, item.hasReviewGuide else { return nil }
+        return item.reviewGuide
+    }
+
+    /// Friendly error message for `GetReviewGuide` failures.
+    static func describeReviewGuide(_ error: any Error) -> String {
+        guard let rpc = error as? RPCError else {
+            return "Could not load the review guide."
+        }
+        switch rpc.code {
+        case .unimplemented:
+            return "This engine does not serve review guides."
+        case .notFound:
+            return "This review guide is no longer available."
+        case .resourceExhausted:
+            return rpc.message.contains("unary limit")
+                ? "This review guide is too large to load."
+                : "Could not reach the engine."
+        case .unavailable, .deadlineExceeded:
+            return "Could not reach the engine."
+        case .unauthenticated, .permissionDenied:
+            return "This iPhone is no longer authorized to view this review guide."
+        default:
+            return rpc.message.isEmpty ? "Could not load the review guide." : rpc.message
+        }
+    }
+
     /// Friendly error message for `GetWorkItem` failures.
     static func describe(_ error: any Error) -> String {
         guard let rpc = error as? RPCError else {

@@ -8,6 +8,9 @@ struct SimulatorCaptureFlags: Equatable, Sendable {
     var presentUnpairConfirmation = false
     var selectedTab: ShellTab = .chat
     var colorScheme: ColorScheme?
+    var dynamicTypeSize: DynamicTypeSize?
+    /// When set, the work-item detail sheet opens on this root id.
+    var presentWorkItemRootID: String?
 }
 
 private struct SimulatorCaptureFlagsKey: EnvironmentKey {
@@ -18,5 +21,16 @@ extension EnvironmentValues {
     var simulatorCaptureFlags: SimulatorCaptureFlags {
         get { self[SimulatorCaptureFlagsKey.self] }
         set { self[SimulatorCaptureFlagsKey.self] = newValue }
+    }
+}
+
+extension View {
+    @ViewBuilder
+    func captureDynamicType(_ size: DynamicTypeSize?) -> some View {
+        if let size {
+            self.dynamicTypeSize(size)
+        } else {
+            self
+        }
     }
 }

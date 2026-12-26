@@ -295,26 +295,21 @@ pub(super) async fn handle_get_review_guide_summary(ctx: Dispatch, req: Frontend
     else {
         unreachable!()
     };
-    let result = work_db
-        .get_pr_review_guide_summary_for_root_scoped(&root_task_id, series_id.as_deref())
-        .and_then(|summary| {
-            summary
-                .map(|summary| {
-                    let findings = work_db
-                        .review_guide_findings(&summary.root_task_id, &summary.canonical_pr_url)
-                        .unwrap_or_else(|error| {
-                            tracing::warn!(root_task_id = %summary.root_task_id, %error, "review guide findings unavailable");
-                            None
-                        });
-                    let mut wire = boss_work_db::to_wire_review_guide_summary(summary);
-                    wire.findings = findings;
-                    Ok(wire)
-                })
-                .transpose()
-        });
-    match result {
-        Ok(summary) => send_response(&sink, &request_id, FrontendEvent::ReviewGuideSummary { summary }),
-        Err(err) => send_work_error(&sink, &request_id, &err),
+    match work_db.lookup_review_guide(&root_task_id, series_id.as_deref()) {
+        Ok(snapshot) => {
+            let summary = snapshot.summary.map(|summary| {
+                let mut wire = boss_work_db::to_wire_review_guide_summary(summary);
+                wire.findings = snapshot.findings;
+                wire
+            });
+            send_response(&sink, &request_id, FrontendEvent::ReviewGuideSummary { summary });
+        }
+        Err(boss_work_db::ReviewGuideLookupError::NotFound) => {
+            send_response(&sink, &request_id, FrontendEvent::ReviewGuideSummary { summary: None });
+        }
+        Err(boss_work_db::ReviewGuideLookupError::Storage(err)) => {
+            send_work_error(&sink, &request_id, &err);
+        }
     }
 }
 
@@ -335,38 +330,29 @@ pub(super) async fn handle_get_review_guide_content(ctx: Dispatch, req: Frontend
                 && let Some(version) = &version
                 && let Ok(Some(root_task_id)) = work_db.root_task_id_for_review_guide_series(&version.series_id)
             {
-                record_review_guide_open(
+                let current = work_db.review_guide_is_current(&root_task_id).unwrap_or(false);
+                let head_sha = work_db
+                    .get_pr_review_guide_comparison_by_id(&version.comparison_id)
+                    .ok()
+                    .flatten()
+                    .map(|c| c.packet.head_sha);
+                let pr_url = work_db
+                    .get_pr_review_guide_summary_for_root(&root_task_id)
+                    .ok()
+                    .flatten()
+                    .map(|s| s.canonical_pr_url);
+                record_review_guide_opened(
                     &server_state,
-                    work_db.review_guide_is_current(&root_task_id).unwrap_or(false),
+                    &ReviewGuideOpenObservation {
+                        found_current_guide: current,
+                        root_task_id,
+                        version_id: version.id.clone(),
+                        series_id: version.series_id.clone(),
+                        comparison_id: version.comparison_id.clone(),
+                        pr_url,
+                        head_sha,
+                    },
                 );
-                if server_state
-                    .feature_flags
-                    .is_enabled(boss_feature_flags::WORK_ITEM_HISTORY_RPC_FLAG)
-                {
-                    let head_sha = work_db
-                        .get_pr_review_guide_comparison_by_id(&version.comparison_id)
-                        .ok()
-                        .flatten()
-                        .map(|c| c.packet.head_sha);
-                    let pr_url = work_db
-                        .get_pr_review_guide_summary_for_root(&root_task_id)
-                        .ok()
-                        .flatten()
-                        .map(|s| s.canonical_pr_url);
-                    if let Err(err) = work_db.record_review_guide_viewed(
-                        &boss_work_db::ReviewGuideViewedObservation::builder()
-                            .root_task_id(&root_task_id)
-                            .version_id(&version.id)
-                            .series_id(&version.series_id)
-                            .comparison_id(&version.comparison_id)
-                            .maybe_pr_url(pr_url.as_deref())
-                            .maybe_head_sha(head_sha.as_deref())
-                            .actor("human")
-                            .build(),
-                    ) {
-                        tracing::warn!(?err, root_task_id, version_id = %version.id, "failed to record review_guide_viewed audit row");
-                    }
-                }
             }
             send_response(
                 &sink,
@@ -382,14 +368,57 @@ pub(super) async fn handle_get_review_guide_content(ctx: Dispatch, req: Frontend
 }
 
 /// Counter of every person-opened review guide.
-pub(super) const REVIEW_GUIDE_OPENS_METRIC: &str = "review_guide.opens";
+pub(crate) const REVIEW_GUIDE_OPENS_METRIC: &str = "review_guide.opens";
 /// Counter of opens that found no current guide for the PR's comparison.
-pub(super) const REVIEW_GUIDE_OPENS_WITHOUT_GUIDE_METRIC: &str = "review_guide.opens_without_current_guide";
+pub(crate) const REVIEW_GUIDE_OPENS_WITHOUT_GUIDE_METRIC: &str = "review_guide.opens_without_current_guide";
+
+/// Identities the open metric and viewed-audit row need.
+#[derive(bon::Builder)]
+#[builder(on(String, into))]
+pub(crate) struct ReviewGuideOpenObservation {
+    pub found_current_guide: bool,
+    pub root_task_id: String,
+    pub version_id: String,
+    pub series_id: String,
+    pub comparison_id: String,
+    pub pr_url: Option<String>,
+    pub head_sha: Option<String>,
+}
 
 /// Count one person-opened review guide, and one that found no current guide
 /// when `found_current_guide` is false.
-fn record_review_guide_open(server_state: &ServerState, found_current_guide: bool) {
+pub(crate) fn record_review_guide_open(server_state: &ServerState, found_current_guide: bool) {
     count_review_guide_open(&server_state.metrics, found_current_guide);
+}
+
+/// Metric plus viewed audit (gated on `work_item_history_rpc`) for one open.
+/// Used by the Mac content handler and the phone `GetReviewGuide` path.
+pub(crate) fn record_review_guide_opened(server_state: &ServerState, observation: &ReviewGuideOpenObservation) {
+    record_review_guide_open(server_state, observation.found_current_guide);
+    if !server_state
+        .feature_flags
+        .is_enabled(boss_feature_flags::WORK_ITEM_HISTORY_RPC_FLAG)
+    {
+        return;
+    }
+    if let Err(err) = server_state.work_db.record_review_guide_viewed(
+        &boss_work_db::ReviewGuideViewedObservation::builder()
+            .root_task_id(&observation.root_task_id)
+            .version_id(&observation.version_id)
+            .series_id(&observation.series_id)
+            .comparison_id(&observation.comparison_id)
+            .maybe_pr_url(observation.pr_url.as_deref())
+            .maybe_head_sha(observation.head_sha.as_deref())
+            .actor("human")
+            .build(),
+    ) {
+        tracing::warn!(
+            ?err,
+            root_task_id = %observation.root_task_id,
+            version_id = %observation.version_id,
+            "failed to record review_guide_viewed audit row"
+        );
+    }
 }
 
 fn count_review_guide_open(metrics: &boss_metrics::Registry, found_current_guide: bool) {

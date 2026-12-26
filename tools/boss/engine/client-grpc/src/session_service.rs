@@ -3,6 +3,8 @@
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use boss_client_auth::{InviteSecret, RedeemInviteInput, RedeemInviteResult};
+use boss_feature_flags::CLIENT_REVIEW_GUIDE_FLAG;
+use boss_protocol_client::negotiate::REVIEW_GUIDE_CAPABILITY;
 use boss_protocol_client::{Validate, negotiate, v1::*};
 use boss_work_db::RevokePairedClientOutcome;
 use futures::stream::BoxStream;
@@ -38,6 +40,14 @@ impl Drop for WatcherGuard {
     fn drop(&mut self) {
         self.0.send_modify(|count| *count = count.saturating_sub(1));
     }
+}
+
+pub(crate) fn advertised_server_capabilities(flags: &boss_feature_flags::FeatureFlagsStore) -> Vec<String> {
+    let mut capabilities = Vec::new();
+    if flags.is_enabled(CLIENT_REVIEW_GUIDE_FLAG) {
+        capabilities.push(REVIEW_GUIDE_CAPABILITY.to_owned());
+    }
+    capabilities
 }
 
 pub fn now_epoch_s() -> i64 {
@@ -119,7 +129,8 @@ impl session_service_server::SessionService for Sessions {
 
     async fn handshake(&self, mut request: Request<HandshakeRequest>) -> Result<Response<HandshakeResponse>, Status> {
         let caller = self.auth.authorize(&mut request, false, true).map_err(|error| *error)?;
-        let result = negotiate::handshake(request.get_ref(), &self.status.borrow().engine_version, &[])
+        let capabilities = advertised_server_capabilities(&self.auth.flags);
+        let result = negotiate::handshake(request.get_ref(), &self.status.borrow().engine_version, &capabilities)
             .map_err(|error| Status::invalid_argument(error.to_string()))?;
         let version = match &result.outcome {
             Some(handshake_response::Outcome::Accepted(_)) => Some(request.get_ref().client_version.clone()),

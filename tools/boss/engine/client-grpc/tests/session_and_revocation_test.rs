@@ -2,7 +2,8 @@ use boss_client_auth::{ClientApiConfig, ClientAuthStore};
 use boss_client_grpc::auth_interceptor::LocalPeerClass;
 use boss_client_grpc::session_service::now_epoch_s;
 use boss_client_grpc::{ClientServer, EngineHealth, EngineStatus, RunningServer};
-use boss_feature_flags::{CLIENT_NETWORK_API_FLAG, FeatureFlagsStore};
+use boss_feature_flags::{CLIENT_NETWORK_API_FLAG, CLIENT_REVIEW_GUIDE_FLAG, FeatureFlagsStore};
+use boss_protocol_client::negotiate::REVIEW_GUIDE_CAPABILITY;
 use boss_protocol_client::v1::{session_service_client::SessionServiceClient, *};
 use hyper_util::rt::TokioIo;
 use std::sync::Arc;
@@ -148,13 +149,35 @@ async fn tls_pairing_authentication_status_updates_and_revocation() {
         .await
         .unwrap()
         .into_inner();
-    assert!(matches!(
-        reply.outcome,
-        Some(handshake_response::Outcome::Accepted(HandshakeAccepted {
-            wire_epoch: 1,
-            ..
-        }))
-    ));
+    let Some(handshake_response::Outcome::Accepted(accepted)) = reply.outcome else {
+        panic!("paired handshake must be accepted");
+    };
+    assert_eq!(accepted.wire_epoch, 1);
+    assert!(
+        accepted
+            .server_capabilities
+            .contains(&REVIEW_GUIDE_CAPABILITY.to_owned()),
+        "default-on review-guide capability must be advertised, got {:?}",
+        accepted.server_capabilities
+    );
+    fixture.flags.set(CLIENT_REVIEW_GUIDE_FLAG, false).unwrap();
+    let disabled = fixture
+        .remote
+        .handshake(request(handshake(), Some(&paired.bearer_token)))
+        .await
+        .unwrap()
+        .into_inner();
+    let Some(handshake_response::Outcome::Accepted(disabled_accepted)) = disabled.outcome else {
+        panic!("paired handshake must stay accepted with the kill switch off");
+    };
+    assert!(
+        !disabled_accepted
+            .server_capabilities
+            .contains(&REVIEW_GUIDE_CAPABILITY.to_owned()),
+        "kill switch must omit review-guide/1, got {:?}",
+        disabled_accepted.server_capabilities
+    );
+
     let mut incompatible = handshake();
     incompatible.min_wire_epoch = 2;
     incompatible.max_wire_epoch = 2;
