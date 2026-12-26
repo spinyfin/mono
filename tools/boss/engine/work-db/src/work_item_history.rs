@@ -648,6 +648,9 @@ impl WorkDb {
                  WHERE work_item_id = ?1 AND property = 'pr_head_published' AND new_value = ?2)",
             params![work_item_id, sha],
         )?;
+        // Pin the family's first published head at publication, for every arm,
+        // so a later fix pushed while the worker is still live never replaces it.
+        crate::family_outcomes::ledger_pin_first_head(&conn, "pr_family_outcomes", work_item_id, sha)?;
         Ok(())
     }
 
