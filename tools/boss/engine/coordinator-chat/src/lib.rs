@@ -23,8 +23,8 @@ pub mod conversation;
 pub mod history_import;
 mod images;
 pub use images::{
-    ImageSource, StoreUploadError, is_safe_image_id, opaque_image_id, read_stored, store_sources,
-    store_upload_for_device, upload_image_id, uploaded_image_belongs_to_device,
+    ImageSource, MAX_ATTACHMENTS, MAX_BYTES, MAX_TOTAL_BYTES, StoreUploadError, is_safe_image_id, opaque_image_id,
+    read_stored, store_sources, store_upload_for_device, upload_image_id, uploaded_image_belongs_to_device,
 };
 pub mod intent;
 pub mod queue;
@@ -41,6 +41,8 @@ mod intent_tests;
 mod queue_tests;
 #[cfg(test)]
 mod redact_tests;
+#[cfg(test)]
+mod reducer_operator_seq_tests;
 #[cfg(test)]
 mod reducer_tests;
 #[cfg(test)]
@@ -80,9 +82,10 @@ pub use retention::{
     RetentionPolicy,
 };
 pub use service::{
-    CancelOutcome, ChatActivitySnapshot, ChatBackend, ChatError, ChatPush, ChatService, CodexLaunchModeGate,
-    ConnectionStatus, DELTA_PUBLISH_INTERVAL, EnginePromptDelivery, EnginePromptTurnEnd, EnginePromptWaitReason,
-    EngineWithdrawal, HostEndpoint, ReturnedDraft, ServiceConfig, ServiceTuning, StalePromptFilter, WriteHook,
+    CancelOutcome, ChatActivitySnapshot, ChatBackend, ChatError, ChatPush, ChatService, ChatWatcher,
+    CodexLaunchModeGate, ConnectionStatus, DELTA_PUBLISH_INTERVAL, EnginePromptDelivery, EnginePromptTurnEnd,
+    EnginePromptWaitReason, EngineWithdrawal, HostEndpoint, ReturnedDraft, ServiceConfig, ServiceTuning,
+    StalePromptFilter, WriteHook,
 };
 pub use snapshot::{
     DEFAULT_SNAPSHOT_INTERVAL_RECORDS, RecoveryResult, ReducerSnapshot, SNAPSHOT_SCHEMA_VERSION, SnapshotCursor,

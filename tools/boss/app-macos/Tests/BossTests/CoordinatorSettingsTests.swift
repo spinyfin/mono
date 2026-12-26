@@ -263,7 +263,7 @@ final class CoordinatorSettingsTests: XCTestCase {
         )
         XCTAssertEqual(
             CoordinatorSettingsPresentation.desiredSummary(envOverrideSnapshot.interactive),
-            "sonnet · effort: default (env override)"
+            "Claude · sonnet · effort: default (env override)"
         )
     }
 
@@ -347,7 +347,7 @@ final class CoordinatorSettingsTests: XCTestCase {
             exp.fulfill()
         }
         client.consumeLineForTesting("""
-        {"request_id":"req-driver","payload":{"type":"settings_list","settings":[],"string_settings":[{"key":"coordinator.driver","description":"Driver","default_value":"claude","value":"codex","allowed_values":["claude","codex"],"allows_custom":false},{"key":"coordinator.codex_model","description":"Codex model","default_value":"gpt-6.3-astra","value":"gpt-6.3-astra","allowed_values":["gpt-6.3-astra","gpt-6.2-sol"],"allows_custom":true},{"key":"coordinator.codex_effort","description":"Codex effort","default_value":"medium","value":"high","allowed_values":["default","low","medium","high","xhigh","max"],"allows_custom":false}],"coordinators":{"interactive":{"driver":"codex","configured_driver":"codex","model":"gpt-6.3-astra","effort":"high","configured_model":"gpt-6.3-astra","running":true,"running_driver":"claude","running_model":"opus","running_effort":"default","restart_pending":true,"busy":false,"enabled":true,"codex_flag_enabled":true,"native_chat_enabled":true},"background":{"model":"opus","effort":"medium","configured_model":"opus","running":false,"restart_pending":false,"busy":false,"enabled":false}}}}
+        {"request_id":"req-driver","payload":{"type":"settings_list","settings":[],"string_settings":[{"key":"coordinator.driver","description":"Driver","default_value":"claude","value":"codex","allowed_values":["claude","codex"],"allows_custom":false},{"key":"coordinator.codex_model","description":"Codex model","default_value":"gpt-6.3-astra","value":"gpt-6.3-astra","allowed_values":["gpt-6.3-astra","gpt-6.2-sol"],"allows_custom":true},{"key":"coordinator.codex_effort","description":"Codex effort","default_value":"medium","value":"high","allowed_values":["default","low","medium","high","xhigh","max"],"allows_custom":false}],"coordinators":{"interactive":{"driver":"codex","configured_driver":"codex","model":"gpt-6.3-astra","effort":"high","configured_model":"gpt-6.3-astra","running":true,"running_driver":"claude","running_model":"opus","running_effort":"default","restart_pending":true,"busy":false,"enabled":true,"native_chat_enabled":true},"background":{"model":"opus","effort":"medium","configured_model":"opus","running":false,"restart_pending":false,"busy":false,"enabled":false}}}}
         """)
         await fulfillment(of: [exp], timeout: 2.0)
 
@@ -365,7 +365,6 @@ final class CoordinatorSettingsTests: XCTestCase {
         XCTAssertEqual(interactive.driver, "codex")
         XCTAssertEqual(interactive.configuredDriver, "codex")
         XCTAssertEqual(interactive.runningDriver, "claude")
-        XCTAssertTrue(interactive.codexFlagEnabled)
         XCTAssertTrue(interactive.nativeChatEnabled)
         XCTAssertTrue(interactive.restartPending)
         XCTAssertEqual(
@@ -393,10 +392,9 @@ final class CoordinatorSettingsTests: XCTestCase {
             restartPending: false,
             busy: false,
             enabled: true,
-            codexFlagEnabled: false,
-            nativeChatEnabled: true
+            nativeChatEnabled: false
         )
-        XCTAssertTrue(gated.codexGatedByKillSwitch)
+        XCTAssertTrue(gated.codexGatedByNativeChat)
         XCTAssertNotNil(CoordinatorSettingsPresentation.codexGatingNotice(gated))
 
         // ChatViewModel stages confirmation for Claude -> Codex and supports forced quota-escape switch.
@@ -429,7 +427,7 @@ final class CoordinatorSettingsTests: XCTestCase {
                 configuredModel: "gpt-6.3-astra", envOverrideVar: nil, envOverrideValue: nil,
                 running: false, runningDriver: nil, runningModel: nil, runningEffort: nil,
                 restartPending: false, busy: false, enabled: true,
-                codexFlagEnabled: true, nativeChatEnabled: true
+                nativeChatEnabled: true
             ),
             background: coordinators!.background
         ))
@@ -457,7 +455,6 @@ final class CoordinatorSettingsTests: XCTestCase {
             restartPending: true,
             busy: false,
             enabled: true,
-            codexFlagEnabled: true,
             nativeChatEnabled: true
         )
         vm.applyCoordinatorsConfigSnapshot(CoordinatorsConfigSnapshot(

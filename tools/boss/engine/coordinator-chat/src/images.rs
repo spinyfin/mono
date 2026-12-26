@@ -21,13 +21,13 @@ use crate::{queue::PromptImageRef, redact::CredentialRedactor, retention::Genera
 // 3,750,000 raw bytes encode to exactly 5,000,000 bytes. These reject, never resize.
 // The measured Boss Retina window is 2120 x 1360 and 116,151 bytes; it is not
 // a representative full-screen capture. Dense screenshots may need compression.
-pub(crate) const MAX_BYTES: u64 = 3_750_000;
+pub const MAX_BYTES: u64 = 3_750_000;
 pub(crate) const MAX_DIMENSION: u32 = 8000;
 // Bound memory before reading any source. 15 MB raw / 20 MB base64 leaves
 // ample room below the 64 MiB host frame cap. The 24 MB prompt budget
 // remains below that cap even if the journal JSON doubles every byte.
-pub(crate) const MAX_ATTACHMENTS: usize = 8;
-pub(crate) const MAX_TOTAL_BYTES: u64 = 15_000_000;
+pub const MAX_ATTACHMENTS: usize = 8;
+pub const MAX_TOTAL_BYTES: u64 = 15_000_000;
 const MAX_WIRE_BYTES: u64 = 24_000_000;
 
 /// An image the operator attached to a send: a local path (app) or raw bytes (gRPC).

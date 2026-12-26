@@ -95,7 +95,6 @@ extension ChatViewModel {
                 restartPending: restartPending,
                 busy: prior.busy,
                 enabled: prior.enabled,
-                codexFlagEnabled: prior.codexFlagEnabled,
                 nativeChatEnabled: prior.nativeChatEnabled
             )
             coordinatorsConfig = CoordinatorsConfigSnapshot(

@@ -9,8 +9,11 @@
 //! - [`boss_engine_driver::claude::noninteractive`] settings and environment
 //!   scrubbing (`ANTHROPIC_API_KEY`, `CLAUDECODE`, `CLAUDE_CODE_ENTRYPOINT`
 //!   unset so Claude authenticates via the local Claude Code subscription login);
-//! - [`boss_engine_worker_bin`] for a pinned `boss` launcher with `bossctl`
-//!   absent;
+//! - [`boss_engine_worker_bin`] for resolving the `boss` binary path and
+//!   environment variable names; the runner writes a pinned `boss` launcher
+//!   into a prepended `bin/` directory, and the `PreToolUse` guard permits only
+//!   that pinned launcher (inherited `PATH` entries such as `bossctl` remain on
+//!   `PATH` and are blocked by the guard);
 //! - [`boss_command_runner`] process-group timeout and drop cancellation;
 //! - [`boss_run_cost_capture`] Claude record decoding (`decode_claude_record`,
 //!   `merge_claude_chunk`) to capture each response's id, exact resolved model,
@@ -28,15 +31,21 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
+use boss_claude_client::ReportedUsage;
 use boss_protocol::{
     ProposalDecider, ProposalErrorCode, ProposalKind, ProposalState, ProposalSubmissionError, WorkerProposal,
 };
 use boss_run_cost_capture::{ClaudeRecord, MessageUsage, decode_claude_record, merge_claude_chunk};
+use boss_shell_quote::shell_quote;
 use serde_json::{Value, json};
 use uuid::Uuid;
 
 /// Default Claude model family alias requested for short propose-agent runs.
 pub const DEFAULT_MODEL_ALIAS: &str = "sonnet";
+
+/// Extra time beyond the subprocess deadline for process-group kill/reap before
+/// the async safety timeout cancels the runner future.
+pub const SUBPROCESS_TEARDOWN_MARGIN: Duration = Duration::from_secs(5);
 
 const GUARD_PY: &str = include_str!("guard.py");
 
@@ -209,6 +218,25 @@ pub struct ObservedModelCall {
     pub usage: Option<MessageUsage>,
 }
 
+impl ObservedModelCall {
+    /// This call in the shape the usage ledger records. The cache TTL split is
+    /// reported only when the provider gave both halves.
+    pub fn to_reported_usage(&self) -> ReportedUsage {
+        let usage = self.usage.as_ref();
+        let split = usage.filter(|u| u.cache_creation_ttl_split_known);
+        ReportedUsage {
+            response_id: Some(self.call_id.clone()),
+            model: self.resolved_model.clone(),
+            input_tokens: usage.map(|u| u.input_tokens),
+            output_tokens: usage.map(|u| u.output_tokens),
+            cache_read_tokens: usage.map(|u| u.cache_read_tokens),
+            cache_creation_tokens: usage.and_then(|u| u.cache_creation_tokens),
+            cache_creation_5m_tokens: split.map(|u| u.cache_creation_5m_tokens),
+            cache_creation_1h_tokens: split.map(|u| u.cache_creation_1h_tokens),
+        }
+    }
+}
+
 /// Outcome of executing one short propose-agent subprocess.
 #[derive(Debug, Clone)]
 pub struct ProposeAgentReport {
@@ -243,8 +271,100 @@ pub struct ProposeAgentRequest {
     pub partial_stdout: Option<Arc<Mutex<Vec<u8>>>>,
 }
 
-fn shell_single_quote(s: &str) -> String {
-    format!("'{}'", s.replace('\'', "'\\''"))
+/// Tracks spawned subprocess PIDs for a short propose-agent run so the engine
+/// can observe and clean them up across the run lifecycle.
+pub trait RunPidRegistry: Clone + Send + Sync + 'static {
+    fn register_pid(&self, pid: libc::pid_t, run_id: &str);
+    fn forget_run_pids(&self, run_id: &str);
+}
+
+struct WorkerPidCleanup<R: RunPidRegistry> {
+    registry: R,
+    run_id: String,
+}
+
+impl<R: RunPidRegistry> Drop for WorkerPidCleanup<R> {
+    fn drop(&mut self) {
+        self.registry.forget_run_pids(&self.run_id);
+    }
+}
+
+/// Outcome of executing a registered short propose-agent run through its full
+/// lifecycle (PID tracking, outer safety timeout, partial-stdout usage
+/// recovery, and accepted-proposal-wins-over-timeout semantics).
+pub struct ProposeRunResult<T> {
+    pub accepted: Result<T>,
+    pub calls: Vec<ObservedModelCall>,
+}
+
+/// Execute a registered short propose-agent run end-to-end.
+///
+/// Always returns observed model calls (recovering them from incremental stdout
+/// on timeout or cancellation) so the caller can record usage before handling
+/// `accepted`. An accepted proposal wins over a subsequent timeout or non-zero
+/// exit.
+pub async fn execute_propose_run<T, R>(
+    pid_registry: &R,
+    ticket: ProposeRunTicket<T>,
+    mut req: ProposeAgentRequest,
+) -> ProposeRunResult<T>
+where
+    T: Send + 'static,
+    R: RunPidRegistry,
+{
+    let run_id = ticket.run_id().to_owned();
+    req.run_id = run_id.clone();
+    let deadline = req.deadline;
+    let partial_stdout = req
+        .partial_stdout
+        .get_or_insert_with(|| Arc::new(Mutex::new(Vec::new())))
+        .clone();
+    let _pid_cleanup = WorkerPidCleanup {
+        registry: pid_registry.clone(),
+        run_id: run_id.clone(),
+    };
+    let registry_for_spawn = pid_registry.clone();
+    let run_id_for_spawn = run_id.clone();
+
+    let run_future = run_propose_agent(req, move |pid| {
+        registry_for_spawn.register_pid(pid, &run_id_for_spawn);
+    });
+    let outcome = tokio::time::timeout(deadline.saturating_add(SUBPROCESS_TEARDOWN_MARGIN), run_future).await;
+
+    let calls = match &outcome {
+        Ok(Ok(report)) => report.calls.clone(),
+        _ => {
+            let captured = partial_stdout.lock().unwrap_or_else(|e| e.into_inner());
+            parse_stream_json_calls(&String::from_utf8_lossy(&captured))
+        }
+    };
+
+    if let Some(value) = ticket.take_accepted() {
+        return ProposeRunResult {
+            accepted: Ok(value),
+            calls,
+        };
+    }
+
+    let err = match outcome {
+        Ok(Ok(report)) if report.timed_out => {
+            anyhow::anyhow!("propose-agent run timed out after {}s", deadline.as_secs())
+        }
+        Ok(Ok(report)) => anyhow::anyhow!(
+            "propose-agent finished without an accepted proposal (exit_success={}, stderr={})",
+            report.exit_success,
+            report.stderr.trim()
+        ),
+        Ok(Err(err)) => err,
+        Err(_) => anyhow::anyhow!(
+            "propose-agent exceeded deadline plus teardown margin ({}s)",
+            deadline.saturating_add(SUBPROCESS_TEARDOWN_MARGIN).as_secs()
+        ),
+    };
+    ProposeRunResult {
+        accepted: Err(err),
+        calls,
+    }
 }
 
 fn write_readonly(path: &Path, contents: &[u8]) -> Result<()> {
@@ -279,14 +399,18 @@ fn provision_run_dir(
            tries=$((tries + 1))\n\
          done\n\
          exec {} \"$@\"\n",
-        shell_single_quote(&ready_path.display().to_string()),
-        shell_single_quote(&boss_binary.display().to_string()),
+        shell_quote(&ready_path.display().to_string()),
+        shell_quote(&boss_binary.display().to_string()),
     );
     fs::write(&boss_launcher, launcher_script)?;
     fs::set_permissions(&boss_launcher, fs::Permissions::from_mode(0o755))?;
 
     write_readonly(&dir.join("input.json"), &serde_json::to_vec_pretty(input_json)?)?;
 
+    write_readonly(
+        &dir.join(boss_engine_shell_guard::GUARD_COMMON_PY_FILENAME),
+        boss_engine_shell_guard::GUARD_COMMON_PY.as_bytes(),
+    )?;
     let guard_py = dir.join("guard.py");
     write_readonly(&guard_py, GUARD_PY.as_bytes())?;
     write_readonly(
@@ -297,7 +421,7 @@ fn provision_run_dir(
         }))?,
     )?;
 
-    let hook_cmd = format!("python3 {}", shell_single_quote(&guard_py.display().to_string()));
+    let hook_cmd = format!("python3 {}", shell_quote(&guard_py.display().to_string()));
     let mut settings = json!({
         "crossSessionInbound": "refuse",
         "hooks": {
@@ -445,12 +569,6 @@ pub fn resolve_boss_binary() -> Result<PathBuf> {
     ) {
         return Ok(fs::canonicalize(&path).unwrap_or(path));
     }
-    if let Some(test_bin) = std::env::var_os("BOSS_PROTOCOL_TEST_BINARY").filter(|v| !v.is_empty()) {
-        let path = PathBuf::from(test_bin);
-        if path.is_file() {
-            return Ok(fs::canonicalize(&path).unwrap_or(path));
-        }
-    }
     anyhow::bail!("could not resolve engine-owned `boss` binary for short propose-agent run")
 }
 
@@ -575,6 +693,9 @@ where
         Err(err) => Err(anyhow::Error::new(err).context("spawning short propose-agent subprocess")),
     }
 }
+
+#[cfg(test)]
+mod lifecycle_tests;
 
 #[cfg(test)]
 mod tests {
@@ -713,7 +834,7 @@ mod tests {
         assert_eq!(
             check(json!({
                 "tool_name": "Bash",
-                "tool_input": {"command": format!("{} propose finding-decision --question-id oq_1 --file scratch/decisions.json", shell_single_quote(&boss_launcher.display().to_string()))}
+                "tool_input": {"command": format!("{} propose finding-decision --question-id oq_1 --file scratch/decisions.json", shell_quote(&boss_launcher.display().to_string()))}
             })),
             "allow"
         );
@@ -844,7 +965,7 @@ mod tests {
                  printf '%s\\n' '{{\"type\":\"assistant\",\"message\":{{\"id\":\"msg_timeout\",\"model\":\"claude-sonnet-5-5\",\"usage\":{{\"input_tokens\":75,\"output_tokens\":12,\"cache_creation_input_tokens\":0,\"cache_read_input_tokens\":0}}}}}}'\n\
                  sleep 60 & echo $! > {}\n\
                  wait\n",
-                shell_single_quote(&pid_file.display().to_string())
+                shell_quote(&pid_file.display().to_string())
             ),
         )
         .unwrap();

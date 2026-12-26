@@ -154,9 +154,10 @@ struct CoordinatorChatScrollFollowing: ViewModifier {
         follow.scheduleCatchUpIfNeeded {
             renderProbe?.scrollCommands += 1
             if let messageTarget = pendingMessageTarget {
-                // Realize a completed reply before following the marker outside
-                // its lazy run. Reaching that marker alone can leave the viewport
-                // empty while the run still uses estimated row heights.
+                // Realize an initial or completed reply before following the
+                // marker outside its lazy run. Measured anchors stabilize the
+                // run's height, but a marker-only initial scroll can still leave
+                // lazy markdown unselectable during scrollback.
                 pendingMessageTarget = nil
                 follow.trace("scroll caller=ScrollFollowing trigger=\(trigger) version=\(latestContentVersion) anchor=message:\(messageTarget)")
                 position.scrollTo(id: messageTarget, anchor: .bottom)

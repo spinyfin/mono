@@ -1,3 +1,4 @@
+use super::progress::progress_line;
 use super::*;
 use crate::test_support::open_db;
 
@@ -41,7 +42,7 @@ fn routing_reports_probe_progress_and_configured_thresholds() {
     assert_eq!(read().next_limit, Some(4));
     db.set_bedrock_adaptive_concurrency(false).unwrap();
     assert!(!read().adaptive_enabled);
-    assert!(read().progress_line().is_none());
+    assert!(read().progress_line.is_none());
 }
 
 #[test]
@@ -59,7 +60,7 @@ fn routing_explains_noisy_windows_then_observes_their_reset() {
         )
         .unwrap();
         let read = || bedrock_limit_status(&db.connect().unwrap()).unwrap().unwrap();
-        assert!(read().progress_line().unwrap().contains("will restart"));
+        assert!(read().progress_line.unwrap().contains("will restart"));
         db.observe_bedrock_throttle(
             &BedrockActivitySample::builder()
                 .active_occupancy(1)
@@ -90,7 +91,71 @@ fn routing_hides_progress_at_the_maximum() {
     .unwrap();
     let status = bedrock_limit_status(&db.connect().unwrap()).unwrap().unwrap();
     assert_eq!(status.limit, status.max_limit);
-    assert!(status.progress_line().is_none());
+    assert!(status.progress_line.is_none());
+}
+
+fn fresh() -> BedrockConcurrencyLimit {
+    BedrockConcurrencyLimit::builder()
+        .limit(1)
+        .max_limit(3)
+        .occupancy(1)
+        .adaptive_enabled(true)
+        .probe_active_secs(0)
+        .probe_admitted_requests(0)
+        .probe_throttled_attempts(0)
+        .step_up_min_active_secs(1800)
+        .step_up_min_admitted_requests(100)
+        .step_up_max_throttled_bps(500)
+        .next_limit(2)
+        .build()
+}
+
+fn line(cap: &BedrockConcurrencyLimit) -> String {
+    progress_line(cap, true).unwrap()
+}
+
+#[test]
+fn progress_omits_met_requirements_and_rounds_time_up() {
+    let mut cap = fresh();
+    assert!(line(&cap).contains("30 more active minutes and 100 more requests"));
+    assert!(line(&cap).contains("Throttled so far: 0% (must stay under 5%)"));
+    assert!(line(&cap).contains("Minutes and requests count only while"));
+    cap.probe_active_secs = Some(1081);
+    cap.probe_admitted_requests = Some(62);
+    assert!(line(&cap).contains("12 more active minutes and 38 more requests"));
+    cap.probe_active_secs = Some(1800);
+    assert!(line(&cap).contains("38 more requests; active time requirement met"));
+    cap.probe_active_secs = Some(1799);
+    cap.probe_admitted_requests = Some(100);
+    assert!(line(&cap).contains("1 more active minute; request requirement met"));
+}
+
+#[test]
+fn throttle_boundary_uses_all_attempts_and_strict_comparison() {
+    let mut cap = fresh();
+    cap.probe_admitted_requests = Some(95);
+    for (throttled, restarts) in [(4, false), (5, true), (6, true)] {
+        cap.probe_throttled_attempts = Some(throttled);
+        assert_eq!(line(&cap).contains("will restart"), restarts);
+    }
+    cap.step_up_max_throttled_bps = Some(1000);
+    assert!(!line(&cap).contains("will restart"));
+    assert!(line(&cap).contains("under 10%"));
+}
+
+#[test]
+fn routing_says_progress_is_paused_while_telemetry_is_off() {
+    let (_dir, db) = open_db();
+    let read = || bedrock_limit_status(&db.connect().unwrap()).unwrap().unwrap();
+    db.set_metadata(BEDROCK_THROTTLE_TELEMETRY_FLAG, "false").unwrap();
+    let paused = read().progress_line.unwrap();
+    assert!(paused.contains("paused"), "{paused}");
+    assert!(!paused.contains("Next increase"), "{paused}");
+    db.set_bedrock_adaptive_concurrency(false).unwrap();
+    assert!(read().progress_line.is_none());
+    db.set_bedrock_adaptive_concurrency(true).unwrap();
+    db.set_metadata(BEDROCK_THROTTLE_TELEMETRY_FLAG, "true").unwrap();
+    assert!(read().progress_line.unwrap().contains("Next increase"));
 }
 
 fn stored_window(db: &WorkDb, active_ms: u64, admitted: u64, throttled: u64) {

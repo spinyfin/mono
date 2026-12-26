@@ -247,3 +247,35 @@ fn earlier_repair_restarted_after_the_failed_attempt_owns_the_conflict() {
         MERGE_BLOCKING_KIND_RESOLVING_CONFLICT
     );
 }
+
+#[test]
+fn a_card_waiting_on_a_failed_conflict_fix_says_to_request_merge_again() {
+    let f = failed_attempt_fixture(false);
+    let waiting =
+        f.db.create_chore(
+            CreateChoreInput::builder()
+                .product_id(&f.product_id)
+                .name("Waits for the conflicted PR")
+                .build(),
+        )
+        .unwrap();
+    f.db.add_dependency(AddDependencyInput {
+        dependent: waiting.id.clone(),
+        prerequisite: f.chore_id.clone(),
+        relation: Some("blocks".to_owned()),
+    })
+    .unwrap();
+
+    let card =
+        f.db.get_work_tree(&f.product_id)
+            .unwrap()
+            .chores
+            .into_iter()
+            .find(|c| c.id == waiting.id)
+            .unwrap();
+    let summary = card.blocked_status_summary.expect("blocked summary");
+    assert_eq!(
+        summary.next_step.as_deref(),
+        Some("Your move, on that card: request merge to retry the conflict fix.")
+    );
+}

@@ -100,10 +100,6 @@ def main():
             reply = request(address, {"type": "set_feature_flag", "name": "coordinator_native_chat", "enabled": True})
             if reply["type"] != "feature_flag_set":
                 raise RuntimeError(f"unexpected feature flag response: {reply}")
-            if args.codex_auth:
-                reply = request(address, {"type": "set_feature_flag", "name": "coordinator_codex", "enabled": True})
-                if reply["type"] != "feature_flag_set":
-                    raise RuntimeError(f"unexpected Codex feature flag response: {reply}")
             command = ([str(app), "--capture-plan", str(args.plan.resolve())] if args.plan else
                        [str(app), "--capture-reveal-state=coordinator-chat-live", "--capture-to", str(output)])
             if args.prompts:

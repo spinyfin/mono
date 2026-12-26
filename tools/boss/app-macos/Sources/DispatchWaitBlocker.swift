@@ -112,6 +112,21 @@ struct WaitBlockerRef: Hashable {
             nextActor: payload["next_actor"] as? String
         )
     }
+
+    var titleWithState: String {
+        var line = title
+        if let prLabel, !prLabel.isEmpty { line = "\(prLabel) \(title)" }
+        guard let stateLabel, !stateLabel.isEmpty else { return line }
+        return "\(line) — \(stateLabel)"
+    }
+
+    var shortTarget: String {
+        if let pr = prLabel?.trimmingCharacters(in: .whitespacesAndNewlines), !pr.isEmpty {
+            return pr
+        }
+        if let shortID { return "\(kind == "project" ? "P" : "T")\(shortID)" }
+        return "that card"
+    }
 }
 
 /// Engine-owned structured reason summary for a blocked or waiting card or
@@ -119,6 +134,7 @@ struct WaitBlockerRef: Hashable {
 struct StatusReasonSummary: Hashable {
     let tone: String
     let summary: String
+    let nextStep: String?
     let detail: String?
     let blockers: [WaitBlockerRef]
     let waitChain: [WaitBlockerRef]
@@ -130,6 +146,7 @@ struct StatusReasonSummary: Hashable {
     init(
         tone: String,
         summary: String,
+        nextStep: String? = nil,
         detail: String? = nil,
         blockers: [WaitBlockerRef] = [],
         waitChain: [WaitBlockerRef] = [],
@@ -140,6 +157,7 @@ struct StatusReasonSummary: Hashable {
     ) {
         self.tone = tone
         self.summary = summary
+        self.nextStep = nextStep
         self.detail = detail
         self.blockers = blockers
         self.waitChain = waitChain
@@ -170,6 +188,7 @@ struct StatusReasonSummary: Hashable {
         return Self(
             tone: tone,
             summary: summary,
+            nextStep: payload["next_step"] as? String,
             detail: payload["detail"] as? String,
             blockers: blockers,
             waitChain: waitChain,

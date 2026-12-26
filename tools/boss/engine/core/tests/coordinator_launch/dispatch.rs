@@ -127,9 +127,18 @@ async fn record_run_completion_tears_down_driver_workspace_on_terminal_outcome()
 /// adapter. Lets a routing test assert *which* host was selected
 /// without standing up a full SSH-remote adapter double — the inner
 /// adapter still drives the FakeCubeClient-backed lease/change/spawn.
-struct RecordingHostAdapterProvider {
+pub(super) struct RecordingHostAdapterProvider {
     inner: Arc<dyn HostAdapter>,
     requested: Mutex<Vec<String>>,
+}
+
+impl RecordingHostAdapterProvider {
+    pub(super) fn new(inner: Arc<dyn HostAdapter>) -> Self {
+        Self {
+            inner,
+            requested: Mutex::new(Vec::new()),
+        }
+    }
 }
 
 #[async_trait]
@@ -317,16 +326,17 @@ async fn requested_host_routes_one_dispatch_and_refuses_without_queueing() {
 async fn requested_host_rejects_missing_resolved_driver_capability() {
     let dir = tempdir().unwrap();
     let db = Arc::new(boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap());
-    db.add_host("zakalwe", "user@zakalwe", 1, &[]).unwrap();
-    // Discovery ran on zakalwe and found only claude. `drivers-probed=true`
-    // is what makes the missing codex a definite "missing driver" rather
-    // than "driver discovery has not run" — the rejection under test must
-    // come from the requested host's own capability set.
-    boss_engine_test_support::insert_host_capability(&db, "zakalwe", "driver=claude", "auto");
-    boss_engine_test_support::insert_host_capability(&db, "zakalwe", "drivers-probed=true", "auto");
     let product = create_test_product(&db);
     db.set_product_default_driver(&product.id, Some("codex")).unwrap();
     let chore = create_test_chore(&db, product.id, "Codex-only requested host");
+    // Discovery ran on the requested host and found only claude.
+    // `drivers-probed=true` is what makes the missing codex a definite
+    // "missing driver" rather than "driver discovery has not run" — the
+    // rejection under test must come from the host's own capability set.
+    // Codex only launches locally, so the requested host is `local`: a
+    // remote one is refused for that reason instead.
+    db.replace_auto_host_capabilities("local", &["drivers-probed=true".to_owned(), "driver=claude".to_owned()])
+        .unwrap();
     let coordinator = Arc::new(ExecutionCoordinator::new(
         db.clone(),
         WorkerPool::new(1),
@@ -338,12 +348,12 @@ async fn requested_host_rejects_missing_resolved_driver_capability() {
         .request_execution_via_db(
             RequestExecutionInput::builder()
                 .work_item_id(chore.id.clone())
-                .requested_host_id("zakalwe")
+                .requested_host_id("local")
                 .build(),
             Arc::new(boss_engine_runtime::live_worker_state::LiveWorkerStateRegistry::new()),
         )
         .unwrap_err();
-    assert!(err.to_string().contains("zakalwe: missing driver codex"), "got: {err}");
+    assert!(err.to_string().contains("local: missing driver codex"), "got: {err}");
     assert!(db.list_executions(Some(&chore.id)).unwrap().is_empty());
 }
 

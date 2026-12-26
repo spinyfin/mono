@@ -1,6 +1,6 @@
 # Integrated coordinator acceptance ledger
 
-This ledger separates genuine integrated observations from the earlier [direct ACP qualification](../investigations/codex-coordinator-acp-qualification.md). Claude remains the default and `coordinator_codex` remains default off. Enabling that flag in a disposable engine does not enable the installed instance.
+This ledger separates genuine integrated observations from the earlier [direct ACP qualification](../investigations/codex-coordinator-acp-qualification.md). Claude remains the default. Codex selection is available through native chat without a separate admission flag. Disposable-engine settings do not change the installed instance.
 
 **Campaign incomplete:** the genuine app batch passed, but live Bazel scenarios could not start because remote input uploads failed, on two separate attempts and for an unmodified control target too. This ledger does not authorize owner opt-in.
 

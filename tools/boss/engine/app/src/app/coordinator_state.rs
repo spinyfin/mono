@@ -124,15 +124,11 @@ pub(super) struct CoordinatorState {
     /// coordinator upgrades.
     #[builder(default)]
     pub(super) idle_tracker: Arc<StdMutex<CoordinatorIdleTracker>>,
-    /// Continuous-idle tracker for reaping quiet secondary `device:<id>`
-    /// coordinator instances behind `client_api_limits`.
+    /// Continuous-idle tracking, graceful handoff, and pending tmux retries
+    /// for quiet secondary `device:<id>` coordinator instances behind
+    /// `client_api_limits`.
     #[builder(default)]
-    pub(super) secondary_idle_tracker: Arc<StdMutex<boss_engine_runtime::coordinator_tmux::SecondaryIdleTracker>>,
-    /// Secondary `device:<id>` instances whose live `ChatService` was detached
-    /// by the idle reaper but whose tmux teardown failed and must be retried on
-    /// subsequent sweeps (unless re-ensured in the meantime).
-    #[builder(default)]
-    pub(super) pending_secondary_teardown: Arc<StdMutex<BTreeSet<String>>>,
+    pub(super) secondary_idle_reaper: Arc<boss_engine_runtime::coordinator_tmux::SecondaryIdleReaper>,
     /// Captures token usage for the Boss coordinator session behind the
     /// pluggable `CoordinatorUsageSource` interface.
     #[builder(default = Arc::new(boss_engine_runtime::coordinator_usage::CoordinatorUsageRecorder::for_provider_transcripts()))]
@@ -160,6 +156,10 @@ pub(super) struct CoordinatorState {
     /// True while a coalesced work-change task is scheduled or running.
     #[builder(default)]
     pub(super) work_change_scheduled: Arc<AtomicBool>,
+    /// Shared tracker for one-time detached naming of `seed` coordinator threads
+    /// queued from the publish chokepoint.
+    #[builder(default)]
+    pub(super) seed_titles: Arc<StdMutex<super::coordinator_thread_followup::SeedTitleMemory>>,
 }
 
 impl Default for CoordinatorState {

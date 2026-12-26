@@ -124,6 +124,11 @@ pub struct MergePopoverStatus {
     pub repair_review: Option<super::MergeRepairReview>,
     pub summary: String,
     pub detail: String,
+    /// Cards the merge is waiting on, when `detail` or `next_step` refers to
+    /// them. Clients render each with its title, state and actions.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[builder(default)]
+    pub blockers: Vec<super::WaitBlockerRef>,
     /// Presentation tone: neutral, progress, pending (needs action), attention, or good.
     pub tone: String,
     /// Who moves the merge forward from here: one of the `NEXT_ACTOR_*`
@@ -977,6 +982,14 @@ pub struct Task {
     #[serde(default, skip_serializing_if = "is_false")]
     #[builder(default)]
     pub has_in_progress_ci_fix_revision: bool,
+
+    /// Set while the run delivered this PR ahead of CI and the item waits for
+    /// required checks: `waiting` while they run, `failed` once they have
+    /// failed and a fix is due, or `failed_needs_attention` when no automatic
+    /// repair will start (opt-out label, disabled `auto_pr_maintenance`, or
+    /// an active conflict resolution). Derived at read time.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ci_continuation: Option<String>,
 
     /// `true` when this row's own `work_attachments` (or, for a chain-root
     /// task, any direct revision child's own attachments) are non-empty.
@@ -2022,6 +2035,9 @@ pub struct StatusReasonSummary {
     pub tone: String,
     /// Concrete single-line summary owned by the engine.
     pub summary: String,
+    /// Optional single-line sentence naming who acts next and where.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_step: Option<String>,
     /// Optional multi-line supporting details (dependency title/state,
     /// `blocked_detail`, multiple revisions, wait chain, etc.).
     #[serde(default, skip_serializing_if = "Option::is_none")]

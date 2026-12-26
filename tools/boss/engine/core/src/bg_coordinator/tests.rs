@@ -189,6 +189,12 @@ fn environment_refuses_other_sessions_and_installs_the_guard_inline() {
     );
     assert_eq!(json["hooks"]["PreToolUse"][0]["matcher"], ".*");
     assert!(paths.directory.join("guard.py").is_file());
+    assert!(
+        paths
+            .directory
+            .join(boss_engine_shell_guard::GUARD_COMMON_PY_FILENAME)
+            .is_file()
+    );
     assert_eq!(
         std::fs::read_to_string(paths.directory.join("CLAUDE.md")).unwrap(),
         environment::SYSTEM_PROMPT
@@ -206,8 +212,17 @@ fn environment_refuses_other_sessions_and_installs_the_guard_inline() {
 
 #[test]
 fn guard_denies_shell_composition_and_path_escape() {
+    let guard_common_dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        guard_common_dir
+            .path()
+            .join(boss_engine_shell_guard::GUARD_COMMON_PY_FILENAME),
+        boss_engine_shell_guard::GUARD_COMMON_PY,
+    )
+    .unwrap();
     let script = format!(
-        "{}\n{}",
+        "import sys\nsys.path.insert(0, {:?})\n{}\n{}",
+        guard_common_dir.path(),
         include_str!("guard.py").split("if __name__ ==").next().unwrap(),
         r#"
 import tempfile

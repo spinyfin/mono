@@ -71,7 +71,7 @@ enum BossBoardLoadCapture {
                 }
                 var scrolls = 0
                 var latencies: [Double] = []
-                let producer = BoardLoadProducer(engine: model.engine) { sent in
+                let producer = BoardLoadProducer(engine: model.engine) { sent, _ in
                     input.insertText("x", replacementRange: NSRange(location: NSNotFound, length: 0))
                     if scrollRequested, let scroller, let document = scroller.documentView {
                         let clip = scroller.contentView
@@ -143,7 +143,13 @@ final class BoardLoadProducer: @unchecked Sendable {
     private let probes: DispatchSourceTimer
     private var tick = 0
 
-    init(engine: EngineClient, input: @escaping @MainActor (UInt64) -> Void) {
+    /// `input` receives the time the probe was sent and `sampleAtSend`'s value
+    /// from that same moment.
+    init(
+        engine: EngineClient,
+        sampleAtSend: @escaping @Sendable () -> UInt64 = { 0 },
+        input: @escaping @MainActor (_ sent: UInt64, _ sample: UInt64) -> Void
+    ) {
         events = DispatchSource.makeTimerSource(queue: queue)
         probes = DispatchSource.makeTimerSource(queue: queue)
         events.schedule(deadline: .now(), repeating: .milliseconds(50))
@@ -157,7 +163,8 @@ final class BoardLoadProducer: @unchecked Sendable {
         probes.schedule(deadline: .now(), repeating: .milliseconds(100))
         probes.setEventHandler {
             let sent = DispatchTime.now().uptimeNanoseconds
-            DispatchQueue.main.async { input(sent) }
+            let sample = sampleAtSend()
+            DispatchQueue.main.async { input(sent, sample) }
         }
     }
 

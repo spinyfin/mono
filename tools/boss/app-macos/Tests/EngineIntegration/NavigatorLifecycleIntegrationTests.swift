@@ -1,3 +1,4 @@
+import EngineFixtureReadiness
 import AppKit
 import Foundation
 import SQLite3

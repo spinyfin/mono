@@ -409,6 +409,11 @@ pub(super) fn all() -> Vec<Migration> {
             apply: candidate_tasks::migrate,
         },
         Migration {
+            id: crate::ci_continuation::NO_REPAIR_REASON_MIGRATION_ID.into(),
+            legacy_version: None,
+            apply: crate::ci_continuation::migrate_no_repair_reason,
+        },
+        Migration {
             id: ci_coordinator_judgement::MIGRATION_ID.into(),
             legacy_version: None,
             apply: ci_coordinator_judgement::migrate,
@@ -526,6 +531,11 @@ pub(super) fn all() -> Vec<Migration> {
             id: coordinator_threads::merge::MIGRATION_ID.into(),
             legacy_version: None,
             apply: coordinator_threads::merge::migrate,
+        },
+        Migration {
+            id: coordinator_threads::lifecycle::FINISHED_AT_MIGRATION_ID.into(),
+            legacy_version: None,
+            apply: coordinator_threads::lifecycle::migrate_finished_at,
         },
         Migration {
             id: schema_coordinator_threads::OVERRIDES_MIGRATION_ID.into(),
@@ -1145,6 +1155,11 @@ pub(super) fn all() -> Vec<Migration> {
             apply: crate::origin_gaps::migrate,
         },
         Migration {
+            id: crate::owed_nudges::DECLARATION_ID_MIGRATION_ID.into(),
+            legacy_version: None,
+            apply: crate::owed_nudges::migrate_declaration_id,
+        },
+        Migration {
             id: crate::owed_nudges::MIGRATION_ID.into(),
             legacy_version: None,
             apply: crate::owed_nudges::migrate,
@@ -1188,6 +1203,11 @@ pub(super) fn all() -> Vec<Migration> {
             id: project_postmortem::TASK_CHANGED_TRIGGER_MIGRATION_ID.into(),
             legacy_version: None,
             apply: project_postmortem::migrate_task_changed_trigger_project_index,
+        },
+        Migration {
+            id: crate::ci_continuation::MIGRATION_ID.into(),
+            legacy_version: None,
+            apply: crate::ci_continuation::migrate,
         },
         Migration {
             id: crate::draft_publication_watch::INTENT_EXECUTION_MIGRATION_ID.into(),

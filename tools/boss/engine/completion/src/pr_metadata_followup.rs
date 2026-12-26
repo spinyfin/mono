@@ -125,9 +125,10 @@ impl WorkerCompletionHandler {
             }
             PrMetadataFollowupDecision::DescriptionOnly => {
                 match on_heap(|| self.verify_origin_pr_metadata_edit(execution)).await {
-                    OriginTextVerdict::Verified { origin_pr_url } => {
-                        Some(on_heap(|| self.finalize_verified_pr_metadata_followup(execution, &origin_pr_url)).await)
-                    }
+                    OriginTextVerdict::Verified { origin_pr_url } => Some(
+                        on_heap(|| self.finalize_verified_pr_metadata_followup(execution, outcome, &origin_pr_url))
+                            .await,
+                    ),
                     OriginTextVerdict::Unchanged { origin_pr_url } => {
                         tracing::info!(
                             execution_id = %execution.id,
@@ -233,6 +234,7 @@ impl WorkerCompletionHandler {
     async fn finalize_verified_pr_metadata_followup(
         &self,
         execution: &crate::work::WorkExecution,
+        outcome: boss_protocol::RunDoneOutcome,
         origin_pr_url: &str,
     ) -> StopOutcome {
         let declaration_id = match self.work_db.current_pr_metadata_followup_declaration_id(&execution.id) {
@@ -243,35 +245,30 @@ impl WorkerCompletionHandler {
                 return StopOutcome::DbError;
             }
         };
-        if should_enqueue_reviewer_for_primary(&execution.kind) {
-            let empty = if let Some(path) = execution.workspace_path.as_deref() {
-                match self
-                    .workspace_diff_verifier
-                    .is_workspace_contribution_empty(std::path::Path::new(path))
-                    .await
-                {
-                    Ok(empty) => empty,
-                    Err(err) => {
-                        tracing::warn!(execution_id = %execution.id, ?err,
-                            "description-only follow-up: workspace contribution could not be verified");
-                        false
-                    }
-                }
-            } else {
-                false
-            };
-            if !empty {
+        if should_enqueue_reviewer_for_primary(&execution.kind)
+            && let Some(reason) = self.workspace_contribution_blocker(execution).await
+        {
+            if self.stranded_nudge_recovery() {
+                let probe = format!("{PROBE_DESCRIPTION_ONLY_DIRTY_WORKSPACE}\n\nWhy it was refused: {reason}.");
                 return on_heap(|| {
-                    self.nudge_or_park(
+                    self.refuse_pr_metadata_followup(
                         execution,
-                        PROBE_DESCRIPTION_ONLY_DIRTY_WORKSPACE,
-                        DESCRIPTION_ONLY_DIRTY_WORKSPACE_FINGERPRINT,
-                        None,
-                        StopOutcome::AwaitingInput,
+                        outcome,
+                        (&probe, DESCRIPTION_ONLY_DIRTY_WORKSPACE_FINGERPRINT),
                     )
                 })
                 .await;
             }
+            return on_heap(|| {
+                self.nudge_or_park(
+                    execution,
+                    PROBE_DESCRIPTION_ONLY_DIRTY_WORKSPACE,
+                    DESCRIPTION_ONLY_DIRTY_WORKSPACE_FINGERPRINT,
+                    None,
+                    StopOutcome::AwaitingInput,
+                )
+            })
+            .await;
         }
         let detail = format!(
             "Worker edited the merged origin PR {origin_pr_url}; the engine verified the published \

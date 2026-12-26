@@ -183,6 +183,35 @@ final class ReviewSectionsTests: XCTestCase {
         XCTAssertEqual(title.blockedByDetails, card.reviewBlockedReason)
     }
 
+    func testBlockedReasonPopoverSaysWhoActsAndNamesBlockers() {
+        var card = makeReviewItem(id: "waiting", section: .ready)
+        card.status = "blocked"
+        card.blockedReason = "dependency"
+        card.blockedStatusSummary = StatusReasonSummary(
+            tone: "pending",
+            summary: "Waiting for mono#4339 to merge",
+            nextStep: "Your move, on that card: press Merge.",
+            blockers: [
+                WaitBlockerRef(
+                    workItemID: "task_4339", productID: "fixture", shortID: 4339,
+                    title: "Add parser support", status: "in_review",
+                    prLabel: "mono#4339", stateLabel: "ready to merge"
+                ),
+            ]
+        )
+        let snapshot = WorkCardSnapshot.build(task: card, context: WorkCardSnapshotContext(column: .backlog))
+        XCTAssertEqual(
+            WorkBoardCardTitleRowSlice(snapshot: snapshot).blockedByDetails,
+            """
+            Waiting for mono#4339 to merge
+
+            Your move, on that card: press Merge.
+
+            mono#4339 Add parser support — ready to merge
+            """
+        )
+    }
+
     func testLongReasonKeepsDetailsAndBoundsCardHeight() throws {
         let task = BossReviewSectionCapture.longReasonTask()
         let snapshot = WorkCardSnapshot.build(task: task, context: WorkCardSnapshotContext(column: .review))

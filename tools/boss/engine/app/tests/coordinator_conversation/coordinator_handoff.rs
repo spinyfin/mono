@@ -46,10 +46,6 @@ async fn codex_handoff_preserves_root_authorization_and_provider_identity() {
             "gpt-5.3-codex",
         )
         .unwrap();
-    state
-        .feature_flags
-        .set(boss_feature_flags::COORDINATOR_CODEX_FLAG, true)
-        .unwrap();
     assert_eq!(state.effective_coordinator_model(), "gpt-5.3-codex");
     let credential = state.work_db.coordinator_handoff_authorization().unwrap().unwrap();
     assert!(matches!(
@@ -81,8 +77,11 @@ async fn codex_handoff_preserves_root_authorization_and_provider_identity() {
         .await
     );
     state
-        .feature_flags
-        .set(boss_feature_flags::COORDINATOR_CODEX_FLAG, false)
+        .settings
+        .set_string(
+            boss_engine_runtime::settings::COORDINATOR_DRIVER_SETTING,
+            boss_engine_runtime::settings::COORDINATOR_DRIVER_CLAUDE,
+        )
         .unwrap();
     assert_eq!(state.effective_coordinator_model(), "opus");
 }

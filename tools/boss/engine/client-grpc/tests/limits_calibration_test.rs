@@ -15,6 +15,7 @@ use boss_client_grpc::{
     ClientServer, ClientServerStart, CoordinatorRuntime, EngineHealth, EngineStatus, RunningServer,
 };
 use boss_client_grpc_test_support::{TestRuntime, connect_unix};
+use boss_engine_coordinator_chat::{MAX_ATTACHMENTS, MAX_BYTES, MAX_TOTAL_BYTES};
 use boss_feature_flags::FeatureFlagsStore;
 use boss_protocol_client::v1::{coordinator_service_client::CoordinatorServiceClient, *};
 use boss_work_db::WorkDb;
@@ -26,11 +27,10 @@ use std::time::{Duration, Instant};
 use tokio::sync::watch;
 use tonic::{Code, Request, Status};
 
-// Mirrors `tools/boss/engine/coordinator-chat/src/images.rs` constants so the
-// measurement reflects the engine's actual attachment policy.
-const ENGINE_MAX_IMAGE_BYTES: usize = 3_750_000;
-const ENGINE_MAX_ATTACHMENTS: usize = 8;
-const ENGINE_MAX_TOTAL_IMAGE_BYTES: usize = 15_000_000;
+// Measure against the engine's exported attachment policy, not a stale copy.
+const ENGINE_MAX_IMAGE_BYTES: usize = MAX_BYTES as usize;
+const ENGINE_MAX_ATTACHMENTS: usize = MAX_ATTACHMENTS;
+const ENGINE_MAX_TOTAL_IMAGE_BYTES: usize = MAX_TOTAL_BYTES as usize;
 const IMAGE_CHUNK_BYTES: usize = 64 * 1024;
 const WIRE_EPOCH_HEADER: &str = "x-boss-wire-epoch";
 const WIRE_EPOCH_VALUE: &str = "1";
@@ -95,6 +95,7 @@ fn synthetic_navigator_card(idx: u64, section: NavigatorSection, title_len: usiz
         pr_url: Some(format!("https://github.com/spinyfin/mono/pull/{idx}")),
         ci_status: "SUCCESS".into(),
         merge_readiness: "READY".into(),
+        merge_readiness_tone: "good".into(),
         short_id: Some(idx),
     }
 }

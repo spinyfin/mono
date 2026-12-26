@@ -156,16 +156,13 @@ final class WorkPresentationTests: XCTestCase {
         XCTAssertEqual(WorkPresentation.ciBadge("running")?.tone, .warning)
         XCTAssertEqual(WorkPresentation.ciBadge("skipped")?.tone, .neutral)
 
-        XCTAssertNil(WorkPresentation.mergeBadge(""))
-        XCTAssertEqual(WorkPresentation.mergeBadge("Merge: no conflicts")?.tone, .positive)
-        XCTAssertEqual(WorkPresentation.mergeBadge("Merge: merged")?.tone, .positive)
-        XCTAssertEqual(WorkPresentation.mergeBadge("Merge: conflict cleared")?.tone, .info)
-        XCTAssertEqual(WorkPresentation.mergeBadge("Merge: checks failed")?.tone, .negative)
-        XCTAssertEqual(WorkPresentation.mergeBadge("Merge: conflict needs attention")?.tone, .negative)
-        XCTAssertEqual(WorkPresentation.mergeBadge("Merge: waiting for AI review")?.tone, .info)
-        XCTAssertEqual(WorkPresentation.mergeBadge("Merge: approval required")?.tone, .warning)
-        XCTAssertEqual(WorkPresentation.mergeBadge("Merge: not requested")?.tone, .neutral)
-        XCTAssertEqual(WorkPresentation.mergeBadge("Merge: future summary")?.tone, .neutral)
+        XCTAssertNil(WorkPresentation.mergeBadge("", tone: "good"))
+        // The tone comes from the engine, never from the summary text.
+        let waiting = WorkPresentation.mergeBadge("Merge: checks failed", tone: "progress")
+        XCTAssertEqual(waiting?.label, "Merge: checks failed")
+        XCTAssertEqual(waiting?.tone, .info)
+        XCTAssertEqual(WorkPresentation.mergeBadge("Merge: future summary", tone: "attention")?.tone, .negative)
+        XCTAssertEqual(WorkPresentation.mergeBadge("conflicting", tone: "")?.tone, .neutral)
     }
 
     func testElapsedLabelFormatsUnits() {

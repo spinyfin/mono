@@ -216,7 +216,7 @@ CREATE TABLE coordinator_threads (
     primary_product_id  TEXT NOT NULL REFERENCES products(id),
     product_source      TEXT NOT NULL,                 -- 'explicit' | 'ambient_selection'
     title               TEXT NOT NULL,
-    title_source        TEXT NOT NULL,                 -- 'seed' (pending) | 'topic' | 'work_item' | 'utility_refined' | 'manual'
+    title_source        TEXT NOT NULL,                 -- 'seed' (pending) | 'work_item' | 'utility_refined' | 'manual'
     status_line         TEXT NOT NULL DEFAULT '',
     status              TEXT NOT NULL,                 -- 'active' | 'reported' | 'resolved' | 'closed' | 'expired'
     creation_trigger    TEXT NOT NULL,                 -- 'subagent' | 'work_item' | 'followup' | 'ongoing_effort' | 'manual'
@@ -310,7 +310,7 @@ When a human-initiated root turn completes with no thread attached by Tier 1 (an
 - `attach_existing { thread_ids }` (`confidence >= 0.75`) — attaches natural-language continuations without explicit IDs (for instance, _"Yes, go with option B"_).
 - `promote_followup { prior_turn_uids, linked_work_item_ids, product_id, title, status_line }` (`confidence >= 0.75`, **Trigger 2**) — promotes a follow-up on an earlier one-shot question or batch-filed chore (`creation_trigger = 'followup'`), retroactively tagging `prior_turn_uids` + the current turn. A promoted thread with no filing of its own stays open even if the item it discusses was filed earlier.
 - `promote_ongoing_effort { prior_turn_uids, product_id, title, status_line }` (`confidence >= 0.80`, **Trigger 3b**, sequenced in the ongoing-effort slice) — promotes a sustained pre-project or unlinked technical effort when the current turn + $\ge 2$ prior substantive turns ($\ge 3$ turns total spanning $\ge 30$ minutes or $\ge 2$ sessions) coordinate on the same specific topic.
-- **One-time title refinement:** Resolves a pending `'seed'` name before the new thread is first shown, writing a short noun phrase from the owner's words (`title_source = 'utility_refined'`). When there is no credential, no usable exchange, or no noun phrase, it settles the full work-item/agent fallback (`title_source = 'work_item'`). It never renames settled `'topic'`, `'work_item'`, `'utility_refined'`, or `'manual'` titles. New threads are named from the owner's words (or the full work-item/agent fallback) when they are first shown.
+- **One-time title refinement:** Resolves a pending `'seed'` name before the new thread is first shown, writing a short noun phrase from the owner's words (`title_source = 'utility_refined'`). When there is no credential, no usable exchange, or no noun phrase, it settles the full work-item/agent fallback (`title_source = 'work_item'`). It never renames settled `'work_item'`, `'utility_refined'`, or `'manual'` titles. New threads are named from the owner's words (or the full work-item/agent fallback) when they are first shown.
 
 #### One topic, one thread
 
@@ -340,7 +340,7 @@ This trigger is not built. If it is, the rules in [One thread per request](#one-
 
 ### Thread naming, live status line, and product scoping
 
-- **Title (`title`, stored in full):** A thread is named after the topic of the conversation, as a short noun phrase using the owner's own words where possible (`title_source = 'topic'`). It does not take the title of a work item filed from it. If no topic name can be generated, fall back to the full work-item or agent name (`title_source = 'work_item'`). Classifier noun phrases (`'utility_refined'`) and CLI renames (`'manual'`) are the other settled sources. Once a name has been shown, automatic turns never rename the thread; only an explicit rename does. Do not cut the stored title at a fixed character count — the pane row truncates with an ellipsis.
+- **Title (`title`, stored in full):** A thread is named after the topic of the conversation, as a short noun phrase using the owner's own words where possible, written by the detached naming pass (`title_source = 'utility_refined'`). It does not take the title of a work item filed from it. If no topic name can be generated, fall back to the full work-item or agent name (`title_source = 'work_item'`). CLI renames (`'manual'`) are the other settled source. Once a name has been shown, automatic turns never rename the thread; only an explicit rename does. Do not cut the stored title at a fixed character count — the pane row truncates with an ellipsis.
 - **Pane order:** Open threads are listed in three groups, applied on first load and on every update, newest activity first (id descending on ties) within each group: (1) the coordinator asked the owner something in chat and is waiting for the reply (`awaiting_owner_reply`; not work-item question cards, which the board shows), (2) running threads, (3) finished threads with an unread result. Remaining reported threads follow. This extends the rule that active threads come before completed ones.
 - **Live status line (`status_line`, <= 80 chars):**
   1. Open human blocker: `"Needs attention · <short-id> question open"`.
@@ -415,7 +415,7 @@ Passive session awareness:
 
 ### Kill switches
 
-Six runtime flags in `tools/boss/engine/feature-flags/src/flags/` (all `default_enabled: true`, toggled live via `bossctl flags` with no restart or DB edit):
+Seven runtime flags in `tools/boss/engine/feature-flags/src/flags/` (all `default_enabled: true`, toggled live via `bossctl flags` with no restart or DB edit):
 
 - `coordinator_persistent_history`: gates live `WorkDb` turn archival, startup transcript import, and `FetchHistory` cross-session scroll-back (falling back cleanly to single-generation `Fetch`).
 - `coordinator_threads`: master threads kill switch; turning it off disables thread creation, tagging, backfill, completion notices, thread clearing by `thread_lifecycle_sweep` (history retention still runs), and `boss coordinator thread` mutations, and pushes `threads_enabled: false` so `app-macos` hides `CoordinatorThreadsPane`, hides badges, and clears any active filter.
@@ -423,6 +423,7 @@ Six runtime flags in `tools/boss/engine/feature-flags/src/flags/` (all `default_
 - `coordinator_thread_topic_grouping`: gates joining filings to the turn's thread, re-placing turns whose own agent or item opened their thread, joining report turns to their sender's thread, combining duplicates, and the queued-item lifecycle rules. Turning it off stops further grouping; threads already combined stay combined, and their retired ids keep resolving.
 - `coordinator_thread_per_request`: gates [One thread per request](#one-thread-per-request). Turning it off restores threads that stay open until their work finishes, along with latent anchors and their promotion; threads already resolved stay resolved.
 - `coordinator_thread_lifecycle_sweep`: gates the periodic [lifecycle sweep](#managed-lifecycle-concrete-resolution-rules-and-inactivity-expiry), both thread clearing and history retention. Turning it off leaves threads and history as they are; threads already cleared stay under Closed, and deleted turns stay deleted.
+- `coordinator_thread_hide_until_named`: hides unsettled `seed` threads from clients until naming settles them as `utility_refined` or `work_item`. Turning it off immediately republishes and lists hidden `seed` threads with their fallback name.
 
 ## Risks / open questions
 

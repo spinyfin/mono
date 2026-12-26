@@ -180,6 +180,61 @@ const PANE_LIMIT_CHOICE_MARKERS: &[&str] = &["buy more credits", "buy credits", 
 
 const CHOICE_PAIRED_PANE_LIMIT_MARKERS: &[&str] = &["weekly limit", "usage limit"];
 
+fn strip_grok_choice_prefix(s: &str) -> (&str, bool) {
+    let mut rest = s.trim_start();
+    let mut had_prefix = false;
+    // Optional leading option number (e.g. "1 ", "2. ", "1) ").
+    let digit_len = rest.bytes().take_while(|b| b.is_ascii_digit()).count();
+    if digit_len > 0 {
+        let after_digits = rest[digit_len..].trim_start_matches(['.', ')']);
+        if after_digits.starts_with(char::is_whitespace) {
+            rest = after_digits.trim_start();
+            had_prefix = true;
+        }
+    }
+    // Optional radio glyph: "(●)", "(○)", "●", "○".
+    if let Some(after_radio) = rest
+        .strip_prefix("(●)")
+        .or_else(|| rest.strip_prefix("(○)"))
+        .or_else(|| rest.strip_prefix('●'))
+        .or_else(|| rest.strip_prefix('○'))
+    {
+        rest = after_radio.trim_start();
+        had_prefix = true;
+    }
+    (rest, had_prefix)
+}
+
+fn has_grok_choice_suffix(rest: &str, had_choice_prefix: bool) -> bool {
+    if rest.is_empty() {
+        return true;
+    }
+    if had_choice_prefix {
+        return rest.starts_with(char::is_whitespace);
+    }
+    if let Some(after_ws) = rest.strip_prefix("  ") {
+        return !after_ws.trim().is_empty();
+    }
+    let Some(first) = rest.chars().next() else {
+        return true;
+    };
+    if !first.is_whitespace() {
+        return false;
+    }
+    let trailing = rest.trim_start();
+    trailing.starts_with(['(', '[', '│', '┃', '║', '|', '·', '—', '–', '-', ':']) || trailing == "later"
+}
+
+fn is_grok_dialog_choice_label(after_prompt: &str) -> bool {
+    let cleaned = clean_grok_dialog_line(after_prompt).to_ascii_lowercase();
+    let (label, had_choice_prefix) = strip_grok_choice_prefix(&cleaned);
+    PANE_LIMIT_CHOICE_MARKERS.iter().any(|marker| {
+        label
+            .strip_prefix(marker)
+            .is_some_and(|rest| has_grok_choice_suffix(rest, had_choice_prefix))
+    })
+}
+
 fn is_grok_boxed_composer_start(line: &str) -> bool {
     let Some(rest) = line.strip_prefix(['│', '┃', '║', '|']) else {
         return false;
@@ -187,8 +242,7 @@ fn is_grok_boxed_composer_start(line: &str) -> bool {
     let Some(after_prompt) = rest.trim_start().strip_prefix('❯') else {
         return false;
     };
-    let lower = after_prompt.to_ascii_lowercase();
-    !crate::provider_limit::contains_any(&lower, PANE_LIMIT_CHOICE_MARKERS)
+    !is_grok_dialog_choice_label(after_prompt)
 }
 
 fn is_grok_box_bottom_border(line: &str) -> bool {
@@ -459,6 +513,19 @@ mod tests {
             Shift+Tab:mode  │  Ctrl+.:shortcuts\n";
         assert_eq!(extract_grok_pane_provider_limit(multiline_composer, 1_000), None);
 
+        let composer_draft_with_try_again = "\
+            Found string: \"You hit your weekly limit\"\n\
+            1 (●) Buy more credits\n\
+            2 (○) Try again\n\
+            ╭─────────────────────────────────────────────╮\n\
+            │ ❯ Fix the bug when Grok says \"try again\"    │\n\
+            ╰──────────────────── Grok 4.6 (high) · always-approve ─╯\n\
+            Shift+Tab:mode  │  Ctrl+.:shortcuts\n";
+        assert_eq!(
+            extract_grok_pane_provider_limit(composer_draft_with_try_again, 1_000),
+            None
+        );
+
         let busy_turn = "\
             You hit your weekly limit\n\
             Shift+Tab:mode  │  Esc:cancel  │  Ctrl+.:shortcuts\n";
@@ -485,5 +552,56 @@ mod tests {
         let signal = extract_grok_pane_provider_limit(dialog, 1_000).expect("boxed choice row must not hide dialog");
         assert_eq!(signal.kind, crate::ProviderLimitKind::QuotaExhausted);
         assert_eq!(signal.provider_message, "You hit your weekly limit");
+
+        let numbered_radio = "\
+            Worked for 14m\n\
+            ╭──────────────────────────────────────────────╮\n\
+            │ You hit your weekly limit                    │\n\
+            │ ❯ 1 (●) Buy more credits                     │\n\
+            │   2 (○) Try again                            │\n\
+            ╰──────────────────────────────────────────────╯\n\
+            Shift+Tab:mode  │  Ctrl+.:shortcuts\n";
+        let signal =
+            extract_grok_pane_provider_limit(numbered_radio, 1_000).expect("numbered radio row must not hide dialog");
+        assert_eq!(signal.kind, crate::ProviderLimitKind::QuotaExhausted);
+        assert_eq!(signal.provider_message, "You hit your weekly limit");
+
+        let suffixed_parenthetical = "\
+            Worked for 14m\n\
+            ╭──────────────────────────────────────────────╮\n\
+            │ You hit your weekly limit                    │\n\
+            │ ❯ Buy more credits (recommended)             │\n\
+            │   Try again later                            │\n\
+            ╰──────────────────────────────────────────────╯\n\
+            Shift+Tab:mode  │  Ctrl+.:shortcuts\n";
+        let signal = extract_grok_pane_provider_limit(suffixed_parenthetical, 1_000)
+            .expect("parenthetical-suffixed choice row must not hide dialog");
+        assert_eq!(signal.kind, crate::ProviderLimitKind::QuotaExhausted);
+
+        let suffixed_later = "\
+            Worked for 14m\n\
+            ╭──────────────────────────────────────────────╮\n\
+            │ You hit your weekly limit                    │\n\
+            │   Buy more credits                           │\n\
+            │ ❯ Try again later                            │\n\
+            ╰──────────────────────────────────────────────╯\n\
+            Shift+Tab:mode  │  Ctrl+.:shortcuts\n";
+        let signal = extract_grok_pane_provider_limit(suffixed_later, 1_000)
+            .expect("Try again later choice row must not hide dialog");
+        assert_eq!(signal.kind, crate::ProviderLimitKind::QuotaExhausted);
+
+        let draft_starting_with_try_again = "\
+            Found string: \"You hit your weekly limit\"\n\
+            1 (●) Buy more credits\n\
+            2 (○) Try again\n\
+            ╭─────────────────────────────────────────────╮\n\
+            │ ❯ Try again to fix the flaky test           │\n\
+            ╰──────────────────── Grok 4.6 (high) · always-approve ─╯\n\
+            Shift+Tab:mode  │  Ctrl+.:shortcuts\n";
+        assert_eq!(
+            extract_grok_pane_provider_limit(draft_starting_with_try_again, 1_000),
+            None,
+            "unnumbered composer draft starting with 'try again' must still be treated as composer"
+        );
     }
 }

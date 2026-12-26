@@ -153,7 +153,6 @@ struct CoordinatorChatPanel: View {
                             CoordinatorChatLiveTailView(state: tailState, actions: actions)
                         }
                     }
-                    .scrollTargetLayout()
                     .padding([.top, .horizontal], 12)
                     .padding(.bottom, Self.bottomPadding)
                     .frame(maxWidth: .infinity, alignment: .leading)
@@ -163,7 +162,6 @@ struct CoordinatorChatPanel: View {
                     // same offset instead of jumping by 12 points.
                     bottomAnchor(height: 1)
                 }
-                .scrollTargetLayout()
                 .coordinateSpace(.named(CoordinatorChatRowFrameProbe.coordinateSpace))
                 .background(CoordinatorChatScrollLayoutCapture(
                     follow: follow,

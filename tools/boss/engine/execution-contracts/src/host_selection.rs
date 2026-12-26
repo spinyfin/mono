@@ -37,6 +37,9 @@ pub struct ChoreRequirements {
     /// A one-dispatch `--host` request. Unlike [`Self::pinned_host_id`], this
     /// is an admission constraint and therefore does not bypass capabilities.
     pub requested_host_id: Option<String>,
+    /// The required driver cannot launch on a remote host. Unlike a capability,
+    /// neither kind of pin bypasses this.
+    pub driver_requires_local_host: bool,
 }
 
 /// Reasons a host can be ineligible. Surfaced as part of the
@@ -54,6 +57,9 @@ pub enum IneligibilityReason {
     /// requested driver because discovery has not run yet. This is distinct
     /// from a completed probe that found no matching binary.
     DriverProbeNotRun,
+    /// The host is remote and the required driver cannot launch remotely,
+    /// whether or not its binary is installed there.
+    DriverRequiresLocalHost,
     /// A durable `pinned_host_id` OR a request-scoped `requested_host_id`
     /// is set on the execution and this host is not that host. When both
     /// are set the request-scoped host wins outright — a `--host` request
@@ -89,10 +95,15 @@ pub fn select_host(requirements: &ChoreRequirements, slots: &[HostSlot]) -> (Opt
         if slot.free_slots() <= 0 {
             reasons.push(IneligibilityReason::NoFreeSlots);
         }
+        let remote = slot.host.id != "local" || slot.host.ssh_target.is_some();
+        let refused_as_remote = requirements.driver_requires_local_host && remote;
+        if refused_as_remote {
+            reasons.push(IneligibilityReason::DriverRequiresLocalHost);
+        }
         // Kiro is qualified only on the local Mac. A durable pin must not
         // bypass this driver admission boundary, even with a forged driver tag.
         if requirements.required_capabilities.contains("driver=kiro")
-            && (slot.host.id != "local" || slot.host.ssh_target.is_some() || !slot.capabilities.contains("os=macos"))
+            && (remote || !slot.capabilities.contains("os=macos"))
         {
             reasons.push(IneligibilityReason::MissingCapabilities(vec![
                 "kiro-qualified-host=local-macos".into(),
@@ -111,6 +122,9 @@ pub fn select_host(requirements: &ChoreRequirements, slots: &[HostSlot]) -> (Opt
             .required_capabilities
             .iter()
             .filter(|cap| !slot.capabilities.contains(*cap))
+            // Installing the binary would not make a refused remote host
+            // eligible, so do not report it as missing.
+            .filter(|cap| !(refused_as_remote && cap.starts_with("driver=")))
             .cloned()
             .collect();
         // The durable pin escape hatch intentionally bypasses capabilities;
@@ -227,6 +241,7 @@ mod tests {
                     required_capabilities: ["driver=kiro".into()].into_iter().collect(),
                     pinned_host_id: (pin == 1).then(|| candidate.host.id.clone()),
                     requested_host_id: (pin == 2).then(|| candidate.host.id.clone()),
+                    ..Default::default()
                 };
                 let (picked, report) = select_host(&requirements, std::slice::from_ref(&candidate));
                 assert_eq!(picked, None);

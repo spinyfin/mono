@@ -367,7 +367,7 @@ pub(super) fn resume_if_running(conn: &Connection, thread_id: &str) -> Result<()
     Ok(())
 }
 
-fn per_request_enabled(conn: &Connection) -> Result<bool> {
+pub(super) fn per_request_enabled(conn: &Connection) -> Result<bool> {
     let value: Option<String> = conn
         .query_row(
             "SELECT value FROM metadata WHERE key=?1",

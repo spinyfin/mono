@@ -327,13 +327,11 @@ struct BedrockConcurrencyLimit: Equatable, Sendable {
     var adaptiveEnabled: Bool
     var lastSignalEpochS: Int? = nil
     var lastSignal: String? = nil
-    var probeActiveSecs: UInt64? = nil
-    var probeAdmittedRequests: UInt64? = nil
-    var probeThrottledAttempts: UInt64? = nil
     var stepUpMinActiveSecs: UInt64? = nil
     var stepUpMinAdmittedRequests: UInt64? = nil
     var stepUpMaxThrottledBps: UInt64? = nil
-    var nextLimit: UInt64? = nil
+    /// Step-up progress as the engine words it.
+    var progressLine: String? = nil
 
     var isAtLimit: Bool { occupancy >= limit }
 
@@ -371,13 +369,10 @@ struct BedrockConcurrencyLimit: Equatable, Sendable {
             adaptiveEnabled: adaptiveEnabled,
             lastSignalEpochS: (raw["last_signal_epoch_s"] as? NSNumber)?.intValue,
             lastSignal: raw["last_signal"] as? String,
-            probeActiveSecs: (raw["probe_active_secs"] as? NSNumber)?.uint64Value,
-            probeAdmittedRequests: (raw["probe_admitted_requests"] as? NSNumber)?.uint64Value,
-            probeThrottledAttempts: (raw["probe_throttled_attempts"] as? NSNumber)?.uint64Value,
             stepUpMinActiveSecs: (raw["step_up_min_active_secs"] as? NSNumber)?.uint64Value,
             stepUpMinAdmittedRequests: (raw["step_up_min_admitted_requests"] as? NSNumber)?.uint64Value,
             stepUpMaxThrottledBps: (raw["step_up_max_throttled_bps"] as? NSNumber)?.uint64Value,
-            nextLimit: (raw["next_limit"] as? NSNumber)?.uint64Value
+            progressLine: raw["progress_line"] as? String
         )
     }
 }

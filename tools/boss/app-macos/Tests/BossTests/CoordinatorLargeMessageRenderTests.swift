@@ -1,5 +1,6 @@
 import AppKit
 import SwiftUI
+import Textual
 import XCTest
 @testable import Boss
 
@@ -75,6 +76,8 @@ final class CoordinatorLargeMessageRenderTests: XCTestCase {
     }
 
     func testAppendedMarkdownRepliesRemainVisibleWithoutResize() throws {
+        // The measured anchor rows introduced in mono#5380 now prevent the
+        // lazy run's estimates from stranding the viewport at an empty marker.
         var timing = PhaseTimer(self)
         let model = CoordinatorChatPerformanceFixture.model(historyItems: 500)
         let host = NSHostingView(rootView: HostedCoordinatorChatPanel(model: model)
@@ -90,7 +93,7 @@ final class CoordinatorLargeMessageRenderTests: XCTestCase {
         let ordinary = paragraph + "\n\n" + (1...5).map {
             "- **Check \($0):** Review the implementation and its evidence, preserve the reader's position, and report the result clearly."
         }.joined(separator: "\n") + "\n\n" + paragraph + "\n\n" + paragraph
-        let scroll = try waitForTail(in: host, grownPast: 0, timeout: 10)
+        let scroll = try waitForTranscript(in: host, grownPast: 0, timeout: 10)
         timing.end("mount")
         func documentHeight() -> CGFloat { scroll.documentView?.frame.height ?? 0 }
         for index in 0..<12 {
@@ -99,14 +102,14 @@ final class CoordinatorLargeMessageRenderTests: XCTestCase {
             model.apply(CoordinatorChatTopicEvent(generation: "fixture-gen-1", update: .delta(
                 CoordinatorChatMessageDelta(itemId: "appended-\(index)", seq: UInt64(1000 + index * 2),
                     offset: 0, text: text))))
-            _ = try waitForTail(in: host, grownPast: previousHeight)
+            _ = try waitForTranscript(in: host, grownPast: previousHeight)
             timing.end("reply_\(index)_stream_wait")
             XCTAssertGreaterThan(try visibleInk(in: host, scroll: scroll), 100, "Streaming reply blank")
             timing.end("reply_\(index)_stream_capture")
             previousHeight = documentHeight()
             model.apply(CoordinatorChatTopicEvent(generation: "fixture-gen-1", update: .item(
                 message(id: "appended-\(index)", seq: UInt64(1001 + index * 2), text: text))))
-            _ = try waitForTail(in: host, grownPast: previousHeight)
+            _ = try waitForTranscript(in: host, grownPast: previousHeight)
             timing.end("reply_\(index)_commit_wait")
             print("APPEND \(index) visible=\(scroll.documentVisibleRect) document=\(String(describing: scroll.documentView?.frame))")
             if let output = ProcessInfo.processInfo.environment["TEST_UNDECLARED_OUTPUTS_DIR"],
@@ -124,14 +127,152 @@ final class CoordinatorLargeMessageRenderTests: XCTestCase {
         }
     }
 
+    // Ink alone does not prove that lazy markdown was fully realized. This
+    // fails without either the real message target or the measured anchors.
+    func testRealizedReplyRemainsSelectableWhenScrollingBackWithoutResize() throws {
+        var timing = PhaseTimer(self)
+        let model = CoordinatorChatGrowingRowsFixture.model(historyItems: 40)
+        let host = NSHostingView(rootView: CoordinatorChatPanel(model: model).preferredColorScheme(.light))
+        host.sizingOptions = []
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 460, height: 640),
+                              styleMask: [.titled, .resizable], backing: .buffered, defer: false)
+        window.contentView = host
+        defer { window.contentView = nil }
+        let originalFrame = window.frame
+        let scroll = try waitForTranscript(in: host, grownPast: 0)
+        timing.end("mount")
+        func selectableText() -> [String] {
+            CoordinatorChatSelectionQuoteView.descendants(of: host, as: (any TextualSelectionHost).self)
+                .compactMap { textHost in
+                    textHost.selectAll(nil)
+                    defer { textHost.clearSelection() }
+                    return textHost.selectedPlainText
+                }
+        }
+        XCTAssertTrue(selectableText().contains { $0.contains("Row 39 section 3") })
+        for _ in 0..<30 where !selectableText().contains(where: { $0.contains("Row 35 section 1") }) {
+            try CoordinatorChatPerformanceFixture.scroll(scroll, delta: 200)
+            _ = try waitForTranscript(in: host, grownPast: 0, atTail: false)
+        }
+        XCTAssertEqual(window.frame, originalFrame)
+        XCTAssertGreaterThan(try visibleInk(in: host, scroll: scroll), 100)
+        XCTAssertTrue(selectableText().contains { $0.contains("Row 35 section 1") },
+                      "Scrolling back must realize selectable markdown rows")
+        timing.end("scrollback")
+    }
+
+    func testLazyRepliesAcrossAnchorsAndHistoryPrependRemainVisibleWithoutResize() throws {
+        var timing = PhaseTimer(self)
+        for historical in [false, true] {
+            let model = CoordinatorChatModel(publishInterval: .zero)
+            let seed = (100..<180).map {
+                message(id: "seed-\($0)", seq: UInt64($0), text: "Short reply \($0).")
+            }
+            func archived(_ items: [CoordinatorChatItem]) -> [CoordinatorChatHistoricalItem] {
+                items.map { item in
+                    CoordinatorChatHistoricalItem(itemUid: "previous:\(item.id)", sessionId: "previous",
+                        turnUid: "previous:turn:\(item.seq)", compactionBefore: false,
+                        createdAtMs: item.seq * 100, item: item, itemSeq: item.seq)
+                }
+            }
+            model.loadCrossSessionFixture(historyItems: historical ? archived(seed) : [],
+                sessionDividers: [], nextCursor: "older", liveGeneration: "fixture-gen-1",
+                liveItems: historical ? [] : seed)
+            model.fetchHistory = { _, _, _ in "older-page" }
+            // An empty active generation adds a session divider after history.
+            let seedSegment = model.timelineSegments.first {
+                if case .lazy = $0 { return true }
+                return false
+            }
+            guard case let .lazy(_, anchorAtEnd)? = seedSegment else {
+                return XCTFail("Expected a lazy seed segment")
+            }
+            XCTAssertEqual(anchorAtEnd, historical)
+            let host = NSHostingView(rootView: HostedCoordinatorChatPanel(model: model)
+                .preferredColorScheme(.light).frame(width: 320, height: 500))
+            host.sizingOptions = []
+            let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 320, height: 500),
+                                  styleMask: [.titled], backing: .buffered, defer: false)
+            window.contentView = host
+            window.appearance = NSAppearance(named: .aqua)
+            defer { window.contentView = nil }
+            let originalFrame = window.frame
+            let scroll = try waitForTranscript(in: host, grownPast: 0, timeout: 10)
+            func height() -> CGFloat { scroll.documentView?.frame.height ?? 0 }
+            func append(_ index: Int, text: String) {
+                model.apply(CoordinatorChatTopicEvent(generation: "fixture-gen-1", update: .item(
+                    message(id: "matrix-\(index)", seq: UInt64(1000 + index * 2), text: text))))
+            }
+            func assertInk(_ phase: String) throws {
+                XCTAssertEqual(window.frame, originalFrame)
+                XCTAssertGreaterThan(try visibleInk(in: host, scroll: scroll), 100,
+                                     "Blank \(phase), historical=\(historical)")
+                timing.end("historical_\(historical)_\(phase)")
+            }
+            // A tall reply below both mounted-message thresholds must be
+            // realized even when the previous rows are uniformly short.
+            var before = height()
+            append(0, text: String(repeating: "An ordinary reply must remain visible. ", count: 60))
+            _ = try waitForTranscript(in: host, grownPast: before)
+            try assertInk("direct_tall_reply")
+            before = height()
+            let count = CoordinatorChatTimelineSegment.mountedRunLimit + 4
+            for index in 1...count { append(index, text: "Short reply \(index).") }
+            _ = try waitForTranscript(in: host, grownPast: before)
+            try assertInk("beyond_mounted_limit")
+            before = height()
+            let streamedIndex = count + 1
+            model.apply(CoordinatorChatTopicEvent(generation: "fixture-gen-1", update: .delta(
+                CoordinatorChatMessageDelta(itemId: "matrix-\(streamedIndex)",
+                    seq: UInt64(999 + streamedIndex * 2), offset: 0, text: "A short streaming reply."))))
+            _ = try waitForTranscript(in: host, grownPast: before)
+            try assertInk("streaming")
+            // A completed item can include the final bytes after the last delta.
+            append(streamedIndex, text: "A short streaming reply, now complete and ready to read.")
+            _ = try waitForTranscript(in: host, grownPast: 0)
+            try assertInk("committed")
+
+            for _ in 0..<3 {
+                try CoordinatorChatPerformanceFixture.scroll(scroll, delta: 250)
+                _ = try waitForTranscript(in: host, grownPast: 0, atTail: false)
+            }
+            XCTAssertLessThan(scroll.documentVisibleRect.maxY, height() - 100)
+            before = height()
+            XCTAssertTrue(model.loadOlderHistoryIfNeeded())
+            let older = (1..<81).map {
+                message(id: "older-\($0)", seq: UInt64($0), text: "Earlier short reply \($0).")
+            }
+            model.apply(.history(CoordinatorChatHistoryPage(items: archived(older),
+                sessionDividers: [], nextCursor: nil)), requestId: "older-page")
+            _ = try waitForTranscript(in: host, grownPast: before, atTail: false)
+            try assertInk("history_prepended")
+            let readingOffset = scroll.documentVisibleRect.minY
+            model.apply(CoordinatorChatTopicEvent(generation: "fixture-gen-1", update: .delta(
+                CoordinatorChatMessageDelta(itemId: "matrix-\(streamedIndex + 1)",
+                    seq: UInt64(1001 + streamedIndex * 2), offset: 0,
+                    text: "Another reply while reading history."))))
+            _ = try waitForTranscript(in: host, grownPast: 0, atTail: false)
+            XCTAssertEqual(scroll.documentVisibleRect.minY, readingOffset, accuracy: 1)
+            try assertInk("reply_while_reading")
+            try AccessibilityTestHelpers.withAccessibilityTree {
+                let jump = try XCTUnwrap(AccessibilityTestHelpers.findIdentifier(
+                    "coordinator-chat-jump-to-latest", in: host))
+                XCTAssertTrue(AccessibilityTestHelpers.performPress(jump))
+            }
+            _ = try waitForTranscript(in: host, grownPast: 0)
+            try assertInk("jump_to_latest")
+        }
+    }
+
     /// Waits for the transcript to show what was just applied: the document
-    /// has grown past `height`, the viewport has reached its new tail, and
+    /// has grown past `height`, the viewport has reached its new tail (unless
+    /// the reader is browsing history), and
     /// neither has moved for a quiet period. It only runs the run loop.
     /// Unlike `settle`, it never asks for layout, which could repair the same
     /// missing layout that resizing repairs.
     /// The default timeout is short so that a broken transcript, which misses
     /// most of these waits, still fails well inside the target's time limit.
-    private func waitForTail(in host: NSView, grownPast height: CGFloat, timeout: TimeInterval = 3,
+    private func waitForTranscript(in host: NSView, grownPast height: CGFloat, timeout: TimeInterval = 3, atTail: Bool = true,
                              file: StaticString = #filePath, line: UInt = #line) throws -> NSScrollView {
         let deadline = Date().addingTimeInterval(timeout)
         var previous: (visible: NSRect, height: CGFloat)?
@@ -143,12 +284,12 @@ final class CoordinatorLargeMessageRenderTests: XCTestCase {
             let next = (visible: scroll.documentVisibleRect, height: document.frame.height)
             if previous.map({ $0 != next }) ?? true { unchangedSince = Date() }
             previous = next
-            if next.height > height, next.visible.maxY >= next.height - 1,
+            if next.height > height, (!atTail || next.visible.maxY >= next.height - 1),
                Date().timeIntervalSince(unchangedSince) >= 0.25 {
                 return scroll
             }
         } while Date() < deadline
-        XCTFail("Transcript tail did not settle past height \(height): \(String(describing: previous))",
+        XCTFail("Transcript did not settle past height \(height): \(String(describing: previous))",
                 file: file, line: line)
         return try XCTUnwrap(CoordinatorChatFollowFixture.findScroll(in: host))
     }

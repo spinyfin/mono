@@ -393,28 +393,12 @@ pub(crate) fn waiting_dependency_wait_label(blocker: &DispatchWaitBlocker) -> Op
     ))
 }
 
-/// One detail line. A blocker from another product already carries its slug and
-/// short id in the title, so it gets no second short-id prefix.
-fn format_blocker_line(blocker: &WaitBlockerRef, reader_product_id: &str) -> String {
-    let state = blocker.state_label.as_deref().unwrap_or(&blocker.status);
-    match blocker.pr_label.as_deref() {
-        Some(pr) => format!("{} — {pr} ({state})", blocker.title),
-        None => match blocker.short_id.filter(|_| blocker.product_id == reader_product_id) {
-            Some(n) => {
-                let prefix = if blocker.kind == "project" { 'P' } else { 'T' };
-                format!("{prefix}{n}: {} ({state})", blocker.title)
-            }
-            None => format!("{} ({state})", blocker.title),
-        },
-    }
-}
-
 fn format_dependency_summary(
-    reader_product_id: &str,
     blockers: Vec<WaitBlockerRef>,
     blocked_detail: Option<&str>,
     missing_ids: &[String],
     walked: Option<&WaitRoot>,
+    via_revision_title: Option<&str>,
 ) -> StatusReasonSummary {
     let detail_note = blocked_detail.map(str::trim).filter(|s| !s.is_empty());
     if let Some(root) = walked.filter(|root| !root.is_empty()) {
@@ -426,15 +410,23 @@ fn format_dependency_summary(
                 root.root_refs()
             };
             let mut detail_lines: Vec<String> = Vec::new();
-            if let Some(chain) = root.chain_caption() {
-                detail_lines.push(chain);
+            let root_ids: HashSet<&str> = root.roots.iter().map(|h| h.id.as_str()).collect();
+            let mut via_hops: Vec<&str> = Vec::new();
+            if let Some(rev_title) = via_revision_title.map(str::trim).filter(|s| !s.is_empty()) {
+                via_hops.push(rev_title);
             }
-            detail_lines.extend(
-                blockers
-                    .iter()
-                    .map(|blocker| format_blocker_line(blocker, reader_product_id)),
-            );
+            if root.chain.len() >= 2 {
+                for hop in &root.chain {
+                    if !root_ids.contains(hop.id.as_str()) {
+                        via_hops.push(hop.title.as_str());
+                    }
+                }
+            }
+            if !via_hops.is_empty() {
+                detail_lines.push(format!("Via: {}", via_hops.join(" → ")));
+            }
             if let Some(note) = detail_note
+                && !note.starts_with(crate::prerequisite_question::ANSWERED_WAITING_DETAIL_PREFIX)
                 && !detail_lines.iter().any(|line| line == note)
                 && note != caption
             {
@@ -448,6 +440,7 @@ fn format_dependency_summary(
             return StatusReasonSummary::builder()
                 .tone(if root.cycle.is_some() { "attention" } else { "pending" })
                 .summary(caption)
+                .maybe_next_step(root.next_step())
                 .maybe_detail(detail)
                 .blockers(blockers)
                 .wait_chain(root.chain_refs())
@@ -496,21 +489,12 @@ fn format_dependency_summary(
         format!("Waiting for {first_name} and {rest} other {noun} (dependency)")
     };
 
-    let mut detail_lines: Vec<String> = blockers
-        .iter()
-        .map(|blocker| format_blocker_line(blocker, reader_product_id))
-        .collect();
-    if let Some(note) = detail_note
-        && !detail_lines.iter().any(|line| line == note)
-        && note != summary
-    {
-        detail_lines.push(note.to_owned());
-    }
-    let detail = if detail_lines.is_empty() {
-        None
-    } else {
-        Some(detail_lines.join("\n"))
-    };
+    // Each blocker's title and state reach the reader through `blockers`, so
+    // detail carries only what they do not say.
+    let detail = detail_note
+        .filter(|note| !note.starts_with(crate::prerequisite_question::ANSWERED_WAITING_DETAIL_PREFIX))
+        .filter(|note| *note != summary)
+        .map(str::to_owned);
 
     StatusReasonSummary::builder()
         .tone("pending")
@@ -697,7 +681,13 @@ fn classify_blocked_task(
             if blockers.is_empty() && missing_ids.is_empty() && detail.is_none() {
                 log_unknown_block_reason(task, runtime, "dependency_without_prereqs");
             }
-            format_dependency_summary(&task.product_id, blockers, detail.as_deref(), &missing_ids, walked)
+            format_dependency_summary(
+                blockers,
+                detail.as_deref(),
+                &missing_ids,
+                walked,
+                for_revision_surface.then_some(task.name.as_str()),
+            )
         }
         Some(reason) if reason.eq_ignore_ascii_case("unknown") => {
             log_unknown_block_reason(task, runtime, "blocked_unknown_code");
@@ -886,7 +876,13 @@ fn summarize_open_revisions(
                     .filter(|id| !blocker_rows.contains_key(id.as_str()))
                     .cloned()
                     .collect();
-                return format_dependency_summary(&rev.product_id, blockers, None, &missing, wait_roots.get(&rev.id));
+                return format_dependency_summary(
+                    blockers,
+                    None,
+                    &missing,
+                    wait_roots.get(&rev.id),
+                    Some(rev.name.as_str()),
+                );
             }
             if reason == DISPATCH_WAIT_REASON_UNCLASSIFIED {
                 return StatusReasonSummary::builder()
@@ -920,12 +916,10 @@ fn summarize_open_revisions(
                 "progress"
             };
             let mut blockers = Vec::new();
-            let mut detail = None;
             if let Some(blocker) = rt.dispatch_wait_blocker.as_ref()
                 && let Some(row) = blocker_rows.get(blocker.work_item_id.as_str())
             {
                 let b_ref = row.to_ref(&rev.product_id);
-                detail = Some(format_blocker_line(&b_ref, &rev.product_id));
                 blockers.push(b_ref);
             }
             return StatusReasonSummary::builder()
@@ -937,7 +931,6 @@ fn summarize_open_revisions(
                         .unwrap_or_else(|| actor_for_wait_reason(reason).to_owned()),
                 )
                 .dispatch_wait_reason(reason)
-                .maybe_detail(detail)
                 .blockers(blockers)
                 .wait_chain(rt.wait_chain.clone())
                 .build();
@@ -1251,20 +1244,13 @@ mod tests {
             .as_ref()
             .expect("parent must carry engine-authored revision status");
         assert_eq!(rev_status.tone, "pending");
+        assert_eq!(rev_status.summary, "Waiting for isse#259 to merge");
         assert_eq!(
-            rev_status.summary,
-            "Waiting on isse#259 'Add parser support': in review (your move)"
+            rev_status.next_step.as_deref(),
+            Some("Your move, on that card: review and merge it.")
         );
         assert!(!rev_status.reason_unknown);
-        assert!(
-            rev_status
-                .detail
-                .as_deref()
-                .unwrap_or_default()
-                .contains("Add parser support — isse#259 (in review)"),
-            "detail={:?}",
-            rev_status.detail
-        );
+        assert_eq!(rev_status.detail.as_deref(), Some("Via: Rebase onto main"));
         assert_eq!(rev_status.blockers.len(), 1);
         assert_eq!(
             rev_status.blockers[0].pr_url.as_deref(),
@@ -1276,9 +1262,10 @@ mod tests {
         // The revision itself also carries the same concrete blocked summary.
         let rev_card = tree.tasks.iter().find(|t| t.id == rev.id).unwrap();
         let blocked = rev_card.blocked_status_summary.as_ref().unwrap();
+        assert_eq!(blocked.summary, "Waiting for isse#259 to merge");
         assert_eq!(
-            blocked.summary,
-            "Waiting on isse#259 'Add parser support': in review (your move)"
+            blocked.next_step.as_deref(),
+            Some("Your move, on that card: review and merge it.")
         );
         assert_eq!(blocked.blockers.len(), 1);
 
@@ -1292,7 +1279,7 @@ mod tests {
                 .in_progress_revision_status
                 .as_ref()
                 .map(|s| s.summary.as_str()),
-            Some("Waiting on isse#259 'Add parser support': in review (your move)")
+            Some("Waiting for isse#259 to merge")
         );
     }
 
@@ -1501,10 +1488,7 @@ mod tests {
             .find(|r| r.work_item_id == dependent.id)
             .unwrap();
         assert_eq!(rt.dispatch_wait_reason.as_deref(), Some("waiting_dependency"));
-        assert_eq!(
-            rt.dispatch_wait_label.as_deref(),
-            Some("Waiting on isse#259 'Add parser support': CI running (external)")
-        );
+        assert_eq!(rt.dispatch_wait_label.as_deref(), Some("Waiting for isse#259 to merge"));
         let blocker = rt.dispatch_wait_blocker.as_ref().expect("blocker");
         assert_eq!(blocker.title.as_deref(), Some("Add parser support"));
         assert_eq!(blocker.pr_label.as_deref(), Some("isse#259"));
@@ -1519,10 +1503,13 @@ mod tests {
         }
         let blocked_tree = db.get_work_tree(&product.id).unwrap();
         let blocked_card = blocked_tree.chores.iter().find(|c| c.id == dependent.id).unwrap();
+        let blocked_summary = blocked_card.blocked_status_summary.as_ref().unwrap();
+        assert_eq!(blocked_summary.summary, "Waiting for isse#259 to merge");
         assert_eq!(
-            blocked_card.blocked_status_summary.as_ref().unwrap().summary,
-            "Waiting on isse#259 'Add parser support': CI running (external)"
+            blocked_summary.next_step.as_deref(),
+            Some("Nothing is needed from you.")
         );
+        assert_eq!(blocked_summary.blockers[0].state_label.as_deref(), Some("CI running"));
         {
             let conn = db.connect().unwrap();
             conn.execute(
@@ -1533,9 +1520,12 @@ mod tests {
         }
         let queued_tree = db.get_work_tree(&product.id).unwrap();
         let queued_card = queued_tree.chores.iter().find(|c| c.id == dependent.id).unwrap();
+        let queued_summary = queued_card.blocked_status_summary.as_ref().unwrap();
+        assert_eq!(queued_summary.summary, "Waiting for isse#259 to merge");
+        assert_eq!(queued_summary.next_step.as_deref(), Some("Nothing is needed from you."));
         assert_eq!(
-            queued_card.blocked_status_summary.as_ref().unwrap().summary,
-            "Waiting on isse#259 'Add parser support': in merge queue, position 3 (external)"
+            queued_summary.blockers[0].state_label.as_deref(),
+            Some("in merge queue, position 3")
         );
         {
             let conn = db.connect().unwrap();
@@ -1554,7 +1544,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             waiting.dispatch_wait_label.as_deref(),
-            Some("Waiting on isse#259 'Add parser support': in merge queue, position 3 (external)")
+            Some("Waiting for isse#259 to merge")
         );
         let card = tree.chores.iter().find(|c| c.id == dependent.id).unwrap();
         assert_ne!(card.status, TaskStatus::Blocked);
@@ -1594,9 +1584,10 @@ mod tests {
             blocked.blockers[0].state_label.as_deref(),
             Some("awaiting gatekeeper decision")
         );
+        assert_eq!(blocked.summary, "Waiting for 'Needs a decision'");
         assert_eq!(
-            blocked.summary,
-            "Waiting on 'Needs a decision': awaiting gatekeeper decision (your move)"
+            blocked.next_step.as_deref(),
+            Some("Your move, on that card: review the gatekeeper decision.")
         );
         assert!(!blocked.blockers[0].state_label.as_deref().unwrap().contains("unknown"));
     }

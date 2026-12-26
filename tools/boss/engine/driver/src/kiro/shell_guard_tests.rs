@@ -1,10 +1,11 @@
 //! Exercise the installed shell hook, including failures before authorization.
 
 use std::fs;
-use std::io::{Read, Write};
-use std::os::unix::net::UnixListener;
-use std::path::Path;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::os::unix::net::{UnixListener, UnixStream};
+use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
@@ -16,16 +17,36 @@ use super::tests::KiroTestFixture;
 use crate::{AgentDriver, WorkerKind};
 
 const TEST_GUARD_DEADLINE_SECS: f64 = 0.6;
+const TEST_START_TIMEOUT: Duration = Duration::from_secs(15);
+const ADAPTER_DEADLINE_DENY_MESSAGE: &str = "Boss shell authorization failed (TimeoutExpired)";
 
-fn deadline_command(control_dir: &Path, input: &crate::PermissionInput) -> String {
+fn deadline_command(control_dir: &Path, input: &crate::PermissionInput, ready_file: &Path) -> String {
     // Load the installed, attested adapter unchanged, then shorten only the
-    // parent supervisor's deadline. Its child still executes the real guard
-    // chain, and the normal installed-hook test uses production timing.
+    // parent supervisor's deadline and hold its countdown until the test
+    // confirms the guard has started (and, for the detached test, that the
+    // child has escaped). Its child still executes the real guard chain, and
+    // the normal installed-hook test uses production timing.
+    let ready_file_json = serde_json::to_string(ready_file).unwrap();
     let harness = format!(
-        "import runpy, sys\npath = sys.argv.pop(1)\nsys.argv[0] = path\n\
-         main = runpy.run_path(path)['main']\n\
-         main.__globals__['KIRO_SHELL_GUARD_DEADLINE_SECS'] = {TEST_GUARD_DEADLINE_SECS}\n\
-         main()\n"
+        concat!(
+            "import os, runpy, subprocess, sys, time\n",
+            "path = sys.argv.pop(1)\n",
+            "sys.argv[0] = path\n",
+            "ready_file = {ready_file_json}\n",
+            "real_communicate = subprocess.Popen.communicate\n",
+            "def gated_communicate(self, input=None, timeout=None):\n",
+            "    subprocess.Popen.communicate = real_communicate\n",
+            "    safety_deadline = time.monotonic() + 30.0\n",
+            "    while not os.path.exists(ready_file) and self.poll() is None and time.monotonic() < safety_deadline:\n",
+            "        time.sleep(0.005)\n",
+            "    return real_communicate(self, input=input, timeout=timeout)\n",
+            "subprocess.Popen.communicate = gated_communicate\n",
+            "main = runpy.run_path(path)['main']\n",
+            "main.__globals__['KIRO_SHELL_GUARD_DEADLINE_SECS'] = {deadline_secs}\n",
+            "main()\n",
+        ),
+        ready_file_json = ready_file_json,
+        deadline_secs = TEST_GUARD_DEADLINE_SECS,
     );
     let command = super::permissions::pre_tool_use_deny_only_command(control_dir, input);
     let invocation = "python3 -I ";
@@ -37,7 +58,207 @@ fn deadline_command(control_dir: &Path, input: &crate::PermissionInput) -> Strin
     )
 }
 
+fn format_deadline_diag(
+    test_name: &str,
+    elapsed: Duration,
+    started_file: &Path,
+    pid_file: Option<&Path>,
+    connected: bool,
+    reason: &str,
+    result: Option<&Output>,
+) -> String {
+    let guard_started = started_file.exists();
+    let pid_file_present = pid_file.is_some_and(Path::exists);
+    let (exit_status, stderr) = match result {
+        Some(output) => {
+            let status = output
+                .status
+                .code()
+                .map_or_else(|| format!("{:?}", output.status), |code| code.to_string());
+            (status, String::from_utf8_lossy(&output.stderr).into_owned())
+        }
+        None => ("unfinished".to_owned(), "<unfinished>".to_owned()),
+    };
+    format!(
+        "SHELL_GUARD_DEADLINE_DIAG test={test_name} elapsed_ms={} guard_started={guard_started} pid_file={pid_file_present} connected={connected} reason={reason:?} exit_status={exit_status} stderr={stderr:?}",
+        elapsed.as_millis()
+    )
+}
+
+fn fail_with_diag(
+    test_name: &str,
+    started_at: Instant,
+    started_file: &Path,
+    pid_file: Option<&Path>,
+    connected: bool,
+    reason: &str,
+    result: Option<&Output>,
+) -> ! {
+    let diag = format_deadline_diag(
+        test_name,
+        started_at.elapsed(),
+        started_file,
+        pid_file,
+        connected,
+        reason,
+        result,
+    );
+    eprintln!("{diag}");
+    panic!("{diag}");
+}
+
+enum GuardSocket {
+    Listening(UnixListener),
+    Connected(UnixStream),
+    Closed,
+}
+
+struct GuardTestCleanup {
+    ready_file: PathBuf,
+    pid_file: Option<PathBuf>,
+    socket: GuardSocket,
+    escaped_pid: Option<i32>,
+    invoke_handle: Option<JoinHandle<std::io::Result<Output>>>,
+}
+
+impl GuardTestCleanup {
+    fn new(ready_file: PathBuf, pid_file: Option<PathBuf>, listener: UnixListener) -> Self {
+        Self {
+            ready_file,
+            pid_file,
+            socket: GuardSocket::Listening(listener),
+            escaped_pid: None,
+            invoke_handle: None,
+        }
+    }
+
+    fn release_deadline(&self) {
+        let _ = fs::write(&self.ready_file, "1");
+    }
+
+    /// A supervisor that hangs or cannot run is returned as an error, never
+    /// a panic, so callers can report it on the diagnostic line.
+    fn join_invoke(&mut self) -> Result<Output, String> {
+        let handle = self.invoke_handle.take().ok_or("invoke thread already joined")?;
+        match handle.join() {
+            Ok(result) => result.map_err(|error| error.to_string()),
+            Err(payload) => {
+                let message = payload
+                    .downcast_ref::<String>()
+                    .map(String::as_str)
+                    .or_else(|| payload.downcast_ref::<&str>().copied())
+                    .unwrap_or("unknown panic");
+                Err(format!("thread panicked: {message}"))
+            }
+        }
+    }
+
+    fn invoke_finished(&self) -> bool {
+        self.invoke_handle.as_ref().is_some_and(JoinHandle::is_finished)
+    }
+
+    /// The reason and output to report for a failure, including the invoke
+    /// error when the invoke thread has already failed.
+    fn finish_for_diag(&mut self, reason: &str) -> (String, Option<Output>) {
+        if !self.invoke_finished() {
+            return (reason.to_owned(), None);
+        }
+        match self.join_invoke() {
+            Ok(output) => (reason.to_owned(), Some(output)),
+            Err(error) => (format!("{reason}; invoke failed: {error}"), None),
+        }
+    }
+
+    fn connected_stream_mut(&mut self) -> &mut UnixStream {
+        match &mut self.socket {
+            GuardSocket::Connected(stream) => stream,
+            _ => panic!("guard stream active"),
+        }
+    }
+}
+
+impl Drop for GuardTestCleanup {
+    fn drop(&mut self) {
+        // Close the control socket first so a child waiting in select() exits
+        // immediately and a child that escapes later fails to connect and exits.
+        self.socket = GuardSocket::Closed;
+        self.release_deadline();
+        if let Some(pid) = self.escaped_pid.take() {
+            // The escaped child called os.setsid(), so its group id is its pid.
+            boss_command_runner::kill_process_group(pid as u32);
+        } else if let Some(pid_file) = &self.pid_file
+            && let Ok(text) = fs::read_to_string(pid_file)
+            && let Ok(pid) = text.trim().parse::<u32>()
+        {
+            boss_command_runner::kill_process_group(pid);
+        }
+        if let Some(handle) = self.invoke_handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+fn accept_guard_connection(
+    test_name: &str,
+    started_at: Instant,
+    started_file: &Path,
+    pid_file: Option<&Path>,
+    cleanup: &mut GuardTestCleanup,
+) -> UnixStream {
+    let start_deadline = Instant::now() + TEST_START_TIMEOUT;
+    loop {
+        let accepted = match &cleanup.socket {
+            GuardSocket::Listening(listener) => listener.accept(),
+            _ => panic!("guard listener active"),
+        };
+        match accepted {
+            Ok((conn, _)) => {
+                // macOS inherits O_NONBLOCK from the listener; switch back to
+                // blocking so read_exact/read_line respect set_read_timeout.
+                conn.set_nonblocking(false).unwrap();
+                return conn;
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                let reason = if cleanup.invoke_finished() {
+                    "guard exited before connecting"
+                } else if Instant::now() >= start_deadline {
+                    "timed out waiting for guard connection"
+                } else {
+                    std::thread::sleep(Duration::from_millis(10));
+                    continue;
+                };
+                let (reason, output) = cleanup.finish_for_diag(reason);
+                fail_with_diag(
+                    test_name,
+                    started_at,
+                    started_file,
+                    pid_file,
+                    false,
+                    &reason,
+                    output.as_ref(),
+                );
+            }
+            Err(error) => {
+                let (reason, output) = cleanup.finish_for_diag(&format!("accept failed: {error}"));
+                fail_with_diag(
+                    test_name,
+                    started_at,
+                    started_file,
+                    pid_file,
+                    false,
+                    &reason,
+                    output.as_ref(),
+                );
+            }
+        }
+    }
+}
+
 fn invoke(command: &str, workspace: &Path, shell: &str) -> Output {
+    try_invoke(command, workspace, shell).unwrap()
+}
+
+fn try_invoke(command: &str, workspace: &Path, shell: &str) -> std::io::Result<Output> {
     let payload = json!({
         "session_id": "shell-guard-test", "hook_event_name": "PreToolUse",
         "cwd": workspace, "tool_name": "execute_bash",
@@ -56,7 +277,6 @@ fn invoke(command: &str, workspace: &Path, shell: &str) -> Output {
         Duration::from_secs(KIRO_SHELL_GUARD_DEADLINE_SECS + 15),
         |_| {},
     )
-    .unwrap()
 }
 
 #[tokio::test]
@@ -132,6 +352,8 @@ async fn installed_shell_guard_allows_quoted_search_and_denies_policy_and_adapte
 
 #[tokio::test]
 async fn shell_guard_deadline_denies_a_stalled_policy_guard() {
+    let test_name = "shell_guard_deadline_denies_a_stalled_policy_guard";
+    let started_at = Instant::now();
     let fx = KiroTestFixture::new(None, true);
     let driver = KiroDriver::default();
     let run_id = "shell-deadline-test";
@@ -147,39 +369,90 @@ async fn shell_guard_deadline_denies_a_stalled_policy_guard() {
     input.path_guard_script = Some(guard.clone());
     driver.write_permission_config(&input, &fx.workspace).await.unwrap();
     let socket = fx._temp.path().join("guard.sock");
+    let started_file = fx._temp.path().join("guard.started");
+    let ready_file = fx._temp.path().join("guard.ready");
     let listener = UnixListener::bind(&socket).unwrap();
     listener.set_nonblocking(true).unwrap();
+    // The guard runs in its own session, out of reach of the outer timeout's
+    // group kill, so it waits on the control socket and exits when that closes.
     fs::write(
         &guard,
         format!(
-            "import socket, time\ns = socket.socket(socket.AF_UNIX)\ns.connect({})\ns.sendall(b'started')\ntime.sleep(60)\n",
-            serde_json::to_string(&socket).unwrap()
+            "import select, socket\nfrom pathlib import Path\n\
+             Path({}).write_text('1')\n\
+             s = socket.socket(socket.AF_UNIX)\n\
+             s.connect({})\n\
+             s.sendall(b'started')\n\
+             select.select([s], [], [], 60)\n",
+            serde_json::to_string(&started_file).unwrap(),
+            serde_json::to_string(&socket).unwrap(),
         ),
     )
     .unwrap();
-    let command = deadline_command(&runtime.control_dir, &input);
+    let command = deadline_command(&runtime.control_dir, &input, &ready_file);
     let workspace = fx.workspace.clone();
-    let invoke_command = command.clone();
-    let handle = std::thread::spawn(move || invoke(&invoke_command, &workspace, "pwd"));
-    let start_deadline = Instant::now() + Duration::from_secs(2);
-    let (mut stream, _) = loop {
-        match listener.accept() {
-            Ok(conn) => break conn,
-            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock && Instant::now() < start_deadline => {
-                std::thread::sleep(Duration::from_millis(10));
-            }
-            Err(error) => panic!("stalled guard must have started: {error}"),
-        }
-    };
-    stream.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+    let mut cleanup = GuardTestCleanup::new(ready_file, None, listener);
+    cleanup.invoke_handle = Some(std::thread::spawn(move || try_invoke(&command, &workspace, "pwd")));
+    let mut stream = accept_guard_connection(test_name, started_at, &started_file, None, &mut cleanup);
+    stream.set_read_timeout(Some(TEST_START_TIMEOUT)).unwrap();
     let mut started = [0; 7];
-    stream.read_exact(&mut started).expect("stalled guard sent started");
-    assert_eq!(&started, b"started");
+    if let Err(error) = stream.read_exact(&mut started) {
+        let (reason, output) = cleanup.finish_for_diag(&format!("stalled guard did not send started: {error}"));
+        fail_with_diag(
+            test_name,
+            started_at,
+            &started_file,
+            None,
+            true,
+            &reason,
+            output.as_ref(),
+        );
+    }
+    if &started != b"started" {
+        let (reason, output) = cleanup.finish_for_diag(&format!("unexpected started bytes: {started:?}"));
+        fail_with_diag(
+            test_name,
+            started_at,
+            &started_file,
+            None,
+            true,
+            &reason,
+            output.as_ref(),
+        );
+    }
     stream.set_nonblocking(true).unwrap();
-    let result = handle.join().expect("deadline invoke thread");
-    assert_eq!(result.status.code(), Some(2));
-    assert!(String::from_utf8_lossy(&result.stderr).contains("DENY"));
+    cleanup.socket = GuardSocket::Connected(stream);
+    // Start the real adapter deadline only after the guard has reported started.
+    cleanup.release_deadline();
+    let result = match cleanup.join_invoke() {
+        Ok(output) => output,
+        Err(error) => fail_with_diag(test_name, started_at, &started_file, None, true, &error, None),
+    };
+    let stderr = String::from_utf8_lossy(&result.stderr);
+    if result.status.code() != Some(2) || !stderr.contains("DENY") || !stderr.contains("TimeoutExpired") {
+        fail_with_diag(
+            test_name,
+            started_at,
+            &started_file,
+            None,
+            true,
+            "unexpected exit status or missing DENY/TimeoutExpired",
+            Some(&result),
+        );
+    }
+    if !stderr.contains(ADAPTER_DEADLINE_DENY_MESSAGE) {
+        fail_with_diag(
+            test_name,
+            started_at,
+            &started_file,
+            None,
+            true,
+            "denied by a different path than the adapter complete-chain deadline",
+            Some(&result),
+        );
+    }
     // EOF proves the guard has exited, even before init reaps its process.
+    let stream = cleanup.connected_stream_mut();
     let deadline = Instant::now() + Duration::from_secs(2);
     loop {
         match stream.read(&mut [0]) {
@@ -187,13 +460,23 @@ async fn shell_guard_deadline_denies_a_stalled_policy_guard() {
             Err(error) if error.kind() == std::io::ErrorKind::WouldBlock && Instant::now() < deadline => {
                 std::thread::sleep(Duration::from_millis(10));
             }
-            result => panic!("deadline left the guard running: {result:?}"),
+            other => fail_with_diag(
+                test_name,
+                started_at,
+                &started_file,
+                None,
+                true,
+                &format!("deadline left the guard running: {other:?}"),
+                Some(&result),
+            ),
         }
     }
 }
 
 #[tokio::test]
 async fn shell_guard_deadline_denies_when_detached_descendant_retains_output_pipes() {
+    let test_name = "shell_guard_deadline_denies_when_detached_descendant_retains_output_pipes";
+    let started_at = Instant::now();
     let fx = KiroTestFixture::new(None, true);
     let driver = KiroDriver::default();
     let run_id = "shell-detached-test";
@@ -208,31 +491,119 @@ async fn shell_guard_deadline_denies_when_detached_descendant_retains_output_pip
     let mut input = fx.permission_input(run_id, WorkerKind::Standard, false);
     input.path_guard_script = Some(guard.clone());
     driver.write_permission_config(&input, &fx.workspace).await.unwrap();
+    let started_file = fx._temp.path().join("detached.started");
     let pid_file = fx._temp.path().join("detached.pid");
-    fs::write(&guard, format!(
-        "import os, time\nfrom pathlib import Path\nif os.fork() == 0:\n    os.setsid()\n    Path({}).write_text(str(os.getpid()))\n    time.sleep(60)\nelse:\n    time.sleep(60)\n",
-        serde_json::to_string(&pid_file).unwrap(),
-    )).unwrap();
-    let command = deadline_command(&runtime.control_dir, &input);
+    let ready_file = fx._temp.path().join("detached.ready");
+    let socket = fx._temp.path().join("detached.sock");
+    let listener = UnixListener::bind(&socket).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let pid_file_tmp = fx._temp.path().join("detached.pid.tmp");
+    fs::write(
+        &guard,
+        format!(
+            concat!(
+                "import os, select, socket\n",
+                "from pathlib import Path\n",
+                "Path({}).write_text('1')\n",
+                "child = os.fork()\n",
+                "if child == 0:\n",
+                "    os.setsid()\n",
+                "    pid_text = str(os.getpid())\n",
+                "    Path({}).write_text(pid_text)\n",
+                "    os.replace({}, {})\n",
+                "    try:\n",
+                "        s = socket.socket(socket.AF_UNIX)\n",
+                "        s.connect({})\n",
+                "        s.sendall((pid_text + '\\n').encode())\n",
+                "        select.select([s], [], [], 60)\n",
+                "    except OSError:\n",
+                "        pass\n",
+                "    os._exit(0)\n",
+                "else:\n",
+                "    os.waitpid(child, 0)\n",
+            ),
+            serde_json::to_string(&started_file).unwrap(),
+            serde_json::to_string(&pid_file_tmp).unwrap(),
+            serde_json::to_string(&pid_file_tmp).unwrap(),
+            serde_json::to_string(&pid_file).unwrap(),
+            serde_json::to_string(&socket).unwrap(),
+        ),
+    )
+    .unwrap();
+    let command = deadline_command(&runtime.control_dir, &input, &ready_file);
     let workspace = fx.workspace.clone();
-    let invoke_command = command.clone();
-    let handle = std::thread::spawn(move || invoke(&invoke_command, &workspace, "pwd"));
-    let start_deadline = Instant::now() + Duration::from_secs(2);
-    let pid: i32 = loop {
-        if let Ok(text) = fs::read_to_string(&pid_file)
-            && let Ok(pid) = text.trim().parse()
-        {
-            break pid;
+    let mut cleanup = GuardTestCleanup::new(ready_file, Some(pid_file.clone()), listener);
+    cleanup.invoke_handle = Some(std::thread::spawn(move || try_invoke(&command, &workspace, "pwd")));
+    let stream = accept_guard_connection(test_name, started_at, &started_file, Some(&pid_file), &mut cleanup);
+    stream.set_read_timeout(Some(TEST_START_TIMEOUT)).unwrap();
+    let mut reader = BufReader::new(stream);
+    let mut pid_line = String::new();
+    if let Err(error) = reader.read_line(&mut pid_line) {
+        let (reason, output) = cleanup.finish_for_diag(&format!("detached child did not report pid: {error}"));
+        fail_with_diag(
+            test_name,
+            started_at,
+            &started_file,
+            Some(&pid_file),
+            true,
+            &reason,
+            output.as_ref(),
+        );
+    }
+    let pid: i32 = match pid_line.trim().parse() {
+        Ok(pid) => pid,
+        Err(error) => {
+            let (reason, output) =
+                cleanup.finish_for_diag(&format!("detached child sent invalid pid {pid_line:?}: {error}"));
+            fail_with_diag(
+                test_name,
+                started_at,
+                &started_file,
+                Some(&pid_file),
+                true,
+                &reason,
+                output.as_ref(),
+            );
         }
-        assert!(Instant::now() < start_deadline, "detached guard started");
-        std::thread::sleep(Duration::from_millis(10));
     };
-    let result = handle.join().expect("deadline invoke thread");
-    // Terminate the escaped fixture before checking the result.
-    Command::new("/bin/kill")
-        .args(["-KILL", &pid.to_string()])
-        .status()
-        .unwrap();
-    assert_eq!(result.status.code(), Some(2));
-    assert!(String::from_utf8_lossy(&result.stderr).contains("DENY"));
+    cleanup.escaped_pid = Some(pid);
+    cleanup.socket = GuardSocket::Connected(reader.into_inner());
+    // Start the real adapter deadline only after the detached child has escaped.
+    cleanup.release_deadline();
+    let result = match cleanup.join_invoke() {
+        Ok(output) => output,
+        Err(error) => fail_with_diag(
+            test_name,
+            started_at,
+            &started_file,
+            Some(&pid_file),
+            true,
+            &error,
+            None,
+        ),
+    };
+    let stderr = String::from_utf8_lossy(&result.stderr);
+    if result.status.code() != Some(2) || !stderr.contains("DENY") || !stderr.contains("TimeoutExpired") {
+        fail_with_diag(
+            test_name,
+            started_at,
+            &started_file,
+            Some(&pid_file),
+            true,
+            "unexpected exit status or missing DENY/TimeoutExpired",
+            Some(&result),
+        );
+    }
+    if !stderr.contains(ADAPTER_DEADLINE_DENY_MESSAGE) {
+        fail_with_diag(
+            test_name,
+            started_at,
+            &started_file,
+            Some(&pid_file),
+            true,
+            "denied by a different path than the adapter complete-chain deadline",
+            Some(&result),
+        );
+    }
+    drop(cleanup);
 }

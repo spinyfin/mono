@@ -248,6 +248,11 @@ pub(crate) fn attach_in_progress_ci_fix_revision_flag(
     for item in tasks.iter_mut().chain(chores.iter_mut()) {
         item.has_in_progress_ci_fix_revision = false;
     }
+    if let Err(err) =
+        crate::ci_continuation::attach_ci_continuation_state(conn, tasks.iter_mut().chain(chores.iter_mut()))
+    {
+        tracing::warn!(?err, "{caller}: failed to attach ci_continuation; ignoring");
+    }
 
     let mut lookup: HashMap<String, (TaskKind, Option<String>)> = HashMap::new();
     for t in tasks.iter().chain(chores.iter()) {

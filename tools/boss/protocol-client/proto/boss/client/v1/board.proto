@@ -48,6 +48,9 @@ message NavigatorCard {
   string ci_status = 9;
   string merge_readiness = 10;
   optional uint64 short_id = 11; // Per-product number shown to people.
+  // Engine-chosen tone for merge_readiness: "neutral", "progress", "pending",
+  // "attention", or "good". Empty when the engine has no tone to offer.
+  string merge_readiness_tone = 12;
 }
 message NavigatorActivity {
   string execution_id = 1;

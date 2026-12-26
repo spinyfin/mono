@@ -70,6 +70,27 @@ pub(super) async fn write_claimed_probe(
             ProbeDispatchOutcome::Dispatched(state)
         }
         Err(PaneSendFailure::Tmux(error)) if error.is::<super::pane_provider_limit::ProviderLimitDialogOnScreen>() => {
+            if error
+                .downcast_ref::<super::pane_provider_limit::ProviderLimitDialogOnScreen>()
+                .is_some_and(super::pane_provider_limit::ProviderLimitDialogOnScreen::requeue_failed)
+            {
+                tracing::warn!(
+                    run_id,
+                    slot_id,
+                    probe_id = %probe_id,
+                    %error,
+                    "provider-limit requeue failed; returning claimed probe to queue for retry",
+                );
+                server_state.set_probe_lifecycle(&probe_id, ProbeDeliveryState::Queued);
+                return settle_released_probe_for_dispatch(
+                    server_state,
+                    run_id,
+                    probe,
+                    "the provider-limit requeue failed and the run had already been released, so there \
+                     was nothing left to retry against",
+                )
+                .await;
+            }
             let state = server_state
                 .settle_provider_limited_probe(run_id, &probe_id, error.to_string())
                 .await;
@@ -456,6 +477,27 @@ pub(super) async fn inject_claimed_probe(
         PaneInjectOutcome::SendFailed(PaneSendFailure::Tmux(error))
             if error.is::<super::pane_provider_limit::ProviderLimitDialogOnScreen>() =>
         {
+            if error
+                .downcast_ref::<super::pane_provider_limit::ProviderLimitDialogOnScreen>()
+                .is_some_and(super::pane_provider_limit::ProviderLimitDialogOnScreen::requeue_failed)
+            {
+                tracing::warn!(
+                    run_id,
+                    slot_id,
+                    probe_id = %probe_id,
+                    %error,
+                    "provider-limit requeue failed during mid-turn probe; returning claimed probe to queue for retry",
+                );
+                server_state.set_probe_lifecycle(&probe_id, ProbeDeliveryState::Queued);
+                return settle_released_probe_for_dispatch(
+                    server_state,
+                    run_id,
+                    probe,
+                    "the provider-limit requeue failed and the run had already been released, so there \
+                     was nothing left to retry against",
+                )
+                .await;
+            }
             let state = server_state
                 .settle_provider_limited_probe(run_id, &probe_id, error.to_string())
                 .await;

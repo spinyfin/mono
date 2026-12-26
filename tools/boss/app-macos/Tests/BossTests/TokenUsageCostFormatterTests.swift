@@ -116,7 +116,8 @@ final class TokenUsageCostFormatterTests: XCTestCase {
         kinds: [UnmeasuredKindCount] = [],
         coordinators: [CostUnmeasuredCoordinatorRow] = [],
         truncated: Bool = false,
-        gaps: [String] = []
+        gaps: [String] = [],
+        driverCoverage: [DriverUsageCoverage] = []
     ) -> TopCostReport {
         TopCostReport(
             rows: rows,
@@ -126,6 +127,7 @@ final class TokenUsageCostFormatterTests: XCTestCase {
             generatedAtEpochS: 1_784_000_000,
             limit: 100,
             pricingGaps: gaps,
+            driverCoverage: driverCoverage,
             sinceEpochS: 1_783_000_000,
             truncated: truncated,
             untilEpochS: 1_784_000_000
@@ -451,6 +453,30 @@ final class TokenUsageCostFormatterTests: XCTestCase {
         let estimating = TokenUsageFormatter.topRunsNotes(report, estimateRequested: true)
         XCTAssertEqual(estimating.count, 2)
         XCTAssertTrue(estimating[1].contains("mystery-model"))
+    }
+
+    func testDriverCoverageUnpricedModelsSuppressLegacyPricingGapsNote() {
+        var coverage = DriverUsageCoverage(
+            driver: "claude",
+            runsTotal: 4,
+            runsMeasured: 4,
+            runsPriced: 3,
+            runsUnpriced: 1,
+            runsCreditBilled: 0,
+            runsUnmeasured: 0,
+            runsNeverLaunched: 0,
+            classes: [],
+            unpricedCauses: [UnpricedCauseCount(cause: "unknown_model", runs: 1)]
+        )
+        coverage.unpricedModels = [
+            UnpricedModelUsage(cause: "unknown_model", model: "claude-opus-5-7", runs: 1, tokens: 250, tokenShare: 0.25)
+        ]
+        let report = topReport(gaps: ["claude-opus-5-7"], driverCoverage: [coverage])
+        XCTAssertTrue(TokenUsageFormatter.topRunsNotes(report, estimateRequested: true).isEmpty)
+        XCTAssertEqual(
+            TokenUsageUnpricedNotice.lines(report.driverCoverage),
+            ["claude: claude-opus-5-7 has no list price — 25.0% of claude tokens (1 run)"]
+        )
     }
 
     func testNoNotesWhenNothingWasLeftOut() {

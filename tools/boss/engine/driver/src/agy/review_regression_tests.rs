@@ -75,7 +75,10 @@ fn shared_forwarder_updates_do_not_change_live_hooks() {
     assert_eq!(decision(&body), "auto_approve", "{body} {stderr}");
     assert_eq!(fs::read_to_string(log).unwrap(), payload.to_string());
     let hooks: Value = serde_json::from_slice(&fs::read(hooks_file_path(&fx.process_home)).unwrap()).unwrap();
-    assert_eq!(hooks["boss"], json!(authorization_hooks_map(&fx.obs()).unwrap()));
+    assert_eq!(
+        hooks["boss"],
+        json!(authorization_hooks_map(&fx.obs(), fx.interception(|_| {}).feature_flags_path.as_deref()).unwrap())
+    );
     let private = gemini_config_dir(&fx.process_home).join("boss-event");
     for event in AGY_HOOK_EVENTS {
         assert!(hooks["boss"][event].to_string().contains(private.to_str().unwrap()));
@@ -176,4 +179,45 @@ fn command_name_queries_are_not_executions() {
             ("command bossctl", "deny"),
         ],
     );
+}
+
+/// Replays the installed hook command itself, so the flags path must travel
+/// with the command rather than come from the test's environment.
+#[test]
+fn installed_hook_command_honours_the_disabled_shell_flag() {
+    let fx = Fixture::new("shell-kill-switch");
+    fx.install(WorkerKind::Standard);
+    let flags = fx.interception(|_| {}).feature_flags_path.unwrap();
+    fs::create_dir_all(flags.parent().unwrap()).unwrap();
+    let hooks: Value = serde_json::from_slice(&fs::read(hooks_file_path(&fx.process_home)).unwrap()).unwrap();
+    let command = hooks["boss"]["PreToolUse"][0]["hooks"][0]["command"].as_str().unwrap();
+    let replay = |shell_command: &str| -> Value {
+        let adapter = adapter_command(&fx.process_home, &[]);
+        let mut child = std::process::Command::new("sh")
+            .args(["-c", command])
+            .env_remove("BOSS_STRUCTURED_OUTPUT")
+            .env_remove("BOSS_FEATURE_FLAGS_PATH")
+            .envs(adapter.get_envs().filter_map(|(key, value)| Some((key, value?))))
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn installed hook command");
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(run_command_payload(shell_command).to_string().as_bytes())
+            .unwrap();
+        let output = child.wait_with_output().unwrap();
+        serde_json::from_slice(&output.stdout)
+            .unwrap_or_else(|error| panic!("{error}: {}", String::from_utf8_lossy(&output.stderr)))
+    };
+    for (enabled, expected) in [(true, "auto_approve"), (false, "deny"), (true, "auto_approve")] {
+        fs::write(&flags, format!("shell_noexec_and_literal_for = {enabled}\n")).unwrap();
+        for shell_command in ["bash -n tools/check.sh", "for x in a b; do echo $x; done"] {
+            let body = replay(shell_command);
+            assert_eq!(decision(&body), expected, "flag {enabled}, {shell_command}: {body}");
+        }
+    }
 }

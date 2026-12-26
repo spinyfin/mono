@@ -268,6 +268,7 @@ extension EngineClient {
             inProgressRevisionStatus: StatusReasonSummary.parse(payload["in_progress_revision_status"]),
             blockedStatusSummary: StatusReasonSummary.parse(payload["blocked_status_summary"]),
             hasInProgressCiFixRevision: (payload["has_in_progress_ci_fix_revision"] as? Bool) ?? false,
+            ciContinuation: payload["ci_continuation"] as? String,
             hasAttachments: (payload["has_attachments"] as? Bool) ?? false,
             effortLevel: EffortChipMapping.normalized(payload["effort_level"] as? String),
             reasoning: (payload["reasoning"] as? String)
@@ -810,7 +811,6 @@ extension EngineClient {
         let restartPending = (payload["restart_pending"] as? NSNumber)?.boolValue ?? false
         let busy = (payload["busy"] as? NSNumber)?.boolValue ?? false
         let enabled = (payload["enabled"] as? NSNumber)?.boolValue ?? true
-        let codexFlagEnabled = (payload["codex_flag_enabled"] as? NSNumber)?.boolValue ?? false
         let nativeChatEnabled = (payload["native_chat_enabled"] as? NSNumber)?.boolValue ?? false
         return CoordinatorConfigStatus(
             driver: driver,
@@ -827,7 +827,6 @@ extension EngineClient {
             restartPending: restartPending,
             busy: busy,
             enabled: enabled,
-            codexFlagEnabled: codexFlagEnabled,
             nativeChatEnabled: nativeChatEnabled
         )
     }

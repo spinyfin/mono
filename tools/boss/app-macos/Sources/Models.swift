@@ -189,6 +189,10 @@ struct WorkTask: Identifiable, Hashable {
     /// (`ci-fix:*` or human-filed). Unrelated review or conflict revisions
     /// leave this `false`. Mirrors `has_in_progress_ci_fix_revision` on the wire.
     var hasInProgressCiFixRevision: Bool = false
+    /// `waiting`, `failed`, or `failed_needs_attention` while a PR delivered
+    /// ahead of its CI is held for required checks. Mirrors `ci_continuation`
+    /// on the wire.
+    var ciContinuation: String? = nil
     /// `true` when this row's own attachments (or, for a chain-root task, a
     /// direct revision child's own attachments) are non-empty. Derived
     /// projection, not stored. Gates the kanban card's screenshot-viewer
@@ -436,8 +440,18 @@ enum WorkBlockedBadge {
     static func badgeText(for task: WorkTask) -> String? {
         guard task.status == "blocked" else { return nil }
         guard let reason = task.blockedReason else { return "Blocked" }
-        if isAnsweredAndWaiting(task), let detail = task.blockedDetail { return detail }
+        if isAnsweredAndWaiting(task), let detail = task.blockedDetail,
+           !summaryAlreadyNamesWait(task.blockedStatusSummary) {
+            return detail
+        }
         return label(forReason: reason)
+    }
+
+    /// The engine sends blockers exactly when its summary and blocker rows
+    /// explain the wait; without them the answered detail is the only
+    /// readable explanation.
+    private static func summaryAlreadyNamesWait(_ summary: StatusReasonSummary?) -> Bool {
+        !(summary?.blockers.isEmpty ?? true)
     }
 
     /// Prefix stored in `blockedDetail` after a question is answered while
@@ -1140,6 +1154,8 @@ struct WorkMergePopoverStatus: Hashable {
     var action: String? = nil
     /// True when pressing `request_merge` retries a failed or paused conflict fix.
     var retryConflictFix: Bool = false
+    /// Cards the merge is waiting on, rendered below the engine's text.
+    var blockers: [WaitBlockerRef] = []
     /// Work-item id of the running conflict-fix revision while Boss is resolving conflicts.
     var runningRevisionID: String? = nil
 
@@ -1156,6 +1172,7 @@ struct WorkMergePopoverStatus: Hashable {
             nextStep: object["next_step"] as? String,
             action: object["action"] as? String,
             retryConflictFix: object["retry_conflict_fix"] as? Bool ?? false,
+            blockers: (object["blockers"] as? [[String: Any]] ?? []).compactMap { WaitBlockerRef(payload: $0) },
             runningRevisionID: object["running_revision_id"] as? String
         )
     }

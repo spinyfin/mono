@@ -125,6 +125,8 @@ struct CoordinatorChatLazySegmentView: View, @MainActor Equatable {
         // otherwise change estimates when remounted during Jump to latest,
         // shifting even a fully mounted reply by a few pixels on each pass.
         // The anchor side never changes as a live run appends or history prepends.
+        // These measured rows also stop estimated heights from stranding a
+        // marker-based tail scroll beyond the realized markdown rows.
         let measuredCount = CoordinatorChatTimelineSegment.mountedRunLimit
         VStack(alignment: .leading, spacing: rowSpacing) {
             if !anchorAtEnd {
@@ -141,7 +143,6 @@ struct CoordinatorChatLazySegmentView: View, @MainActor Equatable {
                         CoordinatorChatLiveTailView(state: liveTail, actions: actions)
                     }
                 }
-                .scrollTargetLayout()
             }
             if anchorAtEnd {
                 ForEach(rows.suffix(measuredCount)) { row in
@@ -152,7 +153,6 @@ struct CoordinatorChatLazySegmentView: View, @MainActor Equatable {
                 }
             }
         }
-        .scrollTargetLayout()
         .modifier(CoordinatorChatRowFrameProbe(id: segmentID))
     }
 

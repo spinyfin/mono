@@ -49,6 +49,8 @@ const BEDROCK_CONFIG_KEY: &str = "bedrock_concurrency_config";
 /// Metadata mirror key for the default-on `bedrock_adaptive_concurrency`
 /// engine feature flag. Absent or anything other than `"false"` is enabled.
 pub const BEDROCK_ADAPTIVE_CONCURRENCY_FLAG: &str = "bedrock_adaptive_concurrency";
+/// Metadata mirror of the telemetry kill switch, written by the app.
+const BEDROCK_THROTTLE_TELEMETRY_FLAG: &str = "bedrock_throttle_telemetry";
 /// Metadata mirror of the `bedrock_concurrency_cap` kill switch; absent means on.
 pub const BEDROCK_CONCURRENCY_CAP_FLAG: &str = "bedrock_concurrency_cap";
 /// Quiet interval after the last signal before the first additive step-up.
@@ -465,6 +467,19 @@ pub(crate) fn bedrock_adaptive_concurrency_enabled(conn: &Connection) -> Result<
     Ok(value.as_deref() != Some("false"))
 }
 
+/// Mirror of the `bedrock_throttle_telemetry` kill switch. Off means nothing
+/// feeds the limiter, so no window can progress.
+fn bedrock_throttle_telemetry_enabled(conn: &Connection) -> Result<bool> {
+    let value: Option<String> = conn
+        .query_row(
+            "SELECT value FROM metadata WHERE key=?1",
+            [BEDROCK_THROTTLE_TELEMETRY_FLAG],
+            |r| r.get(0),
+        )
+        .optional()?;
+    Ok(value.as_deref() != Some("false"))
+}
+
 fn load_bedrock_config(conn: &Connection) -> Result<BedrockConcurrencyConfig> {
     let raw: Option<String> = conn
         .query_row("SELECT value FROM metadata WHERE key=?1", [BEDROCK_CONFIG_KEY], |r| {
@@ -653,6 +668,10 @@ fn bedrock_throttled_rate_qualifies(admitted: u64, throttled: u64, max_throttled
     u128::from(throttled) * 10_000 < u128::from(total) * u128::from(max_throttled_bps)
 }
 
+fn next_bedrock_limit(limit: u32, config: &BedrockConcurrencyConfig) -> u32 {
+    limit.saturating_add(config.increase_step).min(config.max_limit)
+}
+
 fn apply_bedrock_step_down(
     state: &mut StoredBedrockLimit,
     config: &BedrockConcurrencyConfig,
@@ -727,7 +746,7 @@ fn apply_bedrock_activity(
             config.step_up_max_throttled_bps,
         );
         let next = if qualifies {
-            state.limit.saturating_add(config.increase_step).min(config.max_limit)
+            next_bedrock_limit(state.limit, config)
         } else {
             state.limit
         };
@@ -788,23 +807,24 @@ pub(crate) fn bedrock_limit_status(conn: &Connection) -> Result<Option<BedrockCo
     }
     let status = bedrock_status(conn)?;
     let config = load_bedrock_config(conn)?;
-    Ok(Some(
-        BedrockConcurrencyLimit::builder()
-            .limit(status.limit)
-            .max_limit(status.max_limit)
-            .occupancy(status.occupancy)
-            .adaptive_enabled(status.adaptive_enabled)
-            .probe_active_secs(status.probe_active_secs)
-            .probe_admitted_requests(status.probe_admitted_requests)
-            .probe_throttled_attempts(status.probe_throttled_attempts)
-            .step_up_min_active_secs(config.step_up_min_active_secs)
-            .step_up_min_admitted_requests(config.step_up_min_admitted_requests)
-            .step_up_max_throttled_bps(config.step_up_max_throttled_bps)
-            .next_limit(status.limit.saturating_add(config.increase_step).min(status.max_limit))
-            .maybe_last_signal_epoch_s(status.last_signal_epoch_s)
-            .maybe_last_signal(status.last_signal)
-            .build(),
-    ))
+    let telemetry_enabled = bedrock_throttle_telemetry_enabled(conn)?;
+    let mut cap = BedrockConcurrencyLimit::builder()
+        .limit(status.limit)
+        .max_limit(status.max_limit)
+        .occupancy(status.occupancy)
+        .adaptive_enabled(status.adaptive_enabled)
+        .probe_active_secs(status.probe_active_secs)
+        .probe_admitted_requests(status.probe_admitted_requests)
+        .probe_throttled_attempts(status.probe_throttled_attempts)
+        .step_up_min_active_secs(config.step_up_min_active_secs)
+        .step_up_min_admitted_requests(config.step_up_min_admitted_requests)
+        .step_up_max_throttled_bps(config.step_up_max_throttled_bps)
+        .next_limit(next_bedrock_limit(status.limit, &config))
+        .maybe_last_signal_epoch_s(status.last_signal_epoch_s)
+        .maybe_last_signal(status.last_signal)
+        .build();
+    cap.progress_line = progress::progress_line(&cap, telemetry_enabled);
+    Ok(Some(cap))
 }
 
 fn effective_bedrock_limit(conn: &Connection) -> Result<u32> {
@@ -1289,6 +1309,8 @@ impl WorkDb {
         })
     }
 }
+
+mod progress;
 
 #[cfg(test)]
 mod aimd_tests {

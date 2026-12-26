@@ -1420,6 +1420,7 @@ pub(crate) fn create_followup_task_for_member_in_tx(
             .maybe_override_work_kind(override_.work_kind.as_deref())
             .maybe_explicit_project_id(override_.project_id.as_deref())
             .no_project(override_.no_project)
+            .product_overridden(override_.product_id.is_some())
             .build(),
     )?;
 

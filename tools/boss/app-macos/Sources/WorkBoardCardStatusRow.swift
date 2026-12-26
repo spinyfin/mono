@@ -30,6 +30,7 @@ struct WorkBoardCardStatusRow: View, @MainActor Equatable {
     var onFocusAgent: ((String) -> Void)? = nil
     var onRevealFindings: (() -> Void)? = nil
     var onRevealRevision: (() -> Void)? = nil
+    var onRevealWaitBlocker: ((WaitBlockerRef) -> Void)? = nil
     var onRevisionHover: ((Bool) -> Void)? = nil
     /// Grant one extra CI-fix attempt from the exhausted popover.
     var onGrantCiFixAttempt: ((String) -> Void)? = nil
@@ -61,7 +62,8 @@ struct WorkBoardCardStatusRow: View, @MainActor Equatable {
                     WorkBoardCardStatusButton(
                         status: status, style: style, onRequestMerge: onRequestMerge, repairReviewActions: repairReviewActions, isPresented: presented == status.id, presented: $presented,
                         onCheckWorker: onCheckWorker, onFocusAgent: onFocusAgent, onRevealFindings: onRevealFindings,
-                        onRevealRevision: onRevealRevision, onRevisionHover: onRevisionHover,
+                        onRevealRevision: onRevealRevision, onRevealWaitBlocker: onRevealWaitBlocker,
+                        onRevisionHover: onRevisionHover,
                         onGrantCiFixAttempt: onGrantCiFixAttempt,
                         onStartAIReview: onStartAIReview,
                         mergeActions: mergeActions,
@@ -148,6 +150,11 @@ extension WorkBoardCardStatusRow {
                 model.selectNavigatorRoot(task.id, askID: revision?.id)
                 model.navigator.tab = revision != nil ? .activity : .history
             },
+            onRevealWaitBlocker: { blocker in
+                if case .unreachable(let reason) = model.revealWorkCard(blocker.workItemID, productID: blocker.productID) {
+                    model.workErrorMessage = "Couldn't reveal \(blocker.shortTarget): \(reason)"
+                }
+            },
             onGrantCiFixAttempt: actions.onGrantCiFixAttempt
         )
     }
@@ -168,6 +175,7 @@ private struct WorkBoardCardStatusButton: View, @MainActor Equatable {
     let onFocusAgent: ((String) -> Void)?
     let onRevealFindings: (() -> Void)?
     let onRevealRevision: (() -> Void)?
+    let onRevealWaitBlocker: ((WaitBlockerRef) -> Void)?
     let onRevisionHover: ((Bool) -> Void)?
     let onGrantCiFixAttempt: ((String) -> Void)?
     let onStartAIReview: ((WorkCardStatus.StartAIReviewTarget) -> Void)?
@@ -222,6 +230,7 @@ private struct WorkBoardCardStatusButton: View, @MainActor Equatable {
                 onFocusAgent: onFocusAgent.map { action in { runId in presented = nil; action(runId) } },
                 onRevealFindings: onRevealFindings.map { action in { presented = nil; action() } },
                 onRevealRevision: onRevealRevision.map { action in { presented = nil; action() } },
+                onRevealWaitBlocker: onRevealWaitBlocker.map { action in { blocker in presented = nil; action(blocker) } },
                 onGrantCiFixAttempt: onGrantCiFixAttempt,
                 onStartAIReview: onStartAIReview,
                 mergeActions: mergeActions.preceded { presented = nil }
@@ -254,6 +263,7 @@ struct WorkCardStatusPopoverContent: View {
     var onFocusAgent: ((String) -> Void)? = nil
     var onRevealFindings: (() -> Void)? = nil
     var onRevealRevision: (() -> Void)? = nil
+    var onRevealWaitBlocker: ((WaitBlockerRef) -> Void)? = nil
     var onGrantCiFixAttempt: ((String) -> Void)? = nil
     var onStartAIReview: ((WorkCardStatus.StartAIReviewTarget) -> Void)? = nil
     var mergeActions = WorkMergeActionHandlers()
@@ -286,7 +296,11 @@ struct WorkCardStatusPopoverContent: View {
             if let showRunning = Self.showRunningRevisionAction(status: status, handlers: mergeActions) {
                 Button("Show running revision", action: showRunning)
             }
-            ForEach(status.blockerLinks, id: \.url) { blocker in
+            if !status.waitBlockers.isEmpty {
+                WorkCardWaitBlockersView(blockers: status.waitBlockers, onReveal: onRevealWaitBlocker)
+            }
+            let waitBlockerURLs = Set(status.waitBlockers.compactMap(\.prURL))
+            ForEach(status.blockerLinks.filter { !waitBlockerURLs.contains($0.url.absoluteString) }, id: \.url) { blocker in
                 Link(blocker.name, destination: blocker.url)
             }
             if status.checks.isEmpty {
@@ -561,6 +575,12 @@ struct WorkCardStatusDetail: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
             popoverHeader
+            if status.id == .revision, let nextStep = status.nextStep, !nextStep.isEmpty {
+                Text(nextStep)
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(status.waitsOnPerson ? .primary : .secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
             if let review = status.repairReview {
                 MergeRepairReviewContent(review: review, explanation: status.detail, prURL: status.link, actions: repairReviewActions)
             }
@@ -661,6 +681,69 @@ struct WorkCardStatusDetail: View {
             Label(headerTitle, systemImage: status.symbol)
                 .font(.headline)
                 .foregroundStyle(status.tone.color)
+        }
+    }
+}
+
+/// Renders root wait blockers once: title as a link to show that card on the
+/// board, status once, and short action labels.
+private struct WorkCardWaitBlockersView: View {
+    let blockers: [WaitBlockerRef]
+    let onReveal: ((WaitBlockerRef) -> Void)?
+
+    private func validURL(for blocker: WaitBlockerRef) -> URL? {
+        guard let raw = blocker.prURL, let url = URL(string: raw),
+              ["https", "http"].contains(url.scheme?.lowercased() ?? "")
+        else { return nil }
+        return url
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            ForEach(Array(blockers.enumerated()), id: \.element.workItemID) { index, blocker in
+                if index > 0 { Divider() }
+                VStack(alignment: .leading, spacing: 4) {
+                    if let onReveal {
+                        Button { onReveal(blocker) } label: {
+                            Text(blocker.title)
+                                .font(.caption)
+                                .foregroundStyle(Color.accentColor)
+                                .underline()
+                                .multilineTextAlignment(.leading)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                        .buttonStyle(.plain)
+                    } else {
+                        Text(blocker.title)
+                            .font(.caption)
+                            .foregroundStyle(.primary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    if let state = blocker.stateLabel, !state.isEmpty {
+                        Text(state)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    let prURL = validURL(for: blocker)
+                    if blockers.count == 1 {
+                        if onReveal != nil || prURL != nil {
+                            HStack(spacing: 12) {
+                                if let onReveal {
+                                    Button("Show that card") { onReveal(blocker) }
+                                }
+                                if let prURL {
+                                    Link("Open \(blocker.prLabel ?? blocker.shortTarget)", destination: prURL)
+                                }
+                            }
+                            .padding(.top, 2)
+                        }
+                    } else if let prURL {
+                        Link("Open \(blocker.prLabel ?? blocker.shortTarget)", destination: prURL)
+                            .font(.caption)
+                    }
+                }
+            }
         }
     }
 }

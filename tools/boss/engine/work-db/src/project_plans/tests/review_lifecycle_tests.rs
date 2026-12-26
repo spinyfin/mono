@@ -2023,3 +2023,56 @@ fn project_plan_merge_approval_kill_switch_restores_legacy_behavior_and_converts
     );
     assert!(refused.is_err());
 }
+
+#[test]
+fn merge_gates_follow_kill_switches_for_unapproved_plans() {
+    let (_dir, db, design, exec) = fixture();
+    let pr_url = "https://github.com/spinyfin/mono/pull/5366";
+    submit_with_bg(&db, &design, &exec, &plan("Switch coverage"), "switch-head");
+    for status in ["pending", "changes_requested", "escalated", "awaiting_merge_approval"] {
+        db.connect()
+            .unwrap()
+            .execute(
+                "UPDATE project_plan_proposals SET review_status = ?2 WHERE design_task_id = ?1",
+                params![design, status],
+            )
+            .unwrap();
+        for (coordinator, merge_approval) in [(true, true), (false, true), (true, false), (false, false)] {
+            // Mirror the flag directly to cover the transient AwaitingMergeApproval
+            // state as well as the Escalated state produced by rollback.
+            db.connect()
+                .unwrap()
+                .execute(
+                    "INSERT INTO metadata(key, value) VALUES ('project_plan_merge_approval', ?1)
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                    [merge_approval.to_string()],
+                )
+                .unwrap();
+            let bypassed = !coordinator || !merge_approval;
+            assert_eq!(
+                matches!(
+                    db.preflight_design_plan_merge_signoff(&design, pr_url, true, coordinator)
+                        .unwrap(),
+                    crate::project_plans::DesignPlanMergePreflight::NotRequired
+                ),
+                bypassed,
+                "preflight: {status}, coordinator={coordinator}, merge_approval={merge_approval}"
+            );
+            assert_eq!(
+                db.design_plan_merge_signoff_allows_continuation(&design, pr_url, Some("switch-head"), coordinator)
+                    .unwrap(),
+                bypassed,
+                "continuation: {status}, coordinator={coordinator}, merge_approval={merge_approval}"
+            );
+        }
+    }
+}
+
+#[test]
+fn editorial_escalation_examples_follow_merge_approval_mode() {
+    let current = editorial_review_guidance_with_merge_approval(true, true, true);
+    assert!(current.contains("unresolved non-size/scope blocker"));
+    let legacy = editorial_review_guidance_with_merge_approval(true, true, false);
+    assert!(legacy.contains("such as plan size, scope decisions, or an ambiguous brief"));
+    assert!(!legacy.contains("non-size/scope blocker"));
+}

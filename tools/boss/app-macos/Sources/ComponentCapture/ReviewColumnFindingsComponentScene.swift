@@ -1,22 +1,20 @@
 import SwiftUI
 
 /// Review column showing two settled `reviewed_with_findings` deferred-conflict
-/// PR cards: `before` keeps them stranded under Pending with the old generic
-/// wait text; `after` places the settled one in Ready and the one holding a
-/// finding for the owner in Needs Attention with its question.
+/// PR cards: the settled one sits in Ready, and the one holding a finding for
+/// the owner sits in Needs Attention with its question.
 @MainActor
 enum ReviewColumnFindingsComponentScene {
     static let scene = ComponentCaptureScene(
         name: "review-column-findings",
-        summary: "Review column cards for settled review findings (before/after)",
+        summary: "Review column cards for settled review findings",
         defaultSize: CGSize(width: 420, height: 760),
-        states: ["before", "after"],
-        makeView: { context in AnyView(makeView(state: context.state ?? "after")) }
+        states: ["after"],
+        makeView: { _ in AnyView(makeView()) }
     )
 
-    private static func makeView(state: String) -> some View {
-        let isBefore = state == "before"
-        let items = fixtures(before: isBefore)
+    private static func makeView() -> some View {
+        let items = fixtures()
         let sections = ChatViewModel.reviewSections(items: items)
         return VStack(alignment: .leading, spacing: 14) {
             Text("Review")
@@ -32,7 +30,7 @@ enum ReviewColumnFindingsComponentScene {
                             .foregroundStyle(.secondary)
                     }
                     ForEach(section.items) { task in
-                        let taskRuntime = runtime(for: task, before: isBefore)
+                        let taskRuntime = runtime(for: task)
                         let liveStatus = WorkCardLiveStatus.resolveDetail(
                             task: task,
                             column: .review,
@@ -63,7 +61,7 @@ enum ReviewColumnFindingsComponentScene {
         .background(Color(nsColor: .windowBackgroundColor))
     }
 
-    private static func fixtures(before: Bool) -> [WorkTask] {
+    private static func fixtures() -> [WorkTask] {
         let specs: [(String, Int, String, Int)] = [
             ("findings-5214", 5214, "Tighten review batch recovery guard", 3),
             ("findings-4600", 4600, "Enforce deferred scope gate on pre-merge", 1),
@@ -87,8 +85,8 @@ enum ReviewColumnFindingsComponentScene {
             )
             task.shortID = prNumber
             let isHeld = prNumber == 4600
-            task.reviewSection = before ? .pending : (isHeld ? .needsAttention : .ready)
-            if isHeld && !before {
+            task.reviewSection = isHeld ? .needsAttention : .ready
+            if isHeld {
                 task.operatorQuestion = OperatorQuestion(
                     id: "oq_held_finding",
                     text: "Should the review finding outside this PR's scope be fixed here?",
@@ -133,9 +131,9 @@ enum ReviewColumnFindingsComponentScene {
         }
     }
 
-    private static func runtime(for task: WorkTask, before: Bool) -> WorkTaskRuntime {
+    private static func runtime(for task: WorkTask) -> WorkTaskRuntime {
         let count = task.aiReviewBadge?.findingCount ?? 0
-        let afterLabel = task.shortID == 4600
+        let label = task.shortID == 4600
             ? "1 review finding held for your decision in Needs Attention"
             : "\(count) review findings to read before merging"
         return WorkTaskRuntime(
@@ -146,8 +144,8 @@ enum ReviewColumnFindingsComponentScene {
             dispatchRetryAt: nil,
             dispatchWaitReason: "human_review",
             dispatchWaitSince: "1797600000",
-            dispatchWaitLabel: before ? "waiting for a human review decision" : afterLabel,
-            queuedDisplay: before ? nil : QueuedDisplay(["text": afterLabel]),
+            dispatchWaitLabel: label,
+            queuedDisplay: QueuedDisplay(["text": label]),
             nextActor: "human"
         )
     }

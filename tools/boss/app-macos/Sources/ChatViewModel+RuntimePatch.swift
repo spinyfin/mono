@@ -4,6 +4,9 @@ import Foundation
 /// Expired reads retain their refresh obligations until a replacement is accepted.
 struct BoardReadFence {
     static let staleAfter: Duration = .seconds(30)
+    /// Longest that in-place updates may keep every snapshot out before one is
+    /// applied around them. See `ChatViewModel+StaleTreeRecovery.swift`.
+    static let starvationBound: Duration = .seconds(5)
     var trees: [String: ContinuousClock.Instant] = [:]
     var patchRequestID: String?
     var patchSentAt: ContinuousClock.Instant?
@@ -13,6 +16,16 @@ struct BoardReadFence {
     var patchSuperseded = false
     var queuedPatchItemIDs: Set<String> = []
     var revision: UInt64 = 0
+    /// A stale snapshot was dropped without sending a replacement, because
+    /// another read was in flight. Still owed if that read fails or expires.
+    var owesReplacement = false
+    /// First coalesced stale rejection since the last accepted snapshot.
+    var starvedSince: ContinuousClock.Instant?
+    /// What was updated in place since the last fresh snapshot, so that a
+    /// stale one applied after `starvationBound` does not undo it.
+    var rowRevisions: [String: UInt64] = [:]
+    var runtimeRevisions: [String: UInt64] = [:]
+    var deletedRowIDs: Set<String> = []
 
     mutating func expire(now: ContinuousClock.Instant = .now, isQueued: (String) -> Bool) {
         let liveTrees = trees.filter { isQueued($0.key) || $0.value.duration(to: now) < Self.staleAfter }
@@ -41,6 +54,14 @@ extension ChatViewModel {
     /// Most cards one patch request may name; mirrors
     /// `boss_protocol::MAX_RUNTIME_PATCH_ITEMS`. Past it the tree is cheaper.
     static let maxRuntimePatchItems = 64
+
+    /// Engine kill switch for coalesced `delta: true` recovery after a stale
+    /// rejected `work_tree` / `work_tree_update`. Default ON.
+    static let coalesceRejectedWorkTreeRefetchFlag = "coalesce_rejected_work_tree_refetch"
+
+    var coalesceRejectedWorkTreeRefetchEnabled: Bool {
+        featureFlags.first { $0.name == Self.coalesceRejectedWorkTreeRefetchFlag }?.enabled ?? true
+    }
 
     /// Hear every `get_work_tree` the client sends, wherever it is sent from.
     func bindBoardReadObserver() {
@@ -71,21 +92,48 @@ extension ChatViewModel {
         boardReadFences[productID] = fence
     }
 
+    /// Whether to apply a snapshot read at `revision`. A caller that applies an
+    /// accepted snapshot must pass its rows through `preservingNewerRows`.
     func acceptWorkTree(productID: String, requestID: String?, revision: UInt64?) -> Bool {
         var fence = boardReadFences[productID] ?? BoardReadFence()
         let requestedAt = requestID.flatMap { fence.trees.removeValue(forKey: $0) }
         let known = requestID == nil || requestedAt != nil
         let fresh = revision.map { $0 >= fence.revision } ?? true
-        let accepted = fresh && (known || revision != nil)
+        let coalesce = coalesceRejectedWorkTreeRefetchEnabled
+        let starved = coalesce && known
+            && fence.starvedSince.map { $0.duration(to: .now) >= BoardReadFence.starvationBound } == true
+        let accepted = (fresh || starved) && (known || revision != nil)
+        engine.applyStageProbe?.recordWorkTreeAccept(accepted: accepted)
         if accepted {
-            fence.revision = revision ?? fence.revision
+            if fresh {
+                fence.revision = revision ?? fence.revision
+                fence.rowRevisions = [:]
+                fence.runtimeRevisions = [:]
+                fence.deletedRowIDs = []
+            }
             if let since = fence.needsTreeSince, let requestedAt, requestedAt >= since {
                 fence.needsTreeSince = nil
             }
+            fence.starvedSince = nil
+            fence.owesReplacement = false
         }
         boardReadFences[productID] = fence
-        if !accepted && productID == currentSelectedProductID {
-            refetchBoard(productID: productID, delta: false)
+        guard productID == currentSelectedProductID else { return accepted }
+        if !accepted {
+            if known && !fresh && coalesce {
+                // Coalesce a delta replacement instead of firing an immediate
+                // delta=false full reload that clears WorkTreeCache and loops
+                // under steady writes. This holds while an earlier failed or
+                // expired read is still owed (`needsTree`) too. Count-only base
+                // mismatches are still recovered with delta=false in
+                // EventHandling, and unknown reads refetch immediately below.
+                deferStaleTreeReplacement(productID: productID)
+            } else {
+                refetchBoard(productID: productID, delta: false)
+            }
+        } else if !fresh && fence.trees.isEmpty {
+            // Applied despite being stale: still converge once writes pause.
+            scheduleWorkTreeRefetch(productID: productID, flow: .invalidationRefetch)
         }
         return accepted
     }
@@ -106,6 +154,17 @@ extension ChatViewModel {
         case .task(let task), .chore(let task): productID = task.productID
         }
         noteBoardRevision(revision, productID: productID)
+        if let revision { boardReadFences[productID]?.rowRevisions[item.id] = revision }
+    }
+
+    /// `noteBoardRevision` for cards applied in place along with their runtimes.
+    func notePatchedRows(_ revision: UInt64?, productID: String, ids: [String]) {
+        guard let revision else { return }
+        noteBoardRevision(revision, productID: productID)
+        for id in ids {
+            boardReadFences[productID]?.rowRevisions[id] = revision
+            boardReadFences[productID]?.runtimeRevisions[id] = revision
+        }
     }
 
     func noteBoardRevision(_ revision: UInt64?, productID: String) {
@@ -145,6 +204,7 @@ extension ChatViewModel {
                 fence.queuedPatchItemIDs.removeAll()
             }
             boardReadFences[productID] = fence
+            settleOwedTreeReplacement(productID: productID)
             if fence.trees.isEmpty, revealLookup.received {
                 finishPendingDoneReveal(productID: productID)
             }
@@ -249,7 +309,7 @@ extension ChatViewModel {
             refetchBoard(productID: productID)
             return
         }
-        noteBoardRevision(revision, productID: productID)
+        notePatchedRows(revision, productID: productID, ids: cards.map(\.runtime.workItemID))
         if !queued.isEmpty {
             requestRuntimePatch(productID: productID, itemIDs: queued)
         }

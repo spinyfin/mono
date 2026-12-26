@@ -1,0 +1,6 @@
+[package]
+name = "boss-engine-shell-guard"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]

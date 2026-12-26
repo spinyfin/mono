@@ -2056,7 +2056,7 @@ fn resolve_ended_merge_intent(
                     .detail
                     .clone()
                     .unwrap_or_else(|| "Merge request needs attention.".to_owned()),
-                "Your action: review the pull request and merge again.".to_owned(),
+                REVIEW_AND_MERGE_STEP.to_owned(),
             ),
         }
     };
@@ -2092,6 +2092,9 @@ fn stopped_conflict_fix(fix: &StoppedConflictFix) -> MergeBlockingState {
         active_revision_id: None,
     }
 }
+
+/// Generic step for a merge request that ended for a reason without its own.
+pub(crate) const REVIEW_AND_MERGE_STEP: &str = "Your action: review the pull request and merge again.";
 
 /// Marks the state for a conflict fix that is parked or failed to dispatch.
 pub(crate) const HALTED_CONFLICT_FIX_TITLE: &str = "Conflict fix stopped";

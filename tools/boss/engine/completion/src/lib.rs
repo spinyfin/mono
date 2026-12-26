@@ -150,6 +150,7 @@ pub(crate) use boss_execution_contracts::stub_host_adapter;
 // methods to the same type; the handler struct, shared types, traits, and free
 // helpers stay in this parent module and reach the submodules via `use super`.
 mod attention;
+mod ci_continuation;
 mod conflict_delivery_gate;
 mod contribution_gate;
 mod execution_started;
@@ -174,6 +175,7 @@ mod release;
 mod remediation;
 mod revision_review_hold;
 mod run_done_declaration;
+pub use run_done_declaration::MISSING_PR_CREATED_REPORT_REFUSAL;
 mod stop;
 mod teardown;
 mod worker_signals;

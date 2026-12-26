@@ -1,23 +1,30 @@
-import EngineFixtureReadiness
 import Foundation
 import SQLite3
 import XCTest
 
-final class NavigatorEngineFixture {
-    let socket: String
+/// A real `engine_fixture_test` process isolated under the test's temp
+/// directory, shared by the macOS and iOS client integration suites.
+public final class NavigatorEngineFixture {
+    public let socket: String
     private let db: String
     private let logPath: String
     private let process = Process()
     private let log: FileHandle
     private let stdout: FileHandle
 
-    init() throws {
+    /// `directory` holds the engine's state and defaults to `TEST_TMPDIR`;
+    /// `name` prefixes the socket, database and log file names.
+    public init(
+        directory: String? = nil,
+        name: String = "navigator",
+        extraEnvironment: [String: String] = [:]
+    ) throws {
         let env = ProcessInfo.processInfo.environment
-        let root = try XCTUnwrap(env["TEST_TMPDIR"])
+        let root = try directory ?? XCTUnwrap(env["TEST_TMPDIR"])
         let runfiles = try XCTUnwrap(env["TEST_SRCDIR"])
-        socket = "\(root)/navigator.sock"
-        db = "\(root)/navigator.db"
-        logPath = "\(root)/navigator-engine.log"
+        socket = "\(root)/\(name).sock"
+        db = "\(root)/\(name).db"
+        logPath = "\(root)/\(name)-engine.log"
         FileManager.default.createFile(atPath: logPath, contents: nil)
         log = try FileHandle(forWritingTo: URL(fileURLWithPath: logPath))
         let output = Pipe()
@@ -27,6 +34,7 @@ final class NavigatorEngineFixture {
         for key in ["BOSS_EVENTS_SOCKET", "BOSS_DB_PATH", "BOSS_PID_PATH", "BOSS_CONTROL_TOKEN_PATH"] {
             environment.removeValue(forKey: key)
         }
+        environment.merge(extraEnvironment) { _, extra in extra }
         process.environment = environment
         process.standardOutput = output
         process.standardError = log
@@ -46,7 +54,7 @@ final class NavigatorEngineFixture {
         }
     }
 
-    func stop() {
+    public func stop() {
         if process.isRunning { process.terminate() }
         process.waitUntilExit()
         try? stdout.close()
@@ -58,7 +66,7 @@ final class NavigatorEngineFixture {
     /// each statement committing on its own they could see a half-built step,
     /// such as an active task whose execution and run are not inserted yet,
     /// which is exactly the state those passes exist to repair.
-    func sql(_ statements: String) throws {
+    public func sql(_ statements: String) throws {
         try connection { connection in
             // A failed step leaves its transaction open; closing discards it.
             guard sqlite3_exec(connection, "BEGIN IMMEDIATE;\n\(statements)\n;COMMIT;", nil, nil, nil) == SQLITE_OK else {
@@ -69,7 +77,7 @@ final class NavigatorEngineFixture {
         }
     }
 
-    func scalar(_ sql: String) throws -> String? {
+    public func scalar(_ sql: String) throws -> String? {
         try connection { connection in
             var statement: OpaquePointer?
             guard sqlite3_prepare_v2(connection, sql, -1, &statement, nil) == SQLITE_OK else {
@@ -81,7 +89,7 @@ final class NavigatorEngineFixture {
         }
     }
 
-    func rowStates() -> String {
+    public func rowStates() -> String {
         ["tasks", "work_executions", "work_runs"].map { table in
             let states = try? scalar("SELECT group_concat(id||'='||status,' ') FROM (SELECT id,status FROM \(table) ORDER BY id)")
             return "\(table)[\(states ?? "none")]"
@@ -89,7 +97,7 @@ final class NavigatorEngineFixture {
     }
 
     /// The engine's warnings and whatever it logged about the fixture's rows.
-    func printRelevantEngineLog() {
+    public func printRelevantEngineLog() {
         guard let text = try? String(contentsOfFile: logPath, encoding: .utf8) else {
             return print("navigator engine log unavailable")
         }
@@ -98,6 +106,13 @@ final class NavigatorEngineFixture {
         }
         print("navigator engine log: \(relevant.count) relevant lines, last \(min(relevant.count, 40)) shown")
         relevant.suffix(40).forEach { print("  \($0.prefix(400))") }
+    }
+
+    public func recentLog() -> String {
+        guard let text = try? String(contentsOfFile: logPath, encoding: .utf8) else {
+            return "engine log unavailable"
+        }
+        return text.split(separator: "\n").suffix(40).joined(separator: "\n")
     }
 
     private func connection<T>(_ body: (OpaquePointer) throws -> T) throws -> T {

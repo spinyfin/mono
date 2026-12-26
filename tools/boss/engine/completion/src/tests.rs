@@ -510,6 +510,10 @@ pub struct RecordingProbeQueuer {
     #[builder(default)]
     pub clear_calls: std::sync::Mutex<Vec<String>>,
     #[builder(default)]
+    pub clear_details: std::sync::Mutex<Vec<(String, String)>>,
+    #[builder(default)]
+    pub provider_limit_drop_calls: std::sync::Mutex<Vec<(String, String)>>,
+    #[builder(default)]
     pub deliver_calls: std::sync::Mutex<Vec<String>>,
     #[builder(default)]
     pub recheck_expired_wait_calls: std::sync::Mutex<Vec<String>>,
@@ -647,11 +651,22 @@ impl ProbeQueuer for RecordingProbeQueuer {
             .push((run_id.to_owned(), text.to_owned()));
     }
 
-    fn clear_pending_probes(&self, run_id: &str, _reason: &str) {
+    fn clear_pending_probes(&self, run_id: &str, reason: &str) {
         self.clear_calls
             .lock()
             .expect("RecordingProbeQueuer mutex poisoned")
             .push(run_id.to_owned());
+        self.clear_details
+            .lock()
+            .expect("RecordingProbeQueuer mutex poisoned")
+            .push((run_id.to_owned(), reason.to_owned()));
+    }
+
+    fn drop_engine_probes_for_provider_limit(&self, run_id: &str, detail: &str) {
+        self.provider_limit_drop_calls
+            .lock()
+            .expect("RecordingProbeQueuer mutex poisoned")
+            .push((run_id.to_owned(), detail.to_owned()));
     }
 
     fn deliver_queued_probes_now(&self, run_id: &str) {
@@ -2423,6 +2438,8 @@ impl MergeProbe for FixedMergeabilityProbe {
 
 #[cfg(test)]
 mod binding_mismatch;
+#[cfg(test)]
+mod ci_continuation;
 #[cfg(test)]
 mod ci_repair_outcomes_tests;
 #[cfg(test)]

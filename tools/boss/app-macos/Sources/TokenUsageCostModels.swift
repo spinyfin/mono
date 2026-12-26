@@ -215,6 +215,9 @@ struct TopCostReport: Codable, Equatable, Hashable, Sendable {
     var generatedAtEpochS: Int64
     var limit: UInt32
     var pricingGaps: [String]
+    /// Priced share and unpriced models per driver over the in-range runs.
+    /// Empty from an engine that predates this field.
+    var driverCoverage: [DriverUsageCoverage]
     var sinceEpochS: Int64
     var truncated: Bool
     var untilEpochS: Int64
@@ -231,6 +234,7 @@ struct TopCostReport: Codable, Equatable, Hashable, Sendable {
         generatedAtEpochS: Int64,
         limit: UInt32,
         pricingGaps: [String],
+        driverCoverage: [DriverUsageCoverage] = [],
         sinceEpochS: Int64,
         truncated: Bool,
         untilEpochS: Int64,
@@ -246,6 +250,7 @@ struct TopCostReport: Codable, Equatable, Hashable, Sendable {
         self.generatedAtEpochS = generatedAtEpochS
         self.limit = limit
         self.pricingGaps = pricingGaps
+        self.driverCoverage = driverCoverage
         self.sinceEpochS = sinceEpochS
         self.truncated = truncated
         self.untilEpochS = untilEpochS
@@ -264,6 +269,7 @@ struct TopCostReport: Codable, Equatable, Hashable, Sendable {
         generatedAtEpochS = try c.decode(Int64.self, forKey: .generatedAtEpochS)
         limit = try c.decode(UInt32.self, forKey: .limit)
         pricingGaps = try c.decodeIfPresent([String].self, forKey: .pricingGaps) ?? []
+        driverCoverage = try c.decodeIfPresent([DriverUsageCoverage].self, forKey: .driverCoverage) ?? []
         sinceEpochS = try c.decode(Int64.self, forKey: .sinceEpochS)
         truncated = try c.decode(Bool.self, forKey: .truncated)
         untilEpochS = try c.decode(Int64.self, forKey: .untilEpochS)

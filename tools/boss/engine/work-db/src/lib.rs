@@ -74,8 +74,10 @@ pub fn live_chain_writer_sql(alias: &str) -> String {
         alias.chars().all(|c| c.is_ascii_alphabetic()),
         "live_chain_writer_sql alias must be a SQL identifier, got {alias:?}"
     );
+    let delivered_ci_revision = crate::ci_continuation::delivered_revision_sql(&format!("{alias}.id"));
     format!(
-        "({alias}.status IN ('todo', 'active')
+        "(({alias}.status IN ('todo', 'active')
+            AND NOT ({alias}.status = 'active' AND {delivered_ci_revision}))
           OR ({alias}.status = 'in_review' AND EXISTS (
               SELECT 1 FROM work_executions e
                WHERE e.work_item_id = {alias}.id
@@ -827,6 +829,7 @@ pub mod candidate_tasks;
 mod chain_helpers;
 mod churn_split_exemption;
 mod ci;
+mod ci_continuation;
 mod comment_thread_entries;
 mod comments;
 mod conflict;
@@ -1039,6 +1042,7 @@ pub use candidate_review::enqueue_candidate_review_in_transaction;
 pub use candidate_tasks::{CandidateIntake, CandidateIntakeOutcome, CandidateOrigin, CandidateTask};
 pub use chain_helpers::*;
 pub use ci::*;
+pub use ci_continuation::{CiAcceptance, CiContinuation, CiContinuationState};
 pub use conflict::*;
 pub use coordinator::*;
 pub use cost_report_db::RunQueryFilter;

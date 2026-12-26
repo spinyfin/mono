@@ -18,7 +18,7 @@ use tempfile::TempDir;
 use wiremock::matchers::method;
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
-use super::metered;
+use super::{ReportedUsage, metered, record_propose_agent_usage};
 
 struct Fixture {
     _dir: TempDir,
@@ -196,4 +196,76 @@ async fn the_sonnet_flag_moves_only_pane_summary_on_an_already_built_provider() 
 
     fixture.flags.set(UTILITY_SONNET_5_6_FLAG, true).unwrap();
     assert_eq!(model(UtilityTask::PaneSummary), current_sonnet);
+}
+
+fn propose_usage(response_id: Option<&str>, model: Option<&str>) -> ReportedUsage {
+    ReportedUsage {
+        response_id: response_id.map(str::to_owned),
+        model: model.map(str::to_owned),
+        input_tokens: Some(10),
+        output_tokens: Some(20),
+        cache_read_tokens: Some(30),
+        cache_creation_tokens: Some(70),
+        cache_creation_5m_tokens: Some(30),
+        cache_creation_1h_tokens: Some(40),
+    }
+}
+
+impl Fixture {
+    fn record_propose(&self, owner_task_id: Option<&str>, calls: &[ReportedUsage]) {
+        record_propose_agent_usage(
+            &self.db,
+            &self.flags,
+            UtilityTask::FindingDecision,
+            owner_task_id,
+            calls,
+        );
+    }
+}
+
+#[tokio::test]
+async fn propose_agent_usage_follows_the_recording_flag() {
+    let fixture = fixture().await;
+    let calls = [propose_usage(Some("msg_1"), Some("claude-test"))];
+
+    fixture.flags.set(UTILITY_CALL_USAGE_RECORDING_FLAG, false).unwrap();
+    fixture.record_propose(None, &calls);
+    assert_eq!(fixture.recorded(), 0);
+
+    fixture.flags.set(UTILITY_CALL_USAGE_RECORDING_FLAG, true).unwrap();
+    fixture.record_propose(None, &calls);
+    assert_eq!(fixture.recorded(), 1);
+}
+
+#[tokio::test]
+async fn propose_agent_calls_without_a_response_id_or_model_are_skipped() {
+    let fixture = fixture().await;
+
+    fixture.record_propose(
+        None,
+        &[
+            propose_usage(None, Some("claude-test")),
+            propose_usage(Some(""), Some("claude-test")),
+            propose_usage(Some("msg_no_model"), None),
+            propose_usage(Some("msg_empty_model"), Some("")),
+            propose_usage(Some("msg_ok"), Some("claude-test")),
+        ],
+    );
+
+    assert_eq!(fixture.recorded(), 1);
+}
+
+#[tokio::test]
+async fn propose_agent_usage_counts_toward_the_owner_with_its_cache_split() {
+    let fixture = fixture().await;
+    let task = fixture.chore(None);
+
+    fixture.record_propose(Some(&task), &[propose_usage(Some("msg_1"), Some("claude-test"))]);
+
+    assert_eq!(fixture.task_records(&task), 1);
+    let records = fixture.db.cost_records_for_window(0, i64::MAX).unwrap();
+    assert_eq!(records[0].execution_kind, "utility:finding_decision");
+    assert_eq!(records[0].cache_creation_tokens, Some(70));
+    assert_eq!(records[0].cache_creation_5m_tokens, Some(30));
+    assert_eq!(records[0].cache_creation_1h_tokens, Some(40));
 }

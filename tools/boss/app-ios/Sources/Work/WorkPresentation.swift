@@ -82,55 +82,20 @@ enum WorkPresentation {
     }
 
     /// Compact merge readiness badge for `NavigatorCard.mergeReadiness`.
-    /// Matches exact summary strings emitted by `engine/work-db/src/merge/merge_popover.rs`
-    /// rather than guessing tone from substrings (for example, `"Merge: no conflicts"`
-    /// is positive, not a conflict warning).
-    static func mergeBadge(_ raw: String) -> StatusBadge? {
+    /// The engine decides the tone (`NavigatorCard.mergeReadinessTone`); this
+    /// only translates its vocabulary, and the summary is shown verbatim.
+    static func mergeBadge(_ raw: String, tone: String) -> StatusBadge? {
         let value = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !value.isEmpty else { return nil }
-        switch value {
-        case "Merge: no conflicts", "Merge: merged", "Merge: merged before pause":
-            return StatusBadge(label: value, systemImage: "checkmark.circle.fill", tone: .positive)
-        case "Merge: conflict cleared",
-             "Merge: resolving conflicts",
-             "Merge: repairing checks",
-             "Merge: retrying checks",
-             "Merge: reviewing automatic fix",
-             "Merge: updating the pull request",
-             "Merge: waiting for AI review",
-             "Merge: waiting for checks",
-             "Merge: waiting for Boss",
-             "Merge: in queue",
-             "Merge: requested",
-             "Merge: continued":
-            return StatusBadge(label: value, systemImage: "arrow.triangle.branch", tone: .info)
-        case "Merge: review needed",
-             "Merge: held for review fix",
-             "Merge: approval required",
-             "Merge: GitHub rate limit",
-             "Merge: GitHub unavailable",
-             "Merge: paused",
-             "Merge: AI review has not started":
-            return StatusBadge(label: value, systemImage: "hourglass", tone: .warning)
-        case "Merge: checks failed",
-             "Merge: changes requested",
-             "Merge: changes need attention",
-             "Merge: conflict needs attention",
-             "Merge: conflict fix failed",
-             "Merge: conflict fix stopped",
-             "Merge: review findings need attention",
-             "Merge: AI review needs attention",
-             "Merge: automatic repair review needs attention",
-             "Merge: could not pause merging",
-             "Merge: could not resume merging",
-             "Merge: needs attention",
-             "Merge: retry limit reached",
-             "Merge: removed from queue",
-             "Merge: request ended":
-            return StatusBadge(label: value, systemImage: "exclamationmark.triangle.fill", tone: .negative)
-        default:
-            return StatusBadge(label: value, systemImage: "arrow.triangle.branch", tone: .neutral)
-        }
+        let (badgeTone, systemImage): (BadgeTone, String) =
+            switch tone {
+            case "good": (.positive, "checkmark.circle.fill")
+            case "progress": (.info, "arrow.triangle.branch")
+            case "pending": (.warning, "hourglass")
+            case "attention": (.negative, "exclamationmark.triangle.fill")
+            default: (.neutral, "arrow.triangle.branch")
+            }
+        return StatusBadge(label: value, systemImage: systemImage, tone: badgeTone)
     }
 
     /// Friendly display label for `NavigatorSection`.

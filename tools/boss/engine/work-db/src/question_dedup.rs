@@ -962,14 +962,22 @@ pub(super) fn apply_item_answer_in_tx(
                         true
                     }
                     crate::candidate_review::RaiseAnswerOutcome::NotCandidateRaise => {
-                        crate::project_plans::answer_escalation_in_tx(
-                            pending,
-                            tx,
-                            &question.question.id,
-                            *value,
-                            ctx.actor,
-                            ctx.now,
-                        )?
+                        let plan = crate::project_plans::PlanCardAnswer {
+                            question: &question.question,
+                            yes: *value,
+                            timestamp: &timestamp,
+                            options: RestartOptions::new(ctx.now, suppress_start)
+                                .with_background_admission(ctx.background_admission),
+                            attribution,
+                        };
+                        match crate::project_plans::answer_escalation_in_tx(pending, tx, plan)? {
+                            Some(restart) => {
+                                effect.minted_execution = restart.minted;
+                                effect.dispatch_work_item_id = restart.dispatch_work_item_id;
+                                true
+                            }
+                            None => false,
+                        }
                     }
                 }
             }

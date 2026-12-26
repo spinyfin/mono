@@ -20,7 +20,7 @@ use async_trait::async_trait;
 use boss_execution_contracts::{CubeClient, ExecutionPublisher};
 use boss_metrics::Registry;
 use boss_observation_contracts::{DesignDetection, PrLifecycleProbe};
-use boss_work_db::{DraftWatch, PendingMergeCheck, PrStateChecker, WorkDb};
+use boss_work_db::{CiContinuation, DraftWatch, PendingMergeCheck, PrStateChecker, WorkDb};
 
 /// What the sweep knows about *how* a freshly observed conflict may be
 /// remediated, before the host chooses between its remediators.
@@ -264,6 +264,17 @@ pub trait SweepHost: ConflictHandling + DesignDetection + PopulationRequests + L
 
     /// Copy committed lifecycle observations into the host forensic log.
     fn emit_merge_intent_audit(&self, _work_db: &WorkDb) {}
+
+    /// Judge the deliveries waiting on CI against this pass's observations.
+    /// Returns those that passed and are still owed a review.
+    async fn reconcile_ci_continuations(
+        &self,
+        _work_db: &WorkDb,
+        _publisher: &dyn ExecutionPublisher,
+        _probes: &HashMap<String, Result<PrLifecycleProbe, String>>,
+    ) -> Vec<CiContinuation> {
+        Vec::new()
+    }
 
     /// Publish the draft PRs the engine owns against this pass's
     /// observations. `watches` is every draft being watched, read before the

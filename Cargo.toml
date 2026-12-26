@@ -78,6 +78,7 @@ members = [
   "tools/boss/engine/merge-intent-review",
   "tools/boss/engine/merge-poller",
   "tools/boss/engine/pr-publication",
+  "tools/boss/engine/shell-guard",
   "tools/boss/engine/single-flight",
   "tools/boss/engine/spoke-adapter",
   "tools/boss/engine/spoke-journal",

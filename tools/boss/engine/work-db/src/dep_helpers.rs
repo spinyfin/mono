@@ -1174,7 +1174,15 @@ pub(crate) fn maybe_engine_unblock_dependent_as_actor(
     // during the gated window via a timing race — skip the reconcile.
     // Creating or promoting a `ready` execution on top of a live one
     // would let the dispatcher spawn a second worker for the same row.
-    if dependent_id.starts_with("task_") && !crate::dispatch_admission::delivered_or_completed(conn, dependent_id)? {
+    let has_waiting_bound_pr_design = dependent_id.starts_with("task_")
+        && query_latest_execution_for_work_item(conn, dependent_id)?.is_some_and(|exec| {
+            exec.kind == ExecutionKind::ProjectDesign
+                && exec.status == ExecutionStatus::WaitingDependency
+                && exec.pr_url.is_some()
+        });
+    if dependent_id.starts_with("task_")
+        && (!crate::dispatch_admission::delivered_or_completed(conn, dependent_id)? || has_waiting_bound_pr_design)
+    {
         let live = query_live_execution_for_work_item(conn, dependent_id)?;
         if live.is_none() {
             let kind = execution_kind_for_work_item(conn, dependent_id)?;

@@ -482,9 +482,12 @@ swift_library(
 swift_library(
     name = "engine_fixture_readiness",
     testonly = True,
-    srcs = ["Tests/EngineIntegration/EngineFixtureReadiness.swift"],
+    srcs = [
+        "Tests/EngineIntegration/EngineFixtureReadiness.swift",
+        "Tests/EngineIntegration/NavigatorEngineFixture.swift",
+    ],
     module_name = "EngineFixtureReadiness",
-    visibility = ["//tools/boss/app-ios/ClientKit:__subpackages__"],
+    visibility = ["//tools/boss/app-ios/ClientKit:__pkg__"],
 )
 
 swift_library(
@@ -492,7 +495,6 @@ swift_library(
     testonly = True,
     srcs = [
         "Tests/EngineIntegration/EngineReconnectIntegrationTests.swift",
-        "Tests/EngineIntegration/NavigatorEngineFixture.swift",
         "Tests/EngineIntegration/NavigatorLifecycleIntegrationTests.swift",
     ],
     module_name = "EngineReconnectIntegrationTests",
@@ -519,7 +521,6 @@ swift_library(
     name = "token_usage_duration_integration_tests_lib",
     testonly = True,
     srcs = [
-        "Tests/EngineIntegration/NavigatorEngineFixture.swift",
         "Tests/EngineIntegration/TokenUsageDurationIntegrationTests.swift",
     ],
     module_name = "TokenUsageDurationIntegrationTests",
@@ -1136,7 +1137,6 @@ swift_library(
     testonly = True,
     srcs = [
         "Tests/EngineIntegration/BoardResponsivenessTests.swift",
-        "Tests/EngineIntegration/NavigatorEngineFixture.swift",
     ],
     module_name = "BoardResponsivenessTests",
     deps = [

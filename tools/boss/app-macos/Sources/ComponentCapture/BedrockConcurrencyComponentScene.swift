@@ -17,6 +17,7 @@ enum BedrockConcurrencyComponentScene {
         "over-threshold",
         "at-maximum",
         "older-progress",
+        "paused",
         "at-limit",
         "throttled",
         "adaptive-off",
@@ -51,7 +52,7 @@ enum BedrockConcurrencyComponentScene {
         }
         var maximum: [String: Any] = ["max_workers": 2, "upper_bound": 8, "cap_enabled": true]
         switch state {
-        case "partial":
+        case "partial", "paused":
             limit["probe_active_secs"] = 1081
             limit["probe_admitted_requests"] = 62
             limit["probe_throttled_attempts"] = 1
@@ -89,9 +90,39 @@ enum BedrockConcurrencyComponentScene {
         default:
             break
         }
+        if state != "older-progress" && state != "at-maximum" && state != "adaptive-off" {
+            limit["progress_line"] = progressLine(state: state)
+        }
         payload["bedrock_concurrency"] = limit
         payload["bedrock_max_workers"] = maximum
         return payload
+    }
+
+    /// Fixture text for the sentence the engine sends.
+    private static func progressLine(state: String) -> String {
+        if state == "paused" {
+            return "Progress toward the next increase is paused: Bedrock throttle telemetry "
+                + "(bedrock_throttle_telemetry) is off."
+        }
+        let outcome: String
+        switch state {
+        case "partial": outcome = "Next increase, to 2: 12 more active minutes and 38 more requests."
+        case "time-met": outcome = "Next increase, to 2: 38 more requests; active time requirement met."
+        case "requests-met": outcome = "Next increase, to 2: 1 more active minute; request requirement met."
+        case "at-threshold", "over-threshold":
+            outcome = "Window progress: 30 more active minutes and 5 more requests. At this throttled share, "
+                + "the completed window will restart instead of raising the limit."
+        default: outcome = "Next increase, to 2: 30 more active minutes and 100 more requests."
+        }
+        let share: String
+        switch state {
+        case "partial": share = "1.59"
+        case "at-threshold": share = "5"
+        case "over-threshold": share = "5.94"
+        default: share = "0"
+        }
+        return "\(outcome) Throttled so far: \(share)% (must stay under 5%). Minutes and requests count only "
+            + "while the limit's worth of Bedrock workers are mid-turn."
     }
 
     /// The levels control is the default Driver Traffic variant; every other

@@ -345,8 +345,12 @@ def has_substitution(command):
     masked, expanded = mask_heredoc_bodies(command, True)
     if any(expanding_body_substitutes(body) for body in expanded):
         return True
-    quote, escaped, skip = None, False, False
+    quote, escaped, skip, comment = None, False, False, False
     for index, char in enumerate(masked):
+        if comment:
+            if char == chr(10):
+                comment = False
+            continue
         if skip:
             skip = False
             continue
@@ -368,12 +372,594 @@ def has_substitution(command):
                 quote = None
             elif quote is None:
                 quote = char
+        elif (
+            quote is None
+            and char == "#"
+            and (index == 0 or masked[index - 1].isspace() or masked[index - 1] in ";|&()<>")
+        ):
+            slashes = 0
+            j = index - 2
+            while j >= 0 and masked[j] == chr(92):
+                slashes += 1
+                j -= 1
+            escaped_space = index > 0 and masked[index - 1].isspace() and slashes % 2 == 1
+            if not escaped_space:
+                comment = True
+                continue
         if quote != chr(39) and (char == chr(96) or masked[index : index + 2] == "$("):
             return True
     return False
 
 
-def inspected_commands(command, depth=0):
+SHELL_NOEXEC_AND_LITERAL_FOR_FLAG = "shell_noexec_and_literal_for"
+MAX_FOR_ITEMS = 32
+MAX_TOTAL_FOR_EXPANSIONS = 32
+MAX_FOR_DEPTH = 1
+_SAFE_BARE_CHAR_RE = re.compile(r"^[A-Za-z0-9_./:@=,+%-]$")
+_SAFE_UNQUOTED_CHAR_RE = re.compile(r"^[A-Za-z0-9_./:@=,+%${}*?\[\]~-]$")
+_REDIR_TOKEN_RE = re.compile(r"^((?:[0-9]+|&)?(?:>\||>>?|<>|<<<|<<-?|<))(.*)$")
+_UNQUOTED_REDIR_OP_RE = re.compile(r">(?:\||>|&(?:[0-9]+|-)?)?|<(?:<<|<-|<|>|&(?:[0-9]+|-)?)?")
+
+
+def _is_unquoted_keyword(group, word, index=0):
+    if index >= len(group) or group[index] != word:
+        return False
+    lit = token_literal(group, index)
+    return len(lit) == len(word) and all(flag is False for flag in lit)
+
+
+def _check_for_var_name(name, lit):
+    if len(lit) != len(name) or any(flag is not False for flag in lit):
+        fail_closed(
+            "for loop variable name must be a plain unquoted identifier; "
+            "use for NAME in word1 word2; do ...; done or run the commands separately"
+        )
+    if not LITERAL_NAME_RE.fullmatch(name):
+        fail_closed(
+            "for loop variable name %r must be a plain identifier; "
+            "use for NAME in word1 word2; do ...; done or run the commands separately" % (name,)
+        )
+    if DYNAMIC_NAME_RE.fullmatch(name) or name in EXPORTED_PATH_VARS or name == "IFS":
+        fail_closed(
+            "for loop variable %r cannot shadow IFS or a dynamic or engine-provided path variable; "
+            "pick a different name or run the commands separately" % (name,)
+        )
+
+
+def _check_for_word_literal(word, lit):
+    if len(lit) != len(word):
+        fail_closed(
+            "for loop word list syntax could not be verified cleanly; "
+            "list literal words explicitly or run the commands separately"
+        )
+    for ch_idx, (ch, flag) in enumerate(zip(word, lit)):
+        if flag is not True and ch in ("$", chr(96)):
+            fail_closed(
+                "for loop word list allows only literal words (no variables or substitutions); "
+                "list the values explicitly or run the commands separately"
+            )
+        if flag is False and (ch in ("*", "?", "[", "{") or (ch_idx == 0 and ch == "~")):
+            fail_closed(
+                "for loop word list allows only literal words (no globs, brace expansions, or tilde); "
+                "list the values explicitly or run the commands separately"
+            )
+
+
+def _emit_token_parts(parts):
+    if not parts:
+        return "''"
+    chunks = []
+    for text, kind in parts:
+        if chunks and chunks[-1][1] == kind:
+            chunks[-1][0].append(text)
+        else:
+            chunks.append([[text], kind])
+    out = []
+    for chars, kind in chunks:
+        segment = "".join(chars)
+        if not segment:
+            continue
+        if kind == "raw":
+            out.append(segment)
+        elif kind is True:
+            if all(_SAFE_BARE_CHAR_RE.match(ch) for ch in segment):
+                out.append(segment)
+            else:
+                out.append("'" + segment.replace("'", "'\\''") + "'")
+        elif kind == "d":
+            out.append(
+                '"'
+                + segment.replace("\\", "\\\\").replace('"', '\\"').replace(chr(96), "\\" + chr(96))
+                + '"'
+            )
+        else:
+            buf = []
+            seg_index = 0
+            while seg_index < len(segment):
+                ch = segment[seg_index]
+                if _SAFE_UNQUOTED_CHAR_RE.match(ch):
+                    buf.append(ch)
+                    seg_index += 1
+                    continue
+                redir_match = _UNQUOTED_REDIR_OP_RE.match(segment, seg_index)
+                if redir_match:
+                    if buf:
+                        out.append("".join(buf))
+                        buf = []
+                    out.append(redir_match.group(0))
+                    seg_index = redir_match.end()
+                    continue
+                if buf:
+                    out.append("".join(buf))
+                    buf = []
+                out.append("'" + ch.replace("'", "'\\''") + "'")
+                seg_index += 1
+            if buf:
+                out.append("".join(buf))
+    return "".join(out) if out else "''"
+
+
+def _expand_for_token_parts(token, lit, var_name, value, ifs_modified=False, segs=None):
+    if var_name is None:
+        return [(ch, flag) for ch, flag in zip(token, lit)]
+    if segs is None or len(segs) != len(token):
+        fail_closed(
+            "for loop token quote segments could not be verified cleanly; "
+            "run the commands separately"
+        )
+    parts = []
+    index = 0
+    while index < len(token):
+        ch = token[index]
+        flag = lit[index]
+        if ch == "$" and flag is not True:
+            if index + 1 < len(token) and token[index + 1] == "{":
+                close = token.find("}", index + 2)
+                if close != -1:
+                    inner = token[index + 2 : close]
+                    if inner == var_name:
+                        if flag is False:
+                            if value == "":
+                                fail_closed(
+                                    "unquoted $%s in for loop expands to an empty value and would be dropped by bash; "
+                                    'quote it as "$%s" or remove the empty word'
+                                    % (var_name, var_name)
+                                )
+                            if ifs_modified:
+                                fail_closed(
+                                    "unquoted $%s in for loop cannot be inspected when IFS is modified; "
+                                    'quote it as "$%s" or avoid changing IFS'
+                                    % (var_name, var_name)
+                                )
+                            if any(c.isspace() or c in "*?[" for c in value):
+                                fail_closed(
+                                    "unquoted $%s in for loop would word-split or glob-expand value %r; "
+                                    'quote it as "$%s" or avoid whitespace/glob characters'
+                                    % (var_name, value, var_name)
+                                )
+                        parts.append((value, True))
+                        index = close + 1
+                        continue
+                    if re.search(r"(?<![A-Za-z0-9_])" + re.escape(var_name) + r"(?![A-Za-z0-9_])", inner):
+                        fail_closed(
+                            "unsupported parameter expansion of loop variable %s; "
+                            "use plain $%s or ${%s}, or run the commands separately"
+                            % (var_name, var_name, var_name)
+                        )
+            else:
+                seg = segs[index]
+                name_end = index + 1
+                while name_end < len(token) and segs[name_end] == seg:
+                    name_end += 1
+                match = re.match(r"[A-Za-z_][A-Za-z0-9_]*", token[index + 1 : name_end])
+                if match and match.group(0) == var_name:
+                    if flag is False:
+                        if value == "":
+                            fail_closed(
+                                "unquoted $%s in for loop expands to an empty value and would be dropped by bash; "
+                                'quote it as "$%s" or remove the empty word'
+                                % (var_name, var_name)
+                            )
+                        if ifs_modified:
+                            fail_closed(
+                                "unquoted $%s in for loop cannot be inspected when IFS is modified; "
+                                'quote it as "$%s" or avoid changing IFS'
+                                % (var_name, var_name)
+                            )
+                        if any(c.isspace() or c in "*?[" for c in value):
+                            fail_closed(
+                                "unquoted $%s in for loop would word-split or glob-expand value %r; "
+                                'quote it as "$%s" or avoid whitespace/glob characters'
+                                % (var_name, value, var_name)
+                            )
+                    parts.append((value, True))
+                    index += 1 + len(var_name)
+                    continue
+        parts.append((ch, flag))
+        index += 1
+    return parts
+
+
+def _emit_expanded_group(group, var_name=None, value=None, ifs_modified=False):
+    tokens = list(group)
+    rendered = []
+    index = 0
+    while index < len(tokens):
+        token = tokens[index]
+        lit = token_literal(group, index)
+        segs = token_segments(group, index)
+        if len(lit) != len(token):
+            fail_closed(
+                "for loop token syntax could not be verified cleanly; "
+                "run the commands separately"
+            )
+        if var_name is not None and (segs is None or len(segs) != len(token)):
+            fail_closed(
+                "for loop token quote segments could not be verified cleanly; "
+                "run the commands separately"
+            )
+        match = _REDIR_TOKEN_RE.match(token)
+        if match:
+            op, attached = match.group(1), match.group(2)
+            op_pos = max(op.rfind(">"), op.rfind("<"))
+            if op_pos != -1 and lit[op_pos] is False:
+                if attached == "":
+                    rendered.append(op)
+                    if index + 1 < len(tokens):
+                        next_tok = tokens[index + 1]
+                        next_lit = token_literal(group, index + 1)
+                        next_segs = token_segments(group, index + 1)
+                        if len(next_lit) != len(next_tok):
+                            fail_closed(
+                                "for loop redirection syntax could not be verified cleanly; "
+                                "run the commands separately"
+                            )
+                        if var_name is not None and (next_segs is None or len(next_segs) != len(next_tok)):
+                            fail_closed(
+                                "for loop redirection quote segments could not be verified cleanly; "
+                                "run the commands separately"
+                            )
+                        rendered.append(
+                            _emit_token_parts(
+                                _expand_for_token_parts(
+                                    next_tok, next_lit, var_name, value, ifs_modified, next_segs
+                                )
+                            )
+                        )
+                        index += 2
+                        continue
+                    index += 1
+                    continue
+                if attached == "&" and index + 1 < len(tokens):
+                    next_tok = tokens[index + 1]
+                    next_lit = token_literal(group, index + 1)
+                    next_segs = token_segments(group, index + 1)
+                    if len(next_lit) != len(next_tok):
+                        fail_closed(
+                            "for loop redirection syntax could not be verified cleanly; "
+                            "run the commands separately"
+                        )
+                    if var_name is not None and (next_segs is None or len(next_segs) != len(next_tok)):
+                        fail_closed(
+                            "for loop redirection quote segments could not be verified cleanly; "
+                            "run the commands separately"
+                        )
+                    rendered.append(
+                        op
+                        + "&"
+                        + _emit_token_parts(
+                            _expand_for_token_parts(
+                                next_tok, next_lit, var_name, value, ifs_modified, next_segs
+                            )
+                        )
+                    )
+                    index += 2
+                    continue
+                if re.fullmatch(r"&(?:[0-9]+|-)", attached):
+                    rendered.append(token)
+                    index += 1
+                    continue
+                op_len = len(op)
+                parts = [(op, "raw")] + _expand_for_token_parts(
+                    attached,
+                    lit[op_len:],
+                    var_name,
+                    value,
+                    ifs_modified,
+                    segs[op_len:] if segs is not None else None,
+                )
+                rendered.append(_emit_token_parts(parts))
+                index += 1
+                continue
+        rendered.append(
+            _emit_token_parts(_expand_for_token_parts(token, lit, var_name, value, ifs_modified, segs))
+        )
+        index += 1
+    return " ".join(rendered)
+
+
+def _body_reassigns_var(body_groups, var_name):
+    var_word_re = re.compile(r"(?<![A-Za-z0-9_])" + re.escape(var_name) + r"(?![A-Za-z0-9_])")
+    for group in body_groups:
+        tokens = without_redirections(list(group))
+        for tok in tokens:
+            if ANY_ASSIGN_RE.match(tok) or SUBSCRIPT_ASSIGN_RE.match(tok):
+                lhs = tok.split("=", 1)[0].split("[", 1)[0].rstrip("+")
+                if lhs == var_name:
+                    return True
+            else:
+                break
+        rest = strip_prefixes(group)
+        if not rest:
+            continue
+        program = os.path.basename(rest[0])
+        args = rest[1:]
+        if program in NAME_BINDERS:
+            for arg in args:
+                if arg.startswith("-"):
+                    continue
+                lhs = arg.split("=", 1)[0].split("[", 1)[0].rstrip("+")
+                if lhs == var_name:
+                    return True
+        elif program == "printf":
+            for idx, arg in enumerate(args):
+                if arg == "-v" and idx + 1 < len(args) and args[idx + 1] == var_name:
+                    return True
+                if arg.startswith("-v") and arg[2:] == var_name:
+                    return True
+        elif program == "wait":
+            for idx, arg in enumerate(args):
+                if arg == "--":
+                    break
+                if arg in ("-p", "--pid") and idx + 1 < len(args) and args[idx + 1] == var_name:
+                    return True
+                if arg == "--pid=" + var_name:
+                    return True
+                if arg.startswith("-") and not arg.startswith("--") and "p" in arg[1:]:
+                    p_pos = arg.index("p", 1)
+                    attached = arg[p_pos + 1 :]
+                    if attached == var_name or (not attached and idx + 1 < len(args) and args[idx + 1] == var_name):
+                        return True
+        elif program in ("let", "((") and any(var_word_re.search(arg) for arg in args):
+            return True
+    return False
+
+
+def _slice_group(group, start):
+    sliced = CommandGroup(
+        list(group[start:]),
+        body=getattr(group, "body", ""),
+        boundary=getattr(group, "boundary", None),
+        error=getattr(group, "error", None),
+        literal_chars=list(group.literal_chars[start:]) if start <= len(group.literal_chars) else [],
+        quote_segments=list(group.quote_segments[start:]) if group.quote_segments is not None else None,
+    )
+    sliced.pipe_sources = list(getattr(group, "pipe_sources", None) or [])
+    return sliced
+
+
+def _parse_for_block(records, start, for_depth):
+    if for_depth >= MAX_FOR_DEPTH:
+        fail_closed(
+            "nested for loops cannot be inspected (max depth %d); "
+            "flatten to a single-level for NAME in word1 word2; do ...; done or run the commands separately"
+            % (MAX_FOR_DEPTH,)
+        )
+    header = records[start]
+    if getattr(header, "quote_segments", None) is None:
+        fail_closed(
+            "for loop syntax could not be verified cleanly; "
+            "run the commands separately"
+        )
+    if getattr(header, "body", ""):
+        fail_closed(
+            "heredocs on a for loop header cannot be inspected; "
+            "run the heredoc and the for loop as separate commands"
+        )
+    if len(header) < 2:
+        fail_closed(
+            "malformed for loop cannot be inspected; "
+            "use for NAME in word1 word2; do ...; done or run the commands separately"
+        )
+    var_name = header[1]
+    _check_for_var_name(var_name, token_literal(header, 1))
+    if len(header) < 3 or not _is_unquoted_keyword(header, "in", 2):
+        fail_closed(
+            "for loop must use an explicit literal word list (for NAME in word1 word2; do ...; done); "
+            "run the commands separately instead"
+        )
+    words = []
+    for idx in range(3, len(header)):
+        tok = header[idx]
+        lit = token_literal(header, idx)
+        if _REDIR_TOKEN_RE.match(tok):
+            op_pos = max(tok.rfind(">"), tok.rfind("<"))
+            if op_pos != -1 and op_pos < len(lit) and lit[op_pos] is False:
+                fail_closed(
+                    "redirections on for/done cannot be inspected; "
+                    "move redirections onto the command inside the loop body"
+                )
+        _check_for_word_literal(tok, lit)
+        words.append(tok)
+    if not words:
+        fail_closed(
+            "for loop word list is empty; "
+            "list literal words (for NAME in word1 word2; do ...; done) or omit the loop"
+        )
+    if len(words) > MAX_FOR_ITEMS:
+        fail_closed(
+            "for loop word list exceeds the maximum of %d items; "
+            "split it into smaller lists or run the commands separately" % (MAX_FOR_ITEMS,)
+        )
+    # Require `;` or newline boundary after header, followed by `do`.
+    cursor = start + 1
+    if cursor >= len(records) or records[cursor].boundary != ";":
+        fail_closed(
+            "malformed for loop cannot be inspected; "
+            "use for NAME in word1 word2; do ...; done or run the commands separately"
+        )
+    cursor += 1
+    if cursor >= len(records) or not records[cursor] or not _is_unquoted_keyword(records[cursor], "do", 0):
+        fail_closed(
+            "for loop is missing 'do'; "
+            "use for NAME in word1 word2; do ...; done or run the commands separately"
+        )
+    body_records = []
+    first_do = records[cursor]
+    if len(first_do) > 1:
+        if _is_unquoted_keyword(first_do, "for", 1):
+            fail_closed(
+                "nested for loops cannot be inspected (max depth %d); "
+                "flatten to a single-level for NAME in word1 word2; do ...; done or run the commands separately"
+                % (MAX_FOR_DEPTH,)
+            )
+        if getattr(first_do, "body", ""):
+            fail_closed(
+                "heredocs inside a for loop cannot be inspected; "
+                "run the heredoc and the for loop as separate commands"
+            )
+        if getattr(first_do, "quote_segments", None) is None:
+            fail_closed(
+                "for loop body syntax could not be verified cleanly; "
+                "run the commands separately"
+            )
+        body_records.append(_slice_group(first_do, 1))
+    cursor += 1
+    done_index = None
+    while cursor < len(records):
+        rec = records[cursor]
+        if rec and _is_unquoted_keyword(rec, "for", 0):
+            fail_closed(
+                "nested for loops cannot be inspected (max depth %d); "
+                "flatten to a single-level for NAME in word1 word2; do ...; done or run the commands separately"
+                % (MAX_FOR_DEPTH,)
+            )
+        if rec and _is_unquoted_keyword(rec, "done", 0):
+            if len(rec) > 1:
+                fail_closed(
+                    "redirections on for/done cannot be inspected; "
+                    "move redirections onto the command inside the loop body"
+                )
+            done_index = cursor
+            break
+        if rec and getattr(rec, "body", ""):
+            fail_closed(
+                "heredocs inside a for loop cannot be inspected; "
+                "run the heredoc and the for loop as separate commands"
+            )
+        if rec and getattr(rec, "quote_segments", None) is None:
+            fail_closed(
+                "for loop body syntax could not be verified cleanly; "
+                "run the commands separately"
+            )
+        body_records.append(rec)
+        cursor += 1
+    if done_index is None:
+        fail_closed(
+            "unclosed for loop cannot be inspected; "
+            "add matching done or run the commands separately"
+        )
+    body_groups = [rec for rec in body_records if rec]
+    if not body_groups:
+        fail_closed(
+            "for loop body is empty; "
+            "use for NAME in word1 word2; do ...; done or omit the loop"
+        )
+    for rec_idx in range(len(body_records) - 1):
+        if (
+            not body_records[rec_idx]
+            and body_records[rec_idx].boundary == "("
+            and not body_records[rec_idx + 1]
+            and body_records[rec_idx + 1].boundary == "("
+        ):
+            fail_closed(
+                "arithmetic evaluation (( )) inside a for loop body cannot be inspected; "
+                "run the commands separately instead"
+            )
+    if _body_reassigns_var(body_groups, var_name):
+        fail_closed(
+            "for loop body reassigns loop variable %s and cannot be inspected; "
+            "keep the loop variable read-only or run the commands separately" % (var_name,)
+        )
+    # Trim leading/trailing `;` separators from body_records.
+    while body_records and not body_records[0] and body_records[0].boundary == ";":
+        body_records.pop(0)
+    while body_records and not body_records[-1] and body_records[-1].boundary == ";":
+        body_records.pop()
+    return var_name, words, body_records, done_index + 1
+
+
+def expand_for_loops(command, for_depth=0):
+    if feature_flag_disabled(SHELL_NOEXEC_AND_LITERAL_FOR_FLAG):
+        return command, False
+    records = command_records(command)
+    if any(rec.error for rec in records):
+        return command, False
+    if not any(rec and _is_unquoted_keyword(rec, "for", 0) for rec in records):
+        return command, False
+    if any(getattr(rec, "body", "") or getattr(rec, "body_span", None) for rec in records):
+        fail_closed(
+            "heredocs cannot be combined with a for loop; "
+            "run the heredoc and the for loop as separate commands"
+        )
+    ifs_modified = _body_reassigns_var([rec for rec in records if rec], "IFS")
+    # Check pipes immediately before/after a for loop and expand each loop
+    # block into a flat `;`-separated sequence so every guard inspects every
+    # iteration with the same rules as if written out.
+    pieces = []
+    total_expansions = 0
+    index = 0
+    last_boundary = None
+    while index < len(records):
+        rec = records[index]
+        if rec and _is_unquoted_keyword(rec, "for", 0):
+            if last_boundary == "|":
+                fail_closed(
+                    "piping directly into or out of a for loop cannot be inspected; "
+                    "move the pipe inside the loop body or run the commands separately"
+                )
+            var_name, words, body_records, next_index = _parse_for_block(records, index, for_depth)
+            if not ifs_modified and _body_reassigns_var([r for r in body_records if r], "IFS"):
+                ifs_modified = True
+            total_expansions += len(words)
+            if total_expansions > MAX_TOTAL_FOR_EXPANSIONS:
+                fail_closed(
+                    "for loops exceed the maximum of %d total expansions; "
+                    "split them into smaller commands" % (MAX_TOTAL_FOR_EXPANSIONS,)
+                )
+            if next_index < len(records) and records[next_index].boundary == "|":
+                fail_closed(
+                    "piping directly into or out of a for loop cannot be inspected; "
+                    "move the pipe inside the loop body or run the commands separately"
+                )
+            expanded_iterations = []
+            for value in words:
+                iter_pieces = ["%s=%s ;" % (var_name, shlex.quote(value))]
+                for body_rec in body_records:
+                    if body_rec:
+                        iter_pieces.append(_emit_expanded_group(body_rec, var_name, value, ifs_modified))
+                    elif body_rec.boundary:
+                        iter_pieces.append(body_rec.boundary)
+                expanded_iterations.append(" ".join(iter_pieces))
+            pieces.append(" ; ".join(expanded_iterations))
+            index = next_index
+            last_boundary = None
+        elif rec:
+            pieces.append(_emit_expanded_group(rec, ifs_modified=ifs_modified))
+            index += 1
+            last_boundary = None
+        else:
+            if rec.boundary:
+                if pieces and pieces[-1] == rec.boundary and rec.boundary in ("(", ")"):
+                    pieces[-1] += rec.boundary
+                else:
+                    pieces.append(rec.boundary)
+                last_boundary = rec.boundary
+            index += 1
+    return " ".join(pieces), True
+
+
+def inspected_commands(command, depth=0, for_depth=0):
     if depth > 4:
         fail_closed("shell nesting exceeds the inspected depth")
     if any(group.error for group in command_records(command)):
@@ -381,10 +967,14 @@ def inspected_commands(command, depth=0):
     if has_substitution(command):
         fail_closed("command substitution is structurally denied")
     reject_dynamic_text(command)
+    flattened, expanded_for = expand_for_loops(command, for_depth=for_depth)
+    if expanded_for:
+        yield from inspected_commands(flattened, depth, for_depth=for_depth + 1)
+        return
     yield command
     for group in command_groups(command):
         for body in nested_shell_bodies(group):
-            yield from inspected_commands(body, depth + 1)
+            yield from inspected_commands(body, depth + 1, for_depth=for_depth)
 
 
 def iter_groups(command):

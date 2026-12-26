@@ -34,6 +34,7 @@
 //! mechanical rung) is actually running it. A leftover `pending`
 //! conflict row on a mergeable PR does not suppress CI remediation.
 
+use crate::ci_repair_note::{maintenance_reason, record_repair};
 use anyhow::Result;
 #[cfg(test)]
 use boss_protocol::TaskKind;
@@ -432,6 +433,7 @@ pub async fn on_ci_failure_detected(
                 }
             };
             if maintenance_disabled {
+                record_repair(work_db, publisher, candidate, Some(maintenance_reason(&probe.labels))).await;
                 if consumed {
                     publisher
                         .publish_work_item_changed(
@@ -458,6 +460,7 @@ pub async fn on_ci_failure_detected(
     };
     if maintenance_disabled {
         log_ci_failure_deferred(candidate, "auto_pr_maintenance_disabled", None);
+        record_repair(work_db, publisher, candidate, Some(maintenance_reason(&probe.labels))).await;
         return false;
     }
     // §Q7 composed ordering: a genuinely live conflict-resolution or
@@ -481,6 +484,7 @@ pub async fn on_ci_failure_detected(
     match work_db.active_rebase_attempt_for_pr(&candidate.pr_url) {
         Ok(Some((id, status))) if rebase_attempt_preempts_ci(&status, mergeability_clean) => {
             log_ci_failure_deferred(candidate, "active_rebase_attempt", Some(&id));
+            record_repair(work_db, publisher, candidate, Some("active_rebase")).await;
             return false;
         }
         Ok(_) => {}
@@ -539,8 +543,12 @@ pub async fn on_ci_failure_detected(
     // back to `in_review` or no-op for an already-`in_review` parent, without
     // churning the flip / insert / budget path on every sweep.
     if let Ok(Some(active)) = work_db.active_ci_remediation_for_work_item(&candidate.work_item_id)
-        && active.revision_task_id.is_some()
+        && let Some(ref revision_task_id) = active.revision_task_id
+        && !work_db
+            .is_delivered_ci_continuation_revision(revision_task_id)
+            .unwrap_or(false)
     {
+        record_repair(work_db, publisher, candidate, None).await;
         if work_db
             .rearm_blocked_ci_failure_signal(&candidate.work_item_id)
             .unwrap_or(false)
@@ -593,6 +601,7 @@ pub async fn on_ci_failure_detected(
     match work_db.in_flight_ci_fix_revision(&candidate.work_item_id) {
         Ok(Some(in_flight)) => {
             log_in_flight_ci_fix_deferred(candidate, &in_flight);
+            record_repair(work_db, publisher, candidate, None).await;
             return false;
         }
         Ok(None) => {}
@@ -625,6 +634,7 @@ pub async fn on_ci_failure_detected(
     match work_db.is_ci_failure_suppressed(&candidate.work_item_id, head_sha) {
         Ok(true) => {
             log_ci_failure_deferred(candidate, "ci_failure_suppressed", None);
+            record_repair(work_db, publisher, candidate, Some("suppressed")).await;
             return false;
         }
         Ok(false) => {}
@@ -658,6 +668,7 @@ pub async fn on_ci_failure_detected(
         infra_outcome,
         crate::ci_infra_triage::InfraTriageOutcome::HandledByInfraRetry
     ) {
+        record_repair(work_db, publisher, candidate, None).await;
         return false;
     }
     let excluded_checks = infra_outcome.excluded_check_names();
@@ -677,6 +688,7 @@ pub async fn on_ci_failure_detected(
     if let Some(changed) =
         crate::ci_main_red::try_defer_for_active_main_red(work_db, publisher, candidate, failures).await
     {
+        record_repair(work_db, publisher, candidate, Some("waiting_main_ci")).await;
         return changed;
     }
 
@@ -691,7 +703,10 @@ pub async fn on_ci_failure_detected(
         if budget > 0 && publisher.feature_flag_enabled(boss_feature_flags::CI_BG_COORDINATOR_JUDGEMENT_FLAG) {
             match evaluate_exhausted_budget_with_coordinator(work_db, candidate, head_sha, failures, used, budget).await
             {
-                ExhaustedBudgetStep::Deferred => return false,
+                ExhaustedBudgetStep::Deferred => {
+                    record_repair(work_db, publisher, candidate, Some("budget_exhausted")).await;
+                    return false;
+                }
                 ExhaustedBudgetStep::ConsumeExtraAttempt(grant) => {
                     coordinator_extra_grant = Some(grant);
                 }
@@ -699,6 +714,7 @@ pub async fn on_ci_failure_detected(
             }
         }
         if coordinator_extra_grant.is_none() {
+            record_repair(work_db, publisher, candidate, Some("budget_exhausted")).await;
             return crate::mark_parent_ci_failure_exhausted(
                 work_db,
                 publisher,
@@ -912,6 +928,9 @@ pub async fn on_ci_failure_detected(
     // If the spawn was refused (create_revision gate), the attempt is
     // abandoned and the parent stays `blocked: ci_failure` — the
     // human-attention terminal.
+
+    // Cleared by `record_repair` when an attempt is now pending or running.
+    record_repair(work_db, publisher, candidate, Some("no_new_attempt")).await;
 
     // (The "parent already blocked with an active revision" reconcile case is
     // handled by the pre-flight early-exit above; here `task_unblocked_for_revision`

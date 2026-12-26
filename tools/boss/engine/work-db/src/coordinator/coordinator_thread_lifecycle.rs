@@ -2,16 +2,31 @@
 //! on, and the transition applied to the ones that are finished. The rules
 //! themselves live in `boss-coordinator-thread-lifecycle`.
 
-use super::{CoordinatorThreadSummary, canonical_id, read_thread, requests};
+use super::{CoordinatorThreadSummary, canonical_id, read_thread, reconciliation, requests};
 use crate::*;
 
 pub(crate) const MIGRATION_ID: &str = "20261224_0900_coordinator_thread_reopened_at";
+pub(crate) const FINISHED_AT_MIGRATION_ID: &str = "20261224_2220_coordinator_thread_finished_at";
 
 /// Record when a thread was last reopened, so the sweep counts quiet time from
 /// there and not from the conversation that preceded the close.
 pub(crate) fn migrate(conn: &Connection) -> Result<()> {
     if !crate::schema_init::table_has_column(conn, "coordinator_threads", "reopened_at")? {
         conn.execute_batch("ALTER TABLE coordinator_threads ADD COLUMN reopened_at INTEGER")?;
+    }
+    Ok(())
+}
+
+/// Record when the sweep finished a thread, so later `updated_at` bumps
+/// (activity refreshes, status updates, renames) cannot extend an expired
+/// thread's follow-up window.
+pub(crate) fn migrate_finished_at(conn: &Connection) -> Result<()> {
+    if !crate::schema_init::table_has_column(conn, "coordinator_threads", "finished_at")? {
+        conn.execute_batch(
+            "ALTER TABLE coordinator_threads ADD COLUMN finished_at INTEGER;
+             UPDATE coordinator_threads SET finished_at = updated_at
+             WHERE status IN ('resolved','expired') AND finished_at IS NULL;",
+        )?;
     }
     Ok(())
 }
@@ -125,7 +140,7 @@ fn finish(
     };
     conn.execute(
         "UPDATE coordinator_threads SET status=?2, close_reason=?3, reported_at=?4,
-             updated_at=MAX(updated_at,?5), unrelated_turns_since_report=0
+             updated_at=MAX(updated_at,?5), finished_at=?5, unrelated_turns_since_report=0
          WHERE id=?1",
         params![facts.id, status, reason, facts.active_at, now_ms],
     )?;
@@ -144,8 +159,13 @@ impl WorkDb {
     ) -> Result<Vec<CoordinatorThreadSummary>> {
         let mut conn = self.connect()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let per_request = reconciliation::per_request_enabled(&tx)?;
         let mut finished = Vec::new();
         for facts in facts(&tx)? {
+            // With per-request filing off, threads stay open until their work finishes.
+            if !per_request && reconciliation::has_open_work(&tx, &facts.id)? {
+                continue;
+            }
             let Some(how) = decide(&facts) else { continue };
             finish(&tx, &facts, how, now_ms)?;
             let id = canonical_id(&tx, &facts.id)?;

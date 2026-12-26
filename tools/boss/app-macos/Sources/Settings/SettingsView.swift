@@ -735,7 +735,6 @@ private struct WorkerSettingsPane: View {
                         CoordinatorDriverPickerRow(
                             title: "Driver",
                             setting: setting,
-                            codexFlagEnabled: chatModel.coordinatorsConfig?.interactive.codexFlagEnabled ?? false,
                             nativeChatEnabled: chatModel.coordinatorsConfig?.interactive.nativeChatEnabled ?? false,
                             isSaving: chatModel.pendingStringSettingKeys.contains(setting.key),
                             errorMessage: chatModel.stringSettingErrors[setting.key],

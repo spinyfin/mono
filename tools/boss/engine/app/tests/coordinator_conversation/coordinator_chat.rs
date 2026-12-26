@@ -745,6 +745,70 @@ async fn coordinator_thread_socket_rpcs_serve_without_backend_publish_and_enforc
 }
 
 #[tokio::test]
+async fn disabling_hide_until_named_pushes_seed_threads_to_connected_app() {
+    let (state, _dir) = test_server_state();
+    let mut seed = seed_thread(&state.work_db);
+    seed.title_source = "seed".to_owned();
+    state.work_db.save_coordinator_thread(&seed).unwrap();
+    let (engine, client) = tokio::net::UnixStream::pair().unwrap();
+    let connection = tokio::spawn(handle_frontend_connection(engine, state.clone(), None));
+    let (reader, mut writer) = client.into_split();
+    let mut reader = tokio::io::BufReader::new(reader).lines();
+    thread_socket_request(
+        &mut reader,
+        &mut writer,
+        "register",
+        serde_json::json!({"type": "register_app_session"}),
+    )
+    .await;
+    thread_socket_request(
+        &mut reader,
+        &mut writer,
+        "subscribe",
+        serde_json::json!({"type": "subscribe", "topics": [boss_protocol::TOPIC_COORDINATOR_CHAT]}),
+    )
+    .await;
+    let list =
+        serde_json::json!({"type": "coordinator_chat", "op": "list_threads", "product_id": seed.primary_product_id});
+    let (hidden, _) = thread_socket_request(&mut reader, &mut writer, "hidden-list", list.clone()).await;
+    assert!(hidden["outcome"]["threads"].as_array().unwrap().is_empty());
+
+    let (_, pushed) = thread_socket_request(
+        &mut reader,
+        &mut writer,
+        "show-seeds",
+        serde_json::json!({
+            "type": "set_feature_flag",
+            "name": boss_feature_flags::COORDINATOR_THREAD_HIDE_UNTIL_NAMED_FLAG,
+            "enabled": false,
+        }),
+    )
+    .await;
+    assert!(
+        pushed.iter().any(|p| {
+            p["event"]["update"]["type"] == "threads"
+                && p["event"]["update"]["upserted"]
+                    .as_array()
+                    .is_some_and(|rows| rows.iter().any(|row| row["id"] == seed.id))
+        }),
+        "disabling hide_until_named must push hidden seed rows immediately: {pushed:?}"
+    );
+    let (visible, _) = thread_socket_request(&mut reader, &mut writer, "visible-list", list).await;
+    assert!(
+        visible["outcome"]["threads"]
+            .as_array()
+            .is_some_and(|rows| rows.iter().any(|row| row["id"] == seed.id)),
+        "{visible:?}"
+    );
+    drop(writer);
+    tokio::time::timeout(std::time::Duration::from_secs(5), connection)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+}
+
+#[tokio::test]
 async fn coordinator_send_resolves_filter_context_and_disabled_send_drops_it() {
     let backend = FakeBackend::answering(Box::new(|_| Err(ChatError::Rejected("upgrade in progress".into()))));
     let (state, _dir) = app_state_with(Some(backend.clone())).await;

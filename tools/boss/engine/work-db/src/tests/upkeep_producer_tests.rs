@@ -33,6 +33,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 
 use super::t16::{pr, seed_ci_remediation, seed_conflict_resolution, set_blocking_state};
 use super::*;
+use crate::{CiAcceptance, WorkerPrCompletionExtras, WorkerPrCompletionTarget};
 use boss_protocol::{CreateProjectInput, ReviewBatchPhase, ReviewClassification, ReviewLanguageBucket, ReviewProfile};
 
 /// What the registry expects of a producer once its row is parked.
@@ -260,6 +261,28 @@ fn seed_stranded_blocked(db: &WorkDb, product: &str) -> String {
 fn seed_in_review(db: &WorkDb, product: &str) -> String {
     let id = chore(db, product, "in review");
     set_blocking_state(db, &id, "in_review", None, Some(&fresh_pr()), "100");
+    id
+}
+
+fn seed_waiting_on_ci(db: &WorkDb, product: &str) -> String {
+    let id = chore(db, product, "delivered ahead of CI");
+    let pr = fresh_pr();
+    set_blocking_state(db, &id, "active", None, None, "100");
+    let run = execution(db, &id, ExecutionKind::ChoreImplementation, ExecutionStatus::Running);
+    db.record_worker_pr_completion_with_extras(
+        &run.id,
+        &pr,
+        WorkerPrCompletionTarget::InReview,
+        WorkerPrCompletionExtras::builder()
+            .pr_head_after("head")
+            .ci_acceptance(CiAcceptance {
+                head: "head",
+                review_pending: false,
+            })
+            .build(),
+    )
+    .unwrap()
+    .unwrap();
     id
 }
 
@@ -526,6 +549,18 @@ const PRODUCERS: &[Producer] = &[
         },
     },
     Producer {
+        name: "merge poller, delivered ahead of CI (list_ci_continuation_candidates)",
+        stance: Stance::KeepsParked {
+            why: "a held PR can still merge or close; open-PR reactions are gated in sweep_one and the hold's reconcile",
+        },
+        seed: seed_waiting_on_ci,
+        nominated: |db| {
+            ids(db.list_ci_continuation_candidates().unwrap(), |c| {
+                c.work_item_id.clone()
+            })
+        },
+    },
+    Producer {
         name: "merge poller, blocked on conflict (list_chores_blocked_on_merge_conflict)",
         stance: Stance::KeepsParked {
             why: "a blocked PR can still merge or close; terminal facts are recorded, remediation is gated",
@@ -756,6 +791,10 @@ const NOT_UPKEEP: &[(&str, &str)] = &[
     (
         "list_short_id_candidates",
         "read-only short-id lookup for chat/UI reveal disambiguation (must include parked rows so they stay revealable); mints no execution or upkeep",
+    ),
+    (
+        "list_coordinator_followup_candidates",
+        "read-only coordinator chat thread lookup for the follow-up classifier; queries coordinator_threads, not parked work items, and mints no execution or upkeep",
     ),
 ];
 

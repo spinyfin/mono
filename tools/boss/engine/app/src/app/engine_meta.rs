@@ -743,11 +743,7 @@ pub(super) async fn handle_set_feature_flag(ctx: Dispatch, req: FrontendRequest)
             let recover_terminal = name == boss_feature_flags::COORDINATOR_NATIVE_CHAT_FLAG
                 && !enabled
                 && should_recover_terminal_after_disabling_chat(&server_state);
-            let recover_claude_driver = name == boss_feature_flags::COORDINATOR_CODEX_FLAG
-                && !enabled
-                && should_recover_coordinator_after_driver_change(&server_state);
-            let broadcast_coordinator_config = name == boss_feature_flags::COORDINATOR_CODEX_FLAG
-                || name == boss_feature_flags::COORDINATOR_NATIVE_CHAT_FLAG;
+            let broadcast_coordinator_config = name == boss_feature_flags::COORDINATOR_NATIVE_CHAT_FLAG;
             if name == boss_feature_flags::CROSS_PRODUCT_DEPENDENCIES_FLAG
                 && let Err(err) = server_state.work_db.set_cross_product_dependencies_enabled(enabled)
             {
@@ -762,10 +758,13 @@ pub(super) async fn handle_set_feature_flag(ctx: Dispatch, req: FrontendRequest)
             }
             if (name == boss_feature_flags::BEDROCK_USAGE_CAPTURE_FLAG
                 || name == boss_feature_flags::SPLIT_PREREQUISITE_RESUME_FLAG
+                || name == boss_feature_flags::DESIGN_PLAN_ANSWER_RESTART_FLAG
+                || name == boss_feature_flags::BG_COORDINATOR_CROSS_PRODUCT_EDGE_REMOVAL_FLAG
                 || name == boss_feature_flags::MERGE_INTENT_SCOPE_HOLD_VETO_FLAG
                 || name == boss_feature_flags::COORDINATOR_THREAD_PER_REQUEST_FLAG
                 || name == boss_feature_flags::RECONCILE_FINAL_COST_CAPTURE_FLAG
                 || name == boss_feature_flags::TERMINAL_RUN_CLOSURE_FLAG
+                || name == boss_feature_flags::FOLLOWUP_KEEP_ORIGIN_PROJECT_FLAG
                 || name == boss_feature_flags::COORDINATOR_THREAD_TOPIC_GROUPING_FLAG)
                 && let Err(err) = server_state.work_db.set_metadata(&name, &enabled.to_string())
             {
@@ -778,6 +777,7 @@ pub(super) async fn handle_set_feature_flag(ctx: Dispatch, req: FrontendRequest)
                 || name == boss_feature_flags::REVIEW_CURRENT_PAIR_FALLBACK_FLAG
                 || name == boss_feature_flags::ZERO_SHARE_CAPABILITY_FALLBACK_FLAG
                 || name == boss_feature_flags::TRAFFIC_SPLIT_HOST_CAPABILITY_FLAG
+                || name == boss_feature_flags::LOCAL_ONLY_DRIVER_HOST_PLACEMENT_FLAG
                 || name == boss_feature_flags::RESOLVE_COMMENTS_ON_REVIEW_RELEASE_FLAG
                 || name == boss_feature_flags::REVIEW_BATCH_HEAD_FRESHNESS_FLAG
             {
@@ -842,6 +842,16 @@ pub(super) async fn handle_set_feature_flag(ctx: Dispatch, req: FrontendRequest)
                 send_work_error(&sink, &request_id, &err);
                 return;
             }
+            if name == boss_feature_flags::BEDROCK_THROTTLE_TELEMETRY_FLAG {
+                if let Err(err) = server_state.work_db.set_metadata(
+                    boss_feature_flags::BEDROCK_THROTTLE_TELEMETRY_FLAG,
+                    &enabled.to_string(),
+                ) {
+                    send_work_error(&sink, &request_id, &err);
+                    return;
+                }
+                server_state.publish_driver_availability_if_changed().await;
+            }
             if name == boss_feature_flags::BEDROCK_ADAPTIVE_CONCURRENCY_FLAG {
                 if let Err(err) = server_state.work_db.set_bedrock_adaptive_concurrency(enabled) {
                     send_work_error(&sink, &request_id, &err);
@@ -858,12 +868,15 @@ pub(super) async fn handle_set_feature_flag(ctx: Dispatch, req: FrontendRequest)
             if name == boss_feature_flags::COORDINATOR_THREADS_FLAG {
                 super::coordinator_threads::publish(&server_state, Vec::new(), Vec::new()).await;
             }
+            if name == boss_feature_flags::COORDINATOR_THREAD_HIDE_UNTIL_NAMED_FLAG {
+                super::coordinator_threads::publish_seed_threads(&server_state).await;
+            }
             send_response(&sink, &request_id, FrontendEvent::FeatureFlagSet { name, enabled });
             push_feature_flag_replicas(&server_state);
             if broadcast_coordinator_config {
                 server_state.broadcast_engine_pool_config().await;
             }
-            if (recover_terminal || recover_claude_driver) && server_state.app_session.lock().await.is_some() {
+            if recover_terminal && server_state.app_session.lock().await.is_some() {
                 let state = server_state.clone();
                 boss_task_scope::spawn(async move {
                     sessions::attach_coordinator_to_registered_app(state).await;
@@ -1255,10 +1268,13 @@ pub(super) async fn handle_unset_feature_flag(ctx: Dispatch, req: FrontendReques
             }
             if (name == boss_feature_flags::BEDROCK_USAGE_CAPTURE_FLAG
                 || name == boss_feature_flags::SPLIT_PREREQUISITE_RESUME_FLAG
+                || name == boss_feature_flags::DESIGN_PLAN_ANSWER_RESTART_FLAG
+                || name == boss_feature_flags::BG_COORDINATOR_CROSS_PRODUCT_EDGE_REMOVAL_FLAG
                 || name == boss_feature_flags::MERGE_INTENT_SCOPE_HOLD_VETO_FLAG
                 || name == boss_feature_flags::COORDINATOR_THREAD_PER_REQUEST_FLAG
                 || name == boss_feature_flags::RECONCILE_FINAL_COST_CAPTURE_FLAG
                 || name == boss_feature_flags::TERMINAL_RUN_CLOSURE_FLAG
+                || name == boss_feature_flags::FOLLOWUP_KEEP_ORIGIN_PROJECT_FLAG
                 || name == boss_feature_flags::COORDINATOR_THREAD_TOPIC_GROUPING_FLAG)
                 && let Err(err) = server_state.work_db.set_metadata(&name, &enabled.to_string())
             {
@@ -1271,6 +1287,7 @@ pub(super) async fn handle_unset_feature_flag(ctx: Dispatch, req: FrontendReques
                 || name == boss_feature_flags::REVIEW_CURRENT_PAIR_FALLBACK_FLAG
                 || name == boss_feature_flags::ZERO_SHARE_CAPABILITY_FALLBACK_FLAG
                 || name == boss_feature_flags::TRAFFIC_SPLIT_HOST_CAPABILITY_FLAG
+                || name == boss_feature_flags::LOCAL_ONLY_DRIVER_HOST_PLACEMENT_FLAG
                 || name == boss_feature_flags::RESOLVE_COMMENTS_ON_REVIEW_RELEASE_FLAG
                 || name == boss_feature_flags::REVIEW_BATCH_HEAD_FRESHNESS_FLAG
             {
@@ -1335,6 +1352,16 @@ pub(super) async fn handle_unset_feature_flag(ctx: Dispatch, req: FrontendReques
                 send_work_error(&sink, &request_id, &err);
                 return;
             }
+            if name == boss_feature_flags::BEDROCK_THROTTLE_TELEMETRY_FLAG {
+                if let Err(err) = server_state.work_db.set_metadata(
+                    boss_feature_flags::BEDROCK_THROTTLE_TELEMETRY_FLAG,
+                    &enabled.to_string(),
+                ) {
+                    send_work_error(&sink, &request_id, &err);
+                    return;
+                }
+                server_state.publish_driver_availability_if_changed().await;
+            }
             if name == boss_feature_flags::BEDROCK_ADAPTIVE_CONCURRENCY_FLAG {
                 if let Err(err) = server_state.work_db.set_bedrock_adaptive_concurrency(enabled) {
                     send_work_error(&sink, &request_id, &err);
@@ -1343,26 +1370,19 @@ pub(super) async fn handle_unset_feature_flag(ctx: Dispatch, req: FrontendReques
                 server_state.execution_coordinator.kick();
                 server_state.publish_driver_availability_if_changed().await;
             }
-            let recover_claude_driver = name == boss_feature_flags::COORDINATOR_CODEX_FLAG
-                && !enabled
-                && should_recover_coordinator_after_driver_change(&server_state);
-            let broadcast_coordinator_config = name == boss_feature_flags::COORDINATOR_CODEX_FLAG
-                || name == boss_feature_flags::COORDINATOR_NATIVE_CHAT_FLAG;
+            let broadcast_coordinator_config = name == boss_feature_flags::COORDINATOR_NATIVE_CHAT_FLAG;
             if name == boss_feature_flags::AGY_CREDIT_AWARE_FLAG {
                 server_state.execution_coordinator.kick();
                 server_state.publish_driver_availability_if_changed().await;
             }
             push_app_consumed_flag(&server_state, &name).await;
+            if name == boss_feature_flags::COORDINATOR_THREAD_HIDE_UNTIL_NAMED_FLAG {
+                super::coordinator_threads::publish_seed_threads(&server_state).await;
+            }
             send_response(&sink, &request_id, FrontendEvent::FeatureFlagSet { name, enabled });
             push_feature_flag_replicas(&server_state);
             if broadcast_coordinator_config {
                 server_state.broadcast_engine_pool_config().await;
-            }
-            if recover_claude_driver && server_state.app_session.lock().await.is_some() {
-                let state = server_state.clone();
-                boss_task_scope::spawn(async move {
-                    sessions::attach_coordinator_to_registered_app(state).await;
-                });
             }
         }
         Err(err) => send_work_error(&sink, &request_id, &err),

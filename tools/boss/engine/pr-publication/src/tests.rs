@@ -16,6 +16,8 @@ use serde_json::{Value, json};
 
 use super::*;
 
+mod continuation;
+
 const URL: &str = "https://github.com/test/repo/pull/7";
 const NOW: i64 = 1_000_000;
 const LATER: i64 = NOW + 100_000;

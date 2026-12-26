@@ -143,17 +143,15 @@ async fn setting(app: &mut App, key: &str, value: &str) {
 }
 
 async fn configure(app: &mut App, driver: &str) {
-    for name in ["coordinator_native_chat", "coordinator_codex"] {
-        assert!(matches!(
-            app.request(FrontendRequest::SetFeatureFlag {
-                name: name.into(),
-                enabled: true,
-                source: None,
-            })
-            .await,
-            FrontendEvent::FeatureFlagSet { .. }
-        ));
-    }
+    assert!(matches!(
+        app.request(FrontendRequest::SetFeatureFlag {
+            name: "coordinator_native_chat".into(),
+            enabled: true,
+            source: None,
+        })
+        .await,
+        FrontendEvent::FeatureFlagSet { .. }
+    ));
     setting(app, "coordinator.model", "sonnet").await;
     setting(app, "coordinator.codex_model", "gpt-6.3-astra").await;
     setting(app, "coordinator.codex_effort", "medium").await;

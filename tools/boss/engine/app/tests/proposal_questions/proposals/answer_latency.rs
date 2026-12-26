@@ -19,12 +19,10 @@ use boss_execution_contracts::{
     CubeChangeHandle, CubeRepoHandle, CubeRepoSummary, CubeWorkspaceLease, CubeWorkspaceStatus,
 };
 
-/// How long a person's own action may take to be recorded and replied to.
-const ANSWER_BOUND: Duration = Duration::from_millis(300);
-
-/// Longest a pass stays held if nothing releases it, so an answer that waits
-/// for the pass reports how late it was instead of hanging the suite.
-const PASS_HOLD_LIMIT: Duration = Duration::from_secs(2);
+/// Hang guards, not latency requirements. The answer guard fires first so the
+/// test can release held work and report a dependency regression without hanging.
+const WAIT_LIMIT: Duration = Duration::from_secs(60);
+const PASS_HOLD_LIMIT: Duration = Duration::from_secs(120);
 
 /// Holds a queued-display pass inside its first statement, on its connection.
 #[derive(Default)]
@@ -32,6 +30,7 @@ struct PassGate {
     /// (the pass reached the gate, the pass may continue)
     state: Mutex<(bool, bool)>,
     changed: Condvar,
+    timed_out: AtomicBool,
 }
 
 impl PassGate {
@@ -43,6 +42,7 @@ impl PassGate {
         let deadline = Instant::now() + PASS_HOLD_LIMIT;
         while !state.1 {
             let Some(left) = deadline.checked_duration_since(Instant::now()) else {
+                self.timed_out.store(true, Ordering::SeqCst);
                 break;
             };
             state = self.changed.wait_timeout(state, left).unwrap().0;
@@ -53,6 +53,11 @@ impl PassGate {
 
     fn reached(&self) -> bool {
         self.state.lock().unwrap().0
+    }
+
+    fn is_held(&self) -> bool {
+        let state = self.state.lock().unwrap();
+        state.0 && !state.1
     }
 
     fn release(&self) {
@@ -89,7 +94,7 @@ async fn an_answer_is_not_queued_behind_a_slow_queued_display_pass() {
             displays
         }
     });
-    tokio::time::timeout(Duration::from_secs(5), async {
+    tokio::time::timeout(WAIT_LIMIT, async {
         while !gate.reached() {
             tokio::time::sleep(Duration::from_millis(2)).await;
         }
@@ -98,12 +103,18 @@ async fn an_answer_is_not_queued_behind_a_slow_queued_display_pass() {
     .expect("the queued-display pass must read through the connection it is given");
 
     // The click, while the pass is still holding its connection.
-    let clicked = Instant::now();
-    let reply = answer_question(&state, &task_id, true).await;
-    let answered = clicked.elapsed();
-    let pass_still_reading = !pass.is_finished();
-    eprintln!(
-        "answer latency during a held queued-display pass: {answered:?} (pass still reading: {pass_still_reading})"
+    let reply = tokio::time::timeout(WAIT_LIMIT, answer_question(&state, &task_id, true)).await;
+    if reply.is_err() {
+        gate.release();
+    }
+    let reply = reply.expect("answer waited for the held queued-display pass; the test has not released it");
+    assert!(
+        !gate.timed_out.load(Ordering::SeqCst),
+        "queued-display hold safety net expired before the test released it"
+    );
+    assert!(
+        gate.is_held(),
+        "the queued-display gate must still be held after the reply"
     );
 
     let FrontendEvent::WorkItemUpdated { item } = reply else {
@@ -115,13 +126,8 @@ async fn an_answer_is_not_queued_behind_a_slow_queued_display_pass() {
     assert_eq!(card.id, task_id);
     assert!(card.operator_question.is_none(), "the reply clears the question card");
     assert!(
-        answered < ANSWER_BOUND,
-        "an answer must be recorded and replied to within {ANSWER_BOUND:?} while a queued-display pass is \
-         reading; it took {answered:?}"
-    );
-    assert!(
-        pass_still_reading,
-        "the answer completed while the queued-display pass was still holding its connection"
+        !pass.is_finished(),
+        "the queued-display pass must still be pending after the reply"
     );
     assert_eq!(
         resume_after_answer(&state, &task_id, &asking),
@@ -130,7 +136,10 @@ async fn an_answer_is_not_queued_behind_a_slow_queued_display_pass() {
     );
 
     gate.release();
-    let displays = pass.await.unwrap();
+    let displays = tokio::time::timeout(WAIT_LIMIT, pass)
+        .await
+        .expect("queued-display pass did not complete after release")
+        .unwrap();
     display_db.connect().unwrap().progress_handler(0, None::<fn() -> bool>);
     assert!(
         displays.is_some(),
@@ -139,11 +148,14 @@ async fn an_answer_is_not_queued_behind_a_slow_queued_display_pass() {
 }
 
 /// First workspace lease returns at once; later leases wait until [`Self::release`].
+#[derive(bon::Builder)]
+#[builder(on(String, into))]
 struct HeldLeaseCube {
     leases: AtomicUsize,
     hold_started: AtomicBool,
     hold_finished: AtomicBool,
     released: AtomicBool,
+    timed_out: AtomicBool,
     release: Notify,
 }
 
@@ -154,6 +166,7 @@ impl HeldLeaseCube {
             hold_started: AtomicBool::new(false),
             hold_finished: AtomicBool::new(false),
             released: AtomicBool::new(false),
+            timed_out: AtomicBool::new(false),
             release: Notify::new(),
         }
     }
@@ -182,12 +195,23 @@ boss_execution_contracts::stub_cube_client! { HeldLeaseCube {
             self.hold_started.store(true, Ordering::SeqCst);
             let deadline = Instant::now() + PASS_HOLD_LIMIT;
             while !self.released.load(Ordering::SeqCst) {
-                let Some(left) = deadline.checked_duration_since(Instant::now()) else {
+                // Register before checking release, so notify_waiters cannot be lost.
+                let notified = self.release.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
+                if self.released.load(Ordering::SeqCst) {
                     break;
+                }
+                let Some(left) = deadline.checked_duration_since(Instant::now()) else {
+                    self.timed_out.store(true, Ordering::SeqCst);
+                    anyhow::bail!("cube lease hold safety net expired before the test released it");
                 };
                 tokio::select! {
-                    _ = self.release.notified() => {}
-                    _ = tokio::time::sleep(left) => { break; }
+                    _ = notified => {}
+                    _ = tokio::time::sleep(left) => {
+                        self.timed_out.store(true, Ordering::SeqCst);
+                        anyhow::bail!("cube lease hold safety net expired before the test released it");
+                    }
                 }
             }
             self.hold_finished.store(true, Ordering::SeqCst);
@@ -255,11 +279,13 @@ async fn an_answer_that_launches_work_is_not_queued_behind_a_slow_cube_lease() {
     let (state, _dir, asking, task_id, _runner) =
         super::force_launched_resume::force_launched_question_with(cube.clone()).await;
 
-    let clicked = Instant::now();
-    let reply = answer_question(&state, &task_id, true).await;
-    let answered = clicked.elapsed();
+    let reply = tokio::time::timeout(WAIT_LIMIT, answer_question(&state, &task_id, true)).await;
+    if reply.is_err() {
+        cube.release();
+    }
+    let reply = reply.expect("answer waited for the held cube lease; the test has not released it");
 
-    tokio::time::timeout(Duration::from_secs(5), async {
+    tokio::time::timeout(WAIT_LIMIT, async {
         while !cube.hold_started.load(Ordering::SeqCst) {
             tokio::time::sleep(Duration::from_millis(2)).await;
         }
@@ -267,8 +293,14 @@ async fn an_answer_that_launches_work_is_not_queued_behind_a_slow_cube_lease() {
     .await
     .expect("the launched resume must reach cube lease after the reply");
 
-    let launch_still_pending = !cube.hold_finished.load(Ordering::SeqCst);
-    eprintln!("answer latency during a held cube lease: {answered:?} (launch still pending: {launch_still_pending})");
+    assert!(
+        !cube.timed_out.load(Ordering::SeqCst),
+        "cube lease hold safety net expired before the test released it"
+    );
+    assert!(
+        !cube.released.load(Ordering::SeqCst),
+        "only the test may release the lease after the reply"
+    );
 
     let FrontendEvent::WorkItemUpdated { item } = reply else {
         panic!("expected the answered card, got {reply:?}");
@@ -279,13 +311,8 @@ async fn an_answer_that_launches_work_is_not_queued_behind_a_slow_cube_lease() {
     assert_eq!(card.id, task_id);
     assert!(card.operator_question.is_none(), "the reply clears the question card");
     assert!(
-        answered < ANSWER_BOUND,
-        "an answer must be recorded and replied to within {ANSWER_BOUND:?} while the launch is \
-         still waiting for a cube lease; it took {answered:?}"
-    );
-    assert!(
-        launch_still_pending,
-        "the answer completed while launch_answered_work was still waiting for the cube lease"
+        !cube.hold_finished.load(Ordering::SeqCst),
+        "the cube lease must still be held after the reply"
     );
     assert!(
         state
@@ -301,6 +328,13 @@ async fn an_answer_that_launches_work_is_not_queued_behind_a_slow_cube_lease() {
     );
 
     cube.release();
+    tokio::time::timeout(WAIT_LIMIT, async {
+        while !cube.hold_finished.load(Ordering::SeqCst) {
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+    })
+    .await
+    .expect("the held cube lease must complete after release");
 }
 
 fn resume_after_answer(state: &ServerState, task_id: &str, asking: &str) -> usize {

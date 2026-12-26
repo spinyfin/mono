@@ -635,10 +635,16 @@ try:
     assert f"nativelink_hub_total_connected_workers {static_count}\n" in r_horza_missing_static, r_horza_missing_static
     assert "nativelink_hub_unexpected_workers 0\n" in r_horza_missing_static, r_horza_missing_static
     r_unlisted_balveda = mod.render_workers(
-        static_payload + [make_spot_worker("balveda", idx=406, slots=16)]
+        static_payload + [make_spot_worker("balveda", idx=406, slots=8)]
     )
     assert "nativelink_hub_ephemeral_connected_workers 0\n" in r_unlisted_balveda, r_unlisted_balveda
     assert "nativelink_hub_unexpected_workers 1\n" in r_unlisted_balveda, r_unlisted_balveda
+
+    # A worker reconnecting at eight slots before hub.env is rolled out is drift.
+    os.environ["NL_HEALTH_EPHEMERAL_SPECS"] = "horza:linux-x86_64:16"
+    r_old_hub = mod.render_workers(static_payload + [horza])
+    assert "nativelink_hub_unexpected_workers 1\n" in r_old_hub, r_old_hub
+    assert "nativelink_hub_ephemeral_connected_workers 0\n" in r_old_hub, r_old_hub
 
     # 6. NL_HEALTH_EPHEMERAL_SPECS (rendered into hub.env) enforces OSFamily,
     #    slot drift, and seeded (os, spot)=0 series.

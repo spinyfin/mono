@@ -509,6 +509,11 @@ pub struct TopCostReport {
     pub generated_at_epoch_s: i64,
     pub limit: u32,
     pub pricing_gaps: Vec<String>,
+    /// Priced share and unpriced models per driver over the in-range runs.
+    /// Counted whether or not a USD estimate was requested.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[builder(default)]
+    pub driver_coverage: Vec<super::DriverUsageCoverage>,
     pub since_epoch_s: i64,
     /// `true` when more measured runs matched the window than `limit`
     /// allowed — `rows` is the top slice, not the full set.

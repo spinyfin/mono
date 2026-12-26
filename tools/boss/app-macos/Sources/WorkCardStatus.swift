@@ -153,6 +153,8 @@ struct WorkCardStatus: Equatable, Identifiable {
     var builds: [BuildLink] = []
     /// Concrete blocking PR links (e.g. a dependency PR a revision waits on).
     var blockerLinks: [BuildLink] = []
+    /// Root blocker cards rendered in the revision popover (title link + state).
+    var waitBlockers: [WaitBlockerRef] = []
     var requestMerge: Bool = false
     var checks: [CheckItem] = []
     var footerNote: String? = nil
@@ -219,7 +221,7 @@ struct WorkCardStatus: Equatable, Identifiable {
                 merging.builds = checks.builds
             }
         }
-        return [checks, aiReview, merging, worker(task, context), revision(task, context: context, pr: pr)]
+        return [checks, aiReview, merging, worker(task, context), revision(task, context: context, pr: pr, prIdentity: prIdentity)]
     }
 
     private struct CiRepairPresentation {
@@ -324,7 +326,9 @@ struct WorkCardStatus: Equatable, Identifiable {
                 result = Self(id: .ci, tone: .good, symbol: "checkmark.circle.fill", summary: "CI: all required checks passed")
             case "fail":
                 let repair = resolveCiRepair(task, context: context)
-                let needsAttention = repair.exhausted || repair.stopped
+                let ciNeedsAttention = task.ciContinuation == "failed_needs_attention" && task.status == "active"
+                let needsAttention = repair.exhausted || repair.stopped || (ciNeedsAttention && !repair.repairing)
+                let fixStarting = task.ciContinuation == "failed" && task.status == "active"
                 result = Self(
                     id: .ci,
                     tone: needsAttention ? .attention : .pending,
@@ -332,6 +336,8 @@ struct WorkCardStatus: Equatable, Identifiable {
                     summary: repair.repairing ? "CI: failed, repair in progress"
                         : repair.stopped ? "CI: failed, automatic repair stopped"
                         : repair.exhausted ? "CI: failed, automatic repair exhausted"
+                        : ciNeedsAttention ? "CI: failed, needs attention"
+                        : fixStarting ? "CI: failed, fix starting"
                         : "CI: failed, repair eligibility unknown; awaiting diagnosis"
                 )
                 if let badge = context.ciFailureBadge {
@@ -682,6 +688,7 @@ struct WorkCardStatus: Equatable, Identifiable {
         result.requestMerge = status.requestMerge
         result.nextStep = status.nextStep
         result.waitsOnPerson = status.nextActor == "human"
+        result.waitBlockers = status.blockers
         result.mergeAction = status.action.flatMap(WorkMergePopoverAction.init(rawValue:))
             ?? (status.requestMerge ? .requestMerge : nil)
         result.retryConflictFix = status.retryConflictFix
@@ -726,7 +733,9 @@ struct WorkCardStatus: Equatable, Identifiable {
                 unknown.workerRunID = context.runtime?.executionID
                 return unknown
             }
-            return Self(id: .worker, tone: .neutral, symbol: "person.crop.circle", summary: "Worker: none running")
+            let delivered = task.ciContinuation != nil && task.status == "active"
+            return Self(id: .worker, tone: .neutral, symbol: "person.crop.circle",
+                        summary: delivered ? "Worker: finished; PR delivered" : "Worker: none running")
         }
         let resolving = context.column == .doing
             && task.status == "blocked"
@@ -802,12 +811,16 @@ struct WorkCardStatus: Equatable, Identifiable {
                   ["https", "http"].contains(url.scheme)
             else { return nil }
             let target = blocker.prLabel ?? blocker.title
-            let suffix = blocker.stateLabel.map { " (\($0))" } ?? ""
-            return BuildLink(name: "Open \(target)\(suffix)", url: url)
+            return BuildLink(name: "Open \(target)", url: url)
         }
     }
 
-    private static func revision(_ task: WorkTask, context: WorkCardSnapshotContext, pr: URL?) -> Self {
+    private static func revision(
+        _ task: WorkTask,
+        context: WorkCardSnapshotContext,
+        pr: URL?,
+        prIdentity: (org: String, repo: String, number: String)?
+    ) -> Self {
         let active = pr != nil && task.hasInProgressRevision
         if active, let engineStatus = task.inProgressRevisionStatus {
             if engineStatus.reasonUnknown {
@@ -817,7 +830,11 @@ struct WorkCardStatus: Equatable, Identifiable {
             let detailLines = (engineStatus.detail ?? "")
                 .split(separator: "\n")
                 .map(String.init)
-                .filter { !$0.isEmpty && $0 != summary && $0 != engineStatus.summary }
+                .filter { line in
+                    !line.isEmpty
+                        && line != summary
+                        && line != engineStatus.summary
+                }
             var result = Self(
                 id: .revision,
                 tone: toneFromEngine(engineStatus.tone),
@@ -826,7 +843,17 @@ struct WorkCardStatus: Equatable, Identifiable {
                 detail: detailLines.joined(separator: "\n"),
                 link: pr
             )
+            result.nextStep = engineStatus.nextStep
+            result.waitsOnPerson = engineStatus.nextActor == "human"
+            result.waitBlockers = engineStatus.blockers
             result.blockerLinks = blockerLinks(from: engineStatus.blockers)
+            if engineStatus.blockers.contains(where: { $0.prURL != nil }) {
+                if let prIdentity {
+                    result.linkTitle = "Open \(prIdentity.repo)#\(prIdentity.number) (this card)"
+                } else {
+                    result.linkTitle = "Open this card's PR"
+                }
+            }
             if let url = engineStatus.parsedLinkURL {
                 result.blockerLinks.append(
                     BuildLink(name: engineStatus.linkLabel ?? "Failing main build", url: url)

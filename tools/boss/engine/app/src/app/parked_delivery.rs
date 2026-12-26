@@ -64,12 +64,12 @@ fn confirm_turn_start(
             let diagnostics = server
                 .capture_pane_delivery_diagnostics(&write.run_id, write.slot_id)
                 .await;
-            if let Some(pane_tail) = diagnostics.pane_tail.as_deref()
+            if let Some(pane_capture) = diagnostics.pane_capture.as_deref()
                 && let Ok(driver) = server.pane_input_driver(&write.run_id)
                 && server
-                    .requeue_for_pane_provider_limit(&write.run_id, driver.as_ref(), pane_tail)
+                    .requeue_for_pane_provider_limit(&write.run_id, driver.as_ref(), pane_capture)
                     .await
-                    .is_some_and(|dialog| dialog.requeued)
+                    .is_some_and(|dialog| !dialog.requeue_failed())
             {
                 return;
             }

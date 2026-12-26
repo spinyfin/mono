@@ -93,6 +93,8 @@ struct ComponentCaptureScene {
 @MainActor
 enum ComponentCaptureRegistry {
     static let scenes: [ComponentCaptureScene] = [
+        CoordinatorDriverComponentScene.scene,
+        CoordinatorStatusSummaryComponentScene.scene,
         PRDiffComponentScene.scene,
         WorkNoticeComponentScene.scene,
         RevealComponentScene.scene,
@@ -103,12 +105,16 @@ enum ComponentCaptureRegistry {
         DesignPlanReviewComponentScene.scene,
         WorkHistoryComponentScene.scene,
         DoneHistoryComponentScene.scene,
+        CIContinuationComponentScene.scene,
         FriendlyDatesComponentScene.scene,
         ParkUntilComponentScene.scene,
         FindingDecisionComponentScene.scene,
         ConditionsComponentScene.scene,
         DriverQuotaComponentScene.scene,
         TokenUsageWasteComponentScene.scene,
+        TokenUsageByStageComponentScene.scene,
+        TokenUsageOverTimeComponentScene.scene,
+        TokenUsageTopRunsComponentScene.scene,
         ExperimentReadoutComponentScene.scene,
         CoordinatorChatComposerComponentScene.scene,
         CoordinatorChatWithdrawalComponentScene.scene,
@@ -120,6 +126,7 @@ enum ComponentCaptureRegistry {
         WorkBoardCardComponentScene.scene,
         WorkCardMergeStatusComponentScene.scene,
         RunningRepairCardsComponentScene.scene,
+        WaitBlockerComponentScene.scene,
         ReviewColumnFindingsComponentScene.scene,
         FlagCleanupComponentScene.scene,
         CoordinatorChatSelectionQuoteComponentScene.scene,

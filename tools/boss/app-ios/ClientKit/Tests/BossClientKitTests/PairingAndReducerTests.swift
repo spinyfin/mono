@@ -127,6 +127,32 @@ final class ConversationProjectionTests: XCTestCase {
         return projection
     }
 
+    func testAnIdleCoordinatorGoesLiveWithoutMovingTheCursor() {
+        var idle = Boss_Client_V1_ConversationState()
+        idle.phase = .idle
+        var state = Frames.frame(0, .state(idle))
+        state.clearCursor()
+        var done = Frames.caughtUp(0)
+        done.clearCursor()
+
+        var fresh = ConversationProjection()
+        XCTAssertEqual(fresh.apply(state), .applied)
+        XCTAssertEqual(fresh.apply(done), .caughtUp)
+        XCTAssertNil(fresh.resumeCursor)
+        XCTAssertEqual(fresh.items, [])
+
+        var projection = ConversationProjection()
+        _ = projection.apply(Frames.snapshot(5, items: [Frames.item("a", seq: 4)]))
+        _ = projection.apply(Frames.delta(6, "m", offset: 0, "partial"))
+        projection.prepareForSubscription()
+        XCTAssertEqual(projection.apply(state), .applied)
+        XCTAssertEqual(projection.apply(done), .caughtUp)
+        XCTAssertEqual(projection.state, idle)
+        XCTAssertEqual(projection.items.map(\.id), ["a"])
+        XCTAssertNil(projection.inProgress)
+        XCTAssertEqual(projection.resumeCursor, cursor(6))
+    }
+
     func testAColdStartAsksForASnapshot() {
         XCTAssertNil(ConversationProjection().resumeCursor)
     }

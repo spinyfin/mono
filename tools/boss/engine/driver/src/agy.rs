@@ -629,7 +629,9 @@ impl AgentDriver for AgyDriver {
         // PreToolUse replaced by the authorization adapter. Must not return
         // StdoutJsonl — the registry refuses that topology for built-in
         // drivers.
-        let hooks = hooks::authorization_hooks_map(config).unwrap_or_else(|error| {
+        // Declarative only: the installed command, which carries the
+        // feature-flags path, is written by `install_authorization`.
+        let hooks = hooks::authorization_hooks_map(config, None).unwrap_or_else(|error| {
             // The trait cannot return an error. Declare the forwarder events
             // only: `install_authorization` resolves the same paths and
             // refuses the spawn, so no worker runs without the guard.
@@ -1367,7 +1369,7 @@ mod tests {
             workspace_path: std::path::PathBuf::from("/tmp/ws"),
             forwarder_binary: std::path::PathBuf::from("/tmp/boss-event"),
         };
-        assert!(hooks::authorization_hooks_map(&config).is_err());
+        assert!(hooks::authorization_hooks_map(&config, None).is_err());
     }
 
     #[test]

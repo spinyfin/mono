@@ -118,6 +118,13 @@ pub fn permission_command(control_dir: &Path, input: &PermissionInput) -> String
             shell_quote(&input.workspace_path.display().to_string())
         ));
     }
+    if let Some(flags_path) = input.feature_flags_path.as_deref() {
+        parts.push(format!(
+            "{}={}",
+            crate::github_repo_admin_guard::FEATURE_FLAGS_PATH_ENV,
+            shell_quote(&flags_path.display().to_string())
+        ));
+    }
     parts.push(format!(
         "python3 -I {}",
         shell_quote(&adapter_path_for_control(control_dir).display().to_string())

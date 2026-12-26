@@ -22,8 +22,7 @@ use serde::{Deserialize, Serialize};
 /// Coordinator driver and Codex provider-specific model/effort settings.
 ///
 /// Claude remains the default interactive coordinator driver. Codex preferences
-/// are stored independently so switching drivers or toggling the
-/// `coordinator_codex` kill switch never overwrites the other provider's saved
+/// are stored independently so switching drivers never overwrites the other provider's saved
 /// model or effort selection.
 pub mod coordinator_driver {
     use anyhow::Result;
@@ -350,7 +349,7 @@ pub const STRING_REGISTRY: &[StringSettingSpec] = &[
     },
     StringSettingSpec {
         key: COORDINATOR_DRIVER_SETTING,
-        description: "Driver for the interactive coordinator session (claude default; codex requires coordinator_codex and coordinator_native_chat).",
+        description: "Driver for the interactive coordinator session (claude default; codex requires coordinator_native_chat).",
         default_value: COORDINATOR_DRIVER_CLAUDE,
         allowed_values: COORDINATOR_DRIVER_OPTIONS,
         allows_custom: false,

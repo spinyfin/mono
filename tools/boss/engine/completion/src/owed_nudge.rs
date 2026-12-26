@@ -149,7 +149,8 @@ impl WorkerCompletionHandler {
         );
     }
 
-    fn owe_nudge(&self, nudge: OwedNudge) {
+    fn owe_nudge(&self, mut nudge: OwedNudge) {
+        nudge.declaration_id = self.current_declaration_id(&nudge.execution_id);
         self.owed_nudge_deliveries.queued().remove(&nudge.execution_id);
         if let Err(err) = self.work_db.upsert_owed_nudge(&nudge) {
             tracing::error!(execution_id = %nudge.execution_id, ?err, "auto-nudge: could not record the owed nudge");
@@ -197,15 +198,40 @@ impl WorkerCompletionHandler {
             return None;
         }
         // A different nudge after a new declaration: the refusal is history.
-        if nudge.fingerprint != caller_fingerprint && self.declared_again(execution_id) {
+        if nudge.fingerprint != caller_fingerprint && self.declared_again(&nudge) {
             self.delete_owed_nudge(execution_id);
             return None;
         }
         Some(nudge)
     }
 
-    fn declared_again(&self, execution_id: &str) -> bool {
-        matches!(self.work_db.execution_run_done_outcome(execution_id), Ok(Some(_)))
+    /// Whether the worker has reported done since `nudge` was recorded. The
+    /// report already in force at that time does not count.
+    fn declared_again(&self, nudge: &OwedNudge) -> bool {
+        self.current_declaration_id(&nudge.execution_id)
+            .is_some_and(|id| nudge.declaration_id.as_ref() != Some(&id))
+    }
+
+    fn current_declaration_id(&self, execution_id: &str) -> Option<String> {
+        self.work_db
+            .current_run_done_declaration_id(execution_id)
+            .unwrap_or_else(|err| {
+                tracing::warn!(execution_id, ?err, "auto-nudge: could not read the current done report");
+                None
+            })
+    }
+
+    /// Drop a build-wait nudge once a later Stop, no longer held by that wait,
+    /// has a different one to send. Replaying it would repeat an instruction
+    /// the worker has moved past.
+    pub(super) fn retire_superseded_build_wait(&self, execution_id: &str, probe_text: &str, fingerprint: &str) {
+        let superseded = self.settle_owed_nudge(execution_id).is_some_and(|nudge| {
+            nudge.build_wait_since_epoch.is_some()
+                && (nudge.fingerprint != fingerprint || nudge.probe_text != probe_text)
+        });
+        if superseded {
+            self.delete_owed_nudge(execution_id);
+        }
     }
 
     /// Measure a build wait from its first sighting, also across a restart.
@@ -307,7 +333,7 @@ impl WorkerCompletionHandler {
             }
         };
         let intent = self.background_children_tracker.intent(execution_id);
-        if self.declared_again(execution_id) {
+        if self.declared_again(&nudge) {
             self.delete_owed_nudge(execution_id);
             // A pending declaration question finalizes from the new declaration.
             if intent

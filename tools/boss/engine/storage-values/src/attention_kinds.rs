@@ -552,6 +552,13 @@ declare_attention_kinds! {
          Reconciliation clears it once the work item has a bound PR, including a manual \
          `boss task update --pr-url` after the sweep has dropped the row.";
 
+    /// A PR was delivered ahead of its CI and the checks have not settled in
+    /// a long time, with no run working on it.
+    PR_CI_CONTINUATION_STALLED = "pr_ci_continuation_stalled",
+        ClearedBy::ProducerReconciles,
+        "The CI continuation pass resolves it once the checks or the head change, a run is working on the PR, \
+         or the hold is released or retired.";
+
     /// The engine owes this item's draft PR a publication and nothing that is
     /// running or queued will lead to one.
     PR_DRAFT_UNPUBLISHED = "pr_draft_unpublished",

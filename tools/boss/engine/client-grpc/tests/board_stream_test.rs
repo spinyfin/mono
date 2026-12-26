@@ -255,6 +255,7 @@ fn card(root_id: &str, section: NavigatorSection, sort_key: &str, title: &str) -
             .then(|| format!("https://github.com/spinyfin/mono/pull/{root_id}")),
         ci_status: "passing".into(),
         merge_readiness: "ready".into(),
+        merge_readiness_tone: "good".into(),
         short_id: Some(7),
     }
 }

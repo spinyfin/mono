@@ -471,6 +471,22 @@ async fn wait_live(service: &ChatService) {
 }
 
 #[tokio::test]
+async fn an_attached_watcher_refuses_the_teardown_freeze_until_it_detaches() {
+    let mut script = session_setup();
+    // Never sent: it keeps the child, and so the host, running.
+    script.push(expects(prompt_request(3, "never sent")));
+    let harness = Harness::start(&script, &[]).await;
+    harness.establish_session().await;
+    let service = harness.start_service().await;
+    wait_live(&service).await;
+
+    let watcher = service.watch();
+    assert!(service.freeze_if_quiescent().await.unwrap().is_err());
+    drop(watcher);
+    assert!(service.freeze_if_quiescent().await.unwrap().is_ok());
+}
+
+#[tokio::test]
 async fn unattended_permissions_are_denied_on_live_and_recovered_turns() {
     for recover in [false, true] {
         let mut script = session_setup();

@@ -925,3 +925,102 @@ async fn healthy_quota_snapshot_clears_hold_after_nudge_path_requeue_from_quota_
         "healthy 35% snapshot must clear the QuotaRead hold after nudge-path requeue"
     );
 }
+
+#[tokio::test]
+async fn finalize_provider_limited_flag_off_does_not_drop_or_clear_probes() {
+    let workspace = tempdir().unwrap();
+    let (_dir, db, _product_id, _chore_id, execution_id) = fixture(workspace.path());
+    db.set_driver_traffic_split(boss_protocol::DriverTrafficSplit::new(25, 25, 25, 25))
+        .unwrap();
+    db.record_execution_launch_config(&execution_id, "grok", "grok-4.6", None)
+        .unwrap();
+
+    let flags = Arc::new(crate::feature_flags::FeatureFlagsStore::new(
+        workspace.path().join("feature_flags.json"),
+    ));
+    flags
+        .set(crate::feature_flags::PROVIDER_LIMIT_PANE_AND_NUDGE_REQUEUE_FLAG, false)
+        .unwrap();
+
+    let TestHarness { handler, probes, .. } = TestHarness::new(db.clone(), StubPrDetector::ok(None));
+    let handler = handler.with_feature_flags(flags);
+
+    let execution = db.get_execution(&execution_id).unwrap();
+    let now = boss_engine_utils::epoch_time::now_epoch_secs();
+    let signal = crate::driver::ProviderLimitSignal {
+        kind: crate::driver::ProviderLimitKind::QuotaExhausted,
+        provider_message: "You hit your weekly limit.".to_owned(),
+        reset_epoch_s: None,
+        retry_after_secs: None,
+    };
+    let recovered = crate::stop::RecoveredFatalDriverDetail::builder()
+        .detail("You hit your weekly limit.".to_owned())
+        .raw("You hit your weekly limit.".to_owned())
+        .signal(signal)
+        .driver_name("grok".to_owned())
+        .now_epoch_s(now)
+        .had_diagnostic(true)
+        .build();
+
+    let outcome = handler.finalize_provider_limited(&execution, &recovered).await;
+    assert!(
+        matches!(outcome, StopOutcome::ProviderLimitRequeued { .. }),
+        "expected ProviderLimitRequeued, got {outcome:?}"
+    );
+    assert!(
+        probes.provider_limit_drop_calls.lock().unwrap().is_empty(),
+        "with kill switch off, finalize_provider_limited must not drop engine probes"
+    );
+    assert!(
+        probes.clear_calls.lock().unwrap().is_empty(),
+        "with kill switch off, finalize_provider_limited must not clear pending probes"
+    );
+}
+
+#[tokio::test]
+async fn finalize_provider_limited_exhausted_reports_retry_budget_exhausted() {
+    let workspace = tempdir().unwrap();
+    let (_dir, db, _product_id, _chore_id, execution_id) = fixture(workspace.path());
+    db.record_execution_launch_config(&execution_id, boss_protocol::DRIVER_SLUG_BEDROCK, "claude", None)
+        .unwrap();
+    db.connect()
+        .unwrap()
+        .execute(
+            "UPDATE work_executions SET transient_failure_count = 100 WHERE id = ?1",
+            rusqlite::params![execution_id],
+        )
+        .unwrap();
+
+    let TestHarness { handler, probes, .. } = TestHarness::new(db.clone(), StubPrDetector::ok(None));
+    let execution = db.get_execution(&execution_id).unwrap();
+    let now = boss_engine_utils::epoch_time::now_epoch_secs();
+    let signal = crate::driver::ProviderLimitSignal {
+        kind: crate::driver::ProviderLimitKind::RateLimit,
+        provider_message: "ThrottlingException: Too many requests".to_owned(),
+        reset_epoch_s: None,
+        retry_after_secs: None,
+    };
+    let recovered = crate::stop::RecoveredFatalDriverDetail::builder()
+        .detail("ThrottlingException: Too many requests".to_owned())
+        .raw("ThrottlingException: Too many requests".to_owned())
+        .signal(signal)
+        .driver_name(boss_protocol::DRIVER_SLUG_BEDROCK.to_owned())
+        .now_epoch_s(now)
+        .had_diagnostic(true)
+        .build();
+
+    let outcome = handler.finalize_provider_limited(&execution, &recovered).await;
+    assert!(
+        !matches!(outcome, StopOutcome::ProviderLimitRequeued { .. }),
+        "exhausted retry budget must not requeue, got {outcome:?}"
+    );
+    let expected = "worker stopped by provider limit; retry budget exhausted";
+    assert_eq!(
+        probes.provider_limit_drop_calls.lock().unwrap().as_slice(),
+        &[(execution_id.clone(), expected.to_owned())]
+    );
+    assert_eq!(
+        probes.clear_details.lock().unwrap().as_slice(),
+        &[(execution_id, expected.to_owned())]
+    );
+}

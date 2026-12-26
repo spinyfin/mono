@@ -1695,12 +1695,24 @@ impl ServerState {
             feature_flags.is_enabled(boss_feature_flags::BEDROCK_ADAPTIVE_CONCURRENCY_FLAG),
         )?;
         work_db.set_metadata(
+            boss_feature_flags::BEDROCK_THROTTLE_TELEMETRY_FLAG,
+            &feature_flags
+                .is_enabled(boss_feature_flags::BEDROCK_THROTTLE_TELEMETRY_FLAG)
+                .to_string(),
+        )?;
+        work_db.set_metadata(
             boss_feature_flags::TERMINAL_RUN_CLOSURE_FLAG,
             &feature_flags
                 .is_enabled(boss_feature_flags::TERMINAL_RUN_CLOSURE_FLAG)
                 .to_string(),
         )?;
         work_db.repair_terminal_run_rows()?;
+        work_db.set_metadata(
+            boss_feature_flags::FOLLOWUP_KEEP_ORIGIN_PROJECT_FLAG,
+            &feature_flags
+                .is_enabled(boss_feature_flags::FOLLOWUP_KEEP_ORIGIN_PROJECT_FLAG)
+                .to_string(),
+        )?;
         work_db.set_metadata(
             boss_feature_flags::BEDROCK_TRAFFIC_ALLOCATION_FLAG,
             &feature_flags
@@ -1732,6 +1744,12 @@ impl ServerState {
                 .to_string(),
         )?;
         work_db.set_metadata(
+            boss_feature_flags::LOCAL_ONLY_DRIVER_HOST_PLACEMENT_FLAG,
+            &feature_flags
+                .is_enabled(boss_feature_flags::LOCAL_ONLY_DRIVER_HOST_PLACEMENT_FLAG)
+                .to_string(),
+        )?;
+        work_db.set_metadata(
             boss_feature_flags::RESOLVE_COMMENTS_ON_REVIEW_RELEASE_FLAG,
             &feature_flags
                 .is_enabled(boss_feature_flags::RESOLVE_COMMENTS_ON_REVIEW_RELEASE_FLAG)
@@ -1741,6 +1759,12 @@ impl ServerState {
             boss_feature_flags::MERGE_INTENT_SCOPE_HOLD_VETO_FLAG,
             &feature_flags
                 .is_enabled(boss_feature_flags::MERGE_INTENT_SCOPE_HOLD_VETO_FLAG)
+                .to_string(),
+        )?;
+        work_db.set_metadata(
+            boss_feature_flags::BG_COORDINATOR_CROSS_PRODUCT_EDGE_REMOVAL_FLAG,
+            &feature_flags
+                .is_enabled(boss_feature_flags::BG_COORDINATOR_CROSS_PRODUCT_EDGE_REMOVAL_FLAG)
                 .to_string(),
         )?;
         work_db.set_metadata(
@@ -1831,6 +1855,12 @@ impl ServerState {
         )?;
         work_db.set_reconcile_parent_on_active_revision(
             feature_flags.is_enabled(boss_feature_flags::RECONCILE_PARENT_ON_ACTIVE_REVISION_FLAG),
+        )?;
+        work_db.set_metadata(
+            boss_feature_flags::DESIGN_PLAN_ANSWER_RESTART_FLAG,
+            &feature_flags
+                .is_enabled(boss_feature_flags::DESIGN_PLAN_ANSWER_RESTART_FLAG)
+                .to_string(),
         )?;
         work_db.set_metadata(
             boss_feature_flags::DECLARED_INCOMPLETE_DECISIONS_FLAG,

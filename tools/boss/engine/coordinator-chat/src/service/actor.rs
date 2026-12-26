@@ -1183,6 +1183,7 @@ impl Actor {
             .maybe_agent_version(state.agent_version.clone())
             .last_wire_seq(self.convo.reducer.last_wire_seq())
             .last_intent_seq(self.convo.reducer.last_intent_seq())
+            .last_operator_seq(self.convo.reducer.last_operator_seq())
             .build()
     }
 

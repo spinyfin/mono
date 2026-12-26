@@ -80,6 +80,20 @@ scrape_configs:
         labels: { instance: skaffen, platform: macos, worker_id: skaffen, pool: macos }
       - targets: ["100.97.39.14:9100"]
         labels: { instance: zakalwe, platform: macos, worker_id: zakalwe, pool: macos }
+  # Spot VMs are normally off. Keep them separate from the required rollout fleet,
+  # but expose job="node" so existing host panels include them while running.
+  # Any future host-down alert must exclude tier="spot".
+  - job_name: node-ephemeral
+    static_configs:
+      - targets: ["horza:9100"]
+        labels:
+          job: node
+          instance: horza
+          platform: linux
+          worker_id: horza
+          pool: linux
+          tier: spot
+
   # Mac volume probe on each worker (port 9111). Inventory follows the node
   # job's macOS targets; validate.py checks all three against release/hosts.json.
   - job_name: nativelink-volume

@@ -12,9 +12,10 @@
 use std::sync::{Arc, Weak};
 
 use anyhow::Result;
-use boss_claude_client::ReportedUsage;
+pub use boss_claude_client::ReportedUsage;
 use boss_engine_utility_model::{
-    HaikuSwitchUtilityModel, MeteredCall, MeteredUtilityModel, UtilityAttribution, UtilityModel, UtilityUsageSink,
+    HaikuSwitchUtilityModel, MeteredCall, MeteredUtilityModel, UtilityAttribution, UtilityModel, UtilityTask,
+    UtilityUsageSink,
 };
 use boss_feature_flags::{
     FeatureFlagsStore, UTILITY_CALL_USAGE_RECORDING_FLAG, UTILITY_HAIKU_5_5_FLAG, UTILITY_SONNET_5_6_FLAG,
@@ -66,15 +67,30 @@ impl std::fmt::Debug for LedgerUsageSink {
     }
 }
 
-/// Whose spend a call is, resolved as far as the database allows. Recorded on
-/// the row, so later retries and retention sweeps cannot move it.
-struct Resolved {
+/// Whether usage is being recorded. The one gate for every write to the ledger.
+fn recording_enabled(flags: &FeatureFlagsStore) -> bool {
+    flags.is_enabled(UTILITY_CALL_USAGE_RECORDING_FLAG)
+}
+
+/// Whose spend a call is. Recorded on the row, so later retries and retention
+/// sweeps cannot move it.
+#[derive(Clone, Default)]
+struct RowAttribution {
     owner_task_id: Option<String>,
+    source_execution_id: Option<String>,
     experiment_arms: Option<String>,
 }
 
+/// What identifies one ledger row, besides its task and token counts.
+struct UsageRow<'a> {
+    provider: &'a str,
+    call_id: String,
+    model: String,
+    attribution: RowAttribution,
+}
+
 impl LedgerUsageSink {
-    fn resolve(&self, work_db: &WorkDb, attribution: &UtilityAttribution) -> Resolved {
+    fn resolve(&self, work_db: &WorkDb, attribution: &UtilityAttribution) -> RowAttribution {
         let mut owner = attribution.owner_task_id.clone();
         let mut arms = attribution.experiment_arms.clone();
         if let Some(execution_id) = attribution.source_execution_id.as_deref() {
@@ -106,8 +122,9 @@ impl LedgerUsageSink {
                 Err(error) => tracing::warn!(pr_url, ?error, "utility usage: no owning task for PR"),
             }
         }
-        Resolved {
+        RowAttribution {
             owner_task_id: owner,
+            source_execution_id: attribution.source_execution_id.clone(),
             experiment_arms: arms,
         }
     }
@@ -116,7 +133,7 @@ impl LedgerUsageSink {
         let Some(work_db) = self.work_db.upgrade() else {
             return Ok(());
         };
-        let resolved = self.resolve(&work_db, call.attribution);
+        let attribution = self.resolve(&work_db, call.attribution);
         // A response without an id cannot be deduplicated; it is still one
         // billed response, so it gets an id of its own.
         let call_id = usage
@@ -129,30 +146,85 @@ impl LedgerUsageSink {
             .clone()
             .filter(|model| !model.is_empty())
             .unwrap_or_else(|| call.requested_model.to_owned());
-        let input = UtilityCallUsageInput::builder()
-            .call_id(call_id)
-            .utility_task(call.task.slug())
-            .provider(call.provider)
-            .model(model)
-            .created_at_epoch_s(boss_engine_utils::epoch_time::now_epoch_secs())
-            .maybe_input_tokens(usage.input_tokens)
-            .maybe_output_tokens(usage.output_tokens)
-            .maybe_cache_read_tokens(usage.cache_read_tokens)
-            .maybe_cache_creation_tokens(usage.cache_creation_tokens)
-            .maybe_cache_creation_5m_tokens(usage.cache_creation_5m_tokens)
-            .maybe_cache_creation_1h_tokens(usage.cache_creation_1h_tokens)
-            .maybe_owner_task_id(resolved.owner_task_id)
-            .maybe_source_execution_id(call.attribution.source_execution_id.clone())
-            .maybe_experiment_arms(resolved.experiment_arms)
-            .build();
-        work_db.record_utility_call_usage(&input)?;
-        Ok(())
+        let row = UsageRow {
+            provider: call.provider,
+            call_id,
+            model,
+            attribution,
+        };
+        write_usage_row(&work_db, call.task, usage, row)
+    }
+}
+
+fn write_usage_row(work_db: &WorkDb, task: UtilityTask, usage: &ReportedUsage, row: UsageRow<'_>) -> Result<()> {
+    let input = UtilityCallUsageInput::builder()
+        .call_id(row.call_id)
+        .utility_task(task.slug())
+        .provider(row.provider)
+        .model(row.model)
+        .created_at_epoch_s(boss_engine_utils::epoch_time::now_epoch_secs())
+        .maybe_input_tokens(usage.input_tokens)
+        .maybe_output_tokens(usage.output_tokens)
+        .maybe_cache_read_tokens(usage.cache_read_tokens)
+        .maybe_cache_creation_tokens(usage.cache_creation_tokens)
+        .maybe_cache_creation_5m_tokens(usage.cache_creation_5m_tokens)
+        .maybe_cache_creation_1h_tokens(usage.cache_creation_1h_tokens)
+        .maybe_owner_task_id(row.attribution.owner_task_id)
+        .maybe_source_execution_id(row.attribution.source_execution_id)
+        .maybe_experiment_arms(row.attribution.experiment_arms)
+        .build();
+    work_db.record_utility_call_usage(&input)?;
+    Ok(())
+}
+
+/// Record observed model calls from a short propose-agent run in `work_db`'s
+/// utility-call usage ledger, honoring `utility_call_usage_recording`.
+pub fn record_propose_agent_usage(
+    work_db: &WorkDb,
+    flags: &FeatureFlagsStore,
+    task: UtilityTask,
+    owner_task_id: Option<&str>,
+    calls: &[ReportedUsage],
+) {
+    if !recording_enabled(flags) {
+        return;
+    }
+    let attribution = RowAttribution {
+        owner_task_id: owner_task_id.filter(|id| !id.is_empty()).map(str::to_owned),
+        ..RowAttribution::default()
+    };
+    for usage in calls {
+        let Some(call_id) = usage.response_id.as_deref().filter(|id| !id.is_empty()) else {
+            continue;
+        };
+        let Some(resolved_model) = usage.model.as_deref().filter(|m| !m.is_empty()) else {
+            tracing::warn!(
+                utility_task = task.slug(),
+                call_id,
+                "propose-agent usage: skipping assistant record without a resolved model"
+            );
+            continue;
+        };
+        let row = UsageRow {
+            provider: "anthropic",
+            call_id: call_id.to_owned(),
+            model: resolved_model.to_owned(),
+            attribution: attribution.clone(),
+        };
+        if let Err(error) = write_usage_row(work_db, task, usage, row) {
+            tracing::warn!(
+                utility_task = task.slug(),
+                call_id,
+                ?error,
+                "propose-agent usage: could not record call tokens"
+            );
+        }
     }
 }
 
 impl UtilityUsageSink for LedgerUsageSink {
     fn record(&self, call: MeteredCall<'_>, usage: &ReportedUsage) {
-        if !self.flags.is_enabled(UTILITY_CALL_USAGE_RECORDING_FLAG) {
+        if !recording_enabled(&self.flags) {
             return;
         }
         if let Err(error) = self.try_record(call, usage) {

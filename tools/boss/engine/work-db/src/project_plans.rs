@@ -14,6 +14,7 @@ use super::*;
 mod cards;
 mod keep_approved;
 pub(crate) mod merge_signoff;
+mod owner_decision;
 mod submission_gate;
 
 use self::cards::{
@@ -40,6 +41,10 @@ pub(super) const MIGRATION_ID: &str = "20261211_2132_project_plan_proposals";
 pub(super) const EDITORIAL_REVIEW_MIGRATION_ID: &str = "20261212_1900_project_plan_editorial_review";
 pub(super) const REVIEW_ATTEMPTS_MIGRATION_ID: &str = "20261213_0000_project_plan_review_attempts";
 pub(crate) const PROJECT_PLAN_REVIEW_DELIVERY_METADATA_KEY: &str = "project_plan_review_delivery";
+
+pub(crate) use self::owner_decision::{
+    PlanCardAnswer, bound_pr_owes_a_run, enabled as design_plan_answer_restart_enabled, has_live_revision_writer,
+};
 
 pub(crate) fn project_plan_review_delivery_enabled(conn: &Connection) -> Result<bool> {
     let raw: Option<String> = conn
@@ -77,15 +82,15 @@ pub fn editorial_review_guidance_with_merge_approval(
     scope_review: bool,
     merge_approval: bool,
 ) -> String {
-    let value_checks = match (value_review, merge_approval) {
-        (true, true) => EDITORIAL_REVIEW_VALUE_CHECKS,
-        (true, false) => EDITORIAL_REVIEW_LEGACY_VALUE_CHECKS,
-        (false, _) => "",
+    let value_checks = if value_review {
+        editorial_review_value_checks(merge_approval)
+    } else {
+        String::new()
     };
-    let scope_checks = match (scope_review, merge_approval) {
-        (true, true) => EDITORIAL_REVIEW_SCOPE_CHECKS,
-        (true, false) => EDITORIAL_REVIEW_LEGACY_SCOPE_CHECKS,
-        (false, _) => "",
+    let scope_checks = if scope_review {
+        editorial_review_scope_checks(merge_approval)
+    } else {
+        String::new()
     };
     let value_approve = if value_review {
         EDITORIAL_REVIEW_VALUE_APPROVE_CLAUSE
@@ -107,9 +112,15 @@ pub fn editorial_review_guidance_with_merge_approval(
     } else {
         ""
     };
+    let escalation_examples = if merge_approval {
+        "such as an ambiguous brief or unresolved non-size/scope blocker"
+    } else {
+        "such as plan size, scope decisions, or an ambiguous brief"
+    };
+    let verdicts_after_approve = editorial_review_verdicts_after_approve(escalation_examples);
     format!(
         "{EDITORIAL_REVIEW_SHAPE_CHECKS_BEFORE_VERDICTS}{doc_read_verdicts}{EDITORIAL_REVIEW_SHAPE_CHECKS_AFTER_VERDICTS}{value_checks}{scope_checks}\n\
-         {EDITORIAL_REVIEW_VERDICTS_BEFORE_APPROVE}{value_approve}{scope_approve}{merge_signoff_verdict}{EDITORIAL_REVIEW_VERDICTS_AFTER_APPROVE}"
+         {EDITORIAL_REVIEW_VERDICTS_BEFORE_APPROVE}{value_approve}{scope_approve}{merge_signoff_verdict}{verdicts_after_approve}"
     )
 }
 
@@ -132,59 +143,56 @@ Judge what mechanical validation cannot:
 
 "#;
 
-/// Value checks appended to the shape checks while both value review and
-/// merge-signoff disclosures are on.
-pub const EDITORIAL_REVIEW_VALUE_CHECKS: &str = r#"
+/// Shared value checks with mode-specific size approval instructions.
+fn editorial_review_value_checks(merge_approval: bool) -> String {
+    let size_verdict = if merge_approval {
+        r#"Use `--verdict merge-signoff --size-signoff` for size only when the plan passes every other check, so the owner's size signoff at Merge in Review is the only thing outstanding."#
+    } else {
+        r#"Escalate for size only when the plan passes every other check, so the owner's size approval is the only thing outstanding."#
+    };
+    let plan_size_check = if merge_approval {
+        r#"Do not use `--verdict approve`: when every other check passes, use `--verdict merge-signoff --size-signoff [--size-reason "<why footprint exceeds one capability>"]` (combining any `--scope-decision` flags when scope decisions are also listed) so the design advances directly to Review with its size disclosed for the owner's Merge decision."#
+    } else {
+        r#"Do not approve it: when every other check passes, use `--verdict escalate` with a yes/no question asking the owner to approve the plan at that size."#
+    };
+    format!(
+        r#"
 Then judge value, not just shape. A plan can be perfectly split and still be the wrong plan. Report a pass or a finding for each of the six named checks below, citing the check by its name (for example "Goal traceability: rows 4, 7 and 9 name no part of the goal"). Push back with `request-changes` on any plan that fails one; Plan size has its own verdict rule.
-Judge every other shape and value check before Plan size. If any of them fails, return `request-changes` with all findings, including a Plan size finding when it applies. Use `--verdict merge-signoff --size-signoff` for size only when the plan passes every other check, so the owner's size signoff at Merge in Review is the only thing outstanding.
+Judge every other shape and value check before Plan size. If any of them fails, return `request-changes` with all findings, including a Plan size finding when it applies. {size_verdict}
 A `deferred: true` entry is acceptable only for a real deferred decision that the project goal or design brief calls for. Polish or unrequested work is cut, and noted in the design doc if worth remembering, never kept as a deferred entry. The value checks, including Plan size, count and judge only in-scope entries; deferred entries are judged by the shape checks.
 - Goal traceability: each row must say which part of the project goal it delivers, quoting the project goal or design brief. If a row cannot name one, it is polish: the finding is to cut it, or to move it to deferred, future scope when it is a real deferred decision as defined above.
 - No polish of working surfaces: reject rows that refine a surface, metric or path the design's own evidence shows already works (for example a rate the design reports as already high), unless the goal explicitly asks for that refinement.
 - Value per row: a refactor-only row is justified only when a goal-serving row in the same plan needs it. Count the refactor-only rows and the goal-serving rows in your report, and reject a plan in which enabling refactors dominate.
-- Plan size: a plan of more than about 10 rows, or one whose total estimated diff is well beyond one capability, needs explicit owner approval before materialisation. Do not use `--verdict approve`: when every other check passes, use `--verdict merge-signoff --size-signoff [--size-reason "<why footprint exceeds one capability>"]` (combining any `--scope-decision` flags when scope decisions are also listed) so the design advances directly to Review with its size disclosed for the owner's Merge decision.
+- Plan size: a plan of more than about 10 rows, or one whose total estimated diff is well beyond one capability, needs explicit owner approval before materialisation. {plan_size_check}
 - Shipped value: per the repo's kill-switch rule, ordinary improvements default their flag ON. Push back on a plan whose rows all ship with their flag defaulting off, unless the design brief says to launch dark.
 - Goal metrics: the plan must measure success against the project goal, not against a proxy the design already scores well on. Reject success measures that were already met before the work.
-"#;
-
-/// Legacy value checks used when `project_plan_merge_approval` is off.
-pub const EDITORIAL_REVIEW_LEGACY_VALUE_CHECKS: &str = r#"
-Then judge value, not just shape. A plan can be perfectly split and still be the wrong plan. Report a pass or a finding for each of the six named checks below, citing the check by its name (for example "Goal traceability: rows 4, 7 and 9 name no part of the goal"). Push back with `request-changes` on any plan that fails one; Plan size has its own verdict rule.
-Judge every other shape and value check before Plan size. If any of them fails, return `request-changes` with all findings, including a Plan size finding when it applies. Escalate for size only when the plan passes every other check, so the owner's size approval is the only thing outstanding.
-A `deferred: true` entry is acceptable only for a real deferred decision that the project goal or design brief calls for. Polish or unrequested work is cut, and noted in the design doc if worth remembering, never kept as a deferred entry. The value checks, including Plan size, count and judge only in-scope entries; deferred entries are judged by the shape checks.
-- Goal traceability: each row must say which part of the project goal it delivers, quoting the project goal or design brief. If a row cannot name one, it is polish: the finding is to cut it, or to move it to deferred, future scope when it is a real deferred decision as defined above.
-- No polish of working surfaces: reject rows that refine a surface, metric or path the design's own evidence shows already works (for example a rate the design reports as already high), unless the goal explicitly asks for that refinement.
-- Value per row: a refactor-only row is justified only when a goal-serving row in the same plan needs it. Count the refactor-only rows and the goal-serving rows in your report, and reject a plan in which enabling refactors dominate.
-- Plan size: a plan of more than about 10 rows, or one whose total estimated diff is well beyond one capability, needs explicit owner approval before materialisation. Do not approve it: when every other check passes, use `--verdict escalate` with a yes/no question asking the owner to approve the plan at that size.
-- Shipped value: per the repo's kill-switch rule, ordinary improvements default their flag ON. Push back on a plan whose rows all ship with their flag defaulting off, unless the design brief says to launch dark.
-- Goal metrics: the plan must measure success against the project goal, not against a proxy the design already scores well on. Reject success measures that were already met before the work.
-"#;
+"#
+    )
+}
 
 /// Extra condition on `approve` while the value review is on.
 pub const EDITORIAL_REVIEW_VALUE_APPROVE_CLAUSE: &str =
     ", including all six value checks; the summary states the result of each value check by name";
 
-/// Scope-vs-ask checks appended while `project_plan_scope_review` and
-/// `project_plan_merge_approval` are on.
-pub const EDITORIAL_REVIEW_SCOPE_CHECKS: &str = r#"
+/// Shared scope checks with mode-specific owner decision instructions.
+fn editorial_review_scope_checks(merge_approval: bool) -> String {
+    let scope_decision_check = if merge_approval {
+        r#"- When every shape, value, and scope defect check passes and the `## Scope vs. the ask` section lists one or more scope decisions, record them for the owner's Review + Merge decision using `--verdict merge-signoff --scope-decision "<verbatim Decision S1: ...>"` (one `--scope-decision` per decision, or `--scope-decisions-file scratch/scope-decisions.txt`, one decision per line; add `--size-signoff` as well if Plan size also requires signoff). Never approve the plan on the owner's behalf with `--verdict approve`, and do not raise a separate `--verdict escalate` question for size/scope-only signoff. (If any `request-changes` finding also exists, return `request-changes` first so the design worker fixes all defects before advancing to Review.)"#
+    } else {
+        r#"- When the `## Scope vs. the ask` section lists one or more scope decisions, you must **raise them to the owner** as a card using `--verdict escalate` (`--question "<yes/no decision>" --explanation-file scratch/explanation.txt`), quoting each decision verbatim. Never approve the plan on the owner's behalf. (If `request-changes` findings also exist, return `request-changes` first so the design worker fixes them before escalating.)"#
+    };
+    format!(
+        r#"
 Also check `## Scope vs. the ask` against the project goal or design brief:
 - Push back with `request-changes` when:
   - the design doc lacks the `## Scope vs. the ask` section (placed first after the title);
   - the section's quoted ask ("What was asked") does not match the project goal or design brief;
   - the doc plainly narrows, widens or reframes the ask (for example, non-goals that exclude part of the stated goal) without listing it as a scope decision ("Decision S1: ...");
   - plan rows deliver work outside the stated scope.
-- When every shape, value, and scope defect check passes and the `## Scope vs. the ask` section lists one or more scope decisions, record them for the owner's Review + Merge decision using `--verdict merge-signoff --scope-decision "<verbatim Decision S1: ...>"` (one `--scope-decision` per decision, or `--scope-decisions-file scratch/scope-decisions.txt`, one decision per line; add `--size-signoff` as well if Plan size also requires signoff). Never approve the plan on the owner's behalf with `--verdict approve`, and do not raise a separate `--verdict escalate` question for size/scope-only signoff. (If any `request-changes` finding also exists, return `request-changes` first so the design worker fixes all defects before advancing to Review.)
-"#;
-
-/// Legacy scope checks used when `project_plan_merge_approval` is off.
-pub const EDITORIAL_REVIEW_LEGACY_SCOPE_CHECKS: &str = r#"
-Also check `## Scope vs. the ask` against the project goal or design brief:
-- Push back with `request-changes` when:
-  - the design doc lacks the `## Scope vs. the ask` section (placed first after the title);
-  - the section's quoted ask ("What was asked") does not match the project goal or design brief;
-  - the doc plainly narrows, widens or reframes the ask (for example, non-goals that exclude part of the stated goal) without listing it as a scope decision ("Decision S1: ...");
-  - plan rows deliver work outside the stated scope.
-- When the `## Scope vs. the ask` section lists one or more scope decisions, you must **raise them to the owner** as a card using `--verdict escalate` (`--question "<yes/no decision>" --explanation-file scratch/explanation.txt`), quoting each decision verbatim. Never approve the plan on the owner's behalf. (If `request-changes` findings also exist, return `request-changes` first so the design worker fixes them before escalating.)
-"#;
+{scope_decision_check}
+"#
+    )
+}
 
 /// Extra condition on `approve` while the scope review is on.
 pub const EDITORIAL_REVIEW_SCOPE_APPROVE_CLAUSE: &str = ", and confirms `## Scope vs. the ask` is present, matches the ask, has no unlisted scope changes or out-of-scope rows, and lists no scope decisions";
@@ -198,10 +206,14 @@ const EDITORIAL_REVIEW_VERDICTS_BEFORE_APPROVE: &str = r#"Review only: NEVER rew
 Choose one verdict and resolve via `boss gatekeeper resolve <event-id> --outcome project-plan-review`:
 - `--verdict approve --summary-file scratch/outcome.json` when the plan satisfies every editorial criterion"#;
 
-const EDITORIAL_REVIEW_VERDICTS_AFTER_APPROVE: &str = r#".
+fn editorial_review_verdicts_after_approve(escalation_examples: &str) -> String {
+    format!(
+        r#".
 - `--verdict request-changes --finding "<specific finding>" [--finding "..."] --summary-file scratch/outcome.json` (or `--findings-file scratch/findings.txt`, one finding per line) to return specific, actionable findings to the design worker so it revises and resubmits. When the review round cap is reached, returning findings automatically escalates to the owner as a decision.
-- `--verdict escalate --question "<yes/no decision>" --explanation-file scratch/explanation.txt [--finding "..."] --summary-file scratch/outcome.json` only when an owner judgment call (such as an ambiguous brief or unresolved non-size/scope blocker) is required before the plan can proceed.
-"#;
+- `--verdict escalate --question "<yes/no decision>" --explanation-file scratch/explanation.txt [--finding "..."] --summary-file scratch/outcome.json` only when an owner judgment call ({escalation_examples}) is required before the plan can proceed.
+"#
+    )
+}
 
 /// Create the current-plan projection. `proposal_id` intentionally has no FK:
 /// the apply pipeline runs before it inserts the corresponding
@@ -1071,13 +1083,14 @@ fn last_project_plan_review_resolved_at(tx: &Connection, design_task_id: &str) -
     Ok(resolved)
 }
 
-/// On owner Yes with no live run, restore the item from its PR state rather
-/// than queueing a worker that could submit a replacement plan and override
-/// the owner's approval.
+/// On owner Yes (or a No handled without queueing a design run) with no live
+/// run, restore the item from its PR state rather than queueing a worker that
+/// could submit a replacement plan and override the owner's decision.
 fn restore_plan_approval_from_pr_state_in_tx(
     tx: &Connection,
     pending: &mut PendingEvents,
     target_work_item_id: &str,
+    approved: bool,
     actor: &str,
     now: &str,
 ) -> Result<()> {
@@ -1127,9 +1140,14 @@ fn restore_plan_approval_from_pr_state_in_tx(
              {autostart_sql}
          WHERE id = ?1 AND status NOT IN ('done', 'archived')"
     );
+    let basis = if approved {
+        "project_plan_escalation_owner_approved_restore"
+    } else {
+        "project_plan_escalation_owner_rejected_restore"
+    };
     crate::task_status_audit::execute(
         tx,
-        "project_plan_escalation_owner_approved_restore",
+        basis,
         actor,
         &sql,
         params![target_work_item_id, status, now, now, actor],
@@ -2465,17 +2483,18 @@ pub(crate) fn resolve_project_plan_review_in_tx(
 }
 
 /// Apply the owner's Yes/No answer to an escalated project-plan review card.
-/// Returns `Ok(false)` when `question_id` does not belong to an escalated plan.
+/// Returns `Ok(None)` when the question does not belong to an escalated plan.
 /// - `yes = true`: approve the stored plan as-is (owner override) and unblock the owning work item.
 /// - `yes = false`: reset the round budget, return the findings (or prior review summary) to the owning work item, and either keep a still-live worker in progress (to be probed) or re-dispatch cleanly.
 pub(crate) fn answer_escalation_in_tx(
     pending: &mut PendingEvents,
-    tx: &Connection,
-    question_id: &str,
-    yes: bool,
-    actor: &str,
-    now: &str,
-) -> Result<bool> {
+    tx: &rusqlite::Transaction<'_>,
+    answer: PlanCardAnswer<'_>,
+) -> Result<Option<crate::pr_flow::question_restart::RestartAfterAnswer>> {
+    let question_id = answer.question.id.as_str();
+    let yes = answer.yes;
+    let actor = answer.attribution.actor;
+    let now = answer.options.now;
     let row: Option<(String, String)> = tx
         .query_row(
             "SELECT p.design_task_id, q.work_item_id
@@ -2487,7 +2506,7 @@ pub(crate) fn answer_escalation_in_tx(
         )
         .optional()?;
     let Some((design_task_id, target_work_item_id)) = row else {
-        return Ok(false);
+        return Ok(None);
     };
     let stored = load_project_plan_in_tx(tx, &design_task_id)?.context("escalated project plan missing")?;
     let prior_summary = stored
@@ -2496,6 +2515,7 @@ pub(crate) fn answer_escalation_in_tx(
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty());
+    let routed = owner_decision::enabled(tx)?;
     let mut history = stored.review.history.clone();
     let (new_status, new_verdict, new_round, summary) = if yes {
         (
@@ -2565,31 +2585,35 @@ pub(crate) fn answer_escalation_in_tx(
         ],
     )?;
 
-    if !yes {
-        let note = if !stored.review.findings.is_empty() {
-            let bullets = stored
-                .review
-                .findings
-                .iter()
-                .map(|finding| format!("- {finding}"))
-                .collect::<Vec<_>>()
-                .join("\n");
-            format!(
-                "\n\nEditorial review findings returned by owner decision:\n{bullets}\nRevise the implementation plan and resubmit via `boss propose project-plan`."
-            )
-        } else if let Some(prior) = prior_summary {
-            format!(
-                "\n\nEditorial review escalation returned by owner decision:\n{prior}\nRevise the implementation plan and resubmit via `boss propose project-plan`."
-            )
-        } else {
-            "\n\nEditorial review escalation returned by owner decision. Revise the implementation plan and resubmit via `boss propose project-plan`."
-                .to_owned()
-        };
-        tx.execute(
-            "UPDATE tasks SET description = description || ?2, updated_at = ?3 WHERE id = ?1",
-            params![target_work_item_id, note, now],
-        )?;
-    }
+    let brief = if yes {
+        String::new()
+    } else if routed {
+        crate::answer_blocks::plan_returned_block(
+            answer.question,
+            &stored.review.findings,
+            prior_summary,
+            answer.timestamp,
+            actor,
+        )
+    } else if !stored.review.findings.is_empty() {
+        let bullets = stored
+            .review
+            .findings
+            .iter()
+            .map(|finding| format!("- {finding}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        format!(
+            "\n\nEditorial review findings returned by owner decision:\n{bullets}\nRevise the implementation plan and resubmit via `boss propose project-plan`."
+        )
+    } else if let Some(prior) = prior_summary {
+        format!(
+            "\n\nEditorial review escalation returned by owner decision:\n{prior}\nRevise the implementation plan and resubmit via `boss propose project-plan`."
+        )
+    } else {
+        "\n\nEditorial review escalation returned by owner decision. Revise the implementation plan and resubmit via `boss propose project-plan`."
+            .to_owned()
+    };
 
     let submitting_exec_live: bool = tx
         .query_row(
@@ -2601,6 +2625,12 @@ pub(crate) fn answer_escalation_in_tx(
             |row| row.get(0),
         )
         .unwrap_or(false);
+    // A stopped run is handled with the whole decision, brief included, so
+    // that a restart appends it through the restart-after-answer path.
+    if submitting_exec_live || !routed {
+        owner_decision::append_to_description(tx, &target_work_item_id, &brief, now)?;
+    }
+    let mut restart = crate::pr_flow::question_restart::RestartAfterAnswer::none();
     if submitting_exec_live {
         crate::task_status_audit::execute(
             tx,
@@ -2618,11 +2648,13 @@ pub(crate) fn answer_escalation_in_tx(
                AND status NOT IN ('done', 'archived')",
             params![target_work_item_id, now, actor],
         )?;
+    } else if routed {
+        restart = owner_decision::apply_without_live_run_in_tx(pending, tx, &target_work_item_id, &brief, answer)?;
     } else if yes {
         // The owner approved the stored plan; do not queue a worker that
         // could submit a replacement and restart review. Finalize or restore
         // the item from its PR state instead.
-        restore_plan_approval_from_pr_state_in_tx(tx, pending, &target_work_item_id, actor, now)?;
+        restore_plan_approval_from_pr_state_in_tx(tx, pending, &target_work_item_id, true, actor, now)?;
     } else {
         crate::task_status_audit::execute(
             tx,
@@ -2647,7 +2679,7 @@ pub(crate) fn answer_escalation_in_tx(
     if target_work_item_id != design_task_id {
         stage_task_board_change(pending, tx, &design_task_id)?;
     }
-    Ok(true)
+    Ok(Some(restart))
 }
 
 /// Clean up an escalated project plan when the owner dismisses its decision
@@ -2661,18 +2693,23 @@ pub(crate) fn dismiss_escalation_in_tx(
     actor: &str,
     now: &str,
 ) -> Result<bool> {
-    let design_task_id: Option<String> = tx
+    let row: Option<(String, String)> = tx
         .query_row(
-            "SELECT design_task_id
-             FROM project_plan_proposals
-             WHERE escalation_question_id = ?1 AND review_status = 'escalated'",
+            "SELECT p.design_task_id, q.work_item_id
+             FROM project_plan_proposals p
+             JOIN operator_questions q ON q.id = p.escalation_question_id
+             WHERE p.escalation_question_id = ?1 AND p.review_status = 'escalated'",
             [question_id],
-            |row| row.get(0),
+            |row| Ok((row.get(0)?, row.get(1)?)),
         )
         .optional()?;
-    let Some(design_task_id) = design_task_id else {
+    let Some((design_task_id, target_work_item_id)) = row else {
         return Ok(false);
     };
+    if owner_decision::enabled(tx)? {
+        // Dismissal is a decision too: the stop that waited for it is settled.
+        crate::declared_incomplete::settle_stop_with_question_in_tx(tx, &target_work_item_id, question_id)?;
+    }
     let stored = load_project_plan_in_tx(tx, &design_task_id)?.context("escalated project plan missing")?;
     let dismissal_note = note.map(str::trim).filter(|s| !s.is_empty());
     let prior_summary = stored

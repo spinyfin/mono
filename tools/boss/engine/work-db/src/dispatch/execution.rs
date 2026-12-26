@@ -197,9 +197,12 @@ impl WorkDb {
                 tx,
                 input,
                 is_live,
-                &actor,
-                true,
-                self.pr_state_checker.as_ref(),
+                RequestExecutionOptions {
+                    actor: &actor,
+                    defer_start_effects: true,
+                    pr_checker: self.pr_state_checker.as_ref(),
+                    allow_bound_pr_design_restart: false,
+                },
             )?;
             // Keep a reused progression stamp: the redispatch bound and churn
             // guard count by it. Overwrite only unattributed or reconcile rows.
@@ -2807,6 +2810,7 @@ pub(crate) fn orphan_active_candidates_sql(scoped: bool) -> String {
     // legitimately picks the work item up on the pass after that.
     let review_recovery = review_recovery_holds_sql("t.id");
     let upkeep = crate::parking::upkeep_eligible_task_sql("t");
+    let held_for_ci = crate::ci_continuation::held_sql("t.id");
     // A named set is an `IN` over the ids so the walk seeks each row by
     // primary key. Folded into one statement with `?2 IS NULL OR ...` it
     // left SQLite no usable term and the walk scanned every task.
@@ -2836,6 +2840,7 @@ pub(crate) fn orphan_active_candidates_sql(scoped: bool) -> String {
                  AND a.kind IN ('{permanent}', '{exhausted}')
            )
            AND NOT ({review_recovery})
+           AND NOT {held_for_ci}
          ORDER BY t.updated_at ASC, t.id ASC",
         upkeep = upkeep,
         permanent = ATTENTION_KIND_RECOVERY_PERMANENT,

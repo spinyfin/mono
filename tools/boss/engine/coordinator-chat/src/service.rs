@@ -37,6 +37,7 @@ use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::io;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -300,6 +301,11 @@ pub struct ChatActivitySnapshot {
     /// Monotonic intent-log sequence number last applied by the reducer.
     #[builder(default)]
     pub last_intent_seq: u64,
+    /// Sequence of the newest operator message. Engine control turns (handoff
+    /// requests, reset prompts) do not advance this, so an idle-reap sweep can
+    /// tell user activity apart from its own handoff turn.
+    #[builder(default)]
+    pub last_operator_seq: u64,
 }
 
 impl ChatActivitySnapshot {
@@ -455,13 +461,29 @@ pub trait ChatBackend: Send + Sync {
 
 /// A handle to the task that serves one generation. Cheap to clone; the task
 /// stops when the last handle is dropped or [`ChatService::shutdown`] is called.
-#[derive(Clone)]
+#[derive(Clone, bon::Builder)]
+#[builder(on(String, into), builder_type(vis = "pub(self)"), start_fn(vis = "pub(self)"))]
 pub struct ChatService {
     generation_id: std::sync::Arc<str>,
     generation: Generation,
     commands: mpsc::Sender<Command>,
     pushes: broadcast::Sender<ChatPush>,
     status: watch::Receiver<ConnectionStatus>,
+    active_watchers: Arc<AtomicUsize>,
+}
+
+/// Keeps one `WatchConversation` subscriber counted as attached for as long
+/// as the gRPC stream is alive. The idle reaper uses this to avoid reaping a
+/// conversation the user is actively viewing.
+#[derive(Debug)]
+pub struct ChatWatcher {
+    active_watchers: Arc<AtomicUsize>,
+}
+
+impl Drop for ChatWatcher {
+    fn drop(&mut self) {
+        self.active_watchers.fetch_sub(1, Ordering::AcqRel);
+    }
 }
 
 impl ChatService {
@@ -521,6 +543,7 @@ impl ChatService {
             commands: commands_tx,
             pushes,
             status: status_rx,
+            active_watchers: Arc::new(AtomicUsize::new(0)),
         })
     }
 
@@ -544,6 +567,21 @@ impl ChatService {
     /// [`broadcast::error::RecvError::Lagged`]; the app's recovery is a fetch.
     pub fn subscribe(&self) -> broadcast::Receiver<ChatPush> {
         self.pushes.subscribe()
+    }
+
+    /// Register one open `WatchConversation` stream. Hold the returned guard
+    /// for the stream's entire lifetime; dropping it marks the conversation
+    /// as no longer being watched.
+    pub fn watch(&self) -> ChatWatcher {
+        self.active_watchers.fetch_add(1, Ordering::AcqRel);
+        ChatWatcher {
+            active_watchers: self.active_watchers.clone(),
+        }
+    }
+
+    /// Number of currently open `WatchConversation` streams for this service.
+    pub fn active_watchers(&self) -> usize {
+        self.active_watchers.load(Ordering::Acquire)
     }
 
     /// Accepts an operator message. It is in the intent log, and so survives a
@@ -785,8 +823,19 @@ impl ChatService {
     /// new prompt acceptance/dispatch so an imminent idle upgrade teardown
     /// cannot race an operator or engine send. Returns `Ok(Ok(()))` when frozen
     /// or `Ok(Err(snapshot))` when busy (leaving the actor running normally).
+    /// Refuses to freeze while any `WatchConversation` subscriber is attached,
+    /// including one that arrived between the caller's last watcher count and
+    /// this freeze.
     pub async fn freeze_if_quiescent(&self) -> Result<Result<(), ChatActivitySnapshot>, ChatError> {
-        self.ask(|reply| Command::FreezeIfQuiescent { reply }).await
+        if self.active_watchers() > 0 {
+            return Ok(Err(self.activity_snapshot().await?));
+        }
+        let result = self.ask(|reply| Command::FreezeIfQuiescent { reply }).await?;
+        if result.is_ok() && self.active_watchers() > 0 {
+            self.unfreeze().await;
+            return Ok(Err(self.activity_snapshot().await?));
+        }
+        Ok(result)
     }
 
     /// Reverses [`Self::freeze_if_quiescent`] if an upgrade aborts before

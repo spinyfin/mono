@@ -468,6 +468,7 @@ rust_test(
     ],
     edition = "2024",
     env = {
+        "BOSS_CLI_BIN": "$(rootpath //tools/boss/cli:boss)",
         "BOSS_PROTOCOL_TEST_BINARY": "$(rootpath //tools/boss/cli:boss)",
         "SOCKET_PEER_TEST_BINARY": "$(rootpath :socket_peer)",
         "BOSSCTL_TEST_BINARY": "$(rootpath //tools/boss/bossctl)",
@@ -543,6 +544,7 @@ rust_test(
     ],
     edition = "2024",
     env = {
+        "BOSS_CLI_BIN": "$(rootpath //tools/boss/cli:boss)",
         "BOSS_PROTOCOL_TEST_BINARY": "$(rootpath //tools/boss/cli:boss)",
         "SOCKET_PEER_TEST_BINARY": "$(rootpath :socket_peer)",
         "BOSSCTL_TEST_BINARY": "$(rootpath //tools/boss/bossctl)",
@@ -605,6 +607,7 @@ rust_test(
     ],
     edition = "2024",
     env = {
+        "BOSS_CLI_BIN": "$(rootpath //tools/boss/cli:boss)",
         "BOSS_PROTOCOL_TEST_BINARY": "$(rootpath //tools/boss/cli:boss)",
         "SOCKET_PEER_TEST_BINARY": "$(rootpath :socket_peer)",
         "BOSSCTL_TEST_BINARY": "$(rootpath //tools/boss/bossctl)",

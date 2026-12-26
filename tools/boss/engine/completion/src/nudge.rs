@@ -263,6 +263,7 @@ impl WorkerCompletionHandler {
                 }
             }
         }
+        self.retire_superseded_build_wait(&execution.id, probe_text, fingerprint);
         // Background-children suppression (observed live 2026-07-17): the
         // worker's own turn genuinely ended (Stop fired, hooks go quiet), but its
         // process tree still has live descendants outside the foreground

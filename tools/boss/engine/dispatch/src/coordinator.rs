@@ -1060,6 +1060,10 @@ fn summarize_ineligibility(report: &[boss_execution_contracts::Eligibility], req
                     R::Disabled => Some("disabled".to_owned()),
                     R::NoFreeSlots => Some("no free slots".to_owned()),
                     R::NotSelectedHost => Some("not the requested/pinned host".to_owned()),
+                    R::DriverRequiresLocalHost => Some(match required_driver {
+                        Some(driver) => format!("driver {driver} requires a local host"),
+                        None => "the driver requires a local host".to_owned(),
+                    }),
                     R::DriverProbeNotRun => {
                         if disabled {
                             return None;
