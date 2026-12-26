@@ -509,6 +509,9 @@ enum Settled {
 /// A queue-rejection badge can outlive its cause. Settle once the card
 /// would otherwise be Ready, preserving every CI, revision and AI-review gate.
 fn review_section_allows_settle(task: &Task, strip_any_queue_marker: bool, waiting_in_ready: bool) -> bool {
+    if task.ci_required_state.as_deref() != Some("success") {
+        return false;
+    }
     if waiting_in_ready
         && matches!(
             task.ai_review_state.as_deref(),
