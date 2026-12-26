@@ -27,6 +27,8 @@ enum BedrockConcurrencyComponentScene {
         "budget-near-limit",
         "budget-limit-reached",
         "budget-unavailable",
+        "routing-overflow-only",
+        "routing-overflow-flag-off",
     ]
 
     static let scene = ComponentCaptureScene(
@@ -43,6 +45,7 @@ enum BedrockConcurrencyComponentScene {
 
     static func payload(state: String, now: Int) -> [String: Any] {
         var payload: [String: Any] = ["effective": split]
+        payload["bedrock_routing"] = ["mode": "share_of_split", "overflow_enabled": true]
         var limit: [String: Any] = [
             "limit": 1, "max_limit": 2, "occupancy": 0, "adaptive_enabled": true,
         ]
@@ -64,6 +67,13 @@ enum BedrockConcurrencyComponentScene {
             "resets_at_epoch_s": now + 86_400 * 8,
         ]
         switch state {
+        case "routing-overflow-only", "routing-overflow-flag-off":
+            let flagOn = state == "routing-overflow-only"
+            payload["bedrock_routing"] = ["mode": "overflow_only", "overflow_enabled": flagOn]
+            // Overflow only takes Bedrock out of the split.
+            if flagOn {
+                payload["effective"] = ["grok": 0, "claude": 56, "codex": 44, "agy": 0, "bedrock": 0]
+            }
         case "partial", "paused":
             limit["probe_active_secs"] = 1081
             limit["probe_admitted_requests"] = 62
@@ -99,6 +109,7 @@ enum BedrockConcurrencyComponentScene {
         case "older-engine":
             limit["max_limit"] = 1
             payload["bedrock_concurrency"] = limit
+            payload.removeValue(forKey: "bedrock_routing")
             return payload
         case "budget-near-limit":
             budget["spent_microusd"] = 185_500_000
@@ -202,6 +213,7 @@ enum BedrockConcurrencyComponentScene {
                 } else {
                     DriverTrafficSplitRow()
                 }
+                BedrockRoutingControl()
                 BedrockMonthlyBudgetControl()
             }
             DriverQuotaSection()

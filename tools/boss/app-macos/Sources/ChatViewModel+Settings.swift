@@ -52,6 +52,11 @@ extension ChatViewModel {
         engine.sendSetBedrockMaxWorkers(maxWorkers)
     }
 
+    /// Ask the engine to change how Bedrock takes work.
+    func setBedrockRoutingMode(_ mode: BedrockRoutingSetting.Mode) {
+        engine.sendSetBedrockRoutingMode(mode)
+    }
+
     func setCodexSolPercentage(_ percentage: Int) {
         engine.sendSetCodexSolPercentage(percentage)
     }

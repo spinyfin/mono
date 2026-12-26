@@ -295,6 +295,35 @@ final class DriverTrafficSplitTests: XCTestCase {
         )
     }
 
+    @MainActor
+    func testBedrockRoutingDecodesAndSendsTheChoiceWithoutApplyingItLocally() {
+        XCTAssertNil(DriverEffectiveRouting.decode(from: [:]).bedrockRouting)
+        let routing = DriverEffectiveRouting.decode(from: [
+            "bedrock_routing": ["mode": "overflow_only", "overflow_enabled": true],
+        ])
+        let shown = BedrockRoutingSetting(mode: .overflowOnly, overflowEnabled: true)
+        XCTAssertEqual(routing.bedrockRouting, shown)
+
+        let model = ChatViewModel(socketPath: "/tmp/boss-bedrock-routing-\(UUID().uuidString).sock")
+        var sent: [[String: Any]] = []
+        model.engine.outboundRecorder = { sent.append($0) }
+        model.driverEffectiveRouting.bedrockRouting = shown
+
+        model.setBedrockRoutingMode(.shareOfSplit)
+
+        XCTAssertEqual(sent.count, 1)
+        XCTAssertEqual(sent.first?["type"] as? String, "set_bedrock_routing_mode")
+        XCTAssertEqual(sent.first?["mode"] as? String, "share_of_split")
+        XCTAssertEqual(model.driverEffectiveRouting.bedrockRouting, shown)
+    }
+
+    func testBedrockRoutingNoteSaysWhenTheKillSwitchOverridesTheMode() {
+        let on = BedrockRoutingSetting(mode: .overflowOnly, overflowEnabled: true)
+        XCTAssertTrue(on.note.contains("every subscription"), on.note)
+        let off = BedrockRoutingSetting(mode: .overflowOnly, overflowEnabled: false)
+        XCTAssertTrue(off.note.contains("bedrock_subscription_overflow"), off.note)
+    }
+
     func testBedrockConcurrencyBelowLimitReportsNoOverflow() {
         var bedrock = BedrockConcurrencyLimit(
             limit: 1, maxLimit: 1, occupancy: 0, adaptiveEnabled: true

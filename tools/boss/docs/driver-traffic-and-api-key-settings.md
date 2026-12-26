@@ -191,7 +191,8 @@ routing further than this global effective split; a pin still reaches a
 driver at 0%. When no eligible driver has quota, the execution stays ready
 with a timed quota hold. Its card shows the driver and quota reset time,
 including for capability-pinned work at 0%; it becomes dispatchable again
-when the hold clears.
+when the hold clears. With Bedrock in [overflow-only mode](#overflow-only-mode),
+routine work goes to Bedrock instead of waiting.
 
 ## Enabling, observing, and rolling back `agy-3p`
 
@@ -357,7 +358,8 @@ inspecting Keychain Access, or finding the Application Support file).
 Amazon Bedrock ConverseStream (`global.amazon.ergo-1.0` in `us-east-2`).
 Pin work with `--driver bedrock`, or fund its share in Settings → Engine →
 Driver traffic split. The Bedrock share defaults to **0%**, including when
-reading older saved splits. Appending its bucket after Kiro preserves every
+reading older saved splits. Bedrock can instead be kept for when the
+subscriptions run out; see [Overflow-only mode](#overflow-only-mode). Appending its bucket after Kiro preserves every
 existing percentage and bucket assignment. No database migration or automatic
 share change is needed.
 
@@ -540,6 +542,80 @@ independent of `bedrock_concurrency_cap`:
   when held (at the limit or failing closed). Toggling `bedrock_usage_capture`
   or updating the limit re-evaluates waiters and refreshes live conditions
   immediately; a timer fires at the local month reset to release held work.
+
+### Overflow-only mode
+
+Bedrock has a routing setting with two values:
+
+- **Share of split** (default): Bedrock takes the percentage the traffic split
+  gives it, as described above.
+- **Overflow only**: Bedrock takes no part in the split, and its saved share is
+  ignored (it works at 0%). It receives a run only when no subscription can take
+  it because of quota.
+
+Set it in Settings → Engine → Driver Traffic (**Bedrock routing**), or with
+`bossctl dispatch bedrock-routing --set overflow-only` (`--set share-of-split`
+restores the default; without `--set` the command prints the current mode; add
+`--json` for structured output). The value is stored in
+`metadata['bedrock_routing_mode']`, applies without a restart, and changes are
+audit-logged (`bedrock_routing_mode_changed`, human-only RPC). The kill switch
+`bedrock_subscription_overflow` defaults **on**;
+`bossctl flags set bedrock_subscription_overflow false` ignores a stored
+overflow-only choice, so Bedrock behaves as share of split again. To stop
+Bedrock altogether, set its share to 0% in share-of-split mode or turn off
+`bedrock_traffic_allocation`.
+
+**When a run overflows.** All of these must hold:
+
+1. Every subscription driver that is funded and eligible for the run is
+   exhausted: the provider refused it, or a quota window is at 100%. A
+   subscription with usable credits is not exhausted, so credits are spent
+   first. A subscription that is only busy (concurrency limit, slot pool or
+   pacing), signed out, or refused by its own CLI does not count. If even one
+   subscription is in that state, the run waits for it as before.
+2. The run is routine: an implementation or revision launch
+   (`task_implementation`, `chore_implementation` or
+   `revision_implementation`), standard reasoning, and effort `trivial`,
+   `small` or `medium`. An item with no effort set is **not** routine, because
+   overflow spends money. Automation triage, conflict resolution, CI
+   remediation, design and investigation work waits for its subscription. PR
+   reviews use the review pool and are unaffected.
+3. Bedrock can run it: the capability, model override and enabled-host filters
+   apply, and `bedrock_traffic_allocation` is on. A run that no subscription is
+   eligible for at all is never overflowed.
+
+An explicit driver pin is honoured as before, so work pinned to a subscription
+never overflows. If every subscription's share is 0%, the
+`zero_share_capability_fallback` rule applies to the subscriptions as if Bedrock
+did not exist.
+
+**Limits.** The [concurrency limit](#concurrent-workers-the-maximum-and-the-current-limit)
+and [monthly dollar limit](#monthly-dollar-limit) apply to overflow runs. When
+all the conditions above hold but Bedrock cannot take the run, it waits, and the
+wait names what holds Bedrock and which subscriptions are exhausted, for example
+`Waiting for Bedrock concurrency headroom (subscriptions exhausted: claude,
+codex)`. It is rechecked at whichever deadline comes first.
+
+**Recording.** An overflow run's `execution_driver_decisions` row has reason
+`subscription_overflow`, and the `split_at_decision` snapshot lists the
+exhausted subscriptions in `exhausted_subscriptions`. Runs Bedrock takes from
+the split keep reason `allocation`, so reports can tell the two apart.
+
+**Recovery, retries and resumes.** The existing driver-stickiness rules apply:
+
+- A launched run keeps its driver. When a subscription recovers, a run already
+  working on Bedrock is not moved, including when its worker session is
+  recovered in place.
+- A run that has not launched is allocated again immediately before launch, so
+  a recovered subscription takes it back.
+- A retry or resume is a new execution, allocated under the conditions at that
+  moment. The split hashes the work item id, so it returns to the same
+  subscription once that recovers. If the subscriptions are still exhausted, a
+  routine retry or resume can overflow, including the successor of a run the
+  provider stopped for quota.
+
+The [route trial](#5-opencode-route-trial-bedrock_opencode_trial_5pct) enrolls
+nothing while overflow only is in effect.
 
 ### 5% OpenCode route trial (`bedrock_opencode_trial_5pct`)
 

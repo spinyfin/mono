@@ -174,6 +174,7 @@ private struct EngineConfigPane: View {
                 } else {
                     DriverTrafficSplitRow()
                 }
+                BedrockRoutingControl()
                 BedrockMonthlyBudgetControl()
                 Stepper(value: Binding(
                     get: { chatModel.codexSolPercentage },

@@ -102,6 +102,7 @@ use crate::*;
 
 pub(crate) mod dispatch;
 pub(crate) mod launch_flag_fold_migration;
+pub(crate) mod subscription_overflow;
 pub(crate) mod traffic_split_migration;
 
 /// Metadata KV key for the persisted split, stored as the JSON encoding of
@@ -207,6 +208,10 @@ pub const REASON_ALLOCATION_OVERFLOW: &str = "allocation_overflow";
 /// traffic-split share. Overflow of a capped trial candidate still records
 /// [`REASON_ALLOCATION_OVERFLOW`].
 pub const REASON_TRIAL: &str = "trial";
+/// `execution_driver_decisions.reason`: overflow-only mode gave this run to
+/// Bedrock because every subscription that could take it was exhausted. The
+/// snapshot names them in `exhausted_subscriptions`.
+pub const REASON_SUBSCRIPTION_OVERFLOW: &str = "subscription_overflow";
 
 /// Why allocation refused to choose a driver: no eligible driver holds a
 /// share, the persisted split is unreadable, or the work item's kind is not
@@ -255,7 +260,8 @@ pub const REASON_LEGACY_PERCENTAGE: &str = "percentage";
 /// [`REASON_DEFAULT`] and [`REASON_ALLOCATION_FAILED`] — an ineligible row, which falls through to the normal
 /// row → product → engine default resolution. [`REASON_POOL`] names the
 /// fixed driver the execution will actually run on. `split_at_decision` is
-/// set for [`REASON_ALLOCATION`], [`REASON_TRIAL`], and [`REASON_ALLOCATION_FAILED`] so a later
+/// set for [`REASON_ALLOCATION`], [`REASON_TRIAL`], [`REASON_SUBSCRIPTION_OVERFLOW`], and
+/// [`REASON_ALLOCATION_FAILED`] so a later
 /// analysis can tell which split a given row was placed against, including
 /// when every funded driver was at 0%.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -336,6 +342,15 @@ impl DriverDecision {
             model: None,
             driver: Some(driver.to_owned()),
             reason: REASON_TRIAL,
+            split_at_decision: Some(split),
+        }
+    }
+
+    fn subscription_overflow(driver: &'static str, split: DriverTrafficSplit) -> Self {
+        Self {
+            model: None,
+            driver: Some(driver.to_owned()),
+            reason: REASON_SUBSCRIPTION_OVERFLOW,
             split_at_decision: Some(split),
         }
     }
@@ -737,6 +752,7 @@ pub(crate) fn driver_decision_from_columns(
         REASON_ALLOCATION => REASON_ALLOCATION,
         REASON_ALLOCATION_OVERFLOW => REASON_ALLOCATION_OVERFLOW,
         REASON_TRIAL => REASON_TRIAL,
+        REASON_SUBSCRIPTION_OVERFLOW => REASON_SUBSCRIPTION_OVERFLOW,
         REASON_CAPABILITY => REASON_CAPABILITY,
         REASON_POOL => REASON_POOL,
         REASON_LEGACY_PERCENTAGE => REASON_LEGACY_PERCENTAGE,
@@ -1264,9 +1280,11 @@ fn try_treatment_launch(
     }
 }
 
-/// Place unpinned work on the traffic split among drivers eligible for
-/// `(task_kind, execution_kind)`. Shared by ordinary task-bound rows and
-/// automation triage (which has no `tasks` row).
+/// Place unpinned work: on the traffic split among drivers eligible for
+/// `(task_kind, execution_kind)`, then, in Bedrock overflow-only mode, on
+/// Bedrock when the split would hold it (see [`subscription_overflow`]).
+/// Shared by ordinary task-bound rows and automation triage (which has no
+/// `tasks` row).
 fn allocate_from_task_kind(
     conn: &Connection,
     work_item_id: &str,
@@ -1276,12 +1294,41 @@ fn allocate_from_task_kind(
     design_or_investigation_tier: bool,
     probe: Option<&str>,
 ) -> Result<ProbeDriverRouting> {
+    let overflow_only = subscription_overflow::is_active(conn)?;
+    let run = subscription_overflow::OverflowRun::builder()
+        .work_item_id(work_item_id)
+        .kind(&kind)
+        .task_kind(&task_kind)
+        .maybe_model_override(model_override)
+        .design_or_investigation_tier(design_or_investigation_tier)
+        .maybe_probe(probe)
+        .build();
+    match allocate_on_split(conn, &run, overflow_only) {
+        Err(held) if overflow_only => subscription_overflow::place(conn, &run, held),
+        placed => placed,
+    }
+}
+
+/// The traffic-split placement. `overflow_only` keeps Bedrock off the split.
+fn allocate_on_split(
+    conn: &Connection,
+    run: &subscription_overflow::OverflowRun<'_>,
+    overflow_only: bool,
+) -> Result<ProbeDriverRouting> {
+    let subscription_overflow::OverflowRun {
+        work_item_id,
+        kind,
+        task_kind,
+        model_override,
+        design_or_investigation_tier,
+        probe,
+    } = *run;
     let bedrock_traffic = bedrock_traffic_allocation_enabled(conn)?;
     // Kill switch: off restores strict "zero means zero" routing, where a
     // sole capable driver is pinned only by the capability gate alone and
     // no zero-share fallback exists.
     let zero_share_capability_fallback = zero_share_capability_fallback_enabled(conn)?;
-    let mut eligible = eligible_drivers_for(&task_kind, &kind, model_override, design_or_investigation_tier);
+    let mut eligible = eligible_drivers_for(task_kind, kind, model_override, design_or_investigation_tier);
     // Both arms and treatment overflow use the same host-capable pool. A
     // family cannot enter a trial whose candidate has no enabled host.
     let mut host_capability_dropped = Vec::new();
@@ -1295,14 +1342,18 @@ fn allocate_from_task_kind(
             .collect();
         eligible.retain(|driver| hosted.contains(*driver));
     }
-    let trial = trial_assignment(conn, work_item_id, &kind, &task_kind, &eligible)?;
+    // Before trial assignment: a route trial must not put Bedrock back.
+    if overflow_only {
+        eligible.retain(|driver| *driver != DRIVER_SLUG_BEDROCK);
+    }
+    let trial = trial_assignment(conn, work_item_id, kind, task_kind, &eligible)?;
     if let Some(assignment) = trial
         .as_ref()
         .filter(|assignment| assignment.arm == ExperimentArm::Treatment)
         && let Some(routing) = try_treatment_launch(
             conn,
             work_item_id,
-            &task_kind,
+            task_kind,
             &eligible,
             model_override,
             probe,
@@ -1315,19 +1366,22 @@ fn allocate_from_task_kind(
     // filters. Used to tell a capability-stranded kind (every driver that
     // can do the work is at 0%) from a model/tier restriction that excludes
     // a funded driver.
-    let mut launchable_capable = eligible_drivers_for(&task_kind, &kind, None, false);
-    if !bedrock_traffic {
+    let mut launchable_capable = eligible_drivers_for(task_kind, kind, None, false);
+    if !bedrock_traffic || overflow_only {
         eligible.retain(|driver| *driver != boss_protocol::DRIVER_SLUG_BEDROCK);
         launchable_capable.retain(|driver| *driver != boss_protocol::DRIVER_SLUG_BEDROCK);
     }
     // Inspect the capability gate alone: a model override, tier restriction,
     // disabled launch, or quota exhaustion must not turn ordinary work into
     // a pin to a zero-share driver. Never substitute an incapable driver.
-    let capable = boss_engine_driver::DriverRegistry::shared().eligible_drivers_for_kind(
-        &task_kind,
-        Some(&kind),
+    let mut capable = boss_engine_driver::DriverRegistry::shared().eligible_drivers_for_kind(
+        task_kind,
+        Some(kind),
         &DriverTrafficSplit::DRIVERS_IN_BUCKET_ORDER,
     );
+    if overflow_only {
+        capable.retain(|driver| *driver != DRIVER_SLUG_BEDROCK);
+    }
     let sole_capable = if zero_share_capability_fallback {
         launchable_capable.as_slice()
     } else {
@@ -1340,7 +1394,7 @@ fn allocate_from_task_kind(
         return enforce_concurrency_limit(
             conn,
             work_item_id,
-            Some(&task_kind),
+            Some(task_kind),
             &[],
             probe,
             ProbeDriverRouting::new(DriverDecision::capability(driver), exhausted),
@@ -1381,7 +1435,7 @@ fn allocate_from_task_kind(
             return enforce_concurrency_limit(
                 conn,
                 work_item_id,
-                Some(&task_kind),
+                Some(task_kind),
                 &[],
                 probe,
                 ProbeDriverRouting::new(DriverDecision::capability(driver), exhausted),
@@ -1407,7 +1461,7 @@ fn allocate_from_task_kind(
         (filtered.available, filtered.exhausted)
     };
     let exclusions = split.zero_share_exclusions_among(&eligible);
-    let driver = allocate_among(split, work_item_id, &task_kind, &eligible).map_err(|err| {
+    let driver = allocate_among(split, work_item_id, task_kind, &eligible).map_err(|err| {
         let mut parts = vec![err.to_string()];
         if !exclusions.is_empty() {
             parts.push(exclusions.join("; "));
@@ -1420,7 +1474,7 @@ fn allocate_from_task_kind(
     enforce_concurrency_limit(
         conn,
         work_item_id,
-        Some(&task_kind),
+        Some(task_kind),
         &eligible,
         probe,
         ProbeDriverRouting::new(DriverDecision::allocated(driver, split), exhausted_drivers),
@@ -1623,6 +1677,15 @@ pub(crate) fn record_execution_driver_decision_with_overflow(
         if !snapshot.is_null() {
             if let Some(split) = decision.split_at_decision {
                 let mut exclusions = split.zero_share_exclusions();
+                if subscription_overflow::is_active(conn)? {
+                    // Bedrock's share does not apply in overflow-only mode.
+                    exclusions.retain(|line| !line.starts_with(DRIVER_SLUG_BEDROCK));
+                    if decision.reason != REASON_SUBSCRIPTION_OVERFLOW
+                        && !routing.exhausted_drivers.iter().any(|d| d == DRIVER_SLUG_BEDROCK)
+                    {
+                        exclusions.push(format!("{DRIVER_SLUG_BEDROCK} excluded: overflow only"));
+                    }
+                }
                 let now = boss_engine_utils::epoch_time::now_epoch_secs();
                 let entries = crate::driver_exhaustion::effective_exhaustion(conn)?;
                 let refusals = crate::driver_cli_admission::refusals(conn)?;
@@ -1660,6 +1723,9 @@ pub(crate) fn record_execution_driver_decision_with_overflow(
             if let (Some(key), Some(arm)) = (routing.trial_key, routing.trial_arm) {
                 snapshot["trial_key"] = serde_json::json!(key);
                 snapshot["trial_arm"] = serde_json::json!(arm);
+            }
+            if decision.reason == REASON_SUBSCRIPTION_OVERFLOW {
+                snapshot["exhausted_subscriptions"] = serde_json::json!(routing.exhausted_drivers);
             }
             if decision.reason == REASON_ALLOCATION_OVERFLOW {
                 match routing.overflow_from {
@@ -2243,3 +2309,6 @@ mod capability_tests;
 
 #[cfg(test)]
 mod host_capability_tests;
+
+#[cfg(test)]
+mod subscription_overflow_tests;

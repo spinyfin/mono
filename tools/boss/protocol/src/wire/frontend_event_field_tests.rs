@@ -135,6 +135,10 @@ fn driver_traffic_split_result_round_trips_effective_routing() {
                     .resets_at_epoch_s(1_798_761_600)
                     .build(),
             ),
+            bedrock_routing: Some(crate::BedrockRoutingSetting {
+                mode: crate::BedrockRoutingMode::OverflowOnly,
+                overflow_enabled: true,
+            }),
             pacing: Vec::new(),
         },
     };
