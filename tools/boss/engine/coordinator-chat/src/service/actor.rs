@@ -251,6 +251,11 @@ struct CatchUp {
     /// been applied. Nothing is sent before that: the reducer does not yet
     /// know what the agent is doing.
     caught_up: bool,
+    /// Whether any frame has arrived on this connection. A frame proves the
+    /// host registered this client's handshake, so shutdown no longer needs
+    /// to wait for the takeover boundary to keep that handshake from
+    /// displacing a later client.
+    saw_frame: bool,
     /// The host has sent this connection's takeover boundary record, which it
     /// writes only after fencing the previous client. Catch-up waits for this
     /// rather than sampling the journal file, so a prompt the old connection
@@ -267,6 +272,7 @@ impl CatchUp {
     fn idle() -> Self {
         Self {
             caught_up: false,
+            saw_frame: false,
             saw_takeover: false,
             deadline: None,
         }
@@ -275,6 +281,8 @@ impl CatchUp {
     fn waiting_for_boundary(deadline: Instant) -> Self {
         Self {
             caught_up: false,
+            // Replaced for every connection, which is where this resets.
+            saw_frame: false,
             saw_takeover: false,
             deadline: Some(deadline),
         }
@@ -1335,6 +1343,9 @@ impl Actor {
     // ---- the host's records -------------------------------------------------
 
     async fn apply_frames(&mut self, frames: Vec<HostFrame>) {
+        if !frames.is_empty() {
+            self.link_state.catch_up.saw_frame = true;
+        }
         let now = Instant::now();
         for frame in frames {
             let record = match frame {
@@ -1844,8 +1855,13 @@ impl Actor {
         // A clean shutdown must not close a socket carrying a takeover
         // handshake that the host has not yet acknowledged: the host may read
         // that buffered handshake after shutdown returns and displace a later
-        // client. Wait for the host's takeover boundary (or EOF/timeout) first.
-        if self.upkeep.shutdown_reply.is_some()
+        // client. Wait for the host's takeover boundary (or the first frame,
+        // EOF, or timeout) first. A frame already seen on this connection
+        // proves the host registered the handshake, so no wait is needed.
+        let generation = self.wiring.generation.id();
+        if self.wiring.tuning.shutdown_takeover_drain_gate.enabled()
+            && self.upkeep.shutdown_reply.is_some()
+            && !self.link_state.catch_up.saw_frame
             && !self.link_state.catch_up.saw_takeover
             && let (Link::Up(connection), Some(deadline)) =
                 (&mut self.link_state.link, self.link_state.catch_up.deadline)
@@ -1853,7 +1869,12 @@ impl Actor {
             let bound = deadline
                 .saturating_duration_since(Instant::now())
                 .min(self.wiring.tuning.takeover_timeout);
-            drain_unacknowledged_takeover(connection, bound).await;
+            if !bound.is_zero() {
+                if let Some(hook) = &self.wiring.tuning.takeover_drain_hook {
+                    hook.fire();
+                }
+                drain_unacknowledged_takeover(connection, bound, generation).await;
+            }
             self.link_state.link = Link::Down {
                 retry_at: Instant::now(),
             };
@@ -1873,20 +1894,24 @@ impl Actor {
     }
 }
 
-async fn drain_unacknowledged_takeover(connection: &mut HostConnection, timeout: std::time::Duration) {
+async fn drain_unacknowledged_takeover(
+    connection: &mut HostConnection,
+    timeout: std::time::Duration,
+    generation: &str,
+) {
     if timeout.is_zero() {
         return;
     }
-    let _ = tokio::time::timeout(timeout, async {
-        loop {
-            match connection.read_frames().await {
-                Ok(frames) if frames.iter().any(|frame| matches!(frame, HostFrame::TakeoverBoundary)) => break,
-                Ok(_) => continue,
-                Err(_) => break,
-            }
-        }
-    })
-    .await;
+    // One successful read proves the host has registered this connection's
+    // handshake, whether the frame is the boundary or the start of replay, so
+    // there is nothing left to wait for.
+    if tokio::time::timeout(timeout, connection.read_frames()).await.is_err() {
+        tracing::warn!(
+            generation,
+            ?timeout,
+            "timed out waiting for the agent host's takeover boundary during shutdown; no frame arrived"
+        );
+    }
 }
 
 async fn read_link(link: &mut Link) -> Result<Vec<HostFrame>, LinkError> {
