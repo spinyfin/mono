@@ -50,6 +50,15 @@ pub mod pr_status {
         parse_published_head, publication_pushed_nothing, record_draft_creation,
     };
 
+    pub fn record_first_head_publication(
+        server_state: &super::super::TestServer,
+        execution_id: &str,
+        sha: &str,
+        pr_url: Option<&str>,
+    ) {
+        crate::app::first_ci_watch::record_publication(&server_state.inner, execution_id, sha, pr_url)
+    }
+
     pub async fn handle_get_pr_status(ctx: Dispatch, req: FrontendRequest) {
         crate::app::pr_status::handle_get_pr_status(ctx, req).await
     }

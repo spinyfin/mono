@@ -344,6 +344,28 @@ impl WorkDb {
         observe_ci(&conn, work_item_id, Some(head), state)
     }
 
+    /// Pin `head` as the family's first published head at publication, for every
+    /// arm and independent of the work-item-history display flag, so a fix
+    /// pushed while the worker is still live never replaces it. Idempotent; a
+    /// no-op for a family with no ledger row.
+    pub fn pin_family_first_head(&self, work_item_id: &str, head: &str) -> Result<()> {
+        let conn = self.connect()?;
+        ledger_pin_first_head(&conn, "pr_family_outcomes", work_item_id, head)
+    }
+
+    /// Whether `head` is the family's pinned first head and its first CI result is
+    /// still unrecorded.
+    pub fn family_first_ci_pending(&self, work_item_id: &str, head: &str) -> Result<bool> {
+        let conn = self.connect()?;
+        let root = chain_helpers::chain_root(&conn, work_item_id)?;
+        Ok(conn.query_row(
+            "SELECT EXISTS (SELECT 1 FROM pr_family_outcomes
+                            WHERE work_item_id = ?1 AND first_head = ?2 AND first_ci IS NULL)",
+            params![root, head],
+            |row| row.get(0),
+        )?)
+    }
+
     /// Creation time of the first run ever launched with a treatment or control
     /// arm for `experiment`. `None` when no such launch was recorded. An arm
     /// later rewritten to `stopped` still counts: only those two become it.

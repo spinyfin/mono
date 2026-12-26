@@ -305,14 +305,14 @@ fn first_ci_after_fix_pushed_while_worker_live(poller_sees_failing_head: bool) -
     let execution = create_ready_chore_execution(&db, &root.id);
     launch(&db, &execution, "claude", None);
 
-    db.record_pr_head_published(&root.id, "bad").unwrap();
+    db.pin_family_first_head(&root.id, "bad").unwrap();
     if poller_sees_failing_head {
         let conn = db.connect().unwrap();
         observe_ci(&conn, &root.id, Some("bad"), "fail").unwrap();
     } else {
         db.record_family_ci_observation(&root.id, "bad", "fail").unwrap();
     }
-    db.record_pr_head_published(&root.id, "fixed").unwrap();
+    db.pin_family_first_head(&root.id, "fixed").unwrap();
     db.record_family_ci_observation(&root.id, "fixed", "success").unwrap();
     {
         let conn = db.connect().unwrap();
@@ -338,8 +338,8 @@ fn a_fix_pushed_before_any_observation_cannot_replace_the_first_head() {
     let root = create_test_chore(&db, &product, "root");
     let execution = create_ready_chore_execution(&db, &root.id);
     launch(&db, &execution, "claude", None);
-    db.record_pr_head_published(&root.id, "bad").unwrap();
-    db.record_pr_head_published(&root.id, "fixed").unwrap();
+    db.pin_family_first_head(&root.id, "bad").unwrap();
+    db.pin_family_first_head(&root.id, "fixed").unwrap();
     // Only the fixed head's green result is ever observed: first CI stays unobserved.
     db.record_family_ci_observation(&root.id, "fixed", "success").unwrap();
     assert_eq!(first_head(&db, &root.id).as_deref(), Some("bad"));

@@ -1566,6 +1566,143 @@ async fn checks_wait_returns_fail_for_required_ci() {
     assert_eq!(view.checks[0].details_url.as_deref(), Some("https://ci.example/job/1"));
 }
 
+/// Open the fixture family's experiment ledger row, as its first launch does.
+fn open_family_ledger(fx: &PrFixture) {
+    fx.server_state
+        .work_db
+        .connect()
+        .unwrap()
+        .execute(
+            "INSERT INTO pr_family_outcomes (work_item_id, opened_at, baseline_head, green_tracked)
+             VALUES (?1, '0', 'baseline', 1)",
+            rusqlite::params![fx.task_id],
+        )
+        .unwrap();
+}
+
+fn family_ledger(fx: &PrFixture) -> (Option<String>, Option<String>) {
+    fx.server_state
+        .work_db
+        .connect()
+        .unwrap()
+        .query_row(
+            "SELECT first_head, first_ci FROM pr_family_outcomes WHERE work_item_id = ?1",
+            rusqlite::params![fx.task_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap()
+}
+
+fn failing_with_check_still_running(url: &str, head: &str) -> PrLifecycleProbe {
+    settled_probe(
+        url,
+        head,
+        OpenPrCiStatus::InFlight,
+        vec![
+            ci_leaf(
+                "build",
+                CheckRole::Ci,
+                LeafVerdict::Fail {
+                    conclusion: "FAILURE".into(),
+                },
+                true,
+            ),
+            ci_leaf("test", CheckRole::Ci, LeafVerdict::InFlight, true),
+        ],
+    )
+}
+
+#[tokio::test]
+async fn checks_record_the_first_head_failure_and_keep_it_after_a_passing_head() {
+    let fx = PrFixture::new();
+    open_family_ledger(&fx);
+    let state = &fx.server_state;
+    let _interest = state.ci_observations.subscribe(&fx.pr_url);
+
+    pr_status::record_first_head_publication(state, &fx.execution_id, CHECKS_HEAD, None);
+    state.ci_observations.announce_head(&fx.pr_url, CHECKS_HEAD);
+    // One required check already failed while another still runs: the view is
+    // not settled, but the first CI result is a failure.
+    publish_for(
+        state,
+        &fx.pr_url,
+        failing_with_check_still_running(&fx.pr_url, CHECKS_HEAD),
+    );
+    let view = checks_view(call_checks(state, Some(self_pid()), &fx.execution_id, false, None).await);
+    assert_eq!(view.outcome, PrChecksOutcome::Pending);
+    assert_eq!(
+        family_ledger(&fx),
+        (Some(CHECKS_HEAD.to_owned()), Some("fail".to_owned()))
+    );
+
+    pr_status::record_first_head_publication(state, &fx.execution_id, CHECKS_HEAD_NEW, None);
+    state.ci_observations.announce_head(&fx.pr_url, CHECKS_HEAD_NEW);
+    publish_for(
+        state,
+        &fx.pr_url,
+        settled_probe(
+            &fx.pr_url,
+            CHECKS_HEAD_NEW,
+            OpenPrCiStatus::Clean,
+            vec![ci_leaf("build", CheckRole::Ci, LeafVerdict::Pass, true)],
+        ),
+    );
+    let view = checks_view(call_checks(state, Some(self_pid()), &fx.execution_id, false, None).await);
+    assert_eq!(view.outcome, PrChecksOutcome::Pass);
+    assert_eq!(
+        family_ledger(&fx),
+        (Some(CHECKS_HEAD.to_owned()), Some("fail".to_owned()))
+    );
+}
+
+#[tokio::test]
+async fn publication_pins_the_first_head_even_with_the_history_timeline_disabled() {
+    let fx = PrFixture::new();
+    open_family_ledger(&fx);
+    fx.server_state
+        .feature_flags
+        .set("work_item_history_plain_timeline", false)
+        .unwrap();
+    pr_status::record_first_head_publication(&fx.server_state, &fx.execution_id, CHECKS_HEAD, None);
+    pr_status::record_first_head_publication(&fx.server_state, &fx.execution_id, CHECKS_HEAD_NEW, None);
+    assert_eq!(family_ledger(&fx), (Some(CHECKS_HEAD.to_owned()), None));
+}
+
+#[tokio::test]
+async fn the_engine_records_a_failed_first_head_no_worker_ever_asked_about() {
+    let fx = PrFixture::new();
+    open_family_ledger(&fx);
+    let state = &fx.server_state;
+    pr_status::record_first_head_publication(state, &fx.execution_id, CHECKS_HEAD, Some(&fx.pr_url));
+    state.ci_observations.announce_head(&fx.pr_url, CHECKS_HEAD);
+    // The engine's own watcher subscribes; no worker calls `boss pr checks`.
+    let deadline = tokio::time::Instant::now() + tokio::time::Duration::from_secs(5);
+    while !state.ci_observations.interested_urls().contains(&fx.pr_url) {
+        assert!(tokio::time::Instant::now() < deadline, "the watcher never subscribed");
+        tokio::time::sleep(tokio::time::Duration::from_millis(10)).await;
+    }
+    publish_for(
+        state,
+        &fx.pr_url,
+        failing_with_check_still_running(&fx.pr_url, CHECKS_HEAD),
+    );
+    while family_ledger(&fx).1.is_none() {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the watcher never recorded the failure"
+        );
+        tokio::time::sleep(tokio::time::Duration::from_millis(10)).await;
+    }
+
+    // The worker then pushes a passing head: the recorded first result stands.
+    pr_status::record_first_head_publication(state, &fx.execution_id, CHECKS_HEAD_NEW, Some(&fx.pr_url));
+    state.ci_observations.announce_head(&fx.pr_url, CHECKS_HEAD_NEW);
+    assert_eq!(
+        family_ledger(&fx),
+        (Some(CHECKS_HEAD.to_owned()), Some("fail".to_owned()))
+    );
+}
+
 #[tokio::test]
 async fn superseded_head_never_satisfies_a_wait() {
     let fx = PrFixture::new();
