@@ -126,14 +126,6 @@ impl WorkerCompletionHandler {
         pr_url: Option<&str>,
         mode: ConflictDeliveryMode<'_>,
     ) -> ConflictDeliveryDecision {
-        let ConflictDeliveryMode {
-            is_no_op,
-            contribution,
-            source,
-            eligible,
-            at_stop,
-            recheck_authority,
-        } = mode;
         if execution.kind != ExecutionKind::RevisionImplementation {
             return ConflictDeliveryDecision::Proceed { verified_head: None };
         }
@@ -155,9 +147,9 @@ impl WorkerCompletionHandler {
                 .feature_flags
                 .is_enabled(boss_feature_flags::ORDINARY_REVISION_SKIP_MERGEABILITY_GATE_FLAG)
         {
-            return on_heap(|| self.ordinary_revision_delivery_decision(execution, pr_url, is_no_op, contribution))
-                .await;
+            return on_heap(|| self.ordinary_revision_delivery_decision(execution, pr_url, &mode)).await;
         }
+        let is_no_op = mode.is_no_op;
         // A conflict revision's verdict must describe the head the worker
         // published: pin the probe to the attempt's remote branch head, read
         // via git rather than the eventually consistent GitHub PR record.
@@ -200,33 +192,13 @@ impl WorkerCompletionHandler {
         })
         .await;
         let observed_head = probe.head.into_inner().unwrap_or_else(|poisoned| poisoned.into_inner());
-        // Preserve publication evidence even if mergeability is unavailable
-        // or still conflicting. A gate failure must name that gate, not erase
-        // the push and turn the next run into another scope decision.
-        let delivered_head = if is_no_op {
-            observed_head.clone()
-        } else {
-            self.delivered_revision_head(execution, pr_url, observed_head.clone())
-                .await
+        let delivered_head = match self
+            .recheck_and_record_delivered_head(execution, pr_url, observed_head.clone(), &mode)
+            .await
+        {
+            Ok(head) => head,
+            Err(decision) => return decision,
         };
-        // Recheck only on the recovery/Stop funnel (`conflict_delivery_decision_after_contribution`).
-        // Declared delivery uses the unguarded entry points and must keep
-        // writing after GitHub IO even when the worker is still live or the
-        // run_done stamp is not yet visible to `completion_authority`.
-        if recheck_authority
-            && let Err(outcome) = self
-                .enforce_completion_authority(execution, pr_url, source, eligible, at_stop, false)
-                .await
-        {
-            return ConflictDeliveryDecision::Unsettled(outcome);
-        }
-        if !is_no_op
-            && let Some(head) = delivered_head.as_deref()
-            && let Err(err) = self.work_db.record_execution_pr_head_after(&execution.id, head)
-        {
-            tracing::error!(execution_id = %execution.id, ?err, "could not record revision delivery head");
-            return ConflictDeliveryDecision::Failed(StopOutcome::DbError);
-        }
         let retry_key = format!("conflict-delivery:{}", execution.id);
         let reason = match &result {
             Ok(ConflictClearance::Cleared) => {
@@ -302,6 +274,46 @@ impl WorkerCompletionHandler {
         ConflictDeliveryDecision::Failed(self.delivery_unverified(execution, detail))
     }
 
+    /// Resolve the delivered PR head after GitHub IO, recheck recovery
+    /// authority when requested, and persist `pr_head_after` for non-no-op
+    /// deliveries.
+    ///
+    /// Preserve publication evidence even if mergeability is unavailable or
+    /// still conflicting. A gate failure must name that gate, not erase the
+    /// push and turn the next run into another scope decision.
+    async fn recheck_and_record_delivered_head(
+        &self,
+        execution: &crate::work::WorkExecution,
+        pr_url: &str,
+        observed_head: Option<String>,
+        mode: &ConflictDeliveryMode<'_>,
+    ) -> Result<Option<String>, ConflictDeliveryDecision> {
+        let delivered_head = if mode.is_no_op {
+            observed_head
+        } else {
+            self.delivered_revision_head(execution, pr_url, observed_head).await
+        };
+        // Recheck only on the recovery/Stop funnel (`conflict_delivery_decision_after_contribution`).
+        // Declared delivery uses the unguarded entry points and must keep
+        // writing after GitHub IO even when the worker is still live or the
+        // run_done stamp is not yet visible to `completion_authority`.
+        if mode.recheck_authority
+            && let Err(outcome) = self
+                .enforce_completion_authority(execution, pr_url, mode.source, mode.eligible, mode.at_stop, false)
+                .await
+        {
+            return Err(ConflictDeliveryDecision::Unsettled(outcome));
+        }
+        if !mode.is_no_op
+            && let Some(head) = delivered_head.as_deref()
+            && let Err(err) = self.work_db.record_execution_pr_head_after(&execution.id, head)
+        {
+            tracing::error!(execution_id = %execution.id, ?err, "could not record revision delivery head");
+            return Err(ConflictDeliveryDecision::Failed(StopOutcome::DbError));
+        }
+        Ok(delivered_head)
+    }
+
     /// For an ordinary revision (not a merge-conflict resolution), mergeability
     /// does not block completion: the merge flow rebases a conflicting PR when
     /// it is merged. Perform one bounded probe so `Merged` / `ClosedUnmerged`
@@ -318,8 +330,7 @@ impl WorkerCompletionHandler {
         &self,
         execution: &crate::work::WorkExecution,
         pr_url: &str,
-        is_no_op: bool,
-        contribution: Option<&RevisionContributionReason>,
+        mode: &ConflictDeliveryMode<'_>,
     ) -> ConflictDeliveryDecision {
         let probe = HeadRecordingProbe {
             inner: self.merge_probe.as_ref(),
@@ -332,19 +343,13 @@ impl WorkerCompletionHandler {
         )
         .await;
         let observed_head = probe.head.into_inner().unwrap_or_else(|poisoned| poisoned.into_inner());
-        let delivered_head = if is_no_op {
-            observed_head.clone()
-        } else {
-            self.delivered_revision_head(execution, pr_url, observed_head.clone())
-                .await
-        };
-        if !is_no_op
-            && let Some(head) = delivered_head.as_deref()
-            && let Err(err) = self.work_db.record_execution_pr_head_after(&execution.id, head)
+        let delivered_head = match self
+            .recheck_and_record_delivered_head(execution, pr_url, observed_head, mode)
+            .await
         {
-            tracing::error!(execution_id = %execution.id, ?err, "could not record revision delivery head");
-            return ConflictDeliveryDecision::Failed(StopOutcome::DbError);
-        }
+            Ok(head) => head,
+            Err(decision) => return decision,
+        };
         let queued_for_merge = match &probe_result {
             Ok(Ok(probe)) => probe.in_merge_queue && probe.merge_queue_entry_state.as_deref() != Some("UNMERGEABLE"),
             _ => false,
@@ -359,8 +364,8 @@ impl WorkerCompletionHandler {
                 ..
             })) => ConflictDeliveryDecision::ClosedUnmerged,
             _ => {
-                if !is_no_op
-                    && contribution.is_none()
+                if !mode.is_no_op
+                    && mode.contribution.is_none()
                     && let Some(detail) = self.ordinary_revision_unpublished_detail(
                         execution,
                         pr_url,
