@@ -57,7 +57,7 @@ pub(super) async fn prepare_with_trigger(
     discover: bool,
     hang_guard: Duration,
     deadline_expire: Arc<std::sync::atomic::AtomicBool>,
-    observed_stdout: Arc<Mutex<Vec<u8>>>,
+    observed_stdout: Arc<std::sync::Mutex<Vec<u8>>>,
 ) -> anyhow::Result<()> {
     prepare_inner(
         state,
@@ -74,7 +74,7 @@ async fn prepare_inner(
     discover: bool,
     deadline: Duration,
     #[cfg(test)] mut deadline_expire: Option<Arc<std::sync::atomic::AtomicBool>>,
-    #[cfg(test)] observed_stdout: Option<Arc<Mutex<Vec<u8>>>>,
+    #[cfg(test)] observed_stdout: Option<Arc<std::sync::Mutex<Vec<u8>>>>,
 ) -> anyhow::Result<()> {
     let queue = if discover {
         state.work_db.prepare_finding_decisions()?
@@ -124,7 +124,7 @@ async fn explain(
     pending: &mut boss_work_db::finding_decision::PendingDecision,
     deadline: Duration,
     #[cfg(test)] deadline_expire: Option<Arc<std::sync::atomic::AtomicBool>>,
-    #[cfg(test)] observed_stdout: Option<Arc<Mutex<Vec<u8>>>>,
+    #[cfg(test)] observed_stdout: Option<Arc<std::sync::Mutex<Vec<u8>>>>,
 ) -> anyhow::Result<boss_protocol::OperatorQuestion> {
     let overall_deadline = tokio::time::Instant::now() + deadline;
     let snapshot_budget = overall_deadline
@@ -178,7 +178,7 @@ async fn explain_via_propose_agent(
     pending: &boss_work_db::finding_decision::PendingDecision,
     deadline: Duration,
     #[cfg(test)] deadline_expire: Option<Arc<std::sync::atomic::AtomicBool>>,
-    #[cfg(test)] observed_stdout: Option<Arc<Mutex<Vec<u8>>>>,
+    #[cfg(test)] observed_stdout: Option<Arc<std::sync::Mutex<Vec<u8>>>>,
 ) -> anyhow::Result<boss_protocol::OperatorQuestion> {
     let boss_binary = resolve_boss_binary()?;
     let socket_path = state
