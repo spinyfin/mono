@@ -11,7 +11,7 @@ final class QueuedWaitTests: XCTestCase {
                        "Worker could not finish — The intended audience is unclear.")
         stopped.blockedReason = "awaiting_brief_edit"
         XCTAssertEqual(WorkCardLiveStatus.declaredIncompleteCaption(task: stopped),
-                       "Edit brief to re-run — The intended audience is unclear.")
+                       "Add instructions to continue — The intended audience is unclear.")
         stopped.blockedReason = "dependency"
         XCTAssertNil(WorkCardLiveStatus.declaredIncompleteCaption(task: stopped))
     }

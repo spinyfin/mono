@@ -1892,6 +1892,12 @@ impl ServerState {
                 .to_string(),
         )?;
         work_db.set_metadata(
+            boss_feature_flags::STOPPED_WORK_CONTINUATION_FLAG,
+            &feature_flags
+                .is_enabled(boss_feature_flags::STOPPED_WORK_CONTINUATION_FLAG)
+                .to_string(),
+        )?;
+        work_db.set_metadata(
             boss_feature_flags::DECLARED_INCOMPLETE_DECISIONS_FLAG,
             if feature_flags.is_enabled(boss_feature_flags::DECLARED_INCOMPLETE_DECISIONS_FLAG) {
                 "true"

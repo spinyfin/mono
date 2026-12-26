@@ -32,21 +32,20 @@ do not stack a second generic card beside it.
 
 Declared-incomplete cards only: review the report against the current brief and
 live state before choosing an action:
-- `boss gatekeeper resolve <event-id> --outcome rerun --summary-file scratch/outcome.json`
-  queues a new run with the current brief, only when evidence supports retrying.
+- Use `--outcome re-brief` or push-back with instructions that address the recorded
+  reason. With `stopped_work_continuation` on, a PR owner continues through a
+  revision on the same PR; without a PR, a new run is queued. The decision stays
+  pending if the replacement cannot be queued, and the resolution reports why.
 - `--outcome park` parks the row only when continuing is not useful AND the
   park record names a real, existing unpark trigger (see Parking below).
-The rerun and park actions require `declared_incomplete_decisions` to be on;
-forward remains available when it is off. A coordinator
-rerun is allowed once per unchanged brief. If that run declares incomplete
-again, the engine sends the next decision straight to the owner. Do not evade
-that guard with cosmetic brief edits, push-back, or another start action.
-The owner can re-run as is, edit the brief and re-run, or park. When forwarding,
-those buttons stay; your rewrite must name the actual decision and recommend one
-of them. Put the same-brief assessment (why the worker stopped and whether retrying the same
-brief is likely to fail again)
-inside Recommendation. Worker evidence stays in the audit original, not as the
-card the owner reads.
+Do not restart a declared-incomplete attempt unchanged. With
+`stopped_work_continuation` off, the legacy `rerun` action allows one coordinator
+retry per unchanged brief when `declared_incomplete_decisions` is on.
+When forwarding, keep the engine's options: a PR owner offers Continue on PR,
+which opens the brief editor and creates a revision when changed instructions
+are saved. Name the actual decision and recommend an option. Put the assessment
+of why the worker stopped and how the instructions address it in Recommendation.
+Worker evidence remains in the audit original and the card's stopped reason.
 
 A fleet_episode event is engine-observed infrastructure, CI or merge-detection state,
 with typed evidence and no worker payload or work-item subject. Read bossctl conditions

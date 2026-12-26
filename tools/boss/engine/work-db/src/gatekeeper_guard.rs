@@ -429,12 +429,14 @@ impl WorkDb {
             }
         }
         for (id, autostart) in created {
+            let continuation = kind == GatekeeperActionKind::ResolveEvent
+                && crate::stopped_work_continuation::is_coordinator_continuation(&tx, &event, &id, &detail)?;
             // A repair replaces an item that was already queued for dispatch,
             // so it grants no new autonomy and keeps the old autostart setting.
             if autostart && !is_bug_filing && kind != GatekeeperActionKind::RepairMisfiledItem {
                 if is_over_limit_split {
                     check_over_limit_split_autostart(&tx, &event, &id)?;
-                } else {
+                } else if !continuation {
                     check_autostart(&tx, &event, &id)?;
                 }
             }
@@ -451,7 +453,11 @@ impl WorkDb {
                 record_gatekeeper_action_in_tx(
                     &tx,
                     &event.id,
-                    GatekeeperActionKind::CreatePrerequisite,
+                    if continuation {
+                        GatekeeperActionKind::CreateRevision
+                    } else {
+                        GatekeeperActionKind::CreatePrerequisite
+                    },
                     &id,
                     &serde_json::json!({"created_by": kind}).to_string(),
                     &now_string(),

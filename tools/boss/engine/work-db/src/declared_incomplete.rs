@@ -353,6 +353,8 @@ pub(crate) fn raise_in_tx(
     if exists {
         return Ok(None);
     }
+    let continuation = crate::stopped_work_continuation::enabled(tx)?;
+    let needs_revision = continuation && crate::stopped_work_continuation::needs_revision(tx, &task)?;
     let question = OperatorQuestion {
         text: "The worker could not finish. What should happen next?".into(),
         answer_type: OperatorAnswerType::multiple_choice(vec![
@@ -363,6 +365,22 @@ pub(crate) fn raise_in_tx(
         explanation: format!(
             "Context:\nThe worker stopped because it could not complete the work. Re-run as is queues a new run with the current brief. Edit brief and re-run opens the brief editor; saving a changed brief queues the run. Park keeps the row without starting more work.\nRecommendation:\nReview the worker's explanation before choosing whether the brief needs to change.\nDetails:\n{supplemental}Worker explanation (verbatim):\n{summary}"
         ),
+    };
+    let question = if needs_revision {
+        let action = "Continue on PR";
+        let consequence = "Add instructions to the brief; saving creates a revision that continues on the same PR.";
+        OperatorQuestion {
+            text: question.text,
+            answer_type: OperatorAnswerType::multiple_choice(vec![
+                boss_protocol::OperatorChoiceOption::new(action, ChoiceDisposition::Resume),
+                boss_protocol::OperatorChoiceOption::new("Park", ChoiceDisposition::Park),
+            ]),
+            explanation: format!(
+                "Context:\nThe worker stopped because it could not finish.\n{action}:\n{consequence}\nPark:\nKeep the work without starting another run.\nRecommendation:\nReview the worker's explanation and add instructions that address the reason it stopped.\nDetails:\n{supplemental}Worker explanation (verbatim):\n{summary}"
+            ),
+        }
+    } else {
+        question
     };
     let payload =
         serde_json::json!({"declared_incomplete": true, "summary": summary, "question": question}).to_string();
@@ -515,6 +533,10 @@ pub(crate) fn resolve_coordinator_in_tx(
         "The row is no longer awaiting coordinator review."
     );
     anyhow::ensure!(
+        !rerun || !crate::stopped_work_continuation::enabled(tx)?,
+        "The worker stopped with a recorded reason. Re-brief with instructions addressing that reason or forward the decision; do not restart the same attempt unchanged."
+    );
+    anyhow::ensure!(
         !rerun || !already_retried(tx, &task)?,
         "This unchanged brief was already retried; forward to the owner."
     );
@@ -592,7 +614,7 @@ impl WorkDb {
         };
         let mut pending = PendingEvents::new();
         let mut preserved = Vec::new();
-        let mut count = 0;
+        let mut count = crate::stopped_work_continuation::recover_stranded(&tx, &mut pending)?;
         for execution in executions {
             if raise_in_tx(
                 &tx,
@@ -623,6 +645,7 @@ pub(crate) fn resume_after_edit(
     task: &Task,
     actor: &str,
     brief_submitted: bool,
+    checker: &dyn PrStateChecker,
 ) -> Result<()> {
     if before.blocked_reason.as_deref() != Some(EDITING_BRIEF)
         || task.blocked_reason.as_deref() != Some(EDITING_BRIEF)
@@ -651,8 +674,15 @@ pub(crate) fn resume_after_edit(
         reopen_decision(tx, pending, task, actor, "declared_incomplete_edit_parked")?;
         return Ok(());
     }
+    if crate::stopped_work_continuation::enabled(tx)? && crate::stopped_work_continuation::needs_revision(tx, task)? {
+        crate::stopped_work_continuation::queue_revision(tx, pending, task, checker, actor)?;
+        return Ok(());
+    }
     let question = answered_decision(tx, &task.id)?;
     restart_in_tx(pending, tx, task, &question, actor, false)?;
+    if crate::stopped_work_continuation::enabled(tx)? {
+        crate::stopped_work_continuation::require_queued(tx, &task.id, &question.execution_id)?;
+    }
     stage_task_board_change(pending, tx, &task.id)?;
     Ok(())
 }

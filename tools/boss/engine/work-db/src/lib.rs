@@ -986,6 +986,7 @@ mod split_prerequisite_requests;
 mod split_prerequisite_resume;
 mod spoke;
 mod status_reason;
+mod stopped_work_continuation;
 mod stuck_activity;
 mod stuck_report;
 mod stuck_snapshot;
