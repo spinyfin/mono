@@ -302,15 +302,13 @@ async fn recreate_and_record(
     // Recovery retains the recorded runtime/model for an already-created session.
     // An unstarted `intended` record (for example a failed Codex target startup)
     // honors the caller's desired selection so Return-to-Claude is not pinned back
-    // to Codex. Disabling Codex restores Claude on replacement; operator-confirmed
-    // changes use the new selection.
+    // to Codex. Operator-confirmed changes use the new selection.
     let mut recovery_chat = spawn.chat.cloned().unwrap_or_default();
     let mut recovery_spawn = *spawn;
     if context.path.trigger != "operator_confirmation"
         && context.old_record.spawn_state != "intended"
         && context.old_record.driver == crate::work::CoordinatorDriver::Codex
         && spawn.backend == CoordinatorBackend::Chat
-        && recovery_chat.codex_enabled
     {
         recovery_chat.driver = crate::work::CoordinatorDriver::Codex;
         recovery_spawn.model = &context.old_record.model;
@@ -682,7 +680,7 @@ pub async fn recreate_after_confirmation(
 }
 
 /// Non-destructive target preflight called before disturbing a live coordinator
-/// during a driver switch or confirmed replacement. Validates flag/backend
+/// during a driver switch or confirmed replacement. Validates backend
 /// compatibility, binaries, instructions, and (for Codex) OAuth readiness without
 /// mutating source auth or creating a generation.
 pub async fn preflight_target_without_disturbing_source(spawn: &CoordinatorSpawn<'_>) -> Result<()> {
@@ -691,7 +689,6 @@ pub async fn preflight_target_without_disturbing_source(spawn: &CoordinatorSpawn
     }
     spawn.ensure_session_directory()?;
     let driver = spawn.chat.map(|ctx| ctx.driver).unwrap_or_default();
-    codex_backend::validate_selection(driver, spawn.chat)?;
     anyhow::ensure!(
         driver != crate::work::CoordinatorDriver::Codex || spawn.backend == CoordinatorBackend::Chat,
         "Codex coordinator requires the chat backend"

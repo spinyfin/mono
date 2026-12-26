@@ -148,7 +148,6 @@ struct CoordinatorConfigStatus: Hashable, Sendable {
     let restartPending: Bool
     let busy: Bool
     let enabled: Bool
-    let codexFlagEnabled: Bool
     let nativeChatEnabled: Bool
 
     init(
@@ -166,7 +165,6 @@ struct CoordinatorConfigStatus: Hashable, Sendable {
         restartPending: Bool,
         busy: Bool,
         enabled: Bool,
-        codexFlagEnabled: Bool = false,
         nativeChatEnabled: Bool = false
     ) {
         self.driver = driver
@@ -183,7 +181,6 @@ struct CoordinatorConfigStatus: Hashable, Sendable {
         self.restartPending = restartPending
         self.busy = busy
         self.enabled = enabled
-        self.codexFlagEnabled = codexFlagEnabled
         self.nativeChatEnabled = nativeChatEnabled
     }
 
@@ -199,12 +196,8 @@ struct CoordinatorConfigStatus: Hashable, Sendable {
         configuredDriver == "codex"
     }
 
-    var codexGatedByKillSwitch: Bool {
-        configuredDriver == "codex" && !codexFlagEnabled
-    }
-
     var codexGatedByNativeChat: Bool {
-        configuredDriver == "codex" && codexFlagEnabled && !nativeChatEnabled
+        configuredDriver == "codex" && !nativeChatEnabled
     }
 }
 

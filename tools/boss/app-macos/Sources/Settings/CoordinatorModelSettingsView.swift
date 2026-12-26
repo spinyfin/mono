@@ -50,11 +50,7 @@ enum CoordinatorSettingsPresentation {
     }
 
     private static func shouldShowDriverIdentity(_ status: CoordinatorConfigStatus, lane: CoordinatorLane) -> Bool {
-        guard lane == .interactive else { return false }
-        return status.isCodexEffective
-            || status.isCodexConfigured
-            || status.codexFlagEnabled
-            || status.runningDriver == "codex"
+        lane == .interactive
     }
 
     static func desiredSummary(_ status: CoordinatorConfigStatus, lane: CoordinatorLane = .interactive) -> String {
@@ -81,9 +77,6 @@ enum CoordinatorSettingsPresentation {
     }
 
     static func codexGatingNotice(_ status: CoordinatorConfigStatus) -> String? {
-        if status.codexGatedByKillSwitch {
-            return "Codex is saved in settings, but the coordinator_codex feature flag is off. Claude remains active until coordinator_codex is enabled (your Codex settings are preserved)."
-        }
         if status.codexGatedByNativeChat {
             return "Codex requires Feature Flags → coordinator_native_chat to be enabled. Claude remains active until native chat is enabled."
         }
@@ -118,7 +111,6 @@ enum CoordinatorSettingsPresentation {
 struct CoordinatorDriverPickerRow: View {
     let title: String
     let setting: EngineStringSetting
-    let codexFlagEnabled: Bool
     let nativeChatEnabled: Bool
     let isSaving: Bool
     let errorMessage: String?
@@ -146,12 +138,7 @@ struct CoordinatorDriverPickerRow: View {
                         .controlSize(.small)
                 }
             }
-            if !codexFlagEnabled {
-                Text("Codex is gated off by Feature Flags → coordinator_codex. Claude remains the active driver until enabled.")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
-            } else if !nativeChatEnabled {
+            if !nativeChatEnabled {
                 Text("Codex requires Feature Flags → coordinator_native_chat to be enabled.")
                     .font(.caption)
                     .foregroundStyle(.secondary)

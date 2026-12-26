@@ -40,13 +40,6 @@ fn codex_admission_is_local_and_claude_still_requires_background_subagents() {
             .to_string()
             .contains("session/close")
     );
-    validate_selection(CoordinatorDriver::Claude, None).unwrap();
-    assert!(validate_selection(CoordinatorDriver::Codex, None).is_err());
-    validate_selection(
-        CoordinatorDriver::Codex,
-        Some(&chat::ChatLaunchContext::builder().codex_enabled(true).build()),
-    )
-    .unwrap();
 }
 
 fn sample_auth(last_refresh: &str, access: &str, refresh: &str) -> String {
@@ -171,7 +164,6 @@ async fn idle(service: &ChatService, minimum_seq: u64) {
 fn context(root: &Path, generation: &Generation, pid: libc::pid_t) -> (chat::ChatLaunchContext, Tmux) {
     let ctx = chat::ChatLaunchContext::builder()
         .driver(CoordinatorDriver::Codex)
-        .codex_enabled(true)
         .host_socket_path_override(root.join("host.sock"))
         .generation_store_root_override(generation.dir().parent().unwrap().to_path_buf())
         .build();
@@ -409,7 +401,6 @@ async fn prepare_packaged_runtime_fixture(enabled: bool) -> PackagedRuntimeFixtu
     fs::write(&source, PACKAGED_FIXTURE_AUTH).unwrap();
     let ctx = chat::ChatLaunchContext::builder()
         .driver(CoordinatorDriver::Codex)
-        .codex_enabled(true)
         .codex_routine_access(enabled)
         .codex_runtime(CodexRuntimePaths {
             host: helper("BOSS_TEST_AGENT_HOST"),

@@ -227,9 +227,6 @@ impl ServerState {
 
     pub(crate) fn effective_coordinator_driver(&self) -> boss_work_db::CoordinatorDriver {
         if self.interactive_coordinator_configured_driver() == boss_work_db::CoordinatorDriver::Codex
-            && self
-                .feature_flags
-                .is_enabled(boss_feature_flags::COORDINATOR_CODEX_FLAG)
             && self.coordinator_desired_backend() == boss_protocol::CoordinatorBackend::Chat
         {
             boss_work_db::CoordinatorDriver::Codex
@@ -317,9 +314,6 @@ impl ServerState {
     }
 
     pub(crate) fn coordinators_config_snapshot(&self) -> boss_protocol::CoordinatorsConfigSnapshot {
-        let codex_flag_enabled = self
-            .feature_flags
-            .is_enabled(boss_feature_flags::COORDINATOR_CODEX_FLAG);
         let native_chat_enabled = self.coordinator_desired_backend() == boss_protocol::CoordinatorBackend::Chat;
         let interactive_configured_driver = self.interactive_coordinator_configured_driver();
         let interactive_driver = self.effective_coordinator_driver();
@@ -389,7 +383,6 @@ impl ServerState {
             .restart_pending(interactive_restart_pending)
             .busy(false)
             .enabled(true)
-            .codex_flag_enabled(codex_flag_enabled)
             .native_chat_enabled(native_chat_enabled)
             .build();
 

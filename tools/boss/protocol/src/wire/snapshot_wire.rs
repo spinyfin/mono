@@ -126,11 +126,11 @@ pub struct StringSettingSnapshot {
 #[builder(on(String, into))]
 pub struct CoordinatorConfigStatus {
     /// Effective desired driver (`"claude"` or `"codex"`). Falls back to
-    /// `"claude"` when the `coordinator_codex` kill switch or native chat is off.
+    /// `"claude"` when native chat is off.
     #[serde(default = "default_claude_driver")]
     #[builder(default = default_claude_driver())]
     pub driver: String,
-    /// Persisted driver setting (`coordinator.driver`), independent of kill-switch gating.
+    /// Persisted driver setting (`coordinator.driver`), independent of native-chat gating.
     #[serde(default = "default_claude_driver")]
     #[builder(default = default_claude_driver())]
     pub configured_driver: String,
@@ -171,10 +171,6 @@ pub struct CoordinatorConfigStatus {
     #[serde(default = "default_true")]
     #[builder(default = true)]
     pub enabled: bool,
-    /// True when the `coordinator_codex` engine feature flag is enabled.
-    #[serde(default)]
-    #[builder(default)]
-    pub codex_flag_enabled: bool,
     /// True when `coordinator_native_chat` is enabled (required for Codex).
     #[serde(default)]
     #[builder(default)]

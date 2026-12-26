@@ -47,7 +47,6 @@ pub(super) async fn start_new(
     } = *spawn;
     let model = model.trim();
     let driver = chat.map(|ctx| ctx.driver).unwrap_or_default();
-    super::codex_backend::validate_selection(driver, chat)?;
     anyhow::ensure!(
         driver != crate::work::CoordinatorDriver::Codex || backend == CoordinatorBackend::Chat,
         "Codex coordinator requires the chat backend"
