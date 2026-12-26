@@ -18,6 +18,7 @@ pub(super) enum Scenario {
     ThrottleStorm,
     Expired,
     Guards,
+    Communication,
 }
 
 pub(super) fn run_id_for(scenario: Scenario) -> &'static str {
@@ -28,6 +29,7 @@ pub(super) fn run_id_for(scenario: Scenario) -> &'static str {
         Scenario::ThrottleStorm => "throttle",
         Scenario::Expired => "expired",
         Scenario::Guards => "guards",
+        Scenario::Communication => "communication",
     }
 }
 

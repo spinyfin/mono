@@ -232,6 +232,11 @@ pub struct RunCostSnapshot {
     /// call counts, first-written result byte sizes, and poll yield / wall-clock
     /// gaps. `None` where the driver's transcript does not expose tool calls.
     pub tool_calls_json: Option<String>,
+    /// Whether any non-whitespace assistant message text arrived in the run's
+    /// parent transcript or ACP journal. `None` when no assistant turn activity
+    /// was observed in the primary transcript (for example pre-migration rows
+    /// or runs where only a usage sidecar survived).
+    pub readable_text_arrived: Option<bool>,
 }
 
 /// Per-execution outcome of the startup probe.

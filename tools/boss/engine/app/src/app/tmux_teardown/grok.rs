@@ -716,11 +716,11 @@ async fn ingest_grok_updates(
     let exec_id = execution_id.to_owned();
     let _ = tokio::task::spawn_blocking(move || db.set_run_transcript_path_if_unset(&exec_id, &path_str)).await;
     match capture
-        .capture_and_persist(&work_db, execution_id, &updates_path, containment_root.as_deref())
+        .capture_and_persist_outcome(&work_db, execution_id, &updates_path, containment_root.as_deref())
         .await
     {
-        Ok(true) => GrokIngestOutcome::Persisted,
-        Ok(false) => GrokIngestOutcome::NoUsageRecord,
+        Ok(outcome) if outcome.persisted && outcome.has_usage => GrokIngestOutcome::Persisted,
+        Ok(_) => GrokIngestOutcome::NoUsageRecord,
         Err(error) => {
             tracing::warn!(
                 execution_id,

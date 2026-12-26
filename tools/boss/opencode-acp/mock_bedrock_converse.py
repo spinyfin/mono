@@ -19,20 +19,46 @@ def frame(event, payload):
     return message + struct.pack(">I", zlib.crc32(message))
 
 
-def response(tool=None, stop_reason="end_turn", text="contract complete"):
+def response(tool=None, stop_reason="end_turn", text="contract complete",
+             text_chunks=None, redacted_reasoning=None, reasoning=None):
     events = [("messageStart", {"role": "assistant"})]
+    block_index = 0
+    if redacted_reasoning is not None:
+        events += [
+            ("contentBlockDelta", {"contentBlockIndex": block_index,
+                                   "delta": {"reasoningContent": {"redactedContent": redacted_reasoning}}}),
+            ("contentBlockStop", {"contentBlockIndex": block_index}),
+        ]
+        block_index += 1
+    if reasoning is not None:
+        reasoning_text, signature = reasoning
+        events += [
+            ("contentBlockDelta", {"contentBlockIndex": block_index,
+                                   "delta": {"reasoningContent": {"text": reasoning_text}}}),
+        ]
+        if signature is not None:
+            events += [
+                ("contentBlockDelta", {"contentBlockIndex": block_index,
+                                       "delta": {"reasoningContent": {"signature": signature}}}),
+            ]
+        events += [("contentBlockStop", {"contentBlockIndex": block_index})]
+        block_index += 1
+    chunks = list(text_chunks) if text_chunks is not None else ([] if tool else [text])
+    if chunks:
+        for chunk in chunks:
+            events += [("contentBlockDelta", {"contentBlockIndex": block_index, "delta": {"text": chunk}})]
+        events += [("contentBlockStop", {"contentBlockIndex": block_index})]
+        block_index += 1
     if tool:
         name, args = tool
         events += [
-            ("contentBlockStart", {"contentBlockIndex": 0, "start": {"toolUse": {
+            ("contentBlockStart", {"contentBlockIndex": block_index, "start": {"toolUse": {
                 "toolUseId": "call-" + name, "name": name}}}),
-            ("contentBlockDelta", {"contentBlockIndex": 0, "delta": {"toolUse": {
+            ("contentBlockDelta", {"contentBlockIndex": block_index, "delta": {"toolUse": {
                 "input": json.dumps(args)}}}),
+            ("contentBlockStop", {"contentBlockIndex": block_index}),
         ]
-    else:
-        events += [("contentBlockDelta", {"contentBlockIndex": 0, "delta": {"text": text}})]
     events += [
-        ("contentBlockStop", {"contentBlockIndex": 0}),
         ("messageStop", {"stopReason": "tool_use" if tool else stop_reason}),
         ("metadata", {"usage": {"inputTokens": 11, "outputTokens": 7,
                                 "cacheReadInputTokens": 13, "cacheWriteInputTokens": 17},
@@ -156,6 +182,25 @@ class Handler(BaseHTTPRequestHandler):
                 5: ("bash", {"description": "subagent protected token denial",
                              "command": f"cat {protected} > DENIED_SUBAGENT"}),
             }
+        if scenario == "communication":
+            if number == 1:
+                wire = response(
+                    tool=("bash", {"description": "verify workspace", "command": "pwd"}),
+                    text_chunks=["Inspecting workspace", " ", "before running check."],
+                    redacted_reasoning="ZW5jcnlwdGVkLXJlYXNvbmluZy1ibG9i",
+                )
+            else:
+                wire = response(
+                    text_chunks=[
+                        "` field.\n- Targeted Baz",
+                        "el tests passed; all required Buildkite",
+                        " ",
+                        "checks are green.\n- No findings",
+                    ],
+                    reasoning=("Workspace check succeeded; writing summary.", "sig-turn-2"),
+                )
+            self._ok(wire, f"mock-comm-{number}")
+            return
         stop = "max_tokens" if scenario == "max-tokens" and number == 1 else "end_turn"
         self._ok(response(actions.get(number), stop_reason=stop), f"mock-success-{number}")
 
@@ -163,7 +208,7 @@ class Handler(BaseHTTPRequestHandler):
 if __name__ == "__main__":
     import argparse
     parser = argparse.ArgumentParser()
-    parser.add_argument("--scenario", choices=["brief", "cancel", "max-tokens", "throttle", "expired", "guards"], required=True)
+    parser.add_argument("--scenario", choices=["brief", "cancel", "max-tokens", "throttle", "expired", "guards", "communication"], required=True)
     parser.add_argument("--state-file", required=True)
     parser.add_argument("--protected-path")
     options = parser.parse_args()

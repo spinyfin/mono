@@ -68,7 +68,9 @@ pub fn render_with_endpoint_for(
             profile.model.id: {
                 "name": profile.model.display_name,
                 "tool_call": true,
-                "reasoning": true,
+                "reasoning": profile.model.reasoning
+                    && !(profile.slug == boss_protocol::DRIVER_SLUG_BEDROCK
+                        && super::bedrock_opencode_skip_low_reasoning_effort_enabled()),
                 "limit": {
                     "context": profile.model.context_limit,
                     "output": profile.model.output_limit,

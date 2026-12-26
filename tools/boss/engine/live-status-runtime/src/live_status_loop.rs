@@ -897,6 +897,25 @@ pub fn normalize_lines(
         .collect()
 }
 
+fn progressive_assistant_block_id(entry: &Value) -> Option<&str> {
+    if entry.get("type").and_then(Value::as_str) != Some("assistant") {
+        return None;
+    }
+    entry
+        .get("content")
+        .and_then(Value::as_array)
+        .filter(|blocks| blocks.len() == 1)
+        .and_then(|blocks| blocks.first())
+        .filter(|block| {
+            matches!(
+                block.get("type").and_then(Value::as_str),
+                Some("tool_use" | "text" | "thinking")
+            )
+        })
+        .and_then(|block| block.get("id"))
+        .and_then(Value::as_str)
+}
+
 fn ingest_transcript_generation(
     driver: &dyn AgentDriver,
     session: &mut Option<Box<dyn TranscriptSessionNormalizer>>,
@@ -910,7 +929,18 @@ fn ingest_transcript_generation(
         buffer.clear();
         *generation = next_generation;
     }
-    buffer.extend(normalize_lines(driver, session, lines));
+    for entry in normalize_lines(driver, session, lines) {
+        if let Some(id) = progressive_assistant_block_id(&entry)
+            && let Some(existing) = buffer
+                .iter_mut()
+                .rev()
+                .find(|prev| progressive_assistant_block_id(prev) == Some(id))
+        {
+            *existing = entry;
+            continue;
+        }
+        buffer.push(entry);
+    }
 }
 
 fn start_transcript_tail(
@@ -1627,6 +1657,70 @@ mod tests {
         assert_eq!(
             normalized[1]["tool_input"]["command"],
             "cat /Users/operator/.ssh/id_rsa"
+        );
+    }
+
+    #[test]
+    fn bedrock_streamed_chunks_replace_in_place_per_segment_in_live_status_buffer() {
+        let driver = boss_engine_driver::OpencodeBedrockDriver::default();
+        let mut session = driver.transcript_session();
+        let mut buffer = Vec::new();
+        let mut generation = 0;
+        let update = |seq, update: Value| {
+            serde_json::json!({
+                "seq": seq,
+                "ts_ms": 1000 + seq,
+                "dir": "from_agent",
+                "line": serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "method": "session/update",
+                    "params": {"sessionId": "root", "update": update}
+                })
+                .to_string(),
+            })
+        };
+        let chunk = |seq, kind: &str, text: &str| {
+            update(
+                seq,
+                serde_json::json!({
+                    "sessionUpdate": kind,
+                    "messageId": "msg-1",
+                    "content": {"type": "text", "text": text},
+                }),
+            )
+        };
+        let lines = vec![
+            chunk(1, "agent_thought_chunk", "I should "),
+            chunk(2, "agent_thought_chunk", "check the tests."),
+            chunk(3, "agent_message_chunk", "Running "),
+            chunk(4, "agent_message_chunk", "the focused test."),
+            update(
+                5,
+                serde_json::json!({
+                    "sessionUpdate": "tool_call",
+                    "toolCallId": "call-1",
+                    "title": "bash",
+                    "status": "in_progress",
+                    "rawInput": {"command": "bazel test //tools/boss/engine/live-status-runtime:live_status_runtime_test"},
+                }),
+            ),
+            chunk(6, "agent_message_chunk", "All green."),
+        ];
+
+        ingest_transcript_generation(&driver, &mut session, &mut buffer, &mut generation, 1, lines);
+
+        assert_eq!(buffer.len(), 4, "one entry per streamed segment: {buffer:#?}");
+        assert_eq!(buffer[0]["content"][0]["type"], "thinking");
+        assert_eq!(buffer[0]["content"][0]["thinking"], "I should check the tests.");
+        assert_eq!(buffer[1]["content"][0]["type"], "text");
+        assert_eq!(buffer[1]["content"][0]["text"], "Running the focused test.");
+        assert_eq!(buffer[2]["content"][0]["type"], "tool_use");
+        assert_eq!(buffer[2]["content"][0]["name"], "Bash");
+        assert_eq!(buffer[3]["content"][0]["type"], "text");
+        assert_eq!(buffer[3]["content"][0]["text"], "All green.");
+        assert_ne!(
+            buffer[1]["content"][0]["id"], buffer[3]["content"][0]["id"],
+            "a tool call must start a new message segment"
         );
     }
 

@@ -6,6 +6,9 @@ pub(super) const RUN_CONTEXT_SHAPE_MIGRATION_ID: &str = "20261127_2052_run_conte
 /// Migration id for [`migrate_run_tool_classes`].
 pub(super) const RUN_TOOL_CLASSES_MIGRATION_ID: &str = "20261128_2019_run_tool_classes";
 
+/// Migration id for [`migrate_run_readable_text_arrived`].
+pub(super) const RUN_READABLE_TEXT_ARRIVED_MIGRATION_ID: &str = "20261226_1232_run_readable_text_arrived";
+
 /// Adds the nullable per-run context-shape columns. NULL means the driver's
 /// transcript did not expose the figure, so existing rows stay NULL: nothing
 /// is backfilled, and an old run is never presented as having zero compactions.
@@ -29,6 +32,17 @@ pub(super) fn migrate_run_context_shape(conn: &Connection) -> Result<()> {
 pub(super) fn migrate_run_tool_classes(conn: &Connection) -> Result<()> {
     if !crate::schema_init::table_has_column(conn, "work_runs", "tool_calls_json")? {
         conn.execute_batch("ALTER TABLE work_runs ADD COLUMN tool_calls_json TEXT")?;
+    }
+    Ok(())
+}
+
+/// Adds the nullable `work_runs.readable_text_arrived` column (`0` when a run's
+/// primary transcript or ACP journal contained assistant activity with only
+/// blank messages and tool calls, `1` when non-whitespace assistant message
+/// text arrived, `NULL` when unmeasured or pre-migration).
+pub(super) fn migrate_run_readable_text_arrived(conn: &Connection) -> Result<()> {
+    if !crate::schema_init::table_has_column(conn, "work_runs", "readable_text_arrived")? {
+        conn.execute_batch("ALTER TABLE work_runs ADD COLUMN readable_text_arrived INTEGER")?;
     }
     Ok(())
 }
@@ -420,6 +434,8 @@ impl WorkDb {
             || snapshot.peak_context_tokens.is_some()
             || snapshot.compactions.is_some();
         let assign_tool_calls = snapshot.full_replacement || snapshot.tool_calls_json.is_some();
+        let assign_readable_text = snapshot.full_replacement || snapshot.readable_text_arrived.is_some();
+        let readable_text_arrived = snapshot.readable_text_arrived.map(i64::from);
         let mut stmt = conn.prepare_cached(
             "UPDATE work_runs
              SET usage_unavailable = CASE
@@ -465,6 +481,7 @@ impl WorkDb {
                  peak_context_tokens = CASE WHEN ?20 = 1 THEN ?18 ELSE peak_context_tokens END,
                  compactions = CASE WHEN ?20 = 1 THEN ?19 ELSE compactions END,
                  tool_calls_json = CASE WHEN ?22 = 1 THEN ?21 ELSE tool_calls_json END,
+                 readable_text_arrived = CASE WHEN ?26 = 1 THEN ?25 ELSE readable_text_arrived END,
                  usage_updated_at = ?24
              WHERE id = ?1",
         )?;
@@ -494,6 +511,8 @@ impl WorkDb {
             assign_tool_calls,
             boss_protocol::DEFAULT_NO_TOKEN_USAGE_REASON,
             usage_updated_at,
+            readable_text_arrived,
+            assign_readable_text,
         ])?;
         if is_bedrock && let Some(next_bedrock) = crate::bedrock_budget::read_run_snapshot(&conn, &run_id)? {
             crate::bedrock_budget::record_snapshot_delta(
@@ -510,6 +529,20 @@ impl WorkDb {
             self.note_usage_changed();
         }
         Ok(updated > 0 || attempt_updated > 0)
+    }
+
+    /// Whether the execution's agent-session run recorded any non-whitespace
+    /// assistant message text in its primary transcript or ACP journal.
+    /// Returns `Ok(None)` when the execution has no run row or the run has no
+    /// primary-transcript assistant observation yet.
+    pub fn run_readable_text_arrived(&self, execution_id: &str) -> Result<Option<bool>> {
+        let conn = self.connect()?;
+        let Some(run_id) = resolve_run_id_for_execution_hooks(&conn, execution_id)? else {
+            return Ok(None);
+        };
+        let mut stmt = conn.prepare_cached("SELECT readable_text_arrived FROM work_runs WHERE id = ?1")?;
+        let stored: Option<i64> = stmt.query_row(params![run_id], |row| row.get(0)).optional()?.flatten();
+        Ok(stored.map(|value| value != 0))
     }
 
     /// Read-side companion to [`set_run_transcript_path_if_unset`].

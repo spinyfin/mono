@@ -14,7 +14,9 @@ use std::sync::{Arc, Mutex as StdMutex, OnceLock};
 
 use serde_json::Value;
 
-pub use boss_run_cost_capture::{CaptureError, GROK_POST_HOOK_RECAPTURE_DELAY, SubagentSource, TurnSettlement};
+pub use boss_run_cost_capture::{
+    CaptureError, CapturePersistOutcome, GROK_POST_HOOK_RECAPTURE_DELAY, SubagentSource, TurnSettlement,
+};
 
 fn capture_error_from_custody(error: anyhow::Error) -> CaptureError {
     if error.downcast_ref::<crate::hub::projection::CustodyRefused>().is_some() {
@@ -162,6 +164,27 @@ impl RunCostCapture {
         .await
     }
 
+    /// Like [`Self::capture_and_persist`], returning whether usage itself (not
+    /// only auxiliary transcript metadata) was observed alongside whether any
+    /// row was written.
+    pub async fn capture_and_persist_outcome(
+        &self,
+        work_db: &crate::work::WorkDb,
+        execution_id: &str,
+        transcript_path: &Path,
+        containment_root: Option<&Path>,
+    ) -> Result<CapturePersistOutcome, CaptureError> {
+        self.capture_and_persist_outcome_from_inner(
+            work_db,
+            execution_id,
+            transcript_path,
+            containment_root,
+            SubagentSource::Local,
+            true,
+        )
+        .await
+    }
+
     /// Like [`Self::capture_and_persist`], but states where the parent
     /// transcript came from so a hub-custody copy is not mistaken for the
     /// advertised path with a findable subagents directory.
@@ -173,7 +196,7 @@ impl RunCostCapture {
         containment_root: Option<&Path>,
         subagent_source: SubagentSource,
     ) -> Result<bool, CaptureError> {
-        self.capture_and_persist_from_inner(
+        self.capture_and_persist_outcome_from_inner(
             work_db,
             execution_id,
             transcript_path,
@@ -182,6 +205,7 @@ impl RunCostCapture {
             true,
         )
         .await
+        .map(|outcome| outcome.persisted)
     }
 
     /// Like [`Self::capture_and_persist`], but a no-op when this execution has
@@ -194,7 +218,7 @@ impl RunCostCapture {
         transcript_path: &Path,
         containment_root: Option<&Path>,
     ) -> Result<bool, CaptureError> {
-        self.capture_and_persist_from_inner(
+        self.capture_and_persist_outcome_from_inner(
             work_db,
             execution_id,
             transcript_path,
@@ -203,9 +227,10 @@ impl RunCostCapture {
             false,
         )
         .await
+        .map(|outcome| outcome.persisted)
     }
 
-    async fn capture_and_persist_from_inner(
+    async fn capture_and_persist_outcome_from_inner(
         &self,
         work_db: &crate::work::WorkDb,
         execution_id: &str,
@@ -213,7 +238,7 @@ impl RunCostCapture {
         containment_root: Option<&Path>,
         subagent_source: SubagentSource,
         insert_missing: bool,
-    ) -> Result<bool, CaptureError> {
+    ) -> Result<CapturePersistOutcome, CaptureError> {
         #[cfg(any(test, feature = "test-support"))]
         if self.persist_blocked.load(Ordering::SeqCst) {
             return Err(CaptureError::Transient("run-cost persist blocked for test".to_owned()));
@@ -224,7 +249,7 @@ impl RunCostCapture {
             credit_sync_blocked: &self.credit_sync_blocked,
         };
         self.core
-            .capture_and_persist_with(
+            .capture_and_persist_outcome_with(
                 &persistence,
                 execution_id,
                 transcript_path,
