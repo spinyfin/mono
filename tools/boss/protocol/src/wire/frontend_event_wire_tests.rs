@@ -2564,12 +2564,7 @@ fn tag_cases_8() -> Vec<TagCase> {
 }
 
 /// Compile-time guard that every `FrontendEvent` variant is represented in
-/// [`tag_cases`]. This is a `match` with no wildcard arm: adding or renaming
-/// a variant in `events.rs` breaks compilation here until a matching arm (and
-/// a corresponding `tag_cases` row) is added. It is the compile-time signal
-/// the module doc-comment promises — the antidote to a silent wire-break.
-///
-/// The function is never called; its body exists only to be type-checked.
+/// `tag_cases`; adding a variant breaks compilation until both are added.
 #[allow(dead_code)]
 fn every_variant_is_pinned(e: &FrontendEvent) {
     match e {
