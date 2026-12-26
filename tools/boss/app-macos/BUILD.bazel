@@ -145,6 +145,7 @@ swift_library(
     deps = [
         ":mermaid_resources",
         "//lib/swift/chat-image",
+        "//lib/swift/chat-presentation",
         "//lib/swift/diff-viewer/Sources/DiffHighlighting",
         "//lib/swift/diff-viewer/Sources/DiffModel",
         "//lib/swift/diff-viewer/Sources/DiffViewer",

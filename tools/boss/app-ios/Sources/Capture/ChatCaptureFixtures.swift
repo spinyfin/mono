@@ -18,13 +18,35 @@ struct FixtureChatTransport: CoordinatorChatTransport {
 
     var phase: Boss_Client_V1_ConversationPhase = .waitingForPermission
     var stopBehavior: StopBehavior = .offline
+    var largeMessages = false
+    var longReplies = false
 
     @MainActor func conversation(instanceID: String) -> CoordinatorStreamStore {
         let phase = self.phase
+        let largeMessages = self.largeMessages
+        let longReplies = self.longReplies
         return CoordinatorStreamStore(projection: ConversationProjection()) { _, deliver in
-            for frame in Self.frames(phase: phase) {
+            for frame in Self.frames(phase: phase, largeMessages: largeMessages, longReplies: longReplies) {
                 guard await deliver(frame) else { return }
             }
+            #if targetEnvironment(simulator)
+            if longReplies {
+                await MainActor.run {
+                    ChatScrollProbe.deliver = {
+                        var frame = Boss_Client_V1_ConversationFrame()
+                        frame.cursor.epochID = "fixture-generation"
+                        frame.cursor.seq = 21
+                        var item = Boss_Client_V1_ChatItem()
+                        item.id = "arriving-brief"
+                        item.seq = 21
+                        item.updatedSeq = 21
+                        item.body = Self.message(.engine, Self.largeBrief)
+                        frame.body = .item(item)
+                        return await deliver(frame)
+                    }
+                }
+            }
+            #endif
             try await Task.sleep(for: .seconds(3600))
         }
     }
@@ -91,13 +113,13 @@ struct FixtureChatTransport: CoordinatorChatTransport {
 
     // MARK: - The conversation
 
-    private static func frames(phase: Boss_Client_V1_ConversationPhase) -> [Boss_Client_V1_ConversationFrame] {
+    private static func frames(phase: Boss_Client_V1_ConversationPhase, largeMessages: Bool, longReplies: Bool) -> [Boss_Client_V1_ConversationFrame] {
         var cursor = Boss_Client_V1_Cursor()
         cursor.epochID = "fixture-generation"
         cursor.seq = 20
 
         var snapshot = Boss_Client_V1_ConversationSnapshot()
-        snapshot.items = items(phase: phase)
+        snapshot.items = largeMessages ? largeMessageItems(longReplies: longReplies) : items(phase: phase)
         snapshot.state.phase = phase
 
         var first = Boss_Client_V1_ConversationFrame()
@@ -107,6 +129,40 @@ struct FixtureChatTransport: CoordinatorChatTransport {
         second.cursor = cursor
         second.body = .caughtUp(Boss_Client_V1_CaughtUp())
         return [first, second]
+    }
+
+    static let largeBrief = "# Coordinator session started\n\n" + (1...640).map {
+        "## Section \($0)\n\nKeep the complete session context, decisions, and verification notes available.\n\n"
+    }.joined()
+
+    private static func largeMessageItems(longReplies: Bool) -> [Boss_Client_V1_ChatItem] {
+        let ordinary = "The brief is available. What should we work on next?"
+        let reply = (1...100).map {
+            "### Progress \($0)\n\nThe coordinator keeps its full reply inline, with **details** and `commands`. "
+                + "Scroll through this reply without losing your place.\n\n"
+        }.joined()
+        var bodies: [Boss_Client_V1_ChatItem.OneOf_Body] = [
+            message(.user, "What changed since the last session?"),
+            message(.engine, largeBrief),
+            message(.coordinator, ordinary),
+        ]
+        if longReplies {
+            for index in 1...3 {
+                bodies += [
+                    message(.engine, "# Handoff \(index)\n\n" + String(repeating: "Context and decisions. ", count: 800)),
+                    message(.coordinator, reply),
+                ]
+            }
+            bodies.append(message(.user, "End of the scrolling fixture"))
+        }
+        return bodies.enumerated().map { index, body in
+            var item = Boss_Client_V1_ChatItem()
+            item.id = "large-message-\(index)"
+            item.seq = UInt64(index + 1)
+            item.updatedSeq = item.seq
+            item.body = body
+            return item
+        }
     }
 
     private static func items(phase: Boss_Client_V1_ConversationPhase) -> [Boss_Client_V1_ChatItem] {
