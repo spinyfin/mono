@@ -59,6 +59,41 @@ pub mod pr_status {
         crate::app::first_ci_watch::record_publication(&server_state.inner, execution_id, sha, pr_url)
     }
 
+    pub fn rearm_first_ci_watch(server_state: &super::super::TestServer) {
+        crate::app::first_ci_watch::rearm(&server_state.inner)
+    }
+
+    /// Run one first-CI watcher to completion with short bounds.
+    pub async fn watch_first_ci(
+        server_state: &super::super::TestServer,
+        work_item_id: &str,
+        pr_url: &str,
+        head: &str,
+        recheck: std::time::Duration,
+    ) {
+        use crate::app::first_ci_watch::{Bounds, Target, watch};
+        let state = &server_state.inner;
+        let bounds = Bounds {
+            deadline: std::time::Duration::from_secs(30),
+            recheck,
+            retry: recheck,
+        };
+        let target = Target {
+            work_item_id,
+            pr_url,
+            head,
+        };
+        watch(
+            &state.work_db,
+            &state.ci_observations,
+            state.merge_probe.as_ref(),
+            &state.feature_flags,
+            target,
+            bounds,
+        )
+        .await
+    }
+
     pub async fn handle_get_pr_status(ctx: Dispatch, req: FrontendRequest) {
         crate::app::pr_status::handle_get_pr_status(ctx, req).await
     }

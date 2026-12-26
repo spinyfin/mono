@@ -366,6 +366,21 @@ impl WorkDb {
         )?)
     }
 
+    /// Open families with a pinned first head whose first CI result is still
+    /// unrecorded, as `(work_item_id, pr_url, first_head)`. What the engine
+    /// re-arms its first-CI watch from after a restart.
+    pub fn family_first_ci_unresolved(&self) -> Result<Vec<(String, String, String)>> {
+        let conn = self.connect()?;
+        let mut stmt = conn.prepare(
+            "SELECT o.work_item_id, root.pr_url, o.first_head
+             FROM pr_family_outcomes o JOIN tasks root ON root.id = o.work_item_id
+             WHERE o.first_head IS NOT NULL AND o.first_ci IS NULL AND o.merged_at IS NULL
+               AND NULLIF(root.pr_url, '') IS NOT NULL",
+        )?;
+        let rows = stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
     /// Creation time of the first run ever launched with a treatment or control
     /// arm for `experiment`. `None` when no such launch was recorded. An arm
     /// later rewritten to `stopped` still counts: only those two become it.

@@ -114,6 +114,7 @@ mod post_merge_review;
 mod probe;
 mod probe_budget;
 mod probe_ci;
+mod probe_commit_ci;
 mod probe_tier;
 mod query_rejection;
 mod queue_capability;

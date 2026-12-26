@@ -494,6 +494,17 @@ pub trait MergeProbe: Send + Sync {
     async fn is_pr_behind_base(&self, _pr_url: &str, probe: &PrLifecycleProbe) -> Result<bool> {
         Ok(probe_reports_behind(probe))
     }
+
+    /// The CI checks GitHub recorded for the commit `sha` of the PR at `pr_url`,
+    /// whether or not `sha` is still the PR's head. `Ok(None)` when GitHub has no
+    /// check results for that commit (or this probe cannot look one up); errors
+    /// are transport or API failures worth retrying.
+    ///
+    /// The default has no commit-addressed transport and reports no result.
+    /// `CommandMergeProbe` overrides it with one GraphQL query by commit id.
+    async fn probe_commit_ci(&self, _pr_url: &str, _sha: &str) -> Result<Option<ci_observations::CiChecks>> {
+        Ok(None)
+    }
 }
 
 /// Fast-path behind check from the probe's own merge-state fields, without an

@@ -11,12 +11,34 @@
 use std::time::Duration;
 
 use super::*;
+use boss_feature_flags::FeatureFlagsStore;
 use boss_github::LeafVerdict;
-use boss_observation_contracts::OpenPrCiStatus;
 use boss_observation_contracts::ci_observations::{CheckRole, CiChecks, CiObservations, CiReading};
+use boss_observation_contracts::{MergeProbe, OpenPrCiStatus};
 
 /// How long the watcher keeps its interest in a head whose CI never settles.
 const WATCH_DEADLINE: Duration = Duration::from_secs(4 * 60 * 60);
+
+/// Timing of one watcher.
+#[derive(Clone, Copy)]
+pub(super) struct Bounds {
+    /// How long the watcher may run.
+    pub(super) deadline: Duration,
+    /// Longest it sleeps before re-reading the kill switch and the ledger,
+    /// however quiet its interest is.
+    pub(super) recheck: Duration,
+    /// Pause between commit-addressed lookups of a head the PR has moved past.
+    pub(super) retry: Duration,
+}
+
+const DEFAULT_BOUNDS: Bounds = Bounds {
+    deadline: WATCH_DEADLINE,
+    recheck: Duration::from_secs(60),
+    retry: Duration::from_secs(60),
+};
+
+/// Bound on one commit-addressed lookup.
+const LOOKUP_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// The ledger state for one observation: `fail` as soon as any required CI
 /// check has failed, `success` once every check has settled clean, and `None`
@@ -80,47 +102,121 @@ fn spawn(server_state: &Arc<ServerState>, work_item_id: String, pr_url: String, 
     }
     let work_db = server_state.work_db.clone();
     let observations = server_state.ci_observations.clone();
+    let probe = server_state.merge_probe.clone();
+    let flags = server_state.feature_flags.clone();
     tokio::spawn(async move {
-        watch(&work_db, &observations, &work_item_id, &pr_url, &head, WATCH_DEADLINE).await;
+        let target = Target {
+            work_item_id: &work_item_id,
+            pr_url: &pr_url,
+            head: &head,
+        };
+        watch(&work_db, &observations, probe.as_ref(), &flags, target, DEFAULT_BOUNDS).await;
     });
 }
 
-/// Hold a CI interest on `pr_url` until `head`'s first terminal result is
-/// recorded, the ledger no longer wants it, the PR moves past `head` before a
-/// terminal result was seen (genuinely unavailable), or `deadline` passes.
-async fn watch(
+/// Start a watcher for every open family whose first head is pinned but whose
+/// first CI result was never recorded, such as one a restart interrupted.
+/// Each gets a fresh bounded deadline.
+pub(super) fn rearm(server_state: &Arc<ServerState>) {
+    if !server_state
+        .feature_flags
+        .is_enabled(boss_feature_flags::FAMILY_FIRST_CI_WATCH_FLAG)
+    {
+        return;
+    }
+    match server_state.work_db.family_first_ci_unresolved() {
+        Ok(rows) => {
+            for (work_item_id, pr_url, head) in rows {
+                spawn(server_state, work_item_id, pr_url, head);
+            }
+        }
+        Err(err) => tracing::warn!(?err, "first-CI watch: could not list unresolved families"),
+    }
+}
+
+/// The ledger row and PR head one watcher resolves.
+#[derive(Clone, Copy)]
+pub(super) struct Target<'a> {
+    pub(super) work_item_id: &'a str,
+    pub(super) pr_url: &'a str,
+    pub(super) head: &'a str,
+}
+
+/// Resolve `target.head`'s first terminal required-CI result into the ledger:
+/// from the shared PR observation while the PR is still on that head, and by
+/// commit id once the PR has moved past it, since GitHub keeps each commit's
+/// results. Gives up when the ledger no longer wants the result, the
+/// `family_first_ci_watch` switch is turned off, GitHub has no result for the
+/// commit, or the deadline in `bounds` passes. The shared interest is held only while the PR
+/// is on `head`.
+pub(super) async fn watch(
     work_db: &WorkDb,
     observations: &CiObservations,
-    work_item_id: &str,
-    pr_url: &str,
-    head: &str,
-    deadline: Duration,
+    probe: &dyn MergeProbe,
+    flags: &FeatureFlagsStore,
+    target: Target<'_>,
+    bounds: Bounds,
 ) {
-    let mut interest = observations.subscribe(pr_url);
-    let deadline = tokio::time::Instant::now() + deadline;
+    let Target {
+        work_item_id,
+        pr_url,
+        head,
+    } = target;
+    let record = |state: &str| {
+        if let Err(err) = work_db.record_family_ci_observation(work_item_id, head, state) {
+            tracing::warn!(work_item_id, ?err, "first-CI watch: could not record the result");
+        }
+    };
+    let mut interest = Some(observations.subscribe(pr_url));
+    let deadline = tokio::time::Instant::now() + bounds.deadline;
     loop {
-        if let CiReading::Observed(observation) = interest.current(head)
-            && let Ok(checks) = &observation.result
-            && let Some(state) = first_ci_state(checks)
-        {
-            if let Err(err) = work_db.record_family_ci_observation(work_item_id, head, state) {
-                tracing::warn!(work_item_id, ?err, "first-CI watch: could not record the result");
+        if !flags.is_enabled(boss_feature_flags::FAMILY_FIRST_CI_WATCH_FLAG) {
+            return;
+        }
+        if !matches!(work_db.family_first_ci_pending(work_item_id, head), Ok(true)) {
+            return;
+        }
+        if let Some(current) = &interest {
+            if let CiReading::Observed(observation) = current.current(head)
+                && let Ok(checks) = &observation.result
+                && let Some(state) = first_ci_state(checks)
+            {
+                record(state);
+                return;
             }
+            let moved_on = observations
+                .announced_head(pr_url)
+                .or_else(|| current.observed_head().map(|(observed, _)| observed))
+                .is_some_and(|latest| latest != head);
+            if moved_on {
+                interest = None;
+            }
+        }
+        let wake = (tokio::time::Instant::now() + bounds.recheck).min(deadline);
+        if interest.is_none() {
+            match tokio::time::timeout(LOOKUP_TIMEOUT, probe.probe_commit_ci(pr_url, head)).await {
+                Ok(Ok(Some(checks))) => {
+                    if let Some(state) = first_ci_state(&checks) {
+                        record(state);
+                        return;
+                    }
+                }
+                Ok(Ok(None)) => return,
+                Ok(Err(err)) => {
+                    tracing::debug!(work_item_id, %err, "first-CI watch: commit CI lookup failed; will retry")
+                }
+                Err(_) => tracing::debug!(work_item_id, "first-CI watch: commit CI lookup timed out; will retry"),
+            }
+        }
+        if tokio::time::Instant::now() >= deadline {
             return;
         }
-        if observations
-            .announced_head(pr_url)
-            .is_some_and(|announced| announced != head)
-        {
-            return;
-        }
-        match work_db.family_first_ci_pending(work_item_id, head) {
-            Ok(true) => {}
-            _ => return,
-        }
-        match tokio::time::timeout_at(deadline, interest.changed()).await {
-            Ok(Ok(())) => {}
-            _ => return,
+        match &mut interest {
+            Some(current) => match tokio::time::timeout_at(wake, current.changed()).await {
+                Ok(Err(_)) => return,
+                Ok(Ok(())) | Err(_) => {}
+            },
+            None => tokio::time::sleep_until((tokio::time::Instant::now() + bounds.retry).min(deadline)).await,
         }
     }
 }
