@@ -283,8 +283,8 @@ pub(crate) struct ResolveArgs {
     outcome: Outcome,
     /// Verdict for deferred-scope (`start`, `keep`, `reject`, `raise`),
     /// candidate-review (`keep`, `reject`, `raise`), or project-plan-review
-    /// (`approve`, `request-changes`, `escalate`), or fleet-episode (`acted`, `waited`).
-    #[arg(long, value_parser = ["start", "keep", "reject", "raise", "approve", "request-changes", "escalate", "acted", "waited"])]
+    /// (`approve`, `merge-signoff`, `request-changes`, `escalate`), or fleet-episode (`acted`, `waited`).
+    #[arg(long, value_parser = ["start", "keep", "reject", "raise", "approve", "merge-signoff", "request-changes", "escalate", "acted", "waited"])]
     verdict: Option<String>,
     /// Repeatable editorial finding for `--outcome project-plan-review`.
     #[arg(long = "finding")]
@@ -1834,6 +1834,89 @@ mod tests {
                 .to_string()
                 .contains("must not include --finding")
         );
+    }
+
+    /// Plan-review guidance names these four `--verdict` values. Parse each
+    /// full command line through clap so a missing `value_parser` entry cannot
+    /// silently diverge from the guidance again.
+    #[test]
+    fn project_plan_review_guidance_verdicts_parse_through_clap() {
+        for verdict in ["approve", "merge-signoff", "request-changes", "escalate"] {
+            let parsed = crate::commands::Cli::try_parse_from([
+                "boss",
+                "gatekeeper",
+                "resolve",
+                "gk_plan_guidance",
+                "--outcome",
+                "project-plan-review",
+                "--verdict",
+                verdict,
+                "--summary",
+                OUTCOME_JSON,
+            ]);
+            assert!(
+                parsed.is_ok(),
+                "clap must accept --verdict {verdict} for --outcome project-plan-review: {parsed:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn project_plan_review_merge_signoff_parses_size_and_scope_flags() {
+        let dir = tempfile::tempdir().unwrap();
+        let decisions = dir.path().join("scope-decisions.txt");
+        std::fs::write(
+            &decisions,
+            "Decision S1: keep the existing API.\nDecision S2: drop the extra crate.\n",
+        )
+        .unwrap();
+        let summary = dir.path().join("outcome.json");
+        std::fs::write(&summary, OUTCOME_JSON).unwrap();
+
+        let GatekeeperCommand::Resolve(args) = parse(&[
+            "boss",
+            "gatekeeper",
+            "resolve",
+            "gk_plan_signoff",
+            "--outcome",
+            "project-plan-review",
+            "--verdict",
+            "merge-signoff",
+            "--size-signoff",
+            "--size-reason",
+            "Plan spans two capabilities.",
+            "--scope-decision",
+            "Decision S3: ship the CLI first.",
+            "--scope-decisions-file",
+            decisions.to_str().unwrap(),
+            "--summary-file",
+            summary.to_str().unwrap(),
+        ]) else {
+            panic!("expected merge-signoff resolve")
+        };
+        match args.request().unwrap() {
+            FrontendRequest::ResolveGatekeeperEvent {
+                resolution:
+                    GatekeeperResolution::ProjectPlanMergeSignoff {
+                        size_signoff,
+                        size_note,
+                        scope_decisions,
+                    },
+                ..
+            } => {
+                assert!(size_signoff);
+                assert_eq!(size_note.as_deref(), Some("Plan spans two capabilities."));
+                assert_eq!(
+                    scope_decisions,
+                    [
+                        "Decision S3: ship the CLI first.",
+                        "Decision S1: keep the existing API.",
+                        "Decision S2: drop the extra crate.",
+                    ]
+                );
+            }
+            other => panic!("expected ProjectPlanMergeSignoff, got {other:?}"),
+        }
     }
     #[test]
     fn resolve_retry_workspace_parses_exclusion_and_reason() {
