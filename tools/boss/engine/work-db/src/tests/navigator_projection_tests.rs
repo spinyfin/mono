@@ -488,7 +488,8 @@ fn a_family_moves_through_review_revision_question_and_merge_without_changing_ro
     assert_eq!(ready.reason_label, "Review");
     assert_eq!(ready.default_detail, boss_protocol::NavigatorDetail::Review);
     assert_eq!(actions(&model, &root), [(NavigatorHumanAction::Review, root.clone())]);
-    assert!(ready.sort_key.starts_with("0|002|"), "{}", ready.sort_key);
+    assert!(ready.sort_key.starts_with("0|"), "{}", ready.sort_key);
+    let review_sort_key = ready.sort_key.clone();
     assert!(
         ready
             .commands
@@ -496,7 +497,8 @@ fn a_family_moves_through_review_revision_question_and_merge_without_changing_ro
             .any(|command| command.kind == NavigatorCommandKind::OpenPr)
     );
 
-    // Approval turns the same decision into a merge, which sorts after review.
+    // Approval turns the same decision into a merge; Ready sorts by root
+    // creation time then id, so the sort key stays unchanged.
     update(
         &db,
         "UPDATE tasks SET review_required_state = 'approved' WHERE id = ?1",
@@ -505,7 +507,7 @@ fn a_family_moves_through_review_revision_question_and_merge_without_changing_ro
     step(&db, &product, &mut model);
     assert_eq!(actions(&model, &root), [(NavigatorHumanAction::Merge, root.clone())]);
     assert_eq!(row(&model, &root).section, NavigatorSection::Ready);
-    assert!(row(&model, &root).sort_key.starts_with("0|003|"));
+    assert_eq!(row(&model, &root).sort_key, review_sort_key);
 
     // A queued revision withdraws the decision; the family keeps one row.
     let revision = insert_revision_row(&db, &product, &root);
@@ -1913,4 +1915,56 @@ fn plain_required_review_and_cycle_cap_keep_the_ready_review_action() {
                 .any(|(kind, _)| *kind == NavigatorHumanAction::Intervention)
         );
     }
+}
+
+#[test]
+fn ready_cards_sort_newest_created_first_then_by_id() {
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("navigator-ready-order")).unwrap();
+    let product = make_revision_product(&db, "navigator-ready-order");
+    let setup = |id_num: u32, created_at: &str, priority: &str, approved: bool| {
+        let pr = format!("https://github.com/spinyfin/mono/pull/{id_num}");
+        let root = make_in_review_chore(&db, &product, &pr);
+        reviewed_clean_pr(&db, &root);
+        let review_state = if approved { "approved" } else { "required" };
+        db.connect()
+            .unwrap()
+            .execute(
+                "UPDATE tasks SET created_at = ?1, priority = ?2, review_required_state = ?3 WHERE id = ?4",
+                rusqlite::params![created_at, priority, review_state, &root],
+            )
+            .unwrap();
+        root
+    };
+
+    let oldest_high_review = setup(101, "2026-12-20T10:00:00Z", "high", false);
+    let tied_a = setup(102, "2026-12-22T10:00:00Z", "low", true);
+    let tied_b = setup(103, "2026-12-22T10:00:00Z", "high", false);
+    let newest_low_merge = setup(104, "2026-12-25T10:00:00Z", "low", true);
+
+    let mut model = None;
+    step(&db, &product, &mut model);
+
+    let mut expected_tied = [tied_a.clone(), tied_b.clone()];
+    expected_tied.sort();
+
+    let mut ready_rows: Vec<_> = [&oldest_high_review, &tied_a, &tied_b, &newest_low_merge]
+        .into_iter()
+        .map(|id| {
+            let r = row(&model, id);
+            assert_eq!(r.section, NavigatorSection::Ready, "{id}");
+            (r.sort_key.clone(), id.clone())
+        })
+        .collect();
+    ready_rows.sort_by(|a, b| a.0.cmp(&b.0));
+
+    let ordered_ids: Vec<String> = ready_rows.into_iter().map(|(_, id)| id).collect();
+    assert_eq!(
+        ordered_ids,
+        vec![
+            newest_low_merge,
+            expected_tied[0].clone(),
+            expected_tied[1].clone(),
+            oldest_high_review,
+        ]
+    );
 }

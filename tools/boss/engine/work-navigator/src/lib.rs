@@ -347,7 +347,7 @@ pub enum Action {
 /// final tie-breaker. Variants also establish the fixed section order.
 #[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd)]
 pub enum SortKey {
-    Ready(u8, Reverse<i32>, Timestamp, String),
+    Ready(Reverse<Timestamp>, String),
     Working(Reverse<i32>, Timestamp, String),
     NeedsAttention(u8, Reverse<i32>, Timestamp, String),
     Backlog(u8, Reverse<i32>, Option<i64>, Timestamp, String),
@@ -482,15 +482,12 @@ pub fn classify_with_owner_question(family: &Family, owner_question_id: Option<&
             ),
         }
     } else if ready_for_owner(family, &human) {
-        let (kind, since) = human
-            .first()
-            .map(|(kind, since, _)| (*kind, *since))
-            .unwrap_or((HumanAction::Review, family.ordering.created_at));
+        let kind = human.first().map(|(kind, _, _)| *kind).unwrap_or(HumanAction::Review);
         Placement {
             section: Section::Ready,
             reason: Reason::Human(kind),
             detail: Detail::Review,
-            sort_key: SortKey::Ready(human_rank(kind), priority, since, id),
+            sort_key: SortKey::Ready(Reverse(family.ordering.created_at), id),
         }
     } else if let Some((kind, since, _)) = human.first() {
         Placement {

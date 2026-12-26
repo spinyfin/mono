@@ -616,6 +616,62 @@ fn review_ready_without_an_attention_is_still_ready() {
 }
 
 #[test]
+fn ready_sorts_newest_created_first_ignoring_action_kind_and_priority() {
+    let make = |id: &str, created_at: Timestamp, priority: i32, kind: HumanAction| {
+        let mut f = family();
+        f.root.id = id.into();
+        f.ordering.created_at = created_at;
+        f.ordering.priority = priority;
+        f.pr = Some(ready_pr());
+        let mut a = attention(kind);
+        // Make actionable_since opposite to created_at to ensure created_at drives order.
+        a.actionable_since = 10_000 - created_at;
+        f.root.attentions = vec![a];
+        f
+    };
+
+    let mut cards = [
+        make("oldest-high-review", 100, 10, HumanAction::Review),
+        make("middle-low-merge", 200, 0, HumanAction::Merge),
+        make("newest-low-merge", 300, 0, HumanAction::Merge),
+        make("middle-high-review", 200, 10, HumanAction::Review),
+    ];
+    cards.sort_by_key(|f| projection(f).placement.sort_key);
+    let ordered_ids: Vec<&str> = cards.iter().map(|f| f.root.id.as_str()).collect();
+    assert_eq!(
+        ordered_ids,
+        [
+            "newest-low-merge",
+            "middle-high-review",
+            "middle-low-merge",
+            "oldest-high-review",
+        ]
+    );
+}
+
+#[test]
+fn ready_equal_created_at_sorts_deterministically_by_root_id() {
+    let make = |id: &str, priority: i32, kind: HumanAction| {
+        let mut f = family();
+        f.root.id = id.into();
+        f.ordering.created_at = 250;
+        f.ordering.priority = priority;
+        f.pr = Some(ready_pr());
+        f.root.attentions = vec![attention(kind)];
+        f
+    };
+
+    let mut cards = [
+        make("task-c", 10, HumanAction::Review),
+        make("task-a", 0, HumanAction::Merge),
+        make("task-b", 5, HumanAction::Review),
+    ];
+    cards.sort_by_key(|f| projection(f).placement.sort_key);
+    let ordered_ids: Vec<&str> = cards.iter().map(|f| f.root.id.as_str()).collect();
+    assert_eq!(ordered_ids, ["task-a", "task-b", "task-c"]);
+}
+
+#[test]
 fn review_ready_does_not_override_input_or_intervention() {
     for kind in [HumanAction::Input, HumanAction::Intervention] {
         let mut f = family();
