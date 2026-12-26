@@ -142,6 +142,17 @@ final class BoardResponsivenessTests: XCTestCase {
         let baselineUptime = ProcessInfo.processInfo.systemUptime
         let before = UIUpdateCounters.shared.currentCounts()
         let baselineSequence = model.boardDiagnostics.entries.last?.sequence ?? 0
+        // Retain the whole measured stream in the existing recorder, including
+        // early rebuilds followed by hundreds of row updates. Production stays bounded at 256.
+        model.boardDiagnostics.retainEvents(upTo: 4096)
+        defer {
+            let counts = UIUpdateCounters.shared.currentCounts()
+            print(boardRebuildDiagnostic(model.boardDiagnostics, since: baselineSequence, at: baselineUptime,
+                sections: counts.workSectionBuilds - before.workSectionBuilds,
+                layouts: counts.boardLayoutBuilds - before.boardLayoutBuilds))
+        }
+        // Deliver a delayed toolbar binding write after the measurement baseline.
+        model.workSearchText = ""
         let cpuStart = try mainCPUSeconds()
         let wallStart = DispatchTime.now().uptimeNanoseconds
 
@@ -192,9 +203,8 @@ final class BoardResponsivenessTests: XCTestCase {
         let windowBodies = after.windowBodyEvaluations - before.windowBodyEvaluations
         let sorted = latencies.sorted()
         let errorsAfterBaseline = errorObservations.filter { $0.uptime >= baselineUptime }.map(\.message)
-        let rebuildCauses = model.boardDiagnostics.entries
-            .filter { $0.sequence > baselineSequence && $0.event != "item-apply" }
-            .map { "\($0.event)\($0.fields)" }
+        let rebuildCauses = boardRebuildDiagnostic(model.boardDiagnostics, since: baselineSequence, at: baselineUptime,
+            sections: sectionBuilds, layouts: layoutBuilds)
         print("BOARD_LOAD done_earlier=\(Self.doneEarlierCardCount) mutations=\(tick) engine_events=\(after.engineEventsMainActor - before.engineEventsMainActor) inputs=\(sorted.count) publications=\(publications) window_publishes=\(windowPublishes) window_triggers=\(windowUpdates.recentTriggers) window_bodies=\(windowBodies) sections=\(sectionBuilds) layouts=\(layoutBuilds) card_snapshots=\(cardSnapshots) main_cpu_pct=\(100 * cpuSeconds / wallSeconds) p50_ms=\(sorted[sorted.count / 2]) p95_ms=\(sorted[sorted.count * 95 / 100]) max_ms=\(sorted.last!)")
         print("BOARD_LOAD_ERRORS all=\(errorObservations.map(\.message)) during_stream=\(errorsAfterBaseline)")
         XCTAssertEqual(
@@ -299,10 +309,91 @@ final class BoardResponsivenessTests: XCTestCase {
     }
 }
 
+/// One line even when the stream throws before reaching its rebuild assertions.
+@MainActor
+private func boardRebuildDiagnostic(
+    _ trace: BoardDiagnostics, since sequence: Int, at baseline: TimeInterval,
+    sections: UInt64, layouts: UInt64
+) -> String {
+    let events = trace.entries.filter {
+        $0.sequence > sequence && ["invalidate", "section-build", "layout-build"].contains($0.event)
+    }.map { entry -> [String: String] in
+        var fields = entry.fields
+        fields["event"] = entry.event
+        fields["sequence"] = String(entry.sequence)
+        fields["ms"] = String(format: "%.3f", (entry.uptime - baseline) * 1000)
+        if let uptime = fields.removeValue(forKey: "trigger_uptime").flatMap(Double.init) {
+            fields["trigger_ms"] = String(format: "%.3f", (uptime - baseline) * 1000)
+        }
+        return fields
+    }
+    let report: [String: Any] = [
+        "sections": sections, "layouts": layouts, "events": events,
+        "history_truncated": (trace.entries.first?.sequence ?? 0) > sequence + 1,
+    ]
+    let json = (try? JSONSerialization.data(withJSONObject: report, options: [.sortedKeys]))
+        .map { String(decoding: $0, as: UTF8.self) } ?? "{}"
+    return "BOARD_REBUILD_DIAG \(json)"
+}
+
 /// Work budgets complement elapsed time: they fail deterministically even on
 /// a fast CI host, and distinguish a cheap unchanged value from rebuilding it.
 @MainActor
 final class BoardEventBudgetTests: XCTestCase {
+    func testRepeatedSearchWritesDoNotRebuildAndChangedSearchStillFilters() {
+        let (model, product, tasks) = fixture()
+        model.applyEventForTest(tree(product, tasks))
+        let layout = WorkPresentationValue(updates: model.presentationUpdates) { WorkBoardLayout(model: model) }
+        model.presentationUpdates.flush()
+        let initial = UIUpdateCounters.shared.currentCounts()
+        for query in ["", "Card 499"] {
+            if model.workSearchText != query {
+                model.workSearchText = query
+                model.presentationUpdates.flush()
+            }
+            let before = UIUpdateCounters.shared.currentCounts()
+            // SwiftUI can deliver the same toolbar binding value after setup.
+            model.workSearchText = query
+            model.presentationUpdates.flush()
+            let after = UIUpdateCounters.shared.currentCounts()
+            XCTAssertEqual(after.workSectionBuilds, before.workSectionBuilds)
+            XCTAssertEqual(after.boardLayoutBuilds, before.boardLayoutBuilds)
+        }
+        XCTAssertEqual(model.visibleWorkItems.map(\.id), [tasks.last!.id])
+        XCTAssertGreaterThan(UIUpdateCounters.shared.currentCounts().boardLayoutBuilds, initial.boardLayoutBuilds)
+        model.workSearchText = ""
+        model.presentationUpdates.flush()
+        XCTAssertEqual(Set(model.visibleWorkItems.map(\.id)), Set(tasks.map(\.id)))
+        withExtendedLifetime(layout) {}
+    }
+
+    func testRebuildDiagnosticRetainsTriggerAfterRowTraffic() throws {
+        let trace = BoardDiagnostics(capacity: 3)
+        trace.recordInvalidation(keys: "1", source: "delayed-search-write", affectsLayout: true)
+        let cause = try XCTUnwrap(trace.entries.last)
+        let baseline = cause.uptime + 1
+        for _ in 0..<4 { trace.record("item-apply") }
+        trace.recordRebuild("layout-build")
+        trace.recordRebuild("section-build", ["column": "doing"])
+        let line = boardRebuildDiagnostic(trace, since: cause.sequence, at: baseline, sections: 1, layouts: 1)
+        XCTAssertTrue(line.hasPrefix("BOARD_REBUILD_DIAG "))
+        XCTAssertFalse(line.contains("\n"))
+        let data = Data(line.dropFirst("BOARD_REBUILD_DIAG ".count).utf8)
+        let report = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
+        XCTAssertEqual(report["sections"] as? Int, 1)
+        XCTAssertEqual(report["layouts"] as? Int, 1)
+        XCTAssertEqual(report["history_truncated"] as? Bool, true)
+        let events = try XCTUnwrap(report["events"] as? [[String: String]])
+        XCTAssertEqual(events.map { $0["event"] }, ["layout-build", "section-build"])
+        for event in events {
+            XCTAssertEqual(event["trigger"], "delayed-search-write")
+            XCTAssertEqual(event["trigger_sequence"], String(cause.sequence))
+            XCTAssertEqual(event["trigger_ms"], "-1000.000")
+            XCTAssertNotNil(event["ms"].flatMap(Double.init))
+            XCTAssertNil(event["trigger_uptime"])
+        }
+    }
+
     func testFiftyWorkerRuntimeStreamDoesNotRebuildBoard() {
         let (model, product, tasks) = fixture()
         model.applyEventForTest(tree(product, tasks))

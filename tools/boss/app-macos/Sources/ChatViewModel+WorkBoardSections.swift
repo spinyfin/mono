@@ -232,6 +232,7 @@ extension ChatViewModel {
             return cached
         }
         UIUpdateCounters.shared.recordWorkSectionBuild()
+        boardDiagnostics.recordRebuild("section-build", ["column": column.rawValue])
         let sections = computeWorkSections(in: column)
         cachedSectionsByColumn[column] = sections
         return sections

@@ -608,12 +608,16 @@ extension ChatViewModel {
             liveWorkerStates.update(states: states)
             liveWorkerStates.finishCheck(requestID: requestID)
             if doingSectionsByID != doingSections {
+                boardDiagnostics.recordInvalidation(keys: "doing", source: "workerLiveStatesList.doingSections",
+                    affectsLayout: true, columns: [.doing])
                 cachedBoardLayout = nil
                 cachedSectionsByColumn[.doing] = nil
                 cachedNavigatorSnapshot = nil
                 doingSectionsByID = doingSections
             }
             if queuedDispatchByID != queuedDispatch {
+                boardDiagnostics.recordInvalidation(keys: "doing", source: "workerLiveStatesList.queuedDispatch",
+                    affectsLayout: true, columns: [.doing])
                 cachedBoardLayout = nil
                 cachedSectionsByColumn[.doing] = nil
                 cachedNavigatorSnapshot = nil
