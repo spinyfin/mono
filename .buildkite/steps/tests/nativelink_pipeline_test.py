@@ -103,6 +103,7 @@ class PipelineTest(unittest.TestCase):
     def test_unreadable_diff_selects_verification_and_required_reporter(self):
         workspace = Mock()
         for error in (CannotDecide('fetch failed'), OSError('git unavailable')):
+            workspace.fetch.side_effect = error
             workspace.git.side_effect = error
             self.path.write_bytes(self.original)
             pipeline.prepare(self.root, self.env, workspace)
@@ -111,17 +112,17 @@ class PipelineTest(unittest.TestCase):
 
     def test_trunk_fetches_base_and_handles_renames_as_addition_and_deletion(self):
         workspace = Mock()
-        workspace.git.side_effect = [b'', b'base\n',
+        workspace.git.side_effect = [b'base\n',
                                     b'D\0tools/remote-execution/nativelink/hub.json5\0A\0elsewhere\0']
         changes = pipeline.changes_for_build(workspace, {
             **self.env, 'BUILDKITE_BRANCH': 'trunk-merge/pr-1/group'})
         self.assertTrue(any(pipeline.touches_nativelink(change.path) for change in changes))
-        self.assertEqual(workspace.git.call_args_list[0].args,
-                         ('fetch', '--no-tags', '--quiet', 'origin', 'main'))
+        workspace.fetch.assert_called_once_with('main')
 
     def test_main_is_unmodified_and_does_not_fetch(self):
         workspace = Mock()
         pipeline.prepare(self.root, {**self.env, 'BUILDKITE_BRANCH': 'main'}, workspace)
+        workspace.fetch.assert_not_called()
         workspace.git.assert_not_called()
         self.assertEqual(self.path.read_bytes(), self.original)
 

@@ -468,10 +468,10 @@ def record_interrupted(bep, report_dir, slug, sha, job_url, env, run, sleep, log
     return 1
 
 
-def _workspace(root, env, run, log):
+def _workspace(root, env, run, log, sleep=time.sleep):
     startup = shlex.split(env.get('CI_BAZEL_STARTUP_FLAGS', ''))
     return startup, decision.Workspace(root, bazel=['bazel'] + startup, run=run,
-                                       query_timeout=QUERY_TIMEOUT_SECS, log=log)
+                                       query_timeout=QUERY_TIMEOUT_SECS, log=log, sleep=sleep)
 
 
 def _commit(workspace, env):
@@ -493,7 +493,7 @@ def arm(root, env, run=subprocess.run, sleep=time.sleep,
     """
     if not is_branch_build(env):
         return 0
-    _, workspace = _workspace(root, env, run, log)
+    _, workspace = _workspace(root, env, run, log, sleep=sleep)
     try:
         slug, sha = _commit(workspace, env)
         write_status(slug, sha, MARKER_CONTEXT, 'pending', 'Tests running; results not yet recorded',
@@ -511,7 +511,7 @@ def gate(bep, report_dir, root, env, run=subprocess.run, sleep=time.sleep,
     if not is_branch_build(env):
         log('[flaky-gate] main, merge-queue, release or tag build: retried tests do not fail this step')
         return 0
-    startup, workspace = _workspace(root, env, run, log)
+    startup, workspace = _workspace(root, env, run, log, sleep=sleep)
     problems = []
     try:
         slug, sha = _commit(workspace, env)

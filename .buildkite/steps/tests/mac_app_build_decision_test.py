@@ -232,11 +232,16 @@ class DecisionTest(unittest.TestCase):
         (self.root / path).parent.mkdir(parents=True, exist_ok=True)
         (self.root / path).write_text(text)
 
-    def decide(self, changes, branch='boss/exec_1', tag='', **tools):
+    def decide(self, changes, branch='boss/exec_1', tag='', sleep=None, clock=None, **tools):
         self.tools = FakeTools(changes, **tools)
         self.log = []
+        self.sleeps = []
+        kwargs = dict(run=self.tools, log=self.log.append,
+                      sleep=sleep if sleep is not None else self.sleeps.append)
+        if clock is not None:
+            kwargs['clock'] = clock
         workspace = decision.Workspace(str(self.root), bazel=['bazel', '--max_idle_secs=300'],
-                                       run=self.tools, log=self.log.append)
+                                       **kwargs)
         return decision.decide(workspace, branch=branch, tag=tag, default_branch='main')
 
     def assert_runs(self, changes, because, **kwargs):
@@ -509,6 +514,129 @@ class DecisionTest(unittest.TestCase):
             with self.subTest(command=command):
                 self.assert_undecided([('M', 'docs/guide.md')], 'git %s failed' % command,
                                       git_status={command: 128})
+                calls = [argv for argv in self.tools.commands if argv[:2] == ['git', command]]
+                expected = len(decision.FETCH_RETRY_DELAYS_SECS) + 1 if command == 'fetch' else 1
+                self.assertEqual(len(calls), expected)
+
+    def test_fetch_retries_on_timeout_then_succeeds(self):
+        attempts = []
+
+        def run_with_timeout_once(argv, cwd=None, stdout=None, stderr=None, timeout=None):
+            if argv[:2] == ['git', 'fetch']:
+                attempts.append(argv)
+                if len(attempts) == 1:
+                    raise subprocess.TimeoutExpired(argv, timeout)
+            return base_tools(argv, cwd=cwd, stdout=stdout, stderr=stderr, timeout=timeout)
+
+        base_tools = FakeTools([('M', 'docs/guide.md')])
+        ticks = iter([10.0, 50.0, 55.0, 56.5])
+        sleeps = []
+        log = []
+        workspace = decision.Workspace(str(self.root), bazel=['bazel', '--max_idle_secs=300'],
+                                       run=run_with_timeout_once, log=log.append,
+                                       sleep=sleeps.append, clock=lambda: next(ticks))
+        result = decision.decide(workspace, branch='boss/exec_1', tag='', default_branch='main')
+        self.assertEqual(result.verdict, 'skip', result.reasons)
+        self.assertEqual(len(attempts), 2)
+        self.assertEqual(sleeps, [decision.FETCH_RETRY_DELAYS_SECS[0]])
+        markers = [line for line in log if '[git-fetch]' in line]
+        self.assertEqual(markers, [
+            '[git-fetch] attempt=1/3 duration=40.0s outcome=timeout',
+            '[git-fetch] attempt=2/3 duration=1.5s outcome=ok',
+        ])
+
+    def test_fetch_retries_on_nonzero_exit_then_succeeds(self):
+        attempts = []
+
+        def run_with_exit_once(argv, cwd=None, stdout=None, stderr=None, timeout=None):
+            if argv[:2] == ['git', 'fetch']:
+                attempts.append(argv)
+                if len(attempts) == 1:
+                    return subprocess.CompletedProcess(argv, 128, b'', b'connection reset')
+            return base_tools(argv, cwd=cwd, stdout=stdout, stderr=stderr, timeout=timeout)
+
+        base_tools = FakeTools([('M', 'docs/guide.md')])
+        sleeps = []
+        log = []
+        workspace = decision.Workspace(str(self.root), bazel=['bazel', '--max_idle_secs=300'],
+                                       run=run_with_exit_once, log=log.append,
+                                       sleep=sleeps.append, clock=lambda: 0.0)
+        result = decision.decide(workspace, branch='boss/exec_1', tag='', default_branch='main')
+        self.assertEqual(result.verdict, 'skip', result.reasons)
+        self.assertEqual(len(attempts), 2)
+        self.assertEqual(sleeps, [decision.FETCH_RETRY_DELAYS_SECS[0]])
+        markers = [line for line in log if '[git-fetch]' in line]
+        self.assertEqual(markers, [
+            '[git-fetch] attempt=1/3 duration=0.0s outcome=exit:128',
+            '[git-fetch] attempt=2/3 duration=0.0s outcome=ok',
+        ])
+
+    def test_fetch_all_attempts_timeout_is_undecided(self):
+        def run_always_timeout(argv, cwd=None, stdout=None, stderr=None, timeout=None):
+            if argv[:2] == ['git', 'fetch']:
+                raise subprocess.TimeoutExpired(argv, timeout)
+            return base_tools(argv, cwd=cwd, stdout=stdout, stderr=stderr, timeout=timeout)
+
+        base_tools = FakeTools([('M', 'docs/guide.md')])
+        sleeps = []
+        log = []
+        workspace = decision.Workspace(str(self.root), bazel=['bazel', '--max_idle_secs=300'],
+                                       run=run_always_timeout, log=log.append,
+                                       sleep=sleeps.append, clock=lambda: 0.0)
+        result = decision.decide(workspace, branch='boss/exec_1', tag='', default_branch='main')
+        self.assertEqual(result.verdict, 'undecided', result.reasons)
+        self.assertIn('git fetch did not finish within %ss (after 3 attempts)'
+                      % decision.FETCH_TIMEOUT_SECS, result.reasons[0])
+        self.assertEqual(sleeps, list(decision.FETCH_RETRY_DELAYS_SECS))
+        markers = [line for line in log if '[git-fetch]' in line]
+        self.assertEqual(markers, [
+            '[git-fetch] attempt=1/3 duration=0.0s outcome=timeout',
+            '[git-fetch] attempt=2/3 duration=0.0s outcome=timeout',
+            '[git-fetch] attempt=3/3 duration=0.0s outcome=timeout',
+        ])
+
+    def test_fetch_timeout_cleans_stale_lock_files(self):
+        git_dir = self.root / '.git'
+        (git_dir / 'refs' / 'remotes' / 'origin').mkdir(parents=True)
+        locks = [
+            git_dir / 'FETCH_HEAD.lock',
+            git_dir / 'shallow.lock',
+            git_dir / 'packed-refs.lock',
+            git_dir / 'refs' / 'remotes' / 'origin' / 'main.lock',
+        ]
+        for lock in locks:
+            lock.write_text('stale')
+
+        attempts = []
+
+        def run_timeout_then_ok(argv, cwd=None, stdout=None, stderr=None, timeout=None):
+            if argv[:2] == ['git', 'fetch']:
+                attempts.append(argv)
+                if len(attempts) == 1:
+                    raise subprocess.TimeoutExpired(argv, timeout)
+                for lock in locks:
+                    self.assertFalse(lock.exists(), lock)
+                return subprocess.CompletedProcess(argv, 0, b'', b'')
+            return subprocess.CompletedProcess(argv, 0, b'', b'')
+
+        workspace = decision.Workspace(str(self.root), run=run_timeout_then_ok,
+                                       log=lambda _msg: None, sleep=lambda _s: None)
+        workspace.fetch('main')
+        self.assertEqual(len(attempts), 2)
+
+    def test_fetch_retry_budget_fits_decide_step_timeout(self):
+        decide_step = '\n'.join(step('pipeline.yml', 'mac-app-build-decide'))
+        match = re.search(r'timeout_in_minutes:\s*(\d+)', decide_step)
+        self.assertIsNotNone(match, decide_step)
+        limit_secs = int(match.group(1)) * 60
+        fetch_attempts = len(decision.FETCH_RETRY_DELAYS_SECS) + 1
+        worst_case = (
+            3 * decision.QUERY_TIMEOUT_SECS
+            + fetch_attempts * decision.FETCH_TIMEOUT_SECS
+            + sum(decision.FETCH_RETRY_DELAYS_SECS)
+            + 2 * decision.GIT_TIMEOUT_SECS
+        )
+        self.assertLessEqual(worst_case, limit_secs)
 
     def test_no_changed_files_runs(self):
         self.assert_undecided([], 'HEAD changes no file relative to its merge base')

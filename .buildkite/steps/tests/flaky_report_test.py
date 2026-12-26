@@ -551,6 +551,74 @@ class GateTest(unittest.TestCase):
                     dict(PR_BUILD, BUILDKITE_GITHUB_EVENT='merge_group')):
             self.assertEqual(world.build(env=env, t='FLAKY'), 0, env)
 
+    def _run_gate_with_fetch_behavior(self, world, fetch_outcomes):
+        """Run the gate on a passing test with scripted `git fetch` outcomes."""
+        self.assertEqual(world.arm(), 0)
+        bep = world.report_dir / 'events.json'
+        events = [
+            dict(id=dict(testSummary=dict(label='//pkg:t')),
+                 testSummary=dict(overallStatus='PASSED')),
+            dict(id=dict(testResult=dict(label='//pkg:t')),
+                 testResult=dict(status='PASSED')),
+            dict(finished={}),
+        ]
+        bep.write_text('\n'.join(map(json.dumps, events)))
+        (world.report_dir / 'flaky-tests.json').write_text(json.dumps(dict(tests=[])))
+        outcomes = list(fetch_outcomes)
+        fetch_calls = []
+        sleeps = []
+        log = []
+
+        def run(argv, **kwargs):
+            if argv[:2] == ['git', 'fetch']:
+                fetch_calls.append(argv)
+                outcome = outcomes.pop(0)
+                if outcome == 'timeout':
+                    raise subprocess.TimeoutExpired(argv, kwargs.get('timeout'))
+                return subprocess.CompletedProcess(argv, outcome, b'', b'network hiccup')
+            return world.run(argv, **kwargs)
+
+        rc = gate.gate(bep, world.report_dir, str(world.root), PR_BUILD,
+                       run=run, sleep=sleeps.append, log=log.append)
+        return rc, fetch_calls, sleeps, [line for line in log if '[git-fetch]' in line]
+
+    def test_fetch_timeout_then_success_passes_gate(self):
+        world = self.world(shell_test(), changed=['docs/readme.md'])
+        rc, calls, sleeps, markers = self._run_gate_with_fetch_behavior(world, ['timeout', 0])
+        self.assertEqual(rc, 0)
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(sleeps, [gate.decision.FETCH_RETRY_DELAYS_SECS[0]])
+        self.assertEqual(len(markers), 2)
+        self.assertIn('attempt=1/3', markers[0])
+        self.assertIn('outcome=timeout', markers[0])
+        self.assertIn('attempt=2/3', markers[1])
+        self.assertIn('outcome=ok', markers[1])
+
+    def test_fetch_nonzero_exit_then_success_passes_gate(self):
+        world = self.world(shell_test(), changed=['docs/readme.md'])
+        rc, calls, sleeps, markers = self._run_gate_with_fetch_behavior(world, [128, 0])
+        self.assertEqual(rc, 0)
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(sleeps, [gate.decision.FETCH_RETRY_DELAYS_SECS[0]])
+        self.assertEqual(len(markers), 2)
+        self.assertIn('attempt=1/3', markers[0])
+        self.assertIn('outcome=exit:128', markers[0])
+        self.assertIn('attempt=2/3', markers[1])
+        self.assertIn('outcome=ok', markers[1])
+
+    def test_fetch_all_attempts_fail_fails_gate(self):
+        world = self.world(shell_test(), changed=['docs/readme.md'])
+        rc, calls, sleeps, markers = self._run_gate_with_fetch_behavior(
+            world, ['timeout', 'timeout', 'timeout'])
+        self.assertEqual(rc, 1)
+        self.assertEqual(len(calls), 3)
+        self.assertEqual(sleeps, list(gate.decision.FETCH_RETRY_DELAYS_SECS))
+        self.assertEqual(len(markers), 3)
+        for index, marker in enumerate(markers, 1):
+            self.assertIn('attempt=%d/3' % index, marker)
+            self.assertIn('outcome=timeout', marker)
+        self.assertIn('after 3 attempts', world.annotations[-1])
+
 
 class ReportTest(unittest.TestCase):
     def test_flaky_attempts_and_publication(self):
