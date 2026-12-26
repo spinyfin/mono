@@ -11,9 +11,10 @@ pub const RANK: u32 = 493;
 pub const SPEC: FeatureFlagSpec = FeatureFlagSpec {
     name: CLIENT_REVIEW_GUIDE_FLAG,
     description: "Serve review-guide summaries on GetWorkItem and the GetReviewGuide \
-         RPC to phone clients, and advertise handshake capability review-guide/1. \
-         DEFAULT ON. Kill switch: set false with `bossctl flags set client_review_guide false` \
-         to omit the capability, return UNIMPLEMENTED for GetReviewGuide, and omit \
+         / GetReviewGuideStream RPCs to phone clients, and advertise handshake \
+         capability review-guide/1. DEFAULT ON. Kill switch: set false with \
+         `bossctl flags set client_review_guide false` to omit the capability, \
+         return UNIMPLEMENTED for GetReviewGuide and GetReviewGuideStream, and omit \
          WorkItem.review_guide. Opening a guide on the phone never starts generation.",
     category: "network",
     default_enabled: true,

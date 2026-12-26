@@ -18,8 +18,16 @@ service BoardService {
   //
   // Unary. Markdown larger than 3 MiB is refused with RESOURCE_EXHAUSTED
   // so the whole reply fits in the 4 MiB tonic/iOS default receive size.
-  // An oversized guide is never truncated.
+  // An oversized guide is never truncated. Phone clients should call
+  // GetReviewGuideStream, which delivers any size in chunks.
   rpc GetReviewGuide(GetReviewGuideRequest) returns (GetReviewGuideResponse);
+  // Chunked body of a review guide. Same request, authorization, and
+  // "review-guide/1" capability as GetReviewGuide. The first chunk carries
+  // the typed envelope with `guide.markdown` empty; subsequent chunks carry
+  // contiguous UTF-8 fragments. A guide above the unary 3 MiB bound arrives
+  // whole. Ordinary none / generating / failed cases are a single eof chunk
+  // with `guide` unset.
+  rpc GetReviewGuideStream(GetReviewGuideRequest) returns (stream ReviewGuideChunk);
 }
 enum NavigatorSection {
   NAVIGATOR_SECTION_UNSPECIFIED = 0;
@@ -131,4 +139,14 @@ message GetReviewGuideResponse {
   optional ReviewGuideFindings findings = 3;
   // Generation failure text when `state` is FAILED. Empty otherwise.
   optional string error = 4;
+}
+// One fragment of GetReviewGuideStream. Metadata is on the first chunk;
+// `markdown` bytes are contiguous from offset 0 through eof.
+message ReviewGuideChunk {
+  // First chunk only. `guide.markdown` is empty; the body is in `markdown`.
+  optional GetReviewGuideResponse header = 1;
+  uint64 markdown_byte_len = 2; // Set on the first chunk.
+  uint64 offset = 3; // Contiguous byte offset, starting at zero.
+  bytes markdown = 4; // UTF-8 fragment; empty when there is no body.
+  bool eof = 5; // Final chunk; total must equal markdown_byte_len.
 }

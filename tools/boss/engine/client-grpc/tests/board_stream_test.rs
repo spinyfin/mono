@@ -289,6 +289,35 @@ fn card(root_id: &str, section: NavigatorSection, sort_key: &str, title: &str) -
     }
 }
 
+async fn assemble_review_guide_stream(stream: &mut tonic::Streaming<ReviewGuideChunk>) -> GetReviewGuideResponse {
+    let mut header = None;
+    let mut bytes = Vec::new();
+    let mut byte_len = None;
+    let mut chunks = 0usize;
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk.expect("review guide stream returned error");
+        if let Some(next_header) = chunk.header {
+            header = Some(next_header);
+            byte_len = Some(chunk.markdown_byte_len);
+        }
+        assert_eq!(chunk.offset, bytes.len() as u64);
+        bytes.extend_from_slice(&chunk.markdown);
+        chunks += 1;
+        if chunk.eof {
+            break;
+        }
+    }
+    assert!(chunks > 1, "an oversize guide must arrive in more than one chunk");
+    assert_eq!(byte_len, Some(bytes.len() as u64));
+    let mut response = header.expect("header on first chunk");
+    if let Some(guide) = response.guide.as_mut() {
+        guide.markdown = String::from_utf8(bytes).expect("utf-8 markdown");
+    } else {
+        assert!(bytes.is_empty());
+    }
+    response
+}
+
 async fn next_frame(stream: &mut tonic::Streaming<NavigatorFrame>) -> NavigatorFrame {
     tokio::time::timeout(Duration::from_secs(5), stream.next())
         .await
@@ -1072,6 +1101,105 @@ async fn get_review_guide_delivers_a_guide_at_the_markdown_bound() {
         .unwrap()
         .into_inner();
     assert_eq!(opened.guide.as_ref().unwrap().markdown, markdown);
+}
+
+#[tokio::test]
+async fn get_review_guide_refuses_markdown_above_the_unary_bound() {
+    use boss_client_grpc::review_guide::MAX_REVIEW_GUIDE_MARKDOWN_BYTES;
+    let mut fixture = Fixture::start(None).await;
+    let markdown = "c".repeat(MAX_REVIEW_GUIDE_MARKDOWN_BYTES + 1);
+    fixture.runtime.set_guide(
+        "task-1",
+        GetReviewGuideResponse {
+            state: ReviewGuideState::Ready.into(),
+            guide: Some(ReviewGuide {
+                version_id: "ver-oversize".into(),
+                markdown,
+                generated_at: "2026-12-26T00:00:00Z".into(),
+                current: true,
+            }),
+            findings: None,
+            error: None,
+        },
+    );
+    let err = fixture
+        .board
+        .get_review_guide(request(
+            GetReviewGuideRequest {
+                work_item_id: "task-1".into(),
+                on_open: false,
+            },
+            None,
+        ))
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), Code::ResourceExhausted);
+    assert!(err.message().contains("unary limit"));
+}
+
+#[tokio::test]
+async fn get_review_guide_stream_delivers_a_guide_above_the_unary_bound_whole() {
+    use boss_client_grpc::review_guide::MAX_REVIEW_GUIDE_MARKDOWN_BYTES;
+    let mut fixture = Fixture::start(None).await;
+    let markdown = "c".repeat(MAX_REVIEW_GUIDE_MARKDOWN_BYTES + 1);
+    fixture.runtime.set_guide(
+        "task-1",
+        GetReviewGuideResponse {
+            state: ReviewGuideState::Ready.into(),
+            guide: Some(ReviewGuide {
+                version_id: "ver-oversize".into(),
+                markdown: markdown.clone(),
+                generated_at: "2026-12-26T00:00:00Z".into(),
+                current: true,
+            }),
+            findings: Some(ReviewGuideFindings {
+                status_text: "No open findings".into(),
+                addendum_markdown: "- none".into(),
+            }),
+            error: None,
+        },
+    );
+    let mut stream = fixture
+        .board
+        .get_review_guide_stream(request(
+            GetReviewGuideRequest {
+                work_item_id: "task-1".into(),
+                on_open: true,
+            },
+            None,
+        ))
+        .await
+        .unwrap()
+        .into_inner();
+    let opened = assemble_review_guide_stream(&mut stream).await;
+    let guide = opened.guide.expect("guide");
+    assert_eq!(guide.version_id, "ver-oversize");
+    assert_eq!(guide.markdown, markdown);
+    assert!(guide.current);
+    assert_eq!(
+        opened.findings.as_ref().map(|findings| findings.status_text.as_str()),
+        Some("No open findings")
+    );
+    assert_eq!(fixture.runtime.opens(), vec![("task-1".into(), true)]);
+}
+
+#[tokio::test]
+async fn get_review_guide_stream_is_unimplemented_when_the_kill_switch_is_off() {
+    let mut fixture = Fixture::start(None).await;
+    fixture.flags.set(CLIENT_REVIEW_GUIDE_FLAG, false).unwrap();
+    let err = fixture
+        .board
+        .get_review_guide_stream(request(
+            GetReviewGuideRequest {
+                work_item_id: "task-1".into(),
+                on_open: true,
+            },
+            None,
+        ))
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), Code::Unimplemented);
+    assert!(fixture.runtime.opens().is_empty());
 }
 
 #[tokio::test]
