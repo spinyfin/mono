@@ -114,4 +114,41 @@ final class ChatScrollPositionTests: XCTestCase {
         XCTAssertEqual(policy.offsetAfterLayout(
             offset: 900, oldHeight: 3000, newHeight: 400, viewportHeight: 600), 0)
     }
+
+    func testPrependStaysPendingUntilNewHeightArrives() {
+        var policy = ChatScrollPositionPolicy()
+        policy.readerMoved(offset: 137, contentHeight: 2000, viewportHeight: 600)
+        policy.contentChanged(
+            previousRowIDs: ["old"], rowIDs: ["earlier", "old"],
+            previousPendingCount: 0, pendingCount: 0)
+        // First layout still has the old height.
+        XCTAssertEqual(policy.offsetAfterLayout(
+            offset: 137, oldHeight: 2000, newHeight: 2000, viewportHeight: 600), 137)
+        XCTAssertTrue(policy.historyWasPrepended)
+        XCTAssertEqual(policy.offsetAfterLayout(
+            offset: 137, oldHeight: 2000, newHeight: 7000, viewportHeight: 600), 5137)
+        XCTAssertFalse(policy.historyWasPrepended)
+    }
+
+    func testPrependDeltaIsAvailableWhileReaderIsScrolling() {
+        var policy = ChatScrollPositionPolicy()
+        policy.readerDragged(offset: 90, startingAt: 140)
+        policy.contentChanged(
+            previousRowIDs: ["old"], rowIDs: ["earlier", "old"],
+            previousPendingCount: 0, pendingCount: 0)
+        XCTAssertEqual(policy.takePrependDelta(oldHeight: 2000, newHeight: 2000), 0)
+        XCTAssertEqual(policy.takePrependDelta(oldHeight: 2000, newHeight: 5000), 3000)
+        XCTAssertEqual(policy.takePrependDelta(oldHeight: 5000, newHeight: 5200), 0)
+    }
+
+    func testSettlingNearEndResumesFollowing() {
+        var policy = ChatScrollPositionPolicy()
+        policy.readerDragged(offset: 1300, startingAt: 1400)
+        XCTAssertFalse(policy.followsTail)
+        policy.readerSettled(offset: 1380, contentHeight: 2000, viewportHeight: 600)
+        XCTAssertTrue(policy.followsTail)
+        policy.readerDragged(offset: 1000, startingAt: 1380)
+        policy.readerSettled(offset: 1300, contentHeight: 2000, viewportHeight: 600)
+        XCTAssertFalse(policy.followsTail)
+    }
 }

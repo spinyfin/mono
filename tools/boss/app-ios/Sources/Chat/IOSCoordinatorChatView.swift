@@ -36,7 +36,7 @@ private struct ChatTimelineView: View {
     let openImage: (Data) -> Void
     @State private var followsTail = true
     @State private var newestRequest = 0
-    @State private var contentHeight: CGFloat = 0
+    @State private var metrics = ChatContentMetrics()
     @State private var imageViewport = ChatImageViewport()
 
     var body: some View {
@@ -49,7 +49,7 @@ private struct ChatTimelineView: View {
                     ? { chat.loadOlder() } : nil,
                 followsTail: $followsTail,
                 newestRequest: newestRequest,
-                contentHeight: $contentHeight,
+                metrics: metrics,
                 imageViewport: imageViewport
             ) {
                 timeline
@@ -92,9 +92,7 @@ private struct ChatTimelineView: View {
         .coordinateSpace(.named(ChatTimelineCoordinate.name))
         .fixedSize(horizontal: false, vertical: true)
         .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { height in
-            if height > 0, abs(contentHeight - height) > 0.5 {
-                contentHeight = height
-            }
+            metrics.update(height: height)
         }
     }
 
