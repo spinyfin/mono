@@ -274,7 +274,7 @@ pub(super) const PROJECT_PLAN_VALUE_REQUIREMENTS: &str = "- **The plan review al
 /// How a revision of a design treats an unchanged plan while
 /// `project_plan_keep_approved_entries` is on. Appended after
 /// [`project_plan_submission_block`] on design revisions only.
-pub(super) const PROJECT_PLAN_REVISION_UNCHANGED_ENTRIES: &str = "- **On this revision, skip resubmission only for an approved, unchanged plan.** If the stored plan is approved and your revision leaves its entries, edges and merge-order hints unchanged (for example it only edits the document's prose), do not run `propose project-plan` again: that approval stays approved. If the plan is pending, changes-requested or missing, publish the revised document and submit the plan as above even when its entries are unchanged, so it can be reviewed. If the plan is escalated, wait for the owner's decision before resubmitting; the engine rejects replacements during escalation. Do not sleep or poll, and do not declare yourself blocked; end your turn now, and the decision will be sent to you. Otherwise, if you change any entry, edge or merge-order hint, regenerate the breakdown and resubmit as above; the changed plan is reviewed again.\n";
+pub(super) const PROJECT_PLAN_REVISION_UNCHANGED_ENTRIES: &str = "- **On this revision, skip resubmission only for an approved, unchanged plan.** If the stored plan is approved and your revision leaves its entries, edges and merge-order hints unchanged (for example it only edits the document's prose), do not run `propose project-plan` again: that approval stays approved. If the plan is pending, changes-requested or missing, publish the revised document and submit the plan as above even when its entries are unchanged, so it can be reviewed. If the plan is escalated, wait for the owner's decision before resubmitting; the engine rejects replacements during escalation. When you submitted that escalated plan and have nothing else left to do, do not sleep or poll, and do not declare yourself blocked; end your turn now, and the decision will be sent to you. If you change any entry, edge or merge-order hint after the plan is no longer escalated, regenerate the breakdown and resubmit as above; the changed plan is reviewed again.\n";
 
 /// Mandatory first section after the title in `kind = 'design'` docs while
 /// `project_plan_scope_review` is on.
@@ -307,8 +307,12 @@ mod plan_prompt_tests {
             "do not sleep or poll, and do not declare yourself blocked; end your turn now, and the decision will be sent to you."
         ));
         assert!(PROJECT_PLAN_REVISION_UNCHANGED_ENTRIES.contains(
-            "Do not sleep or poll, and do not declare yourself blocked; end your turn now, and the decision will be sent to you."
+            "When you submitted that escalated plan and have nothing else left to do, do not sleep or poll, and do not declare yourself blocked; end your turn now, and the decision will be sent to you."
         ));
+        assert!(
+            !PROJECT_PLAN_REVISION_UNCHANGED_ENTRIES.contains("Otherwise, if you change"),
+            "end-turn instruction must not stand as an unconditional sentence before an unconditioned Otherwise"
+        );
         assert!(directive.contains(SCOPE_VS_ASK_SECTION_REQUIREMENT));
         assert!(!compose_design_directive(None, None, false).contains(SCOPE_VS_ASK_SECTION_REQUIREMENT));
         assert!(

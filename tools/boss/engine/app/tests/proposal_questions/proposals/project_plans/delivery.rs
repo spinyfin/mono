@@ -2256,3 +2256,346 @@ async fn owner_approval_of_escalated_plan_while_busy_delivers_on_turn_end_and_al
     );
     assert_eq!(done.state, ProposalState::Applied);
 }
+
+#[tokio::test]
+async fn plan_review_decision_queued_while_working_survives_queue_timeout_and_delivers_on_stop() {
+    use boss_engine_app::app::test_api::worker_routes::probe_deadline::NON_INTERRUPTING_QUEUE_TIMEOUT;
+    use boss_engine_app::app::test_api::{dispatch_worker_event_fanout, proposal_probes};
+    use boss_protocol::{GatekeeperOutcome, GatekeeperResolution, ProjectPlanReviewVerdict, WorkerEvent};
+    use boss_work_db::gatekeeper_guard::GatekeeperBinding;
+
+    let fx = design_doc_read::published_design_fixture();
+    fx.server_state
+        .feature_flags
+        .set("background_coordinator", true)
+        .unwrap();
+    let slot = fx
+        .server_state
+        .worker_registry
+        .slot_for_run(&fx.execution_id)
+        .unwrap_or(1);
+    let runner =
+        proposal_probes::install_live_tmux_delivery(&fx.server_state, &fx.execution_id, slot, "boss-plan-timeout");
+
+    submitted(submit(&fx, ProposalKind::ProjectPlan, project_plan_payload()).await);
+    dispatch_worker_event_fanout(
+        &fx.server_state,
+        &design_hook(
+            &fx.execution_id,
+            WorkerEvent::PreToolUse {
+                session_id: "sess-1".into(),
+                tool_name: "Bash".into(),
+                tool_input: json!({"command": "sleep 3600"}),
+            },
+            1,
+        ),
+    )
+    .await;
+    assert_eq!(
+        fx.server_state.live_worker_states.activity_for_run(&fx.execution_id),
+        Some(boss_protocol::WorkerActivity::Working)
+    );
+
+    let event = fx
+        .server_state
+        .work_db
+        .get_active_gatekeeper_event_for_item(&fx.work_item_id)
+        .unwrap()
+        .unwrap();
+    fx.server_state
+        .work_db
+        .mark_gatekeeper_event_evaluating(&event.id, Some("bg-tok"))
+        .unwrap();
+    let bg_pid: libc::pid_t = 99_974;
+    fx.server_state.set_bg_coordinator_pid(Some(bg_pid));
+    fx.server_state.bind_gatekeeper_event(Some(GatekeeperBinding {
+        event_id: event.id.clone(),
+        spawn_token: "bg-tok".into(),
+    }));
+    design_doc_read::read_whole_design_doc(&fx, bg_pid, &event.id).await;
+    let reply = call_plan_verb(
+        &fx.server_state,
+        Some(bg_pid),
+        FrontendRequest::ResolveGatekeeperEvent {
+            event_id: event.id.clone(),
+            outcome: GatekeeperOutcome {
+                situation: "Submitted plan.".into(),
+                decision: "Approve.".into(),
+                reason: "Looks good.".into(),
+                actions: vec!["Approved.".into()],
+            },
+            resolution: GatekeeperResolution::ProjectPlanReview {
+                verdict: ProjectPlanReviewVerdict::Approve,
+                findings: vec![],
+                question: None,
+            },
+        },
+    )
+    .await;
+    assert!(matches!(reply, FrontendEvent::GatekeeperEvent { .. }), "{reply:?}");
+    for _ in 0..50 {
+        if fx.server_state.pending_probe_count(&fx.execution_id) == 1 {
+            break;
+        }
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(fx.server_state.pending_probe_count(&fx.execution_id), 1);
+    let probe_id = fx
+        .server_state
+        .pending_probes_snapshot()
+        .get(&fx.execution_id)
+        .and_then(|queue| queue.front())
+        .map(|probe| probe.probe_id.clone())
+        .expect("queued project-plan review probe");
+
+    // Freeze time only after the probe is queued so fixture setup is not
+    // stalled, then fire the 30-minute queue budget while the worker is still
+    // Working.
+    tokio::time::pause();
+    tokio::time::advance(NON_INTERRUPTING_QUEUE_TIMEOUT + Duration::from_secs(2)).await;
+    for _ in 0..100 {
+        tokio::task::yield_now().await;
+    }
+    assert!(
+        !fx.server_state.expire_probe_delivery(&fx.execution_id, &probe_id).await,
+        "expiry while Working must not mark the still-queued plan-review probe undeliverable"
+    );
+    assert_eq!(
+        fx.server_state.probe_lifecycle_state(&probe_id),
+        Some(boss_protocol::ProbeDeliveryState::Queued),
+        "ProjectPlanReview probe must not expire while the run is live and Working"
+    );
+    assert!(
+        fx.server_state
+            .work_db
+            .get_execution(&fx.execution_id)
+            .unwrap()
+            .status
+            .is_live()
+    );
+    tokio::time::resume();
+
+    dispatch_worker_event_fanout(
+        &fx.server_state,
+        &design_hook(
+            &fx.execution_id,
+            WorkerEvent::Stop {
+                session_id: "sess-1".into(),
+                stop_reason: boss_protocol::StopReason::Completed,
+                stop_hook_active: false,
+            },
+            2,
+        ),
+    )
+    .await;
+    let delivered = wait_for_pane_paste(&runner, "approved your submitted project plan").await;
+    assert!(
+        delivered.contains("[project-plan-review]"),
+        "queued approval must deliver on Stop after surviving the queue timeout: {delivered}"
+    );
+    assert!(
+        fx.server_state
+            .work_db
+            .get_execution(&fx.execution_id)
+            .unwrap()
+            .status
+            .is_live(),
+        "surviving the queue timeout must not fail the run"
+    );
+
+    let (done, _) = submitted(
+        submit(
+            &fx,
+            ProposalKind::RunDone,
+            json!({"outcome": "delivered", "summary": "Design doc and approved plan complete."}),
+        )
+        .await,
+    );
+    assert_eq!(done.state, ProposalState::Applied);
+}
+
+#[tokio::test]
+async fn idle_design_worker_receives_owner_approval_of_escalated_plan_and_can_deliver() {
+    use boss_engine_app::app::test_api::{dispatch_worker_event_fanout, proposal_probes};
+    use boss_protocol::{
+        GatekeeperOutcome, GatekeeperResolution, OperatorAnswer, OperatorAnswerType, OperatorQuestion,
+        ProjectPlanReviewVerdict, WorkerEvent,
+    };
+    use boss_work_db::gatekeeper_guard::GatekeeperBinding;
+
+    let fx = design_doc_read::published_design_fixture();
+    fx.server_state
+        .feature_flags
+        .set("background_coordinator", true)
+        .unwrap();
+    let slot = fx
+        .server_state
+        .worker_registry
+        .slot_for_run(&fx.execution_id)
+        .unwrap_or(1);
+    let runner =
+        proposal_probes::install_live_tmux_delivery(&fx.server_state, &fx.execution_id, slot, "boss-plan-idle-owner");
+
+    submitted(submit(&fx, ProposalKind::ProjectPlan, project_plan_payload()).await);
+    let ev1 = fx
+        .server_state
+        .work_db
+        .get_active_gatekeeper_event_for_item(&fx.work_item_id)
+        .unwrap()
+        .unwrap();
+    fx.server_state
+        .work_db
+        .mark_gatekeeper_event_evaluating(&ev1.id, Some("bg-tok"))
+        .unwrap();
+    let bg_pid: libc::pid_t = 99_975;
+    fx.server_state.set_bg_coordinator_pid(Some(bg_pid));
+    fx.server_state.bind_gatekeeper_event(Some(GatekeeperBinding {
+        event_id: ev1.id.clone(),
+        spawn_token: "bg-tok".into(),
+    }));
+    call_plan_verb(
+        &fx.server_state,
+        Some(bg_pid),
+        FrontendRequest::ResolveGatekeeperEvent {
+            event_id: ev1.id.clone(),
+            outcome: GatekeeperOutcome {
+                situation: "Round 1.".into(),
+                decision: "Request changes.".into(),
+                reason: "Clarify scope.".into(),
+                actions: vec!["Returned findings.".into()],
+            },
+            resolution: GatekeeperResolution::ProjectPlanReview {
+                verdict: ProjectPlanReviewVerdict::RequestChanges,
+                findings: vec!["Clarify scope.".into()],
+                question: None,
+            },
+        },
+    )
+    .await;
+
+    let mut r2 = project_plan_payload();
+    r2["entries"][0]["description"] = json!("Clarified scope.");
+    submitted(submit(&fx, ProposalKind::ProjectPlan, r2).await);
+    let ev2 = fx
+        .server_state
+        .work_db
+        .get_active_gatekeeper_event_for_item(&fx.work_item_id)
+        .unwrap()
+        .unwrap();
+    fx.server_state
+        .work_db
+        .mark_gatekeeper_event_evaluating(&ev2.id, Some("bg-tok-2"))
+        .unwrap();
+    fx.server_state.bind_gatekeeper_event(Some(GatekeeperBinding {
+        event_id: ev2.id.clone(),
+        spawn_token: "bg-tok-2".into(),
+    }));
+    call_plan_verb(
+        &fx.server_state,
+        Some(bg_pid),
+        FrontendRequest::ResolveGatekeeperEvent {
+            event_id: ev2.id.clone(),
+            outcome: GatekeeperOutcome {
+                situation: "Round 2.".into(),
+                decision: "Escalate.".into(),
+                reason: "Needs owner call.".into(),
+                actions: vec!["Raised owner card.".into()],
+            },
+            resolution: GatekeeperResolution::ProjectPlanReview {
+                verdict: ProjectPlanReviewVerdict::Escalate,
+                findings: vec![],
+                question: Some(Box::new(OperatorQuestion {
+                    text: "Approve bundled scope?".into(),
+                    explanation: "Context:\nNeeds owner call.\nYes:\nApprove.\nNo:\nRevise.\nRecommendation:\nNo."
+                        .into(),
+                    answer_type: OperatorAnswerType::YesNo,
+                })),
+            },
+        },
+    )
+    .await;
+
+    // End the turn first so the worker is idle. Stop also delivers the
+    // queued escalation notice; confirm that parked write so the delivery
+    // slot is free when the owner answers.
+    dispatch_worker_event_fanout(
+        &fx.server_state,
+        &design_hook(
+            &fx.execution_id,
+            WorkerEvent::Stop {
+                session_id: "sess-1".into(),
+                stop_reason: boss_protocol::StopReason::Completed,
+                stop_hook_active: false,
+            },
+            1,
+        ),
+    )
+    .await;
+    let escalated = wait_for_pane_paste(&runner, "escalated your submitted project plan").await;
+    dispatch_worker_event_fanout(
+        &fx.server_state,
+        &design_hook(
+            &fx.execution_id,
+            WorkerEvent::UserPromptSubmit {
+                session_id: "sess-1".into(),
+                prompt: escalated,
+            },
+            2,
+        ),
+    )
+    .await;
+    dispatch_worker_event_fanout(
+        &fx.server_state,
+        &design_hook(
+            &fx.execution_id,
+            WorkerEvent::Stop {
+                session_id: "sess-1".into(),
+                stop_reason: boss_protocol::StopReason::Completed,
+                stop_hook_active: false,
+            },
+            3,
+        ),
+    )
+    .await;
+    let writes_after_stop = runner.text_writes().len();
+
+    let qid = fx
+        .server_state
+        .work_db
+        .project_plan_for_design_task(&fx.work_item_id)
+        .unwrap()
+        .unwrap()
+        .review
+        .escalation_question_id
+        .unwrap();
+    let ans_reply = call_plan_verb(
+        &fx.server_state,
+        None,
+        FrontendRequest::AnswerOperatorQuestion {
+            id: qid,
+            answer: OperatorAnswer::YesNo { value: true },
+            suppress_start: false,
+        },
+    )
+    .await;
+    assert!(
+        matches!(ans_reply, FrontendEvent::WorkItemUpdated { .. }),
+        "{ans_reply:?}"
+    );
+    let delivered = wait_for_pane_paste(&runner, "owner approved your escalated project plan").await;
+    assert!(delivered.contains("[project-plan-review]"), "{delivered}");
+    assert!(
+        runner.text_writes().len() > writes_after_stop,
+        "owner approval recorded after Stop must paste into the idle pane with no further hook"
+    );
+
+    let (done, _) = submitted(
+        submit(
+            &fx,
+            ProposalKind::RunDone,
+            json!({"outcome": "delivered", "summary": "Owner approved plan."}),
+        )
+        .await,
+    );
+    assert_eq!(done.state, ProposalState::Applied);
+}

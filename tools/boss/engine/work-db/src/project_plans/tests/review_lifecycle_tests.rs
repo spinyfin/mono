@@ -2230,3 +2230,60 @@ fn delivery_refusals_state_real_reason_and_end_turn_instruction() {
             .is_some()
     );
 }
+
+#[test]
+fn design_revision_that_did_not_submit_pending_plan_is_not_held_and_is_not_promised_delivery() {
+    let instruction = "Do not sleep or poll, and do not declare yourself blocked; end your turn now, and the decision will be sent to you.";
+    let not_routed = "This run did not submit that plan and will not receive the decision";
+
+    let (_dir, db, design, execution) = fixture();
+    submit_with_bg(&db, &design, &execution, &plan("Pending plan"), "pending-1");
+    assert!(
+        db.awaiting_project_plan_decision_for_execution(&execution, true)
+            .unwrap()
+            .is_some(),
+        "submitting run must be held while the plan is pending"
+    );
+
+    let revision = db
+        .create_task(
+            boss_protocol::CreateTaskInput::builder()
+                .product_id(task(&db, &design).product_id)
+                .project_id(task(&db, &design).project_id.unwrap())
+                .name("Revise design while plan pending")
+                .build(),
+        )
+        .unwrap();
+    db.connect()
+        .unwrap()
+        .execute(
+            "UPDATE tasks SET kind = 'revision', parent_task_id = ?2, status = 'active', pr_url = 'https://github.com/o/r/pull/7', pr_head_sha = 'head-1' WHERE id = ?1",
+            rusqlite::params![revision.id, design],
+        )
+        .unwrap();
+    let rev_exec = db
+        .create_execution(
+            crate::CreateExecutionInput::builder()
+                .work_item_id(revision.id.clone())
+                .kind(ExecutionKind::RevisionImplementation)
+                .status(ExecutionStatus::Running)
+                .build(),
+        )
+        .unwrap();
+
+    assert_eq!(
+        db.awaiting_project_plan_decision_for_execution(&rev_exec.id, true)
+            .unwrap(),
+        None,
+        "a revision that did not submit the pending plan must not be held for a decision that is not routed to it"
+    );
+
+    let refusal = submit_run_done_delivered(&db, &rev_exec.id, "done-revision");
+    assert_eq!(refusal.state, ProposalState::Rejected);
+    let reason = refusal.decision_reason.as_deref().unwrap();
+    assert!(reason.contains(not_routed), "{reason}");
+    assert!(
+        !reason.contains(instruction),
+        "must not promise delivery to a run that will not receive it: {reason}"
+    );
+}

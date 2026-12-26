@@ -1286,10 +1286,12 @@ impl WorkDb {
         refuse_unapproved_design_delivery_in_tx(&conn, execution_id, background_coordinator_enabled)
     }
 
-    /// Return a human-readable wait reason if `execution_id` belongs to a
-    /// design task (or design revision) whose stored project plan is waiting
-    /// on editorial review or an owner decision (`pending`, `escalated`, or
-    /// `awaiting_merge_approval` with Merge plan signoff turned off).
+    /// Return a human-readable wait reason if `execution_id` is a run that
+    /// will receive the pending project-plan decision (the submitting
+    /// execution, or another live run on the submitting work item) and that
+    /// plan is waiting on editorial review or an owner decision (`pending`,
+    /// `escalated`, or `awaiting_merge_approval` with Merge plan signoff
+    /// turned off). Revisions that did not submit the plan return `Ok(None)`.
     pub fn awaiting_project_plan_decision_for_execution(
         &self,
         execution_id: &str,
@@ -1731,9 +1733,10 @@ pub(super) fn apply_project_plan(
         && let Some(ref prev) = previous
         && prev.review.status == ProjectPlanReviewStatus::Escalated
     {
+        let instruction = plan_wait_instruction(execution_receives_plan_decision_in_tx(tx, execution_id, prev)?);
         return Ok(proposal_apply::ApplyDecision::Rejected(format!(
             "The current project plan is escalated for an owner decision; \
-             wait for the owner's decision before submitting a replacement plan. {WAIT_FOR_PLAN_DECISION_INSTRUCTION}"
+             wait for the owner's decision before submitting a replacement plan. {instruction}"
         )));
     }
 
@@ -2027,6 +2030,39 @@ pub(super) fn apply_project_plan(
 }
 
 const WAIT_FOR_PLAN_DECISION_INSTRUCTION: &str = "Do not sleep or poll, and do not declare yourself blocked; end your turn now, and the decision will be sent to you.";
+const PLAN_DECISION_NOT_ROUTED_HERE_INSTRUCTION: &str = "This run did not submit that plan and will not receive the decision. Do not wait here for it; you may declare blocked or wait-prerequisites, but not delivered.";
+
+fn plan_wait_instruction(receives_decision: bool) -> &'static str {
+    if receives_decision {
+        WAIT_FOR_PLAN_DECISION_INSTRUCTION
+    } else {
+        PLAN_DECISION_NOT_ROUTED_HERE_INSTRUCTION
+    }
+}
+
+/// True when `execution_id` is the run delivery will target: the submitting
+/// execution, or another run on the same work item (a re-dispatch of the
+/// design task). A design revision has its own work item, so it is false.
+fn execution_receives_plan_decision_in_tx(
+    tx: &Connection,
+    execution_id: &str,
+    stored: &ProjectPlanRecord,
+) -> Result<bool> {
+    if stored.submitted_execution_id == execution_id {
+        return Ok(true);
+    }
+    let work_item_id: Option<String> = tx
+        .query_row(
+            "SELECT work_item_id FROM work_executions WHERE id = ?1",
+            [execution_id],
+            |row| row.get(0),
+        )
+        .optional()?;
+    let Some(work_item_id) = work_item_id else {
+        return Ok(false);
+    };
+    Ok(work_item_id == submitting_work_item_id_in_tx(tx, stored)?)
+}
 
 /// Load the stored project plan for `execution_id`'s design task (or design
 /// revision parent) when editorial approval is required under
@@ -2059,9 +2095,10 @@ fn load_design_plan_requiring_review_in_tx(
     Ok(Some(stored))
 }
 
-fn format_plan_wait_reason(tx: &Connection, stored: &ProjectPlanRecord) -> Result<Option<String>> {
+fn format_plan_wait_reason(tx: &Connection, stored: &ProjectPlanRecord, execution_id: &str) -> Result<Option<String>> {
     let round = stored.review.round.max(1);
     let max_rounds = DEFAULT_MAX_PROJECT_PLAN_REVIEW_ROUNDS;
+    let instruction = plan_wait_instruction(execution_receives_plan_decision_in_tx(tx, execution_id, stored)?);
     match stored.review.status {
         ProjectPlanReviewStatus::Approved | ProjectPlanReviewStatus::ChangesRequested => Ok(None),
         ProjectPlanReviewStatus::AwaitingMergeApproval => {
@@ -2069,13 +2106,13 @@ fn format_plan_wait_reason(tx: &Connection, stored: &ProjectPlanRecord) -> Resul
                 Ok(None)
             } else {
                 Ok(Some(format!(
-                    "Submitted project plan requires owner approval of its size and scope disclosures (round {round} of {max_rounds}) because Merge plan signoff is turned off; wait for the owner's decision before declaring delivery. {WAIT_FOR_PLAN_DECISION_INSTRUCTION}"
+                    "Submitted project plan requires owner approval of its size and scope disclosures (round {round} of {max_rounds}) because Merge plan signoff is turned off; wait for the owner's decision before declaring delivery. {instruction}"
                 )))
             }
         }
         ProjectPlanReviewStatus::Pending => Ok(Some(format!(
             "Submitted project plan is still awaiting background coordinator editorial review (round {round} of {max_rounds}); \
-             wait for approval or findings before declaring delivery. {WAIT_FOR_PLAN_DECISION_INSTRUCTION}"
+             wait for approval or findings before declaring delivery. {instruction}"
         ))),
         ProjectPlanReviewStatus::Escalated => {
             let reason = if stopped_at_round_limit(&stored.review) {
@@ -2090,7 +2127,7 @@ fn format_plan_wait_reason(tx: &Connection, stored: &ProjectPlanRecord) -> Resul
                 format!("Submitted project plan is awaiting an owner decision (round {round} of {max_rounds})")
             };
             Ok(Some(format!(
-                "{reason}; wait for the owner's decision before declaring delivery. {WAIT_FOR_PLAN_DECISION_INSTRUCTION}"
+                "{reason}; wait for the owner's decision before declaring delivery. {instruction}"
             )))
         }
     }
@@ -2124,15 +2161,15 @@ pub(super) fn refuse_unapproved_design_delivery_in_tx(
             stored.review.round.max(1)
         )));
     }
-    format_plan_wait_reason(tx, &stored)
+    format_plan_wait_reason(tx, &stored, execution_id)
 }
 
-/// Return a human-readable wait reason when `execution_id` belongs to a design
-/// task (or design revision) whose stored project plan is waiting on editorial
-/// review or an owner decision (`pending`, `escalated`, or
+/// Return a human-readable wait reason when `execution_id` is a run that will
+/// receive the pending project-plan decision and that plan is waiting on
+/// editorial review or an owner decision (`pending`, `escalated`, or
 /// `awaiting_merge_approval` with Merge plan signoff turned off). Returns
-/// `Ok(None)` for `changes_requested` (the worker must act), `approved`, or
-/// when no plan has been submitted.
+/// `Ok(None)` for `changes_requested` (the worker must act), `approved`, no
+/// plan, or a design revision that did not submit the plan.
 pub(super) fn awaiting_project_plan_decision_in_tx(
     tx: &Connection,
     execution_id: &str,
@@ -2142,7 +2179,10 @@ pub(super) fn awaiting_project_plan_decision_in_tx(
     else {
         return Ok(None);
     };
-    format_plan_wait_reason(tx, &stored)
+    if !execution_receives_plan_decision_in_tx(tx, execution_id, &stored)? {
+        return Ok(None);
+    }
+    format_plan_wait_reason(tx, &stored, execution_id)
 }
 
 /// Apply the background coordinator's editorial review verdict inside the

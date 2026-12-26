@@ -601,6 +601,12 @@ impl WorkerCompletionHandler {
         &self,
         execution: &crate::work::WorkExecution,
     ) -> Option<String> {
+        if !self
+            .feature_flags
+            .is_enabled(crate::feature_flags::HOLD_DESIGN_WORKER_WHILE_PLAN_PENDING_FLAG)
+        {
+            return None;
+        }
         let background_coordinator_enabled = self.feature_flags.is_enabled("background_coordinator");
         match self
             .work_db

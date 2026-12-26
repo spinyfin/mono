@@ -429,6 +429,42 @@ fn design_plan_fixture(db: &WorkDb, workspace: &std::path::Path) -> (String, Str
     (product.id, design.id, execution)
 }
 
+fn design_revision_fixture(db: &WorkDb, design_id: &str, workspace: &std::path::Path) -> crate::work::WorkExecution {
+    let parent = match db.get_work_item(design_id).unwrap() {
+        crate::work::WorkItem::Task(task) => task,
+        other => panic!("expected design task, got {other:?}"),
+    };
+    let revision = db
+        .create_task(
+            boss_protocol::CreateTaskInput::builder()
+                .product_id(parent.product_id)
+                .project_id(parent.project_id.unwrap())
+                .name("Revise design")
+                .build(),
+        )
+        .unwrap();
+    db.connect()
+        .unwrap()
+        .execute(
+            "UPDATE tasks SET kind = 'revision', parent_task_id = ?2, status = 'active' WHERE id = ?1",
+            rusqlite::params![revision.id, design_id],
+        )
+        .unwrap();
+    let execution = crate::test_support::request_manual_execution(db, revision.id);
+    let (execution, run) = db
+        .start_execution_run(
+            &execution.id,
+            "worker-rev",
+            "mono",
+            "lease-rev",
+            "mono-agent-rev",
+            workspace.to_str().unwrap(),
+        )
+        .unwrap();
+    finish_run_worker_pane_alive(db, &execution.id, &run.id, Some("spawned revision pane"));
+    execution
+}
+
 fn insert_plan_row(db: &WorkDb, design_id: &str, execution_id: &str, status: &str, round: i64) {
     let now = crate::work::now_string();
     let plan = serde_json::json!({
@@ -597,4 +633,108 @@ async fn design_worker_awaiting_plan_decision_gets_no_pr_or_declaration_nudge_an
         "design with no plan submitted must still be nudged: {no_plan_outcome:?}"
     );
     assert_eq!(harness2.probes.snapshot(), [(execution2.id, PROBE_NO_PR.to_owned())]);
+}
+
+#[tokio::test]
+async fn hold_design_worker_while_plan_pending_off_restores_nudges() {
+    let workspace = tempdir().unwrap();
+    let dir = tempdir().unwrap();
+    let db = Arc::new(boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap());
+    let (_product_id, design_id, execution) = design_plan_fixture(&db, workspace.path());
+    insert_plan_row(&db, &design_id, &execution.id, "pending", 1);
+
+    let flags = Arc::new(crate::feature_flags::FeatureFlagsStore::new(
+        dir.path().join("feature-flags.toml"),
+    ));
+    flags.set("background_coordinator", true).unwrap();
+    flags
+        .set(crate::feature_flags::HOLD_DESIGN_WORKER_WHILE_PLAN_PENDING_FLAG, false)
+        .unwrap();
+    let mut harness = TestHarness::new(db.clone(), StubPrDetector::ok(None));
+    harness.handler = harness.handler.with_feature_flags(flags);
+
+    let nudge_outcome = harness
+        .handler
+        .nudge_or_park(
+            &execution,
+            PROBE_NO_PR,
+            NO_PR_FINGERPRINT,
+            None,
+            StopOutcome::AwaitingInput,
+        )
+        .await;
+    assert!(
+        matches!(nudge_outcome, StopOutcome::AwaitingInput),
+        "flag off must restore the previous nudge: {nudge_outcome:?}"
+    );
+    assert_eq!(harness.probes.snapshot(), [(execution.id, PROBE_NO_PR.to_owned())]);
+}
+
+#[tokio::test]
+async fn ask_stuck_run_without_boundary_holds_design_worker_awaiting_plan_decision() {
+    for status in ["pending", "escalated"] {
+        let workspace = tempdir().unwrap();
+        let dir = tempdir().unwrap();
+        let db = Arc::new(boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap());
+        let (_product_id, design_id, execution) = design_plan_fixture(&db, workspace.path());
+        insert_plan_row(&db, &design_id, &execution.id, status, 1);
+
+        let (harness, _states) = recorded_pr_harness(db.clone(), &execution.id);
+        harness
+            .handler
+            .feature_flags
+            .set("background_coordinator", true)
+            .unwrap();
+
+        let outcome = harness
+            .handler
+            .ask_stuck_run_without_boundary(&execution, PR, 2_700, 1)
+            .await;
+        assert!(
+            matches!(outcome, StopOutcome::EscalationPending { .. }),
+            "{status}: expected EscalationPending, got {outcome:?}"
+        );
+        assert!(
+            harness.probes.snapshot().is_empty(),
+            "{status}: must not queue a declaration probe while awaiting a plan decision"
+        );
+        assert!(!db.execution_run_undeclared(&execution.id).unwrap());
+        assert!(db.get_execution(&execution.id).unwrap().status.is_live());
+    }
+}
+
+#[tokio::test]
+async fn design_revision_that_did_not_submit_pending_plan_is_still_nudged() {
+    let workspace = tempdir().unwrap();
+    let dir = tempdir().unwrap();
+    let db = Arc::new(boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap());
+    let (_product_id, design_id, parent_execution) = design_plan_fixture(&db, workspace.path());
+    insert_plan_row(&db, &design_id, &parent_execution.id, "pending", 1);
+    let revision_execution = design_revision_fixture(&db, &design_id, workspace.path());
+
+    let flags = Arc::new(crate::feature_flags::FeatureFlagsStore::new(
+        dir.path().join("feature-flags.toml"),
+    ));
+    flags.set("background_coordinator", true).unwrap();
+    let mut harness = TestHarness::new(db.clone(), StubPrDetector::ok(None));
+    harness.handler = harness.handler.with_feature_flags(flags);
+
+    let nudge_outcome = harness
+        .handler
+        .nudge_or_park(
+            &revision_execution,
+            PROBE_NO_PR,
+            NO_PR_FINGERPRINT,
+            None,
+            StopOutcome::AwaitingInput,
+        )
+        .await;
+    assert!(
+        matches!(nudge_outcome, StopOutcome::AwaitingInput),
+        "revision that did not submit the pending plan must still be nudged: {nudge_outcome:?}"
+    );
+    assert_eq!(
+        harness.probes.snapshot(),
+        [(revision_execution.id, PROBE_NO_PR.to_owned())]
+    );
 }
