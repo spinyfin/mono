@@ -38,6 +38,23 @@ fn overflow_fixture() -> Fixture {
     fixture(BedrockRoutingMode::OverflowOnly)
 }
 
+fn kiro_overflow_fixture() -> Fixture {
+    let (dir, db) = open_db();
+    db.set_driver_traffic_split(DriverTrafficSplit {
+        bedrock: 40,
+        kiro: 30,
+        ..DriverTrafficSplit::new(0, 30, 0, 0)
+    })
+    .unwrap();
+    db.set_bedrock_routing_mode(BedrockRoutingMode::OverflowOnly).unwrap();
+    let product_id = create_test_product(&db).id;
+    Fixture {
+        _dir: dir,
+        db,
+        product_id,
+    }
+}
+
 fn set_task_column(db: &WorkDb, task_id: &str, column: &str, value: &str) {
     db.connect()
         .unwrap()
@@ -65,6 +82,50 @@ fn exhaust_subscriptions(db: &WorkDb) {
     exhaust(db, "codex");
 }
 
+fn reach_bedrock_monthly_limit(fx: &Fixture, limit_usd: u32) {
+    fx.db.set_bedrock_monthly_budget_usd(limit_usd).unwrap();
+    let observed = now();
+    let chore = create_test_chore_manual(&fx.db, &fx.product_id, format!("Bedrock spend {limit_usd}"));
+    fx.db
+        .connect()
+        .unwrap()
+        .execute("UPDATE tasks SET driver='bedrock' WHERE id=?1", [&chore.id])
+        .unwrap();
+    let execution = create_ready_chore_execution(&fx.db, &chore.id);
+    let (_, run) = fx
+        .db
+        .start_execution_run(&execution.id, "agent-bedrock", "repo-1", "lease-1", "ws-1", "/tmp/ws")
+        .unwrap();
+    let month_key = boss_engine_utils::format_local::local_month_key(observed).unwrap();
+    fx.db
+        .connect()
+        .unwrap()
+        .execute(
+            "INSERT INTO bedrock_monthly_usage
+                (run_id, month_key, model, input_tokens, output_tokens,
+                 cache_creation_tokens, cache_read_tokens, recorded_at)
+             VALUES (?1, ?2, 'global.amazon.ergo-1.0', ?3, 0, 0, 0, ?4)",
+            params![run.id, month_key, i64::from(limit_usd) * 1_000_000, observed],
+        )
+        .unwrap();
+    fx.db
+        .connect()
+        .unwrap()
+        .execute(
+            "UPDATE work_runs SET status='completed', finished_at=?2 WHERE id=?1",
+            params![run.id, observed.to_string()],
+        )
+        .unwrap();
+    fx.db
+        .connect()
+        .unwrap()
+        .execute(
+            "UPDATE work_executions SET status='completed', finished_at=?2 WHERE id=?1",
+            params![execution.id, observed.to_string()],
+        )
+        .unwrap();
+}
+
 fn launch(fx: &Fixture, name: &str) -> WorkExecution {
     let chore = routine_chore(fx, name);
     create_ready_chore_execution(&fx.db, &chore.id)
@@ -73,6 +134,17 @@ fn launch(fx: &Fixture, name: &str) -> WorkExecution {
 fn placement(db: &WorkDb, execution_id: &str) -> (Option<String>, String) {
     let decision = db.get_execution_driver_decision(execution_id).unwrap().unwrap();
     (decision.driver, decision.reason.to_string())
+}
+
+fn dispatch_source(db: &WorkDb, execution_id: &str) -> Option<String> {
+    db.connect()
+        .unwrap()
+        .query_row(
+            "SELECT dispatch_not_before_source FROM work_executions WHERE id=?1",
+            [execution_id],
+            |row| row.get(0),
+        )
+        .unwrap()
 }
 
 fn placed_driver(db: &WorkDb, execution_id: &str) -> String {
@@ -233,6 +305,101 @@ fn the_monthly_spending_limit_holds_overflow_work() {
     assert_eq!(from, ["claude", "codex"]);
     assert!(wait.to_string().contains("subscriptions exhausted: "), "{wait}");
     assert_eq!(placement(&fx.db, &execution.id).1, REASON_ALLOCATION_WAIT);
+}
+
+#[test]
+fn a_bedrock_budget_wait_returns_to_a_subscription_that_recovers_early() {
+    let fx = overflow_fixture();
+    reach_bedrock_monthly_limit(&fx, 1);
+    let observed = now();
+    let far_reset = observed + 365 * 24 * 3600;
+    fx.db
+        .record_driver_exhaustion("claude", "another_execution", &quota(Some(far_reset)), observed)
+        .unwrap();
+    fx.db
+        .record_driver_exhaustion("codex", "another_execution", &quota(Some(far_reset)), observed)
+        .unwrap();
+
+    let queued = launch(&fx, "parked on Bedrock budget");
+    let wait = held(&fx.db, &queued.id);
+    assert!(wait.bedrock_budget.is_some(), "{wait}");
+    let parked = fx.db.get_execution(&queued.id).unwrap();
+    assert_eq!(dispatch_source(&fx.db, &queued.id).as_deref(), Some("bedrock_budget"));
+    assert!(parked.dispatch_not_before.is_some(), "{parked:?}");
+
+    assert!(fx.db.clear_driver_refusal("claude").unwrap());
+
+    let recovered = fx.db.get_execution(&queued.id).unwrap();
+    assert_eq!(placed_driver(&fx.db, &queued.id), "claude");
+    assert!(recovered.dispatch_not_before.is_none(), "{recovered:?}");
+    assert!(dispatch_source(&fx.db, &queued.id).is_none());
+}
+
+#[test]
+fn a_busy_subscription_does_not_trigger_overflow() {
+    let fx = kiro_overflow_fixture();
+    let live: Vec<String> = (0..4)
+        .map(|i| {
+            let chore = routine_chore(&fx, &format!("live Kiro {i}"));
+            set_task_column(&fx.db, &chore.id, "driver", "kiro");
+            let execution = create_ready_chore_execution(&fx.db, &chore.id);
+            fx.db
+                .connect()
+                .unwrap()
+                .execute(
+                    "UPDATE work_executions SET status='running', driver='kiro' WHERE id=?1",
+                    [&execution.id],
+                )
+                .unwrap();
+            execution.id
+        })
+        .collect();
+    let observed = now();
+    fx.db
+        .record_live_provider_refusal(
+            "kiro",
+            &live[0],
+            boss_engine_driver::kiro::credit_rate_limit::MESSAGE,
+            observed + 300,
+            observed,
+            true,
+        )
+        .unwrap();
+    exhaust(&fx.db, "claude");
+
+    let queued = launch(&fx, "waits for the busy subscription");
+    let wait = held(&fx.db, &queued.id);
+    assert!(wait.kiro_concurrency, "{wait}");
+    assert!(wait.overflow_from.is_empty(), "{wait}");
+    assert!(!wait.drivers.iter().any(|driver| driver == "bedrock"), "{wait}");
+    assert_eq!(placement(&fx.db, &queued.id).1, REASON_ALLOCATION_WAIT);
+}
+
+#[test]
+fn a_cli_refused_subscription_does_not_trigger_overflow() {
+    let fx = overflow_fixture();
+    fx.db
+        .record_driver_cli_admission("claude", Some("CLI admission refused"))
+        .unwrap();
+    exhaust(&fx.db, "codex");
+
+    let queued = launch(&fx, "waits for the CLI-refused subscription");
+    assert_waits_for_subscriptions(&fx.db, &queued.id);
+}
+
+#[test]
+fn a_signed_out_subscription_does_not_trigger_overflow() {
+    let fx = overflow_fixture();
+    fx.db
+        .record_driver_credential_failure(&boss_engine_driver::DriverCredentialsUnavailable::new(
+            "claude",
+            "credentials missing",
+        ))
+        .unwrap();
+    exhaust(&fx.db, "codex");
+
+    let queued = launch(&fx, "waits for the signed-out subscription");
+    assert_waits_for_subscriptions(&fx.db, &queued.id);
 }
 
 #[test]

@@ -12,6 +12,17 @@ use boss_engine_storage_values::dispatch_wait::{
     DISPATCH_WAIT_REASON_PROVIDER_RATE_LIMIT,
 };
 
+/// Wait sources that a driver recovery path may re-evaluate. Quota, CLI
+/// admission and concurrency waits all clear as soon as allocation succeeds.
+pub(crate) const RECOVERABLE_WAIT_SOURCES: [&str; 6] = [
+    DISPATCH_WAIT_REASON_DRIVER_QUOTA,
+    DISPATCH_WAIT_REASON_DRIVER_CLI_ADMISSION,
+    DISPATCH_WAIT_REASON_KIRO_CONCURRENCY,
+    DISPATCH_WAIT_REASON_BEDROCK_CONCURRENCY,
+    DISPATCH_WAIT_REASON_OPENROUTER_CONCURRENCY,
+    DISPATCH_WAIT_REASON_BEDROCK_BUDGET,
+];
+
 /// Unknown resets are retried after fifteen minutes, never disabled indefinitely.
 pub const DRIVER_REPROBE_SECS: i64 = 15 * 60;
 /// Two sampler intervals plus a full probe timeout, allowing a delayed refresh.
@@ -1714,17 +1725,9 @@ pub(crate) fn refresh_quota_waiters(conn: &Connection, pending: &mut PendingEven
                      AND b.quota_parked_reason IS NOT NULL
                )",
         )?;
-        stmt.query_map(
-            [
-                DISPATCH_WAIT_REASON_DRIVER_QUOTA,
-                DISPATCH_WAIT_REASON_DRIVER_CLI_ADMISSION,
-                DISPATCH_WAIT_REASON_KIRO_CONCURRENCY,
-                DISPATCH_WAIT_REASON_BEDROCK_CONCURRENCY,
-                DISPATCH_WAIT_REASON_OPENROUTER_CONCURRENCY,
-                DISPATCH_WAIT_REASON_BEDROCK_BUDGET,
-            ],
-            |r| r.get::<_, String>(0),
-        )?
+        stmt.query_map(rusqlite::params_from_iter(RECOVERABLE_WAIT_SOURCES), |r| {
+            r.get::<_, String>(0)
+        })?
         .collect::<rusqlite::Result<Vec<_>>>()?
     };
     for id in ids {

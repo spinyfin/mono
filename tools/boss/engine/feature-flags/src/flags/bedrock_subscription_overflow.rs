@@ -9,7 +9,7 @@ pub const RANK: u32 = 1048;
 
 pub const SPEC: FeatureFlagSpec = FeatureFlagSpec {
     name: BEDROCK_SUBSCRIPTION_OVERFLOW_FLAG,
-    description: "Allow the Bedrock overflow-only routing mode (`bossctl dispatch bedrock-routing overflow-only`): \
+    description: "Allow the Bedrock overflow-only routing mode (`bossctl dispatch bedrock-routing --set overflow-only`): \
         Bedrock leaves the traffic split and takes routine work only when every subscription driver that could take \
         it is exhausted. Off ignores the stored mode, so Bedrock takes its share of the split again. The mode itself \
         defaults to share-of-split.",

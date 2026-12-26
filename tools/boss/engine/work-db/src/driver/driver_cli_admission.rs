@@ -130,7 +130,8 @@ impl WorkDb {
             }
         }
     }
-    /// Conditions concern only drivers allocated traffic or explicitly pinned work.
+    /// Conditions concern drivers allocated traffic, explicitly pinned work, or
+    /// Bedrock while overflow-only mode is active.
     pub fn relevant_driver_cli_refusals(&self) -> Result<BTreeMap<String, String>> {
         let relevant = self.relevant_cli_admission_drivers()?;
         let conn = self.connect()?;
@@ -138,7 +139,7 @@ impl WorkDb {
         entries.retain(|driver, _| relevant.contains(driver));
         Ok(entries)
     }
-    /// Share-bearing drivers and drivers pinned by live work share one relevance query.
+    /// Share-bearing, pinned, and overflow-eligible drivers share one relevance query.
     pub fn relevant_cli_admission_drivers(&self) -> Result<BTreeSet<String>> {
         let conn = self.connect()?;
         let split = crate::driver_allocation::load_driver_traffic_split_conn(&conn)?;
@@ -152,6 +153,9 @@ impl WorkDb {
             if let Some(driver) = driver? {
                 relevant.insert(driver);
             }
+        }
+        if crate::driver_allocation::subscription_overflow::is_active(&conn)? {
+            relevant.insert(boss_protocol::DRIVER_SLUG_BEDROCK.to_owned());
         }
         Ok(relevant)
     }
