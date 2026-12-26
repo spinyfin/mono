@@ -384,17 +384,21 @@ fn jj_gate(invocation: &CommandInvocation, wait: Duration) -> Result<Option<JjGa
     if !is_jj {
         return Ok(None);
     }
+    let gate = if invocation.env.iter().any(|(k, _)| k == JJ_GATE_HELD_ENV) {
+        None
+    } else {
+        let data_dir = match invocation.env.iter().rev().find(|(key, _)| key == "CUBE_DATA_DIR") {
+            Some((_, value)) => PathBuf::from(value),
+            None => crate::paths::data_dir()?,
+        };
+        Some(JjGate::shared(&JjGate::path(&data_dir), wait)?)
+    };
+    // Admission must precede store inspection: an exclusive maintainer can
+    // have intermediate state on disk, and status must remain fail-fast busy.
     for directory in crate::app::store_gc_quiet::target_dirs(&invocation.args, &invocation.cwd) {
         crate::app::store_gc_index::recover_before_jj(&directory)?;
     }
-    if invocation.env.iter().any(|(k, _)| k == JJ_GATE_HELD_ENV) {
-        return Ok(None);
-    }
-    let data_dir = match invocation.env.iter().rev().find(|(key, _)| key == "CUBE_DATA_DIR") {
-        Some((_, value)) => PathBuf::from(value),
-        None => crate::paths::data_dir()?,
-    };
-    JjGate::shared(&JjGate::path(&data_dir), wait).map(Some)
+    Ok(gate)
 }
 
 impl RealCommandRunner {
