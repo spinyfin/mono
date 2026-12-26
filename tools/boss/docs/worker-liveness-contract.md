@@ -491,7 +491,8 @@ strike, attention or reap. That happened on 2026-12-14 with an `agy` chore
 `PreToolUse` stays unbalanced until the command exits, and the parent's
 `Stop{fullyIdle:false}` is not a boundary. The stale-worker sweep and the hung
 diagnostic both read that in-flight tool as healthy, so nothing else raised a
-signal either.
+signal either. The hung diagnostic now bounds this; see
+[Open tool calls](#open-tool-calls).
 
 With `run_done_stuck_run_backstop` (default on), once the driver has sent no
 hook for 45 minutes (`STUCK_RUN_HORIZON_SECS`, the build-wait and
@@ -560,8 +561,8 @@ the token-verified auto-reap deadline once past `DEFAULT_AUTO_REAP_THRESHOLD_SEC
 `LEGACY_AUTO_REAP_THRESHOLD_SECS` when `hung_wait_probe_retry_escalate` is off).
 
 Only a Rich driver with a confirmed open turn and an idle or yielded tool state is
-eligible. Unknown state, ended turns, permission waits, and blocking tool calls
-are exempt. Codex poll results persist a yielded checkpoint: the command is still
+eligible. Unknown state, ended turns and permission waits are exempt, and so are
+blocking tool calls up to the limit in [Open tool calls](#open-tool-calls). Codex poll results persist a yielded checkpoint: the command is still
 running, but the model must respond within 900 seconds. Starting the next poll
 restores the blocking exemption until its result returns. Yielded commands remain
 protected from the destructive stale-worker sweep.
@@ -592,9 +593,41 @@ At 600 seconds, recovered stalls affected 3.9% of Codex, 5.3% of Claude, and
 stall for 3.4 hours. Those observations justify an inspect/restart warning
 rather than killing a worker at the new threshold. Tool duration is not model
 latency: Claude Bash reached 2,991 seconds and Grok tools 900 seconds, so tools
-are exempt regardless of elapsed time. These measurements come from
+are not held to these model-latency thresholds. These measurements come from
 the local transcript survey; the detector's boundary tests use synthetic clocks
 and do not claim to repeat that survey.
+
+### Open tool calls
+
+No open tool call is silent without limit (kill switch `bounded_tool_hang_probe`,
+default on; off restores unbounded in-flight silence, and only calls already
+moved to the background stay protected from recovery). The engine only ever
+asks: the stale-worker sweep still reads both `in_flight` and `yielded` as
+healthy and never reaps them.
+
+- **Moved to the background.** When an `agy` transcript reports a call running
+  as a background task, the liveness tick records that call as `yielded` and
+  persists it, so a restart of an `agy` run restores it the same way. Other
+  drivers' restored `yielded` state follows their later hooks. After a restart
+  that restored `in_flight` without call identities, the same transcript row
+  releases it, unless the launch is a daemon. Recording this does not advance the progress stamp. The 45-minute live
+  background task exemption still applies; once it expires, the yielded rule
+  asks after 900 silent seconds.
+- **Foreground.** A call still `in_flight` is asked about after two silent hours
+  (`OPEN_TOOL_HANG_LIMIT_SECS`), for any driver and fidelity, including a
+  restored checkpoint whose turn state is unknown. That is over twice the
+  longest tool call in the sample above and equals one declared wait.
+- **Declared waits and holds** suppress the question as usual. A worker running
+  a long build answers the question by declaring a wait.
+- **Nothing is destroyed.** A worker with an open call is never sent an
+  interrupting question, and three failed deliveries do not recover it: the
+  hung attention stays up and the question is retried an hour later. A driver
+  that rejects mid-turn input therefore gets no in-pane question while its call
+  is open, only the attention.
+
+The sweep logs, at most every 30 minutes per execution, why it treats a silent
+worker as healthy (tool state and age), and a dropped `agy`
+`Stop{fullyIdle:false}` is logged at ingress.
 
 ### Recovery liveness after an engine restart
 

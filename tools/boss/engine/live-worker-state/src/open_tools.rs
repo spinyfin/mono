@@ -5,7 +5,8 @@ use super::semantic_progress::SemanticToolCondition;
 use boss_protocol::WorkerEvent;
 use std::collections::HashSet;
 
-#[derive(Default)]
+#[derive(Default, bon::Builder)]
+#[builder(on(String, into), builder_type(vis = "pub(self)"), start_fn(vis = "pub(self)"))]
 pub(super) struct OpenTools {
     calls: Vec<OpenCall>,
     closed: HashSet<(String, String)>,
@@ -14,7 +15,17 @@ pub(super) struct OpenTools {
     /// call identities. Keep that condition until a turn or batch boundary so
     /// an unmatched `PostToolUse` cannot forget a still-running sibling.
     restored_in_flight: bool,
+    restored_yielded: bool,
+    /// Background launches already matched to a call, so a later poll of the
+    /// same transcript row cannot claim a second one.
+    backgrounded: HashSet<String>,
 }
+
+/// The transcript clock and hook ingestion round to whole seconds.
+const LAUNCH_CLOCK_SLACK_SECS: i64 = 2;
+/// How far a restored progress stamp may trail the background launch it is
+/// matched to: the model's reaction to the launch can stamp progress after it.
+const RESTORED_LAUNCH_SLACK_SECS: i64 = 120;
 
 #[derive(bon::Builder)]
 #[builder(on(String, into))]
@@ -24,8 +35,11 @@ struct OpenCall {
     name: String,
     input: serde_json::Value,
     yielded: bool,
+    #[builder(default)]
+    backgrounded: bool,
     seq: Option<u64>,
     agent_id: Option<String>,
+    started_at: Option<i64>,
 }
 
 impl OpenTools {
@@ -33,14 +47,69 @@ impl OpenTools {
         self.restored_in_flight = true;
     }
 
+    pub(super) fn mark_restored_yielded(&mut self) {
+        self.restored_yielded = true;
+    }
+
+    pub(super) fn has_backgrounded_call(&self) -> bool {
+        self.restored_yielded || self.calls.iter().any(|call| call.backgrounded)
+    }
+
+    /// Record when newly announced calls were ingested.
+    pub(super) fn stamp_started(&mut self, now_epoch: i64) {
+        for call in &mut self.calls {
+            call.started_at.get_or_insert(now_epoch);
+        }
+    }
+
+    /// Mark the call that `launch` moved to the background as yielded: the
+    /// newest blocking call already open when the launch happened. A restored
+    /// in-flight condition has no call identities, so retain a yielded marker,
+    /// unless the worker has progressed well past the launch or the launch is a
+    /// daemon, which may be far older than the restored call. Returns whether
+    /// anything changed.
+    pub(super) fn background(
+        &mut self,
+        launch: &str,
+        launched_at: i64,
+        daemon: bool,
+        last_progress_at: Option<i64>,
+    ) -> bool {
+        if self.backgrounded.contains(launch) {
+            return false;
+        }
+        let call = self.calls.iter_mut().rev().find(|call| {
+            !call.yielded
+                && call
+                    .started_at
+                    .is_some_and(|started| started <= launched_at + LAUNCH_CLOCK_SLACK_SECS)
+        });
+        if let Some(call) = call {
+            call.yielded = true;
+            call.backgrounded = true;
+        } else if !daemon
+            && self.restored_in_flight
+            && last_progress_at.is_none_or(|at| at <= launched_at + RESTORED_LAUNCH_SLACK_SECS)
+        {
+            self.restored_in_flight = false;
+            self.restored_yielded = true;
+        } else {
+            return false;
+        }
+        self.backgrounded.insert(launch.to_owned());
+        true
+    }
+
     pub(super) fn clear(&mut self) {
         self.calls.clear();
         self.closed.clear();
         self.restored_in_flight = false;
+        self.restored_yielded = false;
     }
 
     pub(super) fn end_earlier_turn(&mut self, seq: u64) {
         self.restored_in_flight = false;
+        self.restored_yielded = false;
         self.calls.retain(|call| call.seq.is_some_and(|started| started > seq));
         self.reset_seq = Some(self.reset_seq.unwrap_or_default().max(seq));
     }
@@ -57,7 +126,7 @@ impl OpenTools {
     pub(super) fn condition(&self) -> Option<SemanticToolCondition> {
         if self.calls.iter().any(|call| !call.yielded) || self.restored_in_flight {
             Some(SemanticToolCondition::InFlight)
-        } else if !self.calls.is_empty() {
+        } else if !self.calls.is_empty() || self.restored_yielded {
             Some(SemanticToolCondition::Yielded)
         } else {
             None
@@ -102,6 +171,7 @@ impl OpenTools {
                 let agent = batch_agent.as_deref().or(agent_id);
                 if agent.is_none() {
                     self.restored_in_flight = false;
+                    self.restored_yielded = false;
                 }
                 self.calls.retain(|call| {
                     call.session != *session_id
@@ -553,5 +623,38 @@ mod tests {
         assert_eq!(tools.condition(), Some(SemanticToolCondition::InFlight));
         tools.apply(&tool("Read", true), Some("new-turn"), Some(5), None);
         assert_eq!(tools.condition(), None);
+    }
+
+    #[test]
+    fn a_background_launch_yields_only_the_call_that_started_it_and_only_once() {
+        let mut tools = OpenTools::default();
+        tools.apply(&tool("run_command", false), Some("first"), Some(1), None);
+        tools.stamp_started(100);
+        // A launch from before this call started belongs to an earlier one.
+        assert!(!tools.background("earlier", 50, false, Some(100)));
+        assert_eq!(tools.condition(), Some(SemanticToolCondition::InFlight));
+        assert!(tools.background("task-1", 101, false, Some(100)));
+        assert_eq!(tools.condition(), Some(SemanticToolCondition::Yielded));
+        // The same launch is polled on every sweep and must not claim a later call.
+        tools.apply(&tool("run_command", false), Some("second"), Some(2), None);
+        tools.stamp_started(101);
+        assert!(!tools.background("task-1", 101, false, Some(101)));
+        assert_eq!(tools.condition(), Some(SemanticToolCondition::InFlight));
+    }
+
+    #[test]
+    fn a_restored_call_is_yielded_only_by_a_launch_near_its_last_progress() {
+        let mut tools = OpenTools::default();
+        tools.mark_restored_in_flight();
+        assert!(!tools.background("old-daemon", 100, false, Some(100 + RESTORED_LAUNCH_SLACK_SECS + 1)));
+        assert_eq!(tools.condition(), Some(SemanticToolCondition::InFlight));
+        assert!(tools.background("task-1", 500, false, Some(505)));
+        assert_eq!(tools.condition(), Some(SemanticToolCondition::Yielded));
+        tools.apply(&tool("Read", false), Some("read"), Some(1), None);
+        tools.apply(&tool("Read", true), Some("read"), Some(2), None);
+        assert_eq!(tools.condition(), Some(SemanticToolCondition::Yielded));
+        tools.clear();
+        assert_eq!(tools.condition(), None);
+        assert!(!tools.has_backgrounded_call());
     }
 }

@@ -57,6 +57,21 @@ impl BackgroundTaskCorrelation {
             .filter(move |task| !task.daemon && task.started_epoch > cutoff_epoch)
     }
 
+    /// Calls the transcript reports as moved to the background and not yet
+    /// completed: a stable key per launch, the launch time, and whether it is
+    /// a daemon.
+    pub fn running_launches(&self) -> impl Iterator<Item = (String, i64, bool)> + '_ {
+        let named = self
+            .active_tasks
+            .iter()
+            .map(|(id, task)| (id.clone(), task.started_epoch, task.daemon));
+        let anonymous = self
+            .anonymous_running_epochs
+            .iter()
+            .map(|epoch| (format!("anonymous@{epoch}"), *epoch, false));
+        named.chain(anonymous)
+    }
+
     /// Task log paths recorded on currently active `RUNNING` rows.
     pub fn active_log_paths(&self) -> impl Iterator<Item = &Path> {
         self.active_tasks.values().filter_map(|task| task.log_path.as_deref())

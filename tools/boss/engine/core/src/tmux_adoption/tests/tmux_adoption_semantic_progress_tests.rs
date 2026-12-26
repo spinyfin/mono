@@ -90,6 +90,53 @@ async fn restart_seeds_in_flight_tool_condition_without_display_timestamp() {
     assert_eq!(seeded.tool_condition, SemanticToolCondition::InFlight);
 }
 
+/// Only a transcript-backgrounded (`agy`) yielded call outlives unrelated tool
+/// boundaries after a restart. Codex reports the end of its yielded call with a
+/// hook that matches no restored identity, so it must still move the condition.
+#[tokio::test]
+async fn restart_keeps_a_yielded_condition_only_for_transcript_backgrounding_drivers() {
+    for (driver, after_completion) in [
+        ("agy", SemanticToolCondition::Yielded),
+        ("codex", SemanticToolCondition::Idle),
+    ] {
+        let (_dir, db) = open_db_arc();
+        let execution_id = start_local_run(&db, "worker-1");
+        stamp_tmux_identity(&db, &execution_id);
+        db.record_execution_launch_config(&execution_id, driver, "test-model", None)
+            .unwrap();
+        db.record_semantic_progress(&execution_id, &pre_tool()).unwrap();
+        db.record_semantic_progress(
+            &execution_id,
+            &WorkerEvent::ToolPoll {
+                session_id: "session".into(),
+                awaiting_model: true,
+            },
+        )
+        .unwrap();
+
+        let spawner = adopt_local_run(&db, &execution_id).await;
+        let condition = || {
+            spawner
+                .live_states
+                .semantic_progress_for_slot(1)
+                .unwrap()
+                .tool_condition
+        };
+        assert_eq!(condition(), SemanticToolCondition::Yielded, "{driver}");
+
+        spawner.live_states.apply_event(
+            1,
+            &WorkerEvent::PostToolUse {
+                session_id: "session".into(),
+                tool_name: "exec_command".into(),
+                tool_input: serde_json::Value::Null,
+                tool_response: serde_json::Value::Null,
+            },
+        );
+        assert_eq!(condition(), after_completion, "{driver}");
+    }
+}
+
 #[tokio::test]
 async fn restart_seeds_idle_tool_condition() {
     let (_dir, db) = open_db_arc();

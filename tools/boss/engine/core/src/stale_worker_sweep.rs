@@ -66,10 +66,11 @@
 //! For a `Working`, unheld, non-terminal, tmux-identified (live-or-probe-
 //! failed) slot:
 //!
-//! - Tool condition `in_flight` ⇒ healthy unconditionally, however old the
-//!   checkpoint — a long foreground tool call (a multi-minute `bazel build`)
-//!   can run with no intervening event, and reaping that would break real
-//!   work.
+//! - Tool condition `in_flight` or `yielded` ⇒ healthy for this sweep,
+//!   however old the checkpoint — a long tool call (a multi-hour `bazel
+//!   build`) can run with no intervening event, and reaping that would break
+//!   real work. The silence is not unbounded: [`crate::hung_worker`] asks the
+//!   worker about it.
 //! - A checkpoint inside `stale_threshold_secs` ⇒ healthy.
 //! - No checkpoint at all, or tool condition durably `unknown` ⇒ degraded
 //!   evidence — there is not enough evidence to judge staleness either way.
@@ -1131,6 +1132,7 @@ async fn run_one_pass_with_policy(
         // evidence in the first place.
         match (verdict, &identity) {
             (SemanticStaleness::Healthy, _) => {
+                silent_healthy_log::note(&execution.id, checkpoint.as_ref(), now_epoch_secs, stale_threshold_secs);
                 outcome.alive_and_working += 1;
                 resolve_stale_worker_attention_for_execution(work_db, &execution);
             }
@@ -1840,6 +1842,12 @@ async fn run_cadence_fallback(
     // Reaping that would break real work; skip it and let the
     // pre-push gate's `timeout` guidance bound the wedged-tool case.
     if state.current_tool.is_some() {
+        silent_healthy_log::note(
+            &state.run_id,
+            live_states.semantic_progress_for_slot(state.slot_id).as_ref(),
+            now_epoch_secs,
+            stale_threshold_secs,
+        );
         outcome.tool_in_flight_skipped += 1;
         return;
     }
@@ -2067,6 +2075,8 @@ fn record_stale_reap_cleanup_failure(
         );
     }
 }
+
+mod silent_healthy_log;
 
 #[cfg(test)]
 #[path = "stale_worker_sweep_guardrail_tests.rs"]
