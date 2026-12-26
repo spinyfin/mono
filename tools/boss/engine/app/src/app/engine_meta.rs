@@ -7,6 +7,9 @@
 
 #[path = "flag_cleanup.rs"]
 pub(super) mod flag_cleanup;
+#[path = "router_flag_snapshot.rs"]
+mod router_flag_snapshot;
+pub(super) use router_flag_snapshot::push_router_flags;
 
 use super::*;
 
@@ -372,6 +375,12 @@ pub(super) async fn handle_set_feature_flag(ctx: Dispatch, req: FrontendRequest)
     let before = server_state.feature_flags.get(&name);
     match server_state.feature_flags.set(&name, enabled) {
         Ok(()) => {
+            if boss_work_db::is_router_flag(&name)
+                && let Err(err) = push_router_flags(&server_state.work_db, &server_state.feature_flags)
+            {
+                send_work_error(&sink, &request_id, &err);
+                return;
+            }
             if name == boss_feature_flags::OPENCODE_DURABLE_PROGRESS_ROOT_FLAG {
                 boss_engine_driver::opencode::set_durable_progress_root_enabled(enabled);
             }
@@ -905,6 +914,12 @@ pub(super) async fn handle_unset_feature_flag(ctx: Dispatch, req: FrontendReques
     match server_state.feature_flags.unset(&name) {
         Ok(was_overridden) => {
             let enabled = server_state.feature_flags.get(&name).unwrap_or(false);
+            if boss_work_db::is_router_flag(&name)
+                && let Err(err) = push_router_flags(&server_state.work_db, &server_state.feature_flags)
+            {
+                send_work_error(&sink, &request_id, &err);
+                return;
+            }
             if name == boss_feature_flags::OPENCODE_DURABLE_PROGRESS_ROOT_FLAG {
                 boss_engine_driver::opencode::set_durable_progress_root_enabled(enabled);
             }
@@ -2036,6 +2051,9 @@ pub(super) fn spawn_driver_quota_sampler(server_state: Arc<ServerState>) -> toki
             let cutoff = now.saturating_sub(boss_work_db::DRIVER_QUOTA_RETENTION_DAYS.saturating_mul(86_400));
             if let Err(err) = server_state.work_db.driver_quota_prune(cutoff) {
                 tracing::warn!(?err, "driver_quota: prune failed");
+            }
+            if let Err(err) = server_state.work_db.clear_expired_route_decision_snapshots(now) {
+                tracing::warn!(?err, "route_decisions: snapshot clearing failed");
             }
             let items = if server_state
                 .feature_flags

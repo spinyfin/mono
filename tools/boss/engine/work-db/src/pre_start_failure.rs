@@ -233,7 +233,6 @@ impl WorkDb {
                 execution.status
             );
         }
-
         let now = now_string();
         let new_count = execution.pre_start_failure_count + 1;
         let max_retries = retry_delays.len() as i64;
@@ -362,6 +361,9 @@ impl WorkDb {
             stage_execution_terminal(&mut pending, &tx, execution_id, &execution.work_item_id)?;
         }
         commit_and_publish(tx, pending, &self.event_bus)?;
+        // Only after the commit: a rolled-back failure record must not leave an
+        // outcome that a later start cannot overwrite.
+        crate::route_shadow::mark_launch_outcome(&conn, execution_id, crate::ROUTE_LAUNCH_OUTCOME_FAILED_BEFORE_BRIEF);
         drop(conn);
         if matches!(outcome, PreStartFailureOutcome::PermanentFail)
             && execution.kind == ExecutionKind::PrReviewGuide

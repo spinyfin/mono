@@ -547,6 +547,7 @@ impl WorkDb {
                 branch_naming_json,
             ],
         )?;
+        crate::route_shadow::mark_decision(&conn, &id);
         query_execution(&conn, &id)?.with_context(|| format!("missing answer-agent execution after insert: {id}"))
     }
 

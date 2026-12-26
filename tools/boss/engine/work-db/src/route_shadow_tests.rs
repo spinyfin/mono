@@ -1,0 +1,476 @@
+use std::sync::mpsc::Sender;
+
+use super::*;
+use crate::test_support::{
+    create_ready_chore_execution, create_test_chore_manual, create_test_product_named, seed_daily_automation,
+};
+
+const REPO: &str = "git@github.com:acme/widget.git";
+
+struct FnRouter<F>(F);
+
+impl<F> ShadowRouter for FnRouter<F>
+where
+    F: Fn(&ShadowRouteRequest) -> Result<ShadowRoute> + Send + Sync + 'static,
+{
+    fn route(&self, _: &RouterFleetInputs, request: &ShadowRouteRequest, _: i64) -> Result<ShadowRoute> {
+        (self.0)(request)
+    }
+}
+
+fn chosen() -> ShadowRoute {
+    ShadowRoute::builder()
+        .policy_digest("v1:test")
+        .work_class("implementation")
+        .band("start")
+        .tier("standard")
+        .chosen_driver("codex")
+        .basis("weighted")
+        .decision_json(serde_json::json!({}))
+        .build()
+}
+
+fn install<F>(db: &WorkDb, route: F)
+where
+    F: Fn(&ShadowRouteRequest) -> Result<ShadowRoute> + Send + Sync + 'static,
+{
+    db.install_shadow_router(Arc::new(FnRouter(route))).unwrap();
+}
+
+/// A router that reports the fleet each execution is routed against.
+struct FleetRouter<F>(F);
+
+impl<F> ShadowRouter for FleetRouter<F>
+where
+    F: Fn(&RouterFleetInputs, &str) + Send + Sync + 'static,
+{
+    fn route(&self, fleet: &RouterFleetInputs, request: &ShadowRouteRequest, _: i64) -> Result<ShadowRoute> {
+        (self.0)(fleet, &request.execution_id);
+        Ok(chosen())
+    }
+}
+
+/// Install a router that records what it is asked.
+fn install_recording(db: &WorkDb) -> Arc<Mutex<Vec<ShadowRouteRequest>>> {
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let sink = Arc::clone(&seen);
+    install(db, move |request| {
+        sink.lock().unwrap().push(request.clone());
+        Ok(chosen())
+    });
+    seen
+}
+
+/// A chore in a product of its own.
+fn chore(db: &WorkDb, name: &str) -> Task {
+    let product = create_test_product_named(db, &format!("product-{name}"));
+    create_test_chore_manual(db, product.id, name)
+}
+
+fn create(db: &WorkDb, work_item_id: &str, kind: ExecutionKind) -> String {
+    db.create_execution(
+        CreateExecutionInput::builder()
+            .work_item_id(work_item_id)
+            .kind(kind)
+            .repo_remote_url(REPO)
+            .build(),
+    )
+    .unwrap()
+    .id
+}
+
+type LegacyRow = (Option<String>, String, Option<String>);
+
+fn legacy_row(db: &WorkDb, execution_id: &str) -> Option<LegacyRow> {
+    db.connect()
+        .unwrap()
+        .query_row(
+            "SELECT driver, reason, split_at_decision FROM execution_driver_decisions WHERE execution_id = ?1",
+            [execution_id],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .optional()
+        .unwrap()
+}
+
+fn shadow_rows(db: &WorkDb, execution_id: &str) -> Vec<RouteDecision> {
+    db.flush_route_shadow();
+    db.list_route_decisions_for_execution(execution_id).unwrap()
+}
+
+/// Create one execution of every kind, returning each one's legacy decision.
+fn launch_every_kind(shadow: bool) -> Vec<(ExecutionKind, Option<LegacyRow>, Vec<RouteDecision>)> {
+    let db = WorkDb::open_in_memory().unwrap();
+    db.set_router_flags([(ROUTER_SHADOW_FLAG, shadow)]).unwrap();
+    install(&db, |_| Ok(chosen()));
+    ExecutionKind::ALL
+        .iter()
+        .map(|kind| {
+            let task = chore(&db, kind.as_str());
+            let id = create(&db, &task.id, kind.clone());
+            (kind.clone(), legacy_row(&db, &id), shadow_rows(&db, &id))
+        })
+        .collect()
+}
+
+#[test]
+fn every_kind_gets_a_shadow_beside_an_unchanged_legacy_decision() {
+    let on = launch_every_kind(true);
+    let off = launch_every_kind(false);
+    for ((kind, legacy_on, shadows_on), (_, legacy_off, shadows_off)) in on.into_iter().zip(off) {
+        assert_eq!(
+            legacy_on, legacy_off,
+            "{kind:?}: the legacy decision must not depend on the flag"
+        );
+        assert!(shadows_off.is_empty(), "{kind:?}: flag off records nothing");
+        assert_eq!(shadows_on.len(), 1, "{kind:?}");
+        assert_eq!(shadows_on[0].mode, ROUTE_MODE_SHADOW);
+        if let Some((Some(driver), _, _)) = legacy_on {
+            assert_eq!(
+                shadows_on[0].legacy_driver.as_deref(),
+                Some(driver.as_str()),
+                "{kind:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn the_dedicated_insert_paths_are_shadowed_too() {
+    let db = WorkDb::open_in_memory().unwrap();
+    let seen = install_recording(&db);
+    let product = create_test_product_named(&db, "dedicated");
+
+    let answer = db.create_answer_agent_execution("comment_1", REPO).unwrap().id;
+    let automation = seed_daily_automation(&db, &product.id);
+    let triage = db.create_automation_triage_execution(&automation.id, REPO).unwrap().id;
+
+    for id in [&answer, &triage] {
+        let rows = shadow_rows(&db, id);
+        assert_eq!(rows.len(), 1, "{id}");
+        assert!(rows[0].legacy_driver.is_some(), "{id}");
+    }
+    // The legacy path records nothing for an answer agent: it runs on the
+    // default driver.
+    let snapshot: serde_json::Value =
+        serde_json::from_str(shadow_rows(&db, &answer)[0].snapshot_json.as_deref().unwrap()).unwrap();
+    assert_eq!(snapshot["legacy"]["driver"], boss_engine_effort::ENGINE_DEFAULT_DRIVER);
+    assert_eq!(seen.lock().unwrap().len(), 2);
+}
+
+#[test]
+fn an_answer_agent_runs_under_the_document_owners_product() {
+    const DOC_REPO: &str = "git@github.com:spinyfin/mono.git";
+    let db = WorkDb::open_in_memory().unwrap();
+    let seen = install_recording(&db);
+    let product = create_test_product_named(&db, "documented");
+    db.connect()
+        .unwrap()
+        .execute(
+            "UPDATE products SET default_driver = 'codex' WHERE id = ?1",
+            [&product.id],
+        )
+        .unwrap();
+    let investigation = db
+        .create_investigation(
+            boss_protocol::CreateInvestigationInput::builder()
+                .product_id(product.id.clone())
+                .name("doc owner")
+                .build(),
+        )
+        .unwrap();
+    db.set_task_doc_pointer(&investigation.id, Some(DOC_REPO), Some("main"), Some("docs/design.md"))
+        .unwrap();
+    let comment = db
+        .create_comment(crate::CreateCommentInput {
+            artifact_kind: "pr_doc".into(),
+            artifact_id: format!("pr_doc:{DOC_REPO}:main:docs/design.md"),
+            doc_version: "v1".into(),
+            anchor: boss_protocol::CommentAnchor {
+                exact: "x".into(),
+                prefix: String::new(),
+                suffix: String::new(),
+            },
+            body: "question".into(),
+            author: "human".into(),
+            plain_text_projection_version: 0,
+        })
+        .unwrap();
+
+    let id = db.create_answer_agent_execution(&comment.id, DOC_REPO).unwrap().id;
+
+    let row = shadow_rows(&db, &id).remove(0);
+    assert_eq!(row.legacy_driver.as_deref(), Some("codex"));
+    let seen = seen.lock().unwrap();
+    assert_eq!(seen[0].product.as_deref(), Some(product.slug.as_str()));
+    assert_eq!(seen[0].product_default_driver.as_deref(), Some("codex"));
+}
+
+#[test]
+fn an_admitted_execution_is_not_counted_against_its_own_cap() {
+    let db = WorkDb::open_in_memory().unwrap();
+    let first = create(&db, &chore(&db, "other").id, ExecutionKind::ChoreImplementation);
+    let holder = create(&db, &chore(&db, "holder").id, ExecutionKind::ChoreImplementation);
+    db.connect()
+        .unwrap()
+        .execute(
+            "UPDATE work_executions SET status = 'claimed', driver = 'bedrock' WHERE id = ?1",
+            [&holder],
+        )
+        .unwrap();
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let sink = Arc::clone(&seen);
+    db.install_shadow_router(Arc::new(FleetRouter(move |fleet: &RouterFleetInputs, id: &str| {
+        let live = fleet.live.iter().any(|row| row.execution_id == id);
+        let occupancy = fleet.bedrock_concurrency.as_ref().map(|cap| cap.occupancy);
+        sink.lock().unwrap().push((id.to_owned(), live, occupancy));
+    })))
+    .unwrap();
+
+    // The second decision reuses the fleet the first one read.
+    for id in [&first, &holder] {
+        mark_decision(&db.connect().unwrap(), id);
+    }
+    db.flush_route_shadow();
+
+    assert_eq!(
+        *seen.lock().unwrap(),
+        [(first, false, Some(1)), (holder, false, Some(0))],
+    );
+}
+
+#[test]
+fn a_changed_legacy_reason_or_exclusion_adds_a_row() {
+    let db = WorkDb::open_in_memory().unwrap();
+    install(&db, |_| Ok(chosen()));
+    let task = chore(&db, "explained");
+    let id = create(&db, &task.id, ExecutionKind::ChoreImplementation);
+    db.flush_route_shadow();
+    let rows_after = |reason: &str, exclusion: &str| {
+        db.connect()
+            .unwrap()
+            .execute(
+                "UPDATE execution_driver_decisions SET reason = ?2, split_at_decision = ?3 WHERE execution_id = ?1",
+                params![id, reason, serde_json::json!({ "exclusions": [exclusion] }).to_string()],
+            )
+            .unwrap();
+        mark_decision(&db.connect().unwrap(), &id);
+        shadow_rows(&db, &id).len()
+    };
+
+    let overflow = crate::driver_allocation::REASON_ALLOCATION_OVERFLOW;
+    assert_eq!(rows_after(overflow, "codex: no enabled host"), 2);
+    assert_eq!(rows_after(overflow, "codex: no enabled host"), 2);
+    assert_eq!(rows_after(overflow, "kiro: no enabled host"), 3);
+    assert_eq!(rows_after("other_reason", "kiro: no enabled host"), 4);
+}
+
+#[test]
+fn admission_leaves_the_legacy_decision_unchanged_by_the_flag() {
+    let admit = |shadow: bool| {
+        let db = WorkDb::open_in_memory().unwrap();
+        db.set_router_flags([(ROUTER_SHADOW_FLAG, shadow)]).unwrap();
+        install(&db, |_| Ok(chosen()));
+        ExecutionKind::ALL
+            .iter()
+            .map(|kind| {
+                let task = chore(&db, kind.as_str());
+                let id = db
+                    .create_execution(
+                        CreateExecutionInput::builder()
+                            .work_item_id(task.id)
+                            .kind(kind.clone())
+                            .status(ExecutionStatus::Ready)
+                            .repo_remote_url(REPO)
+                            .build(),
+                    )
+                    .unwrap()
+                    .id;
+                let claim = format!("{:?}", db.claim_execution_for_dispatch(&id).unwrap());
+                let refresh = db.refresh_execution_driver_decision(&id).map_err(|err| err.to_string());
+                let status = db.get_execution(&id).unwrap().status;
+                assert_eq!(shadow_rows(&db, &id).is_empty(), !shadow, "{kind:?}");
+                let legacy = legacy_row(&db, &id);
+                (kind.clone(), claim, format!("{refresh:?}"), status, legacy)
+            })
+            .collect::<Vec<_>>()
+    };
+
+    let on = admit(true);
+    assert!(on.iter().any(|row| row.3 == ExecutionStatus::Claimed), "{on:?}");
+    assert_eq!(on, admit(false));
+}
+
+#[test]
+fn a_rolled_back_start_failure_records_no_outcome() {
+    let db = WorkDb::open_in_memory().unwrap();
+    install(&db, |_| Ok(chosen()));
+    let task = chore(&db, "rolled-back");
+    let id = create_ready_chore_execution(&db, task.id).id;
+    db.connect()
+        .unwrap()
+        .execute_batch(
+            "CREATE TRIGGER refuse_runs BEFORE INSERT ON work_runs
+             BEGIN SELECT RAISE(ABORT, 'refused'); END;",
+        )
+        .unwrap();
+
+    db.record_pre_start_failure(&id, "agent-1", None, "spawn failed", &[])
+        .unwrap_err();
+
+    assert_eq!(shadow_rows(&db, &id)[0].launch_outcome, None);
+}
+
+#[test]
+fn owner_pins_reach_the_router_except_for_review_kinds() {
+    let db = WorkDb::open_in_memory().unwrap();
+    let seen = install_recording(&db);
+    let task = chore(&db, "pinned");
+    db.connect()
+        .unwrap()
+        .execute("UPDATE tasks SET driver = 'codex' WHERE id = ?1", [&task.id])
+        .unwrap();
+
+    create(&db, &task.id, ExecutionKind::ChoreImplementation);
+    let review_task = chore(&db, "reviewed");
+    db.connect()
+        .unwrap()
+        .execute("UPDATE tasks SET driver = 'codex' WHERE id = ?1", [&review_task.id])
+        .unwrap();
+    create(&db, &review_task.id, ExecutionKind::PrReview);
+    db.flush_route_shadow();
+
+    let seen = seen.lock().unwrap();
+    assert_eq!(seen[0].pinned_driver.as_deref(), Some("codex"));
+    assert_eq!(seen[1].pinned_driver, None);
+}
+
+#[test]
+fn a_router_fault_leaves_the_legacy_decision_and_later_shadows_intact() {
+    let db = WorkDb::open_in_memory().unwrap();
+    install(&db, |request| match request.execution_kind {
+        ExecutionKind::ChoreImplementation => anyhow::bail!("router fault"),
+        ExecutionKind::TaskImplementation => panic!("router panic"),
+        _ => Ok(chosen()),
+    });
+
+    for kind in [ExecutionKind::ChoreImplementation, ExecutionKind::TaskImplementation] {
+        let task = chore(&db, kind.as_str());
+        let id = create(&db, &task.id, kind);
+        assert!(shadow_rows(&db, &id).is_empty());
+        assert!(legacy_row(&db, &id).is_some());
+    }
+
+    let task = chore(&db, "after");
+    let id = create(&db, &task.id, ExecutionKind::CiRemediation);
+    assert_eq!(shadow_rows(&db, &id).len(), 1);
+}
+
+#[test]
+fn a_slow_router_does_not_delay_the_legacy_decision() {
+    let db = WorkDb::open_in_memory().unwrap();
+    let (release, blocked) = channel::<()>();
+    let blocked = Mutex::new(blocked);
+    install(&db, move |_| {
+        blocked.lock().unwrap().recv()?;
+        Ok(chosen())
+    });
+    let first = chore(&db, "first");
+    let second = chore(&db, "second");
+
+    // Both return while the router is still inside its first call.
+    let first = create(&db, &first.id, ExecutionKind::ChoreImplementation);
+    let second = create(&db, &second.id, ExecutionKind::ChoreImplementation);
+    assert!(legacy_row(&db, &second).is_some());
+    assert!(db.list_route_decisions_for_execution(&first).unwrap().is_empty());
+
+    for _ in 0..2 {
+        Sender::send(&release, ()).unwrap();
+    }
+    assert_eq!(shadow_rows(&db, &first).len(), 1);
+    assert_eq!(shadow_rows(&db, &second).len(), 1);
+}
+
+#[test]
+fn the_launch_outcome_lands_on_the_shadow_decision() {
+    let db = WorkDb::open_in_memory().unwrap();
+    install(&db, |_| Ok(chosen()));
+    let task = chore(&db, "outcome");
+    let id = create(&db, &task.id, ExecutionKind::ChoreImplementation);
+    let outcome = || shadow_rows(&db, &id)[0].launch_outcome.clone();
+
+    db.note_route_launch_outcome(&id, ROUTE_LAUNCH_OUTCOME_STARTED);
+    assert_eq!(outcome().as_deref(), Some(ROUTE_LAUNCH_OUTCOME_STARTED));
+    // A start that then fails before its brief is corrected, and stays so.
+    db.note_route_launch_outcome(&id, ROUTE_LAUNCH_OUTCOME_FAILED_BEFORE_BRIEF);
+    db.note_route_launch_outcome(&id, ROUTE_LAUNCH_OUTCOME_STARTED);
+    assert_eq!(outcome().as_deref(), Some(ROUTE_LAUNCH_OUTCOME_FAILED_BEFORE_BRIEF));
+}
+
+#[test]
+fn a_recorded_start_failure_marks_the_shadow_decision() {
+    let db = WorkDb::open_in_memory().unwrap();
+    install(&db, |_| Ok(chosen()));
+    let task = chore(&db, "fails");
+    let id = create_ready_chore_execution(&db, task.id).id;
+
+    db.record_pre_start_failure(&id, "agent-1", None, "spawn failed", &[])
+        .unwrap();
+
+    assert_eq!(
+        shadow_rows(&db, &id)[0].launch_outcome.as_deref(),
+        Some(ROUTE_LAUNCH_OUTCOME_FAILED_BEFORE_BRIEF),
+    );
+}
+
+#[test]
+fn only_router_flags_are_stored() {
+    let db = WorkDb::open_in_memory().unwrap();
+    db.set_router_flags([("router", true), ("route_later", false), ("routine", true)])
+        .unwrap();
+
+    let stored = db
+        .get_metadata(crate::route_flags::ROUTER_FLAGS_METADATA_KEY)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&stored).unwrap(),
+        serde_json::json!({ "route_later": false, "router": true }),
+    );
+}
+
+#[test]
+fn the_legacy_reason_and_split_are_kept_for_comparison() {
+    let db = WorkDb::open_in_memory().unwrap();
+    let task = chore(&db, "compared");
+    let id = create(&db, &task.id, ExecutionKind::ChoreImplementation);
+    let split = serde_json::json!({
+        "exclusions": ["codex: no enabled host"],
+        "overflow_from": "kiro",
+        "trial_key": "some_trial",
+        "trial_arm": "control",
+    });
+    db.connect()
+        .unwrap()
+        .execute(
+            "UPDATE execution_driver_decisions SET reason = ?2, split_at_decision = ?3 WHERE execution_id = ?1",
+            params![
+                id,
+                crate::driver_allocation::REASON_ALLOCATION_OVERFLOW,
+                split.to_string()
+            ],
+        )
+        .unwrap();
+    install(&db, |_| Ok(chosen()));
+    crate::route_shadow::mark_decision(&db.connect().unwrap(), &id);
+
+    let row = shadow_rows(&db, &id).remove(0);
+    assert_eq!(row.trial_key.as_deref(), Some("some_trial"));
+    assert_eq!(row.trial_arm.as_deref(), Some("control"));
+    let snapshot: serde_json::Value = serde_json::from_str(row.snapshot_json.as_deref().unwrap()).unwrap();
+    assert_eq!(
+        snapshot["legacy"]["reason"],
+        crate::driver_allocation::REASON_ALLOCATION_OVERFLOW
+    );
+    assert_eq!(snapshot["legacy"]["split_at_decision"], split);
+}
