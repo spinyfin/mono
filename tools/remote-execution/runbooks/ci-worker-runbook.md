@@ -14,7 +14,7 @@ classes:
   azure-spot:
     {
       os: linux,
-      notes: "Azure Spot Standard_D16ads_v5 (16 vCPUs, 64 GiB RAM, 600 GiB disposable local NVMe SSD); remote-execution worker only",
+      notes: "Azure Spot Standard_F32ads_v7 (32 vCPUs, 128 GiB RAM, four 880 GiB disposable local NVMe disks, one used); remote-execution worker only",
     }
 hosts:
   gravitas: { class: mac-studio, os: mac, notes: "28 slots, 4 macos-arm64 + 2 bazel-any agents" }
@@ -63,14 +63,14 @@ hosts:
       class: azure-spot,
       os: linux,
       status: planned,
-      notes: "First D16ads v5 Spot Linux worker (8 slots, 600 GiB disposable NVMe, 240 GiB initial ext4 CAS cap / provisional 450 GiB target; test-only routing gate, no Buildkite agent)",
+      notes: "First F32ads v7 Spot Linux worker (32 slots, one 880 GiB disposable NVMe disk, 240 GiB initial ext4 CAS cap / provisional 450 GiB target; test-only routing gate, no Buildkite agent)",
     }
   balveda:
     {
       class: azure-spot,
       os: linux,
       status: planned,
-      notes: "Second D16ads v5 Spot Linux worker (8 slots; onboard only after horza passes test-only routing, drain, and eviction/rejoin gates)",
+      notes: "Second F32ads v7 Spot Linux worker (32 slots; needs the Spot vCPU quota raised to 64; onboard only after horza passes test-only routing, drain, and eviction/rejoin gates)",
     }
 ---
 
@@ -178,17 +178,17 @@ Common to every local Linux host (`beelink-ser`, `nuc11`):
 
 Azure Spot Linux worker hosts (`azure-spot`, remote-execution worker only):
 
-| Host      | Hardware                                                                              | Role                                                                | Worker slots                   | Local CAS cap (`max_bytes`)                                                                     | Worker data                                   | Hub address in worker config                    | Buildkite agents |
-| --------- | ------------------------------------------------------------------------------------- | ------------------------------------------------------------------- | ------------------------------ | ----------------------------------------------------------------------------------------------- | --------------------------------------------- | ----------------------------------------------- | ---------------- |
-| `horza`   | Azure Spot `Standard_D16ads_v5` (16 vCPUs, 64 GiB RAM, 600 GiB disposable local NVMe) | Planned first cloud Linux worker (gated on verified test-only pool) | 8 (`MemoryHigh=32G`/`Max=36G`) | Provisional 450 GiB (`483183820800` B); start at 240 GiB (`257698037760` B) on non-reflink ext4 | `/mnt/ephemeral/nativelink-linux-worker/v1.8` | Private endpoint (`rbe.dubh.org` via Tailscale) | none             |
-| `balveda` | Azure Spot `Standard_D16ads_v5` (16 vCPUs, 64 GiB RAM, 600 GiB disposable local NVMe) | Planned second cloud Linux worker (only after `horza` L10)          | 8 (`MemoryHigh=32G`/`Max=36G`) | Provisional 450 GiB (`483183820800` B); start at 240 GiB (`257698037760` B) on non-reflink ext4 | `/mnt/ephemeral/nativelink-linux-worker/v1.8` | Private endpoint (`rbe.dubh.org` via Tailscale) | none             |
+| Host      | Hardware                                                                                   | Role                                                                | Worker slots                      | Local CAS cap (`max_bytes`)                                                                     | Worker data                                   | Hub address in worker config                    | Buildkite agents |
+| --------- | ------------------------------------------------------------------------------------------ | ------------------------------------------------------------------- | --------------------------------- | ----------------------------------------------------------------------------------------------- | --------------------------------------------- | ----------------------------------------------- | ---------------- |
+| `horza`   | Azure Spot `Standard_F32ads_v7` (32 vCPUs, 128 GiB RAM, 4 × 880 GiB disposable local NVMe) | Planned first cloud Linux worker (gated on verified test-only pool) | 32 (`MemoryHigh=112G`/`Max=120G`) | Provisional 450 GiB (`483183820800` B); start at 240 GiB (`257698037760` B) on non-reflink ext4 | `/mnt/ephemeral/nativelink-linux-worker/v1.8` | Private endpoint (`rbe.dubh.org` via Tailscale) | none             |
+| `balveda` | Azure Spot `Standard_F32ads_v7` (32 vCPUs, 128 GiB RAM, 4 × 880 GiB disposable local NVMe) | Planned second cloud Linux worker (only after `horza` L10)          | 32 (`MemoryHigh=112G`/`Max=120G`) | Provisional 450 GiB (`483183820800` B); start at 240 GiB (`257698037760` B) on non-reflink ext4 | `/mnt/ephemeral/nativelink-linux-worker/v1.8` | Private endpoint (`rbe.dubh.org` via Tailscale) | none             |
 
 Azure Spot boundaries:
 
-- **Worker-only, one resource group per VM.** A16–A20 create each VM in the "Boss" subscription, E10 pauses and restarts it, and N10 deletes it. Each VM has Ubuntu Server 26.04 LTS (`x86_64`), Spot eviction policy **`Deallocate`** (preserving the persistent OS disk across eviction while discarding the 600 GiB local NVMe SSD), no inbound NSG rule from the internet, no Azure Managed Identity, and SSH key access for `bduff` over Tailscale only. Never install or register `buildkite-agent` on a Spot VM (a preemption mid-job fails the Buildkite step outright), never place GitHub push keys or Buildkite tokens on it, and never add a Spot VM to `release/hosts.json`'s static `hosts` list, `NATIVELINK_DEPLOY_KNOWN_HOSTS`, `NL_HEALTH_EXPECTED_WORKERS`, or production agents' `CI_LINUX_SANDBOX_STATUS_URLS`:
+- **Worker-only, one resource group per VM.** A16–A20 create each VM in the "Boss" subscription, E10 pauses and restarts it, and N10 deletes it. Each VM has Ubuntu Server 26.04 LTS (`x86_64`), Spot eviction policy **`Deallocate`** (preserving the persistent OS disk across eviction while discarding the local NVMe disks), no inbound NSG rule from the internet, no Azure Managed Identity, and SSH key access for `bduff` over Tailscale only. Never install or register `buildkite-agent` on a Spot VM (a preemption mid-job fails the Buildkite step outright), never place GitHub push keys or Buildkite tokens on it, and never add a Spot VM to `release/hosts.json`'s static `hosts` list, `NATIVELINK_DEPLOY_KNOWN_HOSTS`, `NL_HEALTH_EXPECTED_WORKERS`, or production agents' `CI_LINUX_SANDBOX_STATUS_URLS`:
   - **Source-verified `release/hosts.json` rollout block (`mono#5371`):** `nativelink/release/controller.py` queries every `hosts.json` entry over SSH (`installed_version` under `--ci-policy` and `annotate_installed_slots`), enforces exact set equality between connected non-draining `MAIN_SCHEDULER` workers and `hosts.json` in `fleet_ready` (before staging, before preflight, and again before draining each individual host), and runs SSH `stage` plus `preflight` across every listed host before draining any worker. A single offline or deallocated Spot VM in `hosts.json` aborts worker rollouts for the entire macOS and on-premises Linux fleet, and `worker_policy.py` increments `automatic-workers.json` `failures` before launching `controller.py` (`FAILURE_LIMIT = 2`), halting all automatic worker rollouts after two failed attempts (`nl-worker-rollout-failed`). In addition, `prometheus/validate.py` requires static `node` scrape targets in `prometheus.yml` to match the static `hosts` list 1:1; Spot targets belong in the separate `node-ephemeral` job, which must match `ephemeral_hosts`, and including an interruptible VM in `NL_HEALTH_EXPECTED_WORKERS` or `CI_LINUX_SANDBOX_STATUS_URLS` fails `hub-health.sh` or `linux-sandbox-drift.py` whenever the VM is evicted.
-- **Persistent config vs disposable local SSD, and provisional 450 GiB CAS cap (`mono#5371`).** Binaries, `worker.json5`, `action-sandbox.sh`, systemd units, `/etc/nativelink-ephemeral.conf`, `/usr/local/sbin/nativelink-ephemeral-init`, and Tailscale state live on the persistent OS disk. Only `/mnt/ephemeral/nativelink-linux-worker/v1.8/{content,tmp,work}` (and NativeLink's `<content_path>.exec` sibling) live on the 600 GiB disposable NVMe SSD. `nativelink-ephemeral.service` identifies that disk by Azure ephemeral identity on every boot/reallocation, formats it `ext4` (`-m 0 -O large_dir -L nl_ephemeral`), and writes `.ready`; `nativelink-worker.service` fails closed with exit `78` (`RestartPreventExitStatus=78`) against an unmounted `0555` `/mnt/ephemeral` root if initialization fails.
-  - **Source-verified `<content_path>.exec` non-reflink disk exhaustion risk (`mono#5371`):** In NativeLink v1.8.6 `FilesystemStore` ([`filesystem_store.rs`](https://github.com/spinyfin/nativelink/blob/c64e4bb75ff38473caa4fcf2467885e123a1d6a7/nativelink-store/src/filesystem_store.rs) in the `spinyfin/nativelink` fork; `stale-entry-recovery` in [Version and fork changes](../README.md#version-and-fork-changes)), primary blobs in `<data>/content` are stored `0o444` and tracked by `evicting_map` against `eviction_policy.max_bytes`, whereas every executable action input (`+x`) is materialized into `<data>/content.exec` via `std::fs::copy` + `chmod 0o555`. `<data>/content.exec` is invisible to `max_bytes` and deleted only when its primary digest is evicted (`ExecutableVariantRemover`), bounding store usage to `2 * max_bytes` in the worst case. Unlike macOS APFS (`clonefile(2)`) or Copy-on-Write reflink filesystems (`xfs -m reflink=1`), **`ext4` has no reflink support**, so `std::fs::copy` allocates full separate physical blocks for every `.exec` copy. On the 600 GiB temporary SSD (~588 GiB usable `ext4 -m 0`), the proposed **450 GiB (`483,183,820,800` B) CAS cap is provisional**: `450 GiB content + ~32 GiB work + ~4 GiB tmp = 486 GiB` leaves only ~102 GiB for both `content.exec` and free headroom, exhausting the temporary disk (`ENOSPC` / `os error 28`) once uncounted executable copies exceed ~102 GiB (~23% of a 450 GiB cache, easily exceeded by linked Rust test binaries). J21 therefore defaults non-reflink `ext4` to a fail-safe **`240 GiB` (`257,698,037,760` B)** cap (`2 * 240 GiB + 36 GiB = 516 GiB <= ~588 GiB`) and blocks unacknowledged higher caps until `content.exec / content` is measured under soak or `/mnt/ephemeral` uses verified CoW reflinks.
+- **Persistent config vs disposable local SSD, and provisional 450 GiB CAS cap (`mono#5371`).** Binaries, `worker.json5`, `action-sandbox.sh`, systemd units, `/etc/nativelink-ephemeral.conf`, `/usr/local/sbin/nativelink-ephemeral-init`, and Tailscale state live on the persistent OS disk. Only `/mnt/ephemeral/nativelink-linux-worker/v1.8/{content,tmp,work}` (and NativeLink's `<content_path>.exec` sibling) live on one of the four 880 GiB disposable NVMe disks. `nativelink-ephemeral.service` identifies that disk by Azure ephemeral identity on every boot/reallocation, formats it `ext4` (`-m 0 -O large_dir -L nl_ephemeral`), and writes `.ready`; `nativelink-worker.service` fails closed with exit `78` (`RestartPreventExitStatus=78`) against an unmounted `0555` `/mnt/ephemeral` root if initialization fails.
+  - **Source-verified `<content_path>.exec` non-reflink disk exhaustion risk (`mono#5371`):** In NativeLink v1.8.6 `FilesystemStore` ([`filesystem_store.rs`](https://github.com/spinyfin/nativelink/blob/c64e4bb75ff38473caa4fcf2467885e123a1d6a7/nativelink-store/src/filesystem_store.rs) in the `spinyfin/nativelink` fork; `stale-entry-recovery` in [Version and fork changes](../README.md#version-and-fork-changes)), primary blobs in `<data>/content` are stored `0o444` and tracked by `evicting_map` against `eviction_policy.max_bytes`, whereas every executable action input (`+x`) is materialized into `<data>/content.exec` via `std::fs::copy` + `chmod 0o555`. `<data>/content.exec` is invisible to `max_bytes` and deleted only when its primary digest is evicted (`ExecutableVariantRemover`), bounding store usage to `2 * max_bytes` in the worst case. Unlike macOS APFS (`clonefile(2)`) or Copy-on-Write reflink filesystems (`xfs -m reflink=1`), **`ext4` has no reflink support**, so `std::fs::copy` allocates full separate physical blocks for every `.exec` copy. On one 880 GiB temporary disk (~860 GiB usable `ext4 -m 0`), the proposed **450 GiB (`483,183,820,800` B) CAS cap is provisional**: `450 GiB content + ~32 GiB work + ~4 GiB tmp = 486 GiB` leaves only ~374 GiB for both `content.exec` and free headroom, exhausting the temporary disk (`ENOSPC` / `os error 28`) once uncounted executable copies exceed ~374 GiB (~83% of a 450 GiB cache). J21 therefore defaults non-reflink `ext4` to a fail-safe **`240 GiB` (`257,698,037,760` B)** cap (`2 * 240 GiB + 36 GiB = 516 GiB <= ~860 GiB`) and blocks unacknowledged higher caps until `content.exec / content` is measured under soak or `/mnt/ephemeral` uses verified CoW reflinks.
 - **Test-only routing is the fork's `spot_spillover` policy, on the same scheduler and port.** A Spot worker registers with `MAIN_SCHEDULER` on `:50061` like every other worker. What keeps it test-only is the hub's `spot_spillover` setting ([fork PR 6](https://github.com/spinyfin/nativelink/pull/6), commit `466e6c9d54ef`; [reference](https://github.com/spinyfin/nativelink/blob/466e6c9d54ef509e215096850c05ef3233b975b8/web/apps/docs/content/docs/configuration/platform-properties.mdx)) together with exact `worker_tier` and `worker-host` values:
   - Only an action whose Bazel request metadata says `TestRunner`, that asks for `OSFamily=linux`, and that carries no local pin can run on Spot. Compiles never run there, even when pinned to the Spot host. A caller cannot claim eligibility through its own properties.
   - Eligible tests go to local workers first and reach Spot only when every eligible local worker is full.
@@ -252,7 +252,7 @@ Azure Spot boundaries:
 
 - [ ] Check the Azure subscription, Spot quota and existing resources (read-only) {#a16 who=laptop hosts=azure-spot}
 
-  A16–A20 create this host's VM. They need the Azure CLI (`brew install azure-cli`, then `az login`) and Tailscale signed in on the laptop. Every command names the subscription **"Boss"** itself, because the laptop's default subscription is a different one with only 3 Spot vCPUs. Never rely on `az account set`.
+  A16–A20 create this host's VM. They need the Azure CLI (`brew install azure-cli`, then `az login`) and Tailscale signed in on the laptop. Every command names the subscription **"Boss"** itself, because the laptop's default subscription is a different one with only 3 Spot vCPUs. Never rely on `az account set`. One `Standard_F32ads_v7` uses the whole approved Spot quota of 32 vCPUs, so a second VM (`balveda`) needs the quota raised to 64 first; A16 stops until then. To change the size of a VM that already exists, follow N11.
 
   **Order for the first VM.** The hub release that the worker needs is not required to create the VM or test its network:
 
@@ -266,7 +266,7 @@ Azure Spot boundaries:
   ```sh
   HOST='<host>' python3 - <<'PY'
   import json, os, re, subprocess, sys
-  SUB, REGION, SIZE, IMAGE = 'Boss', 'eastus', 'Standard_D16ads_v5', 'Canonical:ubuntu-26_04-lts:server:latest'
+  SUB, REGION, SIZE, IMAGE = 'Boss', 'eastus', 'Standard_F32ads_v7', 'Canonical:ubuntu-26_04-lts:server:latest'
   host = os.environ['HOST']
   assert re.fullmatch(r'[a-z]+', host), f'{host!r} must be lowercase letters only (A15)'
   group = f'ci-spot-{host}'
@@ -287,11 +287,11 @@ Azure Spot boundaries:
       problems.append('no single Spot vCPU quota entry (lowPriorityCores) found')
   else:
       limit, used = int(usage[0]['limit']), int(usage[0]['currentValue'])
-      print(f'Spot vCPUs in {REGION}: {used} used of {limit} (32 approved; one VM needs 16)')
+      print(f'Spot vCPUs in {REGION}: {used} used of {limit} (32 approved; one VM needs 32)')
       if limit < 32:
           problems.append(f'Spot vCPU limit is {limit}, expected the approved 32')
-      if limit - used < 16:
-          problems.append(f'only {limit - used} Spot vCPUs free, one VM needs 16')
+      if limit - used < 32:
+          problems.append(f'only {limit - used} Spot vCPUs free, one VM needs 32')
   skus = [s for s in az('vm', 'list-skus', '--location', REGION, '--size', SIZE) if s['name'] == SIZE]
   print(f'{SIZE} offered in {REGION}: {bool(skus)}')
   if not skus or any(r.get('type') == 'Location' for s in skus for r in s.get('restrictions') or []):
@@ -365,7 +365,7 @@ Azure Spot boundaries:
 
   **This is the first step that costs money, and creating each VM needs the repo owner's approval.** Run it once as it stands: it prints the exact commands and stops without changing anything. When the plan is approved, put the phrase it prints in `CONFIRM` and run it again. Create `horza` first. `balveda`'s phrase also states that `horza` has passed its soak (L10).
 
-  Current prices: [Linux VMs](https://azure.microsoft.com/en-us/pricing/details/virtual-machines/linux/) (East US, `D16ads v5`, Spot column), [managed disks](https://azure.microsoft.com/en-us/pricing/details/managed-disks/), [public IPs](https://azure.microsoft.com/en-us/pricing/details/ip-addresses/), [bandwidth](https://azure.microsoft.com/en-us/pricing/details/bandwidth/). On 2026-12-23 the list prices were about USD 0.17/hour for the VM on Spot, USD 9.60/month for the disk and USD 0.005/hour for the public IP. Spot prices move: `--max-price -1` accepts up to the pay-as-you-go price, then USD 0.82/hour, rather than evicting the VM over price.
+  Current prices: [Linux VMs](https://azure.microsoft.com/en-us/pricing/details/virtual-machines/linux/) (East US, `F32ads v7`, Spot column), [managed disks](https://azure.microsoft.com/en-us/pricing/details/managed-disks/), [public IPs](https://azure.microsoft.com/en-us/pricing/details/ip-addresses/), [bandwidth](https://azure.microsoft.com/en-us/pricing/details/bandwidth/). On 2026-12-26 the VM on Spot was about USD 0.51/hour (about USD 375/month if left running all the time). The disk was about USD 9.60/month and the public IP USD 0.005/hour, about USD 13/month while the VM is deallocated. Spot prices move: `--max-price -1` accepts up to the pay-as-you-go price rather than evicting the VM over price.
 
   Why the network is built this way:
 
@@ -379,7 +379,7 @@ Azure Spot boundaries:
   HOST='<host>' CONFIRM='' python3 - <<'PY'
   import json, os, re, shlex, subprocess, sys
   from pathlib import Path
-  SUB, REGION, SIZE, IMAGE = 'Boss', 'eastus', 'Standard_D16ads_v5', 'Canonical:ubuntu-26_04-lts:server:latest'
+  SUB, REGION, SIZE, IMAGE = 'Boss', 'eastus', 'Standard_F32ads_v7', 'Canonical:ubuntu-26_04-lts:server:latest'
   host = os.environ['HOST']
   assert re.fullmatch(r'[a-z]+', host), f'bad host name {host!r}'
   group = f'ci-spot-{host}'
@@ -406,12 +406,12 @@ Azure Spot boundaries:
       ('network', 'nic', 'create', *at, '--name', f'{host}-nic', '--vnet-name', f'{host}-vnet', '--subnet', 'worker',
        '--network-security-group', f'{host}-nsg', '--public-ip-address', f'{host}-ip', *tags),
       ('vm', 'create', *at, '--name', host, '--computer-name', host, '--size', SIZE, '--image', IMAGE,
-       '--priority', 'Spot', '--eviction-policy', 'Deallocate', '--max-price', '-1', '--nics', f'{host}-nic',
+       '--priority', 'Spot', '--eviction-policy', 'Deallocate', '--disk-controller-type', 'NVMe', '--max-price', '-1', '--nics', f'{host}-nic',
        '--admin-username', 'bduff', '--authentication-type', 'ssh', '--ssh-key-values', str(key),
        '--os-disk-name', f'{host}-os', '--os-disk-size-gb', '128', '--storage-sku', 'StandardSSD_LRS', '--os-disk-delete-option', 'Delete', *tags),
   ]
   print(f'Will create in subscription {SUB}, region {REGION}, resource group {group}:')
-  print(f'  - VM {host}: {SIZE}, Ubuntu Server 26.04 LTS x86_64, Spot, evicted by Deallocate, no managed identity')
+  print(f'  - VM {host}: {SIZE}, Ubuntu Server 26.04 LTS x86_64, Spot, evicted by Deallocate, NVMe disk controller, no managed identity')
   print(f'  - 128 GiB Standard SSD OS disk {host}-os, Standard static public IP {host}-ip')
   print(f'  - security group with no inbound allow rules, network and network interface (no charge)')
   for command in plan:
@@ -517,7 +517,8 @@ Azure Spot boundaries:
   vm = az('vm', 'show', '--name', host)
   image, login = vm['storageProfile']['imageReference'], vm['osProfile']
   check('region', vm['location'], 'eastus')
-  check('size', vm['hardwareProfile']['vmSize'], 'Standard_D16ads_v5')
+  check('size', vm['hardwareProfile']['vmSize'], 'Standard_F32ads_v7')
+  check('disk controller', vm['storageProfile'].get('diskControllerType'), 'NVMe')
   check('priority', vm.get('priority'), 'Spot')
   check('eviction policy', vm.get('evictionPolicy'), 'Deallocate')
   check('image', [image.get('publisher'), image.get('offer'), image.get('sku')], ['Canonical', 'ubuntu-26_04-lts', 'server'])
@@ -565,14 +566,14 @@ Azure Spot boundaries:
   Requires the VM created in A16–A20. Do not change production repo configs here. Before connecting:
 
   1. **One then two VMs.** Onboard `horza` end-to-end first. Do not create `balveda` until `horza` completes J24–J27 and L7–L10 on the verified test-only route.
-  2. **VM contract.** A18 creates the VM to this contract and A20 checks it. The VMs belong in the Azure subscription named **"Boss"**, in **East US** (`eastus`): `Standard_D16ads_v5` (16 vCPUs, 64 GiB RAM, 600 GiB local ephemeral NVMe temp SSD), Ubuntu Server 26.04 LTS, Spot priority with eviction policy **`Deallocate`** (never `Delete`, which destroys the persistent OS disk on preemption), login user `bduff` with SSH public-key auth, no Azure Managed Identity, and no inbound NSG rule from the internet at any time. Azure CLI commands must select that subscription explicitly (for example `az ... --subscription "Boss"`): the CLI default on the laptop is a different subscription with only 3 Spot vCPUs, while `"Boss"` has 32 approved.
+  2. **VM contract.** A18 creates the VM to this contract and A20 checks it. The VMs belong in the Azure subscription named **"Boss"**, in **East US** (`eastus`): `Standard_F32ads_v7` (32 vCPUs on 32 physical cores, 128 GiB RAM, four 880 GiB local ephemeral NVMe disks) with the NVMe disk controller (the only one this size offers), Ubuntu Server 26.04 LTS, Spot priority with eviction policy **`Deallocate`** (never `Delete`, which destroys the persistent OS disk on preemption), login user `bduff` with SSH public-key auth, no Azure Managed Identity, and no inbound NSG rule from the internet at any time. Azure CLI commands must select that subscription explicitly (for example `az ... --subscription "Boss"`): the CLI default on the laptop is a different subscription with only 3 Spot vCPUs, while `"Boss"` has 32 approved.
   3. **Single-word lowercase identity (`^[a-z]+$`), until mono#5401 is deployed.** `headcrash`'s deployed `worker-slots-exporter.py` parses each worker ID (`<host>-<uuid>`) with `^([a-z]+)-`. A hostname containing digits maps to `host="unknown"`, and a hyphenated prefix (`az-spot-1`, `az-spot-2`) collapses both workers onto `host="az"`. Keep `horza` and `balveda` (or, if provisioned under different names, update the `hosts:` front-matter keys to single-word `^[a-z]+$` names that do not collide with `release/hosts.json` before starting `runbooks:serve`), keeping each name identical across the guest hostname, `worker-host`, and `spot_hosts`. **This rule becomes unnecessary once [mono#5401](https://github.com/spinyfin/mono/pull/5401) is merged and its hub release is deployed on `headcrash`:** the exporter then reads the host from the exact `worker-host` property, so hyphenated names stay distinct. Merging alone is not enough. At that point drop the `^[a-z]+$` checks here and in C24, J21 and J24; the rule against colliding with `release/hosts.json` stays.
   4. **Release prerequisites, blocking J20 onwards.** All of these come from separate reviewed changes. They do not block creating the VM (A16–A20), E8, E9 or any other step before J20. Confirm each is merged **and deployed** before J20, and leave the VM deallocated (E10) while you wait; do not hand-edit any of them on a host:
      - Approved private connectivity and home-upload budget between Azure and `headcrash` (`mono#5371`; checked in E8 and E9), plus the Linux worker HTTP/2 keepalive parity it calls for.
      - `NATIVELINK_COMMIT` in `nativelink/build-worker.sh` is a fork commit that contains `466e6c9d54ef`, and the hub and every worker run that release. An older hub rejects the `spot_spillover` field.
      - Every static worker, Linux and macOS, registers `worker_tier=local`, `local_only=1` and its own non-empty `worker-host`. Roll this out before the hub gets `spot_spillover`.
      - `nativelink/hub.json5` declares `OSFamily`, `local_only`, `worker_tier` and `worker-host` as `exact`, and its `MAIN_SCHEDULER` simple scheduler has `spot_spillover` with `spot_hosts` listing the exact Spot `worker-host` names and `quarantine_on_connect: true`. `enabled` starts `false`. If it is bound to an environment variable, `release/hub.json` must render that variable; the hub rollout rejects unmanaged `hub.env` keys.
-     - `release/hosts.json` lists this host in `ephemeral_hosts` (initially `horza` only; do not add `balveda` until L10) with `platform: "linux-x86_64"`, `tier: "spot"` and `slots: 8`, with the matching `node-ephemeral` target added to `prometheus/prometheus.yml` in the same change (`prometheus/validate.py` rejects a mismatch), and the approved `nativelink-hub-deploy` has rendered `NL_HEALTH_STATIC_WORKERS` and `NL_HEALTH_EPHEMERAL_WORKERS` (including this host) into `headcrash`'s deployed `hub.env`. Merging the entry selects a new NativeLink release (versioned by build number and commit), but the entry takes effect only after that hub rollout. Deploy the hub before reconnecting horza with 8 slots: the rendered `NL_HEALTH_EPHEMERAL_SPECS` must contain `horza:linux-x86_64:8`. If horza connects first while the hub still expects 16, hub health reports `Slot drift on ephemeral worker horza` and the exporter counts it as unexpected. J24 refuses to start the worker until the deployed identity list includes it; that identity check alone does not verify its slot count.
+     - `release/hosts.json` lists this host in `ephemeral_hosts` (initially `horza` only; do not add `balveda` until L10) with `platform: "linux-x86_64"`, `tier: "spot"` and `slots: 32`, with the matching `node-ephemeral` target added to `prometheus/prometheus.yml` in the same change (`prometheus/validate.py` rejects a mismatch), and the approved `nativelink-hub-deploy` has rendered `NL_HEALTH_STATIC_WORKERS` and `NL_HEALTH_EPHEMERAL_WORKERS` (including this host) into `headcrash`'s deployed `hub.env`. Merging the entry selects a new NativeLink release (versioned by build number and commit), but the entry takes effect only after that hub rollout. Deploy the hub before reconnecting horza with 32 slots: the rendered `NL_HEALTH_EPHEMERAL_SPECS` must contain `horza:linux-x86_64:32`. If horza connects first while the hub still expects 8, hub health reports `Slot drift on ephemeral worker horza` and the exporter counts it as unexpected. J24 refuses to start the worker until the deployed identity list includes it; that identity check alone does not verify its slot count.
      - The worker renderer produces a Spot `worker.json5` with `worker_tier=spot`, `OSFamily=linux`, the exact `worker-host` and **no** `local_only`.
      - The routing attestation command defined in J24 exists on `main`.
 
@@ -945,7 +946,7 @@ Azure Spot boundaries:
 
 - [ ] Verify the provisioned Azure Spot VM shape and `Deallocate` eviction policy (Azure Spot) {#c22 who=claude hosts=azure-spot}
 
-  Fail closed before configuring anything if the VM is the wrong architecture, Ubuntu release, SKU, vCPU/RAM tier, or Spot eviction policy. `evictionPolicy` **must** be `Deallocate` (not `Delete`) so Spot preemption preserves the persistent OS disk while resetting only the 600 GiB local NVMe SSD.
+  Fail closed before configuring anything if the VM is the wrong architecture, Ubuntu release, SKU, vCPU/RAM tier, or Spot eviction policy. `evictionPolicy` **must** be `Deallocate` (not `Delete`) so Spot preemption preserves the persistent OS disk while resetting only the local NVMe disks.
 
   ```sh
   python3 - <<'PY'
@@ -956,10 +957,10 @@ Azure Spot boundaries:
   os_rel = dict(re.findall(r'^([A-Z_]+)="?([^"\n]+)"?$', Path('/etc/os-release').read_text(), re.M))
   assert os_rel.get('ID') == 'ubuntu' and os_rel.get('VERSION_ID') == '26.04', os_rel
   cpus = os.cpu_count() or 0
-  assert cpus == 16, f'Expected 16 vCPUs on Standard_D16ads_v5, got {cpus}'
+  assert cpus == 32, f'Expected 32 vCPUs on Standard_F32ads_v7, got {cpus}'
   mem_kb = int(re.search(r'^MemTotal:\s+(\d+)\s+kB$', Path('/proc/meminfo').read_text(), re.M).group(1))
   ram_gib = mem_kb / (1024 * 1024)
-  assert ram_gib >= 60.0, f'Expected ~64 GiB RAM class (>=60 GiB MemTotal), got {ram_gib:.1f} GiB'
+  assert ram_gib >= 120.0, f'Expected ~128 GiB RAM class (>=120 GiB MemTotal), got {ram_gib:.1f} GiB'
   if os.environ.get('IMDS_FIXTURE_JSON'):
       compute = json.loads(Path(os.environ['IMDS_FIXTURE_JSON']).read_text())
   else:
@@ -973,7 +974,7 @@ Azure Spot boundaries:
   vm_size = compute.get('vmSize')
   priority = compute.get('priority')
   eviction = compute.get('evictionPolicy')
-  assert vm_size == 'Standard_D16ads_v5', f'Expected vmSize=Standard_D16ads_v5, got {vm_size!r}'
+  assert vm_size == 'Standard_F32ads_v7', f'Expected vmSize=Standard_F32ads_v7, got {vm_size!r}'
   assert priority == 'Spot', f'Expected priority=Spot, got {priority!r}'
   assert eviction == 'Deallocate', f'Expected evictionPolicy=Deallocate (persistent OS disk), got {eviction!r}'
   print(f'AZURE_SPOT_VM_OK size={vm_size} cpus={cpus} ram_gib={ram_gib:.1f} eviction={eviction}')
@@ -1197,7 +1198,7 @@ Azure Spot boundaries:
 
 - [ ] Tune swappiness and keep swap off the disposable SSD (Azure Spot) {#c26 who=claude hosts=azure-spot}
 
-  `Standard_D16ads_v5` provides 64 GiB RAM for an 8-slot worker capped at `MemoryHigh=32G`/`MemoryMax=36G` with zero Buildkite agents, leaving ~26 GiB for the OS, page cache, and per-action tmpfs peaks. Lower `vm.swappiness` to 10, keep large swap files off the persistent OS disk, and never place swap on the disposable local SSD (where preemption wipes the device).
+  `Standard_F32ads_v7` provides 128 GiB RAM for a 32-slot worker capped at `MemoryHigh=112G`/`MemoryMax=120G` (J23) with zero Buildkite agents, leaving at least ~5 GiB outside the worker for the OS; page cache and tmpfs used by actions count inside the cap. Lower `vm.swappiness` to 10, keep large swap files off the persistent OS disk, and never place swap on a disposable local disk (where preemption wipes the device).
 
   ```sh
   printf 'vm.swappiness = 10\n' | sudo tee /etc/sysctl.d/90-ci-swappiness.conf
@@ -1581,7 +1582,7 @@ The fleet runs the Homebrew daemon, not the Mac app, so the tunnel is up before 
 
   - VM compute is not charged.
   - The 128 GiB OS disk and the static public IP **still cost money** (about USD 13/month at the 2026-12-23 list prices), and the VM still counts against the Spot vCPU quota. Only N10 ends all charges.
-  - Everything on the OS disk survives, including the Tailscale login and `upload-gate.json`. The **600 GiB local temporary disk is lost** and comes back empty.
+  - Everything on the OS disk survives, including the Tailscale login and `upload-gate.json`. The **local temporary disks are lost** and come back empty and unformatted.
 
   Shutting down from inside the VM is not enough: a VM that is stopped but not deallocated is still charged.
 
@@ -1861,7 +1862,7 @@ CI hard-codes `/Volumes/ssd/bazel/{disk_cache,repo_cache}` and `/private/var/tmp
 
 - [ ] Neutralize cloud-init / walinuxagent ephemeral mounts and lock `/mnt/ephemeral` (Azure Spot) {#f10 who=claude hosts=azure-spot}
 
-  Never put the `Standard_D16ads_v5` 600 GiB local NVMe temp SSD in `/etc/fstab` by `UUID=` or `/dev/nvmeXn1`: Spot deallocation/reallocation replaces the physical temp disk with a fresh device (wiping any prior UUID), and NVMe controller indices can swap across boots. First disable `cloud-init`'s default `ephemeral0 -> /mnt` rule and `walinuxagent`'s `ResourceDisk.Format`, remove any `comment=cloudconfig` `/mnt` line from `/etc/fstab`, and unmount `/mnt` if it currently holds the Azure temp disk (refusing if `/mnt` holds anything else). Keep the underlying unmounted `/mnt/ephemeral` directory on `/` owned by `root:root` mode `0555` and empty so `bduff` can never write to `/` when unmounted.
+  Never put a local NVMe temp disk in `/etc/fstab` by `UUID=` or `/dev/nvmeXn1`: Spot deallocation/reallocation replaces the physical temp disks with fresh devices (wiping any prior UUID), and NVMe controller indices can swap across boots. First disable `cloud-init`'s default `ephemeral0 -> /mnt` rule and `walinuxagent`'s `ResourceDisk.Format`, remove any `comment=cloudconfig` `/mnt` line from `/etc/fstab`, and unmount `/mnt` if it currently holds the Azure temp disk (refusing if `/mnt` holds anything else). Keep the underlying unmounted `/mnt/ephemeral` directory on `/` owned by `root:root` mode `0555` and empty so `bduff` can never write to `/` when unmounted.
 
   ```sh
   sudo mkdir -p /etc/cloud/cloud.cfg.d
@@ -1907,13 +1908,14 @@ CI hard-codes `/Volumes/ssd/bazel/{disk_cache,repo_cache}` and `/private/var/tmp
   ls -ld /mnt/ephemeral
   ```
 
-- [ ] Install fail-closed boot/reallocation initializer for the 600 GiB disposable SSD (Azure Spot) {#f11 who=claude hosts=azure-spot}
+- [ ] Install fail-closed boot/reallocation initializer for a disposable local SSD (Azure Spot) {#f11 who=claude hosts=azure-spot}
 
-  Install `/etc/nativelink-ephemeral.conf`, `/usr/local/sbin/nativelink-ephemeral-init`, and `nativelink-ephemeral.service` on the persistent OS disk so every boot and post-eviction reallocation deterministically identifies and prepares the 600 GiB disposable local NVMe SSD before `bduff`'s user units start:
+  Install `/etc/nativelink-ephemeral.conf`, `/usr/local/sbin/nativelink-ephemeral-init`, and `nativelink-ephemeral.service` on the persistent OS disk so every boot and post-eviction reallocation deterministically identifies and prepares one disposable local NVMe disk before `bduff`'s user units start:
 
-  - **Positive identification + protected-disk exclusion:** matches only the whole disk resolved from `/dev/disk/azure/resource` or `/dev/disk/cloud/azure_resource`, or an NVMe disk whose `MODEL` is `Microsoft NVMe Direct Disk` / `Microsoft NVMe Direct Disk v2`; excludes any disk or parent backing `/`, `/boot`, `/boot/efi`, `/home`, `/var`, `/usr`, `/etc`, swap, or LVM/RAID/crypt holders; requires a **single** matching disk of at least `550 GiB` (`590,558,003,200` B).
+  - **Positive identification + protected-disk exclusion:** matches only the whole disk resolved from `/dev/disk/azure/resource` or `/dev/disk/cloud/azure_resource`, or an NVMe disk whose `MODEL` is `Microsoft NVMe Direct Disk` / `Microsoft NVMe Direct Disk v2`; excludes any disk or parent backing `/`, `/boot`, `/boot/efi`, `/home`, `/var`, `/usr`, `/etc`, swap, or LVM/RAID/crypt holders; uses **one** matching disk of at least `550 GiB` (`590,558,003,200` B).
+  - **One of the four disks, chosen by what it is.** `Standard_F32ads_v7` has four 880 GiB local disks. The initializer uses one and leaves the other three untouched: one is larger than the single 600 GiB disk of `Standard_D16ads_v5`, and even a quarter of Microsoft's published local read figures for this size (400,000 IOPS, 2,240 MB/s) is above that disk (75,000 IOPS, 1,000 MB/s), so striping would add a failure mode for no need. `/dev/nvmeXnY` names are never relied on, and the OS disk is NVMe too: the initializer keeps a disk already mounted or labelled `nl_ephemeral`, otherwise takes the first usable blank one, never takes the OS disk or a disk with a mounted or unexpected file system, and fails if no disk qualifies.
   - **Safe format vs retain:** retains and `fsck`s an existing `ext4` filesystem labelled `nl_ephemeral` across warm in-place reboots; formats fresh post-reallocation blank disks or Azure `"Temporary Storage"` disks with `mkfs.ext4 -F -m 0 -O large_dir -L nl_ephemeral` (`large_dir` prevents ext4 two-level htree `ENOSPC` at millions of small CAS blobs); **refuses fail-closed** if any other filesystem, label, or mountpoint is present.
-  - **600 GiB SSD / provisional 450 GiB CAS budget vs non-reflink `ext4` (`mono#5371`):** `ext4 -m 0` on 600 GiB yields ~588 GiB usable. In NativeLink v1.8.6 `FilesystemStore` (`nativelink-store/src/filesystem_store.rs`), `eviction_policy.max_bytes` tracks only `0o444` blobs in `content`, while `create_executable_variant` runs `std::fs::copy` to create `0o555` executable copies in sibling `content.exec` (uncounted by `evicting_map` and removed only by `ExecutableVariantRemover` when the primary digest is evicted, up to `2 * max_bytes` total). Because `ext4` has no Copy-on-Write reflinks, every `content.exec` copy consumes full physical blocks: the proposed **`450 GiB` (`483,183,820,800` B) CAS figure is strictly provisional**, as `450 GiB content + ~32 GiB work + ~4 GiB tmp = 486 GiB` leaves only ~102 GiB before `ENOSPC` (`os error 28`) and will exhaust the temporary disk once uncounted executable copies exceed ~102 GiB (~23% of a 450 GiB store). Start J21 at the conservative non-reflink `ext4` cap of **`240 GiB` (`257,698,037,760` B)** (`2 * 240 GiB + 36 GiB = 516 GiB <= ~588 GiB`, keeping ~72 GiB free even if 100% of cached blobs are executable); raise above 240 GiB toward the provisional 450 GiB target only after measuring `du -sB1 content content.exec` under test-only soak (keeping `content + content.exec + 36 GiB <= 85%` of `/mnt/ephemeral`) or switching `/mnt/ephemeral` to a verified CoW reflink filesystem (`xfs -m reflink=1`).
+  - **880 GiB disk / provisional 450 GiB CAS budget vs non-reflink `ext4` (`mono#5371`):** `ext4 -m 0` on 880 GiB yields ~860 GiB usable. In NativeLink v1.8.6 `FilesystemStore` (`nativelink-store/src/filesystem_store.rs`), `eviction_policy.max_bytes` tracks only `0o444` blobs in `content`, while `create_executable_variant` runs `std::fs::copy` to create `0o555` executable copies in sibling `content.exec` (uncounted by `evicting_map` and removed only by `ExecutableVariantRemover` when the primary digest is evicted, up to `2 * max_bytes` total). Because `ext4` has no Copy-on-Write reflinks, every `content.exec` copy consumes full physical blocks: the proposed **`450 GiB` (`483,183,820,800` B) CAS figure is strictly provisional**, as `450 GiB content + ~32 GiB work + ~4 GiB tmp = 486 GiB` leaves only ~374 GiB before `ENOSPC` (`os error 28`) and will exhaust the temporary disk once uncounted executable copies exceed ~374 GiB (~83% of a 450 GiB store). Start J21 at the conservative non-reflink `ext4` cap of **`240 GiB` (`257,698,037,760` B)** (`2 * 240 GiB + 36 GiB = 516 GiB <= ~860 GiB`, keeping ~344 GiB free even if 100% of cached blobs are executable; the 36 GiB work and tmp allowance dates from 8 slots, and four times that still fits); raise above 240 GiB toward the provisional 450 GiB target only after measuring `du -sB1 content content.exec` under test-only soak (keeping `content + content.exec + 36 GiB <= 85%` of `/mnt/ephemeral`) or switching `/mnt/ephemeral` to a verified CoW reflink filesystem (`xfs -m reflink=1`).
 
   ```sh
   sudo tee /etc/nativelink-ephemeral.conf >/dev/null <<'EOF'
@@ -1939,13 +1941,56 @@ CI hard-codes `/Volumes/ssd/bazel/{disk_cache,repo_cache}` and `/private/var/tmp
   AZURE_RESOURCE_LINKS = ("/dev/disk/azure/resource", "/dev/disk/cloud/azure_resource")
   DISPOSABLE_LABELS = {"", "Temporary Storage"}
 
+  def plan_disk(disk, children, cfg):
+      """Plan for one Azure local disk, or raise with the reason it must be left alone."""
+      mountpoint = cfg["mountpoint"]
+      fs_label = cfg["fs_label"]
+      disk_path = disk.get("path") or f"/dev/{disk['name']}"
+      size = int(disk.get("size") or 0)
+      if size < int(cfg["min_bytes"]):
+          raise RuntimeError(f"Ephemeral disk {disk_path} size {size} B is below required {cfg['min_bytes']} B")
+
+      subtree = [disk]
+      queue = list(children.get(disk["name"], []))
+      while queue:
+          node = queue.pop(0)
+          subtree.append(node)
+          queue.extend(children.get(node["name"], []))
+
+      for node in subtree:
+          for mp in (node.get("mountpoints") or []):
+              if mp and mp != mountpoint:
+                  raise RuntimeError(f"Ephemeral device {node.get('path') or node['name']} is mounted at {mp!r}; expected only {mountpoint!r}")
+
+      parts = [n for n in subtree[1:] if (n.get("type") or "").lower() == "part"]
+      if len(parts) > 1:
+          raise RuntimeError(f"Refusing ephemeral disk {disk_path} with {len(parts)} partitions")
+
+      for node in (disk, *parts):
+          if (node.get("fstype") or "") == "ext4" and (node.get("label") or "") == fs_label:
+              target = node.get("path") or f"/dev/{node['name']}"
+              mps = {m for m in (node.get("mountpoints") or []) if m}
+              return {"action": "verify_mounted" if mountpoint in mps else "fsck_and_mount", "device": target, "disk": disk_path, "size": size}
+
+      for node in subtree:
+          fstype = (node.get("fstype") or "").strip()
+          label = (node.get("label") or "").strip()
+          if fstype and label not in DISPOSABLE_LABELS:
+              raise RuntimeError(f"Refusing to overwrite unexpected filesystem on {node.get('path') or node['name']} (fstype={fstype!r}, label={label!r})")
+          if fstype and fstype not in ("ext4", "ntfs", "vfat") and label == "":
+              raise RuntimeError(f"Refusing to overwrite unlabelled {fstype!r} on {node.get('path') or node['name']}")
+
+      if any(mp for node in subtree for mp in (node.get("mountpoints") or [])):
+          raise RuntimeError(f"Refusing to format {disk_path}: it holds a mounted file system")
+
+      return {"action": "format_and_mount", "device": disk_path, "disk": disk_path, "size": size, "partitions": [n.get("path") or f"/dev/{n['name']}" for n in parts]}
+
   def plan_ephemeral(inv, cfg):
       devices = inv["blockdevices"]
       by_name = {d["name"]: d for d in devices}
       swap_paths = set(inv.get("swaps", []))
       resource_targets = set(inv.get("resource_targets", []))
       mountpoint = cfg["mountpoint"]
-      fs_label = cfg["fs_label"]
 
       children = {d["name"]: [] for d in devices}
       for d in devices:
@@ -1984,48 +2029,25 @@ CI hard-codes `/Volumes/ssd/bazel/{disk_cache,repo_cache}` and `/private/var/tmp
               candidates.append(d)
 
       if not candidates:
-          raise RuntimeError("No Azure ephemeral local SSD candidate found; verify VM is Standard_D16ads_v5")
-      if len(candidates) > 1:
-          names = ", ".join(sorted((c.get("path") or c["name"]) for c in candidates))
-          raise RuntimeError(f"Ambiguous ephemeral SSD candidates ({len(candidates)}): {names}")
+          raise RuntimeError("No Azure ephemeral local SSD candidate found; verify VM is Standard_F32ads_v7")
 
-      disk = candidates[0]
-      disk_path = disk.get("path") or f"/dev/{disk['name']}"
-      size = int(disk.get("size") or 0)
-      if size < int(cfg["min_bytes"]):
-          raise RuntimeError(f"Ephemeral disk {disk_path} size {size} B is below required {cfg['min_bytes']} B")
+      plans, refusals = [], []
+      for disk in sorted(candidates, key=lambda d: d["name"]):
+          try:
+              plans.append(plan_disk(disk, children, cfg))
+          except RuntimeError as err:
+              refusals.append(str(err))
 
-      subtree = [disk]
-      queue = list(children.get(disk["name"], []))
-      while queue:
-          node = queue.pop(0)
-          subtree.append(node)
-          queue.extend(children.get(node["name"], []))
-
-      for node in subtree:
-          for mp in (node.get("mountpoints") or []):
-              if mp and mp != mountpoint:
-                  raise RuntimeError(f"Ephemeral device {node.get('path') or node['name']} is mounted at {mp!r}; expected only {mountpoint!r}")
-
-      parts = [n for n in subtree[1:] if (n.get("type") or "").lower() == "part"]
-      if len(parts) > 1:
-          raise RuntimeError(f"Refusing ephemeral disk {disk_path} with {len(parts)} partitions")
-
-      for node in (disk, *parts):
-          if (node.get("fstype") or "") == "ext4" and (node.get("label") or "") == fs_label:
-              target = node.get("path") or f"/dev/{node['name']}"
-              mps = {m for m in (node.get("mountpoints") or []) if m}
-              return {"action": "verify_mounted" if mountpoint in mps else "fsck_and_mount", "device": target, "disk": disk_path, "size": size}
-
-      for node in subtree:
-          fstype = (node.get("fstype") or "").strip()
-          label = (node.get("label") or "").strip()
-          if fstype and label not in DISPOSABLE_LABELS:
-              raise RuntimeError(f"Refusing to overwrite unexpected filesystem on {node.get('path') or node['name']} (fstype={fstype!r}, label={label!r})")
-          if fstype and fstype not in ("ext4", "ntfs", "vfat") and label == "":
-              raise RuntimeError(f"Refusing to overwrite unlabelled {fstype!r} on {node.get('path') or node['name']}")
-
-      return {"action": "format_and_mount", "device": disk_path, "disk": disk_path, "size": size, "partitions": [n.get("path") or f"/dev/{n['name']}" for n in parts]}
+      # A disk already mounted or labelled by us wins over a blank one, so a warm reboot
+      # keeps its CAS even if the /dev/nvme* names moved.
+      for action in ("verify_mounted", "fsck_and_mount", "format_and_mount"):
+          for plan in plans:
+              if plan["action"] != action:
+                  continue
+              if action != "verify_mounted" and any(mountpoint in (d.get("mountpoints") or []) for d in devices):
+                  raise RuntimeError(f"{mountpoint} is already mounted from another device; refusing to prepare {plan['disk']}")
+              return plan
+      raise RuntimeError("; ".join(refusals))
 
   def live_inventory():
       raw = subprocess.check_output(
@@ -2503,13 +2525,13 @@ For the worker kill switch, set `NATIVELINK_WORKER_AUTO_ROLLOUT=0` in the Buildk
 
 Slots: start at the value for the host's class and raise only after a day of real traffic on the Workers dashboard (throughput still rising at full load, nothing failing). A changed plist takes effect only after `launchctl bootout` + `bootstrap`; a kickstart keeps the old values. After the host is in `hosts.json`, change slots only through `hosts.json` and the gated rollout.
 
-| Host class                | Starting slots                                                                                     | Store cap                                                                       | Notes                                                                                                                            |
-| ------------------------- | -------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------- |
-| 10-core M4 mini, 16 GB    | 12                                                                                                 | 40 GB (25 GB on a full 228 GB disk)                                             |                                                                                                                                  |
-| 12-core M6 mini, 16 GB    | 10                                                                                                 | 40 GB                                                                           | determinist was cut from 18 on 2026-12-02                                                                                        |
-| 18-core Mac Studio, 64 GB | 22, then 28                                                                                        | 40 GB                                                                           | cores are the limit, not memory                                                                                                  |
-| Linux                     | by RAM: reserve 3 GiB OS + 2 GiB/agent (+ 8 GiB on headcrash), then 1 slot per 2 GiB (matches J14) | 150 GB                                                                          | headcrash 16, empiricist 20, zoologist 3, diziet 2, ethicsgradient 24 (J14 36G/40G exception)                                    |
-| Azure Spot `D16ads_v5`    | 8 (1 per physical core; 0 Buildkite agents; fixed `MemoryHigh=32G`, `MemoryMax=36G`)               | 240 GiB initial ext4 (`257698037760` B); 450 GiB (`483183820800` B) provisional | `/mnt/ephemeral` 600 GiB disposable NVMe; non-reflink ext4 duplicates uncounted `content.exec` up to `2x` `max_bytes` (F11, J21) |
+| Host class                | Starting slots                                                                                     | Store cap                                                                       | Notes                                                                                                                                     |
+| ------------------------- | -------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------- |
+| 10-core M4 mini, 16 GB    | 12                                                                                                 | 40 GB (25 GB on a full 228 GB disk)                                             |                                                                                                                                           |
+| 12-core M6 mini, 16 GB    | 10                                                                                                 | 40 GB                                                                           | determinist was cut from 18 on 2026-12-02                                                                                                 |
+| 18-core Mac Studio, 64 GB | 22, then 28                                                                                        | 40 GB                                                                           | cores are the limit, not memory                                                                                                           |
+| Linux                     | by RAM: reserve 3 GiB OS + 2 GiB/agent (+ 8 GiB on headcrash), then 1 slot per 2 GiB (matches J14) | 150 GB                                                                          | headcrash 16, empiricist 20, zoologist 3, diziet 2, ethicsgradient 24 (J14 36G/40G exception)                                             |
+| Azure Spot `F32ads_v7`    | 32 (1 per physical core; 0 Buildkite agents; fixed `MemoryHigh=112G`, `MemoryMax=120G`)            | 240 GiB initial ext4 (`257698037760` B); 450 GiB (`483183820800` B) provisional | `/mnt/ephemeral` one 880 GiB disposable NVMe disk; non-reflink ext4 duplicates uncounted `content.exec` up to `2x` `max_bytes` (F11, J21) |
 
 ### macOS
 
@@ -2892,7 +2914,7 @@ Slots: start at the value for the host's class and raise only after a day of rea
 
   Confirm `<host>` has a unique `^[a-z]+$` short hostname, does not collide with `release/hosts.json` or any sibling Spot VM (`/etc/machine-id`, SSH host key, and Tailscale IPv4 must all differ when bringing up `balveda` alongside `horza`), and render `/home/bduff/nativelink/worker.json5` on the persistent OS disk using `E8`'s verified private `NL_SPOT_HUB_HOST`, the slot count from this host's `ephemeral_hosts` entry in `release/hosts.json` (currently 8), `remote_cache_compression=True`, `DATA=/mnt/ephemeral/nativelink-linux-worker/v1.8`, and the conservative non-reflink `ext4` cap `CAP=257698037760` (`240 GiB`). Because `FilesystemStore` `<content_path>.exec` `0o555` copies are uncounted by `max_bytes` and allocate full blocks on non-reflink `ext4` (up to `2 * max_bytes`), the proposed `450 GiB` (`483183820800` B) CAS figure is **provisional** and is refused by default on `ext4` unless `ALLOW_PROVISIONAL_CAS_CAP=1` is explicitly passed after verifying `content.exec / content` headroom or CoW reflink sharing (F11, `mono#5371`). Keep `nativelink-worker.service` stopped and disabled here.
 
-  The rendered file must also carry `worker_tier=spot` and no `local_only`. That comes from the reviewed renderer (A15), which the block selects with `tier='spot'`, never from a hand edit. Before writing anything, the block runs the routing attestation's own worker-config check (J24) on the rendered bytes. A wrong label, including `local_only`, exits non-zero without writing `worker.json5` or printing `SPOT_WORKER_CONFIG_OK`. A `~/mono-re` older than the Spot-aware renderer is refused this way, while a stale `release/hosts.json` checkout would silently render the previous slot count; the command below pulls `~/mono-re` first and prints the commit before rendering. Changing slots on an existing Spot host requires pulling `~/mono-re`, re-running J21, restarting `nativelink-worker.service`, and requalifying (J24–J27).
+  The rendered file must also carry `worker_tier=spot` and no `local_only`. That comes from the reviewed renderer (A15), which the block selects with `tier='spot'`, never from a hand edit. Before writing anything, the block runs the routing attestation's own worker-config check (J24) on the rendered bytes. A wrong label, including `local_only`, exits non-zero without writing `worker.json5` or printing `SPOT_WORKER_CONFIG_OK`. A `~/mono-re` older than the Spot-aware renderer is refused this way, while a stale `release/hosts.json` checkout would silently render the previous slot count; the command below pulls `~/mono-re` first and prints the commit before rendering. Changing slots on an existing Spot host requires pulling `~/mono-re`, re-running J21, restarting `nativelink-worker.service`, and requalifying (J24–J27). To lower the count for one session without a release, see the end of J23.
 
   ```sh
   git -C ~/mono-re pull --ff-only
@@ -2934,7 +2956,7 @@ Slots: start at the value for the host's class and raise only after a day of rea
       peer = json.loads(Path(os.environ['PEER_IDENTITY_JSON']).read_text())
       for field in ('name', 'machine_id', 'ssh_host_key', 'tailscale_ip'):
           assert my_identity[field] != peer[field], f'Cloned VM collision with peer on {field}: {my_identity[field]!r}'
-  SAFE_EXT4_MAX_BYTES = 257_698_037_760    # 240 GiB: 2*240 + 36 GiB work/tmp = 516 GiB <= ~588 GiB ext4
+  SAFE_EXT4_MAX_BYTES = 257_698_037_760    # 240 GiB: 2*240 + 36 GiB work/tmp = 516 GiB <= ~860 GiB ext4
   PROVISIONAL_MAX_BYTES = 483_183_820_800  # 450 GiB provisional ceiling
   cap = int(os.environ['CAP'])
   assert 100_000_000_000 <= cap <= PROVISIONAL_MAX_BYTES, cap
@@ -2942,7 +2964,7 @@ Slots: start at the value for the host's class and raise only after a day of rea
       raise RuntimeError(
           f'CAP={cap} exceeds conservative non-reflink ext4 cap {SAFE_EXT4_MAX_BYTES} (240 GiB): '
           'NativeLink <content_path>.exec copies are uncounted by max_bytes (up to 2*max_bytes on ext4) '
-          'and can exhaust the 600 GiB temporary SSD near the provisional 450 GiB target. '
+          'and can exhaust the temporary disk near the provisional 450 GiB target. '
           'Keep CAP=257698037760 until content.exec ratio or CoW reflink sharing is verified, '
           'then set ALLOW_PROVISIONAL_CAS_CAP=1 if raising within budget'
       )
@@ -2967,7 +2989,7 @@ Slots: start at the value for the host's class and raise only after a day of rea
   PY
   ```
 
-  When onboarding `balveda`, first merge its approved 8-slot `ephemeral_hosts` entry and deploy the hub as required by A15; J21 refuses an unlisted host. Then copy `horza:nativelink/spot-identity.json` to `/tmp/peer-spot-identity.json` on `balveda` and pass `PEER_IDENTITY_JSON=/tmp/peer-spot-identity.json` so a cloned OS image is caught immediately.
+  When onboarding `balveda`, first merge its approved 32-slot `ephemeral_hosts` entry and deploy the hub as required by A15; J21 refuses an unlisted host. Then copy `horza:nativelink/spot-identity.json` to `/tmp/peer-spot-identity.json` on `balveda` and pass `PEER_IDENTITY_JSON=/tmp/peer-spot-identity.json` so a cloned OS image is caught immediately.
 
 - [ ] Install the isolated action sandbox, sync timer, and Tailscale-bound status reporter (Azure Spot) {#j22 who=claude hosts=azure-spot}
 
@@ -2998,11 +3020,11 @@ Slots: start at the value for the host's class and raise only after a day of rea
   )
   ```
 
-- [ ] Install the worker user unit, `32G`/`36G` memory cap, and fail-closed ephemeral launcher (keep disabled) (Azure Spot) {#j23 who=claude hosts=azure-spot}
+- [ ] Install the worker user unit, `112G`/`120G` memory cap, and fail-closed ephemeral launcher (keep disabled) (Azure Spot) {#j23 who=claude hosts=azure-spot}
 
-  The 8-slot limit matches the VM's physical cores to reduce CPU contention. Keep the existing 32G/36G memory budget: the dedicated VM has 64 GiB RAM, runs no Buildkite agents, and showed no memory pressure at 16 slots. Halving concurrency must not halve available memory. The RAM guard still refuses a machine too small for this budget.
+  The 32-slot limit matches the VM's 32 physical cores: on `Standard_D16ads_v5`, 16 slots on 8 physical cores made tests 2.6 times slower, while 8 slots ran at local speed. The memory budget is `MemoryHigh=112G`, `MemoryMax=120G` of 128 GiB: the VM runs nothing but this worker, so it gets everything except a few GiB for the OS. With 8 tests the old VM peaked at about 34 GB, so 32 tests may come close to the limit; `MemoryHigh` slows and reclaims the worker 8 GiB before `MemoryMax` kills. If `memory.events` in the worker's cgroup shows `high` climbing steadily or any `oom_kill`, lower the slot count for the session as below. The RAM guard still refuses a machine too small for this budget.
 
-  Install `nativelink-worker.service` (which sets `SuccessExitStatus=143` so a normal `SIGTERM` stop leaves the unit `inactive` rather than `failed`, while `Restart=always` and `RestartPreventExitStatus=78` still apply), `60-v1.8.conf`, `memory.conf` (fixed budget on 64 GiB RAM with no Buildkite agents: `MemoryHigh=32G`, `MemoryMax=36G`, `OOMScoreAdjust=300`), and `70-spot-ephemeral.conf` (ordered after `60-v1.8.conf`) plus `/home/bduff/nativelink/check-ephemeral-ready.py` on the persistent OS disk. `[Unit]` `AssertPathIsMountPoint=/mnt/ephemeral` refuses to start the unit at all when unmounted, and `check-ephemeral-ready.py --exec` runs as the main `ExecStart` process before `os.execv`ing `nativelink`: if `/mnt/ephemeral` shares `st_dev` with `/`, `.ready` or `v1.8/{content,tmp,work}` is missing/unwritable, or `action-sandbox.sh` is missing/non-executable, the main process exits `78` so `RestartPreventExitStatus=78` stops `Restart=always` fail-closed without crash-looping (`RestartPreventExitStatus=` applies only to `ExecStart=`, not `ExecStartPre=`). Keep `nativelink-worker.service` **disabled and stopped** until J24 verifies test-only routing.
+  Install `nativelink-worker.service` (which sets `SuccessExitStatus=143` so a normal `SIGTERM` stop leaves the unit `inactive` rather than `failed`, while `Restart=always` and `RestartPreventExitStatus=78` still apply), `60-v1.8.conf`, `memory.conf` (fixed budget on 128 GiB RAM with no Buildkite agents: `MemoryHigh=112G`, `MemoryMax=120G`, `OOMScoreAdjust=300`), and `70-spot-ephemeral.conf` (ordered after `60-v1.8.conf`) plus `/home/bduff/nativelink/check-ephemeral-ready.py` on the persistent OS disk. `[Unit]` `AssertPathIsMountPoint=/mnt/ephemeral` refuses to start the unit at all when unmounted, and `check-ephemeral-ready.py --exec` runs as the main `ExecStart` process before `os.execv`ing `nativelink`: if `/mnt/ephemeral` shares `st_dev` with `/`, `.ready` or `v1.8/{content,tmp,work}` is missing/unwritable, or `action-sandbox.sh` is missing/non-executable, the main process exits `78` so `RestartPreventExitStatus=78` stops `Restart=always` fail-closed without crash-looping (`RestartPreventExitStatus=` applies only to `ExecStart=`, not `ExecStartPre=`). Keep `nativelink-worker.service` **disabled and stopped** until J24 verifies test-only routing.
 
   ```sh
   W="$HOME/mono-re/tools/remote-execution/nativelink/headcrash-worker"
@@ -3083,7 +3105,7 @@ Slots: start at the value for the host's class and raise only after a day of rea
   mem_kb = int(re.search(r'^MemTotal:\s+(\d+)\s+kB$', Path('/proc/meminfo').read_text(), re.M).group(1))
   ram_gib = mem_kb // (1024 * 1024)
   budget = ram_gib - 3  # OS reserve; Spot workers run no Buildkite agents.
-  high, hard = 32, 36  # Independent of CPU slots on the dedicated 64 GiB VM.
+  high, hard = 112, 120  # Independent of CPU slots on the dedicated 128 GiB VM.
   assert hard <= budget, f'MemoryMax={hard}G exceeds RAM budget {budget}G'
   conf = Path.home() / '.config/systemd/user/nativelink-worker.service.d/memory.conf'
   conf.write_text(f'[Service]\nMemoryHigh={high}G\nMemoryMax={hard}G\nOOMScoreAdjust=300\n')
@@ -3097,6 +3119,24 @@ Slots: start at the value for the host's class and raise only after a day of rea
     { echo 'J23: nativelink-worker.service must be installed, disabled and inactive:' >&2
       systemctl --user show -p UnitFileState,ActiveState nativelink-worker.service >&2; false; }
   ```
+
+  **Lower the slot count for one session.** Change only the worker's `cpu_count` value and leave `max_inflight_tasks` at 32. Every action reserves at least one `cpu_count` at the hub, so the hub then runs at most that many tests at once, with no release, no hub change and no `Slot drift`. Drain and stop the worker first (the L7 block with `RESUME=0`), then run this from the laptop with the count you want:
+
+  ```sh
+  ssh <host> 'python3 - 24' <<'PY'
+  import re, sys
+  from pathlib import Path
+  slots = int(sys.argv[1])
+  assert 1 <= slots <= 32, f'slots must be 1-32, got {slots}'
+  path = Path.home() / 'nativelink/worker.json5'
+  text, count = re.subn(r'(cpu_count: \{ values: \[")\d+("\] \})', rf'\g<1>{slots}\g<2>', path.read_text())
+  assert count == 1, f'expected one cpu_count value, found {count}'
+  path.write_text(text)
+  print(f'cpu_count={slots}')
+  PY
+  ```
+
+  The routing attestation covers the exact bytes of `worker.json5`, so run both J24 blocks again (the second one starts the worker), then `~/.config/ci-runbook/spot-requalify.sh <host>`. To go back to 32, repeat the same steps with `32`; re-running J21 also restores it.
 
 - [ ] Gate: verify test-only routing prerequisite before enabling the worker (Azure Spot) {#j24 who=laptop hosts=azure-spot}
 
@@ -4328,9 +4368,9 @@ Complete J and K, and M on Macs, before loading either agent queue. Keep Screen 
   Azure Spot gives at most ~30 s of Scheduled Events `Preempt` notice (`169.254.169.254/metadata/scheduledevents`), shorter than many compiles, so involuntary eviction must be proven harmless directly:
 
   1. **Check forced-eviction headroom on `headcrash` first.** `hub-health.sh` marks the hub `UNHEALTHY` if **more than 2** workers are evicted for silence in a 600 s window (`NL_HEALTH_MAX_FORCED_EVICTIONS=2`). Confirm `forced evictions` is `0` before drilling an ungraceful stop, and never drill two Spot VMs simultaneously while another eviction is in the 10-minute window.
-  2. **Simulate involuntary preemption.** Quarantine `<host>` first so it gets no new ordinary tests, let its running ones finish, then deallocate the VM (E10, first block) **without** running L7's drain, discarding the 600 GiB local NVMe SSD while retaining the persistent OS disk (`evictionPolicy=Deallocate`).
+  2. **Simulate involuntary preemption.** Quarantine `<host>` first so it gets no new ordinary tests, let its running ones finish, then deallocate the VM (E10, first block) **without** running L7's drain, discarding the local NVMe disks while retaining the persistent OS disk (`evictionPolicy=Deallocate`).
   3. **Verify hub eviction within ~35 s (`worker_timeout_s = 30 s`).** Confirm `<host>` disappears from `/workers` on `headcrash` and `hub-health.sh` remains `healthy` (because `NL_HEALTH_EXPECTED_WORKERS` was not incremented and forced evictions stayed `<= 2`).
-  4. **Start/reallocate the VM and verify unattended cold rejoin.** Confirm `nativelink-ephemeral.service` formatted the replacement 600 GiB NVMe SSD (`ext4`, `large_dir`, `LABEL=nl_ephemeral`), recreated `/mnt/ephemeral/nativelink-linux-worker/v1.8/{content,tmp,work}` and `.ready` with zero worker writes on `/`, brought `tailscaled`, `ufw`, `prometheus-node-exporter`, `nativelink-sandbox-sync.timer`, `nativelink-sandbox-status.service`, and `nativelink-worker.service` back active with nobody logged in (`Linger=yes`, `hostnamectl --static` preserved as `<host>`), and registered a new `<host>-<uuid>` at the hub.
+  4. **Start/reallocate the VM and verify unattended cold rejoin.** Confirm `nativelink-ephemeral.service` formatted one of the blank replacement NVMe disks (`ext4`, `large_dir`, `LABEL=nl_ephemeral`), recreated `/mnt/ephemeral/nativelink-linux-worker/v1.8/{content,tmp,work}` and `.ready` with zero worker writes on `/`, brought `tailscaled`, `ufw`, `prometheus-node-exporter`, `nativelink-sandbox-sync.timer`, `nativelink-sandbox-status.service`, and `nativelink-worker.service` back active with nobody logged in (`Linger=yes`, `hostnamectl --static` preserved as `<host>`), and registered a new `<host>-<uuid>` at the hub.
   5. **Probe, then release quarantine.** The replacement connection is quarantined and takes no ordinary tests. `spot-requalify.sh` runs the pinned J25 test probe against the cold local CAS and releases the host only if it passes. **Do this after every real eviction too, not only in this drill.** If the hub restarted in the meantime, repeat J26 first.
 
   ```sh
@@ -4461,7 +4501,7 @@ Complete J and K, and M on Macs, before loading either agent queue. Keep Screen 
   Complete and soak `horza` on the verified test-only route before creating `balveda`:
 
   1. `horza` passed E9 (sustained upload), J25 (pinned test probe, pinned compile refused), J27 (quarantine released), L7 (graceful drain), L8 (ungraceful Spot deallocate + cold ephemeral SSD rejoin + probe and release), and L9 (fail-closed unmounted check).
-  2. Under representative test-only traffic, measure physical block usage of `content` and uncounted `content.exec` on `/mnt/ephemeral/nativelink-linux-worker/v1.8` (`du -sB1`: allocated blocks in bytes; never `-b` or `--apparent-size`) and confirm `/mnt/ephemeral` maintains at least `15%` (`~88 GiB`) free space with zero `No space left on device (os error 28)` lines. Keep the conservative `240 GiB` (`257698037760` B) `ext4` cap unless the observed `content.exec / content` ratio (or a verified CoW reflink filesystem) proves a higher cap within the provisional `450 GiB` (`483183820800` B) proposal cannot breach `85%` volume occupancy (`mono#5371`).
+  2. Under representative test-only traffic, measure physical block usage of `content` and uncounted `content.exec` on `/mnt/ephemeral/nativelink-linux-worker/v1.8` (`du -sB1`: allocated blocks in bytes; never `-b` or `--apparent-size`) and confirm `/mnt/ephemeral` maintains at least `15%` (`~129 GiB`) free space with zero `No space left on device (os error 28)` lines. Keep the conservative `240 GiB` (`257698037760` B) `ext4` cap unless the observed `content.exec / content` ratio (or a verified CoW reflink filesystem) proves a higher cap within the provisional `450 GiB` (`483183820800` B) proposal cannot breach `85%` volume occupancy (`mono#5371`).
   3. Worker and hub journals show zero compressed ByteStream upload timeouts/decode errors across the private Azure-to-hub link, `headcrash` 5-minute WAN/Tailscale egress stays within the `mono#5371` 70% home-upload budget (warm `horza`'s cache before bringing `balveda` online so two cold caches never burst simultaneously), and `hub-health.sh` on `headcrash` stayed healthy (`forced evictions <= 2` per 600 s window).
 
   ```sh
@@ -4555,7 +4595,7 @@ Azure Spot workers (`horza`, `balveda`) are outside the static `hosts` list in `
 
 ### N10. Delete an Azure Spot VM and everything it costs (Linux)
 
-Deletes `<host>`'s resource group, `ci-spot-<host>`: the VM, OS disk, public IP, network and cost alert. This cannot be undone, and the OS disk goes with it. The other Spot VM has its own group and is not touched. If the worker was ever connected to the hub, do N9's permanent teardown first. If it only got as far as the network checks, log it out of Tailscale (`ssh <host> 'sudo tailscale logout'`), then delete `<host>` in the Tailscale admin console and `~/.ssh/config.d/ci-<host>` on the laptop.
+Deletes `<host>`'s resource group, `ci-spot-<host>`: the VM, OS disk, public IP, network and cost alert. This cannot be undone, and the OS disk goes with it. The other Spot VM has its own group and is not touched. If the worker was ever connected to the hub, do N9's permanent teardown first. Replacing the VM with one of another size is the exception: follow N11, which keeps `<host>`'s inventory entries. If it only got as far as the network checks, log it out of Tailscale (`ssh <host> 'sudo tailscale logout'`), then delete `<host>` in the Tailscale admin console and `~/.ssh/config.d/ci-<host>` on the laptop.
 
 Run the block once as it stands: it lists every resource it would delete and stops. Check the list, put the phrase it prints in `CONFIRM` and run it again. The phrase depends on the list, so it stops working if the contents of the group change in between. The block refuses a group that this runbook did not make or that holds anything not named after `<host>`. After deleting, it checks that nothing of `<host>`'s is left in the subscription.
 
@@ -4613,6 +4653,33 @@ PY
 ```
 
 Charges already incurred can still appear on the bill for a day or two. Azure may also have created a `NetworkWatcherRG` group for the subscription; it is shared by both VMs, so leave it alone.
+
+### N11. Replace an Azure Spot VM with one of another size (Linux)
+
+Use this to change a Spot VM's size, for example `horza` from `Standard_D16ads_v5` to `Standard_F32ads_v7`. The VM is deleted and created again under the same name, so `<host>` keeps its name, resource group, region, tailnet name and hub registration. The new VM cannot be created beside the old one: the old one counts against the Spot vCPU quota even while deallocated, and the new size needs all of it. Nothing on the old VM needs saving. There is also no way to reserve Spot capacity before deleting it.
+
+1. **Merge the size change first**, with the new size in A16, A18, A20 and C22 and the new `slots` in `release/hosts.json`, and work from a laptop checkout of `main` that contains it.
+2. **Confirm it is drained and off.** If `<host>` is connected, run the L7 block with `RESUME=0`, then `ssh <host> 'export XDG_RUNTIME_DIR=/run/user/$(id -u); systemctl --user disable --now nativelink-worker.service'` and `ssh <host> 'sudo tailscale logout'`. If it is already deallocated, leave it that way.
+3. **Confirm it is out of the hub.** This must print `0`:
+
+   ```sh
+   ssh headcrash 'set -a; . ~/nativelink-macos-hub/hub.env; set +a; curl -fsS "http://$NL_HUB_ADMIN_LISTEN/admin/scheduler/MAIN_SCHEDULER/workers"' | jq '[.[] | select(.platform_properties["worker-host"] == "<host>")] | length'
+   ```
+
+4. **Delete the VM and its OS disk** with N10, and only N10: not N9's permanent teardown, because `<host>` stays in `release/hosts.json` and `prometheus/prometheus.yml`. N10 removes the whole `ci-spot-<host>` group (VM, OS disk, public IP, network and cost alert), and A17 and A18 recreate it under the same names.
+5. **Forget the old identity** before A19. Delete the old `<host>` machine in the Tailscale admin console, or the new VM joins as `<host>-1`. Run `ssh-keygen -R <host>` on the laptop to drop the old SSH host key, and keep `~/.ssh/config.d/ci-<host>`. The only secrets on the old VM (its Tailscale node key and SSH host keys) went with the disk; a Spot VM holds no Azure identity, GitHub key or Buildkite token.
+6. **Create the new VM** with A16, which must show 32 Spot vCPUs free and neither the group nor the VM, then A17, A18, A19 and A20.
+7. **Deploy the new slot count to the hub.** Approve `nativelink-hub-deploy` if that has not happened since the merge; it restarts the hub, which interrupts remote actions in flight. `ssh headcrash 'grep NL_HEALTH_EPHEMERAL_SPECS ~/nativelink-macos-hub/hub.env'` must show `<host>` with the new count (`horza:linux-x86_64:32`).
+8. **Set it up and register it again.** Clear the host's ticks (`~/.local/state/ci-runbook/<host>.json`) and follow the order at the top of section A from its second item, including E3 (disable key expiry for the new tailnet machine), then C22 onwards through J24–J27 and L7–L9. L8 is what proves the new local disks come back after a deallocation.
+
+**If Azure has no capacity for the new size**, A18 fails (for example `SkuNotAvailable` or `AllocationFailed`) and leaves the resource group, network and public IP without a VM. The hub, the tailnet and the repository are not affected by that. Either run A18 again later, or go back to `Standard_D16ads_v5`:
+
+1. Run N10 to remove the partial group.
+2. Revert the pull request that made the size change. One revert restores the size, 8 slots, the `32G`/`36G` memory limits and the checks together.
+3. If the hub was already deployed with 32 slots, approve `nativelink-hub-deploy` for the revert so it expects 8 again.
+4. Clear the old VM's ticks (`~/.local/state/ci-runbook/<host>.json`), then create the VM with A16–A20 from the reverted runbook and set it up as for a first VM.
+
+The same applies if a later E10 start fails for lack of capacity: wait, or run N10 and go back.
 
 ## O. Open remediation (current hosts)
 
