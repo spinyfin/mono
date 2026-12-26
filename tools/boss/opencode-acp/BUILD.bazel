@@ -66,6 +66,15 @@ filegroup(
 )
 
 filegroup(
+    name = "openrouter_plugin",
+    srcs = ["boss-openrouter-plugin.mjs"],
+    visibility = [
+        "//tools/boss/app-macos:__pkg__",
+        "//tools/boss/engine/driver:__pkg__",
+    ],
+)
+
+filegroup(
     name = "license",
     srcs = ["LICENSE"],
     visibility = ["//tools/boss/app-macos:__pkg__"],
@@ -75,6 +84,13 @@ py_binary(
     name = "mock_bedrock_converse",
     testonly = True,
     srcs = ["mock_bedrock_converse.py"],
+    visibility = ["//tools/boss/engine/core:__pkg__"],
+)
+
+py_binary(
+    name = "mock_openrouter_chat",
+    testonly = True,
+    srcs = ["mock_openrouter_chat.py"],
     visibility = ["//tools/boss/engine/core:__pkg__"],
 )
 
@@ -129,4 +145,49 @@ sh_test(
     ],
     target_compatible_with = ["@platforms//os:osx"],
     visibility = ["//tools/boss/installer:__pkg__"],
+)
+
+sh_test(
+    name = "openrouter_plugin_test",
+    size = "medium",
+    srcs = ["openrouter_plugin_test.sh"],
+    args = [
+        "$(location :test_bun)",
+        "$(location :openrouter_plugin_test.mjs)",
+        "$(location :openrouter_plugin)",
+        "$(location :plugin_shared)",
+    ],
+    data = [
+        "openrouter_plugin_test.mjs",
+        ":openrouter_plugin",
+        ":plugin_shared",
+        ":test_bun",
+    ],
+    target_compatible_with = ["@platforms//os:osx"],
+)
+
+py_test(
+    name = "openrouter_contract_test",
+    size = "medium",
+    srcs = [
+        "mock_openrouter_chat.py",
+        "openrouter_contract_test.py",
+    ],
+    args = [
+        "$(location :opencode)",
+        "$(location :openrouter_plugin)",
+        "$(location :plugin_shared)",
+        "$(location //tools/boss/agent-host:boss-agent-host)",
+        "$(location //tools/boss/acp_client:boss-acp-probe)",
+    ],
+    data = [
+        ":opencode",
+        ":openrouter_plugin",
+        ":plugin_shared",
+        "//tools/boss/acp_client:boss-acp-probe",
+        "//tools/boss/agent-host:boss-agent-host",
+        "@worker_zsh//:zsh",
+    ],
+    imports = ["."],
+    target_compatible_with = ["@platforms//os:osx"],
 )

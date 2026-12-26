@@ -212,7 +212,9 @@ export function createOpencodeFetchWrapper({
 }) {
   return async (url, init) => {
     ready();
-    const { url: targetUrl, init: requestInit } = prepareRequest(url, init);
+    const { url: targetUrl, init: requestInit } = await prepareRequest(url, init);
+    const retrySignal =
+      requestInit?.signal ?? init?.signal ?? (url instanceof Request ? url.signal : undefined);
     // Shared by all attempts, so concurrent requests' retries stay distinct.
     const callId = randomUUID();
     for (let attempt = 0; ; attempt++) {
@@ -222,7 +224,7 @@ export function createOpencodeFetchWrapper({
       const handled = await onResponse({ response, callId, attempt, backoff, retrying });
       if (!retrying) return handled;
       await response.body?.cancel();
-      await sleep(backoff, undefined, { signal: init?.signal });
+      await sleep(backoff, undefined, { signal: retrySignal });
     }
   };
 }
@@ -243,6 +245,7 @@ export async function createOpencodePlugin({ client, directory }, provider) {
     }
     if (telemetryError)
       throw new Error(`${provider.label} telemetry failed; refusing further work`);
+    provider.assertReady?.();
   }
   const fetchWrapper = provider.createFetch({ home, ready });
   return {
