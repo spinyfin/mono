@@ -8,6 +8,10 @@ use boss_engine_runtime::stale_worker_sweep::{
 };
 use boss_engine_storage_values::attention_kinds::HUNG_WORKER_ATTENTION_KIND;
 
+/// Wait before asking again after recovery was withheld from a worker with an
+/// open tool call: its pane may only take input once that call ends.
+const HUNG_PROBE_WITHHELD_RETRY_SECS: i64 = 60 * 60;
+
 pub(super) const MAX_HUNG_PROBE_FAILURES: u32 = 3;
 const HUNG_PROBE_RETRY_BASE_SECS: i64 = 30;
 
@@ -143,6 +147,15 @@ impl ServerState {
             {
                 episode_probes.push(pid.to_owned());
                 probe_info.insert(pid.to_owned(), ReconstructedProbe::default());
+                continue;
+            }
+            if reason == "recovery withheld: a tool call is still open"
+                && event.details["episode_since"].as_str() == Some(episode_since)
+            {
+                // Older failed probes were already handled by this decision.
+                episode_probes.clear();
+                probe_info.clear();
+                state.next_retry_at_epoch = Some((event.ts_epoch_ms / 1000) as i64 + HUNG_PROBE_WITHHELD_RETRY_SECS);
                 continue;
             }
             let Some(pid) = probe_id else {
@@ -400,8 +413,10 @@ impl ServerState {
         // Buffers drivers take a non-interrupting write at the next tool
         // boundary. Rejects drivers (Grok) drop mid-turn pane input, so the
         // only in-turn delivery path is the driver's interrupt plan.
+        // An interrupt would kill an open call, which may be a real build.
         let interrupt = self.feature_flags.is_enabled("hung_wait_probe_interrupt")
-            && self.run_mid_turn_pane_input(run) == boss_engine_driver::MidTurnPaneInput::Rejects;
+            && self.run_mid_turn_pane_input(run) == boss_engine_driver::MidTurnPaneInput::Rejects
+            && !self.has_open_tool_call(run);
         let probe_id = self.queue_probe_inner(
             run.to_owned(),
             text,
@@ -474,6 +489,10 @@ impl ServerState {
             return false;
         };
         let joined_reasons = failure_reasons.join("; ");
+        if self.has_open_tool_call(run) {
+            self.withhold_hung_probe_escalation(escalation, now_epoch_secs).await;
+            return false;
+        }
         tracing::warn!(
             run_id = run,
             work_item_id = item,
@@ -551,6 +570,70 @@ impl ServerState {
             )
             .await;
         true
+    }
+
+    /// Whether `run` has a call open that recovery or an interrupt could
+    /// destroy. With `bounded_tool_hang_probe` off, only a call moved to the
+    /// background (converted or restored) is protected.
+    fn has_open_tool_call(&self, run: &str) -> bool {
+        use boss_engine_live_worker_state::semantic_progress::SemanticToolCondition;
+
+        let bounded = self.feature_flags.is_enabled("bounded_tool_hang_probe");
+        self.live_worker_states_snapshot()
+            .iter()
+            .find(|state| state.run_id == run)
+            .is_some_and(|state| {
+                if !bounded {
+                    return self.live_worker_states.has_backgrounded_call(state.slot_id);
+                }
+                self.live_worker_states
+                    .semantic_progress_for_slot(state.slot_id)
+                    .is_some_and(|progress| {
+                        matches!(
+                            progress.tool_condition,
+                            SemanticToolCondition::InFlight | SemanticToolCondition::Yielded
+                        )
+                    })
+            })
+    }
+
+    /// Leave a worker with an open call running after repeated delivery
+    /// failures. The hung attention stays up and the question is retried later.
+    async fn withhold_hung_probe_escalation(&self, escalation: &HungProbeEscalation, now_epoch_secs: i64) {
+        let run = escalation.run_id.as_str();
+        {
+            let mut states = self.lock_hung_probe_states();
+            if let Some(entry) = states.get_mut(run)
+                && entry.hung_since == escalation.episode_since
+                && entry.escalation == EscalationState::InFlight
+            {
+                entry.escalation = EscalationState::None;
+                entry.failed_attempts = 0;
+                entry.failure_reasons.clear();
+                entry.next_retry_at_epoch = Some(now_epoch_secs + HUNG_PROBE_WITHHELD_RETRY_SECS);
+            }
+        }
+        tracing::warn!(
+            run_id = run,
+            work_item_id = %escalation.work_item_id,
+            failed_attempts = escalation.failed_attempts,
+            failure_reasons = %escalation.failure_reasons.join("; "),
+            "hung-wait probe: not recovering a worker with an open tool call",
+        );
+        self.dispatch_events
+            .emit(
+                DispatchEvent::new(Stage::ExecutionLivenessReconcile, Outcome::Skipped, run)
+                    .with_work_item(&escalation.work_item_id)
+                    .with_details(serde_json::json!({
+                        "action": "hung_wait_probe",
+                        "episode_since": escalation.episode_since,
+                        "escalated": false,
+                        "failed_attempts": escalation.failed_attempts,
+                        "failure_reasons": escalation.failure_reasons,
+                        "reason": "recovery withheld: a tool call is still open",
+                    })),
+            )
+            .await;
     }
 
     fn emit_hung_probe_skipped_sync(&self, run: &str, item: &str, probe_id: Option<&str>, reason: &str) {
@@ -973,9 +1056,17 @@ mod tests {
     }
 
     fn seed_hung_worker(state: &ServerState, driver: &str) -> (String, String) {
+        seed_hung_worker_with_routing(state, driver, boss_engine_live_worker_state::LiveSpawnRouting::none())
+    }
+
+    fn seed_hung_worker_with_routing(
+        state: &ServerState,
+        driver: &str,
+        routing: boss_engine_live_worker_state::LiveSpawnRouting,
+    ) -> (String, String) {
         let run_id = crate::app::tests::execution_id_with_driver(state, Some(driver));
         let item = state.work_db.get_execution(&run_id).unwrap().work_item_id;
-        state.live_worker_states.register_spawn(
+        state.live_worker_states.register_spawn_with_capabilities(
             1,
             run_id.clone(),
             driver,
@@ -985,6 +1076,8 @@ mod tests {
                 work_item_name: "hung worker".into(),
                 execution_id: run_id.clone(),
             }),
+            true,
+            routing,
         );
         state
             .live_worker_states
@@ -1160,6 +1253,146 @@ mod tests {
             }),
             "delivered probe suppression must be recorded: {events:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn failed_delivery_never_recovers_a_worker_with_an_open_call() {
+        use boss_protocol::WorkerEvent;
+        // (restored checkpoint, moved to the background after restore)
+        for (restored, converted) in [
+            (SemanticToolCondition::InFlight, false),
+            (SemanticToolCondition::InFlight, true),
+            (SemanticToolCondition::Yielded, false),
+        ] {
+            let backgrounded = converted || restored == SemanticToolCondition::Yielded;
+            let (state, _dir) = test_server_state();
+            let routing = boss_engine_live_worker_state::LiveSpawnRouting::none()
+                .with_backgrounded_yield_restore(restored == SemanticToolCondition::Yielded);
+            let (run_id, _item) = seed_hung_worker_with_routing(&state, "agy", routing);
+            state.live_worker_states.seed_semantic_progress(
+                1,
+                &SemanticProgressCheckpoint {
+                    progress_at: "2000-01-01T00:00:00Z".into(),
+                    tool_condition: restored,
+                    turn_condition: SemanticTurnCondition::InTurn,
+                },
+            );
+            if converted {
+                state
+                    .live_worker_states
+                    .mark_tools_backgrounded(&run_id, &[("build".into(), 946684800, false)]);
+            }
+            for event in [
+                WorkerEvent::PreToolUse {
+                    session_id: "s".into(),
+                    tool_name: "Read".into(),
+                    tool_input: serde_json::Value::Null,
+                },
+                WorkerEvent::PostToolUse {
+                    session_id: "s".into(),
+                    tool_name: "Read".into(),
+                    tool_input: serde_json::Value::Null,
+                    tool_response: serde_json::Value::Null,
+                },
+            ] {
+                state.live_worker_states.apply_hook_event(
+                    1,
+                    boss_engine_live_worker_state::HookOrigin {
+                        observed_at_ms: Some(946684800000),
+                        ..Default::default()
+                    },
+                    &event,
+                );
+            }
+            assert_eq!(
+                state
+                    .live_worker_states
+                    .semantic_progress_for_slot(1)
+                    .unwrap()
+                    .tool_condition,
+                if backgrounded {
+                    SemanticToolCondition::Yielded
+                } else {
+                    SemanticToolCondition::InFlight
+                }
+            );
+            let now = fail_n_minus_one_probes_and_fail_last_without_observing(&state, &run_id, 1_000).await;
+            // Even a switch flipped between a failed delivery and recovery
+            // cannot remove a backgrounded call's destructive-action protection.
+            if backgrounded {
+                state.feature_flags.set("bounded_tool_hang_probe", false).unwrap();
+            }
+            assert!(state.has_open_tool_call(&run_id));
+            state.refresh_worker_liveness_at(now).await.unwrap();
+            assert!(!state.work_db.get_execution(&run_id).unwrap().status.is_terminal());
+            assert_eq!(state.live_worker_states_snapshot().len(), 1);
+            let events = boss_dispatch_reader::read_current(&state.dispatch_event_root)
+                .unwrap()
+                .events;
+            let withheld = events
+                .iter()
+                .find(|event| event.details["reason"] == "recovery withheld: a tool call is still open")
+                .expect("withheld recovery recorded");
+            let episode = withheld.details["episode_since"].as_str().unwrap();
+            let reconstructed = state.reconstruct_hung_probe_episode_state(&run_id, episode, now, true);
+            assert_eq!(reconstructed.failed_attempts, 0);
+            assert!(reconstructed.failure_reasons.is_empty());
+            assert_eq!(
+                reconstructed.next_retry_at_epoch,
+                Some((withheld.ts_epoch_ms / 1000) as i64 + HUNG_PROBE_WITHHELD_RETRY_SECS)
+            );
+            // Simulate restart by dropping only the ephemeral episode cache.
+            state.lock_hung_probe_states().clear();
+            let retry = reconstructed.next_retry_at_epoch.unwrap();
+            state.refresh_worker_liveness_at(retry - 1).await.unwrap();
+            assert!(state.pop_pending_probe(&run_id).is_none());
+            state.refresh_worker_liveness_at(retry).await.unwrap();
+            assert!(!state.next_probe_interrupts(&run_id));
+            assert!(state.pop_pending_probe(&run_id).is_some());
+        }
+    }
+
+    #[tokio::test]
+    async fn with_the_switch_off_a_yielded_call_that_was_not_backgrounded_is_recovered() {
+        use boss_protocol::WorkerEvent;
+        let (state, _dir) = test_server_state();
+        let (run_id, _item) = seed_hung_worker(&state, "codex");
+        for event in [
+            WorkerEvent::PreToolUse {
+                session_id: "s".into(),
+                tool_name: "exec_command".into(),
+                tool_input: serde_json::Value::Null,
+            },
+            WorkerEvent::ToolPoll {
+                session_id: "s".into(),
+                awaiting_model: true,
+            },
+        ] {
+            state.live_worker_states.apply_hook_event(
+                1,
+                boss_engine_live_worker_state::HookOrigin {
+                    observed_at_ms: Some(946684800000),
+                    ..Default::default()
+                },
+                &event,
+            );
+        }
+        assert_eq!(
+            state
+                .live_worker_states
+                .semantic_progress_for_slot(1)
+                .unwrap()
+                .tool_condition,
+            SemanticToolCondition::Yielded
+        );
+        state.feature_flags.set("bounded_tool_hang_probe", false).unwrap();
+        let now = fail_n_minus_one_probes_and_fail_last_without_observing(&state, &run_id, 1_000).await;
+        state.refresh_worker_liveness_at(now).await.unwrap();
+        assert_eq!(
+            state.work_db.get_execution(&run_id).unwrap().status,
+            boss_protocol::ExecutionStatus::Orphaned
+        );
+        assert!(state.live_worker_states_snapshot().is_empty());
     }
 
     fn seed_hung_worker_for_item(state: &ServerState, slot_id: u8, item: &str, driver: &str) -> String {

@@ -48,14 +48,18 @@ pub(crate) async fn register_adopted_live_state<S>(
         shell_pid,
         binding,
         awaiting_input_capable,
-        LiveSpawnRouting::new_with_hosting(Some(pool.to_owned()), execution.kind.as_str(), true).with_metadata(
-            crate::live_worker_metadata::resolve_with_automation(
+        LiveSpawnRouting::new_with_hosting(Some(pool.to_owned()), execution.kind.as_str(), true)
+            .with_metadata(crate::live_worker_metadata::resolve_with_automation(
                 work_db,
                 execution,
                 boss_protocol::LOCAL_HOST_ID,
                 has_source_automation,
+            ))
+            .with_backgrounded_yield_restore(
+                driver
+                    .as_ref()
+                    .is_some_and(|driver| driver.descriptor().is_agy_harness()),
             ),
-        ),
         ReadoptionEvidence::LiveShellPid,
     );
     match work_db.get_run_semantic_progress_checkpoint(execution_id) {

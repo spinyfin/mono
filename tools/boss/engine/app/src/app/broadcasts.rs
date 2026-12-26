@@ -161,7 +161,7 @@ impl ServerState {
                 continue;
             }
             let body = format!(
-                "Driver has made no observable progress since {since}, while awaiting model output with no blocking tool poll or declared wait. This is a suspected hang, not a confirmed failure: provider retries can recover. Inspect the worker and interrupt or restart it if needed. Boss has not killed it. Execution: `{run}`."
+                "Driver has made no observable progress since {since}, with no blocking tool poll or declared wait, either while awaiting model output or with a tool call open past its limit. This is a suspected hang, not a confirmed failure: provider retries can recover. Inspect the worker and interrupt or restart it if needed. Boss has not killed it. Execution: `{run}`."
             );
             match self.work_db.upsert_refreshing_work_item_attention_for_execution(
                 &owner,
@@ -258,12 +258,19 @@ impl ServerState {
         now: i64,
     ) -> Option<String> {
         let checkpoint = self.live_worker_states.semantic_progress_for_slot(state.slot_id);
+        if !self.feature_flags.is_enabled("bounded_tool_hang_probe")
+            && self.live_worker_states.has_backgrounded_call(state.slot_id)
+            && self.agy_background_tasks.has_scanned_run(&state.run_id)
+        {
+            return None;
+        }
         let fidelity = self.live_worker_states.progress_fidelity_for_slot(state.slot_id);
         let signals = boss_engine_runtime::hung_worker::HungSignals {
             held: self.hold_registry.is_held(&state.run_id),
             has_active_wait: self.wait_registry.active(&state.run_id, now).is_some(),
             has_blocking_tool_poll: has_live_background_task,
             tool_completed_since_prompt: self.live_worker_states.tool_completed_since_prompt(state.slot_id),
+            bound_open_tools: self.feature_flags.is_enabled("bounded_tool_hang_probe"),
         };
         boss_engine_runtime::hung_worker::hung_since(state, checkpoint.as_ref(), fidelity, signals, now)
     }
@@ -276,6 +283,7 @@ impl ServerState {
         let mut live = std::collections::HashSet::new();
         let states = self.build_live_worker_states(|run_id| {
             let verdict = self.agy_has_live_background_task(run_id, now);
+            self.record_backgrounded_tools(run_id);
             if verdict {
                 live.insert(run_id.to_owned());
             }
@@ -289,6 +297,32 @@ impl ServerState {
     /// background task that is not a daemon, has no matching completion
     /// `SYSTEM_MESSAGE`, and was launched within the unmatched-`RUNNING`
     /// horizon, while the worker process has not been seen dead.
+    /// Record calls the polled transcript shows in the background as yielded,
+    /// so their missing `PostToolUse` cannot hold the worker in flight.
+    fn record_backgrounded_tools(&self, execution_id: &str) {
+        if !self.feature_flags.is_enabled("bounded_tool_hang_probe") {
+            return;
+        }
+        let launches = self.agy_background_tasks.running_launches(execution_id);
+        let Some((slot_id, condition)) = self.live_worker_states.mark_tools_backgrounded(execution_id, &launches)
+        else {
+            return;
+        };
+        tracing::info!(execution_id, slot_id, ?condition, "tool call moved to the background");
+        // Persisted so an engine restart restores the call as yielded.
+        let persisted = self
+            .live_worker_states
+            .with_semantic_progress(slot_id, execution_id, |checkpoint| {
+                checkpoint.map(|checkpoint| {
+                    self.work_db
+                        .enqueue_record_semantic_checkpoint(execution_id, &checkpoint)
+                })
+            });
+        if let Some(Err(error)) = persisted {
+            tracing::warn!(execution_id, %error, "failed to persist a backgrounded tool call");
+        }
+    }
+
     fn agy_has_live_background_task(&self, execution_id: &str, now: i64) -> bool {
         use boss_engine_completion::agy_background_task::BackgroundTaskLiveness;
 

@@ -523,7 +523,12 @@ impl ServerState {
                     &restored,
                     &readoption_host_id,
                     has_source_automation,
-                )),
+                ))
+                .with_backgrounded_yield_restore(
+                    driver
+                        .as_ref()
+                        .is_some_and(|driver| driver.descriptor().is_agy_harness()),
+                ),
                 evidence,
             );
             if evidence == boss_engine_live_worker_state::ReadoptionEvidence::DriverHook {

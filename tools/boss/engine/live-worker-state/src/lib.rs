@@ -23,6 +23,7 @@ use boss_protocol::{LiveWorkerState, WorkerActivity};
 use crate::semantic_progress::{SemanticProgressCheckpoint, SemanticToolCondition, SemanticTurnCondition};
 use boss_engine_driver::ProgressFidelity;
 
+mod backgrounded_tools;
 mod declaration_activity;
 mod declared_wait;
 mod driver_start;
@@ -313,6 +314,9 @@ struct SlotMeta {
     /// forgotten follow-up call — see that method's doc for why the honest
     /// default on absence is "never fake it", not a lower-fidelity guess.
     awaiting_input_capable: bool,
+    /// See [`LiveSpawnRouting::restores_backgrounded_yields`].
+    #[builder(default = false)]
+    restores_backgrounded_yields: bool,
     /// Epoch-seconds timestamp of the first **driver-originated** signal
     /// observed for the slot's current run — the moment Boss gained
     /// positive evidence that the driver binary itself is running.
@@ -511,6 +515,10 @@ impl LiveWorkerStateRegistry {
         entry.meta.semantic_turn_condition = checkpoint.turn_condition;
         if checkpoint.tool_condition == crate::semantic_progress::SemanticToolCondition::InFlight {
             entry.meta.open_tools.mark_restored_in_flight();
+        } else if checkpoint.tool_condition == crate::semantic_progress::SemanticToolCondition::Yielded
+            && entry.meta.restores_backgrounded_yields
+        {
+            entry.meta.open_tools.mark_restored_yielded();
         }
         entry.meta.declaration_activity_at = Some(checkpoint.progress_at.clone());
         // The turn condition, not the tool condition, decides busy vs idle:

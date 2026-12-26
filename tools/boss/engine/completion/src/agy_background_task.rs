@@ -100,6 +100,34 @@ impl BackgroundTaskScanCache {
         )
     }
 
+    /// Whether the agy-only transcript poll has visited this run. Snapshot
+    /// readers use this cached harness evidence without querying the database.
+    pub fn has_scanned_run(&self, execution_id: &str) -> bool {
+        self.scans
+            .lock()
+            .expect("agy background-task scan cache poisoned")
+            .contains_key(execution_id)
+    }
+
+    /// Unfinished background launches seen by the last poll of `execution_id`,
+    /// oldest first, as (key, launch time, daemon). Includes daemons and tasks
+    /// past the hang horizon.
+    pub fn running_launches(&self, execution_id: &str) -> Vec<(String, i64, bool)> {
+        let scan = self
+            .scans
+            .lock()
+            .expect("agy background-task scan cache poisoned")
+            .get(execution_id)
+            .cloned();
+        let Some(scan) = scan else {
+            return Vec::new();
+        };
+        let scan = scan.lock().expect("agy background-task scan poisoned");
+        let mut launches: Vec<_> = scan.correlation.running_launches().collect();
+        launches.sort_by(|a, b| (a.1, &a.0).cmp(&(b.1, &b.0)));
+        launches
+    }
+
     /// Executions the last sweep found covered by a live background task.
     pub fn live_runs(&self) -> HashSet<String> {
         self.verdicts.lock().expect("agy verdicts poisoned").live.clone()

@@ -45,6 +45,9 @@ pub struct LiveSpawnRouting {
     /// Badge type, project, host, and start-time stamps. Empty for tests and
     /// spawn paths without a work item.
     pub metadata: LiveWorkerMetadata,
+    /// The run's driver can move a call to the background according to its
+    /// transcript, so a restored `Yielded` checkpoint may be such a call.
+    pub restores_backgrounded_yields: bool,
 }
 
 impl LiveSpawnRouting {
@@ -62,6 +65,7 @@ impl LiveSpawnRouting {
             kind: Some(kind.into()),
             tmux_hosted: None,
             metadata: LiveWorkerMetadata::default(),
+            restores_backgrounded_yields: false,
         }
     }
 
@@ -73,7 +77,16 @@ impl LiveSpawnRouting {
             kind: Some(kind.into()),
             tmux_hosted: Some(tmux_hosted),
             metadata: LiveWorkerMetadata::default(),
+            restores_backgrounded_yields: false,
         }
+    }
+
+    /// Keep a restored `Yielded` call through unrelated tool boundaries. Only
+    /// for transcript-backgrounding drivers: other drivers report the end of a
+    /// yielded call with hooks, which must keep moving the condition.
+    pub fn with_backgrounded_yield_restore(mut self, restore: bool) -> Self {
+        self.restores_backgrounded_yields = restore;
+        self
     }
 
     /// Attach the engine-resolved metadata (see `live_worker_metadata`).

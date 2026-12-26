@@ -1,4 +1,5 @@
-//! Diagnostic warning for a silent driver between tool calls.
+//! Diagnostic warning for a silent driver, between tool calls or inside one
+//! that has outlived [`OPEN_TOOL_HANG_LIMIT_SECS`].
 //!
 //! Thresholds come from the October 2026 driver timing sample documented in
 //! worker-liveness-contract.md. The diagnostic itself is non-destructive;
@@ -11,6 +12,10 @@ use boss_protocol::{LiveWorkerState, WorkerActivity};
 
 pub const FIRST_RESPONSE_SECS: i64 = 600;
 pub const NEXT_RESPONSE_SECS: i64 = 900;
+/// Silence after which a foreground call still in flight is asked about. Over
+/// twice the longest tool call in the timing sample (2,991 seconds), and equal
+/// to the longest wait a worker can declare in one go.
+pub const OPEN_TOOL_HANG_LIMIT_SECS: i64 = 2 * 60 * 60;
 
 /// Threshold (seconds) before a silent in-turn worker is flagged as hung.
 pub fn hang_threshold_secs(checkpoint: Option<&SemanticProgressCheckpoint>, signals: HungSignals) -> i64 {
@@ -28,6 +33,9 @@ pub struct HungSignals {
     pub has_active_wait: bool,
     pub has_blocking_tool_poll: bool,
     pub tool_completed_since_prompt: bool,
+    /// The `bounded_tool_hang_probe` flag: ask about a foreground call that
+    /// has been silent past [`OPEN_TOOL_HANG_LIMIT_SECS`].
+    pub bound_open_tools: bool,
 }
 
 pub fn hung_since(
@@ -44,9 +52,18 @@ pub fn hung_since(
         || signals.has_active_wait
         || signals.has_blocking_tool_poll
         || state.wait_reason.is_some()
-        || (state.current_tool.is_some() && !yielded)
         || state.activity != WorkerActivity::Working
     {
+        return None;
+    }
+    // A call in flight is healthy only up to a limit, whatever the driver's
+    // fidelity and even if a restart lost the turn state. This only ever leads
+    // to a question; the stale-worker reap still treats the call as busy.
+    if signals.bound_open_tools && checkpoint.tool_condition == SemanticToolCondition::InFlight {
+        let since = boss_engine_utils::iso8601::parse_iso8601_to_epoch(&checkpoint.progress_at)?;
+        return (now.saturating_sub(since) >= OPEN_TOOL_HANG_LIMIT_SECS).then(|| checkpoint.progress_at.clone());
+    }
+    if state.current_tool.is_some() && !yielded {
         return None;
     }
     if checkpoint.turn_condition != SemanticTurnCondition::InTurn {

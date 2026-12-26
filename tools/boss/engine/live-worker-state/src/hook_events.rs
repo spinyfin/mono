@@ -265,6 +265,13 @@ impl LiveWorkerStateRegistry {
                     let before_tool = state.current_tool.clone();
                     let before_condition = meta.semantic_tool_condition;
                     meta.open_tools.apply(event, call_id, origin.ingress_seq, agent_id);
+                    meta.open_tools.stamp_started(
+                        origin
+                            .observed_at_ms
+                            .filter(|ms| *ms > 0)
+                            .map(|ms| ms.div_euclid(1000).min(now_secs))
+                            .unwrap_or(now_secs),
+                    );
                     state.current_tool = meta.open_tools.current_tool();
                     meta.semantic_tool_condition = meta
                         .open_tools
@@ -317,6 +324,7 @@ impl LiveWorkerStateRegistry {
             meta.semantic_progress_at = Some(event_time);
         }
         meta.open_tools.apply(event, call_id, origin.ingress_seq, agent_id);
+        meta.open_tools.stamp_started(event_secs);
         meta.semantic_tool_condition = meta.open_tools.condition().unwrap_or_else(|| {
             if matches!(
                 event,

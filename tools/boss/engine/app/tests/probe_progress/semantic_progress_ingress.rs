@@ -615,7 +615,7 @@ async fn a_recycled_slot_never_leaks_its_checkpoint_to_the_prior_run() {
     );
 }
 
-mod hung_workers {
+pub(crate) mod hung_workers {
     use super::*;
     use boss_engine_driver::ProgressFidelity;
     use boss_engine_live_worker_state::semantic_progress::{
@@ -626,7 +626,7 @@ mod hung_workers {
     use boss_protocol::{WorkItemBinding, WorkerEvent};
     use std::collections::HashMap;
 
-    fn seed(state: &ServerState, item: &str, slot: u8) {
+    pub(crate) fn seed(state: &ServerState, item: &str, slot: u8) {
         let run = format!("run-{slot}");
         state.live_worker_states.register_spawn(
             slot,
@@ -653,7 +653,7 @@ mod hung_workers {
         );
     }
 
-    fn open(state: &ServerState) -> usize {
+    pub(crate) fn open(state: &ServerState) -> usize {
         state
             .work_db
             .list_open_attention_items_of_kind(HUNG_WORKER_ATTENTION_KIND)
@@ -781,7 +781,7 @@ mod hung_workers {
         assert_eq!(open(&state), 1);
     }
 
-    fn seed_agy_run(
+    pub(crate) fn seed_agy_run(
         state: &ServerState,
         dir: &tempfile::TempDir,
         slot: u8,
@@ -839,7 +839,7 @@ mod hung_workers {
                 .set_run_transcript_path_if_unset(&exec.id, transcript_path.to_str().unwrap())
                 .unwrap();
         }
-        state.live_worker_states.register_spawn(
+        state.live_worker_states.register_spawn_with_capabilities(
             slot,
             &exec.id,
             "gemini-4-hydrogen-medium",
@@ -849,6 +849,8 @@ mod hung_workers {
                 work_item_name: "agy hung test".into(),
                 execution_id: exec.id.clone(),
             }),
+            false,
+            boss_engine_live_worker_state::LiveSpawnRouting::none().with_backgrounded_yield_restore(true),
         );
         state.live_worker_states.set_awaiting_input_capable(slot, false);
         state

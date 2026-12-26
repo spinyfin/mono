@@ -210,6 +210,7 @@ impl LiveWorkerStateRegistry {
         let mut meta = SlotMeta::builder()
             .spawned_at(boss_engine_utils::epoch_time::now_epoch_secs())
             .awaiting_input_capable(awaiting_input_capable)
+            .restores_backgrounded_yields(routing.restores_backgrounded_yields)
             .build();
         // Hand over hooks that arrived between CLI launch and now, under the
         // same `inner` lock as the insert so a concurrent hook either lands
@@ -356,6 +357,7 @@ impl LiveWorkerStateRegistry {
                     // every live-state field (including an operator hold) rather
                     // than replacing it with the freshly-spawned fiction.
                     entry.meta.driver_start_expectation = DriverStartExpectation::Readopted;
+                    entry.meta.restores_backgrounded_yields |= routing.restores_backgrounded_yields;
                     // Backfill (never overwrite) metadata the retained state
                     // lacks, so a worker first registered without it still
                     // gains type/project/host/start once a path can supply it.

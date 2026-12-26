@@ -15,6 +15,14 @@ pub(super) fn normalize_stop(raw: &Value) -> Result<Option<WorkerEvent>, Normali
         .and_then(Value::as_bool)
         .ok_or_else(|| NormalizeError::Malformed("agy Stop requires boolean fullyIdle".into()))?;
     if !idle {
+        // Read outside the macro, which brings its own `Value` into scope.
+        let field = |name: &str| raw.get(name).and_then(Value::as_str);
+        let (session_id, termination_reason) = (field("session_id"), field("termination_reason"));
+        tracing::info!(
+            session_id,
+            termination_reason,
+            "agy Stop dropped: fullyIdle=false, background work is still running"
+        );
         return Ok(None);
     }
     let reason = raw.get("termination_reason").and_then(Value::as_str);
