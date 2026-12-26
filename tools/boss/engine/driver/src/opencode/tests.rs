@@ -404,6 +404,10 @@ fn private_provisioning_guards_and_teardown_preserve_the_durable_journal() {
         "OPENCODE_BOSS_HOME".into(),
         home.join("sessions").display().to_string()
     )));
+    assert!(directives.contains(&EnvDirective::Set(
+        config::BASH_DEFAULT_TIMEOUT_ENV.into(),
+        "900000".into()
+    )));
     let launch = OpencodeBedrockDriver::default()
         .acp_worker_launch(Some(&state.to_driver_runtime_state()), "private-run", &workspace)
         .unwrap();
@@ -683,4 +687,13 @@ fn opencode_config_and_instructions_enable_progress_updates_without_changing_oth
             );
         }
     }
+}
+
+#[test]
+fn only_the_opencode_preamble_carries_the_bazel_timeout_guidance() {
+    let opencode = OpencodeBedrockDriver::default().agent_rules_preamble(true);
+    assert!(opencode.contains("at least 15 minutes"));
+    assert!(opencode.contains("Let a running Bazel command finish"));
+    let kiro = crate::kiro::KiroDriver::default().agent_rules_preamble(true);
+    assert!(!kiro.contains("at least 15 minutes"));
 }
