@@ -1,5 +1,6 @@
 import BossClientKit
 import BossClientProtocol
+import BossFlowLayout
 import SwiftUI
 
 /// Compact read-only card row shared by In Progress and Ready to Merge lists.
@@ -15,7 +16,7 @@ struct WorkCardRowView: View {
                 .frame(maxWidth: .infinity, alignment: .leading)
 
             if hasDetailsRow {
-                FlowLayout(horizontalSpacing: 6, verticalSpacing: 4) {
+                FlowLayout(horizontalSpacing: 6, verticalSpacing: 4, rowAlignment: .center) {
                     if let lead = idAndReasonLabel {
                         Text(lead)
                             .font(.caption.monospacedDigit())
@@ -50,10 +51,17 @@ struct WorkCardRowView: View {
     private var idAndReasonLabel: String? {
         let parts = [
             WorkPresentation.shortIDLabel(card.shortID),
-            card.reasonLabel.isEmpty ? nil : card.reasonLabel,
+            reasonRepeatsActivity || card.reasonLabel.isEmpty ? nil : card.reasonLabel,
         ].compactMap { $0 }
         guard !parts.isEmpty else { return nil }
         return parts.joined(separator: " · ")
+    }
+
+    /// The engine fills activity labels from the reason text, so the activity
+    /// chip already says it; show the word once.
+    private var reasonRepeatsActivity: Bool {
+        guard let first = card.activities.first, !card.reasonLabel.isEmpty else { return false }
+        return first.label == card.reasonLabel
     }
 
     private var hasDetailsRow: Bool {
@@ -90,81 +98,6 @@ struct WorkCardRowView: View {
     }
 }
 
-/// Wraps child views onto subsequent lines from the same leading edge without clipping or scrolling.
-struct FlowLayout: Layout {
-    var horizontalSpacing: CGFloat = 6
-    var verticalSpacing: CGFloat = 4
-
-    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
-        let maxWidth = proposal.width ?? .infinity
-        let rows = layoutRows(subviews: subviews, maxWidth: maxWidth)
-        guard !rows.isEmpty else { return .zero }
-        let width = rows.map(\.width).max() ?? 0
-        let height = rows.reduce(CGFloat(0)) { $0 + $1.height }
-            + CGFloat(max(0, rows.count - 1)) * verticalSpacing
-        return CGSize(width: min(width, maxWidth), height: height)
-    }
-
-    func placeSubviews(
-        in bounds: CGRect,
-        proposal: ProposedViewSize,
-        subviews: Subviews,
-        cache: inout ()
-    ) {
-        let rows = layoutRows(subviews: subviews, maxWidth: bounds.width)
-        var y = bounds.minY
-        for row in rows {
-            var x = bounds.minX
-            for item in row.items {
-                let itemY = y + (row.height - item.size.height) / 2
-                item.subview.place(
-                    at: CGPoint(x: x, y: itemY),
-                    anchor: .topLeading,
-                    proposal: ProposedViewSize(width: bounds.width, height: item.size.height)
-                )
-                x += item.size.width + horizontalSpacing
-            }
-            y += row.height + verticalSpacing
-        }
-    }
-
-    private struct RowItem {
-        let subview: LayoutSubview
-        let size: CGSize
-    }
-
-    private struct Row {
-        var items: [RowItem] = []
-        var width: CGFloat = 0
-        var height: CGFloat = 0
-    }
-
-    private func layoutRows(subviews: Subviews, maxWidth: CGFloat) -> [Row] {
-        var rows: [Row] = []
-        var current = Row()
-        let itemProposal = ProposedViewSize(width: maxWidth.isFinite ? maxWidth : nil, height: nil)
-
-        for subview in subviews {
-            let measured = subview.sizeThatFits(itemProposal)
-            let itemWidth = maxWidth.isFinite ? min(measured.width, maxWidth) : measured.width
-            let size = CGSize(width: itemWidth, height: measured.height)
-            let nextWidth = current.items.isEmpty ? size.width : current.width + horizontalSpacing + size.width
-            if !current.items.isEmpty && nextWidth > maxWidth {
-                rows.append(current)
-                current = Row(items: [RowItem(subview: subview, size: size)], width: size.width, height: size.height)
-            } else {
-                current.items.append(RowItem(subview: subview, size: size))
-                current.width = nextWidth
-                current.height = max(current.height, size.height)
-            }
-        }
-        if !current.items.isEmpty {
-            rows.append(current)
-        }
-        return rows
-    }
-}
-
 /// Re-renders its content every second so an elapsed time keeps advancing
 /// while the board itself is idle.
 struct ElapsedTimelineView<Content: View>: View {
@@ -194,12 +127,12 @@ struct StatusBadgeView: View {
                     .font(.caption2)
                 Text(badge.label)
                     .font(.caption2.weight(.medium))
-                    .lineLimit(1)
+                    .fixedSize(horizontal: false, vertical: true)
             }
             .foregroundStyle(badge.tone.color)
             .padding(.horizontal, 6)
             .padding(.vertical, 2)
-            .background(badge.tone.color.opacity(0.12), in: .capsule)
+            .background(badge.tone.color.opacity(0.12), in: .rect(cornerRadius: 10))
         }
     }
 }
@@ -337,6 +270,7 @@ struct WorkSectionListView: View {
                         .background(.regularMaterial, in: .capsule)
                         .shadow(color: .black.opacity(0.08), radius: 4, y: 2)
                         .padding(.bottom, 12)
+                        .allowsHitTesting(false)
                     }
                 }
             }

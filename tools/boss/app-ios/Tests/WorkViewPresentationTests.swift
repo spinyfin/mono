@@ -182,6 +182,12 @@ final class WorkPresentationTests: XCTestCase {
         XCTAssertEqual(mergeClean?.label, "Merge: no conflicts")
         XCTAssertEqual(mergeClean?.tone, .positive)
         XCTAssertEqual(mergeClean?.isIconOnly, true)
+        // Other "good" summaries keep their words; only a clean merge is icon-only.
+        let merged = WorkPresentation.mergeBadge("Merge: merged", tone: "good")
+        XCTAssertEqual(merged?.isIconOnly, false)
+        XCTAssertEqual(merged?.tone, .positive)
+        let mergedPaused = WorkPresentation.mergeBadge("Merge: merged before pause", tone: "good")
+        XCTAssertEqual(mergedPaused?.isIconOnly, false)
         // Passing CI and clean merge use distinct symbols so icon-only states are distinguishable.
         XCTAssertNotEqual(ciPassing?.systemImage, mergeClean?.systemImage)
 

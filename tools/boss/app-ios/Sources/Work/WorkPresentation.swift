@@ -112,7 +112,7 @@ enum WorkPresentation {
         }
         let (badgeTone, systemImage, isIconOnly): (BadgeTone, String, Bool) =
             switch tone {
-            case "good": (.positive, "arrow.triangle.merge", true)
+            case "good": (.positive, "arrow.triangle.merge", value.lowercased() == "merge: no conflicts")
             case "progress": (.info, "arrow.triangle.branch", false)
             case "pending": (.warning, "hourglass", false)
             case "attention": (.negative, "exclamationmark.triangle.fill", false)

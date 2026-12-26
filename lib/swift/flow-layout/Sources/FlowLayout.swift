@@ -1,14 +1,35 @@
 import SwiftUI
 
-struct FlowLayout: Layout {
+/// Wraps children onto subsequent lines from the same leading edge. A child
+/// wider than the row is proposed the full row width so it can wrap or
+/// truncate internally.
+public struct FlowLayout: Layout {
+    /// How children of different heights sit within one line.
+    public enum RowAlignment: Sendable {
+        case top
+        case center
+    }
+
     /// Horizontal gap between chips on the same line.
-    var horizontalSpacing: CGFloat = 6
+    public var horizontalSpacing: CGFloat
     /// Vertical gap between wrapped lines.
-    var verticalSpacing: CGFloat = 3
+    public var verticalSpacing: CGFloat
+    /// Vertical placement of shorter children within a line.
+    public var rowAlignment: RowAlignment
+
+    public init(
+        horizontalSpacing: CGFloat = 6,
+        verticalSpacing: CGFloat = 3,
+        rowAlignment: RowAlignment = .top
+    ) {
+        self.horizontalSpacing = horizontalSpacing
+        self.verticalSpacing = verticalSpacing
+        self.rowAlignment = rowAlignment
+    }
 
     /// Keep ideal sizes separately so a narrow proposal never poisons a later
     /// wider layout. Constrained sizes and rows share the same width key.
-    struct Cache {
+    public struct Cache {
         var idealSizes: [CGSize] = []
         var sizes: [CGSize] = []
         var rows: [Row] = []
@@ -16,15 +37,15 @@ struct FlowLayout: Layout {
         var rowsMaxWidth: CGFloat? = nil
     }
 
-    func makeCache(subviews: Subviews) -> Cache {
+    public func makeCache(subviews: Subviews) -> Cache {
         Cache(idealSizes: measureSizes(subviews))
     }
 
-    func updateCache(_ cache: inout Cache, subviews: Subviews) {
+    public func updateCache(_ cache: inout Cache, subviews: Subviews) {
         cache = makeCache(subviews: subviews)
     }
 
-    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout Cache) -> CGSize {
+    public func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout Cache) -> CGSize {
         ensureSizes(subviews: subviews, cache: &cache)
         let maxWidth = max(0, proposal.width ?? .infinity)
         let rows = rows(for: maxWidth, subviews: subviews, cache: &cache)
@@ -34,7 +55,7 @@ struct FlowLayout: Layout {
         return CGSize(width: min(width, maxWidth), height: height)
     }
 
-    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout Cache) {
+    public func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout Cache) {
         ensureSizes(subviews: subviews, cache: &cache)
         let rows = rows(for: max(0, bounds.width), subviews: subviews, cache: &cache)
         var y = bounds.minY
@@ -42,8 +63,9 @@ struct FlowLayout: Layout {
             var x = bounds.minX
             for index in row.indices {
                 let size = cache.sizes[index]
+                let offset = rowAlignment == .center ? (row.height - size.height) / 2 : 0
                 subviews[index].place(
-                    at: CGPoint(x: x, y: y),
+                    at: CGPoint(x: x, y: y + offset),
                     anchor: .topLeading,
                     proposal: ProposedViewSize(size)
                 )
