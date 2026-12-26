@@ -485,7 +485,6 @@ fn stub_flag_registry_without_github_traffic_does_not_pause_the_process_gate() {
     );
 }
 
-
 fn local_plain_state() -> (TestServer, tempfile::TempDir) {
     test_server_state_with_flag_registries(vec![test_support::flag(LOCAL_FLAG, false)], vec![])
 }
