@@ -119,3 +119,125 @@ retries use full jitter with a 2-second base and 20-second cap, respecting
 `Retry-After` and `retry-after-ms`, beneath opencode's own retry layer. The
 final exhausted 429 has zero backoff; a response after retries resets the
 streak. No authorization headers, request bodies, or response bodies are logged.
+
+## OpenRouter plugin
+
+`boss-openrouter-plugin.mjs` is the OpenRouter provider plugin built on top of
+`boss-opencode-shared.mjs`. Like `boss-bedrock-plugin.mjs`, it exports only its
+default function and must sit beside `boss-opencode-shared.mjs` (never list the
+shared module in `opencode.json`). It writes `openrouter-requests.jsonl` and
+**does not** write `throttle-events.jsonl`.
+
+### Configuration and policy file
+
+- Supply `BOSS_OPENROUTER_API_KEY` only in the agent environment. On first
+  initialization the plugin captures the key in memory and deletes it from
+  `process.env` (opencode 1.19.6 may invoke the plugin default export more than
+  once per process, so subsequent invocations reuse the captured key). It is
+  also listed in `secretKeys` for `shell.env` and guard environment scrubbing.
+  `config` stores a nonsecret sentinel (`boss-plugin`) under auth provider
+  `openrouter` to activate `auth.loader`.
+- Place `openrouter-policy.json` beside `boss-openrouter-plugin.mjs`. It is
+  read once at first initialization and deep-frozen; any missing, unreadable,
+  or invalid policy records an error and fails closed on every fetch and tool
+  execution without throwing out of plugin init (which would cause opencode to
+  skip the plugin and its guards). Schema:
+
+  ```json
+  {
+    "model": "deepseek/deepseek-v4.1-flash-1214",
+    "base_url": "https://openrouter.ai/api/v1",
+    "provider": {
+      "zdr": true,
+      "data_collection": "deny",
+      "only": ["morph/fp8", "doubleword/fp8", "parasail/fp8", "deepinfra/fp8", "cohere/fp8"],
+      "quantizations": ["fp8"],
+      "allow_fallbacks": true
+    }
+  }
+  ```
+
+  `base_url` is optional and defaults to `https://openrouter.ai/api/v1`; only
+  `https://openrouter.ai/api/v1` or a loopback `http://` URL (no userinfo,
+  query, or hash) is accepted. `provider.zdr` must be `true`,
+  `provider.data_collection` must be `"deny"`, `provider.only` must be a
+  non-empty unique list of exact `provider/variant` endpoint slugs,
+  `provider.quantizations` must be a non-empty unique list, and unknown keys
+  (including `order`) are rejected.
+
+### Wire enforcement
+
+The `auth.loader` `fetch` wrapper is the only path a request can take. It:
+
+- Rejects missing API keys, non-`POST` methods, URLs with credentials/query/hash,
+  origins or paths other than `<base_url>/chat/completions`, non-JSON or
+  unsupported request body types, unpinned `model` values, `models` fallback
+  lists, and `route` overrides — all before calling `fetch`.
+- Sets `redirect: "error"`, injects `Authorization: Bearer <key>`, drops any
+  stale `Content-Length`, and unconditionally overwrites `body.provider` with a
+  fresh clone of the loaded policy (covering callers such as structured output
+  that omit model options).
+
+### Error markers and retry policy
+
+- Plugin transport retries (shared 6-attempt jittered backoff) run on `429` and
+  on `402` when `Retry-After` / `retry-after-ms` is present (in-flight budget
+  backoff, recorded as `in_flight_budget` rather than `rate_limited`), unless
+  `X-Should-Retry: false` is present.
+- Pre-stream non-2xx responses are rewritten as JSON carrying a stable marker
+  prefix in `error.message` (with secrets redacted):
+  - `401` / `authentication` -> `boss_openrouter_error=authentication`
+  - `402` without `Retry-After` / `payment_required` -> `boss_openrouter_error=credits_exhausted`
+  - `402` with `Retry-After` -> `boss_openrouter_error=in_flight_budget`
+  - `403` / `permission_denied` -> `boss_openrouter_error=forbidden`
+  - `404` or `503` not typed `provider_overloaded` -> `boss_openrouter_error=no_compliant_provider`
+  - `429` / `rate_limit_exceeded` -> `boss_openrouter_error=rate_limited`
+  - `502` or `503` typed `provider_overloaded` -> `boss_openrouter_error=provider_overloaded`
+    Non-retryable classes (`authentication`, `credits_exhausted`, `forbidden`,
+    `no_compliant_provider`) also set `x-should-retry: false` while preserving
+    the original HTTP status.
+
+### Sidecar: `openrouter-requests.jsonl`
+
+Mode `0600`, one row per HTTP response (never headers, request bodies, response
+bodies, raw error text, or the API key):
+
+- `ts_ms`, `call_id`, `attempt`, `status`, `backoff_ms`
+- `error_class` (`null` on clean responses), `in_stream_error` (boolean)
+- `serving_provider`, `generation_id` (sanitized and capped)
+- `reported_cost_nanos` (exact integer billionths of USD from `usage.cost`, or `null`)
+- `prompt_tokens`, `cached_tokens`, `cache_write_tokens`, `completion_tokens`, `reasoning_tokens`
+
+Streaming `text/event-stream` responses are observed inline through a wrapper
+`ReadableStream` (handling split lines, CRLF, multi-chunk UTF-8, comments,
+split `provider`/`usage` chunks, in-stream `error` objects, and stream
+cancellation/errors) so the row is flushed before EOF/cancel resolves. Append
+failures log a constant message without dropping a billed response.
+
+### Measured opencode 1.19.6 OpenRouter behavior
+
+Run `bazel test //tools/boss/opencode-acp:openrouter_plugin_test
+//tools/boss/opencode-acp:openrouter_contract_test` (on one command line).
+
+Observed against the real signed `opencode 1.19.6` binary and local mock:
+
+- Defining `"npm": "@openrouter/ai-sdk-provider"` in `opencode.json` activates
+  OpenRouter's SDK (`reasoning`, `usage`, `http-referer`, `x-title`,
+  `x-session-id`, and `x-session-affinity` are sent). Multi-turn `reasoning`
+  and `reasoning_details` replay works when `reasoning_details` entries include
+  `format` and `index`.
+- Given mock `prompt_tokens=100`, `cached_tokens=60`, `cache_write_tokens=0`,
+  `completion_tokens=20`, `reasoning_tokens=10`, `usage.jsonl` records net
+  `input_tokens=40`, `cache_read_tokens=60`, `cache_write_tokens=0`, and
+  `output_tokens=10` (excluding reasoning tokens; ACP reports
+  `thoughtTokens=10`). `openrouter-requests.jsonl` preserves the raw OpenRouter
+  counts.
+- `opencode 1.19.6` treats `401`, `402`, and `404` as non-retryable and surfaces
+  `boss_openrouter_error=<class>` in the ACP JSON-RPC error message (`code: -32603`,
+  `data.errorName: "APIError"`). It ignores `x-should-retry: false` on HTTP
+  `503` and retries `503` responses (and in-stream `429` errors) through its
+  own retry layer.
+- `opencode serve` with `format: { type: "json_schema" }` triggers the
+  `StructuredOutput` tool path and still carries the full `provider` policy
+  injected by the fetch wrapper. `config.agent.title` remains disabled by the
+  shared plugin, so ACP sessions emit no title/small-model side request.
