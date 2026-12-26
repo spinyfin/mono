@@ -43,7 +43,7 @@ extension ChatViewModel {
     }
 
     /// Nothing else expires an unanswered read on a quiet board.
-    private func watchOwedTreeReplacement(productID: String) {
+    func watchOwedTreeReplacement(productID: String) {
         Task { @MainActor [weak self] in
             repeat {
                 try? await Task.sleep(for: BoardReadFence.staleAfter)

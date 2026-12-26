@@ -131,9 +131,19 @@ extension ChatViewModel {
             } else {
                 refetchBoard(productID: productID, delta: false)
             }
-        } else if !fresh && fence.trees.isEmpty {
-            // Applied despite being stale: still converge once writes pause.
-            scheduleWorkTreeRefetch(productID: productID, flow: .invalidationRefetch)
+        } else if !fresh {
+            if fence.trees.isEmpty {
+                // Applied despite being stale: still converge once writes pause.
+                scheduleWorkTreeRefetch(productID: productID, flow: .invalidationRefetch)
+            } else {
+                // Other reads are still in flight, but they may fail or expire.
+                let alreadyWatching = fence.owesReplacement
+                fence.owesReplacement = true
+                boardReadFences[productID] = fence
+                if !alreadyWatching {
+                    watchOwedTreeReplacement(productID: productID)
+                }
+            }
         }
         return accepted
     }
