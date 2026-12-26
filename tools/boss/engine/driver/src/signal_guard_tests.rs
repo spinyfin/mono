@@ -5,6 +5,7 @@ use std::process::Command;
 
 pub(crate) fn denied() -> Vec<String> {
     let mut commands = [
+        "echo x\r#$(pkill -f boss)",
         "((1 << 3)); bash <<3\npkill -f foo\n3",
         "cat <<A; cat <<'B'\na\nA\nb\\\nB\npkill -f foo",
         "printf '#!/bin/sh\\npkill -f foo\\n' > /tmp/k.sh; sh /tmp/k.sh",
