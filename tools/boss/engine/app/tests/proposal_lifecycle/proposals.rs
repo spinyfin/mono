@@ -476,13 +476,19 @@ async fn accepted_run_done_delivered_immediately_terminalizes_a_resolved_pr() {
     );
 }
 
-/// A worker can declare `delivered` without the engine being able to resolve
-/// any PR (no bound `pr_url`, nothing staged, no artifact) — the declaration
-/// is still definitive: the run ends and its resources are released. The
-/// task records a visible failure and a flagged attention records the mismatch.
+/// With `refuse_delivered_without_pr_report` turned off (rollback mode while
+/// keeping `proposal_only_pr_reports` enabled), a worker can declare
+/// `delivered` without the engine being able to resolve any PR (no bound
+/// `pr_url`, nothing staged, no artifact) — the declaration is still
+/// definitive: the run ends and its resources are released. The task records
+/// a visible failure and a flagged attention records the mismatch.
 #[tokio::test]
 async fn accepted_run_done_delivered_without_a_resolvable_pr_still_terminalizes() {
     let (server_state, _dir, execution_id, work_item_id) = live_chore_execution();
+    server_state
+        .feature_flags
+        .set(boss_feature_flags::REFUSE_DELIVERED_WITHOUT_PR_REPORT_FLAG, false)
+        .unwrap();
     let peer_pid = std::process::id() as libc::pid_t;
 
     let (proposal, _) = submitted(
@@ -517,6 +523,8 @@ async fn accepted_run_done_delivered_without_a_resolvable_pr_still_terminalizes(
         "the unresolved PR must be flagged for a human: {items:?}"
     );
 }
+
+mod missing_pr_report;
 
 mod no_op_declarations;
 
@@ -1858,7 +1866,7 @@ async fn every_kind_can_be_submitted() {
                     "contradictions": [],
                 },
             }),
-            ProposalKind::RunDone => json!({"outcome": "delivered", "summary": "S"}),
+            ProposalKind::RunDone => json!({"outcome": "blocked", "summary": "S"}),
             ProposalKind::Wait => json!({"reason": "bazel test", "duration_secs": 60}),
             ProposalKind::SupersedeRevision => json!({"revision":"task_revision","reason":"Unstarted recovery"}),
             ProposalKind::Revise => json!({"brief": "Fix it"}),

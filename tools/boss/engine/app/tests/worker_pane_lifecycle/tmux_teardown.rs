@@ -835,7 +835,7 @@ async fn grok_propose_done_mid_turn_cancels_open_turn_captures_usage_and_reaps_p
     let req = FrontendRequest::SubmitProposal {
         run_id: execution_id.clone(),
         kind: ProposalKind::RunDone,
-        payload: serde_json::json!({"outcome": "delivered", "summary": "Shipped Grok PR"}),
+        payload: serde_json::json!({"outcome": "blocked", "summary": "Grok mid-turn stop"}),
         idempotency_key: None,
     };
 

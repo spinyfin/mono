@@ -889,11 +889,25 @@ pub(super) async fn submit_for_caller(
         None
     };
 
-    let ci_probe = if kind == ProposalKind::RunDone
+    let is_fresh_run_done = kind == ProposalKind::RunDone
         && !matches!(
             work_db.find_worker_proposal_by_idempotency_key(&caller.execution_id, idempotency_key),
             Ok(Some(_))
-        ) {
+        );
+    if is_fresh_run_done
+        && let Ok(run_done_payload) = serde_json::from_str::<boss_protocol::RunDoneProposalPayload>(canonical_json)
+        && let Some(reason) = server_state
+            .completion_handler
+            .delivered_without_pr_report_refusal(&caller.execution_id, run_done_payload.outcome)
+    {
+        tracing::info!(
+            execution_id = %caller.execution_id,
+            "submit_proposal rejected: delivered declaration has no applied pr-created proposal",
+        );
+        return Err(ProposalSubmissionError::new(ProposalErrorCode::NotAccepted, reason));
+    }
+
+    let ci_probe = if is_fresh_run_done {
         work_db
             .prepare_queue_ci_success(
                 &caller.execution_id,

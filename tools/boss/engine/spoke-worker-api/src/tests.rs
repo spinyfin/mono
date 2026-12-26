@@ -1707,6 +1707,163 @@ async fn allowance_acknowledgement_reaches_cli_and_reopens_capture() {
     let _ = task.await;
 }
 
+#[tokio::test]
+async fn retryable_run_done_refusal_issues_fresh_attempt_and_accepted_retry_replays() {
+    let root = tempfile::tempdir().unwrap();
+    let execution = execution(root.path());
+    let gateway = open(root.path());
+    save(&gateway, &execution);
+    let socket = root.path().join("worker.sock");
+    let task = server(&gateway, &socket);
+    let done = ["propose", "done", "--outcome", "delivered", "--summary", "Published PR"];
+
+    let first = success(cli(&socket, "execution", &done).await);
+    let base_id = first["value"]["receipt"]["id"].as_str().unwrap().to_owned();
+    assert_eq!(first["status"], "queued");
+    assert_eq!(first["value"]["already_submitted"], false);
+
+    // Repeating before the hub decides replays the in-flight proposal.
+    let in_flight = success(cli(&socket, "execution", &done).await);
+    assert_eq!(in_flight["value"]["receipt"]["id"], base_id);
+    assert_eq!(in_flight["value"]["already_submitted"], true);
+
+    // Hub sends a retryable refusal (missing pr-created report).
+    gateway
+        .apply(&command(
+            &identity(&execution),
+            command::Body::ProposalDecision(v1::ProposalDecision {
+                proposal_id: base_id.clone(),
+                code: v1::ResultCode::Rejected as i32,
+                reason: "no applied pr-created proposal".into(),
+                result_json: serde_json::to_vec(&serde_json::json!({
+                    "code": "not_accepted",
+                    "message": "no applied pr-created proposal",
+                    "retryable": true,
+                }))
+                .unwrap(),
+            }),
+        ))
+        .unwrap();
+
+    // The first repeat after the decision fails with the hub's refusal.
+    let refused = cli(&socket, "execution", &done).await;
+    assert!(!refused.status.success(), "the refusal must reach the worker");
+    let stderr = String::from_utf8_lossy(&refused.stderr);
+    assert!(stderr.contains("no applied pr-created proposal"), "{stderr}");
+
+    // Once shown, repeating the command emits a fresh attempt with `:retry:1`.
+    let retry = success(cli(&socket, "execution", &done).await);
+    let retry_id = retry["value"]["receipt"]["id"].as_str().unwrap().to_owned();
+    assert_eq!(retry_id, format!("{base_id}:retry:1"));
+    assert_eq!(retry["status"], "queued");
+    assert_eq!(retry["value"]["already_submitted"], false);
+
+    let proposal_ids: Vec<String> = records(&gateway)
+        .into_iter()
+        .filter_map(|r| match r.body {
+            Some(record::Body::Proposal(p)) => Some(p.proposal_id),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(proposal_ids, vec![base_id.clone(), retry_id.clone()]);
+
+    // A refusal the worker never read does not block a retry that follows a
+    // queued pr-created report.
+    gateway
+        .apply(&command(
+            &identity(&execution),
+            command::Body::ProposalDecision(v1::ProposalDecision {
+                proposal_id: retry_id.clone(),
+                code: v1::ResultCode::Rejected as i32,
+                reason: "still no applied pr-created proposal".into(),
+                result_json: serde_json::to_vec(&serde_json::json!({"retryable": true})).unwrap(),
+            }),
+        ))
+        .unwrap();
+    success(
+        cli(
+            &socket,
+            "execution",
+            &[
+                "propose",
+                "pr-created",
+                "--url",
+                "https://github.com/spinyfin/mono/pull/1",
+            ],
+        )
+        .await,
+    );
+    let reported = success(cli(&socket, "execution", &done).await);
+    assert_eq!(reported["status"], "queued");
+    let second_retry_id = reported["value"]["receipt"]["id"].as_str().unwrap().to_owned();
+    assert_eq!(second_retry_id, format!("{base_id}:retry:2"));
+
+    // Hub accepts the retry after pr-created is applied.
+    gateway
+        .apply(&command(
+            &identity(&execution),
+            command::Body::ProposalDecision(v1::ProposalDecision {
+                proposal_id: second_retry_id.clone(),
+                code: v1::ResultCode::Ok as i32,
+                reason: String::new(),
+                result_json: serde_json::to_vec(&serde_json::json!({"state": "applied"})).unwrap(),
+            }),
+        ))
+        .unwrap();
+
+    // Repeating the exact same command again replays the accepted decision.
+    let replayed = success(cli(&socket, "execution", &done).await);
+    assert_eq!(replayed["status"], "hub_decision");
+    assert_eq!(replayed["value"]["receipt"]["id"], second_retry_id);
+    assert_eq!(replayed["value"]["already_submitted"], true);
+    assert_eq!(
+        replayed["value"]["receipt"]["decision"]["code"],
+        v1::ResultCode::Ok as i32
+    );
+
+    // Non-retryable refusal on a distinct payload stays cached and is not retried.
+    let blocked = ["propose", "done", "--outcome", "blocked", "--summary", "Cannot proceed"];
+    let blocked_first = success(cli(&socket, "execution", &blocked).await);
+    let blocked_id = blocked_first["value"]["receipt"]["id"].as_str().unwrap().to_owned();
+    gateway
+        .apply(&command(
+            &identity(&execution),
+            command::Body::ProposalDecision(v1::ProposalDecision {
+                proposal_id: blocked_id.clone(),
+                code: v1::ResultCode::Rejected as i32,
+                reason: "permanent refusal".into(),
+                result_json: serde_json::to_vec(&serde_json::json!({
+                    "code": "not_accepted",
+                    "message": "permanent refusal",
+                }))
+                .unwrap(),
+            }),
+        ))
+        .unwrap();
+    let blocked_repeat = cli(&socket, "execution", &blocked).await;
+    assert!(
+        !blocked_repeat.status.success(),
+        "non-retryable refusal must replay as an error"
+    );
+    let stderr = String::from_utf8_lossy(&blocked_repeat.stderr);
+    assert!(stderr.contains("permanent refusal"), "{stderr}");
+    let blocked_ids: Vec<String> = records(&gateway)
+        .into_iter()
+        .filter_map(|r| match r.body {
+            Some(record::Body::Proposal(p)) if p.proposal_id.starts_with(&blocked_id) => Some(p.proposal_id),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        blocked_ids,
+        vec![blocked_id],
+        "non-retryable refusal must not emit a retry proposal"
+    );
+
+    task.abort();
+    let _ = task.await;
+}
+
 fn pin_small_credit(gateway: &Gateway, execution: &ExecutionRecord) {
     gateway
         .journal
