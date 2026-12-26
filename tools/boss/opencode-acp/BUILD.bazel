@@ -57,6 +57,15 @@ filegroup(
 )
 
 filegroup(
+    name = "plugin_shared",
+    srcs = ["boss-opencode-shared.mjs"],
+    visibility = [
+        "//tools/boss/app-macos:__pkg__",
+        "//tools/boss/engine/driver:__pkg__",
+    ],
+)
+
+filegroup(
     name = "license",
     srcs = ["LICENSE"],
     visibility = ["//tools/boss/app-macos:__pkg__"],
@@ -85,6 +94,7 @@ py_test(
     data = [
         ":opencode",
         ":plugin",
+        ":plugin_shared",
         "//tools/boss/acp_client:boss-acp-probe",
         "//tools/boss/agent-host:boss-agent-host",
         "@worker_zsh//:zsh",
@@ -113,6 +123,7 @@ sh_test(
     data = [
         "plugin_test.mjs",
         ":plugin",
+        ":plugin_shared",
         ":test_bun",
         "//tools/boss/engine/driver:src/checkleft_push_guard.py",
     ],

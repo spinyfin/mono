@@ -2,10 +2,15 @@
 
 use std::path::Path;
 
-use anyhow::{Context, ensure};
+use anyhow::Context;
 use serde_json::{Value, json};
 
-use crate::{EnvDirective, PermissionArtifacts, PermissionInput, ToolUseInterceptionConfig, WorkerKind};
+use crate::{EnvDirective, PermissionArtifacts, PermissionInput, ToolUseInterceptionConfig};
+
+use super::launch_scope;
+#[cfg(test)]
+use super::profile::BEDROCK_PROFILE;
+use super::profile::OpencodeProviderProfile;
 
 pub const VERSION: &str = "1.19.6";
 pub const MODEL: &str = "global.amazon.ergo-1.0";
@@ -42,27 +47,52 @@ pub fn render(home: &Path) -> Value {
     render_with_endpoint(home, default_endpoint_override().as_deref())
 }
 
+#[cfg(test)]
 pub fn render_with_endpoint(home: &Path, endpoint_override: Option<&str>) -> Value {
+    render_with_endpoint_for(&BEDROCK_PROFILE, home, endpoint_override)
+}
+
+pub fn render_with_endpoint_for(
+    profile: &OpencodeProviderProfile,
+    home: &Path,
+    endpoint_override: Option<&str>,
+) -> Value {
     let mut options = serde_json::Map::new();
-    options.insert(
-        "region".to_owned(),
-        json!(crate::bedrock_credentials::BEDROCK_AWS_REGION),
-    );
+    if let Some(region) = profile.aws_region {
+        options.insert("region".to_owned(), json!(region));
+    }
     if let Some(endpoint) = loopback_bedrock_endpoint(endpoint_override) {
         options.insert("endpoint".to_owned(), json!(endpoint));
     }
+    let mut provider_entry = serde_json::Map::new();
+    if let Some(sdk_package) = profile.sdk_package {
+        provider_entry.insert("npm".to_owned(), json!(sdk_package));
+    }
+    provider_entry.insert("options".to_owned(), Value::Object(options));
+    provider_entry.insert(
+        "models".to_owned(),
+        json!({
+            profile.model.id: {
+                "name": profile.model.display_name,
+                "tool_call": true,
+                "reasoning": true,
+                "limit": {
+                    "context": profile.model.context_limit,
+                    "output": profile.model.output_limit,
+                }
+            }
+        }),
+    );
+    let mut providers = serde_json::Map::new();
+    providers.insert(profile.opencode_provider_id.to_owned(), Value::Object(provider_entry));
     json!({
-        "model": MODEL_OPTION, "small_model": MODEL_OPTION,
-        "enabled_providers": ["amazon-bedrock"],
-        "plugin": [url::Url::from_file_path(home.join("boss-bedrock-plugin.mjs")).expect("absolute opencode home").as_str()],
+        "model": profile.model.option, "small_model": profile.model.option,
+        "enabled_providers": [profile.opencode_provider_id],
+        "plugin": [url::Url::from_file_path(home.join(profile.plugin_filename)).expect("absolute opencode home").as_str()],
         "instructions": [home.join("AGENTS.md")],
         "permission": {"*": "allow", "task": "allow", "question": "deny", "webfetch": "deny", "websearch": "deny"},
         "snapshot": false, "lsp": false, "formatter": false,
-        "provider": {"amazon-bedrock": {
-            "options": options,
-            "models": {MODEL: {"name": "Amazon Ergo 1.0 (Global)", "tool_call": true,
-                "reasoning": true, "limit": {"context": 1048568, "output": 128000}}}
-        }}
+        "provider": Value::Object(providers),
     })
 }
 
@@ -70,18 +100,32 @@ pub fn telemetry_home(home: &Path) -> std::path::PathBuf {
     home.join("sessions")
 }
 
+#[cfg(test)]
 pub fn environment(home: &Path) -> anyhow::Result<Vec<EnvDirective>> {
     let host_tools = crate::scoped_home::HostToolPaths::resolve()?;
     Ok(environment_with(home, &host_tools))
 }
 
+#[cfg(test)]
 pub(crate) fn environment_with(home: &Path, host_tools: &crate::scoped_home::HostToolPaths) -> Vec<EnvDirective> {
+    environment_with_for(&BEDROCK_PROFILE, home, host_tools)
+}
+
+pub(crate) fn environment_with_for(
+    profile: &OpencodeProviderProfile,
+    home: &Path,
+    host_tools: &crate::scoped_home::HostToolPaths,
+) -> Vec<EnvDirective> {
     let mut env = host_tools.env_directives();
     // Never inherit another provider, endpoint, profile, or plugin override.
     let unset_keys: std::collections::BTreeSet<String> = std::env::vars_os()
         .filter_map(|(key, _)| {
             let key = key.to_str()?;
-            (key.starts_with("AWS_") || key.starts_with("OPENCODE_")).then(|| key.to_owned())
+            profile
+                .env_unset_prefixes
+                .iter()
+                .any(|prefix| key.starts_with(prefix))
+                .then(|| key.to_owned())
         })
         .collect();
     env.extend(unset_keys.into_iter().map(EnvDirective::Unset));
@@ -108,17 +152,19 @@ pub(crate) fn environment_with(home: &Path, host_tools: &crate::scoped_home::Hos
     ] {
         env.push(EnvDirective::Set(key.to_owned(), "1".to_owned()));
     }
-    for (key, value) in [
-        ("AWS_EC2_METADATA_DISABLED", "true"),
-        ("AWS_CONFIG_FILE", "/dev/null"),
-        ("AWS_SHARED_CREDENTIALS_FILE", "/dev/null"),
-        ("AWS_REGION", crate::bedrock_credentials::BEDROCK_AWS_REGION),
-    ] {
-        env.push(EnvDirective::Set(key.to_owned(), value.to_owned()));
+    if let Some(region) = profile.aws_region {
+        for (key, value) in [
+            ("AWS_EC2_METADATA_DISABLED", "true"),
+            ("AWS_CONFIG_FILE", "/dev/null"),
+            ("AWS_SHARED_CREDENTIALS_FILE", "/dev/null"),
+            ("AWS_REGION", region),
+        ] {
+            env.push(EnvDirective::Set(key.to_owned(), value.to_owned()));
+        }
     }
     env.push(EnvDirective::ExportFromFile(
-        crate::bedrock_credentials::AWS_BEARER_TOKEN_BEDROCK_ENV.to_owned(),
-        home.join("bedrock-token"),
+        profile.credential_env_var.to_owned(),
+        home.join(profile.credential_filename),
     ));
     env
 }
@@ -129,12 +175,17 @@ pub fn permissions(input: &PermissionInput) -> anyhow::Result<PermissionArtifact
     permissions_in(&home, input)
 }
 
+#[cfg(test)]
 pub(crate) fn permissions_in(home: &Path, input: &PermissionInput) -> anyhow::Result<PermissionArtifacts> {
-    ensure!(!input.is_remote, "opencode Bedrock requires a local worker host");
-    ensure!(
-        input.worker_kind == WorkerKind::Standard,
-        "opencode Bedrock supports standard coding workers only"
-    );
+    permissions_in_for(&BEDROCK_PROFILE, home, input)
+}
+
+pub(crate) fn permissions_in_for(
+    profile: &OpencodeProviderProfile,
+    home: &Path,
+    input: &PermissionInput,
+) -> anyhow::Result<PermissionArtifacts> {
+    launch_scope::check_permission_input(profile.display_name, input)?;
     let interception = ToolUseInterceptionConfig::from_permission_input(input);
     let path_guard = input
         .path_guard_script

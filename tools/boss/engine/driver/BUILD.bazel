@@ -24,6 +24,7 @@ rust_library(
         "src/kiro/testdata/**",
     ]) + [
         "//tools/boss/opencode-acp:plugin",
+        "//tools/boss/opencode-acp:plugin_shared",
         "//tools/boss/tmux:blocking_dialog_cases.json",
         "src/codex-tmux.conf",
         "src/initial_prompt.py",
@@ -111,6 +112,7 @@ rust_test(
         "src/kiro/testdata/**",
     ]) + [
         "//tools/boss/opencode-acp:plugin",
+        "//tools/boss/opencode-acp:plugin_shared",
         "//tools/boss/tmux:blocking_dialog_cases.json",
         "src/codex-tmux.conf",
         "src/initial_prompt.py",

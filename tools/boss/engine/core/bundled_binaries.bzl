@@ -17,6 +17,7 @@ BUNDLED_APP_ADDITIONAL_CONTENTS = {
     ENGINE_BINARY_TARGET: "Resources/bin",
     "//tools/boss/opencode-acp:opencode": "Resources/bin",
     "//tools/boss/opencode-acp:plugin": "Resources/opencode",
+    "//tools/boss/opencode-acp:plugin_shared": "Resources/opencode",
     "//tools/boss/opencode-acp:license": "Resources/licenses/opencode",
     "//tools/boss/claude-agent-acp:adapter": "Resources/bin",
     "//tools/boss/claude-agent-acp:license": "Resources/licenses/claude-agent-acp",

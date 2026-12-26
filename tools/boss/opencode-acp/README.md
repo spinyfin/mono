@@ -17,7 +17,12 @@ and engine siblings. It never searches PATH or installs a runtime. No
 
 Use an isolated per-run HOME and XDG config/data/cache/state directories.
 Load `boss-bedrock-plugin.mjs` by an absolute `file://` URL in `opencode.json`.
-The plugin imports only built-in modules; no npm packages are needed.
+It imports the sibling shared module `boss-opencode-shared.mjs` (guards,
+environment scrubbing, retry backoff, usage capture, and fetch-wrapper skeleton),
+which must be provisioned and bundled beside it but never listed in
+`opencode.json` because opencode treats every export of a listed plugin file
+as a plugin function. Both modules import only built-in modules; no npm
+packages are needed.
 
 - Set `OPENCODE_BOSS_HOME` to the absolute private telemetry directory and
   `OPENCODE_BOSS_GUARDS` to a protected JSON file containing a nonempty array

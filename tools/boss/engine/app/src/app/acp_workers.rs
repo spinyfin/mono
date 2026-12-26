@@ -1134,6 +1134,10 @@ mod tests {
         }
 
         fn launch(&self, with_usage: bool) -> AcpWorkerLaunch {
+            self.launch_with_throttle(with_usage, with_usage)
+        }
+
+        fn launch_with_throttle(&self, with_usage: bool, with_throttle: bool) -> AcpWorkerLaunch {
             AcpWorkerLaunch {
                 socket_path: self.socket_path.clone(),
                 session_config: AcpSessionConfig::builder()
@@ -1143,6 +1147,7 @@ mod tests {
                     .build(),
                 journal_path: Some(self.journal_path.clone()),
                 usage_jsonl_path: with_usage.then(|| self.usage_jsonl_path.clone()),
+                throttle_sidecar_file: with_throttle.then_some(boss_engine_driver::THROTTLE_EVENTS_FILE),
                 peer_pid: Some(current_pid()),
             }
         }
@@ -1268,6 +1273,45 @@ mod tests {
             vec![(run_id.to_owned(), expected)]
         );
         drop(tmux);
+    }
+
+    #[tokio::test]
+    async fn throttle_monitor_excludes_live_busy_workers_without_declared_sidecar() {
+        let other_host = FakeAcpHost::start(vec![ScriptedTurn::held("end_turn")]).await;
+        let bedrock_host = FakeAcpHost::start(vec![ScriptedTurn::held("end_turn")]).await;
+        let (server, _dir) = test_server_state();
+        let other_run = "run-acp-no-throttle";
+        let bedrock_run = "run-acp-with-throttle";
+        let _other_tmux = attach_recording_tmux(&server, other_run, 2);
+        let _bedrock_tmux = attach_recording_tmux(&server, bedrock_run, 3);
+
+        let other_launch = other_host.launch_with_throttle(true, false);
+        assert!(other_launch.usage_jsonl_path.is_some());
+        assert!(other_launch.throttle_events_path().is_none());
+
+        let bedrock_launch = bedrock_host.launch_with_throttle(true, true);
+        let expected_sidecar = bedrock_launch.throttle_events_path().unwrap();
+
+        server
+            .start_acp_worker_session(other_run, other_launch, "brief".to_owned())
+            .await
+            .expect("non-throttle ACP session should start");
+        other_host.wait_for_prompt_count(1).await;
+
+        assert!(server.acp_workers.throttle_sources().is_empty());
+        assert!(server.acp_workers.throttle_executing().is_empty());
+
+        server
+            .start_acp_worker_session(bedrock_run, bedrock_launch, "brief".to_owned())
+            .await
+            .expect("bedrock ACP session should start");
+        bedrock_host.wait_for_prompt_count(1).await;
+
+        assert_eq!(
+            server.acp_workers.throttle_sources(),
+            vec![(bedrock_run.to_owned(), expected_sidecar)]
+        );
+        assert_eq!(server.acp_workers.throttle_executing(), vec![bedrock_run.to_owned()]);
     }
 
     #[tokio::test]

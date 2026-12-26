@@ -2192,6 +2192,7 @@ impl crate::driver::AgentDriver for AcpStubDriver {
                 .build(),
             journal_path: Some(workspace.join("acp-journal.jsonl")),
             usage_jsonl_path: None,
+            throttle_sidecar_file: None,
             peer_pid: None,
         })
     }

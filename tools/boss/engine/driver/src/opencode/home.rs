@@ -11,6 +11,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::DriverRuntimeState;
 
+use super::profile::{BEDROCK_PROFILE, OpencodeProviderProfile};
+
 pub const HOMES_ROOT_ENV: &str = "BOSS_OPENCODE_HOMES_ROOT";
 
 /// Scoped per-instance configuration for isolated OpenCode provisioning and
@@ -96,9 +98,24 @@ pub(crate) fn assert_safe_to_delete_in(root: &Path, path: &Path) -> anyhow::Resu
 }
 
 pub fn provision(workspace: &Path, run_id: &str) -> anyhow::Result<OpencodeRuntimeState> {
-    let token = crate::read_bedrock_bearer_token()
-        .ok_or_else(|| crate::DriverCredentialsUnavailable::new("bedrock", "bearer token is missing or empty"))?;
-    provision_home(&homes_root(), workspace, run_id, &token, &ProvisionContext::resolve()?)
+    provision_for(&BEDROCK_PROFILE, workspace, run_id)
+}
+
+pub(crate) fn provision_for(
+    profile: &OpencodeProviderProfile,
+    workspace: &Path,
+    run_id: &str,
+) -> anyhow::Result<OpencodeRuntimeState> {
+    let token = (profile.read_credential)()
+        .ok_or_else(|| crate::DriverCredentialsUnavailable::new(profile.slug, "bearer token is missing or empty"))?;
+    provision_home(
+        profile,
+        &homes_root(),
+        workspace,
+        run_id,
+        &token,
+        &ProvisionContext::resolve(profile)?,
+    )
 }
 
 /// Provision an isolated OpenCode run home using explicit `options` rather than
@@ -108,8 +125,17 @@ pub fn provision_with(
     run_id: &str,
     options: &OpencodeProvisionOptions,
 ) -> anyhow::Result<OpencodeRuntimeState> {
-    let token = crate::read_bedrock_bearer_token_from(&options.token_file)
-        .ok_or_else(|| crate::DriverCredentialsUnavailable::new("bedrock", "bearer token is missing or empty"))?;
+    provision_with_for(&BEDROCK_PROFILE, workspace, run_id, options)
+}
+
+pub(crate) fn provision_with_for(
+    profile: &OpencodeProviderProfile,
+    workspace: &Path,
+    run_id: &str,
+    options: &OpencodeProvisionOptions,
+) -> anyhow::Result<OpencodeRuntimeState> {
+    let token = (profile.read_credential_from)(&options.token_file)
+        .ok_or_else(|| crate::DriverCredentialsUnavailable::new(profile.slug, "bearer token is missing or empty"))?;
     let context = ProvisionContext {
         host_tools: crate::scoped_home::HostToolPaths::from_isolated_home(&options.host_home),
         scoped_jj_repo_config_dir: Some(options.host_home.join(".config/jj/repos")),
@@ -117,10 +143,11 @@ pub fn provision_with(
         scoped_socket_homes_root: Some(options.homes_root.clone()),
         endpoint_override: options.bedrock_endpoint.clone(),
     };
-    provision_home(&options.homes_root, workspace, run_id, &token, &context)
+    provision_home(profile, &options.homes_root, workspace, run_id, &token, &context)
 }
 
 fn provision_home(
+    profile: &OpencodeProviderProfile,
     root: &Path,
     workspace: &Path,
     run_id: &str,
@@ -141,8 +168,12 @@ fn provision_home(
     // Record the intended runtime state before provisioning can be
     // interrupted, so a later engine can distinguish this run's home from a
     // live host and safely reclaim an unstarted attempt.
-    let sessions =
-        crate::transcript_store::provision_durable_sessions_in(&home, &context.transcripts_root, "bedrock", run_id)?;
+    let sessions = crate::transcript_store::provision_durable_sessions_in(
+        &home,
+        &context.transcripts_root,
+        profile.transcript_namespace,
+        run_id,
+    )?;
     let state = runtime_state_for_in(
         context.scoped_socket_homes_root.as_deref(),
         &home,
@@ -153,7 +184,7 @@ fn provision_home(
         &home.join(RUNTIME_STATE_FILE),
         &serde_json::to_vec(&state).context("serializing opencode runtime state")?,
     )?;
-    let result = provision_in_with(&home, workspace, run_id, token, context);
+    let result = provision_in_with(profile, &home, workspace, run_id, token, context);
     if result.is_err() {
         let _ = reclaim_in(root, &home);
     }
@@ -304,13 +335,13 @@ struct ProvisionContext {
 }
 
 impl ProvisionContext {
-    fn resolve() -> anyhow::Result<Self> {
+    fn resolve(profile: &OpencodeProviderProfile) -> anyhow::Result<Self> {
         Ok(Self {
             host_tools: crate::scoped_home::HostToolPaths::resolve()?,
             scoped_jj_repo_config_dir: None,
             transcripts_root: crate::transcript_store::transcript_store_root()?,
             scoped_socket_homes_root: None,
-            endpoint_override: super::config::default_endpoint_override(),
+            endpoint_override: (profile.default_endpoint_override)(),
         })
     }
 }
@@ -322,10 +353,18 @@ pub(super) fn provision_in(
     run_id: &str,
     token: &str,
 ) -> anyhow::Result<OpencodeRuntimeState> {
-    provision_in_with(home, workspace, run_id, token, &ProvisionContext::resolve()?)
+    provision_in_with(
+        &BEDROCK_PROFILE,
+        home,
+        workspace,
+        run_id,
+        token,
+        &ProvisionContext::resolve(&BEDROCK_PROFILE)?,
+    )
 }
 
 fn provision_in_with(
+    profile: &OpencodeProviderProfile,
     home: &Path,
     workspace: &Path,
     run_id: &str,
@@ -349,15 +388,14 @@ fn provision_in_with(
         }
     }
     host_tools.provision_buildkite_xdg_config_into(&home.join("xdg/config"))?;
-    crate::initial_prompt::write_private(&home.join("bedrock-token"), token.as_bytes())?;
-    crate::initial_prompt::write_private(
-        &home.join("boss-bedrock-plugin.mjs"),
-        include_bytes!("../../../../opencode-acp/boss-bedrock-plugin.mjs"),
-    )?;
+    crate::initial_prompt::write_private(&home.join(profile.credential_filename), token.as_bytes())?;
+    crate::initial_prompt::write_private(&home.join(profile.shared_plugin_filename), profile.shared_plugin_bytes)?;
+    crate::initial_prompt::write_private(&home.join(profile.plugin_filename), profile.plugin_bytes)?;
     let config = home.join("xdg/config/opencode");
     crate::initial_prompt::write_private(
         &config.join("opencode.json"),
-        &serde_json::to_vec_pretty(&super::config::render_with_endpoint(
+        &serde_json::to_vec_pretty(&super::config::render_with_endpoint_for(
+            profile,
             home,
             context.endpoint_override.as_deref(),
         ))?,
@@ -365,8 +403,12 @@ fn provision_in_with(
     crate::initial_prompt::write_private(&config.join(".gitignore"), b"*\n")?;
     // A writable config directory makes 1.19.6 install npm dependencies.
     fs::set_permissions(&config, fs::Permissions::from_mode(0o500))?;
-    let sessions =
-        crate::transcript_store::provision_durable_sessions_in(home, &context.transcripts_root, "bedrock", run_id)?;
+    let sessions = crate::transcript_store::provision_durable_sessions_in(
+        home,
+        &context.transcripts_root,
+        profile.transcript_namespace,
+        run_id,
+    )?;
     let socket_path = socket_path_in(context.scoped_socket_homes_root.as_deref(), home);
     let socket_dir = socket_path.parent().context("socket parent")?;
     fs::create_dir_all(socket_dir)
@@ -414,6 +456,14 @@ pub(crate) fn teardown_with(
     state: &OpencodeRuntimeState,
     options: Option<&OpencodeProvisionOptions>,
 ) -> anyhow::Result<()> {
+    teardown_with_for(&BEDROCK_PROFILE, state, options)
+}
+
+pub(crate) fn teardown_with_for(
+    profile: &OpencodeProviderProfile,
+    state: &OpencodeRuntimeState,
+    options: Option<&OpencodeProvisionOptions>,
+) -> anyhow::Result<()> {
     let default_root;
     let root = match options {
         Some(opts) => opts.homes_root.as_path(),
@@ -425,7 +475,7 @@ pub(crate) fn teardown_with(
     assert_safe_to_delete_in(root, &state.opencode_home)?;
     let expected_socket = socket_path_in(options.map(|opts| opts.homes_root.as_path()), &state.opencode_home);
     ensure!(state.socket_path == expected_socket, "unexpected opencode socket path");
-    remove_file_if_present(&state.opencode_home.join("bedrock-token"))?;
+    remove_file_if_present(&state.opencode_home.join(profile.credential_filename))?;
     remove_socket_artifacts(&state.socket_path)?;
     Ok(())
 }
