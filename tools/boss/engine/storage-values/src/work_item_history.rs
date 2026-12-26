@@ -3,6 +3,15 @@
 
 use crate::CostRunRecord;
 
+/// Audit basis recorded when a review-guide start failure is stamped on the
+/// owning item without moving its status. The writer in `work-db` and the
+/// Activity feed's failure filter in `boss-work-item-history` both use it.
+pub const GUIDE_DISPATCH_FAILED_BASIS: &str = "stamp_dispatch_failed_preserving_status";
+
+/// Audit basis recorded when a `pr_review` execution fails before start and
+/// stamps `dispatch_failed_reason` on its PR-bound owning item.
+pub const PR_REVIEW_DISPATCH_FAILED_BASIS: &str = "pr_review_dispatch_failed";
+
 /// Complete raw database snapshot for one work item's revision family and
 /// bound PR. All timestamp fields remain in their stored string form so the
 /// pure assembly crate can normalize them uniformly and treat missing or

@@ -72,6 +72,12 @@ enum WorkHistoryCaptureFixture {
                 append("revision_delivered", "Revision delivered: Legacy revision without a delivery record", at: nil)
             }
         }
+        if state == "history-lifecycle" {
+            events = []
+            append("work_item_archived", "Work item archived", at: morning)
+            append("work_item_deleted", "Work item deleted", at: morning + 300)
+            append("work_item_restored", "Work item restored", at: morning + 600)
+        }
         if state.hasPrefix("history-delivery-") {
             events = []
             let after = state.hasSuffix("after")

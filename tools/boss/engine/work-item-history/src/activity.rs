@@ -8,7 +8,10 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 
-use boss_engine_storage_values::work_item_history::{ActivityFeedSnapshot, HistoryAuditRow, HistoryTaskRecord};
+use boss_engine_storage_values::work_item_history::{
+    ActivityFeedSnapshot, GUIDE_DISPATCH_FAILED_BASIS, HistoryAuditRow, HistoryTaskRecord,
+    PR_REVIEW_DISPATCH_FAILED_BASIS,
+};
 use boss_protocol::{
     ActivityCursor, ActivityEvent, ActivityFeed, ActivityFeedQuery, ActivityImportance, ActivityProduct,
     WorkItemHistoryEvent, WorkItemHistoryEventKind, WorkItemHistoryLink, WorkItemHistoryLinkKind,
@@ -367,8 +370,20 @@ fn merge_payload(row: &HistoryAuditRow) -> Value {
         .unwrap_or(Value::Null)
 }
 
-fn is_generic_dequeue_reason(reason: &str) -> bool {
-    reason.is_empty() || reason == "dequeued"
+/// Whether a folded request entry includes a standing (accepted) request.
+fn has_standing_request(event: &WorkItemHistoryEvent) -> bool {
+    event
+        .metadata
+        .get("merge_records")
+        .and_then(Value::as_array)
+        .is_some_and(|records| {
+            records.iter().any(|record| {
+                matches!(
+                    record.get("event").and_then(Value::as_str),
+                    Some("accepted" | "historical_state")
+                )
+            })
+        })
 }
 
 fn append_merge_events(
@@ -413,115 +428,27 @@ fn append_merge_events(
         })
         .collect();
     for mut event in folded {
-        if event.kind != WorkItemHistoryEventKind::PrMerged {
-            continue;
-        }
         let Some(ledger_id) = event.metadata.get("audit_id").and_then(Value::as_i64) else {
             continue;
         };
         if ledger_id < scan_lo || ledger_id > scan_hi {
             continue;
         }
-        event.id = format!("audit:{ledger_id}");
-        events.push(wrap(event, ledger_id, ActivityImportance::Key, root, product));
-    }
-
-    let mut accepted_seen: HashSet<String> = HashSet::new();
-    let mut cleared_seen: HashSet<String> = HashSet::new();
-    // Deduplicate the two trigger rows emitted for one removal by (pr, head)
-    // within the current merge request, preferring a specific reason over the
-    // generic `dequeued`. Cleared when a new `accepted` request starts for that PR.
-    let mut dequeued_by_pr_head: HashMap<(String, String), &HistoryAuditRow> = HashMap::new();
-    let mut dequeued_emitted: Vec<&HistoryAuditRow> = Vec::new();
-
-    for row in &merge_rows {
-        let payload = merge_payload(row);
-        let event_name = payload.get("event").and_then(Value::as_str).unwrap_or("unknown");
-        let status = payload.get("status").and_then(Value::as_str);
-        let pr = payload.get("pr_url").and_then(Value::as_str).or(root.pr_url.as_deref());
-        let pr_key = pr.unwrap_or_default().to_owned();
-        let reason = row.reason_code.as_deref().unwrap_or_default();
-        if event_name == "merged" || (event_name == "historical_state" && status == Some("merged")) {
-            continue;
-        }
-        match event_name {
-            "accepted" | "historical_state" if status != Some("merged") => {
-                if event_name == "historical_state" && status != Some("active") && status != Some("requested") {
-                    continue;
-                }
-                let keys: Vec<(String, String)> = dequeued_by_pr_head
-                    .keys()
-                    .filter(|(p, _)| *p == pr_key)
-                    .cloned()
-                    .collect();
-                for key in keys {
-                    if let Some(prev) = dequeued_by_pr_head.remove(&key) {
-                        dequeued_emitted.push(prev);
-                    }
-                }
-                let key = payload
-                    .get("intent_id")
-                    .and_then(Value::as_str)
-                    .map(str::to_owned)
-                    .unwrap_or_else(|| format!("row:{}", row.id));
-                if !accepted_seen.insert(key) || row.id < scan_lo || row.id > scan_hi {
-                    continue;
-                }
-                let Some(event) = build_audit_event(row, root.short_id, root.pr_url.as_deref()) else {
-                    continue;
-                };
-                events.push(wrap(event, row.id, ActivityImportance::Normal, root, product));
-            }
-            "cleared" => {
-                if matches!(reason, "new_request" | "superseded") {
-                    continue;
-                }
-                let key = payload
-                    .get("intent_id")
-                    .and_then(Value::as_str)
-                    .map(str::to_owned)
-                    .unwrap_or_else(|| format!("row:{}", row.id));
-                if !cleared_seen.insert(key) || row.id < scan_lo || row.id > scan_hi {
-                    continue;
-                }
-                let Some(event) = build_audit_event(row, root.short_id, root.pr_url.as_deref()) else {
-                    continue;
-                };
-                events.push(wrap(event, row.id, ActivityImportance::Key, root, product));
-            }
-            "dequeued" => {
-                let head = payload
-                    .get("head_sha")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default()
-                    .to_owned();
-                let key = (pr_key, head);
-                match dequeued_by_pr_head.get(&key).copied() {
-                    Some(existing) => {
-                        let existing_reason = existing.reason_code.as_deref().unwrap_or_default();
-                        if is_generic_dequeue_reason(existing_reason) && !is_generic_dequeue_reason(reason) {
-                            dequeued_by_pr_head.insert(key, row);
-                        }
-                    }
-                    None => {
-                        dequeued_by_pr_head.insert(key, row);
-                    }
-                }
-            }
-            _ => {}
-        }
-    }
-    for (_, row) in dequeued_by_pr_head {
-        dequeued_emitted.push(row);
-    }
-    for row in dequeued_emitted {
-        if row.id < scan_lo || row.id > scan_hi {
-            continue;
-        }
-        let Some(event) = build_audit_event(row, root.short_id, root.pr_url.as_deref()) else {
-            continue;
+        let host_event = event
+            .metadata
+            .get("merge_event")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        let importance = match event.kind {
+            WorkItemHistoryEventKind::PrMerged => ActivityImportance::Key,
+            // A request the person asked Boss to hold, not a bare press.
+            WorkItemHistoryEventKind::MergeRequested if has_standing_request(&event) => ActivityImportance::Normal,
+            WorkItemHistoryEventKind::MergeEnded if host_event == "cleared" => ActivityImportance::Key,
+            WorkItemHistoryEventKind::MergeDeferred if host_event == "dequeued" => ActivityImportance::Normal,
+            _ => continue,
         };
-        events.push(wrap(event, row.id, ActivityImportance::Normal, root, product));
+        event.id = format!("audit:{ledger_id}");
+        events.push(wrap(event, ledger_id, importance, root, product));
     }
 
     // Normal merges are also visible as the `mark_chore_pr_merged` status
@@ -684,11 +611,6 @@ enum FailureSignal {
     Start,
 }
 
-/// Audit basis for review-guide start failures stamped without moving the item.
-const GUIDE_DISPATCH_FAILED_BASIS: &str = "stamp_dispatch_failed_preserving_status";
-/// Audit basis for `pr_review` start failures stamped on a PR-bound item.
-const PR_REVIEW_DISPATCH_FAILED_BASIS: &str = "pr_review_dispatch_failed";
-
 /// A deliberate park is a person choosing to wait, not work that could not
 /// start. Review-guide and review-run start failures are stamped on the owning
 /// item even though the item's own work did not fail to start.
@@ -784,15 +706,7 @@ fn append_lifecycle_events(
     scan_lo: i64,
     scan_hi: i64,
 ) {
-    let latest_archive_id = rows
-        .iter()
-        .filter(|row| {
-            row.property == "status"
-                && row.new_value.as_deref() == Some("archived")
-                && row.old_value.as_deref() != Some("archived")
-        })
-        .map(|row| row.id)
-        .max();
+    let latest_archive_id = crate::latest_archive_row_id(rows.iter().copied(), &root.id);
     for row in rows {
         if row.id < scan_lo || row.id > scan_hi {
             continue;
@@ -811,12 +725,7 @@ fn append_lifecycle_events(
         ) {
             continue;
         }
-        if event.kind == WorkItemHistoryEventKind::WorkItemArchived
-            && Some(row.id) == latest_archive_id
-            && root.archived_reason.is_some()
-        {
-            event.detail = root.archived_reason.clone();
-        }
+        crate::apply_latest_archived_reason(&mut event, row, latest_archive_id, root);
         events.push(wrap(event, row.id, ActivityImportance::Normal, root, product));
     }
 }

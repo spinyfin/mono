@@ -19,6 +19,8 @@ const RECORDS: &str = "merge_records";
 struct Entries {
     asked: Option<usize>,
     queued: Option<usize>,
+    /// The latest queue-removal entry, whose reason a later row may sharpen.
+    dequeued: Option<usize>,
     /// The latest event, which absorbs internal steps.
     host: Option<usize>,
 }
@@ -77,6 +79,10 @@ fn text<'a>(event: &'a WorkItemHistoryEvent, key: &str) -> Option<&'a str> {
         .get(key)
         .and_then(Value::as_str)
         .filter(|s| !s.is_empty())
+}
+
+fn is_generic_dequeue_reason(reason: &str) -> bool {
+    reason.is_empty() || reason == "dequeued"
 }
 
 fn pr_of(event: &WorkItemHistoryEvent) -> String {
@@ -327,6 +333,8 @@ impl Folder {
                 }
             }
             E::Accepted => {
+                // A fresh standing request starts its own queue stay.
+                self.requests[r].seen.removed_from_queue = false;
                 self.requests[r].accepted = true;
                 self.absorb(r, &pr, event);
             }
@@ -354,12 +362,33 @@ impl Folder {
                     }
                 }
             }
-            E::Dequeued if self.requests[r].seen.removed_from_queue => self.absorb(r, &pr, event),
+            E::Dequeued if self.requests[r].seen.removed_from_queue => {
+                // One removal can be recorded twice, first with the generic
+                // reason. The entry keeps the first row's identity and takes
+                // only the specific reason from the later row.
+                if let Some(index) = self.requests[r].entries.dequeued
+                    && is_generic_dequeue_reason(
+                        self.out[index]
+                            .as_ref()
+                            .and_then(|e| text(e, "reason_code"))
+                            .unwrap_or_default(),
+                    )
+                    && !is_generic_dequeue_reason(&reason)
+                    && let Some(host) = self.out[index].as_mut()
+                {
+                    host.title = named(format!("Removed from the merge queue{why}"), &pr);
+                    host.metadata.insert("reason_code".into(), json!(reason));
+                    add_step(host, &event);
+                } else {
+                    self.absorb(r, &pr, event);
+                }
+            }
             E::Dequeued => {
                 self.requests[r].seen.removed_from_queue = true;
                 self.requests[r].entries.queued = None;
                 let title = named(format!("Removed from the merge queue{why}"), &pr);
                 self.separate(r, event, Kind::MergeDeferred, title);
+                self.requests[r].entries.dequeued = self.requests[r].entries.host;
             }
             E::Merged | E::HistoricalState => {
                 self.requests[r].seen.ended = true;

@@ -78,9 +78,7 @@ pub struct BoardExecutionPreparation {
     pub rollback: Option<BoardExecutionRollback>,
 }
 
-/// Audit basis recorded when a `pr_review` execution fails before start and
-/// stamps `dispatch_failed_reason` on its PR-bound owning item.
-pub const PR_REVIEW_DISPATCH_FAILED_BASIS: &str = "pr_review_dispatch_failed";
+use boss_engine_storage_values::work_item_history::{GUIDE_DISPATCH_FAILED_BASIS, PR_REVIEW_DISPATCH_FAILED_BASIS};
 
 #[work_db_boundary::instrument]
 impl WorkDb {
@@ -843,13 +841,7 @@ impl WorkDb {
         reason: &str,
         error_text: &str,
     ) -> Result<bool> {
-        self.stamp_dispatch_failed_for_status(
-            work_item_id,
-            reason,
-            error_text,
-            "stamp_dispatch_failed_preserving_status",
-            false,
-        )
+        self.stamp_dispatch_failed_for_status(work_item_id, reason, error_text, GUIDE_DISPATCH_FAILED_BASIS, false)
     }
 
     fn stamp_dispatch_failed_for_status(

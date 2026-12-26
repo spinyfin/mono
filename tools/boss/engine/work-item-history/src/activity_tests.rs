@@ -190,11 +190,11 @@ fn guide_and_review_start_failures_are_not_item_failed_events() {
         row(1, "root", "status", None, Some("todo")),
         row(2, "root", "status", Some("todo"), Some("in_review")),
         HistoryAuditRow {
-            basis: "stamp_dispatch_failed_preserving_status".into(),
+            basis: boss_engine_storage_values::work_item_history::GUIDE_DISPATCH_FAILED_BASIS.into(),
             ..row(3, "root", "dispatch_failed_reason", None, Some("no_eligible_host"))
         },
         HistoryAuditRow {
-            basis: "pr_review_dispatch_failed".into(),
+            basis: boss_engine_storage_values::work_item_history::PR_REVIEW_DISPATCH_FAILED_BASIS.into(),
             ..row(4, "root", "dispatch_failed_reason", None, Some("no_eligible_host"))
         },
         operation(row(5, "root", "status", Some("todo"), Some("in_review")), "rev_op"),
@@ -377,15 +377,19 @@ fn merge_rows_collapse_to_set_cancelled_and_one_merged() {
         .filter(|event| {
             matches!(
                 event.event.kind,
-                Kind::MergeRequested | Kind::MergeCancelled | Kind::PrMerged
+                Kind::MergeRequested | Kind::MergeEnded | Kind::PrMerged
             )
         })
         .collect();
     assert_eq!(merge.len(), 3, "{:?}", kinds(&feed));
     assert_eq!(merge[0].event.kind, Kind::PrMerged);
     assert_eq!(merge[0].ledger_id, 6);
-    assert_eq!(merge[1].event.kind, Kind::MergeCancelled);
-    assert!(merge[1].event.title.contains("the task was deleted"));
+    assert_eq!(merge[1].event.kind, Kind::MergeEnded);
+    assert!(
+        merge[1].event.title.contains("task deleted"),
+        "{}",
+        merge[1].event.title
+    );
     assert_eq!(merge[2].event.kind, Kind::MergeRequested);
 }
 
@@ -427,24 +431,19 @@ fn dequeue_rows_deduplicate_per_request_preferring_specific_reason() {
     let removals: Vec<_> = feed
         .events
         .iter()
-        .filter(|e| e.event.kind == Kind::MergeDequeued)
+        .filter(|e| e.event.title.starts_with("Removed from the merge queue"))
         .collect();
     assert_eq!(removals.len(), 2, "expected one removal per request: {:?}", removals);
-    assert!(
-        removals[0].event.title.contains("required checks failed"),
-        "expected specific reason, got: {}",
-        removals[0].event.title
-    );
-    assert!(
-        removals[1].event.title.contains("required checks failed"),
-        "expected specific reason, got: {}",
-        removals[1].event.title
-    );
-    assert!(
-        removals.iter().all(|e| !e.event.title.contains("— dequeued")),
-        "generic reason must not appear: {:?}",
-        removals
-    );
+    // The oldest row keeps the event's identity; the later row sharpens the reason.
+    assert_eq!(removals[1].ledger_id, 3);
+    for removal in &removals {
+        assert_eq!(removal.event.kind, Kind::MergeDeferred);
+        assert!(
+            removal.event.title.contains("failed checks"),
+            "expected specific reason, got: {}",
+            removal.event.title
+        );
+    }
 }
 
 #[test]
@@ -537,13 +536,13 @@ fn deleted_and_archived_carry_actor_and_reason() {
         .find(|event| event.event.kind == Kind::WorkItemDeleted)
         .unwrap();
     assert_eq!(deleted.event.actor.as_deref(), Some("human"));
-    assert_eq!(deleted.event.detail.as_deref(), Some("Deleted"));
+    assert_eq!(deleted.event.detail.as_deref(), Some("Deleted by a person"));
     let restored = feed
         .events
         .iter()
         .find(|event| event.event.kind == Kind::WorkItemRestored && event.ledger_id == 6)
         .unwrap();
-    assert_eq!(restored.event.detail.as_deref(), Some("Restored"));
+    assert_eq!(restored.event.detail.as_deref(), Some("Restored by a person"));
 }
 
 #[test]
@@ -673,45 +672,54 @@ fn common_events_agree_with_per_item_history() {
             );
         }
     }
-    // Raw merge_intent builders also agree between activity and build_audit_event.
-    for merge_row in [
-        HistoryAuditRow {
-            reason_code: Some("active".into()),
-            ..row(
-                10,
-                "root",
-                "merge_intent",
-                None,
-                Some(&json!({"event":"accepted","intent_id":"a","pr_url":PR}).to_string()),
-            )
-        },
-        HistoryAuditRow {
-            reason_code: Some("task_deleted".into()),
-            ..row(
-                11,
-                "root",
-                "merge_intent",
-                None,
-                Some(&json!({"event":"cleared","intent_id":"a","pr_url":PR}).to_string()),
-            )
-        },
-        HistoryAuditRow {
-            reason_code: Some("failed_checks".into()),
-            ..row(
-                12,
-                "root",
-                "merge_intent",
-                None,
-                Some(&json!({"event":"dequeued","pr_url":PR,"head_sha":"h1"}).to_string()),
-            )
-        },
-    ] {
-        let expected = build_audit_event(&merge_row, root.short_id, root.pr_url.as_deref()).unwrap();
-        let feed = build(&snapshot_for_agreement(root.clone(), vec![merge_row]));
-        let actual = &feed.events[0].event;
-        assert_eq!(actual.kind, expected.kind);
-        assert_eq!(actual.title, expected.title);
-        assert_eq!(actual.detail, expected.detail);
+}
+
+/// Merge events take the per-item history's default (plain timeline) path, so
+/// the feed and the history must word and classify them identically.
+#[test]
+fn merge_events_agree_with_plain_per_item_history() {
+    let root = task("root", "chore", None);
+    let merge_row = |id, reason: &str, payload: Value| HistoryAuditRow {
+        reason_code: Some(reason.into()),
+        ..row(id, "root", "merge_intent", None, Some(&payload.to_string()))
+    };
+    let rows = vec![
+        merge_row(10, "active", json!({"event":"accepted","intent_id":"a","pr_url":PR})),
+        merge_row(
+            11,
+            "moved_out_of_review",
+            json!({"event":"cleared","intent_id":"a","pr_url":PR}),
+        ),
+        merge_row(12, "dequeued", json!({"event":"dequeued","pr_url":PR,"head_sha":"h1"})),
+        merge_row(
+            13,
+            "failed_checks",
+            json!({"event":"dequeued","pr_url":PR,"head_sha":"h1"}),
+        ),
+    ];
+    let snapshot = WorkItemHistorySnapshot::builder()
+        .requested_work_item_id("root")
+        .root(root.clone())
+        .audit_rows(rows.clone())
+        .build();
+    let history = build_work_item_history(&snapshot, false, 1_790_001_000);
+    let activity = build(&snapshot_for_agreement(root, rows));
+    let merge_kinds = [Kind::MergeRequested, Kind::MergeEnded, Kind::MergeDeferred];
+    let feed_events: Vec<_> = activity
+        .events
+        .iter()
+        .filter(|event| merge_kinds.contains(&event.event.kind))
+        .collect();
+    assert_eq!(feed_events.len(), 3, "{:?}", kinds(&activity));
+    for from_activity in feed_events {
+        let from_history = history
+            .events
+            .iter()
+            .find(|event| event.id == from_activity.event.id)
+            .unwrap_or_else(|| panic!("history is missing {}", from_activity.event.id));
+        assert_eq!(from_activity.event.kind, from_history.kind);
+        assert_eq!(from_activity.event.title, from_history.title);
+        assert_eq!(from_activity.event.detail, from_history.detail);
     }
 }
 
@@ -755,8 +763,8 @@ fn activity_only_event_kinds_always_carry_normalized_times() {
     ];
     let feed = build(&snapshot(rows, vec![root]));
     for kind in [
-        Kind::MergeCancelled,
-        Kind::MergeDequeued,
+        Kind::MergeEnded,
+        Kind::MergeDeferred,
         Kind::ReviewStarted,
         Kind::WorkItemDeleted,
         Kind::WorkItemFailed,

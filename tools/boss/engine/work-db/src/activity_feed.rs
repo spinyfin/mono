@@ -67,6 +67,11 @@ impl WorkDb {
 
     /// Read one bounded newest-first window of the task status ledger, plus
     /// the relevant history of the work-item families in it.
+    ///
+    /// When the families in a window carry more history than `context_limit`,
+    /// the window is halved until the context fits, so the caller still gets
+    /// a page and a cursor to continue from. History is never truncated: only
+    /// a single-row window that cannot fit is an error.
     pub fn activity_feed_snapshot(
         &self,
         before_id: Option<i64>,
@@ -74,34 +79,60 @@ impl WorkDb {
         context_limit: usize,
     ) -> Result<ActivityFeedSnapshot> {
         let conn = self.connect()?;
-        let scan_limit = scan_limit.clamp(1, ACTIVITY_SCAN_LIMIT);
-        let rows = scan_rows(&conn, before_id, scan_limit)?;
-        let scan_first_id = rows.first().map(|row| row.id);
-        let scan_last_id = rows.last().map(|row| row.id);
-        let next_cursor = if rows.len() == scan_limit && scan_last_id.is_some_and(|id| id > 1) {
-            scan_last_id
-        } else {
-            None
-        };
+        let mut scan_limit = scan_limit.clamp(1, ACTIVITY_SCAN_LIMIT);
+        loop {
+            if let Some(snapshot) = snapshot_for_window(&conn, before_id, scan_limit, context_limit)? {
+                return Ok(snapshot);
+            }
+            if scan_limit == 1 {
+                bail!(
+                    "activity context cap ({context_limit} rows) exceeded for a single ledger row; \
+                     its work-item family has more history than the feed can load"
+                );
+            }
+            scan_limit = (scan_limit / 2).max(1);
+        }
+    }
+}
 
-        let mut tasks = load_scan_tasks(&conn, &rows)?;
-        let family_ids: Vec<String> = tasks.keys().cloned().collect();
-        let mut context_rows = context_rows(&conn, &family_ids, scan_first_id, context_limit)?;
-        // The scan window is authoritative for every property; the context
-        // query intentionally narrows to the properties activity reads.
-        context_rows.extend(rows.iter().cloned());
-        context_rows.sort_by_key(|row| row.id);
-        context_rows.dedup_by_key(|row| row.id);
+/// The snapshot for one scan window, or `None` when the window's families
+/// have more context than `context_limit`.
+fn snapshot_for_window(
+    conn: &Connection,
+    before_id: Option<i64>,
+    scan_limit: usize,
+    context_limit: usize,
+) -> Result<Option<ActivityFeedSnapshot>> {
+    let rows = scan_rows(conn, before_id, scan_limit)?;
+    let scan_first_id = rows.first().map(|row| row.id);
+    let scan_last_id = rows.last().map(|row| row.id);
+    let next_cursor = if rows.len() == scan_limit && scan_last_id.is_some_and(|id| id > 1) {
+        scan_last_id
+    } else {
+        None
+    };
 
-        Ok(ActivityFeedSnapshot::builder()
+    let mut tasks = load_scan_tasks(conn, &rows)?;
+    let family_ids: Vec<String> = tasks.keys().cloned().collect();
+    let Some(mut context_rows) = context_rows(conn, &family_ids, scan_first_id, context_limit)? else {
+        return Ok(None);
+    };
+    // The scan window is authoritative for every property; the context
+    // query intentionally narrows to the properties activity reads.
+    context_rows.extend(rows.iter().cloned());
+    context_rows.sort_by_key(|row| row.id);
+    context_rows.dedup_by_key(|row| row.id);
+
+    Ok(Some(
+        ActivityFeedSnapshot::builder()
             .rows(rows)
             .context_rows(context_rows)
             .tasks(tasks.drain().map(|(_, task)| task).collect())
             .maybe_scan_first_id(scan_first_id)
             .maybe_scan_last_id(scan_last_id)
             .maybe_next_cursor(next_cursor)
-            .build())
-    }
+            .build(),
+    ))
 }
 
 fn scan_rows(conn: &Connection, before_id: Option<i64>, limit: usize) -> Result<Vec<HistoryAuditRow>> {
@@ -219,9 +250,9 @@ fn context_rows(
     family_ids: &[String],
     scan_first_id: Option<i64>,
     limit: usize,
-) -> Result<Vec<HistoryAuditRow>> {
+) -> Result<Option<Vec<HistoryAuditRow>>> {
     if family_ids.is_empty() {
-        return Ok(Vec::new());
+        return Ok(Some(Vec::new()));
     }
     let mut out = Vec::new();
     let properties = ACTIVITY_PROPERTIES
@@ -260,14 +291,11 @@ fn context_rows(
             .query_map(params_from_iter(params_vec), map_history_audit_row)?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         if rows.len() > limit {
-            bail!(
-                "activity context cap ({limit} rows) exceeded for the scanned ledger window; \
-                 narrow the scan window or raise ACTIVITY_CONTEXT_LIMIT"
-            );
+            return Ok(None);
         }
         out.extend(rows);
     }
-    Ok(out)
+    Ok(Some(out))
 }
 
 #[cfg(test)]
@@ -352,5 +380,26 @@ mod tests {
         drop(conn);
         let err = db.activity_feed_snapshot(None, 2, 2).unwrap_err();
         assert!(err.to_string().contains("context cap"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn context_cap_hit_shrinks_the_scan_window_and_keeps_a_cursor() {
+        let (_dir, db) = open_db();
+        let product = create_test_product(&db);
+        let heavy = create_test_chore(&db, &product.id, "Heavy");
+        let light = create_test_chore(&db, &product.id, "Light");
+        let conn = db.connect().unwrap();
+        conn.execute("DELETE FROM task_status_audit", []).unwrap();
+        for id in 1..=4 {
+            insert_audit(&conn, id, &heavy.id, "status", "todo");
+        }
+        insert_audit(&conn, 5, &light.id, "status", "todo");
+        insert_audit(&conn, 6, &heavy.id, "status", "active");
+        drop(conn);
+        // Both items are in a two-row window (six context rows > 5), but the
+        // single newest row's family fits.
+        let snapshot = db.activity_feed_snapshot(None, 2, 5).unwrap();
+        assert_eq!(snapshot.rows.iter().map(|row| row.id).collect::<Vec<_>>(), vec![6]);
+        assert_eq!(snapshot.next_cursor, Some(6));
     }
 }

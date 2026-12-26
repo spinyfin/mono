@@ -120,6 +120,7 @@ pub fn build_work_item_history_with(
     let mut saw_root_deleted_audit = false;
 
     let mut merge_rows = Vec::new();
+    let latest_archive_id = latest_archive_row_id(snapshot.audit_rows.iter(), &snapshot.root.id);
     for row in &snapshot.audit_rows {
         // A PR opened as a draft is shown as drafted, not also as opened.
         if drafts::is_drafted_binding(row, &snapshot.audit_rows) {
@@ -132,6 +133,7 @@ pub fn build_work_item_history_with(
                 merge_rows.push(ev);
                 continue;
             }
+            apply_latest_archived_reason(&mut ev, row, latest_archive_id, &snapshot.root);
             if plain_timeline
                 && row.property == "pr_head_sha"
                 && let Some(head) = row.new_value.as_deref()
@@ -827,6 +829,35 @@ fn describe_head_update(event: &mut WorkItemHistoryEvent, rows: &[HistoryAuditRo
     });
 }
 
+/// The id of the root's most recent move into `archived`.
+pub(crate) fn latest_archive_row_id<'a>(rows: impl Iterator<Item = &'a HistoryAuditRow>, root_id: &str) -> Option<i64> {
+    rows.filter(|row| {
+        row.work_item_id == root_id
+            && row.property == "status"
+            && row.new_value.as_deref() == Some("archived")
+            && row.old_value.as_deref() != Some("archived")
+    })
+    .map(|row| row.id)
+    .max()
+}
+
+/// The task's stored `archived_reason` describes its latest archive only, so
+/// both surfaces apply it there and nowhere else.
+pub(crate) fn apply_latest_archived_reason(
+    event: &mut WorkItemHistoryEvent,
+    row: &HistoryAuditRow,
+    latest_archive_id: Option<i64>,
+    root: &HistoryTaskRecord,
+) {
+    if event.kind == WorkItemHistoryEventKind::WorkItemArchived
+        && row.work_item_id == root.id
+        && Some(row.id) == latest_archive_id
+        && root.archived_reason.is_some()
+    {
+        event.detail = root.archived_reason.clone();
+    }
+}
+
 pub(crate) fn plain_merge_reason(reason: &str) -> String {
     match reason {
         "" | "active" | "merged" | "dequeued" => String::new(),
@@ -867,6 +898,15 @@ pub(crate) fn merge_intent_title(event_name: &str, pr_label: Option<&str>, reaso
     }
 }
 
+fn actor_phrase(actor: &str) -> &str {
+    match actor {
+        "human" => "a person",
+        "engine" => "the engine",
+        "boss" => "a worker",
+        other => other,
+    }
+}
+
 /// Plain-language reason derived from a lifecycle row's recorded `reason_code`
 /// or `basis` when no explicit `detail` text was stored.
 pub(crate) fn lifecycle_reason(row: &HistoryAuditRow) -> Option<String> {
@@ -876,8 +916,12 @@ pub(crate) fn lifecycle_reason(row: &HistoryAuditRow) -> Option<String> {
         .filter(|s| !s.is_empty())
         .or_else(|| (!row.basis.is_empty()).then_some(row.basis.as_str()))?;
     let text = match code {
-        "task_deleted" | "delete_task" | "soft_delete" | "delete_work_item" => "Deleted",
-        "restore_task" | "restore_work_item" | "undelete" | "undelete_task" => "Restored",
+        "task_deleted" | "delete_task" | "soft_delete" | "delete_work_item" => {
+            return Some(format!("Deleted by {}", actor_phrase(&row.actor)));
+        }
+        "restore_task" | "restore_work_item" | "undelete" | "undelete_task" => {
+            return Some(format!("Restored by {}", actor_phrase(&row.actor)));
+        }
         "manual_status_change" => "Changed manually",
         "boss_status_change" => "Changed by a worker",
         "engine_status_change" => "Changed by the engine",
@@ -1246,7 +1290,7 @@ fn build_audit_event(
                 (
                     WorkItemHistoryEventKind::WorkItemArchived,
                     "Work item archived".to_owned(),
-                    row.detail.clone(),
+                    row.detail.clone().or_else(|| lifecycle_reason(row)),
                     Some("archived".to_owned()),
                     Vec::new(),
                 )

@@ -734,7 +734,10 @@ async fn stamp_dispatch_failed_preserving_status_writes_audit_and_board_change()
             |row| row.get(0),
         )
         .unwrap();
-    assert_eq!(basis, "stamp_dispatch_failed_preserving_status");
+    assert_eq!(
+        basis,
+        boss_engine_storage_values::work_item_history::GUIDE_DISPATCH_FAILED_BASIS
+    );
     let event = tokio::time::timeout(std::time::Duration::from_secs(1), sub.recv())
         .await
         .expect("stamp must publish a board change")

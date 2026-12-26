@@ -1022,7 +1022,10 @@ impl WorkDb {
                 } else {
                     None
                 };
-                let rows = tx.execute(
+                let rows = crate::task_status_audit::execute(
+                    &tx,
+                    "task_deleted",
+                    actor,
                     "UPDATE tasks SET deleted_at = ?2, updated_at = ?2, last_status_actor = ?3
                      WHERE id = ?1 AND deleted_at IS NULL",
                     params![id, now, actor],
@@ -1152,10 +1155,13 @@ impl WorkDb {
                     } else {
                         None
                     };
-                    tx.execute(
-                        "UPDATE tasks SET deleted_at = NULL, updated_at = ?2
+                    crate::task_status_audit::execute(
+                        &tx,
+                        "restore_task",
+                        actor,
+                        "UPDATE tasks SET deleted_at = NULL, updated_at = ?2, last_status_actor = ?3
                          WHERE id = ?1 AND deleted_at IS NOT NULL",
-                        params![canonical, now],
+                        params![canonical, now, actor],
                     )?;
                     // BFS to restore all cascade-deleted revisions that share
                     // the parent's tombstone timestamp. Revisions deleted
