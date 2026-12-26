@@ -579,7 +579,7 @@ fn build_post_merge_findings(
                 .title(finding.title.clone())
                 .file(finding.file.clone())
                 .maybe_location(finding.location.clone())
-                .detail(finding.detail.clone())
+                .detail(finding.detail_with_required_changes())
                 .included_in_followup(included)
                 .maybe_exclusion_reason(exclusion_reason)
                 .build(),

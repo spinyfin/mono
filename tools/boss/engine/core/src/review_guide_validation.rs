@@ -101,7 +101,11 @@ pub fn submit_worker_proposal_with_verified_ci(
 ) -> Result<std::result::Result<SubmitWorkerProposalOutcome, ProposalSubmissionError>> {
     if input.kind == ProposalKind::ReviewOutcomes {
         return crate::review_guide_workspace::off_runtime_worker(|| {
-            db.submit_review_outcomes(input, &verify_fix_commit)
+            db.submit_review_outcomes_with_change_accounting(
+                input,
+                flags.review_required_change_accounting,
+                &verify_fix_commit,
+            )
         });
     }
     let guide = (input.kind == ProposalKind::ReviewGuide).then(|| {

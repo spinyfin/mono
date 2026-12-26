@@ -124,6 +124,13 @@ pub struct ConsolidatedFinding {
     /// to change — reconciled from the contributing leaves' reports, not a
     /// copy-paste of one of them.
     pub detail: String,
+    /// Every change the author must make, one entry each, when the finding
+    /// asks for more than one. The fix report accounts for each entry by its
+    /// 1-based position in [`Self::required_change_lines`]. Empty for a
+    /// single-change finding and for verdicts stored before the field existed.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[builder(default)]
+    pub required_changes: Vec<String>,
     /// Leaf finding ids merged into this finding. Must be non-empty;
     /// validated at the proposal-validation layer since serde alone cannot
     /// express a non-empty-vec constraint. A legacy verdict instead lists
@@ -155,6 +162,34 @@ pub struct ConsolidatedFinding {
     /// with [`Self::required_resolution`] and omitted otherwise.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resolution_rationale: Option<String>,
+}
+
+impl ConsolidatedFinding {
+    /// The required changes as they are numbered for the author: one line
+    /// each, blank entries dropped.
+    pub fn required_change_lines(&self) -> Vec<String> {
+        self.required_changes
+            .iter()
+            .map(|change| change.split_whitespace().collect::<Vec<_>>().join(" "))
+            .filter(|change| !change.is_empty())
+            .collect()
+    }
+
+    /// [`Self::detail`] followed by the numbered required changes. Use this
+    /// wherever the finding's text is handed on to a person or a later run.
+    pub fn detail_with_required_changes(&self) -> String {
+        let changes = self.required_change_lines();
+        if changes.is_empty() {
+            return self.detail.clone();
+        }
+        let list = changes
+            .iter()
+            .enumerate()
+            .map(|(index, change)| format!("{}. {change}", index + 1))
+            .collect::<Vec<_>>()
+            .join("\n");
+        format!("{}\n\nRequired changes:\n{list}", self.detail.trim_end())
+    }
 }
 
 /// A leaf finding the supervisor considered and deliberately did not carry
@@ -532,7 +567,7 @@ impl SupervisorVerdict {
                 file: finding.file.clone(),
                 location: finding.location.clone(),
                 title: finding.title.clone(),
-                detail: finding.detail.clone(),
+                detail: finding.detail_with_required_changes(),
                 confidence: finding.confidence.clone(),
                 id: finding.id.clone(),
                 sources: finding.sources.clone(),
@@ -605,6 +640,34 @@ mod tests {
         assert_eq!(result.findings.len(), 1);
         assert_eq!(result.findings[0].title, "Unchecked index into changed_files");
         assert!(crate::passes_severity_gate(&result));
+    }
+
+    #[test]
+    fn two_required_changes_are_rendered_as_two() {
+        let mut value = sample_verdict_json();
+        value["findings"][0]["required_changes"] = serde_json::json!([
+            "Make the test observe the switch",
+            "Add a test for the two apply sites\nin spoke/src/main.rs"
+        ]);
+        let result = SupervisorVerdict::from_json(&value.to_string())
+            .expect("valid verdict")
+            .to_review_result();
+        let rendered = crate::render_revision_instructions(&result, crate::ReviewOrigin { pr_number: Some(7) });
+        assert!(rendered.contains("Required changes:"), "{rendered}");
+        assert!(rendered.contains("1. Make the test observe the switch"), "{rendered}");
+        assert!(
+            rendered.contains("2. Add a test for the two apply sites in spoke/src/main.rs"),
+            "{rendered}"
+        );
+        // The list survives parsing the revision description back.
+        let parsed = crate::parse_revision_findings(&rendered);
+        assert!(parsed[0].detail.contains("2. Add a test"), "{}", parsed[0].detail);
+    }
+
+    #[test]
+    fn a_finding_stored_without_required_changes_renders_its_detail_unchanged() {
+        let parsed = SupervisorVerdict::from_json(&sample_verdict_json().to_string()).expect("valid verdict");
+        assert_eq!(parsed.to_review_result().findings[0].detail, parsed.findings[0].detail);
     }
 
     #[test]

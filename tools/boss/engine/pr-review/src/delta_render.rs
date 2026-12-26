@@ -270,6 +270,7 @@ pub fn render_delta_rereviewer_initial_prompt(
          {supersession_flag_block}\
          {boss_construct_sweep_block}\
          {repo_rule_precedence}\
+         {required_changes_guidance}\
          ## Review steps\n\
          \n\
          1. Your workspace is already checked out to `{target_sha}` — read changed files \
@@ -325,6 +326,7 @@ pub fn render_delta_rereviewer_initial_prompt(
                \"title\": \"<short scannable title>\",\n\
                \"detail\": \"<concrete description + what to change>\",\n\
                \"sources\": [\"claude\"]\n\
+               // add \"required_changes\": [\"<change>\", \"<change>\"] only when the finding needs two or more changes\n\
                // set `scope_expanding`: true and `scope_reason`: \"A+C\" only for A–D scope-expanding fixes\n\
                // set `required_resolution`: \"scope_disposition\" and `resolution_rationale` only when the finding accepts a recorded disposition instead of a code change\n\
              }}\n\
@@ -353,6 +355,7 @@ pub fn render_delta_rereviewer_initial_prompt(
         supersession_flag_block = supersession_flag_block,
         boss_construct_sweep_block = boss_construct_sweep_block,
         repo_rule_precedence = repo_rule_precedence,
+        required_changes_guidance = crate::blocks::REQUIRED_CHANGES_GUIDANCE,
         target_sha = target_sha,
         delta_diff_step = delta_diff_step,
         verify_step = verify_step,
@@ -708,6 +711,7 @@ fn render_remediation_delta_rereviewer_prompt(
          {supersession_flag_block}\
          {boss_construct_sweep_block}\
          {repo_rule_precedence}\
+         {required_changes_guidance}\
          ## Review steps\n\
          \n\
          1. Your workspace is already checked out to `{target_sha}` — read remediation-changed \
@@ -757,6 +761,7 @@ fn render_remediation_delta_rereviewer_prompt(
                \"title\": \"<short scannable title>\",\n\
                \"detail\": \"<concrete description + what to change>\",\n\
                \"sources\": [\"claude\"]\n\
+               // add \"required_changes\": [\"<change>\", \"<change>\"] only when the finding needs two or more changes\n\
              }}\n\
            ],\n\
            \"contradictions\": []\n\
@@ -777,6 +782,7 @@ fn render_remediation_delta_rereviewer_prompt(
         supersession_flag_block = supersession_flag_block,
         boss_construct_sweep_block = boss_construct_sweep_block,
         repo_rule_precedence = repo_rule_precedence,
+        required_changes_guidance = crate::blocks::REQUIRED_CHANGES_GUIDANCE,
         diff_step = diff_step,
         embedded_section = embedded_section,
         rubric = rubric,

@@ -101,6 +101,211 @@ fn done(db: &WorkDb, task: &str, execution: &str, outcome: RunDoneOutcome) -> Pr
     .state
 }
 
+const CHANGES: [&str; 2] = ["Observe the switch", "Test the apply sites"];
+
+fn require_two_changes(db: &WorkDb) {
+    db.connect()
+        .unwrap()
+        .execute(
+            "UPDATE worker_proposals
+             SET payload_json = json_set(payload_json, '$.verdict.findings[0].required_changes', json(?1))
+             WHERE id = 'verdict-proposal'",
+            params![json!(CHANGES).to_string()],
+        )
+        .unwrap();
+}
+
+fn with_changes(outcome: &str, changes: serde_json::Value) -> serde_json::Value {
+    json!({"outcomes":[{
+        "finding_id":"C1", "outcome":outcome, "reason":"Partly done", "commit_sha":"a".repeat(40), "changes":changes
+    }]})
+}
+
+#[test]
+fn a_report_must_account_for_each_required_change() {
+    let (_dir, db) = open_db();
+    let (_, task, execution) = fixture(&db, false);
+    require_two_changes(&db);
+
+    // Declaring the whole finding fixed, or covering one change, is refused.
+    let error = submit(&db, &task, &execution, fixed(), true).unwrap_err().to_string();
+    assert!(error.contains("does not cover change 1: Observe the switch"), "{error}");
+    let one = with_changes("fixed", json!([{"change":1, "outcome":"fixed"}]));
+    let error = submit(&db, &task, &execution, one, true).unwrap_err().to_string();
+    assert!(
+        error.contains("finding C1 lists 2 required changes; `changes` does not cover change 2: Test the apply sites"),
+        "{error}"
+    );
+    assert!(require_complete(&db.connect().unwrap(), &execution).is_err());
+
+    let both = with_changes(
+        "fixed",
+        json!([{"change":1, "outcome":"fixed"}, {"change":2, "outcome":"fixed"}]),
+    );
+    assert_eq!(
+        submit(&db, &task, &execution, both, true).unwrap().proposal.state,
+        ProposalState::Applied
+    );
+}
+
+fn insert_finding_disposition(db: &WorkDb, task: &str, execution: &str, owner_answer: Option<&str>) {
+    let conn = db.connect().unwrap();
+    conn.execute(
+        "INSERT INTO worker_proposals (id, execution_id, work_item_id, kind, payload_json, idempotency_key, state, created_at)
+         VALUES ('disp-proposal', ?1, ?2, 'finding_disposition', ?3, 'disp', 'applied', ?4)",
+        params![
+            execution,
+            task,
+            json!({"finding_id":"C1","disposition":"rejected_premise","evidence":"src/lib.rs:1 already returns"}).to_string(),
+            now_string()
+        ],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO pr_review_finding_dispositions
+             (id, proposal_id, work_item_id, pr_url, review_round, finding_id, severity,
+              disposition, evidence, triggered_confirmation, owner_answer, created_at, updated_at)
+         VALUES ('fdp-1', 'disp-proposal', ?1, ?2, 1, 'C1', 'high', 'rejected_premise',
+                 'src/lib.rs:1 already returns', 1, ?3, ?4, ?4)",
+        params![task, PR, owner_answer, now_string()],
+    )
+    .unwrap();
+}
+
+#[test]
+fn a_required_change_left_undone_needs_a_declaration() {
+    let (_dir, db) = open_db();
+    let (_, task, execution) = fixture(&db, false);
+    require_two_changes(&db);
+    let undone = json!([
+        {"change":1, "outcome":"fixed"},
+        {"change":2, "outcome":"not_fixed", "reason":"Needs a new harness"}
+    ]);
+
+    let claimed = with_changes("fixed", undone.clone());
+    let error = submit(&db, &task, &execution, claimed, true).unwrap_err().to_string();
+    assert!(error.contains("cannot be `fixed` while required change 2"), "{error}");
+    let report = with_changes("not_fixed", undone);
+    let error = submit(&db, &task, &execution, report.clone(), true)
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("propose deferred-scope --finding C1"), "{error}");
+
+    db.submit_worker_proposal(SubmitWorkerProposalInput {
+        execution_id: &execution,
+        work_item_id: &task,
+        kind: ProposalKind::DeferredScope,
+        payload_json: &json!({
+            "category":"later", "finding":"C1", "summary":"Test the apply sites", "reason":"Needs a new harness"
+        })
+        .to_string(),
+        idempotency_key: "deferral",
+    })
+    .unwrap()
+    .unwrap();
+    submit(&db, &task, &execution, report, true).unwrap();
+}
+
+#[test]
+fn overturned_finding_disposition_is_not_a_declaration() {
+    let (_dir, db) = open_db();
+    let (_, task, execution) = fixture(&db, false);
+    require_two_changes(&db);
+    insert_finding_disposition(&db, &task, &execution, None);
+    let undone = json!([
+        {"change":1, "outcome":"not_fixed", "reason":"Needs a new harness"},
+        {"change":2, "outcome":"not_fixed", "reason":"Needs a new harness"}
+    ]);
+    let report = with_changes("not_fixed", undone);
+    submit(&db, &task, &execution, report.clone(), true).unwrap();
+
+    db.connect()
+        .unwrap()
+        .execute(
+            "UPDATE pr_review_finding_dispositions SET owner_answer = ?1 WHERE id = 'fdp-1'",
+            params![crate::finding_confirmation::ANSWER_OVERTURNED],
+        )
+        .unwrap();
+    assert!(
+        !has_declaration(&db.connect().unwrap(), &task, "C1").unwrap(),
+        "an overturned disposition must not satisfy the declaration check"
+    );
+    let error = db
+        .submit_review_outcomes(
+            SubmitWorkerProposalInput {
+                execution_id: &execution,
+                work_item_id: &task,
+                kind: ProposalKind::ReviewOutcomes,
+                payload_json: &report.to_string(),
+                idempotency_key: "after-overturn",
+            },
+            &|_, _| Ok(true),
+        )
+        .unwrap()
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("nothing declares them"), "{error}");
+}
+
+#[test]
+fn description_only_resolutions_account_for_each_required_change() {
+    let (_dir, db) = open_db();
+    let (_, task, execution) = fixture(&db, false);
+    require_two_changes(&db);
+    let mut conn = db.connect().unwrap();
+    let tx = conn.transaction().unwrap();
+    record_description_only_resolutions(&tx, &execution).unwrap();
+    tx.commit().unwrap();
+    let verdict_id: String = conn
+        .query_row(
+            "SELECT id FROM pr_review_verdicts WHERE revision_task_id = ?1",
+            params![task],
+            |row| row.get(0),
+        )
+        .unwrap();
+    let stored = latest_outcomes(&conn, &verdict_id, Some(&execution))
+        .unwrap()
+        .expect("description-only completion records outcomes");
+    let outcome = &stored.submission.outcomes[0];
+    assert_eq!(outcome.finding_id, "C1");
+    assert_eq!(outcome.outcome, ReviewFindingDisposition::NotApplicable);
+    assert_eq!(
+        outcome.changes,
+        vec![
+            boss_protocol::ReviewChangeOutcome {
+                change: 1,
+                outcome: ReviewFindingDisposition::NotApplicable,
+                reason: Some("resolved by editing the merged origin PR; no remediation commit".into()),
+            },
+            boss_protocol::ReviewChangeOutcome {
+                change: 2,
+                outcome: ReviewFindingDisposition::NotApplicable,
+                reason: Some("resolved by editing the merged origin PR; no remediation commit".into()),
+            },
+        ]
+    );
+}
+
+#[test]
+fn change_accounting_off_accepts_a_report_on_whole_findings() {
+    let (_dir, db) = open_db();
+    let (_, task, execution) = fixture(&db, false);
+    require_two_changes(&db);
+    db.submit_review_outcomes_with_change_accounting(
+        SubmitWorkerProposalInput {
+            execution_id: &execution,
+            work_item_id: &task,
+            kind: ProposalKind::ReviewOutcomes,
+            payload_json: &fixed().to_string(),
+            idempotency_key: "whole-finding",
+        },
+        false,
+        &|_, _| Ok(true),
+    )
+    .unwrap()
+    .unwrap();
+}
+
 #[test]
 fn complete_outcomes_are_durable_attributed_and_required_to_finish() {
     let (_dir, db) = open_db();

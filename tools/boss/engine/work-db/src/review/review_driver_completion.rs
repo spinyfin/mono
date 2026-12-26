@@ -115,6 +115,7 @@ pub(super) fn finish_if_all_held(
                     .file(finding.file)
                     .maybe_location(finding.location)
                     .title(finding.title)
+                    .required_changes(finding.required_changes)
                     .detail(format!(
                         "{}\nImpact: {}\nSuggested fix: {}\nEvidence: {}\nNeeds runtime verification: {}",
                         finding.problem,

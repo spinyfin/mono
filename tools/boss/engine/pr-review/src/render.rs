@@ -786,6 +786,7 @@ pub fn render_reviewer_initial_prompt(
          and mark it `low` severity and `low` confidence — the revising \
          worker decides whether to apply it.\n\
          \n\
+         {required_changes_guidance}\
          ## Required output — CRITICAL\n\
          \n\
          **Primary (required):** write your single `ReviewResult` JSON object \
@@ -860,6 +861,7 @@ pub fn render_reviewer_initial_prompt(
         brief_block = brief_block,
         brief_conformance = brief_conformance,
         repo_rule_precedence = repo_rule_precedence,
+        required_changes_guidance = crate::blocks::REQUIRED_CHANGES_IN_DETAIL_GUIDANCE,
         scope_disposition_guidance = crate::scope_gate_prompt::SCOPE_DISPOSITION_GUIDANCE,
         pr_url = pr_url,
         output_path = output_path,
@@ -912,6 +914,11 @@ pub fn render_batch_reviewer_initial_prompt(
     // would ask for a second copy of the JSON that nothing reads.
     let prefix = prefix
         .replace(LEGACY_DELIVERY_STEP_CLAUSE, "")
+        // A leaf report has a `required_changes` array for the list.
+        .replace(
+            crate::blocks::REQUIRED_CHANGES_IN_DETAIL_GUIDANCE,
+            crate::blocks::REQUIRED_CHANGES_GUIDANCE,
+        )
         .replace("ReviewResult", "review report");
     format!(
         "{prefix}## Required output — CRITICAL\n\
@@ -965,6 +972,7 @@ pub fn render_batch_reviewer_initial_prompt(
                \"suggested_fix\": \"<specific repair>\",\n\
                \"static_evidence\": \"<file and code-path evidence>\",\n\
                \"needs_runtime_verification\": false\n\
+               // add \"required_changes\": [\"<change>\", \"<change>\"] only when the finding needs two or more changes\n\
              }}\n\
            ]\n\
          }}\n\
@@ -1554,6 +1562,33 @@ mod tests {
         ));
         assert!(!prompt.contains("at the end of your final message"));
         assert!(!prompt.contains("write it to the artifact file"));
+    }
+
+    #[test]
+    fn batch_reviewer_prompt_uses_required_changes_array_guidance() {
+        let destination = ReviewerReportDestination::builder()
+            .batch_id("rvb_1")
+            .pr_url("https://github.com/org/repo/pull/1")
+            .target_sha("head_1")
+            .phase(boss_protocol::ReviewBatchPhase::PreMerge)
+            .body_path("/tmp/boss-worker-output/exec_1.review-result.json")
+            .build();
+        let prompt = render_batch_reviewer_initial_prompt(
+            "Review change",
+            "Inspect the implementation.",
+            &destination,
+            ReviewScope::Code,
+            None,
+            "org/repo",
+        );
+        assert!(
+            prompt.contains(crate::blocks::REQUIRED_CHANGES_GUIDANCE),
+            "batch leaf prompt must keep the required_changes array guidance:\n{prompt}"
+        );
+        assert!(
+            !prompt.contains(crate::blocks::REQUIRED_CHANGES_IN_DETAIL_GUIDANCE),
+            "batch leaf prompt must not ask for a Required changes list inside detail:\n{prompt}"
+        );
     }
 
     #[test]

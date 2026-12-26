@@ -815,6 +815,7 @@ impl WorkDb {
                 // would make the reviewer re-emit them as ordinary must-fix.
                 .filter(|finding| !finding.scope_expanding)
                 .map(|finding| {
+                    let detail = finding.detail_with_required_changes();
                     boss_pr_review::PriorReviewFinding::builder()
                         .maybe_id(finding.id)
                         .severity(finding.severity)
@@ -822,7 +823,7 @@ impl WorkDb {
                         .file(finding.file)
                         .maybe_location(finding.location)
                         .title(finding.title)
-                        .detail(finding.detail)
+                        .detail(detail)
                         .build()
                 })
                 .collect();

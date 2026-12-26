@@ -3,10 +3,11 @@
 
 use crate::*;
 use boss_protocol::{
-    ExecutionKind, ProposalState, ReviewFindingDisposition, ReviewFindingOutcome, ReviewOutcomesProposalPayload,
+    ExecutionKind, ProposalState, ReviewChangeOutcome, ReviewFindingDisposition, ReviewFindingOutcome,
+    ReviewOutcomesProposalPayload,
 };
 use rusqlite::Transaction;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 #[cfg(test)]
 #[path = "review_outcomes_tests.rs"]
@@ -54,9 +55,13 @@ fn remediates_review_findings(kind: ExecutionKind) -> bool {
     )
 }
 
-fn finding_ids_in_verdict_payload(raw: &str) -> Result<BTreeSet<String>> {
+fn parse_verdict(raw: &str) -> Result<boss_pr_review::SupervisorVerdict> {
     let payload: boss_protocol::ReviewVerdictProposalPayload = serde_json::from_str(raw)?;
-    let verdict: boss_pr_review::SupervisorVerdict = serde_json::from_value(payload.verdict)?;
+    Ok(serde_json::from_value(payload.verdict)?)
+}
+
+fn finding_ids_in_verdict_payload(raw: &str) -> Result<BTreeSet<String>> {
+    let verdict = parse_verdict(raw)?;
     let finding_ids: BTreeSet<_> = verdict
         .findings
         .iter()
@@ -129,6 +134,115 @@ fn validate_set(assignment: &Assignment, payload: &ReviewOutcomesProposalPayload
     Ok(())
 }
 
+/// Refuse a report that leaves a required change unaccounted for. A finding
+/// listing two or more must report each one; a finding with at most one is
+/// covered by its own outcome.
+fn validate_required_changes(
+    conn: &Connection,
+    execution_id: &str,
+    assigned: &Assignment,
+    payload: &ReviewOutcomesProposalPayload,
+) -> Result<()> {
+    let Some(raw) = verdict_payload(conn, &assigned.verdict_id)? else {
+        return Ok(());
+    };
+    let verdict = parse_verdict(&raw)?;
+    let work_item_id = query_execution(conn, execution_id)
+        .require("execution", execution_id)?
+        .work_item_id;
+    let mut problems = Vec::new();
+    for outcome in &payload.outcomes {
+        let id = outcome.finding_id.as_str();
+        let required = verdict
+            .findings
+            .iter()
+            .find(|finding| finding.id.as_deref() == Some(id))
+            .map(boss_pr_review::ConsolidatedFinding::required_change_lines)
+            .unwrap_or_default();
+        if required.len() < 2 && outcome.changes.is_empty() {
+            continue;
+        }
+        let mut reported = BTreeSet::new();
+        let mut undone = Vec::new();
+        for change in &outcome.changes {
+            let number = change.change;
+            if number == 0 || number as usize > required.len() {
+                problems.push(format!(
+                    "finding {id} has no required change {number} (it lists {})",
+                    required.len()
+                ));
+                continue;
+            }
+            if !reported.insert(number) {
+                problems.push(format!("finding {id} reports required change {number} more than once"));
+            }
+            if change.outcome == ReviewFindingDisposition::Fixed {
+                continue;
+            }
+            undone.push(number);
+            if change.reason.as_deref().is_none_or(|reason| reason.trim().is_empty()) {
+                problems.push(format!(
+                    "finding {id} required change {number} needs a reason unless fixed"
+                ));
+            }
+            if change.outcome == ReviewFindingDisposition::NotFixed
+                && outcome.outcome == ReviewFindingDisposition::Fixed
+            {
+                problems.push(format!(
+                    "finding {id} cannot be `fixed` while required change {number} is `not_fixed`"
+                ));
+            }
+        }
+        for (number, text) in (1u32..).zip(&required) {
+            if !reported.contains(&number) {
+                problems.push(format!(
+                    "finding {id} lists {} required changes; `changes` does not cover change {number}: {text}",
+                    required.len()
+                ));
+            }
+        }
+        if !undone.is_empty() && !has_declaration(conn, &work_item_id, id)? {
+            problems.push(format!(
+                "finding {id} has required changes not fixed ({undone:?}) and nothing declares them: first run \
+                 `\"$BOSS_BIN\" propose deferred-scope --finding {id} ...` for work left undone, or \
+                 `\"$BOSS_BIN\" propose finding-disposition --finding {id} ...` if it does not apply"
+            ));
+        }
+    }
+    anyhow::ensure!(problems.is_empty(), "{}", problems.join("; "));
+    Ok(())
+}
+
+/// Whether a deferral or disposition naming this finding is on record.
+/// An overturned disposition is not a declaration: the owner refused it.
+fn has_declaration(conn: &Connection, work_item_id: &str, finding_id: &str) -> Result<bool> {
+    Ok(conn.query_row(
+        "SELECT EXISTS(
+             SELECT 1 FROM worker_proposals p
+             WHERE p.work_item_id = ?1 AND p.state IN ('proposed', 'applied')
+               AND ((p.kind = 'deferred_scope' AND json_extract(p.payload_json, '$.finding') = ?2)
+                 OR (p.kind = 'finding_disposition'
+                     AND json_extract(p.payload_json, '$.finding_id') = ?2
+                     AND NOT EXISTS (
+                         SELECT 1 FROM pr_review_finding_dispositions d
+                         WHERE d.proposal_id = p.id AND d.owner_answer = ?3))))",
+        params![work_item_id, finding_id, crate::finding_confirmation::ANSWER_OVERTURNED],
+        |row| row.get(0),
+    )?)
+}
+
+fn verdict_payload(conn: &Connection, verdict_id: &str) -> Result<Option<String>> {
+    Ok(conn
+        .query_row(
+            "SELECT p.payload_json FROM pr_review_verdicts v
+             JOIN worker_proposals p ON p.id = v.proposal_id
+             WHERE v.id = ?1",
+            params![verdict_id],
+            |row| row.get(0),
+        )
+        .optional()?)
+}
+
 #[work_db_boundary::instrument]
 impl WorkDb {
     /// Only assigned remediation needs publication recovery before outcome
@@ -143,6 +257,17 @@ impl WorkDb {
     pub fn submit_review_outcomes(
         &self,
         input: SubmitWorkerProposalInput<'_>,
+        verify: &dyn Fn(&str, &str) -> Result<bool>,
+    ) -> Result<std::result::Result<SubmitWorkerProposalOutcome, boss_protocol::ProposalSubmissionError>> {
+        self.submit_review_outcomes_with_change_accounting(input, true, verify)
+    }
+
+    /// [`Self::submit_review_outcomes`] with the per-change check selectable:
+    /// `false` accepts a report that accounts only for whole findings.
+    pub fn submit_review_outcomes_with_change_accounting(
+        &self,
+        input: SubmitWorkerProposalInput<'_>,
+        account_for_changes: bool,
         verify: &dyn Fn(&str, &str) -> Result<bool>,
     ) -> Result<std::result::Result<SubmitWorkerProposalOutcome, boss_protocol::ProposalSubmissionError>> {
         anyhow::ensure!(
@@ -175,6 +300,9 @@ impl WorkDb {
                 .context("this execution has no assigned review finding ids")?;
             let payload: ReviewOutcomesProposalPayload = serde_json::from_str(input.payload_json)?;
             validate_set(&assigned, &payload)?;
+            if account_for_changes {
+                validate_required_changes(&*self.connect()?, input.execution_id, &assigned, &payload)?;
+            }
             let mut commits = BTreeSet::new();
             for outcome in &payload.outcomes {
                 if outcome.outcome == ReviewFindingDisposition::Fixed {
@@ -219,17 +347,7 @@ impl WorkDb {
 
     /// Identified finding ids recorded on a verdict, if any.
     pub fn review_verdict_finding_ids(&self, verdict_id: &str) -> Result<Vec<String>> {
-        let raw: Option<String> = self
-            .connect()?
-            .query_row(
-                "SELECT p.payload_json FROM pr_review_verdicts v
-             JOIN worker_proposals p ON p.id = v.proposal_id
-             WHERE v.id = ?1",
-                params![verdict_id],
-                |row| row.get(0),
-            )
-            .optional()?;
-        match raw {
+        match verdict_payload(&*self.connect()?, verdict_id)? {
             Some(raw) => Ok(finding_ids_in_verdict_payload(&raw)?.into_iter().collect()),
             None => Ok(Vec::new()),
         }
@@ -297,14 +415,42 @@ pub(crate) fn record_description_only_resolutions(tx: &Transaction<'_>, executio
     if latest_outcomes(tx, &assigned.verdict_id, Some(execution_id))?.is_some() {
         return Ok(());
     }
+    let required_by_id = match verdict_payload(tx, &assigned.verdict_id)? {
+        Some(raw) => parse_verdict(&raw)?
+            .findings
+            .into_iter()
+            .filter_map(|finding| {
+                let lines = finding.required_change_lines();
+                finding.id.map(|id| (id, lines))
+            })
+            .collect::<BTreeMap<_, _>>(),
+        None => BTreeMap::new(),
+    };
+    let reason = "resolved by editing the merged origin PR; no remediation commit";
     let outcomes: Vec<ReviewFindingOutcome> = assigned
         .finding_ids
         .iter()
-        .map(|finding_id| ReviewFindingOutcome {
-            finding_id: finding_id.clone(),
-            outcome: ReviewFindingDisposition::NotApplicable,
-            reason: Some("resolved by editing the merged origin PR; no remediation commit".into()),
-            commit_sha: None,
+        .map(|finding_id| {
+            let required = required_by_id.get(finding_id).map(Vec::as_slice).unwrap_or(&[]);
+            let changes = if required.len() < 2 {
+                Vec::new()
+            } else {
+                (1u32..)
+                    .zip(required)
+                    .map(|(change, _)| ReviewChangeOutcome {
+                        change,
+                        outcome: ReviewFindingDisposition::NotApplicable,
+                        reason: Some(reason.into()),
+                    })
+                    .collect()
+            };
+            ReviewFindingOutcome {
+                finding_id: finding_id.clone(),
+                outcome: ReviewFindingDisposition::NotApplicable,
+                reason: Some(reason.into()),
+                commit_sha: None,
+                changes,
+            }
         })
         .collect();
     let submission = ReviewOutcomesProposalPayload { outcomes };

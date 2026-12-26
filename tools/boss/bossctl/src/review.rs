@@ -848,6 +848,9 @@ fn report_lines(report: &ReviewerReport, indent: &str) -> Vec<String> {
             push_labeled_text(&mut lines, &detail_indent, "problem:      ", &finding.problem);
             push_labeled_text(&mut lines, &detail_indent, "impact:       ", &finding.impact);
             push_labeled_text(&mut lines, &detail_indent, "suggested fix:", &finding.suggested_fix);
+            for (index, change) in finding.required_changes.iter().enumerate() {
+                push_labeled_text(&mut lines, &detail_indent, &format!("{}.", index + 1), change);
+            }
             push_labeled_text(&mut lines, &detail_indent, "evidence:     ", &finding.static_evidence);
             if finding.needs_runtime_verification {
                 lines.push(format!("{detail_indent}runtime check: required"));
@@ -1431,6 +1434,29 @@ mod tests {
         assert!(
             rendered.contains("    - [low/readability, confidence=medium] src/review.rs — Unused helper branch"),
             "{rendered}"
+        );
+    }
+
+    #[test]
+    fn report_lines_print_required_changes_that_are_absent_from_prose() {
+        let mut raw = sample_report_value();
+        raw["findings"][0]["required_changes"] = serde_json::json!([
+            "Add a test for the first apply site",
+            "Add a test for the second apply site"
+        ]);
+        let parsed: ReviewerReport = serde_json::from_value(raw).expect("valid report");
+        let rendered = report_lines(&parsed, "  ").join("\n");
+        assert!(
+            rendered.contains("      1. Add a test for the first apply site"),
+            "{rendered}"
+        );
+        assert!(
+            rendered.contains("      2. Add a test for the second apply site"),
+            "{rendered}"
+        );
+        assert!(
+            !rendered.contains("Add a test for the first apply site\n      impact:"),
+            "required changes must print as numbered items, not inside problem prose:\n{rendered}"
         );
     }
 
