@@ -5,7 +5,7 @@
 use rusqlite::Connection;
 
 use crate::event::{BACKGROUND_ANSWERERS, Event};
-use crate::{OWNER_QUESTION_PROPERTY, REQUIRED_CI_FAILURE_PROPERTY, REVIEW_BATCH_PROPERTY};
+use crate::{ACTIVITY_BASIS, OWNER_QUESTION_PROPERTY, REQUIRED_CI_FAILURE_PROPERTY, REVIEW_BATCH_PROPERTY};
 
 pub(crate) fn run(conn: &Connection) -> rusqlite::Result<()> {
     // The earliest start of a run that is known to have taken its prompt.
@@ -76,6 +76,10 @@ pub(crate) fn run(conn: &Connection) -> rusqlite::Result<()> {
     let answered_source = format!(
         "FROM operator_questions q
          WHERE q.status = 'answered' AND q.answered_at IS NOT NULL
+           AND NOT EXISTS (SELECT 1 FROM task_status_audit a
+                           WHERE a.basis = '{ACTIVITY_BASIS}' AND a.property = '{OWNER_QUESTION_PROPERTY}'
+                             AND a.new_value = 'answered'
+                             AND json_extract(a.detail, '$.question_id') = q.id)
            AND COALESCE(q.answered_by, '') NOT IN {BACKGROUND_ANSWERERS}"
     );
     let answered = Event::builder()

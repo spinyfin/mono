@@ -17,6 +17,14 @@ pub(super) fn all() -> Vec<Migration> {
     // only for merge-conflict locality. The runner sorts by id.
     migrations.extend([
         Migration {
+            id: "20261226_1000_activity_question_lifecycle".into(),
+            legacy_version: None,
+            apply: |conn| {
+                boss_activity_ledger::migrate_question_lifecycle(conn)?;
+                Ok(())
+            },
+        },
+        Migration {
             id: "00000000_0000_v033_postmortem_signals".into(),
             legacy_version: Some(33),
             apply: |conn| {
