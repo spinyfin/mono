@@ -6,7 +6,42 @@ import CoreGraphics
 import Foundation
 import GRPCCore
 import ImageIO
+import Synchronization
 import UniformTypeIdentifiers
+
+private final class FixtureChatTransportState: Sendable {
+    private struct State: Sendable {
+        var delivery: (@Sendable (Boss_Client_V1_ConversationFrame) async -> Bool)?
+        var historyPage = 0
+        var imageRequests: [String] = []
+    }
+
+    private let state = Mutex<State>(State())
+
+    func setDelivery(_ delivery: @escaping @Sendable (Boss_Client_V1_ConversationFrame) async -> Bool) {
+        state.withLock { $0.delivery = delivery }
+    }
+
+    func clearDelivery() {
+        state.withLock { $0.delivery = nil }
+    }
+
+    func deliver(_ frame: Boss_Client_V1_ConversationFrame) async -> Bool {
+        let delivery = state.withLock { $0.delivery }
+        return await delivery?(frame) ?? false
+    }
+
+    func nextHistoryPage() -> Int {
+        state.withLock {
+            $0.historyPage += 1
+            return $0.historyPage
+        }
+    }
+
+    func recordImageRequest(_ imageID: String) {
+        state.withLock { $0.imageRequests.append(imageID) }
+    }
+}
 
 /// A canned coordinator for screenshots: one conversation and no network.
 struct FixtureChatTransport: CoordinatorChatTransport {
@@ -18,13 +53,55 @@ struct FixtureChatTransport: CoordinatorChatTransport {
 
     var phase: Boss_Client_V1_ConversationPhase = .waitingForPermission
     var stopBehavior: StopBehavior = .offline
+    var largeMessages = false
+    var longReplies = false
+    var respondsToSend = false
+    var historyPages = 0
+    private let state = FixtureChatTransportState()
 
     @MainActor func conversation(instanceID: String) -> CoordinatorStreamStore {
         let phase = self.phase
+        let largeMessages = self.largeMessages
+        let longReplies = self.longReplies
+        let respondsToSend = self.respondsToSend
+        let state = self.state
         return CoordinatorStreamStore(projection: ConversationProjection()) { _, deliver in
-            for frame in Self.frames(phase: phase) {
+            for frame in Self.frames(phase: phase, largeMessages: largeMessages, longReplies: longReplies) {
                 guard await deliver(frame) else { return }
             }
+            if respondsToSend {
+                state.setDelivery(deliver)
+            }
+            #if targetEnvironment(simulator)
+            if longReplies {
+                await MainActor.run {
+                    ChatScrollProbe.deliver = {
+                        var frame = Boss_Client_V1_ConversationFrame()
+                        frame.cursor.epochID = "fixture-generation"
+                        frame.cursor.seq = 21
+                        var item = Boss_Client_V1_ChatItem()
+                        item.id = "arriving-brief"
+                        item.seq = 21
+                        item.updatedSeq = 21
+                        item.body = Self.message(.engine, Self.largeBrief)
+                        frame.body = .item(item)
+                        return await deliver(frame)
+                    }
+                    ChatScrollProbe.deliverDelta = { offset, text in
+                        var frame = Boss_Client_V1_ConversationFrame()
+                        frame.cursor.epochID = "fixture-generation"
+                        frame.cursor.seq = 22
+                        var delta = Boss_Client_V1_MessageDelta()
+                        delta.itemID = "streaming-reply"
+                        delta.offset = UInt64(offset)
+                        delta.text = text
+                        frame.body = .delta(delta)
+                        return await deliver(frame)
+                    }
+                }
+            }
+            #endif
+            defer { if respondsToSend { state.clearDelivery() } }
             try await Task.sleep(for: .seconds(3600))
         }
     }
@@ -38,7 +115,36 @@ struct FixtureChatTransport: CoordinatorChatTransport {
     }
 
     func sendMessage(_ request: Boss_Client_V1_SendMessageRequest) async throws {
-        throw Self.offline
+        guard respondsToSend else { throw Self.offline }
+        var userMessage = Boss_Client_V1_ChatMessage()
+        userMessage.role = .user
+        userMessage.text = request.text
+        userMessage.clientMessageID = request.clientMessageID
+        var item = Boss_Client_V1_ChatItem()
+        item.id = "sent-\(request.clientMessageID)"
+        item.seq = 21
+        item.updatedSeq = 21
+        item.body = .message(userMessage)
+        var frame = Boss_Client_V1_ConversationFrame()
+        frame.cursor.epochID = "fixture-generation"
+        frame.cursor.seq = 21
+        frame.body = .item(item)
+        _ = await state.deliver(frame)
+
+        try await Task.sleep(for: .milliseconds(700))
+        var reply = Boss_Client_V1_ChatMessage()
+        reply.role = .coordinator
+        reply.text = "Received: \(request.text)"
+        var replyItem = Boss_Client_V1_ChatItem()
+        replyItem.id = "reply-\(request.clientMessageID)"
+        replyItem.seq = 22
+        replyItem.updatedSeq = 22
+        replyItem.body = .message(reply)
+        var replyFrame = Boss_Client_V1_ConversationFrame()
+        replyFrame.cursor.epochID = "fixture-generation"
+        replyFrame.cursor.seq = 22
+        replyFrame.body = .item(replyItem)
+        _ = await state.deliver(replyFrame)
     }
 
     func uploadImage(_ request: Boss_Client_V1_UploadChatImageRequest) async throws -> Boss_Client_V1_ChatImage {
@@ -46,7 +152,14 @@ struct FixtureChatTransport: CoordinatorChatTransport {
     }
 
     func imageData(instanceID: String, generationID: String, imageID: String) async throws -> Data {
-        throw Self.offline
+        guard respondsToSend || historyPages > 0 else {
+            throw Self.offline
+        }
+        state.recordImageRequest(imageID)
+        #if targetEnvironment(simulator)
+        await MainActor.run { ChatScrollProbe.recordImageRequest(imageID) }
+        #endif
+        return Self.png(width: 320, height: 200)
     }
 
     func answerPermission(_ request: Boss_Client_V1_AnswerPermissionRequest) async throws {
@@ -66,7 +179,41 @@ struct FixtureChatTransport: CoordinatorChatTransport {
     }
 
     func history(_ request: Boss_Client_V1_ListHistoryRequest) async throws -> Boss_Client_V1_ListHistoryResponse {
-        Boss_Client_V1_ListHistoryResponse()
+        guard historyPages > 0 else { return Boss_Client_V1_ListHistoryResponse() }
+        let page = state.nextHistoryPage()
+        var response = Boss_Client_V1_ListHistoryResponse()
+        guard page <= historyPages else {
+            response.nextPageToken = ""
+            return response
+        }
+        var entry = Boss_Client_V1_HistoryEntry()
+        entry.generationID = "history-generation-\(page)"
+        entry.sessionID = "history-\(page)"
+        entry.startedAtMs = UInt64(1_000_000 - page * 1_000)
+        entry.items = (1...4).map { index in
+            var item = Boss_Client_V1_ChatItem()
+            item.id = "history-\(page)-\(index)"
+            item.seq = UInt64(index)
+            item.updatedSeq = item.seq
+            let role: Boss_Client_V1_MessageRole = index.isMultiple(of: 2) ? .coordinator : .engine
+            let text = index == 1
+                ? "# Earlier brief \(page)\n\n" + String(repeating: "Earlier context. ", count: 800)
+                : "Earlier message \(index) from history page \(page)."
+            var body = Self.message(role, text)
+            if index == 1, case .message(var message) = body {
+                var image = Boss_Client_V1_ChatImage()
+                image.imageID = "history-image-\(page)"
+                image.pixelWidth = 320
+                image.pixelHeight = 200
+                message.images = [image]
+                body = .message(message)
+            }
+            item.body = body
+            return item
+        }
+        response.entries = [entry]
+        response.nextPageToken = page < historyPages ? "\(page + 1)" : ""
+        return response
     }
 
     private static let offline = RPCError(code: .unavailable, message: "Screenshot fixture")
@@ -91,13 +238,13 @@ struct FixtureChatTransport: CoordinatorChatTransport {
 
     // MARK: - The conversation
 
-    private static func frames(phase: Boss_Client_V1_ConversationPhase) -> [Boss_Client_V1_ConversationFrame] {
+    private static func frames(phase: Boss_Client_V1_ConversationPhase, largeMessages: Bool, longReplies: Bool) -> [Boss_Client_V1_ConversationFrame] {
         var cursor = Boss_Client_V1_Cursor()
         cursor.epochID = "fixture-generation"
         cursor.seq = 20
 
         var snapshot = Boss_Client_V1_ConversationSnapshot()
-        snapshot.items = items(phase: phase)
+        snapshot.items = largeMessages ? largeMessageItems(longReplies: longReplies) : items(phase: phase)
         snapshot.state.phase = phase
 
         var first = Boss_Client_V1_ConversationFrame()
@@ -107,6 +254,45 @@ struct FixtureChatTransport: CoordinatorChatTransport {
         second.cursor = cursor
         second.body = .caughtUp(Boss_Client_V1_CaughtUp())
         return [first, second]
+    }
+
+    static let largeBrief = "# Coordinator session started\n\n" + (1...640).map {
+        "## Section \($0)\n\nKeep the complete session context, decisions, and verification notes available.\n\n"
+    }.joined()
+
+    private static func largeMessageItems(longReplies: Bool) -> [Boss_Client_V1_ChatItem] {
+        let ordinary = "The brief is available. What should we work on next?"
+        let reply = (1...100).map {
+            "### Progress \($0)\n\nThe coordinator keeps its full reply inline, with **details** and `commands`. "
+                + "Scroll through this reply without losing your place.\n\n"
+        }.joined()
+        var bodies: [Boss_Client_V1_ChatItem.OneOf_Body] = [
+            message(.user, "What changed since the last session?"),
+            message(.engine, largeBrief),
+            message(.coordinator, ordinary),
+        ]
+        if longReplies {
+            for index in 1...3 {
+                bodies += [
+                    message(.engine, "# Handoff \(index)\n\n" + String(repeating: "Context and decisions. ", count: 800)),
+                    message(.coordinator, reply),
+                ]
+            }
+            bodies.append(activity(
+                .agent, "scroll-expander",
+                "This subagent detail stays on one truncated line until expanded. "
+                    + String(repeating: "More detail wraps at the phone width. ", count: 20),
+                "running"))
+            bodies.append(message(.user, "End of the scrolling fixture"))
+        }
+        return bodies.enumerated().map { index, body in
+            var item = Boss_Client_V1_ChatItem()
+            item.id = "large-message-\(index)"
+            item.seq = UInt64(index + 1)
+            item.updatedSeq = item.seq
+            item.body = body
+            return item
+        }
     }
 
     private static func items(phase: Boss_Client_V1_ConversationPhase) -> [Boss_Client_V1_ChatItem] {

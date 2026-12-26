@@ -27,6 +27,10 @@ final class SimulatorCapture {
         case tabsInProgress = "tabs-in-progress"
         case tabsReady = "tabs-ready"
         case chatAttachments = "chat-attachments"
+        case chatLargeMessageOpen = "chat-large-message-open"
+        case chatLargeMessages = "chat-large-messages"
+        case chatKeyboardSend = "chat-keyboard-send"
+        case chatScrollStress = "chat-scroll-stress"
         case chatWorking = "chat-working"
         case chatStopping = "chat-stopping"
         case chatStopFailed = "chat-stop-failed"
@@ -50,6 +54,7 @@ final class SimulatorCapture {
         default: tab = .chat
         }
         self.flags = SimulatorCaptureFlags(
+            presentLargeMessage: scene == .chatLargeMessageOpen,
             presentQRScanner: scene == .qrScanner,
             presentSessionSheet: [.sessionSheet, .sessionUnpair, .sessionUnavailable].contains(scene),
             presentUnpairConfirmation: scene == .sessionUnpair,
@@ -97,6 +102,14 @@ final class SimulatorCapture {
 
     private var chatTransport: FixtureChatTransport {
         switch scene {
+        case .chatLargeMessages, .chatLargeMessageOpen:
+            FixtureChatTransport(phase: .idle, largeMessages: true)
+        case .chatKeyboardSend:
+            FixtureChatTransport(
+                phase: .idle, largeMessages: true, longReplies: true, respondsToSend: true)
+        case .chatScrollStress:
+            FixtureChatTransport(
+                phase: .idle, largeMessages: true, longReplies: true, historyPages: 3)
         case .chatWorking:
             FixtureChatTransport(phase: .working)
         case .chatStopping:
@@ -112,6 +125,14 @@ final class SimulatorCapture {
 
     /// Completes async fixture work after `start()` (paste, wait for banner).
     func finishSetup(_ model: AppModel) async {
+        #if targetEnvironment(simulator)
+        if scene == .chatKeyboardSend, let chat = model.chat {
+            chat.draft = "Continue from the long brief."
+            Task { await ChatKeyboardSendProbe.run(chat: chat) }
+        } else if ProcessInfo.processInfo.arguments.contains("--capture-scroll-probe") {
+            Task { await ChatScrollProbe.run(chat: model.chat) }
+        }
+        #endif
         if scene == .pairingExpired {
             await model.pastePairingLink()
             return
@@ -145,8 +166,8 @@ final class SimulatorCapture {
     private var needsSavedPairing: Bool {
         switch scene {
         case .pairingLoadFailed, .tabsChat, .tabsInProgress, .tabsReady, .chatAttachments,
-            .chatWorking, .chatStopping, .chatStopFailed,
-            .bannerConnecting, .bannerLive, .bannerUnavailable, .sessionSheet, .sessionUnpair,
+            .chatWorking, .chatStopping, .chatStopFailed, .chatLargeMessages, .chatLargeMessageOpen,
+            .chatKeyboardSend, .chatScrollStress, .bannerConnecting, .bannerLive, .bannerUnavailable, .sessionSheet, .sessionUnpair,
             .sessionUnavailable:
             true
         case .pairingFresh, .pairingExpired, .qrScanner:
@@ -157,8 +178,8 @@ final class SimulatorCapture {
     private var needsWatch: Bool {
         switch scene {
         case .tabsChat, .tabsInProgress, .tabsReady, .chatAttachments,
-            .chatWorking, .chatStopping, .chatStopFailed,
-            .bannerConnecting, .bannerLive, .bannerUnavailable, .sessionSheet, .sessionUnpair,
+            .chatWorking, .chatStopping, .chatStopFailed, .chatLargeMessages, .chatLargeMessageOpen,
+            .chatKeyboardSend, .chatScrollStress, .bannerConnecting, .bannerLive, .bannerUnavailable, .sessionSheet, .sessionUnpair,
             .sessionUnavailable:
             true
         case .pairingFresh, .pairingExpired, .pairingLoadFailed, .qrScanner:
@@ -207,8 +228,8 @@ final class SimulatorCapture {
         case .bannerUnavailable, .sessionUnavailable:
             if case .failed = model.connectionStatus { true } else { false }
         case .tabsChat, .tabsInProgress, .tabsReady, .chatAttachments,
-            .chatWorking, .chatStopping, .chatStopFailed,
-            .bannerLive, .sessionSheet, .sessionUnpair:
+            .chatWorking, .chatStopping, .chatStopFailed, .chatLargeMessages, .chatLargeMessageOpen,
+            .chatKeyboardSend, .chatScrollStress, .bannerLive, .sessionSheet, .sessionUnpair:
             model.connectionStatus == .live
         default:
             true

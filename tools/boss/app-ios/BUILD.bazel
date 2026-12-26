@@ -38,6 +38,7 @@ swift_library(
     }),
     deps = [
         "//lib/swift/chat-image",
+        "//lib/swift/chat-presentation",
         "//lib/swift/friendly-date",
         "//tools/boss/app-ios/ClientKit:boss_client_kit",
         "//tools/boss/protocol-client:client_v1_swift_proto",
@@ -71,6 +72,7 @@ swift_library(
     target_compatible_with = ["@platforms//os:macos"],
     deps = [
         ":boss_ios_lib",
+        "//lib/swift/chat-presentation",
         "//tools/boss/app-ios/ClientKit:boss_client_kit",
         "//tools/boss/protocol-client:client_v1_swift_proto",
         "@swiftpkg_grpc_swift_2//:GRPCCore",
