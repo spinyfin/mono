@@ -404,6 +404,10 @@ fn private_provisioning_guards_and_teardown_preserve_the_durable_journal() {
         "OPENCODE_BOSS_HOME".into(),
         home.join("sessions").display().to_string()
     )));
+    assert!(directives.contains(&EnvDirective::Set(
+        config::BASH_DEFAULT_TIMEOUT_ENV.into(),
+        "900000".into()
+    )));
     let launch = OpencodeBedrockDriver::default()
         .acp_worker_launch(Some(&state.to_driver_runtime_state()), "private-run", &workspace)
         .unwrap();
@@ -592,5 +596,37 @@ fn transcript_reader_handles_acp_and_codex_without_a_live_flag_store() {
     assert_eq!(
         transcript.normalize_transcript_entry(legacy.clone()),
         CodexDriver::default().normalize_transcript_entry(legacy)
+    );
+}
+
+#[test]
+fn only_the_opencode_preamble_carries_the_bazel_timeout_guidance() {
+    let opencode = OpencodeBedrockDriver::default().agent_rules_preamble(true);
+    assert!(opencode.contains("7200000 ms"));
+    assert!(opencode.contains("shell tool's `timeout` parameter"));
+    assert!(opencode.contains("Let a running Bazel command finish"));
+
+    let _switch = test_support::bedrock_opencode_override(true);
+    let registry = DriverRegistry::default();
+    let mut checked = 0;
+    for slug in registry.slugs() {
+        let driver = registry.require(slug).unwrap();
+        if driver.descriptor().harness == HARNESS_OPENCODE {
+            continue;
+        }
+        let preamble = driver.agent_rules_preamble(true);
+        assert!(
+            !preamble.contains("7200000 ms"),
+            "driver {slug} preamble unexpectedly mentions the opencode timeout value"
+        );
+        assert!(
+            !preamble.contains("Let a running Bazel command finish"),
+            "driver {slug} preamble unexpectedly carries the opencode Bazel finish guidance"
+        );
+        checked += 1;
+    }
+    assert!(
+        checked > 0,
+        "expected at least one non-opencode driver in DriverRegistry"
     );
 }

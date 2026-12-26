@@ -18,6 +18,16 @@ pub const MODEL_OPTION: &str = "amazon-bedrock/global.amazon.ergo-1.0";
 /// Isolated-engine / mock ConverseStream override. Production leaves this
 /// unset so opencode talks to AWS. Only loopback URLs are honoured.
 pub const BOSS_BEDROCK_ENDPOINT_ENV: &str = "BOSS_BEDROCK_ENDPOINT";
+/// opencode has no config-file key for the bash tool's default time limit (2
+/// minutes, applied when a call names none); this environment variable is the
+/// only knob. A call that names its own `timeout` still overrides it.
+pub const BASH_DEFAULT_TIMEOUT_ENV: &str = "OPENCODE_EXPERIMENTAL_BASH_DEFAULT_TIMEOUT_MS";
+/// 15 minutes: overrides opencode's 2-minute built-in default so ordinary
+/// calls are not killed early while hung non-Bazel commands still end inside
+/// the 30-minute stale-worker threshold. The opencode preamble separately
+/// instructs workers to pass a per-call `timeout` parameter of at least
+/// 7200000 ms (2 hours) for Bazel builds, tests and CI waits.
+pub const BASH_DEFAULT_TIMEOUT_MS: &str = "900000";
 
 /// Honour only loopback ConverseStream overrides. IPv6 hosts from `url`
 /// are bracketed (`[::1]`), so matching is on [`url::Host`], not `host_str`.
@@ -141,6 +151,10 @@ pub(crate) fn environment_with_for(
     ] {
         env.push(EnvDirective::Set(key.to_owned(), path.display().to_string()));
     }
+    env.push(EnvDirective::Set(
+        BASH_DEFAULT_TIMEOUT_ENV.to_owned(),
+        BASH_DEFAULT_TIMEOUT_MS.to_owned(),
+    ));
     for key in [
         "OPENCODE_DISABLE_AUTOUPDATE",
         "OPENCODE_DISABLE_MODELS_FETCH",

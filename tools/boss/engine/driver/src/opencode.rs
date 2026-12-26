@@ -254,7 +254,11 @@ impl AgentDriver for OpencodeBedrockDriver {
         self.agent_rules_preamble_with_options(checkleft_pinned, &LaunchOptions::default())
     }
     fn agent_rules_preamble_with_options(&self, checkleft_pinned: bool, options: &LaunchOptions) -> String {
-        agent_rules_preamble!("via an engine-owned ACP journal and guarded opencode tools.", "").replace(
+        agent_rules_preamble!(
+            "via an engine-owned ACP journal and guarded opencode tools.",
+            "\n\nFor Bazel builds, tests and CI waits, set the shell tool's `timeout` parameter (not the `timeout` command) to at least 7200000 ms; a command that exceeds its limit is killed. Let a running Bazel command finish rather than killing and restarting it."
+        )
+        .replace(
             "{checkleft}",
             crate::checkleft_preamble_sentence_for_options(checkleft_pinned, options.skip_prepush_checkleft_gate),
         )
