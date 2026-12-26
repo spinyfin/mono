@@ -18,6 +18,7 @@ use crate::{AgentDriver, WorkerKind};
 
 const TEST_GUARD_DEADLINE_SECS: f64 = 0.6;
 const TEST_START_TIMEOUT: Duration = Duration::from_secs(15);
+const ADAPTER_DEADLINE_DENY_MESSAGE: &str = "Boss shell authorization failed (TimeoutExpired)";
 
 fn deadline_command(control_dir: &Path, input: &crate::PermissionInput, ready_file: &Path) -> String {
     // Load the installed, attested adapter unchanged, then shorten only the
@@ -439,6 +440,17 @@ async fn shell_guard_deadline_denies_a_stalled_policy_guard() {
             Some(&result),
         );
     }
+    if !stderr.contains(ADAPTER_DEADLINE_DENY_MESSAGE) {
+        fail_with_diag(
+            test_name,
+            started_at,
+            &started_file,
+            None,
+            true,
+            "denied by a different path than the adapter complete-chain deadline",
+            Some(&result),
+        );
+    }
     // EOF proves the guard has exited, even before init reaps its process.
     let stream = cleanup.connected_stream_mut();
     let deadline = Instant::now() + Duration::from_secs(2);
@@ -579,6 +591,17 @@ async fn shell_guard_deadline_denies_when_detached_descendant_retains_output_pip
             Some(&pid_file),
             true,
             "unexpected exit status or missing DENY",
+            Some(&result),
+        );
+    }
+    if !stderr.contains(ADAPTER_DEADLINE_DENY_MESSAGE) {
+        fail_with_diag(
+            test_name,
+            started_at,
+            &started_file,
+            Some(&pid_file),
+            true,
+            "denied by a different path than the adapter complete-chain deadline",
             Some(&result),
         );
     }
