@@ -1409,6 +1409,7 @@ def strip_line_continuations(text):
     out, current, pending, carry = [], '', '', ''
     heredoc_end, expanding = None, False
     heredocs = []
+    word = WordStart()
     for number, line in enumerate(lines):
         last = number == len(lines) - 1
         if heredoc_end is not None:
@@ -1425,7 +1426,9 @@ def strip_line_continuations(text):
                 else:
                     heredoc_end = None
             continue
-        shaped = shell_text(pending + line + chr(10))
+        # Replay pending text from its original state, not its scanned state.
+        next_word = WordStart(word)
+        shaped = shell_text(pending + line + chr(10), next_word)
         body = shaped[:-1]
         if not last and odd_trailing_backslashes(body) and open_quote(body[:-1]) != chr(39):
             pending = body[:-1]
@@ -1437,6 +1440,7 @@ def strip_line_continuations(text):
             pending = shaped
             continue
         pending = ''
+        word = next_word
         ops = heredoc_ops(shaped)
         if ops:
             heredocs = [op[1:] for op in ops]
@@ -1448,13 +1452,13 @@ def strip_line_continuations(text):
 class WordStart:
     # Whether a hash at the current position starts a comment: only when the
     # previous character was an unquoted, unescaped blank or metacharacter.
-    # A `)` counts only when it closes a plain subshell opened in the same
-    # text; after a process substitution or similar the word carries on.
-    # Saying no when unsure keeps the following text visible to the guards.
-    def __init__(self):
-        self.at_start = True
-        self.parens = []
-        self.previous = ''
+    # A `)` closes a plain subshell or a case pattern unless it matches a
+    # process substitution or similar, where the word carries on. Track this
+    # across lines: quotes and backslashes in comments must never hide commands.
+    def __init__(self, other=None):
+        self.at_start = other.at_start if other else True
+        self.parens = list(other.parens) if other else []
+        self.previous = other.previous if other else ''
 
     def feed(self, char, literal=False):
         if literal:
@@ -1463,7 +1467,7 @@ class WordStart:
             self.parens.append(not (self.previous and self.previous in '<>$@*+?!='))
             self.at_start = True
         elif char == ')':
-            self.at_start = bool(self.parens) and self.parens.pop()
+            self.at_start = self.parens.pop() if self.parens else True
         else:
             self.at_start = char in ' \t\n;&|<>'
         self.previous = '' if literal else char
@@ -1480,11 +1484,12 @@ def noexec_option_width(program, arguments, index):
     return 0
 
 
-def shell_text(text):
+def shell_text(text, word=None):
     # Comments cannot open quotes. Protect fd redirections from punctuation
     # splitting, while preserving quoted data exactly.
     out, quote, escaped, comment, index = [], None, False, False, 0
-    word = WordStart()
+    if word is None:
+        word = WordStart()
     while index < len(text):
         char = text[index]
         if comment:
@@ -1546,6 +1551,7 @@ def shell_text(text):
 def command_records(command, stripped=False):
     groups = []
     pending = ''
+    word_state = WordStart()
     receiver = None
     heredoc_end = None
     heredocs = []
@@ -1567,10 +1573,12 @@ def command_records(command, stripped=False):
                 start = receiver.body_span[0] if receiver.body_span else line_start
                 receiver.body_span = (start, min(offset, len(command)))
             continue
-        pending = shell_text(pending + line + chr(10))
+        next_word = WordStart(word_state)
+        pending = shell_text(pending + line + chr(10), next_word)
         if ansi_escapes_quote(pending):
             groups.append(CommandGroup([], error='incomplete shell syntax'))
             pending = ''
+            word_state = next_word
             continue
         try:
             lexer = shlex.shlex(pending, posix=True, punctuation_chars=';&|()')
@@ -1586,9 +1594,11 @@ def command_records(command, stripped=False):
                 continue
             groups.append(CommandGroup([], error='incomplete shell syntax'))
             pending = ''
+            word_state = next_word
             continue
         logical_line = pending
         pending = ''
+        word_state = next_word
         line_group_start = len(groups)
         current = []
         tokens = [part for token in tokens for part in (re.findall(r'[()]|[;&|]+', token) if token and all(c in '();&|' for c in token) else [token])]
@@ -1926,7 +1936,7 @@ def extract_substitutions(source, holders=None, scripts=None, ariths=None, start
     out, subs, pending = [], [], []
     quote, depth, found = None, 0, False
     word_start, arith_until, i = True, 0, start
-    blanks = ' ' + chr(9) + chr(10) + chr(13) + ';&|('
+    blanks = ' ' + chr(9) + chr(10) + ';&|('
     while i < n:
         c = source[i]
         if c == chr(92) and quote != chr(39):
@@ -2843,6 +2853,25 @@ check_denied("cat <(:)#x\n: # don't\necho $(id)", "command substitution")
 # Real comments are still dropped by the tokenizer.
 for commented in ("(true)#sudo", "true;#sudo", "true #sudo", "<(true) #sudo"):
     assert not any("sudo" in word for g in command_groups(commented) for word in g), commented
+
+# Comments after multi-line subshells and case patterns cannot open quotes or
+# continue the next command. Include pending quotes/continuations so replaying
+# a physical line cannot leave a duplicate parenthesis on the stack.
+for prefix, suffix in (
+    ("(cd /tmp\nls)", ""),
+    ("case x in x)", ";; esac"),
+    ("cat <(echo 'a\nb'); case x in x)", ";; esac"),
+    ("cat <(echo a\\\nb); case x in x)", ";; esac"),
+):
+    for comment in ("don't", "note " + chr(92)):
+        command = prefix + '#' + comment + '\nsudo id' + suffix + "\n# can't"
+        assert any(g[:2] == ["sudo", "id"] for g in command_groups(command)), command
+        check_denied(command.replace('sudo id', 'echo $(id)'), "command substitution")
+
+# A process substitution spanning lines still leaves an adjacent hash literal.
+hidden = "cat <(echo 'a\nb')#$(sudo id)"
+check_denied(hidden, "command substitution")
+assert any("sudo" in word for g in command_groups(hidden) for word in g), hidden
 
 # Quoted delimiters must not be read as loop structure.
 for quoted in (
