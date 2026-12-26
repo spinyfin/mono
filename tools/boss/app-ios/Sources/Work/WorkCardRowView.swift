@@ -3,12 +3,22 @@ import BossClientProtocol
 import BossFlowLayout
 import SwiftUI
 
+/// Spacing shared by In Progress and Ready to Merge list rows.
+private enum WorkCardRowMetrics {
+    static let titleToDetailsSpacing: CGFloat = 6
+    static let detailsItemSpacing: CGFloat = 6
+    static let detailsWrapSpacing: CGFloat = 4
+    static let minHeight: CGFloat = 44
+    static let rowInsets = EdgeInsets(top: 12, leading: 16, bottom: 12, trailing: 16)
+}
+
 /// Compact read-only card row shared by In Progress and Ready to Merge lists.
 struct WorkCardRowView: View {
     let card: Boss_Client_V1_NavigatorCard
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 3) {
+        VStack(alignment: .leading, spacing: WorkCardRowMetrics.titleToDetailsSpacing) {
             Text(card.title.isEmpty ? "Untitled" : card.title)
                 .font(.body.weight(.medium))
                 .foregroundStyle(.primary)
@@ -16,36 +26,70 @@ struct WorkCardRowView: View {
                 .frame(maxWidth: .infinity, alignment: .leading)
 
             if hasDetailsRow {
-                FlowLayout(horizontalSpacing: 6, verticalSpacing: 4, rowAlignment: .center) {
-                    if let lead = idAndReasonLabel {
-                        Text(lead)
-                            .font(.caption.monospacedDigit())
-                            .foregroundStyle(.secondary)
-                    }
-                    if let activity = card.activities.first {
-                        activityChip(activity, extraCount: max(0, card.activities.count - 1))
-                    }
-                    if let ciBadge = WorkPresentation.ciBadge(card.ciStatus) {
-                        StatusBadgeView(badge: ciBadge)
-                    }
-                    if let mergeBadge = WorkPresentation.mergeBadge(
-                        card.mergeReadiness,
-                        tone: card.mergeReadinessTone
-                    ) {
-                        StatusBadgeView(badge: mergeBadge)
-                    }
-                    if WorkPresentation.safeWebURL(card.prURL) != nil {
-                        Text(WorkPresentation.prLinkLabel(card.prURL))
-                            .font(.caption.monospacedDigit())
-                            .foregroundStyle(.secondary)
-                    }
-                }
+                detailsRow
             }
         }
-        .padding(.vertical, 2)
-        .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+        .frame(maxWidth: .infinity, minHeight: WorkCardRowMetrics.minHeight, alignment: .leading)
         .contentShape(Rectangle())
         .accessibilityElement(children: .combine)
+    }
+
+    /// Accessibility sizes wrap; default sizes stay on one line and shorten chips.
+    private var detailsAllowWrapping: Bool {
+        dynamicTypeSize.isAccessibilitySize
+    }
+
+    @ViewBuilder private var detailsRow: some View {
+        if detailsAllowWrapping {
+            FlowLayout(
+                horizontalSpacing: WorkCardRowMetrics.detailsItemSpacing,
+                verticalSpacing: WorkCardRowMetrics.detailsWrapSpacing,
+                rowAlignment: .center
+            ) {
+                detailsItems(wrapping: true)
+            }
+        } else {
+            HStack(spacing: WorkCardRowMetrics.detailsItemSpacing) {
+                detailsItems(wrapping: false)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+        }
+    }
+
+    @ViewBuilder private func detailsItems(wrapping: Bool) -> some View {
+        if let lead = idAndReasonLabel {
+            Text(lead)
+                .font(.caption.monospacedDigit())
+                .foregroundStyle(.secondary)
+                .lineLimit(wrapping ? 3 : 1)
+                .layoutPriority(1)
+        }
+        if let activity = card.activities.first {
+            activityChip(
+                activity,
+                extraCount: max(0, card.activities.count - 1),
+                wrapping: wrapping
+            )
+            .layoutPriority(wrapping ? 0 : -1)
+        }
+        if let ciBadge = WorkPresentation.ciBadge(card.ciStatus) {
+            StatusBadgeView(badge: ciBadge, allowsWrapping: wrapping)
+                .layoutPriority(ciBadge.isIconOnly || wrapping ? 1 : -1)
+        }
+        if let mergeBadge = WorkPresentation.mergeBadge(
+            card.mergeReadiness,
+            tone: card.mergeReadinessTone
+        ) {
+            StatusBadgeView(badge: mergeBadge, allowsWrapping: wrapping)
+                .layoutPriority(mergeBadge.isIconOnly || wrapping ? 1 : -1)
+        }
+        if WorkPresentation.safeWebURL(card.prURL) != nil {
+            Text(WorkPresentation.prLinkLabel(card.prURL))
+                .font(.caption.monospacedDigit())
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
+                .layoutPriority(1)
+        }
     }
 
     private var idAndReasonLabel: String? {
@@ -72,16 +116,21 @@ struct WorkCardRowView: View {
             || WorkPresentation.safeWebURL(card.prURL) != nil
     }
 
-    private func activityChip(_ activity: Boss_Client_V1_NavigatorActivity, extraCount: Int) -> some View {
+    private func activityChip(
+        _ activity: Boss_Client_V1_NavigatorActivity,
+        extraCount: Int,
+        wrapping: Bool
+    ) -> some View {
         ElapsedTimelineView(startedAtMs: activity.startedAtMs) { elapsed in
-            activityBadge(activity, elapsed: elapsed, extraCount: extraCount)
+            activityBadge(activity, elapsed: elapsed, extraCount: extraCount, wrapping: wrapping)
         }
     }
 
     private func activityBadge(
         _ activity: Boss_Client_V1_NavigatorActivity,
         elapsed: String?,
-        extraCount: Int
+        extraCount: Int,
+        wrapping: Bool
     ) -> some View {
         let suffix = extraCount > 0 ? " +\(extraCount)" : ""
         let label = [activity.label, elapsed].compactMap { value -> String? in
@@ -93,7 +142,8 @@ struct WorkCardRowView: View {
                 label: label.isEmpty ? "Active" : label,
                 systemImage: "bolt.fill",
                 tone: .info
-            )
+            ),
+            allowsWrapping: wrapping
         )
     }
 }
@@ -114,6 +164,8 @@ struct ElapsedTimelineView<Content: View>: View {
 struct StatusBadgeView: View {
     let badge: WorkPresentation.StatusBadge
     var forceLabel: Bool = false
+    /// When false, the label stays on one line and truncates instead of wrapping.
+    var allowsWrapping: Bool = true
 
     var body: some View {
         if badge.isIconOnly && !forceLabel {
@@ -127,11 +179,14 @@ struct StatusBadgeView: View {
                     .font(.caption2)
                 Text(badge.label)
                     .font(.caption2.weight(.medium))
-                    .fixedSize(horizontal: false, vertical: true)
+                    .lineLimit(allowsWrapping ? nil : 1)
+                    .truncationMode(.tail)
+                    .fixedSize(horizontal: false, vertical: allowsWrapping)
             }
             .foregroundStyle(badge.tone.color)
             .padding(.horizontal, 6)
             .padding(.vertical, 2)
+            .frame(minWidth: allowsWrapping ? nil : 0)
             .background(badge.tone.color.opacity(0.12), in: .rect(cornerRadius: 10))
         }
     }
@@ -233,7 +288,7 @@ struct WorkSectionListView: View {
                                 WorkCardRowView(card: card)
                             }
                             .buttonStyle(.plain)
-                            .listRowInsets(EdgeInsets(top: 4, leading: 16, bottom: 4, trailing: 16))
+                            .listRowInsets(WorkCardRowMetrics.rowInsets)
                         }
                     }
                 }
