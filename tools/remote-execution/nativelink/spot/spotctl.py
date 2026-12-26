@@ -140,13 +140,10 @@ img = sp.get("imageReference") or {}
 if img.get("id"):
     image_id = str(img["id"]).strip()
 else:
-    image_id = ":".join(
-        str(img.get(k) or "") for k in ("publisher", "offer", "sku", "exactVersion")
-    )
-    if image_id.endswith(":"):
-        image_id = ":".join(
-            str(img.get(k) or "") for k in ("publisher", "offer", "sku", "version")
-        )
+    parts = [str(img.get(k) or "").strip() for k in ("publisher", "offer", "sku", "exactVersion")]
+    if not parts[3]:
+        parts[3] = str(img.get("version") or "").strip()
+    image_id = ":".join(parts) if any(parts) else ""
 
 print(json.dumps({
     "host": host,
@@ -295,18 +292,26 @@ def _ensure_azure_login(cfg: dict[str, Any], az_env: dict[str, str]) -> None:
     tenant = creds.get("tenantId") or creds.get("tenant")
     if not (client_id and secret and tenant):
         raise SpotError(f"Azure credentials file {creds_path} missing clientId/clientSecret/tenantId")
-    login = subprocess.run(
-        [
-            "az", "login", "--service-principal",
-            "-u", str(client_id),
-            "-p", str(secret),
-            "--tenant", str(tenant),
-            "--allow-no-subscriptions",
-            "--only-show-errors",
-            "-o", "none",
-        ],
-        env=az_env, capture_output=True, text=True, check=False,
-    )
+    fd, secret_tmp = tempfile.mkstemp(prefix=".sp-secret-", dir=az_env["AZURE_CONFIG_DIR"])
+    secret_path = Path(secret_tmp)
+    try:
+        os.chmod(secret_path, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(str(secret))
+        login = subprocess.run(
+            [
+                "az", "login", "--service-principal",
+                "-u", str(client_id),
+                "-p", f"@{secret_path}",
+                "--tenant", str(tenant),
+                "--allow-no-subscriptions",
+                "--only-show-errors",
+                "-o", "none",
+            ],
+            env=az_env, capture_output=True, text=True, check=False,
+        )
+    finally:
+        secret_path.unlink(missing_ok=True)
     if login.returncode != 0:
         raise SpotError(f"az login failed (exit {login.returncode}); check {creds_path}")
 
@@ -381,24 +386,35 @@ def _run_ssh(
         "ssh",
         "-o", "BatchMode=yes",
         "-o", "ConnectTimeout=10",
+        "-o", "ServerAliveInterval=15",
+        "-o", "ServerAliveCountMax=4",
         _ssh_target(cfg, host),
         remote_cmd,
     ]
-    return subprocess.run(
-        cmd, input=input_text, capture_output=True, text=True, timeout=timeout_s, check=False,
-    )
+    try:
+        return subprocess.run(
+            cmd, input=input_text, capture_output=True, text=True, timeout=timeout_s, check=False,
+        )
+    except subprocess.TimeoutExpired as exc:
+        raise SpotError(f"ssh to {host} timed out after {timeout_s}s: {remote_cmd}") from exc
 
 
 def wait_for_ssh(cfg: dict[str, Any], host: str) -> None:
     timeout_s = float(cfg.get("ssh_timeout_s", 200))
     interval_s = float(cfg.get("ssh_poll_interval_s", 10))
     deadline = time.monotonic() + timeout_s
+    last_err = ""
     while True:
-        proc = _run_ssh(cfg, host, "true")
-        if proc.returncode == 0:
-            return
+        try:
+            proc = _run_ssh(cfg, host, "true", timeout_s=20)
+            if proc.returncode == 0:
+                return
+            last_err = (proc.stderr or proc.stdout).strip()
+        except SpotError as exc:
+            last_err = str(exc)
         if time.monotonic() >= deadline:
-            raise SpotError(f"{host} did not answer over Tailscale SSH within {timeout_s:.0f}s")
+            detail = f": {last_err}" if last_err else ""
+            raise SpotError(f"{host} did not answer over Tailscale SSH within {timeout_s:.0f}s{detail}")
         time.sleep(interval_s)
 
 
@@ -441,7 +457,34 @@ def _validate_spot_worker_row(row: dict[str, Any], host: str) -> str:
     return wid
 
 
-def wait_for_quarantined_worker(cfg: dict[str, Any], host: str) -> str:
+def _current_worker_id(host: str) -> str | None:
+    try:
+        matches = find_host_workers(list_workers(), host)
+    except SpotError:
+        return None
+    if len(matches) == 1:
+        wid = matches[0].get("id")
+        return wid if isinstance(wid, str) and wid else None
+    return None
+
+
+def _find_released_worker(host: str) -> str | None:
+    try:
+        matches = find_host_workers(list_workers(), host)
+    except SpotError:
+        return None
+    if len(matches) == 1 and not matches[0].get("is_quarantined", False):
+        wid = matches[0].get("id")
+        return wid if isinstance(wid, str) and wid else "unknown"
+    return None
+
+
+def wait_for_quarantined_worker(
+    cfg: dict[str, Any],
+    host: str,
+    *,
+    ignore_worker_id: str | None = None,
+) -> str:
     timeout_s = float(cfg.get("register_timeout_s", 90))
     interval_s = float(cfg.get("register_poll_interval_s", 2))
     deadline = time.monotonic() + timeout_s
@@ -449,14 +492,19 @@ def wait_for_quarantined_worker(cfg: dict[str, Any], host: str) -> str:
     while True:
         try:
             matches = find_host_workers(list_workers(), host)
+            if ignore_worker_id is not None:
+                matches = [m for m in matches if m.get("id") != ignore_worker_id]
             if len(matches) == 1:
                 wid = _validate_spot_worker_row(matches[0], host)
                 if not matches[0].get("is_quarantined", False):
                     raise SpotError(f"{host} ({wid}) registered WITHOUT quarantine; refusing")
                 return wid
             if len(matches) > 1:
-                raise SpotError(f"expected 1 worker for {host}, got {len(matches)}")
-            last_err = f"{host} not registered yet"
+                if ignore_worker_id is None:
+                    raise SpotError(f"expected 1 worker for {host}, got {len(matches)}")
+                last_err = f"expected 1 new worker for {host}, got {len(matches)}"
+            else:
+                last_err = f"{host} not registered yet"
         except SpotError as exc:
             if "WITHOUT quarantine" in str(exc) or "not registered as a Linux Spot worker" in str(exc) or "expected 1 worker" in str(exc):
                 raise
@@ -471,6 +519,7 @@ def check_remote_and_collect_identity(cfg: dict[str, Any], host: str) -> dict[st
         cfg, host,
         f"export XDG_RUNTIME_DIR=/run/user/$(id -u) NL_CHECK_HOST={host}; python3 -",
         input_text=_REMOTE_CHECK_AND_IDENTITY_PY,
+        timeout_s=60,
     )
     if proc.returncode != 0:
         detail = (proc.stderr or proc.stdout).strip()
@@ -493,7 +542,7 @@ def generate_attestation(cfg: dict[str, Any], host: str) -> tuple[str, dict[str,
     hub_dir = _expand(cfg["hub_dir"])
     repo_dir = _expand(cfg["repo_dir"])
     producer = repo_dir / "tools/remote-execution/nativelink/spot_routing_attestation.py"
-    worker_cfg_proc = _run_ssh(cfg, host, "cat ~/nativelink/worker.json5")
+    worker_cfg_proc = _run_ssh(cfg, host, "cat ~/nativelink/worker.json5", timeout_s=30)
     if worker_cfg_proc.returncode != 0:
         raise SpotError(f"failed to read worker.json5 from {host}: {worker_cfg_proc.stderr.strip()}")
     with tempfile.TemporaryDirectory(prefix=f"spotctl-{host}-") as tmpdir:
@@ -576,7 +625,7 @@ def check_qualification_record(cfg: dict[str, Any], host: str, current: dict[str
 
 def install_attestation_if_changed(cfg: dict[str, Any], host: str, att_text: str, worker_active: bool) -> bool:
     """Install attestation atomically if changed; restart worker if changed or inactive."""
-    existing = _run_ssh(cfg, host, "cat ~/nativelink/test-only-routing.json 2>/dev/null || true")
+    existing = _run_ssh(cfg, host, "cat ~/nativelink/test-only-routing.json 2>/dev/null || true", timeout_s=30)
     changed = (existing.returncode != 0) or (existing.stdout != att_text)
     if changed:
         install = _run_ssh(
@@ -584,6 +633,7 @@ def install_attestation_if_changed(cfg: dict[str, Any], host: str, att_text: str
             "umask 022 && cat > ~/nativelink/test-only-routing.json.tmp && "
             "mv ~/nativelink/test-only-routing.json.tmp ~/nativelink/test-only-routing.json",
             input_text=att_text,
+            timeout_s=30,
         )
         if install.returncode != 0:
             raise SpotError(f"failed to install routing attestation on {host}: {install.stderr.strip()}")
@@ -591,6 +641,7 @@ def install_attestation_if_changed(cfg: dict[str, Any], host: str, att_text: str
         restart = _run_ssh(
             cfg, host,
             "export XDG_RUNTIME_DIR=/run/user/$(id -u); systemctl --user restart nativelink-worker.service",
+            timeout_s=60,
         )
         if restart.returncode != 0:
             raise SpotError(f"failed to restart nativelink-worker.service on {host}: {restart.stderr.strip()}")
@@ -610,7 +661,8 @@ def _pause_best_effort(cfg: dict[str, Any], host: str) -> None:
 
 
 def _run_probe(cfg: dict[str, Any], host: str, mode: str, marker: str) -> None:
-    proc = _run_ssh(cfg, host, f"NL_CHECK_HOST={host} nativelink/spot-probe.sh {mode}")
+    timeout_s = float(cfg.get("probe_timeout_s", 600))
+    proc = _run_ssh(cfg, host, f"NL_CHECK_HOST={host} nativelink/spot-probe.sh {mode}", timeout_s=timeout_s)
     if proc.returncode != 0:
         detail = (proc.stdout + proc.stderr).strip()
         raise SpotError(f"spot-probe.sh {mode} failed on {host} (exit {proc.returncode}): {detail}")
@@ -633,12 +685,18 @@ def cmd_pause(cfg: dict[str, Any], host: str, timer: StageTimer | None = None) -
     drain_timeout_s = float(cfg.get("drain_timeout_s", 2700))
     drain_poll_s = float(cfg.get("drain_poll_interval_s", 2))
     leave_timeout_s = float(cfg.get("leave_timeout_s", 60))
+    workers_read_timeout_s = float(cfg.get("workers_read_timeout_s", 10))
 
     registered = False
-    try:
-        matches = find_host_workers(list_workers(), host)
-    except SpotError:
-        matches = []
+    read_deadline = time.monotonic() + workers_read_timeout_s
+    while True:
+        try:
+            matches = find_host_workers(list_workers(), host)
+            break
+        except SpotError as exc:
+            if time.monotonic() >= read_deadline:
+                raise SpotError(f"cannot read /workers before pausing {host}: {exc}") from exc
+            time.sleep(drain_poll_s)
     if len(matches) > 1:
         raise SpotError(f"expected at most 1 worker for {host}, got {len(matches)}")
     if len(matches) == 1:
@@ -673,23 +731,24 @@ def cmd_pause(cfg: dict[str, Any], host: str, timer: StageTimer | None = None) -
         stop = _run_ssh(
             cfg, host,
             "export XDG_RUNTIME_DIR=/run/user/$(id -u); systemctl --user stop nativelink-worker.service",
+            timeout_s=60,
         )
         if registered and stop.returncode != 0:
             raise SpotError(f"failed to stop nativelink-worker.service on {host}: {stop.stderr.strip()}")
 
     with timer.stage("confirm_removed"):
         deadline = time.monotonic() + leave_timeout_s
+        last_err = ""
         while True:
             try:
                 remaining = find_host_workers(list_workers(), host)
-            except SpotError:
-                if not registered:
+                if not remaining:
                     break
-                raise
-            if not remaining:
-                break
+                last_err = f"{host} is still listed in /workers after stopping nativelink-worker.service"
+            except SpotError as exc:
+                last_err = f"cannot read /workers while confirming {host} stopped: {exc}"
             if time.monotonic() >= deadline:
-                raise SpotError(f"{host} is still listed in /workers after stopping nativelink-worker.service")
+                raise SpotError(last_err)
             time.sleep(drain_poll_s)
 
     with timer.stage("deallocate"):
@@ -721,7 +780,15 @@ def cmd_clear(cfg: dict[str, Any], host: str, timer: StageTimer | None = None) -
         return _abort_off(host)
 
     spillover_enabled = False
+    release_attempted = False
     try:
+        released_wid = _find_released_worker(host)
+        if released_wid is not None:
+            print(f"ALREADY_RELEASED {host} {released_wid}: worker is already registered and released; no changes made", flush=True)
+            if own_timer:
+                timer.print_total()
+            return EXIT_OK
+
         with timer.stage("identity_check"):
             vm_info = check_remote_and_collect_identity(cfg, host)
         with timer.stage("attestation"):
@@ -740,11 +807,14 @@ def cmd_clear(cfg: dict[str, Any], host: str, timer: StageTimer | None = None) -
                 timer.print_total()
             return EXIT_NEEDS_QUALIFICATION
 
+        prev_wid = _current_worker_id(host)
         with timer.stage("install_attestation"):
-            install_attestation_if_changed(cfg, host, att_text, bool(vm_info.get("worker_active")))
+            restarted = install_attestation_if_changed(cfg, host, att_text, bool(vm_info.get("worker_active")))
 
         with timer.stage("wait_registered"):
-            wid = wait_for_quarantined_worker(cfg, host)
+            wid = wait_for_quarantined_worker(
+                cfg, host, ignore_worker_id=prev_wid if restarted else None,
+            )
             registered_at = time.monotonic()
 
         if is_off_set(cfg):
@@ -759,6 +829,7 @@ def cmd_clear(cfg: dict[str, Any], host: str, timer: StageTimer | None = None) -
 
         with timer.stage("release_quarantine"):
             _verify_still_quarantined(host, wid)
+            release_attempted = True
             _run_admin(["release", host, wid])
             since_reg = time.monotonic() - registered_at
             print(f"RELEASED_AFTER_REGISTER {since_reg:.2f}s", flush=True)
@@ -771,8 +842,8 @@ def cmd_clear(cfg: dict[str, Any], host: str, timer: StageTimer | None = None) -
             timer.print_total()
         return EXIT_OK
     except SpotError as exc:
-        if spillover_enabled and is_off_set(cfg):
-            return _abort_off(host, disable_spillover=True)
+        if (spillover_enabled or release_attempted) and is_off_set(cfg):
+            return _abort_off(host, disable_spillover=spillover_enabled, requarantine=release_attempted)
         print(f"ERROR: clear failed for {host}: {exc}", file=sys.stderr, flush=True)
         _quarantine_best_effort(host)
         _pause_best_effort(cfg, host)
@@ -792,7 +863,20 @@ def cmd_qualify(cfg: dict[str, Any], host: str, timer: StageTimer | None = None)
         return _abort_off(host)
 
     spillover_enabled = False
+    release_attempted = False
     try:
+        released_wid = _find_released_worker(host)
+        if released_wid is not None:
+            print(
+                f"ERROR: {host} ({released_wid}) is already registered and released; "
+                "pause or quarantine it before running qualify",
+                file=sys.stderr,
+                flush=True,
+            )
+            if own_timer:
+                timer.print_total()
+            return EXIT_ERROR
+
         with timer.stage("ensure_running"):
             state = az_power_state(cfg, host_cfg)
             if state != "VM running":
@@ -807,10 +891,13 @@ def cmd_qualify(cfg: dict[str, Any], host: str, timer: StageTimer | None = None)
             raise SpotError("worker.json5 changed between identity read and attestation")
         identities = build_identities(host, vm_info, att)
 
+        prev_wid = _current_worker_id(host)
         with timer.stage("install_attestation"):
-            install_attestation_if_changed(cfg, host, att_text, bool(vm_info.get("worker_active")))
+            restarted = install_attestation_if_changed(cfg, host, att_text, bool(vm_info.get("worker_active")))
         with timer.stage("wait_registered"):
-            wid = wait_for_quarantined_worker(cfg, host)
+            wid = wait_for_quarantined_worker(
+                cfg, host, ignore_worker_id=prev_wid if restarted else None,
+            )
 
         if is_off_set(cfg):
             return _abort_off(host)
@@ -829,6 +916,7 @@ def cmd_qualify(cfg: dict[str, Any], host: str, timer: StageTimer | None = None)
             return _abort_off(host, disable_spillover=True)
 
         with timer.stage("release_quarantine"):
+            release_attempted = True
             _run_admin(["release", host, wid])
 
         with timer.stage("refuse_compile_post"):
@@ -857,8 +945,8 @@ def cmd_qualify(cfg: dict[str, Any], host: str, timer: StageTimer | None = None)
                 timer.print_total()
             return EXIT_NO_CAPACITY
         _remove_qualification_record(cfg, host)
-        if spillover_enabled and is_off_set(cfg):
-            return _abort_off(host, disable_spillover=True)
+        if (spillover_enabled or release_attempted) and is_off_set(cfg):
+            return _abort_off(host, disable_spillover=spillover_enabled, requarantine=release_attempted)
         print(f"ERROR: qualification failed for {host}: {exc}", file=sys.stderr, flush=True)
         _quarantine_best_effort(host)
         _pause_best_effort(cfg, host)
@@ -872,6 +960,11 @@ def cmd_start(cfg: dict[str, Any], host: str) -> int:
     timer = StageTimer()
     if is_off_set(cfg):
         return _abort_off(host)
+    released_wid = _find_released_worker(host)
+    if released_wid is not None:
+        print(f"ALREADY_RELEASED {host} {released_wid}: worker is already registered and released; no changes made", flush=True)
+        timer.print_total()
+        return EXIT_OK
     try:
         with timer.stage("vm_start"):
             az_start_vm(cfg, host_cfg)
@@ -879,6 +972,9 @@ def cmd_start(cfg: dict[str, Any], host: str) -> int:
             wait_for_ssh(cfg, host)
     except SpotError as exc:
         print(f"ERROR: start failed for {host}: {exc}", file=sys.stderr, flush=True)
+        if exc.exit_code != EXIT_NO_CAPACITY:
+            _quarantine_best_effort(host)
+            _pause_best_effort(cfg, host)
         timer.print_total()
         return exc.exit_code
     rc = cmd_clear(cfg, host, timer=timer)

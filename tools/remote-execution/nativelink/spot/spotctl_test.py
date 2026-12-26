@@ -59,9 +59,9 @@ class SpotCtlTest(unittest.TestCase):
         producer = self.repo_dir / "tools/remote-execution/nativelink/spot_routing_attestation.py"
         producer.parent.mkdir(parents=True)
         producer.write_text(r"""#!/usr/bin/env python3
-import json, os
+import os, sys
 from pathlib import Path
-print(Path(os.environ["FAKE_ATTESTATION_FILE"]).read_text())
+sys.stdout.write(Path(os.environ["FAKE_ATTESTATION_FILE"]).read_text())
 """, encoding="utf-8")
         producer.chmod(0o755)
 
@@ -121,6 +121,8 @@ print(Path(os.environ["FAKE_ATTESTATION_FILE"]).read_text())
             "refuse_post_output": "SPOT_COMPILE_REFUSED_OK horza\n",
             "refuse_count": 0,
             "off_on_event": "",
+            "ssh_true_exit": 0,
+            "az_logged_in": True,
             "vm_info": self.vm_info,
             "stored_attestation": self.att_file.read_text(),
         }
@@ -142,9 +144,11 @@ print(Path(os.environ["FAKE_ATTESTATION_FILE"]).read_text())
             ],
             "posts": [],
             "running_sequence": [],
+            "workers_get_sequence": [],
+            "workers_get_status": 200,
+            "workers_get_raw": None,
             "worker_id_on_release_check": None,
             "off_on_post": {},
-            "worker_removed_on_stop": True,
         }
         test = self
 
@@ -152,12 +156,29 @@ print(Path(os.environ["FAKE_ATTESTATION_FILE"]).read_text())
             def log_message(self, *_args: object) -> None:
                 pass
 
-            def _reply(self, body: bytes) -> None:
-                self.send_response(200)
+            def _reply(self, body: bytes, status: int = 200) -> None:
+                self.send_response(status)
                 self.end_headers()
                 self.wfile.write(body)
 
             def do_GET(self) -> None:
+                get_seq = test.hub_state["workers_get_sequence"]
+                if get_seq:
+                    nxt = get_seq.pop(0)
+                    if isinstance(nxt, tuple):
+                        status, body = nxt
+                        self._reply(body if isinstance(body, bytes) else body.encode(), status=status)
+                        return
+                    test.hub_state["workers"] = nxt
+                    self._reply(json.dumps(nxt).encode())
+                    return
+                raw = test.hub_state["workers_get_raw"]
+                if raw is not None:
+                    self._reply(raw if isinstance(raw, bytes) else raw.encode(), status=test.hub_state["workers_get_status"])
+                    return
+                if test.hub_state["workers_get_status"] != 200:
+                    self._reply(b"hub error", status=test.hub_state["workers_get_status"])
+                    return
                 seq = test.hub_state["running_sequence"]
                 if seq:
                     val = seq.pop(0)
@@ -210,7 +231,8 @@ print(Path(os.environ["FAKE_ATTESTATION_FILE"]).read_text())
             "register_poll_interval_s": 0.01,
             "drain_timeout_s": 1,
             "drain_poll_interval_s": 0.01,
-            "leave_timeout_s": 1,
+            "leave_timeout_s": 0.2,
+            "workers_read_timeout_s": 0.2,
             "hosts": [{"name": "horza", "resource_group": "ci-spot-horza", "enabled": True}],
         }))
 
@@ -223,6 +245,10 @@ with log_path.open("a") as f:
     f.write(json.dumps({"argv": sys.argv[1:], "AZURE_CONFIG_DIR": os.environ.get("AZURE_CONFIG_DIR")}) + "\n")
 args = sys.argv[1:]
 if args[:2] == ["account", "show"]:
+    sys.exit(0 if state.get("az_logged_in", True) else 1)
+if args[:2] == ["login", "--service-principal"]:
+    state["az_logged_in"] = True
+    state_path.write_text(json.dumps(state))
     sys.exit(0)
 if args[:2] == ["vm", "get-instance-view"]:
     print(state["power_state"])
@@ -252,7 +278,7 @@ stdin_data = sys.stdin.read() if not sys.stdin.isatty() else ""
 with log_path.open("a") as f:
     f.write(json.dumps({"argv": sys.argv[1:], "cmd": cmd}) + "\n")
 if cmd == "true":
-    sys.exit(0)
+    sys.exit(int(state.get("ssh_true_exit", 0)))
 if "NL_CHECK_HOST=" in cmd and "python3 -" in cmd:
     print(json.dumps(state["vm_info"]))
     sys.exit(0)
@@ -260,6 +286,8 @@ if cmd == "cat ~/nativelink/worker.json5":
     print("workers: []")
     sys.exit(0)
 if "cat ~/nativelink/test-only-routing.json" in cmd:
+    if state.get("off_on_event") == "before_spillover":
+        Path(os.environ["FAKE_OFF_MARKER"]).write_text("off\n")
     sys.stdout.write(state.get("stored_attestation", ""))
     sys.exit(0)
 if "test-only-routing.json.tmp" in cmd:
@@ -302,7 +330,7 @@ sys.exit(2)
     def _load_fake_state(self) -> dict[str, object]:
         return json.loads(self.fake_state_file.read_text())
 
-    def _run(self, *args: str) -> subprocess.CompletedProcess[str]:
+    def _run(self, *args: str, extra_env: dict[str, str] | None = None) -> subprocess.CompletedProcess[str]:
         env = {
             **os.environ,
             "HOME": str(self.home),
@@ -313,6 +341,8 @@ sys.exit(2)
             "FAKE_ATTESTATION_FILE": str(self.att_file),
             "FAKE_OFF_MARKER": str(self.off_marker),
         }
+        if extra_env:
+            env.update(extra_env)
         return subprocess.run(
             [sys.executable, str(SPOTCTL), "--config", str(self.config_path), *args],
             env=env,
@@ -349,8 +379,6 @@ sys.exit(2)
         return record
 
     def _prepare_pause_removes_worker(self) -> None:
-        # Remove worker on second workers read inside confirm_removed.
-        original_do_get = None
         stop_signal = self.root / "stopped"
         stop_signal.unlink(missing_ok=True)
         # Clear worker list as soon as stop completes via a short background watcher.
@@ -364,24 +392,7 @@ sys.exit(2)
 
     def _run_with_stop_signal(self, *args: str) -> subprocess.CompletedProcess[str]:
         self._prepare_pause_removes_worker()
-        env = {
-            **os.environ,
-            "HOME": str(self.home),
-            "PATH": str(self.bin_dir) + os.pathsep + os.environ["PATH"],
-            "FAKE_STATE_FILE": str(self.fake_state_file),
-            "FAKE_AZ_LOG": str(self.az_log),
-            "FAKE_SSH_LOG": str(self.ssh_log),
-            "FAKE_ATTESTATION_FILE": str(self.att_file),
-            "FAKE_OFF_MARKER": str(self.off_marker),
-            "FAKE_STOP_SIGNAL": str(self.stop_signal),
-        }
-        return subprocess.run(
-            [sys.executable, str(SPOTCTL), "--config", str(self.config_path), *args],
-            env=env,
-            capture_output=True,
-            text=True,
-            check=False,
-        )
+        return self._run(*args, extra_env={"FAKE_STOP_SIGNAL": str(self.stop_signal)})
 
     def test_start_with_matching_qualification_skips_probe_and_prints_stage_timings(self) -> None:
         self._seed_matching_qualification()
@@ -462,6 +473,29 @@ sys.exit(2)
                 self.attestation.__setitem__("hub_config_sha256", "7" * 64),
                 self._write_attestation(),
             )),
+            ("producer_sha256", lambda: (
+                self.attestation.__setitem__("producer_sha256", "6" * 64),
+                self._write_attestation(),
+            )),
+            ("property_types", lambda: (
+                self.attestation.__setitem__("property_types", {
+                    **self.attestation["property_types"],
+                    "worker_tier": "regex",
+                }),
+                self._write_attestation(),
+            )),
+            ("spot_hosts", lambda: (
+                self.attestation["spot_spillover"].__setitem__("spot_hosts", ["horza"]),
+                self._write_attestation(),
+            )),
+            ("quarantine_on_connect", lambda: (
+                self.attestation["spot_spillover"].__setitem__("quarantine_on_connect", False),
+                self._write_attestation(),
+            )),
+            ("worker_api_uri", lambda: (
+                self.attestation.__setitem__("worker_api_uri", "grpc://rbe-alt.dubh.org:50061"),
+                self._write_attestation(),
+            )),
             ("machine_id", lambda: self.vm_info.__setitem__("machine_id", "mid-new")),
             ("root_fs_uuid", lambda: self.vm_info.__setitem__("root_fs_uuid", "uuid-new")),
             ("vm_id", lambda: self.vm_info.__setitem__("vm_id", "vm-id-new")),
@@ -485,6 +519,20 @@ sys.exit(2)
                     "worker_config_sha256": "2" * 64,
                     "hub_config_sha256": "4" * 64,
                     "hub_version": "nativelink 1.8.6+spinyfin.aaaaaaaaaaaa",
+                    "producer_sha256": "3" * 64,
+                    "worker_api_uri": "grpc://rbe.dubh.org:50061",
+                    "property_types": {
+                        "OSFamily": "exact",
+                        "local_only": "exact",
+                        "worker_tier": "exact",
+                        "worker-host": "exact",
+                    },
+                    "spot_spillover": {
+                        "enabled": False,
+                        "spot_hosts": ["horza", "balveda"],
+                        "quarantined_hosts": [],
+                        "quarantine_on_connect": True,
+                    },
                 })
                 self._write_attestation()
                 self._seed_matching_qualification()
@@ -575,17 +623,28 @@ sys.exit(2)
         self.assertEqual(res.returncode, spotctl.EXIT_OFF_SET)
         self.assertEqual(self.hub_state["posts"], [])
 
-        # 2. Off appears before release (right after spillover enable)
+        # 2. Off appears mid-clear before spillover is enabled
         self.off_marker.unlink()
-        self.hub_state["off_on_post"] = {"/set_spot_spillover/1": True}
+        self.hub_state["posts"].clear()
+        self.fake_state["off_on_event"] = "before_spillover"
         self.fake_state["power_state"] = "VM running"
         self._save_fake_state()
+        res = self._run("clear", "horza")
+        self.assertEqual(res.returncode, spotctl.EXIT_OFF_SET, res.stdout + res.stderr)
+        self.assertNotIn("/set_spot_spillover/1", self.hub_state["posts"])
+        self.assertNotIn("/set_spot_quarantine/horza/0", self.hub_state["posts"])
+
+        # 3. Off appears before release (right after spillover enable)
+        self.off_marker.unlink()
+        self.fake_state["off_on_event"] = ""
+        self._save_fake_state()
+        self.hub_state["off_on_post"] = {"/set_spot_spillover/1": True}
         res = self._run("clear", "horza")
         self.assertEqual(res.returncode, spotctl.EXIT_OFF_SET, res.stdout + res.stderr)
         self.assertNotIn("/set_spot_quarantine/horza/0", self.hub_state["posts"])
         self.assertIn("/set_spot_spillover/0", self.hub_state["posts"])
 
-        # 3. Off appears immediately after release -> re-quarantined, EXIT_OFF_SET
+        # 4. Off appears immediately after release -> re-quarantined, EXIT_OFF_SET
         self.off_marker.unlink()
         self.hub_state["posts"].clear()
         self.hub_state["off_on_post"] = {"/set_spot_quarantine/horza/0": True}
@@ -595,7 +654,19 @@ sys.exit(2)
         self.assertTrue(self.hub_state["workers"][0]["is_quarantined"])
 
     def test_off_marker_checks_during_qualify(self) -> None:
+        # Off appears mid-qualify before spillover is enabled -> no spillover, no release, no record.
+        self.fake_state["off_on_event"] = "before_spillover"
+        self.fake_state["power_state"] = "VM running"
+        self._save_fake_state()
+        res = self._run("qualify", "horza")
+        self.assertEqual(res.returncode, spotctl.EXIT_OFF_SET, res.stdout + res.stderr)
+        self.assertNotIn("/set_spot_spillover/1", self.hub_state["posts"])
+        self.assertNotIn("/set_spot_quarantine/horza/0", self.hub_state["posts"])
+        self.assertFalse(self._qual_file().exists())
+
         # Off appears after pre-release compile refusal (before release) -> no release, no record.
+        self.off_marker.unlink()
+        self.hub_state["posts"].clear()
         self.fake_state["off_on_event"] = "after_refuse_pre"
         self.fake_state["power_state"] = "VM running"
         self._save_fake_state()
@@ -615,6 +686,171 @@ sys.exit(2)
         self.assertEqual(res.returncode, spotctl.EXIT_OFF_SET, res.stdout + res.stderr)
         self.assertEqual(self.hub_state["posts"][-1], "/set_spot_quarantine/horza/1")
         self.assertFalse(self._qual_file().exists())
+
+    def test_qualify_post_release_failure_with_off_marker_requarantines(self) -> None:
+        self.fake_state.update({
+            "power_state": "VM running",
+            "refuse_post_exit": 1,
+            "off_on_event": "after_refuse_post",
+            "refuse_count": 0,
+        })
+        self._save_fake_state()
+        res = self._run("qualify", "horza")
+        self.assertEqual(res.returncode, spotctl.EXIT_OFF_SET, res.stdout + res.stderr)
+        quarantine_posts = [p for p in self.hub_state["posts"] if p.startswith("/set_spot_quarantine/horza/")]
+        self.assertEqual(quarantine_posts[-1], "/set_spot_quarantine/horza/1")
+        self.assertIn("/set_spot_spillover/0", self.hub_state["posts"])
+        self.assertTrue(self.hub_state["workers"][0]["is_quarantined"])
+        self.assertFalse(self._qual_file().exists())
+
+    def test_start_pauses_vm_when_ssh_never_comes_up(self) -> None:
+        self.fake_state["ssh_true_exit"] = 1
+        self.fake_state["power_state"] = "VM deallocated"
+        self.fake_state["ssh_timeout_s"] = 0.2
+        self._save_fake_state()
+        cfg = json.loads(self.config_path.read_text())
+        cfg["ssh_timeout_s"] = 0.2
+        self.config_path.write_text(json.dumps(cfg))
+        res = self._run_with_stop_signal("start", "horza")
+        self.assertEqual(res.returncode, spotctl.EXIT_ERROR, res.stdout + res.stderr)
+        self.assertEqual(self._load_fake_state()["power_state"], "VM deallocated")
+
+    def test_restart_ignores_old_worker_id_and_waits_through_overlap(self) -> None:
+        self._seed_matching_qualification()
+        self.fake_state["power_state"] = "VM running"
+        self.fake_state["stored_attestation"] = ""  # force install + worker restart
+        self._save_fake_state()
+        old_row = {
+            "id": "horza-1",
+            "is_quarantined": True,
+            "is_draining": False,
+            "running_actions": 0,
+            "platform_properties": {"worker-host": "horza", "worker_tier": "spot", "OSFamily": "linux"},
+        }
+        new_row = {
+            "id": "horza-2",
+            "is_quarantined": True,
+            "is_draining": False,
+            "running_actions": 0,
+            "platform_properties": {"worker-host": "horza", "worker_tier": "spot", "OSFamily": "linux"},
+        }
+        self.hub_state["workers"] = [dict(old_row)]
+        # Initial read + _current_worker_id see old_row, then overlap, then only new_row.
+        self.hub_state["workers_get_sequence"] = [
+            [dict(old_row)],
+            [dict(old_row)],
+            [dict(old_row)],
+            [dict(old_row), dict(new_row)],
+            [dict(new_row)],
+        ]
+        res = self._run("clear", "horza")
+        self.assertEqual(res.returncode, spotctl.EXIT_OK, res.stdout + res.stderr)
+        self.assertIn("SPOT_FAST_CLEARED horza horza-2", res.stdout)
+
+    def test_already_released_worker_is_left_running(self) -> None:
+        for command in ("start", "clear", "qualify"):
+            with self.subTest(command=command):
+                self._seed_matching_qualification()
+                self.hub_state["workers"] = [{
+                    "id": "horza-1",
+                    "is_quarantined": False,
+                    "is_draining": False,
+                    "running_actions": 0,
+                    "platform_properties": {"worker-host": "horza", "worker_tier": "spot", "OSFamily": "linux"},
+                }]
+                self.hub_state["posts"].clear()
+                self.fake_state["power_state"] = "VM running"
+                self._save_fake_state()
+                self.ssh_log.unlink(missing_ok=True)
+                res = self._run(command, "horza")
+                if command in ("start", "clear"):
+                    self.assertEqual(res.returncode, spotctl.EXIT_OK, res.stdout + res.stderr)
+                    self.assertIn("ALREADY_RELEASED horza horza-1", res.stdout)
+                else:
+                    self.assertEqual(res.returncode, spotctl.EXIT_ERROR, res.stdout + res.stderr)
+                    self.assertIn("already registered and released", res.stderr)
+                self.assertEqual(self.hub_state["posts"], [])
+                self.assertEqual(self._load_fake_state()["power_state"], "VM running")
+                self.assertTrue(self._qual_file().exists())
+                self.assertFalse(any("systemctl --user stop" in c for c in self._read_ssh_cmds()))
+
+    def test_pause_refuses_to_stop_or_deallocate_when_hub_workers_unreadable(self) -> None:
+        for label, status, raw in (
+            ("http_500", 500, b"boom"),
+            ("invalid_json", 200, b"{not json"),
+        ):
+            with self.subTest(label=label):
+                self.fake_state["power_state"] = "VM running"
+                self._save_fake_state()
+                self.ssh_log.unlink(missing_ok=True)
+                self.hub_state["workers_get_status"] = status
+                self.hub_state["workers_get_raw"] = raw
+                res = self._run("pause", "horza")
+                self.assertEqual(res.returncode, spotctl.EXIT_ERROR, res.stdout + res.stderr)
+                self.assertIn("cannot read /workers before pausing horza", res.stderr)
+                self.assertFalse(any("systemctl --user stop" in c for c in self._read_ssh_cmds()))
+                self.assertEqual(self._load_fake_state()["power_state"], "VM running")
+
+    def test_pause_confirm_removed_fails_when_hub_unreadable(self) -> None:
+        self.fake_state["power_state"] = "VM running"
+        self._save_fake_state()
+        # First read shows no worker; subsequent reads in confirm_removed fail with 500.
+        self.hub_state["workers"] = []
+        self.hub_state["workers_get_sequence"] = [[]]
+        self.hub_state["workers_get_status"] = 500
+        self.hub_state["workers_get_raw"] = b"boom"
+        res = self._run("pause", "horza")
+        self.assertEqual(res.returncode, spotctl.EXIT_ERROR, res.stdout + res.stderr)
+        self.assertIn("cannot read /workers while confirming horza stopped", res.stderr)
+        self.assertEqual(self._load_fake_state()["power_state"], "VM running")
+
+    def test_azure_login_uses_secret_file_not_cmdline(self) -> None:
+        self.fake_state["az_logged_in"] = False
+        self._save_fake_state()
+        res = self._run("status", "--json")
+        self.assertEqual(res.returncode, spotctl.EXIT_OK, res.stdout + res.stderr)
+        login_calls = [c["argv"] for c in self._read_az_calls() if c["argv"][:2] == ["login", "--service-principal"]]
+        self.assertEqual(len(login_calls), 1)
+        p_idx = login_calls[0].index("-p")
+        p_arg = login_calls[0][p_idx + 1]
+        self.assertTrue(p_arg.startswith("@"), p_arg)
+        self.assertNotIn("fake-secret", login_calls[0])
+        self.assertFalse(Path(p_arg[1:]).exists())
+
+    def test_ssh_sets_keepalive_and_converts_timeout_to_spot_error(self) -> None:
+        cfg = json.loads(self.config_path.read_text())
+        seen_cmds: list[list[str]] = []
+
+        def fake_run(cmd: list[str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
+            seen_cmds.append(cmd)
+            raise subprocess.TimeoutExpired(cmd, timeout=5)
+
+        orig = spotctl.subprocess.run
+        spotctl.subprocess.run = fake_run  # type: ignore[assignment]
+        try:
+            with self.assertRaises(spotctl.SpotError) as ctx:
+                spotctl._run_ssh(cfg, "horza", "echo hi", timeout_s=5)
+        finally:
+            spotctl.subprocess.run = orig  # type: ignore[assignment]
+        self.assertIn("timed out", str(ctx.exception))
+        self.assertIn("ServerAliveInterval=15", seen_cmds[0])
+        self.assertIn("ServerAliveCountMax=4", seen_cmds[0])
+
+    def test_missing_imds_image_reference_yields_empty_string(self) -> None:
+        # Exercise the image_id expression directly from _REMOTE_CHECK_AND_IDENTITY_PY.
+        snippet = "\n".join(
+            line for line in spotctl._REMOTE_CHECK_AND_IDENTITY_PY.splitlines()
+            if "img = sp.get" in line
+            or line.startswith("if img.get")
+            or line.startswith("    image_id")
+            or line.startswith("else:")
+            or line.startswith("    parts =")
+            or line.startswith("    if not parts[3]:")
+            or line.startswith("        parts[3] =")
+        )
+        ns: dict[str, object] = {"sp": {}}
+        exec(snippet, ns)
+        self.assertEqual(ns["image_id"], "")
 
     def test_azure_no_capacity_returns_distinct_exit_code(self) -> None:
         self.fake_state["az_start_error"] = "ERROR: (AllocationFailed) Allocation failed due to insufficient capacity"
