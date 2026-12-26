@@ -6,17 +6,18 @@
 
 1. **What was asked** — Project goal: "bossctl works through the engine's typed client API instead of opening the engine's database and linking its code." Project description: "Move bossctl's direct database and engine-code access onto the boss.client.v1 API, keeping offline diagnostics working." The brief asks for seven things: an inventory of every command; the service each moved command belongs to, with typed messages; what keeps working when the engine is down or stuck; how the engine decides what a caller may do; behaviour across versions with no command left on two implementations; the order of work, when `engine_lib` is dropped and a check that keeps it out; and the build effect, from measurement.
 
-2. **What this design solves** — All seven. `bossctl` ends with no dependency on the engine's code or database crate, every engine-facing command goes through `boss.client.v1` over the local socket `engine.grpc.sock`, and the offline commands live in a helper executable that never talks to the engine. Twelve PR-sized tasks deliver it; the first seven remove all direct database and engine-code access and deliver all of the build gain.
+2. **What this design solves** — All seven. `bossctl` ends with no dependency on the engine's code or database crate, every engine-facing command goes through `boss.client.v1` over the local socket `engine.grpc.sock`, and the offline commands live in a helper executable that never talks to the engine. Thirteen PR-sized tasks deliver it; the first eight remove all direct database and engine-code access and deliver all of the build gain.
 
 3. **Scope changes** —
-   1. **Decision S1 (twelve PRs, above the usual ten).** About 70 operations move (24 that read the database directly today, 46 that use the older socket). At the 1,500-line limit that is twelve PRs; fewer would break the limit. PRs 1–7 are the part the build needs. PRs 8–12 finish the move to one API and add no build gain. Every PR leaves each command with exactly one implementation, so the work can stop after any PR. Recommendation: approve all twelve, and treat PR 7 as the checkpoint.
-   2. **Decision S2 (commands that lose "works while the engine is stuck").** `comments`, `work executions`, `work proposals`, `work project-plan`, `review show|batches|report|live-batches|stats`, `hosts`, `metrics list|show|github|host`, `attachments list` and the retention sweeps read or write the database directly today, so they work with the engine stopped or wedged. After this change they need an engine that answers. A stopped engine is started automatically, as it already is for `bossctl agents`. A wedged engine makes them fail after the usual wait. What stays available with no engine: `logs`, `dispatch tail|stats|diagnose|ghost-active`, `dispatch state --history`, `doctor tmux` and `enrollment`. This is the unavoidable cost of the goal; keeping a database fallback would leave two implementations.
+   1. **Decision S1 (thirteen PRs, above the usual ten).** About 70 operations move (24 that read the database directly today, 46 that use the older socket). At the 1,500-line limit that is eleven PRs that move commands and two that delete the previous code. The two deletion PRs exist because the repo requires an off switch that brings the previous behaviour back at runtime: each moved command keeps its previous code, used only when its switch is off, until PR 7 (database code) or PR 13 (older-socket code) deletes it. Deleting the previous code in each move PR instead would save one PR and about 1,900 lines, but then turning a switch off could only disable commands. PRs 1–8 are the part the build needs. PRs 9–13 finish the move to one API and add no build gain. The work can stop after PR 8 with every command on exactly one implementation. Recommendation: approve all thirteen, and treat PR 8 as the checkpoint.
+   2. **Decision S2 (commands that lose "works while the engine is stuck").** `comments`, `work executions`, `work proposals`, `work project-plan`, `review show|batches|report|live-batches|stats`, `hosts`, `metrics list|show|github|host`, `attachments list` and the retention sweeps read or write the database directly today, so they work with the engine stopped or wedged. After this change they need an engine that answers. A stopped engine is started automatically, as it already is for `bossctl agents`. A wedged engine makes them fail after the usual wait. What stays available with no engine: `logs`, `dispatch tail|stats|diagnose|ghost-active`, `dispatch state --history`, `doctor tmux` and `enrollment`. This is the unavoidable cost of the goal. The previous database code that stays until PR 7 runs only when a kill switch is off, never because the engine failed to answer.
    3. **Decision S3 (a second executable, `bossctl-offline`).** The offline commands move to a helper that `bossctl` runs for those subcommands. Command names, output and exit codes do not change, but the app bundle and installer carry one more binary.
-   4. **Decision S4 (the engine runs host provisioning).** `bossctl hosts add` and `hosts probe` run `ssh`/`scp` from the terminal today. The engine will run them instead, as it already does at first dispatch. The `version` value in `hosts add --json` becomes the engine's wrapper version rather than `bossctl`'s, and a host that needs an interactive SSH prompt can no longer be added this way.
+   4. **Decision S4 (the engine runs host provisioning).** `bossctl hosts add` and `hosts probe` run `ssh`/`scp` from the terminal today. The engine will run them instead, as it already does at first dispatch. The `version` value in `hosts add --json` becomes the engine's wrapper version rather than `bossctl`'s, and a host that needs an interactive SSH prompt can no longer be added this way. Until PR 7, turning `operator_host_provisioning` off puts both commands back in the terminal.
+   5. **Decision S5 (if the engine's API socket fails to start, `bossctl` cannot control the engine).** The engine opens its older socket first and its API socket second. If the second step fails, the engine logs the error and keeps running (`tools/boss/engine/app/src/app/server.rs:892-898`: "client gRPC server failed to start; continuing with legacy sockets"). Today that state breaks only `bossctl devices`. By the end of this project it breaks every `bossctl` command that needs the engine, including `pause`, `dispatch pause`, `agents stop` and `flags set`, which work over the older socket today. They say what is wrong and exit 1. The kill switches do not help here, because `bossctl` learns that a switch is off from the same API socket. What an operator can still use in that state: the Mac app's controls, which stay on the older socket (pause dispatch, pause automation, set a flag, stop a run, start work: `tools/boss/app-macos/Sources/EngineClient+Requests.swift:189,200,469,524,963`); the `bossctl-offline` diagnostics; and restarting the engine with `boss engine stop` and `boss engine start` (`tools/boss/cli/src/engine_cmds.rs:98,112`), which tries the API socket again. This design does not make that startup failure fatal or raise a health warning for it, because either changes engine startup for every user and was not asked for. Recommendation: accept.
 
 4. **Not delivered** — This run delivers this document and its task breakdown, with no code changes. Out of scope, by request: moving the `boss` CLI or the Mac app to the new API, using `bossctl` from another machine, and renaming commands. The engine's handlers for the older socket stay; the Mac app and `boss` still use them.
 
-Success is measured by four things that are all false today: (a) a Bazel dependency test proves `//tools/boss/bossctl:bossctl` cannot reach `engine/core:engine_lib`, `engine/core:runtime`, `engine/app:app` or `engine/work-db`; (b) `bossctl`'s first-party dependency closure is at most 30 packages (159 today); (c) in a Bazel profile of a full build, `bossctl_lib` starts compiling before `engine/app` metadata finishes (today it cannot start until after); (d) `bossctl` sources contain no database open and no older-socket request.
+Success is measured by four things that are all false today: (a) a Bazel dependency test proves `//tools/boss/bossctl:bossctl` cannot reach `engine/core:engine_lib`, `engine/core:runtime`, `engine/app:app` or `engine/work-db`; (b) `bossctl`'s first-party dependency closure is at most 30 packages (159 today); (c) the build that follows a one-line edit in `engine/app` does not recompile `bossctl` (today it recompiles `bossctl_lib` and the `bossctl` binary, last); (d) `bossctl` sources contain no database open and no older-socket request.
 
 ## Design context
 
@@ -39,25 +40,27 @@ Success is measured by four things that are all false today: (a) a Bazel depende
 
 **Who may call what.** Workers are refused on the new socket for every operation, with no flag involved. A coordinator session gets exactly what the older socket gives it today, because the same rule table decides. A paired phone is refused every operation this project adds: remote callers are denied unless an operation is explicitly marked as available to devices, and none of the new ones are.
 
+**Turning it off.** Each moved command keeps its previous code in `bossctl`, used only when the kill switch `client_operator_api` is off, until a named PR deletes it: PR 7 for the database code, PR 13 for the older-socket code. After those PRs each command has one implementation and the only way back is a release rollback.
+
 **Build effect.** Measured on `main` over the 891 commits since 2026-12-12:
 
-|                                           |      Today | After PR 7 | After PR 12 |
+|                                           |      Today | After PR 8 | After PR 13 |
 | :---------------------------------------- | ---------: | ---------: | ----------: |
 | First-party packages `bossctl` depends on |        159 |         28 |          28 |
 | Rust source lines in those packages       | ~1,561,000 |   ~120,000 |    ~120,000 |
 | Commits that force `bossctl` to rebuild   |        71% |        47% |         47% |
 | Must wait for `engine/app` to compile     |        yes |         no |          no |
 
-Today `bossctl` cannot start compiling until `engine/app` metadata exists, and in eleven recorded builds it finished a median of about 112 seconds after that point (range 19–280 s). After PR 7 it compiles alongside the engine. The rebuild rate only falls to 47% because two shared crates remain underneath it: `feature-flags` (reached through the shared `boss-client` connection code) and the older protocol crate, which `bossctl` keeps for its output types. Cutting the `feature-flags` edge would bring the rate to about 28%; that edge is shared with the `boss` CLI and belongs to the separate work on `boss`. The second half of this project (PRs 8–12) gives **no further build gain**. Wall-clock saving for a full build is not proven; see [Build effect](#build-effect).
+Today `bossctl` cannot start compiling until `engine/app` metadata exists, and in eleven recorded builds it finished a median of about 112 seconds after that point (range 19–280 s). After PR 8 it compiles alongside the engine, and an edit to `engine/app` no longer rebuilds it. The rebuild rate only falls to 47% because two shared crates remain underneath it: `feature-flags` (reached through the shared `boss-client` connection code) and the older protocol crate, which `bossctl` keeps for its output types. Cutting the `feature-flags` edge would bring the rate to about 28%; that edge is shared with the `boss` CLI and belongs to the separate work on `boss`. The second half of this project (PRs 9–13) gives **no further build gain**. Wall-clock saving for a full build is not proven; see [Build effect](#build-effect).
 
-**Cost.** Twelve PRs, roughly 14,500 changed lines in total, about 8,650 of them in the first seven.
+**Cost.** Thirteen PRs, roughly 16,400 changed lines in total, about 10,000 of them in the first eight.
 
-**Decisions needed.** S1–S4 above. S2 is the one with a user-visible cost.
+**Decisions needed.** S1–S5 above. S2 and S5 are the ones with a user-visible cost.
 
 ## Goals
 
 - `bossctl` never opens `state.db` and never links `engine_lib`, the engine runtime, `engine/app` or the database crate. A build-time test enforces it.
-- Every command that needs the engine uses `boss.client.v1` on `engine.grpc.sock`. No command has two implementations at the end, or at any PR boundary.
+- Every command that needs the engine uses `boss.client.v1` on `engine.grpc.sock`. No command has two implementations at the end. Until the PR that deletes it, a moved command's previous code runs only when its kill switch is off.
 - `logs`, `doctor tmux`, `dispatch diagnose` and the other file-based diagnostics work with no engine running, with the same output as today.
 - Workers gain nothing. Paired devices gain nothing by default. Coordinator sessions keep exactly what they have.
 - Output and exit codes do not change, apart from the single field named in Decision S4.
@@ -150,9 +153,15 @@ Rejected. `engine/core/src/main.rs:154` is a plain `main` with no subcommand par
 
 Rejected. It keeps a second reader of the database that the engine cannot see, and it copies the schema into a second place that every migration would have to keep in step.
 
-### Alternative 6: leave the older-socket commands where they are (stop after PR 7)
+### Alternative 6: leave the older-socket commands where they are (stop after PR 8)
 
 Not rejected as a stopping point: Decision S1 allows it. Rejected as the design's end state because the goal is one typed API, and because the older socket's authorisation of workers depends on a flag that is off by default (`feature-flags/src/flags/worker_rpc_tier.rs:20`), while the new socket refuses workers unconditionally.
+
+### Alternative 7: delete each command's previous code in the PR that moves it
+
+Every PR boundary would then have exactly one implementation per command, and the plan would be twelve PRs and about 14,500 lines.
+
+Rejected. A kill switch could then only disable the moved commands; getting the previous behaviour back would need a release rollback. The repo's rule for engine changes is a switch that restores the previous behaviour at runtime, with no code change or restart. Keeping the previous code until two named deletion PRs costs one more PR and about 1,900 lines, and still ends with one implementation per command.
 
 ## Chosen approach
 
@@ -170,7 +179,7 @@ flowchart LR
 These are the properties the rest of the design depends on. Each has a check.
 
 1. **`bossctl` never touches the state root; `bossctl-offline` never talks to the engine.** Checked by the dependency test in [The guard](#the-guard) and by the helper having no client dependency.
-2. **One implementation per command at every PR boundary.** The PR that moves a command deletes its old path. There is no fallback from the API to the database or to the older socket, at any version.
+2. **One implementation per command at the end; until then the previous code is reachable only through its kill switch.** A PR that moves a command leaves its previous code in place and makes one thing select it: the engine reporting that the switch is off. PR 7 and PR 13 delete it. Nothing else selects it: not an unknown operation, not a missing socket, not an engine that fails to answer.
 3. **The engine has one owner for each behaviour.** A new operation calls the same engine code the older request calls. No handler is written twice.
 4. **Remote callers are denied unless an operation is marked for devices.** A new operation is local-only until someone marks it otherwise.
 5. **Output is produced by the same rendering code from equal values.** Where a command prints a type today, it prints the same type after the move, filled from the typed reply.
@@ -238,13 +247,19 @@ There are two kinds of handler:
 
 The five new `.proto` files go in their own `proto_library`, separate from the three files the iPhone app compiles (`tools/boss/protocol-client/BUILD.bazel`). This keeps the iOS Swift target unchanged until it needs one of these services, and keeps the operator stubs out of the phone app.
 
-Three kill switches, all default **on**:
+Three kill switches, all default **on**. Each one brings the previous behaviour back at runtime for as long as `bossctl` still contains it, and each has a named PR that removes it.
 
-- `client_operator_api` — the whole new operation surface. Off: every operation in `client-operator` returns an error naming the flag.
-- `operator_host_provisioning` — the engine running `ssh`/`scp` for `AddHost` and `ProbeHost`.
-- `operator_retention_pass` — on-demand `RunRetentionPass`.
+| Switch                       | Covers                                                                                            | Off means                                                                                                                                           | Goes in                                                           |
+| :--------------------------- | :------------------------------------------------------------------------------------------------ | :-------------------------------------------------------------------------------------------------------------------------------------------------- | :---------------------------------------------------------------- |
+| `client_operator_api`        | Every operation this project adds, for as long as `bossctl` still has the command's previous code | The engine reports the operation as disabled and `bossctl` runs the command's previous code: the database for group A, the older socket for group B | Group A operations leave it in PR 7. The flag is deleted in PR 13 |
+| `operator_host_provisioning` | The engine running `ssh`/`scp` for `AddHost` and `ProbeHost`                                      | `hosts add` and `hosts probe` run `ssh`/`scp` from the terminal and write the host rows, as today                                                   | PR 7                                                              |
+| `operator_retention_pass`    | On-demand `RunRetentionPass`                                                                      | `executions prune` and the four sweeps run the retention code in `bossctl`, as today                                                                | PR 7                                                              |
 
-Turning a switch off disables the affected commands; it does not bring back direct database access, because that would be a second implementation. Rolling back a broken release is the way to restore the old path. The three flag operations (`ListFeatureFlags`, `SetFeatureFlag`, `UnsetFeatureFlag`) are exempt from `client_operator_api`, so once `bossctl flags` itself uses the API the switch can still be turned back on; a test pins that.
+**How a switch selects the previous code.** Each operation's caller-policy entry names the switch that covers it, or none. `client-grpc` checks it after the refusals that need no handler (workers, and remote callers on operations not marked for devices) and before the handler. A disabled operation returns `FAILED_PRECONDITION` with the flag's name in a response trailer. The shared client in `bossctl` turns that into a distinct outcome, and the command then calls the function it called before the move. That outcome is the only thing that selects the previous code. An engine that does not answer, a missing API socket, `UNIMPLEMENTED` and every other error are reported as errors, so Decision S2 holds whether a switch is on or off. `bossctl flags` needs no exemption: while `client_operator_api` exists, `flags set` with the switch off goes over the older socket like any other moved command, so the switch can always be turned back on. A test pins that.
+
+**What deleting the previous code means.** After PR 7 the group A commands, and after PR 13 all commands, have one implementation and no switch. A defect found after that is fixed forward or by rolling the release back. That is the brief's end state, reached in two named steps and not in every PR. A switch is removed in the same PR as the code it selects, so no switch is ever left that can only disable a command.
+
+**While both exist.** The previous code is the code that is there today, unchanged. For each moved command, a test runs it against one fixture with the switch on and with it off and requires the same output and exit code. The deleting PR removes the off half of each test and keeps the on half.
 
 ### What a caller may do
 
@@ -284,9 +299,9 @@ One shared client module replaces the private helpers in `devices.rs:139-250`. I
 - Resending only when the operation is marked safe, otherwise reporting that the outcome is unknown.
 - The same error text: cannot reach the engine; permission denied ("Run this from your own terminal, not from a Boss worker or coordinator session." is kept for operations a coordinator may not call); engine older than this `bossctl`.
 
-If the engine is up but its API socket is missing (API startup failure is logged and not fatal, `engine/app/src/app/server.rs:892-898`), `bossctl` says so and exits 1. It does not fall back.
+If the engine is up but its API socket is missing (API startup failure is logged and not fatal, `engine/app/src/app/server.rs:892-898`), `bossctl` says so and exits 1. It does not fall back, whatever the switches say (Decision S5).
 
-**Output parity.** Rendering code is not rewritten. Where a command prints a type from the older protocol crate, the conversion to and from the typed message lives in one crate used by both sides (`tools/boss/protocol-client-convert`, new), with a round-trip test (`from(to(x)) == x`), so the renderer receives an equal value. Where a command prints a type from the database crate (most of group A), the type either already comes from the protocol crate or gets a small `bossctl`-owned view filled from the typed message; for those, a test recorded from the current binary's output on a fixture database is added before the switch and must still pass after it.
+**Output parity.** Rendering code is not rewritten. Where a command prints a type from the older protocol crate, the conversion to and from the typed message lives in one crate used by both sides (`tools/boss/protocol-client-convert`, new), with a round-trip test (`from(to(x)) == x`), so the renderer receives an equal value. Where a command prints a type from the database crate (most of group A), the type either already comes from the protocol crate or gets a small `bossctl`-owned view filled from the typed message; for those, a test recorded from the current binary's output on a fixture database is added before the switch and must still pass after it. The switch-on and switch-off test described under [Engine side](#engine-side) checks the same thing from the other direction while both paths exist.
 
 ### Working across versions
 
@@ -294,38 +309,42 @@ If the engine is up but its API socket is missing (API startup failure is logged
 
 - **New `bossctl`, older engine.** The engine does not know the operation and answers `UNIMPLEMENTED`. `bossctl` prints the existing message, "the running engine is older than this bossctl; restart it" (`devices.rs:218`), and exits 1. It does not try the database or the older socket. A test pins that an unknown operation produces this status.
 - **Older `bossctl`, new engine.** It keeps working exactly as it does today: the engine still serves every older request, and the database is still where it was. Nothing in this project removes an engine-side handler.
+- **Kill switch off on an engine from before PR 7 or PR 13, `bossctl` from after it.** The engine reports the operation as disabled, and this `bossctl` no longer has the previous code. It prints the flag's name and the command that turns it on, and exits 1.
 - **Wire epoch.** Every call carries the epoch header as `devices` does today; a mismatch is `FAILED_PRECONDITION` with a message saying which side is older.
 - **Capabilities.** The handshake's capability list stays empty (`engine/client-grpc/src/session_service.rs:122`). The client protocol README says to add "capability-gated operations" (`tools/boss/protocol-client/README.md:78`); this design does not gate the new operations on a capability, because `bossctl` makes one call per run and a handshake first would double its round trips, and because a missing operation is already distinguishable by its status. PR 1 amends that README line to say so: a whole new operation needs no capability; a change in what an existing operation accepts or returns does.
 - **Schema rules.** The new files are covered by `proto/breaking` and the README rules; nothing here needs an exception.
 
 What happens to each old path:
 
-| Old path                               | When it goes                      | What remains                                                               |
-| :------------------------------------- | :-------------------------------- | :------------------------------------------------------------------------- |
-| A direct database call in `bossctl`    | In the PR that moves that command | Nothing in `bossctl`. The helper keeps read-only access for diagnosis only |
-| Engine code linked into `bossctl`      | PR 7                              | Nothing; the guard keeps it out                                            |
-| An older-socket call in `bossctl`      | In the PR that moves that command | The engine-side handler, which the new operation and the Mac app both use  |
-| `bossctl`'s older-socket client code   | PR 12                             | A source check that `bossctl` contains no older request                    |
-| Engine retention code run by `bossctl` | PR 6                              | The engine's hourly pass and `RunRetentionPass`, one implementation        |
+| Old path                                         | Still reachable, with its switch off, from | Deleted in | What remains                                                               |
+| :----------------------------------------------- | :----------------------------------------- | :--------- | :------------------------------------------------------------------------- |
+| A direct database call in `bossctl`              | The PR that moves the command (PRs 1, 3–6) | PR 7       | Nothing in `bossctl`. The helper keeps read-only access for diagnosis only |
+| Host provisioning run from the terminal          | PR 5                                       | PR 7       | The engine's provisioning, one implementation                              |
+| Engine retention code run by `bossctl`           | PR 6                                       | PR 7       | The engine's hourly pass and `RunRetentionPass`, one implementation        |
+| Transcript parsing with engine code in `bossctl` | PR 4                                       | PR 7       | The engine's parsing, returned by `GetExecutionTranscript`                 |
+| Other engine code linked into `bossctl`          | Not switched; it is not a command path     | PR 8       | Nothing; the guard keeps it out                                            |
+| An older-socket call in `bossctl`                | The PR that moves the command (PRs 9–12)   | PR 13      | The engine-side handler, which the new operation and the Mac app both use  |
+| `bossctl`'s older-socket client code             | Used by the calls above                    | PR 13      | A source check that `bossctl` contains no older request                    |
 
 ### The guard
 
-Added in PR 7 for `bossctl` and in PR 2 for the helper, modelled on `//tools/boss/engine/live-status-runtime:dependency_boundary_test` and `stamped_provenance_isolation_test` (`tools/boss/engine/core/BUILD.bazel:1580-1658`):
+Added in PR 8 for `bossctl` and in PR 2 for the helper, modelled on `//tools/boss/engine/live-status-runtime:dependency_boundary_test` and `stamped_provenance_isolation_test` (`tools/boss/engine/core/BUILD.bazel:1580-1658`):
 
 - A `genquery` over the dependencies of `//tools/boss/bossctl:bossctl` and `:bossctl_lib`, and a test that fails if the result contains `engine/core:engine_lib`, `engine/core:runtime`, `engine/app:app` or `engine/work-db`. Forbidding only `engine_lib` would not be enough: the database crate can be linked directly.
 - A positive control: the same query over a target that does depend on `engine_lib` must be non-empty, so the test cannot pass because the query is broken.
 - A second query for `bossctl-offline` forbidding `engine_lib`, the runtime and `engine/app` (it may link the database crate). The helper is created without those links, so this half lands with it in PR 2.
 - `//tools/boss/bossctl:__pkg__` is removed from the visibility of `engine_lib` (`engine/core/BUILD.bazel:60-65`) and of the database fixtures.
 
-PR 12 adds a source scan, in the style of `tmux_only_surface_test` (`engine/core/BUILD.bazel:1561-1578`), that fails if `bossctl` sources mention the older request type.
+PR 13 adds a source scan, in the style of `tmux_only_surface_test` (`engine/core/BUILD.bazel:1561-1578`), that fails if `bossctl` sources mention the older request type.
 
 ### Order of work
 
-1. **PR 1** builds the caller policy, the shared client and the operator crate, and moves one command (`work project-plan`) end to end to prove the path. **PR 2** (the offline helper) has no dependency on it and can run in parallel.
-2. **PRs 3–6** move the rest of group A. They depend only on PR 1 and can run in parallel, with overlap in `bossctl/src/lib.rs` and `bossctl/BUILD.bazel`, except that PR 6 follows PR 5 because PR 5 creates `settings.proto` and PR 6 adds to it.
-3. **PR 7** moves transcript parsing to the engine, removes the last engine-code links, drops `engine_lib` and adds the guard. It needs PRs 2–6 because each of them removes uses that would otherwise fail the guard. **This is the point at which `engine_lib` is dropped.**
-4. **PRs 8–11** move group B by service. They come after PR 7 because the brief puts direct database access first and because they touch the same files. PR 9 follows PR 8 (same proto file and shared run types); PRs 10 and 11 can run beside them, with overlap in `settings.proto`.
-5. **PR 12** moves the last group-B commands, deletes `bossctl`'s older-socket client code and adds the source scan. It needs PRs 8–11.
+1. **PR 1** builds the caller policy, the shared client, the operator crate and the switch mechanism, and moves one command (`work project-plan`) end to end to prove the path. **PR 2** (the offline helper) has no dependency on it and can run in parallel.
+2. **PRs 3–6** move the rest of group A, each leaving the previous code behind its switch. They depend only on PR 1 and can run in parallel, with overlap in `bossctl/src/lib.rs` and `bossctl/BUILD.bazel`, except that PR 6 follows PR 5 because PR 5 creates `settings.proto` and PR 6 adds to it. PR 4 also moves transcript parsing to the engine, because that is the largest use of engine code in `bossctl` that is not database access.
+3. **PR 7** deletes the previous code PRs 1 and 3–6 left behind, and the two narrow switches. It needs PRs 3, 4 and 6, and through them PRs 1 and 5. It is nearly all deletions.
+4. **PR 8** removes the last engine-code links, drops `engine_lib`, adds the guard and records the before-and-after build profiles. It needs PR 2 and PR 7, because each removes uses that would otherwise fail the guard. **This is the point at which `engine_lib` is dropped.**
+5. **PRs 9–12** move group B by service, each leaving the older-socket call behind the switch. They come after PR 8 because the brief puts direct database access first and because they touch the same files. PR 10 follows PR 9 (same proto file and shared run types); PRs 11 and 12 can run beside them, with overlap in `settings.proto` and `merge_review.proto`.
+6. **PR 13** deletes every older-socket call and the older-socket client code from `bossctl`, removes `client_operator_api` and adds the source scan. It needs PRs 10–12.
 
 ## Build effect
 
@@ -344,7 +363,7 @@ PR 12 adds a source scan, in the style of `tmux_only_surface_test` (`engine/core
 | State                                              | Packages | Source lines | Commits that rebuild it | Largest remaining causes                    |
 | :------------------------------------------------- | -------: | -----------: | ----------------------: | :------------------------------------------ |
 | Today                                              |      159 |   ~1,561,000 |                     71% | `engine/app`, database crate, `engine/core` |
-| After PR 7 (and after PR 12)                       |       28 |     ~120,000 |                     47% | `feature-flags` 278, protocol crate 196     |
+| After PR 8 (and after PR 13)                       |       28 |     ~120,000 |                     47% | `feature-flags` 278, protocol crate 196     |
 | If `boss-client` no longer reached `feature-flags` |       25 |     ~101,000 |                     28% | protocol crate 196                          |
 | Alternative 3 (database crate kept)                |       76 |     ~820,000 |                     63% | database crate 341                          |
 | `bossctl-offline`                                  |       68 |     ~779,000 |                     62% | database crate 341                          |
@@ -352,13 +371,19 @@ PR 12 adds a source scan, in the style of `tmux_only_surface_test` (`engine/core
 - The closure shrinks about 13-fold by source lines and `bossctl` moves from the end of the build to alongside the engine. Its own compile time should not change much: it is the same 25,000 lines, less the code that moves to the helper.
 - The rebuild rate falls only from 71% to 47%. `feature-flags` arrives through `boss-client` → `engine-handoff` (`tools/boss/engine-handoff/src/lib.rs:37,169-170`). That is a small gain, and the design says so: the win is in when `bossctl` compiles, not in how often.
 - `bossctl-offline` is rebuilt about as often as `bossctl` is today, but it depends on the database crate, not on `engine/app`, so it also compiles in parallel with the engine and nothing waits on it.
-- PRs 8–12 change none of these numbers.
+- PRs 9–13 change none of these numbers.
 
 **Generated API code.** `bossctl` already depends on the generated client crate, for `devices`. The existing three files are 463 lines of proto; the one executed sample of the generated Rust library took 130 s, with 61 s of code generation, under load. The five new files add an estimated 2,000 lines of proto in a second generated library. Its compile time is not known and should not be extrapolated from a single loaded sample. It sits below both `bossctl` and the engine's operator crate, compiles in parallel with the rest of the engine, and is rebuilt only when a proto changes (6 of 891 commits touched the client protocol package). PR 1 creates the library and reports its measured time.
 
 **Engine side.** The new operator crate adds roughly 5,000 lines to the engine build as a sibling of `client-grpc`, which `engine/app` already waits for. It is not expected to lengthen the critical path; that is an expectation, not a measurement.
 
-**Why this is unproven, and what will prove it.** A fair before-and-after needs the same machine, cache state and load for both sides, and the after side does not exist yet. Producing it early would mean prototyping the change or defeating the build cache, and neither is acceptable here. After PR 7 merges, two things measure it: the dependency test (pass or fail), and a Bazel profile of a clean release build in which `bossctl_lib` starts before `engine/app` metadata finishes and the time from `engine/app` metadata to the end of the build no longer includes `bossctl`.
+**Why this is unproven, and what will prove it.** A fair before-and-after needs the same machine class, commands and cache state for both sides, and the after side does not exist until PR 8's branch does. Producing it earlier would mean prototyping the change. PR 8 therefore carries the measurement, taken **before it merges**:
+
+- Two Bazel profiles, one at the PR's base commit and one at the PR's branch, on the same machine class and with the same commands. Each is taken straight after a complete build of that commit, so both start from the same cache state.
+- The build profiled on each side is the case this project is about: the build that follows a one-line comment edit in an `engine/app` source file. The edit is made locally and never committed. No cache is disabled or bypassed; the edit is an ordinary source change.
+- The PR body records, for both sides, whether `bossctl_lib` and the `bossctl` binary were rebuilt, the wall-clock time of the build, and the time from `engine/app` metadata to the end of the build. It states the result plainly, including "no gain" if that is what the numbers show, or `unproven` with the reason if comparable conditions could not be had.
+
+The dependency test is the pass-or-fail half and lands in the same PR. A profile of a later release build is a follow-up check, not part of that PR.
 
 ## Departures from the baseline design
 
@@ -373,28 +398,29 @@ PR 12 adds a source scan, in the style of `tmux_only_surface_test` (`engine/core
 ## Risks / open questions
 
 - **Stuck-engine inspection gets narrower (Decision S2).** The README says the diagnostic commands "read the engine's `state.db` … directly, bypassing RPC. This is intentional: an operator needs to inspect a stuck engine" (`tools/boss/bossctl/README.md:19-31`). After this change that is true only of the helper's commands. The new reads use a read connection and do not queue behind the ordered request lane, so they answer when dispatch is stuck but not when the whole process is. The README and the affected help texts are corrected in the PRs that move each command.
-- **SSH from the engine (Decision S4).** The engine may run with a different SSH agent and environment than a terminal. It already reaches hosts at dispatch, so a host that works for dispatch works here, but a first-time host that needs a prompt will fail with the SSH error. The kill switch disables the operation; it cannot restore terminal provisioning.
-- **Engine up, API socket absent.** Today that only affects `devices`. After this change it disables `bossctl`. The error message says what is wrong; nothing in this plan makes API startup failure fatal or raises a health warning, because that changes engine startup for every user and was not asked for. It is the first thing to revisit if this state is ever seen in practice.
+- **SSH from the engine (Decision S4).** The engine may run with a different SSH agent and environment than a terminal. It already reaches hosts at dispatch, so a host that works for dispatch works here, but a first-time host that needs a prompt will fail with the SSH error. Until PR 7, turning `operator_host_provisioning` off puts provisioning back in the terminal. After PR 7 that code is gone and such a host is added by fixing its SSH setup or by rolling the release back.
+- **Engine up, API socket absent (Decision S5).** Today that only affects `devices`. After this change it disables every online `bossctl` command, and no kill switch helps. The error message says what is wrong; the Mac app's controls, the offline diagnostics and an engine restart remain. Making API startup failure fatal or raising a health warning is the first thing to revisit if this state is ever seen in practice.
+- **Two code paths for a while.** Between a PR that moves a command and the PR that deletes its previous code, both exist. The previous code runs only with a switch off, so in normal use only the parity test exercises it. The window closes at PR 7 for the database and at PR 13 for the older socket. If PR 7 is not merged, PR 8 cannot be, and none of the build gain arrives. How long to leave a moved command in use before merging its deletion PR is the owner's call at merge time; the plan's order only guarantees that every move it covers has merged first.
 - **Output drift.** The largest practical risk. Mitigated by keeping the renderers and by the round-trip and recorded-output tests described above. Any field a renderer reads must be in the typed message; a missing one shows up as a failed test, not as silently blank output.
 - **`--dry-run` on the home sweeps writes the database today** (a transcript-path backfill). The engine-run pass keeps that behaviour unchanged; fixing it is not part of this work.
-- **Estimates.** Per-operation cost is estimated from the three existing services, not measured. If PR 3 or PR 8 comes in well over its estimate, later entries of the same kind should be re-split before they start.
+- **Estimates.** Per-operation cost is estimated from the three existing services, not measured. If PR 3 or PR 9 comes in well over its estimate, later entries of the same kind should be re-split before they start. PR 7 is sized at the limit; if it goes over, it splits by command group (review and comments; everything else) at the same place in the order.
 - **Tests that run the `bossctl` binary** (`BOSSCTL_TEST_BINARY` in `engine/app`) need the helper in their data once a test uses an offline subcommand.
 
 ## Proposed implementation task breakdown
 
-Breakdown size: 12 entries (12 in-scope, 0 deferred) — about 70 engine operations move off two old paths (24 that open the database from bossctl, 46 that use the older socket) plus one mechanical move of the offline commands, and at the 1,500-line limit that is one foundation PR, one offline-helper PR, four PRs for the database commands, one PR that drops the engine link and adds the guard, and five PRs for the older-socket commands grouped by service; entries 1-7 deliver all of the build gain, every entry deletes the old path it replaces so the work can stop at any entry boundary, and success is measured by the four checks in the design doc's Scope section, none of which holds today.
+Breakdown size: 13 entries (13 in-scope, 0 deferred) — about 70 engine operations move off two old paths (24 that open the database from bossctl, 46 that use the older socket) plus one mechanical move of the offline commands, and at the 1,500-line limit that is one foundation PR, one offline-helper PR, four PRs for the database commands, one PR that deletes the previous database code those PRs keep behind their kill switches, one PR that drops the engine link and adds the guard, four PRs for the older-socket commands grouped by service and one PR that deletes the older-socket code and the last kill switch; entries 1-8 deliver all of the build gain, and success is measured by the four checks in the design doc's Scope section, none of which holds today.
 
 ### Operator API foundation: caller policy, operator service crate, shared bossctl client
 
-Build the path every later entry uses, and prove it with one command. Delivers the first step of "bossctl works through the engine's typed client API": after this, `bossctl work project-plan` and `bossctl devices` go through one shared API client, the engine has a place for operator operations, and the rule for who may call them is in force. Paired devices are refused every operation that is not explicitly marked for devices; workers stay refused; coordinator sessions get the answer the older socket gives. Kill switch: `client_operator_api`, default on.
+Build the path every later entry uses, and prove it with one command. Delivers the first step of "bossctl works through the engine's typed client API": after this, `bossctl work project-plan` and `bossctl devices` go through one shared API client, the engine has a place for operator operations, and the rule for who may call them is in force. Paired devices are refused every operation that is not explicitly marked for devices; workers stay refused; coordinator sessions get the answer the older socket gives. Kill switch: `client_operator_api`, default on; with it off, `bossctl work project-plan` reads the database as it does today.
 
 Task kind: project_task
 
 Major deliverables:
 
 1. Per-operation caller policy in client-grpc: remote callers denied unless an operation is marked for devices, local callers decided by the same admission function the older socket uses (extracted from frontend_connection.rs), the connection keeps the caller's pid, existing operations entered as they behave today, and a test that walks the generated service descriptor and fails when an operation has no policy
-2. New engine crate tools/boss/engine/client-operator with its runtime trait implemented in engine/app, a separate operator proto library (not compiled by the iPhone app), the new tools/boss/protocol-client-convert crate, the client_operator_api kill switch, and WorkCatalogService.GetProjectPlan served end to end
-3. Shared bossctl API client module (socket discovery, engine autostart, wait budget flags, resend decided from the method idempotency option, existing error text, clear error when the API socket is absent) with devices and work project-plan moved onto it and the direct database read for project-plan deleted; a test pinning that an unknown operation returns UNIMPLEMENTED; README capability line amended
+2. New engine crate tools/boss/engine/client-operator with its runtime trait implemented in engine/app, a separate operator proto library (not compiled by the iPhone app), the new tools/boss/protocol-client-convert crate, and WorkCatalogService.GetProjectPlan served end to end; the client_operator_api kill switch, named per operation in the caller policy and checked before the handler, answering a covered operation with a disabled-by-flag status that names the flag
+3. Shared bossctl API client module (socket discovery, engine autostart, wait budget flags, resend decided from the method idempotency option, existing error text, clear error when the API socket is absent, and a distinct outcome for disabled-by-flag) with devices and work project-plan moved onto it; the previous database read for project-plan kept and reached only through that outcome, with a test that runs the command with the switch on and off against one fixture and requires identical output; a test pinning that an unknown operation returns UNIMPLEMENTED and does not select the previous code; README capability line amended
 
 Likely changed files:
 
@@ -427,10 +453,11 @@ Likely changed files:
 - `tools/boss/bossctl/BUILD.bazel`
 - `Cargo.toml`
 - `Cargo.lock`
+- `tools/boss/bossctl/tests/switch_parity.rs`
 
-Estimated size: ~30 files / ~1400 changed lines
+Estimated size: ~30 files / ~1450 changed lines
 
-Reasoning: Three pieces that only make sense together: no operation can ship before the caller policy exists (the current operator check admits any paired device and refuses coordinators), the policy cannot be tested without an operation, and bossctl cannot call one without the client. One real command is included so the PR is a complete capability and not scaffolding. It also reports the measured compile time of the new generated library.
+Reasoning: Three pieces that only make sense together: no operation can ship before the caller policy exists (the current operator check admits any paired device and refuses coordinators), the policy cannot be tested without an operation, and bossctl cannot call one without the client. One real command is included so the PR is a complete capability and not scaffolding, and so the switch-back mechanism every later entry relies on is proved once. It also reports the measured compile time of the new generated library.
 
 Scope: in-scope
 
@@ -504,7 +531,7 @@ Dependencies: none
 
 ### Review and comment reads over the API
 
-Move `bossctl review show|batches|report|live-batches|stats` and `bossctl comments list|show|runs` from direct database reads to typed operations. Delivers "instead of opening the engine's database" for the review and comment commands, with the same output. From this PR these commands need an engine that answers (design doc, Decision S2).
+Move `bossctl review show|batches|report|live-batches|stats` and `bossctl comments list|show|runs` from direct database reads to typed operations. Delivers "instead of opening the engine's database" for the review and comment commands, with the same output. From this PR these commands need an engine that answers (design doc, Decision S2). Kill switch: `client_operator_api`, default on; with it off these commands read the database as they do today.
 
 Task kind: project_task
 
@@ -512,7 +539,7 @@ Major deliverables:
 
 1. merge_review.proto with GetReviewSummary, ListReviewBatches, GetReviewerReport and GetReviewScopeStats, and their handlers in client-operator reading through the same WorkDb methods bossctl calls today
 2. attention.proto with ListComments, GetComment and ListCommentAnswerRuns, and their handlers
-3. bossctl review and comments commands switched to the API with their direct database code deleted; output tests recorded from the current binary before the switch; fixture tests moved to the engine handlers
+3. bossctl review and comments commands switched to the API; their previous database code kept and reached only when the engine reports the switch off (the retire entry deletes it); a switch-on and switch-off test per command on one fixture requiring identical output; fixture tests of the reads moved to the engine handlers
 
 Likely changed files:
 
@@ -536,10 +563,11 @@ Likely changed files:
 - `tools/boss/bossctl/tests/snapshots/comments_list.txt`
 - `tools/boss/bossctl/BUILD.bazel`
 - `tools/boss/bossctl/README.md`
+- `tools/boss/bossctl/tests/switch_parity.rs`
 
-Estimated size: ~22 files / ~1500 changed lines
+Estimated size: ~21 files / ~1400 changed lines
 
-Reasoning: Seven read operations across two services that share nothing with the other database commands. Kept as one entry because both are read-only and small; the existing fixture tests in bossctl seed a database and must be re-homed as engine handler tests plus bossctl rendering tests, which is most of the line count. If the review half alone approaches the limit, comments split off cleanly.
+Reasoning: Seven read operations across two services that share nothing with the other database commands. Kept as one entry because both are read-only and small; the existing fixture tests in bossctl seed a database and are re-homed as engine handler tests, which is most of the line count. If the review half alone approaches the limit, comments split off cleanly.
 
 Scope: in-scope
 
@@ -547,17 +575,17 @@ Effort: large
 
 Dependencies: Operator API foundation: caller policy, operator service crate, shared bossctl client
 
-### Execution, proposal and attachment records over the API
+### Execution, proposal, attachment and transcript records over the API
 
-Move `bossctl work executions`, `work proposals list|show` and `attachments list` from direct database reads to typed operations. Delivers "instead of opening the engine's database" for the work-record commands, with the same output.
+Move `bossctl work executions`, `work proposals list|show`, `attachments list` and `agents transcript` to typed operations. Delivers "instead of opening the engine's database and linking its code" for the work-record commands, with the same output: the engine reads its own records, and it parses and normalises transcripts itself so bossctl stops doing that with engine code. Kill switch: `client_operator_api`, default on; with it off these commands run as they do today.
 
 Task kind: project_task
 
 Major deliverables:
 
-1. runs.proto with ListExecutions (returning runs and the reconciliation audit), ListWorkerProposals and GetWorkerProposal, and their handlers in client-operator
+1. runs.proto with ListExecutions (returning runs and the reconciliation audit), ListWorkerProposals, GetWorkerProposal and GetExecutionTranscript (engine-parsed transcript events bounded by the existing tail limit), and their handlers in client-operator
 2. BoardService.ListAttachments across work items, with its handler and caller policy entry (local only)
-3. bossctl work executions, work proposals and attachments list switched to the API with their direct database code deleted and recorded-output tests
+3. bossctl work executions, work proposals, attachments list and agents transcript switched to the API; their previous code (database reads, and client-side transcript and driver parsing) kept and reached only when the engine reports the switch off (the retire entry deletes it); a switch-on and switch-off test per command on one fixture requiring identical output
 
 Likely changed files:
 
@@ -576,28 +604,34 @@ Likely changed files:
 - `tools/boss/bossctl/src/tests.rs`
 - `tools/boss/bossctl/tests/snapshots/work_executions.txt`
 - `tools/boss/bossctl/BUILD.bazel`
+- `tools/boss/engine/client-operator/src/transcript.rs`
+- `tools/boss/engine/client-operator/tests/transcript.rs`
+- `tools/boss/bossctl/src/agents.rs`
+- `tools/boss/bossctl/src/agents_tests.rs`
+- `tools/boss/bossctl/src/api_client.rs`
+- `tools/boss/bossctl/tests/switch_parity.rs`
 
-Estimated size: ~16 files / ~900 changed lines
+Estimated size: ~21 files / ~1300 changed lines
 
-Reasoning: Four read operations with small renderers. Creates runs.proto, which the transcript and worker entries extend later. Parallel with the review and hosts entries; the only overlap is bossctl/src/lib.rs and bossctl/BUILD.bazel.
+Reasoning: Four record reads with small renderers, plus the transcript read. The transcript operation is here and not with the worker entries because client-side transcript parsing is the largest use of engine code in bossctl that is not database access, so it has to move, and its previous code has to be deleted, before the engine link can be dropped. Creates runs.proto, which the worker entries extend later. Parallel with the review and hosts entries; the only overlap is bossctl/src/lib.rs and bossctl/BUILD.bazel.
 
 Scope: in-scope
 
-Effort: medium
+Effort: large
 
 Dependencies: Operator API foundation: caller policy, operator service crate, shared bossctl client
 
 ### Hosts over the API, with provisioning run by the engine
 
-Move every `bossctl hosts` command to typed operations and make the engine the only owner of host rows and of the ssh/scp provisioning step. Delivers "instead of opening the engine's database and linking its code" for hosts. Visible change (design doc, Decision S4): the `version` value in `hosts add --json` becomes the engine's wrapper version, and a host that needs an interactive SSH prompt cannot be added this way. Kill switch: `operator_host_provisioning`, default on.
+Move every `bossctl hosts` command to typed operations and make the engine the owner of host rows and of the ssh/scp provisioning step. Delivers "instead of opening the engine's database and linking its code" for hosts. Visible change (design doc, Decision S4): the `version` value in `hosts add --json` becomes the engine's wrapper version, and a host that needs an interactive SSH prompt cannot be added this way. Kill switches, both default on: `operator_host_provisioning` (off: `hosts add` and `hosts probe` run ssh/scp from the terminal as they do today) and `client_operator_api` (off: every hosts command runs as it does today).
 
 Task kind: project_task
 
 Major deliverables:
 
 1. settings.proto with ListHosts, GetHost, AddHost, ProbeHost, RemoveHost, SetHostEnabled and UpdateHostTags; handlers that carry the existing host requests in typed form, plus the new probe operation and the wrapper-push outcome on add
-2. Engine-side provisioning for AddHost and ProbeHost behind the operator_host_provisioning kill switch, using the existing host_provisioning code
-3. bossctl hosts commands switched to the API with the direct database and provisioning code deleted; host conversions with round-trip tests in protocol-client-convert
+2. Engine-side provisioning for AddHost and ProbeHost using the existing host_provisioning code, behind the operator_host_provisioning kill switch; with that switch off the two operations answer disabled-by-flag and bossctl provisions from the terminal as today
+3. bossctl hosts commands switched to the API; their previous database and provisioning code kept and reached only when the engine reports a switch off (the retire entry deletes it); a switch-on and switch-off test per command; host conversions with round-trip tests in protocol-client-convert
 
 Likely changed files:
 
@@ -619,8 +653,9 @@ Likely changed files:
 - `tools/boss/bossctl/src/tests.rs`
 - `tools/boss/bossctl/BUILD.bazel`
 - `tools/boss/bossctl/README.md`
+- `tools/boss/bossctl/tests/switch_parity.rs`
 
-Estimated size: ~19 files / ~1250 changed lines
+Estimated size: ~19 files / ~1200 changed lines
 
 Reasoning: Hosts is the one database command group that also writes and runs external commands, so it carries the only real behaviour change in the first half and gets its own entry and its own kill switch. Creates settings.proto, which the metrics, dispatch and flags entries extend.
 
@@ -632,15 +667,15 @@ Dependencies: Operator API foundation: caller policy, operator service crate, sh
 
 ### Metrics reads and on-demand retention over the API
 
-Move `bossctl metrics list|show|github|host|reset`, `executions prune`, `attachments sweep` and the three home sweeps to typed operations. Delivers "instead of opening the engine's database and linking its code" for metrics and retention: the engine runs each retention pass itself, serialised with its hourly pass, so bossctl no longer runs engine retention code in its own process. Kill switch: `operator_retention_pass`, default on.
+Move `bossctl metrics list|show|github|host|reset`, `executions prune`, `attachments sweep` and the three home sweeps to typed operations. Delivers "instead of opening the engine's database and linking its code" for metrics and retention: the engine runs each retention pass itself, serialised with its hourly pass. Kill switches, both default on: `operator_retention_pass` (off: prune and the sweeps run in bossctl as they do today) and `client_operator_api` (off: every command here runs as it does today).
 
 Task kind: project_task
 
 Major deliverables:
 
 1. SettingsService metrics operations: ListMetrics (stored or live), ResetMetrics, GetGithubApiUsage and GetHostLoad, with handlers
-2. SettingsService.RunRetentionPass for the five retention targets with policy and dry-run, behind the operator_retention_pass kill switch, sharing one lock with the hourly passes; retention default constants moved to a leaf value crate so bossctl --help still prints them
-3. bossctl metrics, prune and sweep commands switched to the API with the direct database and retention code deleted and recorded-output tests
+2. SettingsService.RunRetentionPass for the five retention targets with policy and dry-run, sharing one lock with the hourly passes, behind the operator_retention_pass kill switch (off: the operation answers disabled-by-flag and bossctl runs the pass itself as today); retention default constants moved to a leaf value crate so bossctl --help still prints them
+3. bossctl metrics, prune and sweep commands switched to the API; their previous database and retention code kept and reached only when the engine reports a switch off (the retire entry deletes it); a switch-on and switch-off test per command
 
 Likely changed files:
 
@@ -664,8 +699,9 @@ Likely changed files:
 - `tools/boss/bossctl/src/tests.rs`
 - `tools/boss/bossctl/BUILD.bazel`
 - `tools/boss/bossctl/README.md`
+- `tools/boss/bossctl/tests/switch_parity.rs`
 
-Estimated size: ~21 files / ~1200 changed lines
+Estimated size: ~21 files / ~1150 changed lines
 
 Reasoning: The last commands that open the database from bossctl. Retention is one operation for five commands because the engine already has one pass per target. Follows the hosts entry because that entry creates settings.proto.
 
@@ -675,30 +711,75 @@ Effort: large
 
 Dependencies: Hosts over the API, with provisioning run by the engine
 
-### Drop the engine link from bossctl and guard it
+### Delete bossctl's previous database and engine-code paths
 
-Remove bossctl's dependency on the engine's code and make the build fail if it returns. Delivers "instead of ... linking its code": the engine parses and normalises transcripts for `agents transcript`, the last engine-code uses in bossctl move to leaf crates, and engine_lib comes out of bossctl's build. This is the entry that delivers the build gain (closure 159 to about 28 packages; bossctl no longer waits on engine/app).
+Delete the previous code that the foundation entry and the four database entries left behind their kill switches, so each of those commands has exactly one implementation. Delivers "instead of opening the engine's database": after this PR no bossctl source opens `state.db`, runs host provisioning, runs retention or parses transcripts with engine code. From this PR those commands have no runtime way back to the previous behaviour; a defect is fixed forward or by rolling the release back. Nearly all deletions.
 
 Task kind: project_task
 
 Major deliverables:
 
-1. RunsService.GetExecutionTranscript returning engine-parsed transcript events bounded by the existing tail limit, with bossctl agents transcript switched to it and client-side transcript and driver parsing deleted
-2. Remaining engine-code uses removed from bossctl: flag definitions, the CI signature compare (typed result on the CI reply path), the dispatch-failure headline moved beside its type, and bossctl tests moved off engine fixtures
-3. engine_lib removed from bossctl deps; Bazel dependency test with positive control forbidding engine_lib, the engine runtime, engine/app and the database crate for bossctl; bossctl removed from engine_lib and database-fixture visibility; the stamped-provenance query updated; a post-merge build profile recorded in the PR
+1. Previous database code deleted from bossctl for comments, the review reads, work executions, proposals, project-plan, attachments list, hosts, metrics and the retention commands, together with open_state_db and its callers; terminal-run host provisioning and client-side transcript and driver parsing deleted
+2. The operator_host_provisioning and operator_retention_pass flags removed and the database-command operations taken out from under client_operator_api in the caller policy, so no switch is left that could only disable a command; bossctl prints the flag name and the command that turns it on, and exits 1, if an older engine still reports one of these operations disabled
+3. The switch-off halves of the parity tests deleted and the switch-on halves kept as recorded-output tests; README and help text updated to say these commands need a responding engine
 
 Likely changed files:
 
-- `tools/boss/protocol-client/proto/boss/client/v1/runs.proto`
+- `tools/boss/bossctl/src/review.rs`
+- `tools/boss/bossctl/src/comments.rs`
+- `tools/boss/bossctl/src/hosts.rs`
+- `tools/boss/bossctl/src/proposals.rs`
+- `tools/boss/bossctl/src/work_executions.rs`
+- `tools/boss/bossctl/src/host_load.rs`
+- `tools/boss/bossctl/src/homes.rs`
+- `tools/boss/bossctl/src/agents.rs`
+- `tools/boss/bossctl/src/agents_tests.rs`
+- `tools/boss/bossctl/src/lib.rs`
+- `tools/boss/bossctl/src/tests.rs`
+- `tools/boss/bossctl/tests/switch_parity.rs`
+- `tools/boss/bossctl/tests/review_reports.rs`
+- `tools/boss/bossctl/BUILD.bazel`
+- `tools/boss/bossctl/README.md`
+- `tools/boss/engine/feature-flags/src/flags/operator_host_provisioning.rs`
+- `tools/boss/engine/feature-flags/src/flags/operator_retention_pass.rs`
+- `tools/boss/engine/feature-flags/src/lib.rs`
+- `tools/boss/engine/client-operator/src/merge_review_service.rs`
+- `tools/boss/engine/client-operator/src/attention_service.rs`
 - `tools/boss/engine/client-operator/src/runs_service.rs`
-- `tools/boss/engine/client-operator/src/transcript.rs`
-- `tools/boss/engine/client-operator/tests/transcript.rs`
-- `tools/boss/engine/client-operator/BUILD.bazel`
+- `tools/boss/engine/client-operator/src/work_catalog_service.rs`
+- `tools/boss/engine/client-operator/src/settings_hosts.rs`
+- `tools/boss/engine/client-operator/src/settings_metrics.rs`
+- `tools/boss/engine/client-operator/src/settings_retention.rs`
+- `tools/boss/engine/client-grpc/src/board_service.rs`
+
+Estimated size: ~26 files / ~1500 changed lines
+
+Reasoning: Separate from the move entries so that each move ships with a runtime way back, which the repo kill-switch rule requires, and separate from the engine-link entry so that entry stays small and its build measurement is of one change. Needs every database move to have landed. Sized at the limit: if it goes over 1,500 lines, split by command group (review and comments; everything else) at the same place in the order.
+
+Scope: in-scope
+
+Effort: medium
+
+Dependencies: Execution, proposal, attachment and transcript records over the API, Metrics reads and on-demand retention over the API, Review and comment reads over the API
+
+### Drop the engine link from bossctl and guard it
+
+Remove bossctl's dependency on the engine's code and make the build fail if it returns. Delivers "instead of ... linking its code": the last engine-code uses in bossctl move to leaf crates and engine_lib comes out of bossctl's build. This is the entry that delivers the build gain (closure 159 to about 28 packages; an engine change no longer rebuilds bossctl).
+
+Task kind: project_task
+
+Major deliverables:
+
+1. Remaining engine-code uses removed from bossctl: flag definitions, the CI signature compare (typed result on the CI reply path), the dispatch-failure headline moved beside its type, and bossctl tests moved off engine fixtures
+2. engine_lib removed from bossctl deps; Bazel dependency test with positive control forbidding engine_lib, the engine runtime, engine/app and the database crate for bossctl; bossctl removed from engine_lib and database-fixture visibility; the stamped-provenance query updated
+3. Before and after Bazel profiles taken before merge, one at the PR's base commit and one at the PR's branch, under comparable conditions (same machine class, same commands, same cache state: each taken straight after a complete build of that commit, profiling the build that follows the same one-line uncommitted comment edit in an engine/app source file) and without disabling or bypassing any cache, recorded in the PR body with a plain statement if there is no gain, or `unproven` with the reason if comparable conditions could not be had
+
+Likely changed files:
+
 - `tools/boss/protocol/src/types.rs`
 - `tools/boss/engine/work-db/src/guard_reasons.rs`
 - `tools/boss/cli/src/output.rs`
 - `tools/boss/bossctl/src/agents.rs`
-- `tools/boss/bossctl/src/agents_tests.rs`
 - `tools/boss/bossctl/src/flags.rs`
 - `tools/boss/bossctl/src/ci.rs`
 - `tools/boss/bossctl/src/lib.rs`
@@ -711,19 +792,19 @@ Likely changed files:
 - `tools/boss/engine/work-db-fixtures/BUILD.bazel`
 - `Cargo.lock`
 
-Estimated size: ~22 files / ~1000 changed lines
+Estimated size: ~15 files / ~600 changed lines
 
-Reasoning: Needs every database entry and the offline entry to have landed, because each removes uses that would otherwise fail the guard. The guard forbids the database crate as well as engine_lib, since the database can be linked directly. The transcript operation is here and not with the worker entries because transcript parsing is the largest remaining engine-code use.
+Reasoning: Needs the offline entry and the retire entry, because each removes uses that would otherwise fail the guard. The guard forbids the database crate as well as engine_lib, since the database can be linked directly. Kept small so the before and after profiles measure one change. A profile of a later release build is a follow-up check, not a deliverable of this entry.
 
 Scope: in-scope
 
-Effort: large
+Effort: medium
 
-Dependencies: Execution, proposal and attachment records over the API, Metrics reads and on-demand retention over the API, Offline diagnostics helper: bossctl-offline, Review and comment reads over the API
+Dependencies: Delete bossctl's previous database and engine-code paths, Offline diagnostics helper: bossctl-offline
 
 ### Worker and run inspection over the API
 
-Move the read-only worker commands (`agents status|list|attach|pools|prompt`, `probe status`, `live-status debug`, the workspace summary) from the older socket to typed operations. Delivers "works through the engine's typed client API" for worker inspection, with the same output. No build gain; see the design doc.
+Move the read-only worker commands (`agents status|list|attach|pools|prompt`, `probe status`, `live-status debug`, the workspace summary) from the older socket to typed operations. Delivers "works through the engine's typed client API" for worker inspection, with the same output. Kill switch: `client_operator_api`, default on; with it off these commands use the older socket as they do today. No build gain; see the design doc.
 
 Task kind: project_task
 
@@ -731,7 +812,7 @@ Major deliverables:
 
 1. RunsService read operations carrying the existing requests in typed form: ListLiveWorkers, ListWorkerPanes, GetExecution, GetRun, ListRuns, GetTaskRuntime, GetPoolSummaries, GetLaunchPrompt, GetProbeStatus and GetLiveStatusDiagnostics, each admitted by the shared admission function
 2. Run, execution and live-worker conversions with round-trip tests in protocol-client-convert
-3. bossctl worker inspection commands switched to the API with their older-socket calls deleted
+3. bossctl worker inspection commands switched to the API; their older-socket calls kept and reached only when the engine reports client_operator_api off (the final entry deletes them); a switch-on and switch-off test per command
 
 Likely changed files:
 
@@ -749,8 +830,9 @@ Likely changed files:
 - `tools/boss/bossctl/src/probe.rs`
 - `tools/boss/bossctl/src/lib.rs`
 - `tools/boss/bossctl/src/tests.rs`
+- `tools/boss/bossctl/tests/switch_parity.rs`
 
-Estimated size: ~16 files / ~1400 changed lines
+Estimated size: ~15 files / ~1400 changed lines
 
 Reasoning: Ten read operations over the largest value types on the older socket (live worker state, runs, executions); the conversions are most of the cost and the control entry reuses them. After the engine-link entry because the brief puts database access first and both touch agents.rs.
 
@@ -762,7 +844,7 @@ Dependencies: Drop the engine link from bossctl and guard it
 
 ### Worker control and work dispatch over the API
 
-Move the commands that act on workers and work (`agents stop|hold|release-hold|reap|focus|send|interrupt|retire-pane|launch`, `probe`, `work start|cancel|wait|clear-predecessor`, `executions cancel`, `reveal`, `open`) from the older socket to typed operations. Delivers "works through the engine's typed client API" for worker control, with the same output, exit codes (including the `work wait` codes) and the same refusal of callers the older socket refuses.
+Move the commands that act on workers and work (`agents stop|hold|release-hold|reap|focus|send|interrupt|retire-pane|launch`, `probe`, `work start|cancel|wait|clear-predecessor`, `executions cancel`, `reveal`, `open`) from the older socket to typed operations. Delivers "works through the engine's typed client API" for worker control, with the same output, exit codes (including the `work wait` codes) and the same refusal of callers the older socket refuses. Kill switch: `client_operator_api`, default on; with it off these commands use the older socket as they do today.
 
 Task kind: project_task
 
@@ -770,7 +852,7 @@ Major deliverables:
 
 1. RunsService control operations: RequestExecution, CancelExecution, ClearPredecessor, StopRun, HoldRun, ReleaseHoldRun, ReapRun, ProbeRun, FocusWorkerPane, SendWorkerInput, InterruptWorker and RetirePane, with resend marks that follow each request's existing replay contract
 2. WorkCatalogService RevealWorkItem and OpenDocument
-3. bossctl control and work-dispatch commands switched to the API with their older-socket calls deleted; tests that a coordinator session is refused exactly the operations the older socket refuses
+3. bossctl control and work-dispatch commands switched to the API; their older-socket calls kept and reached only when the engine reports client_operator_api off (the final entry deletes them); a switch-on and switch-off test per command; tests that a coordinator session is refused exactly the operations the older socket refuses
 
 Likely changed files:
 
@@ -790,6 +872,7 @@ Likely changed files:
 - `tools/boss/bossctl/src/work_wait_tests.rs`
 - `tools/boss/bossctl/tests/work_wait.rs`
 - `tools/boss/bossctl/src/lib.rs`
+- `tools/boss/bossctl/tests/switch_parity.rs`
 
 Estimated size: ~17 files / ~1400 changed lines
 
@@ -801,17 +884,17 @@ Effort: large
 
 Dependencies: Worker and run inspection over the API
 
-### Dispatch state and controls over the API
+### Dispatch controls and CI job actions over the API
 
-Move `bossctl pause|resume|state|conditions`, `dispatch pause|resume|state`, automation pause, `focus`, dispatch concurrency, the stuck report, selected product and the device-listener setting from the older socket to typed operations. Delivers "works through the engine's typed client API" for dispatch controls, with the same output.
+Move `bossctl pause|resume|state|conditions`, `dispatch pause|resume|state`, automation pause, `focus`, dispatch concurrency, the stuck report, selected product, the device-listener setting, `ci log` and `ci retry` from the older socket to typed operations. Delivers "works through the engine's typed client API" for the controls used when dispatch or CI is stuck, with the same output. Kill switch: `client_operator_api`, default on; with it off these commands use the older socket as they do today.
 
 Task kind: project_task
 
 Major deliverables:
 
-1. SettingsService dispatch operations: GetDispatchState (one composed read replacing five older requests), SetDispatchPaused, SetAutomationPaused, UpdateDispatchFocus, SetDispatchConcurrency, GetConditions, GetStuckReport and SetSetting; WorkCatalogService.GetSelectedProduct
-2. Dispatch state, focus and condition conversions with round-trip tests in protocol-client-convert
-3. bossctl dispatch control commands and devices listener on/off switched to the API with their older-socket calls deleted
+1. SettingsService dispatch operations: GetDispatchState (one composed read replacing five older requests), SetDispatchPaused, SetAutomationPaused, UpdateDispatchFocus, SetDispatchConcurrency, GetConditions, GetStuckReport and SetSetting; WorkCatalogService.GetSelectedProduct; MergeReviewService.ReadCiJobLog (bounded excerpt) and RetryCiJob
+2. Dispatch state, focus, condition and CI job conversions with round-trip tests in protocol-client-convert
+3. bossctl dispatch control, devices listener on/off and ci commands switched to the API; their older-socket calls kept and reached only when the engine reports client_operator_api off (the final entry deletes them); a switch-on and switch-off test per command
 
 Likely changed files:
 
@@ -831,28 +914,33 @@ Likely changed files:
 - `tools/boss/bossctl/src/devices.rs`
 - `tools/boss/bossctl/src/lib.rs`
 - `tools/boss/bossctl/src/tests.rs`
+- `tools/boss/protocol-client/proto/boss/client/v1/merge_review.proto`
+- `tools/boss/engine/client-operator/src/merge_review_actions.rs`
+- `tools/boss/engine/client-operator/tests/merge_review_actions.rs`
+- `tools/boss/bossctl/src/ci.rs`
+- `tools/boss/bossctl/tests/switch_parity.rs`
 
-Estimated size: ~17 files / ~1050 changed lines
+Estimated size: ~21 files / ~1350 changed lines
 
-Reasoning: One operator concern (is dispatch running, and why not) and one bossctl area (pause.rs and friends). Can run beside the worker entries; it shares settings.proto with the flags entry.
+Reasoning: One concern (is work moving, and why not) across pause.rs and its neighbours, with the two CI job actions carried here so the final entry can be deletions only and stay inside the line limit. Can run beside the worker entries; it shares settings.proto and merge_review.proto with the flags entry.
 
 Scope: in-scope
 
-Effort: medium
+Effort: large
 
 Dependencies: Drop the engine link from bossctl and guard it
 
-### Feature flags and driver traffic over the API
+### Flags, driver traffic and review actions over the API
 
-Move `bossctl flags list|set|unset`, driver traffic split and level, pacing override and Bedrock concurrency from the older socket to typed operations. Delivers "works through the engine's typed client API" for the runtime switches operators use in an incident, with the same output.
+Move `bossctl flags list|set|unset`, driver traffic split and level, pacing override, Bedrock concurrency, `review start`, `review drivers` and merge clicks from the older socket to typed operations. Delivers "works through the engine's typed client API" for the last older-socket commands, including the runtime switches used in an incident, with the same output. Kill switch: `client_operator_api`, default on; with it off these commands, `flags set` included, use the older socket as they do today.
 
 Task kind: project_task
 
 Major deliverables:
 
-1. SettingsService operations: ListFeatureFlags, SetFeatureFlag, UnsetFeatureFlag, GetDriverTraffic, SetDriverTrafficLevel, SetDriverTrafficSplit, SetDriverPacingOverride and SetBedrockMaxWorkers
-2. Flag and traffic conversions with round-trip tests in protocol-client-convert
-3. bossctl flags and traffic commands switched to the API with their older-socket calls deleted
+1. SettingsService operations: ListFeatureFlags, SetFeatureFlag, UnsetFeatureFlag, GetDriverTraffic, SetDriverTrafficLevel, SetDriverTrafficSplit, SetDriverPacingOverride and SetBedrockMaxWorkers; MergeReviewService operations: TriggerPrReview, GetReviewDrivers, SetReviewDrivers and ListMergeClicks
+2. Flag, traffic and review-driver conversions with round-trip tests in protocol-client-convert
+3. bossctl flags, traffic, review start, review drivers and merge-click commands switched to the API; their older-socket calls kept and reached only when the engine reports client_operator_api off (the final entry deletes them); a switch-on and switch-off test per command, including one that turns client_operator_api back on with bossctl flags while it is off
 
 Likely changed files:
 
@@ -868,63 +956,82 @@ Likely changed files:
 - `tools/boss/bossctl/src/bedrock_concurrency.rs`
 - `tools/boss/bossctl/src/lib.rs`
 - `tools/boss/bossctl/src/tests.rs`
-
-Estimated size: ~13 files / ~900 changed lines
-
-Reasoning: Flag toggling is the kill-switch path for everything else, so it moves on its own and late, once the path has carried the other commands. The flag that disables the operator surface must still be reachable when it is off: the kill-switch check exempts the flag operations, and a test pins that.
-
-Scope: in-scope
-
-Effort: medium
-
-Dependencies: Drop the engine link from bossctl and guard it
-
-### Review and CI actions over the API; retire bossctl's older-socket client
-
-Move the last older-socket commands (`review start`, `review drivers`, `ci log`, `ci retry`, merge clicks) and remove the older-socket client from bossctl. Completes the goal "bossctl works through the engine's typed client API": after this PR bossctl has one way to talk to the engine, and a source check keeps the older request type out.
-
-Task kind: project_task
-
-Major deliverables:
-
-1. MergeReviewService operations: TriggerPrReview, GetReviewDrivers, SetReviewDrivers, ReadCiJobLog (bounded excerpt), RetryCiJob and ListMergeClicks
-2. bossctl review and CI action commands switched to the API; bossctl's older-socket connect and request code deleted, keeping only socket discovery and engine autostart from boss-client
-3. A source scan test that fails if bossctl sources mention the older request type; bossctl README rewritten to describe the single API path and the offline helper
-
-Likely changed files:
-
 - `tools/boss/protocol-client/proto/boss/client/v1/merge_review.proto`
 - `tools/boss/protocol-client-convert/src/review.rs`
-- `tools/boss/protocol-client-convert/src/lib.rs`
-- `tools/boss/engine/client-operator/src/merge_review_service.rs`
 - `tools/boss/engine/client-operator/src/merge_review_actions.rs`
 - `tools/boss/engine/client-operator/tests/merge_review_actions.rs`
-- `tools/boss/engine/client-operator/BUILD.bazel`
 - `tools/boss/bossctl/src/review.rs`
-- `tools/boss/bossctl/src/ci.rs`
 - `tools/boss/bossctl/src/merge_clicks.rs`
-- `tools/boss/bossctl/src/lib.rs`
-- `tools/boss/bossctl/src/api_client.rs`
-- `tools/boss/bossctl/src/tests.rs`
 - `tools/boss/bossctl/tests/review_start.rs`
-- `tools/boss/bossctl/tests/no_legacy_requests_test.py`
-- `tools/boss/bossctl/BUILD.bazel`
-- `tools/boss/bossctl/README.md`
+- `tools/boss/bossctl/tests/switch_parity.rs`
 
-Estimated size: ~18 files / ~1100 changed lines
+Estimated size: ~20 files / ~1300 changed lines
 
-Reasoning: Last because the source scan can only pass once every other older-socket entry has landed. The review and CI actions ride with it so the final PR is a complete capability and not only a deletion.
+Reasoning: Flag toggling is the kill-switch path for everything else, so it moves late, once the path has carried the other commands. The switch that turns the operator surface off stays reachable while it is off, because flags then goes over the older socket like every other moved command; a test pins that. The review actions ride here so the final entry can be deletions only.
 
 Scope: in-scope
 
 Effort: large
 
-Dependencies: Dispatch state and controls over the API, Feature flags and driver traffic over the API, Worker control and work dispatch over the API
+Dependencies: Drop the engine link from bossctl and guard it
+
+### Delete bossctl's older-socket paths and the operator kill switch
+
+Delete the older-socket code that the four older-socket entries left behind the kill switch, and the switch itself. Completes the goal "bossctl works through the engine's typed client API": after this PR bossctl has one way to talk to the engine, every command has one implementation, and a source check keeps the older request type out. From this PR there is no runtime way back to the older socket for bossctl; a defect is fixed forward or by rolling the release back. Nearly all deletions.
+
+Task kind: project_task
+
+Major deliverables:
+
+1. Every older-socket call deleted from bossctl along with its connect and request code, keeping only socket discovery and engine autostart from boss-client; the switch-off halves of the parity tests deleted and the switch-on halves kept
+2. The client_operator_api flag and its check removed from the engine and the per-operation switch field removed from the caller policy; bossctl prints the flag name and the command that turns it on, and exits 1, if an older engine still reports an operation disabled
+3. A source scan test that fails if bossctl sources mention the older request type; bossctl README rewritten to describe the single API path and the offline helper
+
+Likely changed files:
+
+- `tools/boss/bossctl/src/agents.rs`
+- `tools/boss/bossctl/src/agents_experiments.rs`
+- `tools/boss/bossctl/src/probe.rs`
+- `tools/boss/bossctl/src/work_wait.rs`
+- `tools/boss/bossctl/src/pause.rs`
+- `tools/boss/bossctl/src/focus.rs`
+- `tools/boss/bossctl/src/dispatch_concurrency.rs`
+- `tools/boss/bossctl/src/stuck_report.rs`
+- `tools/boss/bossctl/src/selected_product.rs`
+- `tools/boss/bossctl/src/flags.rs`
+- `tools/boss/bossctl/src/traffic_split.rs`
+- `tools/boss/bossctl/src/bedrock_concurrency.rs`
+- `tools/boss/bossctl/src/review.rs`
+- `tools/boss/bossctl/src/ci.rs`
+- `tools/boss/bossctl/src/merge_clicks.rs`
+- `tools/boss/bossctl/src/devices.rs`
+- `tools/boss/bossctl/src/lib.rs`
+- `tools/boss/bossctl/src/api_client.rs`
+- `tools/boss/bossctl/src/tests.rs`
+- `tools/boss/bossctl/tests/switch_parity.rs`
+- `tools/boss/bossctl/tests/no_legacy_requests_test.py`
+- `tools/boss/bossctl/BUILD.bazel`
+- `tools/boss/bossctl/README.md`
+- `tools/boss/engine/feature-flags/src/flags/client_operator_api.rs`
+- `tools/boss/engine/feature-flags/src/lib.rs`
+- `tools/boss/engine/client-grpc/src/method_policy.rs`
+- `tools/boss/engine/client-grpc/src/auth_interceptor.rs`
+- `tools/boss/engine/client-grpc/tests/method_policy_coverage.rs`
+
+Estimated size: ~28 files / ~950 changed lines
+
+Reasoning: Last because the source scan can only pass once every older-socket entry has landed, and because removing the switch is only correct when no command has previous code left for it to select.
+
+Scope: in-scope
+
+Effort: medium
+
+Dependencies: Dispatch controls and CI job actions over the API, Flags, driver traffic and review actions over the API, Worker control and work dispatch over the API
 
 Non-blocking merge-order hints:
 
 - Operator API foundation: caller policy, operator service crate, shared bossctl client / Offline diagnostics helper: bossctl-offline: Independent, but both edit tools/boss/bossctl/src/lib.rs and tools/boss/bossctl/BUILD.bazel; whichever merges second rebases.
-- Review and comment reads over the API / Execution, proposal and attachment records over the API: Both register a service in tools/boss/engine/client-operator/src/lib.rs and edit tools/boss/bossctl/src/lib.rs and tools/boss/bossctl/BUILD.bazel.
-- Execution, proposal and attachment records over the API / Hosts over the API, with provisioning run by the engine: Both register a service in tools/boss/engine/client-operator/src/lib.rs and edit tools/boss/bossctl/src/lib.rs.
-- Dispatch state and controls over the API / Feature flags and driver traffic over the API: Both add operations to tools/boss/protocol-client/proto/boss/client/v1/settings.proto and conversions to tools/boss/protocol-client-convert/src/lib.rs.
-- Worker control and work dispatch over the API / Dispatch state and controls over the API: Both add operations to tools/boss/protocol-client/proto/boss/client/v1/work_catalog.proto and edit tools/boss/bossctl/src/lib.rs.
+- Review and comment reads over the API / Execution, proposal, attachment and transcript records over the API: Both register a service in tools/boss/engine/client-operator/src/lib.rs and edit tools/boss/bossctl/src/lib.rs and tools/boss/bossctl/BUILD.bazel.
+- Execution, proposal, attachment and transcript records over the API / Hosts over the API, with provisioning run by the engine: Both register a service in tools/boss/engine/client-operator/src/lib.rs and edit tools/boss/bossctl/src/lib.rs.
+- Dispatch controls and CI job actions over the API / Flags, driver traffic and review actions over the API: Both add operations to tools/boss/protocol-client/proto/boss/client/v1/settings.proto and tools/boss/protocol-client/proto/boss/client/v1/merge_review.proto, and conversions to tools/boss/protocol-client-convert/src/lib.rs.
+- Worker control and work dispatch over the API / Dispatch controls and CI job actions over the API: Both add operations to tools/boss/protocol-client/proto/boss/client/v1/work_catalog.proto and edit tools/boss/bossctl/src/lib.rs.
