@@ -34,6 +34,37 @@ use super::*;
 /// [`RunCostCapture`] could not persist it.
 pub(crate) const GROK_TEARDOWN_INGEST_FAILED_REASON: &str = "turn_completed observed but usage capture failed";
 
+/// Test-only diagnostic snapshot of the most recent Grok pre-reap settle.
+#[cfg(any(test, feature = "test-support"))]
+#[derive(Debug, Clone, Default)]
+pub struct GrokTeardownSettleDiag {
+    pub configured_window: Duration,
+    pub lookup_elapsed: Duration,
+    pub first_poll_completed: bool,
+    pub remaining_at_escape_decision: Option<Duration>,
+    pub settle_outcome: String,
+}
+
+#[cfg(any(test, feature = "test-support"))]
+impl GrokTeardownSettleDiag {
+    /// Format a single stable diagnostic line starting with `GROK_TEARDOWN_SETTLE_DIAG`.
+    pub fn format_diag(&self, calls: &[Vec<String>]) -> String {
+        let remaining = match self.remaining_at_escape_decision {
+            Some(d) => format!("{:.1}ms", d.as_secs_f64() * 1000.0),
+            None => "none".to_owned(),
+        };
+        format!(
+            "GROK_TEARDOWN_SETTLE_DIAG configured_window={:.1}ms lookup_elapsed={:.1}ms \
+             first_poll_completed={} remaining_at_escape_decision={remaining} \
+             settle_outcome={} calls={calls:?}",
+            self.configured_window.as_secs_f64() * 1000.0,
+            self.lookup_elapsed.as_secs_f64() * 1000.0,
+            self.first_poll_completed,
+            self.settle_outcome,
+        )
+    }
+}
+
 #[derive(Clone)]
 struct GrokTelemetryPaths {
     events_path: Option<PathBuf>,
@@ -65,6 +96,82 @@ impl ServerState {
         *self.grok_teardown_settle_window_override.lock().unwrap() = Some(window);
     }
 
+    #[cfg(any(test, feature = "test-support"))]
+    pub(crate) fn set_grok_teardown_lookup_budget_for_test(&self, budget: Duration) {
+        *self.grok_teardown_lookup_budget_override.lock().unwrap() = Some(budget);
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    fn grok_teardown_lookup_budget_for_test(&self) -> Option<Duration> {
+        *self.grok_teardown_lookup_budget_override.lock().unwrap()
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub(crate) fn set_grok_teardown_first_poll_budget_for_test(&self, budget: Duration) {
+        *self.grok_teardown_first_poll_budget_override.lock().unwrap() = Some(budget);
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    fn grok_teardown_first_poll_budget_for_test(&self) -> Option<Duration> {
+        *self.grok_teardown_first_poll_budget_override.lock().unwrap()
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub(crate) fn set_grok_lookup_gate_for_test(
+        &self,
+        started: std::sync::mpsc::SyncSender<()>,
+        proceed: std::sync::mpsc::Receiver<()>,
+    ) {
+        *self.grok_lookup_gate.lock().unwrap() = Some((started, proceed));
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    fn take_grok_lookup_gate_for_test(
+        &self,
+    ) -> Option<(std::sync::mpsc::SyncSender<()>, std::sync::mpsc::Receiver<()>)> {
+        self.grok_lookup_gate.lock().unwrap().take()
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub(crate) fn set_grok_first_poll_gate_for_test(
+        &self,
+        started: std::sync::mpsc::SyncSender<()>,
+        proceed: std::sync::mpsc::Receiver<()>,
+    ) {
+        *self.grok_first_poll_gate.lock().unwrap() = Some((started, proceed));
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    fn take_grok_first_poll_gate_for_test(
+        &self,
+    ) -> Option<(std::sync::mpsc::SyncSender<()>, std::sync::mpsc::Receiver<()>)> {
+        self.grok_first_poll_gate.lock().unwrap().take()
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    fn record_grok_teardown_settle_diag_for_test(&self, diag: GrokTeardownSettleDiag) {
+        *self.grok_teardown_settle_diag.lock().unwrap() = Some(diag);
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    fn update_grok_teardown_settle_diag_for_test(
+        &self,
+        first_poll_completed: bool,
+        remaining_at_escape_decision: Option<Duration>,
+        settle_outcome: String,
+    ) {
+        if let Some(diag) = self.grok_teardown_settle_diag.lock().unwrap().as_mut() {
+            diag.first_poll_completed = first_poll_completed;
+            diag.remaining_at_escape_decision = remaining_at_escape_decision;
+            diag.settle_outcome = settle_outcome;
+        }
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub(crate) fn last_grok_teardown_settle_diag_for_test(&self) -> Option<GrokTeardownSettleDiag> {
+        self.grok_teardown_settle_diag.lock().unwrap().clone()
+    }
+
     fn grok_teardown_settle_window(&self) -> Duration {
         #[cfg(any(test, feature = "test-support"))]
         if let Some(window) = *self.grok_teardown_settle_window_override.lock().unwrap() {
@@ -89,6 +196,37 @@ impl ServerState {
         self.grok_ingest_gate.lock().unwrap().take()
     }
 
+    async fn resolve_grok_teardown_with_deadline(
+        &self,
+        execution_id: &str,
+        settle_window: Duration,
+    ) -> Option<(ResolvedGrokTeardown, tokio::time::Instant)> {
+        let initial_deadline = tokio::time::Instant::now() + settle_window;
+        #[cfg(any(test, feature = "test-support"))]
+        let separate_lookup_budget = self.grok_teardown_lookup_budget_for_test();
+        #[cfg(any(test, feature = "test-support"))]
+        let lookup_deadline = separate_lookup_budget.map_or(initial_deadline, |b| tokio::time::Instant::now() + b);
+        #[cfg(not(any(test, feature = "test-support")))]
+        let lookup_deadline = initial_deadline;
+        let resolved = self
+            .resolve_grok_teardown_bounded(
+                execution_id,
+                lookup_deadline,
+                #[cfg(any(test, feature = "test-support"))]
+                settle_window,
+            )
+            .await?;
+        #[cfg(any(test, feature = "test-support"))]
+        let deadline = if separate_lookup_budget.is_some() {
+            tokio::time::Instant::now() + settle_window
+        } else {
+            initial_deadline
+        };
+        #[cfg(not(any(test, feature = "test-support")))]
+        let deadline = initial_deadline;
+        Some((resolved, deadline))
+    }
+
     /// Best-effort one-shot cost capture for a Grok session whose process is
     /// already dead or missing when teardown runs, so any `turn_completed`
     /// flushed just before exit is still ingested. Bounded by the settle
@@ -99,8 +237,9 @@ impl ServerState {
         session_name: &str,
     ) -> Option<tokio::task::JoinHandle<()>> {
         let settle_window = self.grok_teardown_settle_window();
-        let deadline = tokio::time::Instant::now() + settle_window;
-        let resolved = self.resolve_grok_teardown_bounded(execution_id, deadline).await?;
+        let (resolved, deadline) = self
+            .resolve_grok_teardown_with_deadline(execution_id, settle_window)
+            .await?;
         self.finish_dead_or_missing_capture(execution_id, session_name, &resolved, deadline)
             .await
     }
@@ -120,8 +259,9 @@ impl ServerState {
         session_name: &str,
     ) -> Option<tokio::task::JoinHandle<()>> {
         let settle_window = self.grok_teardown_settle_window();
-        let deadline = tokio::time::Instant::now() + settle_window;
-        let resolved = self.resolve_grok_teardown_bounded(execution_id, deadline).await?;
+        let (resolved, deadline) = self
+            .resolve_grok_teardown_with_deadline(execution_id, settle_window)
+            .await?;
         self.settle_resolved_grok_turn(tmux, execution_id, session_name, resolved, deadline, settle_window)
             .await
     }
@@ -130,18 +270,67 @@ impl ServerState {
         &self,
         execution_id: &str,
         deadline: tokio::time::Instant,
+        #[cfg(any(test, feature = "test-support"))] settle_window: Duration,
     ) -> Option<ResolvedGrokTeardown> {
         let work_db = self.work_db.clone();
         let cache = self.transcript_path_cache.clone();
         let exec_id = execution_id.to_owned();
-        match timeout_remaining(
+        #[cfg(any(test, feature = "test-support"))]
+        let lookup_gate = self.take_grok_lookup_gate_for_test();
+        #[cfg(any(test, feature = "test-support"))]
+        let lookup_started = std::time::Instant::now();
+        let outcome = timeout_remaining(
             deadline,
-            tokio::task::spawn_blocking(move || resolve_grok_teardown(&work_db, &cache, &exec_id)),
+            tokio::task::spawn_blocking(move || {
+                #[cfg(any(test, feature = "test-support"))]
+                if let Some((started, proceed)) = lookup_gate {
+                    let _ = started.send(());
+                    let _ = proceed.recv();
+                }
+                resolve_grok_teardown(&work_db, &cache, &exec_id)
+            }),
         )
-        .await
-        {
-            Some(Ok(resolved)) => resolved,
+        .await;
+        #[cfg(any(test, feature = "test-support"))]
+        let lookup_elapsed = lookup_started.elapsed();
+        match outcome {
+            Some(Ok(Some(resolved))) => {
+                #[cfg(any(test, feature = "test-support"))]
+                self.record_grok_teardown_settle_diag_for_test(GrokTeardownSettleDiag {
+                    configured_window: settle_window,
+                    lookup_elapsed,
+                    first_poll_completed: false,
+                    remaining_at_escape_decision: Some(boss_engine_driver::grok::remaining_budget(deadline)),
+                    settle_outcome: "lookup_ok".to_owned(),
+                });
+                Some(resolved)
+            }
+            Some(Ok(None)) => {
+                #[cfg(any(test, feature = "test-support"))]
+                self.record_grok_teardown_settle_diag_for_test(GrokTeardownSettleDiag {
+                    configured_window: settle_window,
+                    lookup_elapsed,
+                    first_poll_completed: false,
+                    remaining_at_escape_decision: Some(boss_engine_driver::grok::remaining_budget(deadline)),
+                    settle_outcome: "lookup_none".to_owned(),
+                });
+                None
+            }
             Some(Err(_)) | None => {
+                #[cfg(any(test, feature = "test-support"))]
+                let settle_outcome = if outcome.is_none() {
+                    "lookup_timed_out"
+                } else {
+                    "lookup_join_error"
+                };
+                #[cfg(any(test, feature = "test-support"))]
+                self.record_grok_teardown_settle_diag_for_test(GrokTeardownSettleDiag {
+                    configured_window: settle_window,
+                    lookup_elapsed,
+                    first_poll_completed: false,
+                    remaining_at_escape_decision: Some(boss_engine_driver::grok::remaining_budget(deadline)),
+                    settle_outcome: settle_outcome.to_owned(),
+                });
                 tracing::warn!(
                     execution_id,
                     "reap_tmux_worker: resolving teardown context timed out; proceeding with reap",
@@ -165,6 +354,18 @@ impl ServerState {
             tmux: &'a Tmux,
             session_name: &'a str,
             execution_id: &'a str,
+            #[cfg(any(test, feature = "test-support"))]
+            deadline: tokio::time::Instant,
+            #[cfg(any(test, feature = "test-support"))]
+            settle_window: Duration,
+            #[cfg(any(test, feature = "test-support"))]
+            reset_window_after_initial_poll: bool,
+            #[cfg(any(test, feature = "test-support"))]
+            first_poll_gate: Option<(std::sync::mpsc::SyncSender<()>, std::sync::mpsc::Receiver<()>)>,
+            #[cfg(any(test, feature = "test-support"))]
+            first_poll_completed: bool,
+            #[cfg(any(test, feature = "test-support"))]
+            remaining_at_escape_decision: Option<Duration>,
         }
 
         #[async_trait::async_trait]
@@ -172,6 +373,14 @@ impl ServerState {
             type Error = anyhow::Error;
 
             async fn poll(&mut self, progress: &mut GrokTurnProgress) {
+                #[cfg(any(test, feature = "test-support"))]
+                if let Some((started, proceed)) = self.first_poll_gate.take() {
+                    let _ = started.send(());
+                    let _ = tokio::task::spawn_blocking(move || {
+                        let _ = proceed.recv();
+                    })
+                    .await;
+                }
                 self.tails.poll(progress).await;
             }
 
@@ -179,7 +388,29 @@ impl ServerState {
                 self.tmux.send_key(self.session_name, key).await
             }
 
+            fn after_initial_poll(&mut self, _progress: &GrokTurnProgress) -> Option<tokio::time::Instant> {
+                #[cfg(any(test, feature = "test-support"))]
+                {
+                    self.first_poll_completed = true;
+                    let replacement = if self.reset_window_after_initial_poll {
+                        let new_deadline = tokio::time::Instant::now() + self.settle_window;
+                        self.deadline = new_deadline;
+                        Some(new_deadline)
+                    } else {
+                        None
+                    };
+                    self.remaining_at_escape_decision = Some(boss_engine_driver::grok::remaining_budget(self.deadline));
+                    replacement
+                }
+                #[cfg(not(any(test, feature = "test-support")))]
+                None
+            }
+
             fn on_cancel_start(&mut self, progress: &GrokTurnProgress) {
+                #[cfg(any(test, feature = "test-support"))]
+                {
+                    self.remaining_at_escape_decision = Some(boss_engine_driver::grok::remaining_budget(self.deadline));
+                }
                 tracing::info!(
                     execution_id = self.execution_id,
                     session = self.session_name,
@@ -200,6 +431,15 @@ impl ServerState {
             }
         }
 
+        #[cfg(any(test, feature = "test-support"))]
+        let (initial_poll_deadline, reset_window_after_initial_poll) =
+            match self.grok_teardown_first_poll_budget_for_test() {
+                Some(budget) => (tokio::time::Instant::now() + budget, true),
+                None => (deadline, false),
+            };
+        #[cfg(not(any(test, feature = "test-support")))]
+        let initial_poll_deadline = deadline;
+
         let mut transport = LocalSettleTransport {
             tails: GrokSettleTails::new(
                 resolved.paths.events_path.clone(),
@@ -209,14 +449,50 @@ impl ServerState {
             tmux,
             session_name,
             execution_id,
+            #[cfg(any(test, feature = "test-support"))]
+            deadline: initial_poll_deadline,
+            #[cfg(any(test, feature = "test-support"))]
+            settle_window,
+            #[cfg(any(test, feature = "test-support"))]
+            reset_window_after_initial_poll,
+            #[cfg(any(test, feature = "test-support"))]
+            first_poll_gate: self.take_grok_first_poll_gate_for_test(),
+            #[cfg(any(test, feature = "test-support"))]
+            first_poll_completed: false,
+            #[cfg(any(test, feature = "test-support"))]
+            remaining_at_escape_decision: None,
         };
         let result = settle_open_turn(
-            deadline,
+            initial_poll_deadline,
             GROK_TEARDOWN_POLL_INTERVAL,
             resolved.driver.interrupt_plan(),
             &mut transport,
         )
         .await;
+        #[cfg(any(test, feature = "test-support"))]
+        let deadline = transport.deadline;
+
+        #[cfg(any(test, feature = "test-support"))]
+        {
+            let remaining = transport
+                .remaining_at_escape_decision
+                .unwrap_or_else(|| boss_engine_driver::grok::remaining_budget(deadline));
+            let outcome = match result.status {
+                GrokSettleStatus::Skipped => format!(
+                    "skipped(started={},ended={},completed={})",
+                    result.progress.events.started, result.progress.events.ended, result.progress.updates.completed,
+                ),
+                GrokSettleStatus::Completed {
+                    completed,
+                    already_complete,
+                } => format!("completed(completed={completed},already_complete={already_complete})"),
+                GrokSettleStatus::TimedOut => format!(
+                    "timed_out(started={},ended={},completed={})",
+                    result.progress.events.started, result.progress.events.ended, result.progress.updates.completed,
+                ),
+            };
+            self.update_grok_teardown_settle_diag_for_test(transport.first_poll_completed, Some(remaining), outcome);
+        }
 
         match result.status {
             GrokSettleStatus::Skipped => None,
