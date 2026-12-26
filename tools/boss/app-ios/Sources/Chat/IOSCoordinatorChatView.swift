@@ -34,12 +34,40 @@ struct IOSCoordinatorChatView: View {
 private struct ChatTimelineView: View {
     let chat: CoordinatorChatViewModel
     let openImage: (Data) -> Void
+    @State private var followsTail = true
+    @State private var newestRequest = 0
+    @State private var contentHeight: CGFloat = 0
+    @State private var imageViewport = ChatImageViewport()
+
     var body: some View {
         #if os(iOS)
-        ChatStableScrollView(
-            rowIDs: chat.rows.filter { $0.content != .sessionStarted }.map(\.id), pendingCount: chat.pendingMessages.count, loadOlder: { chat.loadOlder() }
-        ) {
-            timeline
+        ZStack(alignment: .bottomTrailing) {
+            ChatStableScrollView(
+                rowIDs: chat.rows.filter { $0.content != .sessionStarted }.map(\.id),
+                pendingCount: chat.pendingMessages.count,
+                loadOlder: chat.historyError == nil && chat.store.status == .live
+                    ? { chat.loadOlder() } : nil,
+                followsTail: $followsTail,
+                newestRequest: newestRequest,
+                contentHeight: $contentHeight,
+                imageViewport: imageViewport
+            ) {
+                timeline
+            }
+            if !followsTail {
+                Button {
+                    newestRequest += 1
+                } label: {
+                    Image(systemName: "arrow.down.circle.fill")
+                        .font(.system(size: 34))
+                        .symbolRenderingMode(.palette)
+                        .foregroundStyle(.white, Color.accentColor)
+                        .background(.background, in: .circle)
+                }
+                .padding(12)
+                .accessibilityLabel("Return to newest message")
+                .accessibilityIdentifier("chat-return-to-newest")
+            }
         }
         .onChange(of: chat.echoedMessageIDs) { chat.pruneOutbox() }
         #else
@@ -51,7 +79,8 @@ private struct ChatTimelineView: View {
         VStack(alignment: .leading, spacing: 12) {
             historyHeader
             ForEach(chat.rows) { row in
-                ChatTimelineRowView(row: row, chat: chat, openImage: openImage)
+                ChatTimelineRowView(
+                    row: row, chat: chat, imageViewport: imageViewport, openImage: openImage)
             }
             ForEach(chat.pendingMessages) { message in
                 PendingMessageView(message: message, chat: chat)
@@ -60,6 +89,13 @@ private struct ChatTimelineView: View {
         }
         .padding(.horizontal)
         .padding(.vertical, 8)
+        .coordinateSpace(.named(ChatTimelineCoordinate.name))
+        .fixedSize(horizontal: false, vertical: true)
+        .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { height in
+            if height > 0, abs(contentHeight - height) > 0.5 {
+                contentHeight = height
+            }
+        }
     }
 
     @ViewBuilder private var historyHeader: some View {

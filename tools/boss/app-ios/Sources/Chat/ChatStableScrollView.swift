@@ -1,26 +1,71 @@
 import Foundation
+import Observation
 import SwiftUI
+
+/// The content rectangle currently visible in the UIKit scroll view. The
+/// hosting view is the height of the whole timeline, so SwiftUI's own scroll
+/// visibility cannot see which rows are actually on screen.
+@MainActor
+@Observable
+final class ChatImageViewport {
+    var rect: CGRect = .zero
+}
+
+enum ChatTimelineCoordinate {
+    static let name = "chat-timeline"
+}
 
 /// Position decisions use the viewport before a content update. Layout of new
 /// content must never turn "reading earlier messages" back into tail follow.
 struct ChatScrollPositionPolicy {
     private(set) var followsTail = true
+    private(set) var historyWasPrepended = false
+
+    mutating func contentChanged(
+        previousRowIDs: [String], rowIDs: [String],
+        previousPendingCount: Int, pendingCount: Int
+    ) {
+        if pendingCount > previousPendingCount { followsTail = true }
+        if Self.prependedHistory(previousFirst: previousRowIDs.first, rowIDs: rowIDs) {
+            historyWasPrepended = true
+        }
+    }
 
     mutating func readerMoved(offset: Double, contentHeight: Double, viewportHeight: Double) {
-        followsTail = offset + viewportHeight >= contentHeight - 40
+        followsTail = Self.isAtEnd(
+            offset: offset, contentHeight: contentHeight, viewportHeight: viewportHeight)
+    }
+
+    mutating func readerDragged(offset: Double, startingAt dragStartOffset: Double) {
+        if offset < dragStartOffset - 0.5 { followsTail = false }
+    }
+
+    mutating func readerSettled(offset: Double, contentHeight: Double, viewportHeight: Double) {
+        followsTail = Self.isAtEnd(
+            offset: offset, contentHeight: contentHeight, viewportHeight: viewportHeight)
     }
 
     mutating func sentMessage() { followsTail = true }
+    mutating func resumeFollowing() { followsTail = true }
+    mutating func statusBarScrollToTop() { followsTail = false }
 
     static func prependedHistory(previousFirst: String?, rowIDs: [String]) -> Bool {
         guard let previousFirst else { return false }
         return previousFirst != rowIDs.first && rowIDs.contains(previousFirst)
     }
 
-    func offsetAfterLayout(
-        offset: Double, oldHeight: Double, newHeight: Double, viewportHeight: Double, prepended: Bool
+    private static func isAtEnd(
+        offset: Double, contentHeight: Double, viewportHeight: Double
+    ) -> Bool {
+        offset + viewportHeight >= contentHeight - 0.5
+    }
+
+    mutating func offsetAfterLayout(
+        offset: Double, oldHeight: Double, newHeight: Double, viewportHeight: Double
     ) -> Double {
         let maximum = max(0, newHeight - viewportHeight)
+        let prepended = historyWasPrepended
+        historyWasPrepended = false
         if followsTail { return maximum }
         let preserved = offset + (prepended ? newHeight - oldHeight : 0)
         return min(maximum, max(0, preserved))
@@ -36,30 +81,60 @@ import UIKit
 struct ChatStableScrollView<Content: View>: UIViewControllerRepresentable {
     let rowIDs: [String]
     let pendingCount: Int
-    let loadOlder: () -> Void
+    let loadOlder: (() -> Void)?
+    @Binding var followsTail: Bool
+    let newestRequest: Int
+    @Binding var contentHeight: CGFloat
+    let imageViewport: ChatImageViewport
     @ViewBuilder var content: () -> Content
 
     func makeUIViewController(context: Context) -> ChatScrollController<Content> {
-        ChatScrollController(content: content())
+        let controller = ChatScrollController(content: content(), imageViewport: imageViewport)
+        controller.onFollowChanged = { followsTail = $0 }
+        controller.update(
+            content: content(), rowIDs: rowIDs, pendingCount: pendingCount,
+            loadOlder: loadOlder, newestRequest: newestRequest,
+            contentHeight: contentHeight)
+        return controller
     }
 
     func updateUIViewController(_ controller: ChatScrollController<Content>, context: Context) {
-        controller.update(content: content(), rowIDs: rowIDs, pendingCount: pendingCount, loadOlder: loadOlder)
+        controller.onFollowChanged = { followsTail = $0 }
+        controller.update(
+            content: content(), rowIDs: rowIDs, pendingCount: pendingCount,
+            loadOlder: loadOlder, newestRequest: newestRequest,
+            contentHeight: contentHeight)
     }
 }
 
 final class ChatScrollController<Content: View>: UIViewController, UIScrollViewDelegate {
     private let scroll = UIScrollView()
     private let host: UIHostingController<Content>
-    private var policy = ChatScrollPositionPolicy()
+    private let imageViewport: ChatImageViewport
+    private var policy = ChatScrollPositionPolicy() {
+        didSet {
+            if oldValue.followsTail != policy.followsTail {
+                onFollowChanged?(policy.followsTail)
+            }
+        }
+    }
     private var rowIDs: [String] = []
     private var pendingCount = 0
-    private var prepended = false
     private var applyingLayout = false
     private var loadOlder: (() -> Void)?
+    private var newestRequest = 0
+    private var measuredContentHeight: CGFloat = 0
+    private var pendingContent: Content?
+    private var contentFlushTask: Task<Void, Never>?
+    private var dragStartOffset: CGFloat?
+    private var wasNearTop = false
+    private var requestedOlderAtTop = false
 
-    init(content: Content) {
+    var onFollowChanged: ((Bool) -> Void)?
+
+    init(content: Content, imageViewport: ChatImageViewport) {
         host = UIHostingController(rootView: content)
+        self.imageViewport = imageViewport
         super.init(nibName: nil, bundle: nil)
     }
 
@@ -75,26 +150,54 @@ final class ChatScrollController<Content: View>: UIViewController, UIScrollViewD
         scroll.contentInsetAdjustmentBehavior = .never
         addChild(host)
         host.safeAreaRegions = []
-        host.sizingOptions = [.preferredContentSize]
         host.view.backgroundColor = .clear
         scroll.addSubview(host.view)
         host.didMove(toParent: self)
     }
 
-    func update(content: Content, rowIDs: [String], pendingCount: Int, loadOlder: @escaping () -> Void) {
+    func update(
+        content: Content, rowIDs: [String], pendingCount: Int,
+        loadOlder: (() -> Void)?, newestRequest: Int, contentHeight: CGFloat
+    ) {
         self.loadOlder = loadOlder
-        if ChatScrollPositionPolicy.prependedHistory(previousFirst: self.rowIDs.first, rowIDs: rowIDs) {
-            prepended = true
-        }
-        if pendingCount > self.pendingCount { policy.sentMessage() }
+        policy.contentChanged(
+            previousRowIDs: self.rowIDs, rowIDs: rowIDs,
+            previousPendingCount: self.pendingCount, pendingCount: pendingCount)
+        let structuralChange = rowIDs != self.rowIDs || pendingCount != self.pendingCount
         self.rowIDs = rowIDs
         self.pendingCount = pendingCount
-        host.rootView = content
-        view.setNeedsLayout()
+        if contentHeight > 0 { measuredContentHeight = contentHeight }
+        if structuralChange || newestRequest != self.newestRequest {
+            contentFlushTask?.cancel()
+            contentFlushTask = nil
+            pendingContent = nil
+            host.rootView = content
+            view.setNeedsLayout()
+        } else {
+            pendingContent = content
+            scheduleContentFlush()
+        }
+        if newestRequest != self.newestRequest {
+            self.newestRequest = newestRequest
+            resumeFollowingAndScroll()
+        }
     }
 
-    override func preferredContentSizeDidChange(forChildContentContainer container: any UIContentContainer) {
-        super.preferredContentSizeDidChange(forChildContentContainer: container)
+    private func scheduleContentFlush() {
+        guard contentFlushTask == nil else { return }
+        contentFlushTask = Task { [weak self] in
+            try? await Task.sleep(for: .milliseconds(50))
+            guard !Task.isCancelled else { return }
+            self?.flushPendingContent()
+        }
+    }
+
+    private func flushPendingContent() {
+        contentFlushTask?.cancel()
+        contentFlushTask = nil
+        guard let content = pendingContent else { return }
+        pendingContent = nil
+        host.rootView = content
         view.setNeedsLayout()
     }
 
@@ -106,26 +209,107 @@ final class ChatScrollController<Content: View>: UIViewController, UIScrollViewD
         let oldHeight = scroll.contentSize.height
         scroll.frame = view.bounds
         guard scroll.bounds.width > 0 else { return }
-        let size = host.sizeThatFits(in: CGSize(width: scroll.bounds.width, height: .greatestFiniteMagnitude))
-        host.view.frame = CGRect(x: 0, y: 0, width: scroll.bounds.width, height: size.height)
-        scroll.contentSize = CGSize(width: scroll.bounds.width, height: size.height)
+        let width = scroll.bounds.width
+        let newHeight: CGFloat
+        if measuredContentHeight > 0 {
+            newHeight = measuredContentHeight
+        } else {
+            newHeight = host.sizeThatFits(
+                in: CGSize(width: width, height: .greatestFiniteMagnitude)
+            ).height
+        }
+        host.view.frame = CGRect(x: 0, y: 0, width: width, height: newHeight)
+        scroll.contentSize = CGSize(width: width, height: newHeight)
         let target = policy.offsetAfterLayout(
-            offset: offset, oldHeight: oldHeight, newHeight: size.height,
-            viewportHeight: scroll.bounds.height, prepended: prepended)
-        prepended = false
-        if abs(scroll.contentOffset.y - target) > 0.5 {
+            offset: offset, oldHeight: oldHeight, newHeight: newHeight,
+            viewportHeight: scroll.bounds.height)
+        let userIsScrolling = scroll.isTracking || scroll.isDragging || scroll.isDecelerating
+        if !userIsScrolling, abs(scroll.contentOffset.y - target) > 0.5 {
             scroll.setContentOffset(CGPoint(x: 0, y: target), animated: false)
         }
+        updateImageViewport()
+    }
+
+    private func updateImageViewport() {
+        let visible = CGRect(
+            x: 0, y: scroll.contentOffset.y,
+            width: scroll.bounds.width, height: scroll.bounds.height)
+        if imageViewport.rect != visible {
+            imageViewport.rect = visible
+        }
+    }
+
+    private func resumeFollowingAndScroll() {
+        policy.resumeFollowing()
+        view.setNeedsLayout()
+        guard !scroll.isTracking, !scroll.isDragging, !scroll.isDecelerating else { return }
+        let target = max(0, scroll.contentSize.height - scroll.bounds.height)
+        applyingLayout = true
+        scroll.setContentOffset(CGPoint(x: 0, y: target), animated: false)
+        applyingLayout = false
+    }
+
+    private func finishUserScroll(_ scrollView: UIScrollView) {
+        if policy.followsTail {
+            policy.resumeFollowing()
+        } else {
+            policy.readerSettled(
+                offset: scrollView.contentOffset.y,
+                contentHeight: scrollView.contentSize.height,
+                viewportHeight: scrollView.bounds.height)
+        }
+        dragStartOffset = nil
+        view.setNeedsLayout()
+    }
+
+    func scrollViewWillBeginDragging(_ scrollView: UIScrollView) {
+        dragStartOffset = scrollView.contentOffset.y
+    }
+
+    func scrollViewDidEndDragging(_ scrollView: UIScrollView, willDecelerate decelerate: Bool) {
+        if !decelerate { finishUserScroll(scrollView) }
+    }
+
+    func scrollViewDidEndDecelerating(_ scrollView: UIScrollView) {
+        finishUserScroll(scrollView)
+    }
+
+    func scrollViewDidScrollToTop(_ scrollView: UIScrollView) {
+        policy.statusBarScrollToTop()
+        updateImageViewport()
+        view.setNeedsLayout()
     }
 
     func scrollViewDidScroll(_ scrollView: UIScrollView) {
         guard !applyingLayout else { return }
-        policy.readerMoved(
-            offset: scrollView.contentOffset.y, contentHeight: scrollView.contentSize.height,
-            viewportHeight: scrollView.bounds.height)
-        if scrollView.contentOffset.y < 100, scrollView.isDragging || scrollView.isDecelerating {
-            loadOlder?()
+        let offset = scrollView.contentOffset.y
+        if scrollView.isDragging || scrollView.isDecelerating {
+            if let dragStartOffset {
+                policy.readerDragged(offset: offset, startingAt: dragStartOffset)
+            }
+        } else {
+            policy.readerMoved(
+                offset: offset, contentHeight: scrollView.contentSize.height,
+                viewportHeight: scrollView.bounds.height)
         }
+
+        updateImageViewport()
+
+        let nearTop = offset < 100
+        if !nearTop {
+            wasNearTop = false
+            requestedOlderAtTop = false
+            return
+        }
+        if !wasNearTop {
+            wasNearTop = true
+            requestedOlderAtTop = false
+        }
+        guard !requestedOlderAtTop, scrollView.isDragging || scrollView.isDecelerating else {
+            return
+        }
+        requestedOlderAtTop = true
+        loadOlder?()
     }
 }
 #endif

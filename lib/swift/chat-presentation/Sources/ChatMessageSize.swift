@@ -7,7 +7,11 @@ public enum ChatMessageSize {
     public static let lineThreshold = 300
 
     public static func isLarge(_ text: String) -> Bool {
-        isLarge(byteCount: text.utf8.count, lineCount: countLines(in: text))
+        // Most transcript rows are nowhere near the byte cap. Avoid walking
+        // every line of those rows on each streamed update.
+        let byteCount = text.utf8.count
+        if byteCount > byteThreshold { return true }
+        return countLines(in: text) > lineThreshold
     }
 
     public static func isLarge(byteCount: Int, lineCount: Int) -> Bool {
