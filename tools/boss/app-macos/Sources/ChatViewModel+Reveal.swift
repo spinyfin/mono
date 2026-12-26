@@ -229,7 +229,7 @@ extension ChatViewModel {
             if let taskID = lookup.taskID { requestRevealCardLookup(taskID, productID: productID) }
             return false
         }
-        noteBoardRevision(lookup.revision, productID: productID)
+        notePatchedRows(lookup.revision, productID: productID, ids: lookup.cards.map(\.runtime.workItemID))
         let targetID = lookup.taskID ?? ""
         let patchedTasks = lookup.cards.compactMap { card -> WorkTask? in
             switch card.item {

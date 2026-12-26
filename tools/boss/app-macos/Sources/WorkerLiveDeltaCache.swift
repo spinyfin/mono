@@ -1,6 +1,6 @@
 import Foundation
 
-/// Owned by the serial decode queue, like WorkTreeDeltaCache. Only changed
+/// Owned by the serial decode queue, like ParsedWorkTreeDeltaCache. Only changed
 /// workers are decoded; the view model keeps its existing deduplicated apply path.
 struct WorkerLiveDeltaCache {
     private var sequence: UInt64?

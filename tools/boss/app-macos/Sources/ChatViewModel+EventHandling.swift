@@ -292,6 +292,11 @@ extension ChatViewModel {
             }
             guard acceptWorkTree(productID: product.id, requestID: requestID, revision: revision) else { return }
             guard acceptDoneSelection(doneMetadata, productID: product.id) else { return }
+            let rows = preservingNewerRows(
+                TreeRows(product: product, projects: projects, tasks: tasks, chores: chores, runtimes: taskRuntimes),
+                revision: revision)
+            let (product, projects, tasks, chores, taskRuntimes) =
+                (rows.product, rows.projects, rows.tasks, rows.chores, rows.runtimes)
             refreshAutomationProvenance(for: tasks + chores, productID: product.id)
             if doneMetadata.countsOnly,
                let base = doneMetadata.deltaBaseSequence,
@@ -364,6 +369,7 @@ extension ChatViewModel {
             doneHistory.refreshPending = true
             invalidateWorkCache(.boardLayout)
             if let productID = deletedTask?.productID ?? currentSelectedProductID {
+                boardReadFences[productID]?.deletedRowIDs.insert(id)
                 scheduleWorkTreeRefetch(productID: productID, flow: .itemRefetch)
             }
         case .prReviewTriggered(let workItemId, _, _, let requestId):
@@ -1359,6 +1365,6 @@ extension ChatViewModel {
             refetchBoard(productID: productID)
             return
         }
-        noteBoardRevision(revision, productID: productID)
+        notePatchedRows(revision, productID: productID, ids: cards.map(\.runtime.workItemID))
     }
 }
