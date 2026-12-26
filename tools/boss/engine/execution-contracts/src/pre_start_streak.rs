@@ -83,6 +83,21 @@ struct Streak {
     latest_execution_id: String,
 }
 
+/// Outcome of attempting to withdraw a [`WorkerKind::Standard`] pre-start
+/// streak conditionally on its latest execution id.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WithdrawStandardOutcome {
+    /// No standard streak existed for the driver.
+    Absent,
+    /// The streak's latest execution id changed since it was snapshotted.
+    /// Nothing was removed; callers should re-evaluate and retry.
+    Stale,
+    /// The matching streak was removed. Contains the active alert when the
+    /// removed streak had reached [`PRE_START_FAILURE_STREAK_THRESHOLD`], or
+    /// `None` when a sub-threshold partial count was reset.
+    Removed(Option<SpawnFailureStreak>),
+}
+
 /// Per-(driver, worker kind) consecutive pre-start failure counter. One per
 /// engine, owned by the coordinator.
 ///
@@ -207,6 +222,70 @@ impl PreStartStreakTracker {
         resolved
     }
 
+    /// Latest execution id recorded on `driver`'s current [`WorkerKind::Standard`]
+    /// pre-start streak (including sub-threshold partial streaks), or `None`
+    /// when no standard failures are currently tracked for `driver`.
+    pub fn standard_latest_execution_id(&self, driver: &str) -> Option<String> {
+        self.streaks
+            .lock()
+            .expect("pre-start streak lock poisoned")
+            .get(&StreakKey::new(driver, WorkerKind::Standard))
+            .map(|streak| streak.latest_execution_id.clone())
+    }
+
+    /// Withdraw `driver`'s [`WorkerKind::Standard`] pre-start streak when its
+    /// latest recorded execution still matches `expected_latest_execution_id`
+    /// (for example when `driver`'s traffic share is deliberately set to Off
+    /// and no independently enabled standard dispatch path remains). Distinct
+    /// from [`Self::record_success`]: no successful spawn occurred, while any
+    /// active alert is withdrawn and any sub-threshold partial count resets so
+    /// re-enabling starts fresh. Returns a [`WithdrawStandardOutcome`] so
+    /// callers can distinguish a stale snapshot from an absent or removed
+    /// streak.
+    pub fn try_withdraw_standard_if_latest(
+        &self,
+        driver: &str,
+        expected_latest_execution_id: &str,
+    ) -> WithdrawStandardOutcome {
+        let key = StreakKey::new(driver, WorkerKind::Standard);
+        let outcome = {
+            let mut streaks = self.streaks.lock().expect("pre-start streak lock poisoned");
+            match streaks.get(&key) {
+                None => return WithdrawStandardOutcome::Absent,
+                Some(streak) if streak.latest_execution_id != expected_latest_execution_id => {
+                    return WithdrawStandardOutcome::Stale;
+                }
+                Some(_) => streaks.remove_entry(&key),
+            }
+        };
+        let withdrawn = outcome
+            .filter(|(_, streak)| streak.consecutive_failures >= PRE_START_FAILURE_STREAK_THRESHOLD)
+            .map(|(key, streak)| to_wire(&key, &streak));
+        if withdrawn.is_some() {
+            self.notify_alerts_changed();
+        }
+        WithdrawStandardOutcome::Removed(withdrawn)
+    }
+
+    /// Withdraw `driver`'s [`WorkerKind::Standard`] pre-start streak when its
+    /// latest recorded execution still matches `expected_latest_execution_id`
+    /// (for example when `driver`'s traffic share is deliberately set to Off
+    /// and no independently enabled standard dispatch path remains). Distinct
+    /// from [`Self::record_success`]: no successful spawn occurred, while any
+    /// active alert is withdrawn and any sub-threshold partial count resets so
+    /// re-enabling starts fresh. Returns the active alert that was withdrawn,
+    /// or `None` when nothing active was removed.
+    pub fn withdraw_standard_if_latest(
+        &self,
+        driver: &str,
+        expected_latest_execution_id: &str,
+    ) -> Option<SpawnFailureStreak> {
+        match self.try_withdraw_standard_if_latest(driver, expected_latest_execution_id) {
+            WithdrawStandardOutcome::Removed(alert) => alert,
+            WithdrawStandardOutcome::Absent | WithdrawStandardOutcome::Stale => None,
+        }
+    }
+
     /// Every combination currently at or past the threshold, ordered by
     /// (driver, worker kind) so the report is stable between reads.
     pub fn active_alerts(&self) -> Vec<SpawnFailureStreak> {
@@ -246,6 +325,7 @@ fn to_wire(key: &StreakKey, streak: &Streak) -> SpawnFailureStreak {
 
 #[cfg(test)]
 mod tests {
+    use crate::pre_start_streak::WithdrawStandardOutcome;
     use crate::{
         PRE_START_FAILURE_STREAK_THRESHOLD, PreStartStreakTracker, StreakKey, UNRESOLVED_DRIVER_LABEL, WorkerKind,
     };
@@ -292,6 +372,95 @@ mod tests {
                 .worker_kind
                 .label(),
             "triage"
+        );
+    }
+
+    #[test]
+    fn withdraw_standard_if_latest_clears_matching_standard_only_and_resets_partial_counts() {
+        let tracker = PreStartStreakTracker::default();
+        let mut changes = tracker.subscribe();
+        let bedrock_standard = StreakKey::new("bedrock", WorkerKind::Standard);
+        let bedrock_reviewer = StreakKey::new("bedrock", WorkerKind::Reviewer);
+        let codex_standard = StreakKey::new("codex", WorkerKind::Standard);
+
+        tracker.record_failure(bedrock_standard.clone(), "exec_b1", "acp handshake failed", 100);
+        tracker.record_failure(bedrock_standard.clone(), "exec_b2", "acp handshake failed", 120);
+        tracker.record_failure(bedrock_reviewer.clone(), "exec_r1", "review failed", 130);
+        tracker.record_failure(bedrock_reviewer, "exec_r2", "review failed", 140);
+        tracker.record_failure(codex_standard.clone(), "exec_c1", "codex failed", 150);
+        tracker.record_failure(codex_standard, "exec_c2", "codex failed", 160);
+        changes.mark_unchanged();
+
+        assert_eq!(
+            tracker.standard_latest_execution_id("bedrock").as_deref(),
+            Some("exec_b2")
+        );
+        // Absent driver returns Absent without notifying subscribers.
+        assert_eq!(
+            tracker.try_withdraw_standard_if_latest("grok", "exec_none"),
+            WithdrawStandardOutcome::Absent
+        );
+        assert!(!changes.has_changed().unwrap());
+
+        // Stale execution id returns Stale and does not withdraw a newer failure.
+        assert_eq!(
+            tracker.try_withdraw_standard_if_latest("bedrock", "exec_b1"),
+            WithdrawStandardOutcome::Stale
+        );
+        assert!(!changes.has_changed().unwrap());
+
+        let withdrawn = tracker
+            .withdraw_standard_if_latest("bedrock", "exec_b2")
+            .expect("active standard streak should withdraw");
+        assert_eq!(withdrawn.driver, "bedrock");
+        assert_eq!(withdrawn.worker_kind, "standard");
+        assert!(changes.has_changed().unwrap());
+        changes.mark_unchanged();
+
+        assert_eq!(
+            tracker.try_withdraw_standard_if_latest("bedrock", "exec_b2"),
+            WithdrawStandardOutcome::Absent
+        );
+
+        let alerts = tracker.active_alerts();
+        assert_eq!(
+            alerts
+                .iter()
+                .map(|a| (a.driver.as_str(), a.worker_kind.as_str()))
+                .collect::<Vec<_>>(),
+            vec![("bedrock", "reviewer"), ("codex", "standard")]
+        );
+
+        // Sub-threshold failure before Off resets without waking alert subscribers,
+        // and post-re-enable detection requires two fresh consecutive failures.
+        tracker.record_failure(bedrock_standard.clone(), "exec_b3", "transient", 200);
+        assert!(!changes.has_changed().unwrap());
+        assert!(tracker.withdraw_standard_if_latest("bedrock", "exec_b3").is_none());
+        assert!(!changes.has_changed().unwrap());
+
+        tracker.record_failure(bedrock_standard.clone(), "exec_b4", "post-reenable 1", 300);
+        assert!(
+            tracker
+                .active_alerts()
+                .iter()
+                .all(|a| !(a.driver == "bedrock" && a.worker_kind == "standard"))
+        );
+        tracker.record_failure(bedrock_standard.clone(), "exec_b5", "post-reenable 2", 320);
+        let reraised = tracker
+            .active_alerts()
+            .into_iter()
+            .find(|a| a.driver == "bedrock" && a.worker_kind == "standard")
+            .expect("two post-reenable failures raise a fresh streak");
+        assert_eq!(reraised.consecutive_failures, 2);
+        assert_eq!(reraised.first_failure_epoch_s, 300);
+        assert_eq!(reraised.latest_execution_id, "exec_b5");
+
+        assert!(tracker.record_success(&bedrock_standard).is_some());
+        assert!(
+            tracker
+                .active_alerts()
+                .iter()
+                .all(|a| !(a.driver == "bedrock" && a.worker_kind == "standard"))
         );
     }
 }

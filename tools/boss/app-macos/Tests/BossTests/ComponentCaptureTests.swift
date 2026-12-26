@@ -235,6 +235,55 @@ final class ComponentCaptureTests: XCTestCase {
         }
     }
 
+    func testEngineHealthBannerSceneBuildsEveryDocumentedState() throws {
+        let scene = try XCTUnwrap(ComponentCaptureRegistry.scene(named: "engine-health-banner"))
+        XCTAssertFalse(scene.states.isEmpty)
+        for state in scene.states {
+            let context = ComponentCaptureContext(
+                state: state,
+                fixtureFile: nil,
+                arguments: [],
+                size: scene.defaultSize,
+                appearance: .light
+            )
+            _ = try scene.makeView(context)
+        }
+
+        let tmpRoot = ProcessInfo.processInfo.environment["TEST_TMPDIR"] ?? "/tmp"
+        let fixtureURL = URL(fileURLWithPath: tmpRoot)
+            .appendingPathComponent("engine-health-banner-\(UUID().uuidString).json")
+        defer { try? FileManager.default.removeItem(at: fixtureURL) }
+        let fixture: [String: Any] = [
+            "traffic": [
+                "split": ["grok": 63, "claude": 0, "codex": 5, "agy": 16, "agy-3p": 16, "kiro": 0, "bedrock": 0],
+                "effective": ["grok": 63, "claude": 0, "codex": 5, "agy": 16, "agy-3p": 16, "kiro": 0, "bedrock": 0],
+                "exclusions": [],
+                "all_unavailable": false,
+                "custom": false,
+                "levels": [
+                    "claude": "off", "codex": "a_little", "grok": "a_lot",
+                    "agy": "normal", "agy-3p": "normal", "kiro": "off", "bedrock": "off",
+                ],
+            ],
+            "report": [
+                "anthropic_api_key_present": true,
+                "issues": [],
+                "conditions": [],
+                "conditions_enabled": true,
+            ],
+        ]
+        let fixtureData = try JSONSerialization.data(withJSONObject: fixture)
+        try fixtureData.write(to: fixtureURL)
+        let fixtureContext = ComponentCaptureContext(
+            state: nil,
+            fixtureFile: fixtureURL.path,
+            arguments: [],
+            size: scene.defaultSize,
+            appearance: .dark
+        )
+        _ = try scene.makeView(fixtureContext)
+    }
+
     func testNavigatorSidebarSceneBuildsEveryDocumentedState() throws {
         let scene = try XCTUnwrap(ComponentCaptureRegistry.scene(named: "navigator-sidebar"))
         XCTAssertFalse(scene.states.isEmpty)

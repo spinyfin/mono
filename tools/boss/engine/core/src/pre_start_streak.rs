@@ -5,6 +5,7 @@ use boss_protocol::{EngineHealthIssue, FailureStreakPhase, SpawnFailureStreak};
 
 pub use boss_execution_contracts::{
     FailureEffect, PRE_START_FAILURE_STREAK_THRESHOLD, PreStartStreakTracker, StreakKey, UNRESOLVED_DRIVER_LABEL,
+    WithdrawStandardOutcome,
 };
 
 /// `EngineHealthIssue::kind` of a pre-start spawn-failure streak alert in the

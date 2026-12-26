@@ -452,6 +452,48 @@ final class EngineHealthBannerTests: XCTestCase {
         XCTAssertEqual(BedrockTokenPresence.statusLabel(stored: true), "Stored")
     }
 
+    func testSpawnFailureBannerWithdrawsAlongWithConditionWhenTrafficIsSwitchedOff() throws {
+        let model = makeModel()
+        let alert = Self.streakIssue(
+            title: "bedrock standard workers are failing to start: 2 consecutive failures, none succeeded (first 4 minutes ago)",
+            body: "Latest error (1 minute ago, execution exec_18f3909536a50880_ea4):\nopencode acp exited before initial session handshake"
+        )
+        let condition = try XCTUnwrap(EngineCondition.decode([
+            "kind": "driver_spawn_failure_streak",
+            "scope": ["kind": "driver", "target": "bedrock"],
+            "since_epoch_s": 1_797_939_760,
+            "last_seen_epoch_s": 1_797_939_940,
+            "evidence": "standard: 2 consecutive pre-start failures (latest exec_18f3909536a50880_ea4)",
+            "recommended_handling": "Workers on this driver are failing before their first turn.",
+        ]))
+
+        model.applyEventForTest(.engineHealthResult(
+            apiKeyPresent: true,
+            issues: [alert],
+            conditions: [condition],
+            conditionsEnabled: true
+        ))
+        XCTAssertEqual(model.bannerHealthIssues, [alert])
+        XCTAssertEqual(model.engineConditions, [condition])
+
+        let offSplit = DriverTrafficSplit(
+            grok: 63, claude: 0, codex: 5, agy: 16, agy3p: 16, kiro: 0, bedrock: 0
+        )
+        model.applyEventForTest(.driverTrafficSplitResult(
+            split: offSplit,
+            routing: DriverEffectiveRouting(effective: offSplit, exclusions: [], allUnavailable: false)
+        ))
+        model.applyEventForTest(.engineHealthResult(
+            apiKeyPresent: true,
+            issues: [],
+            conditions: [],
+            conditionsEnabled: true
+        ))
+        XCTAssertEqual(model.driverTrafficSplit.bedrock, 0)
+        XCTAssertTrue(model.bannerHealthIssues.isEmpty)
+        XCTAssertTrue(model.engineConditions.isEmpty)
+    }
+
     private static func streakIssue(title: String, body: String) -> EngineHealthIssue {
         EngineHealthIssue(
             kind: "pre_start_spawn_failure_streak",
