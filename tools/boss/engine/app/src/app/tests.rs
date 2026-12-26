@@ -140,6 +140,65 @@ mod finding_decision_loop {
         }
     }
 
+    struct EphemeralFrontendSocket {
+        path: std::path::PathBuf,
+        _dir: tempfile::TempDir,
+        accept_task: tokio::task::JoinHandle<()>,
+    }
+
+    impl EphemeralFrontendSocket {
+        fn bind(state: Arc<ServerState>) -> Self {
+            let env_tmp = std::env::temp_dir();
+            let base = if env_tmp.join("bfd-00000000").join("f.sock").as_os_str().len() < 96 {
+                env_tmp
+            } else {
+                std::path::PathBuf::from("/tmp")
+            };
+            let dir = tempfile::Builder::new().prefix("bfd-").tempdir_in(base).unwrap();
+            let path = dir.path().join("f.sock");
+            let listener = tokio::net::UnixListener::bind(&path).unwrap();
+            let accept_task = tokio::spawn(async move {
+                while let Ok((stream, _)) = listener.accept().await {
+                    let verified_pid = super::super::peer_pid(&stream).ok();
+                    let proc_name = super::super::session_end::peer_process_name(verified_pid);
+                    let state = Arc::clone(&state);
+                    tokio::spawn(async move {
+                        let _ = super::super::frontend_connection::handle_frontend_connection_named(
+                            stream,
+                            state,
+                            verified_pid,
+                            proc_name,
+                        )
+                        .await;
+                    });
+                }
+            });
+            Self {
+                path,
+                _dir: dir,
+                accept_task,
+            }
+        }
+    }
+
+    impl Drop for EphemeralFrontendSocket {
+        fn drop(&mut self) {
+            self.accept_task.abort();
+        }
+    }
+
+    fn server_state_with_socket(
+        overrides: ServerStateOverrides,
+    ) -> (Arc<ServerState>, tempfile::TempDir, EphemeralFrontendSocket) {
+        let (state, dir) = test_server_state_with_overrides(overrides);
+        let socket = EphemeralFrontendSocket::bind(Arc::clone(&state));
+        *state
+            .frontend_socket_path
+            .lock()
+            .expect("frontend_socket_path mutex poisoned") = Some(socket.path.clone());
+        (state, dir, socket)
+    }
+
     fn seed_confirmation_with_task(db: &WorkDb, with_pr_snapshot: bool) -> (String, OperatorQuestion) {
         let product = db
             .create_product(
@@ -256,7 +315,7 @@ mod finding_decision_loop {
             ),
         );
         let model = FailingModel::new();
-        let (state, _dir) = test_server_state_with_overrides(ServerStateOverrides {
+        let (state, _dir, _socket) = server_state_with_socket(ServerStateOverrides {
             utility_model: Some(model.clone()),
             propose_agent_program: Some(agent),
             ..Default::default()
@@ -335,7 +394,7 @@ mod finding_decision_loop {
                  printf '%s\\n' '{{\"type\":\"assistant\",\"message\":{{\"id\":\"msg_retry_2\",\"model\":\"claude-sonnet-5-5\",\"usage\":{{\"input_tokens\":40,\"output_tokens\":85,\"cache_creation_input_tokens\":0,\"cache_read_input_tokens\":290}}}}}}'"
             ),
         );
-        let (state, _dir) = test_server_state_with_overrides(ServerStateOverrides {
+        let (state, _dir, _socket) = server_state_with_socket(ServerStateOverrides {
             propose_agent_program: Some(agent),
             ..Default::default()
         });
@@ -379,7 +438,7 @@ mod finding_decision_loop {
                  grep -q 'already submitted in this run' scratch/dup.err"
             ),
         );
-        let (state, _dir) = test_server_state_with_overrides(ServerStateOverrides {
+        let (state, _dir, _socket) = server_state_with_socket(ServerStateOverrides {
             propose_agent_program: Some(agent),
             ..Default::default()
         });
@@ -422,7 +481,7 @@ mod finding_decision_loop {
                  \"$BOSS_BIN\" propose finding-decision --question-id oq_example --file scratch/decisions.json >/dev/null"
             ),
         );
-        let (state, _dir) = test_server_state_with_overrides(ServerStateOverrides {
+        let (state, _dir, _socket) = server_state_with_socket(ServerStateOverrides {
             propose_agent_program: Some(agent),
             ..Default::default()
         });
@@ -500,7 +559,7 @@ mod finding_decision_loop {
                 pid_file.display()
             ),
         );
-        let (state, _dir) = test_server_state_with_overrides(ServerStateOverrides {
+        let (state, _dir, _socket) = server_state_with_socket(ServerStateOverrides {
             propose_agent_program: Some(slow_agent),
             ..Default::default()
         });
@@ -557,7 +616,7 @@ mod finding_decision_loop {
             "prose-only.sh",
             &format!("printf '%s\\n' '{prose_payload}'"),
         );
-        let (state2, _dir2) = test_server_state_with_overrides(ServerStateOverrides {
+        let (state2, _dir2, _socket2) = server_state_with_socket(ServerStateOverrides {
             propose_agent_program: Some(prose_agent),
             ..Default::default()
         });
@@ -584,7 +643,7 @@ mod finding_decision_loop {
                 pid_file.display()
             ),
         );
-        let (state, _dir) = test_server_state_with_overrides(ServerStateOverrides {
+        let (state, _dir, _socket) = server_state_with_socket(ServerStateOverrides {
             propose_agent_program: Some(agent),
             ..Default::default()
         });
@@ -640,7 +699,7 @@ mod finding_decision_loop {
             &format!("touch '{}'\nexit 1", marker.display()),
         );
         let model = FailingModel::new();
-        let (state, _dir) = test_server_state_with_overrides(ServerStateOverrides {
+        let (state, _dir, _socket) = server_state_with_socket(ServerStateOverrides {
             utility_model: Some(model.clone()),
             propose_agent_program: Some(agent),
             ..Default::default()
@@ -674,7 +733,7 @@ mod finding_decision_loop {
             "failing-agent.sh",
             &format!("touch '{}'\nexit 1", marker.display()),
         );
-        let (state, _dir) = test_server_state_with_overrides(ServerStateOverrides {
+        let (state, _dir, _socket) = server_state_with_socket(ServerStateOverrides {
             propose_agent_program: Some(agent),
             ..Default::default()
         });

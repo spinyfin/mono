@@ -100,6 +100,7 @@ boss-engine-pr-publication = { path = "../../pr-publication" }
 boss-review-guide = { path = "../../review-guide" }
 boss-review-guide-workspace = { path = "../../review-guide-workspace" }
 boss-engine-recovery = { path = "../../recovery" }
+boss-engine-shell-guard = { path = "../../shell-guard" }
 boss-protocol = { path = "../../../protocol" }
 boss-protocol-spoke = { path = "../../../protocol-spoke" }
 boss-engine-settings = { path = "../../settings" }

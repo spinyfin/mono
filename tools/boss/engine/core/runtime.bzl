@@ -356,6 +356,7 @@ def runtime_libraries():
             "//tools/boss/engine/merge-intent-review",
             "//tools/boss/engine/completion",
             "//tools/boss/engine/conflict-diagnosis",
+            "//tools/boss/engine/shell-guard",
             "//tools/boss/engine/cost-pricing",
             "//tools/boss/engine/cost-report",
             "//tools/boss/engine/coordinator-chat",

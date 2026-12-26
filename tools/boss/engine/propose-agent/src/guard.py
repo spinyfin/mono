@@ -6,6 +6,12 @@ from pathlib import Path
 import shlex
 import sys
 
+if "__file__" in globals():
+    _guard_dir = str(Path(__file__).resolve().parent)
+    if _guard_dir not in sys.path:
+        sys.path.insert(0, _guard_dir)
+from guard_common import check_file_flag_args, split_simple_command
+
 
 def contains(root: Path, candidate: Path) -> bool:
     return candidate.resolve().is_relative_to(root.resolve())
@@ -61,29 +67,11 @@ def permitted(payload, root: Path) -> bool:
     if args.get("run_in_background"):
         return False
     raw_command = args.get("command", "")
-    if not isinstance(raw_command, str) or any(c in raw_command for c in "`\n\r\\"):
+    if not isinstance(raw_command, str):
         return False
     command = normalize_leading_boss_bin(raw_command, boss_bin)
-    if "$" in command:
-        return False
-
-    quote = None
-    for index, char in enumerate(command):
-        if quote:
-            if char == quote:
-                quote = None
-        elif char in "\"'":
-            quote = char
-        elif char in ";&|<>*?[]{}~" or (char == "#" and (index == 0 or command[index - 1].isspace())):
-            return False
-    if quote is not None:
-        return False
-
-    try:
-        argv = shlex.split(command)
-    except ValueError:
-        return False
-    if len(argv) < 3:
+    argv = split_simple_command(command)
+    if argv is None or len(argv) < 3:
         return False
 
     program, rest = argv[0], argv[1:]
@@ -99,13 +87,12 @@ def permitted(payload, root: Path) -> bool:
     if any(arg.startswith(("--socket", "--output", "--list", "--redeliver")) for arg in tail):
         return False
 
-    for index, arg in enumerate(tail):
-        flag, eq, inline_val = arg.partition("=")
-        if flag == "--file" or flag.endswith("-file"):
-            value = inline_val if eq else (tail[index + 1] if index + 1 < len(tail) else "")
-            target = resolve_in_root(root, value)
-            if target is None or not (target.resolve() == input_file or contains(scratch, target)):
-                return False
+    def allowed_file_arg(value: str) -> bool:
+        target = resolve_in_root(root, value)
+        return target is not None and (target.resolve() == input_file or contains(scratch, target))
+
+    if not check_file_flag_args(tail, allowed_file_arg):
+        return False
 
     return True
 

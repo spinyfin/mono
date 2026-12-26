@@ -1,0 +1,24 @@
+load("@rules_rust//rust:defs.bzl", "rust_library", "rust_test")
+
+exports_files(["Cargo.toml"])
+
+rust_library(
+    name = "shell-guard",
+    srcs = glob(["src/**/*.rs"]),
+    compile_data = ["src/guard_common.py"],
+    crate_name = "boss_engine_shell_guard",
+    crate_root = "src/lib.rs",
+    edition = "2024",
+    visibility = [
+        "//tools/boss/engine/core:__pkg__",
+        "//tools/boss/engine/propose-agent:__pkg__",
+    ],
+)
+
+rust_test(
+    name = "shell-guard_test",
+    size = "small",
+    compile_data = ["src/guard_common.py"],
+    crate = ":shell-guard",
+    edition = "2024",
+)
