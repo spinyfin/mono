@@ -1184,14 +1184,12 @@ mod board_runtime_tests {
         let (root, _) = boss_work_db::test_support::seed_published_guide(&state.work_db, 25);
         // A later capture moves the series to a newer comparison while the
         // published version stays readable.
+        let mut packet = boss_work_db::test_support::review_guide_source_packet("base2", "head2");
+        packet.canonical_pr_url = "https://github.com/acme/widget/pull/25".to_owned();
+        packet.pr_number = 25;
         state
             .work_db
-            .persist_pr_review_guide_source_capture(
-                &root,
-                2,
-                boss_work_db::PrSourceCaptureTrigger::Poller,
-                &boss_work_db::test_support::review_guide_source_packet("base2", "head2"),
-            )
+            .persist_pr_review_guide_source_capture(&root, 2, boss_work_db::PrSourceCaptureTrigger::Poller, &packet)
             .unwrap();
         let (runtime, _changes_tx, _watch_rx) = test_runtime(&state);
         let (mac_summary, mac_content) = mac_guide(&state, &root).await;
