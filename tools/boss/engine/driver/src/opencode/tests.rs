@@ -651,8 +651,8 @@ fn opencode_config_and_instructions_enable_progress_updates_without_changing_oth
     );
     assert_eq!(
         rendered["provider"]["amazon-bedrock"]["models"][config::MODEL]["reasoning"],
-        json!(false),
-        "Ergo returns encrypted redactedContent and exposes no ConverseStream effort knob"
+        json!(true),
+        "default-off skip flag keeps reasoning=true and the low-effort request shape"
     );
 
     let opencode_driver = OpencodeBedrockDriver::default();
