@@ -781,6 +781,7 @@ mod cross_product_dependency_tests;
 mod gatekeeper_backlog_pacing_tests;
 mod gatekeeper_card_effects_tests;
 mod gatekeeper_owner_pending_tests;
+mod gatekeeper_resume_question_repair_tests;
 mod gatekeeper_routing_tests;
 mod operator_disposition_tests;
 mod retired_attempt_decision_tests;

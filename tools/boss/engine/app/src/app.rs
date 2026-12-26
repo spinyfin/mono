@@ -1857,6 +1857,9 @@ impl ServerState {
         work_db.set_bg_coordinator_resume_answers(
             feature_flags.is_enabled(boss_feature_flags::BG_COORDINATOR_RESUME_ANSWERS_FLAG),
         )?;
+        work_db.set_bg_coordinator_resume_question_repair(
+            feature_flags.is_enabled(boss_feature_flags::BG_COORDINATOR_RESUME_QUESTION_REPAIR_FLAG),
+        )?;
         work_db.set_owner_question_placement(
             feature_flags.is_enabled(boss_feature_flags::OWNER_QUESTION_PLACEMENT_FLAG),
         )?;

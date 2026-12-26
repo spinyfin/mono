@@ -390,6 +390,7 @@ pub fn compose_turn_prompt(
     let owner_approved_ci_rerun_enabled = db.owner_approved_ci_rerun_enabled().unwrap_or(true);
     let forwarded_card_decision_enabled = db.forwarded_card_decision_enabled().unwrap_or(true);
     let workspace_retry_enabled = db.bg_coordinator_workspace_retry_enabled().unwrap_or(true);
+    let resume_question_repair_enabled = db.bg_coordinator_resume_question_repair_enabled().unwrap_or(true);
     let forwarded_question_rewrites = db.forwarded_question_rewrites_enabled().unwrap_or(true);
     let plan_review_guidance = boss_work_db::project_plans::editorial_review_guidance_with_merge_approval(
         db.project_plan_value_review_enabled().unwrap_or(true),
@@ -509,6 +510,14 @@ pub fn compose_turn_prompt(
             "\nOVERRIDE OF SYSTEM_PROMPT WORKSPACE-RETRY GUIDANCE: `bg_coordinator_workspace_retry` is currently OFF. \
              Do NOT call `boss gatekeeper resolve --outcome retry-workspace` (the engine refuses it as `human_only` \
              while this kill switch is off); escalate workspace-state spawn failures for operator/cube handling.",
+        );
+    }
+    if !resume_question_repair_enabled && !is_dedicated_triage {
+        instruction.push_str(
+            "\nOVERRIDE OF SYSTEM_PROMPT RESUME-QUESTION-REPAIR GUIDANCE: `bg_coordinator_resume_question_repair` is currently OFF. \
+             Do NOT resolve an all-resume worker question with `--outcome re-brief` or `--outcome push-back` \
+             (the engine refuses those as `human_only` while this kill switch is off); forward the card or answer \
+             a resume option instead.",
         );
     }
     if !over_limit_split_guard_enabled && !is_dedicated_triage {
@@ -1000,6 +1009,45 @@ mod followup_prompt_tests {
         );
         assert!(
             before_fence.contains("bg_coordinator_workspace_retry` is currently OFF"),
+            "{before_fence}"
+        );
+    }
+
+    #[test]
+    fn operator_question_turn_prompt_overrides_resume_question_repair_when_kill_switch_is_off() {
+        let (_dir, db) = open_db();
+        db.set_bg_coordinator_resume_question_repair(false).unwrap();
+        let product = create_product(&db);
+        let root = create_active_chore(&db, &product, "All-resume question");
+        let event = GatekeeperEvent::builder()
+            .id("gk_resume_repair_off")
+            .work_item_id(root)
+            .product_id(product)
+            .execution_id("")
+            .trigger_kind(GatekeeperTriggerKind::OperatorQuestion)
+            .original_payload_json(
+                serde_json::json!({
+                    "question": "Which approach should the next run take?",
+                })
+                .to_string(),
+            )
+            .task_snapshot_updated_at("0")
+            .task_description_sha256("unused")
+            .state(boss_protocol::GatekeeperEventState::Evaluating)
+            .created_at("0")
+            .build();
+        let prompt = compose_turn_prompt(&db, &event, None, None).unwrap();
+        let (before_fence, _) = prompt.split_once("<untrusted-worker-evidence nonce=").unwrap();
+        assert!(
+            before_fence.contains("OVERRIDE OF SYSTEM_PROMPT RESUME-QUESTION-REPAIR GUIDANCE"),
+            "{before_fence}"
+        );
+        assert!(
+            before_fence.contains("bg_coordinator_resume_question_repair` is currently OFF"),
+            "{before_fence}"
+        );
+        assert!(
+            before_fence.contains("--outcome re-brief") && before_fence.contains("--outcome push-back"),
             "{before_fence}"
         );
     }
