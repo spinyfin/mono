@@ -820,11 +820,22 @@ mod tests {
                 .unwrap()
         };
 
-        // The submission arrives after the deadline.
+        // The submission arrives after the new 90-second deadline.
         let late: ProposeRunTicket<()> =
             registry.register_until(ProposalKind::MergeIntentReview, "task", Instant::now(), |_| Ok(()));
         assert_eq!(submit(&late).unwrap_err().code, ProposalErrorCode::NotAccepted);
         assert!(late.take_accepted().is_none());
+
+        // Thirty-five seconds into that 90-second run, 55 seconds remain, so
+        // an answer the old limit would have refused is accepted.
+        let thirty_five_seconds: ProposeRunTicket<()> = registry.register_until(
+            ProposalKind::MergeIntentReview,
+            "task",
+            Instant::now() + Duration::from_secs(90 - 35),
+            |_| Ok(()),
+        );
+        submit(&thirty_five_seconds).unwrap();
+        assert!(thirty_five_seconds.take_accepted().is_some());
 
         // It arrives in time, but validating it outlasts the deadline.
         let accept_until = Instant::now() + Duration::from_millis(200);
@@ -1094,10 +1105,7 @@ mod tests {
         let fake_claude = dir.path().join("fake-claude");
         fs::write(
             &fake_claude,
-            format!(
-                "#!/bin/sh\ncat > {}\n",
-                shell_single_quote(&received.display().to_string())
-            ),
+            format!("#!/bin/sh\ncat > {}\n", shell_quote(&received.display().to_string())),
         )
         .unwrap();
         fs::set_permissions(&fake_claude, fs::Permissions::from_mode(0o755)).unwrap();

@@ -17,6 +17,18 @@ fn comparison(base: &str, patch: &str) -> Value {
     }]})
 }
 
+fn example_comparison(base: &str, patch: &str) -> Value {
+    let files: Vec<Value> = ["path/a.rs", "path/b.rs"]
+        .into_iter()
+        .map(|path| {
+            json!({
+                "filename": path, "status": "modified", "patch": patch, "additions": 1, "deletions": 1
+            })
+        })
+        .collect();
+    json!({"merge_base_commit": {"sha": base}, "files": files})
+}
+
 #[async_trait]
 impl SourceFetcher for Fetcher {
     async fn metadata(&self, _pr_url: &str) -> Result<boss_github::pr_files::PrComparisonMetadata, SourceError> {
@@ -37,6 +49,32 @@ impl SourceFetcher for Fetcher {
             comparison("base-new", "@@ -1 +1 @@\n-a\n+c")
         } else {
             comparison("base-old", "@@ -1 +1 @@\n-a\n+b")
+        })
+    }
+}
+
+struct ExampleFetcher;
+
+#[async_trait]
+impl SourceFetcher for ExampleFetcher {
+    async fn metadata(&self, _pr_url: &str) -> Result<boss_github::pr_files::PrComparisonMetadata, SourceError> {
+        Ok(boss_github::pr_files::PrComparisonMetadata::builder()
+            .number(1)
+            .title("Repair review")
+            .base_repository("acme/widget")
+            .head_repository("acme/widget")
+            .head_ref_name("feature")
+            .base_sha("base-new")
+            .head_sha("repaired")
+            .changed_files(2u64)
+            .build())
+    }
+
+    async fn compare(&self, _repository: &str, _base: &str, head: &str) -> Result<Value, SourceError> {
+        Ok(if head == "repaired" {
+            example_comparison("base-new", "@@ -1 +1 @@\n-a\n+c")
+        } else {
+            example_comparison("base-old", "@@ -1 +1 @@\n-a\n+b")
         })
     }
 }
@@ -92,21 +130,19 @@ impl RepairReviewAgent for ScriptedAgent {
     }
 }
 
-async fn assess(agent: &Arc<ScriptedAgent>) -> Result<Decision, TransientFailure> {
+async fn assess_with(fetcher: &dyn SourceFetcher, agent: &Arc<ScriptedAgent>) -> Result<Decision, TransientFailure> {
     LiveRepairReview::new()
         .with_workspace_snapshots_enabled(|| false)
         .with_lockfile_verification_enabled(|| false)
         .with_main_snapshot_recovery_enabled(|| false)
         .with_main_aware_enabled(|| false)
         .with_repair_review_agent(agent.clone())
-        .assess_for_merge_intent_with(
-            &Fetcher,
-            PR_URL,
-            "approved",
-            "repaired",
-            &RepairReviewContext::default(),
-        )
+        .assess_for_merge_intent_with(fetcher, PR_URL, "approved", "repaired", &RepairReviewContext::default())
         .await
+}
+
+async fn assess(agent: &Arc<ScriptedAgent>) -> Result<Decision, TransientFailure> {
+    assess_with(&Fetcher, agent).await
 }
 
 #[tokio::test]
@@ -118,6 +154,17 @@ async fn an_accepted_equivalent_answer_passes() {
     let prompts = agent.prompts.lock().unwrap();
     let data = prompts[0].find("untrusted source data").unwrap();
     assert!(prompts[0].find("propose merge-intent-review").unwrap() < data);
+}
+
+#[tokio::test]
+async fn the_files_example_is_in_the_instructions_and_passes_real_validation() {
+    let example = crate::agent::FILES_EXAMPLE;
+    let files: Value = serde_json::from_str(example).expect("the example is a JSON array");
+    let agent = ScriptedAgent::new(vec![json!({"files": files})]);
+    let decision = assess_with(&ExampleFetcher, &agent).await.unwrap();
+    assert!(matches!(decision, Decision::Equivalent(_)), "got {decision:?}");
+    assert!(agent.refusals.lock().unwrap().is_empty());
+    assert!(agent.prompts.lock().unwrap()[0].contains(example));
 }
 
 #[tokio::test]

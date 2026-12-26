@@ -188,6 +188,22 @@ async fn an_answer_for_a_head_the_pr_has_left_is_refused() {
 }
 
 #[tokio::test]
+async fn an_answer_after_the_old_limit_is_accepted_within_the_new_one() {
+    let dir = tempfile::tempdir().unwrap();
+    let accepted = dir.path().join("accepted");
+    let (state, _state_dir) = server(script(dir.path(), "agent.sh", &accepted_then_exit(&accepted)));
+
+    // Start the run with the budget it would have left after 35 seconds of a
+    // 90-second allowance, so the answer lands past the old 35-second limit
+    // without spending that long in the test.
+    let remaining = super::super::merge_intent_review::DEADLINE - Duration::from_secs(35);
+    let decision = assess(engine_agent(&state, remaining)).await.unwrap();
+
+    assert!(matches!(decision, Decision::Equivalent(_)), "got {decision:?}");
+    assert!(accepted.exists());
+}
+
+#[tokio::test]
 async fn a_late_answer_is_an_unavailable_model() {
     let dir = tempfile::tempdir().unwrap();
     let (state, _state_dir) = server(script(dir.path(), "agent.sh", "sleep 60"));
