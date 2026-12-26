@@ -112,6 +112,22 @@ fn unrequested_scope_review_flag_restores_previous_scope_instructions() {
                 prompt.contains("removing something the user did ask for still is"),
                 unrequested_enabled
             );
+            assert_eq!(
+                prompt.contains(
+                    "Do not ask the user whether to add it, either in the questions manifest or under Risks / open questions"
+                ),
+                unrequested_enabled
+            );
+            assert_eq!(
+                prompt.contains(
+                    "Something the user asked for later (quoted in the doc with where they asked) is not unrequested and is not removed by this rule"
+                ),
+                unrequested_enabled
+            );
+            assert_eq!(
+                prompt.contains("That later ask is not itself approval"),
+                unrequested_enabled
+            );
             if kind == ExecutionKind::ProjectDesign {
                 assert_eq!(
                     prompt.contains(super::super::design::SCOPE_VS_ASK_SECTION_REQUIREMENT_WITH_UNREQUESTED_CHECK),

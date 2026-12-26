@@ -640,6 +640,21 @@ async fn project_plan_unrequested_scope_review_flag_is_mirrored_for_prompt_compo
             .project_plan_unrequested_scope_review_enabled()
             .unwrap()
     );
+    call_plan_verb(
+        &fx.server_state,
+        None,
+        FrontendRequest::UnsetFeatureFlag {
+            name: boss_feature_flags::PROJECT_PLAN_UNREQUESTED_SCOPE_REVIEW_FLAG.into(),
+            source: Some("test".into()),
+        },
+    )
+    .await;
+    assert!(
+        fx.server_state
+            .work_db
+            .project_plan_unrequested_scope_review_enabled()
+            .unwrap()
+    );
 }
 
 struct RecordingDirectMergeExecutor {

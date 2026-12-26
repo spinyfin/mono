@@ -64,24 +64,6 @@ pub(crate) const PROJECT_PLAN_VALUE_REVIEW_METADATA_KEY: &str = "project_plan_va
 pub(crate) const PROJECT_PLAN_SCOPE_REVIEW_METADATA_KEY: &str = "project_plan_scope_review";
 pub(crate) const PROJECT_PLAN_UNREQUESTED_SCOPE_REVIEW_METADATA_KEY: &str = "project_plan_unrequested_scope_review";
 
-/// Turn guidance for a `project_plan_review` event with `project_plan_merge_approval`
-/// and `project_plan_unrequested_scope_review` enabled (the defaults). See
-/// [`editorial_review_guidance_with_flags`] for runtime kill-switch control.
-pub fn editorial_review_guidance(value_review: bool, scope_review: bool) -> String {
-    editorial_review_guidance_with_flags(value_review, scope_review, true, true)
-}
-
-/// Turn guidance for a `project_plan_review` event with
-/// `project_plan_unrequested_scope_review` enabled (the default). See
-/// [`editorial_review_guidance_with_flags`] for runtime kill-switch control.
-pub fn editorial_review_guidance_with_merge_approval(
-    value_review: bool,
-    scope_review: bool,
-    merge_approval: bool,
-) -> String {
-    editorial_review_guidance_with_flags(value_review, scope_review, merge_approval, true)
-}
-
 /// Turn guidance for a `project_plan_review` event. `value_review` is the
 /// `project_plan_value_review` kill switch; `scope_review` is the
 /// `project_plan_scope_review` kill switch; `merge_approval` is the
@@ -89,7 +71,8 @@ pub fn editorial_review_guidance_with_merge_approval(
 /// `project_plan_unrequested_scope_review` kill switch. Off restores the
 /// previous scope guidance while leaving `project_plan_scope_review` active.
 /// The coordinator reviews only; it never rewrites the plan or generates tasks
-/// itself.
+/// itself. Pass every kill switch from the live metadata so a caller cannot
+/// silently ignore one.
 pub fn editorial_review_guidance_with_flags(
     value_review: bool,
     scope_review: bool,
@@ -225,9 +208,9 @@ Also check `## Scope vs. the ask` against the project goal or design brief (the 
   - the design doc lacks the `## Scope vs. the ask` section (placed first after the title);
   - the section's quoted ask ("What was asked") does not match the project goal or design brief;
   - the doc plainly narrows, widens or reframes the ask (for example, non-goals that exclude part of the stated goal) without listing it as a scope decision ("Decision S1: ...");
-  - the doc or plan adds an unrequested feature, screen, command or setting (including one introduced to answer an open question in the brief or placed in its own PR) that is not required for the requested outcome — return `request-changes` so the design worker removes it; {no_owner_pass_clause};
+  - the doc or plan adds an unrequested feature, screen, command or setting (including one introduced to answer an open question in the brief or placed in its own PR) that is not required for the requested outcome — return `request-changes` so the design worker removes it; {no_owner_pass_clause}. Something the user asked for later (quoted in the doc with where they asked) is not unrequested and is not removed by this rule; it stays listed as a scope decision and goes to signoff as before. That later ask is not itself approval;
   - the doc or plan includes an unrequested addition that the requested outcome genuinely cannot work without, yet states "Scope changes: None" or omits it as a scope addition explaining why it is required;
-  - a revision lists removing an unrequested feature from an earlier draft as a scope change or decision (scope is measured against the original ask, so removing something nobody asked for is not a scope change, needs no approval, and must not be listed as a decision — removing something the user did ask for still is a scope change and still requires a decision);
+  - a revision lists removing an unrequested addition from an earlier draft as a scope change or decision (scope is measured against the original ask, so removing something nobody asked for is not a scope change, needs no approval, and must not be listed as a decision — removing something the user did ask for still is a scope change and still requires a decision);
   - plan rows deliver work outside the stated scope.
 {scope_decision_check}
 "#
