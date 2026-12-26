@@ -3,6 +3,20 @@
 use crate::*;
 use boss_protocol::{NEXT_ACTOR_BOSS, NEXT_ACTOR_EXTERNAL, NEXT_ACTOR_HUMAN, StatusReasonSummary};
 
+/// A standing merge request can still owe an engine repair before an execution
+/// exists. Preserve that ownership without claiming the repair is running.
+pub(crate) fn refine_merge_owner(task: &mut Task) {
+    if matches!(
+        task.blocked_reason.as_deref(),
+        Some("ci_failure" | "ci_failure_exhausted" | "ci_flaky_retriggered")
+    ) && (crate::merge::merge_blocking::engine_repairs_checks(task)
+        || crate::merge::merge_blocking::engine_resolves_conflict_first(task))
+        && let Some(summary) = task.blocked_status_summary.as_mut()
+    {
+        summary.next_actor = Some(NEXT_ACTOR_BOSS.to_owned());
+    }
+}
+
 pub(crate) fn summary(conn: &Connection, task: &Task) -> Result<Option<StatusReasonSummary>> {
     if !matches!(
         task.blocked_reason.as_deref(),

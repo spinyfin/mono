@@ -1194,6 +1194,13 @@ mod tests {
                 "{code}: {}",
                 summary.summary
             );
+            // CI summaries now use the fixture's actual repair state, while
+            // the context-free mapping deliberately makes no progress claim.
+            let phrase = match *code {
+                "ci_failure" | BLOCKED_REASON_CI_FLAKY_RETRIGGERED => "No CI repair running: no repair queued",
+                "ci_failure_exhausted" => "CI repair attempts used up (0/3)",
+                _ => phrase,
+            };
             assert!(
                 summary
                     .summary

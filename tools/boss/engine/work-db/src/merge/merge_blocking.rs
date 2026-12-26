@@ -665,6 +665,7 @@ pub(crate) fn project(task: &mut Task, sig: Option<&MergeBlockingSignals>) {
     }
     task.merge_blocking_state = resolve(task, sig).map(Box::new);
     crate::status_reason::refine_merge_conflict_blocked_summary(task);
+    crate::ci::ci_repair_status::refine_merge_owner(task);
     if sig.is_some_and(|s| s.engine_owns_conflicts && !s.has_live_ci_repair) {
         refine_handed_back_ci_blocked_summary(task);
     }
