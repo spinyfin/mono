@@ -296,6 +296,10 @@ class Handler(BaseHTTPRequestHandler):
             errors.append("unexpected models fallback list")
         if "route" in body and body["route"] is not None:
             errors.append("unexpected route override")
+        if "preset" in body and body["preset"] is not None:
+            errors.append("unexpected preset override")
+        if "plugins" in body and body["plugins"] is not None:
+            errors.append("unexpected plugins override")
         if body.get("provider") != self.server.provider_policy:
             errors.append(f"unexpected provider policy: {body.get('provider')!r}")
         return errors
@@ -382,7 +386,11 @@ class Handler(BaseHTTPRequestHandler):
                 record("402")
                 self._json_error(402, "Insufficient credits", error_type="payment_required")
                 return
-            if "NO_PROVIDER_CONTRACT" in last_user_text:
+            if take_marker("FORBIDDEN_CONTRACT"):
+                record("403")
+                self._json_error(403, "Key limit exceeded", error_type="permission_denied")
+                return
+            if take_marker("NO_PROVIDER_404_CONTRACT"):
                 record("404-no-provider")
                 self._json_error(
                     404,
@@ -390,13 +398,34 @@ class Handler(BaseHTTPRequestHandler):
                     error_type="no_endpoints_found",
                 )
                 return
-            if "NO_PROVIDER_503_CONTRACT" in last_user_text:
+            if take_marker("NO_PROVIDER_503_CONTRACT"):
                 record("503-no-provider")
                 self._json_error(
                     503,
                     "No endpoints found matching your data policy",
                     error_type="no_endpoints_found",
                 )
+                return
+            if take_marker("METADATA_RAW_CONTRACT"):
+                record("metadata-raw")
+                error = {
+                    "code": 401,
+                    "message": "Provider returned error",
+                    "metadata": {
+                        "provider_name": "Morph",
+                        "raw": "CANARY_METADATA_RAW_SECRET",
+                        "error_type": "authentication",
+                    },
+                }
+                body = json.dumps({"error": error}).encode("utf-8")
+                self.send_response(401)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                try:
+                    self.wfile.write(body)
+                except (BrokenPipeError, ConnectionResetError):
+                    pass
                 return
             if take_marker("IN_STREAM_429_CONTRACT"):
                 record("in-stream-429")
@@ -460,7 +489,7 @@ class Handler(BaseHTTPRequestHandler):
                             "bash",
                             {
                                 "description": "scrub openrouter key",
-                                "command": 'test -z "$BOSS_OPENROUTER_API_KEY" && echo OR_TOKEN_SCRUBBED',
+                                "command": 'test -z "$BOSS_OPENROUTER_API_KEY" && echo ROOT_OR_TOKEN_SCRUBBED; while [ ! -f CAPTURE_ACK ]; do /bin/sleep 0.01; done',
                             },
                         ),
                         provider="Morph",

@@ -2,10 +2,8 @@
 import json
 import os
 from pathlib import Path
-import select
 import shlex
 import shutil
-import signal
 import socket
 import subprocess
 import sys
@@ -13,169 +11,13 @@ import tempfile
 import threading
 import time
 
+from acp_bridge import bridge, emit_failure_diagnostics, pythonpath_for_subprocess, read_bridge_status
+
 FAKE_CONTRACT_SECRET = "FAKE_CONTRACT_SECRET"
-BRIDGE_STATUS_FILE = "bridge-status.json"
-BRIDGE_STATUS_WAIT_S = 2.0
-DIAG_TAIL_CHARS = 6000
 
 
 def scrub_secret(text):
     return text.replace(FAKE_CONTRACT_SECRET, "<REDACTED>")
-
-
-def write_bridge_status(root, status):
-    target = root / BRIDGE_STATUS_FILE
-    tmp = root / f"{BRIDGE_STATUS_FILE}.tmp"
-    try:
-        tmp.write_text(json.dumps(status))
-        os.replace(tmp, target)
-    except OSError:
-        pass
-
-
-def read_tail(path, limit=DIAG_TAIL_CHARS):
-    if not path.exists():
-        return "<missing>"
-    try:
-        text = path.read_text(errors="replace")
-    except OSError as exc:
-        return f"<unreadable: {type(exc).__name__}>"
-    return scrub_secret(text)[-limit:]
-
-
-def read_bridge_status(root):
-    status_path = root / BRIDGE_STATUS_FILE
-    if not status_path.exists():
-        return {}
-    try:
-        loaded = json.loads(status_path.read_text(errors="replace"))
-    except (OSError, json.JSONDecodeError):
-        return {}
-    return loaded if isinstance(loaded, dict) else {}
-
-
-def emit_failure_diagnostics(root, probe_exit, elapsed_s, stage):
-    status = read_bridge_status(root)
-    if status.get("exit_reason") == "running":
-        deadline = time.monotonic() + BRIDGE_STATUS_WAIT_S
-        while time.monotonic() < deadline:
-            time.sleep(0.02)
-            status = read_bridge_status(root)
-            if status.get("exit_reason") != "running":
-                break
-    raw_reason = status.get("exit_reason", "unknown")
-    reason = scrub_secret(str(raw_reason)).replace("\n", " ").replace("\r", " ")
-    host_exit = status.get("host_exit_code")
-    connected = bool(status.get("connected", False))
-    print(
-        f"ACP_CONTRACT_DIAG probe_exit={probe_exit} bridge_exit_reason={reason} "
-        f"host_exit_code={host_exit} socket_connected={str(connected).lower()} "
-        f"elapsed_s={elapsed_s:.2f} stage={stage}",
-        file=sys.stderr,
-        flush=True,
-    )
-    for name in ("agent.log", "probe.log", "host.jsonl"):
-        print(f"--- tail {name} ---", file=sys.stderr)
-        print(read_tail(root / name), file=sys.stderr, flush=True)
-
-
-def bridge(host, runtime, root):
-    root = Path(root)
-    sock = str(root / "a.sock")
-    started = time.monotonic()
-    connected = False
-    exit_reason = "running"
-    host_exit_code = None
-
-    def record_status():
-        write_bridge_status(
-            root,
-            {
-                "connected": connected,
-                "exit_reason": exit_reason,
-                "host_exit_code": host_exit_code,
-                "elapsed_s": round(time.monotonic() - started, 3),
-            },
-        )
-
-    def handle_sigterm(_signum, _frame):
-        nonlocal exit_reason
-        if exit_reason == "running":
-            exit_reason = "sigterm"
-        raise SystemExit(143)
-
-    signal.signal(signal.SIGTERM, handle_sigterm)
-    child = subprocess.Popen([host, "--socket", sock, "--journal", str(root / "host.jsonl"),
-                              "--", runtime, "acp"])
-    record_status()
-    connection = None
-    try:
-        for _ in range(1000):
-            if child.poll() is not None:
-                exit_reason = f"host_exited_before_connect:{child.returncode}"
-                raise RuntimeError(f"host exited {child.returncode}")
-            attempt = socket.socket(socket.AF_UNIX)
-            try:
-                attempt.connect(sock)
-                connection = attempt
-                connected = True
-                record_status()
-                break
-            except (FileNotFoundError, ConnectionRefusedError):
-                attempt.close()
-                time.sleep(.01)
-            except BaseException:
-                attempt.close()
-                raise
-        else:
-            exit_reason = "host_socket_timeout"
-            raise RuntimeError("host socket did not appear")
-        connection.sendall(b'{"replay_from":1}\n')
-        buffer = b""
-        while True:
-            readable, _, _ = select.select([connection, sys.stdin.buffer], [], [])
-            if sys.stdin.buffer in readable:
-                line = os.read(sys.stdin.fileno(), 65536)
-                if not line:
-                    exit_reason = "stdin_eof"
-                    break
-                connection.sendall(line)
-            if connection in readable:
-                chunk = connection.recv(65536)
-                if not chunk:
-                    exit_reason = "host_closed_socket"
-                    break
-                buffer += chunk
-                while b"\n" in buffer:
-                    line, buffer = buffer.split(b"\n", 1)
-                    record = json.loads(line)
-                    if record.get("dir") == "from_agent":
-                        # Release the fixture only after the output reader has drained.
-                        # 1.19.6 cancels that reader when a fast shell process exits.
-                        update = json.loads(record["line"]).get("params", {}).get("update", {})
-                        if update.get("status") == "in_progress" and any(
-                            "TOKEN_SCRUBBED" in part.get("content", {}).get("text", "").splitlines()
-                            for part in update.get("content", [])
-                        ):
-                            (root / "work/CAPTURE_ACK").touch()
-                        print(record["line"], flush=True)
-    except BaseException as exc:
-        if exit_reason == "running":
-            if isinstance(exc, OSError) and exc.errno is not None:
-                exit_reason = f"{type(exc).__name__}(errno={exc.errno})"
-            else:
-                exit_reason = type(exc).__name__
-        raise
-    finally:
-        if connection is not None:
-            connection.close()
-        child.terminate()
-        code = child.wait()
-        host_exit_code = code
-        if exit_reason == "running":
-            exit_reason = "completed"
-        record_status()
-        print(f"host teardown exit code: {code}", file=sys.stderr)
 
 
 def lines(path):
@@ -229,7 +71,8 @@ else:
                 "OPENCODE_BOSS_GUARDS": str(guards), "OPENCODE_DISABLE_AUTOUPDATE": "1",
                 "OPENCODE_DISABLE_MODELS_FETCH": "1", "OPENCODE_DISABLE_PROJECT_CONFIG": "1",
                 "OPENCODE_DISABLE_DEFAULT_PLUGINS": "1", "OPENCODE_DISABLE_EXTERNAL_SKILLS": "1",
-                "OPENCODE_DISABLE_LSP_DOWNLOAD": "1", "OPENCODE_DISABLE_CLAUDE_CODE": "1"})
+                "OPENCODE_DISABLE_LSP_DOWNLOAD": "1", "OPENCODE_DISABLE_CLAUDE_CODE": "1",
+                "PYTHONPATH": pythonpath_for_subprocess()})
     commands = [
         {"op": "prompt", "text": "Exercise the root and subagent contract."},
         {"op": "await_idle", "timeout_ms": 90000},
@@ -364,6 +207,7 @@ else:
                 probe_exit=probe_exit,
                 elapsed_s=time.monotonic() - contract_started,
                 stage=stage,
+                scrub=scrub_secret,
             )
         config_dir.chmod(0o755)
         mock.release.set()
@@ -412,6 +256,7 @@ finally:
                 "unused-runtime",
                 str(root),
             ],
+            env={**os.environ, "PYTHONPATH": pythonpath_for_subprocess()},
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,

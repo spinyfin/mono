@@ -2,15 +2,15 @@
 import json
 import os
 from pathlib import Path
-import select
 import shutil
-import signal
 import socket
 import subprocess
 import sys
 import tempfile
 import threading
 import time
+
+from acp_bridge import bridge, emit_failure_diagnostics, pythonpath_for_subprocess
 
 FAKE_SECRET = "FAKE_OPENROUTER_SECRET"
 MODEL = "deepseek/deepseek-v4.1-flash-1214"
@@ -27,6 +27,7 @@ PROVIDER_POLICY = {
     "quantizations": ["fp8"],
     "allow_fallbacks": True,
 }
+METADATA_RAW_CANARY = "CANARY_METADATA_RAW_SECRET"
 
 
 def scrub_secret(text):
@@ -37,102 +38,30 @@ def lines(path):
     return [json.loads(line) for line in path.read_text().splitlines()]
 
 
-def bridge(host, runtime, root):
-    root = Path(root)
-    sock = str(root / "a.sock")
-    host_env = dict(os.environ)
+def inject_openrouter_key(root, env):
     # Mirror the engine's ExportFromFile delivery: boss-acp-probe intentionally
     # scrubs BOSS_* env vars, so the bridge injects the key from the 0600 file.
-    key_file = root / "openrouter-key"
+    key_file = Path(root) / "openrouter-key"
     if key_file.exists():
-        host_env["BOSS_OPENROUTER_API_KEY"] = key_file.read_text().strip()
-    child = subprocess.Popen(
-        [host, "--socket", sock, "--journal", str(root / "host.jsonl"), "--", runtime, "acp"],
-        env=host_env,
-    )
-    connection = None
-    try:
-        for _ in range(1000):
-            if child.poll() is not None:
-                raise RuntimeError(f"host exited {child.returncode}")
-            attempt = socket.socket(socket.AF_UNIX)
-            try:
-                attempt.connect(sock)
-                connection = attempt
-                break
-            except (FileNotFoundError, ConnectionRefusedError):
-                attempt.close()
-                time.sleep(0.01)
-        else:
-            raise RuntimeError("host socket did not appear")
-        connection.sendall(b'{"replay_from":1}\n')
-        buffer = b""
-        while True:
-            readable, _, _ = select.select([connection, sys.stdin.buffer], [], [])
-            if sys.stdin.buffer in readable:
-                line = os.read(sys.stdin.fileno(), 65536)
-                if not line:
-                    break
-                connection.sendall(line)
-            if connection in readable:
-                chunk = connection.recv(65536)
-                if not chunk:
-                    break
-                buffer += chunk
-                while b"\n" in buffer:
-                    line, buffer = buffer.split(b"\n", 1)
-                    record = json.loads(line)
-                    if record.get("dir") == "from_agent":
-                        print(record["line"], flush=True)
-    finally:
-        if connection is not None:
-            connection.close()
-        child.terminate()
-        child.wait()
+        env["BOSS_OPENROUTER_API_KEY"] = key_file.read_text().strip()
 
 
-def contract(runtime, plugin, shared, host, probe):
-    from mock_openrouter_chat import MockOpenRouter
-
-    assert os.environ.get("MONO_TEST_ALLOW_NETWORK") != "1"
-    runtime, plugin, shared, host, probe = map(
-        lambda p: str(Path(p).resolve()), (runtime, plugin, shared, host, probe)
-    )
-    root = Path(tempfile.mkdtemp(prefix="oc-or-", dir=os.environ["TEST_TMPDIR"]))
-    mock = MockOpenRouter(model=MODEL, provider_policy=PROVIDER_POLICY, expected_secret=FAKE_SECRET)
-    threading.Thread(target=mock.serve_forever, daemon=True).start()
+def write_openrouter_workspace(root, plugin, shared, mock, *, guards_json):
+    """Materialize plugin, policy, config, and isolated environment for a contract run."""
     config_dir = root / "config/opencode"
     config_dir.mkdir(parents=True)
     work = root / "work"
     work.mkdir()
-
-    # Materialize plugin, shared module, policy file, and private key file like the engine does.
     shutil.copy2(plugin, root / "boss-openrouter-plugin.mjs")
     shutil.copy2(shared, root / "boss-opencode-shared.mjs")
     key_file = root / "openrouter-key"
     key_file.write_text(FAKE_SECRET)
     key_file.chmod(0o600)
-    policy = {
-        "model": MODEL,
-        "base_url": mock.base_url(),
-        "provider": PROVIDER_POLICY,
-    }
-    (root / "openrouter-policy.json").write_text(json.dumps(policy))
-
-    guard = root / "guard.py"
-    guard.write_text(
-        """import json, os, sys
-p = json.load(sys.stdin)
-assert not os.environ.get("BOSS_OPENROUTER_API_KEY")
-with open("guard-calls.jsonl", "a") as f:
-    f.write(json.dumps(p) + "\\n")
-print(json.dumps({"decision": "approve"}))
-"""
+    (root / "openrouter-policy.json").write_text(
+        json.dumps({"model": MODEL, "base_url": mock.base_url(), "provider": PROVIDER_POLICY})
     )
     guards = root / "guards.json"
-    guards.write_text(
-        json.dumps([{"argv": [sys.executable, str(guard)], "matcher": "Bash", "timeout_sec": 30}])
-    )
+    guards.write_text(json.dumps(guards_json))
     config = {
         "model": f"openrouter/{MODEL}",
         "small_model": f"openrouter/{MODEL}",
@@ -160,7 +89,6 @@ print(json.dumps({"decision": "approve"}))
     (config_dir / "opencode.json").write_text(json.dumps(config))
     (config_dir / ".gitignore").write_text("*\n")
     config_dir.chmod(0o555)
-
     env = {k: v for k, v in os.environ.items() if not k.startswith(("AWS_", "OPENROUTER_", "OPENCODE_"))}
     env.update(
         {
@@ -179,7 +107,52 @@ print(json.dumps({"decision": "approve"}))
             "OPENCODE_DISABLE_EXTERNAL_SKILLS": "1",
             "OPENCODE_DISABLE_LSP_DOWNLOAD": "1",
             "OPENCODE_DISABLE_CLAUDE_CODE": "1",
+            "PYTHONPATH": pythonpath_for_subprocess(),
         }
+    )
+    return config_dir, work, env
+
+
+def requests_with_last_user_marker(mock, marker):
+    matched = []
+    for req in mock.requests:
+        last_user = ""
+        for msg in reversed(req.get("messages", [])):
+            if msg.get("role") == "user":
+                last_user = json.dumps(msg.get("content", ""))
+                break
+        if marker in last_user:
+            matched.append(req)
+    return matched
+
+
+def contract(runtime, plugin, shared, host, probe):
+    from mock_openrouter_chat import MockOpenRouter
+
+    assert os.environ.get("MONO_TEST_ALLOW_NETWORK") != "1"
+    runtime, plugin, shared, host, probe = map(
+        lambda p: str(Path(p).resolve()), (runtime, plugin, shared, host, probe)
+    )
+    root = Path(tempfile.mkdtemp(prefix="oc-or-", dir=os.environ["TEST_TMPDIR"]))
+    mock = MockOpenRouter(model=MODEL, provider_policy=PROVIDER_POLICY, expected_secret=FAKE_SECRET)
+    threading.Thread(target=mock.serve_forever, daemon=True).start()
+
+    guard = root / "guard.py"
+    guard.write_text(
+        """import json, os, sys
+p = json.load(sys.stdin)
+assert not os.environ.get("BOSS_OPENROUTER_API_KEY")
+with open("guard-calls.jsonl", "a") as f:
+    f.write(json.dumps(p) + "\\n")
+print(json.dumps({"decision": "approve"}))
+"""
+    )
+    config_dir, work, env = write_openrouter_workspace(
+        root,
+        plugin,
+        shared,
+        mock,
+        guards_json=[{"argv": [sys.executable, str(guard)], "matcher": "Bash", "timeout_sec": 30}],
     )
 
     commands = [
@@ -195,7 +168,13 @@ print(json.dumps({"decision": "approve"}))
         {"op": "await_idle", "timeout_ms": 30000},
         {"op": "prompt", "text": "CREDITS_ERROR_CONTRACT"},
         {"op": "await_idle", "timeout_ms": 30000},
-        {"op": "prompt", "text": "NO_PROVIDER_CONTRACT"},
+        {"op": "prompt", "text": "FORBIDDEN_CONTRACT"},
+        {"op": "await_idle", "timeout_ms": 30000},
+        {"op": "prompt", "text": "NO_PROVIDER_404_CONTRACT"},
+        {"op": "await_idle", "timeout_ms": 30000},
+        {"op": "prompt", "text": "NO_PROVIDER_503_CONTRACT"},
+        {"op": "await_idle", "timeout_ms": 30000},
+        {"op": "prompt", "text": "METADATA_RAW_CONTRACT"},
         {"op": "await_idle", "timeout_ms": 30000},
         {"op": "prompt", "text": "IN_STREAM_429_CONTRACT"},
         {"op": "await_idle", "timeout_ms": 30000},
@@ -209,6 +188,11 @@ print(json.dumps({"decision": "approve"}))
         {"op": "shutdown"},
     ]
 
+    contract_started = time.monotonic()
+    stage = "probe_start"
+    result = None
+    probe_exit = None
+    failed = False
     try:
         with (root / "probe.log").open("w") as output:
             result = subprocess.Popen(
@@ -238,6 +222,7 @@ print(json.dumps({"decision": "approve"}))
                 text=True,
             )
             try:
+                stage = "wait_cancel_started"
                 result.stdin.write("\n".join(map(json.dumps, commands)) + "\n")
                 result.stdin.flush()
                 deadline = time.monotonic() + 120
@@ -248,18 +233,17 @@ print(json.dumps({"decision": "approve"}))
                         )
                     if time.monotonic() >= deadline:
                         raise AssertionError("timed out waiting for cancel_started")
+                stage = "probe_finish"
                 result.stdin.write("\n".join(map(json.dumps, finish)) + "\n")
                 result.stdin.close()
                 result.wait()
             finally:
-                if result.poll() is None:
+                probe_exit = result.poll()
+                if probe_exit is None:
                     result.terminate()
                     result.wait()
 
-        print("=== agent.log ===")
-        print(scrub_secret((root / "agent.log").read_text()))
-        print("=== mock requests ===", len(mock.requests))
-        print("=== mock errors ===", mock.errors)
+        stage = "assertions"
         assert result.returncode == 0, result.returncode
         assert not mock.errors, scrub_secret(str(mock.errors))
 
@@ -274,33 +258,38 @@ print(json.dumps({"decision": "approve"}))
 
         auth_err = prompt_response("AUTH_ERROR_CONTRACT")
         credits_err = prompt_response("CREDITS_ERROR_CONTRACT")
-        no_prov_err = prompt_response("NO_PROVIDER_CONTRACT")
-        print("auth_err:", scrub_secret(str(auth_err)))
-        print("credits_err:", scrub_secret(str(credits_err)))
-        print("no_prov_err:", scrub_secret(str(no_prov_err)))
+        forbidden_err = prompt_response("FORBIDDEN_CONTRACT")
+        no_prov_404 = prompt_response("NO_PROVIDER_404_CONTRACT")
+        no_prov_503 = prompt_response("NO_PROVIDER_503_CONTRACT")
+        metadata_raw_err = prompt_response("METADATA_RAW_CONTRACT")
 
-        assert "boss_openrouter_error=authentication" in json.dumps(auth_err), auth_err
-        assert "boss_openrouter_error=credits_exhausted" in json.dumps(credits_err), credits_err
-        assert "boss_openrouter_error=no_compliant_provider" in json.dumps(no_prov_err), no_prov_err
+        dumped_auth = json.dumps(auth_err)
+        dumped_credits = json.dumps(credits_err)
+        dumped_forbidden = json.dumps(forbidden_err)
+        dumped_404 = json.dumps(no_prov_404)
+        dumped_503 = json.dumps(no_prov_503)
+        dumped_raw = json.dumps(metadata_raw_err)
+        assert "boss_openrouter_error=authentication" in dumped_auth, auth_err
+        assert "boss_openrouter_error=credits_exhausted" in dumped_credits, credits_err
+        assert "boss_openrouter_error=forbidden" in dumped_forbidden, forbidden_err
+        assert "boss_openrouter_error=no_compliant_provider" in dumped_404, no_prov_404
+        assert "boss_openrouter_error=no_compliant_provider" in dumped_503, no_prov_503
+        assert "boss_openrouter_error=authentication" in dumped_raw, metadata_raw_err
+        assert METADATA_RAW_CANARY not in dumped_raw, metadata_raw_err
+        assert FAKE_SECRET not in dumped_raw
 
-        # Confirm reasoning was replayed on follow-up turn after tool call.
         assistant_msgs = [
             msg
             for req in mock.requests
             for msg in req.get("messages", [])
             if msg.get("role") == "assistant"
         ]
-        print("sample request keys:", list(mock.requests[2].keys()) if len(mock.requests) > 2 else [])
-        print("sample headers:", mock.headers_seen[2] if len(mock.headers_seen) > 2 else {})
-        print("assistant_msgs count:", len(assistant_msgs), "sample:", json.dumps(assistant_msgs[:2])[:1000])
         replayed_reasoning = any(
             msg.get("reasoning") or msg.get("reasoning_details") or msg.get("reasoning_content")
             for msg in assistant_msgs
         )
-        print("replayed_reasoning:", replayed_reasoning)
         assert replayed_reasoning, "expected reasoning replay on subsequent turn (verifies @openrouter/ai-sdk-provider)"
 
-        # Confirm tool execution scrubbed BOSS_OPENROUTER_API_KEY in both root and subagent.
         tool_text = json.dumps(
             [
                 msg.get("content")
@@ -309,16 +298,10 @@ print(json.dumps({"decision": "approve"}))
                 if msg.get("role") == "tool"
             ]
         )
-        assert "OR_TOKEN_SCRUBBED" in tool_text, tool_text
+        assert "ROOT_OR_TOKEN_SCRUBBED" in tool_text, tool_text
         assert "SUB_OR_TOKEN_SCRUBBED" in tool_text, tool_text
 
-        # Confirm sidecar rows.
         or_rows = lines(root / "openrouter-requests.jsonl")
-        print("openrouter-requests rows:", len(or_rows))
-        print("sample row:", or_rows[0], or_rows[1])
-        # Also check that our NO_PROVIDER 404 test and 503 test both record correctly.
-        print("mock trace:", mock.trace)
-        print("in_stream_429_count:", mock.in_stream_429_count)
         assert (root / "openrouter-requests.jsonl").stat().st_mode & 0o777 == 0o600
         assert not (root / "throttle-events.jsonl").exists()
         assert len(or_rows) == len(mock.requests) - 1, (len(or_rows), len(mock.requests))
@@ -329,13 +312,20 @@ print(json.dumps({"decision": "approve"}))
         assert or_rows[1]["reported_cost_nanos"] == 100000
         assert any(r["error_class"] == "authentication" and r["status"] == 401 for r in or_rows)
         assert any(r["error_class"] == "credits_exhausted" and r["status"] == 402 for r in or_rows)
-        assert any(r["error_class"] == "no_compliant_provider" and r["status"] in (404, 503) for r in or_rows)
+        assert any(r["error_class"] == "forbidden" and r["status"] == 403 for r in or_rows)
+        assert any(r["error_class"] == "no_compliant_provider" and r["status"] == 404 for r in or_rows)
+        assert any(r["error_class"] == "no_compliant_provider" and r["status"] == 503 for r in or_rows)
         assert any(r["in_stream_error"] is True and r["error_class"] == "rate_limited" for r in or_rows)
         assert any(r["serving_provider"] == "Cohere" and r["reported_cost_nanos"] is None for r in or_rows)
         assert any(r["serving_provider"] == "Doubleword" for r in or_rows)
 
+        assert len(requests_with_last_user_marker(mock, "NO_PROVIDER_404_CONTRACT")) == 1
+        assert len(requests_with_last_user_marker(mock, "NO_PROVIDER_503_CONTRACT")) == 1
+        assert len(requests_with_last_user_marker(mock, "FORBIDDEN_CONTRACT")) == 1
+        assert len(requests_with_last_user_marker(mock, "METADATA_RAW_CONTRACT")) == 1
+        assert len(requests_with_last_user_marker(mock, "AUTH_ERROR_CONTRACT")) == 1
+
         usage = lines(root / "usage.jsonl")
-        print("usage rows:", len(usage), "sample:", usage[0])
         assert any(u["is_subagent"] for u in usage)
         assert any(u["is_compaction"] for u in usage)
         assert [u["finish_reason"] for u in usage].count("length") == 1
@@ -360,19 +350,32 @@ print(json.dumps({"decision": "approve"}))
             root / "openrouter-requests.jsonl",
         ]:
             assert FAKE_SECRET not in path.read_text(), path
+            assert METADATA_RAW_CANARY not in path.read_text(), path
         for subdir in ["data", "config", "cache", "state"]:
             for path in (root / subdir).rglob("*"):
                 if path.is_file():
                     assert FAKE_SECRET.encode() not in path.read_bytes(), path
+                    assert METADATA_RAW_CANARY.encode() not in path.read_bytes(), path
+    except BaseException:
+        failed = True
+        raise
     finally:
-        print(
-            f"=== mock summary: requests={len(mock.requests)} errors={scrub_secret(str(mock.errors))} ===",
-            file=sys.stderr,
-        )
-        print("=== mock trace ===", mock.trace, file=sys.stderr)
-        if (root / "agent.log").exists():
-            print("=== final agent.log tail ===", file=sys.stderr)
-            print(scrub_secret((root / "agent.log").read_text())[-2000:], file=sys.stderr)
+        if failed:
+            emit_failure_diagnostics(
+                root,
+                probe_exit=probe_exit,
+                elapsed_s=time.monotonic() - contract_started,
+                stage=stage,
+                scrub=scrub_secret,
+            )
+            print(
+                f"=== mock summary: requests={len(mock.requests)} errors={scrub_secret(str(mock.errors))} ===",
+                file=sys.stderr,
+            )
+            print("=== mock trace ===", mock.trace, file=sys.stderr)
+            if (root / "agent.log").exists():
+                print("=== final agent.log tail ===", file=sys.stderr)
+                print(scrub_secret((root / "agent.log").read_text())[-2000:], file=sys.stderr)
         config_dir.chmod(0o755)
         mock.release.set()
         mock.shutdown()
@@ -386,7 +389,16 @@ def _free_port():
 
 
 def contract_structured_output(runtime, plugin, shared):
-    """Verify opencode's structured-output path (which sends no model options) still carries the policy."""
+    """Cover the session `format: json_schema` StructuredOutput tool path.
+
+    opencode 1.19.6's session loop injects a StructuredOutput tool when the
+    HTTP `/session/:id/message` body includes `format: { type: "json_schema" }`.
+    That is an ordinary session request (model options may be present). The
+    design's `src/agent/agent.ts` `generateObject` path (used by
+    `opencode agent create`) has no headless ACP or `serve` entry in 1.19.6,
+    so this test does not drive it. The plugin fetch wrapper still overwrites
+    `body.provider` on every request, including this session path.
+    """
     import urllib.request
     from mock_openrouter_chat import MockOpenRouter, default_usage, sse_stream
 
@@ -406,68 +418,18 @@ def contract_structured_output(runtime, plugin, shared):
 
     mock.custom_responder = responder
     threading.Thread(target=mock.serve_forever, daemon=True).start()
-    config_dir = root / "config/opencode"
-    config_dir.mkdir(parents=True)
-    work = root / "work"
-    work.mkdir()
-    shutil.copy2(plugin, root / "boss-openrouter-plugin.mjs")
-    shutil.copy2(shared, root / "boss-opencode-shared.mjs")
-    (root / "openrouter-policy.json").write_text(
-        json.dumps({"model": MODEL, "base_url": mock.base_url(), "provider": PROVIDER_POLICY})
-    )
-    guards = root / "guards.json"
-    guards.write_text(json.dumps([{"argv": [sys.executable, "-c", "print('{}')"]}]))
-    config = {
-        "model": f"openrouter/{MODEL}",
-        "small_model": f"openrouter/{MODEL}",
-        "enabled_providers": ["openrouter"],
-        "plugin": [(root / "boss-openrouter-plugin.mjs").as_uri()],
-        "permission": {"*": "allow"},
-        "snapshot": False,
-        "lsp": False,
-        "formatter": False,
-        "provider": {
-            "openrouter": {
-                "npm": "@openrouter/ai-sdk-provider",
-                "options": {"baseURL": mock.base_url()},
-                "models": {
-                    MODEL: {
-                        "name": "DeepSeek V4.1 Flash (1214)",
-                        "tool_call": True,
-                        "reasoning": True,
-                        "limit": {"context": 1048576, "output": 128000},
-                    }
-                },
-            }
-        },
-    }
-    (config_dir / "opencode.json").write_text(json.dumps(config))
-    (config_dir / ".gitignore").write_text("*\n")
-    config_dir.chmod(0o555)
-    env = {k: v for k, v in os.environ.items() if not k.startswith(("AWS_", "OPENROUTER_", "OPENCODE_"))}
-    env.update(
-        {
-            "HOME": str(root),
-            "XDG_CONFIG_HOME": str(root / "config"),
-            "XDG_DATA_HOME": str(root / "data"),
-            "XDG_CACHE_HOME": str(root / "cache"),
-            "XDG_STATE_HOME": str(root / "state"),
-            "BOSS_OPENROUTER_API_KEY": FAKE_SECRET,
-            "OPENCODE_BOSS_HOME": str(root),
-            "OPENCODE_BOSS_GUARDS": str(guards),
-            "OPENCODE_DISABLE_AUTOUPDATE": "1",
-            "OPENCODE_DISABLE_MODELS_FETCH": "1",
-            "OPENCODE_DISABLE_PROJECT_CONFIG": "1",
-            "OPENCODE_DISABLE_DEFAULT_PLUGINS": "1",
-            "OPENCODE_DISABLE_EXTERNAL_SKILLS": "1",
-            "OPENCODE_DISABLE_LSP_DOWNLOAD": "1",
-            "OPENCODE_DISABLE_CLAUDE_CODE": "1",
-        }
+    config_dir, work, env = write_openrouter_workspace(
+        root,
+        plugin,
+        shared,
+        mock,
+        guards_json=[{"argv": [sys.executable, "-c", "print('{}')"]}],
     )
     port = _free_port()
     base = f"http://127.0.0.1:{port}"
     log_path = root / "serve.log"
     proc = None
+    failed = False
     try:
         with log_path.open("w") as log:
             proc = subprocess.Popen(
@@ -502,7 +464,7 @@ def contract_structured_output(runtime, plugin, shared):
 
             session = post_json("/session", {})
             session_id = session["id"]
-            msg = post_json(
+            post_json(
                 f"/session/{session_id}/message",
                 {
                     "parts": [{"type": "text", "text": "Return structured output."}],
@@ -517,8 +479,6 @@ def contract_structured_output(runtime, plugin, shared):
                     },
                 },
             )
-            print("structured_output requests:", len(mock.requests), "errors:", mock.errors)
-            print("structured_output msg keys:", list(msg.keys()))
             assert mock.requests, "structured output sent no model request"
             assert not mock.errors, scrub_secret(str(mock.errors))
             assert all(req.get("provider") == PROVIDER_POLICY for req in mock.requests)
@@ -530,7 +490,13 @@ def contract_structured_output(runtime, plugin, shared):
             assert len(or_rows) == len(mock.requests)
             assert (root / "openrouter-requests.jsonl").stat().st_mode & 0o777 == 0o600
             assert FAKE_SECRET not in (root / "openrouter-requests.jsonl").read_text()
+    except BaseException:
+        failed = True
+        raise
     finally:
+        if failed and log_path.exists():
+            print("=== serve.log ===", file=sys.stderr)
+            print(scrub_secret(log_path.read_text())[-2000:], file=sys.stderr)
         if proc is not None and proc.poll() is None:
             proc.terminate()
             proc.wait(timeout=10)
@@ -541,7 +507,7 @@ def contract_structured_output(runtime, plugin, shared):
 
 if __name__ == "__main__":
     if sys.argv[1] == "--bridge":
-        bridge(*sys.argv[2:])
+        bridge(*sys.argv[2:], inject_env=inject_openrouter_key)
     else:
         contract(*sys.argv[1:])
         contract_structured_output(*sys.argv[1:4])

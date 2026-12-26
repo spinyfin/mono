@@ -257,10 +257,16 @@ function applyChunkToCapture(state, chunk, secrets) {
       : undefined;
   if (isPlainObject(chunk.error) || choiceFinish === "error") {
     state.inStreamError = true;
-    const err = isPlainObject(chunk.error) ? chunk.error : {};
-    const code = typeof err.code === "number" && Number.isFinite(err.code) ? err.code : null;
-    const errorType = isPlainObject(err.metadata) ? err.metadata.error_type : err.type;
-    state.errorClass = classifyError(code, errorType, false);
+    if (isPlainObject(chunk.error)) {
+      const { errorType } = extractErrorTypeAndMessage(chunk, "");
+      const code =
+        typeof chunk.error.code === "number" && Number.isFinite(chunk.error.code)
+          ? chunk.error.code
+          : null;
+      state.errorClass = classifyError(code, errorType, false);
+    } else if (state.errorClass === null) {
+      state.errorClass = classifyError(null, undefined, false);
+    }
   }
 }
 
@@ -306,34 +312,41 @@ const NON_RETRYABLE_ERROR_CLASSES = new Set([
   "forbidden",
   "no_compliant_provider",
 ]);
+const NON_RETRYABLE_SYNTHETIC_STATUS = 400;
+const NON_RETRYABLE_SAFE_TEXT = "request refused";
 
 function withErrorMarker(response, errorClass, parsed, rawText, secrets) {
   const prefix = `boss_openrouter_error=${errorClass}`;
-  const { message: rawMessage } = extractErrorTypeAndMessage(parsed, rawText);
-  const redacted = sanitizeReason(rawMessage, secrets).slice(0, MAX_ERROR_MESSAGE_LEN);
-  const markedMessage = redacted.startsWith("boss_openrouter_error=")
-    ? redacted
-    : redacted
-      ? `${prefix} ${redacted}`
-      : prefix;
-  let body;
-  if (isPlainObject(parsed) && isPlainObject(parsed.error)) {
-    body = { ...parsed, error: { ...parsed.error, message: markedMessage } };
-  } else {
-    body = { error: { code: response.status, message: markedMessage } };
-  }
   const headers = new Headers(response.headers);
   headers.delete("content-length");
   headers.delete("content-encoding");
   headers.set("content-type", "application/json");
   if (NON_RETRYABLE_ERROR_CLASSES.has(errorClass)) {
     headers.set("x-should-retry", "false");
+    // opencode 1.19.6 retries status >= 500 and unanchored 429/5xx / "provider
+    // returned error" matches in the body. A synthetic 400 with constant text
+    // keeps the marker without those retry triggers. Sidecar status is the
+    // upstream value recorded before this rewrite.
+    return new Response(
+      JSON.stringify({ error: { message: `${prefix} ${NON_RETRYABLE_SAFE_TEXT}` } }),
+      {
+        status: NON_RETRYABLE_SYNTHETIC_STATUS,
+        statusText: "Bad Request",
+        headers,
+      },
+    );
   }
-  return new Response(JSON.stringify(body), {
-    status: response.status,
-    statusText: response.statusText,
-    headers,
-  });
+  const { message: rawMessage } = extractErrorTypeAndMessage(parsed, rawText);
+  const redacted = sanitizeReason(rawMessage, secrets).slice(0, MAX_ERROR_MESSAGE_LEN);
+  const markedMessage = redacted ? `${prefix} ${redacted}` : prefix;
+  return new Response(
+    JSON.stringify({ error: { code: response.status, message: markedMessage } }),
+    {
+      status: response.status,
+      statusText: response.statusText,
+      headers,
+    },
+  );
 }
 
 function wrapSseResponse(response, home, callId, attempt, state, secrets) {
@@ -561,6 +574,12 @@ export default async function BossOpenRouterPlugin(context) {
           }
           if (Object.hasOwn(body, "route") && body.route !== undefined) {
             throw new Error("OpenRouter plugin refuses request with route override");
+          }
+          if (Object.hasOwn(body, "preset") && body.preset !== undefined) {
+            throw new Error("OpenRouter plugin refuses request with preset override");
+          }
+          if (Object.hasOwn(body, "plugins") && body.plugins !== undefined) {
+            throw new Error("OpenRouter plugin refuses request with plugins override");
           }
           body.provider = cloneProviderPolicy(policy.provider);
           const headers = new Headers(
