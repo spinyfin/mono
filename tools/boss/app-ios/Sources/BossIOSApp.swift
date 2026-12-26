@@ -36,6 +36,7 @@ struct BossIOSApp: App {
                 .environment(model)
                 .environment(\.simulatorCaptureFlags, captureFlags)
                 .preferredColorScheme(captureFlags.colorScheme)
+                .captureDynamicType(captureFlags.dynamicTypeSize)
         }
         .onChange(of: scenePhase) { _, phase in
             guard captureSetup == nil else { return }

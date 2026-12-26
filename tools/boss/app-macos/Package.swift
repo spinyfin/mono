@@ -12,6 +12,7 @@ let package = Package(
         .package(path: "../../../lib/swift/chat-image"),
         .package(path: "../../../lib/swift/flow-layout"),
         .package(path: "../../../lib/swift/friendly-date"),
+        .package(path: "../../../lib/swift/table-layout"),
     ],
     targets: [
         .binaryTarget(
@@ -39,6 +40,7 @@ let package = Package(
                 .product(name: "BossChatImage", package: "chat-image"),
                 .product(name: "BossFlowLayout", package: "flow-layout"),
                 .product(name: "BossFriendlyDate", package: "friendly-date"),
+                .product(name: "BossTableLayout", package: "table-layout"),
                 "GhosttyKit",
                 "UpdateCore",
                 "DiagnosticIO",

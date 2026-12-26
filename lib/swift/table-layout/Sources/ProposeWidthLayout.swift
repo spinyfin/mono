@@ -27,12 +27,16 @@ import SwiftUI
 ///
 /// `width` is optional so callers can pass a not-yet-measured viewport through
 /// unchanged; a `nil` width forwards the incoming proposal untouched.
-struct ProposeWidthLayout: Layout {
+public struct ProposeWidthLayout: Layout {
     /// The width to propose to the subview, or `nil` to forward the incoming
     /// proposal unchanged.
-    var width: CGFloat?
+    public var width: CGFloat?
 
-    func sizeThatFits(
+    public init(width: CGFloat?) {
+        self.width = width
+    }
+
+    public func sizeThatFits(
         proposal: ProposedViewSize, subviews: Subviews, cache: inout ()
     ) -> CGSize {
         subviews.reduce(into: CGSize.zero) { result, subview in
@@ -42,7 +46,7 @@ struct ProposeWidthLayout: Layout {
         }
     }
 
-    func placeSubviews(
+    public func placeSubviews(
         in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()
     ) {
         for subview in subviews {

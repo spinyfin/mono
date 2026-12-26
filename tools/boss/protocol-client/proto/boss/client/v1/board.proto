@@ -7,6 +7,19 @@ import "boss/client/v1/common.proto";
 service BoardService {
   rpc WatchNavigator(WatchNavigatorRequest) returns (stream NavigatorFrame);
   rpc GetWorkItem(GetWorkItemRequest) returns (WorkItem);
+  // Body and typed state of a review guide. Advertised as handshake
+  // capability "review-guide/1". Fetch only when opening a work-item
+  // detail; summaries travel on WorkItem.review_guide. Does not start
+  // generation.
+  //
+  // Ordinary "no readable guide" cases (none, generating, failed) are a
+  // successful reply with `state` set and `guide` unset. `NOT_FOUND` is
+  // only for an unknown or non-task work item.
+  //
+  // Unary. Markdown larger than 3 MiB is refused with RESOURCE_EXHAUSTED
+  // so the whole reply fits in the 4 MiB tonic/iOS default receive size.
+  // An oversized guide is never truncated.
+  rpc GetReviewGuide(GetReviewGuideRequest) returns (GetReviewGuideResponse);
 }
 enum NavigatorSection {
   NAVIGATOR_SECTION_UNSPECIFIED = 0;
@@ -69,4 +82,53 @@ message WorkItem {
   string status = 6;
   NavigatorCard card = 7;
   optional uint64 short_id = 8; // Per-product number shown to people.
+  // Present when the engine advertises "review-guide/1" and this item has a
+  // guide series. Omits the markdown body; fetch that with GetReviewGuide.
+  optional ReviewGuideSummary review_guide = 9;
+}
+// Stored series lifecycle. `UNSPECIFIED` is the protobuf zero value and
+// also the mapping for an unrecognised stored string. `NONE` means the
+// work item exists but has no guide series.
+enum ReviewGuideState {
+  REVIEW_GUIDE_STATE_UNSPECIFIED = 0;
+  REVIEW_GUIDE_STATE_NONE = 1;
+  REVIEW_GUIDE_STATE_IDLE = 2;
+  REVIEW_GUIDE_STATE_QUEUED = 3;
+  REVIEW_GUIDE_STATE_GENERATING = 4;
+  REVIEW_GUIDE_STATE_READY = 5;
+  REVIEW_GUIDE_STATE_FAILED = 6;
+}
+// Compact series state for a work item. Enough to decide whether the
+// detail sheet leads with the guide. `current` is true when the readable
+// version matches the PR's selected comparison.
+message ReviewGuideSummary {
+  ReviewGuideState state = 1;
+  optional string readable_version_id = 2;
+  bool current = 3;
+}
+message GetReviewGuideRequest {
+  string work_item_id = 1;
+  // True when a person first opens the guide. False on Retry and refresh.
+  // Counts as an open using the same engine marker as the Mac app.
+  bool on_open = 2;
+}
+// Immutable readable version. Absent from GetReviewGuide when there is
+// nothing to show yet (none / generating / failed with no earlier version).
+message ReviewGuide {
+  string version_id = 1;
+  string markdown = 2;
+  string generated_at = 3;
+  bool current = 4;
+}
+// Live findings addendum, kept separate from the immutable guide version.
+message ReviewGuideFindings {
+  string status_text = 1;
+  string addendum_markdown = 2;
+}
+message GetReviewGuideResponse {
+  ReviewGuideState state = 1;
+  optional ReviewGuide guide = 2;
+  optional ReviewGuideFindings findings = 3;
+  // Generation failure text when `state` is FAILED. Empty otherwise.
+  optional string error = 4;
 }

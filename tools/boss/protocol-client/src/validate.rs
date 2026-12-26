@@ -58,6 +58,7 @@ required_fields! {
     RecreateInstanceRequest { instance_id, expected_generation_id },
     StopTurnRequest { instance_id, generation_id },
     GetWorkItemRequest { work_item_id },
+    GetReviewGuideRequest { work_item_id },
     Cursor { epoch_id },
     ListInstancesRequest {},
     ListPairedDevicesRequest {},

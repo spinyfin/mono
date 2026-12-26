@@ -1,3 +1,4 @@
+import BossClientProtocol
 import SwiftUI
 
 enum ShellTab: Hashable, Sendable {
@@ -11,6 +12,7 @@ struct RootShellView: View {
     @Environment(\.simulatorCaptureFlags) private var captureFlags
     @State private var showingSession = false
     @State private var tab: ShellTab = .chat
+    @State private var captureWorkItem: Boss_Client_V1_NavigatorCard?
 
     var body: some View {
         VStack(spacing: 0) {
@@ -32,10 +34,35 @@ struct RootShellView: View {
         .sheet(isPresented: $showingSession) {
             DeviceSessionSheet(model: model)
         }
+        .sheet(item: $captureWorkItem) { card in
+            if let board = model.board {
+                WorkItemDetailSheet(
+                    card: card,
+                    board: board,
+                    onAskCoordinator: askCoordinator
+                )
+                .preferredColorScheme(captureFlags.colorScheme)
+                .captureDynamicType(captureFlags.dynamicTypeSize)
+            }
+        }
         .onAppear {
             tab = captureFlags.selectedTab
             if captureFlags.presentSessionSheet {
                 showingSession = true
+            }
+        }
+        .task(id: captureFlags.presentWorkItemRootID) {
+            guard let rootID = captureFlags.presentWorkItemRootID else { return }
+            let deadline = ContinuousClock.now + .seconds(2)
+            while ContinuousClock.now < deadline {
+                if let board = model.board {
+                    let cards = board.readyCards + board.workingCards
+                    if let card = cards.first(where: { $0.rootID == rootID }) {
+                        captureWorkItem = card
+                        return
+                    }
+                }
+                try? await Task.sleep(for: .milliseconds(20))
             }
         }
     }

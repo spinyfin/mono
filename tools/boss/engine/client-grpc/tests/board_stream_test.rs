@@ -7,7 +7,7 @@ use boss_client_grpc::{
     NavigatorProductSnapshot, RunningServer,
 };
 use boss_client_grpc_test_support::connect_unix;
-use boss_feature_flags::{CLIENT_NETWORK_API_FLAG, FeatureFlagsStore};
+use boss_feature_flags::{CLIENT_NETWORK_API_FLAG, CLIENT_REVIEW_GUIDE_FLAG, FeatureFlagsStore};
 use boss_protocol_client::v1::{
     board_service_client::BoardServiceClient, session_service_client::SessionServiceClient, *,
 };
@@ -33,13 +33,15 @@ struct WatchState {
     events: Vec<(String, bool)>,
 }
 
-/// Fault injection and observation for snapshot loads.
+/// Fault injection and observation for snapshot loads and review-guide fetches.
 #[derive(Default)]
 struct LoadProbe {
     fail_next: AtomicBool,
     /// Hold to stall snapshot loads.
     hold: tokio::sync::Mutex<()>,
     counts: Mutex<HashMap<String, usize>>,
+    guides: Mutex<HashMap<String, GetReviewGuideResponse>>,
+    opens: Mutex<Vec<(String, bool)>>,
 }
 
 struct TestBoardRuntime {
@@ -93,6 +95,18 @@ impl TestBoardRuntime {
         self.items.lock().unwrap().insert(item.work_item_id.clone(), item);
     }
 
+    fn set_guide(&self, work_item_id: &str, guide: GetReviewGuideResponse) {
+        self.loading
+            .guides
+            .lock()
+            .unwrap()
+            .insert(work_item_id.to_owned(), guide);
+    }
+
+    fn opens(&self) -> Vec<(String, bool)> {
+        self.loading.opens.lock().unwrap().clone()
+    }
+
     fn watched_events(&self) -> Vec<(String, bool)> {
         self.watches.lock().unwrap().events.clone()
     }
@@ -129,6 +143,21 @@ impl BoardRuntime for TestBoardRuntime {
             .get(work_item_id)
             .cloned()
             .ok_or_else(|| Status::not_found(format!("unknown work item: {work_item_id}")).into())
+    }
+
+    async fn get_review_guide(&self, work_item_id: &str, on_open: bool) -> Result<GetReviewGuideResponse, Box<Status>> {
+        self.loading
+            .opens
+            .lock()
+            .unwrap()
+            .push((work_item_id.to_owned(), on_open));
+        self.loading
+            .guides
+            .lock()
+            .unwrap()
+            .get(work_item_id)
+            .cloned()
+            .ok_or_else(|| Status::not_found(format!("unknown review guide: {work_item_id}")).into())
     }
 
     fn subscribe_board_changes(&self) -> broadcast::Receiver<BoardChange> {
@@ -652,6 +681,7 @@ async fn get_work_item_and_remote_auth_enforcement() {
         status: "in_review".into(),
         card: Some(item_card),
         short_id: Some(7),
+        review_guide: None,
     });
 
     let item = fixture
@@ -893,6 +923,155 @@ async fn burst_of_board_changes_is_coalesced_into_one_reload_per_product() {
 
     let _ = next_frame(&mut streams[1]).await;
     assert_eq!(fixture.runtime.load_count("prod-1") - baseline, 2);
+}
+
+#[tokio::test]
+async fn get_review_guide_records_on_open_once_and_rejects_unauthorised() {
+    let mut fixture = Fixture::start(None).await;
+    fixture.runtime.set_guide(
+        "task-1",
+        GetReviewGuideResponse {
+            state: ReviewGuideState::Ready.into(),
+            guide: Some(ReviewGuide {
+                version_id: "ver-1".into(),
+                markdown: "# Guide".into(),
+                generated_at: "2026-12-26T00:00:00Z".into(),
+                current: true,
+            }),
+            findings: None,
+            error: None,
+        },
+    );
+
+    let opened = fixture
+        .board
+        .get_review_guide(request(
+            GetReviewGuideRequest {
+                work_item_id: "task-1".into(),
+                on_open: true,
+            },
+            None,
+        ))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(opened.guide.as_ref().unwrap().version_id, "ver-1");
+    assert!(opened.guide.as_ref().unwrap().current);
+
+    let retried = fixture
+        .board
+        .get_review_guide(request(
+            GetReviewGuideRequest {
+                work_item_id: "task-1".into(),
+                on_open: false,
+            },
+            None,
+        ))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(retried.guide.as_ref().unwrap().version_id, "ver-1");
+    assert_eq!(
+        fixture.runtime.opens(),
+        vec![("task-1".into(), true), ("task-1".into(), false)]
+    );
+
+    let missing = fixture
+        .board
+        .get_review_guide(request(
+            GetReviewGuideRequest {
+                work_item_id: "nope".into(),
+                on_open: true,
+            },
+            None,
+        ))
+        .await
+        .unwrap_err();
+    assert_eq!(missing.code(), Code::NotFound);
+
+    let remote = fixture
+        .remote_board
+        .get_review_guide(request(
+            GetReviewGuideRequest {
+                work_item_id: "task-1".into(),
+                on_open: true,
+            },
+            None,
+        ))
+        .await
+        .unwrap_err();
+    assert_eq!(remote.code(), Code::Unauthenticated);
+}
+
+#[tokio::test]
+async fn get_review_guide_is_unimplemented_when_the_kill_switch_is_off() {
+    let mut fixture = Fixture::start(None).await;
+    fixture.flags.set(CLIENT_REVIEW_GUIDE_FLAG, false).unwrap();
+    let err = fixture
+        .board
+        .get_review_guide(request(
+            GetReviewGuideRequest {
+                work_item_id: "task-1".into(),
+                on_open: true,
+            },
+            None,
+        ))
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), Code::Unimplemented);
+    assert!(fixture.runtime.opens().is_empty());
+}
+
+#[tokio::test]
+async fn get_review_guide_rejects_an_empty_work_item_id() {
+    let mut fixture = Fixture::start(None).await;
+    let err = fixture
+        .board
+        .get_review_guide(request(
+            GetReviewGuideRequest {
+                work_item_id: String::new(),
+                on_open: true,
+            },
+            None,
+        ))
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), Code::InvalidArgument);
+    assert!(fixture.runtime.opens().is_empty());
+}
+
+#[tokio::test]
+async fn get_review_guide_delivers_a_guide_at_the_markdown_bound() {
+    use boss_client_grpc::review_guide::MAX_REVIEW_GUIDE_MARKDOWN_BYTES;
+    let mut fixture = Fixture::start(None).await;
+    let markdown = "a".repeat(MAX_REVIEW_GUIDE_MARKDOWN_BYTES);
+    fixture.runtime.set_guide(
+        "task-1",
+        GetReviewGuideResponse {
+            state: ReviewGuideState::Ready.into(),
+            guide: Some(ReviewGuide {
+                version_id: "ver-bound".into(),
+                markdown: markdown.clone(),
+                generated_at: "2026-12-26T00:00:00Z".into(),
+                current: true,
+            }),
+            findings: None,
+            error: None,
+        },
+    );
+    let opened = fixture
+        .board
+        .get_review_guide(request(
+            GetReviewGuideRequest {
+                work_item_id: "task-1".into(),
+                on_open: false,
+            },
+            None,
+        ))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(opened.guide.as_ref().unwrap().markdown, markdown);
 }
 
 #[tokio::test]

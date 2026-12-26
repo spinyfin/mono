@@ -36,25 +36,38 @@ final class SimulatorCapture {
         case sessionSheet = "session-sheet"
         case sessionUnpair = "session-unpair"
         case sessionUnavailable = "session-unavailable"
+        case workDetailReadyGuide = "work-detail-ready-guide"
+        case workDetailOutdatedGuide = "work-detail-outdated-guide"
+        case workDetailNoGuide = "work-detail-no-guide"
     }
 
     let scene: Scene
     let flags: SimulatorCaptureFlags
 
-    init(scene: Scene, appearance: ColorScheme? = nil) {
+    init(scene: Scene, appearance: ColorScheme? = nil, dynamicTypeSize: DynamicTypeSize? = nil) {
         self.scene = scene
         let tab: ShellTab
         switch scene {
         case .tabsInProgress: tab = .inProgress
-        case .tabsReady: tab = .ready
+        case .tabsReady, .workDetailReadyGuide, .workDetailOutdatedGuide, .workDetailNoGuide:
+            tab = .ready
         default: tab = .chat
+        }
+        let presentedRoot: String?
+        switch scene {
+        case .workDetailReadyGuide: presentedRoot = FixtureBoardTransport.readyGuideRootID
+        case .workDetailOutdatedGuide: presentedRoot = FixtureBoardTransport.outdatedRootID
+        case .workDetailNoGuide: presentedRoot = FixtureBoardTransport.noGuideRootID
+        default: presentedRoot = nil
         }
         self.flags = SimulatorCaptureFlags(
             presentQRScanner: scene == .qrScanner,
             presentSessionSheet: [.sessionSheet, .sessionUnpair, .sessionUnavailable].contains(scene),
             presentUnpairConfirmation: scene == .sessionUnpair,
             selectedTab: tab,
-            colorScheme: appearance
+            colorScheme: appearance,
+            dynamicTypeSize: dynamicTypeSize,
+            presentWorkItemRootID: presentedRoot
         )
     }
 
@@ -71,7 +84,15 @@ final class SimulatorCapture {
         case let other?:
             fatalError("unknown --capture-appearance \(other)")
         }
-        return SimulatorCapture(scene: scene, appearance: appearance)
+        let dynamicTypeSize: DynamicTypeSize?
+        switch flagValue("--capture-dynamic-type", in: arguments) {
+        case nil: dynamicTypeSize = nil
+        case "accessibility3": dynamicTypeSize = .accessibility3
+        case "xxxLarge": dynamicTypeSize = .xxxLarge
+        case let other?:
+            fatalError("unknown --capture-dynamic-type \(other)")
+        }
+        return SimulatorCapture(scene: scene, appearance: appearance, dynamicTypeSize: dynamicTypeSize)
     }
 
     func makeModel() -> AppModel {
@@ -137,8 +158,16 @@ final class SimulatorCapture {
         guard needsWatch else { return }
         let deadline = ContinuousClock.now + .seconds(2)
         while ContinuousClock.now < deadline {
-            if bannerReady(model) { return }
+            if bannerReady(model) { break }
             try? await Task.sleep(for: .milliseconds(20))
+        }
+        if [.workDetailReadyGuide, .workDetailOutdatedGuide, .workDetailNoGuide].contains(scene) {
+            let cardsDeadline = ContinuousClock.now + .seconds(2)
+            while ContinuousClock.now < cardsDeadline {
+                if let board = model.board, !board.readyCards.isEmpty { break }
+                try? await Task.sleep(for: .milliseconds(20))
+            }
+            try? await Task.sleep(for: .milliseconds(400))
         }
     }
 
@@ -147,7 +176,7 @@ final class SimulatorCapture {
         case .pairingLoadFailed, .tabsChat, .tabsInProgress, .tabsReady, .chatAttachments,
             .chatWorking, .chatStopping, .chatStopFailed,
             .bannerConnecting, .bannerLive, .bannerUnavailable, .sessionSheet, .sessionUnpair,
-            .sessionUnavailable:
+            .sessionUnavailable, .workDetailReadyGuide, .workDetailOutdatedGuide, .workDetailNoGuide:
             true
         case .pairingFresh, .pairingExpired, .qrScanner:
             false
@@ -159,7 +188,7 @@ final class SimulatorCapture {
         case .tabsChat, .tabsInProgress, .tabsReady, .chatAttachments,
             .chatWorking, .chatStopping, .chatStopFailed,
             .bannerConnecting, .bannerLive, .bannerUnavailable, .sessionSheet, .sessionUnpair,
-            .sessionUnavailable:
+            .sessionUnavailable, .workDetailReadyGuide, .workDetailOutdatedGuide, .workDetailNoGuide:
             true
         case .pairingFresh, .pairingExpired, .pairingLoadFailed, .qrScanner:
             false
@@ -208,7 +237,8 @@ final class SimulatorCapture {
             if case .failed = model.connectionStatus { true } else { false }
         case .tabsChat, .tabsInProgress, .tabsReady, .chatAttachments,
             .chatWorking, .chatStopping, .chatStopFailed,
-            .bannerLive, .sessionSheet, .sessionUnpair:
+            .bannerLive, .sessionSheet, .sessionUnpair,
+            .workDetailReadyGuide, .workDetailOutdatedGuide, .workDetailNoGuide:
             model.connectionStatus == .live
         default:
             true

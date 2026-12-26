@@ -17,6 +17,8 @@ use crate::auth_interceptor::ClientAuthInterceptor;
 use crate::coordinator_service::buffered_stream_with_shutdown;
 use crate::limits::ClientApiLimits;
 use crate::stream_gate::{RemoteStreamGate, gated_replay};
+use boss_feature_flags::CLIENT_REVIEW_GUIDE_FLAG;
+use boss_protocol_client::Validate;
 
 /// Outbound broadcast capacity for per-product board updates inside the gRPC
 /// hub: one message per applied ring revision, none of them coalesced. (The
@@ -49,6 +51,13 @@ pub trait BoardRuntime: Send + Sync {
 
     /// Load a single work item and its optional owning root's `NavigatorCard`.
     async fn get_work_item(&self, work_item_id: &str) -> Result<WorkItem, Box<Status>>;
+
+    /// Load typed review-guide state. Must not start generation.
+    /// `on_open` is true when a person first opens the guide.
+    async fn get_review_guide(&self, work_item_id: &str, on_open: bool) -> Result<GetReviewGuideResponse, Box<Status>> {
+        let _ = (work_item_id, on_open);
+        Err(Status::unimplemented("review-guide/1 is not available").into())
+    }
 
     /// Subscribe to board invalidation events emitted as products change.
     fn subscribe_board_changes(&self) -> broadcast::Receiver<BoardChange>;
@@ -628,14 +637,40 @@ impl board_service_server::BoardService for Boards {
     async fn get_work_item(&self, mut request: Request<GetWorkItemRequest>) -> Result<Response<WorkItem>, Status> {
         let _caller = self.auth.authorize_operator(&mut request).map_err(|error| *error)?;
         let work_item_id = request.into_inner().work_item_id;
-        let item = self
+        let mut item = self
             .hub()
             .map_err(|error| *error)?
             .runtime()
             .get_work_item(&work_item_id)
             .await
             .map_err(|error| *error)?;
+        if !self.auth.flags.is_enabled(CLIENT_REVIEW_GUIDE_FLAG) {
+            item.review_guide = None;
+        }
         Ok(Response::new(item))
+    }
+
+    async fn get_review_guide(
+        &self,
+        mut request: Request<GetReviewGuideRequest>,
+    ) -> Result<Response<GetReviewGuideResponse>, Status> {
+        let _caller = self.auth.authorize_operator(&mut request).map_err(|error| *error)?;
+        request
+            .get_ref()
+            .validate()
+            .map_err(|error| Status::invalid_argument(error.to_string()))?;
+        if !self.auth.flags.is_enabled(CLIENT_REVIEW_GUIDE_FLAG) {
+            return Err(Status::unimplemented("review-guide/1 is not available"));
+        }
+        let input = request.into_inner();
+        let guide = self
+            .hub()
+            .map_err(|error| *error)?
+            .runtime()
+            .get_review_guide(&input.work_item_id, input.on_open)
+            .await
+            .map_err(|error| *error)?;
+        Ok(Response::new(guide))
     }
 }
 
@@ -887,6 +922,7 @@ pub fn work_item_from_task(task: &boss_protocol::Task, root_card: Option<Navigat
         status: task.status.as_str().to_owned(),
         card: root_card,
         short_id: task.short_id.and_then(|id| u64::try_from(id).ok()),
+        review_guide: None,
     }
 }
 

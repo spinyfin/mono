@@ -2,7 +2,8 @@ import BossClientProtocol
 import SwiftUI
 
 /// Compact read-only sheet showing `GetWorkItem` details, a Safari PR link,
-/// and a one-tap "Ask Coordinator" shortcut.
+/// and a one-tap "Ask Coordinator" shortcut. Ready items with a readable
+/// review guide lead with that guide under a compact header.
 struct WorkItemDetailSheet: View {
     let card: Boss_Client_V1_NavigatorCard
     let board: WorkBoardViewModel
@@ -12,16 +13,59 @@ struct WorkItemDetailSheet: View {
     @State private var workItem: Boss_Client_V1_WorkItem?
     @State private var isLoading = true
     @State private var errorMessage: String?
+    @State private var hasCapability = false
+    @State private var guideLoader: ReviewGuideLoader
+    @State private var secondaryGuideExpanded = false
+
+    init(
+        card: Boss_Client_V1_NavigatorCard,
+        board: WorkBoardViewModel,
+        onAskCoordinator: @escaping (String) -> Void
+    ) {
+        self.card = card
+        self.board = board
+        self.onAskCoordinator = onAskCoordinator
+        _guideLoader = State(initialValue: ReviewGuideLoader(board: board, workItemID: card.rootID))
+    }
 
     var body: some View {
         NavigationStack {
             List {
-                headerSection
-                statusSection
-                if !displayActivities.isEmpty {
-                    activitiesSection
+                if isLoading && workItem == nil && displayCard.section == .ready {
+                    compactHeaderSection
+                    Section {
+                        HStack(spacing: 8) {
+                            ProgressView().controlSize(.small)
+                            Text("Loading…")
+                                .font(.subheadline)
+                                .foregroundStyle(.secondary)
+                        }
+                        .padding(.vertical, 4)
+                    }
+                } else if leadsWithGuide {
+                    compactHeaderSection
+                    if WorkPresentation.isGuideWriting(summary) {
+                        generatingSection
+                    }
+                    guideSection
+                    collapsedBriefSection
+                } else {
+                    headerSection
+                    statusSection
+                    if !displayActivities.isEmpty {
+                        activitiesSection
+                    }
+                    if WorkPresentation.isGuideWriting(summary) {
+                        generatingSection
+                    }
+                    if WorkPresentation.isGuideFailedWithoutVersion(summary) {
+                        failedSection
+                    }
+                    briefSection
+                    if offersSecondaryGuide {
+                        secondaryGuideSection
+                    }
                 }
-                briefSection
                 actionsSection
             }
 #if os(iOS)
@@ -63,6 +107,27 @@ struct WorkItemDetailSheet: View {
         displayCard.activities
     }
 
+    private var summary: Boss_Client_V1_ReviewGuideSummary? {
+        WorkPresentation.reviewGuideSummary(from: workItem)
+    }
+
+    /// The guide leads only while the engine still serves one: if the load
+    /// succeeded with no guide, the brief layout takes over.
+    private var leadsWithGuide: Bool {
+        !guideLoader.loadedWithoutGuide
+            && WorkPresentation.detailLead(
+                section: displayCard.section,
+                hasCapability: hasCapability,
+                summary: summary
+            ) == .reviewGuide
+    }
+
+    private var offersSecondaryGuide: Bool {
+        !leadsWithGuide
+            && WorkPresentation.hasReadableGuide(summary)
+            && hasCapability
+    }
+
     private var navigationTitle: String {
         WorkPresentation.shortIDLabel(displayShortID) ?? "Work item"
     }
@@ -85,6 +150,49 @@ struct WorkItemDetailSheet: View {
                 }
             }
             .padding(.vertical, 4)
+        }
+    }
+
+    private var compactHeaderSection: some View {
+        Section {
+            VStack(alignment: .leading, spacing: 8) {
+                if let shortID = WorkPresentation.shortIDLabel(displayShortID) {
+                    Text(shortID)
+                        .font(.caption.monospacedDigit().weight(.semibold))
+                        .foregroundStyle(.secondary)
+                }
+                Text(displayTitle)
+                    .font(.title3.weight(.semibold))
+                    .textSelection(.enabled)
+                compactBadgeRow
+                if let prURL = WorkPresentation.safeWebURL(displayCard.prURL) {
+                    Link(destination: prURL) {
+                        HStack {
+                            Label(WorkPresentation.prLinkLabel(displayCard.prURL), systemImage: "safari")
+                            Spacer()
+                            Image(systemName: "arrow.up.right")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                }
+            }
+            .padding(.vertical, 4)
+        }
+    }
+
+    @ViewBuilder private var compactBadgeRow: some View {
+        let ci = WorkPresentation.ciBadge(displayCard.ciStatus)
+        let merge = WorkPresentation.mergeBadge(
+            displayCard.mergeReadiness,
+            tone: displayCard.mergeReadinessTone
+        )
+        if ci != nil || merge != nil {
+            HStack(spacing: 8) {
+                if let ci { StatusBadgeView(badge: ci) }
+                if let merge { StatusBadgeView(badge: merge) }
+                Spacer(minLength: 0)
+            }
         }
     }
 
@@ -152,35 +260,129 @@ struct WorkItemDetailSheet: View {
 
     private var briefSection: some View {
         Section("Brief") {
-            if isLoading && workItem == nil {
-                HStack(spacing: 8) {
-                    ProgressView().controlSize(.small)
-                    Text("Loading brief…")
-                        .font(.subheadline)
-                        .foregroundStyle(.secondary)
-                }
-                .padding(.vertical, 4)
-            } else if let errorMessage, workItem == nil {
-                VStack(alignment: .leading, spacing: 8) {
-                    Text(errorMessage)
-                        .font(.subheadline)
-                        .foregroundStyle(.red)
-                    Button("Retry") {
-                        Task { await load() }
-                    }
-                }
-                .padding(.vertical, 4)
-            } else if let markdown = workItem?.descriptionMarkdown,
-                !markdown.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-            {
-                ChatMarkdownText(text: markdown)
-                    .padding(.vertical, 4)
-            } else {
-                Text("No brief provided.")
+            briefContent
+        }
+    }
+
+    private var collapsedBriefSection: some View {
+        Section {
+            DisclosureGroup("Brief") {
+                briefContent
+            }
+        }
+    }
+
+    @ViewBuilder private var briefContent: some View {
+        if isLoading && workItem == nil {
+            HStack(spacing: 8) {
+                ProgressView().controlSize(.small)
+                Text("Loading brief…")
                     .font(.subheadline)
                     .foregroundStyle(.secondary)
             }
+            .padding(.vertical, 4)
+        } else if let errorMessage, workItem == nil {
+            VStack(alignment: .leading, spacing: 8) {
+                Text(errorMessage)
+                    .font(.subheadline)
+                    .foregroundStyle(.red)
+                Button("Retry") {
+                    Task { await load() }
+                }
+            }
+            .padding(.vertical, 4)
+        } else if let markdown = workItem?.descriptionMarkdown,
+            !markdown.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        {
+            ChatMarkdownText(text: markdown)
+                .padding(.vertical, 4)
+        } else {
+            Text("No brief provided.")
+                .font(.subheadline)
+                .foregroundStyle(.secondary)
         }
+    }
+
+    private var generatingSection: some View {
+        Section {
+            Text("A review guide is being written.")
+                .font(.subheadline)
+                .foregroundStyle(.secondary)
+        }
+    }
+
+    private var failedSection: some View {
+        Section {
+            Text("The review guide could not be generated.")
+                .font(.subheadline)
+                .foregroundStyle(.secondary)
+        }
+    }
+
+    private var guideSection: some View {
+        Section("Review guide") {
+            guideBody
+        }
+    }
+
+    private var secondaryGuideSection: some View {
+        Section {
+            DisclosureGroup("Review guide", isExpanded: $secondaryGuideExpanded) {
+                guideBody
+            }
+            .onChange(of: secondaryGuideExpanded) { _, expanded in
+                guard expanded else { return }
+                Task { await guideLoader.load() }
+            }
+        }
+    }
+
+    @ViewBuilder private var guideBody: some View {
+        if guideLoader.isLoading && guideLoader.guide == nil {
+            HStack(spacing: 8) {
+                ProgressView().controlSize(.small)
+                Text("Loading review guide…")
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
+            }
+            .padding(.vertical, 4)
+        } else if let guideError = guideLoader.errorMessage, guideLoader.guide == nil {
+            VStack(alignment: .leading, spacing: 8) {
+                Text(guideError)
+                    .font(.subheadline)
+                    .foregroundStyle(.red)
+                Button("Retry") {
+                    Task { await guideLoader.load() }
+                }
+            }
+            .padding(.vertical, 4)
+        } else if let guide = guideLoader.guide {
+            if !guide.current {
+                Label("This guide describes an earlier version of the pull request.", systemImage: "clock")
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
+                    .padding(.vertical, 2)
+            }
+            if let findings = guideLoader.findings, !findings.statusText.isEmpty {
+                Text(findings.statusText)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+            ChatMarkdownText(text: displayedGuideMarkdown(guide, findings: guideLoader.findings))
+                .padding(.vertical, 4)
+        }
+    }
+
+    private func displayedGuideMarkdown(
+        _ guide: Boss_Client_V1_ReviewGuide,
+        findings: Boss_Client_V1_ReviewGuideFindings?
+    ) -> String {
+        var parts = [guide.markdown]
+        if let findings, !findings.addendumMarkdown.isEmpty {
+            parts.append("### AI review findings")
+            parts.append(findings.addendumMarkdown)
+        }
+        return parts.joined(separator: "\n\n")
     }
 
     private var actionsSection: some View {
@@ -218,6 +420,14 @@ struct WorkItemDetailSheet: View {
         errorMessage = nil
         do {
             workItem = try await board.loadWorkItem(workItemID: card.rootID)
+            hasCapability = await board.hasReviewGuideCapability()
+            if WorkPresentation.guideFetchMoment(
+                section: displayCard.section,
+                hasCapability: hasCapability,
+                summary: summary
+            ) == .onAppear {
+                await guideLoader.load()
+            }
         } catch {
             errorMessage = WorkPresentation.describe(error)
         }

@@ -12,6 +12,9 @@ private final class StubBoardTransport: BoardTransport, Sendable {
     private let requestedSections = Mutex<[[Boss_Client_V1_NavigatorSection]]>([])
     private let subscribeHandler: @Sendable (String, StreamStore<NavigatorProjection>.Deliver) async throws -> Void
     private let itemHandler: @Sendable (String) async throws -> Boss_Client_V1_WorkItem
+    private let capabilityHandler: @Sendable (String) async -> Bool
+    private let guideHandler: @Sendable (String, Bool) async throws -> Boss_Client_V1_GetReviewGuideResponse
+    private let guideOpens = Mutex<[Bool]>([])
 
     init(
         subscribe: @escaping @Sendable (String, StreamStore<NavigatorProjection>.Deliver) async throws -> Void = { _, _ in
@@ -19,11 +22,19 @@ private final class StubBoardTransport: BoardTransport, Sendable {
         },
         getWorkItem: @escaping @Sendable (String) async throws -> Boss_Client_V1_WorkItem = { id in
             throw RPCError(code: .notFound, message: "missing \(id)")
+        },
+        hasCapability: @escaping @Sendable (String) async -> Bool = { _ in false },
+        getReviewGuide: @escaping @Sendable (String, Bool) async throws -> Boss_Client_V1_GetReviewGuideResponse = { _, _ in
+            throw RPCError(code: .unimplemented, message: "review-guide/1 is not available")
         }
     ) {
         self.subscribeHandler = subscribe
         self.itemHandler = getWorkItem
+        self.capabilityHandler = hasCapability
+        self.guideHandler = getReviewGuide
     }
+
+    var recordedGuideOpens: [Bool] { guideOpens.withLock { $0 } }
 
     var products: [String] { requestedProducts.withLock { $0 } }
     var sections: [[Boss_Client_V1_NavigatorSection]] { requestedSections.withLock { $0 } }
@@ -43,6 +54,40 @@ private final class StubBoardTransport: BoardTransport, Sendable {
     func getWorkItem(workItemID: String) async throws -> Boss_Client_V1_WorkItem {
         try await itemHandler(workItemID)
     }
+
+    func hasCapability(_ name: String) async -> Bool {
+        await capabilityHandler(name)
+    }
+
+    func getReviewGuide(workItemID: String, onOpen: Bool) async throws -> Boss_Client_V1_GetReviewGuideResponse {
+        guideOpens.withLock { $0.append(onOpen) }
+        return try await guideHandler(workItemID, onOpen)
+    }
+}
+
+private func readySummary(
+    state: Boss_Client_V1_ReviewGuideState = .ready,
+    version: String? = "ver-1",
+    current: Bool = true
+) -> Boss_Client_V1_ReviewGuideSummary {
+    var summary = Boss_Client_V1_ReviewGuideSummary()
+    summary.state = state
+    if let version {
+        summary.readableVersionID = version
+    }
+    summary.current = current
+    return summary
+}
+
+private func guideResponse(versionID: String, markdown: String = "# Guide") -> Boss_Client_V1_GetReviewGuideResponse {
+    var guide = Boss_Client_V1_ReviewGuide()
+    guide.versionID = versionID
+    guide.markdown = markdown
+    guide.current = true
+    var response = Boss_Client_V1_GetReviewGuideResponse()
+    response.state = .ready
+    response.guide = guide
+    return response
 }
 
 private func makeProduct(_ id: String, _ name: String) -> Boss_Client_V1_ProductSummary {
@@ -248,6 +293,123 @@ final class WorkPresentationTests: XCTestCase {
             WorkPresentation.describe(RPCError(code: .unauthenticated, message: "revoked")),
             "This iPhone is no longer authorized to view this work item.")
     }
+
+    func testDetailLeadUsesGuideOnlyForReadyReadableFinishedGuides() {
+        let ready = readySummary()
+
+        XCTAssertEqual(
+            WorkPresentation.detailLead(section: .ready, hasCapability: true, summary: ready),
+            .reviewGuide)
+        XCTAssertEqual(
+            WorkPresentation.detailLead(section: .working, hasCapability: true, summary: ready),
+            .brief)
+        XCTAssertEqual(
+            WorkPresentation.detailLead(section: .ready, hasCapability: false, summary: ready),
+            .brief)
+
+        var outdated = ready
+        outdated.current = false
+        XCTAssertEqual(
+            WorkPresentation.detailLead(section: .ready, hasCapability: true, summary: outdated),
+            .reviewGuide)
+
+        let generating = readySummary(state: .generating)
+        XCTAssertEqual(
+            WorkPresentation.detailLead(section: .ready, hasCapability: true, summary: generating),
+            .reviewGuide)
+
+        let queued = readySummary(state: .queued)
+        XCTAssertEqual(
+            WorkPresentation.detailLead(section: .ready, hasCapability: true, summary: queued),
+            .reviewGuide)
+
+        let failed = readySummary(state: .failed, version: nil)
+        XCTAssertEqual(
+            WorkPresentation.detailLead(section: .ready, hasCapability: true, summary: failed),
+            .brief)
+
+        XCTAssertEqual(
+            WorkPresentation.detailLead(section: .ready, hasCapability: true, summary: nil),
+            .brief)
+    }
+
+    func testGuideWritingAndReadableAreDistinct() {
+        let writing = readySummary(state: .generating, version: nil)
+        XCTAssertTrue(WorkPresentation.isGuideWriting(writing))
+        XCTAssertFalse(WorkPresentation.hasReadableGuide(writing))
+        XCTAssertFalse(WorkPresentation.isGuideFailedWithoutVersion(writing))
+        XCTAssertTrue(WorkPresentation.isGuideFailedWithoutVersion(readySummary(state: .failed, version: nil)))
+        XCTAssertFalse(WorkPresentation.isGuideFailedWithoutVersion(readySummary(state: .failed)))
+    }
+
+    func testGuideFetchMomentDefersInProgressUntilExpand() {
+        let ready = readySummary()
+        XCTAssertEqual(
+            WorkPresentation.guideFetchMoment(section: .ready, hasCapability: true, summary: ready),
+            .onAppear)
+        XCTAssertEqual(
+            WorkPresentation.guideFetchMoment(section: .working, hasCapability: true, summary: ready),
+            .onExpand)
+        XCTAssertEqual(
+            WorkPresentation.guideFetchMoment(section: .working, hasCapability: false, summary: ready),
+            .never)
+        XCTAssertEqual(
+            WorkPresentation.guideFetchMoment(
+                section: .ready, hasCapability: true, summary: readySummary(state: .failed, version: nil)),
+            .never)
+    }
+
+    func testReviewGuideRetryPolicyNeverWhenOnOpen() {
+        XCTAssertEqual(WorkPresentation.reviewGuideRetryPolicy(onOpen: true), .never)
+        XCTAssertEqual(WorkPresentation.reviewGuideRetryPolicy(onOpen: false), .interactive)
+    }
+
+    func testDescribeReviewGuideErrors() {
+        XCTAssertEqual(
+            WorkPresentation.describeReviewGuide(RPCError(code: .unimplemented, message: "old")),
+            "This engine does not serve review guides.")
+        XCTAssertEqual(
+            WorkPresentation.describeReviewGuide(RPCError(code: .unavailable, message: "down")),
+            "Could not reach the engine.")
+        XCTAssertEqual(
+            WorkPresentation.describeReviewGuide(RPCError(code: .unauthenticated, message: "revoked")),
+            "This iPhone is no longer authorized to view this review guide.")
+        XCTAssertEqual(
+            WorkPresentation.describeReviewGuide(
+                RPCError(code: .resourceExhausted, message: "review guide markdown is 3145729 bytes; the unary limit is 3145728")),
+            "This review guide is too large to load.")
+        XCTAssertEqual(
+            WorkPresentation.describeReviewGuide(RPCError(code: .resourceExhausted, message: "shedding")),
+            "Could not reach the engine.")
+    }
+
+    func testPhoneMarkdownReplacesImagesWithCaptionOrAlt() {
+        XCTAssertEqual(
+            PhoneMarkdown.replacingUnservedImages("See ![Diagram](https://example.com/a.png \"Architecture\") here."),
+            "See *Architecture* here.")
+        XCTAssertEqual(
+            PhoneMarkdown.replacingUnservedImages("![alt text](https://example.com/a.png)"),
+            "*alt text*")
+        XCTAssertEqual(
+            PhoneMarkdown.replacingUnservedImages("![](https://example.com/a.png)"),
+            "*Image*")
+        XCTAssertEqual(
+            PhoneMarkdown.replacingUnservedImages("No images, just **bold**."),
+            "No images, just **bold**.")
+        XCTAssertEqual(
+            PhoneMarkdown.replacingUnservedImages("`![alt](https://example.com/a.png)`"),
+            "`![alt](https://example.com/a.png)`")
+        XCTAssertEqual(
+            PhoneMarkdown.replacingUnservedImages("```\n![alt](https://example.com/a.png)\n```"),
+            "```\n![alt](https://example.com/a.png)\n```")
+        XCTAssertEqual(
+            PhoneMarkdown.replacingUnservedImages(
+                "See ![Diagram](https://example.com/a.png) and `![x](https://example.com/x.png)`."),
+            "See *Diagram* and `![x](https://example.com/x.png)`.")
+        XCTAssertEqual(
+            PhoneMarkdown.replacingUnservedImages("~~~\n![tilde](https://example.com/a.png)\n~~~"),
+            "~~~\n![tilde](https://example.com/a.png)\n~~~")
+    }
 }
 
 @MainActor
@@ -358,6 +520,106 @@ final class WorkBoardViewModelTests: XCTestCase {
         } catch let error as RPCError {
             XCTAssertEqual(error.code, .notFound)
         }
+    }
+
+    func testLoadReviewGuideRecordsOnOpenThenRetryWithoutCapabilityFallback() async throws {
+        let transport = StubBoardTransport(
+            hasCapability: { $0 == BoardCapabilities.reviewGuide },
+            getReviewGuide: { id, _ in
+                guard id == "task-1" else {
+                    throw RPCError(code: .notFound, message: "missing")
+                }
+                return guideResponse(versionID: "ver-1")
+            }
+        )
+        let board = WorkBoardViewModel(transport: transport)
+        let capable = await board.hasReviewGuideCapability()
+        XCTAssertTrue(capable)
+        let first = try await board.loadReviewGuide(workItemID: "task-1", onOpen: true)
+        XCTAssertEqual(first.guide.versionID, "ver-1")
+        let retry = try await board.loadReviewGuide(workItemID: "task-1", onOpen: false)
+        XCTAssertEqual(retry.guide.versionID, "ver-1")
+        XCTAssertEqual(transport.recordedGuideOpens, [true, false])
+
+        let missingCapability = StubBoardTransport()
+        let fallback = WorkBoardViewModel(transport: missingCapability)
+        let fallbackCapable = await fallback.hasReviewGuideCapability()
+        XCTAssertFalse(fallbackCapable)
+        do {
+            _ = try await fallback.loadReviewGuide(workItemID: "task-1", onOpen: true)
+            XCTFail("expected unimplemented")
+        } catch let error as RPCError {
+            XCTAssertEqual(error.code, .unimplemented)
+        }
+    }
+
+    func testLoaderFailedLoadThenRetryRecordsExactlyOneOpen() async throws {
+        let attempts = Mutex(0)
+        let transport = StubBoardTransport(
+            hasCapability: { _ in true },
+            getReviewGuide: { _, _ in
+                let attempt = attempts.withLock { value in value += 1; return value }
+                if attempt == 1 {
+                    throw RPCError(code: .unavailable, message: "down")
+                }
+                return guideResponse(versionID: "ver-retry", markdown: "ok")
+            }
+        )
+        let loader = ReviewGuideLoader(board: WorkBoardViewModel(transport: transport), workItemID: "task-1")
+        await loader.load()
+        XCTAssertNil(loader.guide)
+        XCTAssertNotNil(loader.errorMessage)
+        XCTAssertEqual(transport.recordedGuideOpens, [true])
+
+        await loader.load()
+        XCTAssertEqual(loader.guide?.versionID, "ver-retry")
+        XCTAssertNil(loader.errorMessage)
+        XCTAssertEqual(transport.recordedGuideOpens, [true, true])
+
+        await loader.load()
+        XCTAssertEqual(transport.recordedGuideOpens, [true, true, false])
+    }
+
+    func testLoaderRecordsNoOpenUntilExpandAndOneOpenOnExpand() async throws {
+        let transport = StubBoardTransport(
+            hasCapability: { _ in true },
+            getReviewGuide: { _, _ in guideResponse(versionID: "ver-working") }
+        )
+        let loader = ReviewGuideLoader(board: WorkBoardViewModel(transport: transport), workItemID: "task-working")
+        // An in-progress item appears: nothing is fetched until the guide is expanded.
+        XCTAssertEqual(
+            WorkPresentation.guideFetchMoment(section: .working, hasCapability: true, summary: readySummary()),
+            .onExpand)
+        XCTAssertTrue(transport.recordedGuideOpens.isEmpty)
+        XCTAssertNil(loader.guide)
+
+        await loader.load()
+        XCTAssertEqual(loader.guide?.versionID, "ver-working")
+        XCTAssertEqual(transport.recordedGuideOpens, [true])
+
+        await loader.load()
+        XCTAssertEqual(transport.recordedGuideOpens, [true, false])
+    }
+
+    func testLoaderResponseWithoutGuideKeepsTheOpenPending() async throws {
+        let responses = Mutex<[Boss_Client_V1_GetReviewGuideResponse]>([
+            Boss_Client_V1_GetReviewGuideResponse(),
+            guideResponse(versionID: "ver-late"),
+        ])
+        let transport = StubBoardTransport(
+            hasCapability: { _ in true },
+            getReviewGuide: { _, _ in responses.withLock { $0.removeFirst() } }
+        )
+        let loader = ReviewGuideLoader(board: WorkBoardViewModel(transport: transport), workItemID: "task-1")
+        await loader.load()
+        XCTAssertNil(loader.guide)
+        XCTAssertTrue(loader.loadedWithoutGuide)
+        XCTAssertNil(loader.errorMessage)
+
+        await loader.load()
+        XCTAssertEqual(loader.guide?.versionID, "ver-late")
+        XCTAssertFalse(loader.loadedWithoutGuide)
+        XCTAssertEqual(transport.recordedGuideOpens, [true, true])
     }
 
     func testAskCoordinatorPrefillPreservesExistingDraft() {
