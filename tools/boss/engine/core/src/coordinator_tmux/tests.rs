@@ -1233,7 +1233,7 @@ async fn restart_flags_a_handoff_from_an_earlier_session_as_stale() {
 
     let brief = start_brief(dir.path());
     assert!(brief.contains("HANDOFF STALE"), "{brief}");
-    assert!(brief.contains("never wrote a handoff"), "{brief}");
+    assert!(brief.contains("recorded no handoff update"), "{brief}");
     assert!(brief.contains("- old fact"), "{brief}");
 }
 
