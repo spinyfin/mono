@@ -104,6 +104,26 @@ fn default_limits_waits_and_reply_headroom() {
     assert_eq!(reply_headroom(&small, &small, 256), 2 * 5 * 2 + 1);
 }
 
+/// The original cached-burst flake: 16 in-flight reads occupy the
+/// per-connection limit, so the next 16 miss a 500 ms wait. Drive the
+/// deadline with a paused clock so the failure does not depend on
+/// wall-clock scheduling.
+#[tokio::test(start_paused = true)]
+async fn queued_reads_miss_deadline_when_per_connection_slots_stay_held() {
+    let gate = Arc::new(ReadAdmission::new(32, 16, 128, Duration::from_millis(500)));
+    let connection = gate.connection();
+    let mut held = Vec::new();
+    for _ in 0..16 {
+        held.push(gate.enqueue(&connection).unwrap().acquire().await.unwrap());
+    }
+    let waiting: Vec<_> = (0..16).map(|_| gate.enqueue(&connection).unwrap()).collect();
+    tokio::time::advance(Duration::from_secs(1)).await;
+    for waiter in waiting {
+        assert_eq!(waiter.acquire().await.unwrap_err(), DEADLINE);
+    }
+    drop(held);
+}
+
 // Acquired permits have no expiry; only waiting for admission has a deadline.
 #[tokio::test(start_paused = true)]
 async fn active_permits_do_not_expire_after_the_admission_deadline() {

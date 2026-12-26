@@ -168,38 +168,88 @@ async fn cached_read_burst() {
     let (state, _dir) = crate::app::tests::test_server_state_with_overrides(
         ServerStateOverrides::builder()
             .design_docs(svc)
-            .read_admission(Arc::new(ReadAdmission::new(32, 16, 128, Duration::from_secs(5))))
+            // Admission wait must not expire during a run: the drain check
+            // is what detects a held slot. Duration::MAX overflows Instant.
+            .read_admission(Arc::new(ReadAdmission::new(32, 16, 128, Duration::from_secs(3600))))
             .build(),
     );
     let registry = state.design_doc_revalidation.clone();
+    let admission = state.read_admission.clone();
     let (client, server) = UnixStream::pair().unwrap();
     let handler = tokio::spawn(handle_frontend_connection(server, state, None));
     let (read, mut write) = client.into_split();
     let mut lines = BufReader::new(read).lines();
+    let hang = Duration::from_secs(60);
+    struct PanicGuard {
+        source: Arc<GatedSource>,
+        admission: Arc<ReadAdmission>,
+        registry: Arc<boss_rpc_work_catalog::design_docs::RevalidationRegistry>,
+        started_at: tokio::time::Instant,
+        failing_id: std::sync::Mutex<String>,
+        replies: AtomicUsize,
+    }
+    impl Drop for PanicGuard {
+        fn drop(&mut self) {
+            if !std::thread::panicking() {
+                return;
+            }
+            let (in_use, queued) = self.admission.active_and_queued_for_test();
+            let id = self
+                .failing_id
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .clone();
+            eprintln!(
+                "CACHED_READ_BURST_DIAG request_id={id} elapsed_ms={} replies={} joined={} fetches={} in_use={in_use} queued={queued}",
+                self.started_at.elapsed().as_millis(),
+                self.replies.load(Ordering::SeqCst),
+                self.registry.registered_requests(FLUNGE, PATH, GIT_REF),
+                self.source.started.load(Ordering::SeqCst),
+            );
+            self.source.gate.add_permits(32);
+        }
+    }
+    let guard = PanicGuard {
+        source: source.clone(),
+        admission: admission.clone(),
+        registry: registry.clone(),
+        started_at: tokio::time::Instant::now(),
+        failing_id: std::sync::Mutex::new("<unknown>".into()),
+        replies: AtomicUsize::new(0),
+    };
     for index in 0..32 {
         send(&mut write, &format!("cached-{index}"), get(PATH, GIT_REF)).await;
     }
     let mut ids = std::collections::HashSet::new();
-    tokio::time::timeout(Duration::from_secs(5), async {
+    let response_result = tokio::time::timeout(hang, async {
         while ids.len() < 32 {
             let env: FrontendEventEnvelope = serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
             if let Some(id) = env.request_id {
-                assert!(
-                    matches!(env.payload, FrontendEvent::ProductDesignDocContent { .. }),
-                    "{id}: {:?}",
-                    env.payload
-                );
+                *guard.failing_id.lock().unwrap() = id.clone();
+                if !matches!(env.payload, FrontendEvent::ProductDesignDocContent { .. }) {
+                    panic!("unexpected payload: {:?}", env.payload);
+                }
                 assert!(ids.insert(id));
+                guard.replies.store(ids.len(), Ordering::SeqCst);
             }
         }
     })
+    .await;
+    if response_result.is_err() {
+        *guard.failing_id.lock().unwrap() = "<timeout>".into();
+        panic!("timed out waiting for responses");
+    }
+    tokio::time::timeout(hang, async {
+        while source.started.load(Ordering::SeqCst) < 2 {
+            tokio::task::yield_now().await;
+        }
+    })
     .await
-    .unwrap();
-    wait_started(&source, 2).await;
+    .expect("source did not start");
     // Responses are queued before handlers register with the revalidation
     // ladder. Keep its fetch blocked until every request has joined; otherwise
     // the last handler can start a second ladder after the first one finishes.
-    tokio::time::timeout(Duration::from_secs(5), async {
+    let join_result = tokio::time::timeout(hang, async {
         loop {
             let registered = registry.registered_requests(FLUNGE, PATH, GIT_REF);
             if registered == 32 {
@@ -208,8 +258,27 @@ async fn cached_read_burst() {
             tokio::task::yield_now().await;
         }
     })
-    .await
-    .expect("not all cached reads joined the revalidation ladder");
+    .await;
+    if join_result.is_err() {
+        *guard.failing_id.lock().unwrap() = "<join-timeout>".into();
+        panic!("not all cached reads joined the revalidation ladder");
+    }
+    // While the revalidation fetch is still blocked on `source.gate`, every
+    // cached read must have released its admission slot (none active or queued).
+    let drain_result = tokio::time::timeout(hang, async {
+        loop {
+            let (in_use, queued) = admission.active_and_queued_for_test();
+            if in_use == 0 && queued == 0 {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await;
+    if drain_result.is_err() {
+        *guard.failing_id.lock().unwrap() = "<admission-drain>".into();
+        panic!("cached read held an admission slot while revalidation was blocked");
+    }
     assert_eq!(
         source.started.load(Ordering::SeqCst),
         2,
@@ -217,17 +286,18 @@ async fn cached_read_burst() {
     );
     assert_eq!(registry.in_flight_count(), 1);
     source.gate.add_permits(1);
-    tokio::time::timeout(Duration::from_secs(5), async {
+    tokio::time::timeout(hang, async {
         while registry.in_flight_count() != 0 {
             tokio::task::yield_now().await;
         }
     })
     .await
-    .unwrap();
+    .expect("revalidation did not finish after gate release");
     assert_eq!(source.started.load(Ordering::SeqCst), 2, "no second revalidation fetch");
     drop(lines);
     drop(write);
     handler.await.unwrap().unwrap();
+    drop(guard);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

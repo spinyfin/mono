@@ -143,6 +143,12 @@ impl ReadAdmission {
         self.active.available_permits()
     }
 
+    /// `(active, queued)` reads currently tracked by admission, for test diagnostics.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn active_and_queued_for_test(&self) -> (usize, usize) {
+        self.diagnostics.active_and_queued()
+    }
+
     pub fn connection(&self) -> Arc<ConnectionReads> {
         Arc::new(ConnectionReads {
             active: Arc::new(Semaphore::new(self.per_connection)),
