@@ -727,6 +727,37 @@ fn withdraw_unbound_question(conn: &Connection, event: &boss_protocol::Gatekeepe
     withdraw_pending_question(conn, event, false, false)
 }
 
+/// Withdraw a pending all-resume worker question so re-brief and push-back can
+/// start one new run. Raise-card, prerequisite-link, and CI-retry withdrawals
+/// keep the bound-card refusal.
+fn withdraw_resume_repair_question(conn: &Connection, event: &boss_protocol::GatekeeperEvent) -> Result<()> {
+    if event.operator_question_id.is_none() {
+        return Ok(());
+    }
+    let record = pending_question(conn, event)?;
+    if resume_question_repair_enabled(conn)? && all_plain_resume_options(&record.question.answer_type) {
+        if record.complete_item_on_yes || record.ci_rerun_on_yes.is_some() {
+            return Err(refuse(
+                Refusal::HumanOnly,
+                "A card with bound answers must retain its original decision.",
+            ));
+        }
+        if has_bound_proposal_answer_actions(conn, event)? {
+            return Err(refuse(
+                Refusal::HumanOnly,
+                "Bound owner actions must retain their original card.",
+            ));
+        }
+        conn.execute(
+            "UPDATE operator_questions SET status = 'withdrawn', withdrawn_reason = 'gatekeeper_replaced'
+            WHERE id = ?1",
+            [&record.question.id],
+        )?;
+        return Ok(());
+    }
+    withdraw_unbound_question(conn, event)
+}
+
 /// [`withdraw_unbound_question`] for a card that `raise-card` is replacing,
 /// which may also retire a card offering an option that can no longer be
 /// performed: `Forward` refuses such a card, so this is its only way out.
@@ -755,9 +786,7 @@ fn refused_card_option(conn: &Connection, item: &str, answer_type: &OperatorAnsw
 /// The event's pending question, if a prerequisite may replace it. A
 /// `yes_no_wait` question declares the same wait a human gate enforces, so it
 /// is replaceable when `human_gate` is set; raise-card replacement and
-/// declared-incomplete cards keep the other replaceable reasons. An all-resume
-/// multiple-choice card is replaceable for re-brief and push-back, not for a
-/// human gate: that gate does not pick any of the resume options.
+/// declared-incomplete cards keep the other replaceable reasons.
 fn replaceable_question(
     conn: &Connection,
     event: &boss_protocol::GatekeeperEvent,
@@ -773,12 +802,6 @@ fn replaceable_question(
     let replaceable = match &record.question.answer_type {
         OperatorAnswerType::YesNo => true,
         OperatorAnswerType::YesNoWait { .. } if human_gate => true,
-        _ if !human_gate
-            && resume_question_repair_enabled(conn)?
-            && all_plain_resume_options(&record.question.answer_type) =>
-        {
-            true
-        }
         _ => {
             crate::declared_incomplete::is_decision(&record.question)
                 || (replacing
@@ -2029,8 +2052,9 @@ impl WorkDb {
             return Err(refuse(Refusal::InvalidResolution, "A new brief must be nonempty."));
         }
         // Retire the pending question before clearing the gate. No owner
-        // approval text is invented by a push-back or brief repair.
-        withdraw_unbound_question(tx, event)?;
+        // approval text is invented by a push-back or brief repair. All-resume
+        // cards are opt-in here; other withdrawals still refuse them.
+        withdraw_resume_repair_question(tx, event)?;
         self.update_task_in_tx(
             tx,
             pending,
