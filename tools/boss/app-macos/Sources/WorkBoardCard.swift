@@ -432,6 +432,11 @@ struct WorkBoardCardItem: View {
                 model.setRevisionBadgeHover(hovering ? task.id : nil)
             },
             onRevisionBadgeTap: revealActiveRevision,
+            onRevealWaitBlocker: { blocker in
+                if case .unreachable(let reason) = model.revealWorkCard(blocker.workItemID, productID: blocker.productID) {
+                    model.workErrorMessage = "Couldn't reveal \(blocker.shortTarget): \(reason)"
+                }
+            },
             onGrantCiFixAttempt: popover.onGrantCiFixAttempt,
             onStartAIReview: { target in
                 model.startAIReview(target: target)
@@ -573,6 +578,7 @@ struct WorkBoardCardView: View, @MainActor Equatable {
     /// Invoked when the user taps the "In revision" badge — reveals the
     /// revision task the badge is reporting on.
     var onRevisionBadgeTap: (() -> Void)? = nil
+    var onRevealWaitBlocker: ((WaitBlockerRef) -> Void)? = nil
     /// Grant one extra CI-fix attempt from the exhausted CI popover.
     var onGrantCiFixAttempt: ((String) -> Void)? = nil
     var onStartAIReview: ((WorkCardStatus.StartAIReviewTarget) -> Void)? = nil
@@ -702,6 +708,7 @@ struct WorkBoardCardView: View, @MainActor Equatable {
                 onFocusAgent: onFocusAgent,
                 onRevealFindings: onRevealAIReviewFindings,
                 onRevealRevision: onRevisionBadgeTap,
+                onRevealWaitBlocker: onRevealWaitBlocker,
                 onRevisionHover: onRevisionBadgeHover,
                 onGrantCiFixAttempt: onGrantCiFixAttempt,
                 onStartAIReview: onStartAIReview,

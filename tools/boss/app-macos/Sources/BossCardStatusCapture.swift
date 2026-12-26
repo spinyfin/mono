@@ -798,8 +798,9 @@ enum BossCardStatusCapture {
         depTask.inRevisionBlockedOnly = true
         depTask.inProgressRevisionStatus = StatusReasonSummary(
             tone: "pending",
-            summary: "Waiting on mono#4339 'Check design_investigation_model in effort compatibility test': ready to merge (your move)",
-            detail: "'Fix review findings' waits on mono#4339 'Check design_investigation_model in effort compatibility test'",
+            summary: "Waiting for mono#4339 to merge",
+            nextStep: "Your move, on that card: press Merge.",
+            detail: "Via: Fix review findings",
             blockers: [
                 WaitBlockerRef(
                     workItemID: "task_dep_4339",

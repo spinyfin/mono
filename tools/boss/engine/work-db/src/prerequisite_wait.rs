@@ -307,7 +307,7 @@ mod tests {
         let runtime = db.get_task_runtime(&task.id).unwrap();
         assert_eq!(
             runtime.queued_display.unwrap().text,
-            "Waiting on 'Land methods': queued (Boss); also 'Land second dependency': queued (Boss)"
+            "Waiting for 'Land methods' and 'Land second dependency'"
         );
         assert!(db.record_prerequisite_wait(&execution.id).unwrap().is_none());
         assert_eq!(db.list_executions(Some(&task.id)).unwrap().len(), 2);

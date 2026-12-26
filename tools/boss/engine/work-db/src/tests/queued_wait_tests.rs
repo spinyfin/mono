@@ -286,10 +286,7 @@ fn every_waiting_state_yields_a_named_reason() {
         &gated,
         DISPATCH_WAIT_REASON_WAITING_DEPENDENCY,
     ));
-    assert_eq!(
-        gated.dispatch_wait_label.as_deref(),
-        Some("Waiting on 'prerequisite': queued (Boss)")
-    );
+    assert_eq!(gated.dispatch_wait_label.as_deref(), Some("Waiting for 'prerequisite'"));
     assert_eq!(gated.dispatch_wait_blocker.unwrap().work_item_id, prerequisite.id);
 
     let (first, second) = project_with_two_tasks(&db, pid, true);

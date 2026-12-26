@@ -651,8 +651,9 @@ impl<'a> RestartOptions<'a> {
 
 /// Prefix of the `blocked_detail` that marks a parked task whose question is
 /// answered and which now waits on its gating prerequisites. The board card
-/// reads it to show "Answered · waits for <prerequisite>".
-const ANSWERED_WAITING_DETAIL_PREFIX: &str = "Answered · waits for ";
+/// reads it to show "Answered · waits for <prerequisite>" when nothing more
+/// specific is shown.
+pub(crate) const ANSWERED_WAITING_DETAIL_PREFIX: &str = "Answered · waits for ";
 
 /// After an answer parks `task_id` behind its gating prerequisites, record that
 /// it is answered and waiting, naming the prerequisites. No-op unless the task

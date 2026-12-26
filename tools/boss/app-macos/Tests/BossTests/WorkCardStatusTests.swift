@@ -1523,9 +1523,102 @@ final class WorkCardStatusTests: XCTestCase {
         XCTAssertFalse(rev.summary.contains("reason not reported as requiring human action"))
         XCTAssertEqual(rev.detail, "Add parser support — isse#259 (in review)")
         XCTAssertEqual(rev.blockerLinks.count, 1)
-        XCTAssertEqual(rev.blockerLinks[0].name, "Open isse#259 (in review)")
+        XCTAssertEqual(rev.blockerLinks[0].name, "Open isse#259")
         XCTAssertEqual(rev.blockerLinks[0].url.absoluteString, "https://github.com/brianduff/isse/pull/259")
+        XCTAssertEqual(rev.linkTitle, "Open isse#260 (this card)")
         assertNoBodyLineRepeatsTitle(rev)
+    }
+
+    func testExtraChangeWaitBlockerUsesShortCopy() {
+        var card = task()
+        card.prURL = "https://github.com/spinyfin/mono/pull/5480"
+        card.hasInProgressRevision = true
+        card.inRevisionBlockedOnly = true
+        let blockerTitle =
+            "Gatekeeper cannot bind an owner-approved CI re-run to a worker multiple-choice card that offers a retry_ci option"
+        let blockerState =
+            "its merge request ended: an automatic fix also changed 1 file outside its scope"
+        card.inProgressRevisionStatus = StatusReasonSummary(
+            tone: "pending",
+            summary: "Waiting for mono#5436 to merge",
+            nextStep: "Your move, on that card: review its extra change and press Merge again.",
+            blockers: [
+                WaitBlockerRef(
+                    workItemID: "task_5436",
+                    productID: "fixture",
+                    shortID: 5436,
+                    title: blockerTitle,
+                    status: "in_review",
+                    prURL: "https://github.com/spinyfin/mono/pull/5436",
+                    prLabel: "mono#5436",
+                    stateLabel: blockerState,
+                    nextActor: "human"
+                ),
+            ],
+            nextActor: "human"
+        )
+
+        let rev = status(card, .revision, context: .init(column: .review))
+        XCTAssertEqual(rev.summary, "Revision: Waiting for mono#5436 to merge")
+        XCTAssertEqual(rev.nextStep, "Your move, on that card: review its extra change and press Merge again.")
+        XCTAssertTrue(rev.waitsOnPerson)
+        XCTAssertEqual(rev.detail, "")
+        XCTAssertEqual(rev.waitBlockers.count, 1)
+        XCTAssertEqual(rev.waitBlockers[0].title, blockerTitle)
+        XCTAssertEqual(rev.waitBlockers[0].stateLabel, blockerState)
+        XCTAssertEqual(rev.blockerLinks.map(\.name), ["Open mono#5436"])
+        XCTAssertEqual(rev.linkTitle, "Open mono#5480 (this card)")
+        assertNoBodyLineRepeatsTitle(rev)
+    }
+
+    func testAnsweredWaitingLineKeptWhenItIsOnlyExplanation() {
+        var card = task()
+        card.prURL = "https://github.com/spinyfin/mono/pull/5480"
+        card.hasInProgressRevision = true
+        card.inRevisionBlockedOnly = true
+        card.inProgressRevisionStatus = StatusReasonSummary(
+            tone: "pending",
+            summary: "Blocked on dependency",
+            detail: "Answered · waits for Old gate"
+        )
+
+        let rev = status(card, .revision, context: .init(column: .review))
+        XCTAssertEqual(rev.detail, "Answered · waits for Old gate")
+    }
+
+    func testMissingDependencyWaitKeepsAnsweredLine() {
+        var card = task()
+        card.prURL = "https://github.com/spinyfin/mono/pull/5480"
+        card.hasInProgressRevision = true
+        card.inRevisionBlockedOnly = true
+        card.inProgressRevisionStatus = StatusReasonSummary(
+            tone: "pending",
+            summary: "Waiting for missing dependency (task_gone)",
+            detail: "Answered · waits for Old gate"
+        )
+
+        let rev = status(card, .revision, context: .init(column: .review))
+        XCTAssertEqual(rev.detail, "Answered · waits for Old gate")
+    }
+
+    func testMergeStatusCarriesTheBlockersItsTextRefersTo() {
+        var card = task()
+        card.prURL = "https://github.com/spinyfin/mono/pull/5480"
+        let blockers = [4339, 4340].map { (number: Int) -> WaitBlockerRef in
+            return WaitBlockerRef(
+                workItemID: "task_\(number)", productID: "fixture", shortID: number,
+                title: "Prerequisite \(number)", status: "in_review",
+                prURL: "https://github.com/spinyfin/mono/pull/\(number)", prLabel: "mono#\(number)"
+            )
+        }
+        card.mergePopoverStatus = WorkMergePopoverStatus(
+            summary: "Merge: changes need attention",
+            detail: "Your move on those cards: review each item below.",
+            tone: "attention", nextActor: "human", blockers: blockers
+        )
+
+        let merge = status(card, .merge, context: .init(column: .review))
+        XCTAssertEqual(merge.waitBlockers, blockers)
     }
 
     func testSkippedReviewSummariesUseTheEngineDecision() {

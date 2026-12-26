@@ -57,7 +57,7 @@ fn a_prerequisite_in_another_product_holds_the_dependent_until_it_is_done() {
     assert_eq!(
         card.blocked_status_summary.as_ref().map(|s| s.summary.clone()),
         Some(format!(
-            "Waiting on 'lighthouse/T{} prerequisite': queued (Boss)",
+            "Waiting for 'lighthouse/T{} prerequisite'",
             prerequisite.short_id.unwrap()
         ))
     );
@@ -101,11 +101,9 @@ fn a_blocked_blocker_in_another_product_is_walked_to_its_root() {
     let root_name = format!("lighthouse/T{} root", root.short_id.unwrap());
 
     let summary = blocked_summary(&db, &dependent);
-    assert_eq!(summary.summary, format!("Waiting on '{root_name}': queued (Boss)"));
-    assert_eq!(
-        summary.detail,
-        Some(format!("'{middle_name}' waits on '{root_name}'\n{root_name} (queued)"))
-    );
+    assert_eq!(summary.summary, format!("Waiting for '{root_name}'"));
+    assert_eq!(summary.next_step.as_deref(), Some("Nothing is needed from you."));
+    assert_eq!(summary.detail, Some(format!("Via: {middle_name}")));
     let chain: Vec<_> = summary.wait_chain.iter().map(|hop| hop.title.clone()).collect();
     assert_eq!(chain, [middle_name, root_name]);
 }
@@ -121,7 +119,8 @@ fn only_the_foreign_end_of_a_chain_is_slug_qualified() {
 
     let root_name = format!("lighthouse/T{} prerequisite", root.short_id.unwrap());
     let summary = blocked_summary(&db, &dependent);
-    assert_eq!(summary.summary, format!("Waiting on '{root_name}': queued (Boss)"));
+    assert_eq!(summary.summary, format!("Waiting for '{root_name}'"));
+    assert_eq!(summary.next_step.as_deref(), Some("Nothing is needed from you."));
     let chain: Vec<_> = summary.wait_chain.iter().map(|hop| hop.title.clone()).collect();
     assert_eq!(chain, ["local".to_owned(), root_name]);
 }

@@ -12,6 +12,7 @@ use std::collections::{HashMap, HashSet};
 use anyhow::Result;
 use rusqlite::Connection;
 
+use super::merge_blocking::REVIEW_AND_MERGE_STEP;
 use super::query_ensure::id_array;
 use super::review_badge::{ReviewKey, review_family_cte};
 use super::status_reason::qualified_name;
@@ -22,7 +23,11 @@ use boss_engine_storage_values::dispatch_wait::{
     dispatch_wait_phrase,
 };
 use boss_github::pr_url::repo_pr_label;
-use boss_protocol::{DispatchWaitBlocker, NEXT_ACTOR_BOSS, NEXT_ACTOR_EXTERNAL, NEXT_ACTOR_HUMAN, WaitBlockerRef};
+use boss_protocol::{
+    DispatchWaitBlocker, MERGE_INTENT_REASON_REPAIR_MISSING_MAIN_SNAPSHOT, MERGE_INTENT_REASON_REPAIR_OUTSIDE_SCOPE,
+    MERGE_INTENT_REASON_REPAIR_REVERSED_OWNER_DECISION, MergeBlockingState, MergeIntent, NEXT_ACTOR_BOSS,
+    NEXT_ACTOR_EXTERNAL, NEXT_ACTOR_HUMAN, WaitBlockerRef,
+};
 
 /// One hop on a wait chain, or a root blocker.
 #[derive(Debug, Clone, PartialEq, Eq, bon::Builder)]
@@ -38,6 +43,9 @@ pub(super) struct WaitHop {
     pub pr_label: Option<String>,
     pub state_label: String,
     pub next_actor: Option<String>,
+    /// The blocker card's own engine-written instruction, reworded to be read
+    /// on a card waiting for it.
+    pub action: Option<String>,
 }
 
 impl WaitHop {
@@ -70,11 +78,15 @@ impl WaitHop {
             .build()
     }
 
-    fn display_name(&self) -> String {
+    fn short_target(&self) -> String {
         match self.pr_label.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-            Some(pr) => format!("{pr} '{}'", self.title),
+            Some(pr) => pr.to_owned(),
             None => format!("'{}'", self.title),
         }
+    }
+
+    fn is_pr_in_review(&self) -> bool {
+        self.status == "in_review" && self.pr_label.as_deref().is_some_and(|s| !s.trim().is_empty())
     }
 }
 
@@ -110,56 +122,188 @@ impl WaitRoot {
 
     pub(super) fn caption(&self) -> String {
         if let Some(cycle) = &self.cycle {
-            let names: Vec<String> = cycle.iter().map(WaitHop::display_name).collect();
+            let names: Vec<String> = cycle.iter().map(WaitHop::short_target).collect();
             return format!("Wait cycle: {}", names.join(" → "));
         }
         match self.roots.as_slice() {
             [] => String::new(),
-            [first] => hop_caption(first),
-            [first, rest @ ..] => {
-                let mut text = hop_caption(first);
-                for hop in rest {
-                    text.push_str("; also ");
-                    text.push_str(&hop_clause(hop));
+            [only] => {
+                let target = only.short_target();
+                if only.is_pr_in_review() {
+                    format!("Waiting for {target} to merge")
+                } else {
+                    format!("Waiting for {target}")
                 }
-                text
             }
+            [first, second] => {
+                let suffix = if first.is_pr_in_review() && second.is_pr_in_review() {
+                    " to merge"
+                } else {
+                    ""
+                };
+                format!(
+                    "Waiting for {} and {}{suffix}",
+                    first.short_target(),
+                    second.short_target()
+                )
+            }
+            [first, rest @ ..] => format!("Waiting for {} and {} more", first.short_target(), rest.len()),
         }
     }
 
-    pub(super) fn chain_caption(&self) -> Option<String> {
-        if self.chain.len() < 2 {
+    /// [`Self::caption`], followed by the next step when a person has to act.
+    /// For surfaces that show the caption alone.
+    pub(super) fn caption_with_action(&self) -> String {
+        let caption = self.caption();
+        let needs_person = self.cycle.is_some()
+            || self
+                .roots
+                .iter()
+                .any(|hop| hop.next_actor.as_deref() == Some(NEXT_ACTOR_HUMAN));
+        match self.next_step().filter(|_| needs_person && !caption.is_empty()) {
+            Some(step) => format!("{caption}. {step}"),
+            None => caption,
+        }
+    }
+
+    pub(super) fn next_step(&self) -> Option<String> {
+        if self.cycle.is_some() {
+            return Some("Break the dependency cycle on one of those cards.".to_owned());
+        }
+        if self.roots.is_empty() {
             return None;
         }
-        Some(
-            self.chain
-                .iter()
-                .map(WaitHop::display_name)
-                .collect::<Vec<_>>()
-                .join(" waits on "),
-        )
+        let human_roots: Vec<&WaitHop> = self
+            .roots
+            .iter()
+            .filter(|hop| hop.next_actor.as_deref() == Some(NEXT_ACTOR_HUMAN))
+            .collect();
+        match (self.roots.len(), human_roots.as_slice()) {
+            (_, []) => Some(NOTHING_NEEDED_STEP.to_owned()),
+            (1, [only]) => Some(human_next_step(only, "that card")),
+            (_, [only]) => {
+                let target = only.short_target();
+                Some(human_next_step(only, &target))
+            }
+            _ => Some("Your move on those cards: review each item below.".to_owned()),
+        }
     }
 }
 
-fn hop_caption(hop: &WaitHop) -> String {
-    format!("Waiting on {}", hop_clause(hop))
+/// [`WaitRoot::next_step`] when no root is waiting on a person.
+pub(crate) const NOTHING_NEEDED_STEP: &str = "Nothing is needed from you.";
+
+fn human_next_step(hop: &WaitHop, place: &str) -> String {
+    if let Some(action) = &hop.action {
+        return format!("Your move, on {place}: {action}");
+    }
+    let state = hop.state_label.to_ascii_lowercase();
+    let action = if state == "ready to merge" {
+        "press Merge."
+    } else if state.contains("conflict") {
+        "resolve the merge conflict."
+    } else if state == "ci failed" || state.contains("ci auto-fix exhausted") {
+        "fix the failing checks or retry."
+    } else if state == "changes requested" {
+        "address the requested changes."
+    } else if state.contains("human review") {
+        "review and approve it."
+    } else if state == "awaiting your answer" {
+        "answer its question."
+    } else if state == "awaiting gatekeeper decision" {
+        "review the gatekeeper decision."
+    } else if state == "awaiting your brief edit" {
+        "edit its brief."
+    } else if state == "waiting for you to start" {
+        "start it."
+    } else if state == "dispatch paused" {
+        "resume dispatch."
+    } else if state == "in review" {
+        "review and merge it."
+    } else {
+        "check its status."
+    };
+    format!("Your move, on {place}: {action}")
 }
 
-fn hop_clause(hop: &WaitHop) -> String {
-    let target = hop.display_name();
-    match hop.next_actor.as_deref().map(actor_phrase) {
-        Some(actor) => format!("{target}: {} ({actor})", hop.state_label),
-        None => format!("{target}: {}", hop.state_label),
+/// A conflict fix parked after a failed attempt is a root of its own, but the
+/// way to resume it is the step on the PR card that owns it, so it takes that
+/// card's instruction.
+fn attach_parked_fix_actions(conn: &Connection, tasks: &[Task], rows: &mut HashMap<String, NodeRow>) -> Result<()> {
+    let parked: Vec<&Task> = tasks
+        .iter()
+        .filter(|task| task.blocked_reason.as_deref() == Some(crate::BLOCKED_REASON_SPAWNING_ATTEMPT_RETIRED))
+        .collect();
+    // The walk loads one level at a time, so the owners are usually not in
+    // `tasks`.
+    let owner_ids: Vec<&str> = parked.iter().filter_map(|fix| fix.parent_task_id.as_deref()).collect();
+    let mut owners = super::query_ensure::query_tasks(conn, &owner_ids)?;
+    super::merge_blocking::attach(conn, &mut owners, &mut [], "wait_root");
+    for fix in parked {
+        let action = owners
+            .iter()
+            .find(|owner| fix.parent_task_id.as_deref() == Some(owner.id.as_str()))
+            .and_then(|owner| {
+                let state = owner.merge_blocking_state.as_deref()?;
+                action_for_another_card(state, owner.merge_intent.as_ref())
+            });
+        if let (Some(action), Some(node)) = (action, rows.get_mut(&fix.id)) {
+            node.hop.action = Some(action);
+        }
     }
+    Ok(())
 }
 
-fn actor_phrase(actor: &str) -> &'static str {
-    match actor {
-        NEXT_ACTOR_HUMAN => "your move",
-        NEXT_ACTOR_BOSS => "Boss",
-        NEXT_ACTOR_EXTERNAL => "external",
-        _ => "unknown",
+/// The blocker's `next_step`, as read from a card waiting for it. An ended
+/// merge request whose typed reason names what to look at gets a short phrase
+/// in place of the generic "review the pull request" step.
+fn action_for_another_card(state: &MergeBlockingState, intent: Option<&MergeIntent>) -> Option<String> {
+    let step = state.next_step.as_deref()?;
+    if step == REVIEW_AND_MERGE_STEP {
+        let short = match intent.and_then(|intent| intent.reason.as_deref()) {
+            Some(MERGE_INTENT_REASON_REPAIR_OUTSIDE_SCOPE) => Some("review its extra change and press Merge again."),
+            Some(MERGE_INTENT_REASON_REPAIR_REVERSED_OWNER_DECISION) => {
+                Some("review the decision change and press Merge again.")
+            }
+            Some(MERGE_INTENT_REASON_REPAIR_MISSING_MAIN_SNAPSHOT) => {
+                Some("review the rebased changes and press Merge again.")
+            }
+            _ => None,
+        };
+        if let Some(short) = short {
+            return Some(short.to_owned());
+        }
     }
+    let step = step.strip_prefix("Your action: ").unwrap_or(step);
+    // Phrases that only make sense on the blocker's own card.
+    let step = step
+        .replace("this item", "it")
+        .replace("on the card", "on it")
+        .replace("the merge status details", "its merge status details");
+    let mut chars = step.chars();
+    let first = chars.next()?;
+    Some(first.to_lowercase().chain(chars).collect())
+}
+
+/// Rewrite phrases written from the other card's own point of view so they
+/// read clearly when shown on a card waiting for it.
+fn other_item_state_label(raw: &str) -> String {
+    let trimmed = raw.trim();
+    let text = if let Some(rest) = trimmed.strip_prefix("Merge request ended: ") {
+        let body = rest
+            .strip_suffix(" — review and merge again")
+            .or_else(|| rest.strip_suffix(" - review and merge again"))
+            .unwrap_or(rest);
+        format!("its merge request ended: {body}")
+    } else {
+        trimmed.to_owned()
+    };
+    text.replace("this PR’s", "its")
+        .replace("this PR's", "its")
+        .replace("this PR", "that PR")
+        .replace("this item’s", "its")
+        .replace("this item's", "its")
+        .replace("this item", "that item")
 }
 
 /// Walk from one waiting item. No statements when the caller has nothing to
@@ -559,6 +703,7 @@ impl WalkCache {
                 pr_label: None,
                 state_label: "missing".to_owned(),
                 next_actor: None,
+                action: None,
             },
         }
     }
@@ -599,7 +744,7 @@ fn is_external_review_wait(node: &NodeRow) -> bool {
 fn classified_hop(node: &NodeRow, live: Option<&LiveExec>) -> WaitHop {
     let (state, actor) = classify_state(node, live);
     let mut hop = node.hop.clone();
-    hop.state_label = state;
+    hop.state_label = other_item_state_label(&state);
     hop.next_actor = (!actor.is_empty()).then(|| actor.to_owned());
     hop
 }
@@ -710,6 +855,7 @@ fn load_nodes(conn: &Connection, ids: &[&str]) -> Result<HashMap<String, NodeRow
             pr_label,
             state_label: String::new(),
             next_actor: None,
+            action: None,
         };
         Ok((
             hop.id.clone(),
@@ -757,9 +903,14 @@ fn load_nodes(conn: &Connection, ids: &[&str]) -> Result<HashMap<String, NodeRow
     super::merge_blocking::attach(conn, &mut review_tasks, &mut [], "wait_root");
     for task in review_tasks {
         if let Some(node) = rows.get_mut(&task.id) {
+            node.hop.action = task
+                .merge_blocking_state
+                .as_deref()
+                .and_then(|state| action_for_another_card(state, task.merge_intent.as_ref()));
             node.merge_blocking = task.merge_blocking_state;
         }
     }
+    attach_parked_fix_actions(conn, &tasks, &mut rows)?;
     // Same latest non-progression selection as the dispatch heartbeat, in one
     // id-driven batch rather than a query for each hop.
     let mut stmt = conn.prepare(
@@ -836,6 +987,7 @@ fn load_nodes(conn: &Connection, ids: &[&str]) -> Result<HashMap<String, NodeRow
             pr_label: None,
             state_label: String::new(),
             next_actor: None,
+            action: None,
         };
         Ok((
             hop.id.clone(),

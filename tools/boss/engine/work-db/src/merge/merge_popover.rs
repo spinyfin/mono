@@ -922,13 +922,29 @@ fn resolve_with_admission_and_note(
         } else {
             MergeStep::Boss
         };
+        let blocked_wait = summary.filter(|s| task.in_revision_blocked_only && !s.blockers.is_empty());
+        let nothing_needed = reason != Some(DISPATCH_WAIT_REASON_DISPATCH_PAUSED)
+            && blocked_wait.is_some_and(|s| s.next_step.as_deref() == Some(crate::wait_root::NOTHING_NEEDED_STEP));
         let detail = if task.in_revision_blocked_only {
-            with_action(
-                summary
-                    .map(|reason| reason.detail.as_deref().unwrap_or(&reason.summary))
-                    .unwrap_or("Work on the requested changes is blocked."),
-                "Open the blocked revision and read its question or failure explanation. Resolve that issue so the repair can continue.",
-            )
+            match summary.filter(|s| !s.blockers.is_empty()) {
+                Some(s) => {
+                    let mut parts = vec![s.summary.clone()];
+                    // Shown as the popover's own next step when nothing is needed.
+                    if !nothing_needed && let Some(step) = s.next_step.as_deref().filter(|s| !s.is_empty()) {
+                        parts.push(step.to_owned());
+                    }
+                    if let Some(d) = s.detail.as_deref().filter(|d| !d.is_empty() && *d != s.summary) {
+                        parts.push(d.to_owned());
+                    }
+                    parts.join("\n")
+                }
+                None => with_action(
+                    summary
+                        .map(|reason| reason.detail.as_deref().unwrap_or(&reason.summary))
+                        .unwrap_or("Work on the requested changes is blocked."),
+                    "Open the blocked revision and read its question or failure explanation. Resolve that issue so the repair can continue.",
+                ),
+            }
         } else if held_for_review_fix {
             "Boss is addressing automatic review findings. Your merge request is held and will continue automatically if the fix is minor.".to_owned()
         } else {
@@ -937,8 +953,10 @@ fn resolve_with_admission_and_note(
                 .unwrap_or("Boss is updating the pull request.")
                 .to_owned()
         };
-        return status(
-            if matches!(next, MergeStep::Human(_)) {
+        let mut popover = status(
+            if nothing_needed {
+                "Merge: waiting on another change"
+            } else if matches!(next, MergeStep::Human(_)) {
                 "Merge: changes need attention"
             } else if held_for_review_fix {
                 "Merge: held for review fix"
@@ -953,6 +971,13 @@ fn resolve_with_admission_and_note(
             },
             next,
         );
+        if let Some(wait) = blocked_wait {
+            popover.blockers = wait.blockers.clone();
+        }
+        if nothing_needed {
+            popover.next_step = Some(crate::wait_root::NOTHING_NEEDED_STEP.to_owned());
+        }
+        return popover;
     }
     let requested = crate::merge_blocking::has_requested_merge(task);
     let repairing_checks = || {

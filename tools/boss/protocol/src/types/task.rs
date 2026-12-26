@@ -124,6 +124,11 @@ pub struct MergePopoverStatus {
     pub repair_review: Option<super::MergeRepairReview>,
     pub summary: String,
     pub detail: String,
+    /// Cards the merge is waiting on, when `detail` or `next_step` refers to
+    /// them. Clients render each with its title, state and actions.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[builder(default)]
+    pub blockers: Vec<super::WaitBlockerRef>,
     /// Presentation tone: neutral, progress, pending (needs action), attention, or good.
     pub tone: String,
     /// Who moves the merge forward from here: one of the `NEXT_ACTOR_*`
@@ -2030,6 +2035,9 @@ pub struct StatusReasonSummary {
     pub tone: String,
     /// Concrete single-line summary owned by the engine.
     pub summary: String,
+    /// Optional single-line sentence naming who acts next and where.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_step: Option<String>,
     /// Optional multi-line supporting details (dependency title/state,
     /// `blocked_detail`, multiple revisions, wait chain, etc.).
     #[serde(default, skip_serializing_if = "Option::is_none")]
