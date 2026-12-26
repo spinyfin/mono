@@ -284,31 +284,59 @@ struct CoordinatorChatTurnSource: Equatable {
 struct CoordinatorChatTurnSourceView: View {
     let source: CoordinatorChatTurnSource
     var hasResponse = true
+    var entryID: String? = nil
     var threadBadges: [CoordinatorChatThreadBadge] = []
     var showsJumpToFullChat = false
+    var isExpanded: Bool? = nil
+    var onSetExpanded: ((Bool) -> Void)? = nil
     var onSelectThread: (String) -> Void = { _ in }
     var onShowInFullChat: () -> Void = {}
     @Environment(\.coordinatorChatDetailsStartExpanded) private var startsExpanded
+    @Environment(\.coordinatorChatTailFollowControl) private var tailFollowControl
     @State private var expansion: Bool?
-    private var expanded: Bool { expansion ?? startsExpanded }
+
+    private func expanded(_ presentation: CoordinatorChatLargeMessagePresentation) -> Bool {
+        isExpanded ?? expansion ?? ((presentation.isCompactAutomatic && onSetExpanded != nil) ? false : startsExpanded)
+    }
+
+    private func setExpanded(_ next: Bool, current: Bool) {
+        setCoordinatorChatMessageExpanded(next, current: current, entryID: entryID, control: tailFollowControl) { value in
+            onSetExpanded?(value)
+            if isExpanded == nil { expansion = value }
+        }
+    }
 
     var body: some View {
+        let presentation = CoordinatorChatLargeMessagePresentation(text: source.content, role: .peer)
+        let isCompact = presentation.isCompactAutomatic
+        let isOpen = expanded(presentation)
+        let toggle: (Bool) -> Void = { setExpanded($0, current: isOpen) }
+        let preview = source.content.prefix(401)
+        let tooltipText = isCompact ? source.label : "\(source.label)\n\n\(preview.prefix(400))\(preview.count > 400 ? "…" : "")"
         VStack(alignment: .leading, spacing: 6) {
-            FullRowDisclosureHeader(isExpanded: Binding(get: { expanded }, set: { expansion = $0 })) {
-                HStack(spacing: 6) {
-                    Image(systemName: "person.crop.rectangle.stack")
-                    Text(source.label)
-                        .multilineTextAlignment(.leading)
-                        .lineLimit(hasResponse ? 2 : 1)
-                    if hasResponse { VStack { Divider() } }
+            if isCompact {
+                CoordinatorChatCompactAutomaticMessage(
+                    presentation: presentation, text: source.content, label: source.label,
+                    icon: "person.crop.rectangle.stack", expanded: isOpen, setExpanded: toggle
+                )
+            } else {
+                FullRowDisclosureHeader(isExpanded: Binding(get: { isOpen }, set: { toggle($0) })) {
+                    HStack(spacing: 6) {
+                        Image(systemName: "person.crop.rectangle.stack")
+                        Text(source.label)
+                            .multilineTextAlignment(.leading)
+                            .lineLimit(hasResponse ? 2 : 1)
+                        if hasResponse { VStack { Divider() } }
+                    }
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .contentShape(Rectangle())
                 }
-                .font(.caption)
-                .foregroundStyle(.secondary)
-                .contentShape(Rectangle())
+                .buttonStyle(.plain)
+                .help(tooltipText)
             }
-            .buttonStyle(.plain)
-            .help("\(source.label)\n\n\(source.content)")
-            if expanded {
+
+            if isOpen && !isCompact {
                 Text(source.content)
                     .font(.callout)
                     .textSelection(.enabled)
@@ -321,7 +349,8 @@ struct CoordinatorChatTurnSourceView: View {
                 onShowInFullChat: onShowInFullChat
             )
         }
-        .padding(10)
+        .padding(.horizontal, 10)
+        .padding(.vertical, (isCompact && !isOpen) ? 7 : 10)
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(.quaternary.opacity(0.5), in: RoundedRectangle(cornerRadius: 8))
     }

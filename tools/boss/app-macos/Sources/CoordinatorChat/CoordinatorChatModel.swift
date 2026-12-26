@@ -176,6 +176,13 @@ final class CoordinatorChatModel: ObservableObject {
     @Published var threadTagRevision: UInt64 = 0
     /// One-shot instruction for `CoordinatorChatScrollFollowing`.
     @Published var pendingScrollJump: CoordinatorChatScrollJump?
+    /// Explicit open/closed overrides keyed by durable timeline entry ID.
+    /// Kept on the model so row recycling, transcript refreshes, and panel
+    /// collapse/expand preserve open/closed state.
+    @Published private(set) var messageExpansionOverrides: [String: Bool] = [:]
+    /// Shared scroll-follow state owned by the model so collapsing and
+    /// re-expanding the Boss panel preserves follow intent and reading position.
+    let followState = CoordinatorChatFollowState()
     var optimisticFilterItemUidsByThread: [String: Set<String>] = [:]
     var optimisticStreamingTurn: (threadId: String, afterSeq: UInt64)?
     var unfilteredScrollSnapshot: CoordinatorChatUnfilteredScrollSnapshot?
@@ -1804,6 +1811,8 @@ final class CoordinatorChatModel: ObservableObject {
         self.seekingFullChatEntryID = nil
         self.fullChatSeekPagesRemaining = 0
         self.pendingScrollJump = nil
+        self.messageExpansionOverrides = [:]
+        self.followState.resetForFixture()
         self.threadTagRevision = 0
         self.permissionAnswers = [:]
         self.acknowledgedPermissionAnswers = []
@@ -2723,6 +2732,19 @@ final class CoordinatorChatModel: ObservableObject {
     func bumpScrollVersion(reason: StaticString = #function) {
         scrollVersion &+= 1
         CoordinatorChatFollowState.emitTrace("CHAT_MODEL bumpScrollVersion=\(scrollVersion) reason=\(reason)")
+    }
+
+    func messageExpansionOverride(for entryID: String) -> Bool? {
+        messageExpansionOverrides[entryID]
+    }
+
+    func isMessageExpanded(_ entryID: String) -> Bool {
+        messageExpansionOverrides[entryID] == true
+    }
+
+    func setMessageExpanded(_ entryID: String, _ isExpanded: Bool) {
+        guard messageExpansionOverrides[entryID] != isExpanded else { return }
+        messageExpansionOverrides[entryID] = isExpanded
     }
 
     func invalidateTimelineProjectionCaches() {

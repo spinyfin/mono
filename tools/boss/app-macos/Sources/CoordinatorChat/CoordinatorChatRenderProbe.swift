@@ -1,3 +1,4 @@
+import AppKit
 import SwiftUI
 
 /// Optional hosting-test instrumentation. No production observer is installed.
@@ -16,6 +17,12 @@ final class CoordinatorChatRenderProbe {
     /// Placed frame of each mounted transcript row, keyed by row id, in the
     /// transcript content's coordinate space.
     var rowFrames: [String: CGRect] = [:]
+    let nativeRows = CoordinatorChatNativeRowGeometry()
+    var willDraw: (() -> Void)?
+
+    func nativeRowFrame(_ id: String, in document: NSView) -> CGRect? {
+        nativeRows.frame(id, in: document)
+    }
 
     func noteScrollPhase(_ phase: ScrollPhase) {
         scrollPhase = phase
@@ -34,26 +41,55 @@ extension EnvironmentValues {
     }
 }
 
-/// Records where each transcript row was actually placed, for hosted layout
-/// tests. Only rows mounted under a probe report frames; production installs
-/// no probe, so this adds no geometry observation to the live app.
+/// Records where each transcript row is placed in the transcript content's
+/// coordinate space, feeding both optional test probes and unpinned reading
+/// anchor preservation across width reflows and collapsible row toggles.
+///
+/// Because the coordinate space moves with the transcript document, scrolling
+/// does not alter row frames and streaming at the tail does not alter completed
+/// rows above it.
 struct CoordinatorChatRowFrameProbe: ViewModifier {
     nonisolated static let coordinateSpace = "coordinator-chat-transcript-content"
 
     @Environment(\.coordinatorChatRenderProbe) private var renderProbe
+    @Environment(\.coordinatorChatTailFollowControl) private var tailFollowControl
     let id: String
+    /// False for enclosing lazy-segment containers and the bottom marker so
+    /// reading-anchor lookup considers only individual transcript rows.
+    var tracksScrollAnchor = true
 
     func body(content: Content) -> some View {
-        if let renderProbe {
+        let tracksSegment = !tracksScrollAnchor && id.hasPrefix("lazy-")
+        if renderProbe != nil || ((tracksScrollAnchor || tracksSegment) && tailFollowControl != nil) {
             content
                 .onGeometryChange(for: CGRect.self) { proxy in
                     proxy.frame(in: .named(Self.coordinateSpace))
                 } action: { frame in
-                    renderProbe.rowFrames[id] = frame
+                    renderProbe?.rowFrames[id] = frame
+                    if tracksScrollAnchor {
+                        tailFollowControl?.noteRowFrame(id, frame: frame)
+                    } else if tracksSegment {
+                        tailFollowControl?.noteSegmentFrame(id, frame: frame)
+                    }
                 }
-                .onDisappear { renderProbe.rowFrames[id] = nil }
+                .background {
+                    if tracksScrollAnchor {
+                        CoordinatorChatNativeRowProbe(id: id, probe: renderProbe, tailControl: tailFollowControl)
+                            .allowsHitTesting(false)
+                            .accessibilityHidden(true)
+                    }
+                }
+                .onDisappear {
+                    renderProbe?.rowFrames[id] = nil
+                    if tracksScrollAnchor {
+                        tailFollowControl?.noteRowFrame(id, frame: nil)
+                    } else if tracksSegment {
+                        tailFollowControl?.noteSegmentFrame(id, frame: nil)
+                    }
+                }
         } else {
             content
         }
     }
 }
+

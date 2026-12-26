@@ -377,6 +377,221 @@ final class CoordinatorChatFollowTests: XCTestCase {
         }
     }
 
+    func testReadingRangeHandlesAShortInitialDocumentAndPreservesAnExternalInsetWrite() {
+        final class FlippedDocument: NSView { override var isFlipped: Bool { true } }
+        let scroll = NSScrollView(frame: NSRect(x: 0, y: 0, width: 200, height: 100))
+        scroll.documentView = FlippedDocument(frame: NSRect(x: 0, y: 0, width: 200, height: 60))
+        let range = CoordinatorChatReadingRange()
+        range.attach(scroll)
+        range.ensureReachable(40)
+        XCTAssertEqual(scroll.contentInsets.bottom, 80, accuracy: 0.5)
+        scroll.contentView.scroll(to: NSPoint(x: 0, y: 40))
+        XCTAssertEqual(scroll.contentView.bounds.minY, 40, accuracy: 0.5)
+        var insets = scroll.contentInsets
+        insets.bottom = 12
+        scroll.contentInsets = insets
+        range.clear()
+        XCTAssertEqual(scroll.contentInsets.bottom, 12, accuracy: 0.5, "Clearing restoration must preserve another inset writer's value")
+    }
+
+    func testReadingPointStaysReachableWhileReflowTemporarilyShortensDocument() {
+        final class FlippedDocument: NSView { override var isFlipped: Bool { true } }
+        let follow = CoordinatorChatFollowState()
+        follow.pauseFollowing()
+        let scroll = NSScrollView(frame: NSRect(x: 0, y: 0, width: 200, height: 100))
+        var insets = scroll.contentInsets
+        insets.bottom = 8
+        scroll.contentInsets = insets
+        let document = FlippedDocument(frame: NSRect(x: 0, y: 0, width: 200, height: 1000))
+        scroll.documentView = document
+        scroll.contentView.scroll(to: NSPoint(x: 0, y: 700))
+        follow.noteRowFrame("reader", frame: CGRect(x: 0, y: 700, width: 200, height: 100))
+        let observer = CoordinatorChatScrollLayoutCapture.Coordinator(follow: follow)
+        observer.attach(scroll)
+        drainFollowActions()
+        document.setFrameSize(NSSize(width: 300, height: 650))
+        follow.noteRowFrame("reader", frame: CGRect(x: 0, y: 600, width: 300, height: 40))
+        drainFollowActions()
+        XCTAssertEqual(scroll.contentView.bounds.minY, 600, accuracy: 0.5)
+        XCTAssertEqual(scroll.contentInsets.bottom, 50, accuracy: 0.5)
+        document.setFrameSize(NSSize(width: 300, height: 900))
+        drainFollowActions()
+        XCTAssertEqual(scroll.contentView.bounds.minY, 600, accuracy: 0.5)
+        XCTAssertEqual(scroll.contentInsets.bottom, 8, accuracy: 0.5, "Measured content must release only the additional inset")
+        observer.attach(nil)
+        XCTAssertEqual(scroll.contentInsets.bottom, 8, accuracy: 0.5)
+    }
+
+    func testDiscreteWheelAfterWidthReflowBecomesNewReadingAnchorBeforeStreaming() throws {
+        final class FlippedDocument: NSView { override var isFlipped: Bool { true } }
+        let follow = CoordinatorChatFollowState()
+        follow.pauseFollowing()
+        let scroll = NSScrollView(frame: NSRect(x: 0, y: 0, width: 200, height: 100))
+        let document = FlippedDocument(frame: NSRect(x: 0, y: 0, width: 200, height: 1000))
+        scroll.documentView = document
+        scroll.contentView.scroll(to: NSPoint(x: 0, y: 400))
+        follow.noteRowFrame("reader", frame: CGRect(x: 0, y: 380, width: 200, height: 100))
+        let observer = CoordinatorChatScrollLayoutCapture.Coordinator(follow: follow)
+        observer.attach(scroll)
+        drainFollowActions()
+        document.setFrameSize(NSSize(width: 300, height: 900))
+        follow.noteRowFrame("reader", frame: CGRect(x: 0, y: 280, width: 300, height: 100))
+        drainFollowActions()
+        XCTAssertEqual(try XCTUnwrap(follow.savedReadingAnchor).docWidthAtCapture, 300)
+
+        // A legacy wheel has no willStart/didEndLiveScroll bracket.
+        scroll.contentView.scroll(to: NSPoint(x: 0, y: 325))
+        let wheelY = scroll.contentView.bounds.minY
+        document.setFrameSize(NSSize(width: 300, height: 1100))
+        follow.noteRowFrame("below-reader", frame: CGRect(x: 0, y: 900, width: 300, height: 150))
+        drainFollowActions()
+        XCTAssertEqual(scroll.contentView.bounds.minY, wheelY, accuracy: 0.5)
+        observer.attach(nil)
+    }
+
+    func testRemountWaitsUntilTheSavedPointIsReachableInsideTheAnchorRow() {
+        final class FlippedDocument: NSView { override var isFlipped: Bool { true } }
+        let follow = CoordinatorChatFollowState()
+        follow.pauseFollowing()
+        follow.savedDetachedOffsetY = 600
+        follow.savedReadingAnchor = CoordinatorChatReadingAnchor(
+            rowID: "reader", offsetFromRowTop: 200, rowMinYAtCapture: 400,
+            rowHeightAtCapture: 500, docWidthAtCapture: 200, enclosingSegmentID: nil,
+            offsetFromSegmentTop: nil, segmentMinYAtCapture: nil, segmentHeightAtCapture: nil
+        )
+        let observer = CoordinatorChatScrollLayoutCapture.Coordinator(follow: follow)
+        follow.positionReadingAnchorRow = { _, _, _ in }
+        var releases = 0
+        follow.releaseRealizedAnchorRow = { releases += 1 }
+        let scroll = NSScrollView(frame: NSRect(x: 0, y: 0, width: 200, height: 100))
+        scroll.documentView = FlippedDocument(frame: NSRect(x: 0, y: 0, width: 200, height: 1400))
+        observer.attach(scroll)
+        follow.noteRowFrame("reader", frame: CGRect(x: 0, y: 400, width: 200, height: 20))
+        drainFollowActions()
+        XCTAssertEqual(releases, 0, "A header-only measurement cannot finish restoring a point inside the message body")
+        follow.noteRowFrame("reader", frame: CGRect(x: 0, y: 400, width: 200, height: 500))
+        XCTAssertEqual(releases, 1, "The full row's layout event must finish restoration")
+        XCTAssertEqual(scroll.contentView.bounds.minY, 600, accuracy: 0.5)
+        observer.attach(nil)
+    }
+
+    func testRemountUsesSavedPointWhenAnchorRowEqualsViewportHeight() {
+        final class FlippedDocument: NSView { override var isFlipped: Bool { true } }
+        let follow = CoordinatorChatFollowState()
+        follow.pauseFollowing()
+        follow.savedDetachedOffsetY = 400
+        follow.savedReadingAnchor = CoordinatorChatReadingAnchor(
+            rowID: "reader", offsetFromRowTop: 20, rowMinYAtCapture: 380,
+            rowHeightAtCapture: 100, docWidthAtCapture: 200, enclosingSegmentID: nil,
+            offsetFromSegmentTop: nil, segmentMinYAtCapture: nil, segmentHeightAtCapture: nil
+        )
+        let observer = CoordinatorChatScrollLayoutCapture.Coordinator(follow: follow)
+        var requestedPoint: CGFloat?
+        follow.positionReadingAnchorRow = { id, anchor, offset in
+            XCTAssertEqual(id, "reader")
+            XCTAssertNil(anchor, "Equal-height rows must not be aligned to their top")
+            requestedPoint = offset
+        }
+        let scroll = NSScrollView(frame: NSRect(x: 0, y: 0, width: 200, height: 100))
+        scroll.documentView = FlippedDocument(frame: NSRect(x: 0, y: 0, width: 200, height: 1000))
+        observer.attach(scroll)
+        drainFollowActions()
+        XCTAssertEqual(requestedPoint, 400)
+        follow.noteRowFrame("reader", frame: CGRect(x: 0, y: 380, width: 200, height: 100))
+        XCTAssertEqual(scroll.contentView.bounds.minY, 400, accuracy: 0.5)
+        observer.attach(nil)
+    }
+
+    func testRemountRecognizesAnchorRowReportedBeforeScrollViewAttachment() {
+        final class FlippedDocument: NSView { override var isFlipped: Bool { true } }
+        let follow = CoordinatorChatFollowState()
+        follow.pauseFollowing()
+        follow.savedDetachedOffsetY = 400
+        follow.savedReadingAnchor = CoordinatorChatReadingAnchor(
+            rowID: "reader", offsetFromRowTop: 20, rowMinYAtCapture: 380,
+            rowHeightAtCapture: 100, docWidthAtCapture: 200, enclosingSegmentID: nil,
+            offsetFromSegmentTop: nil, segmentMinYAtCapture: nil, segmentHeightAtCapture: nil
+        )
+        let observer = CoordinatorChatScrollLayoutCapture.Coordinator(follow: follow)
+        follow.noteRowFrame("reader", frame: CGRect(x: 0, y: 380, width: 200, height: 100))
+        var realizationRequests = 0
+        follow.positionReadingAnchorRow = { _, _, _ in realizationRequests += 1 }
+        let scroll = NSScrollView(frame: NSRect(x: 0, y: 0, width: 200, height: 100))
+        let document = FlippedDocument(frame: NSRect(x: 0, y: 0, width: 200, height: 1000))
+        scroll.documentView = document
+        observer.attach(scroll)
+        drainFollowActions()
+        XCTAssertEqual(scroll.contentView.bounds.minY, 400, accuracy: 0.5)
+        XCTAssertEqual(realizationRequests, 0, "A reported, reachable row must finish restoration without another realization request")
+        observer.attach(nil)
+    }
+
+    func testDiscreteWheelCancelsRemountBeforeAnchorRowIsReported() {
+        final class FlippedDocument: NSView { override var isFlipped: Bool { true } }
+        let follow = CoordinatorChatFollowState()
+        follow.pauseFollowing()
+        follow.savedDetachedOffsetY = 400
+        follow.savedReadingAnchor = CoordinatorChatReadingAnchor(
+            rowID: "reader", offsetFromRowTop: 20, rowMinYAtCapture: 380,
+            rowHeightAtCapture: 100, docWidthAtCapture: 200, enclosingSegmentID: nil,
+            offsetFromSegmentTop: nil, segmentMinYAtCapture: nil, segmentHeightAtCapture: nil
+        )
+        let scroll = NSScrollView(frame: NSRect(x: 0, y: 0, width: 200, height: 100))
+        let document = FlippedDocument(frame: NSRect(x: 0, y: 0, width: 200, height: 1000))
+        scroll.documentView = document
+        let observer = CoordinatorChatScrollLayoutCapture.Coordinator(follow: follow)
+        observer.attach(scroll)
+        XCTAssertEqual(scroll.contentView.bounds.minY, 400, accuracy: 0.5)
+        follow.noteRowFrame("new-reader", frame: CGRect(x: 0, y: 300, width: 200, height: 120))
+        scroll.contentView.scroll(to: NSPoint(x: 0, y: 340))
+        follow.noteRowFrame("reader", frame: CGRect(x: 0, y: 380, width: 200, height: 100))
+        document.setFrameSize(NSSize(width: 200, height: 1200))
+        drainFollowActions()
+        XCTAssertEqual(scroll.contentView.bounds.minY, 340, accuracy: 0.5)
+        observer.attach(nil)
+    }
+
+    func testEndingSwiftUIUserScrollRecapturesReadingAnchor() throws {
+        final class FlippedDocument: NSView { override var isFlipped: Bool { true } }
+        let follow = CoordinatorChatFollowState()
+        follow.pauseFollowing()
+        let scroll = NSScrollView(frame: NSRect(x: 0, y: 0, width: 200, height: 100))
+        let document = FlippedDocument(frame: NSRect(x: 0, y: 0, width: 200, height: 1000))
+        scroll.documentView = document
+        follow.noteRowFrame("reader", frame: CGRect(x: 0, y: 300, width: 200, height: 200))
+        let observer = CoordinatorChatScrollLayoutCapture.Coordinator(follow: follow)
+        observer.attach(scroll)
+        follow.phaseChanged(.interacting, geometry: geometry(0, viewport: 100))
+        scroll.contentView.scroll(to: NSPoint(x: 0, y: 350))
+        follow.phaseChanged(.idle, geometry: geometry(350, viewport: 100))
+        XCTAssertEqual(try XCTUnwrap(follow.savedReadingAnchor).offsetFromRowTop, 50)
+        observer.attach(nil)
+    }
+
+    func testClosingMessageOpenedWhilePinnedWaitsForLayoutThenResumesFollowing() {
+        final class FlippedDocument: NSView { override var isFlipped: Bool { true } }
+        let follow = CoordinatorChatFollowState()
+        let scroll = NSScrollView(frame: NSRect(x: 0, y: 0, width: 200, height: 100))
+        let document = FlippedDocument(frame: NSRect(x: 0, y: 0, width: 200, height: 1000))
+        scroll.documentView = document
+        let observer = CoordinatorChatScrollLayoutCapture.Coordinator(follow: follow)
+        observer.attach(scroll)
+        follow.noteRowFrame("message", frame: CGRect(x: 0, y: 900, width: 200, height: 40))
+        XCTAssertTrue(follow.isFollowing)
+        follow.willExpandMessage("message")
+        document.setFrameSize(NSSize(width: 200, height: 2000))
+        follow.noteRowFrame("message", frame: CGRect(x: 0, y: 900, width: 200, height: 1040))
+        follow.willCollapseMessage("message")
+        drainFollowActions()
+        XCTAssertFalse(follow.isFollowing, "Closing must wait for the collapsed layout")
+        document.setFrameSize(NSSize(width: 200, height: 1000))
+        follow.noteRowFrame("message", frame: CGRect(x: 0, y: 900, width: 200, height: 40))
+        drainFollowActions()
+        XCTAssertTrue(follow.isFollowing)
+        XCTAssertEqual(scroll.contentView.bounds.minY, 900, accuracy: 0.5)
+        observer.attach(nil)
+    }
+
     func testNativeLayoutObserverIgnoresOffsetsAndDetaches() {
         let follow = CoordinatorChatFollowState()
         var changes = 0
