@@ -61,8 +61,22 @@ private struct ChatMessageRowView: View {
     let row: ChatRow
     let chat: CoordinatorChatViewModel
     let openImage: (Data) -> Void
+    @State private var showsFullMessage = false
+    @Environment(\.simulatorCaptureFlags) private var captureFlags
 
     var body: some View {
+        content
+            .sheet(isPresented: $showsFullMessage) {
+                ChatLargeMessageSheet(text: message.text, title: message.largeMessage?.title ?? "Full message", author: author)
+            }
+            .task {
+                if captureFlags.presentLargeMessage, message.text.hasPrefix("# Coordinator session started") {
+                    showsFullMessage = true
+                }
+            }
+    }
+
+    @ViewBuilder private var content: some View {
         switch message.role {
         case .user:
             VStack(alignment: .trailing, spacing: 4) {
@@ -89,7 +103,26 @@ private struct ChatMessageRowView: View {
                 Text(author)
                     .font(.caption.bold())
                     .foregroundStyle(.secondary)
-                reply
+                if let document = message.largeMessage {
+                    Button { showsFullMessage = true } label: {
+                        HStack {
+                            VStack(alignment: .leading, spacing: 6) {
+                                Text(document.title).font(.body.weight(.medium)).lineLimit(2)
+                                Label("Open full message", systemImage: "doc.text")
+                                    .font(.subheadline)
+                            }
+                            Spacer(minLength: 8)
+                            Image(systemName: "chevron.right")
+                        }
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityIdentifier("chat-open-full-message")
+                    images
+                } else {
+                    reply
+                }
                 timestamp
             }
             .padding(10)
@@ -110,13 +143,7 @@ private struct ChatMessageRowView: View {
         }
     }
 
-    private var author: String {
-        switch message.role {
-        case .engine: "Engine"
-        case .peer: message.sender.isEmpty ? "Another agent" : message.sender
-        default: "Unknown sender"
-        }
-    }
+    private var author: String { message.author }
 
     @ViewBuilder private var images: some View {
         ForEach(message.images, id: \.imageID) { image in

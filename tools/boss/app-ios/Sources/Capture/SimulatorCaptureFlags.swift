@@ -3,6 +3,7 @@ import SwiftUI
 /// Presentation overrides the views read. Only Simulator screenshot fixtures
 /// change them from their defaults.
 struct SimulatorCaptureFlags: Equatable, Sendable {
+    var presentLargeMessage = false
     var presentQRScanner = false
     var presentSessionSheet = false
     var presentUnpairConfirmation = false

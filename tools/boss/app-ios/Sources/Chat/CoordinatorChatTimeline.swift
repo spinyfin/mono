@@ -32,6 +32,18 @@ struct ChatMessageRow: Equatable {
     var sender = ""
     var images: [Boss_Client_V1_ChatImage] = []
     var isStreaming = false
+
+    var largeMessage: ChatLargeMessage? { ChatLargeMessage(role: role, text: text) }
+
+    var author: String {
+        switch role {
+        case .user: "You"
+        case .coordinator: "Coordinator"
+        case .engine: "Engine"
+        case .peer: sender.isEmpty ? "Another agent" : sender
+        case .unspecified, .UNRECOGNIZED: "Unknown sender"
+        }
+    }
 }
 
 struct ChatToolRow: Identifiable, Equatable {

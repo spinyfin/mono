@@ -34,61 +34,32 @@ struct IOSCoordinatorChatView: View {
 private struct ChatTimelineView: View {
     let chat: CoordinatorChatViewModel
     let openImage: (Data) -> Void
-    @State private var isAtBottom = true
-
-    private static let bottomAnchor = "chat-bottom"
-
-    /// Changes whenever something is added or grows at the end.
-    private struct Tail: Equatable {
-        let lastRow: ChatRow?
-        let pending: [CoordinatorChatViewModel.OutboxMessage]
+    var body: some View {
+        #if os(iOS)
+        ChatStableScrollView(
+            rowIDs: chat.rows.filter { $0.content != .sessionStarted }.map(\.id), pendingCount: chat.pendingMessages.count, loadOlder: { chat.loadOlder() }
+        ) {
+            timeline
+        }
+        .onChange(of: chat.echoedMessageIDs) { chat.pruneOutbox() }
+        #else
+        ScrollView { timeline }
+        #endif
     }
 
-    var body: some View {
-        let rows = chat.rows
-        let pending = chat.pendingMessages
-        ScrollViewReader { proxy in
-            ScrollView {
-                LazyVStack(alignment: .leading, spacing: 12) {
-                    historyHeader
-                    ForEach(rows) { row in
-                        ChatTimelineRowView(row: row, chat: chat, openImage: openImage)
-                            .id(row.id)
-                    }
-                    ForEach(pending) { message in
-                        PendingMessageView(message: message, chat: chat)
-                    }
-                    ConversationStatusView(chat: chat)
-                    Color.clear
-                        .frame(height: 1)
-                        .id(Self.bottomAnchor)
-                }
-                .padding(.horizontal)
-                .padding(.vertical, 8)
+    private var timeline: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            historyHeader
+            ForEach(chat.rows) { row in
+                ChatTimelineRowView(row: row, chat: chat, openImage: openImage)
             }
-            .defaultScrollAnchor(.bottom, for: .initialOffset)
-            .scrollDismissesKeyboard(.interactively)
-            .onScrollGeometryChange(for: Bool.self) { geometry in
-                geometry.contentOffset.y + geometry.containerSize.height >= geometry.contentSize.height - 40
-            } action: { _, atBottom in
-                isAtBottom = atBottom
+            ForEach(chat.pendingMessages) { message in
+                PendingMessageView(message: message, chat: chat)
             }
-            .onChange(of: Tail(lastRow: rows.last, pending: pending)) { old, new in
-                // Follow the reply only for someone already reading its end,
-                // or who has just sent something.
-                if isAtBottom || new.pending.count > old.pending.count {
-                    proxy.scrollTo(Self.bottomAnchor, anchor: .bottom)
-                }
-            }
-            // A session's heading stays first while older rows arrive under it.
-            .onChange(of: rows.first { $0.content != .sessionStarted }?.id) { oldFirst, _ in
-                // Keep the reading position when earlier rows arrive above it.
-                if let oldFirst {
-                    proxy.scrollTo(oldFirst, anchor: .top)
-                }
-            }
-            .onChange(of: chat.echoedMessageIDs) { chat.pruneOutbox() }
+            ConversationStatusView(chat: chat)
         }
+        .padding(.horizontal)
+        .padding(.vertical, 8)
     }
 
     @ViewBuilder private var historyHeader: some View {
@@ -107,10 +78,6 @@ private struct ChatTimelineView: View {
             } else if chat.store.status == .live {
                 Button("Load earlier messages") { chat.loadOlder() }
                     .font(.footnote)
-                    // Scrolling up to the top asks for the next page.
-                    .onAppear {
-                        if !isAtBottom { chat.loadOlder() }
-                    }
             }
         }
         .frame(maxWidth: .infinity)

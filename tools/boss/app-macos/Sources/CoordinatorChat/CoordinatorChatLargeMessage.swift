@@ -1,3 +1,4 @@
+import BossChatPresentation
 import Foundation
 
 /// Thresholds and preview slicing for collapsing very large coordinator chat
@@ -5,11 +6,11 @@ import Foundation
 /// expand/collapse control.
 struct CoordinatorChatLargeMessagePresentation: Equatable, Sendable {
     /// Messages strictly larger than 16 KB (UTF-8) start collapsed.
-    static let byteThreshold = 16 * 1024
+    static let byteThreshold = ChatMessageSize.byteThreshold
 
     /// Messages with strictly more than 300 lines start collapsed, even if
     /// their byte count is under `byteThreshold`.
-    static let lineThreshold = 300
+    static let lineThreshold = ChatMessageSize.lineThreshold
 
     /// Number of lines shown in the collapsed preview.
     static let previewLineLimit = 40
@@ -29,7 +30,7 @@ struct CoordinatorChatLargeMessagePresentation: Equatable, Sendable {
         let lines = Self.countLines(in: text)
         self.byteCount = bytes
         self.lineCount = lines
-        self.isCollapsible = bytes > Self.byteThreshold || lines > Self.lineThreshold
+        self.isCollapsible = ChatMessageSize.isLarge(byteCount: bytes, lineCount: lines)
         if self.isCollapsible {
             self.previewText = Self.extractPreview(from: text)
             self.expandLabel = Self.makeExpandLabel(byteCount: bytes)
@@ -40,12 +41,7 @@ struct CoordinatorChatLargeMessagePresentation: Equatable, Sendable {
     }
 
     static func countLines(in text: String) -> Int {
-        guard !text.isEmpty else { return 0 }
-        var lines = 0
-        CoordinatorChatMarkdownSegments.forEachLine(in: text) { _, _, _ in
-            lines += 1
-        }
-        return lines
+        ChatMessageSize.countLines(in: text)
     }
 
     static func kilobyteCount(for byteCount: Int) -> Int {
