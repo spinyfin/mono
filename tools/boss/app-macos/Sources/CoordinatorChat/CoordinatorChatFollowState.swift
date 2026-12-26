@@ -1,3 +1,4 @@
+import AppKit
 import Observation
 import SwiftUI
 import Textual
@@ -55,9 +56,15 @@ final class CoordinatorChatFollowState {
     @ObservationIgnored var clearPrependAnchor: (@MainActor () -> Void)?
     @ObservationIgnored var currentScrollOffset: (@MainActor () -> CGFloat?)?
     @ObservationIgnored var scheduleCollapseRestore: (@MainActor (String, CoordinatorChatPreExpandPosition) -> Void)?
+    @ObservationIgnored let nativeRows = CoordinatorChatNativeRowGeometry()
+    @ObservationIgnored var prepareNativeDrawing: (@MainActor () -> Void)?
+    @ObservationIgnored var nativeRowGeometryDidUpdate: (@MainActor (String) -> Void)?
+    @ObservationIgnored var rowFrameDidReport: (@MainActor (String) -> Void)?
+    @ObservationIgnored var userScrollDidEnd: (@MainActor () -> Void)?
     @ObservationIgnored var rowFramesDidUpdate: (@MainActor () -> Void)?
     @ObservationIgnored var tailRowDidRealize: (@MainActor (String) -> Void)?
-    @ObservationIgnored var realizeUnmountedAnchorRow: (@MainActor (String) -> Void)?
+    @ObservationIgnored var releaseRealizedAnchorRow: (@MainActor () -> Void)?
+    @ObservationIgnored var positionReadingAnchorRow: (@MainActor (String, UnitPoint?, CGFloat) -> Void)?
     @ObservationIgnored weak var renderProbe: CoordinatorChatRenderProbe?
     @ObservationIgnored private var geometry: CoordinatorChatScrollGeometry?
     @ObservationIgnored private var nonUserBaseline: CoordinatorChatScrollGeometry?
@@ -150,6 +157,7 @@ final class CoordinatorChatFollowState {
         let shouldNotify = !isFollowing || !preExpandPositions.isEmpty
         if let frame {
             let previous = rowFrames.updateValue(frame, forKey: id)
+            rowFrameDidReport?(id)
             if previous == nil, isFollowing {
                 tailRowDidRealize?(id)
             }
@@ -410,6 +418,7 @@ final class CoordinatorChatFollowState {
         guard isUserScrollInProgress != value else { return }
         trace("userScrolling -> \(value)")
         isUserScrollInProgress = value
+        if !value { userScrollDidEnd?() }
     }
 
     /// Executes an explicit navigation jump (such as "Show in full chat",
@@ -531,6 +540,8 @@ struct CoordinatorChatTailFollowControl: Equatable, Sendable {
     private let rowVisibility: @MainActor @Sendable (String, Bool) -> Void
     private let rowFrame: @MainActor @Sendable (String, CGRect?) -> Void
     private let segmentFrame: @MainActor @Sendable (String, CGRect?) -> Void
+    private let nativeRow: @MainActor @Sendable (String, NSView, Bool) -> Void
+    private let prepareDrawing: @MainActor @Sendable () -> Void
 
     @MainActor
     init(state: CoordinatorChatFollowState) {
@@ -553,6 +564,11 @@ struct CoordinatorChatTailFollowControl: Equatable, Sendable {
         self.segmentFrame = { [weak state] id, frame in
             state?.noteSegmentFrame(id, frame: frame)
         }
+        self.nativeRow = { [weak state] id, view, mounted in
+            state?.nativeRows.note(id, view: view, mounted: mounted)
+            state?.nativeRowGeometryDidUpdate?(id)
+        }
+        self.prepareDrawing = { [weak state] in state?.prepareNativeDrawing?() }
         self.snapshot = { [weak state] in
             state?.captureScrollSnapshot() ?? CoordinatorChatUnfilteredScrollSnapshot(wasFollowing: true, anchorEntryID: nil)
         }
@@ -592,6 +608,14 @@ struct CoordinatorChatTailFollowControl: Equatable, Sendable {
     func noteSegmentFrame(_ segmentID: String, frame: CGRect?) {
         segmentFrame(segmentID, frame)
     }
+
+    @MainActor
+    func noteNativeRow(_ entryID: String, view: NSView, mounted: Bool) {
+        nativeRow(entryID, view, mounted)
+    }
+
+    @MainActor
+    func prepareForDrawing() { prepareDrawing() }
 
     static func == (lhs: Self, rhs: Self) -> Bool {
         lhs.id == rhs.id

@@ -11,7 +11,7 @@ enum CoordinatorChatAutomaticMessagesComponentScene {
         name: "coordinator-chat-automatic-messages",
         summary: "Coordinator chat session brief and handoff update between ordinary messages",
         defaultSize: CGSize(width: 480, height: 680),
-        states: ["collapsed", "opened", "short-notice"],
+        states: ["collapsed", "opened", "short-notice", "peer-collapsed", "peer-opened", "background-collapsed", "background-opened"],
         prepareCapture: { host, context in
             guard let driver = AutomaticMessagesDriver.find(in: host),
                   let probe = driver.probe
@@ -103,6 +103,25 @@ enum CoordinatorChatAutomaticMessagesComponentScene {
                 message("eng-short", seq: 2, role: .engine, text: shortEngineNoticeText),
                 message("coord-1", seq: 3, role: .coordinator, text: "Re-read the updated instructions — everything is active for this session."),
             ])
+            return model
+        }
+        if state.hasPrefix("peer-") || state.hasPrefix("background-") {
+            let content = "## Verification report\n\n" + String(repeating: "Checked transcript layout and preserved reading position.\n", count: 28)
+            let item: CoordinatorChatItem
+            if state.hasPrefix("peer-") {
+                item = message("report", seq: 2, role: .peer, text: content)
+            } else {
+                let detail = try! JSONSerialization.data(withJSONObject: ["name": "Verification", "body": content])
+                item = CoordinatorChatItem(id: "report", seq: 2, updatedSeq: 2, tsMs: 2000,
+                    kind: .turnBoundary(CoordinatorChatTurnBoundaryItem(agentInitiated: true, error: nil,
+                        origin: .taskNotification, stopReason: nil, originDetail: String(data: detail, encoding: .utf8))))
+            }
+            model.loadFixture(items: [
+                message("op-1", seq: 1, role: .operator, text: "Show the verification report."),
+                item,
+                message("coord-1", seq: 3, role: .coordinator, text: "The verification report is available."),
+            ])
+            if state.hasSuffix("opened") { model.setMessageExpanded("gen:fixture-gen-1:report", true) }
             return model
         }
         model.loadFixture(items: [

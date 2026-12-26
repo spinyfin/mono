@@ -1,3 +1,4 @@
+import AppKit
 import SwiftUI
 
 /// Optional hosting-test instrumentation. No production observer is installed.
@@ -16,6 +17,12 @@ final class CoordinatorChatRenderProbe {
     /// Placed frame of each mounted transcript row, keyed by row id, in the
     /// transcript content's coordinate space.
     var rowFrames: [String: CGRect] = [:]
+    let nativeRows = CoordinatorChatNativeRowGeometry()
+    var willDraw: (() -> Void)?
+
+    func nativeRowFrame(_ id: String, in document: NSView) -> CGRect? {
+        nativeRows.frame(id, in: document)
+    }
 
     func noteScrollPhase(_ phase: ScrollPhase) {
         scrollPhase = phase
@@ -65,6 +72,13 @@ struct CoordinatorChatRowFrameProbe: ViewModifier {
                         tailFollowControl?.noteSegmentFrame(id, frame: frame)
                     }
                 }
+                .background {
+                    if tracksScrollAnchor {
+                        CoordinatorChatNativeRowProbe(id: id, probe: renderProbe, tailControl: tailFollowControl)
+                            .allowsHitTesting(false)
+                            .accessibilityHidden(true)
+                    }
+                }
                 .onDisappear {
                     renderProbe?.rowFrames[id] = nil
                     if tracksScrollAnchor {
@@ -78,3 +92,4 @@ struct CoordinatorChatRowFrameProbe: ViewModifier {
         }
     }
 }
+

@@ -34,7 +34,7 @@ final class CoordinatorChatFlashbackRegressionTests: XCTestCase {
             window.orderOut(nil)
         }
 
-        let recorder = TranscriptPositionRecorder(host: host)
+        let recorder = TranscriptPositionRecorder(host: host, probe: probe)
         defer { recorder.detach() }
 
         recorder.beginPhase("initial-mount")
@@ -241,7 +241,7 @@ final class CoordinatorChatFlashbackRegressionTests: XCTestCase {
             window.orderOut(nil)
         }
 
-        let recorder = TranscriptPositionRecorder(host: host)
+        let recorder = TranscriptPositionRecorder(host: host, probe: probe)
         defer { recorder.detach() }
 
         recorder.beginPhase("mount")
@@ -255,6 +255,7 @@ final class CoordinatorChatFlashbackRegressionTests: XCTestCase {
 
         // Perform a very small upward scroll from the bottom (28 pt total across two gesture steps),
         // matching the smallest upward scroll gesture that unpins the reader near the bottom.
+        let smallScrollStartY = scroll.documentVisibleRect.minY
         recorder.beginPhase("small-upward-scroll")
         NotificationCenter.default.post(name: NSScrollView.willStartLiveScrollNotification, object: scroll)
         for delta in [CGFloat(10), CGFloat(18)] {
@@ -267,6 +268,10 @@ final class CoordinatorChatFlashbackRegressionTests: XCTestCase {
         NotificationCenter.default.post(name: NSScrollView.didEndLiveScrollNotification, object: scroll)
         Self.pumpAndMonitor(host: host, recorder: recorder, turns: 8)
 
+        for sample in recorder.samples(for: "small-upward-scroll") {
+            XCTAssertGreaterThanOrEqual(sample.minY, smallScrollStartY - 29, "Small upward scroll jumped: \(sample)")
+            XCTAssertLessThanOrEqual(sample.minY, smallScrollStartY + 1, "Small upward scroll reversed: \(sample)")
+        }
         XCTAssertFalse(fixture.model.followState.isFollowing, "Small upward scroll must unpin tail-follow")
         let anchorMinY = scroll.documentVisibleRect.minY
         XCTAssertGreaterThan(anchorMinY, forbiddenFlashCeilingY + 1_500)
@@ -274,7 +279,7 @@ final class CoordinatorChatFlashbackRegressionTests: XCTestCase {
         // Identify the topmost visible leaf transcript row and its offset inside the viewport.
         let viewportHeight = scroll.contentView.bounds.height
         let anchoredRow = try XCTUnwrap(
-            probe.rowFrames
+            probe.nativeRows.frames(in: try XCTUnwrap(scroll.documentView))
                 .filter { key, frame in
                     key != "coordinator-chat-bottom"
                         && !key.hasPrefix("lazy-")
@@ -370,22 +375,25 @@ final class CoordinatorChatFlashbackRegressionTests: XCTestCase {
 
         // Width resizes (380 -> 480 -> 310 -> 380) reflow the expanded 15 KB coordinator reply above;
         // the reader's anchored row must stay in view rather than stranding thousands of points higher inside the giant reply.
+        recorder.anchorFrame = { probe.nativeRowFrame(anchoredRow.key, in: $0) }
         recorder.beginPhase("unpinned-width-resize")
         for width in [CGFloat(480), 310, 380] {
             window.setContentSize(NSSize(width: width, height: 620))
             Self.pumpAndMonitor(host: host, recorder: recorder, turns: 12)
             let currentScroll = try XCTUnwrap(recorder.currentScroll)
-            if let currentRowFrame = probe.rowFrames[anchoredRow.key] {
-                XCTAssertEqual(
-                    currentRowFrame.minY - currentScroll.documentVisibleRect.minY,
-                    anchoredRowViewportY,
-                    accuracy: 48,
-                    "Anchored row drifted out of place at width \(width)"
-                )
-            }
+            let currentDocument = try XCTUnwrap(currentScroll.documentView)
+            let currentRowFrame = try XCTUnwrap(
+                probe.nativeRowFrame(anchoredRow.key, in: currentDocument),
+                "Anchor must remain realized at width \(width)"
+            )
+            XCTAssertEqual(
+                currentRowFrame.minY - currentScroll.documentVisibleRect.minY,
+                anchoredRowViewportY, accuracy: 48,
+                "Anchored row drifted out of place at width \(width)"
+            )
         }
         let restoredAnchoredFrame = try XCTUnwrap(
-            probe.rowFrames[anchoredRow.key],
+            probe.nativeRowFrame(anchoredRow.key, in: try XCTUnwrap(scroll.documentView)),
             "Anchored row \(anchoredRow.key) must remain realized in view after returning to original width"
         )
         XCTAssertEqual(
@@ -393,13 +401,10 @@ final class CoordinatorChatFlashbackRegressionTests: XCTestCase {
             anchoredRowViewportY,
             accuracy: 16
         )
-        for sample in recorder.samples(for: "unpinned-width-resize") {
-            XCTAssertGreaterThan(
-                sample.minY,
-                forbiddenFlashCeilingY,
-                "Viewport flashed into earlier massive message during unpinned width resize: \(sample)"
-            )
+        for sample in recorder.samples(for: "unpinned-width-resize") where sample.docHeight > 1_000 {
+            XCTAssertGreaterThan(sample.minY, forbiddenFlashCeilingY, "Raw viewport flashed into an earlier message: \(sample)")
         }
+        recorder.assertAnchorThroughout(phase: "unpinned-width-resize", expected: anchoredRowViewportY)
 
         // Panel collapse/expand remount while unpinned must preserve both unpinned state and reading position,
         // without flashing minY = 0 or re-pinning to the bottom.
@@ -412,7 +417,7 @@ final class CoordinatorChatFlashbackRegressionTests: XCTestCase {
         XCTAssertFalse(fixture.model.followState.isFollowing, "Panel remount must preserve unpinned reading state")
         let remountedScroll = try XCTUnwrap(recorder.currentScroll)
         let remountedAnchoredFrame = try XCTUnwrap(
-            probe.rowFrames[anchoredRow.key],
+            probe.nativeRowFrame(anchoredRow.key, in: try XCTUnwrap(remountedScroll.documentView)),
             "Panel remount must re-realize the reader's anchored row \(anchoredRow.key)"
         )
         XCTAssertEqual(
@@ -422,12 +427,9 @@ final class CoordinatorChatFlashbackRegressionTests: XCTestCase {
             "Panel remount must restore the unpinned reader's anchored row position"
         )
         for sample in recorder.samples(for: "unpinned-panel-remount") where sample.docHeight > 1_000 {
-            XCTAssertGreaterThan(
-                sample.minY,
-                forbiddenFlashCeilingY,
-                "Panel remount flashed earlier massive message: \(sample)"
-            )
+            XCTAssertGreaterThan(sample.minY, forbiddenFlashCeilingY, "Raw viewport flashed into an earlier message: \(sample)")
         }
+        recorder.assertAnchorThroughout(phase: "unpinned-panel-remount", expected: anchoredRowViewportY)
 
         // Scroll 840 pt up into mid-transcript (well clear of tail maxOffset clamping) and verify
         // panel collapse/expand remount restores the exact anchored row viewport offset without flashing.
@@ -445,7 +447,7 @@ final class CoordinatorChatFlashbackRegressionTests: XCTestCase {
         let midMinY = remountedScroll.documentVisibleRect.minY
         let midViewportH = remountedScroll.contentView.bounds.height
         let midAnchoredRow = try XCTUnwrap(
-            probe.rowFrames
+            probe.nativeRows.frames(in: try XCTUnwrap(remountedScroll.documentView))
                 .filter { key, frame in
                     key != "coordinator-chat-bottom"
                         && !key.hasPrefix("lazy-")
@@ -458,6 +460,7 @@ final class CoordinatorChatFlashbackRegressionTests: XCTestCase {
         )
         let midAnchoredViewportY = midAnchoredRow.value.minY - midMinY
 
+        recorder.anchorFrame = { probe.nativeRowFrame(midAnchoredRow.key, in: $0) }
         recorder.beginPhase("unpinned-mid-transcript-remount")
         panelHost.isCollapsed = true
         Self.pumpAndMonitor(host: host, recorder: recorder, turns: 5)
@@ -467,7 +470,7 @@ final class CoordinatorChatFlashbackRegressionTests: XCTestCase {
         XCTAssertFalse(fixture.model.followState.isFollowing, "Mid-transcript panel remount must preserve unpinned state")
         let midRemountedScroll = try XCTUnwrap(recorder.currentScroll)
         let midRemountedFrame = try XCTUnwrap(
-            probe.rowFrames[midAnchoredRow.key],
+            probe.nativeRowFrame(midAnchoredRow.key, in: try XCTUnwrap(midRemountedScroll.documentView)),
             "Mid-transcript panel remount must re-realize anchored row \(midAnchoredRow.key)"
         )
         XCTAssertEqual(
@@ -477,12 +480,9 @@ final class CoordinatorChatFlashbackRegressionTests: XCTestCase {
             "Mid-transcript panel remount must restore the anchored row's viewport offset"
         )
         for sample in recorder.samples(for: "unpinned-mid-transcript-remount") where sample.docHeight > 1_000 {
-            XCTAssertGreaterThan(
-                sample.minY,
-                forbiddenFlashCeilingY,
-                "Mid-transcript panel remount flashed earlier massive message: \(sample)"
-            )
+            XCTAssertGreaterThan(sample.minY, forbiddenFlashCeilingY, "Raw viewport flashed into an earlier message: \(sample)")
         }
+        recorder.assertAnchorThroughout(phase: "unpinned-mid-transcript-remount", expected: midAnchoredViewportY)
 
         // Continue walking upward across the ~3.9 KB wrapped-prose coordinator reply and lazy rows:
         // no single scroll step may suffer a multi-screen LazyVStack height jump (was 1,999 pt before fix).
@@ -511,6 +511,60 @@ final class CoordinatorChatFlashbackRegressionTests: XCTestCase {
             500,
             "Single scroll step jumped document height by \(maxSingleStepHeightDelta) pt while crossing wrapped 3.9 KB reply"
         )
+    }
+
+    func testDiscreteWheelAfterResizeIsNotRevertedByStreamedReply() throws {
+        let fixture = Self.makeRichTranscriptModel()
+        let probe = CoordinatorChatRenderProbe()
+        let host = NSHostingView(rootView: HostedCoordinatorChatPanel(model: fixture.model)
+            .environment(\.coordinatorChatRenderProbe, probe))
+        host.sizingOptions = []
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 380, height: 620),
+            styleMask: [.titled, .resizable], backing: .buffered, defer: false)
+        window.contentView = host
+        defer { window.contentView = nil; window.orderOut(nil) }
+        let recorder = TranscriptPositionRecorder(host: host, probe: probe)
+        defer { recorder.detach() }
+        Self.pumpAndMonitor(host: host, recorder: recorder, turns: 16)
+        let scroll = try XCTUnwrap(recorder.currentScroll)
+        fixture.model.followState.pauseFollowing()
+        scroll.contentView.scroll(to: NSPoint(x: 0, y: scroll.documentVisibleRect.minY - 840))
+        scroll.reflectScrolledClipView(scroll.contentView)
+        Self.pumpAndMonitor(host: host, recorder: recorder, turns: 6)
+        window.setContentSize(NSSize(width: 480, height: 620))
+        Self.pumpAndMonitor(host: host, recorder: recorder, turns: 12)
+
+        // Deliberately omit the AppKit live-scroll bracket and SwiftUI phase changes.
+        scroll.contentView.scroll(to: NSPoint(x: 0, y: scroll.documentVisibleRect.minY - 65))
+        scroll.reflectScrolledClipView(scroll.contentView)
+        let wheelY = scroll.documentVisibleRect.minY
+        let document = try XCTUnwrap(scroll.documentView)
+        let wheelAnchor = try XCTUnwrap(probe.nativeRows.frames(in: document)
+            .filter { $0.value.maxY > wheelY + 2 && $0.value.minY < wheelY + scroll.contentView.bounds.height - 1 }
+            .min { $0.value.minY < $1.value.minY })
+        let wheelViewportOffset = wheelAnchor.value.minY - wheelY
+        recorder.anchorFrame = { probe.nativeRowFrame(wheelAnchor.key, in: $0) }
+        recorder.beginPhase("discrete-wheel-then-stream")
+        var offset = 0
+        for chunk in 1...6 {
+            let text = "Reply paragraph \(chunk) below the reader.\n\n"
+            fixture.model.apply(CoordinatorChatTopicEvent(generation: "gen-live",
+                update: .delta(CoordinatorChatMessageDelta(itemId: "wheel-stream",
+                    seq: fixture.nextSeq + UInt64(chunk), offset: offset, text: text))))
+            offset += text.utf8.count
+            Self.pumpAndMonitor(host: host, recorder: recorder, turns: 3)
+        }
+        let samples = recorder.samples(for: "discrete-wheel-then-stream")
+        XCTAssertFalse(samples.isEmpty)
+        for sample in samples {
+            let viewportOffset = try XCTUnwrap(sample.anchorViewportY, "The reader's row must remain realized")
+            // Lazy estimates may translate document coordinates; the visible
+            // reading point must stay fixed even when that requires compensation.
+            XCTAssertEqual(viewportOffset, wheelViewportOffset, accuracy: 2, "Stream reverted a discrete wheel step: \(sample)")
+            if abs(viewportOffset + sample.minY - wheelAnchor.value.minY) < 0.5 {
+                XCTAssertEqual(sample.minY, wheelY, accuracy: 2)
+            }
+        }
     }
 
     // MARK: - Fixture & Continuous Recorder
@@ -555,6 +609,7 @@ final class CoordinatorChatFlashbackRegressionTests: XCTestCase {
         let maxY: CGFloat
         let docHeight: CGFloat
         let maxOffset: CGFloat
+        let anchorViewportY: CGFloat?
         var bottomGap: CGFloat { maxOffset - minY }
 
         var description: String {
@@ -568,11 +623,16 @@ final class CoordinatorChatFlashbackRegressionTests: XCTestCase {
         private(set) weak var currentScroll: NSScrollView?
         private weak var currentDocument: NSView?
         private var observers: [NSObjectProtocol] = []
+        var anchorFrame: ((NSView) -> CGRect?)?
         private var activePhase = "init"
         private(set) var allSamples: [ScrollSample] = []
 
-        init(host: NSView) {
+        init(host: NSView, probe: CoordinatorChatRenderProbe) {
             self.host = host
+            probe.willDraw = { [weak self] in
+                self?.rebindIfNeeded()
+                self?.record(source: "will-draw")
+            }
             rebindIfNeeded()
         }
 
@@ -620,7 +680,7 @@ final class CoordinatorChatFlashbackRegressionTests: XCTestCase {
         }
 
         func record(source: String) {
-            guard let scroll = currentScroll, let document = currentDocument else { return }
+            guard let scroll = currentScroll, scroll.window != nil, let document = currentDocument else { return }
             let viewportH = scroll.contentView.bounds.height
             let docH = document.frame.height
             guard viewportH > 0, docH > 0 else { return }
@@ -632,8 +692,27 @@ final class CoordinatorChatFlashbackRegressionTests: XCTestCase {
                 minY: minY,
                 maxY: minY + viewportH,
                 docHeight: docH,
-                maxOffset: maxOff
+                maxOffset: maxOff,
+                anchorViewportY: anchorFrame?(document).map { $0.minY - minY }
             ))
+        }
+
+        func assertAnchorThroughout(phase: String, expected: CGFloat, file: StaticString = #filePath, line: UInt = #line) {
+            // Clip/document notifications can precede SwiftUI's row measurements
+            // within one synchronous layout pass. Check every frame about to be
+            // drawn, rather than pairing new bounds with an old row rectangle.
+            let phaseSamples = samples(for: phase).filter {
+                ($0.source == "will-draw" || $0.source == "did-draw") && $0.docHeight > 1_000
+            }
+            XCTAssertFalse(phaseSamples.isEmpty, "Expected presentation samples during \(phase)", file: file, line: line)
+            for sample in phaseSamples {
+                guard let offset = sample.anchorViewportY else {
+                    XCTFail("Anchor row missing during \(phase): \(sample)", file: file, line: line)
+                    continue
+                }
+                XCTAssertEqual(offset, expected, accuracy: 48,
+                    "Visible anchor moved during \(phase): \(sample)", file: file, line: line)
+            }
         }
 
         func assertPinnedThroughout(
@@ -706,6 +785,11 @@ final class CoordinatorChatFlashbackRegressionTests: XCTestCase {
         }
     }
 
+    private static func markNeedsDisplay(_ view: NSView) {
+        view.needsDisplay = true
+        view.subviews.forEach(markNeedsDisplay)
+    }
+
     private static func pumpAndMonitor(
         host: NSView,
         recorder: TranscriptPositionRecorder,
@@ -715,9 +799,15 @@ final class CoordinatorChatFlashbackRegressionTests: XCTestCase {
             host.layoutSubtreeIfNeeded()
             recorder.rebindIfNeeded()
             recorder.record(source: "tick")
+            markNeedsDisplay(host)
+            host.displayIfNeeded()
+            recorder.record(source: "did-draw")
             RunLoop.current.run(until: Date().addingTimeInterval(0.015))
             recorder.rebindIfNeeded()
             recorder.record(source: "post-runloop")
+            markNeedsDisplay(host)
+            host.displayIfNeeded()
+            recorder.record(source: "did-draw")
         }
     }
 

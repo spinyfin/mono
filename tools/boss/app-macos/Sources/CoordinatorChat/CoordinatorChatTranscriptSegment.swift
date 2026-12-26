@@ -112,11 +112,10 @@ enum CoordinatorChatTimelineSegment: Identifiable {
 }
 
 /// Retains only messages in the current timeline. Session-qualified entry IDs
-/// isolate history/live generations; text and role equality also handle same-seq replays.
+/// isolate history/live generations; text equality also handles same-seq replays.
 final class CoordinatorChatMessageSizeCache {
     private struct Classification {
         let updatedSeq: UInt64
-        let role: CoordinatorChatMessageRole
         let text: String
         let oversized: Bool
     }
@@ -129,14 +128,12 @@ final class CoordinatorChatMessageSizeCache {
             let classification: Classification
             if let cached = self.classifications[entry.id],
                cached.updatedSeq == entry.item.updatedSeq,
-               cached.role == message.role,
                cached.text == message.text
             {
                 classification = cached
             } else {
                 classification = Classification(
                     updatedSeq: entry.item.updatedSeq,
-                    role: message.role,
                     text: message.text,
                     oversized: CoordinatorChatTimelineSegment.isOversizedMessage(message)
                 )

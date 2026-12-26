@@ -22,6 +22,8 @@ struct CoordinatorChatLargeMessagePresentation: Equatable, Sendable {
 
     /// Engine, peer, and unknown-role messages with strictly more than 25 lines
     /// collapse to a single compact title row even when under `automaticByteThreshold`.
+    /// The 25-line allowance intentionally keeps short structured notices inline;
+    /// the 1.5 KB limit remains the cutoff for paragraph-length prose.
     static let automaticLineThreshold = 25
 
     /// Maximum character count for a plain heading title on a compact row.
@@ -97,46 +99,6 @@ struct CoordinatorChatLargeMessagePresentation: Equatable, Sendable {
         case .operator, .coordinator:
             return false
         }
-    }
-
-    /// Fast bounded check used by segment classification without extracting previews or titles.
-    static func isCollapsible(role: CoordinatorChatMessageRole, text: String) -> Bool {
-        let bytes = text.utf8.count
-        let byteLimit = isAutomaticRole(role) ? automaticByteThreshold : byteThreshold
-        if bytes > byteLimit {
-            return true
-        }
-        let lineLimit = isAutomaticRole(role) ? automaticLineThreshold : lineThreshold
-        return hasMoreLines(than: lineLimit, in: text)
-    }
-
-    private static func hasMoreLines(than limit: Int, in text: String) -> Bool {
-        guard !text.isEmpty else { return false }
-        var lines = 0
-        var sawBreakJustNow = false
-        var prevWasCR = false
-        for byte in text.utf8 {
-            if byte == UInt8(ascii: "\r") {
-                lines += 1
-                if lines > limit { return true }
-                prevWasCR = true
-                sawBreakJustNow = true
-            } else if byte == UInt8(ascii: "\n") {
-                if !prevWasCR {
-                    lines += 1
-                    if lines > limit { return true }
-                }
-                prevWasCR = false
-                sawBreakJustNow = true
-            } else {
-                prevWasCR = false
-                sawBreakJustNow = false
-            }
-        }
-        if !sawBreakJustNow {
-            lines += 1
-        }
-        return lines > limit
     }
 
     static func countLines(in text: String) -> Int {

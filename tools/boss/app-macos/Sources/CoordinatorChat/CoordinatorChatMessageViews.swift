@@ -133,6 +133,120 @@ struct CoordinatorChatItemRow: View, @MainActor Equatable {
 
 // MARK: - Message Card
 
+/// Shares expansion bookkeeping across compact rows and preview messages.
+@MainActor
+func setCoordinatorChatMessageExpanded(
+    _ next: Bool, current: Bool, entryID: String?,
+    control: CoordinatorChatTailFollowControl?, update: (Bool) -> Void
+) {
+    guard next != current else { return }
+    if next { control?.willExpandMessage(entryID) }
+    else { control?.willCollapseMessage(entryID) }
+    update(next)
+}
+
+struct CoordinatorChatCompactAutomaticMessage: View {
+    let presentation: CoordinatorChatLargeMessagePresentation
+    let text: String
+    let label: String
+    let icon: String
+    let expanded: Bool
+    let setExpanded: (Bool) -> Void
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 6) {
+                HStack(spacing: 6) {
+                    Label(label, systemImage: icon)
+                        .lineLimit(1)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    Text("·")
+                        .font(.caption)
+                        .foregroundStyle(.tertiary)
+                    Text(presentation.title)
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(.primary)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                    Spacer(minLength: 6)
+                    Text(presentation.sizeLabel)
+                        .font(.caption2.monospacedDigit())
+                        .foregroundStyle(.secondary)
+                        .fixedSize()
+                }
+                .contentShape(Rectangle())
+                .onTapGesture {
+                    setExpanded(!expanded)
+                }
+
+                Button {
+                    setExpanded(!expanded)
+                } label: {
+                    HStack(spacing: 3) {
+                        Text(expanded ? "Close" : "Open")
+                        Image(systemName: expanded ? "chevron.up" : "chevron.down")
+                            .font(.system(size: 8.5, weight: .semibold))
+                    }
+                    .font(.caption2.weight(.medium))
+                    .foregroundStyle(Color.accentColor)
+                    .padding(.horizontal, 7)
+                    .padding(.vertical, 2.5)
+                    .background(
+                        RoundedRectangle(cornerRadius: 5, style: .continuous)
+                            .fill(Color.accentColor.opacity(0.09))
+                    )
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 5, style: .continuous)
+                            .stroke(Color.accentColor.opacity(0.24), lineWidth: 1)
+                    )
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .fixedSize()
+                .accessibilityIdentifier("coordinator-chat-message-toggle")
+                .accessibilityLabel(expanded ? "Collapse message" : presentation.expandLabel)
+            }
+            .help("\(label) · \(presentation.title)")
+
+            if expanded {
+                Divider()
+                CoordinatorChatMarkdownBlockView(
+                    markdown: text,
+                    allowCodeBlockCopy: true
+                )
+                .equatable()
+
+                Button {
+                    setExpanded(false)
+                } label: {
+                    HStack(spacing: 4) {
+                        Text("Collapse message")
+                        Image(systemName: "chevron.up")
+                            .font(.system(size: 8.5, weight: .semibold))
+                    }
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(Color.accentColor)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 4)
+                    .background(
+                        RoundedRectangle(cornerRadius: 6, style: .continuous)
+                            .fill(Color.accentColor.opacity(0.08))
+                    )
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 6, style: .continuous)
+                            .stroke(Color.accentColor.opacity(0.22), lineWidth: 1)
+                    )
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityIdentifier("coordinator-chat-message-collapse-bottom")
+                .accessibilityLabel("Collapse message")
+            }
+        }
+    }
+}
+
 private struct CoordinatorChatMessageCard: View {
     @Environment(\.coordinatorChatRenderProbe) private var renderProbe
     @Environment(\.coordinatorChatSpeakers) private var speakers
@@ -155,15 +269,9 @@ private struct CoordinatorChatMessageCard: View {
     }
 
     private func setExpanded(_ next: Bool) {
-        guard next != resolvedIsExpanded else { return }
-        if next {
-            tailFollowControl?.willExpandMessage(entryID)
-        } else {
-            tailFollowControl?.willCollapseMessage(entryID)
-        }
-        onSetExpanded?(next)
-        if isExpanded == nil {
-            localIsExpanded = next
+        setCoordinatorChatMessageExpanded(next, current: resolvedIsExpanded, entryID: entryID, control: tailFollowControl) { value in
+            onSetExpanded?(value)
+            if isExpanded == nil { localIsExpanded = value }
         }
     }
 
@@ -257,90 +365,10 @@ private struct CoordinatorChatMessageCard: View {
         let compactCollapsed = presentation.isCompactAutomatic && !expanded
         VStack(alignment: .leading, spacing: 6) {
             if presentation.isCompactAutomatic {
-                HStack(spacing: 6) {
-                    HStack(spacing: 6) {
-                        roleHeader(label: label, icon: icon, tint: .secondary)
-                        Text("·")
-                            .font(.caption)
-                            .foregroundStyle(.tertiary)
-                        Text(presentation.title)
-                            .font(.caption.weight(.medium))
-                            .foregroundStyle(.primary)
-                            .lineLimit(1)
-                            .truncationMode(.tail)
-                        Spacer(minLength: 6)
-                        Text(presentation.sizeLabel)
-                            .font(.caption2.monospacedDigit())
-                            .foregroundStyle(.secondary)
-                            .fixedSize()
-                    }
-                    .contentShape(Rectangle())
-                    .onTapGesture {
-                        setExpanded(!expanded)
-                    }
-
-                    Button {
-                        setExpanded(!expanded)
-                    } label: {
-                        HStack(spacing: 3) {
-                            Text(expanded ? "Close" : "Open")
-                            Image(systemName: expanded ? "chevron.up" : "chevron.down")
-                                .font(.system(size: 8.5, weight: .semibold))
-                        }
-                        .font(.caption2.weight(.medium))
-                        .foregroundStyle(Color.accentColor)
-                        .padding(.horizontal, 7)
-                        .padding(.vertical, 2.5)
-                        .background(
-                            RoundedRectangle(cornerRadius: 5, style: .continuous)
-                                .fill(Color.accentColor.opacity(0.09))
-                        )
-                        .overlay(
-                            RoundedRectangle(cornerRadius: 5, style: .continuous)
-                                .stroke(Color.accentColor.opacity(0.24), lineWidth: 1)
-                        )
-                        .contentShape(Rectangle())
-                    }
-                    .buttonStyle(.plain)
-                    .fixedSize()
-                    .accessibilityIdentifier("coordinator-chat-message-toggle")
-                    .accessibilityLabel(expanded ? "Collapse message" : presentation.expandLabel)
-                }
-
-                if expanded {
-                    Divider()
-                    CoordinatorChatMarkdownBlockView(
-                        markdown: message.text,
-                        allowCodeBlockCopy: true
-                    )
-                    .equatable()
-
-                    Button {
-                        setExpanded(false)
-                    } label: {
-                        HStack(spacing: 4) {
-                            Text("Collapse message")
-                            Image(systemName: "chevron.up")
-                                .font(.system(size: 8.5, weight: .semibold))
-                        }
-                        .font(.caption.weight(.medium))
-                        .foregroundStyle(Color.accentColor)
-                        .padding(.horizontal, 8)
-                        .padding(.vertical, 4)
-                        .background(
-                            RoundedRectangle(cornerRadius: 6, style: .continuous)
-                                .fill(Color.accentColor.opacity(0.08))
-                        )
-                        .overlay(
-                            RoundedRectangle(cornerRadius: 6, style: .continuous)
-                                .stroke(Color.accentColor.opacity(0.22), lineWidth: 1)
-                        )
-                        .contentShape(Rectangle())
-                    }
-                    .buttonStyle(.plain)
-                    .accessibilityIdentifier("coordinator-chat-message-collapse-bottom")
-                    .accessibilityLabel("Collapse message")
-                }
+                CoordinatorChatCompactAutomaticMessage(
+                    presentation: presentation, text: message.text, label: label, icon: icon,
+                    expanded: expanded, setExpanded: setExpanded
+                )
             } else {
                 roleHeader(label: label, icon: icon, tint: .secondary)
                 CoordinatorChatMarkdownBlockView(markdown: message.text)
@@ -409,15 +437,9 @@ struct CoordinatorChatCollapsibleMessageBody: View {
     }
 
     private func setExpanded(_ next: Bool) {
-        guard next != resolvedIsExpanded else { return }
-        if next {
-            tailFollowControl?.willExpandMessage(entryID)
-        } else {
-            tailFollowControl?.willCollapseMessage(entryID)
-        }
-        onSetExpanded?(next)
-        if isExpanded == nil {
-            localIsExpanded = next
+        setCoordinatorChatMessageExpanded(next, current: resolvedIsExpanded, entryID: entryID, control: tailFollowControl) { value in
+            onSetExpanded?(value)
+            if isExpanded == nil { localIsExpanded = value }
         }
     }
 

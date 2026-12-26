@@ -46,9 +46,11 @@ struct CoordinatorChatScrollFollowing: ViewModifier {
                     }
                     requestTarget(trigger: "layout")
                 }
-                follow.realizeUnmountedAnchorRow = { rowID in
-                    wakeLazyAnchorRow(rowID)
+                follow.positionReadingAnchorRow = { rowID, anchor, offsetY in
+                    wakeLazyAnchorRow(rowID, anchor: anchor, offsetY: offsetY)
                 }
+                follow.releaseRealizedAnchorRow = { position = ScrollPosition(idType: String.self) }
+                follow.rowFramesDidUpdate?()
                 follow.renderProbe = renderProbe
                 renderProbe?.isFollowing = { follow.isFollowing }
                 renderProbe?.scrollToEdge = { edge in
@@ -70,7 +72,8 @@ struct CoordinatorChatScrollFollowing: ViewModifier {
             .onDisappear {
                 follow.onNearTop = nil
                 follow.layoutChanged = nil
-                follow.realizeUnmountedAnchorRow = nil
+                follow.positionReadingAnchorRow = nil
+                follow.releaseRealizedAnchorRow = nil
                 follow.renderProbe = nil
                 renderProbe?.isFollowing = nil
                 renderProbe?.scrollToEdge = nil
@@ -200,12 +203,9 @@ struct CoordinatorChatScrollFollowing: ViewModifier {
         }
     }
 
-    private func wakeLazyAnchorRow(_ rowID: String) {
+    private func wakeLazyAnchorRow(_ rowID: String, anchor: UnitPoint?, offsetY: CGFloat) {
         guard !follow.isFollowing, pendingJump == nil else { return }
-        position.scrollTo(id: rowID, anchor: .top)
-        DispatchQueue.main.async {
-            guard !follow.isFollowing, pendingJump == nil else { return }
-            position = ScrollPosition(idType: String.self)
-        }
+        if let anchor { position.scrollTo(id: rowID, anchor: anchor) }
+        else { position.scrollTo(y: offsetY) }
     }
 }

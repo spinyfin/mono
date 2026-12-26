@@ -152,7 +152,7 @@ final class CoordinatorChatLargeMessageTests: XCTestCase {
         // Exact automatic byte boundary (1,536 B on 1 line vs 1,537 B).
         let autoAtByteLimit = String(repeating: "x", count: CoordinatorChatLargeMessagePresentation.automaticByteThreshold)
         let autoOverByteLimit = autoAtByteLimit + "y"
-        for role in [CoordinatorChatMessageRole.engine, .peer] {
+        for role in [CoordinatorChatMessageRole.engine, .peer, .unknown] {
             XCTAssertFalse(CoordinatorChatLargeMessagePresentation(text: autoAtByteLimit, role: role).isCollapsible)
             let over = CoordinatorChatLargeMessagePresentation(text: autoOverByteLimit, role: role)
             XCTAssertTrue(over.isCollapsible)
@@ -161,14 +161,14 @@ final class CoordinatorChatLargeMessageTests: XCTestCase {
             XCTAssertEqual(over.sizeLabel, "1.5 KB")
         }
 
-        // Exact automatic line boundary (8 lines vs 9 lines, both well under 1.5 KB).
+        // Exact automatic line boundary (25 lines vs 26 lines, both well under 1.5 KB).
         let autoAtLineLimit = (1...CoordinatorChatLargeMessagePresentation.automaticLineThreshold)
             .map { "Short line \($0)" }
             .joined(separator: "\n")
         let autoOverLineLimit = (1...(CoordinatorChatLargeMessagePresentation.automaticLineThreshold + 1))
             .map { "Short line \($0)" }
             .joined(separator: "\n")
-        for role in [CoordinatorChatMessageRole.engine, .peer] {
+        for role in [CoordinatorChatMessageRole.engine, .peer, .unknown] {
             XCTAssertFalse(CoordinatorChatLargeMessagePresentation(text: autoAtLineLimit, role: role).isCollapsible)
             let over = CoordinatorChatLargeMessagePresentation(text: autoOverLineLimit, role: role)
             XCTAssertTrue(over.isCollapsible)
@@ -183,7 +183,7 @@ final class CoordinatorChatLargeMessageTests: XCTestCase {
         XCTAssertGreaterThan(handoffSizedText.utf8.count, 4 * 1024)
         XCTAssertLessThan(handoffSizedText.utf8.count, CoordinatorChatLargeMessagePresentation.byteThreshold)
 
-        for autoRole in [CoordinatorChatMessageRole.engine, .peer] {
+        for autoRole in [CoordinatorChatMessageRole.engine, .peer, .unknown] {
             let p = CoordinatorChatLargeMessagePresentation(text: handoffSizedText, role: autoRole)
             XCTAssertTrue(p.isCollapsible)
             XCTAssertTrue(p.isCompactAutomatic)
@@ -658,6 +658,14 @@ final class CoordinatorChatLargeMessageTests: XCTestCase {
     }
 
     func testClosingOpenedAutomaticMessageReturnsReaderToPreOpenPosition() throws {
+        try exerciseClosingAutomaticMessage(openWhileFollowing: false)
+    }
+
+    func testClosingAutomaticMessageOpenedAtBottomResumesFollowing() throws {
+        try exerciseClosingAutomaticMessage(openWhileFollowing: true)
+    }
+
+    private func exerciseClosingAutomaticMessage(openWhileFollowing: Bool) throws {
         try AccessibilityTestHelpers.withAccessibilityTree {
             let handoffText = "[Boss handoff update write_id=hw_mid from=main]\n"
                 + (1...180).map { "HANDOFF_MID_LINE_\($0): detailed session handoff entry for scroll restoration." }
@@ -673,7 +681,7 @@ final class CoordinatorChatLargeMessageTests: XCTestCase {
                 ))
             }
             items.append(makeMessageItem(id: "handoff-mid", seq: 20, role: .engine, text: handoffText))
-            for idx in 21...36 {
+            for idx in (openWhileFollowing ? [] : Array(21...36)) {
                 items.append(makeMessageItem(
                     id: "after-\(idx)",
                     seq: UInt64(idx),
@@ -707,8 +715,9 @@ final class CoordinatorChatLargeMessageTests: XCTestCase {
 
             let scroll = try XCTUnwrap(findTranscriptScroll(in: host))
             let midRowFrame = try XCTUnwrap(probe.rowFrames["gen:fixture-gen-1:handoff-mid"])
-            let preOpenMinY = max(0, midRowFrame.minY - 90)
-            model.followState.pauseFollowing()
+            let preOpenMinY = openWhileFollowing ? scroll.documentVisibleRect.minY : max(0, midRowFrame.minY - 90)
+            if !openWhileFollowing { model.followState.pauseFollowing() }
+            XCTAssertEqual(model.followState.isFollowing, openWhileFollowing)
             scroll.contentView.scroll(to: NSPoint(x: 0, y: preOpenMinY))
             scroll.reflectScrolledClipView(scroll.contentView)
             settle(host)
@@ -726,6 +735,9 @@ final class CoordinatorChatLargeMessageTests: XCTestCase {
             XCTAssertEqual(scroll.documentVisibleRect.minY, deepMinY, accuracy: 2)
 
             // Close via the bottom collapse button while scrolled deep inside the message.
+            // A recycled SwiftUI geometry action can clear this cache while
+            // the actual native row remains mounted and measurable.
+            model.followState.noteRowFrame("gen:fixture-gen-1:handoff-mid", frame: nil)
             let closeBottom = try XCTUnwrap(
                 AccessibilityTestHelpers.findIdentifier("coordinator-chat-message-collapse-bottom", in: host)
                     ?? AccessibilityTestHelpers.findButton(labeled: "Collapse message", in: host)
@@ -739,6 +751,7 @@ final class CoordinatorChatLargeMessageTests: XCTestCase {
                 accuracy: 4,
                 "Closing an opened automatic message must return the reader to their pre-open position"
             )
+            XCTAssertEqual(model.followState.isFollowing, openWhileFollowing)
         }
     }
 
