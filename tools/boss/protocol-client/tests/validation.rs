@@ -116,6 +116,17 @@ fn history_may_span_instances_and_products_but_rejects_blank_filters() {
 }
 
 #[test]
+fn review_guide_fetch_requires_a_work_item_id() {
+    let mut request = v1::GetReviewGuideRequest {
+        work_item_id: "task_1".into(),
+        on_open: true,
+    };
+    request.validate().unwrap();
+    request.work_item_id.clear();
+    assert_eq!(request.validate(), Err(ValidationError::Missing("work_item_id")));
+}
+
+#[test]
 fn stop_requires_a_generation_guard() {
     let mut stop = v1::StopTurnRequest {
         instance_id: "main".into(),

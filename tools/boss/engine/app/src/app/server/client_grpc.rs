@@ -1,11 +1,13 @@
 //! Thin startup adapter from engine state to the independent client router.
 
 use super::*;
+use crate::app::review_guide::record_review_guide_open;
 use boss_client_grpc::auth_interceptor::LocalPeerClass;
 use boss_client_grpc::{
     BoardChange, BoardRuntime, ClientServer, ClientServerStart, EngineHealth, EngineStatus, NavigatorProductSnapshot,
-    ProductSummary, RunningServer, board_service,
+    ProductSummary, RunningServer, board_service, review_guide as client_review_guide,
 };
+use boss_feature_flags::{CLIENT_REVIEW_GUIDE_FLAG, WORK_ITEM_HISTORY_RPC_FLAG};
 use boss_work_db::MAIN_COORDINATOR_INSTANCE_ID;
 
 const BOARD_CHANGE_CHANNEL_CAPACITY: usize = 1024;
@@ -138,7 +140,55 @@ impl BoardRuntime for AppBoardRuntime {
                     .find(|candidate| candidate.id == root_id)
                     .and_then(|root| board_service::navigator_card_from_task(root, false))
             });
-            Ok(board_service::work_item_from_task(&task, root_card))
+            let mut item = board_service::work_item_from_task(&task, root_card);
+            if runtime.state.feature_flags.is_enabled(CLIENT_REVIEW_GUIDE_FLAG) {
+                let root_id = item.root_id.clone();
+                client_review_guide::attach_review_guide_summary(&runtime.state.work_db, &mut item, &root_id);
+            }
+            Ok(item)
+        })
+        .await
+        .map_err(|error| Box::new(boss_client_grpc::Status::internal(error.to_string())))?
+    }
+
+    async fn get_review_guide(
+        &self,
+        work_item_id: &str,
+        on_open: bool,
+    ) -> Result<boss_client_grpc::ClientReviewGuide, Box<boss_client_grpc::Status>> {
+        if !self.state.feature_flags.is_enabled(CLIENT_REVIEW_GUIDE_FLAG) {
+            return Err(Box::new(boss_client_grpc::Status::unimplemented(
+                "review-guide/1 is not available",
+            )));
+        }
+        let runtime = self.clone();
+        let work_item_id = work_item_id.to_owned();
+        tokio::task::spawn_blocking(move || {
+            let loaded = client_review_guide::load_review_guide(&runtime.state.work_db, &work_item_id)?;
+            if on_open {
+                record_review_guide_open(&runtime.state, loaded.current);
+                if runtime.state.feature_flags.is_enabled(WORK_ITEM_HISTORY_RPC_FLAG)
+                    && let Err(err) = runtime.state.work_db.record_review_guide_viewed(
+                        &boss_work_db::ReviewGuideViewedObservation::builder()
+                            .root_task_id(&loaded.root_task_id)
+                            .version_id(&loaded.version_id)
+                            .series_id(&loaded.series_id)
+                            .comparison_id(&loaded.comparison_id)
+                            .maybe_pr_url(loaded.pr_url.as_deref())
+                            .maybe_head_sha(loaded.head_sha.as_deref())
+                            .actor("human")
+                            .build(),
+                    )
+                {
+                    tracing::warn!(
+                        ?err,
+                        root_task_id = %loaded.root_task_id,
+                        version_id = %loaded.version_id,
+                        "failed to record review_guide_viewed audit row"
+                    );
+                }
+            }
+            Ok(loaded.wire)
         })
         .await
         .map_err(|error| Box::new(boss_client_grpc::Status::internal(error.to_string())))?
@@ -811,6 +861,69 @@ mod board_runtime_tests {
 
         let _ = shutdown_tx.send(true);
         let _ = handle.await;
+    }
+
+    #[tokio::test]
+    async fn phone_open_counts_once_and_does_not_start_generation() {
+        let (state, _dir) = test_server_state();
+        let (root, series) = boss_work_db::test_support::seed_published_guide(&state.work_db, 21);
+        let (runtime, _changes_tx, _watch_rx) = test_runtime(&state);
+        let attempts_before: i64 = state
+            .work_db
+            .connect()
+            .unwrap()
+            .query_row(
+                "SELECT COUNT(*) FROM pr_review_guide_attempts WHERE series_id = ?1",
+                [&series],
+                |row| row.get(0),
+            )
+            .unwrap();
+
+        let first = runtime.get_review_guide(&root, true).await.unwrap();
+        assert!(first.markdown.contains("Original quote"));
+        let retry = runtime.get_review_guide(&root, false).await.unwrap();
+        assert_eq!(retry.version_id, first.version_id);
+
+        assert_eq!(
+            state
+                .metrics
+                .counter_value(crate::app::review_guide::REVIEW_GUIDE_OPENS_METRIC),
+            Some(1)
+        );
+        let viewed: i64 = state
+            .work_db
+            .connect()
+            .unwrap()
+            .query_row(
+                "SELECT COUNT(*) FROM task_status_audit WHERE work_item_id = ?1 AND property = ?2",
+                rusqlite::params![root, "review_guide_viewed"],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(viewed, 1);
+        let attempts_after: i64 = state
+            .work_db
+            .connect()
+            .unwrap()
+            .query_row(
+                "SELECT COUNT(*) FROM pr_review_guide_attempts WHERE series_id = ?1",
+                [&series],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(attempts_after, attempts_before);
+    }
+
+    #[tokio::test]
+    async fn phone_get_work_item_carries_review_guide_summary() {
+        let (state, _dir) = test_server_state();
+        let (root, _) = boss_work_db::test_support::seed_published_guide(&state.work_db, 22);
+        let (runtime, _changes_tx, _watch_rx) = test_runtime(&state);
+        let item = runtime.get_work_item(&root).await.unwrap();
+        let summary = item.review_guide.expect("summary");
+        assert_eq!(summary.lifecycle, "ready");
+        assert!(summary.current);
+        assert!(summary.readable_version_id.is_some());
     }
 }
 

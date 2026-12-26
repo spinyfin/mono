@@ -7,6 +7,8 @@ import GRPCCore
 
 /// Canned read-only board data for Simulator screenshots: no network calls.
 struct FixtureBoardTransport: BoardTransport {
+    var capabilities: [String] = [BoardCapabilities.reviewGuide]
+
     static var fixtureProducts: [Boss_Client_V1_ProductSummary] {
         var mono = Boss_Client_V1_ProductSummary()
         mono.productID = "prod-mono"
@@ -62,7 +64,22 @@ struct FixtureBoardTransport: BoardTransport {
             - Streams live card updates from `BoardService.WatchNavigator`.
             - Opens the pull request in Safari when available.
             """
+        if let summary = Self.summary(for: workItemID) {
+            item.reviewGuide = summary
+        }
         return item
+    }
+
+    func hasCapability(_ name: String) async -> Bool {
+        capabilities.contains(name)
+    }
+
+    func getReviewGuide(workItemID: String, onOpen: Bool) async throws -> Boss_Client_V1_ReviewGuide {
+        let _ = onOpen
+        guard let guide = Self.guide(for: workItemID) else {
+            throw RPCError(code: .notFound, message: "No review guide.")
+        }
+        return guide
     }
 
     static func fixtureCards(productID: String) -> [Boss_Client_V1_NavigatorCard] {
@@ -322,9 +339,133 @@ struct FixtureBoardTransport: BoardTransport {
                 mergeReadiness: "Merge: no conflicts",
                 mergeTone: "good"
             ),
+            makeCard(
+                id: Self.outdatedRootID,
+                shortID: 1614,
+                title: "Refresh review guide after the latest push",
+                section: .ready,
+                sortKey: "0-0009",
+                reason: "Ready to merge",
+                prNumber: 5556,
+                ciStatus: "passing",
+                mergeReadiness: "Merge: no conflicts",
+                mergeTone: "good"
+            ),
+            makeCard(
+                id: Self.noGuideRootID,
+                shortID: 1615,
+                title: "Document the pairing handshake",
+                section: .ready,
+                sortKey: "0-0010",
+                reason: "Ready to merge",
+                prNumber: 5557,
+                ciStatus: "passing",
+                mergeReadiness: "Merge: no conflicts",
+                mergeTone: "good"
+            ),
         ]
 
         return working + ready
     }
+
+    static let readyGuideRootID = "task-nav-stream"
+    static let outdatedRootID = "task-outdated-guide"
+    static let noGuideRootID = "task-no-guide"
+
+    static func summary(for workItemID: String) -> Boss_Client_V1_ReviewGuideSummary? {
+        switch workItemID {
+        case readyGuideRootID:
+            var summary = Boss_Client_V1_ReviewGuideSummary()
+            summary.lifecycle = "ready"
+            summary.readableVersionID = "ver-ready"
+            summary.current = true
+            summary.findingsStatusText = "No open findings"
+            return summary
+        case outdatedRootID:
+            var summary = Boss_Client_V1_ReviewGuideSummary()
+            summary.lifecycle = "ready"
+            summary.readableVersionID = "ver-outdated"
+            summary.current = false
+            return summary
+        default:
+            return nil
+        }
+    }
+
+    static func guide(for workItemID: String) -> Boss_Client_V1_ReviewGuide? {
+        switch workItemID {
+        case readyGuideRootID:
+            var guide = Boss_Client_V1_ReviewGuide()
+            guide.versionID = "ver-ready"
+            guide.markdown = longGuideMarkdown
+            guide.generatedAt = "2026-12-26T12:00:00Z"
+            guide.current = true
+            guide.findingsStatusText = "No open findings"
+            return guide
+        case outdatedRootID:
+            var guide = Boss_Client_V1_ReviewGuide()
+            guide.versionID = "ver-outdated"
+            guide.markdown = """
+                # Review guide
+
+                This explanation was generated against an earlier head of the pull request.
+
+                ## What changed
+
+                The handshake now advertises optional capabilities. An older engine omits them.
+
+                ```swift
+                let capabilities = advertisedServerCapabilities(flags)
+                ```
+                """
+            guide.generatedAt = "2026-12-24T09:00:00Z"
+            guide.current = false
+            return guide
+        default:
+            return nil
+        }
+    }
+
+    static let longGuideMarkdown = """
+        # Review guide
+
+        This pull request adds a read-only Navigator stream for the phone board.
+
+        ## Why this is ready
+
+        The engine already has the Mac review-guide handlers. The phone now reads the same rows without starting generation.
+
+        ## What to check
+
+        1. Ready items with a readable guide open on that guide.
+        2. In-progress items still lead with the brief.
+        3. A missing capability keeps the brief as the lead.
+
+        ## Handshake
+
+        | Capability | Engine with flag on | Older engine |
+        | --- | --- | --- |
+        | `review-guide/1` | advertised | omitted |
+        | GetReviewGuide | markdown + generation time | `UNIMPLEMENTED` |
+        | WorkItem.review_guide | summary only | absent |
+
+        Wide tables scroll sideways on the phone instead of clipping cells.
+
+        ## Code
+
+        ```swift
+        func loadReviewGuide(workItemID: String, onOpen: Bool) async throws -> Boss_Client_V1_ReviewGuide {
+            try await transport.getReviewGuide(workItemID: workItemID, onOpen: onOpen)
+        }
+        ```
+
+        Opening the sheet sends `on_open=true` once. Retry sends `on_open=false`.
+
+        ## Attachments
+
+        The phone API does not serve guide images. Caption fallback: ![Architecture diagram](https://example.invalid/guide.png "BoardService review-guide fetch").
+
+        See the [client protocol README](https://github.com/spinyfin/mono) for handshake skew.
+        """
 }
 #endif

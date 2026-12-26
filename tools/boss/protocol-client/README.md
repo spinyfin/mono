@@ -22,6 +22,12 @@ hide optional affordances unavailable on an older server. No common epoch yields
 a typed rejection with an upgrade message. Bootstrap field tags 1–15, including
 reserved gaps, are frozen permanently across epochs.
 
+`BoardService.GetReviewGuide` and the optional `WorkItem.review_guide` summary
+are advertised as handshake capability `review-guide/1`. An older engine omits
+the capability; a new client then keeps the brief as the detail-screen lead.
+An older client ignores the field and never calls the RPC. The markdown body
+is fetched only when a detail screen opens; it is not on the Navigator stream.
+
 Call `Validate::validate` before using decoded requests. Validation checks
 required identities, epoch ranges, cursors, supported board filters, retry keys
 and image source structure. It deliberately does not authenticate, authorize,

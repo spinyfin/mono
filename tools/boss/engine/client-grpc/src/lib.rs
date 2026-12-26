@@ -6,6 +6,7 @@ mod coordinator_mapping;
 pub mod coordinator_service;
 pub mod limits;
 mod pairing_invite;
+pub mod review_guide;
 pub mod session_service;
 mod stream_gate;
 pub mod tailscale;
@@ -39,7 +40,9 @@ use tonic::transport::Server;
 
 pub use board_service::{BoardChange, BoardRuntime, NavigatorHub, NavigatorProductSnapshot};
 pub use boss_client_auth::ClientApiConfig as ApiConfig;
-pub use boss_protocol_client::v1::{EngineHealth, EngineStatus, ProductSummary, WorkItem as ClientWorkItem};
+pub use boss_protocol_client::v1::{
+    EngineHealth, EngineStatus, ProductSummary, ReviewGuide as ClientReviewGuide, WorkItem as ClientWorkItem,
+};
 pub use coordinator_service::{CoordinatorRuntime, InstanceSnapshot};
 pub use tonic::Status;
 

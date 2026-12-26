@@ -382,13 +382,13 @@ pub(super) async fn handle_get_review_guide_content(ctx: Dispatch, req: Frontend
 }
 
 /// Counter of every person-opened review guide.
-pub(super) const REVIEW_GUIDE_OPENS_METRIC: &str = "review_guide.opens";
+pub(crate) const REVIEW_GUIDE_OPENS_METRIC: &str = "review_guide.opens";
 /// Counter of opens that found no current guide for the PR's comparison.
-pub(super) const REVIEW_GUIDE_OPENS_WITHOUT_GUIDE_METRIC: &str = "review_guide.opens_without_current_guide";
+pub(crate) const REVIEW_GUIDE_OPENS_WITHOUT_GUIDE_METRIC: &str = "review_guide.opens_without_current_guide";
 
 /// Count one person-opened review guide, and one that found no current guide
 /// when `found_current_guide` is false.
-fn record_review_guide_open(server_state: &ServerState, found_current_guide: bool) {
+pub(crate) fn record_review_guide_open(server_state: &ServerState, found_current_guide: bool) {
     count_review_guide_open(&server_state.metrics, found_current_guide);
 }
 

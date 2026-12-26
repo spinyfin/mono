@@ -103,6 +103,16 @@ final class WorkBoardViewModel {
         try await transport.getWorkItem(workItemID: workItemID)
     }
 
+    /// Whether the current engine advertised `review-guide/1` in Handshake.
+    func hasReviewGuideCapability() async -> Bool {
+        await transport.hasCapability(BoardCapabilities.reviewGuide)
+    }
+
+    /// Loads a readable review-guide body. Does not start generation.
+    func loadReviewGuide(workItemID: String, onOpen: Bool) async throws -> Boss_Client_V1_ReviewGuide {
+        try await transport.getReviewGuide(workItemID: workItemID, onOpen: onOpen)
+    }
+
     private func cards(in section: Boss_Client_V1_NavigatorSection) -> [Boss_Client_V1_NavigatorCard] {
         (store?.projection.cards ?? []).filter { $0.section == section }
     }
