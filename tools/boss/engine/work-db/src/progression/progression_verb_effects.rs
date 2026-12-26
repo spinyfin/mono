@@ -100,15 +100,17 @@ pub(super) fn revise(
     // The create-time gate checks the chain root's PR is open: a closed or
     // merged PR is refused before anything is written, and the chain-tail gate
     // holds the new revision `blocked` while another writer is live on the PR.
-    let revision = match assert_parent_revisable_and_insert_as_actor(pending, conn, input, pr_checker, PROGRESSION) {
-        Err(error) if error.downcast_ref::<RevisionGateError>().is_some() => {
-            return Err(ProgressionVerbRefusal::PrNotOpen {
-                detail: error.to_string(),
+    let trigger = progression_trigger("revise", &ctx.item.id);
+    let revision =
+        match assert_parent_revisable_and_insert_as_actor(pending, conn, input, pr_checker, PROGRESSION, trigger) {
+            Err(error) if error.downcast_ref::<RevisionGateError>().is_some() => {
+                return Err(ProgressionVerbRefusal::PrNotOpen {
+                    detail: error.to_string(),
+                }
+                .into());
             }
-            .into());
-        }
-        other => via_engine_path(verb, other)?,
-    };
+            other => via_engine_path(verb, other)?,
+        };
     stamp_progression_actor(conn, &revision.id)?;
     Ok(Applied {
         subject: String::new(),
@@ -116,6 +118,15 @@ pub(super) fn revise(
         signal_retirement: None,
         accounting_item: None,
     })
+}
+
+/// The creation trigger for a row the progression verb `action` mints for
+/// `source_work_item_id`.
+pub(super) fn progression_trigger(action: &str, source_work_item_id: &str) -> boss_protocol::CreationTrigger {
+    boss_protocol::CreationTrigger::Progression {
+        action: action.to_owned(),
+        source_work_item_id: source_work_item_id.to_owned(),
+    }
 }
 
 // ── precursor ────────────────────────────────────────────────────────────────
@@ -163,7 +174,8 @@ pub(super) fn precursor(
         .created_via(ctx.created_via.clone())
         .force_duplicate(true)
         .build();
-    let chore = via_engine_path(verb, insert_chore_in_tx_as_actor(conn, input, PROGRESSION))?;
+    let trigger = progression_trigger("precursor", &ctx.item.id);
+    let chore = via_engine_path(verb, insert_chore_in_tx_as_actor(conn, input, PROGRESSION, trigger))?;
     stamp_progression_actor(conn, &chore.id)?;
     // The edge makes the item `blocked: dependency` behind the chore; the
     // dependency cascade releases it when the chore is satisfied.
@@ -668,6 +680,7 @@ fn restart_item_inner(
                     .build(),
                 pr_checker,
                 PROGRESSION,
+                progression_trigger("redispatch", &item.id),
             ),
         )?;
         stamp_progression_actor(conn, &revision.id)?;

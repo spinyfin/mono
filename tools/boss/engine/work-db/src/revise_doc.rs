@@ -77,9 +77,14 @@ impl WorkDb {
             input.artifact_kind, input.artifact_id
         );
 
+        let trigger = boss_protocol::CreationTrigger::CommentFeedback {
+            comment_series_id: None,
+            artifact_kind: Some(input.artifact_kind.clone()),
+            artifact_id: Some(input.artifact_id.clone()),
+        };
         let (task_id, task_kind, pr_url) = match owner.pr_lifecycle {
             DocOwnerPrLifecycle::Open => {
-                match self.create_revision_as_actor(
+                match self.create_revision_with_creation_provenance(
                     CreateRevisionInput::builder()
                         .parent_task_id(owner.chain_root_id.clone())
                         .description(directive.clone())
@@ -104,6 +109,9 @@ impl WorkDb {
                         .build(),
                     pr_checker,
                     actor,
+                    None,
+                    None,
+                    trigger.clone(),
                 ) {
                     Ok(task) => (task.id, "revision".to_owned(), owner.pr_url.clone()),
                     Err(err) if err.downcast_ref::<RevisionGateError>().is_some() => {
@@ -116,14 +124,14 @@ impl WorkDb {
                             error = %format!("{err:#}"),
                             "revise_doc: create_revision gate refused; falling through to a chore",
                         );
-                        let task = self.create_doc_comment_chore(&owner, &directive, &name, &created_via)?;
+                        let task = self.create_doc_comment_chore(&owner, &directive, &name, &created_via, trigger)?;
                         (task.id, "chore".to_owned(), None)
                     }
                     Err(err) => return Err(err),
                 }
             }
             DocOwnerPrLifecycle::Merged | DocOwnerPrLifecycle::NoPr => {
-                let task = self.create_doc_comment_chore(&owner, &directive, &name, &created_via)?;
+                let task = self.create_doc_comment_chore(&owner, &directive, &name, &created_via, trigger)?;
                 (task.id, "chore".to_owned(), None)
             }
         };
@@ -172,13 +180,14 @@ impl WorkDb {
         directive: &str,
         name: &str,
         created_via: &str,
+        trigger: boss_protocol::CreationTrigger,
     ) -> Result<Task> {
         let owner_task = {
             let conn = self.connect()?;
             query_task(&conn, &owner.task_id)?
                 .with_context(|| format!("doc owner task not found: {}", owner.task_id))?
         };
-        self.create_chore(
+        self.create_chore_with_creation_provenance(
             CreateChoreInput::builder()
                 .product_id(owner_task.product_id)
                 .name(name.to_owned())
@@ -191,6 +200,10 @@ impl WorkDb {
                 // preempt it here either.
                 .force_duplicate(true)
                 .build(),
+            boss_protocol::LAST_STATUS_ACTOR_ENGINE,
+            None,
+            None,
+            trigger,
         )
     }
 

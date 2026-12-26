@@ -157,16 +157,49 @@ fn seed_reasoning(explicit: Option<ReasoningMode>, kind: &TaskKind, effort_level
         .to_owned()
 }
 
+/// The root trigger recorded with a new row.
+///
+/// The insert paths require one, so a creation path has to name what caused
+/// its row. The exception is [`super::WorkDbTestCreators`], which records
+/// none.
+#[derive(Debug, Clone)]
+pub struct RowTrigger(Option<boss_protocol::CreationTrigger>);
+
+impl RowTrigger {
+    /// A row made by a test fixture, which records no trigger.
+    ///
+    /// Crate-private: callers outside this crate get it only through
+    /// [`super::WorkDbTestCreators`].
+    pub(crate) fn fixture() -> Self {
+        Self(None)
+    }
+
+    pub(crate) fn recorded(&self) -> Option<&boss_protocol::CreationTrigger> {
+        self.0.as_ref()
+    }
+}
+
+impl From<boss_protocol::CreationTrigger> for RowTrigger {
+    fn from(trigger: boss_protocol::CreationTrigger) -> Self {
+        Self(Some(trigger))
+    }
+}
+
 /// Engine-internal create: resolves to the `'engine'` actor, so it can
 /// never mint a `critical` row (see [`super::critical_priority`]). RPC
 /// handlers that have resolved the caller tier use
 /// [`insert_task_in_tx_as_actor`].
-pub fn insert_task_in_tx(conn: &Connection, input: CreateTaskInput) -> Result<Task> {
-    insert_task_in_tx_as_actor(conn, input, boss_protocol::LAST_STATUS_ACTOR_ENGINE)
+pub fn insert_task_in_tx(conn: &Connection, input: CreateTaskInput, trigger: impl Into<RowTrigger>) -> Result<Task> {
+    insert_task_in_tx_as_actor(conn, input, boss_protocol::LAST_STATUS_ACTOR_ENGINE, trigger)
 }
 
-pub fn insert_task_in_tx_as_actor(conn: &Connection, input: CreateTaskInput, actor: &str) -> Result<Task> {
-    insert_task_in_tx_as_actor_with_provenance(conn, input, actor, None)
+pub fn insert_task_in_tx_as_actor(
+    conn: &Connection,
+    input: CreateTaskInput,
+    actor: &str,
+    trigger: impl Into<RowTrigger>,
+) -> Result<Task> {
+    insert_task_in_tx_as_actor_with_provenance(conn, input, actor, None, trigger)
 }
 
 pub fn insert_task_in_tx_as_actor_with_provenance(
@@ -174,8 +207,9 @@ pub fn insert_task_in_tx_as_actor_with_provenance(
     input: CreateTaskInput,
     actor: &str,
     provenance: Option<&str>,
+    trigger: impl Into<RowTrigger>,
 ) -> Result<Task> {
-    insert_task_in_tx_with_creation_provenance(conn, input, actor, provenance, None)
+    insert_task_in_tx_with_creation_provenance(conn, input, actor, provenance, None, trigger)
 }
 
 pub(crate) fn insert_task_in_tx_with_creation_provenance(
@@ -184,6 +218,7 @@ pub(crate) fn insert_task_in_tx_with_creation_provenance(
     actor: &str,
     provenance: Option<&str>,
     creation_provenance: Option<&crate::work_provenance::CreationProvenance>,
+    trigger: impl Into<RowTrigger>,
 ) -> Result<Task> {
     ensure_product_exists(conn, &input.product_id)?;
     ensure_project_belongs_to_product(conn, &input.project_id, &input.product_id)?;
@@ -242,6 +277,7 @@ pub(crate) fn insert_task_in_tx_with_creation_provenance(
             .maybe_effort_matched_rule(effort_matched_rule)
             .maybe_effort_reasons(effort_reasons)
             .maybe_creation_provenance(creation_provenance.cloned())
+            .trigger(trigger)
             .build(),
         crate::task_status_audit::WriteAttribution { actor, provenance },
         "insert_task_in_tx_as_actor",
@@ -308,12 +344,21 @@ pub(crate) fn apply_create_time_dependencies(
 }
 
 /// Engine-internal create — see [`insert_task_in_tx`] for the actor rule.
-pub(crate) fn insert_chore_in_tx(conn: &Connection, input: CreateChoreInput) -> Result<Task> {
-    insert_chore_with_project_in_tx(conn, input, None)
+pub(crate) fn insert_chore_in_tx(
+    conn: &Connection,
+    input: CreateChoreInput,
+    trigger: impl Into<RowTrigger>,
+) -> Result<Task> {
+    insert_chore_with_project_in_tx(conn, input, None, trigger)
 }
 
-pub(crate) fn insert_chore_in_tx_as_actor(conn: &Connection, input: CreateChoreInput, actor: &str) -> Result<Task> {
-    insert_chore_in_tx_as_actor_with_provenance(conn, input, actor, None)
+pub(crate) fn insert_chore_in_tx_as_actor(
+    conn: &Connection,
+    input: CreateChoreInput,
+    actor: &str,
+    trigger: impl Into<RowTrigger>,
+) -> Result<Task> {
+    insert_chore_in_tx_as_actor_with_provenance(conn, input, actor, None, trigger)
 }
 
 pub(crate) fn insert_chore_in_tx_as_actor_with_provenance(
@@ -321,8 +366,9 @@ pub(crate) fn insert_chore_in_tx_as_actor_with_provenance(
     input: CreateChoreInput,
     actor: &str,
     provenance: Option<&str>,
+    trigger: impl Into<RowTrigger>,
 ) -> Result<Task> {
-    insert_chore_with_project_in_tx_as_actor(conn, input, None, actor, provenance, None)
+    insert_chore_with_project_in_tx_as_actor(conn, input, None, actor, provenance, None, trigger)
 }
 
 pub(crate) fn insert_chore_in_tx_with_creation_provenance(
@@ -331,8 +377,9 @@ pub(crate) fn insert_chore_in_tx_with_creation_provenance(
     actor: &str,
     provenance: Option<&str>,
     creation_provenance: Option<&crate::work_provenance::CreationProvenance>,
+    trigger: impl Into<RowTrigger>,
 ) -> Result<Task> {
-    insert_chore_with_project_in_tx_as_actor(conn, input, None, actor, provenance, creation_provenance)
+    insert_chore_with_project_in_tx_as_actor(conn, input, None, actor, provenance, creation_provenance, trigger)
 }
 
 /// Review follow-ups may inherit project membership at creation time.
@@ -340,6 +387,7 @@ pub(crate) fn insert_chore_with_project_in_tx(
     conn: &Connection,
     input: CreateChoreInput,
     project_id: Option<&str>,
+    trigger: impl Into<RowTrigger>,
 ) -> Result<Task> {
     insert_chore_with_project_in_tx_as_actor(
         conn,
@@ -348,6 +396,7 @@ pub(crate) fn insert_chore_with_project_in_tx(
         boss_protocol::LAST_STATUS_ACTOR_ENGINE,
         None,
         None,
+        trigger,
     )
 }
 
@@ -358,6 +407,7 @@ fn insert_chore_with_project_in_tx_as_actor(
     actor: &str,
     provenance: Option<&str>,
     creation_provenance: Option<&crate::work_provenance::CreationProvenance>,
+    trigger: impl Into<RowTrigger>,
 ) -> Result<Task> {
     let ordinal = project_id
         .map(|project_id| {
@@ -425,6 +475,7 @@ fn insert_chore_with_project_in_tx_as_actor(
             .maybe_effort_matched_rule(effort_matched_rule)
             .maybe_effort_reasons(effort_reasons)
             .maybe_creation_provenance(creation_provenance.cloned())
+            .trigger(trigger)
             .build(),
         crate::task_status_audit::WriteAttribution { actor, provenance },
         "insert_chore_with_project_in_tx_as_actor",
@@ -446,25 +497,19 @@ fn insert_chore_with_project_in_tx_as_actor(
 /// code repo — `enforce_task_repo_invariant` is NOT called so the
 /// override can point at a docs-only repo without triggering the
 /// same-product check.
-pub fn insert_investigation_in_tx(conn: &Connection, input: boss_protocol::CreateInvestigationInput) -> Result<Task> {
-    insert_investigation_in_tx_as_actor(conn, input, boss_protocol::LAST_STATUS_ACTOR_ENGINE)
-}
-
-pub fn insert_investigation_in_tx_as_actor(
+pub fn insert_investigation_in_tx(
     conn: &Connection,
     input: boss_protocol::CreateInvestigationInput,
-    actor: &str,
+    trigger: impl Into<RowTrigger>,
 ) -> Result<Task> {
-    insert_investigation_in_tx_as_actor_with_provenance(conn, input, actor, None)
-}
-
-pub fn insert_investigation_in_tx_as_actor_with_provenance(
-    conn: &Connection,
-    input: boss_protocol::CreateInvestigationInput,
-    actor: &str,
-    provenance: Option<&str>,
-) -> Result<Task> {
-    insert_investigation_in_tx_with_creation_provenance(conn, input, actor, provenance, None)
+    insert_investigation_in_tx_with_creation_provenance(
+        conn,
+        input,
+        boss_protocol::LAST_STATUS_ACTOR_ENGINE,
+        None,
+        None,
+        trigger,
+    )
 }
 
 pub(crate) fn insert_investigation_in_tx_with_creation_provenance(
@@ -473,6 +518,7 @@ pub(crate) fn insert_investigation_in_tx_with_creation_provenance(
     actor: &str,
     provenance: Option<&str>,
     creation_provenance: Option<&crate::work_provenance::CreationProvenance>,
+    trigger: impl Into<RowTrigger>,
 ) -> Result<Task> {
     ensure_product_exists(conn, &input.product_id)?;
     if let Some(ref pid) = input.project_id {
@@ -524,6 +570,7 @@ pub(crate) fn insert_investigation_in_tx_with_creation_provenance(
             .maybe_effort_matched_rule(effort_matched_rule)
             .maybe_effort_reasons(effort_reasons)
             .maybe_creation_provenance(creation_provenance.cloned())
+            .trigger(trigger)
             .build(),
         crate::task_status_audit::WriteAttribution { actor, provenance },
         "insert_investigation_in_tx_as_actor",

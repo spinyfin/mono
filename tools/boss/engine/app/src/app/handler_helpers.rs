@@ -1369,7 +1369,7 @@ pub(super) async fn get_pr_head_branch(pr_url: &str) -> Result<String> {
 /// always set the field explicitly, so `unknown` here only fires for
 /// off-the-beaten-path callers — exactly the case we want to flag in
 /// the database rather than mislabel.
-pub(super) async fn transport_default_created_via(server_state: &Arc<ServerState>, session_id: &str) -> String {
+pub(super) async fn transport_default_created_via(server_state: &ServerState, session_id: &str) -> String {
     let app_session_id = server_state
         .app_session
         .lock()

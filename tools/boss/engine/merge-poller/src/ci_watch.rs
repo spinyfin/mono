@@ -39,8 +39,8 @@ use anyhow::Result;
 #[cfg(test)]
 use boss_protocol::TaskKind;
 use boss_protocol::{
-    CREATED_VIA_CI_FIX_PREFIX, CreateAttentionItemInput, CreateRevisionInput, ExecutionKind, ExecutionStatus,
-    FrontendEvent, ReasoningMode,
+    CREATED_VIA_CI_FIX_PREFIX, CreateAttentionItemInput, CreateRevisionInput, CreationTrigger, ExecutionKind,
+    ExecutionStatus, FrontendEvent, ReasoningMode, TriggerCiBuild,
 };
 
 use crate::blocking_signal::{self, SignalKind};
@@ -1078,12 +1078,13 @@ pub(crate) async fn maybe_spawn_ci_revision(
     // on drop if the future is cancelled mid-gather (poller hard timeouts,
     // shutdown). That keeps the inserted attempt row from stranding as
     // `pending` with no revision; the evidence is simply whatever was stored.
-    let mut revision_guard = CreateRevisionOnDrop {
-        work_db,
-        pr_checker,
-        create_on_drop: failing_test_lines,
-        attempt_id: attempt.id.clone(),
-        input: Some(
+    let mut revision_guard = CreateRevisionOnDrop::builder()
+        .work_db(work_db)
+        .pr_checker(pr_checker)
+        .create_on_drop(failing_test_lines)
+        .attempt_id(attempt.id.clone())
+        .trigger(ci_failure_trigger(candidate, failures, attempt))
+        .input(
             CreateRevisionInput::builder()
                 .parent_task_id(candidate.work_item_id.clone())
                 .description(description)
@@ -1093,8 +1094,8 @@ pub(crate) async fn maybe_spawn_ci_revision(
                 .ci_fix_target_head_sha(attempt.head_sha_at_trigger.clone())
                 .ci_fix_target_attempt_id(attempt.id.clone())
                 .build(),
-        ),
-    };
+        )
+        .build();
     // Gather CI evidence before the revision exists, so no scheduler tick can
     // launch the worker while `failure_detail` or `log_excerpt` is still empty.
     let root = work_db.review_cycle_root_id(&candidate.work_item_id);
@@ -1225,6 +1226,29 @@ pub(crate) use grant::failing_checks_hooks;
 pub use grant::{GrantedCiFixAttempt, grant_ci_fix_attempt};
 pub(crate) use grant::{decode_failed_checks, encode_failed_checks};
 use log_excerpt::{fetch_and_store_log_excerpt, first_job_name};
+
+/// What caused a CI-fix revision: the PR, the remediation attempt, the failing
+/// head and the first failing check's build.
+fn ci_failure_trigger(
+    candidate: &PendingMergeCheck,
+    failures: &[RequiredCheckFailure],
+    attempt: &CiRemediation,
+) -> CreationTrigger {
+    let build = failures
+        .iter()
+        .map(|failure| failure.target_url.as_str())
+        .find(|url| !url.is_empty())
+        .map(|url| TriggerCiBuild {
+            number: crate::ci_log_reader::parse_buildkite_build_id(url).and_then(|id| id.parse().ok()),
+            url: Some(url.to_owned()),
+        });
+    CreationTrigger::CiFailure {
+        pr: crate::work::trigger_pull_request(&candidate.pr_url),
+        remediation_id: attempt.id.clone(),
+        head_sha: Some(attempt.head_sha_at_trigger.clone()).filter(|sha| !sha.is_empty()),
+        build,
+    }
+}
 
 pub(crate) use crate::{
     ExhaustedBudgetStep, coordinator_focus_description, evaluate_exhausted_budget_with_coordinator,

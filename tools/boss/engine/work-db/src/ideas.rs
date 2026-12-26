@@ -236,6 +236,7 @@ impl WorkDb {
                         .build(),
                     actor,
                     provenance,
+                    boss_protocol::CreationTrigger::IdeaGraduation { idea_id: id.to_owned() },
                 )?;
                 (chore.id.clone(), Some(chore), None)
             }
@@ -250,7 +251,7 @@ impl WorkDb {
                     &idea.body,
                     actor,
                     provenance,
-                    None,
+                    boss_protocol::CreationTrigger::IdeaGraduation { idea_id: id.to_owned() },
                 )?;
                 (project.id.clone(), None, Some(project))
             }

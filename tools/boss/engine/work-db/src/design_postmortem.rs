@@ -175,6 +175,9 @@ pub fn insert_design_postmortem_in_tx(
             .created_via(CREATED_VIA_ENGINE_AUTO)
             .short_id(short_id)
             .effort_level(EffortLevel::Medium.as_str())
+            .trigger(boss_protocol::CreationTrigger::DesignPostmortem {
+                project_id: project_id.to_owned(),
+            })
             .build(),
         crate::task_status_audit::WriteAttribution {
             actor: "engine",

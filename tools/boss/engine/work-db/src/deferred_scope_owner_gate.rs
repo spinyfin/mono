@@ -1387,6 +1387,10 @@ pub(crate) fn answer_in_tx(
                     input.pr_checker,
                     input.attribution.actor,
                     input.attribution.provenance,
+                    boss_protocol::CreationTrigger::DeferredScope {
+                        origin_work_item_id: input.task.id.clone(),
+                        proposal_id: Some(input.decision.proposal_id.clone()),
+                    },
                 )?;
                 crate::stage_task_board_change(pending, tx, &input.task.id)?;
                 crate::stage_task_board_change(pending, tx, &revision.id)?;

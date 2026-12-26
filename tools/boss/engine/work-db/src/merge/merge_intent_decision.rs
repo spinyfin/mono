@@ -578,6 +578,9 @@ fn hold_merge_intent_for_owner_decision_inner(
                 .maybe_repo_remote_url(owner.repo_remote_url.clone())
                 .build(),
             owner.project_id.as_deref(),
+            boss_protocol::CreationTrigger::StandingMergeRequest {
+                pr: crate::creation_triggers::trigger_pull_request(&pr_url),
+            },
         )?;
 
         let now = now_string();

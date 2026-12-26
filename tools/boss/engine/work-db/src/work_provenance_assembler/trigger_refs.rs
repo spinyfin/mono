@@ -66,10 +66,13 @@ pub(super) fn load<'a>(
     let mut series = HashSet::new();
     for trigger in triggers {
         match trigger {
-            T::ApprovedDesignPlan { design_task_id, .. } | T::DesignPlanner { design_task_id, .. } => {
+            T::ApprovedDesignPlan { design_task_id, .. } | T::StoredDesignPlan { design_task_id, .. } => {
                 items.insert(design_task_id.clone());
             }
-            T::ProjectDesignSeed { project_id } | T::DesignPostmortem { project_id } => {
+            T::DesignPlanner { design_task_id, .. } => items.extend(design_task_id.clone()),
+            T::ProjectDesignSeed { project_id }
+            | T::ProjectPlanRecovery { project_id }
+            | T::DesignPostmortem { project_id } => {
                 projects.insert(project_id.clone());
             }
             T::PostmortemFollowup { postmortem_task_id, .. } => {

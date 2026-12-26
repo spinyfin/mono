@@ -1,9 +1,9 @@
-use crate::WorkDbTestCreators;
 use boss_protocol::{
     CreateChoreInput, CreateProjectInput, CreationTrigger, Task, TriggerCiBuild, TriggerDoc, TriggerPullRequest,
     WorkItem, WorkProvenanceCreatorKind, WorkProvenancePart, WorkProvenanceSource,
 };
 
+use crate::insert_helpers::RowTrigger;
 use crate::schema_init::table_exists;
 use crate::task_insert::{TaskInsert, insert_task_row};
 use crate::task_status_audit::WriteAttribution;
@@ -23,7 +23,7 @@ fn insert_chore(db: &WorkDb, product_id: &str, trigger: Option<CreationTrigger>)
         .created_at(now_string())
         .short_id(allocate_short_id(&conn, product_id).unwrap())
         .created_via(boss_protocol::CREATED_VIA_ENGINE_AUTO)
-        .maybe_trigger(trigger)
+        .trigger(trigger.map_or_else(RowTrigger::fixture, RowTrigger::from))
         .build();
     let attribution = WriteAttribution {
         actor: "engine",
@@ -38,6 +38,36 @@ fn read(db: &WorkDb, id: &str) -> Task {
         WorkItem::Task(task) | WorkItem::Chore(task) => task,
         other => panic!("expected task or chore, got {other:?}"),
     }
+}
+
+/// Export the actual assembler payloads for the headless Origin component.
+/// Removing only the trigger from this isolated fixture reproduces the old
+/// row representation; the existing provenance and created_via stay intact.
+fn capture_origin_pair(db: &WorkDb, id: &str, name: &str) -> String {
+    let after = read(db, id).provenance.unwrap();
+    db.connect()
+        .unwrap()
+        .execute("DELETE FROM work_item_creation_triggers WHERE work_item_id = ?1", [id])
+        .unwrap();
+    let before = read(db, id).provenance.unwrap();
+    if let Some(trigger) = &after.trigger {
+        record(db, id, trigger);
+    } else {
+        assert_eq!(
+            serde_json::to_value(&before).unwrap(),
+            serde_json::to_value(&after).unwrap()
+        );
+    }
+    if let Ok(dir) = std::env::var("TEST_UNDECLARED_OUTPUTS_DIR") {
+        for (phase, provenance) in [("before", &before), ("after", &after)] {
+            std::fs::write(
+                std::path::Path::new(&dir).join(format!("origin-{name}-{phase}.json")),
+                serde_json::to_string_pretty(provenance).unwrap(),
+            )
+            .unwrap();
+        }
+    }
+    before.summary.clone()
 }
 
 #[test]
@@ -57,7 +87,19 @@ fn approved_plan_trigger_is_summarised_with_design_doc_links() {
         }),
         planner_run_id: None,
     };
-    let id = insert_chore(&db, &product.id, Some(trigger.clone()));
+    let project = create_project(&db, &product.id, "Approved plan");
+    let id = db
+        .create_task_for_trigger(
+            boss_protocol::CreateTaskInput::builder()
+                .product_id(&product.id)
+                .project_id(project)
+                .name("Implement approved plan")
+                .created_via("engine_auto")
+                .build(),
+            trigger.clone(),
+        )
+        .unwrap()
+        .id;
 
     let task = read(&db, &id);
     let provenance = task.provenance.unwrap();
@@ -76,29 +118,48 @@ fn approved_plan_trigger_is_summarised_with_design_doc_links() {
     assert!(provenance.parts.contains(&WorkProvenancePart::Timestamp {
         value: "1765756800".into()
     }));
+    assert_eq!(
+        capture_origin_pair(&db, &id, "plan"),
+        "Created automatically by Boss engine"
+    );
 }
 
 #[test]
 fn ci_failure_trigger_links_the_pull_request_and_build() {
     let (_dir, db) = open_db();
     let product = create_test_product_named(&db, "CI");
-    let id = insert_chore(
-        &db,
-        &product.id,
-        Some(CreationTrigger::CiFailure {
-            pr: TriggerPullRequest {
-                url: Some("https://github.com/acme/widget/pull/7".into()),
-                number: Some(7),
-                repo: None,
+    let parent = insert_chore(&db, &product.id, None);
+    db.connect()
+        .unwrap()
+        .execute(
+            "UPDATE tasks SET status = 'in_review', pr_url = 'https://github.com/acme/widget/pull/7' WHERE id = ?1",
+            [&parent],
+        )
+        .unwrap();
+    let id = db
+        .create_revision_for_trigger(
+            boss_protocol::CreateRevisionInput::builder()
+                .parent_task_id(parent)
+                .description("Fix failing CI")
+                .created_via("ci-fix:cir_1")
+                .build(),
+            &crate::FakePrStateChecker::always(crate::PrOpenState::Open),
+            CreationTrigger::CiFailure {
+                pr: TriggerPullRequest {
+                    url: Some("https://github.com/acme/widget/pull/7".into()),
+                    number: Some(7),
+                    repo: None,
+                },
+                remediation_id: "cir_1".into(),
+                head_sha: Some("abc123".into()),
+                build: Some(TriggerCiBuild {
+                    number: Some(42),
+                    url: Some("https://ci.example.com/builds/42".into()),
+                }),
             },
-            remediation_id: "cir_1".into(),
-            head_sha: Some("abc123".into()),
-            build: Some(TriggerCiBuild {
-                number: Some(42),
-                url: Some("https://ci.example.com/builds/42".into()),
-            }),
-        }),
-    );
+        )
+        .unwrap()
+        .id;
 
     let provenance = read(&db, &id).provenance.unwrap();
     assert_eq!(provenance.summary, "Created to fix CI failure on PR #7 (build 42)");
@@ -109,6 +170,7 @@ fn ci_failure_trigger_links_the_pull_request_and_build() {
             WorkProvenanceSource::CiBuild { url: Some(build), .. },
         ] if pr.ends_with("/pull/7") && build.ends_with("/builds/42")
     ));
+    assert_eq!(capture_origin_pair(&db, &id, "ci"), "Automatic CI fix for PR #7");
 }
 
 #[test]
@@ -126,6 +188,10 @@ fn row_without_a_trigger_reads_as_before_and_the_kill_switch_hides_triggers() {
     assert_eq!(provenance.summary, "Created automatically by Boss engine");
     assert!(provenance.sources.is_empty() && provenance.parts.is_empty());
     assert!(serde_json::to_value(&provenance).unwrap().get("trigger").is_none());
+    assert_eq!(
+        capture_origin_pair(&db, &plain, "legacy"),
+        "Created automatically by Boss engine"
+    );
 
     db.set_work_item_provenance_enabled(false).unwrap();
     assert!(read(&db, &flagged).provenance.is_none());
@@ -148,7 +214,7 @@ fn project_rows_record_their_trigger() {
         "",
         "engine",
         None,
-        Some(&trigger),
+        trigger.clone(),
     )
     .unwrap();
 
@@ -195,7 +261,7 @@ fn record(db: &WorkDb, id: &str, trigger: &CreationTrigger) {
 fn create_project(db: &WorkDb, product_id: &str, name: &str) -> String {
     let conn = db.connect().unwrap();
     let input = CreateProjectInput::builder().product_id(product_id).name(name).build();
-    crate::create_entities::create_project_in_tx(&conn, input, "", "engine", None, None)
+    crate::create_entities::create_project_in_tx(&conn, input, "", "engine", None, RowTrigger::fixture())
         .unwrap()
         .id
 }
@@ -217,6 +283,12 @@ fn project_triggers_name_and_link_their_project() {
                 project_id: project.clone(),
             },
             "Created as the design task of project Search",
+        ),
+        (
+            CreationTrigger::ProjectPlanRecovery {
+                project_id: project.clone(),
+            },
+            "Created to recover the missing plan of project Search",
         ),
         (
             CreationTrigger::DesignPostmortem {
@@ -360,6 +432,7 @@ fn direct_request_trigger_keeps_the_worker_run_and_source_item() {
             boss_protocol::LAST_STATUS_ACTOR_HUMAN,
             None,
             Some(&worker),
+            crate::insert_helpers::RowTrigger::fixture(),
         )
         .unwrap();
     let before = chore.provenance.clone().unwrap();
@@ -432,4 +505,190 @@ fn a_database_without_the_trigger_table_still_reads_provenance() {
     let read_only = WorkDb::open_read_only(db.path().to_path_buf()).unwrap();
     let provenance = read(&read_only, &id).provenance.unwrap();
     assert_eq!(provenance.summary, "Created automatically by Boss engine");
+}
+
+#[test]
+fn a_new_project_design_task_names_the_project_that_seeded_it() {
+    let (_dir, db) = open_db();
+    let product = create_test_product_named(&db, "Seed");
+    let input = CreateProjectInput::builder()
+        .product_id(&product.id)
+        .name("Search")
+        .build();
+    let project = db
+        .create_project_as_actor_with_provenance(input, "engine", None, RowTrigger::fixture())
+        .unwrap();
+
+    let seeded = db.list_tasks(&product.id, Some(&project.id), None, false).unwrap();
+    let provenance = read(&db, &seeded[0].id).provenance.unwrap();
+    assert_eq!(provenance.summary, "Created as the design task of project Search");
+    assert_eq!(
+        provenance.trigger,
+        Some(CreationTrigger::ProjectDesignSeed { project_id: project.id })
+    );
+}
+
+#[test]
+fn a_recovered_project_plan_task_says_which_plan_it_recovers() {
+    let (_dir, db) = open_db();
+    let product = create_test_product_named(&db, "Recovery");
+    let project = create_project(&db, &product.id, "Search");
+    // An unfinished design task is reused; recovery only creates one after it.
+    db.connect()
+        .unwrap()
+        .execute(
+            "UPDATE tasks SET status = 'done' WHERE project_id = ?1 AND kind = 'design'",
+            [&project],
+        )
+        .unwrap();
+
+    let recovery = db.request_project_plan_worker(&project, false).unwrap().unwrap();
+
+    let provenance = read(&db, &recovery.task.id).provenance.unwrap();
+    assert_eq!(
+        provenance.summary,
+        "Created to recover the missing plan of project Search"
+    );
+    assert_eq!(
+        provenance.trigger,
+        Some(CreationTrigger::ProjectPlanRecovery { project_id: project })
+    );
+}
+
+#[test]
+fn an_explicit_engine_request_never_serializes_generic_engine_provenance() {
+    let (_dir, db) = open_db();
+    let product = create_test_product_named(&db, "Explicit engine request");
+    let trigger = CreationTrigger::DirectRequest {
+        actor: "engine".into(),
+        created_via: "engine_auto".into(),
+    };
+    let task = db
+        .create_chore_with_creation_provenance(
+            CreateChoreInput::builder()
+                .product_id(&product.id)
+                .name("Explicit request")
+                .created_via("engine_auto")
+                .build(),
+            "engine",
+            None,
+            None,
+            trigger.clone(),
+        )
+        .unwrap();
+    let json = serde_json::to_value(read(&db, &task.id)).unwrap();
+    assert_eq!(json["created_via"], "engine_auto");
+    assert_eq!(json["provenance"]["trigger"], serde_json::to_value(trigger).unwrap());
+    assert_eq!(
+        json["provenance"]["summary"],
+        "Requested directly by engine (via engine_auto)"
+    );
+}
+
+#[test]
+fn github_import_preserves_issue_url_without_a_raw_url() {
+    let (_dir, db) = open_db();
+    let product = create_test_product_named(&db, "Imported");
+    let chore = db
+        .import_chore_with_external_ref(
+            CreateChoreInput::builder()
+                .product_id(&product.id)
+                .name("Issue")
+                .build(),
+            "github",
+            "acme/widget#42",
+            &serde_json::json!({"issue_number": 42, "project_item_id": "item"}),
+            "Issue",
+            "Body",
+        )
+        .unwrap();
+    let provenance = read(&db, &chore.id).provenance.unwrap();
+    let url = "https://github.com/acme/widget/issues/42";
+    assert!(
+        matches!(provenance.trigger, Some(CreationTrigger::ExternalTrackerImport { url: Some(ref actual), .. }) if actual == url)
+    );
+    assert!(provenance.sources.iter().any(|source| matches!(source,
+        WorkProvenanceSource::ExternalTracker { web_url: Some(actual), .. } if actual == url)));
+}
+
+#[test]
+fn planner_trigger_uses_recorded_input_after_project_pointer_changes() {
+    let (_dir, db) = open_db();
+    let product = create_test_product_named(&db, "Planner input");
+    let project = create_project(&db, &product.id, "Planning");
+    let run = db
+        .claim_planner_run(crate::ClaimPlannerRunInput {
+            project_id: &project,
+            product_id: &product.id,
+            design_task_id: None,
+            caller: "operator",
+        })
+        .unwrap()
+        .unwrap();
+    db.update_planner_run(
+        &run.id,
+        crate::PlannerRunPatch::builder()
+            .doc_ref("https://github.com/acme/original|resolved-sha|docs/a.md")
+            .build(),
+    )
+    .unwrap();
+    for path in [Some("docs/b.md"), None] {
+        db.connect().unwrap().execute(
+            "UPDATE projects SET design_doc_path = ?2, design_doc_branch = 'other', design_doc_repo_remote_url = 'https://github.com/acme/other' WHERE id = ?1",
+            rusqlite::params![project, path],
+        ).unwrap();
+        let trigger = db.materialization_trigger(&project, &run.id, "stored-plan").unwrap();
+        assert!(
+            matches!(trigger, CreationTrigger::DesignPlanner { design_doc: Some(ref doc), .. }
+            if doc.path == "docs/a.md" && doc.git_ref.as_deref() == Some("resolved-sha")
+                && doc.repo_remote_url.as_deref() == Some("https://github.com/acme/original"))
+        );
+    }
+}
+
+#[test]
+fn routed_and_out_of_diff_review_work_resolves_the_review_that_filed_it() {
+    let (_dir, db) = open_db();
+    let product = create_test_product_named(&db, "Review routing");
+    let root = insert_chore(&db, &product.id, None);
+    let conn = db.connect().unwrap();
+    conn.execute_batch(&format!(
+        "UPDATE tasks SET pr_url = 'https://github.com/acme/widget/pull/7' WHERE id = '{root}';
+         INSERT INTO work_executions (id, work_item_id, kind, status, repo_remote_url, priority, created_at)
+             VALUES ('exec_r', '{root}', 'pr_review', 'completed', 'git@github.com:acme/widget.git', 0, '1');
+         INSERT INTO worker_proposals
+             (id, execution_id, work_item_id, kind, idempotency_key, payload_json, state, created_at)
+             VALUES ('prp_r', 'exec_r', '{root}', 'review_verdict', 'key', '{{}}', 'applied', '1');
+         INSERT INTO pr_review_batches (id, cycle_root_id, base_sha, classification_json, created_at, phase,
+                 pr_number, pr_url, status, target_sha, updated_at)
+             VALUES ('prb_r', '{root}', 'base', '{{}}', '1', 'post_merge', 7,
+                 'https://github.com/acme/widget/pull/7', 'completed', 'head', '1');
+         INSERT INTO pr_review_verdicts (id, execution_id, work_item_id, findings_count, gate_outcome,
+                 created_at, batch_id, proposal_id)
+             VALUES ('prv_r', 'exec_r', '{root}', 1, 'completed_with_findings', '1', 'prb_r', 'prp_r');"
+    ))
+    .unwrap();
+    let resolve = |created_via: &str| {
+        crate::review_findings_followup::review_findings_trigger(&conn, created_via, &root).unwrap()
+    };
+
+    assert!(matches!(
+        resolve("pr_review:non_blocking:prv_r:follow_up_after_merge:00000000000000aa"),
+        CreationTrigger::ReviewFindings {
+            pr,
+            review_batch_id: Some(batch),
+            proposal_id: Some(proposal),
+            review_run_id: Some(run),
+            post_merge: true,
+        } if pr.number == Some(7) && batch == "prb_r" && proposal == "prp_r" && run == "exec_r"
+    ));
+    assert!(matches!(
+        resolve("pr_review:out-of-diff:prp_r"),
+        CreationTrigger::ReviewFindings {
+            proposal_id: Some(proposal),
+            review_run_id: Some(run),
+            post_merge: false,
+            ..
+        } if proposal == "prp_r" && run == "exec_r"
+    ));
 }

@@ -126,6 +126,7 @@ pub(crate) fn create_project_seed(
     input: CreateChoreInput,
     actor: &str,
     provenance: Option<&str>,
+    trigger: boss_protocol::CreationTrigger,
 ) -> Result<Task> {
     let project = crate::create_entities::create_project_in_tx(
         conn,
@@ -138,7 +139,7 @@ pub(crate) fn create_project_seed(
         input.description.as_deref().unwrap_or(""),
         actor,
         provenance,
-        None,
+        trigger.clone(),
     )?;
     let seed_id: String = conn.query_row(
         "SELECT id FROM tasks WHERE project_id = ?1 AND kind = 'design' AND ordinal = 0",
@@ -155,6 +156,9 @@ pub(crate) fn create_project_seed(
             input.effort_level.map(|effort| effort.to_string())
         ],
     )?;
+    // The seed is the work item the follow-up accept returns, so it records the
+    // follow-up rather than the generic "design seed for this project".
+    crate::creation_triggers::replace_in_tx(conn, &seed_id, &trigger)?;
     for prerequisite in input.depends_on {
         crate::dep_helpers::insert_validated_dependency_edge(conn, &seed_id, &prerequisite, "blocks", &now_string())?;
     }

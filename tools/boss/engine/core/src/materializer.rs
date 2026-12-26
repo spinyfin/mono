@@ -49,7 +49,9 @@ use std::collections::{HashMap, HashSet};
 use anyhow::{Context, Result, bail};
 use rusqlite::{Connection, params};
 
-use boss_protocol::{ApplyResult, CreateInvestigationInput, CreateTaskInput, PlannerOutput, ProposedTask, TaskKind};
+use boss_protocol::{
+    ApplyResult, CreateInvestigationInput, CreateTaskInput, CreationTrigger, PlannerOutput, ProposedTask, TaskKind,
+};
 
 use crate::event_publish::{PendingEvents, commit_and_publish};
 use crate::work::{
@@ -92,6 +94,10 @@ impl Materializer {
         // alongside proposed handles, and edge inserts validate cycles.
         check_duplicate_handles(output)?;
 
+        // Read before the transaction: every row this run creates shares it.
+        let trigger =
+            db.materialization_trigger(project_id, planner_run_id, crate::populator::PLANNER_MODEL_PROJECT_PLAN)?;
+
         let mut conn = db.connect()?;
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let now = now_string();
@@ -126,7 +132,7 @@ impl Materializer {
                 continue;
             }
 
-            let new_id = insert_proposed_task(&tx, &product_id, project_id, task)?;
+            let new_id = insert_proposed_task(&tx, &product_id, project_id, task, &trigger)?;
             // Tag the new row with the owning planner run, in the same
             // transaction that created it — so the batch is atomically
             // taggable-or-absent.
@@ -250,7 +256,13 @@ impl Materializer {
 /// `task.description`; insert lifts it into first-class
 /// `effort_matched_rule` / `effort_reasons` columns and strips it from the
 /// stored description so workers never see the audit boilerplate.
-fn insert_proposed_task(conn: &Connection, product_id: &str, project_id: &str, task: &ProposedTask) -> Result<String> {
+fn insert_proposed_task(
+    conn: &Connection,
+    product_id: &str,
+    project_id: &str,
+    task: &ProposedTask,
+    trigger: &CreationTrigger,
+) -> Result<String> {
     // Prefer the structured flag. Fall back to a residual prose `[deferred]`
     // marker in name/description so stale model output (from before the
     // boolean existed, or a model that still emits the old convention)
@@ -270,6 +282,7 @@ fn insert_proposed_task(conn: &Connection, product_id: &str, project_id: &str, t
                 .force_duplicate(true)
                 .created_via(CREATED_VIA_ENGINE_AUTO)
                 .build(),
+            trigger.clone(),
         )?,
         // `project_task` is the default and the only other kind the contract
         // permits; anything else would have been rejected upstream.
@@ -286,6 +299,7 @@ fn insert_proposed_task(conn: &Connection, product_id: &str, project_id: &str, t
                 .force_duplicate(true)
                 .created_via(CREATED_VIA_ENGINE_AUTO)
                 .build(),
+            trigger.clone(),
         )?,
     };
     Ok(created.id)

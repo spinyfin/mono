@@ -122,16 +122,27 @@ impl WorkDb {
             .build();
 
         let mut pending = PendingEvents::new();
-        let task =
-            match assert_parent_revisable_and_insert_as_actor(&mut pending, &tx, revision_input, pr_checker, actor) {
-                Ok(task) => task,
-                Err(err) if err.downcast_ref::<RevisionGateError>().is_some() => {
-                    return Ok(ReviseDocOutcome::PrClosed {
-                        reason: "This PR can no longer be revised.".to_owned(),
-                    });
-                }
-                Err(err) => return Err(err),
-            };
+        let trigger = boss_protocol::CreationTrigger::CommentFeedback {
+            comment_series_id: Some(series_id.to_string()),
+            artifact_kind: Some(input.artifact_kind.clone()),
+            artifact_id: Some(input.artifact_id.clone()),
+        };
+        let task = match assert_parent_revisable_and_insert_as_actor(
+            &mut pending,
+            &tx,
+            revision_input,
+            pr_checker,
+            actor,
+            trigger,
+        ) {
+            Ok(task) => task,
+            Err(err) if err.downcast_ref::<RevisionGateError>().is_some() => {
+                return Ok(ReviseDocOutcome::PrClosed {
+                    reason: "This PR can no longer be revised.".to_owned(),
+                });
+            }
+            Err(err) => return Err(err),
+        };
 
         match claim_revisable_comments_in_tx(&tx, &candidates, &task.id)? {
             ClaimOutcome::Claimed(addressed_comment_ids) => {

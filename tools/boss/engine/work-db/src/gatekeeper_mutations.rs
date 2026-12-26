@@ -194,6 +194,9 @@ impl WorkDb {
                         ACTOR,
                         Some(&event.id),
                         Some(&creation_provenance),
+                        boss_protocol::CreationTrigger::GatekeeperAction {
+                            gatekeeper_event_id: event.id.clone(),
+                        },
                     )?;
                     let id = task.id.clone();
                     if let Some(target) = routed.as_ref() {
@@ -240,6 +243,9 @@ impl WorkDb {
                         ACTOR,
                         Some(&event.id),
                         Some(&creation_provenance),
+                        boss_protocol::CreationTrigger::GatekeeperAction {
+                            gatekeeper_event_id: event.id.clone(),
+                        },
                     )?;
                     let id = task.id.clone();
                     if let Some(target) = routed.as_ref() {
@@ -298,14 +304,22 @@ impl WorkDb {
                         .handled_work_item_id(&event.work_item_id)
                         .source_work_item_id(&input.parent_task_id)
                         .build();
-                    let task = crate::revision_helpers::assert_parent_revisable_and_insert_with_creation_provenance(
+                    let task = crate::revision_helpers::assert_parent_revisable_and_insert_inner(
                         pending,
                         tx,
                         input,
                         self.pr_state_checker.as_ref(),
-                        ACTOR,
-                        Some(&event.id),
-                        Some(&creation_provenance),
+                        crate::revision_helpers::RevisionInsertOptions {
+                            actor: ACTOR,
+                            provenance: Some(&event.id),
+                            creation_provenance: Some(&creation_provenance),
+                            hold_merge_intent_for_review_fix: false,
+                            post_cap_release_max_cycles: None,
+                            trigger: boss_protocol::CreationTrigger::GatekeeperAction {
+                                gatekeeper_event_id: event.id.clone(),
+                            }
+                            .into(),
+                        },
                     )?;
                     let id = task.id.clone();
                     (

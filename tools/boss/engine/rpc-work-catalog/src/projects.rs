@@ -7,7 +7,6 @@
 
 use super::*;
 use boss_protocol::BoardRefusalCode;
-use boss_work_db::WorkDbTestCreators;
 
 #[cfg(test)]
 mod design_reader_tests;
@@ -58,7 +57,12 @@ pub async fn handle_create_project(ctx: Dispatch, req: FrontendRequest) {
         .resolve_write_basis(peer_pid, &session_id, &request_id, "rpc:create_project")
         .await;
     let actor = services.resolve_status_actor(peer_pid);
-    match work_db.create_project_as_actor_with_provenance(input, actor, Some(&provenance)) {
+    let created_via = services.transport_default_created_via(&session_id).await;
+    let trigger = boss_protocol::CreationTrigger::DirectRequest {
+        actor: actor.to_owned(),
+        created_via,
+    };
+    match work_db.create_project_as_actor_with_provenance(input, actor, Some(&provenance), trigger) {
         Ok(project) => {
             let item = WorkItem::Project(project);
             services.observe_rpc(peer_pid, &item, "project", true).await;

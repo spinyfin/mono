@@ -980,6 +980,8 @@ impl WorkDb {
             let created_task = match input.action {
                 NonBlockingFindingRouteAction::FixInPr => {
                     let title = boss_pr_review::render_revision_title(origin, unassigned_ids.len());
+                    let trigger =
+                        crate::review_findings_followup::review_findings_trigger(&tx, &created_via, &root_id)?;
                     match crate::revision_helpers::assert_parent_revisable_and_insert_as_actor_with_provenance(
                         &mut pending,
                         &tx,
@@ -993,6 +995,7 @@ impl WorkDb {
                         pr_checker,
                         &input.actor,
                         input.provenance.as_deref(),
+                        trigger,
                     ) {
                         Ok(task) => task,
                         Err(err) => {

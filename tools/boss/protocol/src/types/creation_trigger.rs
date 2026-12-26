@@ -78,10 +78,21 @@ pub enum CreationTrigger {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         planner_run_id: Option<String>,
     },
+    /// Stored plan materialized with plan review disabled, without claiming
+    /// that the plan was approved: `core/src/populator.rs`.
+    StoredDesignPlan {
+        design_task_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        plan_proposal_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        design_doc: Option<TriggerDoc>,
+        planner_run_id: String,
+    },
     /// Design-doc planner used when there is no stored approved plan:
     /// `core/src/materializer.rs` `insert_proposed_task`.
     DesignPlanner {
-        design_task_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        design_task_id: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         planner_run_id: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -90,6 +101,9 @@ pub enum CreationTrigger {
     /// Design task seeded with a new project:
     /// `work-db/src/revision_helpers.rs` `insert_design_task_for_project_in_tx`.
     ProjectDesignSeed { project_id: String },
+    /// Design task seeded to recover a project that has no submitted plan:
+    /// `work-db/src/project_plan_recovery.rs` `request_project_plan_worker`.
+    ProjectPlanRecovery { project_id: String },
     /// `work-db/src/design_postmortem.rs` `insert_design_postmortem_in_tx`,
     /// `work-db/src/project_postmortem.rs` `start_postmortem`.
     DesignPostmortem { project_id: String },
@@ -125,6 +139,9 @@ pub enum CreationTrigger {
         review_batch_id: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         proposal_id: Option<String>,
+        /// The review run that reported the findings.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        review_run_id: Option<String>,
         #[serde(default)]
         post_merge: bool,
     },
@@ -224,8 +241,10 @@ impl CreationTrigger {
         match self {
             Self::DirectRequest { .. } => "direct_request",
             Self::ApprovedDesignPlan { .. } => "approved_design_plan",
+            Self::StoredDesignPlan { .. } => "stored_design_plan",
             Self::DesignPlanner { .. } => "design_planner",
             Self::ProjectDesignSeed { .. } => "project_design_seed",
+            Self::ProjectPlanRecovery { .. } => "project_plan_recovery",
             Self::DesignPostmortem { .. } => "design_postmortem",
             Self::PostmortemFollowup { .. } => "postmortem_followup",
             Self::AutomationRun { .. } => "automation_run",

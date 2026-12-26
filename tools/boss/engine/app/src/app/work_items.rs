@@ -7,12 +7,19 @@
 
 use crate::app::handler_helpers::{BoardRefusal, board_dispatch_refusal, send_refusal};
 use boss_engine_board_gesture::{BoardRow, DropResolution, resolve_drop};
-use boss_work_db::WorkDbTestCreators;
 
 use super::*;
 use std::future::Future;
 
 use boss_protocol::{BoardRefusalCode, WorkItemPatch};
+
+/// The creation trigger for a row created because a client asked for it.
+pub(super) fn direct_request(actor: &str, created_via: Option<&str>) -> boss_protocol::CreationTrigger {
+    boss_protocol::CreationTrigger::DirectRequest {
+        actor: actor.to_owned(),
+        created_via: created_via.unwrap_or(boss_protocol::CREATED_VIA_UNKNOWN).to_owned(),
+    }
+}
 
 /// Resolve the caller tier for a work-item write that may carry a
 /// priority. Two gates compose here, both engine-side:
@@ -786,7 +793,14 @@ pub(super) async fn handle_create_task(ctx: Dispatch, req: FrontendRequest) {
     let created = resolve_write_actor(&server_state, peer_pid, input.priority.as_deref(), None)
         .and_then(|actor| {
             let creation_prov = rpc_creation_provenance(&server_state, peer_pid, actor);
-            work_db.create_task_with_creation_provenance(input, actor, Some(&provenance), creation_prov.as_ref())
+            let trigger = direct_request(actor, input.created_via.as_deref());
+            work_db.create_task_with_creation_provenance(
+                input,
+                actor,
+                Some(&provenance),
+                creation_prov.as_ref(),
+                trigger,
+            )
         })
         .map(WorkItem::Task);
     if let Ok(item) = &created {
@@ -828,7 +842,14 @@ pub(super) async fn handle_create_chore(ctx: Dispatch, req: FrontendRequest) {
     let created = resolve_write_actor(&server_state, peer_pid, input.priority.as_deref(), None)
         .and_then(|actor| {
             let creation_prov = rpc_creation_provenance(&server_state, peer_pid, actor);
-            work_db.create_chore_with_creation_provenance(input, actor, Some(&provenance), creation_prov.as_ref())
+            let trigger = direct_request(actor, input.created_via.as_deref());
+            work_db.create_chore_with_creation_provenance(
+                input,
+                actor,
+                Some(&provenance),
+                creation_prov.as_ref(),
+                trigger,
+            )
         })
         .map(WorkItem::Chore);
     if let Ok(item) = &created {
@@ -881,11 +902,19 @@ pub(super) async fn handle_create_many_tasks(ctx: Dispatch, req: FrontendRequest
             "rpc:create_many_tasks",
         )
         .await;
+        // The request's transport caused the batch; each row keeps its own
+        // created_via override independently.
+        let caller = creation_prov
+            .as_ref()
+            .and_then(|prov| prov.creator_actor.as_deref())
+            .unwrap_or(batch_actor);
+        let trigger = direct_request(caller, Some(&fallback));
         let created = work_db.create_many_tasks_with_creation_provenance(
             input,
             batch_actor,
             Some(&provenance),
             creation_prov.as_ref(),
+            trigger,
         );
         if let Ok(items) = &created {
             let targets = items.iter().map(|task| (task.id.as_str(), task.autostart));
@@ -938,11 +967,19 @@ pub(super) async fn handle_create_many_chores(ctx: Dispatch, req: FrontendReques
             "rpc:create_many_chores",
         )
         .await;
+        // The request's transport caused the batch; each row keeps its own
+        // created_via override independently.
+        let caller = creation_prov
+            .as_ref()
+            .and_then(|prov| prov.creator_actor.as_deref())
+            .unwrap_or(batch_actor);
+        let trigger = direct_request(caller, Some(&fallback));
         let created = work_db.create_many_chores_with_creation_provenance(
             input,
             batch_actor,
             Some(&provenance),
             creation_prov.as_ref(),
+            trigger,
         );
         if let Ok(items) = &created {
             let targets = items.iter().map(|task| (task.id.as_str(), task.autostart));
@@ -2341,6 +2378,10 @@ pub(super) async fn handle_create_investigation(ctx: Dispatch, req: FrontendRequ
     let FrontendRequest::CreateInvestigation { input } = req else {
         unreachable!()
     };
+    let trigger_transport = match input.created_via.as_ref() {
+        Some(value) => value.clone(),
+        None => transport_default_created_via(&server_state, &session_id).await,
+    };
     let provenance = resolve_write_basis(
         &server_state,
         peer_pid,
@@ -2352,11 +2393,13 @@ pub(super) async fn handle_create_investigation(ctx: Dispatch, req: FrontendRequ
     let created = resolve_write_actor(&server_state, peer_pid, input.priority.as_deref(), None)
         .and_then(|actor| {
             let creation_prov = rpc_creation_provenance(&server_state, peer_pid, actor);
+            let trigger = direct_request(actor, Some(&trigger_transport));
             work_db.create_investigation_with_creation_provenance(
                 input,
                 actor,
                 Some(&provenance),
                 creation_prov.as_ref(),
+                trigger,
             )
         })
         .map(WorkItem::Task);
@@ -2387,17 +2430,23 @@ pub(super) async fn handle_create_revision(ctx: Dispatch, req: FrontendRequest) 
     let FrontendRequest::CreateRevision { input } = req else {
         unreachable!()
     };
+    let trigger_transport = match input.created_via.as_ref() {
+        Some(value) => value.clone(),
+        None => transport_default_created_via(&server_state, &session_id).await,
+    };
     let provenance =
         resolve_write_basis(&server_state, peer_pid, &session_id, &request_id, "rpc:create_revision").await;
     let created = resolve_write_actor(&server_state, peer_pid, input.priority.as_deref(), None)
         .and_then(|actor| {
             let creation_prov = rpc_creation_provenance(&server_state, peer_pid, actor);
+            let trigger = direct_request(actor, Some(&trigger_transport));
             work_db.create_revision_with_creation_provenance(
                 input,
                 server_state.pr_state_checker.as_ref(),
                 actor,
                 Some(&provenance),
                 creation_prov.as_ref(),
+                trigger,
             )
         })
         .map(WorkItem::Task);
