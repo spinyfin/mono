@@ -2076,3 +2076,37 @@ fn editorial_escalation_examples_follow_merge_approval_mode() {
     assert!(legacy.contains("such as plan size, scope decisions, or an ambiguous brief"));
     assert!(!legacy.contains("non-size/scope blocker"));
 }
+
+#[test]
+fn unrequested_scope_review_guidance_covers_open_questions_removals_and_kill_switch() {
+    let on = editorial_review_guidance_with_flags(true, true, true, true);
+    assert!(on.contains("A question in the brief (\"whether X\", \"should we X\") is not a request for X"));
+    assert!(on.contains("option not taken"));
+    assert!(on.contains("including one introduced to answer an open question in the brief or placed in its own PR"));
+    assert!(on.contains("return `request-changes` so the design worker removes it; do not pass it to the owner"));
+    assert!(
+        on.contains("yet states \"Scope changes: None\" or omits it as a scope addition explaining why it is required")
+    );
+    assert!(on.contains("removing something nobody asked for is not a scope change, needs no approval, and must not be listed as a decision"));
+    assert!(
+        on.contains("removing something the user did ask for still is a scope change and still requires a decision")
+    );
+    assert!(on.contains(EDITORIAL_REVIEW_UNREQUESTED_SCOPE_APPROVE_CLAUSE));
+    assert!(!on.contains(EDITORIAL_REVIEW_SCOPE_APPROVE_CLAUSE));
+
+    let off = editorial_review_guidance_with_flags(true, true, true, false);
+    assert!(off.contains("Also check `## Scope vs. the ask` against the project goal or design brief:"));
+    assert!(off.contains(EDITORIAL_REVIEW_SCOPE_APPROVE_CLAUSE));
+    assert!(!off.contains(EDITORIAL_REVIEW_UNREQUESTED_SCOPE_APPROVE_CLAUSE));
+    assert!(!off.contains("A question in the brief"));
+    assert!(!off.contains("removing something nobody asked for"));
+
+    let on_no_merge = editorial_review_guidance_with_flags(true, true, false, true);
+    assert!(on_no_merge.contains("do not pass it to the owner via `--verdict escalate`"));
+    assert!(!on_no_merge.contains("--verdict merge-signoff"));
+    assert!(on_no_merge.contains("use `--verdict escalate`"));
+
+    let scope_off = editorial_review_guidance_with_flags(true, false, true, true);
+    assert!(!scope_off.contains("Also check `## Scope vs. the ask`"));
+    assert!(!scope_off.contains(EDITORIAL_REVIEW_UNREQUESTED_SCOPE_APPROVE_CLAUSE));
+}
