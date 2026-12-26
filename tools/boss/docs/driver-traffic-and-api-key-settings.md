@@ -366,9 +366,11 @@ either raises its share or enables the 5% route trial below. CLI users can
 supply `--bedrock <pct>` or `--set bedrock=<pct>,claude=<remainder>`; omitted
 drivers become zero, so read and preserve the other desired shares when setting
 a full split. No Bedrock quota probe is available: Settings displays **Not
-tracked**, and absence of a probe never marks Bedrock exhausted. Budget limits
-are enforced on the AWS side; observed provider refusals still use normal
-routing holds. At the current concurrency limit, an unpinned Bedrock launch
+tracked**, and absence of a probe never marks Bedrock exhausted. Boss enforces a
+local **monthly dollar limit** (default **$200** per calendar month in the host's
+local time zone, stored in `metadata['bedrock_monthly_budget_usd']`). See
+[Monthly dollar limit](#monthly-dollar-limit) below. Observed provider refusals
+still use normal routing holds. At the current concurrency limit, an unpinned Bedrock launch
 records `allocation_overflow` and is placed among the remaining eligible
 drivers, or waits if no eligible overflow driver is available.
 
@@ -436,7 +438,7 @@ current limit, which has to earn each step.
 
 Turning `bedrock_adaptive_concurrency` off pins the current limit to 1,
 whatever the maximum is. Turning `bedrock_concurrency_cap` off removes the cap,
-so no maximum is enforced. The stored maximum can still be changed in either
+so no maximum is enforced (it does **not** disable the monthly dollar limit). The stored maximum can still be changed in either
 state and takes effect when the flag is turned back on.
 
 The runtime kill switch `bedrock_traffic_allocation` defaults **on**.
@@ -473,6 +475,71 @@ There is no Bedrock quota probe. HTTP `429` retries are absorbed in
 `boss-bedrock-plugin.mjs`; persistent storms surface as
 `DriverThrottlingStorm`. Settings storage for the token is described in
 the next section.
+
+### Monthly dollar limit
+
+Bedrock is pay-per-token, so the engine enforces a local monthly dollar limit
+independent of `bedrock_concurrency_cap`:
+
+- **Kill switch.** The `bedrock_monthly_budget` engine flag (default **on**)
+  gates enforcement. `bossctl flags set bedrock_monthly_budget false` releases
+  budget-owned waits and reports no hold or near-limit state; spend is still
+  recorded and shown. It does not affect `bedrock_concurrency_cap`, and the
+  limit itself has no "unlimited" value.
+- **Setting and default.** Whole US dollars stored in
+  `metadata['bedrock_monthly_budget_usd']`, defaulting to **$200**. Edit it in
+  **Settings → Engine → Driver Traffic** or via
+  `bossctl dispatch bedrock-budget --set <USD>` (read-only status is shown by
+  `bossctl dispatch bedrock-budget` and `bossctl dispatch traffic-split`, with
+  `--json`). Changes are audit-logged (`bedrock_monthly_budget_changed`,
+  human-only RPC). **`0` stops all new Bedrock launches; there is no unlimited
+  value.**
+- **Estimate, not the AWS bill.** Spend is estimated from recorded tokens and
+  API list prices in `tools/boss/engine/cost-pricing/src/table.rs` (normalising
+  Bedrock's stored gross `input_tokens` to net input first, rounded up to
+  integer microdollars per entry so comparisons never undercount). Settings,
+  `bossctl`, and live conditions label every figure an **estimate at list
+  price, not the AWS bill**.
+- **Calendar month and month-boundary attribution.** Windows follow the
+  calendar month in the host's local time zone and reset at `00:00` on the 1st
+  of the next month. Every `set_run_cost_snapshot` update on a Bedrock run
+  records its token delta into `bedrock_monthly_usage(run_id, month_key)` for
+  the local month when the update was recorded (including runs still in
+  progress). If a pre-existing run already held tokens before this table
+  existed and later updates in a new month, its prior tokens are seeded into
+  its previous `usage_updated_at`/`started_at`/`created_at` month before the
+  new delta is applied. Pre-existing runs with no `bedrock_monthly_usage` rows
+  at all fall back to `work_runs`, dated by `usage_updated_at`, then
+  `started_at`, then `created_at` (flagged in `legacy_attributed_runs`).
+- **Enforcement across every launch path.** When estimated spend reaches the
+  limit (or equals `$0`), no new Bedrock run starts via traffic split,
+  redistribution, the `bedrock_opencode_trial_5pct` trial, explicit or product
+  driver pins, sole-capability fallback, retry, or resume (including probe
+  executions). Eligible unpinned work routes to other drivers through the
+  existing "Bedrock unavailable" path. Pinned work waits with reason
+  `bedrock_budget` naming the limit and when it resets. Raising the limit
+  releases held work immediately. Runs already in progress finish, so actual
+  spend can overshoot by the work in flight.
+- **Fail closed.** If monthly spend cannot be established, new Bedrock launches
+  stop with an explicit reason instead of assuming `$0`:
+  - `bedrock_usage_capture=false`
+  - Unreadable `bedrock_monthly_budget_usd` metadata
+  - Unreadable timestamps, negative token counts, or database read errors
+  - A current-month Bedrock model missing from the pricing table (including
+    `<mixed>`, `<synthetic>`, or unknown model id)
+  - A current-month launched run with no recorded tokens, incomplete token
+    classes, or `usage_unavailable` set (in progress or finished)
+    A run recorded as never having reached its provider
+    (`work_runs.provider_never_reached`), with no transcript and no tokens,
+    counts as `$0`. A run without that record is treated as possibly launched,
+    including unmeasured runs from before the record existed.
+- **Live conditions and visibility.** Settings → Engine → Driver Traffic,
+  `bossctl dispatch traffic-split`, and `bossctl dispatch bedrock-budget` show
+  month-to-date spend, the limit, and held state. Live conditions emit
+  `bedrock_budget_near_limit` at **90%** of the limit and `bedrock_budget_held`
+  when held (at the limit or failing closed). Toggling `bedrock_usage_capture`
+  or updating the limit re-evaluates waiters and refreshes live conditions
+  immediately; a timer fires at the local month reset to release held work.
 
 ### 5% OpenCode route trial (`bedrock_opencode_trial_5pct`)
 

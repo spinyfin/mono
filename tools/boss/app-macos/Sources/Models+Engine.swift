@@ -287,6 +287,8 @@ struct EngineCondition: Identifiable, Hashable, Sendable {
         case "driver_run_failure_streak": return "Driver Run Failure Streak"
         case "driver_rate_limited": return "Driver Rate Limited"
         case "driver_throttling_storm": return "Driver Throttling Storm"
+        case "bedrock_budget_near_limit": return "Bedrock Monthly Limit Near"
+        case "bedrock_budget_held": return "Bedrock Monthly Limit Held"
         case "ci_infrastructure_failure": return "CI Infrastructure Failure"
         case "host_disk_headroom": return "Host Disk Headroom Low"
         default: return kind.replacingOccurrences(of: "_", with: " ").capitalized
@@ -295,7 +297,7 @@ struct EngineCondition: Identifiable, Hashable, Sendable {
 
     var isErrorSeverity: Bool {
         switch kind {
-        case "ci_infrastructure_failure", "driver_credential_failure", "driver_spawn_failure_streak", "driver_run_failure_streak", "driver_cli_admission_refused":
+        case "ci_infrastructure_failure", "driver_credential_failure", "driver_spawn_failure_streak", "driver_run_failure_streak", "driver_cli_admission_refused", "bedrock_budget_held":
             return true
         default:
             return false

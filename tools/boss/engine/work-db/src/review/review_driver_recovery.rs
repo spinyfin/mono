@@ -210,6 +210,9 @@ fn replacement(
             wait.credentials |= fallback.credentials;
             wait.kiro_concurrency |= fallback.kiro_concurrency;
             wait.bedrock_concurrency |= fallback.bedrock_concurrency;
+            if wait.bedrock_budget.is_none() {
+                wait.bedrock_budget = fallback.bedrock_budget;
+            }
             if let Some(admission) = fallback.admission {
                 if let Some(existing) = &mut wait.admission {
                     existing.drivers.extend(admission.drivers);

@@ -1639,6 +1639,15 @@ pub(crate) fn record_execution_driver_decision_with_overflow(
                     if let Some(reason) = refusals.get(driver) {
                         exclusions.push(format!("{driver}: CLI admission refused: {reason}"));
                     }
+                    if driver == DRIVER_SLUG_BEDROCK {
+                        let budget = crate::bedrock_budget::evaluate(conn, now);
+                        if budget.held {
+                            exclusions.push(format!(
+                                "{driver}: {}",
+                                budget.reason.as_deref().unwrap_or("monthly dollar limit reached")
+                            ));
+                        }
+                    }
                     if let Some(until) = crate::driver_exhaustion::driver_blocking_until(&entries, driver, None, now) {
                         exclusions.push(format!(
                             "{driver}: quota exhausted until {}",

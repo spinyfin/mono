@@ -125,6 +125,11 @@ pub enum ConditionKind {
     KiroConcurrencyLimited,
     /// Sustained HTTP 429 retry storm on a driver's provider (Bedrock).
     DriverThrottlingStorm,
+    /// Estimated month-to-date Bedrock spend is at or above 90% of the monthly dollar limit.
+    BedrockBudgetNearLimit,
+    /// New Bedrock launches are held because the monthly dollar limit was reached
+    /// or spend cannot be established (fail closed).
+    BedrockBudgetHeld,
 }
 
 impl ConditionKind {
@@ -146,6 +151,8 @@ impl ConditionKind {
             Self::HostDiskHeadroom => "host_disk_headroom",
             Self::KiroConcurrencyLimited => "kiro_concurrency_limited",
             Self::DriverThrottlingStorm => "driver_throttling_storm",
+            Self::BedrockBudgetNearLimit => "bedrock_budget_near_limit",
+            Self::BedrockBudgetHeld => "bedrock_budget_held",
         }
     }
 }

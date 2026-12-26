@@ -1147,3 +1147,97 @@ fn availability_fingerprint_detects_bedrock_progress_without_a_limit_change() {
         .probe_admitted_requests = Some(10);
     assert_ne!(time, AvailabilityFingerprint::of(&availability, &[], Vec::new(), 1060));
 }
+
+#[test]
+fn bedrock_budget_emits_near_limit_and_held_conditions_and_clears_when_ok() {
+    let now = 1_798_000_000;
+    let empty_quota = DriverQuotaSnapshot::default();
+    let tracker = ConditionSinceTracker::default();
+    let collect = |budget: boss_protocol::BedrockMonthlyBudgetStatus| {
+        let availability = boss_work_db::DriverAvailability::builder()
+            .configured(DriverTrafficSplit::default())
+            .bedrock_budget(budget)
+            .build();
+        aggregate_conditions(
+            ConditionInputs {
+                claude_credit_aware: false,
+                codex_credit_aware: false,
+                agy_credit_aware: false,
+                cli_refusals: &BTreeMap::new(),
+                availability: Some(&availability),
+                exhaustion_entries: &BTreeMap::new(),
+                quota_snapshot: &empty_quota,
+                spawn_streaks: &[],
+                active_ci_infra: &[],
+                ci_stall: None,
+                bedrock_throttle: None,
+            },
+            &tracker,
+            now,
+        )
+    };
+
+    let ok = collect(
+        boss_protocol::BedrockMonthlyBudgetStatus::builder()
+            .month_key("2026-12")
+            .limit_usd(200)
+            .spent_microusd(10_000_000)
+            .state(boss_protocol::BedrockBudgetState::Ok)
+            .held(false)
+            .resets_at_epoch_s(now + 86_400)
+            .build(),
+    );
+    assert!(ok.is_empty(), "{ok:?}");
+
+    let near = collect(
+        boss_protocol::BedrockMonthlyBudgetStatus::builder()
+            .month_key("2026-12")
+            .limit_usd(200)
+            .spent_microusd(185_000_000)
+            .state(boss_protocol::BedrockBudgetState::NearLimit)
+            .held(false)
+            .reason("Bedrock spend is at 92% of the monthly dollar limit ($185.00 / $200.00 estimate at list price, not the AWS bill).")
+            .resets_at_epoch_s(now + 86_400)
+            .build(),
+    );
+    assert_eq!(near.len(), 1);
+    assert_eq!(near[0].kind, ConditionKind::BedrockBudgetNearLimit);
+    assert!(near[0].evidence.contains("estimate at list price, not the AWS bill"));
+
+    let held = collect(
+        boss_protocol::BedrockMonthlyBudgetStatus::builder()
+            .month_key("2026-12")
+            .limit_usd(200)
+            .spent_microusd(205_000_000)
+            .state(boss_protocol::BedrockBudgetState::LimitReached)
+            .held(true)
+            .reason(
+                "Bedrock monthly dollar limit reached ($205.00 / $200.00 estimate at list price, not the AWS bill).",
+            )
+            .resets_at_epoch_s(now + 86_400)
+            .build(),
+    );
+    assert_eq!(held.len(), 1);
+    assert_eq!(held[0].kind, ConditionKind::BedrockBudgetHeld);
+    assert!(held[0].evidence.contains("$205.00 / $200.00"));
+    assert!(
+        held[0]
+            .recommended_handling
+            .contains("bossctl dispatch bedrock-budget --set")
+    );
+
+    let unavailable = collect(
+        boss_protocol::BedrockMonthlyBudgetStatus::builder()
+            .month_key("2026-12")
+            .limit_usd(200)
+            .spend_incomplete(true)
+            .state(boss_protocol::BedrockBudgetState::Unavailable)
+            .held(true)
+            .reason("Bedrock usage capture is off.")
+            .resets_at_epoch_s(now + 86_400)
+            .build(),
+    );
+    assert_eq!(unavailable.len(), 1);
+    assert_eq!(unavailable[0].kind, ConditionKind::BedrockBudgetHeld);
+    assert!(unavailable[0].recommended_handling.contains("fail closed"));
+}

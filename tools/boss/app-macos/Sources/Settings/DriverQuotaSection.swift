@@ -695,6 +695,12 @@ struct DriverQuotaRow: View {
         return "No worker cap is currently applied. Provider limits and routing rules still apply."
     }
 
+    /// `explanation` as shown: the engine writes instants as RFC 3339, which
+    /// this localizes for the viewer.
+    var explanationProse: FriendlyDateProse {
+        FriendlyDateProse.engine(explanation, now: now)
+    }
+
     private func timeText(_ epoch: Int) -> String {
         let date = Date(timeIntervalSince1970: TimeInterval(epoch))
         return DriverQuotaReading.formattedResetInstant(date, now: now)
@@ -759,7 +765,7 @@ struct DriverQuotaRow: View {
                     .fixedSize(horizontal: false, vertical: true)
             }
             if case .notTracked = entry.outcome {
-                Text("Budget is enforced on AWS; no quota probe is available.")
+                Text("No provider quota probe is available; Boss enforces a local monthly dollar limit (estimate at list price, not the AWS bill).")
                     .font(.caption).foregroundStyle(.secondary)
             }
             DisclosureGroup("Details") {
@@ -772,8 +778,10 @@ struct DriverQuotaRow: View {
                             .help(FriendlyDate.absolute(epochSeconds: bedrockConcurrency?.lastSignalEpochS) ?? "")
                     }
                     if dispatch != nil || pacing != nil {
-                        Text(explanation)
-                            .help(DriverQuotaReading.absoluteResetInstant(pauseUntil) ?? explanation)
+                        let prose = explanationProse
+                        Text(prose.text)
+                            .help(DriverQuotaReading.absoluteResetInstant(pauseUntil)
+                                ?? (prose.help.isEmpty ? prose.text : prose.help))
                     }
                     if let pacing {
                         Text("\(pacing.activeWorkers) active workers · \(pacing.overrideMode.menuButtonLabel)")
@@ -898,7 +906,7 @@ struct DriverQuotaRow: View {
         switch entry.outcome {
         case .reading(let reading):
             let windows = reading.displayWindows.map { "\($0.title): \($0.reading.usedPercentText) used, \($0.reading.resetsText(now: now) ?? "reset not reported")" }.joined(separator: "; ")
-            let blocked = dispatch.map { $0.state.holdsDispatch ? "\($0.explanation) " : "" } ?? ""
+            let blocked = dispatch?.state.holdsDispatch == true ? "\(explanationProse.text) " : ""
             let note = reading.currentDisplayReason(now: now, observedAtEpochS: entry.observedAtEpochS).map { "\($0) " } ?? ""
             let creditClause = creditSummary.map { "; \($0)" } ?? ""
             return "\(note)\(blocked)\(windows)\(creditClause), read \(observedText)\(pacingClause)"

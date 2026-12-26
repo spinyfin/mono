@@ -2,10 +2,10 @@
 
 use anyhow::{Context, Result, bail};
 use boss_protocol::{
-    BedrockConcurrencyLimit, DRIVER_LABEL_AGY_3P, DRIVER_QUOTA_ORDER, DRIVER_SLUG_AGY, DRIVER_SLUG_AGY_3P,
-    DRIVER_SLUG_BEDROCK, DRIVER_SLUG_CLAUDE, DRIVER_SLUG_CODEX, DRIVER_SLUG_GROK, DRIVER_SLUG_KIRO,
-    DriverEffectiveRouting, DriverPacingOverride, DriverPacingStatus, DriverTrafficLevel, DriverTrafficLevelsStatus,
-    DriverTrafficSplit, FrontendEvent, FrontendRequest,
+    BedrockBudgetState, BedrockConcurrencyLimit, BedrockMonthlyBudgetStatus, DRIVER_LABEL_AGY_3P, DRIVER_QUOTA_ORDER,
+    DRIVER_SLUG_AGY, DRIVER_SLUG_AGY_3P, DRIVER_SLUG_BEDROCK, DRIVER_SLUG_CLAUDE, DRIVER_SLUG_CODEX, DRIVER_SLUG_GROK,
+    DRIVER_SLUG_KIRO, DriverEffectiveRouting, DriverPacingOverride, DriverPacingStatus, DriverTrafficLevel,
+    DriverTrafficLevelsStatus, DriverTrafficSplit, FrontendEvent, FrontendRequest,
 };
 
 #[derive(Debug, Default, PartialEq, Eq, bon::Builder)]
@@ -180,6 +180,72 @@ fn bedrock_concurrency_lines(cap: &BedrockConcurrencyLimit) -> Vec<String> {
     lines
 }
 
+fn bedrock_budget_lines(budget: &BedrockMonthlyBudgetStatus) -> Vec<String> {
+    let mut lines = vec![format!("Bedrock monthly budget: {}", budget.summary())];
+    if let Some(reason) = &budget.reason {
+        lines.push(format!("  {reason}"));
+    }
+    if budget.state == BedrockBudgetState::LimitReached && budget.limit_usd != Some(0) {
+        lines.push(format!(
+            "  Resets at: {}",
+            boss_engine_utils::iso8601::format_epoch_iso8601(budget.resets_at_epoch_s)
+        ));
+    }
+    if budget.legacy_attributed_runs > 0 {
+        lines.push(format!(
+            "  Note: {} run(s) used work_runs timestamp fallback (pre-upgrade attribution).",
+            budget.legacy_attributed_runs
+        ));
+    }
+    lines.push(
+        "  Zero blocks all new Bedrock launches; there is no unlimited value. Runs already in progress finish and can overshoot the limit."
+            .to_owned(),
+    );
+    lines
+}
+
+fn bedrock_budget_json(budget: &BedrockMonthlyBudgetStatus) -> Result<serde_json::Value> {
+    let mut value = serde_json::to_value(budget)?;
+    value["spent_usd"] = match budget.spent_usd() {
+        Some(usd) => serde_json::json!(usd),
+        None => serde_json::Value::Null,
+    };
+    value["estimate_label"] = serde_json::Value::String("estimate at list price, not the AWS bill".to_owned());
+    Ok(value)
+}
+
+pub(crate) async fn run_bedrock_budget(socket_path: &Option<String>, json: bool, set: Option<u32>) -> Result<()> {
+    let (view, audited) = match set {
+        Some(limit_usd) => (
+            request(socket_path, FrontendRequest::SetBedrockMonthlyBudget { limit_usd }).await?,
+            true,
+        ),
+        None => (read(socket_path).await?, false),
+    };
+    let Some(budget) = &view.routing.bedrock_budget else {
+        bail!("engine did not report bedrock_budget status");
+    };
+    let output = render_bedrock_budget(budget, json, audited)?;
+    println!("{output}");
+    Ok(())
+}
+
+fn render_bedrock_budget(budget: &BedrockMonthlyBudgetStatus, json: bool, audited: bool) -> Result<String> {
+    if json {
+        let mut value = bedrock_budget_json(budget)?;
+        if audited {
+            value["audited"] = serde_json::Value::Bool(true);
+        }
+        Ok(serde_json::to_string(&value)?)
+    } else {
+        let mut lines = bedrock_budget_lines(budget);
+        if audited {
+            lines.push("recorded in engine audit log".to_owned());
+        }
+        Ok(lines.join("\n"))
+    }
+}
+
 /// `audited` is true only for the write path: the engine appends the audit
 /// record for the change before replying, so the CLI can say so.
 fn render_with_audit(view: &TrafficSplitView, json: bool, audited: bool) -> Result<String> {
@@ -199,6 +265,9 @@ fn render_with_audit(view: &TrafficSplitView, json: bool, audited: bool) -> Resu
         if let Some(cap) = &view.routing.bedrock_concurrency {
             result["bedrock_concurrency"] = serde_json::to_value(cap)?;
             result["bedrock_concurrency"]["overflowing"] = serde_json::Value::Bool(cap.at_limit());
+        }
+        if let Some(budget) = &view.routing.bedrock_budget {
+            result["bedrock_budget"] = bedrock_budget_json(budget)?;
         }
         if !view.routing.pacing.is_empty() {
             result["pacing"] = serde_json::to_value(&view.routing.pacing)?;
@@ -286,6 +355,9 @@ fn render_with_audit(view: &TrafficSplitView, json: bool, audited: bool) -> Resu
         }
         if let Some(cap) = &view.routing.bedrock_concurrency {
             lines.extend(bedrock_concurrency_lines(cap));
+        }
+        if let Some(budget) = &view.routing.bedrock_budget {
+            lines.extend(bedrock_budget_lines(budget));
         }
         if audited {
             lines.push("recorded in engine audit log".to_owned());
@@ -670,6 +742,7 @@ mod tests {
                 kiro_concurrency: None,
                 bedrock_concurrency: None,
                 bedrock_max_workers: None,
+                bedrock_budget: None,
                 pacing: Vec::new(),
             },
             levels: DriverTrafficLevelsStatus::default(),
@@ -697,6 +770,7 @@ mod tests {
                 kiro_concurrency: None,
                 bedrock_concurrency: None,
                 bedrock_max_workers: None,
+                bedrock_budget: None,
                 pacing: Vec::new(),
             },
             levels: DriverTrafficLevelsStatus::default(),
@@ -736,6 +810,7 @@ mod tests {
                 }),
                 bedrock_concurrency: None,
                 bedrock_max_workers: None,
+                bedrock_budget: None,
                 pacing: Vec::new(),
             },
             levels: DriverTrafficLevelsStatus::default(),
@@ -1185,6 +1260,7 @@ mod tests {
                 kiro_concurrency: None,
                 bedrock_concurrency: None,
                 bedrock_max_workers: None,
+                bedrock_budget: None,
                 pacing: vec![status.clone()],
             },
             levels: DriverTrafficLevelsStatus::default(),
@@ -1241,6 +1317,7 @@ mod tests {
                         kiro_concurrency: None,
                         bedrock_concurrency: None,
                         bedrock_max_workers: None,
+                        bedrock_budget: None,
                         pacing: vec![
                             DriverPacingStatus::builder()
                                 .driver("claude")
@@ -1310,5 +1387,31 @@ mod tests {
         .validate_and_split()
         .unwrap();
         assert_eq!(kiro.as_deref(), Some("kiro"));
+    }
+
+    #[test]
+    fn render_bedrock_budget_labels_list_price_estimate_and_held_state() {
+        let budget = BedrockMonthlyBudgetStatus::builder()
+            .month_key("2026-12")
+            .limit_usd(200)
+            .spent_microusd(204_500_000)
+            .state(BedrockBudgetState::LimitReached)
+            .held(true)
+            .reason("Bedrock monthly dollar limit reached ($204.50 / $200.00 estimate at list price, not the AWS bill); resets 2027-01-01 00:00 +00:00.")
+            .resets_at_epoch_s(1_798_761_600)
+            .build();
+        let text = render_bedrock_budget(&budget, false, true).unwrap();
+        assert!(text.contains("$204.50 / $200.00 in 2026-12"), "{text}");
+        assert!(text.contains("estimate at list price, not the AWS bill"), "{text}");
+        assert!(text.contains("held (limit reached)"), "{text}");
+        assert!(text.contains("Zero blocks all new Bedrock launches"), "{text}");
+        assert!(text.contains("recorded in engine audit log"), "{text}");
+        let json: serde_json::Value =
+            serde_json::from_str(&render_bedrock_budget(&budget, true, false).unwrap()).unwrap();
+        assert_eq!(json["limit_usd"], 200);
+        assert_eq!(json["spent_usd"], 204.5);
+        assert_eq!(json["held"], true);
+        assert_eq!(json["state"], "limit_reached");
+        assert_eq!(json["estimate_label"], "estimate at list price, not the AWS bill");
     }
 }

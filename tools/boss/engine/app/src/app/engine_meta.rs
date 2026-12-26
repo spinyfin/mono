@@ -764,101 +764,9 @@ pub(super) async fn handle_set_feature_flag(ctx: Dispatch, req: FrontendRequest)
                 send_work_error(&sink, &request_id, &err);
                 return;
             }
-            if (name == boss_feature_flags::BEDROCK_USAGE_CAPTURE_FLAG
-                || name == boss_feature_flags::SPLIT_PREREQUISITE_RESUME_FLAG
-                || name == boss_feature_flags::DESIGN_PLAN_ANSWER_RESTART_FLAG
-                || name == boss_feature_flags::BG_COORDINATOR_CROSS_PRODUCT_EDGE_REMOVAL_FLAG
-                || name == boss_feature_flags::MERGE_INTENT_SCOPE_HOLD_VETO_FLAG
-                || name == boss_feature_flags::COORDINATOR_THREAD_PER_REQUEST_FLAG
-                || name == boss_feature_flags::RECONCILE_FINAL_COST_CAPTURE_FLAG
-                || name == boss_feature_flags::TERMINAL_RUN_CLOSURE_FLAG
-                || name == boss_feature_flags::FOLLOWUP_KEEP_ORIGIN_PROJECT_FLAG
-                || name == boss_feature_flags::COORDINATOR_THREAD_TOPIC_GROUPING_FLAG)
-                && let Err(err) = server_state.work_db.set_metadata(&name, &enabled.to_string())
-            {
+            if let Err(err) = apply_driver_flags(&server_state, &name, enabled).await {
                 send_work_error(&sink, &request_id, &err);
                 return;
-            }
-            if name == boss_feature_flags::BEDROCK_TRAFFIC_ALLOCATION_FLAG
-                || name == boss_feature_flags::BEDROCK_OPENCODE_TRIAL_5PCT_FLAG
-                || name == boss_feature_flags::UNPIN_AUTOMATION_TRIAGE_FLAG
-                || name == boss_feature_flags::REVIEW_CURRENT_PAIR_FALLBACK_FLAG
-                || name == boss_feature_flags::ZERO_SHARE_CAPABILITY_FALLBACK_FLAG
-                || name == boss_feature_flags::TRAFFIC_SPLIT_HOST_CAPABILITY_FLAG
-                || name == boss_feature_flags::LOCAL_ONLY_DRIVER_HOST_PLACEMENT_FLAG
-                || name == boss_feature_flags::RESOLVE_COMMENTS_ON_REVIEW_RELEASE_FLAG
-                || name == boss_feature_flags::REVIEW_BATCH_HEAD_FRESHNESS_FLAG
-            {
-                if let Err(err) = server_state.work_db.set_metadata(&name, &enabled.to_string()) {
-                    send_work_error(&sink, &request_id, &err);
-                    return;
-                }
-                server_state.execution_coordinator.kick();
-                server_state.publish_driver_availability_if_changed().await;
-            }
-            if name == boss_work_db::DRIVER_CREDENTIAL_AVAILABILITY_FLAG {
-                if let Err(err) = server_state.work_db.set_driver_credential_availability(enabled) {
-                    send_work_error(&sink, &request_id, &err);
-                    return;
-                }
-                server_state.execution_coordinator.kick();
-                server_state.publish_driver_availability_if_changed().await;
-            }
-            if name == boss_feature_flags::USAGE_CREDIT_REFUSAL_RECOVERY_FLAG {
-                if let Err(err) = server_state.work_db.set_usage_credit_refusal_recovery(enabled) {
-                    send_work_error(&sink, &request_id, &err);
-                    return;
-                }
-                server_state.execution_coordinator.kick();
-                server_state.publish_driver_availability_if_changed().await;
-            }
-            if name == boss_feature_flags::CLAUDE_CREDIT_AWARE_FLAG {
-                if let Err(err) = server_state.work_db.set_claude_credit_aware(enabled) {
-                    send_work_error(&sink, &request_id, &err);
-                    return;
-                }
-                server_state.execution_coordinator.kick();
-                server_state.publish_driver_availability_if_changed().await;
-            }
-            if name == boss_feature_flags::CODEX_CREDIT_AWARE_FLAG {
-                if let Err(err) = server_state.work_db.set_codex_credit_aware(enabled) {
-                    send_work_error(&sink, &request_id, &err);
-                    return;
-                }
-                server_state.execution_coordinator.kick();
-                server_state.publish_driver_availability_if_changed().await;
-            }
-            if name == boss_feature_flags::DRIVER_SHORT_WINDOW_PACING_FLAG {
-                if let Err(err) = server_state.work_db.set_driver_short_window_pacing(enabled) {
-                    send_work_error(&sink, &request_id, &err);
-                    return;
-                }
-                server_state.execution_coordinator.kick();
-                server_state.publish_driver_availability_if_changed().await;
-            }
-            if name == boss_feature_flags::BEDROCK_CONCURRENCY_CAP_FLAG {
-                if let Err(err) = server_state.work_db.set_bedrock_concurrency_cap(enabled) {
-                    send_work_error(&sink, &request_id, &err);
-                    return;
-                }
-                server_state.execution_coordinator.kick();
-                server_state.publish_driver_availability_if_changed().await;
-            }
-            if name == boss_feature_flags::BEDROCK_REQUEST_CONFIRMED_CREDITING_FLAG
-                && let Err(err) = server_state.work_db.set_metadata(&name, &enabled.to_string())
-            {
-                send_work_error(&sink, &request_id, &err);
-                return;
-            }
-            if name == boss_feature_flags::BEDROCK_THROTTLE_TELEMETRY_FLAG {
-                if let Err(err) = server_state.work_db.set_metadata(
-                    boss_feature_flags::BEDROCK_THROTTLE_TELEMETRY_FLAG,
-                    &enabled.to_string(),
-                ) {
-                    send_work_error(&sink, &request_id, &err);
-                    return;
-                }
-                server_state.publish_driver_availability_if_changed().await;
             }
             if name == boss_feature_flags::BEDROCK_ADAPTIVE_CONCURRENCY_FLAG {
                 if let Err(err) = server_state.work_db.set_bedrock_adaptive_concurrency(enabled) {
@@ -1282,101 +1190,9 @@ pub(super) async fn handle_unset_feature_flag(ctx: Dispatch, req: FrontendReques
                 send_work_error(&sink, &request_id, &err);
                 return;
             }
-            if (name == boss_feature_flags::BEDROCK_USAGE_CAPTURE_FLAG
-                || name == boss_feature_flags::SPLIT_PREREQUISITE_RESUME_FLAG
-                || name == boss_feature_flags::DESIGN_PLAN_ANSWER_RESTART_FLAG
-                || name == boss_feature_flags::BG_COORDINATOR_CROSS_PRODUCT_EDGE_REMOVAL_FLAG
-                || name == boss_feature_flags::MERGE_INTENT_SCOPE_HOLD_VETO_FLAG
-                || name == boss_feature_flags::COORDINATOR_THREAD_PER_REQUEST_FLAG
-                || name == boss_feature_flags::RECONCILE_FINAL_COST_CAPTURE_FLAG
-                || name == boss_feature_flags::TERMINAL_RUN_CLOSURE_FLAG
-                || name == boss_feature_flags::FOLLOWUP_KEEP_ORIGIN_PROJECT_FLAG
-                || name == boss_feature_flags::COORDINATOR_THREAD_TOPIC_GROUPING_FLAG)
-                && let Err(err) = server_state.work_db.set_metadata(&name, &enabled.to_string())
-            {
+            if let Err(err) = apply_driver_flags(&server_state, &name, enabled).await {
                 send_work_error(&sink, &request_id, &err);
                 return;
-            }
-            if name == boss_feature_flags::BEDROCK_TRAFFIC_ALLOCATION_FLAG
-                || name == boss_feature_flags::BEDROCK_OPENCODE_TRIAL_5PCT_FLAG
-                || name == boss_feature_flags::UNPIN_AUTOMATION_TRIAGE_FLAG
-                || name == boss_feature_flags::REVIEW_CURRENT_PAIR_FALLBACK_FLAG
-                || name == boss_feature_flags::ZERO_SHARE_CAPABILITY_FALLBACK_FLAG
-                || name == boss_feature_flags::TRAFFIC_SPLIT_HOST_CAPABILITY_FLAG
-                || name == boss_feature_flags::LOCAL_ONLY_DRIVER_HOST_PLACEMENT_FLAG
-                || name == boss_feature_flags::RESOLVE_COMMENTS_ON_REVIEW_RELEASE_FLAG
-                || name == boss_feature_flags::REVIEW_BATCH_HEAD_FRESHNESS_FLAG
-            {
-                if let Err(err) = server_state.work_db.set_metadata(&name, &enabled.to_string()) {
-                    send_work_error(&sink, &request_id, &err);
-                    return;
-                }
-                server_state.execution_coordinator.kick();
-                server_state.publish_driver_availability_if_changed().await;
-            }
-            if name == boss_work_db::DRIVER_CREDENTIAL_AVAILABILITY_FLAG {
-                if let Err(err) = server_state.work_db.set_driver_credential_availability(enabled) {
-                    send_work_error(&sink, &request_id, &err);
-                    return;
-                }
-                server_state.execution_coordinator.kick();
-                server_state.publish_driver_availability_if_changed().await;
-            }
-            if name == boss_feature_flags::USAGE_CREDIT_REFUSAL_RECOVERY_FLAG {
-                if let Err(err) = server_state.work_db.set_usage_credit_refusal_recovery(enabled) {
-                    send_work_error(&sink, &request_id, &err);
-                    return;
-                }
-                server_state.execution_coordinator.kick();
-                server_state.publish_driver_availability_if_changed().await;
-            }
-            if name == boss_feature_flags::CLAUDE_CREDIT_AWARE_FLAG {
-                if let Err(err) = server_state.work_db.set_claude_credit_aware(enabled) {
-                    send_work_error(&sink, &request_id, &err);
-                    return;
-                }
-                server_state.execution_coordinator.kick();
-                server_state.publish_driver_availability_if_changed().await;
-            }
-            if name == boss_feature_flags::CODEX_CREDIT_AWARE_FLAG {
-                if let Err(err) = server_state.work_db.set_codex_credit_aware(enabled) {
-                    send_work_error(&sink, &request_id, &err);
-                    return;
-                }
-                server_state.execution_coordinator.kick();
-                server_state.publish_driver_availability_if_changed().await;
-            }
-            if name == boss_feature_flags::DRIVER_SHORT_WINDOW_PACING_FLAG {
-                if let Err(err) = server_state.work_db.set_driver_short_window_pacing(enabled) {
-                    send_work_error(&sink, &request_id, &err);
-                    return;
-                }
-                server_state.execution_coordinator.kick();
-                server_state.publish_driver_availability_if_changed().await;
-            }
-            if name == boss_feature_flags::BEDROCK_CONCURRENCY_CAP_FLAG {
-                if let Err(err) = server_state.work_db.set_bedrock_concurrency_cap(enabled) {
-                    send_work_error(&sink, &request_id, &err);
-                    return;
-                }
-                server_state.execution_coordinator.kick();
-                server_state.publish_driver_availability_if_changed().await;
-            }
-            if name == boss_feature_flags::BEDROCK_REQUEST_CONFIRMED_CREDITING_FLAG
-                && let Err(err) = server_state.work_db.set_metadata(&name, &enabled.to_string())
-            {
-                send_work_error(&sink, &request_id, &err);
-                return;
-            }
-            if name == boss_feature_flags::BEDROCK_THROTTLE_TELEMETRY_FLAG {
-                if let Err(err) = server_state.work_db.set_metadata(
-                    boss_feature_flags::BEDROCK_THROTTLE_TELEMETRY_FLAG,
-                    &enabled.to_string(),
-                ) {
-                    send_work_error(&sink, &request_id, &err);
-                    return;
-                }
-                server_state.publish_driver_availability_if_changed().await;
             }
             if name == boss_feature_flags::BEDROCK_ADAPTIVE_CONCURRENCY_FLAG {
                 if let Err(err) = server_state.work_db.set_bedrock_adaptive_concurrency(enabled) {
@@ -1403,6 +1219,86 @@ pub(super) async fn handle_unset_feature_flag(ctx: Dispatch, req: FrontendReques
         }
         Err(err) => send_work_error(&sink, &request_id, &err),
     }
+}
+
+async fn apply_driver_flags(server_state: &Arc<ServerState>, name: &str, enabled: bool) -> anyhow::Result<()> {
+    if name == boss_feature_flags::BEDROCK_USAGE_CAPTURE_FLAG {
+        server_state.work_db.set_bedrock_usage_capture(enabled)?;
+        server_state.execution_coordinator.kick();
+        server_state.publish_driver_availability_if_changed().await;
+    }
+    if name == boss_feature_flags::SPLIT_PREREQUISITE_RESUME_FLAG
+        || name == boss_feature_flags::DESIGN_PLAN_ANSWER_RESTART_FLAG
+        || name == boss_feature_flags::BG_COORDINATOR_CROSS_PRODUCT_EDGE_REMOVAL_FLAG
+        || name == boss_feature_flags::MERGE_INTENT_SCOPE_HOLD_VETO_FLAG
+        || name == boss_feature_flags::COORDINATOR_THREAD_PER_REQUEST_FLAG
+        || name == boss_feature_flags::RECONCILE_FINAL_COST_CAPTURE_FLAG
+        || name == boss_feature_flags::TERMINAL_RUN_CLOSURE_FLAG
+        || name == boss_feature_flags::FOLLOWUP_KEEP_ORIGIN_PROJECT_FLAG
+        || name == boss_feature_flags::COORDINATOR_THREAD_TOPIC_GROUPING_FLAG
+    {
+        server_state.work_db.set_metadata(name, &enabled.to_string())?;
+    }
+    if name == boss_feature_flags::BEDROCK_TRAFFIC_ALLOCATION_FLAG
+        || name == boss_feature_flags::BEDROCK_OPENCODE_TRIAL_5PCT_FLAG
+        || name == boss_feature_flags::UNPIN_AUTOMATION_TRIAGE_FLAG
+        || name == boss_feature_flags::REVIEW_CURRENT_PAIR_FALLBACK_FLAG
+        || name == boss_feature_flags::ZERO_SHARE_CAPABILITY_FALLBACK_FLAG
+        || name == boss_feature_flags::TRAFFIC_SPLIT_HOST_CAPABILITY_FLAG
+        || name == boss_feature_flags::LOCAL_ONLY_DRIVER_HOST_PLACEMENT_FLAG
+        || name == boss_feature_flags::RESOLVE_COMMENTS_ON_REVIEW_RELEASE_FLAG
+        || name == boss_feature_flags::REVIEW_BATCH_HEAD_FRESHNESS_FLAG
+    {
+        server_state.work_db.set_metadata(name, &enabled.to_string())?;
+        server_state.execution_coordinator.kick();
+        server_state.publish_driver_availability_if_changed().await;
+    }
+    if name == boss_work_db::DRIVER_CREDENTIAL_AVAILABILITY_FLAG {
+        server_state.work_db.set_driver_credential_availability(enabled)?;
+        server_state.execution_coordinator.kick();
+        server_state.publish_driver_availability_if_changed().await;
+    }
+    if name == boss_feature_flags::USAGE_CREDIT_REFUSAL_RECOVERY_FLAG {
+        server_state.work_db.set_usage_credit_refusal_recovery(enabled)?;
+        server_state.execution_coordinator.kick();
+        server_state.publish_driver_availability_if_changed().await;
+    }
+    if name == boss_feature_flags::CLAUDE_CREDIT_AWARE_FLAG {
+        server_state.work_db.set_claude_credit_aware(enabled)?;
+        server_state.execution_coordinator.kick();
+        server_state.publish_driver_availability_if_changed().await;
+    }
+    if name == boss_feature_flags::CODEX_CREDIT_AWARE_FLAG {
+        server_state.work_db.set_codex_credit_aware(enabled)?;
+        server_state.execution_coordinator.kick();
+        server_state.publish_driver_availability_if_changed().await;
+    }
+    if name == boss_feature_flags::DRIVER_SHORT_WINDOW_PACING_FLAG {
+        server_state.work_db.set_driver_short_window_pacing(enabled)?;
+        server_state.execution_coordinator.kick();
+        server_state.publish_driver_availability_if_changed().await;
+    }
+    if name == boss_feature_flags::BEDROCK_CONCURRENCY_CAP_FLAG {
+        server_state.work_db.set_bedrock_concurrency_cap(enabled)?;
+        server_state.execution_coordinator.kick();
+        server_state.publish_driver_availability_if_changed().await;
+    }
+    if name == boss_feature_flags::BEDROCK_REQUEST_CONFIRMED_CREDITING_FLAG {
+        server_state.work_db.set_metadata(name, &enabled.to_string())?;
+    }
+    if name == boss_feature_flags::BEDROCK_THROTTLE_TELEMETRY_FLAG {
+        server_state.work_db.set_metadata(
+            boss_feature_flags::BEDROCK_THROTTLE_TELEMETRY_FLAG,
+            &enabled.to_string(),
+        )?;
+        server_state.publish_driver_availability_if_changed().await;
+    }
+    if name == boss_feature_flags::BEDROCK_MONTHLY_BUDGET_FLAG {
+        server_state.work_db.set_bedrock_monthly_budget_enforcement(enabled)?;
+        server_state.execution_coordinator.kick();
+        server_state.publish_driver_availability_if_changed().await;
+    }
+    Ok(())
 }
 
 /// Client-consumed kill switches must reach the app even when changed by
@@ -2210,6 +2106,44 @@ async fn reply_review_drivers(ctx: Dispatch, proposed: ReviewDrivers, result: an
         }
         Err(err) => {
             log_review_drivers(&proposed, Some(&err));
+            send_work_error(&sink, &request_id, err);
+        }
+    }
+}
+
+pub(super) async fn handle_set_bedrock_monthly_budget(ctx: Dispatch, req: FrontendRequest) {
+    let Dispatch {
+        server_state,
+        work_db,
+        sink,
+        request_id,
+        peer_pid,
+        ..
+    } = ctx;
+    let FrontendRequest::SetBedrockMonthlyBudget { limit_usd } = req else {
+        unreachable!()
+    };
+    let before = work_db.bedrock_monthly_budget_status().ok().and_then(|s| s.limit_usd);
+    match work_db.set_bedrock_monthly_budget_usd(limit_usd) {
+        Ok(status) => {
+            let caller_class = server_state.flag_change_caller_class(peer_pid, DEFAULT_FLAG_CHANGE_SOURCE);
+            boss_engine_runtime::audit::record_event(
+                "bedrock_monthly_budget_changed",
+                &serde_json::json!({
+                    "action": "set",
+                    "caller_class": caller_class,
+                    "setting": boss_work_db::METADATA_KEY_BEDROCK_MONTHLY_BUDGET_USD,
+                    "old_value": before,
+                    "new_value": status.limit_usd,
+                    "request_id": request_id,
+                }),
+            );
+            server_state.execution_coordinator.kick();
+            let event = server_state.publish_and_traffic_split_event().await;
+            send_response(&sink, &request_id, event);
+        }
+        Err(err) => {
+            tracing::warn!(limit_usd, %err, "bedrock_monthly_budget: rejected");
             send_work_error(&sink, &request_id, err);
         }
     }

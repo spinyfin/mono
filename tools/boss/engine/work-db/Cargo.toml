@@ -18,6 +18,7 @@ bon = { workspace = true }
 boss-board-projection = { path = "../board-projection" }
 boss-comment-anchor = { path = "../../comment_anchor" }
 boss-conflict-diagnosis = { path = "../conflict-diagnosis" }
+boss-cost-pricing = { path = "../cost-pricing" }
 boss-dispatch-events = { path = "../dispatch-events" }
 boss-engine-attachments = { path = "../attachments" }
 boss-engine-automation-dedup = { path = "../automation-dedup" }

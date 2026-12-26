@@ -12,10 +12,21 @@ pub(crate) fn driver_dispatch_statuses(conn: &Connection, now: i64) -> Result<Ve
     let availability = super::driver_exhaustion::driver_availability(conn)?;
     let raw = super::driver_exhaustion::load_exhaustion(conn)?;
     let refusals = crate::driver_cli_admission::refusals(conn)?;
-    DRIVER_QUOTA_ORDER
+    let mut statuses: Vec<_> = DRIVER_QUOTA_ORDER
         .iter()
         .map(|driver| classify(conn, driver, now, &availability, &raw, &refusals))
-        .collect()
+        .collect::<Result<_>>()?;
+    if availability.bedrock_budget.as_ref().is_some_and(|budget| budget.held) {
+        statuses.push(classify(
+            conn,
+            boss_protocol::DRIVER_SLUG_BEDROCK,
+            now,
+            &availability,
+            &raw,
+            &refusals,
+        )?);
+    }
+    Ok(statuses)
 }
 
 fn classify(
@@ -74,6 +85,23 @@ fn classify(
             DriverDispatchState::QuotaHeld,
             quota_held_explanation(driver, block),
             until_if_reported(block),
+        ));
+    }
+
+    if driver == boss_protocol::DRIVER_SLUG_BEDROCK
+        && let Some(budget) = availability.bedrock_budget.as_ref()
+        && budget.held
+    {
+        let until = (budget.state == boss_protocol::BedrockBudgetState::LimitReached && budget.limit_usd != Some(0))
+            .then_some(budget.resets_at_epoch_s);
+        return Ok(status(
+            driver,
+            DriverDispatchState::BillingLimit,
+            budget
+                .reason
+                .clone()
+                .unwrap_or_else(|| "Bedrock monthly dollar limit is holding new launches.".to_owned()),
+            until,
         ));
     }
 

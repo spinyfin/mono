@@ -272,6 +272,9 @@ final class EngineReconnectIntegrationTests: XCTestCase {
                 payload["driver"] = "grok"
                 payload["level"] = "a_lot"
             }
+            if kind == "set_bedrock_monthly_budget" {
+                payload["limit_usd"] = 200
+            }
             XCTAssertTrue(EngineClient.isRetainable(payload), kind)
             let id = try XCTUnwrap(client.sendLine(payload))
             XCTAssertTrue(waitUntil(5) { replies.withLock { $0.contains(id) } }, "missing correlated reply for \(kind)")

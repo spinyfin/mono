@@ -35,6 +35,7 @@ fn driver_traffic_split_result_pins_nested_share_field_names() {
     assert!(v.get("all_unavailable").is_none(), "{v}");
     assert!(v.get("kiro_concurrency").is_none(), "{v}");
     assert!(v.get("bedrock_concurrency").is_none(), "{v}");
+    assert!(v.get("bedrock_budget").is_none(), "{v}");
     assert!(v.get("custom").is_none(), "{v}");
     assert!(v.get("last_on").is_none(), "{v}");
     assert!(v.get("levels").is_none(), "{v}");
@@ -123,6 +124,17 @@ fn driver_traffic_split_result_round_trips_effective_routing() {
                 upper_bound: 8,
                 cap_enabled: true,
             }),
+            bedrock_budget: Some(
+                crate::BedrockMonthlyBudgetStatus::builder()
+                    .month_key("2026-12")
+                    .limit_usd(200)
+                    .spent_microusd(185_500_000)
+                    .state(crate::BedrockBudgetState::NearLimit)
+                    .held(false)
+                    .reason("Approaching limit")
+                    .resets_at_epoch_s(1_798_761_600)
+                    .build(),
+            ),
             pacing: Vec::new(),
         },
     };
@@ -162,6 +174,10 @@ fn driver_traffic_split_result_round_trips_effective_routing() {
             assert_eq!(
                 routing.bedrock_concurrency.map(|cap| cap.summary()).as_deref(),
                 Some("2 / 1 active — overflow routed to eligible drivers")
+            );
+            assert_eq!(
+                routing.bedrock_budget.as_ref().map(|b| b.summary()).as_deref(),
+                Some("$185.50 / $200.00 in 2026-12 (estimate at list price, not the AWS bill) — near limit")
             );
         }
         other => panic!("{other:?}"),

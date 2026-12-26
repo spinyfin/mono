@@ -161,6 +161,48 @@ pub fn format_local_exact(epoch_s: i64) -> String {
         .unwrap_or_else(|| "unknown time".to_owned())
 }
 
+fn local_month_start_epoch(year: i32, month: i32) -> Option<i64> {
+    for hour in 0..6 {
+        // SAFETY: `tm` is plain integers/pointers; zeroed is valid before initializing fields.
+        let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+        tm.tm_year = year.checked_sub(1900)?;
+        tm.tm_mon = month.checked_sub(1)?;
+        tm.tm_mday = 1;
+        tm.tm_hour = hour;
+        tm.tm_min = 0;
+        tm.tm_sec = 0;
+        tm.tm_isdst = -1;
+        // SAFETY: `tm` points to a valid initialized struct for the call duration.
+        let ts = unsafe { libc::mktime(&mut tm) };
+        if ts != -1 && tm.tm_year == year - 1900 && tm.tm_mon == month - 1 && tm.tm_mday == 1 {
+            return Some(ts as i64);
+        }
+    }
+    None
+}
+
+/// Calendar month key (`YYYY-MM`) for `epoch_s` in the process's local timezone.
+pub fn local_month_key(epoch_s: i64) -> Option<String> {
+    let tm = local_tm(epoch_s)?;
+    let year = tm.tm_year.checked_add(1900)?;
+    let month = tm.tm_mon.checked_add(1)?;
+    Some(format!("{year:04}-{month:02}"))
+}
+
+/// `(month_key, start_epoch_s, next_month_start_epoch_s)` for the local
+/// calendar month containing `epoch_s`.
+pub fn local_month_window(epoch_s: i64) -> Option<(String, i64, i64)> {
+    let tm = local_tm(epoch_s)?;
+    let year = tm.tm_year.checked_add(1900)?;
+    let month = tm.tm_mon.checked_add(1)?;
+    let (next_year, next_month) = if month == 12 { (year + 1, 1) } else { (year, month + 1) };
+    Some((
+        format!("{year:04}-{month:02}"),
+        local_month_start_epoch(year, month)?,
+        local_month_start_epoch(next_year, next_month)?,
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -1171,6 +1171,9 @@ R::SendInputToWorker { .. } => ordered_unreplayable(WorkerAccess::Runtime, Progr
 R::SetAutomationPaused { .. } => ordered_replayable(WorkerAccess::Coordinator, ProgressionAccess::Deny),
 R::SetBedrockMaxWorkers { .. } => ordered_replayable(WorkerAccess::Runtime, ProgressionAccess::Deny)
     .with_coordinator(CoordinatorAccess::InteractiveConditional),
+R::SetBedrockMonthlyBudget { .. } => {
+    ordered_replayable_human_only(WorkerAccess::Runtime, ProgressionAccess::Deny)
+}
 R::SetCiBudget { .. } => ordered_replayable(WorkerAccess::Coordinator, ProgressionAccess::Deny),
 R::SetCodexSolPercentage { .. } => ordered_replayable(WorkerAccess::Runtime, ProgressionAccess::Deny)
     .with_coordinator(CoordinatorAccess::InteractiveConditional),
@@ -1331,6 +1334,10 @@ fn coordinator_access_classifies_flag_and_allocation_rpcs() {
             state: "off".into(),
         })
         .coordinator,
+        CoordinatorAccess::HumanOnly
+    );
+    assert_eq!(
+        request_contract(&FrontendRequest::SetBedrockMonthlyBudget { limit_usd: 200 }).coordinator,
         CoordinatorAccess::HumanOnly
     );
 }

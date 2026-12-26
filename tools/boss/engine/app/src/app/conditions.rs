@@ -570,6 +570,57 @@ pub(super) fn aggregate_conditions(
         );
     }
 
+    if let Some(availability) = inputs.availability
+        && let Some(budget) = &availability.bedrock_budget
+    {
+        match budget.state {
+            boss_protocol::BedrockBudgetState::Ok => {}
+            boss_protocol::BedrockBudgetState::NearLimit => {
+                conditions.push(
+                    EngineCondition::builder()
+                        .kind(ConditionKind::BedrockBudgetNearLimit)
+                        .scope(ConditionScope::Driver(boss_protocol::DRIVER_SLUG_BEDROCK.to_owned()))
+                        .since_epoch_s(now_epoch_s)
+                        .last_seen_epoch_s(now_epoch_s)
+                        .evidence(
+                            budget
+                                .reason
+                                .clone()
+                                .unwrap_or_else(|| budget.summary()),
+                        )
+                        .recommended_handling(
+                            "Bedrock is nearing its monthly dollar limit (estimate at list price, not the AWS bill). \
+                             Raise the limit in Settings → Engine → Driver Traffic or `bossctl dispatch bedrock-budget --set <USD>` \
+                             if you want more Bedrock runs this month; in-flight runs finish and can overshoot the limit.",
+                        )
+                        .build(),
+                );
+            }
+            boss_protocol::BedrockBudgetState::LimitReached | boss_protocol::BedrockBudgetState::Unavailable => {
+                let handling = if budget.state == boss_protocol::BedrockBudgetState::LimitReached {
+                    "New Bedrock launches are stopped across split, redistribution, trial, pins, retries, and resumes. \
+                     Eligible unpinned work routes to other drivers and pinned work waits until the 1st of next month \
+                     (host local time) or until the limit is raised via Settings → Engine → Driver Traffic or \
+                     `bossctl dispatch bedrock-budget --set <USD>`."
+                } else {
+                    "New Bedrock launches fail closed because monthly spend cannot be established. Inspect the reason \
+                     (usage capture setting, unpriced model, unreadable data, or launched run missing token usage) and \
+                     fix it before Bedrock can resume."
+                };
+                conditions.push(
+                    EngineCondition::builder()
+                        .kind(ConditionKind::BedrockBudgetHeld)
+                        .scope(ConditionScope::Driver(boss_protocol::DRIVER_SLUG_BEDROCK.to_owned()))
+                        .since_epoch_s(now_epoch_s)
+                        .last_seen_epoch_s(now_epoch_s)
+                        .evidence(budget.reason.clone().unwrap_or_else(|| budget.summary()))
+                        .recommended_handling(handling)
+                        .build(),
+                );
+            }
+        }
+    }
+
     // 2. Provider quota snapshot: credential failures (`NotAuthenticated`) and near-limit windows.
     let mut near_limit_by_driver: BTreeMap<String, (i64, String)> = BTreeMap::new();
     for entry in &inputs.quota_snapshot.entries {
@@ -900,9 +951,12 @@ fn condition_priority(kind: ConditionKind) -> u8 {
         ConditionKind::HostDiskHeadroom => 3,
         ConditionKind::DriverQuotaExhausted
         | ConditionKind::KiroConcurrencyLimited
+        | ConditionKind::BedrockBudgetHeld
         | ConditionKind::DriverRateLimited
         | ConditionKind::DriverThrottlingStorm => 4,
-        ConditionKind::DriverQuotaNearLimit | ConditionKind::DriverCreditState => 5,
+        ConditionKind::DriverQuotaNearLimit
+        | ConditionKind::DriverCreditState
+        | ConditionKind::BedrockBudgetNearLimit => 5,
         ConditionKind::DriverQuotaProbeFailure => 2,
     }
 }
