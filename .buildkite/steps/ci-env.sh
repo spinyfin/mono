@@ -83,6 +83,12 @@ if [[ "$CI_REMOTE_EXECUTION" == "on" && "$OS_TYPE" == "linux" ]]; then
   fi
   unset _ci_sandbox_urls
 fi
+# Choose this step's Linux test key before the first Bazel invocation, including
+# the repobin bootstrap: the shared worker identity, or this agent's own
+# fingerprint when the workers cannot all be identified. Never fails the step.
+# shellcheck source=linux-runtime-identity.sh
+source "$(dirname "${BASH_SOURCE[0]}")/linux-runtime-identity.sh"
+ci_linux_runtime_select "$OS_TYPE" "$CI_REMOTE_EXECUTION"
 if [[ "$CI_REMOTE_EXECUTION" == "on" ]]; then
   # Buildkite sends SIGTERM when timeout_in_minutes hits, then SIGKILL a few
   # seconds later. Write the executor-naming line first, then a short probe:
@@ -111,19 +117,6 @@ fi
 # (see that file). They are appended here rather than baked into the
 # assignment below so CI_BAZEL_FLAGS never hard-codes --config=ci-strip:
 # release builds share this variable and must keep their symbols.
-if [[ "$CI_REMOTE_EXECUTION" == "on" && "$OS_TYPE" == "linux" ]]; then
-  # Live observation precedes cache lookup, including the repobin bootstrap.
-  # Keep the report in the environment: only its contents enter test inputs,
-  # never a submitting host's temporary filename or absolute checkout path.
-  CI_LINUX_RUNTIME_CHECK="$(pwd -P)/tools/remote-execution/nativelink/linux_worker_runtime.py"
-  if ! MONO_LINUX_WORKER_RUNTIME="$(python3 "$CI_LINUX_RUNTIME_CHECK" collect)"; then
-    echo "[ci-env] Linux worker runtime observation failed; refusing remote test cache lookup." >&2
-    exit 1
-  fi
-  export CI_LINUX_RUNTIME_CHECK MONO_LINUX_WORKER_RUNTIME
-else
-  unset CI_LINUX_RUNTIME_CHECK MONO_LINUX_WORKER_RUNTIME
-fi
 export CI_BAZEL_FLAGS="--config=ci-${OS_TYPE} --experimental_disk_cache_gc_max_size=${CI_DISK_CACHE_GC_MAX_SIZE}${CI_REMOTE_BAZEL_FLAGS:+ ${CI_REMOTE_BAZEL_FLAGS}}"
 # Repobin's own bazel calls: REPOBIN_BAZEL_FLAGS is what repobin passes to every
 # command, including `bazel query`, so it must stay query-safe (OS config, GC

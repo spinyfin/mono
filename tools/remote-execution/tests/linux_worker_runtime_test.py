@@ -1,12 +1,13 @@
 #!/usr/bin/env python3
-"""Exercise live reports, pool key derivation and fail-closed drift checks."""
+"""Exercise live reports, pool key derivation, fallback reasons and drift checks."""
 
 import copy
-from http.server import ThreadingHTTPServer
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import importlib.util
 import json
 import os
 from pathlib import Path
+import subprocess
 import sys
 import tempfile
 import threading
@@ -23,7 +24,56 @@ status = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(status)
 
 
+class FakeEndpoint(BaseHTTPRequestHandler):
+    def do_GET(self):
+        code, body = self.server.answers.get(self.path, (404, {}))
+        raw = body if isinstance(body, bytes) else json.dumps(body).encode()
+        self.send_response(code)
+        self.send_header("Content-Length", str(len(raw) + self.server.missing_bytes))
+        self.end_headers()
+        self.wfile.write(raw)
+
+    def log_message(self, *_):
+        pass
+
+
 class WorkerRuntimeTest(unittest.TestCase):
+    def serve(self, handler, port=0):
+        server = ThreadingHTTPServer(("127.0.0.1", port), handler)
+        server.answers, server.missing_bytes, server.stopped = {}, 0, False
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+
+        def stop():
+            if not server.stopped:
+                server.stopped = True
+                server.shutdown()
+                server.server_close()
+                thread.join()
+        server.stop = stop
+        self.addCleanup(stop)
+        return server
+
+    def pool(self, *hosts):
+        """A hub and workers that all answer; return (hub, workers, CI environment)."""
+        hub = self.serve(FakeEndpoint)
+        hub.answers["/workers"] = (200, {"schema": 1, "workers": list(hosts)})
+        workers = {host: self.serve(FakeEndpoint) for host in hosts}
+        for host, server in workers.items():
+            server.answers["/runtime"] = (200, {**self.snapshot(), "host": host})
+        return hub, workers, {
+            "CI_LINUX_WORKERS_URL": f"http://127.0.0.1:{hub.server_port}/workers",
+            "CI_LINUX_RUNTIME_URLS": json.dumps({
+                host: f"http://127.0.0.1:{server.server_port}/runtime" for host, server in workers.items()}),
+        }
+
+    def assert_not_shared(self, environ, reason):
+        with self.assertRaisesRegex(ValueError, reason) as caught:
+            runtime.collect(environ, self.spec)
+        # The reason is printed in public CI logs.
+        self.assertNotIn("127.0.0.1", str(caught.exception))
+        self.assertNotIn("http:", str(caught.exception))
+
     def setUp(self):
         temporary = tempfile.TemporaryDirectory(dir=os.environ["TEST_TMPDIR"])
         self.addCleanup(temporary.cleanup)
@@ -43,14 +93,12 @@ class WorkerRuntimeTest(unittest.TestCase):
         (self.root / "usr/bin/gawk").write_bytes(b"changed executable, same package version")
         after = runtime.pool_identity({"one": self.snapshot()}, self.spec)
         self.assertNotEqual(runtime.canonical(before), runtime.canonical(after))
-        with self.assertRaisesRegex(ValueError, "drift.*one"):
-            runtime.check(before, after)
         tmux = self.root / "usr/bin/tmux"
         tmux.write_bytes(b"new optional executable")
         tmux.chmod(0o755)
         installed = runtime.pool_identity({"one": self.snapshot()}, self.spec)
         self.assertNotEqual(after, installed)
-        self.assertTrue(after["workers"]["one"]["tools"]["tmux"]["absent"])
+        self.assertTrue(after["runtimes"][0]["tools"]["tmux"]["absent"])
 
     def test_alternatives_and_package_updates_change_identity(self):
         before = self.snapshot()
@@ -65,31 +113,34 @@ class WorkerRuntimeTest(unittest.TestCase):
         reordered = runtime.snapshot(self.spec, self.root, kernel="worker-kernel", packages="libc=2\nawk=1\n")
         self.assertEqual(self.snapshot(), reordered)
 
-    def test_order_does_not_change_key_and_worker_variants_are_retained(self):
+    def test_key_depends_on_the_distinct_runtimes_not_on_host_names_or_order(self):
         one = self.snapshot()
         two = copy.deepcopy(one)
         two["kernel"] = "another-worker-kernel"
         two["tools"]["awk"]["sha256"] = "b" * 64
         first = runtime.pool_identity({"one": one, "two": two}, self.spec)
-        second = runtime.pool_identity({"two": two, "one": one}, self.spec)
+        second = runtime.pool_identity({"four": two, "three": one, "two": two}, self.spec)
         self.assertEqual(runtime.canonical(first), runtime.canonical(second))
-        self.assertNotEqual(first["workers"]["one"], first["workers"]["two"])
-        runtime.check(first, second)
-        with self.assertRaisesRegex(ValueError, "drift.*two"):
-            runtime.check(first, runtime.pool_identity({"one": one}, self.spec))
+        self.assertCountEqual(first["runtimes"], [one, two])
+        self.assertNotEqual(first, runtime.pool_identity({"one": one}, self.spec))
 
-    def test_partial_common_tool_availability_fails_but_all_absent_is_stable(self):
+    def test_partial_tool_availability_fails_but_all_absent_is_stable(self):
         present = self.snapshot()
         missing = copy.deepcopy(present)
         missing["tools"]["awk"] = {"path": "/usr/bin/awk", "absent": True}
         with self.assertRaisesRegex(ValueError, "awk is absent only on two"):
             runtime.pool_identity({"one": present, "two": missing}, self.spec)
+        with_tmux = copy.deepcopy(present)
+        with_tmux["tools"]["tmux"] = {"path": "/usr/bin/tmux", "sha256": "c" * 64}
+        with self.assertRaisesRegex(ValueError, "tmux is absent only on one"):
+            runtime.pool_identity({"one": present, "two": with_tmux}, self.spec)
         pool = runtime.pool_identity({"one": missing, "two": missing}, self.spec)
         self.assertNotIn("awk", pool["tools"])
 
     def test_schema_inventory_paths_and_digests_are_checked(self):
         good = self.snapshot()
-        bad_reports = [{}, {**good, "schema": 2}, {**good, "packages": "bad"}]
+        bad_reports = [{}, {**good, "schema": 2}, {**good, "packages": "bad"},
+                       {**good, "packages": None}, {**good, "tools": []}, {**good, "extra": 1}]
         for field, value in (("path", "/submitter/awk"), ("sha256", "not-a-digest")):
             bad = copy.deepcopy(good)
             bad["tools"]["awk"][field] = value
@@ -101,46 +152,136 @@ class WorkerRuntimeTest(unittest.TestCase):
             with self.subTest(report=report), self.assertRaises(ValueError):
                 runtime.validate(report, self.spec)
 
-    def test_every_worker_is_observed_and_unavailable_worker_fails(self):
-        urls = {"one": "http://one/sandbox", "two": "http://two/sandbox"}
-        calls = []
-        def read(host, url, spec):
-            calls.append((host, url, spec))
-            return self.snapshot()
-        identity = runtime.collect(urls, self.spec, read=read)
-        self.assertEqual(set(identity["workers"]), set(urls))
-        self.assertEqual({host for host, _, _ in calls}, set(urls))
-        def unavailable(host, *_):
-            if host == "two":
-                raise TimeoutError("reporter unavailable")
-            return self.snapshot()
-        with self.assertRaisesRegex(RuntimeError, "two.*reporter unavailable"):
-            runtime.collect(urls, self.spec, read=unavailable)
-        for invalid in ({}, [], {"one": False}):
-            with self.assertRaises(ValueError):
-                runtime.collect(invalid, self.spec)
+    def test_missing_or_invalid_configuration_is_not_shared(self):
+        hub, _, environ = self.pool("one")
+        for missing in environ:
+            self.assert_not_shared({**environ, missing: " "}, "not both set")
+        self.assert_not_shared({}, "not both set")
+        self.assert_not_shared({**environ, "CI_LINUX_RUNTIME_URLS": "{"}, "is not JSON")
+        for invalid in ("{}", "[]", '{"one": false}'):
+            self.assert_not_shared({**environ, "CI_LINUX_RUNTIME_URLS": invalid}, "is not a map")
+        self.assert_not_shared(
+            {**environ, "CI_LINUX_RUNTIME_URLS": '{"one": "file:///runtime"}'}, "one: its configured address")
+
+    def test_unreadable_worker_that_can_take_work_is_not_shared_until_it_recovers(self):
+        _, workers, environ = self.pool("one", "two")
+        shared = runtime.collect(environ, self.spec)
+        port = workers["two"].server_port
+        workers["two"].stop()
+        self.assert_not_shared(environ, "two: no reporter answered")
+        recovered = self.serve(FakeEndpoint, port)
+        recovered.answers["/runtime"] = (503, {"error": "dpkg is locked"})
+        self.assert_not_shared(environ, "two: it answered HTTP 503")
+        recovered.answers["/runtime"] = (200, {**self.snapshot(), "host": "two"})
+        self.assertEqual(shared, runtime.collect(environ, self.spec))
+
+    def test_incomplete_and_malformed_worker_answers_are_not_shared(self):
+        _, workers, environ = self.pool("one", "two")
+        good = {**self.snapshot(), "host": "two"}
+        incomplete = copy.deepcopy(good)
+        del incomplete["tools"]["tmux"]
+        for answer, reason in (
+                ((200, incomplete), "two: its tool inventory differs"),
+                ((200, {**good, "host": "three"}), "two: the reporter's hostname differs"),
+                ((200, b"<html>"), "two: its answer is not JSON"),
+                ((200, []), "two: its answer is not a JSON object"),
+                ((200, b" " * (runtime.MAX_REPORT_BYTES + 1)), "two: its answer is oversized"),
+                ((404, {}), "two: it answered HTTP 404")):
+            with self.subTest(reason=reason):
+                workers["two"].answers["/runtime"] = answer
+                self.assert_not_shared(environ, reason)
+        workers["two"].answers["/runtime"] = (200, good)
+        workers["two"].missing_bytes = 10
+        self.assert_not_shared(environ, "two: ")
+
+    def test_unreadable_worker_list_is_not_shared(self):
+        hub, _, environ = self.pool("one")
+        for answer in ((200, {"schema": 1, "workers": []}), (200, {"schema": 1, "workers": ["../x"]}),
+                       (200, {"schema": 2, "workers": ["one"]}), (200, b"nope"), (404, {}), (503, {})):
+            with self.subTest(answer=answer):
+                hub.answers["/workers"] = answer
+                self.assert_not_shared(environ, "worker list could not be read")
+        hub.stop()
+        self.assert_not_shared(environ, "worker list could not be read: no reporter answered")
+
+    def test_scheduler_decides_membership(self):
+        hub, workers, environ = self.pool("one", "two")
+        shared = runtime.collect(environ, self.spec)
+        # Configured but offline: the scheduler no longer lists it.
+        workers["two"].stop()
+        hub.answers["/workers"] = (200, {"schema": 1, "workers": ["one"]})
+        self.assertEqual(shared, runtime.collect(environ, self.spec))
+        self.assertEqual([], runtime.check(shared, environ, self.spec))
+        # Able to take work but not configured.
+        hub.answers["/workers"] = (200, {"schema": 1, "workers": ["one", "three"]})
+        self.assert_not_shared(environ, "three: .*missing from CI_LINUX_RUNTIME_URLS")
+        with self.assertRaisesRegex(ValueError, "drift.*three"):
+            runtime.check(shared, environ, self.spec)
+
+    def test_check_stops_on_a_changed_worker_but_not_on_an_offline_one(self):
+        hub, workers, environ = self.pool("one", "two")
+        shared = runtime.collect(environ, self.spec)
+        self.assertEqual([], runtime.check(shared, environ, self.spec))
+        changed = {**self.snapshot(), "host": "one", "kernel": "upgraded"}
+        workers["one"].answers["/runtime"] = (200, changed)
+        with self.assertRaisesRegex(ValueError, r"drift.*one \(its tools"):
+            runtime.check(shared, environ, self.spec)
+        # A change is still caught while another worker is down, or while the
+        # scheduler's list cannot be read.
+        workers["two"].stop()
+        with self.assertRaisesRegex(ValueError, "drift.*one"):
+            runtime.check(shared, environ, self.spec)
+        hub.stop()
+        with self.assertRaisesRegex(ValueError, "drift.*one"):
+            runtime.check(shared, environ, self.spec)
+        # Offline alone, before the scheduler evicts it, is only a warning.
+        workers["one"].answers["/runtime"] = (200, {**self.snapshot(), "host": "one"})
+        self.assertRegex("\n".join(runtime.check(shared, environ, self.spec)), "two: no reporter answered")
+
+    def test_command_prints_the_identity_or_a_one_line_reason(self):
+        command = [sys.executable, str(MODULES / "linux_worker_runtime.py"), "collect"]
+        environ = {key: value for key, value in os.environ.items() if not key.startswith("CI_LINUX_")}
+        result = subprocess.run(command, env=environ, capture_output=True, text=True)
+        self.assertEqual(result.returncode, 1)
+        self.assertRegex(result.stdout, r"\A[^\n]*not both set[^\n]*\n\Z")
 
     def test_live_endpoint_observes_replacement_and_detects_recorded_drift(self):
         spec_path = self.root / "tools.json"
         spec_path.write_text(json.dumps(self.spec))
-        server = ThreadingHTTPServer(("127.0.0.1", 0), status.Handler)
-        thread = threading.Thread(target=server.serve_forever, daemon=True)
-        thread.start()
-        try:
-            url = f"http://127.0.0.1:{server.server_port}/sandbox"
-            host = status.socket.gethostname().split(".")[0]
-            with patch.object(status, "SPEC", spec_path), patch.object(status, "runtime_snapshot", side_effect=lambda _: self.snapshot()):
-                before = runtime.collect({host: url}, self.spec)
-                (self.root / "usr/bin/gawk").write_bytes(b"upgraded")
-                after = runtime.collect({host: url}, self.spec)
-                with self.assertRaisesRegex(ValueError, "drift"):
-                    runtime.check(before, after)
-                with self.assertRaisesRegex(ValueError, "hostname differs"):
-                    runtime.fetch("wrong-host", url, self.spec)
-        finally:
-            server.shutdown()
-            server.server_close()
-            thread.join()
+        host = status.socket.gethostname().split(".")[0]
+        admin = self.serve(FakeEndpoint)
+        row = {"id": f"{host}-1", "platform_properties": {"OSFamily": "linux", "worker-host": host}}
+        workers_path = "/admin/scheduler/MAIN_SCHEDULER/workers"
+        admin.answers[workers_path] = (200, [row])
+        server = self.serve(status.Handler)
+        url = f"http://127.0.0.1:{server.server_port}"
+        environ = {"CI_LINUX_WORKERS_URL": f"{url}/workers",
+                   "CI_LINUX_RUNTIME_URLS": json.dumps({host: f"{url}/runtime"})}
+        # Without the hub setting this host does not claim to know the pool.
+        with patch.dict(os.environ):
+            os.environ.pop("NL_HUB_ADMIN_LISTEN", None)
+            self.assert_not_shared(environ, "HTTP 404")
+        with patch.dict(os.environ, NL_HUB_ADMIN_LISTEN=f"127.0.0.1:{admin.server_port}"), \
+                patch.object(status, "SPEC", spec_path), \
+                patch.object(status, "runtime_snapshot", side_effect=lambda _: self.snapshot()):
+            before = runtime.collect(environ, self.spec)
+            (self.root / "usr/bin/gawk").write_bytes(b"upgraded")
+            with self.assertRaisesRegex(ValueError, "drift"):
+                runtime.check(before, environ, self.spec)
+            self.assertNotEqual(before, runtime.collect(environ, self.spec))
+            for unexpected in ({"error": "x"}, [{}], [{**row, "platform_properties": None}]):
+                admin.answers[workers_path] = (200, unexpected)
+                self.assert_not_shared(environ, "worker list could not be read: it answered HTTP 503")
+
+    def test_only_linux_workers_that_can_take_work_are_listed(self):
+        def row(host, os_family="linux", **state):
+            return {"id": f"{host}-0a1b", "platform_properties": {"OSFamily": os_family}, **state}
+        rows = [row("beta", is_paused=False, is_draining=False), row("alpha"), row("mac", "macos"),
+                row("paused", is_paused=True), row("draining", is_draining=True),
+                row("quarantined", is_quarantined=True)]
+        self.assertEqual(["alpha", "beta"], status.schedulable_linux_workers(rows))
+        with self.assertRaisesRegex(ValueError, "no usable host name"):
+            status.schedulable_linux_workers([{"id": "?", "platform_properties": {"OSFamily": "linux"}}])
 
 
 if __name__ == "__main__":

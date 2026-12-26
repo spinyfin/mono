@@ -3,7 +3,7 @@
 load("@bazel_skylib//lib:unittest.bzl", "asserts", "unittest")
 load(":repositories.bzl", "host_tmux_repository_impl_for_testing", "host_tool_symlink", "test_runtime_repository_impl_for_testing")
 
-def _generate(os_name, entry, implementation, kernel = "fixture-os-build", digest = "a", worker_runtime = None):
+def _generate(os_name, entry, implementation, kernel = "fixture-os-build", digest = "a", worker_runtime = None, mode = None):
     files = {}
     watched = []
     commands = []
@@ -28,7 +28,7 @@ def _generate(os_name, entry, implementation, kernel = "fixture-os-build", diges
         files[name] = content
 
     settings = {
-        "MONO_TEST_RUNTIME_MODE": "remote" if worker_runtime else "local",
+        "MONO_TEST_RUNTIME_MODE": mode or ("remote" if worker_runtime else "local"),
         "MONO_LINUX_WORKER_RUNTIME": json.encode(worker_runtime) if worker_runtime else "",
     }
     test_runtime_repository_impl_for_testing(struct(
@@ -51,7 +51,7 @@ def _pool(digest):
     return {
         "schema": 1,
         "tools": {"awk": "/usr/bin/awk", "tmux": "/usr/bin/tmux", "zsh": "/bin/zsh"},
-        "workers": {"worker": {"tools": {"awk": {"sha256": digest * 64}}}},
+        "runtimes": [{"tools": {"awk": {"sha256": digest * 64}}}],
     }
 
 def _remote_impl(ctx):
@@ -69,6 +69,22 @@ def _remote_impl(ctx):
     asserts.true(env, first.files["fingerprint"] != updated.files["fingerprint"])
     local = _generate("linux", "/usr/bin/awk", "/usr/bin/gawk")
     asserts.true(env, first.files["fingerprint"] != local.files["fingerprint"])
+    return unittest.end(env)
+
+def _remote_fallback_impl(ctx):
+    env = unittest.begin(ctx)
+
+    # A remote step without a pool identity generates exactly what the
+    # submitting host generates locally, so it still follows that host.
+    for digest in ["a", "b"]:
+        fallback = _generate("linux", "/usr/bin/awk", "/usr/bin/gawk", digest = digest, mode = "remote")
+        local = _generate("linux", "/usr/bin/awk", "/usr/bin/gawk", digest = digest)
+        asserts.equals(env, local.files, fallback.files)
+
+        # The scope line keeps the two kinds of key apart whatever follows it.
+        pool = _generate("linux", "/usr/bin/awk", "/usr/bin/gawk", worker_runtime = _pool(digest))
+        asserts.true(env, fallback.files["fingerprint"].startswith("scope=repository-client\n"))
+        asserts.true(env, pool.files["fingerprint"].startswith("scope=linux-worker-pool\n"))
     return unittest.end(env)
 
 def _local_updates_impl(ctx):
@@ -156,5 +172,6 @@ linux_runtime_repository_test = unittest.make(_linux_impl)
 linux_runtime_bin_fallback_test = unittest.make(_linux_bin_fallback_impl)
 macos_runtime_repository_test = unittest.make(_macos_impl)
 remote_linux_runtime_repository_test = unittest.make(_remote_impl)
+remote_linux_fallback_repository_test = unittest.make(_remote_fallback_impl)
 local_runtime_updates_test = unittest.make(_local_updates_impl)
 remote_single_tool_repository_test = unittest.make(_single_remote_tool_impl)

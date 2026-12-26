@@ -287,13 +287,19 @@ test_runtime(
 test_runtime_repository_impl_for_testing = _test_runtime_repository_impl
 
 def _remote_worker_runtime(repository_ctx):
+    """Returns the shared worker-pool identity, or None to describe this host.
+
+    CI leaves the identity empty for a whole step when it could not read every
+    worker that can take work. That step's keys then come from the submitting
+    host, whose `scope=repository-client` fingerprint cannot equal a pool one.
+    """
     if repository_ctx.os.name != "linux" or repository_ctx.getenv("MONO_TEST_RUNTIME_MODE", "local") != "remote":
         return None
     raw = repository_ctx.getenv("MONO_LINUX_WORKER_RUNTIME", "")
     if not raw:
-        fail("remote Linux tests require a live worker runtime report; run linux_worker_runtime.py collect before Bazel (see tools/test-sandbox/README.md)")
+        return None
     runtime = json.decode(raw)
-    if runtime.get("schema") != 1 or not runtime.get("workers") or not runtime.get("tools"):
+    if runtime.get("schema") != 1 or not runtime.get("runtimes") or not runtime.get("tools"):
         fail("invalid Linux worker runtime report")
     return runtime
 

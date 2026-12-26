@@ -32,7 +32,7 @@ import sys
 ci_env, out_path = sys.argv[1], sys.argv[2]
 source = open(ci_env, encoding="utf-8").read()
 start = source.index("if [[ \"$CI_REMOTE_EXECUTION\" == \"on\" && \"$OS_TYPE\" == \"linux\" ]]; then")
-end = source.index("if [[ \"$CI_REMOTE_EXECUTION\" == \"on\" ]]; then", start + 1)
+end = source.index("\nfi\n", start) + len("\nfi\n")
 bootstrap = source.index("bazel build //tools/repobin:repobin", start)
 assert start < bootstrap, "drift gate must precede repobin bootstrap"
 block = source[start:end]

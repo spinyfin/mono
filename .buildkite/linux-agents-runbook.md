@@ -277,7 +277,7 @@ checkout=/absolute/path/to/mono
 private_ip=REPLACE_WITH_THIS_WORKERS_PRIVATE_IP
 install -d -m 755 "$HOME/nativelink" "$HOME/.config/systemd/user"
 install -m 755 "$checkout/tools/remote-execution/nativelink/sandbox-sync.py" "$checkout/tools/remote-execution/nativelink/sandbox-status.py" "$HOME/nativelink/"
-install -m 644 "$checkout/tools/remote-execution/nativelink/linux_worker_runtime.py" "$checkout/tools/remote-execution/nativelink/linux_runtime_tools.json" "$HOME/nativelink/"
+install -m 644 "$checkout/tools/remote-execution/nativelink/linux_worker_runtime.py" "$checkout/tools/remote-execution/nativelink/linux_runtime_tools.json" "$checkout/tools/remote-execution/nativelink/worker_identity.py" "$HOME/nativelink/"
 install -m 644 "$checkout/tools/remote-execution/nativelink/nativelink-sandbox-sync.service" "$checkout/tools/remote-execution/nativelink/nativelink-sandbox-sync.timer" "$checkout/tools/remote-execution/nativelink/nativelink-sandbox-status.service" "$HOME/.config/systemd/user/"
 printf 'NL_SANDBOX_STATUS_BIND=%s\n' "$private_ip" > "$HOME/.config/nativelink-sandbox-status.env"
 systemctl --user daemon-reload
@@ -300,9 +300,7 @@ export CI_LINUX_SANDBOX_STATUS_URLS='{"empiricist":"http://EMPIRICIST_PRIVATE_IP
 
 Every Linux step that selects remote execution now checks all configured reporters before its first Bazel invocation, including the repobin bootstrap. Up to four parallel GETs hash the installed file afresh, use no proxy and take at most a five-second socket timeout per host under normal network failure. They do not alter any Bazel cache settings. The gate fetches `main` explicitly from `origin` (30-second timeout per attempt, one retry), prints the fetched commit SHA, and reads that commit's `tools/test-sandbox/linux_remote_action_sandbox.sh`. Fetch failures fail closed without using a stale ref or the checkout copy. This supplies the expected hash, matching what the main-only worker sync installs; when a branch edits the sandbox script, the gate prints a non-failing notice and still strictly enforces that all configured hosts match the fetched main commit. A mismatch prints the host, expected SHA-256 and installed SHA-256; unavailable/missing files report `installed=unavailable`. If `CI_LINUX_SANDBOX_STATUS_URLS` is entirely unset or empty the gate expands the Buildkite log group, prints a loud warning naming the variable and this section (and posts a Buildkite warning annotation when `buildkite-agent` is available), and skips the check (it never falls back to unsandboxed execution). Once the variable is set it is fully strict: it must be a nonempty map of active worker names to `/sandbox` URLs, and an invalid URL, a wrong hostname, a non-executable script, or an unreachable reporter expands the log group and fails the step instead of silently selecting local execution. Local and macOS steps are unaffected. Reported hostnames must match their map keys. The map is the authoritative active fleet inventory; the gate prints those names on every run. This gate is cheap host-state observation, not a sandbox behavioral proof and not a guarantee against a file changing after the check.
 
-**Worker runtime requirement:** the sandbox-only check still warns when the map is absent, but remote Linux CI now also requires a fresh `/runtime` report from every mapped worker before any Bazel cache lookup. This second check does not skip an empty map. It derives `MONO_LINUX_WORKER_RUNTIME` from all worker tool digests, kernels, package inventories, and absent optional tools. Subsequent Bazel invocations compare fresh reports with that recorded identity and fail on drift. A restarted step automatically gets a new identity after an upgrade. See [worker tools and shared test keys](../tools/test-sandbox/README.md#worker-tools-and-shared-test-keys) for the cache contract and two-host verification commands.
-
-**Deployment prerequisite:** automatic sync is inactive until the units are installed and enabled on the hosts. Before remote Linux CI uses worker identities, the operator must install all files above on every eligible worker, including ethicsgradient and temporary workers while admitted to the pool, run the sync smoke test, restart `nativelink-sandbox-status.service`, verify both endpoints, and export the complete map in every CI agent's environment hook. The sandbox sync timer updates only the sandbox entrypoint, not these reporter files. An old reporter returns 404 for `/runtime` and fails the runtime gate. No host is changed by CI. The 2026-12-26 read-only inventory found no responding reporter on the five static Linux workers; deployment is required. It also found tmux absent on empiricist, zoologist, and diziet: install the `tmux` package there for uniform tmux integration coverage. Both mawk and gawk are supported as recorded worker variants, so awk needs no package change for identity tracking. An initial observation found mawk on headcrash, while a later read-only probe at 10:40 UTC found gawk and matching awk digests on all five static workers.
+**Enabling the gate:** automatic sync is inactive until the units are installed and enabled on the hosts. The CI gate is non-enforcing (warn and skip) until the CI agent environment hook exports `CI_LINUX_SANDBOX_STATUS_URLS`; once exported it is enforcing and fails closed on any drift or unreachable reporter. Enable in order: first install the deployment files from an up-to-date checkout of **main** on all the hosts, run the sync smoke test (`systemctl --user start nativelink-sandbox-sync.service`) and confirm it passes in the journal, then enable the timer and status service and confirm each reporter answers; only then add the export to the agent environment hook. No host is changed by CI. This gate is separate from [shared Linux test keys](#shared-linux-test-keys): neither needs the other's variables, and turning on sharing does not turn on this gate.
 
 **Maintenance, outages, and fleet changes:** keep the map aligned with workers that the hub can schedule. Removing a host from the map does not drain it. For planned maintenance, pause its Buildkite agents as described in [Safe maintenance procedure](#safe-maintenance-procedure), wait for its remote actions to finish, then stop and disable `nativelink-worker.service` as its owning user (`systemctl --user disable --now nativelink-worker.service`). Confirm the hub no longer lists that worker as connected before removing its key from the environment hook on every Linux CI agent. Leave the other keys intact; do not unset the variable or use an empty map. The change takes effect on each agent's next job, so jobs with the old map may still fail until restarted.
 
@@ -330,6 +328,73 @@ systemctl --user start nativelink-sandbox-sync.timer
 ```
 
 Manual fallback, from a verified main checkout while the timer/service are stopped: `install -m 755 "$checkout/tools/test-sandbox/linux_remote_action_sandbox.sh" "$HOME/nativelink/action-sandbox.sh"`. Prefer the sync service when available for its validation and atomic replacement. After a manual install, automatic update, rollback, or any script change, run the **per-worker behavioral gate** in `tools/test-sandbox/README.md`, “Remote execution on Linux workers”, on all affected workers. Hash agreement and the quick sync self-test do not replace that gate. Right after merging a sandbox change to `main`, builds may briefly fail drift until the five-minute sync timer converges (or run `systemctl --user start nativelink-sandbox-sync.service` on each host and retry); never install a feature branch on production workers.
+
+### Shared Linux test keys
+
+A Linux test that runs on a worker can be keyed by the worker pool's tools, so that one agent's result is reused by the others, or by the submitting agent's own tools, so that it is not. Each remote Linux CI step chooses once, before its first Bazel call, and prints the choice:
+
+```text
+[ci-env] shared Linux test keys are ON: every Linux worker that can take work reported its tools.
+[ci-env] shared Linux test keys are OFF for this step: <reason>. Using this agent's own fingerprint.
+```
+
+OFF is safe: it is how CI worked before sharing existed. It never fails a step, and it also posts a Buildkite warning annotation. Sharing is on when the scheduler's worker list can be read and every Linux worker on it answers with a complete report. An offline worker drops off that list (within about 30 seconds) and does not matter. [Worker tools and shared test keys](../tools/test-sandbox/README.md#worker-tools-and-shared-test-keys) describes what is in the key.
+
+**Until the repo owner does the steps below, every step prints OFF.** Do them one host at a time, in this order. No step needs a pause, a worker restart or a drain, and stopping half way leaves CI working with sharing off. Nothing has to be switched on at the end: sharing starts with the first step that finds every worker reporting. As checked on 2026-12-26, no host runs the reporter yet, and `tmux` is missing on empiricist, zoologist and diziet.
+
+**1. Reporter, on each worker.** Do headcrash first, then empiricist, zoologist, diziet and ethicsgradient. Log in as the user that owns `~/nativelink/`, with an up-to-date checkout of `main`:
+
+```bash
+checkout=/absolute/path/to/mono
+private_ip=REPLACE_WITH_THIS_HOSTS_PRIVATE_IP
+command -v tmux || sudo apt-get install -y tmux
+install -d -m 755 "$HOME/nativelink" "$HOME/.config/systemd/user"
+source="$checkout/tools/remote-execution/nativelink"
+install -m 755 "$source/sandbox-status.py" "$HOME/nativelink/"
+install -m 644 "$source/linux_worker_runtime.py" "$source/linux_runtime_tools.json" "$source/worker_identity.py" "$HOME/nativelink/"
+install -m 644 "$source/nativelink-sandbox-status.service" "$HOME/.config/systemd/user/"
+printf 'NL_SANDBOX_STATUS_BIND=%s\n' "$private_ip" > "$HOME/.config/nativelink-sandbox-status.env"
+sudo loginctl enable-linger "$USER"
+systemctl --user daemon-reload
+systemctl --user enable nativelink-sandbox-status.service
+systemctl --user restart nativelink-sandbox-status.service
+```
+
+Allow TCP 9787 from the CI agents only. The reporter is read-only, unauthenticated HTTP on the private network.
+
+Check, from a _different_ Linux agent: `curl --fail http://PRIVATE_IP:9787/runtime` prints one JSON object with `"host"` set to that worker's short name, and `"tmux"` has a `sha256`.
+
+Undo: `systemctl --user disable --now nativelink-sandbox-status.service`, then delete the unit, `~/.config/nativelink-sandbox-status.env` and the four files. If `CI_LINUX_SANDBOX_STATUS_URLS` is set on the agents, remove it first, because that gate fails when a reporter is gone.
+
+**2. Worker list, on headcrash only.** Headcrash also runs the hub. The hub's own worker list is on a loopback-only port because that port can also drain workers, so the reporter reads it there and passes on just the names of the Linux workers that can take work:
+
+```bash
+. "$HOME/nativelink-macos-hub/hub.env"
+printf 'NL_HUB_ADMIN_LISTEN=%s\n' "${NL_HUB_ADMIN_LISTEN:-127.0.0.1:50071}" >> "$HOME/.config/nativelink-sandbox-status.env"
+systemctl --user restart nativelink-sandbox-status.service
+```
+
+Check, from a different Linux agent: `curl --fail http://HEADCRASH_PRIVATE_IP:9787/workers` prints `{"schema": 1, "workers": [...]}` naming every connected Linux worker and no Mac.
+
+Undo: delete the `NL_HUB_ADMIN_LISTEN` line from that file and restart the service.
+
+**3. Settings, on each Linux agent.** Add both lines to `/etc/buildkite-agent/hooks/environment`, with the real addresses and the same values on every agent. Use the private address for headcrash on headcrash too:
+
+```bash
+export CI_LINUX_WORKERS_URL='http://HEADCRASH_PRIVATE_IP:9787/workers'
+export CI_LINUX_RUNTIME_URLS='{"empiricist":"http://EMPIRICIST_PRIVATE_IP:9787/runtime","zoologist":"http://ZOOLOGIST_PRIVATE_IP:9787/runtime","headcrash":"http://HEADCRASH_PRIVATE_IP:9787/runtime","diziet":"http://DIZIET_PRIVATE_IP:9787/runtime","ethicsgradient":"http://ETHICSGRADIENT_PRIVATE_IP:9787/runtime"}'
+```
+
+Check: the next remote Linux step on that agent prints the ON line. If it prints OFF, the reason names the worker or the setting to fix. The same check without a build, from a checkout with both variables exported: `python3 tools/remote-execution/nativelink/linux_worker_runtime.py collect` prints the identity, or the reason.
+
+Undo: delete the two lines. The agent's next job uses its own fingerprint again. Doing this on every agent turns sharing off completely.
+
+**Afterwards:**
+
+- **Upgrading a worker's packages or kernel:** drain it first ([Safe maintenance procedure](#safe-maintenance-procedure)), let running builds finish, then upgrade. A step that recorded the old tools fails with `Linux worker runtime drift since this step started`; restart it and it uses the new key. The upgrade itself needs no change here.
+- **A worker goes offline:** nothing to do. Running steps keep their key and later steps ignore it. If it is still connected to the scheduler but its reporter is down, running steps print a warning and new steps print OFF until the reporter is back.
+- **Adding a worker:** do step 1 on it and add it to `CI_LINUX_RUNTIME_URLS` on every agent before it connects to the hub. Otherwise running steps fail once with the drift message and new steps print OFF.
+- **When `linux_runtime_tools.json`, `linux_worker_runtime.py` or `sandbox-status.py` changes on `main`:** repeat the step 1 `install` and `restart` commands on each worker. The sync timer does not update them. Steps print OFF until every worker matches.
 
 ## Other configuration observed
 

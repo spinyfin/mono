@@ -206,6 +206,7 @@ sh_test(
         "nativelink/linux_worker_runtime.py",
         "nativelink/sandbox-status.py",
         "nativelink/sandbox-sync.py",
+        "nativelink/worker_identity.py",
         "tests/sandbox_sync_test.py",
         "//.buildkite/steps:linux-sandbox-drift.py",
         "//tools/test-sandbox:linux_remote_action_sandbox.sh",
@@ -225,6 +226,7 @@ sh_test(
         "nativelink/linux_runtime_tools.json",
         "nativelink/linux_worker_runtime.py",
         "nativelink/sandbox-status.py",
+        "nativelink/worker_identity.py",
     ],
 )
 

@@ -185,6 +185,7 @@ sh_test(
     data = [
         "//.buildkite/steps:ci-env.sh",
         "//.buildkite/steps:ci-execlog.sh",
+        "//.buildkite/steps:linux-runtime-identity.sh",
     ],
 )
 

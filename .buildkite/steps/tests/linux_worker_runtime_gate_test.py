@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Both CI Bazel launch routes reject drift before launching Bazel."""
+"""CI picks one Linux test key per step, and shared keys stop on drift before Bazel."""
 
 import os
 from pathlib import Path
@@ -35,7 +35,8 @@ class RuntimeGateTest(unittest.TestCase):
                 "path": 'source "$EXECLOG_LIB"\n_ci_execlog_wrap_main test --execution_log_json_file=/tmp/unused //fixture:test\n',
             }
             for route, program in routes.items():
-                for result in (0, 1):
+                # None is a per-host step: no checker, and Bazel always runs.
+                for result in (0, 1, None):
                     with self.subTest(route=route, result=result):
                         checked, launched = root / "checked", root / "launched"
                         checked.unlink(missing_ok=True)
@@ -49,11 +50,69 @@ class RuntimeGateTest(unittest.TestCase):
                             "CI_REMOTE_EXECUTION": "off", "BAZEL_STARTUP_FLAGS": "", "CI_BAZEL_FLAGS": "",
                             "OUTPUT_LOG": str(root / "output"), "EXECLOG_LIB": str(STEPS / "ci-execlog.sh"),
                         }
+                        if result is None:
+                            del env["CI_LINUX_RUNTIME_CHECK"]
+                            env["MONO_LINUX_WORKER_RUNTIME"] = ""
                         process = subprocess.run(["/bin/bash", "-c", "set -euo pipefail\n" + program],
                                                  env=env, capture_output=True, text=True)
-                        self.assertEqual(process.returncode, result, process.stderr)
-                        self.assertTrue(checked.exists())
-                        self.assertEqual(launched.exists(), result == 0)
+                        self.assertEqual(process.returncode, result or 0, process.stderr)
+                        self.assertEqual(checked.exists(), result is not None)
+                        self.assertEqual(launched.exists(), result != 1)
+
+    def select(self, *collectors, os_type="linux", remote="on"):
+        """Select a key once per collector in one shell; return its printed state and annotations."""
+        with tempfile.TemporaryDirectory(dir=os.environ["TEST_TMPDIR"]) as temporary:
+            root = Path(temporary)
+            collector = root / "tools/remote-execution/nativelink/linux_worker_runtime.py"
+            collector.parent.mkdir(parents=True)
+            agent = root / "bin/buildkite-agent"
+            agent.parent.mkdir()
+            agent.write_text('#!/bin/bash\nprintf "%s\\n" "$*" >> "$ANNOTATIONS"\nexit 1\n')
+            agent.chmod(0o755)
+            program = 'set -euo pipefail\nsource "$LIB"\n'
+            for index, source in enumerate(collectors):
+                (root / f"collector-{index}").write_text(source)
+                program += (f'cp "$PWD/collector-{index}" "{collector}"\n'
+                            f'ci_linux_runtime_select {os_type} {remote}\n'
+                            'printf "key=%s runtime=%s check=%s\\n" "${CI_LINUX_RUNTIME_KEY-unset}" '
+                            '"${MONO_LINUX_WORKER_RUNTIME-unset}" "${CI_LINUX_RUNTIME_CHECK:+set}"\n')
+            env = {key: value for key, value in os.environ.items()
+                   if key not in ("CI_LINUX_RUNTIME_KEY", "MONO_LINUX_WORKER_RUNTIME", "CI_LINUX_RUNTIME_CHECK")}
+            annotations = root / "annotations"
+            env.update(PATH=f"{agent.parent}:{env['PATH']}", ANNOTATIONS=str(annotations),
+                       LIB=str(STEPS / "linux-runtime-identity.sh"))
+            process = subprocess.run(["/bin/bash", "-c", program], cwd=root, env=env, capture_output=True, text=True)
+            self.assertEqual(process.returncode, 0, process.stderr)
+            return process.stdout, annotations.read_text() if annotations.exists() else ""
+
+    def test_failed_collection_uses_the_per_host_key_and_says_why(self):
+        for collector, reason in (("import sys\nprint('two: no reporter answered')\nsys.exit(1)", "two: no reporter answered"),
+                                  ("raise SystemExit(3)", "the collector failed"),
+                                  ("", "the collector failed")):
+            with self.subTest(collector=collector):
+                output, annotations = self.select(collector)
+                self.assertEqual(output.count("shared Linux test keys are OFF"), 1)
+                self.assertIn(reason, output)
+                self.assertIn("key=per-host runtime= check=\n", output)
+                self.assertIn(reason, annotations)
+
+    def test_successful_collection_shares_the_reported_identity(self):
+        output, annotations = self.select("print('pool')")
+        self.assertIn("shared Linux test keys are ON", output)
+        self.assertIn("key=shared runtime=pool check=set\n", output)
+        self.assertEqual(annotations, "")
+
+    def test_a_step_keeps_its_first_choice(self):
+        fail, succeed = "raise SystemExit(1)", "print('pool')"
+        output, _ = self.select(fail, succeed)
+        self.assertEqual(output.count("key=per-host runtime= check=\n"), 2)
+        output, _ = self.select(succeed, fail)
+        self.assertEqual(output.count("key=shared runtime=pool check=set\n"), 2)
+
+    def test_other_steps_do_not_collect(self):
+        for os_type, remote in (("darwin", "on"), ("linux", "off")):
+            output, annotations = self.select("print('pool')", os_type=os_type, remote=remote)
+            self.assertEqual((output, annotations), ("key=unset runtime=unset check=\n", ""))
 
 
 if __name__ == "__main__":
