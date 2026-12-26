@@ -17,7 +17,11 @@ pub const BOSS_BEDROCK_ENDPOINT_ENV: &str = "BOSS_BEDROCK_ENDPOINT";
 /// minutes, applied when a call names none); this environment variable is the
 /// only knob. A call that names its own `timeout` still overrides it.
 pub const BASH_DEFAULT_TIMEOUT_ENV: &str = "OPENCODE_EXPERIMENTAL_BASH_DEFAULT_TIMEOUT_MS";
-/// 15 minutes: long enough for the slowest observed Bazel test targets.
+/// 15 minutes: overrides opencode's 2-minute built-in default so ordinary
+/// calls are not killed early while hung non-Bazel commands still end inside
+/// the 30-minute stale-worker threshold. The opencode preamble separately
+/// instructs workers to pass a per-call `timeout` parameter of at least
+/// 7200000 ms (2 hours) for Bazel builds, tests and CI waits.
 pub const BASH_DEFAULT_TIMEOUT_MS: &str = "900000";
 
 /// Honour only loopback ConverseStream overrides. IPv6 hosts from `url`

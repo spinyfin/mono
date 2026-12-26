@@ -583,8 +583,31 @@ fn transcript_reader_handles_acp_and_codex_without_a_live_flag_store() {
 #[test]
 fn only_the_opencode_preamble_carries_the_bazel_timeout_guidance() {
     let opencode = OpencodeBedrockDriver::default().agent_rules_preamble(true);
-    assert!(opencode.contains("at least 15 minutes"));
+    assert!(opencode.contains("7200000 ms"));
+    assert!(opencode.contains("shell tool's `timeout` parameter"));
     assert!(opencode.contains("Let a running Bazel command finish"));
-    let kiro = crate::kiro::KiroDriver::default().agent_rules_preamble(true);
-    assert!(!kiro.contains("at least 15 minutes"));
+
+    let _switch = test_support::bedrock_opencode_override(true);
+    let registry = DriverRegistry::default();
+    let mut checked = 0;
+    for slug in registry.slugs() {
+        let driver = registry.require(slug).unwrap();
+        if driver.descriptor().harness == HARNESS_OPENCODE {
+            continue;
+        }
+        let preamble = driver.agent_rules_preamble(true);
+        assert!(
+            !preamble.contains("7200000 ms"),
+            "driver {slug} preamble unexpectedly mentions the opencode timeout value"
+        );
+        assert!(
+            !preamble.contains("Let a running Bazel command finish"),
+            "driver {slug} preamble unexpectedly carries the opencode Bazel finish guidance"
+        );
+        checked += 1;
+    }
+    assert!(
+        checked > 0,
+        "expected at least one non-opencode driver in DriverRegistry"
+    );
 }
