@@ -84,8 +84,10 @@ through Boss's engine-mediated CLI surface (already precleared under
 `["bossctl", "workspace"]`):
 
 - `bossctl workspace lease --json --task "<summary>" <repo> [--pr <n> | --revision <sha>]`
-  resolves `<repo>` (registered Cube `repo_id` such as `mono`, `owner/repo`
-  slug such as `spinyfin/mono`, or remote URL), acquires and positions the
+  resolves `<repo>` (a registered Cube `repo_id` such as `mono`, `owner/repo`
+  slug such as `spinyfin/mono`, or the remote URL of a registered repository;
+  an unregistered repository is refused and must be registered by the user
+  first, since registration clones it and runs its setup steps), acquires and positions the
   workspace via the engine's `CubeClient` outside the Codex sandbox, records
   the issued lease as coordinator-research-owned, and returns `lease_id` and
   `workspace_path`.

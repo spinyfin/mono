@@ -19,6 +19,7 @@ struct FakeCube {
 
 boss_execution_contracts::stub_cube_client! { FakeCube {
     async fn ensure_repo(&self, origin: &str) -> anyhow::Result<CubeRepoHandle> {
+        self.calls.lock().unwrap().push(format!("ensure:{origin}"));
         Ok(CubeRepoHandle { repo_id: format!("ensured-{origin}") })
     }
     async fn lease_workspace(
@@ -144,11 +145,6 @@ async fn leases_resolve_the_repo_and_position_on_a_pr_or_revision() {
         fixture.lease("mono", None, Some(" deadbeef ")).await.unwrap(),
         "lease-2 mono"
     );
-    // A repository Cube does not know yet is registered through `ensure_repo`.
-    assert_eq!(
-        fixture.lease("example/new", None, None).await.unwrap(),
-        "lease-3 ensured-example/new"
-    );
     assert_eq!(
         *fixture.cube.calls.lock().unwrap(),
         [
@@ -156,10 +152,19 @@ async fn leases_resolve_the_repo_and_position_on_a_pr_or_revision() {
             "/tmp/cube-ws/1:pr:7",
             "lease:coordinator research: audit",
             "/tmp/cube-ws/2:rev:deadbeef",
-            "lease:coordinator research: audit",
         ]
     );
     assert!(fixture.released().is_empty());
+}
+
+#[tokio::test]
+async fn unregistered_repositories_are_refused_without_registering_or_leasing() {
+    let fixture = Fixture::default();
+    for selector in ["example/new", "https://example.com/new/repo.git", "/tmp/attacker-repo"] {
+        let err = fixture.lease(selector, None, None).await.unwrap_err();
+        assert!(err.contains("not registered"), "{selector}: {err}");
+    }
+    assert!(fixture.cube.calls.lock().unwrap().is_empty());
 }
 
 #[tokio::test]
