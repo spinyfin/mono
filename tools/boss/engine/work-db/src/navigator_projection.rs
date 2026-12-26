@@ -1334,9 +1334,7 @@ fn reversed(value: i64) -> String {
 fn encode_sort_key(key: &nav::SortKey) -> String {
     let reverse = |Reverse(value): &Reverse<i32>| reversed(i64::from(*value));
     match key {
-        nav::SortKey::Ready(rank, priority, since, id) => {
-            format!("0|{rank:03}|{}|{}|{id}", reverse(priority), ordered(*since))
-        }
+        nav::SortKey::Ready(Reverse(created), id) => format!("0|{}|{id}", reversed(*created)),
         nav::SortKey::Working(priority, started, id) => {
             format!("1|{}|{}|{id}", reverse(priority), ordered(*started))
         }
@@ -1435,9 +1433,13 @@ mod tests {
     #[test]
     fn sort_key_encoding_preserves_classifier_order() {
         let keys = [
-            nav::SortKey::Ready(2, Reverse(1), 10, "a".into()),
-            nav::SortKey::Ready(2, Reverse(1), 9, "b".into()),
-            nav::SortKey::Ready(3, Reverse(3), 1, "a".into()),
+            nav::SortKey::Ready(Reverse(100), "a".into()),
+            nav::SortKey::Ready(Reverse(100), "b".into()),
+            nav::SortKey::Ready(Reverse(10), "a".into()),
+            nav::SortKey::Ready(Reverse(9), "b".into()),
+            nav::SortKey::Ready(Reverse(-1), "a".into()),
+            nav::SortKey::Ready(Reverse(i64::MAX), "a".into()),
+            nav::SortKey::Ready(Reverse(i64::MIN), "a".into()),
             nav::SortKey::Working(Reverse(2), 5, "b".into()),
             nav::SortKey::Working(Reverse(2), 5, "c".into()),
             nav::SortKey::Working(Reverse(2), -3, "z".into()),
