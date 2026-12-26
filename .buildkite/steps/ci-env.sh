@@ -111,6 +111,19 @@ fi
 # (see that file). They are appended here rather than baked into the
 # assignment below so CI_BAZEL_FLAGS never hard-codes --config=ci-strip:
 # release builds share this variable and must keep their symbols.
+if [[ "$CI_REMOTE_EXECUTION" == "on" && "$OS_TYPE" == "linux" ]]; then
+  # Live observation precedes cache lookup, including the repobin bootstrap.
+  # Keep the report in the environment: only its contents enter test inputs,
+  # never a submitting host's temporary filename or absolute checkout path.
+  CI_LINUX_RUNTIME_CHECK="$(pwd -P)/tools/remote-execution/nativelink/linux_worker_runtime.py"
+  if ! MONO_LINUX_WORKER_RUNTIME="$(python3 "$CI_LINUX_RUNTIME_CHECK" collect)"; then
+    echo "[ci-env] Linux worker runtime observation failed; refusing remote test cache lookup." >&2
+    exit 1
+  fi
+  export CI_LINUX_RUNTIME_CHECK MONO_LINUX_WORKER_RUNTIME
+else
+  unset CI_LINUX_RUNTIME_CHECK MONO_LINUX_WORKER_RUNTIME
+fi
 export CI_BAZEL_FLAGS="--config=ci-${OS_TYPE} --experimental_disk_cache_gc_max_size=${CI_DISK_CACHE_GC_MAX_SIZE}${CI_REMOTE_BAZEL_FLAGS:+ ${CI_REMOTE_BAZEL_FLAGS}}"
 # Repobin's own bazel calls: REPOBIN_BAZEL_FLAGS is what repobin passes to every
 # command, including `bazel query`, so it must stay query-safe (OS config, GC
@@ -327,6 +340,9 @@ _ci_remote_on_term() {
 _ci_run_bazel() {
   local tmplog="$1" subcommand="$2"
   shift 2
+  if [[ -n "${CI_LINUX_RUNTIME_CHECK:-}" ]]; then
+    python3 "$CI_LINUX_RUNTIME_CHECK" check || return $?
+  fi
   # Absolute interpreter captured by _ci_execlog_setup so this hop does not
   # re-enter the PATH bazel shim (the shim covers Command::new("bazel") and
   # other subprocesses that never call this function).

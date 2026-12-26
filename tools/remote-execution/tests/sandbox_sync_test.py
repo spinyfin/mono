@@ -16,6 +16,7 @@ import unittest
 from unittest.mock import patch
 
 ROOT = Path(sys.argv.pop(1))
+sys.path.insert(0, str(ROOT / "tools/remote-execution/nativelink"))
 
 
 def load(name, path):

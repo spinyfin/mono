@@ -178,6 +178,16 @@ sh_test(
     ],
 )
 
+sh_test(
+    name = "linux_worker_runtime_gate_test",
+    size = "small",
+    srcs = ["linux_worker_runtime_gate_test.py"],
+    data = [
+        "//.buildkite/steps:ci-env.sh",
+        "//.buildkite/steps:ci-execlog.sh",
+    ],
+)
+
 # Script-level test for the bazel startup options ci-env.sh and
 # mac-app-build-decide.sh share: the idle time, the per-OS startup rc file
 # when the checkout has one, and that neither script builds its own list.

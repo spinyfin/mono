@@ -203,11 +203,28 @@ sh_test(
     size = "small",
     srcs = ["tests/sandbox_sync_test.sh"],
     data = [
+        "nativelink/linux_worker_runtime.py",
         "nativelink/sandbox-status.py",
         "nativelink/sandbox-sync.py",
         "tests/sandbox_sync_test.py",
         "//.buildkite/steps:linux-sandbox-drift.py",
         "//tools/test-sandbox:linux_remote_action_sandbox.sh",
+    ],
+)
+
+exports_files(
+    ["nativelink/linux_runtime_tools.json"],
+    visibility = ["//tools/test-sandbox:__pkg__"],
+)
+
+sh_test(
+    name = "linux_worker_runtime_test",
+    size = "small",
+    srcs = ["tests/linux_worker_runtime_test.py"],
+    data = [
+        "nativelink/linux_runtime_tools.json",
+        "nativelink/linux_worker_runtime.py",
+        "nativelink/sandbox-status.py",
     ],
 )
 

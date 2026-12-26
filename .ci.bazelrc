@@ -165,6 +165,7 @@ build:ci-remote-linux --remote_cache_compression
 # a step that executes remotely and one that builds on the agent do not share
 # results, in either the remote cache or the disk cache.
 build:ci-remote-linux --remote_default_exec_properties=OSFamily=linux
+build:ci-remote-linux --repo_env=MONO_TEST_RUNTIME_MODE=remote
 # Tests execute on the workers too; see `test:remote-tests` in .bazelrc. This
 # replaces `test:linux --strategy=TestRunner=linux-sandbox` for the step, so
 # Bazel's linux-sandbox is not around a test any more. The boundary is the

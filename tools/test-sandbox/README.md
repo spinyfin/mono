@@ -296,7 +296,7 @@ On Linux the repository records the first available stable path (`/usr/bin/<tool
 
 The source-file symlinks carried each tool's content digest into every test action's cache key, so a host OS update invalidated cached test results. A declared symlink carries only its target path. `fingerprint` restores the property explicitly: the repository rule writes the OS build and a sha256 for every resolved tool, and the file is one of the runtime's inputs. Nothing executes or parses it. The repository rule also `watch`es each resolved tool, so replacing one under a running Bazel server refetches the repository and rewrites the file.
 
-It explicitly records `scope=repository-client`: it describes the machine that configured the repository, which is the client. On Linux the digest command follows the stable tool path on that client; the digest does not identify the implementation chosen by an executor's alternatives. A worker's OS update does not change it. Treat a remote cache hit for a test accordingly, and use `--nocache_test_results` for any run whose point is the worker.
+Local execution and macOS explicitly record `scope=repository-client`: the fingerprint describes the machine that configured the repository. Local host updates therefore still invalidate results. macOS behaviour is unchanged, including its existing limitation that worker updates are not represented by the client fingerprint. Remote Linux execution uses the worker-pool identity described below.
 
 ### The gate
 
@@ -356,6 +356,47 @@ On Linux the boundary around a test is Bazel's local `linux-sandbox`, and a test
 
 The wrapper is unchanged and does the same three things inside the worker's sandbox that it does inside `linux-sandbox`: the audited `PATH`, the credential `unset`, and the short private temp root under `/tmp`.
 
+### Worker tools and shared test keys
+
+`remote-tests` selects `MONO_TEST_RUNTIME_MODE=remote` through `--repo_env`. On Linux, runtime repositories then use the live `MONO_LINUX_WORKER_RUNTIME` report, not any submitting-host discovery. The common runtime, narrower runtime repositories, and single-tool repositories such as `worker_zsh` write `scope=linux-worker-pool` fingerprints. The manifest, empty `developer_dir`, declared symlink targets, and absent-tool decisions also come from the pool. `host_tmux` uses a declared `/usr/bin/tmux` symlink rather than copying the submitting host's executable or generating a submitter-dependent stub.
+
+Canonical paths come from `tools/remote-execution/nativelink/linux_runtime_tools.json`. Each worker's `/runtime` endpoint hashes those paths afresh, following its own alternatives, and records missing optional tools. It also reports its kernel and a digest of sorted installed Debian package names and versions, so interpreter libraries and packaged runtime data participate in invalidation. The collector sorts the complete reports from **every eligible worker** into one identity. It contains no submitting-host kernel, tool digests, temporary path, timestamp, or URL. A worker binary replacement changes its content digest even without a package version bump; a package or kernel update changes the pool identity without editing any version constant. Unmanaged library or runtime-data edits are outside the package-inventory guarantee: package maintenance must use the package manager, with workers drained.
+
+CI observes the pool before its first Bazel invocation, including the repobin bootstrap. Both the shell Bazel wrapper and the PATH wrapper used by subprocesses recheck the recorded pool before subsequent invocations. These are HTTP observations outside Bazel, so a cached test cannot skip them. Missing reporters, malformed reports, a changed inventory, and drift during a step fail closed. Restart a step after worker maintenance to derive the new identity. Drain workers and finish active builds before updating packages: a pre-invocation observation is not an atomic filesystem snapshot for an action already running.
+
+Heterogeneous workers are visible in the identity and diagnostics. For example, mawk and gawk produce two recorded `awk` digests under the common `/usr/bin/awk` path. An initial 2026-12-26 observation found mawk on headcrash; a later read-only probe at 10:40 UTC found gawk there and matching awk digests on all five static workers. Results are shared for that entire pool, with both variants included; this does not assert that the implementations behave identically. A common tool missing on only some workers is rejected. Missing opt-in tools such as tmux or zsh are recorded per worker, without granting them to unrelated tests. A test requiring one still needs it installed on every eligible worker; the collector prints which workers lack it. As measured on 2026-12-26, tmux needs installing on empiricist, zoologist, and diziet for uniform tmux integration coverage. No package or alternatives change is needed for awk identity tracking.
+
+`CI_LINUX_SANDBOX_STATUS_URLS` is mandatory for remote Linux CI and must be identical across submitting hosts. It must include all schedulable Linux workers, including temporary workers while they are eligible. An omitted worker cannot be discovered by this map: worker admission and removal must follow the [runbook](../../.buildkite/linux-agents-runbook.md#automatic-linux-sandbox-sync-and-drift-reporting). Install the reporter and its two runtime files on every worker before enabling this configuration; an old reporter that only implements `/sandbox` is insufficient.
+
+For a manual remote invocation, collect a fresh report immediately before Bazel, using the same endpoint map as CI:
+
+```bash
+export MONO_LINUX_WORKER_RUNTIME="$(python3 /absolute/mono/tools/remote-execution/nativelink/linux_worker_runtime.py collect)"
+python3 /absolute/mono/tools/remote-execution/nativelink/linux_worker_runtime.py check && \
+  bazel test --config=ci-remote-linux --remote_executor="$CI_BAZEL_REMOTE_EXECUTOR" \
+    //tools/test-sandbox:runtime_symlink_guard_test
+```
+
+A plain local `bazel test` does not select remote mode and still measures local tools. The existing `MONO_TEST_REMOTE_EXECUTION` test environment marker separates local and remote results as well as the distinct fingerprints. Do not select `remote-tests` and then override its strategy to execute locally.
+
+Remaining submitter-specific inputs are deliberate live-probe capabilities: `host_claude`/`host_grok` still ship the selected client executable, and the manual Codex probe still uses the client's login-shell fingerprint and CA bundle. Those are not the shared audited runtime. Pinned jj downloads are already submitter-independent. macOS retains its current Xcode paths, fingerprints, and tmux bundle behaviour.
+
+To compare a real test across two Linux submitting hosts after reporter rollout, check out the same commit, source the normal CI environment with identical configuration and endpoint maps, and run on each host (leave caches enabled):
+
+```bash
+bazel test //tools/test-sandbox:runtime_symlink_guard_test \
+  --execution_log_json_file=/tmp/runtime-inputs.json
+jq -sS 'map(select(.targetLabel == "//tools/test-sandbox:runtime_symlink_guard_test"
+  and .mnemonic == "TestRunner"
+  and any(.commandArgs[]; endswith("/test-setup.sh"))))
+  | if length != 1 then error("expected one test spawn") else .[0] end
+  | {inputs: (.inputs | sort_by(.path)), commandArgs,
+     environmentVariables: (.environmentVariables | sort_by(.name)), platform}' \
+  /tmp/runtime-inputs.json > /tmp/runtime-inputs.normalized.json
+```
+
+Copy the normalized files to one machine as `/tmp/empiricist-inputs.json` and `/tmp/headcrash-inputs.json`, then run `diff -u /tmp/empiricist-inputs.json /tmp/headcrash-inputs.json`. There must be no difference, including fingerprint digests and symlink targets. The filter excludes the XML-generation spawn, whose inputs contain the test duration and log. A remote cache hit is expected on the second host. If Bazel satisfies the test from its local test-result cache without a spawn record, compare the matching CI compact execution-log artifacts from two jobs of that commit instead of disabling a cache. Report elapsed time and executed actions only for like-for-like host classes, commands and cache conditions; input equality alone is not a measured runtime improvement.
+
 ### What the worker's sandbox enforces
 
 It is one `bwrap` (bubblewrap) invocation per action, using unprivileged user namespaces, so it needs no root and no setuid helper.
@@ -410,7 +451,7 @@ Inspect `systemctl --user status nativelink-sandbox-sync.timer nativelink-sandbo
 - **The test runs as the worker's login user**, in a user namespace that maps that one user. Files owned by anyone else show up as owned by `nobody`.
 - **Runfiles are real files in a real tree**, not symlinks into an execroot.
 - **Timers and CPU are shared with whatever else the worker is running**, which includes other tests and compiles up to its slot count, and the CI agent on the same host.
-- **A copied host tool runs.** `host_claude`, `codex_probe_runtime`, and (on Linux) `host_tmux` hand a test a copy of the client's binary. On a Linux worker that is the same distribution's binary and it launches, unlike on a Mac, though it is still the client's build and not the worker's.
+- **Live-probe capabilities can remain client-specific.** `host_claude` and `host_grok` copy client binaries, and the manual Codex probe retains client login-shell and CA discovery. The shared audited runtime and `host_tmux` instead use worker paths and the pool identity.
 
 ## Remote execution from a developer's Mac
 

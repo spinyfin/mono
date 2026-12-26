@@ -79,54 +79,7 @@ _OS_BUILD_COMMANDS = [
     ["/bin/uname", "-sr"],
 ]
 
-_RUNTIME_TOOLS = [
-    "awk",
-    "basename",
-    "bash",
-    "cat",
-    "chmod",
-    "cp",
-    "cut",
-    "date",
-    "diff",
-    "dirname",
-    "echo",
-    "env",
-    "false",
-    "find",
-    "git",
-    "git-receive-pack",
-    "git-upload-pack",
-    "grep",
-    "head",
-    "kill",
-    "ln",
-    "mkdir",
-    "mkfifo",
-    "mktemp",
-    "mv",
-    "od",
-    "perl",
-    "printf",
-    "ps",
-    "pwd",
-    "python3",
-    "readlink",
-    "rm",
-    "sed",
-    "sh",
-    "shasum",
-    "sleep",
-    "sort",
-    "tail",
-    "tee",
-    "touch",
-    "tr",
-    "true",
-    "uname",
-    "unzip",
-    "wc",
-]
+_RUNTIME_TOOL_SPEC = Label("//tools/remote-execution:nativelink/linux_runtime_tools.json")
 
 _REQUIRED_RUNTIME_TOOLS = [
     "bash",
@@ -217,10 +170,20 @@ def _host_fingerprint(repository_ctx, tools):
     return "\n".join(lines) + "\n"
 
 def _test_runtime_repository_impl(repository_ctx):
+    runtime_tools = repository_ctx.attr.tools or json.decode(repository_ctx.read(_RUNTIME_TOOL_SPEC))["common"].keys()
+    runtime_tools = runtime_tools + repository_ctx.attr.tools_by_os.get(repository_ctx.os.name, [])
+    remote = _remote_worker_runtime(repository_ctx)
+    if remote:
+        resolved = {name: remote["tools"][name] for name in runtime_tools if name in remote["tools"]}
+        required = repository_ctx.attr.required or _REQUIRED_RUNTIME_TOOLS
+        missing = [name for name in required if name not in resolved]
+        if missing:
+            fail("required Linux worker runtime tools are absent: " + ", ".join(missing))
+        _write_runtime_repository(repository_ctx, "", resolved, resolved, _worker_fingerprint(remote))
+        return
+
     developer_dir = _configured_developer_dir(repository_ctx)
     resolved = {}
-    runtime_tools = repository_ctx.attr.tools or _RUNTIME_TOOLS
-    runtime_tools = runtime_tools + repository_ctx.attr.tools_by_os.get(repository_ctx.os.name, [])
     for tool in runtime_tools:
         candidates = ["/usr/bin/" + tool, "/bin/" + tool]
         if tool == "git":
@@ -276,6 +239,9 @@ def _test_runtime_repository_impl(repository_ctx):
         if not name.endswith("-tree")
     }
 
+    _write_runtime_repository(repository_ctx, developer_dir, resolved, tools, _host_fingerprint(repository_ctx, tools))
+
+def _write_runtime_repository(repository_ctx, developer_dir, resolved, tools, fingerprint):
     repository_ctx.file(
         "developer_dir",
         content = developer_dir + ("\n" if developer_dir else ""),
@@ -289,7 +255,7 @@ def _test_runtime_repository_impl(repository_ctx):
     )
     repository_ctx.file(
         "fingerprint",
-        content = _host_fingerprint(repository_ctx, tools),
+        content = fingerprint,
         executable = False,
     )
     repository_ctx.file("runtime.bzl", content = _RUNTIME_RULE_BZL, executable = False)
@@ -320,7 +286,21 @@ test_runtime(
 # Test seam for exercising generated files with a simulated client filesystem.
 test_runtime_repository_impl_for_testing = _test_runtime_repository_impl
 
-def host_tool_symlink(repository_ctx, name, path, visibility, subdir = "", extra_exports = []):
+def _remote_worker_runtime(repository_ctx):
+    if repository_ctx.os.name != "linux" or repository_ctx.getenv("MONO_TEST_RUNTIME_MODE", "local") != "remote":
+        return None
+    raw = repository_ctx.getenv("MONO_LINUX_WORKER_RUNTIME", "")
+    if not raw:
+        fail("remote Linux tests require a live worker runtime report; run linux_worker_runtime.py collect before Bazel (see tools/test-sandbox/README.md)")
+    runtime = json.decode(raw)
+    if runtime.get("schema") != 1 or not runtime.get("workers") or not runtime.get("tools"):
+        fail("invalid Linux worker runtime report")
+    return runtime
+
+def _worker_fingerprint(runtime):
+    return "scope=linux-worker-pool\n" + json.encode(runtime) + "\n"
+
+def host_tool_symlink(repository_ctx, name, path, visibility, subdir = "", extra_exports = [], worker_runtime = True):
     """Fills a repository with one target, `name`, that links to a host tool.
 
     `@<repository>//:<name>` is a declared symlink to `path`. On a remote
@@ -335,8 +315,14 @@ def host_tool_symlink(repository_ctx, name, path, visibility, subdir = "", extra
       visibility: Visibility of the target.
       subdir: Optional subdirectory within the repository for generated files.
       extra_exports: Optional additional files in `subdir` to export with `visibility`.
+      worker_runtime: Whether this is a pool tool rather than a user-specific live probe.
     """
-    if repository_ctx.path(path).exists:
+    remote = _remote_worker_runtime(repository_ctx) if worker_runtime else None
+    if remote:
+        if remote["tools"].get(name) != path:
+            fail("single-tool path is not audited by the Linux worker runtime: " + name + "=" + path)
+        fingerprint = _worker_fingerprint(remote)
+    elif repository_ctx.path(path).exists:
         fingerprint = _host_fingerprint(repository_ctx, {name: path})
     else:
         # The link dangles and its consumers are expected to select it away
@@ -408,6 +394,7 @@ def _codex_probe_runtime(repository_ctx):
         ["@@//tools/boss/engine/core:__pkg__"],
         subdir = "codex",
         extra_exports = ["ca.pem"],
+        worker_runtime = False,
     )
 
 codex_probe_runtime_repository = repository_rule(
@@ -499,6 +486,12 @@ def _host_tmux_repository_impl(repository_ctx):
         "@@//tools/boss/engine/spoke:__pkg__",
         "@@//tools/boss/spoke-package:__pkg__",
     ]
+    if _remote_worker_runtime(repository_ctx):
+        host_tool_symlink(repository_ctx, "tmux", "/usr/bin/tmux", visibility)
+
+        # This target is selected away on Linux, just as in the local layout.
+        repository_ctx.file("BUILD.bazel", repository_ctx.read("BUILD.bazel") + _HOST_TMUX_NO_BUNDLE)
+        return
     for candidate in [
         "/opt/homebrew/bin/tmux",
         "/usr/local/bin/tmux",
@@ -563,6 +556,8 @@ host_tmux_repository = repository_rule(
     implementation = _host_tmux_repository_impl,
     local = True,
 )
+
+host_tmux_repository_impl_for_testing = _host_tmux_repository_impl
 
 def _host_lsof_repository_impl(repository_ctx):
     # Cube's macOS process-scan test declares its executable explicitly, just

@@ -7,6 +7,9 @@ import json
 import os
 from pathlib import Path
 import socket
+import subprocess
+
+from linux_worker_runtime import SPEC, snapshot as runtime_snapshot
 
 
 def snapshot(script):
@@ -20,13 +23,17 @@ def snapshot(script):
 
 class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
-        if self.path != "/sandbox":
+        if self.path not in ("/sandbox", "/runtime"):
             self.send_error(404)
             return
         try:
-            result = snapshot(self.server.script)
+            if self.path == "/runtime":
+                result = runtime_snapshot(json.loads(SPEC.read_text()))
+                result["host"] = socket.gethostname().split(".")[0]
+            else:
+                result = snapshot(self.server.script)
             status = 200
-        except OSError as error:
+        except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
             result = {"error": str(error)}
             status = 503
         body = json.dumps(result).encode()

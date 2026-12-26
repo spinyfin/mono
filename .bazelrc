@@ -317,11 +317,12 @@ test:linux --sandbox_tmpfs_path=/tmp
 # say nothing about the workers. Named alone, a missing or unusable remote
 # executor stops the build.
 #
-# Tests that need tmux, claude or the Codex probe's login shell still receive
-# copies of this machine's binaries, and tests that use jj receive the pinned
+# Linux tmux uses the worker's path and pool identity. macOS tmux and the
+# explicit live probes retain client-specific inputs; jj is a pinned
 # download. See tools/test-sandbox/README.md, "Remote execution on macOS
 # workers" and "Remote execution on Linux workers".
 test:remote-tests --strategy=TestRunner=remote
+test:remote-tests --repo_env=MONO_TEST_RUNTIME_MODE=remote
 
 # Keep remote and local test results apart. Bazel's action key does not record
 # where an action ran, so without this a plain local `bazel test` after a

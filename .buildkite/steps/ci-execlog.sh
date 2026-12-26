@@ -85,6 +85,9 @@ _ci_execlog_flag_for() {
 # needed, then exec the real Bazel captured at setup. Startup flags, CI config
 # flags, and the caller's own arguments pass through unchanged.
 _ci_execlog_wrap_main() {
+  if [[ -n "${CI_LINUX_RUNTIME_CHECK:-}" ]]; then
+    python3 "$CI_LINUX_RUNTIME_CHECK" check || return $?
+  fi
   local subcommand flag arg
   subcommand="$(_ci_execlog_subcommand "$@")"
   flag="$(_ci_execlog_flag_for "$subcommand" "$@")"
