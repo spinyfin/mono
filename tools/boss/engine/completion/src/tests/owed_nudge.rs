@@ -377,3 +377,91 @@ async fn turning_the_flag_off_drops_a_wait_already_on_the_sweep() {
     assert!(handler.pending_background_nudge_execution_ids().is_empty());
     assert!(probes.snapshot().is_empty());
 }
+
+#[tokio::test]
+async fn build_wait_survives_the_done_report_already_in_force_when_it_was_held() {
+    let workspace = tempdir().unwrap();
+    let (_dir, db, _, _, execution_id) = fixture(workspace.path());
+    write_turn(&db, workspace.path(), &execution_id, &[WAITING]);
+    declare_no_changes_needed(&db, &execution_id);
+    let execution = db.get_execution(&execution_id).unwrap();
+    let TestHarness { handler, probes, .. } = TestHarness::new(db.clone(), StubPrDetector::ok(None));
+
+    let outcome = handler
+        .nudge_or_park(
+            &execution,
+            PROBE_NO_PR,
+            NO_PR_FINGERPRINT,
+            None,
+            StopOutcome::AwaitingInput,
+        )
+        .await;
+    assert!(matches!(outcome, StopOutcome::BuildWaitPending { .. }), "{outcome:?}");
+
+    let handler = handler.with_build_wait_horizon_secs(0);
+    assert_eq!(
+        handler.recheck_background_nudge(&execution_id).await,
+        Some(StopOutcome::AwaitingInput)
+    );
+    assert_eq!(probes.snapshot(), [(execution_id, PROBE_NO_PR.to_owned())]);
+}
+
+#[tokio::test]
+async fn dirty_workspace_no_op_report_is_refused_with_a_reason() {
+    let workspace = tempdir().unwrap();
+    let (_dir, db, _, _, execution_id) = fixture(workspace.path());
+    write_turn(&db, workspace.path(), &execution_id, &[WAITING]);
+    declare_no_changes_needed(&db, &execution_id);
+    let TestHarness { handler, probes, .. } = TestHarness::new(db.clone(), StubPrDetector::ok(None));
+    let handler = handler
+        .with_workspace_diff_verifier(StubWorkspaceDiffVerifier::dirty())
+        .with_background_activity_probe(Arc::new(FixedDescendantProbe(2)));
+    let expected = [(
+        execution_id.clone(),
+        refused_no_op_probe("the workspace still contains uncommitted or unpublished changes"),
+    )];
+
+    assert_eq!(handler.on_stop(&execution_id).await, StopOutcome::AwaitingInput);
+    assert_eq!(probes.snapshot(), expected);
+    assert_eq!(db.execution_run_done_outcome(&execution_id).unwrap(), None);
+
+    // Still owed: a prompt that never arrives is sent again by the sweep.
+    probes.set_delivery(NudgeDelivery::Withdrawn {
+        nudge_id: "nudge".to_owned(),
+    });
+    let handler = handler.with_build_wait_horizon_secs(0);
+    handler.recheck_background_nudge(&execution_id).await;
+    let sent = probes.snapshot();
+    assert_eq!(sent.len(), 2, "{sent:?}");
+    assert_eq!(sent[1], expected[0]);
+}
+
+#[tokio::test]
+async fn a_later_different_nudge_retires_the_build_wait_nudge() {
+    let workspace = tempdir().unwrap();
+    let (_dir, db, _, _, execution_id) = fixture(workspace.path());
+    write_turn(&db, workspace.path(), &execution_id, &[WAITING]);
+    let TestHarness { handler, probes, .. } = TestHarness::new(db.clone(), StubPrDetector::ok(None));
+    assert!(matches!(
+        handler.on_stop(&execution_id).await,
+        StopOutcome::BuildWaitPending { .. }
+    ));
+
+    write_turn(&db, workspace.path(), &execution_id, &["The build passed."]);
+    let execution = db.get_execution(&execution_id).unwrap();
+    handler
+        .nudge_or_park(
+            &execution,
+            "Push the new commits.",
+            "push_new_commits",
+            None,
+            StopOutcome::AwaitingInput,
+        )
+        .await;
+    assert_eq!(db.owed_nudge(&execution_id).unwrap(), None);
+
+    let handler = handler.with_build_wait_horizon_secs(0);
+    handler.recheck_background_nudge(&execution_id).await;
+    handler.recheck_background_nudge(&execution_id).await;
+    assert_eq!(probes.snapshot(), [(execution_id, "Push the new commits.".to_owned())]);
+}
