@@ -98,7 +98,8 @@ final class ChatScrollPositionTests: XCTestCase {
         XCTAssertFalse(policy.followsTail)
         XCTAssertEqual(policy.offsetAfterLayout(
             offset: 1399, oldHeight: 2000, newHeight: 2600, viewportHeight: 600), 1399)
-        policy.readerSettled(offset: 2000, contentHeight: 2600, viewportHeight: 600)
+        policy.readerSettled(
+            offset: 2000, startingAt: 1400, contentHeight: 2600, viewportHeight: 600)
         XCTAssertTrue(policy.followsTail)
     }
 
@@ -141,14 +142,26 @@ final class ChatScrollPositionTests: XCTestCase {
         XCTAssertEqual(policy.takePrependDelta(oldHeight: 5000, newHeight: 5200), 0)
     }
 
-    func testSettlingNearEndResumesFollowing() {
+    func testSettlingNearEndResumesFollowingAfterDownwardGesture() {
         var policy = ChatScrollPositionPolicy()
-        policy.readerDragged(offset: 1300, startingAt: 1400)
-        XCTAssertFalse(policy.followsTail)
-        policy.readerSettled(offset: 1380, contentHeight: 2000, viewportHeight: 600)
+        policy.readerDragged(offset: 1380, startingAt: 1300)
+        policy.readerSettled(
+            offset: 1380, startingAt: 1300, contentHeight: 2000, viewportHeight: 600)
         XCTAssertTrue(policy.followsTail)
         policy.readerDragged(offset: 1000, startingAt: 1380)
-        policy.readerSettled(offset: 1300, contentHeight: 2000, viewportHeight: 600)
+        policy.readerSettled(
+            offset: 1300, startingAt: 1380, contentHeight: 2000, viewportHeight: 600)
         XCTAssertFalse(policy.followsTail)
+    }
+
+    func testShortUpwardDragFromEndDoesNotResumeFollowing() {
+        var policy = ChatScrollPositionPolicy()
+        policy.readerDragged(offset: 1380, startingAt: 1400)
+        XCTAssertFalse(policy.followsTail)
+        policy.readerSettled(
+            offset: 1380, startingAt: 1400, contentHeight: 2000, viewportHeight: 600)
+        XCTAssertFalse(policy.followsTail)
+        XCTAssertEqual(policy.offsetAfterLayout(
+            offset: 1380, oldHeight: 2000, newHeight: 2000, viewportHeight: 600), 1380)
     }
 }
