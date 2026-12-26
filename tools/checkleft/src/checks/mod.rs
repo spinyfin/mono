@@ -19,6 +19,7 @@ use anyhow::Result;
 use crate::check::CheckRegistry;
 
 pub fn register_builtin_checks(registry: &mut CheckRegistry) -> Result<()> {
+    registry.register(bazel::BazelForbiddenDepsCheck)?;
     registry.register(bazel::BazelPoliciesCheck)?;
     registry.register(bazel::BazelrcPoliciesCheck)?;
     registry.register(bazel::BazelversionPoliciesCheck)?;

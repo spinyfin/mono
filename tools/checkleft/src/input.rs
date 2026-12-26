@@ -224,6 +224,12 @@ pub enum TreeVersion {
 }
 
 pub trait SourceTree: Send + Sync {
+    /// Absolute filesystem root for local trees, used by checks that invoke
+    /// workspace tools such as `bazel`. Non-local trees return `None`.
+    fn workspace_root(&self) -> Option<&Path> {
+        None
+    }
+
     fn read_file(&self, path: &Path) -> Result<Vec<u8>>;
 
     fn read_file_versioned(&self, path: &Path, version: TreeVersion) -> Result<Vec<u8>> {

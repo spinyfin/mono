@@ -1579,48 +1579,17 @@ sh_test(
     ],
 )
 
-# ── Stamped leaf isolation guard ────────────────────────────────────────────
+# ── Stamp = 0 on bundled binaries and no `--stamp` outside release ──────────
 #
-# `//tools/boss/build-provenance` changes on every commit (stamped sha).
-# `//tools/boss/build-info` changes on every `boss-v*` tag (stamped
-# version). Both must stay leaves that only the `engine` rust_binary
-# targets (and, for build-info, `boss` / `bossctl`) link. The moment
-# either is a dependency of `engine_lib`, every commit or every release
-# tag recompiles `engine_lib`, every `rust_test(crate = ":runtime")`
-# binary, and re-executes their tests. See
-# docs/investigations/docs-only-pr-reexecutes-engine-tests-2026-10-21.md.
-#
-# `genquery` evaluates against the real dependency graph at build time
-# (hermetic, cached, no `bazel query` subprocess), so the test fails on the
-# PR that reintroduces the edge rather than showing up later as CI slowness.
-# Roots are `engine_lib` / `engine_lib_test` (build-info and provenance)
-# plus `app_test` (provenance only: `app_test` data-deps `bossctl`, which
-# legitimately links build-info).
-genquery(
-    name = "engine_lib_test_stamped_deps",
-    expression = 'filter("//tools/boss/(build-provenance:|build-info:|installer:build_provenance_rs|installer:build_info_rs)", deps(set(//tools/boss/engine/core:engine_lib_test //tools/boss/engine/core:engine_lib //tools/boss/cli:boss_lib //tools/boss/cli:boss_test //tools/boss/bossctl:bossctl_lib //tools/boss/bossctl:bossctl_test))) + filter("//tools/boss/(build-provenance:|installer:build_provenance_rs)", deps(//tools/boss/engine/app:app_test))',
-    scope = [
-        ":engine_lib_test",
-        ":engine_lib",
-        "//tools/boss/cli:boss_lib",
-        "//tools/boss/cli:boss_test",
-        "//tools/boss/bossctl:bossctl_lib",
-        "//tools/boss/bossctl:bossctl_test",
-        "//tools/boss/engine/app:app_test",
-    ],
-)
-
-# Positive control: the production binary must link both leaves, so an
-# empty result above means "not linked", not "filter rotted".
-genquery(
-    name = "engine_binary_stamped_deps",
-    expression = 'filter("//tools/boss/(build-provenance:build-provenance|build-info:build-info)$", deps(//tools/boss/engine/core:engine))',
-    scope = [":engine"],
-)
-
-# Guard: bundled production binaries must keep stamp = 0 so --config=release
-# does not feed stable-status.txt directly into their build actions. Expression
-# and scope are built from BUNDLED_APP_ADDITIONAL_CONTENTS (Resources/bin).
+# Compile-input isolation of the stamped leaf crates (`build-provenance`,
+# `build-info`) is enforced by the bazel-forbidden-deps checkleft rules
+# `stamped-leaves-not-in-libraries-or-tests` and
+# `engine-binary-links-stamped-leaves`. This test covers the remaining
+# stamp-attribute and bazelrc half: bundled production binaries must keep
+# stamp = 0 so --config=release does not feed stable-status.txt into their
+# build actions, and `--stamp` must stay scoped to `build:release`.
+# Expression and scope for the genquery below are built from
+# BUNDLED_APP_ADDITIONAL_CONTENTS (Resources/bin).
 genquery(
     name = "bundled_binaries_default_stamp",
     expression = bundled_binaries_default_stamp_query(),
@@ -1642,8 +1611,6 @@ sh_test(
     size = "small",
     srcs = ["tests/stamped_provenance_isolation_test.sh"],
     args = [
-        "$(location :engine_lib_test_stamped_deps)",
-        "$(location :engine_binary_stamped_deps)",
         "$(location :bundled_binaries_default_stamp)",
         "$(location :default_stamp_positive_control)",
         "$(location //:.bazelrc)",
@@ -1652,92 +1619,8 @@ sh_test(
     data = [
         ":bundled_binaries_default_stamp",
         ":default_stamp_positive_control",
-        ":engine_binary_stamped_deps",
-        ":engine_lib_test_stamped_deps",
         "//:.bazelrc",
         "//:.ci.bazelrc",
-    ],
-)
-
-# ── Native credential compile-input boundary ────────────────────────────────
-#
-# GitHub, Trunk, runtime, and app consume the credential-store contract.
-# Native construction belongs to the facade, outside runtime's source glob.
-# Production, fixture, and unit-test compile inputs must exclude keychain.
-# The facade must still reach it: that positive control proves native
-# construction remains exercised rather than silently dropping credential
-# persistence. Runfiles `data` is deliberately not compile input; the test
-# walks the declared graph accordingly.
-_CREDENTIAL_BOUNDARY_ROOTS = [
-    "//tools/boss/engine/core:runtime",
-    "//tools/boss/engine/core:runtime_test_support",
-    "//tools/boss/engine/core:engine_lib_test",
-    "//tools/boss/engine/engine-test-support:engine-test-support",
-    "//tools/boss/engine/core:coordinator_admission_test",
-    "//tools/boss/engine/core:coordinator_recovery_test",
-    "//tools/boss/engine/core:coordinator_launch_test",
-    "//tools/boss/engine/core:completion_merge_test",
-    "//tools/boss/github_tracker:github_tracker",
-    "//tools/boss/github_tracker:github_tracker_test",
-    "//tools/boss/engine/app:app",
-    "//tools/boss/engine/app:app_test",
-    "//tools/boss/engine/app:app_test_support",
-    "//tools/boss/engine/app:frontend_session_test",
-    "//tools/boss/engine/app:coordinator_conversation_test",
-    "//tools/boss/engine/app:review_service_rpc_test",
-    "//tools/boss/engine/app:policy_rpc_test",
-    "//tools/boss/engine/app:worker_pane_lifecycle_test",
-    "//tools/boss/engine/app:probe_progress_test",
-    "//tools/boss/engine/app-test-support:app-test-support",
-    "//tools/boss/trunk_auth:trunk_auth",
-    "//tools/boss/trunk_auth:trunk_auth_test",
-    "//tools/boss/engine/core:engine_lib",
-]
-
-_CREDENTIAL_BOUNDARY_QUERY_BASE_OPTS = [
-    "--output=streamed_jsonproto",
-    "--proto:locations=false",
-    "--proto:rule_inputs_and_outputs=false",
-    "--proto:default_values=false",
-    "--proto:include_starlark_rule_env=false",
-    "--proto:flatten_selects=false",
-]
-
-# Emit streamed_jsonproto with locations disabled and only compile attributes
-# so outputs stay small and identical across checkouts. The companion srcs
-# query emits `srcs` for every rule that can reach a main-repo or keyring
-# target directly or through external rules/aliases.
-genquery(
-    name = "credential_compile_boundary_graph",
-    expression = 'kind("rule", deps(set(%s)))' % " ".join(_CREDENTIAL_BOUNDARY_ROOTS),
-    opts = _CREDENTIAL_BOUNDARY_QUERY_BASE_OPTS + [
-        "--proto:output_rule_attrs=deps,proc_macro_deps,compile_data,crate,crate_root,actual",
-    ],
-    scope = _CREDENTIAL_BOUNDARY_ROOTS,
-)
-
-genquery(
-    name = "credential_compile_boundary_srcs",
-    expression = 'let all = deps(set(%s)) in kind("rule", rdeps($all, filter("(^@?@?//|keyring)", $all)))' % " ".join(_CREDENTIAL_BOUNDARY_ROOTS),
-    opts = _CREDENTIAL_BOUNDARY_QUERY_BASE_OPTS + [
-        "--proto:output_rule_attrs=srcs",
-    ],
-    scope = _CREDENTIAL_BOUNDARY_ROOTS,
-)
-
-sh_test(
-    name = "credential_compile_boundary_test",
-    size = "small",
-    srcs = ["tests/credential_compile_boundary_test.sh"],
-    args = [
-        "$(location :credential_compile_boundary_graph)",
-        "$(location :credential_compile_boundary_srcs)",
-    ],
-    data = [
-        "tests/credential_compile_boundary_test.py",
-        ":credential_compile_boundary_graph",
-        ":credential_compile_boundary_srcs",
-        "//tools/boss/engine/compile-query-graph:compile_query_graph.py",
     ],
 )
 

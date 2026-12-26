@@ -344,7 +344,9 @@ def runtime_libraries():
             # are linked only by the `engine` rust_binary targets in
             # `core/BUILD.bazel`, which hand the values to
             # `build_info::install_provenance` at startup. See
-            # `stamped_provenance_isolation_test` in `core/BUILD.bazel`.
+            # bazel-forbidden-deps checkleft rules
+            # `stamped-leaves-not-in-libraries-or-tests` and
+            # `engine-binary-links-stamped-leaves`.
             "//tools/boss/backoff",
             "//tools/boss/claude_client",
             "//tools/boss/codex_auth",

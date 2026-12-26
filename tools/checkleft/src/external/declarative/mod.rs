@@ -986,7 +986,7 @@ fn non_empty(field: &str, value: String) -> Result<String> {
 /// all) silently doubles the workspace's daemon count. Outside CI the env var is
 /// unset and bazel just uses its ambient defaults, matching a developer's own
 /// `bazel` invocations.
-pub(super) fn ci_bazel_startup_flags() -> Vec<String> {
+pub(crate) fn ci_bazel_startup_flags() -> Vec<String> {
     std::env::var("CI_BAZEL_STARTUP_FLAGS")
         .ok()
         .map(|val| val.split_whitespace().map(str::to_owned).collect())

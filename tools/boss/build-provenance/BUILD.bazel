@@ -27,8 +27,9 @@ rust_library(
     # `engine_lib`. Its source embeds the commit sha, so every dependent
     # recompiles on every commit; the binaries hand the values to engine_lib
     # at runtime instead (build_info::install_provenance). Package-level
-    # visibility cannot express "binaries only", so
-    # //tools/boss/engine/core:stamped_provenance_isolation_test enforces it.
+    # visibility cannot express "binaries only", so the bazel-forbidden-deps
+    # checkleft rules `stamped-leaves-not-in-libraries-or-tests` and
+    # `engine-binary-links-stamped-leaves` enforce it.
     visibility = [
         "//tools/boss/engine/core:__pkg__",
     ],

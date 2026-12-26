@@ -193,6 +193,10 @@ impl LocalSourceTree {
 }
 
 impl SourceTree for LocalSourceTree {
+    fn workspace_root(&self) -> Option<&Path> {
+        Some(&self.root)
+    }
+
     fn read_file(&self, path: &Path) -> Result<Vec<u8>> {
         let path = self.resolve_checked_path(path)?;
         fs::read(&path).with_context(|| format!("failed to read file {}", path.display()))
