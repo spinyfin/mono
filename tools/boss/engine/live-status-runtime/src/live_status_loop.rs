@@ -897,6 +897,25 @@ pub fn normalize_lines(
         .collect()
 }
 
+fn progressive_assistant_block_id(entry: &Value) -> Option<&str> {
+    if entry.get("type").and_then(Value::as_str) != Some("assistant") {
+        return None;
+    }
+    entry
+        .get("content")
+        .and_then(Value::as_array)
+        .filter(|blocks| blocks.len() == 1)
+        .and_then(|blocks| blocks.first())
+        .filter(|block| {
+            matches!(
+                block.get("type").and_then(Value::as_str),
+                Some("tool_use" | "text" | "thinking")
+            )
+        })
+        .and_then(|block| block.get("id"))
+        .and_then(Value::as_str)
+}
+
 fn ingest_transcript_generation(
     driver: &dyn AgentDriver,
     session: &mut Option<Box<dyn TranscriptSessionNormalizer>>,
@@ -910,7 +929,18 @@ fn ingest_transcript_generation(
         buffer.clear();
         *generation = next_generation;
     }
-    buffer.extend(normalize_lines(driver, session, lines));
+    for entry in normalize_lines(driver, session, lines) {
+        if let Some(id) = progressive_assistant_block_id(&entry)
+            && let Some(existing) = buffer
+                .iter_mut()
+                .rev()
+                .find(|prev| progressive_assistant_block_id(prev) == Some(id))
+        {
+            *existing = entry;
+            continue;
+        }
+        buffer.push(entry);
+    }
 }
 
 fn start_transcript_tail(

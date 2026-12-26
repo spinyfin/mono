@@ -254,7 +254,12 @@ impl AgentDriver for OpencodeBedrockDriver {
         self.agent_rules_preamble_with_options(checkleft_pinned, &LaunchOptions::default())
     }
     fn agent_rules_preamble_with_options(&self, checkleft_pinned: bool, options: &LaunchOptions) -> String {
-        agent_rules_preamble!("via an engine-owned ACP journal and guarded opencode tools.", "").replace(
+        agent_rules_preamble!(
+            "via an engine-owned ACP journal and guarded opencode tools.",
+            "\nWrite short progress updates in one or two sentences when starting, when changing direction, \
+             and at the end. Keep them brief, and do not write a message with every tool call."
+        )
+        .replace(
             "{checkleft}",
             crate::checkleft_preamble_sentence_for_options(checkleft_pinned, options.skip_prepush_checkleft_gate),
         )

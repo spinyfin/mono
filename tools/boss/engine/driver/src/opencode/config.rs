@@ -75,7 +75,7 @@ pub fn render_with_endpoint_for(
             profile.model.id: {
                 "name": profile.model.display_name,
                 "tool_call": true,
-                "reasoning": true,
+                "reasoning": profile.model.reasoning,
                 "limit": {
                     "context": profile.model.context_limit,
                     "output": profile.model.output_limit,

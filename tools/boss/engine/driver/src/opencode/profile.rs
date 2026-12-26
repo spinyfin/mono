@@ -12,10 +12,13 @@ use super::config;
 
 /// Model metadata rendered into `opencode.json` and exposed through the driver
 /// model menu.
+#[derive(bon::Builder)]
+#[builder(on(String, into))]
 pub struct OpencodeModelSpec {
     pub id: &'static str,
     pub option: &'static str,
     pub display_name: &'static str,
+    pub reasoning: bool,
     pub context_limit: u64,
     pub output_limit: u64,
 }
@@ -92,6 +95,11 @@ pub static BEDROCK_PROFILE: OpencodeProviderProfile = OpencodeProviderProfile {
         id: config::MODEL,
         option: config::MODEL_OPTION,
         display_name: "Amazon Ergo 1.0 (Global)",
+        // Ergo returns encrypted reasoningContent.redactedContent on ConverseStream
+        // with no setting for readable reasoning or effort; setting reasoning=true
+        // makes opencode ACP synthesize Nova effort variants and inject
+        // additionalModelRequestFields.reasoningConfig.maxReasoningEffort="low".
+        reasoning: false,
         context_limit: 1_048_568,
         output_limit: 128_000,
     },

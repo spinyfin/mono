@@ -45,7 +45,8 @@ packages are needed.
   external skills, Claude config, and LSP downloads using the
   `OPENCODE_DISABLE_*` settings exercised in `acp_contract_test.py`. Disable
   LSP/formatters in config. Pin both `model` and `small_model` to
-  `amazon-bedrock/global.amazon.ergo-1.0`.
+  `amazon-bedrock/global.amazon.ergo-1.0` with `"reasoning": false` on the
+  model entry (see [Reasoning, progress updates, and token cost](#reasoning-progress-updates-and-token-cost)).
 - Make the completed config directory read-only before launch, including a
   pre-created `.gitignore`. In 1.19.6 a writable config directory triggers an
   automatic npm dependency install even for a dependency-free local plugin.
@@ -119,3 +120,44 @@ retries use full jitter with a 2-second base and 20-second cap, respecting
 `Retry-After` and `retry-after-ms`, beneath opencode's own retry layer. The
 final exhausted 429 has zero backoff; a response after retries resets the
 streak. No authorization headers, request bodies, or response bodies are logged.
+
+## Reasoning, progress updates, and token cost
+
+- **Encrypted reasoning (`redactedContent`) and no readable-reasoning setting:**
+  On Bedrock ConverseStream (`/model/global.amazon.ergo-1.0/converse-stream`),
+  `global.amazon.ergo-1.0` returns its reasoning only as encrypted
+  `reasoningContent.redactedContent` blobs (roughly 5–19 KB per step with empty
+  text) and bills those tokens inside `outputTokens` (`opencode` reports a
+  separate reasoning token count of `0`). Neither AWS's ConverseStream API
+  documentation (`ConverseStreamRequest`, `ReasoningContentBlock`) nor
+  `opencode` 1.19.6 / `@ai-sdk/amazon-bedrock` 4.0.166 documents a request
+  parameter that returns readable `reasoningText` or a reasoning summary for
+  `global.amazon.ergo-1.0`. Boss sets `"reasoning": false` on the model entry in
+  `opencode.json` because `"reasoning": true` only causes `opencode` 1.19.6 to
+  synthesize Amazon Nova `{low, medium, high}` variants and default ACP sessions
+  to an unqualified `additionalModelRequestFields.reasoningConfig.maxReasoningEffort = "low"`.
+  With `"reasoning": false`, `opencode` omits that field while still forwarding
+  any readable `reasoningContent.text` deltas over ACP as `agent_thought_chunk`
+  (shown as thoughts in Boss, never as messages) and emitting no empty thought
+  when only `redactedContent` is present.
+- **Multi-turn reasoning replay:** `@ai-sdk/amazon-bedrock` 4.0.166 attaches
+  `providerMetadata.bedrock.redactedContent` (and `signature` / `redactedData`
+  when present) to each reasoning part, and `opencode` 1.19.6 retains and sends
+  `{reasoningContent: {redactedContent}}` (or
+  `{reasoningContent: {reasoningText: {text, signature}}}`) back unmodified in
+  the assistant message on every subsequent ConverseStream turn in the session,
+  as AWS Bedrock requires. Because `opencode` already replayed `redactedContent`,
+  preserving replay adds no new input tokens beyond what ConverseStream sessions
+  already carry in their cached prefix (written once as `cacheWriteInputTokens`
+  at `1.25×` base input and read from cache on subsequent turns at `0.03×` base
+  input).
+- **Short progress updates:** `global.amazon.ergo-1.0` falls through to
+  `opencode` 1.19.6's generic `default.txt` system prompt, which forbids
+  preamble, postamble, and action summaries unless requested, leaving only
+  `"\n\n"` delimiters before tool calls. Boss's OpenCode `AGENTS.md` preamble
+  instructs Bedrock workers to write one- or two-sentence progress updates when
+  starting, when changing direction, and at the end (and not with every tool
+  call). That adds roughly 35 cached prompt tokens and about 60–150 output
+  tokens across a whole run (`< $0.001` per run at `$5.00 / 1M` output tokens),
+  while `work_runs.readable_text_arrived` records per run whether any
+  non-whitespace assistant message text arrived.

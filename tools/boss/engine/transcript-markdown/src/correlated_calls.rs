@@ -21,23 +21,25 @@ pub(super) fn parse_paired(
     let mut seq: u64 = 0;
 
     for value in values {
-        let call_id = if value["type"] == "assistant" {
+        let block_type = if value["type"] == "assistant" {
             value["content"]
                 .as_array()
                 .filter(|blocks| blocks.len() == 1)
                 .and_then(|blocks| blocks.first())
-                .filter(|block| block["type"] == "tool_use")
-                .and_then(|block| block["id"].as_str())
+                .and_then(|block| {
+                    let kind = block["type"].as_str()?;
+                    matches!(kind, "tool_use" | "text" | "thinking").then_some((kind, block["id"].as_str()?))
+                })
         } else {
             None
         };
 
-        if let Some(id) = call_id {
+        if let Some((kind, id)) = block_type {
             let next_seq = seq;
             let mut parsed = parse_one(&value, &mut seq);
             if let Some(mut event) = parsed.pop() {
                 if let Some(&position) = positions.get(id) {
-                    // An update keeps the call's identity: `seq` orders the
+                    // An update keeps the block's identity: `seq` orders the
                     // conversation and keys rows, so consume no new number.
                     event.seq = events[position].seq;
                     seq = next_seq;
@@ -45,7 +47,9 @@ pub(super) fn parse_paired(
                 } else {
                     let position = events.len();
                     positions.insert(id.to_owned(), position);
-                    index_ids.insert(position, id.to_owned());
+                    if kind == "tool_use" {
+                        index_ids.insert(position, id.to_owned());
+                    }
                     events.push(event);
                 }
             }
