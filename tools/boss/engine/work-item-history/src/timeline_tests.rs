@@ -300,7 +300,7 @@ fn a_second_press_keeps_the_earlier_wait() {
         [
             "You asked to merge when ready: PR #5428",
             "Merge waited 5m for required checks: PR #5428",
-            "You asked to merge when ready: PR #5428",
+            "You asked to merge: PR #5428",
         ]
     );
 }
@@ -441,4 +441,123 @@ fn head_update_uses_the_publication_time_when_recorded() {
     // A record made after Boss had already seen the head is not the publication.
     assert_eq!(updates[2].occurred_at_epoch_s, Some(T0 + 3000));
     assert!(updates[2].detail.as_deref().unwrap().contains("Boss noticed"));
+}
+
+/// [`ledger`] with the classification the direct-merge writer adds to a
+/// failed attempt.
+fn classified(rows: &[(i64, &str, &str)], classification: &str) -> Vec<HistoryAuditRow> {
+    let mut ledger = ledger(rows);
+    for row in ledger.iter_mut() {
+        let mut payload: serde_json::Value = serde_json::from_str(row.new_value.as_deref().unwrap()).unwrap();
+        if payload["event"] == "attempt_failed" {
+            payload["classification"] = json!(classification);
+            row.new_value = Some(payload.to_string());
+        }
+    }
+    ledger
+}
+
+fn merge_events(rows: Vec<HistoryAuditRow>) -> Vec<WorkItemHistoryEvent> {
+    build(&snapshot(rows), true)
+        .events
+        .into_iter()
+        .filter(|e| !matches!(e.kind, Kind::WorkItemCreated | Kind::PrOpened))
+        .collect()
+}
+
+/// The rows the writers record for a press while checks are still pending.
+const WAITING_PRESS: [(i64, &str, &str); 5] = [
+    (0, "requested", "merge_when_ready"),
+    (0, "merge_attempted", "merge_when_ready"),
+    (1, "accepted", "active"),
+    (1, "deferred", "waiting_for_checks"),
+    (1, "attempt_failed", "direct_merge_error"),
+];
+
+#[test]
+fn a_waiting_press_shows_its_wait_and_no_failure() {
+    for classification in ["waiting_for_checks", "mergeability_unsettled", "not_answered"] {
+        let events = merge_events(classified(&WAITING_PRESS, classification));
+        let titles: Vec<_> = events.iter().map(|e| e.title.as_str()).collect();
+        assert_eq!(
+            titles,
+            [
+                "You asked to merge when ready: PR #5428",
+                "Merge waiting for required checks: PR #5428",
+            ],
+            "{classification}"
+        );
+        let failed = &events[0].metadata["merge_records"][3];
+        assert_eq!(failed["event"], "attempt_failed");
+        assert_eq!(failed["classification"], classification);
+    }
+}
+
+#[test]
+fn failed_retries_of_a_standing_request_do_not_interrupt_its_wait() {
+    let mut rows = WAITING_PRESS.to_vec();
+    rows.extend([
+        (60, "merge_attempted", "checks_passed"),
+        (61, "attempt_failed", "direct_merge_error"),
+        // A second press, refused before it was taken up.
+        (120, "requested", "merge_when_ready"),
+        (180, "merge_attempted", "checks_passed"),
+        (181, "attempt_failed", "direct_merge_error"),
+        (900, "merged", "merged"),
+    ]);
+    let titles: Vec<_> = merge_events(classified(&rows, "not_answered"))
+        .into_iter()
+        .map(|e| e.title)
+        .collect();
+    assert!(!titles.iter().any(|t| t.contains("failed")), "{titles:?}");
+    assert_eq!(titles.last().unwrap(), "Pull request merged: PR #5428");
+}
+
+#[test]
+fn a_failure_no_standing_request_outlives_is_shown() {
+    let rows = [
+        (0, "requested", "merge_when_ready"),
+        (0, "merge_attempted", "merge_when_ready"),
+        (1, "attempt_failed", "direct_merge_error"),
+    ];
+    let titles: Vec<_> = merge_events(classified(&rows, "permission"))
+        .into_iter()
+        .map(|e| e.title)
+        .collect();
+    assert_eq!(
+        titles,
+        [
+            "You asked to merge: PR #5428",
+            "Merge attempt failed (direct merge error): PR #5428",
+        ]
+    );
+}
+
+#[test]
+fn a_press_with_nothing_after_it_is_not_a_standing_request() {
+    assert_eq!(
+        titles(&[(0, "requested", "merge_when_ready")]),
+        ["You asked to merge: PR #5428"]
+    );
+}
+
+#[test]
+fn park_ids_are_not_ordered_against_audit_ids() {
+    let row = |id: i64, property: &str, value: &str| {
+        HistoryAuditRow::builder()
+            .id(id)
+            .work_item_id("wrk_root")
+            .property(property)
+            .new_value(value)
+            .actor("engine")
+            .changed_at((T0 + 100).to_string())
+            .basis("test")
+            .build()
+    };
+    let events = merge_events(vec![
+        row(50, "pr_head_sha", "85b42b5aaaa111"),
+        row(1, "park_schedule", r#"{"event":"woken"}"#),
+    ]);
+    let kinds: Vec<_> = events.iter().map(|e| e.kind).collect();
+    assert_eq!(kinds, [Kind::PrHeadUpdated, Kind::ParkScheduleChanged]);
 }

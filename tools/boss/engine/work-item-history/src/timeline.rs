@@ -6,9 +6,10 @@ use serde_json::{Value, json};
 
 use crate::kind_priority;
 
-/// Sort ascending by time. Within a second, ledger rows keep the order they
-/// were recorded in (their numeric id). Everything else shares no order with
-/// them, so kind priority decides where the two sequences interleave.
+/// Sort ascending by time. Within a second, `audit:` ledger rows keep the order
+/// they were recorded in (their numeric id). Everything else shares no order
+/// with them, including park rows, whose ids count separately, so kind priority
+/// decides where the two sequences interleave.
 pub(crate) fn sort(events: &mut Vec<WorkItemHistoryEvent>) {
     let time = |event: &WorkItemHistoryEvent| {
         (
@@ -17,10 +18,13 @@ pub(crate) fn sort(events: &mut Vec<WorkItemHistoryEvent>) {
         )
     };
     let audit_id = |event: &WorkItemHistoryEvent| event.metadata.get("audit_id").and_then(Value::as_i64);
-    let (mut recorded, mut other): (Vec<_>, Vec<_>) =
-        std::mem::take(events).into_iter().partition(|e| audit_id(e).is_some());
+    let (mut recorded, mut other): (Vec<_>, Vec<_>) = std::mem::take(events)
+        .into_iter()
+        .partition(|e| e.id.starts_with("audit:") && audit_id(e).is_some());
     recorded.sort_by_key(|e| (time(e), audit_id(e)));
-    other.sort_by(|a, b| (time(a), kind_priority(a.kind), &a.id).cmp(&(time(b), kind_priority(b.kind), &b.id)));
+    other.sort_by(|a, b| {
+        (time(a), kind_priority(a.kind), audit_id(a), &a.id).cmp(&(time(b), kind_priority(b.kind), audit_id(b), &b.id))
+    });
     let (mut recorded, mut other) = (recorded.into_iter().peekable(), other.into_iter().peekable());
     loop {
         let take_recorded = match (recorded.peek(), other.peek()) {

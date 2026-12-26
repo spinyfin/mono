@@ -956,6 +956,7 @@ fn build_audit_event(
             metadata.insert("merge_event".into(), json!(event_name));
             for field in [
                 "intent_id",
+                "classification",
                 "head_sha",
                 "surface",
                 "origin",
