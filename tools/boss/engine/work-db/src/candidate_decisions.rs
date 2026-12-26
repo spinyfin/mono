@@ -120,6 +120,11 @@ pub fn create_task_from_candidate_in_transaction(
             }
         }
     }
+    // With the kill switch off, only the candidate's own project is inherited.
+    if !crate::followup_placement::keep_origin_project_enabled(tx)? {
+        first_origin_project_id = None;
+    }
+    let postmortem_own_project_id = postmortem_project_id.clone().flatten();
     let origin_project_id =
         postmortem_project_id.unwrap_or_else(|| candidate.project_id.clone().or(first_origin_project_id));
     let effort = candidate
@@ -129,7 +134,7 @@ pub fn create_task_from_candidate_in_transaction(
         .transpose()
         .map_err(anyhow::Error::msg)?;
     let created_via = format!("{CREATED_VIA_CANDIDATE_PREFIX}{id}");
-    let resolved_placement = crate::followup_placement::resolve_followup_placement_in_tx(
+    let resolved_placement = crate::followup_placement::resolve_candidate_placement_in_tx(
         tx,
         crate::followup_placement::FollowupPlacementRequest::builder()
             .origin_product_id(&candidate.product_id)
@@ -139,6 +144,7 @@ pub fn create_task_from_candidate_in_transaction(
             .no_project(choice.no_project)
             .maybe_explicit_project_id(choice.project_id)
             .build(),
+        postmortem_own_project_id.as_deref(),
     )?;
     // An explicit project is recorded just as `no_project` is by the placement rule.
     let placement_note = match (&resolved_placement.placement, choice.project_id) {

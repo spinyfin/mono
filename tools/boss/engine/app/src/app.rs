@@ -1702,6 +1702,12 @@ impl ServerState {
         )?;
         work_db.repair_terminal_run_rows()?;
         work_db.set_metadata(
+            boss_feature_flags::FOLLOWUP_KEEP_ORIGIN_PROJECT_FLAG,
+            &feature_flags
+                .is_enabled(boss_feature_flags::FOLLOWUP_KEEP_ORIGIN_PROJECT_FLAG)
+                .to_string(),
+        )?;
+        work_db.set_metadata(
             boss_feature_flags::BEDROCK_TRAFFIC_ALLOCATION_FLAG,
             &feature_flags
                 .is_enabled(boss_feature_flags::BEDROCK_TRAFFIC_ALLOCATION_FLAG)
