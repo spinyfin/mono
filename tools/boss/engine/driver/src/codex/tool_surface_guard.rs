@@ -357,13 +357,9 @@ def stdin_channel_detail(group, cwd, files_proven):
         before = arguments[:sep]
         i, noexec_only = 0, False
         while i < len(before):
-            tok = before[i]
-            if tok == "-n" or (program == "zsh" and tok == "--noexec"):
-                noexec_only, i = True, i + 1
-            elif tok == "-o" and i + 1 < len(before) and before[i + 1] == "noexec":
-                noexec_only, i = True, i + 2
-            else:
-                noexec_only = False
+            width = noexec_option_width(program, before, i)
+            noexec_only, i = bool(width), i + width
+            if not width:
                 break
         if noexec_only and arguments[sep + 1:]:
             return None

@@ -345,20 +345,31 @@ def has_substitution(command):
     masked, expanded = mask_heredoc_bodies(command, True)
     if any(expanding_body_substitutes(body) for body in expanded):
         return True
+    # Either scan may detect. Skipping comments stops a quote inside one from
+    # hiding later text; reading them too means a hash mistaken for the start
+    # of a comment can never hide a substitution.
+    return _scan_substitution(masked, False) or _scan_substitution(masked, True)
+
+
+def _scan_substitution(masked, skip_comments):
     quote, escaped, skip, comment = None, False, False, False
+    word = WordStart()
     for index, char in enumerate(masked):
         if comment:
             if char == chr(10):
                 comment = False
+                word.feed(char)
             continue
         if skip:
             skip = False
             continue
         if escaped:
             escaped = False
+            word.feed(char, True)
             continue
         if char == chr(92) and quote != chr(39):
             escaped = True
+            word.feed(char, True)
             continue
         if is_ansi_open(masked, index, quote):
             quote, skip = ANSI, True
@@ -366,26 +377,17 @@ def has_substitution(command):
         if quote == ANSI:
             if char == chr(39):
                 quote = None
+            word.feed(char, True)
             continue
+        if skip_comments and quote is None and char == "#" and word.at_start:
+            comment = True
+            continue
+        word.feed(char, quote is not None or char in (chr(34), chr(39)))
         if char in (chr(34), chr(39)):
             if quote == char:
                 quote = None
             elif quote is None:
                 quote = char
-        elif (
-            quote is None
-            and char == "#"
-            and (index == 0 or masked[index - 1].isspace() or masked[index - 1] in ";|&()<>")
-        ):
-            slashes = 0
-            j = index - 2
-            while j >= 0 and masked[j] == chr(92):
-                slashes += 1
-                j -= 1
-            escaped_space = index > 0 and masked[index - 1].isspace() and slashes % 2 == 1
-            if not escaped_space:
-                comment = True
-                continue
         if quote != chr(39) and (char == chr(96) or masked[index : index + 2] == "$("):
             return True
     return False
@@ -499,6 +501,29 @@ def _emit_token_parts(parts):
     return "".join(out) if out else "''"
 
 
+def _check_unquoted_expansion(var_name, value, ifs_modified):
+    # Refuse an unquoted loop variable whose expansion bash would not keep as
+    # the single word the guards see.
+    if value == "":
+        fail_closed(
+            "unquoted $%s in for loop expands to an empty value and would be dropped by bash; "
+            'quote it as "$%s" or remove the empty word'
+            % (var_name, var_name)
+        )
+    if ifs_modified:
+        fail_closed(
+            "unquoted $%s in for loop cannot be inspected when IFS is modified; "
+            'quote it as "$%s" or avoid changing IFS'
+            % (var_name, var_name)
+        )
+    if any(c.isspace() or c in "*?[" for c in value):
+        fail_closed(
+            "unquoted $%s in for loop would word-split or glob-expand value %r; "
+            'quote it as "$%s" or avoid whitespace/glob characters'
+            % (var_name, value, var_name)
+        )
+
+
 def _expand_for_token_parts(token, lit, var_name, value, ifs_modified=False, segs=None):
     if var_name is None:
         return [(ch, flag) for ch, flag in zip(token, lit)]
@@ -519,24 +544,7 @@ def _expand_for_token_parts(token, lit, var_name, value, ifs_modified=False, seg
                     inner = token[index + 2 : close]
                     if inner == var_name:
                         if flag is False:
-                            if value == "":
-                                fail_closed(
-                                    "unquoted $%s in for loop expands to an empty value and would be dropped by bash; "
-                                    'quote it as "$%s" or remove the empty word'
-                                    % (var_name, var_name)
-                                )
-                            if ifs_modified:
-                                fail_closed(
-                                    "unquoted $%s in for loop cannot be inspected when IFS is modified; "
-                                    'quote it as "$%s" or avoid changing IFS'
-                                    % (var_name, var_name)
-                                )
-                            if any(c.isspace() or c in "*?[" for c in value):
-                                fail_closed(
-                                    "unquoted $%s in for loop would word-split or glob-expand value %r; "
-                                    'quote it as "$%s" or avoid whitespace/glob characters'
-                                    % (var_name, value, var_name)
-                                )
+                            _check_unquoted_expansion(var_name, value, ifs_modified)
                         parts.append((value, True))
                         index = close + 1
                         continue
@@ -554,24 +562,7 @@ def _expand_for_token_parts(token, lit, var_name, value, ifs_modified=False, seg
                 match = re.match(r"[A-Za-z_][A-Za-z0-9_]*", token[index + 1 : name_end])
                 if match and match.group(0) == var_name:
                     if flag is False:
-                        if value == "":
-                            fail_closed(
-                                "unquoted $%s in for loop expands to an empty value and would be dropped by bash; "
-                                'quote it as "$%s" or remove the empty word'
-                                % (var_name, var_name)
-                            )
-                        if ifs_modified:
-                            fail_closed(
-                                "unquoted $%s in for loop cannot be inspected when IFS is modified; "
-                                'quote it as "$%s" or avoid changing IFS'
-                                % (var_name, var_name)
-                            )
-                        if any(c.isspace() or c in "*?[" for c in value):
-                            fail_closed(
-                                "unquoted $%s in for loop would word-split or glob-expand value %r; "
-                                'quote it as "$%s" or avoid whitespace/glob characters'
-                                % (var_name, value, var_name)
-                            )
+                        _check_unquoted_expansion(var_name, value, ifs_modified)
                     parts.append((value, True))
                     index += 1 + len(var_name)
                     continue
@@ -889,6 +880,24 @@ def _parse_for_block(records, start, for_depth):
     return var_name, words, body_records, done_index + 1
 
 
+def _reject_quoted_delimiter_by_loop_keyword(records):
+    # A quoted or escaped `;`, `|`, `&&` or parenthesis is an argument to bash
+    # but splits records here, so a neighbouring `for`, `do` or `done` could be
+    # an argument too and the loop would be read with the wrong extent.
+    keywords = ("for", "do", "done")
+    for index, rec in enumerate(records):
+        if rec or not rec.quoted_boundary:
+            continue
+        before = records[index - 1] if index else None
+        after = records[index + 1] if index + 1 < len(records) else None
+        if (before and before[-1] in keywords) or (after and after[0] in keywords):
+            fail_closed(
+                "a quoted or escaped shell delimiter next to for, do or done cannot be inspected "
+                "in a command with a for loop; move that argument away from the loop keyword "
+                "or run the commands separately"
+            )
+
+
 def expand_for_loops(command, for_depth=0):
     if feature_flag_disabled(SHELL_NOEXEC_AND_LITERAL_FOR_FLAG):
         return command, False
@@ -897,6 +906,7 @@ def expand_for_loops(command, for_depth=0):
         return command, False
     if not any(rec and _is_unquoted_keyword(rec, "for", 0) for rec in records):
         return command, False
+    _reject_quoted_delimiter_by_loop_keyword(records)
     if any(getattr(rec, "body", "") or getattr(rec, "body_span", None) for rec in records):
         fail_closed(
             "heredocs cannot be combined with a for loop; "

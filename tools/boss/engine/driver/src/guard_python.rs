@@ -878,13 +878,10 @@ def _check_noexec_shell(group, rest, base):
             break
         if token == "-" or (not token.startswith("-") and not token.startswith("+")):
             break
-        if token == "-n" or (base == "zsh" and token == "--noexec"):
+        width = noexec_option_width(base, rest, index)
+        if width:
             saw_noexec = True
-            index += 1
-            continue
-        if token == "-o" and index + 1 < len(rest) and rest[index + 1] == "noexec":
-            saw_noexec = True
-            index += 2
+            index += width
             continue
         if not token.startswith("--") and token.startswith("-"):
             if "n" in token[1:]:
@@ -1206,6 +1203,8 @@ class CommandGroup(list):
         self.quote_segments = quote_segments
         self.expanding_body = False
         self.boundary = boundary
+        # True when the boundary token was quoted or escaped in the source.
+        self.quoted_boundary = False
         self.error = error
         self.pipe_sources = []
 
@@ -1446,16 +1445,53 @@ def strip_line_continuations(text):
     return chr(10).join(out + ([current] if current else []))
 
 
+class WordStart:
+    # Whether a hash at the current position starts a comment: only when the
+    # previous character was an unquoted, unescaped blank or metacharacter.
+    # A `)` counts only when it closes a plain subshell opened in the same
+    # text; after a process substitution or similar the word carries on.
+    # Saying no when unsure keeps the following text visible to the guards.
+    def __init__(self):
+        self.at_start = True
+        self.parens = []
+        self.previous = ''
+
+    def feed(self, char, literal=False):
+        if literal:
+            self.at_start = False
+        elif char == '(':
+            self.parens.append(not (self.previous and self.previous in '<>$@*+?!='))
+            self.at_start = True
+        elif char == ')':
+            self.at_start = bool(self.parens) and self.parens.pop()
+        else:
+            self.at_start = char in ' \t\n;&|<>'
+        self.previous = '' if literal else char
+
+
+def noexec_option_width(program, arguments, index):
+    # How many arguments the strict no-execute option at `index` consumes, or 0
+    # when it is not one. Both the syntax-check guards use this set.
+    token = arguments[index]
+    if token == '-n' or (program == 'zsh' and token == '--noexec'):
+        return 1
+    if token == '-o' and arguments[index + 1:index + 2] == ['noexec']:
+        return 2
+    return 0
+
+
 def shell_text(text):
     # Comments cannot open quotes. Protect fd redirections from punctuation
     # splitting, while preserving quoted data exactly.
     out, quote, escaped, comment, index = [], None, False, False, 0
+    word = WordStart()
     while index < len(text):
         char = text[index]
         if comment:
             if char == chr(10):
                 comment = False
                 out.append(char)
+                word.feed(char)
             index += 1
             continue
         if escaped:
@@ -1466,6 +1502,7 @@ def shell_text(text):
                 if char == chr(36):
                     char = chr(2)
             out.append(char)
+            word.feed(char, True)
             escaped = False
             index += 1
             continue
@@ -1485,20 +1522,12 @@ def shell_text(text):
             continue
         elif char in (chr(39), chr(34)):
             quote = char
-        elif char == '#' and (index == 0 or text[index - 1].isspace() or text[index - 1] in ';|&()<>'):
-            # An escaped space is still inside a word, so a hash after that
-            # space does not start a comment and later commands stay visible.
-            slashes = 0
-            j = index - 2
-            while j >= 0 and text[j] == chr(92):
-                slashes += 1
-                j -= 1
-            escaped_space = index > 0 and text[index - 1].isspace() and slashes % 2 == 1
-            if not escaped_space:
-                comment = True
-                index += 1
-                continue
-        elif char == '&':
+        elif char == '#' and word.at_start:
+            comment = True
+            index += 1
+            continue
+        word.feed(char, quote is not None or char in (chr(92), chr(34), chr(39)))
+        if quote is None and char == '&':
             before = text[index - 1:index]
             after = text[index + 1:index + 2]
             if before in ('>', '<') or after == '>':
@@ -1506,7 +1535,7 @@ def shell_text(text):
             elif before == '|':
                 index += 1
                 continue
-        elif char == '|' and text[index - 1:index] == '>':
+        elif quote is None and char == '|' and text[index - 1:index] == '>':
             char = '__GUARD_REDIRECT_PIPE__'
         out.append(char)
         index += 1
@@ -1587,6 +1616,7 @@ def command_records(command, stripped=False):
                 current_literal = []
                 current_segments = [] if segments is not None else None
                 groups.append(CommandGroup([], boundary=token))
+                groups[-1].quoted_boundary = any(literal[index])
             else:
                 token_owners[index] = len(groups)
                 current.append(token)
@@ -2607,7 +2637,7 @@ for bad, needle in (
 ):
     check_denied(bad, needle)
 
-# Allowed literal for loops (including both reported examples).
+# Allowed literal for loops.
 ex1 = "for t in BossTestsShard3 BossTestsShard4; do echo \"== $t\"; bazel query \"labels(srcs, //tools/boss/app-macos:$t)\" 2>/dev/null | rg 'CoordinatorThreads'; done"
 b1 = check_allowed(ex1)
 assert "BossTestsShard3" in b1[0] and "BossTestsShard4" in b1[0], b1
@@ -2786,7 +2816,42 @@ for bt_cmd in (
 
 # An escaped space before # does not start a comment, so a following substitution is still caught.
 assert has_substitution(r"echo foo\ #$(id)")
-assert not has_substitution(r"echo foo\\ #$(id)")
+# A substitution in a real comment is refused too: detection never depends on
+# the comment rule alone.
+assert has_substitution(r"echo foo\\ #$(id)")
+
+# A hash that is part of a word does not start a comment, so the substitution is
+# refused and the inner command stays visible to the other guards.
+for hidden in (
+    r"echo \;#$(sudo id)",
+    r"echo \)#$(sudo id)",
+    r"echo \(#$(sudo id)",
+    r"echo \|#$(sudo id)",
+    r"echo \&#$(sudo id)",
+    r"echo \<#$(sudo id)",
+    r"echo \>#$(sudo id)",
+    r"echo \)#`sudo id`",
+    "cat <(:)#$(sudo id)",
+    "echo x\r#$(sudo id)",
+):
+    check_denied(hidden, "command substitution")
+    assert any("sudo" in word for g in command_groups(hidden) for word in g), (hidden, command_groups(hidden))
+
+# A quote in a real comment after such a word still hides nothing.
+check_denied("cat <(:)#x\n: # don't\necho $(id)", "command substitution")
+
+# Real comments are still dropped by the tokenizer.
+for commented in ("(true)#sudo", "true;#sudo", "true #sudo", "<(true) #sudo"):
+    assert not any("sudo" in word for g in command_groups(commented) for word in g), commented
+
+# Quoted delimiters must not be read as loop structure.
+for quoted in (
+    "for c in echo sudo; do echo ';' done; $c id; echo ';' for z in q ';' do :; done",
+    "for c in a; do echo '|'\ndone",
+    r"for c in a; do echo \; done; done",
+):
+    check_denied(quoted, "next to for, do or done")
+check_allowed("for v in a b; do echo ';' \"$v\"; done")
 "#,
         );
         let output = std::process::Command::new("python3")
