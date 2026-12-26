@@ -1425,13 +1425,14 @@ pub struct ReviewGuideProposalPayload {
     pub body_markdown: String,
 }
 
-/// Body of a labelled `No:` section, stopping at `Recommendation:`.
+/// Body of a labelled `No:` section, stopping at the next known card section heading.
 pub fn explanation_no_section(explanation: &str) -> Option<String> {
     explanation_section(explanation, "No:")
 }
 
 /// Body of the section introduced by `heading` (for example `Bypass limit:`),
-/// stopping at `Recommendation:`.
+/// stopping at the next known card section heading (`Context:`, `Yes:`, `No:`,
+/// `Recommendation:`, or `Details:`).
 pub fn explanation_section(explanation: &str, heading: &str) -> Option<String> {
     let mut in_section = false;
     let mut body = Vec::new();
@@ -1443,7 +1444,7 @@ pub fn explanation_section(explanation: &str, heading: &str) -> Option<String> {
             }
             continue;
         }
-        if trimmed == "Recommendation:" {
+        if matches!(trimmed, "Context:" | "Yes:" | "No:" | "Recommendation:" | "Details:") {
             break;
         }
         if !trimmed.is_empty() {

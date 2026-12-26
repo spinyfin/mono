@@ -152,6 +152,13 @@ pub(crate) fn restart_after_answer_from(
         )?;
     }
     if !parking::upkeep_eligible(tx, &task.id)? {
+        let stop_card_design_restart =
+            crate::prerequisite_question::stop_card_design_restart_policy(tx, task, question)?;
+        anyhow::ensure!(
+            !stop_card_design_restart.allow_bound_pr,
+            "Cannot queue a re-run for {} because it is not eligible for upkeep.",
+            task.id
+        );
         return Ok(RestartAfterAnswer::none());
     }
     if clear_resume_halt {

@@ -874,15 +874,15 @@ pub(super) fn queue_ready_execution(conn: &Connection, task: &Task, question: &O
     queue_continuation_execution(conn, task, question, ExecutionStatus::Ready)
 }
 
-struct StopCardDesignRestart {
-    allow_bound_pr: bool,
-    require_queued: bool,
+pub(crate) struct StopCardDesignRestart {
+    pub(crate) allow_bound_pr: bool,
+    pub(crate) require_queued: bool,
 }
 
 /// Whether answering this stop card may restart a PR-bound design.
 /// Gated on the `design_plan_answer_restart` kill switch so turning it off
 /// restores the previous behaviour (no bound-PR writer run and no refusal).
-fn stop_card_design_restart_policy(
+pub(crate) fn stop_card_design_restart_policy(
     conn: &Connection,
     task: &Task,
     question: &OperatorQuestionView,

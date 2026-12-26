@@ -54,10 +54,17 @@ pub(crate) fn has_live_revision_writer(conn: &Connection, parent_id: &str) -> Re
 }
 
 /// Whether `work_item_id` still owes a primary run despite having a bound PR:
-/// its submitted plan is returned (`changes_requested`) and no live revision
-/// writer is already updating that PR (keeping one writer per PR).
+/// either its submitted plan is returned (`changes_requested`) or its latest
+/// declared-incomplete decision was `Restart` with no subsequent completed
+/// `project_design` run, and no live revision writer is already updating that
+/// PR (keeping one writer per PR).
 pub(crate) fn bound_pr_owes_a_run(conn: &Connection, work_item_id: &str) -> Result<bool> {
-    if !returned_plan_owes_a_run(conn, work_item_id)? {
+    if !enabled(conn)? {
+        return Ok(false);
+    }
+    if !returned_plan_owes_a_run(conn, work_item_id)?
+        && !crate::declared_incomplete::restart_decision_owes_a_run(conn, work_item_id)?
+    {
         return Ok(false);
     }
     Ok(!has_live_revision_writer(conn, work_item_id)?)
