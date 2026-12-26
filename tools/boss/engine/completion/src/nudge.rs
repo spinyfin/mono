@@ -146,6 +146,23 @@ impl WorkerCompletionHandler {
                 .await;
             return StopOutcome::EscalationPending { reason };
         }
+        if let Some(reason) = self.awaiting_project_plan_decision_reason(execution) {
+            tracing::info!(
+                execution_id = %execution.id,
+                %reason,
+                "auto-nudge: suppressed — design worker is awaiting a project-plan review or owner \
+                 decision; execution keeps its lease and pane until the decision is delivered",
+            );
+            self.publisher
+                .publish(
+                    &execution.id,
+                    &execution.work_item_id,
+                    execution.status.as_str(),
+                    "project_plan_decision_pending",
+                )
+                .await;
+            return StopOutcome::EscalationPending { reason };
+        }
         if let Some(outcome) = self.hold_for_expired_wait(&execution.id) {
             return outcome;
         }

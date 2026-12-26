@@ -195,6 +195,20 @@ impl WorkerCompletionHandler {
             );
         }
         let now = boss_engine_utils::epoch_time::now_epoch_secs();
+        if let Some(reason) = self.awaiting_project_plan_decision_reason(execution) {
+            self.stuck_asks.forget(&execution.id);
+            self.run_done_silence_tracker.forget(&execution.id);
+            self.probe_queuer
+                .clear_pending_declaration_probes(&execution.id, "awaiting project-plan decision");
+            tracing::info!(
+                execution_id = %execution.id,
+                bound_pr_url,
+                %reason,
+                "run_done backstop: holding quietly while design worker awaits a project-plan review \
+                 or owner decision",
+            );
+            return StopOutcome::EscalationPending { reason };
+        }
         if let Some(outcome) = self.hold_for_declared_wait(execution, Some(bound_pr_url)) {
             return outcome;
         }
