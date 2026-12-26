@@ -92,6 +92,14 @@ pub struct ServiceTuning {
     /// Scope replayed Stop to its original turn and emit content-free provenance.
     #[builder(default)]
     pub cancellation_gate: crate::turns::RuntimeGate,
+    /// Wait for the host's takeover boundary on shutdown while this
+    /// connection's takeover handshake is still unacknowledged. Default on;
+    /// disable to restore immediate shutdown when the host is unresponsive.
+    #[builder(default)]
+    pub shutdown_takeover_drain_gate: crate::turns::RuntimeGate,
+    /// Optional test hook invoked when shutdown starts waiting for the host's
+    /// takeover boundary; `None` in production.
+    pub takeover_drain_hook: Option<TakeoverDrainHook>,
     /// Whether queued thread filters are shown to the agent at dispatch.
     #[builder(default)]
     pub thread_filter_gate: ThreadFilterGate,
@@ -141,6 +149,28 @@ pub struct ServiceTuning {
     /// restart). Matching prompts are withdrawn with
     /// [`WithdrawReason::StaleOnRestart`].
     pub stale_prompt_filter: Option<StalePromptFilter>,
+}
+
+/// Test hook invoked when shutdown starts waiting for the host's takeover
+/// boundary. Used to order the shutdown regression test without elapsed-time
+/// checks; `None` in production.
+#[derive(Clone)]
+pub struct TakeoverDrainHook(Arc<dyn Fn() + Send + Sync>);
+
+impl TakeoverDrainHook {
+    pub fn new(hook: impl Fn() + Send + Sync + 'static) -> Self {
+        Self(Arc::new(hook))
+    }
+
+    pub(crate) fn fire(&self) {
+        (self.0)();
+    }
+}
+
+impl fmt::Debug for TakeoverDrainHook {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("TakeoverDrainHook(..)")
+    }
 }
 
 /// Predicate identifying queued engine prompts that should be withdrawn with

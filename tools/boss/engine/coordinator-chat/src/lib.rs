@@ -85,7 +85,7 @@ pub use service::{
     CancelOutcome, ChatActivitySnapshot, ChatBackend, ChatError, ChatPush, ChatService, ChatWatcher,
     CodexLaunchModeGate, ConnectionStatus, DELTA_PUBLISH_INTERVAL, EnginePromptDelivery, EnginePromptTurnEnd,
     EnginePromptWaitReason, EngineWithdrawal, HostEndpoint, ReturnedDraft, ServiceConfig, ServiceTuning,
-    StalePromptFilter, WriteHook,
+    StalePromptFilter, TakeoverDrainHook, WriteHook,
 };
 pub use snapshot::{
     DEFAULT_SNAPSHOT_INTERVAL_RECORDS, RecoveryResult, ReducerSnapshot, SNAPSHOT_SCHEMA_VERSION, SnapshotCursor,

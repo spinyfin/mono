@@ -927,6 +927,11 @@ impl ServerState {
             flags.is_enabled(boss_feature_flags::COORDINATOR_TURN_CANCELLATION_FLAG)
         });
         let flags = self.feature_flags.clone();
+        ctx.service_tuning.shutdown_takeover_drain_gate =
+            boss_engine_coordinator_chat::turns::RuntimeGate::new(move || {
+                flags.is_enabled(boss_feature_flags::COORDINATOR_SHUTDOWN_TAKEOVER_DRAIN_FLAG)
+            });
+        let flags = self.feature_flags.clone();
         ctx.service_tuning.thread_filter_gate = boss_engine_coordinator_chat::ThreadFilterGate::new(move || {
             flags.is_enabled(boss_feature_flags::COORDINATOR_THREADS_FLAG)
                 && flags.is_enabled(boss_feature_flags::COORDINATOR_PERSISTENT_HISTORY_FLAG)
