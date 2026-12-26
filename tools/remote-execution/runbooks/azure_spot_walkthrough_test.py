@@ -34,17 +34,6 @@ RUNBOOK_DIR = Path(serve.__file__).resolve().parent
 NATIVELINK_DIR = RUNBOOK_DIR.parent / "nativelink"
 
 
-def _extract_installed_script(step: serve.Step, path: str) -> str:
-    """Return the body the step writes to ``path``.
-
-    The scripts are extracted, not installed by bash: macOS bash writes heredocs to
-    /tmp, which the test sandbox denies.
-    """
-    match = re.search(re.escape(path) + r"\"? <<'SH'\n(.*?)\nSH\n", "\n".join(step_code_texts(step)), re.DOTALL)
-    assert match is not None, f"step {step.id} does not install {path}"
-    return match.group(1) + "\n"
-
-
 def _load_release_config() -> types.ModuleType:
     release_dir = str(NATIVELINK_DIR / "release")
     sys.path.insert(0, release_dir)
@@ -405,14 +394,22 @@ elif calls > int(os.environ["EMPTY_READS"]):
     def test_failed_drain_never_stops_or_restarts_worker(self) -> None:
         step = self._step_by_marker("DRAINED_OK")
         code = step_code_texts(step)[0].replace("<host>", "horza")
+        admin = self.tmp / ".config/ci-runbook/spot-admin.py"
+        admin.parent.mkdir(parents=True)
+        admin.write_bytes((NATIVELINK_DIR / "spot/spot-admin.py").read_bytes())
         log = self.tmp / "ssh.log"
         ssh = self.tmp / "ssh"
         ssh.write_text('#!/bin/sh\nprintf "%s\\n" "$*" >> "$SSH_LOG"\nexit 22\n')
         ssh.chmod(0o755)
-        result = subprocess.run(["bash", "-c", code], env={**os.environ, "PATH": str(self.tmp) + os.pathsep + os.environ["PATH"], "SSH_LOG": str(log)}, capture_output=True, text=True)
+        result = subprocess.run(
+            ["bash", "-c", code],
+            env={**os.environ, "HOME": str(self.tmp), "PATH": str(self.tmp) + os.pathsep + os.environ["PATH"], "SSH_LOG": str(log)},
+            capture_output=True,
+            text=True,
+        )
         self.assertEqual(result.returncode, 22, result.stderr)
         self.assertNotIn("systemctl", log.read_text())
-        self.assertIn("SCHEDULER=", log.read_text())
+        self.assertIn("drain horza", log.read_text())
 
     def test_routing_attestation_targets_selected_host_after_refreshing_producer(self) -> None:
         step = self._step_by_marker('scp "$tmp/test-only-routing.json"')
@@ -562,8 +559,7 @@ if target == "headcrash" and "NL_HEALTH_EPHEMERAL_WORKERS=" in cmd:
         (self.tmp / "mono-re").mkdir()
         (self.tmp / "nativelink/hub-endpoint.env").write_text("NL_SPOT_HUB_HOST=fixture.invalid\n")
         probe = self.tmp / "nativelink/spot-probe.sh"
-        probe.write_text(_extract_installed_script(self._step_by_marker("SPOT_COMPILE_REFUSED_OK $host"), "nativelink/spot-probe.sh")
-                         .replace("<host>", "horza"))
+        probe.write_bytes((NATIVELINK_DIR / "spot/spot-probe.sh").read_bytes())
         probe.chmod(0o755)
         self._fake_command("bazel", """
 with open(os.environ["BAZEL_LOG"], "a") as f:
@@ -579,7 +575,7 @@ sys.exit(int(os.environ.get("BAZEL_EXIT", "0")))
 
         def run(mode: str, **env: str) -> tuple[subprocess.CompletedProcess[str], list[str]]:
             log.write_text("")
-            result = self._run_bash('"$HOME/nativelink/spot-probe.sh" "$1"', mode, BAZEL_LOG=str(log), **env)
+            result = self._run_bash('"$HOME/nativelink/spot-probe.sh" "$1"', mode, BAZEL_LOG=str(log), NL_CHECK_HOST="horza", **env)
             self.assertTrue(log.read_text(), result.stderr)
             return result, json.loads(log.read_text())
 
@@ -617,6 +613,7 @@ sys.exit(int(os.environ.get("BAZEL_EXIT", "0")))
             bad = self._run_bash(
                 '"$HOME/nativelink/spot-probe.sh" refuse-compile',
                 BAZEL_LOG=str(log),
+                NL_CHECK_HOST="horza",
                 NL_SPOT_REFUSAL_TIMEOUT_S=bad_timeout,
             )
             self.assertNotEqual(bad.returncode, 0, bad_timeout)
@@ -624,7 +621,11 @@ sys.exit(int(os.environ.get("BAZEL_EXIT", "0")))
             self.assertIn("NL_SPOT_REFUSAL_TIMEOUT_S", bad.stderr)
         # Hanging bazel is stopped when the bounded wait expires.
         self._fake_command("bazel", "import time; print(\"waiting for scheduler\", flush=True); time.sleep(5)\n")
-        timed_out = self._run_bash('"$HOME/nativelink/spot-probe.sh" refuse-compile', NL_SPOT_REFUSAL_TIMEOUT_S="1")
+        timed_out = self._run_bash(
+            '"$HOME/nativelink/spot-probe.sh" refuse-compile',
+            NL_CHECK_HOST="horza",
+            NL_SPOT_REFUSAL_TIMEOUT_S="1",
+        )
         self.assertNotEqual(timed_out.returncode, 0)
         self.assertIn("timed out waiting for the hub to refuse the compile", timed_out.stderr)
         self.assertIn("waiting for scheduler", timed_out.stderr)
@@ -691,9 +692,8 @@ else:
             self.assertFalse((self.tmp / "upload-gate.json").exists(), bad)
 
     def test_quarantine_release_requires_the_probed_connection(self) -> None:
-        step = self._step_by_marker("SPOT_QUARANTINE_RELEASED")
         admin = self.tmp / "admin.py"
-        admin.write_text(extract_python_heredocs(step)[0])
+        admin.write_bytes((NATIVELINK_DIR / "spot/spot-admin.py").read_bytes())
         host = "horza"
         worker = {"id": f"{host}-1", "is_quarantined": True,
                   "platform_properties": {"worker-host": host, "worker_tier": "spot", "OSFamily": "linux"}}
@@ -744,7 +744,7 @@ else:
 
     def test_failed_probe_leaves_host_quarantined(self) -> None:
         requalify = self.tmp / "spot-requalify.sh"
-        requalify.write_text(_extract_installed_script(self._step_by_marker("SPOT_QUARANTINE_RELEASED"), "spot-requalify.sh"))
+        requalify.write_bytes((NATIVELINK_DIR / "spot/spot-requalify.sh").read_bytes())
         requalify.chmod(0o755)
         (self.tmp / "spot-admin.py").write_text("")
         self._fake_command("ssh", """
@@ -1019,8 +1019,7 @@ print("horza-1")
         guard_source = extract_python_heredocs(guard_step)[0]
         guard_mod = _load_module_from_source("check_ephemeral_ready", guard_source, self.tmp)
 
-        admit_step = self._step_by_marker("SPOT_TEST_ONLY_ADMISSION_OK")
-        admit_source = extract_python_heredocs(admit_step)[0]
+        admit_source = (NATIVELINK_DIR / "spot/check-spot-admission.py").read_text(encoding="utf-8")
 
         spot_hosts = [h.name for h in self.rb.hosts.values() if h.cls == "azure-spot"]
         vm1, vm2 = spot_hosts[0], spot_hosts[1]
