@@ -163,7 +163,7 @@ struct FixtureBoardTransport: BoardTransport {
                 shortID: 1602,
                 title: "Resolve lockfile conflicts after updating gRPC Swift dependencies",
                 section: .working,
-                sortKey: "1-0004",
+                sortKey: "1-0000",
                 reason: "Rebasing onto the updated base branch after dependency changes",
                 prNumber: 1461,
                 ciStatus: "passing",
