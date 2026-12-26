@@ -237,7 +237,8 @@ fn load_audit_rows(conn: &Connection, family_ids: &[String]) -> Result<Vec<Histo
          WHERE work_item_id IN ({ph})
            AND property IN (
                'status', 'ci_required_state', 'pr_url', 'pr_head_sha', 'deleted_at',
-               'merge_intent', 'execution_abandoned', 'review_guide_viewed', 'pr_head_published'
+               'merge_intent', 'execution_abandoned', 'review_guide_viewed', 'pr_head_published',
+               'pr_draft_created', 'pr_draft_published', 'pr_draft_returned'
            )
          ORDER BY id ASC"
     );

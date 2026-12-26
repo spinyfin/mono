@@ -21,6 +21,7 @@ use boss_protocol::{
 use serde_json::{Value, json};
 
 mod attempts;
+mod drafts;
 mod merge;
 mod timeline;
 #[cfg(test)]
@@ -117,6 +118,11 @@ pub fn build_work_item_history_with(
 
     let mut merge_rows = Vec::new();
     for row in &snapshot.audit_rows {
+        // A PR opened as a draft is shown as drafted, not also as opened.
+        if drafts::is_drafted_binding(row, &snapshot.audit_rows) {
+            saw_pr_url_audit = true;
+            continue;
+        }
         let short_id = short_ids.get(row.work_item_id.as_str()).copied().flatten();
         if let Some(mut ev) = build_audit_event(row, short_id, snapshot.root.pr_url.as_deref()) {
             if plain_timeline && row.property == "merge_intent" {
@@ -154,7 +160,10 @@ pub fn build_work_item_history_with(
     events.extend(merge::fold(merge_rows, generated_at_epoch_s));
 
     // Legacy fallbacks (never fabricate timestamps!).
-    if !saw_pr_url_audit && let Some(pr_url) = snapshot.root.pr_url.as_deref().filter(|s| !s.is_empty()) {
+    if !saw_pr_url_audit
+        && let Some(pr_url) = snapshot.root.pr_url.as_deref().filter(|s| !s.is_empty())
+        && !drafts::was_drafted(&snapshot.audit_rows, pr_url)
+    {
         let mut metadata = BTreeMap::new();
         metadata.insert("pr_url".into(), json!(pr_url));
         metadata.insert("legacy_inferred".into(), json!(true));
@@ -505,6 +514,9 @@ fn kind_priority(kind: WorkItemHistoryEventKind) -> u8 {
         WorkItemHistoryEventKind::RunFinished => 3,
         WorkItemHistoryEventKind::ExecutionAbandoned => 4,
         WorkItemHistoryEventKind::PrOpened => 5,
+        WorkItemHistoryEventKind::PrDrafted => 5,
+        WorkItemHistoryEventKind::PrPublished => 16,
+        WorkItemHistoryEventKind::PrReturnedToDraft => 16,
         WorkItemHistoryEventKind::PrHeadUpdated => 6,
         WorkItemHistoryEventKind::RevisionDelivered => 7,
         WorkItemHistoryEventKind::CiResult => 8,
@@ -858,6 +870,14 @@ fn build_audit_event(
                 vec![pr_link(new_url)],
             )
         }
+        boss_engine_storage_values::draft_publication::DRAFT_CREATED_PROPERTY
+        | boss_engine_storage_values::draft_publication::DRAFT_PUBLISHED_PROPERTY
+        | boss_engine_storage_values::draft_publication::DRAFT_RETURNED_PROPERTY => {
+            let url = row.new_value.as_deref().filter(|s| !s.is_empty())?;
+            metadata.insert("pr_url".into(), json!(url));
+            let (kind, title) = drafts::describe(row, &short_pr_label(url));
+            (kind, title, row.detail.clone(), None, vec![pr_link(url)])
+        }
         "pr_head_sha" => {
             let new_sha = row.new_value.as_deref().filter(|s| !s.is_empty())?;
             metadata.insert("head_sha".into(), json!(new_sha));
@@ -1111,7 +1131,7 @@ fn build_audit_event(
             .work_item_id(&row.work_item_id)
             .maybe_work_item_short_id(short_id)
             .kind(kind)
-            .actor(&row.actor)
+            .maybe_actor((!drafts::on_github(row)).then(|| row.actor.clone()))
             .title(title)
             .maybe_detail(detail)
             .maybe_outcome(outcome)

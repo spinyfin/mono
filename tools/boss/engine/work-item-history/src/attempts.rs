@@ -75,6 +75,7 @@ pub(crate) fn apply_attempt_story(events: &mut [WorkItemHistoryEvent], snapshot:
         if matches!(
             event.kind,
             WorkItemHistoryEventKind::PrOpened
+                | WorkItemHistoryEventKind::PrDrafted
                 | WorkItemHistoryEventKind::PrHeadUpdated
                 | WorkItemHistoryEventKind::PrMerged
         ) && let Some(attempt) = attribute_pr_event(event, &attempts)

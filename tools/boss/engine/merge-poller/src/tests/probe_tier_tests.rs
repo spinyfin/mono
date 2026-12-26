@@ -1419,3 +1419,128 @@ async fn backed_off_blocked_ci_pr_skips_dequeue_query_unless_merging() {
         })
         .await;
 }
+
+fn draft_audit_rows(db: &WorkDb, work_item_id: &str) -> Vec<(String, String)> {
+    let conn = db.connect().unwrap();
+    let mut statement = conn
+        .prepare(
+            "SELECT property, basis FROM task_status_audit
+             WHERE work_item_id = ?1 AND property LIKE 'pr_draft_%' ORDER BY id",
+        )
+        .unwrap();
+    statement
+        .query_map([work_item_id], |r| Ok((r.get(0)?, r.get(1)?)))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect()
+}
+
+fn open_probe(url: String, is_draft: bool) -> PrLifecycleProbe {
+    PrLifecycleProbe::builder()
+        .url(url)
+        .state(PrLifecycleState::Open(OpenPrStatus::clean()))
+        .labels(Vec::new())
+        .review(PrReviewState::Unknown)
+        .is_draft(is_draft)
+        .build()
+}
+
+struct DraftFlagPublisher(bool);
+
+#[async_trait]
+impl ExecutionPublisher for DraftFlagPublisher {
+    async fn publish(&self, _: &str, _: &str, _: &str, _: &str) {}
+    async fn publish_work_item_changed(&self, _: &str, _: &str, _: &str) {}
+    async fn publish_frontend_event_on_product(&self, _: &str, _: boss_protocol::FrontendEvent) {}
+
+    fn feature_flag_enabled(&self, flag: &str) -> bool {
+        if flag == boss_feature_flags::PR_DRAFT_STATE_OBSERVATION_FLAG {
+            self.0
+        } else {
+            false
+        }
+    }
+}
+
+async fn pass_with_draft_flag(db: &WorkDb, probe: &dyn MergeProbe, state: &PassState, enabled: bool) {
+    run_one_pass_tracked(
+        db,
+        probe,
+        &DraftFlagPublisher(enabled),
+        SweepHandlers {
+            cube_client: None,
+            completion_handler: None,
+            host: None,
+            parked_ids: None,
+        },
+        state,
+        Duration::MAX,
+    )
+    .await;
+}
+
+/// A shallow-tier open PR whose draft state flips on GitHub has its publish
+/// and return-to-draft transitions recorded in the ledger without ever being
+/// promoted to a full probe.
+#[tokio::test(start_paused = true)]
+async fn shallow_tier_draft_state_changes_are_recorded_across_passes() {
+    let (_dir, db) = open_db();
+    let (mono, other) = (product(&db, "Mono"), product(&db, "Other"));
+    let task = row(&db, &other, 2);
+    let probe = TierProbe::new();
+    let state = PassState::default();
+    state.set_active_products(active(&[&mono]));
+
+    // Pass 1: baseline as draft (shallow tier).
+    probe.stub.set_probe(&pr(2), open_probe(pr(2), true));
+    pass_with_draft_flag(&db, probe.as_ref(), &state, true).await;
+    assert_eq!(probe.take(), (HashSet::new(), set_of(&[2])));
+    assert!(draft_audit_rows(&db, &task).is_empty());
+
+    // Pass 2: flipped to ready on GitHub (shallow tier).
+    probe.stub.set_probe(&pr(2), open_probe(pr(2), false));
+    tokio::time::advance(SHALLOW_PROBE_INTERVAL).await;
+    pass_with_draft_flag(&db, probe.as_ref(), &state, true).await;
+    assert_eq!(probe.take(), (HashSet::new(), set_of(&[2])));
+
+    // Pass 3: returned to draft on GitHub (shallow tier).
+    probe.stub.set_probe(&pr(2), open_probe(pr(2), true));
+    tokio::time::advance(SHALLOW_PROBE_INTERVAL).await;
+    pass_with_draft_flag(&db, probe.as_ref(), &state, true).await;
+    assert_eq!(probe.take(), (HashSet::new(), set_of(&[2])));
+
+    assert_eq!(
+        draft_audit_rows(&db, &task),
+        vec![
+            (
+                boss_work_db::DRAFT_PUBLISHED_PROPERTY.to_owned(),
+                boss_work_db::OBSERVED_BASIS.to_owned()
+            ),
+            (
+                boss_work_db::DRAFT_RETURNED_PROPERTY.to_owned(),
+                boss_work_db::OBSERVED_BASIS.to_owned()
+            ),
+        ]
+    );
+}
+
+/// With `pr_draft_state_observation` off, shallow-tier draft-state changes are
+/// not recorded.
+#[tokio::test(start_paused = true)]
+async fn shallow_tier_draft_state_changes_are_skipped_when_flag_is_disabled() {
+    let (_dir, db) = open_db();
+    let (mono, other) = (product(&db, "Mono"), product(&db, "Other"));
+    let task = row(&db, &other, 2);
+    let probe = TierProbe::new();
+    let state = PassState::default();
+    state.set_active_products(active(&[&mono]));
+
+    probe.stub.set_probe(&pr(2), open_probe(pr(2), true));
+    pass_with_draft_flag(&db, probe.as_ref(), &state, false).await;
+
+    probe.stub.set_probe(&pr(2), open_probe(pr(2), false));
+    tokio::time::advance(SHALLOW_PROBE_INTERVAL).await;
+    pass_with_draft_flag(&db, probe.as_ref(), &state, false).await;
+
+    assert!(draft_audit_rows(&db, &task).is_empty());
+}

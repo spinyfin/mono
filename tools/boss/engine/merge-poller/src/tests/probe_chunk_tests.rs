@@ -824,3 +824,79 @@ async fn failed_capability_does_not_fail_batch_probe() {
         None
     );
 }
+
+#[tokio::test]
+async fn shallow_probe_carries_is_draft() {
+    let probe = probe_with(fake_github(&Queries::default(), |query| {
+        (
+            Duration::ZERO,
+            output(
+                true,
+                answer(query, |number| {
+                    serde_json::json!({
+                        "state": "OPEN",
+                        "isDraft": number == 1,
+                        "updatedAt": "2026-11-21T00:00:00Z",
+                    })
+                }),
+                "",
+            ),
+        )
+    }));
+
+    let all = urls(2);
+    let results = probe.probe_shallow_batch(&all).await;
+    assert!(matches!(
+        results[&all[0]].as_ref().unwrap(),
+        ShallowProbe::Open {
+            is_draft: Some(true),
+            ..
+        }
+    ));
+    assert!(matches!(
+        results[&all[1]].as_ref().unwrap(),
+        ShallowProbe::Open {
+            is_draft: Some(false),
+            ..
+        }
+    ));
+}
+
+#[tokio::test]
+async fn shallow_probe_omits_is_draft_when_flag_is_disabled() {
+    let dir = tempfile::tempdir().unwrap();
+    let flags = Arc::new(boss_feature_flags::FeatureFlagsStore::new(
+        dir.path().join("feature-flags.toml"),
+    ));
+    flags
+        .set(boss_feature_flags::PR_DRAFT_STATE_OBSERVATION_FLAG, false)
+        .unwrap();
+    let queries = Queries::default();
+    let probe = probe_with(fake_github(&queries, |query| {
+        (
+            Duration::ZERO,
+            output(
+                true,
+                answer(query, |_| {
+                    serde_json::json!({
+                        "state": "OPEN",
+                        "updatedAt": "2026-11-21T00:00:00Z",
+                    })
+                }),
+                "",
+            ),
+        )
+    }))
+    .with_feature_flags(flags);
+
+    let all = urls(1);
+    let results = probe.probe_shallow_batch(&all).await;
+    assert!(matches!(
+        results[&all[0]].as_ref().unwrap(),
+        ShallowProbe::Open { is_draft: None, .. }
+    ));
+    let recorded = queries.lock().unwrap();
+    assert_eq!(recorded.len(), 1);
+    assert!(recorded[0].contains(crate::probe::PR_SHALLOW_FIELDS_WITHOUT_DRAFT));
+    assert!(!recorded[0].contains("isDraft"));
+}

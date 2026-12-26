@@ -290,7 +290,7 @@ async fn a_merge_that_still_reads_a_draft_just_after_publication_keeps_waiting()
         .unwrap();
     draft
         .db
-        .record_draft_pr_published(PR, Some(HEAD), "draft_publication_marked_ready")
+        .record_draft_pr_published(PR, Some(HEAD), boss_work_db::MARKED_READY_BASIS)
         .unwrap();
 
     // The poll shows the PR published, but the merge's own read does not yet.

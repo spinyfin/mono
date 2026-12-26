@@ -440,7 +440,9 @@ pub(crate) async fn reconcile_batch_unlocked(
         )
         .await;
     }
-    drafts.publish(host, work_db, publisher, &probe_results).await;
+    drafts
+        .publish(host, work_db, publisher, &probe_results, &HashMap::new())
+        .await;
     if let Some(host) = host {
         let due = host
             .reconcile_ci_continuations(work_db, publisher, &probe_results)
@@ -587,6 +589,7 @@ async fn reconcile_pr_on_demand_inner(
     }
 
     accept_observation(work_db, &candidate.pr_url, &source_observation_sequences);
+    crate::pass::record_draft_states(work_db, publisher, &probe_results, &HashMap::new());
     let wanted = std::collections::HashSet::from([candidate.pr_url.as_str()]);
     let lists = load_reconcile_lists(work_db, &wanted);
     let [in_review, blocked_conflict, blocked_ci, blocked_other] = &lists.merge;

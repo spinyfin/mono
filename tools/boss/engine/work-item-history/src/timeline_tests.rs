@@ -442,7 +442,6 @@ fn head_update_uses_the_publication_time_when_recorded() {
     assert_eq!(updates[2].occurred_at_epoch_s, Some(T0 + 3000));
     assert!(updates[2].detail.as_deref().unwrap().contains("Boss noticed"));
 }
-
 /// [`ledger`] with the classification the direct-merge writer adds to a
 /// failed attempt.
 fn classified(rows: &[(i64, &str, &str)], classification: &str) -> Vec<HistoryAuditRow> {
@@ -560,4 +559,106 @@ fn park_ids_are_not_ordered_against_audit_ids() {
     ]);
     let kinds: Vec<_> = events.iter().map(|e| e.kind).collect();
     assert_eq!(kinds, [Kind::PrHeadUpdated, Kind::ParkScheduleChanged]);
+}
+
+/// The PR's lifecycle events as (seconds after T0, title, link), oldest first.
+/// Each row is (seconds after T0, audit property, basis).
+fn pr_events(rows: &[(i64, &str, &str)]) -> Vec<(i64, String, String)> {
+    let rows = rows
+        .iter()
+        .enumerate()
+        .map(|(index, &(at, property, basis))| {
+            let value = match property {
+                "merge_intent" => json!({"event": "merged", "pr_url": PR}).to_string(),
+                _ => PR.to_owned(),
+            };
+            HistoryAuditRow::builder()
+                .id(index as i64 + 1)
+                .work_item_id("wrk_root")
+                .property(property)
+                .new_value(value)
+                .actor("engine")
+                .changed_at((T0 + at).to_string())
+                .basis(basis)
+                .build()
+        })
+        .collect();
+    build(&snapshot(rows), true)
+        .events
+        .into_iter()
+        .filter(|e| e.kind != Kind::WorkItemCreated)
+        .map(|e| {
+            let at = e.occurred_at_epoch_s.unwrap() - T0;
+            (at, e.title, e.links[0].target.clone())
+        })
+        .collect()
+}
+
+fn event(at: i64, title: &str) -> (i64, String, String) {
+    (at, title.to_owned(), PR.to_owned())
+}
+
+/// The rows the engine writes when it opens a PR as a draft.
+const DRAFTED: [(i64, &str, &str); 2] = [
+    (
+        10,
+        boss_engine_storage_values::draft_publication::DRAFT_CREATED_PROPERTY,
+        "draft_pr_created",
+    ),
+    (11, "pr_url", "test"),
+];
+
+#[test]
+fn a_pr_still_a_draft_reads_as_drafted_not_opened() {
+    assert_eq!(pr_events(&DRAFTED), [event(10, "Pull request drafted: PR #5428")]);
+}
+
+#[test]
+fn a_published_draft_keeps_both_times_through_the_merge() {
+    let mut rows = DRAFTED.to_vec();
+    rows.push((
+        900,
+        boss_engine_storage_values::draft_publication::DRAFT_PUBLISHED_PROPERTY,
+        boss_engine_storage_values::draft_publication::MARKED_READY_BASIS,
+    ));
+    rows.push((900, "merge_intent", "test"));
+    assert_eq!(
+        pr_events(&rows),
+        [
+            event(10, "Pull request drafted: PR #5428"),
+            event(900, "Pull request published: PR #5428"),
+            event(900, "Pull request merged: PR #5428"),
+        ]
+    );
+}
+
+#[test]
+fn a_pr_created_ready_keeps_opened() {
+    assert_eq!(
+        pr_events(&[(11, "pr_url", "test")]),
+        [event(11, "Pull request opened: PR #5428")]
+    );
+}
+
+#[test]
+fn changes_made_on_github_say_so() {
+    let mut rows = DRAFTED.to_vec();
+    rows.push((
+        100,
+        boss_engine_storage_values::draft_publication::DRAFT_PUBLISHED_PROPERTY,
+        boss_engine_storage_values::draft_publication::OBSERVED_BASIS,
+    ));
+    rows.push((
+        200,
+        boss_engine_storage_values::draft_publication::DRAFT_RETURNED_PROPERTY,
+        boss_engine_storage_values::draft_publication::OBSERVED_BASIS,
+    ));
+    assert_eq!(
+        pr_events(&rows),
+        [
+            event(10, "Pull request drafted: PR #5428"),
+            event(100, "Pull request published on GitHub: PR #5428"),
+            event(200, "Pull request returned to draft on GitHub: PR #5428"),
+        ]
+    );
 }

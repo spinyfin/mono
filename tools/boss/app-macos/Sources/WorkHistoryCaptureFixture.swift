@@ -168,6 +168,21 @@ enum WorkHistoryCaptureFixture {
                 }
             }
         }
+        if state.hasPrefix("history-drafts") {
+            events = []
+            append("work_item_created", "Work item created", at: morning - 3600)
+            if state.hasSuffix("before") {
+                append("pr_opened", "Pull request opened: PR #4879", at: morning, links: [pr])
+            } else {
+                append("pr_drafted", "Pull request drafted: PR #4879", at: morning, links: [pr])
+                append("pr_published", "Pull request published: PR #4879", at: morning + 900, links: [pr])
+                append("pr_returned_to_draft", "Pull request returned to draft on GitHub: PR #4879",
+                       at: morning + 1800, links: [pr])
+                append("pr_published", "Pull request published on GitHub: PR #4879",
+                       at: morning + 2400, links: [pr])
+            }
+            append("pr_merged", "Pull request merged: PR #4879", at: morning + 3000, links: [pr])
+        }
         if state.hasPrefix("history-merge") {
             events = mergeEvents(task: task, morning: morning, links: (pr, transcript),
                                  before: state.hasSuffix("before"))

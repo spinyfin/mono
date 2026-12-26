@@ -17,7 +17,7 @@ pub(crate) const INTENT_EXECUTION_MIGRATION_ID: &str = "20261224_2335_pr_draft_i
 pub const TRUNK_INTENT_AWAITING_PUBLICATION: &str = "boss:awaiting_publication";
 
 /// How long after publication an observation may still say "draft".
-const STALE_OBSERVATION_SECS: i64 = 600;
+pub(super) const STALE_OBSERVATION_SECS: i64 = 600;
 
 pub(crate) fn migrate(conn: &Connection) -> Result<()> {
     conn.execute_batch(
@@ -454,14 +454,23 @@ impl WorkDb {
         now: i64,
     ) -> Result<bool> {
         if self.draft_publication(pr_url)?.is_none() {
-            let intent = {
+            let (intent, last_seen_draft) = {
                 let conn = self.connect()?;
-                intent_for_pr(&conn, pr_url, head_branch, branch_gate_enabled)?
+                (
+                    intent_for_pr(&conn, pr_url, head_branch, branch_gate_enabled)?,
+                    super::pr_draft_state::last_seen_is_draft(&conn, pr_url)?,
+                )
             };
             let Some((work_item_id, manual)) = intent else {
                 return Ok(false);
             };
-            self.record_draft_pr_created(pr_url, &work_item_id, manual)?;
+            // Do not adopt a PR already observed as ready as a draft from a
+            // leftover intent.
+            if last_seen_draft == Some(false) {
+                self.clear_draft_pr_intent(&work_item_id)?;
+                return Ok(false);
+            }
+            self.record_draft_pr_adopted(pr_url, &work_item_id, manual)?;
             self.clear_draft_pr_intent(&work_item_id)?;
         }
         let Some(row) = self.draft_publication(pr_url)? else {
