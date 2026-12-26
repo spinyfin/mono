@@ -1,5 +1,6 @@
 [workspace]
 members = [
+  "tools/cube/index-gc",
   "tools/boss/capture-client",
   "tools/boss/engine/capture",
   "tools/capture-service",

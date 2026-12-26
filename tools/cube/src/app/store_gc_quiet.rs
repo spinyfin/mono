@@ -107,9 +107,9 @@ fn is_jj(process: &LiveProcess) -> bool {
 
 /// Directories a `jj` process may be operating on: where it runs, and any
 /// `-R`/`--repository` it was given.
-fn target_dirs(process: &LiveProcess, cwd: &Path) -> Vec<PathBuf> {
+pub(crate) fn target_dirs(args: &[String], cwd: &Path) -> Vec<PathBuf> {
     let mut dirs = vec![cwd.to_path_buf()];
-    let mut args = process.argv.iter().skip(1);
+    let mut args = args.iter();
     while let Some(arg) = args.next() {
         let named = if arg == "-R" || arg == "--repository" {
             args.next().map(String::as_str)
@@ -156,7 +156,7 @@ pub(crate) fn jj_processes_on_store<'a>(
             match &process.cwd {
                 // Unknown directory: it may be this store's.
                 None => true,
-                Some(cwd) => target_dirs(process, cwd)
+                Some(cwd) => target_dirs(&process.argv[1..], cwd)
                     .iter()
                     .any(|dir| dir_is_on_store(dir, source, store_repo)),
             }

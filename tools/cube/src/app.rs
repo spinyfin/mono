@@ -48,6 +48,7 @@ mod salvage;
 mod squash_bookmark_gc;
 mod stage;
 pub(crate) mod store_gc;
+pub(crate) mod store_gc_index;
 mod store_gc_integrity;
 pub(crate) mod store_gc_quiet;
 mod stuck_prune;

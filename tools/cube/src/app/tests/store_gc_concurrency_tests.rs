@@ -24,6 +24,9 @@ mod upgrade;
 #[path = "store_gc_native_tests.rs"]
 mod native;
 
+#[path = "store_gc_index_tests.rs"]
+mod index;
+
 #[derive(bon::Builder)]
 #[builder(on(String, into))]
 struct Runner {

@@ -21,6 +21,7 @@ rust_library(
         "//lib/rust/process_single_flight",
         "//lib/rust/workspace_procs",
         "//tools/boss/engine/pr-template",
+        "//tools/cube/index-gc",
     ] + all_crate_deps(
         cargo_only = True,
         normal = True,
@@ -137,6 +138,16 @@ twin_test(
         "BOSS_JJ_BIN": "$(rootpath @jj_upgrade_test_tools//:jj)",
         "CUBE_GC_STORE_CUT": "",
     },
+)
+
+# Exercise the real environment off switch without mutating a parallel test
+# process's environment or compiling another copy of cube.
+twin_test(
+    name = "cube_lib_index_disabled_test",
+    size = "medium",
+    args = ["::index::index_environment_switch_restores_quarantine_and_controls_orphan_removal"],
+    binary = ":cube_lib_test",
+    env = {"CUBE_STORE_GC_INDEX": "0"},
 )
 
 rust_test(

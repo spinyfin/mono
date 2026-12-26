@@ -131,6 +131,8 @@ pub(super) fn seed_store_files(source: &std::path::Path) -> std::path::PathBuf {
     std::fs::create_dir_all(source.join(".git")).unwrap();
     std::fs::create_dir_all(source.join(".jj/repo/index")).unwrap();
     std::fs::write(source.join(".jj/repo/index/type"), "default").unwrap();
+    std::fs::create_dir_all(source.join(".jj/repo/index/operations")).unwrap();
+    std::fs::create_dir_all(source.join(".jj/repo/index/segments")).unwrap();
     source.to_path_buf()
 }
 
@@ -214,6 +216,7 @@ fn repo_gc_abandons_old_operations_collects_and_drops_stale_pr_refs() {
         ps_command(&source, "/bin/sh\n/usr/bin/git\n"),
         gc_index_command(&source, &["util", "gc", "--expire", "now"]),
         fresh_index_command(&source),
+        ps_command(&source, ""),
     ];
     expected.extend(pr_ref_commands(&source, "refs/heads/pr/1\nrefs/heads/pr/2\n", "pr/2\n"));
     expected.push(ExpectedCommand::ok(
@@ -300,6 +303,7 @@ fn repo_gc_with_nothing_old_enough_still_collects() {
         ps_command(&source, ""),
         gc_index_command(&source, &["util", "gc", "--expire", "now"]),
         fresh_index_command(&source),
+        ps_command(&source, ""),
     ];
     expected.extend(pr_ref_commands(&source, "", ""));
     let runner = FakeRunner::new(expected);
@@ -353,6 +357,7 @@ fn collection_is_deferred_to_the_two_week_threshold_when_jj_goes_busy_after_the_
         // So the collection keeps jj's two-week threshold: no `--expire now`.
         gc_index_command(&source, &["util", "gc"]),
         fresh_index_command(&source),
+        ps_command(&source, ""),
     ];
     expected.extend(pr_ref_commands(&source, "", ""));
     let runner = FakeRunner::new(expected);
@@ -419,6 +424,7 @@ fn repo_gc_runs_on_its_own_lock_and_never_waits_on_the_lease_lock() {
         ps_command(&source, ""),
         gc_index_command(&source, &["util", "gc", "--expire", "now"]),
         fresh_index_command(&source),
+        ps_command(&source, ""),
     ];
     expected.extend(pr_ref_commands(&source, "", ""));
     let runner = FakeRunner::new(expected);
@@ -671,6 +677,7 @@ fn lease_and_store_gc_paths_create_no_child_process_of_the_test_binary() {
         ps_command(&source, ""),
         gc_index_command(&source, &["util", "gc", "--expire", "now"]),
         fresh_index_command(&source),
+        ps_command(&source, ""),
     ];
     expected.extend(pr_ref_commands(&source, "", ""));
     let gc_runner = FakeRunner::new(expected);
@@ -931,6 +938,7 @@ fn busy_host_becomes_quiet_without_excluding_readers() {
         ps_command(&source, ""),
         gc_index_command(&source, &["util", "gc", "--expire", "now"]),
         fresh_index_command(&source),
+        ps_command(&source, ""),
     ];
     expected.extend(pr_ref_commands(&source, "", ""));
     let fake = FakeRunner::new(expected);
@@ -1166,6 +1174,7 @@ fn cube_started_jj_commands_are_held_off_for_the_abandon_but_not_the_collection(
         ps_command(&source, ""),
         gc_index_command(&source, &["util", "gc", "--expire", "now"]),
         fresh_index_command(&source),
+        ps_command(&source, ""),
     ];
     expected.extend(pr_ref_commands(&source, "", ""));
     let fake = FakeRunner::new(expected);

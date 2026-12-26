@@ -997,6 +997,8 @@ the collector refreshes the free workspaces itself after a rewrite (see
 The periodic pool-GC pass starts this once a day per repo as a detached
 `cube repo gc` child, because the collection deletes one file per abandoned
 operation and view and cannot fit the lease call's twenty-second budget.
+`CUBE_STORE_GC_INDEX=0` (or `false`, `off`, `no`) stops new index-cache removals while interrupted-run recovery stays enabled. It defaults on; see [index cleanup](index-cleanup.md) for the on-disk protocol and diagnostics. Index trouble is reported separately from successful operation maintenance and does not schedule another operation abandon.
+
 `CUBE_STORE_GC=0` (`false`/`off`/`no`) turns that automatic upkeep off,
 including the hourly retry when a store was busy; `cube repo gc` still runs. The
 child comes from the injected command runner (`CommandRunner::cube_executable`

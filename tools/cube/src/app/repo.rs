@@ -225,6 +225,16 @@ pub(super) fn run_repo_with_process_table(
                     Err(CubeError::MaintenanceBusy) => StoreGcOutcome::Skipped,
                     Err(_) => StoreGcOutcome::Failed,
                 };
+                if let Ok(report) = &result {
+                    store.set_pool_metadata_i(
+                        &format!("store_gc_index_unreadable:{repo}"),
+                        report.index.unreadable.try_into().unwrap_or(i64::MAX),
+                    )?;
+                    store.set_pool_metadata_i(
+                        &format!("store_gc_index_deferred:{repo}"),
+                        i64::from(report.index.deferred),
+                    )?;
+                }
                 if let Err(err) = record_store_gc_outcome(&store, &repo, outcome) {
                     eprintln!("cube: store gc: cannot record the outcome for {repo}: {err}");
                 }
@@ -250,6 +260,15 @@ pub(super) fn run_repo_with_process_table(
                 }
             }
             let report = result?;
+            if report.index.unreadable > 0 || report.index.deferred {
+                eprintln!(
+                    "cube: store gc: index cleanup needs attention ({} unreadable, deferred={}): {}; operation cleanup completed as {:?}",
+                    report.index.unreadable,
+                    report.index.deferred,
+                    report.index.errors.join("; "),
+                    report.collection
+                );
+            }
             RunResult::new(report.summary(), json!({ "store_gc": report }))
         }
         RepoCommand::Remove {
