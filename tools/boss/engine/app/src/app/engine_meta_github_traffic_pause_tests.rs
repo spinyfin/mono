@@ -4,6 +4,7 @@ use boss_protocol::{
     ConditionKind, ConditionScope, CreateChoreInput, CreateProductInput, GITHUB_TRAFFIC_PAUSED_ISSUE_KIND,
     TOPIC_ENGINE_HEALTH, WorkItemPatch,
 };
+use boss_work_db::WorkDbTestCreators;
 
 fn make_dispatch(state: &Arc<ServerState>, sink: &Arc<SessionSink>, request_id: &str) -> Dispatch {
     Dispatch::builder()
@@ -122,6 +123,7 @@ async fn github_api_traffic_flag_controls_gate_health_conditions_and_merge_while
         FrontendRequest::MergeWhenReady {
             work_item_id: chore.id.clone(),
             confirmed_revisions: vec![],
+            design_plan_consent: None,
         },
     )
     .await;
