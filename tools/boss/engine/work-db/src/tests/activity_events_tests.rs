@@ -396,6 +396,116 @@ fn a_card_shown_to_the_owner_records_needed_then_answered() {
     assert_eq!(events[1].actor, "human");
 }
 
+fn shown_question(db: &WorkDb, root: &str) -> String {
+    let execution = start_chore_execution(db, root);
+    let question = sample_question("Proceed with the change?");
+    submit_run_done_question(db, &execution, root, &question, false, "ask");
+    db.record_worker_awaiting_operator_answer(&execution, "blocked", &question)
+        .unwrap();
+    db.list_operator_questions(root).unwrap()[0].question.id.clone()
+}
+
+#[test]
+fn dismissing_a_shown_card_closes_its_activity_once() {
+    let (_dir, db) = open_db();
+    let root = chore(&db);
+    let id = shown_question(&db, &root);
+    let conn = db.connect().unwrap();
+    conn.execute_batch("DROP TRIGGER activity_question_closed;").unwrap();
+    // An existing ledger gets the new triggers without replaying its history.
+    boss_activity_ledger::migrate_question_lifecycle(&conn).unwrap();
+    boss_activity_ledger::migrate_question_lifecycle(&conn).unwrap();
+    drop(conn);
+    db.dismiss_operator_question_from(&root, Some(&id), Some("No longer needed"), "human", None)
+        .unwrap();
+    assert_eq!(reasons(&db, &root), ["owner_answer_needed", "owner_question_closed"]);
+    let events = recorded(&db, &root);
+    assert_eq!(events[1].new_value, "closed");
+    assert_eq!(events[1].detail["withdrawn_reason"], "dismissed");
+    db.connect()
+        .unwrap()
+        .execute(
+            "UPDATE operator_questions SET status = 'withdrawn' WHERE id = ?1",
+            [&id],
+        )
+        .unwrap();
+    assert_eq!(recorded(&db, &root).len(), events.len());
+}
+
+#[test]
+fn background_answers_close_shown_cards_without_claiming_an_owner_answer() {
+    for actor in ["dependency_edge", "bg_coordinator"] {
+        let (_dir, db) = open_db();
+        let root = chore(&db);
+        let id = shown_question(&db, &root);
+        db.connect()
+            .unwrap()
+            .execute(
+                "UPDATE operator_questions SET status = 'answered', answered_by = ?2 WHERE id = ?1",
+                params![id, actor],
+            )
+            .unwrap();
+        let events = recorded(&db, &root);
+        assert_eq!(reasons(&db, &root), ["owner_answer_needed", "owner_question_closed"]);
+        assert_eq!(events[1].detail["status"], "answered");
+        assert_eq!(events[1].detail["answered_by"], actor);
+    }
+}
+
+#[test]
+fn reopened_cards_record_each_ask_and_answer_across_rename_and_migration() {
+    let (_dir, db) = open_db();
+    let root = chore(&db);
+    let mut id = shown_question(&db, &root);
+    for generation in 0..3 {
+        if generation > 0 {
+            db.connect()
+                .unwrap()
+                .execute(
+                    "UPDATE tasks SET status = 'blocked', blocked_reason = 'awaiting_operator_answer' WHERE id = ?1",
+                    [&root],
+                )
+                .unwrap();
+            // Same row transition used by declared_incomplete::reopen_decision.
+            db.connect()
+                .unwrap()
+                .execute(
+                    "UPDATE operator_questions SET status = 'open', answered_by = NULL,
+                 answer_json = NULL, answered_at = NULL WHERE id = ?1",
+                    [&id],
+                )
+                .unwrap();
+        }
+        db.answer_operator_question(&id, OperatorAnswer::YesNo { value: true })
+            .unwrap();
+        let renamed = format!("{id}_renamed");
+        db.connect()
+            .unwrap()
+            .execute(
+                "UPDATE operator_questions SET id = ?2 WHERE id = ?1",
+                params![id, renamed],
+            )
+            .unwrap();
+        id = renamed;
+        boss_activity_ledger::migrate(&db.connect().unwrap()).unwrap();
+    }
+    let events = recorded(&db, &root);
+    assert_eq!(
+        reasons(&db, &root),
+        [
+            "owner_answer_needed",
+            "owner_answered",
+            "owner_answer_needed",
+            "owner_answered",
+            "owner_answer_needed",
+            "owner_answered",
+        ]
+    );
+    assert!(events.iter().all(|event| event.detail["question_id"] == id));
+    assert_eq!(events[4].detail["once"], format!("question_needed:{id}:2"));
+    assert_eq!(events[5].detail["once"], format!("question_answered:{id}:2"));
+}
+
 #[test]
 fn a_question_handled_in_the_background_records_nothing() {
     let (_dir, db) = open_db();
