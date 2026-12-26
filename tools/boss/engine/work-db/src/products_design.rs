@@ -60,6 +60,9 @@ impl WorkDb {
         )?;
         let updated = query_product(&tx, product_id).require("product", product_id)?;
         tx.commit()?;
+        self.event_bus.publish(boss_event_bus::Event::ProductChanged {
+            product_id: product_id.to_owned(),
+        });
         Ok(updated)
     }
 

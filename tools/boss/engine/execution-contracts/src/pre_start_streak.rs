@@ -267,25 +267,6 @@ impl PreStartStreakTracker {
         WithdrawStandardOutcome::Removed(withdrawn)
     }
 
-    /// Withdraw `driver`'s [`WorkerKind::Standard`] pre-start streak when its
-    /// latest recorded execution still matches `expected_latest_execution_id`
-    /// (for example when `driver`'s traffic share is deliberately set to Off
-    /// and no independently enabled standard dispatch path remains). Distinct
-    /// from [`Self::record_success`]: no successful spawn occurred, while any
-    /// active alert is withdrawn and any sub-threshold partial count resets so
-    /// re-enabling starts fresh. Returns the active alert that was withdrawn,
-    /// or `None` when nothing active was removed.
-    pub fn withdraw_standard_if_latest(
-        &self,
-        driver: &str,
-        expected_latest_execution_id: &str,
-    ) -> Option<SpawnFailureStreak> {
-        match self.try_withdraw_standard_if_latest(driver, expected_latest_execution_id) {
-            WithdrawStandardOutcome::Removed(alert) => alert,
-            WithdrawStandardOutcome::Absent | WithdrawStandardOutcome::Stale => None,
-        }
-    }
-
     /// Every combination currently at or past the threshold, ordered by
     /// (driver, worker kind) so the report is stable between reads.
     pub fn active_alerts(&self) -> Vec<SpawnFailureStreak> {
@@ -409,9 +390,11 @@ mod tests {
         );
         assert!(!changes.has_changed().unwrap());
 
-        let withdrawn = tracker
-            .withdraw_standard_if_latest("bedrock", "exec_b2")
-            .expect("active standard streak should withdraw");
+        let WithdrawStandardOutcome::Removed(Some(withdrawn)) =
+            tracker.try_withdraw_standard_if_latest("bedrock", "exec_b2")
+        else {
+            panic!("active standard streak should withdraw");
+        };
         assert_eq!(withdrawn.driver, "bedrock");
         assert_eq!(withdrawn.worker_kind, "standard");
         assert!(changes.has_changed().unwrap());
@@ -435,7 +418,10 @@ mod tests {
         // and post-re-enable detection requires two fresh consecutive failures.
         tracker.record_failure(bedrock_standard.clone(), "exec_b3", "transient", 200);
         assert!(!changes.has_changed().unwrap());
-        assert!(tracker.withdraw_standard_if_latest("bedrock", "exec_b3").is_none());
+        assert_eq!(
+            tracker.try_withdraw_standard_if_latest("bedrock", "exec_b3"),
+            WithdrawStandardOutcome::Removed(None)
+        );
         assert!(!changes.has_changed().unwrap());
 
         tracker.record_failure(bedrock_standard.clone(), "exec_b4", "post-reenable 1", 300);

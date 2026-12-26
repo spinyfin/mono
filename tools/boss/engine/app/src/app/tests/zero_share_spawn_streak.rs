@@ -76,6 +76,12 @@ fn record_real_pre_start_failure(
             workspace_dir.to_str().unwrap(),
         )
         .unwrap();
+    state.execution_coordinator.pre_start_streaks().record_failure(
+        StreakKey::for_execution(Some(driver), &kind),
+        &execution.id,
+        error_text,
+        at_epoch_s,
+    );
     state
         .work_db
         .finish_execution_run(
@@ -91,12 +97,10 @@ fn record_real_pre_start_failure(
                 .build(),
         )
         .unwrap();
-    state.execution_coordinator.pre_start_streaks().record_failure(
-        StreakKey::for_execution(Some(driver), &kind),
-        &execution.id,
-        error_text,
-        at_epoch_s,
-    );
+    state
+        .work_db
+        .bounce_dispatch_failed_to_backlog_for_kind(work_item_id, "pane_spawn_failed", error_text, Some(kind))
+        .unwrap();
     execution.id
 }
 
@@ -1041,10 +1045,13 @@ async fn in_flight_failure_after_off_is_reconciled_and_concurrent_reenable_is_no
         dir.path(),
     );
     // Simulate a stale caller saying bedrock was switched off while DB now shows bedrock=50.
-    let withdrew = state.withdraw_disabled_traffic_pre_start_streaks(Some(funded_split), Some(DRIVER_SLUG_BEDROCK));
+    let withdrew = state.withdraw_disabled_traffic_pre_start_streaks();
     assert!(
         !withdrew,
         "must not withdraw when persisted split re-enabled the driver"
     );
     assert_eq!(state.execution_coordinator.pre_start_streaks().active_alerts().len(), 1);
 }
+
+#[path = "zero_share_spawn_streak_lifecycle.rs"]
+mod lifecycle;

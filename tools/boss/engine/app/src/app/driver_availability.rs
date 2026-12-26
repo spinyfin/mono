@@ -274,11 +274,7 @@ impl ServerState {
     /// snapshot, and retries when another pre-start failure updates the streak
     /// between snapshot and removal. Returns `true` if at least one active
     /// threshold-reaching alert was withdrawn.
-    pub(super) fn withdraw_disabled_traffic_pre_start_streaks(
-        &self,
-        before: Option<DriverTrafficSplit>,
-        explicit_off_driver: Option<&str>,
-    ) -> bool {
+    pub(super) fn withdraw_disabled_traffic_pre_start_streaks(&self) -> bool {
         const MAX_WITHDRAW_ATTEMPTS: usize = 8;
         if !self
             .feature_flags
@@ -289,11 +285,6 @@ impl ServerState {
         let tracker = self.execution_coordinator.pre_start_streaks();
         let mut active_withdrawn = false;
         for driver in DriverTrafficSplit::DRIVERS_IN_BUCKET_ORDER {
-            let switched_off = before.is_none_or(|prev| prev.share_for(driver).unwrap_or(0) > 0)
-                || explicit_off_driver == Some(driver);
-            if !switched_off {
-                continue;
-            }
             for attempt in 0..MAX_WITHDRAW_ATTEMPTS {
                 let current_split = match self.work_db.get_driver_traffic_split() {
                     Ok(split) => split,
@@ -360,7 +351,7 @@ impl ServerState {
     }
 
     pub(super) async fn reconcile_zero_share_pre_start_streaks(self: &Arc<Self>) {
-        if self.withdraw_disabled_traffic_pre_start_streaks(None, None) {
+        if self.withdraw_disabled_traffic_pre_start_streaks() {
             let _ = self.publish_and_traffic_split_event_with_health(true).await;
         }
     }
@@ -507,10 +498,12 @@ impl ServerState {
                     EventKind::ExecutionStatusChanged,
                     EventKind::DispatchReady,
                     EventKind::WorkItemChanged,
+                    EventKind::ProductChanged,
                     EventKind::TaskTerminal,
                     EventKind::PrMerged,
                     EventKind::Timer,
                 ]));
+                state.reconcile_zero_share_pre_start_streaks().await;
                 state.publish_driver_availability_if_changed().await;
                 drop(state);
                 // Outside the loop so unrelated timer events cannot keep
@@ -553,6 +546,7 @@ impl ServerState {
                     let Some(state) = weak_state.upgrade() else {
                         return;
                     };
+                    state.reconcile_zero_share_pre_start_streaks().await;
                     state.publish_driver_availability_if_changed().await;
                 }
             }

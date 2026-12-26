@@ -1069,6 +1069,7 @@ impl WorkDb {
                     boothby::capture_task_update(&tx, self, actor, &before, &after, &now)?;
                 }
                 let mut pending = PendingEvents::new();
+                stage_task_board_change(&mut pending, &tx, id)?;
                 crate::deferred_scope_owner_gate::raise_pending_major_deferrals_after_question_close(
                     &tx,
                     &mut pending,

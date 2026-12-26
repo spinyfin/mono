@@ -777,6 +777,15 @@ fn standard_path_independently_enabled_at_zero_share_conn(
                 AND (
                     status = 'active'
                     OR (status = 'todo' AND autostart = 1 AND deferred = 0 AND human_driven = 0)
+                    OR (status IN ('todo', 'blocked', 'in_review')
+                        AND dispatch_failed_reason = 'pane_spawn_failed')
+                    OR (status IN ('blocked', 'in_review') AND EXISTS (
+                        SELECT 1 FROM work_executions we
+                         WHERE we.work_item_id = tasks.id
+                           AND we.kind IN ('ci_remediation', 'conflict_resolution')
+                           AND we.status = 'failed'
+                           AND we.pre_start_failure_count > 0
+                    ))
                 )
               LIMIT 1",
             params![driver],
