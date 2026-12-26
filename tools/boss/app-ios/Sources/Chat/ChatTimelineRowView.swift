@@ -6,12 +6,15 @@ import SwiftUI
 struct ChatTimelineRowView: View {
     let row: ChatRow
     let chat: CoordinatorChatViewModel
+    let imageViewport: ChatImageViewport
     let openImage: (Data) -> Void
 
     var body: some View {
         switch row.content {
         case .message(let message):
-            ChatMessageRowView(message: message, row: row, chat: chat, openImage: openImage)
+            ChatMessageRowView(
+                message: message, row: row, chat: chat,
+                imageViewport: imageViewport, openImage: openImage)
         case .tool(let tool):
             ChatToolRowView(tool: tool)
         case .agent(let agent):
@@ -60,6 +63,7 @@ private struct ChatMessageRowView: View {
     let message: ChatMessageRow
     let row: ChatRow
     let chat: CoordinatorChatViewModel
+    let imageViewport: ChatImageViewport
     let openImage: (Data) -> Void
     @State private var showsFullMessage = false
     @Environment(\.simulatorCaptureFlags) private var captureFlags
@@ -149,7 +153,9 @@ private struct ChatMessageRowView: View {
         ForEach(message.images, id: \.imageID) { image in
             ChatImageThumbnail(
                 chat: chat,
+                image: image,
                 key: .init(instanceID: chat.instanceID, generationID: row.generationID, imageID: image.imageID),
+                viewport: imageViewport,
                 openImage: openImage)
         }
     }
@@ -164,9 +170,37 @@ private struct ChatMessageRowView: View {
 }
 
 private struct ChatImageThumbnail: View {
+    private static let maxSide: CGFloat = 220
+    private static let preloadMargin: CGFloat = 240
+
+    private struct LoadRequest: Equatable {
+        let key: CoordinatorChatViewModel.ImageKey
+        let isNearViewport: Bool
+    }
+
     let chat: CoordinatorChatViewModel
+    let image: Boss_Client_V1_ChatImage
     let key: CoordinatorChatViewModel.ImageKey
+    let viewport: ChatImageViewport
     let openImage: (Data) -> Void
+    @State private var frame: CGRect = .zero
+
+    private var isNearViewport: Bool {
+        guard frame != .zero, viewport.rect != .zero else { return false }
+        return frame.insetBy(dx: 0, dy: -Self.preloadMargin).intersects(viewport.rect)
+    }
+
+    private var slot: CGSize {
+        let width = CGFloat(image.pixelWidth)
+        let height = CGFloat(image.pixelHeight)
+        guard width > 0, height > 0 else {
+            return CGSize(width: Self.maxSide, height: Self.maxSide)
+        }
+        let scale = min(Self.maxSide / width, Self.maxSide / height)
+        return CGSize(
+            width: max(44, (width * scale).rounded()),
+            height: max(44, (height * scale).rounded()))
+    }
 
     var body: some View {
         Group {
@@ -191,8 +225,20 @@ private struct ChatImageThumbnail: View {
                 ProgressView()
             }
         }
-        .frame(maxWidth: 220, maxHeight: 220)
-        // Keyed, because a recreated generation can reuse this view for a new image.
-        .task(id: key) { _ = chat.loadImage(key) }
+        .frame(width: slot.width, height: slot.height)
+        .background {
+            Color.clear
+                .onGeometryChange(for: CGRect.self) {
+                    $0.frame(in: .named(ChatTimelineCoordinate.name))
+                } action: { newFrame in
+                    if frame != newFrame { frame = newFrame }
+                }
+        }
+        // Keyed by both, because a recreated generation can reuse this view for
+        // a new image and a near-viewport thumbnail should load only once.
+        .task(id: LoadRequest(key: key, isNearViewport: isNearViewport)) {
+            guard isNearViewport else { return }
+            _ = chat.loadImage(key)
+        }
     }
 }
