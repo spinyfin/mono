@@ -19,7 +19,7 @@ Unannounced termination gives the outgoing session no chance to run anything. Ev
 
 ### What triggers the write: a rolling handoff, refreshed at boundaries
 
-A shutdown-only write cannot protect against unannounced termination. Instead the coordinator keeps a **rolling handoff** and rewrites it at natural boundaries: whenever the operator states a fact that changes the world (a host taken down or brought back, a flag or setting flipped, dispatch paused or resumed), makes a decision, or says not to do something; when an open thread starts or resolves; and before acknowledging a request to restart, update, or reset it. Each write replaces the whole handoff, carrying forward what is still true. The "Session handoff" section of the coordinator prompt (`tools/boss/engine/coordinator-prompt/src/prompt_template.txt` and `src/instructions.rs`; grep `bossSystemPrompt` for the Swift fallback) is what binds the coordinator to this.
+A shutdown-only write cannot protect against unannounced termination. Instead the coordinator keeps a **rolling handoff** of facts that are not tracked anywhere else, and rewrites it when an untracked fact, decision, prohibition, or pending question changes, and before acknowledging a request to restart, update, or reset it. A write must not happen only because another session updated the handoff. Each write replaces the whole handoff: drop lines that are no longer true or that the engine, GitHub, or a file in a repo can now answer. Aim for about 4 KiB; the engine's 16 KiB cap is a safety stop. The "Session handoff" section of the coordinator prompt (`tools/boss/engine/coordinator-prompt/src/prompt_template.txt` and `src/instructions.rs`; grep `bossSystemPrompt` for the Swift fallback) is what binds the coordinator to this.
 
 ### Delivery and the grace period
 
@@ -131,7 +131,13 @@ Staleness is always visible: the brief prints the absolute UTC timestamp and the
 
 ### What goes in it
 
-Small and high-value. Operator-stated facts that changed the world, each with the time it was stated; decisions; open threads with ids; explicit prohibitions. Not a transcript replay, not status the session can re-read from the engine, not coordinator memory-store content. The engine enforces a 16 KiB cap and rejects blank bodies (`validate_handoff_body`).
+Only what is not tracked elsewhere. Line test: if the engine, GitHub, or a file in a repo can answer it, leave it out. An id may appear only as a pointer inside a fact that does belong.
+
+Belongs: facts the operator stated about the world; decisions and prohibitions recorded nowhere else; host/flag/pause changes, how to undo them, and when to judge them; questions and offers still waiting for the operator; dated reminders; work in progress that exists only in the conversation.
+
+Does not belong: work-item or PR lists and their status; what was filed or merged; history of finished work; measurements recorded elsewhere; anything already in memory or in a product's `BOSS_COORDINATOR.md`.
+
+A session that starts from a short handoff asks the engine for current work (`boss task list --json`, `boss chore list --json`, `boss execution list`, `boss project list --json`, `bossctl agents list`, `gh pr list`). The engine enforces a 16 KiB cap and rejects blank bodies (`validate_handoff_body`); the prompt aims for about 4 KiB.
 
 ### Transcript fallback
 
@@ -161,9 +167,11 @@ Kill switch: `codex_coordinator_inline_handoff_write` (default on). Turning it o
 # Coordinator: rewrite the handoff (stdin, heredoc-friendly).
 boss handoff write --authorization '<credential from this session-start brief>' - <<'HANDOFF'
 ## World state (operator-stated; timestamp each)
-- 2026-09-02 19:22 PDT: greyarea CI host is shut down. Do not attribute new failures to it.
-## Do not
-- Do not file chores about greyarea disk exhaustion.
+- 2026-09-02 19:22 PDT: greyarea CI host is shut down. Undo: operator says it is back.
+## Decisions / do not
+- Do not file chores about greyarea disk exhaustion; the host is down by choice.
+## Pending (conversation only)
+- Operator asked to revisit the release-notes tone after the next cut; nothing filed.
 HANDOFF
 
 # Codex coordinator: the same write as one plain command. The engine names

@@ -32,10 +32,10 @@
 //!
 //! Abrupt termination is handled on the writer side by policy, not by a
 //! shutdown hook: the coordinator prompt (`tools/boss/engine/coordinator-prompt/src/prompt_template.txt`
-//! and `src/instructions.rs`; Swift fallback `bossSystemPrompt`) tells the session to refresh the handoff at
-//! natural boundaries — whenever the operator states a fact that changed
-//! the world, a decision, or a prohibition — so a handoff always exists
-//! as of the last such boundary, and the brief's writer/age stamps make
+//! and `src/instructions.rs`; Swift fallback `bossSystemPrompt`) tells the session to refresh the handoff
+//! when an untracked fact, decision, prohibition, or pending question
+//! changes, and before a requested restart or reset — so a handoff always
+//! exists as of the last such change, and the brief's writer/age stamps make
 //! any gap visible. UI-confirmed resets additionally request a fresh
 //! handoff through its inbox and wait up to 30 seconds after delivery before
 //! replacing a live session. A timeout is reported as missing context.
@@ -52,10 +52,11 @@ use boss_protocol::{CoordinatorGuidanceView, CoordinatorHandoffView, Coordinator
 
 use crate::work::CoordinatorTmuxRecord;
 
-/// Upper bound on a handoff body. A handoff is a brief — operator-stated
-/// facts, decisions, open threads, prohibitions — not a transcript
-/// replay; the cap is what keeps it that way when a session is tempted to
-/// dump everything it knows.
+/// Upper bound on a handoff body. A handoff is a brief of untracked
+/// operator-stated facts, decisions, prohibitions, and pending questions —
+/// not a work-item list or a transcript replay. The prompt aims for about
+/// 4 KiB; this cap is the safety stop when a session is tempted to dump
+/// everything it knows.
 pub const MAX_HANDOFF_BYTES: usize = 16 * 1024;
 
 /// Filename of the session-start brief, written under the coordinator
@@ -359,15 +360,15 @@ pub fn validate_handoff_body(body: &str) -> std::result::Result<String, String> 
     let trimmed = body.trim();
     if trimmed.is_empty() {
         return Err(
-            "coordinator handoff body is empty; write the operator-stated facts, decisions, open threads, \
-                    and prohibitions the next session must know (see \"Session handoff\" in the coordinator prompt)"
+            "coordinator handoff body is empty; write the untracked operator-stated facts, decisions, \
+                    prohibitions, and pending questions the next session must know (see \"Session handoff\" in the coordinator prompt)"
                 .to_owned(),
         );
     }
     if trimmed.len() > MAX_HANDOFF_BYTES {
         return Err(format!(
             "coordinator handoff body is {} bytes; the cap is {MAX_HANDOFF_BYTES}. A handoff is a brief, not a \
-             transcript: keep operator-stated facts, decisions, open threads, and prohibitions; drop narrative",
+             transcript: keep untracked facts, decisions, prohibitions, and pending questions; drop work-item lists and narrative",
             trimmed.len()
         ));
     }
@@ -834,10 +835,11 @@ pub(crate) fn compose_start_brief(inputs: StartBriefInputs<'_>) -> String {
          2. Treat every infrastructure, host, flag, tmux, or pause fact from the handoff as \"as of the time it was \
          written\". Before filing work, briefing an agent, or raising an alarm that depends on such a fact, \
          confirm it is still true (a fresh read, or ask the operator).\n\
-         3. Once absorbed, write a fresh handoff via `boss handoff write` carrying forward what is still true, so \
-         the next restart is handed THIS session's knowledge. Then keep it current: refresh it whenever the \
-         operator states a fact that changed the world, makes a decision, or says not to do something. The \
-         \"Session handoff\" section of your instructions has the format.\n",
+         3. Current work, PRs, and status are not in the handoff. Query them with `boss task list --json`, \
+         `boss chore list --json`, `boss execution list`, `boss project list --json`, `bossctl agents list`, \
+         and `gh pr list` as needed. Write a fresh handoff via `boss handoff write` only when an untracked fact, \
+         decision, prohibition, or pending question changes, or before a requested restart or reset — not merely \
+         because this session started. The \"Session handoff\" section of your instructions has the format.\n",
     );
     if switch_recovery.is_some() {
         out.push_str(
@@ -1095,6 +1097,8 @@ mod tests {
         let steps = &text[steps_at..];
         assert!(steps.contains("cached @ sha, read <time>"), "{text}");
         assert!(steps.contains("never as loaded"), "{text}");
+        assert!(steps.contains("boss task list --json"), "{text}");
+        assert!(steps.contains("not merely because this session started"), "{text}");
     }
 
     #[test]
