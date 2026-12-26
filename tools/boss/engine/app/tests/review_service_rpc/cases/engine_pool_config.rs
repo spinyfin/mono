@@ -81,6 +81,7 @@ async fn set_setting_validates_persists_pushes_pool_config_and_never_restarts_in
             key: "coordinator.model".into(),
             enabled: None,
             value: Some("sonnet".into()),
+            int_value: None,
         },
     )
     .await;
@@ -91,11 +92,13 @@ async fn set_setting_validates_persists_pushes_pool_config_and_never_restarts_in
             key,
             enabled,
             value,
+            int_value,
             coordinators,
         } => {
             assert_eq!(key, "coordinator.model");
             assert!(!enabled);
             assert_eq!(value.as_deref(), Some("sonnet"));
+            assert_eq!(int_value, None);
             let coords = coordinators.expect("coordinators snapshot");
             assert_eq!(coords.interactive.model, "sonnet");
             assert_eq!(coords.interactive.running_model.as_deref(), Some("opus"));
@@ -130,6 +133,7 @@ async fn set_setting_validates_persists_pushes_pool_config_and_never_restarts_in
             key: "coordinator.model".into(),
             enabled: None,
             value: Some("gpt-5".into()),
+            int_value: None,
         },
     )
     .await;
@@ -153,6 +157,7 @@ async fn set_setting_validates_persists_pushes_pool_config_and_never_restarts_in
     match list_reply.payload {
         FrontendEvent::SettingsList {
             string_settings,
+            int_settings,
             coordinators,
             ..
         } => {
@@ -170,9 +175,116 @@ async fn set_setting_validates_persists_pushes_pool_config_and_never_restarts_in
                     .iter()
                     .any(|s| s.key == "coordinator.driver" && s.value == "claude")
             );
+            assert_eq!(int_settings.len(), boss_engine_runtime::settings::INT_REGISTRY.len());
+            assert!(int_settings.iter().any(|s| {
+                s.key == boss_engine_runtime::settings::COORDINATOR_THREAD_INACTIVITY_HOURS_SETTING
+                    && s.default_value == 72
+                    && s.value == 72
+                    && s.min == 1
+                    && s.max == 720
+            }));
+            assert!(int_settings.iter().any(|s| {
+                s.key == boss_engine_runtime::settings::COORDINATOR_HISTORY_RETENTION_DAYS_SETTING
+                    && s.default_value == 0
+                    && s.value == 0
+                    && s.min == 0
+                    && s.max == 3650
+            }));
             let coords = coordinators.expect("coordinators snapshot");
             assert_eq!(coords.interactive.model, "sonnet");
         }
         other => panic!("expected SettingsList, got {other:?}"),
     }
+}
+
+#[tokio::test]
+async fn set_setting_int_validates_persists_and_rejects_mismatched_payloads() {
+    let (state, _dir) = test_server_state();
+    let key = boss_engine_runtime::settings::COORDINATOR_THREAD_INACTIVITY_HOURS_SETTING;
+
+    // 1. Valid integer update persists and echoes int_value.
+    let ok_sink = make_session_sink();
+    handle_set_setting(
+        state.dispatch_ctx(&ok_sink, "session-app", "req-int-ok"),
+        FrontendRequest::SetSetting {
+            key: key.into(),
+            enabled: None,
+            value: None,
+            int_value: Some(48),
+        },
+    )
+    .await;
+    ok_sink.close();
+    match ok_sink.next().await.expect("SettingSet reply").payload {
+        FrontendEvent::SettingSet {
+            key: echoed_key,
+            enabled,
+            value,
+            int_value,
+            ..
+        } => {
+            assert_eq!(echoed_key, key);
+            assert!(!enabled);
+            assert_eq!(value, None);
+            assert_eq!(int_value, Some(48));
+        }
+        other => panic!("expected SettingSet, got {other:?}"),
+    }
+    assert_eq!(state.settings.get_int(key), Some(48));
+
+    // 2. Out-of-range integer value returns WorkError and leaves state unchanged.
+    for bad in [0, 721] {
+        let err_sink = make_session_sink();
+        handle_set_setting(
+            state.dispatch_ctx(&err_sink, "session-app", "req-int-bad"),
+            FrontendRequest::SetSetting {
+                key: key.into(),
+                enabled: None,
+                value: None,
+                int_value: Some(bad),
+            },
+        )
+        .await;
+        err_sink.close();
+        assert!(matches!(
+            err_sink.next().await.expect("WorkError reply").payload,
+            FrontendEvent::WorkError { .. }
+        ));
+        assert_eq!(state.settings.get_int(key), Some(48));
+    }
+
+    // 3. Mismatched payload fields are rejected.
+    let mismatch_sink = make_session_sink();
+    handle_set_setting(
+        state.dispatch_ctx(&mismatch_sink, "session-app", "req-int-mismatch"),
+        FrontendRequest::SetSetting {
+            key: key.into(),
+            enabled: Some(true),
+            value: None,
+            int_value: Some(24),
+        },
+    )
+    .await;
+    mismatch_sink.close();
+    assert!(matches!(
+        mismatch_sink.next().await.expect("WorkError reply").payload,
+        FrontendEvent::WorkError { .. }
+    ));
+
+    let missing_sink = make_session_sink();
+    handle_set_setting(
+        state.dispatch_ctx(&missing_sink, "session-app", "req-int-missing"),
+        FrontendRequest::SetSetting {
+            key: key.into(),
+            enabled: None,
+            value: None,
+            int_value: None,
+        },
+    )
+    .await;
+    missing_sink.close();
+    assert!(matches!(
+        missing_sink.next().await.expect("WorkError reply").payload,
+        FrontendEvent::WorkError { .. }
+    ));
 }

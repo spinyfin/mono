@@ -636,7 +636,7 @@ struct CodeReviewDriversSection: View {
 }
 
 /// "Workers" pane — worker defaults grouped by concern.
-private struct WorkerSettingsPane: View {
+struct WorkerSettingsPane: View {
     @EnvironmentObject private var chatModel: ChatViewModel
     @State private var showCoordinatorResetConfirm = false
     @State private var pendingInteractiveApplyConfirmation: CoordinatorModelRecreateConfirmation?
@@ -674,6 +674,14 @@ private struct WorkerSettingsPane: View {
 
     private var interactiveCodexEffortSetting: EngineStringSetting? {
         chatModel.stringSetting(for: CoordinatorSettingKey.interactiveCodexEffort)
+    }
+
+    private var threadInactivityHoursSetting: EngineIntSetting? {
+        chatModel.intSetting(for: CoordinatorSettingKey.threadInactivityHours)
+    }
+
+    private var historyRetentionDaysSetting: EngineIntSetting? {
+        chatModel.intSetting(for: CoordinatorSettingKey.historyRetentionDays)
     }
 
     private var selectedInteractiveDriver: String {
@@ -820,6 +828,41 @@ private struct WorkerSettingsPane: View {
                             chatModel.setEngineSetting(key: setting.key, enabled: enabled)
                         }
                     }
+                    if let setting = threadInactivityHoursSetting {
+                        CoordinatorIntSettingRow(
+                            title: "Thread Inactivity",
+                            setting: setting,
+                            singularUnit: "hour",
+                            pluralUnit: "hours",
+                            note: "Inactive threads expire and remain searchable under Closed.",
+                            isSaving: chatModel.pendingIntSettingKeys.contains(setting.key),
+                            errorMessage: chatModel.intSettingErrors[setting.key],
+                            onApply: { value in
+                                chatModel.setEngineIntSetting(key: setting.key, value: value)
+                            },
+                            onClearError: {
+                                chatModel.clearIntSettingError(for: setting.key)
+                            }
+                        )
+                    }
+                    if let setting = historyRetentionDaysSetting {
+                        CoordinatorIntSettingRow(
+                            title: "History Retention",
+                            setting: setting,
+                            singularUnit: "day",
+                            pluralUnit: "days",
+                            zeroLabel: "Keep forever",
+                            note: "Non-zero values permanently delete older turns and unreferenced images.",
+                            isSaving: chatModel.pendingIntSettingKeys.contains(setting.key),
+                            errorMessage: chatModel.intSettingErrors[setting.key],
+                            onApply: { value in
+                                chatModel.setEngineIntSetting(key: setting.key, value: value)
+                            },
+                            onClearError: {
+                                chatModel.clearIntSettingError(for: setting.key)
+                            }
+                        )
+                    }
                     Button(role: .destructive) {
                         chatModel.logCoordinatorReset("gesture", source: "settings")
                         showCoordinatorResetConfirm = true
@@ -832,6 +875,7 @@ private struct WorkerSettingsPane: View {
                 } footer: {
                     Text(
                         "Driver, model, and effort changes take effect on the next interactive session and require confirmation before replacing a running session. " +
+                        "Thread inactivity and history retention apply on the next lifecycle sweep without restarting. " +
                         "Reset ends the current session and starts a fresh one with the current driver runtime and instructions."
                     )
                     .font(.caption)

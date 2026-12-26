@@ -1815,8 +1815,15 @@ final class EngineClient: @unchecked Sendable {
             let settings = raw.compactMap(parseEngineSetting)
             let rawStrings = payload["string_settings"] as? [[String: Any]] ?? []
             let stringSettings = rawStrings.compactMap(parseEngineStringSetting)
+            let rawInts = payload["int_settings"] as? [[String: Any]] ?? []
+            let intSettings = rawInts.compactMap(parseEngineIntSetting)
             let coordinators = (payload["coordinators"] as? [String: Any]).flatMap(parseCoordinatorsConfigSnapshot)
-            emit(.settingsList(settings: settings, stringSettings: stringSettings, coordinators: coordinators))
+            emit(.settingsList(
+                settings: settings,
+                stringSettings: stringSettings,
+                intSettings: intSettings,
+                coordinators: coordinators
+            ))
         case "offsite_backup_settings":
             emit(.offsiteBackupSettings(OffsiteBackupSettings(
                 enabled: (payload["enabled"] as? NSNumber)?.boolValue ?? false,
@@ -1829,12 +1836,14 @@ final class EngineClient: @unchecked Sendable {
             let key = payload["key"] as? String ?? ""
             let enabled = (payload["enabled"] as? NSNumber)?.boolValue ?? false
             let value = payload["value"] as? String
+            let intValue = parseStrictInt64(payload["int_value"])
             let coordinators = (payload["coordinators"] as? [String: Any]).flatMap(parseCoordinatorsConfigSnapshot)
             if !key.isEmpty {
                 emit(.settingSet(
                     key: key,
                     enabled: enabled,
                     value: value,
+                    intValue: intValue,
                     coordinators: coordinators,
                     requestId: envelopeRequestId
                 ))

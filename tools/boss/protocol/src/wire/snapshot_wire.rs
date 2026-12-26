@@ -100,6 +100,24 @@ fn default_claude_driver() -> String {
     "claude".to_owned()
 }
 
+/// Snapshot of one registered integer per-installation setting.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, bon::Builder)]
+#[builder(on(String, into))]
+pub struct IntSettingSnapshot {
+    /// Stable setting key (e.g. `"coordinator.thread_inactivity_hours"`).
+    pub key: String,
+    /// Human-readable description rendered in settings UIs.
+    pub description: String,
+    /// Registry default value.
+    pub default_value: i64,
+    /// Current persisted (or default) setting value.
+    pub value: i64,
+    /// Inclusive lower bound enforced by validation and UI controls.
+    pub min: i64,
+    /// Inclusive upper bound enforced by validation and UI controls.
+    pub max: i64,
+}
+
 /// Snapshot of one registered string/selection per-installation setting.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, bon::Builder)]
 #[builder(on(String, into))]

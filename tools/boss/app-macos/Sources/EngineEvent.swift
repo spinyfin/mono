@@ -318,15 +318,17 @@ indirect enum EngineEvent {
     case settingsList(
         settings: [EngineSetting],
         stringSettings: [EngineStringSetting] = [],
+        intSettings: [EngineIntSetting] = [],
         coordinators: CoordinatorsConfigSnapshot? = nil
     )
-    /// Echoed result of a `set_setting` toggle or selection change: the engine
-    /// has persisted the new value. The Settings window uses this as the
-    /// "saved" signal.
+    /// Echoed result of a `set_setting` toggle, selection, or integer change:
+    /// the engine has persisted the new value. The Settings window uses this
+    /// as the "saved" signal.
     case settingSet(
         key: String,
         enabled: Bool,
         value: String? = nil,
+        intValue: Int64? = nil,
         coordinators: CoordinatorsConfigSnapshot? = nil,
         requestId: String? = nil
     )

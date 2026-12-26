@@ -232,6 +232,18 @@ impl StringSettingSpec {
     }
 }
 
+/// Snapshot of one registered integer setting's metadata and current value.
+#[derive(Debug, Clone, PartialEq, Eq, bon::Builder)]
+#[builder(on(String, into))]
+pub struct IntSettingSnapshot {
+    pub key: String,
+    pub description: String,
+    pub default_value: i64,
+    pub value: i64,
+    pub min: i64,
+    pub max: i64,
+}
+
 /// Snapshot of one registered string setting's metadata and current value.
 #[derive(Debug, Clone, PartialEq, Eq, bon::Builder)]
 #[builder(on(String, into))]
@@ -723,8 +735,49 @@ impl SettingsStore {
         REGISTRY.iter().any(|spec| spec.key == key)
     }
 
+    pub fn is_int_setting(key: &str) -> bool {
+        INT_REGISTRY.iter().any(|spec| spec.key == key)
+    }
+
     pub fn is_string_setting(key: &str) -> bool {
         STRING_REGISTRY.iter().any(|spec| spec.key == key)
+    }
+
+    /// Set a registered integer setting and atomically persist. Validates
+    /// against `[spec.min, spec.max]` before writing and publishes to
+    /// in-memory state only after the atomic rename succeeds.
+    pub fn set_int(&self, key: &str, value: i64) -> Result<()> {
+        let spec = INT_REGISTRY
+            .iter()
+            .find(|spec| spec.key == key)
+            .ok_or_else(|| anyhow::anyhow!("unknown integer setting: {key}"))?;
+        if value < spec.min || value > spec.max {
+            anyhow::bail!(
+                "setting {key:?} must be between {} and {}, got {value}",
+                spec.min,
+                spec.max
+            );
+        }
+        self.update_and_persist(|candidate| {
+            candidate.integers.insert(key.to_owned(), value);
+            Ok(())
+        })
+    }
+
+    /// Snapshot of every registered integer setting in registry order.
+    pub fn snapshot_int_settings(&self) -> Vec<IntSettingSnapshot> {
+        let guard = self.state.lock().expect("settings lock poisoned");
+        INT_REGISTRY
+            .iter()
+            .map(|spec| IntSettingSnapshot {
+                key: spec.key.to_owned(),
+                description: spec.description.to_owned(),
+                default_value: spec.default,
+                value: guard.integers.get(spec.key).copied().unwrap_or(spec.default),
+                min: spec.min,
+                max: spec.max,
+            })
+            .collect()
     }
 
     pub fn get_string(&self, key: &str) -> Option<String> {
@@ -1140,6 +1193,103 @@ mod tests {
         reloaded.load().unwrap();
         assert!(reloaded.is_enabled("default_pr_draft_mode"));
         assert_eq!(reloaded.get_int("host_load.retention_days"), Some(3));
+    }
+
+    #[test]
+    fn int_settings_set_validate_snapshot_and_preserve_siblings() {
+        let tmp = TempDir::new().unwrap();
+        let store = make_store(&tmp);
+        store.load().unwrap();
+
+        assert!(SettingsStore::is_int_setting(
+            COORDINATOR_THREAD_INACTIVITY_HOURS_SETTING
+        ));
+        assert!(SettingsStore::is_int_setting(
+            COORDINATOR_HISTORY_RETENTION_DAYS_SETTING
+        ));
+        assert!(!SettingsStore::is_int_setting("default_pr_draft_mode"));
+        assert!(!SettingsStore::is_int_setting(COORDINATOR_MODEL_SETTING));
+        assert!(!SettingsStore::is_int_setting("not_a_real_setting"));
+
+        let snap = store.snapshot_int_settings();
+        assert_eq!(snap.len(), INT_REGISTRY.len());
+        let inactivity = snap
+            .iter()
+            .find(|s| s.key == COORDINATOR_THREAD_INACTIVITY_HOURS_SETTING)
+            .unwrap();
+        assert_eq!(inactivity.default_value, 72);
+        assert_eq!(inactivity.value, 72);
+        assert_eq!(inactivity.min, 1);
+        assert_eq!(inactivity.max, 720);
+        let retention = snap
+            .iter()
+            .find(|s| s.key == COORDINATOR_HISTORY_RETENTION_DAYS_SETTING)
+            .unwrap();
+        assert_eq!(retention.default_value, 0);
+        assert_eq!(retention.value, 0);
+        assert_eq!(retention.min, 0);
+        assert_eq!(retention.max, 3650);
+
+        store.set("default_pr_draft_mode", true).unwrap();
+        store.set_string(COORDINATOR_MODEL_SETTING, "sonnet").unwrap();
+        store.set_int(COORDINATOR_THREAD_INACTIVITY_HOURS_SETTING, 24).unwrap();
+        store.set_int(COORDINATOR_HISTORY_RETENTION_DAYS_SETTING, 90).unwrap();
+
+        let reloaded = make_store(&tmp);
+        reloaded.load().unwrap();
+        assert_eq!(reloaded.get_int(COORDINATOR_THREAD_INACTIVITY_HOURS_SETTING), Some(24));
+        assert_eq!(reloaded.get_int(COORDINATOR_HISTORY_RETENTION_DAYS_SETTING), Some(90));
+        assert!(reloaded.is_enabled("default_pr_draft_mode"));
+        assert_eq!(
+            reloaded.get_string(COORDINATOR_MODEL_SETTING).as_deref(),
+            Some("sonnet")
+        );
+
+        // Out-of-range and unknown writes fail without mutating memory or disk.
+        assert!(
+            reloaded
+                .set_int(COORDINATOR_THREAD_INACTIVITY_HOURS_SETTING, 0)
+                .is_err()
+        );
+        assert!(
+            reloaded
+                .set_int(COORDINATOR_THREAD_INACTIVITY_HOURS_SETTING, 721)
+                .is_err()
+        );
+        assert!(
+            reloaded
+                .set_int(COORDINATOR_HISTORY_RETENTION_DAYS_SETTING, -1)
+                .is_err()
+        );
+        assert!(
+            reloaded
+                .set_int(COORDINATOR_HISTORY_RETENTION_DAYS_SETTING, 3651)
+                .is_err()
+        );
+        assert!(reloaded.set_int("unknown.int", 5).is_err());
+
+        assert_eq!(reloaded.get_int(COORDINATOR_THREAD_INACTIVITY_HOURS_SETTING), Some(24));
+        assert_eq!(reloaded.get_int(COORDINATOR_HISTORY_RETENTION_DAYS_SETTING), Some(90));
+
+        let reloaded2 = make_store(&tmp);
+        reloaded2.load().unwrap();
+        assert_eq!(reloaded2.get_int(COORDINATOR_THREAD_INACTIVITY_HOURS_SETTING), Some(24));
+        assert_eq!(reloaded2.get_int(COORDINATOR_HISTORY_RETENTION_DAYS_SETTING), Some(90));
+    }
+
+    #[test]
+    fn set_int_rolls_back_in_memory_state_on_write_error() {
+        let tmp = TempDir::new().unwrap();
+        let dir_path = tmp.path().join("settings.toml");
+        std::fs::create_dir(&dir_path).unwrap();
+        let store = SettingsStore::new(dir_path);
+        assert_eq!(store.get_int(COORDINATOR_THREAD_INACTIVITY_HOURS_SETTING), Some(72));
+        assert!(store.set_int(COORDINATOR_THREAD_INACTIVITY_HOURS_SETTING, 48).is_err());
+        assert_eq!(
+            store.get_int(COORDINATOR_THREAD_INACTIVITY_HOURS_SETTING),
+            Some(72),
+            "failed disk write must leave in-memory integer value untouched"
+        );
     }
 
     #[test]

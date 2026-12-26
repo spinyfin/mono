@@ -665,6 +665,15 @@ final class ChatViewModel: ObservableObject {
     /// Setting keys with an in-flight `set_setting` string write.
     @Published var pendingStringSettingKeys: Set<String> = []
     var pendingStringSettingRequests: [String: String] = [:]
+    /// Registered integer settings (coordinator inactivity and retention),
+    /// sourced from `get_settings` and reconciled on `setting_set`.
+    @Published var engineIntSettings: [EngineIntSetting] = []
+    /// Per-key inline validation/transport error from a rejected `set_setting`
+    /// integer write.
+    @Published var intSettingErrors: [String: String] = [:]
+    /// Setting keys with an in-flight `set_setting` integer write.
+    @Published var pendingIntSettingKeys: Set<String> = []
+    var pendingIntSettingRequests: [String: String] = [:]
 
     /// Persisted off-machine backup configuration, from `get_offsite_backup`
     /// on Settings open and `offsite_backup_settings` after each save. `nil`

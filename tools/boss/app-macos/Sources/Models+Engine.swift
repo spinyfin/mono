@@ -117,6 +117,20 @@ enum CoordinatorSettingKey {
     static let interactiveCodexEffort = "coordinator.codex_effort"
     static let backgroundModel = "bg_coordinator.model"
     static let backgroundEffort = "bg_coordinator.effort"
+    static let threadInactivityHours = "coordinator.thread_inactivity_hours"
+    static let historyRetentionDays = "coordinator.history_retention_days"
+}
+
+/// Snapshot of one per-installation integer setting, decoded from
+/// `settings_list.int_settings`. Mirrors `boss_protocol::IntSettingSnapshot`.
+struct EngineIntSetting: Identifiable, Hashable, Sendable {
+    var id: String { key }
+    let key: String
+    let description: String
+    let defaultValue: Int64
+    let value: Int64
+    let min: Int64
+    let max: Int64
 }
 
 /// Snapshot of one per-installation string/selection setting, decoded from

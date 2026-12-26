@@ -143,6 +143,7 @@ enum ComponentCaptureRegistry {
         CoordinatorThreadNoticeComponentScene.scene,
         CoordinatorThreadsPaneComponentScene.scene,
         CoordinatorChatThreadFilterComponentScene.scene,
+        CoordinatorIntSettingsComponentScene.scene,
         WorkerConversationComponentScene.scene,
     ]
 

@@ -333,4 +333,71 @@ extension ChatViewModel {
         pendingStringSettingRequests.removeAll()
         pendingStringSettingKeys.removeAll()
     }
+
+    func intSetting(for key: String) -> EngineIntSetting? {
+        engineIntSettings.first { $0.key == key }
+    }
+
+    /// Persist one per-installation integer setting without optimistic
+    /// mutation so an engine-rejected value never alters stored UI state.
+    func setEngineIntSetting(key: String, value: Int64) {
+        intSettingErrors[key] = nil
+        guard let requestId = engine.sendSetIntSetting(key: key, value: value) else {
+            intSettingErrors[key] = "Not connected to the engine. Try again after reconnecting."
+            return
+        }
+        pendingIntSettingRequests[requestId] = key
+        pendingIntSettingKeys.insert(key)
+    }
+
+    func clearIntSettingError(for key: String) {
+        intSettingErrors[key] = nil
+    }
+
+    func receiveIntSettingSet(
+        key: String,
+        value: Int64,
+        coordinators: CoordinatorsConfigSnapshot?,
+        requestId: String?
+    ) {
+        if let requestId {
+            pendingIntSettingRequests.removeValue(forKey: requestId)
+        } else {
+            pendingIntSettingRequests = pendingIntSettingRequests.filter { $0.value != key }
+        }
+        pendingIntSettingKeys = Set(pendingIntSettingRequests.values)
+        intSettingErrors[key] = nil
+        if let idx = engineIntSettings.firstIndex(where: { $0.key == key }) {
+            let prior = engineIntSettings[idx]
+            engineIntSettings[idx] = EngineIntSetting(
+                key: prior.key,
+                description: prior.description,
+                defaultValue: prior.defaultValue,
+                value: value,
+                min: prior.min,
+                max: prior.max
+            )
+        }
+        if let coordinators {
+            applyCoordinatorsConfigSnapshot(coordinators)
+        }
+    }
+
+    func settleIntSettingWorkError(message: String, requestId: String?) -> Bool {
+        guard let requestId, let key = pendingIntSettingRequests.removeValue(forKey: requestId) else {
+            return false
+        }
+        pendingIntSettingKeys = Set(pendingIntSettingRequests.values)
+        intSettingErrors[key] = message
+        return true
+    }
+
+    func disconnectIntSettingEdits() {
+        guard !pendingIntSettingRequests.isEmpty else { return }
+        for key in Set(pendingIntSettingRequests.values) {
+            intSettingErrors[key] = "Connection lost before the setting change was confirmed."
+        }
+        pendingIntSettingRequests.removeAll()
+        pendingIntSettingKeys.removeAll()
+    }
 }

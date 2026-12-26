@@ -744,14 +744,17 @@ macro_rules! remaining_requests {
                 drivers: ReviewDrivers,
             },
 
-            /// Set one per-installation setting: `enabled` for booleans, `value` for strings. `settings.toml` is
-            /// written atomically before the [`FrontendEvent::SettingSet`] reply confirms the persisted value.
+            /// Set one per-installation setting: `enabled` for booleans, `value` for strings, `int_value` for integers.
+            /// `settings.toml` is written atomically before the [`FrontendEvent::SettingSet`] reply confirms the
+            /// persisted value.
             SetSetting {
                 key: String,
                 #[serde(default, skip_serializing_if = "Option::is_none")]
                 enabled: Option<bool>,
                 #[serde(default, skip_serializing_if = "Option::is_none")]
                 value: Option<String>,
+                #[serde(default, skip_serializing_if = "Option::is_none")]
+                int_value: Option<i64>,
             },
             /// Set (or clear) a task's per-task doc pointer. Independent of
             /// `kind` — any leaf work item may carry one. Persists the three
