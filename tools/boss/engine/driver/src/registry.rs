@@ -1054,6 +1054,46 @@ mod tests {
         }
     }
 
+    /// The `boss` command line checks an explicit `--driver`/`--model` pair with
+    /// `boss_driver_model_compat` instead of linking this crate. The two must
+    /// agree for every registered driver, and a driver added without a
+    /// vocabulary entry there must fail here rather than pass through unchecked.
+    #[test]
+    fn model_compat_matches_every_registered_driver_menu() {
+        let reg = default_registry().with_bedrock_opencode_acp(true);
+        let probes = [
+            "opus",
+            "sonnet",
+            "haiku",
+            "fable",
+            "claude-opus-4-7",
+            "claude-sonnet-5.5",
+            "claude-opus-5-5-high",
+            "claude-opus-5-5-xhigh",
+            "gpt-6-astra",
+            "codex-auto-review",
+            "grok-4.6",
+            "gemini-helium-high",
+            "gemini-4-neon-xhigh",
+            "gemini-4-carbon-xhigh",
+            "amazon-ergo",
+            "global.amazon.ergo-1.0",
+            "amazon-bedrock/global.amazon.ergo-1.0",
+            "auto",
+            "",
+        ];
+        for slug in reg.slugs() {
+            let menu = reg.require(slug).expect("registered slug").descriptor().model_menu;
+            for model in probes {
+                assert_eq!(
+                    boss_driver_model_compat::driver_accepts_model(slug, model),
+                    Some(menu.accepts_model(model)),
+                    "driver `{slug}` disagrees with the model vocabulary about `{model}`"
+                );
+            }
+        }
+    }
+
     #[test]
     fn unknown_slug_returns_none() {
         let reg = default_registry();

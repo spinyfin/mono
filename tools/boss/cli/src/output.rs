@@ -1276,7 +1276,7 @@ pub(crate) fn print_task_details(title: &str, task: &Task, parent_product: Optio
         }
     }
     if let Some(reason) = task.dispatch_failed_reason.as_deref() {
-        println!("{}", boss_engine::work::dispatch_halt_headline(reason));
+        println!("{}", boss_protocol::dispatch_halt_headline(reason));
         if let Some(error) = task.dispatch_failed_error.as_deref() {
             println!("  {error}");
         }

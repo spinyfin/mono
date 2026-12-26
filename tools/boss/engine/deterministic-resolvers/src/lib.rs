@@ -19,6 +19,7 @@
 //! `conflict_ladder_mechanical_rebase` feature flag is enabled.
 
 mod command;
+pub mod conflict_lockfiles;
 mod keep_both;
 mod lockfile;
 #[cfg(test)]

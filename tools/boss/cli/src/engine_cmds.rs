@@ -900,7 +900,7 @@ pub(crate) async fn run_engine_conflicts_command(
                 .args(["resolve", "--list"])
                 .output()
                 .map_err(|err| CliError::application(format!("failed to run `jj resolve --list`: {err}")))?;
-            let conflicted = boss_engine::conflict_lockfiles::checked_jj_resolve_list(
+            let conflicted = boss_deterministic_resolvers::conflict_lockfiles::checked_jj_resolve_list(
                 listed.status.code(),
                 &String::from_utf8_lossy(&listed.stdout),
                 &String::from_utf8_lossy(&listed.stderr),
@@ -911,7 +911,7 @@ pub(crate) async fn run_engine_conflicts_command(
                 .clone()
                 .unwrap_or_else(|| format!("{}@origin", args.base_branch));
             let cwd = std::env::current_dir().map_err(CliError::internal)?;
-            let outcome = boss_engine::conflict_lockfiles::regenerate_conflicted_lockfiles(
+            let outcome = boss_deterministic_resolvers::conflict_lockfiles::regenerate_conflicted_lockfiles(
                 &cwd,
                 &base_ref,
                 &conflicted,

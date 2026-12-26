@@ -98,58 +98,12 @@ pub enum ChurnTrip {
     Consecutive,
 }
 
-/// `tasks.dispatch_failed_reason` value stamped by
-/// [`crate::WorkDb::bounce_churn_guard_parked_to_backlog`] when
-/// `boss_engine::orphan_sweep` trips the churn guard on an `active` work item.
-/// Distinct from [`crate::CHURN_GUARD_PARKED_ATTENTION_KIND`]: that kind remains
-/// in use by `boss_engine::pr_review_recovery` (whose target task stays
-/// `in_review`, so it cannot bounce to Backlog), but the `active`-task case
-/// now goes through the same `dispatch_failed_reason` representation a
-/// pre-spawn dispatch failure uses, so the kanban board reflects the park
-/// without ever reading `work_attention_items` — see
-/// `docs/designs/dispatch-halt-state-vs-attention-items.md`.
-pub const CHURN_GUARD_DISPATCH_FAILED_REASON: &str = "churn_guard";
-
-/// `tasks.dispatch_failed_reason` value stamped by
-/// [`crate::WorkDb::bounce_deliberate_park_to_backlog`] when
-/// `boss_engine::orphan_sweep` finds an `active` work item whose run ended in a
-/// deliberate engine park (`run_done_declared_blocked` / `nudge_breaker_tripped`
-/// — see `DELIBERATE_PARK_ATTENTION_KINDS` in that module) with its attention
-/// item still open. The board reads the typed halt fields independently
-/// of the attention item, so a parked row visibly waits in Backlog (see
-/// `docs/designs/dispatch-halt-state-vs-attention-items.md`). This reuses
-/// the exact `dispatch_failed_reason` / `dispatch_failed_error` / `dispatch_failed_at`
-/// / Backlog-status representation [`CHURN_GUARD_DISPATCH_FAILED_REASON`]
-/// established, under its own reason, for one deliberate purpose: a park is a
-/// human decision, not a transient dispatch failure, so
-/// `boss_engine::dispatch_failure_recovery_sweep` must NEVER treat a row carrying
-/// this reason as eligible for its own automatic retry the way it does for
-/// [`CHURN_GUARD_DISPATCH_FAILED_REASON`] — only an explicit `bossctl work
-/// start` (or kanban drag-to-Doing) may clear a deliberate park, exactly the
-/// contract the attention item it is layered over already carries.
-///
-/// A row can be *both* deliberately parked and churn-tripped at once (the
-/// worker declared itself blocked after several unproductive runs). This
-/// reason wins over [`CHURN_GUARD_DISPATCH_FAILED_REASON`] in that case —
-/// see `bounce_deliberate_park_to_backlog`'s `churn_context` parameter — since
-/// the park is the stronger, human-only-clearable condition; the churn detail
-/// is folded into the body text instead so the card names both.
-pub const DELIBERATE_PARK_DISPATCH_FAILED_REASON: &str = "deliberate_park";
-
-/// One-line CLI headline for a `tasks.dispatch_failed_reason` value.
-/// A deliberate park is a wait, not a failure, so it must not share the
-/// "Dispatch failed" prefix every other reason uses. `print_task_details`
-/// (`cli/src/output.rs`) and `bossctl agents status` (`bossctl/src/agents.rs`)
-/// both print this, so a third reason added later cannot regress the same
-/// "failed" mislabel. Mirrors `WorkDispatchFailureBanner.headline` on the
-/// kanban card (colon here, em dash there).
-pub fn dispatch_halt_headline(reason: &str) -> String {
-    if reason == DELIBERATE_PARK_DISPATCH_FAILED_REASON {
-        "Waiting on you: deliberate park".to_owned()
-    } else {
-        format!("Dispatch failed: {reason}")
-    }
-}
+// The dispatch-halt reason codes and their CLI headline live in `boss-protocol`
+// so the `boss` command line can print them without linking the engine; the
+// work database stamps the same values.
+pub use boss_protocol::{
+    CHURN_GUARD_DISPATCH_FAILED_REASON, DELIBERATE_PARK_DISPATCH_FAILED_REASON, dispatch_halt_headline,
+};
 
 /// Verbatim substring [`crate::WorkDb::deliberate_park_text`] writes into the
 /// `dispatch_failed_error` body when a deliberately parked row has ALSO
@@ -183,25 +137,6 @@ mod combined_park_churn_marker_pin {
              verbatim so reasonLabel can match the engine body; changing the Rust \
              constant without the Swift literal (or vice versa) silently drops the \
              churn half of the card headline"
-        );
-    }
-}
-
-#[cfg(test)]
-mod dispatch_halt_headline_tests {
-    #[test]
-    fn does_not_label_a_park_as_failed() {
-        assert_eq!(
-            super::dispatch_halt_headline(super::DELIBERATE_PARK_DISPATCH_FAILED_REASON),
-            "Waiting on you: deliberate park",
-        );
-        assert_eq!(
-            super::dispatch_halt_headline(super::CHURN_GUARD_DISPATCH_FAILED_REASON),
-            "Dispatch failed: churn_guard",
-        );
-        assert_eq!(
-            super::dispatch_halt_headline("spawn_timeout"),
-            "Dispatch failed: spawn_timeout",
         );
     }
 }

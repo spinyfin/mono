@@ -171,8 +171,7 @@ fn claude_model_requires_auto_permissions(model: &str) -> bool {
 /// aliases the effort/reasoning tables above hand out (`"opus"`, `"sonnet"`,
 /// `"haiku"`, `"fable"`). Case-insensitive.
 fn claude_model_belongs_to_driver(model: &str) -> bool {
-    let lower = model.to_ascii_lowercase();
-    lower.contains("claude") || matches!(lower.as_str(), "opus" | "sonnet" | "haiku" | "fable")
+    boss_driver_model_compat::claude::accepts_model(model)
 }
 
 static CLAUDE_DESCRIPTOR: DriverDescriptor = DriverDescriptor {

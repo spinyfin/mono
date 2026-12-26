@@ -13,8 +13,7 @@ use super::profile::BEDROCK_PROFILE;
 use super::profile::OpencodeProviderProfile;
 
 pub const VERSION: &str = "1.19.6";
-pub const MODEL: &str = "global.amazon.ergo-1.0";
-pub const MODEL_OPTION: &str = "amazon-bedrock/global.amazon.ergo-1.0";
+pub use boss_driver_model_compat::opencode::{MODEL, MODEL_OPTION};
 /// Isolated-engine / mock ConverseStream override. Production leaves this
 /// unset so opencode talks to AWS. Only loopback URLs are honoured.
 pub const BOSS_BEDROCK_ENDPOINT_ENV: &str = "BOSS_BEDROCK_ENDPOINT";

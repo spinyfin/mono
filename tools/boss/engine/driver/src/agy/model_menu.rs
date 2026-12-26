@@ -35,12 +35,9 @@
 use crate::work_type_policy::WorkTypeModelPolicy;
 use boss_protocol::{EffortLevel, ExecutionKind, ReasoningMode, ReviewModelTier, TaskKind};
 
-pub(super) const FAMILY_HELIUM: &str = "gemini-helium";
-pub(super) const FAMILY_HYDROGEN: &str = "gemini-4-hydrogen";
-pub(super) const FAMILY_NEON: &str = "gemini-4-neon";
-pub(super) const FAMILY_CARBON: &str = "gemini-4-carbon";
-pub(super) const FAMILY_FLASH: &str = "gemini-3.8-flash";
-pub(super) const FAMILY_ARGON: &str = "gemini-4-argon";
+pub(super) use boss_driver_model_compat::agy::{
+    FAMILIES, FAMILY_CARBON, FAMILY_HELIUM, FAMILY_HYDROGEN, FAMILY_NEON, existing_rung, family_entry,
+};
 
 // Role choices shared by every selector when `agy_helium_default` is enabled.
 pub(super) const STANDARD_FAMILY: &str = FAMILY_HELIUM;
@@ -51,28 +48,7 @@ pub(super) const LIGHT_FAMILY: &str = FAMILY_HELIUM;
 pub(super) const LEGACY_STANDARD_FAMILY: &str = FAMILY_NEON;
 pub(super) const LEGACY_LIGHT_FAMILY: &str = FAMILY_HYDROGEN;
 
-/// Catalogue families this driver accepts, with each family's highest
-/// advertised id suffix. Helium, Hydrogen, and Neon reach `xhigh`;
-/// Carbon, Argon, and Flash stop at `high`. `max` is a CLI `--effort`
-/// value, not a model-id suffix, and is treated as `xhigh` before clamp.
-pub(super) const FAMILIES: &[(&str, &str)] = &[
-    (FAMILY_HELIUM, "xhigh"),
-    (FAMILY_HYDROGEN, "xhigh"),
-    (FAMILY_NEON, "xhigh"),
-    (FAMILY_CARBON, "high"),
-    (FAMILY_ARGON, "high"),
-    (FAMILY_FLASH, "high"),
-];
-
 const RUNGS: [&str; 4] = ["low", "medium", "high", "xhigh"];
-
-fn family_entry(model: &str) -> Option<(&'static str, &'static str)> {
-    let lower = model.to_ascii_lowercase();
-    FAMILIES
-        .iter()
-        .copied()
-        .find(|(prefix, _)| lower == *prefix || existing_rung(&lower, prefix).is_some())
-}
 
 fn rung_rank(rung: &str) -> Option<usize> {
     match rung {
@@ -88,13 +64,6 @@ fn clamp_rung(rung: &str, ceiling: &str) -> &'static str {
     let requested = rung_rank(rung).unwrap_or(1);
     let cap = rung_rank(ceiling).unwrap_or(2);
     RUNGS[requested.min(cap)]
-}
-
-fn existing_rung<'a>(model: &'a str, prefix: &str) -> Option<&'a str> {
-    model
-        .strip_prefix(prefix)
-        .and_then(|rest| rest.strip_prefix('-'))
-        .filter(|suffix| matches!(*suffix, "low" | "medium" | "high" | "xhigh"))
 }
 
 /// The effort rung a catalogue model id encodes as its suffix, if any.
@@ -272,12 +241,13 @@ pub(super) fn model_requires_auto_permissions(_model: &str) -> bool {
 /// `gemini-4-argon*`, `gemini-3.8-flash*`). Case-insensitive. Claude, GPT-OSS,
 /// and orchestrator ids that `agy models` also lists are rejected.
 pub(super) fn model_belongs_to_driver(model: &str) -> bool {
-    family_entry(model).is_some()
+    boss_driver_model_compat::agy::accepts_model(model)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use boss_driver_model_compat::agy::{FAMILY_ARGON, FAMILY_FLASH};
 
     #[test]
     fn unknown_suffixes_are_rejected_and_never_rewritten() {

@@ -13,8 +13,8 @@ boss-cli-capture = { path = "../cli-capture" }
 boss-client = { path = "../client" }
 boss-deterministic-resolvers = { path = "../engine/deterministic-resolvers" }
 boss-editorial = { path = "../engine/editorial" }
+boss-driver-model-compat = { path = "../engine/driver-model-compat" }
 boss-host-execution = { path = "../engine/host-execution" }
-boss-engine = { path = "../engine/core" }
 boss-engine-utils = { path = "../engine/utils" }
 boss-jj-divergence = { path = "../engine/jj-divergence" }
 boss-github = { path = "../github" }
@@ -32,6 +32,7 @@ tokio = { workspace = true, features = ["full"] }
 uuid = { workspace = true, features = ["v4"] }
 
 [dev-dependencies]
+boss-engine = { path = "../engine/core" }
 boss-work-db-fixtures = { path = "../engine/work-db-fixtures" }
 boss-engine-storage-values = { path = "../engine/storage-values" }
 boss-engine-test-git = { path = "../engine/test-git" }
