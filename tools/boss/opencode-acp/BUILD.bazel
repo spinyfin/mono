@@ -1,4 +1,4 @@
-load("@rules_python//python:defs.bzl", "py_binary", "py_test")
+load("@rules_python//python:defs.bzl", "py_binary", "py_library", "py_test")
 load("@rules_shell//shell:sh_test.bzl", "sh_test")
 load("//tools/boss/claude-agent-acp:compile.bzl", "signed_binary")
 
@@ -94,6 +94,13 @@ py_binary(
     visibility = ["//tools/boss/engine/core:__pkg__"],
 )
 
+py_library(
+    name = "acp_bridge",
+    testonly = True,
+    srcs = ["acp_bridge.py"],
+    imports = ["."],
+)
+
 py_test(
     name = "acp_contract_test",
     size = "medium",
@@ -118,6 +125,7 @@ py_test(
     imports = ["."],
     target_compatible_with = ["@platforms//os:osx"],
     visibility = ["//tools/boss/installer:__pkg__"],
+    deps = [":acp_bridge"],
 )
 
 signed_binary(
@@ -190,4 +198,5 @@ py_test(
     ],
     imports = ["."],
     target_compatible_with = ["@platforms//os:osx"],
+    deps = [":acp_bridge"],
 )

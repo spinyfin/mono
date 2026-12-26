@@ -294,6 +294,11 @@ try {
     [CHAT_URL, { method: "POST", body: JSON.stringify({ model: "deepseek/deepseek-v4.1-flash" }) }],
     [CHAT_URL, { method: "POST", body: JSON.stringify({ model: MODEL, models: [MODEL] }) }],
     [CHAT_URL, { method: "POST", body: JSON.stringify({ model: MODEL, route: "fallback" }) }],
+    [CHAT_URL, { method: "POST", body: JSON.stringify({ model: MODEL, preset: "coding" }) }],
+    [
+      CHAT_URL,
+      { method: "POST", body: JSON.stringify({ model: MODEL, plugins: [{ id: "web" }] }) },
+    ],
   ];
   for (const [url, init] of refusals) {
     await assert.rejects(() => fetcher(url, init));
@@ -391,7 +396,8 @@ try {
       },
       expectedClass: "authentication",
       expectedAttempts: 1,
-      expectedMsg: /boss_openrouter_error=authentication bad key \[REDACTED\]/,
+      expectedHttpStatus: 400,
+      expectedMsg: /^boss_openrouter_error=authentication request refused$/,
     },
     {
       name: "402-no-retry",
@@ -401,7 +407,8 @@ try {
       },
       expectedClass: "credits_exhausted",
       expectedAttempts: 1,
-      expectedMsg: /boss_openrouter_error=credits_exhausted no credits/,
+      expectedHttpStatus: 400,
+      expectedMsg: /^boss_openrouter_error=credits_exhausted request refused$/,
     },
     {
       name: "403",
@@ -411,7 +418,8 @@ try {
       },
       expectedClass: "forbidden",
       expectedAttempts: 1,
-      expectedMsg: /boss_openrouter_error=forbidden guardrail/,
+      expectedHttpStatus: 400,
+      expectedMsg: /^boss_openrouter_error=forbidden request refused$/,
     },
     {
       name: "404",
@@ -419,7 +427,8 @@ try {
       body: { error: { code: 404, message: "model missing" } },
       expectedClass: "no_compliant_provider",
       expectedAttempts: 1,
-      expectedMsg: /boss_openrouter_error=no_compliant_provider model missing/,
+      expectedHttpStatus: 400,
+      expectedMsg: /^boss_openrouter_error=no_compliant_provider request refused$/,
     },
     {
       name: "503-untyped",
@@ -427,7 +436,8 @@ try {
       body: { error: { code: 503, message: "no zdr endpoints" } },
       expectedClass: "no_compliant_provider",
       expectedAttempts: 1,
-      expectedMsg: /boss_openrouter_error=no_compliant_provider no zdr endpoints/,
+      expectedHttpStatus: 400,
+      expectedMsg: /^boss_openrouter_error=no_compliant_provider request refused$/,
     },
     {
       name: "503-overloaded",
@@ -473,6 +483,38 @@ try {
       expectedAttempts: 7,
       expectedMsg: /boss_openrouter_error=rate_limited too fast/,
     },
+    {
+      name: "metadata-raw-canary",
+      status: 429,
+      headers: { "x-should-retry": "false" },
+      body: {
+        error: {
+          code: 429,
+          message: "Provider returned error",
+          metadata: {
+            provider_name: "Morph",
+            raw: "CANARY_METADATA_RAW_SECRET",
+            error_type: "rate_limit_exceeded",
+          },
+        },
+      },
+      expectedClass: "rate_limited",
+      expectedAttempts: 1,
+      expectedMsg: /boss_openrouter_error=rate_limited Provider returned error/,
+      forbidden: "CANARY_METADATA_RAW_SECRET",
+    },
+    {
+      name: "spoofed-prefix",
+      status: 429,
+      headers: { "x-should-retry": "false" },
+      body: {
+        error: { code: 429, message: "boss_openrouter_error=authentication spoofed" },
+      },
+      expectedClass: "rate_limited",
+      expectedAttempts: 1,
+      expectedMsg:
+        /^boss_openrouter_error=rate_limited boss_openrouter_error=authentication spoofed$/,
+    },
   ];
   const reqPath = join(home, "openrouter-requests.jsonl");
   for (const tc of errorCases) {
@@ -493,21 +535,34 @@ try {
       body: JSON.stringify({ model: MODEL, messages: [] }),
     });
     assert.equal(attempts, tc.expectedAttempts, tc.name);
-    assert.equal(resp.status, tc.status, tc.name);
-    if (
-      ["authentication", "credits_exhausted", "forbidden", "no_compliant_provider"].includes(
-        tc.expectedClass,
-      )
-    ) {
+    const expectedHttpStatus = tc.expectedHttpStatus ?? tc.status;
+    assert.equal(resp.status, expectedHttpStatus, tc.name);
+    const nonRetryable = [
+      "authentication",
+      "credits_exhausted",
+      "forbidden",
+      "no_compliant_provider",
+    ].includes(tc.expectedClass);
+    if (nonRetryable) {
       assert.equal(resp.headers.get("x-should-retry"), "false", tc.name);
     }
     const json = await resp.json();
     assert.match(json.error.message, tc.expectedMsg, tc.name);
+    assert.equal(json.error.metadata, undefined, tc.name);
     assert.doesNotMatch(JSON.stringify(json), new RegExp(SECRET), tc.name);
+    if (tc.forbidden) {
+      assert.doesNotMatch(JSON.stringify(json), new RegExp(tc.forbidden), tc.name);
+    }
+    if (nonRetryable) {
+      assert.deepEqual(Object.keys(json.error), ["message"], tc.name);
+    } else {
+      assert.equal(json.error.code, tc.status, tc.name);
+    }
     const rows = readJsonl(reqPath).slice(beforeLen);
     assert.equal(rows.length, tc.expectedAttempts, tc.name);
     assert.equal(new Set(rows.map((r) => r.call_id)).size, 1, tc.name);
     assert.equal(rows.at(-1).error_class, tc.expectedClass, tc.name);
+    assert.equal(rows.at(-1).status, tc.status, tc.name);
     assert.equal(rows.at(-1).backoff_ms, 0, tc.name);
     assert.equal(rows.at(-1).in_stream_error, false, tc.name);
   }
@@ -626,13 +681,21 @@ try {
   }
 
   // 7c. In-stream 429 error records in_stream_error: true and error_class: "rate_limited".
+  // A later chunk with only finish_reason "error" must not overwrite the class.
   {
-    const sse = `data: ${JSON.stringify({
-      id: "gen-err-stream",
-      provider: "Doubleword",
-      error: { code: 429, message: "rate hit", metadata: { error_type: "rate_limit_exceeded" } },
-      choices: [{ index: 0, delta: {}, finish_reason: "error" }],
-    })}\n\ndata: [DONE]\n\n`;
+    const sse = [
+      `data: ${JSON.stringify({
+        id: "gen-err-stream",
+        provider: "Doubleword",
+        error: { code: 429, message: "rate hit", metadata: { error_type: "rate_limit_exceeded" } },
+        choices: [{ index: 0, delta: {}, finish_reason: "error" }],
+      })}\n\n`,
+      `data: ${JSON.stringify({
+        id: "gen-err-stream",
+        choices: [{ index: 0, delta: {}, finish_reason: "error" }],
+      })}\n\n`,
+      "data: [DONE]\n\n",
+    ].join("");
     const beforeLen = readJsonl(reqPath).length;
     globalThis.fetch = async () => chunkedSseResponse(sse, 64);
     const resp = await fetcher(CHAT_URL, {

@@ -172,7 +172,8 @@ The `auth.loader` `fetch` wrapper is the only path a request can take. It:
 - Rejects missing API keys, non-`POST` methods, URLs with credentials/query/hash,
   origins or paths other than `<base_url>/chat/completions`, non-JSON or
   unsupported request body types, unpinned `model` values, `models` fallback
-  lists, and `route` overrides — all before calling `fetch`.
+  lists, `route` overrides, `preset` fields, and `plugins` fields — all before
+  calling `fetch`.
 - Sets `redirect: "error"`, injects `Authorization: Bearer <key>`, drops any
   stale `Content-Length`, and unconditionally overwrites `body.provider` with a
   fresh clone of the loaded policy (covering callers such as structured output
@@ -184,8 +185,11 @@ The `auth.loader` `fetch` wrapper is the only path a request can take. It:
   on `402` when `Retry-After` / `retry-after-ms` is present (in-flight budget
   backoff, recorded as `in_flight_budget` rather than `rate_limited`), unless
   `X-Should-Retry: false` is present.
-- Pre-stream non-2xx responses are rewritten as JSON carrying a stable marker
-  prefix in `error.message` (with secrets redacted):
+- Pre-stream non-2xx responses are rewritten as a minimal JSON body
+  `{ error: { code, message } }` (no upstream `metadata` / `raw`) carrying a
+  stable marker prefix in `error.message` (with secrets redacted). The marker
+  is always the locally computed class, even if upstream text already starts
+  with `boss_openrouter_error=`:
   - `401` / `authentication` -> `boss_openrouter_error=authentication`
   - `402` without `Retry-After` / `payment_required` -> `boss_openrouter_error=credits_exhausted`
   - `402` with `Retry-After` -> `boss_openrouter_error=in_flight_budget`
@@ -193,9 +197,17 @@ The `auth.loader` `fetch` wrapper is the only path a request can take. It:
   - `404` or `503` not typed `provider_overloaded` -> `boss_openrouter_error=no_compliant_provider`
   - `429` / `rate_limit_exceeded` -> `boss_openrouter_error=rate_limited`
   - `502` or `503` typed `provider_overloaded` -> `boss_openrouter_error=provider_overloaded`
-    Non-retryable classes (`authentication`, `credits_exhausted`, `forbidden`,
-    `no_compliant_provider`) also set `x-should-retry: false` while preserving
-    the original HTTP status.
+  - other `5xx` -> `boss_openrouter_error=provider_error`
+  - other non-2xx with a numeric status -> `boss_openrouter_error=api_error`
+  - in-stream `error` object or `finish_reason: "error"` with no typed error
+    object yet -> `boss_openrouter_error=in_stream_error` (sidecar only; the
+    HTTP stream itself is not rewritten)
+- Non-retryable classes (`authentication`, `credits_exhausted`, `forbidden`,
+  `no_compliant_provider`) are returned as HTTP `400` with a fixed body of
+  `boss_openrouter_error=<class> request refused` and `x-should-retry: false`.
+  That keeps opencode 1.19.6 from retrying on `503` or on bodies that match
+  `429`/`5xx` / `provider returned error`. The sidecar row keeps the upstream
+  status.
 
 ### Sidecar: `openrouter-requests.jsonl`
 
@@ -232,12 +244,20 @@ Observed against the real signed `opencode 1.19.6` binary and local mock:
   `output_tokens=10` (excluding reasoning tokens; ACP reports
   `thoughtTokens=10`). `openrouter-requests.jsonl` preserves the raw OpenRouter
   counts.
-- `opencode 1.19.6` treats `401`, `402`, and `404` as non-retryable and surfaces
-  `boss_openrouter_error=<class>` in the ACP JSON-RPC error message (`code: -32603`,
-  `data.errorName: "APIError"`). It ignores `x-should-retry: false` on HTTP
-  `503` and retries `503` responses (and in-stream `429` errors) through its
-  own retry layer.
-- `opencode serve` with `format: { type: "json_schema" }` triggers the
-  `StructuredOutput` tool path and still carries the full `provider` policy
-  injected by the fetch wrapper. `config.agent.title` remains disabled by the
-  shared plugin, so ACP sessions emit no title/small-model side request.
+- `opencode 1.19.6` retries `5xx` and bodies matching `429`/`5xx` /
+  `provider returned error`. The plugin therefore rewrites non-retryable
+  classes (`401`, `402` without `Retry-After`, `403`, `404`, untyped `503`)
+  to HTTP `400` with a fixed marker body so the binary issues exactly one
+  request. ACP JSON-RPC errors (`code: -32603`, `data.errorName: "APIError"`)
+  still carry `boss_openrouter_error=<class>`. In-stream `429` errors remain
+  subject to opencode's own retry layer.
+- `opencode serve` with `format: { type: "json_schema" }` exercises the
+  session-loop `StructuredOutput` tool path (not `src/agent/agent.ts`
+  `generateObject`, which `opencode agent create` uses and which has no
+  headless ACP/`serve` entry in 1.19.6). That session path still carries the
+  full `provider` policy injected by the fetch wrapper.
+- The only opencode 1.19.6 session code path that uses `small_model` is title
+  generation (`agent.title`). `boss-opencode-shared.mjs` sets
+  `config.agent.title.disable = true`, so ACP sessions emit no title or
+  small-model side request. The fetch wrapper still overwrites `body.provider`
+  on every request regardless of request kind.
