@@ -116,6 +116,24 @@ fn declared_blocker(conn: &Connection, task: &Task) -> Result<bool> {
     if task.dispatch_failed_reason.as_deref() == Some("deliberate_park") {
         return Ok(true);
     }
+    let open_decision: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM operator_questions WHERE work_item_id = ?1
+                       AND status IN ('open', 'pending_gatekeeper'))",
+        [&task.id],
+        |row| row.get(0),
+    )?;
+    if !open_decision
+        && conn.query_row(
+            &format!(
+                "SELECT {}",
+                crate::stopped_work_continuation::unaddressed_blocked_stop_sql("?1")
+            ),
+            [&task.id],
+            |row| row.get::<_, bool>(0),
+        )?
+    {
+        return Ok(true);
+    }
     if task.blocked_reason.as_deref() != Some("worker_failed") {
         return Ok(false);
     }

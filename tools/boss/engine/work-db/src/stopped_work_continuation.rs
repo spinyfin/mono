@@ -12,6 +12,38 @@ pub(crate) fn enabled(conn: &Connection) -> Result<bool> {
     Ok(conn.query_row(&format!("SELECT {}", enabled_sql()), [], |row| row.get(0))?)
 }
 
+/// An execution (`exec` is its SQL alias) abandoned before any worker started:
+/// no `started_at` and no `work_runs` row. Such an attempt is reminted once the
+/// item is runnable, so it is neither a stranded stop nor a finished run.
+pub(crate) fn abandoned_never_started_sql(exec: &str) -> String {
+    format!(
+        "({exec}.status = 'abandoned' AND {exec}.started_at IS NULL
+          AND NOT EXISTS(SELECT 1 FROM work_runs wr WHERE wr.execution_id = {exec}.id))"
+    )
+}
+
+/// True when the item's latest own attempt declared itself blocked and no later
+/// continuation revision of the item has run since. `item` is a SQL expression
+/// for the item id. Shared by the redispatch guard and the progression
+/// declared-blocker gate so both agree on what a standing stop is.
+pub(crate) fn unaddressed_blocked_stop_sql(item: &str) -> String {
+    format!(
+        "COALESCE((SELECT x.run_done_outcome = 'blocked'
+                          AND NOT EXISTS(SELECT 1 FROM work_executions c JOIN tasks ct ON ct.id = c.work_item_id
+                                         WHERE ct.parent_task_id = {item} AND ct.kind = 'revision'
+                                           AND c.created_at > x.created_at)
+                   FROM work_executions x
+                   WHERE x.work_item_id = {item} AND x.kind != 'progression'
+                   ORDER BY x.created_at DESC, x.id DESC LIMIT 1), 0)"
+    )
+}
+
+/// A continuation that is held on purpose (parked, ineligible, not queueable),
+/// as opposed to a transient failure that a retry may clear.
+#[derive(Debug, thiserror::Error)]
+#[error("{0}")]
+pub(crate) struct ContinuationHold(pub(crate) String);
+
 /// A terminal attempt is not a dispatch wait. Automatic work with no successor
 /// or decision needs repair; merely labelling it `run_ended` hides that fault.
 pub(crate) fn missing_continuation_sql(item: &str) -> String {
@@ -26,8 +58,7 @@ pub(crate) fn missing_continuation_sql(item: &str) -> String {
                          WHERE remint.id = (SELECT latest.id FROM work_executions latest
                            WHERE latest.work_item_id = {item}.id AND latest.kind != 'progression'
                            ORDER BY latest.created_at DESC, latest.id DESC LIMIT 1)
-                           AND remint.status = 'abandoned' AND remint.started_at IS NULL
-                           AND NOT EXISTS(SELECT 1 FROM work_runs r WHERE r.execution_id = remint.id))
+                           AND {remintable})
           AND NOT EXISTS(SELECT 1 FROM work_executions live JOIN tasks owner ON owner.id = live.work_item_id
                          WHERE (owner.id = {item}.id OR owner.parent_task_id = {item}.id)
                            AND live.kind != 'progression'
@@ -38,6 +69,7 @@ pub(crate) fn missing_continuation_sql(item: &str) -> String {
                          WHERE d.dependent_id = {item}.id AND d.relation = 'blocks'
                            AND p.deleted_at IS NULL AND p.status NOT IN ('done', 'archived')))",
         enabled = enabled_sql(),
+        remintable = abandoned_never_started_sql("remint"),
     )
 }
 
@@ -53,10 +85,13 @@ pub(crate) fn require_queued(conn: &Connection, id: &str, previous_execution: &s
         params![id, previous_execution, execution_kind_for_work_item(conn, id)?.as_str()],
         |row| row.get(0),
     )?;
-    anyhow::ensure!(
-        queued,
-        "The replacement run could not be queued. The stop question has been kept; resolve the dispatch hold before continuing."
-    );
+    if !queued {
+        return Err(ContinuationHold(
+            "The replacement run could not be queued. The stop question has been kept; resolve the dispatch hold before continuing."
+                .into(),
+        )
+        .into());
+    }
     Ok(())
 }
 
@@ -99,10 +134,9 @@ pub(crate) fn queue_revision(
     actor: &str,
     stopped_execution: &str,
 ) -> Result<String> {
-    anyhow::ensure!(
-        parking::upkeep_eligible(conn, &task.id)?,
-        "Work is parked or otherwise ineligible for continuation."
-    );
+    if !parking::upkeep_eligible(conn, &task.id)? {
+        return Err(ContinuationHold("Work is parked or otherwise ineligible for continuation.".into()).into());
+    }
     let reason: Option<String> = conn
         .query_row(
             "SELECT json_extract(payload_json, '$.summary') FROM worker_proposals
@@ -238,15 +272,26 @@ pub(crate) fn resume_owner_revision(
             tx.execute_batch("ROLLBACK TO owner_continuation; RELEASE owner_continuation")?;
             crate::declared_incomplete::reopen_decision(tx, pending, task, actor, "continuation_unavailable")?;
             let mut question = question.clone();
-            question.answer_type =
-                boss_protocol::OperatorAnswerType::multiple_choice(vec![boss_protocol::OperatorChoiceOption::new(
-                    "Park",
-                    boss_protocol::ChoiceDisposition::Park,
-                )]);
-            question.explanation = format!(
-                "Context:\nYour edited brief was saved. Continuation is unavailable: {error:#}\nPark:\nKeep this work and its saved instructions without starting another run.\nRecommendation:\nPark until the continuation hold is resolved.\nDetails:\n{}",
-                question.explanation,
-            );
+            let is_hold = error.downcast_ref::<crate::RevisionGateError>().is_some()
+                || error.downcast_ref::<ContinuationHold>().is_some();
+            if is_hold {
+                question.answer_type =
+                    boss_protocol::OperatorAnswerType::multiple_choice(vec![boss_protocol::OperatorChoiceOption::new(
+                        "Park",
+                        boss_protocol::ChoiceDisposition::Park,
+                    )]);
+                question.explanation = format!(
+                    "Context:\nYour edited brief was saved. Continuation is unavailable: {error:#}\nPark:\nKeep this work and its saved instructions without starting another run.\nRecommendation:\nPark until the continuation hold is resolved.\nDetails:\n{}",
+                    question.explanation,
+                );
+            } else {
+                // A transient failure (PR lookup, database) keeps the original
+                // choices so the owner can retry once it clears.
+                question.explanation = format!(
+                    "Your edited brief was saved, but continuing failed just now: {error:#}\nChoose the continue option again to retry.\n\n{}",
+                    question.explanation,
+                );
+            }
             tx.execute(
                 "UPDATE operator_questions SET question_json = ?2 WHERE id = ?1",
                 params![question.id, serde_json::to_string(&question)?],
