@@ -69,6 +69,8 @@ pub struct ReduceDelta {
     pub sent_intent_id: Option<u64>,
     /// Intent id whose `session/prompt` response completed in this step.
     pub finished_intent_id: Option<u64>,
+    /// Intent id whose steering attempt was inserted into the active turn.
+    pub inserted_steering_intent_id: Option<u64>,
     /// Intent id whose steering attempt was definitively rejected in this step.
     pub rejected_steering_intent_id: Option<u64>,
 }

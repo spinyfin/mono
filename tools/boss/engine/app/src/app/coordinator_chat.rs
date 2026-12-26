@@ -953,7 +953,83 @@ impl ServerState {
         ctx.service_tuning.strict_send_idempotency = boss_engine_coordinator_chat::turns::RuntimeGate::new(move || {
             flags.is_enabled(boss_feature_flags::COORDINATOR_SEND_IDEMPOTENCY_FLAG)
         });
+        ctx.service_tuning.handoff_delta_source = Some(self.handoff_delta_source_for_instance(instance_id));
         ctx
+    }
+
+    /// Source consulted immediately before dispatching a real operator prompt
+    /// on the wire so pending sibling handoff deltas ride along without
+    /// starting a turn or appearing in any chat timeline.
+    pub(super) fn handoff_delta_source_for_instance(
+        &self,
+        instance_id: &str,
+    ) -> boss_engine_coordinator_chat::HandoffDeltaSource {
+        let prepare_db = self.work_db.clone();
+        let prepare_flags = self.feature_flags.clone();
+        let prepare_instance_id = instance_id.to_owned();
+        let mark_db = self.work_db.clone();
+        let mark_instance_id = instance_id.to_owned();
+        boss_engine_coordinator_chat::HandoffDeltaSource::new(
+            move |generation_id| {
+                if !prepare_flags.is_enabled(boss_feature_flags::COORDINATOR_HANDOFF_CAS_FLAG) {
+                    return None;
+                }
+                let record = prepare_db
+                    .coordinator_tmux_record_for_instance(&prepare_instance_id)
+                    .ok()
+                    .flatten()?;
+                if record.chat_generation_id.as_deref() != Some(generation_id) {
+                    return None;
+                }
+                let boss_engine_storage_values::HandoffState::Present(current) = prepare_db.coordinator_handoff_state()
+                else {
+                    return None;
+                };
+                let last = prepare_db
+                    .coordinator_last_delivered_handoff(&prepare_instance_id, &record.spawn_token)
+                    .ok()
+                    .flatten();
+                if last.as_ref().is_some_and(|delivered| {
+                    delivered.write_id == current.write_id
+                        || delivered.notified_write_id.as_deref() == Some(current.write_id.as_str())
+                }) {
+                    return None;
+                }
+                let now = boss_engine_utils::epoch_time::now_epoch_secs();
+                let (text, carries_changes) = boss_engine_runtime::coordinator_handoff::compose_sibling_handoff_delta(
+                    last.as_ref(),
+                    &current,
+                    now,
+                );
+                Some(boss_engine_coordinator_chat::PendingHandoffDelta {
+                    write_id: current.write_id,
+                    baseline_write_id: last.map(|last| last.write_id),
+                    body: carries_changes.then_some(current.body),
+                    text,
+                })
+            },
+            move |generation_id, pending| {
+                let Ok(Some(record)) = mark_db.coordinator_tmux_record_for_instance(&mark_instance_id) else {
+                    return;
+                };
+                if record.chat_generation_id.as_deref() != Some(generation_id) {
+                    return;
+                }
+                if let Err(err) = mark_db.confirm_coordinator_handoff_notice(
+                    &mark_instance_id,
+                    &record.spawn_token,
+                    pending.baseline_write_id.as_deref(),
+                    &pending.write_id,
+                    pending.body.as_deref(),
+                ) {
+                    tracing::warn!(
+                        instance_id = %mark_instance_id,
+                        error = %format!("{err:#}"),
+                        "failed to advance delivered handoff baseline after wire echo"
+                    );
+                }
+            },
+        )
     }
 
     /// Latest recorded chat backend failure reason for `main`, if any.
@@ -2164,19 +2240,17 @@ mod failure_publication_tests {
         assert!(!first.write_id.is_empty());
 
         let intents = boss_engine_coordinator_chat::read_intent_file_if_exists(&intent_path).unwrap();
-        let delta_text = serde_json::to_string(&intents).unwrap();
         assert!(
-            delta_text.contains(&format!("[Boss handoff update write_id={} from=main]", first.write_id)),
-            "secondary sibling must receive handoff delta notice, got: {delta_text}"
+            intents.is_empty(),
+            "a handoff write must never enqueue an engine prompt on a sibling: {intents:?}"
         );
-        tokio::task::yield_now().await;
         assert_eq!(
             state
                 .work_db
                 .coordinator_last_delivered_handoff_write_id(instance_id, "phone-token")
                 .unwrap(),
             None,
-            "CAS cursor must not advance until the sibling prompt is confirmed sent"
+            "CAS cursor must not advance until the sibling receives the delta on its next real input"
         );
 
         match send_handoff_write(&state, secondary_pid, "- no cursor overwrite", &phone_auth, None).await {
@@ -2441,7 +2515,7 @@ mod failure_publication_tests {
     }
 
     #[tokio::test]
-    async fn device_handoff_write_delivers_delta_to_terminal_backed_main() {
+    async fn device_handoff_write_does_not_wake_terminal_backed_main() {
         let inbox = Arc::new(RecordingInbox::default());
         let tmux =
             boss_tmux::Tmux::with_runner_and_socket("/usr/bin/tmux", Arc::new(SilentTmux), boss_tmux::TEST_SOCKET_PATH)
@@ -2494,45 +2568,35 @@ mod failure_publication_tests {
             .coordinator_handoff_authorization_for_instance(instance_id)
             .unwrap()
             .unwrap();
+        let main_auth = state.work_db.coordinator_handoff_authorization().unwrap().unwrap();
 
         let written = match send_handoff_write(&state, secondary_pid, "- from the phone", &phone_auth, None).await {
             FrontendEvent::CoordinatorHandoffSet { handoff } => handoff,
             other => panic!("expected CoordinatorHandoffSet, got {other:?}"),
         };
-        tokio::time::timeout(Duration::from_secs(2), async {
-            loop {
-                if !inbox.prompts.lock().expect("prompts").is_empty() {
-                    break;
-                }
-                tokio::task::yield_now().await;
-            }
-        })
-        .await
-        .expect("terminal-backed main must receive the sibling handoff delta");
-        let prompt = inbox.prompts.lock().expect("prompts")[0].clone();
+        tokio::time::sleep(Duration::from_millis(50)).await;
         assert!(
-            prompt.contains(&format!(
-                "[Boss handoff update write_id={} from={instance_id}]",
-                written.write_id
-            )),
-            "expected sibling delta on terminal inbox, got: {prompt}"
+            inbox.prompts.lock().expect("prompts").is_empty(),
+            "terminal-backed main must not be woken by an unsolicited sibling handoff write"
         );
-        tokio::time::timeout(Duration::from_secs(2), async {
-            loop {
-                if state
-                    .work_db
-                    .coordinator_last_delivered_handoff_write_id("main", "main-token")
-                    .unwrap()
-                    .as_deref()
-                    == Some(written.write_id.as_str())
-                {
-                    break;
-                }
-                tokio::task::yield_now().await;
+        assert_eq!(
+            state
+                .work_db
+                .coordinator_last_delivered_handoff_write_id("main", "main-token")
+                .unwrap(),
+            None,
+            "terminal-backed main cursor must remain unadvanced until it reads or merges the update"
+        );
+        match send_handoff_write(&state, self_pid, "- stale terminal write", &main_auth, None).await {
+            FrontendEvent::CoordinatorHandoffConflict {
+                current_write_id,
+                current_body,
+            } => {
+                assert_eq!(current_write_id, written.write_id);
+                assert_eq!(current_body, "- from the phone");
             }
-        })
-        .await
-        .expect("main CAS cursor must advance after confirmed terminal delivery");
+            other => panic!("expected CoordinatorHandoffConflict on stale terminal write, got {other:?}"),
+        }
         drop(secondary_child);
         state.shutdown_coordinator_chat().await;
     }

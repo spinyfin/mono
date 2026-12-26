@@ -279,6 +279,33 @@ fn the_wire_header_is_one_line_and_cannot_be_forged_by_a_title() {
     assert_eq!(header.matches(']').count(), 1);
     assert_eq!(strip_wire_header(&format!("{header}\nhi [there]")), "hi [there]");
     assert_eq!(strip_wire_header("plain [there]"), "plain [there]");
+
+    let handoff_notice = format!(
+        "{}w-2 from=device:iphone-1]\n\
+         Another coordinator instance (device:iphone-1) updated `coordinator.handoff`.\n\
+         --- diff begins ---\n+ - new line\n--- diff ends ---\n\
+         Read the full handoff with `boss handoff show`. {}\n\n",
+        crate::SIBLING_HANDOFF_DELTA_PREFIX,
+        crate::SIBLING_HANDOFF_DELTA_FOOTER,
+    );
+    assert_eq!(strip_wire_header(&format!("{handoff_notice}hello")), "hello");
+    assert_eq!(strip_wire_header(&format!("{handoff_notice}{header}\nhello")), "hello");
+}
+
+#[test]
+fn handoff_footer_quoted_in_diff_is_not_the_notice_boundary() {
+    let notice = format!(
+        "{}w-2 from=main]\n--- diff begins ---\n- {}\n+ changed\n--- diff ends ---\n{}\n\nhello",
+        crate::SIBLING_HANDOFF_DELTA_PREFIX,
+        crate::SIBLING_HANDOFF_DELTA_FOOTER,
+        crate::SIBLING_HANDOFF_DELTA_FOOTER,
+    );
+    assert_eq!(strip_wire_header(&notice), "hello");
+}
+
+#[test]
+fn header_without_newline_is_stripped() {
+    assert_eq!(strip_wire_header("[Active UI thread filter: thread-a]"), "");
 }
 
 #[test]

@@ -88,24 +88,49 @@ pub(crate) fn handoff_seen_global_key(instance_id: &str) -> String {
 }
 
 pub(crate) fn last_delivered_for(raw: &str, spawn_token: &str) -> Option<String> {
+    last_delivered_record_for(raw, spawn_token).map(|delivered| delivered.write_id)
+}
+
+pub(crate) fn last_delivered_record_for(raw: &str, spawn_token: &str) -> Option<DeliveredHandoff> {
     let parsed = serde_json::from_str::<LastDeliveredHandoff>(raw).ok()?;
-    (parsed.spawn_token == spawn_token).then_some(parsed.write_id)
+    (parsed.spawn_token == spawn_token).then_some(DeliveredHandoff {
+        write_id: parsed.write_id,
+        body: parsed.body,
+        notified_write_id: parsed.notified_write_id,
+    })
 }
 
 pub(crate) fn instance_handoff_key(instance_id: &str) -> String {
     instance_metadata_key(instance_id, HANDOFF_BODY_SUFFIX)
 }
 
+/// The last `coordinator.handoff` version delivered to a coordinator spawn,
+/// including its body when recorded so subsequent sibling notices can diff
+/// against what that session actually received.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeliveredHandoff {
+    pub write_id: String,
+    pub body: Option<String>,
+    /// Last confirmed notice, which may have omitted the actual changes.
+    pub notified_write_id: Option<String>,
+}
+
 #[derive(serde::Serialize, serde::Deserialize)]
 struct LastDeliveredHandoff {
     spawn_token: String,
     write_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    body: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    notified_write_id: Option<String>,
 }
 
-pub(crate) fn encode_last_delivered_handoff(spawn_token: &str, write_id: &str) -> Result<String> {
+pub(crate) fn encode_last_delivered_handoff(spawn_token: &str, write_id: &str, body: Option<&str>) -> Result<String> {
     Ok(serde_json::to_string(&LastDeliveredHandoff {
         spawn_token: spawn_token.to_owned(),
         write_id: write_id.to_owned(),
+        body: body.map(str::to_owned),
+        notified_write_id: None,
     })?)
 }
 
@@ -243,20 +268,34 @@ impl WorkDb {
         instance_id: &str,
         spawn_token: &str,
     ) -> Result<Option<String>> {
+        Ok(self
+            .coordinator_last_delivered_handoff(instance_id, spawn_token)?
+            .map(|delivered| delivered.write_id))
+    }
+
+    /// Last `coordinator.handoff` write id and optional baseline body delivered
+    /// to `(instance_id, spawn_token)`. Returns `None` when no record exists
+    /// for that spawn token.
+    pub fn coordinator_last_delivered_handoff(
+        &self,
+        instance_id: &str,
+        spawn_token: &str,
+    ) -> Result<Option<DeliveredHandoff>> {
         let Some(raw) = self.get_metadata(&handoff_last_delivered_key(instance_id))? else {
             return Ok(None);
         };
-        Ok(last_delivered_for(&raw, spawn_token))
+        Ok(last_delivered_record_for(&raw, spawn_token))
     }
 
-    /// Record the latest `coordinator.handoff` write id delivered to
-    /// `(instance_id, spawn_token)`. Returns `false` if `spawn_token` is no
-    /// longer the live record for `instance_id`.
-    pub fn record_coordinator_handoff_write_id_delivered(
+    /// Record the latest `coordinator.handoff` write id and optional baseline
+    /// body delivered to `(instance_id, spawn_token)`. Returns `false` if
+    /// `spawn_token` is no longer the live record for `instance_id`.
+    pub fn record_coordinator_handoff_delivered_for_instance(
         &self,
         instance_id: &str,
         spawn_token: &str,
         write_id: &str,
+        body: Option<&str>,
     ) -> Result<bool> {
         let spawn_token_key = instance_metadata_key(instance_id, SPAWN_TOKEN_SUFFIX);
         let delivered_key = handoff_last_delivered_key(instance_id);
@@ -270,11 +309,65 @@ impl WorkDb {
         if live_token.as_deref() != Some(spawn_token) {
             return Ok(false);
         }
-        let encoded = encode_last_delivered_handoff(spawn_token, write_id)?;
+        let encoded = encode_last_delivered_handoff(spawn_token, write_id, body)?;
         tx.execute(
             "INSERT INTO metadata (key, value) VALUES (?1, ?2)
              ON CONFLICT(key) DO UPDATE SET value = excluded.value",
             params![delivered_key, encoded],
+        )?;
+        tx.commit()?;
+        Ok(true)
+    }
+
+    /// Confirm a notice only if the spawn and received baseline still match preparation.
+    /// A summary records notification without granting permission to overwrite unseen content.
+    pub fn confirm_coordinator_handoff_notice(
+        &self,
+        instance_id: &str,
+        spawn_token: &str,
+        baseline_write_id: Option<&str>,
+        write_id: &str,
+        body: Option<&str>,
+    ) -> Result<bool> {
+        let mut conn = self.connect()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let live_token: Option<String> = tx
+            .query_row(
+                "SELECT value FROM metadata WHERE key = ?1",
+                [instance_metadata_key(instance_id, SPAWN_TOKEN_SUFFIX)],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if live_token.as_deref() != Some(spawn_token) {
+            return Ok(false);
+        }
+        let key = handoff_last_delivered_key(instance_id);
+        let raw: Option<String> = tx
+            .query_row("SELECT value FROM metadata WHERE key = ?1", [&key], |row| row.get(0))
+            .optional()?;
+        let last = raw
+            .as_deref()
+            .and_then(|raw| last_delivered_record_for(raw, spawn_token));
+        if last.as_ref().map(|last| last.write_id.as_str()) != baseline_write_id {
+            return Ok(false);
+        }
+        let (received_id, received_body) = match body {
+            Some(body) => (write_id, Some(body)),
+            None => (
+                last.as_ref().map_or("", |last| last.write_id.as_str()),
+                last.as_ref().and_then(|last| last.body.as_deref()),
+            ),
+        };
+        let encoded = serde_json::to_string(&LastDeliveredHandoff {
+            spawn_token: spawn_token.to_owned(),
+            write_id: received_id.to_owned(),
+            body: received_body.map(str::to_owned),
+            notified_write_id: Some(write_id.to_owned()),
+        })?;
+        tx.execute(
+            "INSERT INTO metadata (key, value) VALUES (?1, ?2)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            params![key, encoded],
         )?;
         tx.commit()?;
         Ok(true)
@@ -1344,7 +1437,7 @@ mod tests {
         );
 
         assert!(
-            db.record_coordinator_handoff_write_id_delivered("device:iphone-1", "tok-phone", "w-1")
+            db.record_coordinator_handoff_delivered_for_instance("device:iphone-1", "tok-phone", "w-1", Some("body"))
                 .unwrap()
         );
         assert_eq!(

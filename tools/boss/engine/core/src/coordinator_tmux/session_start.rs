@@ -343,14 +343,24 @@ pub(super) fn prepare_session_start_brief_for_instance(
     } = credential;
     let crate::work::SuccessorHandoff { state, cas_cursor } =
         work_db.coordinator_successor_handoff(instance_id, previous.map(|p| p.spawn_token.as_str()));
-    if let Some(write_id) = cas_cursor
-        && let Err(error) = work_db.record_coordinator_handoff_write_id_delivered(instance_id, spawn_token, &write_id)
-    {
-        tracing::warn!(
+    if let Some(write_id) = cas_cursor {
+        let baseline_body = match &state {
+            HandoffState::Present(handoff) if handoff.write_id == write_id => Some(handoff.body.as_str()),
+            HandoffState::Missing if write_id.is_empty() => Some(""),
+            _ => None,
+        };
+        if let Err(error) = work_db.record_coordinator_handoff_delivered_for_instance(
             instance_id,
-            error = %format!("{error:#}"),
-            "coordinator handoff: could not record the initial handoff write_id"
-        );
+            spawn_token,
+            &write_id,
+            baseline_body,
+        ) {
+            tracing::warn!(
+                instance_id,
+                error = %format!("{error:#}"),
+                "coordinator handoff: could not record the initial handoff write_id"
+            );
+        }
     }
     let now = boss_engine_utils::epoch_time::now_epoch_secs();
     let driver = work_db

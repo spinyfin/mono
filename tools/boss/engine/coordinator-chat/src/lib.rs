@@ -84,8 +84,8 @@ pub use retention::{
 pub use service::{
     CancelOutcome, ChatActivitySnapshot, ChatBackend, ChatError, ChatPush, ChatService, ChatWatcher,
     CodexLaunchModeGate, ConnectionStatus, DELTA_PUBLISH_INTERVAL, EnginePromptDelivery, EnginePromptTurnEnd,
-    EnginePromptWaitReason, EngineWithdrawal, HostEndpoint, ReturnedDraft, ServiceConfig, ServiceTuning,
-    StalePromptFilter, TakeoverDrainHook, WriteHook,
+    EnginePromptWaitReason, EngineWithdrawal, HandoffDeltaSource, HostEndpoint, PendingHandoffDelta, ReturnedDraft,
+    ServiceConfig, ServiceTuning, StalePromptFilter, TakeoverDrainHook, WriteHook,
 };
 pub use snapshot::{
     DEFAULT_SNAPSHOT_INTERVAL_RECORDS, RecoveryResult, ReducerSnapshot, SNAPSHOT_SCHEMA_VERSION, SnapshotCursor,
@@ -93,6 +93,7 @@ pub use snapshot::{
     read_wire_file_if_exists, recover_from_files, recover_from_slices, recover_from_snapshot_and_tail, save_snapshot,
 };
 pub use turns::{
-    ActiveThreadFilter, AttributionSnapshot, BackgroundLaunch, RootExecution, SubagentSnapshot, ThreadBindings,
-    ThreadFilterGate, TurnKind, TurnSpan, strip_wire_header,
+    ActiveThreadFilter, AttributionSnapshot, BackgroundLaunch, RootExecution, SIBLING_HANDOFF_DELTA_FOOTER,
+    SIBLING_HANDOFF_DELTA_PREFIX, SubagentSnapshot, ThreadBindings, ThreadFilterGate, TurnKind, TurnSpan,
+    strip_wire_header,
 };
