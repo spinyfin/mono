@@ -13,8 +13,8 @@ workspace="${TEST_SRCDIR:?}/${TEST_WORKSPACE:?}"
 # shellcheck source=../remote-execution.sh
 source "${workspace}/.buildkite/steps/remote-execution.sh"
 
-# Cases not about priority must not depend on the default in
-# remote-execution.sh: turning the switch on changes that default to 1.
+# Cases not about priority run with the switch off, so they do not depend on
+# the default in remote-execution.sh.
 CI_REMOTE_EXECUTION_PRIORITY=0
 
 # Production retries for 180s. Tests that are not about the retry window
@@ -502,18 +502,40 @@ expect_priority 0 BUILDKITE_BRANCH=release-next BUILDKITE_PULL_REQUEST=7
 expect_priority 0 BUILDKITE_BRANCH=my-feature BUILDKITE_PULL_REQUEST=false
 expect_priority 0
 
-# With nothing set in the environment the switch is on by default, and
-# CI_REMOTE_EXECUTION_PRIORITY=0 in the environment still turns it off.
-for os in darwin linux; do
-  default_flags="$(
-    unset CI_REMOTE_EXECUTION_PRIORITY
-    source "${workspace}/.buildkite/steps/remote-execution.sh"
-    CI_REMOTE_EXECUTION_PRIORITY="${CI_REMOTE_EXECUTION_PRIORITY}"
-    decide_build "$os" BUILDKITE_GITHUB_EVENT=merge_group BUILDKITE_BRANCH=any-name BUILDKITE_PULL_REQUEST=7
-    printf '%s' "$priority_flags"
-  )"
-  expect_equal "--remote_execution_priority=20" "$default_flags" "$os: default priority for a merge queue build"
-done
+# The cases above assign the switch after the script was sourced. These set it,
+# or leave it unset, before sourcing, as an agent's environment would.
+
+# expect_sourced_priority <value, or "" for no flag> <environment value, or
+# "unset"> [<variable>=<value>...]: both platforms, remote execution on.
+expect_sourced_priority() {
+  local expected="" environment="$2" os actual
+  [[ -z "$1" ]] || expected="--remote_execution_priority=$1"
+  shift 2
+  for os in darwin linux; do
+    actual="$(
+      if [[ "$environment" == "unset" ]]; then
+        unset CI_REMOTE_EXECUTION_PRIORITY
+      else
+        CI_REMOTE_EXECUTION_PRIORITY="$environment"
+      fi
+      source "${workspace}/.buildkite/steps/remote-execution.sh"
+      decide_build "$os" "$@"
+      printf '%s %s' "$CI_REMOTE_EXECUTION" "$priority_flags"
+    )"
+    expect_equal "on ${expected}" "$actual" "$os $*: sourced with the switch ${environment} in the environment"
+  done
+}
+
+merge_queue_build=(BUILDKITE_GITHUB_EVENT=merge_group BUILDKITE_BRANCH=any-name BUILDKITE_PULL_REQUEST=7)
+
+# On by default.
+expect_sourced_priority 20 unset "${merge_queue_build[@]}"
+expect_sourced_priority 10 unset BUILDKITE_BRANCH=main BUILDKITE_PULL_REQUEST=false
+expect_sourced_priority 10 unset BUILDKITE_BRANCH=release-1.2 BUILDKITE_PULL_REQUEST=false
+expect_sourced_priority 0 unset BUILDKITE_BRANCH=my-feature BUILDKITE_PULL_REQUEST=7
+
+# 0 in the environment turns it off.
+expect_sourced_priority "" 0 "${merge_queue_build[@]}"
 
 # The switch does not send anything for a step that stays on the agent.
 CI_REMOTE_EXECUTION_PRIORITY=1
