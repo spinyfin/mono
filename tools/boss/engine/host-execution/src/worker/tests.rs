@@ -977,15 +977,22 @@ static REPLICA_SWITCH_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_n
 async fn replica_kill_switch_stops_the_buildkite_cli_link_on_a_remote_host() {
     let _switch_lock = REPLICA_SWITCH_LOCK.lock().await;
     let root = tempfile::tempdir().unwrap();
-    let host_bk = Path::new(&std::env::var_os("HOME").unwrap()).join(".config/bk.yaml");
+    // Acquire the shared HOME lock before choosing the fixture path: the Kiro
+    // permissions fixture temporarily replaces HOME while holding this lock.
+    let _env = grok_env(&root.path().join("grok-homes"), root.path());
+    let host_bk = std::env::var_os("XDG_CONFIG_HOME")
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(std::env::var_os("HOME").unwrap()).join(".config"))
+        .join("bk.yaml");
     std::fs::create_dir_all(host_bk.parent().unwrap()).unwrap();
     std::fs::write(&host_bk, "selected_org: dummy\n").unwrap();
-    let _env = grok_env(&root.path().join("grok-homes"), root.path());
     let workspace = root.path().join("worker");
     std::fs::create_dir_all(&workspace).unwrap();
     let driver = DriverRegistry::default().require("grok").unwrap();
 
     let mut links = Vec::new();
+    let mut diagnostics = Vec::new();
     // The default comes last, so the process-wide switch is left on.
     for (run_id, flags_toml) in [("off", "scoped_home_buildkite_cli = false\n"), ("on", "")] {
         let mut env = BTreeMap::from([(
@@ -1007,8 +1014,19 @@ async fn replica_kill_switch_stops_the_buildkite_cli_link_on_a_remote_host() {
         .unwrap();
         let state = boss_engine_driver::grok::GrokRuntimeState::from_driver_runtime_state(&runtime).unwrap();
         links.push(std::fs::read_link(state.process_home.join(".config/bk.yaml")).ok());
+        diagnostics.push(format!(
+            "written={host_bk:?} exists={} HOME={:?} XDG_CONFIG_HOME={:?} delegate={} link={:?}",
+            host_bk.exists(),
+            std::env::var_os("HOME"),
+            std::env::var_os("XDG_CONFIG_HOME"),
+            boss_engine_driver::scoped_home::buildkite_cli_delegate_enabled(),
+            links.last().unwrap(),
+        ));
     }
 
+    if links[0].is_some() || !links[1].as_ref().is_some_and(|source| source.ends_with("bk.yaml")) {
+        eprintln!("BK_LINK_KILL_SWITCH_DIAG {}", diagnostics.join(" | "));
+    }
     assert_eq!(links[0], None);
     assert!(links[1].as_ref().is_some_and(|source| source.ends_with("bk.yaml")));
 }
