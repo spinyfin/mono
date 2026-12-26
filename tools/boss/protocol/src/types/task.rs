@@ -980,7 +980,9 @@ pub struct Task {
 
     /// Set while the run delivered this PR ahead of CI and the item waits for
     /// required checks: `waiting` while they run, `failed` once they have
-    /// failed and a fix is due. Derived at read time.
+    /// failed and a fix is due, or `failed_needs_attention` when no automatic
+    /// repair will start (opt-out label, disabled `auto_pr_maintenance`, or
+    /// an active conflict resolution). Derived at read time.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ci_continuation: Option<String>,
 

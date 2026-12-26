@@ -324,7 +324,8 @@ struct WorkCardStatus: Equatable, Identifiable {
                 result = Self(id: .ci, tone: .good, symbol: "checkmark.circle.fill", summary: "CI: all required checks passed")
             case "fail":
                 let repair = resolveCiRepair(task, context: context)
-                let needsAttention = repair.exhausted || repair.stopped
+                let ciNeedsAttention = task.ciContinuation == "failed_needs_attention" && task.status == "active"
+                let needsAttention = repair.exhausted || repair.stopped || (ciNeedsAttention && !repair.repairing)
                 let fixStarting = task.ciContinuation == "failed" && task.status == "active"
                 result = Self(
                     id: .ci,
@@ -333,6 +334,7 @@ struct WorkCardStatus: Equatable, Identifiable {
                     summary: repair.repairing ? "CI: failed, repair in progress"
                         : repair.stopped ? "CI: failed, automatic repair stopped"
                         : repair.exhausted ? "CI: failed, automatic repair exhausted"
+                        : ciNeedsAttention ? "CI: failed, needs attention"
                         : fixStarting ? "CI: failed, fix starting"
                         : "CI: failed, repair eligibility unknown; awaiting diagnosis"
                 )

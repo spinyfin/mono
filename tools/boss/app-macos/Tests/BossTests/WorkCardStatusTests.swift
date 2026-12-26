@@ -435,6 +435,15 @@ final class WorkCardStatusTests: XCTestCase {
         task.hasInProgressCiFixRevision = true
         XCTAssertEqual(caption(task), "CI failed, fix in progress")
 
+        task.hasInProgressCiFixRevision = false
+        task.ciContinuation = "failed_needs_attention"
+        XCTAssertEqual(caption(task), "CI failed, needs attention")
+        XCTAssertEqual(status(task, .ci, context: doing).summary, "CI: failed, needs attention")
+        XCTAssertEqual(status(task, .ci, context: doing).tone, .attention)
+        task.hasInProgressCiFixRevision = true
+        XCTAssertEqual(caption(task), "CI failed, fix in progress")
+        XCTAssertEqual(status(task, .ci, context: doing).tone, .pending)
+
         task.status = "blocked"
         XCTAssertNil(WorkCardLiveStatus.ciContinuationCaption(task: task))
     }

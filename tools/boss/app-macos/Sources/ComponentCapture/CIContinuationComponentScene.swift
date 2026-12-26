@@ -8,7 +8,7 @@ enum CIContinuationComponentScene {
         name: "ci-continuation",
         summary: "Doing card whose worker finished while CI is running or has failed",
         defaultSize: CGSize(width: 1060, height: 300),
-        states: ["waiting", "failed"],
+        states: ["waiting", "failed", "failed_needs_attention", "failed_needs_attention_repairing"],
         makeView: { context in AnyView(makeView(state: context.state ?? "waiting")) }
     )
 
@@ -21,8 +21,9 @@ enum CIContinuationComponentScene {
             createdAt: "2026-12-03T12:00:00Z", updatedAt: "2026-12-03T12:00:00Z"
         )
         task.shortID = 42
-        task.ciContinuation = state
-        task.ciRequiredState = state == "failed" ? "fail" : "in_progress"
+        task.hasInProgressCiFixRevision = state.hasSuffix("_repairing")
+        task.ciContinuation = state.hasSuffix("_repairing") ? "failed_needs_attention" : state
+        task.ciRequiredState = state.hasPrefix("failed") ? "fail" : "in_progress"
         let model = ComponentCaptureContext.makeDisconnectedModel()
         let runtime = WorkTaskRuntime(
             workItemID: task.id, executionStatus: "completed", runStatus: "completed",
