@@ -3,21 +3,23 @@
 
 use std::collections::{HashMap, HashSet};
 
-use anyhow::Result;
+use anyhow::{Result, bail};
 use boss_activity_ledger::ActivityTarget;
 use boss_engine_storage_values::work_item_history::{ActivityFeedSnapshot, HistoryAuditRow, HistoryTaskRecord};
 use rusqlite::{Connection, params, params_from_iter};
 
 use crate::WorkDb;
+use crate::work_item_history::{map_history_audit_row, map_history_task};
 
 /// Ledger rows one feed page may examine. The feed reads newest-first by
 /// primary key, so this is a bounded page of the ledger, not a table walk.
 pub const ACTIVITY_SCAN_LIMIT: usize = 2_000;
 /// Extra history rows loaded per side of the scan window for the work-item
-/// families in it. The documented ledger fixture holds 120,000 rows for 7,305
-/// tasks (~16.4 rows/item), so a 2,000-row scan touches about 32,800 context
-/// rows when every row belongs to a different item. Twice that is a clear
-/// margin; each side of the window gets its own allowance.
+/// families in it. The documented synthetic ledger fixture holds 120,000 rows
+/// for 7,305 tasks (~16.4 rows/item on average), so 32,800 rows is an
+/// average-based estimate for 2,000 distinct items, not a worst case. Each
+/// side of the window gets its own allowance; hitting it returns an error
+/// instead of silently truncating family history.
 pub const ACTIVITY_CONTEXT_LIMIT: usize = 64_000;
 
 const ACTIVITY_PROPERTIES: [&str; 13] = [
@@ -112,24 +114,7 @@ fn scan_rows(conn: &Connection, before_id: Option<i64>, limit: usize) -> Result<
          LIMIT ?2",
     )?;
     let rows = stmt
-        .query_map(params![before_id, limit as i64], |row| {
-            Ok(HistoryAuditRow::builder()
-                .id(row.get(0)?)
-                .work_item_id(row.get::<_, String>(1)?)
-                .property(row.get::<_, String>(2)?)
-                .maybe_old_value(row.get::<_, Option<String>>(3)?)
-                .maybe_new_value(row.get::<_, Option<String>>(4)?)
-                .actor(row.get::<_, String>(5)?)
-                .changed_at(row.get::<_, String>(6)?)
-                .basis(row.get::<_, String>(7)?)
-                .age_is_lower_bound(row.get::<_, i64>(8)? != 0)
-                .maybe_reason_code(row.get::<_, Option<String>>(9)?)
-                .maybe_detail(row.get::<_, Option<String>>(10)?)
-                .maybe_operation_id(row.get::<_, Option<String>>(11)?)
-                .maybe_execution_id(row.get::<_, Option<String>>(12)?)
-                .maybe_failure_error(row.get::<_, Option<String>>(13)?)
-                .build())
-        })?
+        .query_map(params![before_id, limit as i64], map_history_audit_row)?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     Ok(rows)
 }
@@ -139,52 +124,12 @@ fn placeholders(count: usize) -> String {
 }
 
 fn map_activity_task(row: &rusqlite::Row<'_>) -> rusqlite::Result<HistoryTaskRecord> {
-    let external_ref_kind: Option<String> = row.get::<_, Option<String>>(19)?;
-    let external_ref_canonical_id: Option<String> = row.get::<_, Option<String>>(20)?;
-    let external_ref_web_url = match (external_ref_kind.as_deref(), external_ref_canonical_id.as_deref()) {
-        (Some(kind), Some(canonical_id)) => {
-            let url = crate::mappers::derive_external_ref_web_url(kind, canonical_id);
-            (!url.is_empty()).then_some(url)
-        }
-        _ => None,
-    };
-    Ok(HistoryTaskRecord::builder()
-        .id(row.get::<_, String>(0)?)
-        .maybe_short_id(row.get(1)?)
-        .name(row.get::<_, String>(2)?)
-        .kind(row.get::<_, String>(3)?)
-        .status(row.get::<_, String>(4)?)
-        .maybe_blocked_reason(row.get::<_, Option<String>>(5)?)
-        .maybe_parent_task_id(row.get::<_, Option<String>>(6)?)
-        .created_at(row.get::<_, String>(7)?)
-        .updated_at(row.get::<_, String>(8)?)
-        .maybe_completed_at(row.get::<_, Option<String>>(9)?)
-        .maybe_deleted_at(row.get::<_, Option<String>>(10)?)
-        .maybe_archived_at(row.get::<_, Option<String>>(11)?)
-        .maybe_archived_by(row.get::<_, Option<String>>(12)?)
-        .maybe_archived_reason(row.get::<_, Option<String>>(13)?)
-        .created_via(row.get::<_, String>(14)?)
-        .maybe_pr_url(row.get::<_, Option<String>>(15)?)
-        .maybe_pr_head_sha(row.get::<_, Option<String>>(16)?)
-        .maybe_ci_required_state(row.get::<_, Option<String>>(17)?)
-        .maybe_ci_required_detail(row.get::<_, Option<String>>(18)?)
-        .maybe_external_ref_kind(external_ref_kind)
-        .maybe_external_ref_canonical_id(external_ref_canonical_id)
-        .maybe_external_ref_raw(row.get::<_, Option<String>>(21)?)
-        .maybe_external_ref_web_url(external_ref_web_url)
-        .maybe_external_ref_upstream_title(row.get::<_, Option<String>>(22)?)
-        .maybe_origin_task_short_id(row.get::<_, Option<i64>>(23)?)
-        .maybe_origin_pr_number(row.get::<_, Option<i64>>(24)?)
-        .maybe_source_automation_id(row.get::<_, Option<String>>(25)?)
-        .maybe_doc_path(row.get::<_, Option<String>>(26)?)
-        .maybe_doc_repo_remote_url(row.get::<_, Option<String>>(27)?)
-        .maybe_doc_branch(row.get::<_, Option<String>>(28)?)
-        .maybe_revision_delivered_at(row.get::<_, Option<String>>(29)?)
-        .human_driven(row.get::<_, i64>(30)? != 0)
-        .maybe_product_id(row.get::<_, Option<String>>(31)?)
-        .maybe_product_name(row.get::<_, Option<String>>(32)?)
-        .maybe_product_slug(row.get::<_, Option<String>>(33)?)
-        .build())
+    let mut task = map_history_task(row)?;
+    task.product_id = row.get::<_, Option<String>>(30)?;
+    task.product_name = row.get::<_, Option<String>>(31)?;
+    task.product_slug = row.get::<_, Option<String>>(32)?;
+    task.source_automation_name = row.get::<_, Option<String>>(33)?;
+    Ok(task)
 }
 
 const ACTIVITY_TASK_COLUMNS: &str = "t.id, t.short_id, t.name, t.kind, t.status, t.blocked_reason,
@@ -193,8 +138,8 @@ const ACTIVITY_TASK_COLUMNS: &str = "t.id, t.short_id, t.name, t.kind, t.status,
     t.ci_required_state, t.ci_required_detail, t.external_ref_kind,
     t.external_ref_canonical_id, t.external_ref_raw, t.external_ref_upstream_title,
     t.origin_task_short_id, t.origin_pr_number, t.source_automation_id, t.doc_path,
-    t.doc_repo_remote_url, t.doc_branch, t.revision_delivered_at, t.human_driven,
-    t.product_id, p.name, p.slug";
+    t.doc_repo_remote_url, t.doc_branch, t.revision_delivered_at,
+    t.product_id, p.name, p.slug, a.name";
 
 fn load_task_rows(conn: &Connection, ids: &[String]) -> Result<Vec<HistoryTaskRecord>> {
     if ids.is_empty() {
@@ -203,6 +148,7 @@ fn load_task_rows(conn: &Connection, ids: &[String]) -> Result<Vec<HistoryTaskRe
     let sql = format!(
         "SELECT {ACTIVITY_TASK_COLUMNS} FROM tasks t
          LEFT JOIN products p ON p.id = t.product_id
+         LEFT JOIN automations a ON a.id = t.source_automation_id
          WHERE t.id IN ({})",
         placeholders(ids.len())
     );
@@ -215,7 +161,7 @@ fn load_task_rows(conn: &Connection, ids: &[String]) -> Result<Vec<HistoryTaskRe
 
 fn load_scan_tasks(conn: &Connection, rows: &[HistoryAuditRow]) -> Result<HashMap<String, HistoryTaskRecord>> {
     let mut tasks: HashMap<String, HistoryTaskRecord> = HashMap::new();
-    let mut missing: Vec<String> = rows
+    let mut frontier: Vec<String> = rows
         .iter()
         .map(|row| row.work_item_id.clone())
         .collect::<HashSet<_>>()
@@ -223,29 +169,32 @@ fn load_scan_tasks(conn: &Connection, rows: &[HistoryAuditRow]) -> Result<HashMa
         .collect();
     // Walk up revision chains, then down to every revision of the roots the
     // scan touched, so a row from a revision resolves to its parent item.
-    for _ in 0..16 {
-        let loaded = load_task_rows(conn, &missing)?;
+    for _ in 0..crate::chain_helpers::MAX_CHAIN_DEPTH {
+        let loaded = load_task_rows(conn, &frontier)?;
         let mut next = Vec::new();
+        let mut children_parents = Vec::new();
         for task in loaded {
-            if let Some(parent) = &task.parent_task_id
+            if task.kind == "revision"
+                && let Some(parent) = &task.parent_task_id
                 && !tasks.contains_key(parent)
-                && !missing.contains(parent)
+                && !frontier.contains(parent)
             {
                 next.push(parent.clone());
             }
+            children_parents.push(task.id.clone());
             tasks.insert(task.id.clone(), task);
         }
-        let known: Vec<String> = tasks.keys().cloned().collect();
-        if !known.is_empty() {
+        if !children_parents.is_empty() {
             let sql = format!(
                 "SELECT {ACTIVITY_TASK_COLUMNS} FROM tasks t
                  LEFT JOIN products p ON p.id = t.product_id
+                 LEFT JOIN automations a ON a.id = t.source_automation_id
                  WHERE t.parent_task_id IN ({})",
-                placeholders(known.len())
+                placeholders(children_parents.len())
             );
             let mut stmt = conn.prepare(&sql)?;
             let children = stmt
-                .query_map(params_from_iter(known.iter()), map_activity_task)?
+                .query_map(params_from_iter(children_parents.iter()), map_activity_task)?
                 .collect::<rusqlite::Result<Vec<_>>>()?;
             for child in children {
                 if !tasks.contains_key(&child.id) {
@@ -260,7 +209,7 @@ fn load_scan_tasks(conn: &Connection, rows: &[HistoryAuditRow]) -> Result<HashMa
         if next.is_empty() {
             break;
         }
-        missing = next;
+        frontier = next;
     }
     Ok(tasks)
 }
@@ -306,27 +255,16 @@ fn context_rows(
         if let Some(bound) = bound {
             params_vec.push(bound.into());
         }
-        params_vec.push((limit as i64).into());
+        params_vec.push(((limit + 1) as i64).into());
         let rows = stmt
-            .query_map(params_from_iter(params_vec), |row| {
-                Ok(HistoryAuditRow::builder()
-                    .id(row.get(0)?)
-                    .work_item_id(row.get::<_, String>(1)?)
-                    .property(row.get::<_, String>(2)?)
-                    .maybe_old_value(row.get::<_, Option<String>>(3)?)
-                    .maybe_new_value(row.get::<_, Option<String>>(4)?)
-                    .actor(row.get::<_, String>(5)?)
-                    .changed_at(row.get::<_, String>(6)?)
-                    .basis(row.get::<_, String>(7)?)
-                    .age_is_lower_bound(row.get::<_, i64>(8)? != 0)
-                    .maybe_reason_code(row.get::<_, Option<String>>(9)?)
-                    .maybe_detail(row.get::<_, Option<String>>(10)?)
-                    .maybe_operation_id(row.get::<_, Option<String>>(11)?)
-                    .maybe_execution_id(row.get::<_, Option<String>>(12)?)
-                    .maybe_failure_error(row.get::<_, Option<String>>(13)?)
-                    .build())
-            })?
+            .query_map(params_from_iter(params_vec), map_history_audit_row)?
             .collect::<rusqlite::Result<Vec<_>>>()?;
+        if rows.len() > limit {
+            bail!(
+                "activity context cap ({limit} rows) exceeded for the scanned ledger window; \
+                 narrow the scan window or raise ACTIVITY_CONTEXT_LIMIT"
+            );
+        }
         out.extend(rows);
     }
     Ok(out)
@@ -399,5 +337,20 @@ mod tests {
         assert!(snapshot.tasks.iter().any(|task| task.id == "rev"));
         assert!(snapshot.tasks.iter().any(|task| task.id == root.id));
         assert!(snapshot.context_rows.iter().any(|row| row.id == 100));
+    }
+
+    #[test]
+    fn context_cap_hit_returns_an_error_instead_of_truncating_silently() {
+        let (_dir, db) = open_db();
+        let product = create_test_product(&db);
+        let root = create_test_chore(&db, &product.id, "Capped");
+        let conn = db.connect().unwrap();
+        conn.execute("DELETE FROM task_status_audit", []).unwrap();
+        for id in 1..=5 {
+            insert_audit(&conn, id, &root.id, "status", "todo");
+        }
+        drop(conn);
+        let err = db.activity_feed_snapshot(None, 2, 2).unwrap_err();
+        assert!(err.to_string().contains("context cap"), "unexpected error: {err}");
     }
 }

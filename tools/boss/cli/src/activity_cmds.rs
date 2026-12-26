@@ -46,6 +46,38 @@ fn parse_kind(raw: &str) -> Result<boss_protocol::WorkItemHistoryEventKind, CliE
     })
 }
 
+fn format_activity_event(event: &boss_protocol::ActivityEvent) -> String {
+    let when = event
+        .event
+        .occurred_at_epoch_s
+        .map(|epoch| format_stored_epoch(&epoch.to_string()))
+        .unwrap_or_else(|| "unknown time".to_owned());
+    let item = event
+        .event
+        .links
+        .iter()
+        .find(|link| {
+            link.kind == boss_protocol::WorkItemHistoryLinkKind::WorkItem && link.target == event.event.work_item_id
+        })
+        .map(|link| {
+            let short = event
+                .event
+                .work_item_short_id
+                .map(|id| format!("#{id} "))
+                .unwrap_or_default();
+            format!("{short}{}", link.label)
+        })
+        .unwrap_or_else(|| event.event.work_item_id.clone());
+    let importance = match event.importance {
+        boss_protocol::ActivityImportance::Key => "key",
+        boss_protocol::ActivityImportance::Normal => "normal",
+    };
+    format!(
+        "{when}  {importance:<6}  {:<16}  {}  {}",
+        event.product.slug, item, event.event.title
+    )
+}
+
 pub(crate) async fn run_activity_command(args: ActivityArgs, ctx: &RunContext) -> Result<(), CliError> {
     let kinds = args
         .kind
@@ -71,36 +103,10 @@ pub(crate) async fn run_activity_command(args: ActivityArgs, ctx: &RunContext) -
     print_entity(ctx, &feed, || {
         if feed.events.is_empty() {
             println!("No activity.");
-            return;
-        }
-        for event in &feed.events {
-            let when = event
-                .event
-                .occurred_at_epoch_s
-                .map(|epoch| format_stored_epoch(&epoch.to_string()))
-                .unwrap_or_else(|| "unknown time".to_owned());
-            let item = event
-                .event
-                .links
-                .iter()
-                .find(|link| link.kind == boss_protocol::WorkItemHistoryLinkKind::WorkItem)
-                .map(|link| {
-                    let short = event
-                        .event
-                        .work_item_short_id
-                        .map(|id| format!("#{id} "))
-                        .unwrap_or_default();
-                    format!("{short}{}", link.label)
-                })
-                .unwrap_or_else(|| event.event.work_item_id.clone());
-            let importance = match event.importance {
-                boss_protocol::ActivityImportance::Key => "key",
-                boss_protocol::ActivityImportance::Normal => "normal",
-            };
-            println!(
-                "{when}  {importance:<6}  {:<16}  {}  {}",
-                event.product.slug, item, event.event.title
-            );
+        } else {
+            for event in &feed.events {
+                println!("{}", format_activity_event(event));
+            }
         }
         if let Some(cursor) = &feed.next_cursor {
             eprintln!(
@@ -146,5 +152,41 @@ mod tests {
         assert_eq!(args.kind, vec!["pr_opened", "work_item_failed"]);
         assert!(matches!(args.importance, Some(ActivityImportanceArg::Key)));
         assert_eq!(args.limit, 5);
+    }
+
+    #[test]
+    fn format_activity_event_uses_root_work_item_link_when_revision_link_comes_first() {
+        let event = boss_protocol::ActivityEvent {
+            event: boss_protocol::WorkItemHistoryEvent::builder()
+                .id("audit:3")
+                .work_item_id("root")
+                .work_item_short_id(42)
+                .kind(boss_protocol::WorkItemHistoryEventKind::ReviewCompleted)
+                .title("Review completed: 3 findings, revision created")
+                .links(vec![
+                    boss_protocol::WorkItemHistoryLink {
+                        kind: boss_protocol::WorkItemHistoryLinkKind::WorkItem,
+                        label: "Revision".to_owned(),
+                        target: "rev".to_owned(),
+                    },
+                    boss_protocol::WorkItemHistoryLink {
+                        kind: boss_protocol::WorkItemHistoryLinkKind::WorkItem,
+                        label: "Root item".to_owned(),
+                        target: "root".to_owned(),
+                    },
+                ])
+                .occurred_at_epoch_s(1_790_000_000)
+                .build(),
+            ledger_id: 3,
+            importance: boss_protocol::ActivityImportance::Normal,
+            product: boss_protocol::ActivityProduct {
+                id: "prod".to_owned(),
+                name: "Mono".to_owned(),
+                slug: "mono".to_owned(),
+            },
+        };
+        let line = format_activity_event(&event);
+        assert!(line.contains("#42 Root item"), "expected root item label, got: {line}");
+        assert!(!line.contains("#42 Revision"), "unexpected revision label: {line}");
     }
 }

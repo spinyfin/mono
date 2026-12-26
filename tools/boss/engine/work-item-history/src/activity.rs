@@ -15,10 +15,7 @@ use boss_protocol::{
 };
 use serde_json::{Value, json};
 
-use crate::{
-    build_audit_event, build_created_event, drafts, humanize_code, parse_timestamp_or_record_bad, pr_link,
-    short_pr_label,
-};
+use crate::{build_audit_event, build_created_event, drafts, parse_timestamp_or_record_bad, pr_link, short_pr_label};
 
 pub use boss_protocol::ACTIVITY_CURSOR_EPOCH;
 
@@ -66,7 +63,7 @@ pub fn build_activity_feed(snapshot: &ActivityFeedSnapshot, query: &ActivityFeed
             append_lifecycle_events(&mut events, root, &root_rows, &product, scan_lo, scan_hi);
         }
         append_activity_rows(&mut events, root, &rows, &product, scan_lo, scan_hi);
-        append_failure_events(&mut events, root, &rows, &product, scan_lo, scan_hi);
+        append_failure_events(&mut events, root, &rows, &tasks, &product, scan_lo, scan_hi);
     }
 
     events.retain(|event| {
@@ -208,7 +205,7 @@ fn append_created(
     if row.id < scan_lo || row.id > scan_hi {
         return;
     }
-    let mut event = build_created_event(root, None);
+    let mut event = build_created_event(root, root.source_automation_name.as_deref());
     event.id = format!("audit:{}", row.id);
     event.actor = Some(row.actor.clone());
     let (epoch, rfc, mut metadata) = row_time(row);
@@ -242,23 +239,19 @@ fn append_started_resumed(
         .filter(|row| row.old_value.is_some() && row.new_value.as_deref() == Some("active"))
         .map(|row| row.id)
         .min();
-    for row in statuses {
+    for row in &statuses {
         if row.new_value.as_deref() != Some("active") || row.old_value.is_none() {
+            continue;
+        }
+        // `archived -> active` emits a Restored event in `append_lifecycle_events`
+        // with the same `audit:{id}` id; do not emit a duplicate Started/Resumed.
+        if row.old_value.as_deref() == Some("archived") {
             continue;
         }
         let kind = if Some(row.id) == first_active {
             WorkItemHistoryEventKind::WorkItemStarted
         } else {
-            let previous = rows
-                .iter()
-                .filter(|candidate| {
-                    candidate.work_item_id == root.id && candidate.property == "status" && candidate.id < row.id
-                })
-                .max_by_key(|candidate| candidate.id);
-            let Some(previous) = previous else {
-                continue;
-            };
-            if !really_stopped(previous, row) {
+            if !is_real_resume(row, &statuses) {
                 continue;
             }
             WorkItemHistoryEventKind::WorkItemResumed
@@ -290,15 +283,45 @@ fn append_started_resumed(
     }
 }
 
+/// True when `row` is a move back to `active` after an earlier `active` row
+/// and the status rows between them include a real stop.
+fn is_real_resume(row: &HistoryAuditRow, statuses: &[&HistoryAuditRow]) -> bool {
+    if row.property != "status" || row.new_value.as_deref() != Some("active") || row.old_value.is_none() {
+        return false;
+    }
+    let Some(prev_active_id) = statuses
+        .iter()
+        .filter(|candidate| candidate.id < row.id && candidate.new_value.as_deref() == Some("active"))
+        .map(|candidate| candidate.id)
+        .max()
+    else {
+        return false;
+    };
+    let between: Vec<&HistoryAuditRow> = statuses
+        .iter()
+        .copied()
+        .filter(|candidate| candidate.id > prev_active_id && candidate.id < row.id)
+        .collect();
+    really_stopped(&between, row)
+}
+
 /// Retry/dispatch churn moves `active -> todo -> active` without the work
 /// really stopping. Only a stop a person would recognise counts: a block, a
-/// move to review or a terminal state, or a human moving it back to backlog.
-fn really_stopped(previous: &HistoryAuditRow, resumed: &HistoryAuditRow) -> bool {
-    match previous.new_value.as_deref() {
-        Some("blocked" | "in_review" | "done" | "archived") => true,
-        Some("todo") => previous.actor == "human" || resumed.actor == "human",
-        _ => false,
+/// move to review or a terminal state anywhere since the previous `active`,
+/// or a human moving the item to backlog.
+fn really_stopped(between: &[&HistoryAuditRow], resumed: &HistoryAuditRow) -> bool {
+    if between.iter().any(|row| {
+        matches!(
+            row.new_value.as_deref(),
+            Some("blocked" | "in_review" | "done" | "archived")
+        ) || (row.new_value.as_deref() == Some("todo") && row.actor == "human")
+    }) {
+        return true;
     }
+    matches!(
+        resumed.old_value.as_deref(),
+        Some("blocked" | "in_review" | "done" | "archived")
+    ) || (resumed.old_value.as_deref() == Some("todo") && resumed.actor == "human")
 }
 
 fn append_pr_events(
@@ -344,20 +367,8 @@ fn merge_payload(row: &HistoryAuditRow) -> Value {
         .unwrap_or(Value::Null)
 }
 
-fn plain_merge_reason(reason: &str) -> String {
-    match reason {
-        "" | "active" | "merged" => String::new(),
-        "new_request" | "superseded" => "a newer merge request replaced it".to_owned(),
-        "task_deleted" => "the task was deleted".to_owned(),
-        "pr_rebound" => "the pull request changed".to_owned(),
-        "task_finished" => "the task was completed".to_owned(),
-        "moved_out_of_review" => "the task left review".to_owned(),
-        "parked" => "the task was parked".to_owned(),
-        "changes_requested" => "changes were requested".to_owned(),
-        "blocked" => "the task was blocked".to_owned(),
-        "non_remediation_revision" => "a revision replaced the request".to_owned(),
-        other => humanize_code(other),
-    }
+fn is_generic_dequeue_reason(reason: &str) -> bool {
+    reason.is_empty() || reason == "dequeued"
 }
 
 fn append_merge_events(
@@ -417,13 +428,18 @@ fn append_merge_events(
 
     let mut accepted_seen: HashSet<String> = HashSet::new();
     let mut cleared_seen: HashSet<String> = HashSet::new();
-    let mut dequeued_seen: HashSet<String> = HashSet::new();
+    // Deduplicate the two trigger rows emitted for one removal by (pr, head)
+    // within the current merge request, preferring a specific reason over the
+    // generic `dequeued`. Cleared when a new `accepted` request starts for that PR.
+    let mut dequeued_by_pr_head: HashMap<(String, String), &HistoryAuditRow> = HashMap::new();
+    let mut dequeued_emitted: Vec<&HistoryAuditRow> = Vec::new();
 
     for row in &merge_rows {
         let payload = merge_payload(row);
         let event_name = payload.get("event").and_then(Value::as_str).unwrap_or("unknown");
         let status = payload.get("status").and_then(Value::as_str);
         let pr = payload.get("pr_url").and_then(Value::as_str).or(root.pr_url.as_deref());
+        let pr_key = pr.unwrap_or_default().to_owned();
         let reason = row.reason_code.as_deref().unwrap_or_default();
         if event_name == "merged" || (event_name == "historical_state" && status == Some("merged")) {
             continue;
@@ -433,6 +449,16 @@ fn append_merge_events(
                 if event_name == "historical_state" && status != Some("active") && status != Some("requested") {
                     continue;
                 }
+                let keys: Vec<(String, String)> = dequeued_by_pr_head
+                    .keys()
+                    .filter(|(p, _)| *p == pr_key)
+                    .cloned()
+                    .collect();
+                for key in keys {
+                    if let Some(prev) = dequeued_by_pr_head.remove(&key) {
+                        dequeued_emitted.push(prev);
+                    }
+                }
                 let key = payload
                     .get("intent_id")
                     .and_then(Value::as_str)
@@ -441,27 +467,9 @@ fn append_merge_events(
                 if !accepted_seen.insert(key) || row.id < scan_lo || row.id > scan_hi {
                     continue;
                 }
-                let label = pr.map(short_pr_label).unwrap_or_else(|| "pull request".to_owned());
-                let (epoch, rfc, _) = row_time(row);
-                let mut metadata = base_metadata(row);
-                if let Some(intent) = payload.get("intent_id").and_then(Value::as_str) {
-                    metadata.insert("intent_id".into(), json!(intent));
-                }
-                let mut links = Vec::new();
-                if let Some(url) = pr {
-                    links.push(pr_link(url));
-                }
-                let event = WorkItemHistoryEvent::builder()
-                    .id(format!("audit:{}", row.id))
-                    .work_item_id(&root.id)
-                    .kind(WorkItemHistoryEventKind::MergeRequested)
-                    .actor(&row.actor)
-                    .title(format!("Set to merge: {label}"))
-                    .links(links)
-                    .metadata(metadata)
-                    .maybe_occurred_at_epoch_s(epoch)
-                    .maybe_occurred_at_rfc3339(rfc)
-                    .build();
+                let Some(event) = build_audit_event(row, root.short_id, root.pr_url.as_deref()) else {
+                    continue;
+                };
                 events.push(wrap(event, row.id, ActivityImportance::Normal, root, product));
             }
             "cleared" => {
@@ -476,74 +484,44 @@ fn append_merge_events(
                 if !cleared_seen.insert(key) || row.id < scan_lo || row.id > scan_hi {
                     continue;
                 }
-                let label = pr.map(short_pr_label).unwrap_or_else(|| "pull request".to_owned());
-                let why = plain_merge_reason(reason);
-                let title = if why.is_empty() {
-                    format!("Merge cancelled: {label}")
-                } else {
-                    format!("Merge cancelled: {label} — {why}")
+                let Some(event) = build_audit_event(row, root.short_id, root.pr_url.as_deref()) else {
+                    continue;
                 };
-                let (epoch, rfc, _) = row_time(row);
-                let mut metadata = base_metadata(row);
-                if let Some(intent) = payload.get("intent_id").and_then(Value::as_str) {
-                    metadata.insert("intent_id".into(), json!(intent));
-                }
-                let mut links = Vec::new();
-                if let Some(url) = pr {
-                    links.push(pr_link(url));
-                }
-                let event = WorkItemHistoryEvent::builder()
-                    .id(format!("audit:{}", row.id))
-                    .work_item_id(&root.id)
-                    .kind(WorkItemHistoryEventKind::MergeCancelled)
-                    .actor(&row.actor)
-                    .title(title)
-                    .maybe_detail(row.detail.clone())
-                    .links(links)
-                    .metadata(metadata)
-                    .maybe_occurred_at_epoch_s(epoch)
-                    .maybe_occurred_at_rfc3339(rfc)
-                    .build();
                 events.push(wrap(event, row.id, ActivityImportance::Key, root, product));
             }
             "dequeued" => {
-                let head = payload.get("head_sha").and_then(Value::as_str).unwrap_or_default();
-                let key = format!("{}|{}|{}", pr.unwrap_or_default(), head, reason);
-                if !dequeued_seen.insert(key) || row.id < scan_lo || row.id > scan_hi {
-                    continue;
+                let head = payload
+                    .get("head_sha")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_owned();
+                let key = (pr_key, head);
+                match dequeued_by_pr_head.get(&key).copied() {
+                    Some(existing) => {
+                        let existing_reason = existing.reason_code.as_deref().unwrap_or_default();
+                        if is_generic_dequeue_reason(existing_reason) && !is_generic_dequeue_reason(reason) {
+                            dequeued_by_pr_head.insert(key, row);
+                        }
+                    }
+                    None => {
+                        dequeued_by_pr_head.insert(key, row);
+                    }
                 }
-                let label = pr.map(short_pr_label).unwrap_or_else(|| "pull request".to_owned());
-                let why = plain_merge_reason(reason);
-                let title = if why.is_empty() {
-                    format!("Removed from the merge queue: {label}")
-                } else {
-                    format!("Removed from the merge queue: {label} — {why}")
-                };
-                let (epoch, rfc, _) = row_time(row);
-                let mut metadata = base_metadata(row);
-                if let Some(intent) = payload.get("intent_id").and_then(Value::as_str) {
-                    metadata.insert("intent_id".into(), json!(intent));
-                }
-                let mut links = Vec::new();
-                if let Some(url) = pr {
-                    links.push(pr_link(url));
-                }
-                let event = WorkItemHistoryEvent::builder()
-                    .id(format!("audit:{}", row.id))
-                    .work_item_id(&root.id)
-                    .kind(WorkItemHistoryEventKind::MergeDequeued)
-                    .actor(&row.actor)
-                    .title(title)
-                    .maybe_detail(row.detail.clone())
-                    .links(links)
-                    .metadata(metadata)
-                    .maybe_occurred_at_epoch_s(epoch)
-                    .maybe_occurred_at_rfc3339(rfc)
-                    .build();
-                events.push(wrap(event, row.id, ActivityImportance::Normal, root, product));
             }
             _ => {}
         }
+    }
+    for (_, row) in dequeued_by_pr_head {
+        dequeued_emitted.push(row);
+    }
+    for row in dequeued_emitted {
+        if row.id < scan_lo || row.id > scan_hi {
+            continue;
+        }
+        let Some(event) = build_audit_event(row, root.short_id, root.pr_url.as_deref()) else {
+            continue;
+        };
+        events.push(wrap(event, row.id, ActivityImportance::Normal, root, product));
     }
 
     // Normal merges are also visible as the `mark_chore_pr_merged` status
@@ -602,6 +580,7 @@ fn append_activity_rows(
         }
         let importance = match row.property.as_str() {
             "owner_question" if row.new_value.as_deref() == Some("needed") => ActivityImportance::Key,
+            "review_batch" if row.new_value.as_deref() == Some("failed") => ActivityImportance::Key,
             "required_ci_failure" => ActivityImportance::Key,
             "review_batch" | "owner_question" => ActivityImportance::Normal,
             _ => continue,
@@ -617,6 +596,7 @@ fn append_failure_events(
     events: &mut Vec<ActivityEvent>,
     root: &HistoryTaskRecord,
     rows: &[&HistoryAuditRow],
+    tasks: &HashMap<&str, &HistoryTaskRecord>,
     product: &ActivityProduct,
     scan_lo: i64,
     scan_hi: i64,
@@ -629,9 +609,10 @@ fn append_failure_events(
             map.entry(row.operation_id.as_deref().unwrap()).or_default().push(row);
             map
         });
+    let root_statuses = status_rows(rows, &root.id);
     let mut anchor: Option<i64> = None;
     for row in rows {
-        if is_progress(row) {
+        if is_progress(row) || (row.work_item_id == root.id && is_real_resume(row, &root_statuses)) {
             anchor = None;
             continue;
         }
@@ -646,9 +627,12 @@ fn append_failure_events(
         if row.id < scan_lo || row.id > scan_hi {
             continue;
         }
-        let title = match signal {
-            FailureSignal::Work => "Work failed",
-            FailureSignal::Start => "Work could not start",
+        let is_revision = row.work_item_id != root.id;
+        let title = match (signal, is_revision) {
+            (FailureSignal::Work, false) => "Work failed",
+            (FailureSignal::Start, false) => "Work could not start",
+            (FailureSignal::Work, true) => "Revision failed",
+            (FailureSignal::Start, true) => "Revision could not start",
         };
         let (epoch, rfc, _) = row_time(row);
         let mut metadata = base_metadata(row);
@@ -666,6 +650,18 @@ fn append_failure_events(
                 FailureSignal::Start => "dispatch_failed",
             }),
         );
+        let mut links = Vec::new();
+        if is_revision {
+            let label = tasks
+                .get(row.work_item_id.as_str())
+                .map(|task| task.name.clone())
+                .unwrap_or_else(|| "Revision".to_owned());
+            links.push(WorkItemHistoryLink {
+                kind: WorkItemHistoryLinkKind::WorkItem,
+                label,
+                target: row.work_item_id.clone(),
+            });
+        }
         let event = WorkItemHistoryEvent::builder()
             .id(format!("audit:{}", row.id))
             .work_item_id(&root.id)
@@ -673,6 +669,7 @@ fn append_failure_events(
             .actor(&row.actor)
             .title(title)
             .maybe_detail(detail)
+            .links(links)
             .metadata(metadata)
             .maybe_occurred_at_epoch_s(epoch)
             .maybe_occurred_at_rfc3339(rfc)
@@ -687,16 +684,48 @@ enum FailureSignal {
     Start,
 }
 
+/// Audit basis for review-guide start failures stamped without moving the item.
+const GUIDE_DISPATCH_FAILED_BASIS: &str = "stamp_dispatch_failed_preserving_status";
+/// Audit basis for `pr_review` start failures stamped on a PR-bound item.
+const PR_REVIEW_DISPATCH_FAILED_BASIS: &str = "pr_review_dispatch_failed";
+
 /// A deliberate park is a person choosing to wait, not work that could not
-/// start. Every other dispatch-failure stamp is a failed start.
-fn is_dispatch_failure(reason: &str) -> bool {
-    !reason.is_empty() && reason != "deliberate_park"
+/// start. Review-guide and review-run start failures are stamped on the owning
+/// item even though the item's own work did not fail to start.
+fn is_dispatch_failure(
+    reason: &str,
+    row: &HistoryAuditRow,
+    operation_rows: &HashMap<&str, Vec<&HistoryAuditRow>>,
+) -> bool {
+    if reason.is_empty() || reason == "deliberate_park" {
+        return false;
+    }
+    if matches!(
+        row.basis.as_str(),
+        GUIDE_DISPATCH_FAILED_BASIS | PR_REVIEW_DISPATCH_FAILED_BASIS
+    ) {
+        return false;
+    }
+    // Older ledger rows before `pr_review_dispatch_failed` can still be
+    // identified by the same operation moving/keeping the item `in_review`.
+    if let Some(op_rows) = row.operation_id.as_deref().and_then(|id| operation_rows.get(id))
+        && op_rows
+            .iter()
+            .any(|candidate| candidate.property == "status" && candidate.new_value.as_deref() == Some("in_review"))
+    {
+        return false;
+    }
+    true
 }
 
 fn is_progress(row: &HistoryAuditRow) -> bool {
     match row.property.as_str() {
         "status" => matches!(row.new_value.as_deref(), Some("in_review" | "done" | "archived")),
-        "pr_url" | "pr_draft_published" => true,
+        "pr_url" => {
+            row.old_value.as_deref().is_none_or(str::is_empty)
+                && row.new_value.as_deref().is_some_and(|new| !new.is_empty())
+        }
+        "pr_draft_published" => true,
         "merge_intent" => {
             let payload = merge_payload(row);
             matches!(payload.get("event").and_then(Value::as_str), Some("merged"))
@@ -713,7 +742,12 @@ fn failure_signal(
 ) -> Option<FailureSignal> {
     match row.property.as_str() {
         "blocked_reason" if row.new_value.as_deref() == Some("worker_failed") => Some(FailureSignal::Work),
-        "dispatch_failed_reason" if row.new_value.as_deref().is_some_and(is_dispatch_failure) => {
+        "dispatch_failed_reason"
+            if row
+                .new_value
+                .as_deref()
+                .is_some_and(|reason| is_dispatch_failure(reason, row, operation_rows)) =>
+        {
             Some(FailureSignal::Start)
         }
         "status" if row.new_value.as_deref() == Some("blocked") => {
@@ -731,7 +765,10 @@ fn failure_signal(
                 .iter()
                 .any(|candidate| {
                     candidate.property == "dispatch_failed_reason"
-                        && candidate.new_value.as_deref().is_some_and(is_dispatch_failure)
+                        && candidate
+                            .new_value
+                            .as_deref()
+                            .is_some_and(|reason| is_dispatch_failure(reason, candidate, operation_rows))
                 })
                 .then_some(FailureSignal::Start)
         }
@@ -747,64 +784,39 @@ fn append_lifecycle_events(
     scan_lo: i64,
     scan_hi: i64,
 ) {
+    let latest_archive_id = rows
+        .iter()
+        .filter(|row| {
+            row.property == "status"
+                && row.new_value.as_deref() == Some("archived")
+                && row.old_value.as_deref() != Some("archived")
+        })
+        .map(|row| row.id)
+        .max();
     for row in rows {
         if row.id < scan_lo || row.id > scan_hi {
             continue;
         }
-        let (kind, title, detail) = match row.property.as_str() {
-            "status"
-                if row.new_value.as_deref() == Some("archived") && row.old_value.as_deref() != Some("archived") =>
-            {
-                (
-                    WorkItemHistoryEventKind::WorkItemArchived,
-                    "Work item archived".to_owned(),
-                    root.archived_reason.clone().or_else(|| row.detail.clone()),
-                )
-            }
-            "status"
-                if row.old_value.as_deref() == Some("archived") && row.new_value.as_deref() != Some("archived") =>
-            {
-                let target = row.new_value.as_deref().unwrap_or("active");
-                (
-                    WorkItemHistoryEventKind::WorkItemRestored,
-                    format!("Work item restored to {}", humanize_code(target)),
-                    row.detail.clone(),
-                )
-            }
-            "deleted_at"
-                if row.old_value.as_deref().is_none_or(|old| old.is_empty())
-                    && row.new_value.as_deref().is_some_and(|new| !new.is_empty()) =>
-            {
-                (
-                    WorkItemHistoryEventKind::WorkItemDeleted,
-                    "Work item deleted".to_owned(),
-                    row.detail.clone(),
-                )
-            }
-            "deleted_at"
-                if row.old_value.as_deref().is_some_and(|old| !old.is_empty())
-                    && row.new_value.as_deref().is_none_or(|new| new.is_empty()) =>
-            {
-                (
-                    WorkItemHistoryEventKind::WorkItemRestored,
-                    "Work item restored".to_owned(),
-                    row.detail.clone(),
-                )
-            }
-            _ => continue,
+        if !matches!(row.property.as_str(), "status" | "deleted_at") {
+            continue;
+        }
+        let Some(mut event) = build_audit_event(row, root.short_id, root.pr_url.as_deref()) else {
+            continue;
         };
-        let (epoch, rfc, _) = row_time(row);
-        let event = WorkItemHistoryEvent::builder()
-            .id(format!("audit:{}", row.id))
-            .work_item_id(&root.id)
-            .kind(kind)
-            .actor(&row.actor)
-            .title(title)
-            .maybe_detail(detail)
-            .metadata(base_metadata(row))
-            .maybe_occurred_at_epoch_s(epoch)
-            .maybe_occurred_at_rfc3339(rfc)
-            .build();
+        if !matches!(
+            event.kind,
+            WorkItemHistoryEventKind::WorkItemArchived
+                | WorkItemHistoryEventKind::WorkItemDeleted
+                | WorkItemHistoryEventKind::WorkItemRestored
+        ) {
+            continue;
+        }
+        if event.kind == WorkItemHistoryEventKind::WorkItemArchived
+            && Some(row.id) == latest_archive_id
+            && root.archived_reason.is_some()
+        {
+            event.detail = root.archived_reason.clone();
+        }
         events.push(wrap(event, row.id, ActivityImportance::Normal, root, product));
     }
 }

@@ -82,8 +82,7 @@ pub struct HistoryTaskRecord {
     pub product_id: Option<String>,
     pub product_name: Option<String>,
     pub product_slug: Option<String>,
-    #[builder(default)]
-    pub human_driven: bool,
+    pub source_automation_name: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, bon::Builder)]
