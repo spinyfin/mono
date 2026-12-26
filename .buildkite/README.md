@@ -306,7 +306,7 @@ The remote workers serve every build, and when they are busy an action waits in 
 
 ### The switch: `CI_REMOTE_EXECUTION_PRIORITY`
 
-It is **off** (`0`), and no build sends a priority. Before it is turned on, the live hub must run a NativeLink that has the `queued-priority` fork change ([spinyfin/nativelink#14](https://github.com/spinyfin/nativelink/pull/14), `6b724d41e9af` or later) with the wait limit set. An older hub would order the queue by priority too, but with no limit on how long pull request work waits, and a merge queue build that needs an action a pull request already queued would wait at the pull request's priority. Merging a change to the hub does not roll it out: that is the approval "Roll out NativeLink hub `<version>`?" on a release build ([hub rollout](../tools/remote-execution/nativelink/release/README.md#hub-zstd-cas-rollout)).
+It is **on** (`1`) by default: a merge queue build sends 20, a main or release build 10 and a pull request build 0. The live hub must run a NativeLink that has the `queued-priority` fork change ([spinyfin/nativelink#14](https://github.com/spinyfin/nativelink/pull/14), `6b724d41e9af` or later) with the wait limit set. An older hub would order the queue by priority too, but with no limit on how long pull request work waits, and a merge queue build that needs an action a pull request already queued would wait at the pull request's priority. Merging a change to the hub does not roll it out: that is the approval "Roll out NativeLink hub `<version>`?" on a release build ([hub rollout](../tools/remote-execution/nativelink/release/README.md#hub-zstd-cas-rollout)).
 
 Check it on the hub's host. This asks the running process, not a release bundle:
 
@@ -318,8 +318,8 @@ grep -n 'max_priority_bypass_s:' "$config"        # 240, not 0 and not missing
 ps -o lstart= -p "$pid"; stat -c %y "$config"     # the process started after the file was written
 ```
 
-- **On:** change the default in `.buildkite/steps/remote-execution.sh` from `0` to `1` in a pull request. Merge queue and main builds send their priority from that merge on. A pull request branch sends its 0 once it has the change, which makes no difference to its place in the queue.
-- **Off:** revert that change. To turn it off without a merge, export `CI_REMOTE_EXECUTION_PRIORITY=0` in the agents' `environment` hooks: a value in the environment wins over the default, from each agent's next job. Actions already queued keep the priority they have.
+- **On:** the default in `.buildkite/steps/remote-execution.sh` is `1`. Merge queue and main builds send their priority; a pull request build sends its 0, which makes no difference to its place in the queue.
+- **Off:** change that default back to `0` in a pull request. To turn it off without a merge, export `CI_REMOTE_EXECUTION_PRIORITY=0` in the agents' `environment` hooks: a value in the environment wins over the default, from each agent's next job. Actions already queued keep the priority they have.
 
 Only `1` is on. When it is, the step's `[ci-env] remote execution on` line ends with the priority and the build type.
 

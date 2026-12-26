@@ -90,12 +90,12 @@ CI_REMOTE_SIGTERM_PROBE_TIMEOUT_SECS="${CI_REMOTE_SIGTERM_PROBE_TIMEOUT_SECS:-3}
 CI_REMOTE_WATCHDOG_INTERVAL_SECS="${CI_REMOTE_WATCHDOG_INTERVAL_SECS:-15}"
 
 # The switch for sending a remote execution priority with each build. Only the
-# exact value 1 is on. Off, no priority is sent and the hub treats every build
-# alike. The hub must run a NativeLink with the `queued-priority` change and
-# have max_priority_bypass_s set before this is turned on: .buildkite/README.md,
-# "Remote execution priority", has the check. A value in the environment wins
-# over the default here.
-CI_REMOTE_EXECUTION_PRIORITY="${CI_REMOTE_EXECUTION_PRIORITY:-0}"
+# exact value 1 is on, and it is the default. Off (0), no priority is sent and
+# the hub treats every build alike. The hub must run a NativeLink with the
+# `queued-priority` change and have max_priority_bypass_s set while this is on:
+# .buildkite/README.md, "Remote execution priority", has the check. A value in
+# the environment wins over the default here.
+CI_REMOTE_EXECUTION_PRIORITY="${CI_REMOTE_EXECUTION_PRIORITY:-1}"
 
 # What each kind of build sends as --remote_execution_priority. The hub runs
 # the HIGHEST value first, the opposite of what the Remote Execution API text
