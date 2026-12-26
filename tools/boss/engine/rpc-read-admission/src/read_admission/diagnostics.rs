@@ -107,14 +107,8 @@ impl Diagnostics {
     #[cfg(any(test, feature = "test-support"))]
     pub(super) fn active_and_queued(&self) -> (usize, usize) {
         let reads = self.reads.lock().unwrap();
-        let active = reads
-            .values()
-            .filter(|entry| matches!(entry.stage, "blocking queue" | "handler"))
-            .count();
-        let queued = reads
-            .values()
-            .filter(|entry| matches!(entry.stage, "admission" | "connection permit" | "engine permit"))
-            .count();
+        let active = reads.values().filter(|entry| holds_engine_permit(entry.stage)).count();
+        let queued = reads.values().filter(|entry| holds_pending(entry.stage)).count();
         (active, queued)
     }
 
@@ -150,7 +144,7 @@ impl Diagnostics {
         let outstanding = snapshot.len();
         let active = snapshot
             .iter()
-            .filter(|(_, entry)| matches!(entry.stage, "blocking queue" | "handler"))
+            .filter(|(_, entry)| holds_engine_permit(entry.stage))
             .count();
         let blockers: Vec<String> = select_blockers(&snapshot, wait, rejected_id, connection)
             .into_iter()
@@ -191,6 +185,18 @@ impl Diagnostics {
     }
 }
 
+fn holds_pending(stage: &str) -> bool {
+    matches!(stage, "admission" | "connection permit" | "engine permit")
+}
+
+fn holds_engine_permit(stage: &str) -> bool {
+    matches!(stage, "blocking queue" | "handler")
+}
+
+fn holds_connection_permit(stage: &str) -> bool {
+    matches!(stage, "engine permit" | "blocking queue" | "handler")
+}
+
 fn describe(id: u64, entry: &Entry) -> String {
     format!(
         "{id}: session={} request={:?} verb={} stage={} key={:x} age_ms={}",
@@ -215,9 +221,6 @@ fn select_blockers(
     let rejected_entry = rejected.and_then(|id| snapshot.iter().find(|(entry_id, _)| *entry_id == id));
     // Pending permits are released once a read is admitted, so only reads
     // still waiting for admission fill a pending queue.
-    let holds_pending = |stage: &str| matches!(stage, "admission" | "connection permit" | "engine permit");
-    let holds_connection_permit = |stage: &str| matches!(stage, "engine permit" | "blocking queue" | "handler");
-    let holds_engine_permit = |stage: &str| matches!(stage, "blocking queue" | "handler");
     // Engine permits are shared across connections; everything else is
     // scoped to the rejected read's own connection.
     let engine_wide = wait == Wait::EngineQueue
