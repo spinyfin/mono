@@ -123,7 +123,7 @@ const MAINTENANCE_CMD_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 /// quiet happens outside exclusivity.
 pub(super) const QUIESCENCE_WAIT: Duration = Duration::from_secs(5 * 60);
 /// How often the quiescence wait looks at the process table.
-const QUIESCENCE_POLL: Duration = Duration::from_millis(250);
+pub(super) const QUIESCENCE_POLL: Duration = Duration::from_millis(250);
 /// Bound the native `jj op abandon` while cube readers are excluded, allowing
 /// a large kept DAG (~20k operations in a 3-day window took ~40s uncontended
 /// and >180s under heavy parallel load). Timeout kills and reaps the child;
@@ -222,19 +222,32 @@ pub(super) fn record_store_gc_outcome(store: &Store, repo: &str, outcome: StoreG
     store.set_pool_metadata_i(&store_gc_failures_key(repo), failures)
 }
 
-/// A repo whose last upkeep runs did not maintain its store.
+/// A repo with operation-maintenance or index-cleanup trouble.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub(super) struct StoreGcAttention {
     pub repo: String,
     pub last_outcome: StoreGcOutcome,
     pub consecutive_failures: i64,
+    pub index_unreadable: i64,
+    pub index_deferred: bool,
 }
 
 impl StoreGcAttention {
     pub(super) fn summary(&self) -> String {
+        let index = if self.index_unreadable > 0 || self.index_deferred {
+            format!(
+                " Index cleanup: {} unreadable, deferred={}; check repo.store_gc audit details; next daily run retries the index.",
+                self.index_unreadable, self.index_deferred
+            )
+        } else {
+            String::new()
+        };
+        if self.consecutive_failures == 0 {
+            return format!("Store upkeep: {} maintained its operation store.{index}", self.repo);
+        }
         format!(
             "Store upkeep: {} has not been maintained for {} consecutive run(s) (last: {}); the op log is growing. \
-             Run `cube repo gc {}` and check the audit log (`repo.store_gc`).",
+             Run `cube repo gc {}` and check the audit log (`repo.store_gc`).{index}",
             self.repo,
             self.consecutive_failures,
             self.last_outcome.label(),
@@ -243,7 +256,8 @@ impl StoreGcAttention {
     }
 }
 
-/// Repos in `repos` whose last upkeep run was skipped or failed.
+/// Repos whose last upkeep run needs attention, with index trouble separate
+/// from the operation-maintenance outcome and consecutive-failure count.
 pub(super) fn store_gc_attention(store: &Store, repos: &[String]) -> Vec<StoreGcAttention> {
     repos
         .iter()
@@ -252,7 +266,20 @@ pub(super) fn store_gc_attention(store: &Store, repos: &[String]) -> Vec<StoreGc
                 .get_pool_metadata_i(&store_gc_failures_key(repo))
                 .ok()
                 .flatten()
-                .filter(|n| *n > 0)?;
+                .unwrap_or(0);
+            let index_unreadable = store
+                .get_pool_metadata_i(&format!("store_gc_index_unreadable:{repo}"))
+                .ok()
+                .flatten()
+                .unwrap_or(0);
+            let index_deferred = store
+                .get_pool_metadata_i(&format!("store_gc_index_deferred:{repo}"))
+                .ok()
+                .flatten()
+                == Some(1);
+            if consecutive_failures == 0 && index_unreadable == 0 && !index_deferred {
+                return None;
+            }
             let last_outcome = store
                 .get_pool_metadata_i(&store_gc_outcome_key(repo))
                 .ok()
@@ -262,6 +289,8 @@ pub(super) fn store_gc_attention(store: &Store, repos: &[String]) -> Vec<StoreGc
                 repo: repo.clone(),
                 last_outcome,
                 consecutive_failures,
+                index_unreadable,
+                index_deferred,
             })
         })
         .collect()
@@ -880,9 +909,11 @@ pub(super) fn gc_repo_store_with_deadline(
             source.display()
         )));
     }
-    if !dry_run {
-        super::store_gc_index::recover_before_jj(&source)?;
-    }
+    let recovery_report = if !dry_run {
+        super::store_gc_index::recovery_report(&source)
+    } else {
+        cube_index_gc::Report::default()
+    };
     let before = measure_op_store(&source);
 
     // A marker left by a killed pass would reject the listing below, and
@@ -1217,11 +1248,14 @@ pub(super) fn gc_repo_store_with_deadline(
 
     // Independent of the exclusive abandon/warmup path. Failure is reported
     // alongside the completed operation collection, never hidden or rolled back.
-    let index_report = if matches!(collection, Collection::Immediate | Collection::Deferred) {
-        super::store_gc_index::collect(runner, &source, processes)
-    } else {
-        cube_index_gc::Report::default()
-    };
+    // Keep recovery diagnostics even when operation collection was skipped.
+    // An unrestorable copy prevents index removals, never operation cleanup.
+    let mut index_report = recovery_report;
+    if index_report.unreadable == 0 && matches!(collection, Collection::Immediate | Collection::Deferred) {
+        let mut collected = super::store_gc_index::collect(runner, &source, processes);
+        collected.restored += index_report.restored;
+        index_report = collected;
+    }
     let mut stale_pr_refs_removed = Vec::new();
     if source.join(".git").is_dir() {
         let git_refs = runner.run(&RealCommandRunner::invocation(

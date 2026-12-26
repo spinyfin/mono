@@ -24,6 +24,19 @@ pub(crate) fn regular(path: &Path) -> io::Result<Metadata> {
     Ok(meta)
 }
 
+/// jj publishes with NamedTempFile in each index directory. Only regular
+/// .tmp files are ignorable; a renamed-away temporary file is harmless too.
+pub(crate) fn temporary(entry: &fs::DirEntry) -> io::Result<bool> {
+    if !entry.file_name().as_encoded_bytes().starts_with(b".tmp") {
+        return Ok(false);
+    }
+    match regular(&entry.path()) {
+        Ok(_) => Ok(true),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(true),
+        Err(error) => Err(error),
+    }
+}
+
 pub(crate) fn small_read(path: &Path) -> io::Result<Vec<u8>> {
     regular(path)?;
     let mut bytes = Vec::new();
@@ -126,6 +139,9 @@ pub(crate) fn directories(repo: &Path) -> io::Result<Vec<String>> {
     let mut links = Vec::new();
     for entry in fs::read_dir(&index)? {
         let entry = entry?;
+        if temporary(&entry)? {
+            continue;
+        }
         let name = entry.file_name();
         match name.to_str() {
             Some("operations" | "op_links") if entry.file_type()?.is_dir() => {

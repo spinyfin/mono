@@ -18,8 +18,23 @@ rust_library(
 
 rust_test(
     name = "index_gc_test",
-    size = "large",
+    size = "medium",
     crate = ":index-gc",
+    deps = all_crate_deps(
+        cargo_only = True,
+        normal = True,
+        normal_dev = True,
+    ),
+)
+
+# Full disk-scale measurement is opt-in; default safety tests use a few batches.
+rust_test(
+    name = "index_gc_scale_test",
+    size = "large",
+    args = ["synthetic_store_scale_and_repeated_cleanup"],
+    crate = ":index-gc",
+    env = {"CUBE_INDEX_GC_SCALE": "full"},
+    tags = ["manual"],
     deps = all_crate_deps(
         cargo_only = True,
         normal = True,

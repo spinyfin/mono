@@ -88,6 +88,9 @@ fn collect_inner(
         for directory in scan.directories.clone() {
             for entry in fs::read_dir(repo.join("index").join(&directory))? {
                 let entry = entry?;
+                if format::temporary(&entry)? {
+                    continue;
+                }
                 let path = entry.path();
                 let name = format::id(entry.file_name().as_encoded_bytes())?;
                 if operation_exists(repo, &name)? || !old(&format::regular(&path)?, cutoff)? {
@@ -116,6 +119,10 @@ fn collect_inner(
                 }
                 if move_old(repo, "segments", name, cutoff, &mut report, &mut observe)?.is_some() {
                     moved.push(name);
+                } else {
+                    // A fresh rewrite protects its complete dependency chain,
+                    // including parents already quarantined in this batch.
+                    scan.mark(repo, name.clone())?;
                 }
             }
             observe(Point::BatchMoved, repo);

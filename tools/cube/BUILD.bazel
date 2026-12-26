@@ -140,6 +140,16 @@ twin_test(
     },
 )
 
+# Exercise the real environment off switch without mutating a parallel test
+# process's environment or compiling another copy of cube.
+twin_test(
+    name = "cube_lib_index_disabled_test",
+    size = "medium",
+    args = ["::index::index_environment_switch_restores_quarantine_and_controls_orphan_removal"],
+    binary = ":cube_lib_test",
+    env = {"CUBE_STORE_GC_INDEX": "0"},
+)
+
 rust_test(
     name = "cube_bin_test",
     size = "small",

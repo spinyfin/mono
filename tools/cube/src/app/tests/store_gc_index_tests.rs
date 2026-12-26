@@ -180,7 +180,13 @@ fn index_cleanup_preserves_stock_jj_output_without_reindexing() {
         &busy as &dyn workspace_procs::WorkspaceProcessTable,
         &workspace_procs_testing::UnreadableTable,
     ] {
-        let report = crate::app::store_gc_index::collect(&runner(&f), &f.root, Some(processes));
+        let report = crate::app::store_gc_index::collect_with_wait(
+            &runner(&f),
+            &f.root,
+            Some(processes),
+            Duration::ZERO,
+            Duration::ZERO,
+        );
         assert!(report.deferred, "{report:?}");
         assert!(orphan.exists() && stale_link.exists());
     }
@@ -256,6 +262,21 @@ fn workspace_lease_restores_interrupted_index_cleanup() {
         .unwrap();
     let path = segment(&f, head_id(&f).trim());
     let saved = quarantine(&f, &path);
+    let old_link_dir = f.root.join(".jj/repo/index/operations");
+    fs::create_dir_all(&old_link_dir).unwrap();
+    let legacy_name = "e".repeat(128);
+    let legacy_saved = f
+        .root
+        .join(".jj/repo")
+        .join(cube_index_gc::QUARANTINE)
+        .join("operations")
+        .join(&legacy_name);
+    fs::create_dir_all(legacy_saved.parent().unwrap()).unwrap();
+    fs::write(&legacy_saved, path.file_name().unwrap().as_encoded_bytes()).unwrap();
+    // jj 0.46 reindex removes the old format's directory entirely.
+    fs::remove_dir_all(&old_link_dir).unwrap();
+    let stray = saved.parent().unwrap().join("stray");
+    fs::write(&stray, "keep this recovery evidence").unwrap();
     let result = run_fixture_workspace(
         Cli::parse_from(["cube", "workspace", "lease", "mono", "--task", "index recovery"]),
         Some(&database),
@@ -264,5 +285,59 @@ fn workspace_lease_restores_interrupted_index_cleanup() {
     )
     .unwrap();
     assert!(result.payload["workspace"]["lease_id"].as_str().is_some());
+    assert!(path.exists() && !saved.exists());
+    assert!(old_link_dir.join(legacy_name).exists() && !legacy_saved.exists());
+    assert!(stray.exists());
+}
+
+#[test]
+fn index_waits_for_a_later_quiet_probe() {
+    let f = Fixture::new();
+    let fake = crate::app::tests::support::FakeRunner::new(vec![
+        crate::app::tests::store_gc_tests::ps_command(&f.root, "jj\n"),
+        crate::app::tests::store_gc_tests::ps_command(&f.root, ""),
+    ]);
+    let report = crate::app::store_gc_index::collect_with_wait(
+        &fake,
+        &f.root,
+        None,
+        Duration::from_secs(1),
+        Duration::from_millis(1),
+    );
+    fake.assert_exhausted();
+    assert!(!report.deferred && report.errors.is_empty(), "{report:?}");
+}
+
+#[test]
+fn index_environment_switch_restores_quarantine_and_controls_orphan_removal() {
+    let _env = crate::app::tests::support::ENV_MUTEX
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let f = Fixture::new();
+    let path = segment(&f, head_id(&f).trim());
+    let orphan = path.parent().unwrap().join("f".repeat(128));
+    fs::copy(&path, &orphan).unwrap();
+    let stale = links(&f).join("f".repeat(128));
+    let existing_link = fs::read(links(&f).join(head_id(&f).trim())).unwrap();
+    fs::write(&stale, existing_link).unwrap();
+    for path in [&orphan, &stale] {
+        File::options()
+            .write(true)
+            .open(path)
+            .unwrap()
+            .set_times(FileTimes::new().set_modified(SystemTime::now() - cube_index_gc::GRACE * 2))
+            .unwrap();
+    }
+    let saved = quarantine(&f, &path);
+    // The disabled twin sets this before process startup, without racing
+    // environment reads in other tests of the default binary.
+    let disabled = std::env::var("CUBE_STORE_GC_INDEX").ok().as_deref() == Some("0");
+    let report = crate::app::store_gc_index::collect(&runner(&f), &f.root, Some(&no_processes()));
+    assert!(report.errors.is_empty(), "{report:?}");
+    assert_eq!(report.restored, 1);
+    let removed = u64::from(!disabled);
+    assert_eq!((report.entries_removed, report.segments_removed), (removed, removed));
+    assert_eq!(orphan.exists(), disabled);
+    assert_eq!(stale.exists(), disabled);
     assert!(path.exists() && !saved.exists());
 }

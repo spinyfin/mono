@@ -217,8 +217,6 @@ pub(super) fn run_repo_with_process_table(
                     CONCURRENT_RETRY_SECS, Collection, STORE_GC_INTERVAL_SECS, StoreGcOutcome, record_store_gc_outcome,
                 };
                 let outcome = match &result {
-                    Ok(report) if report.index.unreadable > 0 => StoreGcOutcome::Failed,
-                    Ok(report) if report.index.deferred => StoreGcOutcome::Concurrent,
                     Ok(report) if report.collection == Collection::Skipped => StoreGcOutcome::Skipped,
                     Ok(report) if report.collection == Collection::Concurrent => StoreGcOutcome::Concurrent,
                     Ok(_) => StoreGcOutcome::Maintained,
@@ -227,6 +225,16 @@ pub(super) fn run_repo_with_process_table(
                     Err(CubeError::MaintenanceBusy) => StoreGcOutcome::Skipped,
                     Err(_) => StoreGcOutcome::Failed,
                 };
+                if let Ok(report) = &result {
+                    store.set_pool_metadata_i(
+                        &format!("store_gc_index_unreadable:{repo}"),
+                        report.index.unreadable.try_into().unwrap_or(i64::MAX),
+                    )?;
+                    store.set_pool_metadata_i(
+                        &format!("store_gc_index_deferred:{repo}"),
+                        i64::from(report.index.deferred),
+                    )?;
+                }
                 if let Err(err) = record_store_gc_outcome(&store, &repo, outcome) {
                     eprintln!("cube: store gc: cannot record the outcome for {repo}: {err}");
                 }
@@ -234,7 +242,6 @@ pub(super) fn run_repo_with_process_table(
                 // back to jj's two-week default) is retried within the hour,
                 // not in a day. A failed pass keeps the stamp its spawn wrote.
                 let retry_soon = match &result {
-                    Ok(report) if report.index.deferred || report.index.unreadable > 0 => Some(true),
                     Ok(report) => match report.collection {
                         Collection::Concurrent | Collection::Skipped | Collection::Deferred => Some(true),
                         Collection::None | Collection::Immediate => Some(false),
@@ -253,6 +260,15 @@ pub(super) fn run_repo_with_process_table(
                 }
             }
             let report = result?;
+            if report.index.unreadable > 0 || report.index.deferred {
+                eprintln!(
+                    "cube: store gc: index cleanup needs attention ({} unreadable, deferred={}): {}; operation cleanup completed as {:?}",
+                    report.index.unreadable,
+                    report.index.deferred,
+                    report.index.errors.join("; "),
+                    report.collection
+                );
+            }
             RunResult::new(report.summary(), json!({ "store_gc": report }))
         }
         RepoCommand::Remove {

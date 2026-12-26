@@ -54,6 +54,9 @@ impl Scan {
         let mut fresh = Vec::new();
         for entry in fs::read_dir(repo.join("index/segments"))? {
             let entry = entry?;
+            if format::temporary(&entry)? {
+                continue;
+            }
             let name = format::id(entry.file_name().as_encoded_bytes())?;
             let path = entry.path();
             let parent = format::parent(&path)?;
@@ -107,6 +110,9 @@ impl Scan {
         for directory in self.directories.clone() {
             for entry in fs::read_dir(repo.join("index").join(&directory))? {
                 let entry = entry?;
+                if format::temporary(&entry)? {
+                    continue;
+                }
                 format::id(entry.file_name().as_encoded_bytes())?;
                 let target = format::link(&entry.path(), &directory)?;
                 if !self.parents.contains_key(&target) {
@@ -125,6 +131,9 @@ impl Scan {
         for directory in self.directories.clone() {
             for entry in fs::read_dir(repo.join("index").join(&directory))? {
                 let entry = entry?;
+                if format::temporary(&entry)? {
+                    continue;
+                }
                 format::id(entry.file_name().as_encoded_bytes())?;
                 let path = entry.path();
                 let stamp = Stamp::new(&format::regular(&path)?)?;
@@ -137,7 +146,7 @@ impl Scan {
         Ok(())
     }
 
-    fn mark(&mut self, repo: &Path, mut name: String) -> io::Result<()> {
+    pub fn mark(&mut self, repo: &Path, mut name: String) -> io::Result<()> {
         let mut chain = HashSet::new();
         loop {
             if !chain.insert(name.clone()) {

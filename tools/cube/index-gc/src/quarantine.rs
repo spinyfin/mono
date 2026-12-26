@@ -38,6 +38,7 @@ pub(crate) fn restore(repo: &Path, directory: &str, name: &str) -> io::Result<()
     let saved = location(repo, directory, name);
     let live = repo.join("index").join(directory).join(name);
     regular(&saved)?;
+    fs::create_dir_all(live.parent().unwrap())?;
     match fs::hard_link(&saved, &live) {
         Ok(()) => {}
         Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {

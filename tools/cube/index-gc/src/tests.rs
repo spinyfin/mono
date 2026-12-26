@@ -407,9 +407,12 @@ fn restoration_never_overwrites_a_concurrently_published_file() {
 fn synthetic_store_scale_and_repeated_cleanup() {
     let f = Fixture::new();
     let setup = Instant::now();
-    let segments = 257_506;
-    let entries = 389_096;
-    let retained = 12_009;
+    let full_scale = std::env::var_os("CUBE_INDEX_GC_SCALE").is_some();
+    let (segments, entries, retained) = if full_scale {
+        (257_506, 389_096, 12_009)
+    } else {
+        (2_000, 3_000, 100)
+    };
     for n in 0..segments {
         f.segment(n, (n != 0).then_some(0), true);
     }
@@ -446,4 +449,99 @@ fn synthetic_store_scale_and_repeated_cleanup() {
             retained
         );
     }
+}
+
+#[test]
+fn jj_temporary_files_are_ignored_in_every_index_directory() {
+    let f = Fixture::new();
+    f.segment(1, None, true);
+    f.link(1, 1, false, false);
+    f.link(2, 1, false, true);
+    let mut temporary = Vec::new();
+    for directory in ["index", "index/segments", "index/operations", "index/op_links"] {
+        let path = f.repo().join(directory).join(".tmpabc123");
+        fs::write(&path, "incomplete jj write").unwrap();
+        temporary.push(path);
+    }
+    let report = collect_inner(
+        f.repo(),
+        true,
+        || true,
+        f.now,
+        |point, _| {
+            if point == Point::BatchMoved {
+                fs::write(f.repo().join("index/op_links/.tmpduring"), "writing").unwrap();
+            }
+        },
+    );
+    assert!(report.errors.is_empty(), "{report:?}");
+    assert_eq!((report.entries_removed, report.segments_removed), (2, 1));
+    assert!(temporary.iter().all(|path| path.exists()));
+    assert!(f.repo().join("index/op_links/.tmpduring").exists());
+}
+
+#[test]
+fn only_regular_jj_temporary_files_are_ignored() {
+    let f = Fixture::new();
+    let segment = f.segment(1, None, true);
+    fs::create_dir(f.repo().join("index/segments/.tmpdirectory")).unwrap();
+    let report = f.collect();
+    assert!(report.unreadable > 0);
+    assert!(segment.exists());
+}
+
+#[test]
+fn fresh_rewrites_protect_old_parent_chains_during_moves() {
+    for point in [Point::Scanned, Point::BeforeMove] {
+        let f = Fixture::new();
+        let root = f.segment(1, None, true);
+        let parent = f.segment(2, Some(1), true);
+        let child = f.segment(3, Some(2), true);
+        let report = collect_inner(
+            f.repo(),
+            true,
+            || true,
+            f.now,
+            |at, path| {
+                if at == point && (point == Point::Scanned || path == child) {
+                    f.segment(3, Some(2), false);
+                }
+            },
+        );
+        assert!(report.errors.is_empty(), "{report:?}");
+        assert_eq!(report.segments_removed, 0);
+        assert!(root.exists() && parent.exists() && child.exists());
+    }
+}
+
+#[test]
+fn disabled_removals_restore_quarantine_but_keep_old_orphans_and_links() {
+    let f = Fixture::new();
+    let segment = f.segment(1, None, true);
+    let link = f.link(1, 1, false, false);
+    let restored = f.segment(2, None, true);
+    let saved = f.quarantine(2);
+    let report = collect_inner(f.repo(), false, || true, f.now, |_, _| {});
+    assert!(report.errors.is_empty(), "{report:?}");
+    assert_eq!(report.restored, 1);
+    assert_eq!((report.entries_removed, report.segments_removed), (0, 0));
+    assert!(segment.exists() && link.exists() && restored.exists());
+    assert!(!saved.exists());
+}
+
+#[test]
+fn recovery_recreates_a_removed_legacy_link_directory_and_reports_strays() {
+    let f = Fixture::new();
+    f.segment(1, None, true);
+    let link = f.link(1, 1, true, false);
+    let saved = quarantine::location(f.repo(), "operations", &name(1));
+    fs::create_dir_all(saved.parent().unwrap()).unwrap();
+    fs::rename(&link, &saved).unwrap();
+    fs::remove_dir(link.parent().unwrap()).unwrap();
+    let stray = f.repo().join(QUARANTINE).join("stray");
+    fs::write(&stray, "preserve me").unwrap();
+    let report = recover(f.repo());
+    assert_eq!(report.restored, 1);
+    assert_eq!(report.unreadable, 1);
+    assert!(link.exists() && stray.exists() && !saved.exists());
 }
