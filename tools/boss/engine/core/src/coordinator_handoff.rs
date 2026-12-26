@@ -25,7 +25,7 @@
 //!   "a handoff is present", "no session ever wrote one", and "one is
 //!   stored but cannot be read". The brief spells out which applies, and
 //!   for a present handoff, whether the session that just ended wrote it
-//!   or whether it is a leftover from an earlier session (an abrupt kill
+//!   or whether it is a leftover from an earlier session (nothing changed, or an abrupt kill
 //!   before the outgoing session refreshed it). A missing or stale
 //!   handoff is reported as such, never passed off as "nothing to hand
 //!   off".
@@ -701,10 +701,10 @@ pub(crate) fn compose_start_brief(inputs: StartBriefInputs<'_>) -> String {
                 ));
             } else if previous.is_some() {
                 out.push_str(&format!(
-                    "HANDOFF STALE: {previous_phrase} never wrote a handoff. The newest handoff, below, was written \
-                     by an EARLIER session, {written}. Everything the operator told the session that just ended is \
-                     NOT in it. Say so in your first reply and ask the operator what changed since then before \
-                     relying on any of it.\n"
+                    "HANDOFF STALE: {previous_phrase} recorded no handoff update. The newest handoff, below, was written \
+                     by an EARLIER session, {written}. Either nothing untracked changed since, or that session ended \
+                     before recording it. Say so in your first reply, report the handoff's age, and confirm its \
+                     facts with the operator before acting on them.\n"
                 ));
             } else {
                 out.push_str(&format!(
@@ -835,9 +835,10 @@ pub(crate) fn compose_start_brief(inputs: StartBriefInputs<'_>) -> String {
          2. Treat every infrastructure, host, flag, tmux, or pause fact from the handoff as \"as of the time it was \
          written\". Before filing work, briefing an agent, or raising an alarm that depends on such a fact, \
          confirm it is still true (a fresh read, or ask the operator).\n\
-         3. Current work, PRs, and status are not in the handoff. Query them with `boss task list --json`, \
-         `boss chore list --json`, `boss execution list`, `boss project list --json`, `bossctl agents list`, \
-         and `gh pr list` as needed. Write a fresh handoff via `boss handoff write` only when an untracked fact, \
+         3. Current work, PRs, and status are not in the handoff. Query them with `boss task list --all-products --json`, \
+         `boss execution list --since 24h`, `bossctl agents list`, `gh pr list --repo <owner/repo>`, and \
+         `boss chore list --json` and `boss project list --json` with `--product <slug>` for each product \
+         (required when several are registered), as needed. Write a fresh handoff via `boss handoff write` only when an untracked fact, \
          decision, prohibition, or pending question changes, or before a requested restart or reset — not merely \
          because this session started. The \"Session handoff\" section of your instructions has the format.\n",
     );
@@ -1000,7 +1001,7 @@ mod tests {
         let prev = previous("token-b", Some(NOW - 7200));
         let text = brief(&state, Some(&prev), CoordinatorStartReason::SessionMissing);
         assert!(text.contains("HANDOFF STALE"), "{text}");
-        assert!(text.contains("never wrote a handoff"), "{text}");
+        assert!(text.contains("recorded no handoff update"), "{text}");
         assert!(text.contains("3 days ago"), "{text}");
         assert!(text.contains("started 2 hours ago"), "{text}");
         assert!(text.contains("--- handoff begins ---"), "{text}");
@@ -1097,7 +1098,7 @@ mod tests {
         let steps = &text[steps_at..];
         assert!(steps.contains("cached @ sha, read <time>"), "{text}");
         assert!(steps.contains("never as loaded"), "{text}");
-        assert!(steps.contains("boss task list --json"), "{text}");
+        assert!(steps.contains("boss task list --all-products --json"), "{text}");
         assert!(steps.contains("not merely because this session started"), "{text}");
     }
 
