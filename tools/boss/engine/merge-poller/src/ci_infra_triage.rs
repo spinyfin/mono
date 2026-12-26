@@ -302,13 +302,10 @@ pub(crate) async fn triage_infra_failures_before_dispatch(
             return InfraTriageOutcome::fallback_empty();
         }
     }
-    let worker_already_retried = work_db.ci_retry_requires_repair_enabled().unwrap_or(true)
-        && work_db
-            .ci_head_was_retried(&candidate.work_item_id, head_sha)
-            .unwrap_or(false);
-    let infra_retry_enabled = publisher.feature_flag_enabled(CI_INFRA_FAILURE_RETRY_FLAG) && !worker_already_retried;
+    let repair_after_retry = work_db.ci_retry_requires_repair_enabled().unwrap_or(true);
+    let infra_retry_flag = publisher.feature_flag_enabled(CI_INFRA_FAILURE_RETRY_FLAG);
     let coordinator_enabled = publisher.feature_flag_enabled(CI_BG_COORDINATOR_JUDGEMENT_FLAG);
-    if !infra_retry_enabled && !coordinator_enabled && !worker_already_retried {
+    if !infra_retry_flag && !coordinator_enabled && !repair_after_retry {
         return InfraTriageOutcome::fallback_empty();
     }
     if failures.is_empty() {
@@ -336,6 +333,16 @@ pub(crate) async fn triage_infra_failures_before_dispatch(
     let mut seen_job_ids: HashSet<String> = HashSet::new();
 
     for failure in failures {
+        let worker_already_retried = repair_after_retry
+            && work_db
+                .ci_check_was_retried(&candidate.work_item_id, head_sha, &failure.name)
+                .unwrap_or(false);
+        let infra_retry_enabled = infra_retry_flag && !worker_already_retried;
+        if !infra_retry_enabled && !coordinator_enabled && !worker_already_retried {
+            unclassifiable_or_prior_fallback += 1;
+            record_tally(&mut tallies, &failure.name).unclassifiable += 1;
+            continue;
+        }
         if failure.provider != CiProvider::Buildkite {
             unclassifiable_or_prior_fallback += 1;
             record_tally(&mut tallies, &failure.name).unclassifiable += 1;
@@ -352,9 +359,14 @@ pub(crate) async fn triage_infra_failures_before_dispatch(
         if let Some(job_id) = failure.provider_job_id.as_deref() {
             match work_db.find_ci_failure_classification_by_job(&candidate.work_item_id, head_sha, job_id) {
                 Ok(Some(existing)) => {
-                    if (!existing.is_auto_retry() || !is_fresh_epoch_secs(&existing.created_at))
-                        && existing.verdict != "indeterminate"
-                        && !worker_already_retried
+                    let retry_settled = worker_already_retried
+                        && work_db
+                            .ci_check_has_post_retry_classification(&candidate.work_item_id, head_sha, &failure.name)
+                            .unwrap_or(false);
+                    if retry_settled
+                        || (!worker_already_retried
+                            && (!existing.is_auto_retry() || !is_fresh_epoch_secs(&existing.created_at))
+                            && existing.verdict != "indeterminate")
                     {
                         record_settled_existing_verdict(&existing, &mut saw_concrete_code_failure, &mut unclear_jobs);
                         unclassifiable_or_prior_fallback += 1;
@@ -625,7 +637,7 @@ pub(crate) async fn triage_infra_failures_before_dispatch(
                     }
 
                     let ambiguous = is_ambiguous_for_coordinator(&evidence, &verdict);
-                    if coordinator_enabled && classified.prior_retry.is_none() && ambiguous {
+                    if coordinator_enabled && !worker_already_retried && classified.prior_retry.is_none() && ambiguous {
                         match evaluate_ambiguous_with_coordinator(
                             work_db,
                             candidate,

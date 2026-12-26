@@ -315,7 +315,7 @@ fn known_blocked_reason(reason: &str) -> Option<(&'static str, &'static str)> {
         "human" => Some(("attention", "needs human action")),
         "review_feedback" => Some(("attention", "reviewer requested changes")),
         "merge_conflict" => Some(("attention", "merge conflict needs attention")),
-        "ci_failure" => Some(("attention", "CI failed; repair state not confirmed")),
+        "ci_failure" => Some(("pending", "CI failed")),
         "ci_failure_exhausted" => Some(("attention", "CI auto-fix exhausted")),
         BLOCKED_REASON_CI_FLAKY_RETRIGGERED => Some(("pending", "CI re-run after flaky failure")),
         BLOCKED_REASON_WAITING_MAIN_CI => Some(("pending", "waiting for main CI")),

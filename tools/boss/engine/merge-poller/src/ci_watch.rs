@@ -689,17 +689,21 @@ pub async fn on_ci_failure_detected(
     if failures.is_empty() {
         return false;
     }
-    let already_retried = repair_after_retry
-        && work_db
-            .ci_head_was_retried(&candidate.work_item_id, head_sha)
-            .unwrap_or(false);
-    if already_retried
-        && !durable_flake
-        && !work_db
-            .ci_retry_has_failed_again(&candidate.work_item_id, head_sha, &encode_failed_checks(failures))
-            .unwrap_or(false)
-    {
+    let crate::ci_retry_policy::ReadyChecks {
+        failures,
+        already_retried,
+        overdue,
+    } = crate::ci_retry_policy::checks_ready_for_repair(
+        work_db,
+        &candidate.work_item_id,
+        head_sha,
+        failures,
+        durable_flake,
+    );
+    let failures = failures.as_slice();
+    if failures.is_empty() {
         log_ci_failure_deferred(candidate, "waiting_for_retried_ci_result", None);
+        record_repair(work_db, publisher, candidate, overdue.then_some("retry_result_overdue")).await;
         return false;
     }
 
@@ -785,7 +789,7 @@ pub async fn on_ci_failure_detected(
             }
         }
     }
-    let failures = if attempt_kind == "fix" {
+    let failures = if attempt_kind == "fix" && !durable_flake {
         selected.map(std::slice::from_ref).unwrap_or(failures)
     } else {
         failures

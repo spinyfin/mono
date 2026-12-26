@@ -950,7 +950,7 @@ fn blocked_root_ci_labels_and_actors_share_status_reason() {
             NEXT_ACTOR_EXTERNAL,
         ),
         ("ci_failure_exhausted", "CI auto-fix exhausted", NEXT_ACTOR_HUMAN),
-        ("ci_failure", "CI failed; repair state not confirmed", NEXT_ACTOR_BOSS),
+        ("ci_failure", "CI failed", NEXT_ACTOR_BOSS),
     ] {
         let conn = db.connect().unwrap();
         conn.execute(

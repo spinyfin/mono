@@ -1730,6 +1730,12 @@ impl ServerState {
                 .to_string(),
         )?;
         work_db.set_metadata(
+            boss_feature_flags::CI_RETRY_REQUIRES_REPAIR_FLAG,
+            &feature_flags
+                .is_enabled(boss_feature_flags::CI_RETRY_REQUIRES_REPAIR_FLAG)
+                .to_string(),
+        )?;
+        work_db.set_metadata(
             boss_feature_flags::TERMINAL_RUN_CLOSURE_FLAG,
             &feature_flags
                 .is_enabled(boss_feature_flags::TERMINAL_RUN_CLOSURE_FLAG)

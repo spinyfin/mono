@@ -76,21 +76,41 @@ pub(crate) fn migrate(tx: &rusqlite::Connection) -> Result<()> {
     Ok(())
 }
 
+pub(crate) fn check_has_post_retry_classification(
+    conn: &Connection,
+    work_item_id: &str,
+    head: &str,
+    check: Option<&str>,
+) -> Result<bool> {
+    Ok(conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM ci_remediations c,
+                json_each(CASE WHEN json_valid(c.failed_checks) THEN c.failed_checks ELSE '[]' END) old
+             JOIN ci_failure_classifications f ON f.work_item_id = c.work_item_id
+               AND f.head_sha = c.head_sha_at_trigger AND f.check_name = json_extract(old.value, '$.name')
+             WHERE c.work_item_id = ?1 AND c.head_sha_at_trigger = ?2 AND c.status = 'retriggered'
+               AND (?3 IS NULL OR f.check_name = ?3) AND f.decision IN ('dispatch_fix', 'fallback_retry_limit')
+               AND (CAST(f.created_at AS INTEGER) > CAST(c.finished_at AS INTEGER)
+                 OR (f.retry_source_job_id IS NOT NULL AND CAST(f.created_at AS INTEGER) >= CAST(c.finished_at AS INTEGER))))",
+        params![work_item_id, head, check], |r| r.get(0),
+    )?)
+}
+
 #[work_db_boundary::instrument]
 impl WorkDb {
-    /// Old red observations can outlive a retry request. A new failed build URL
-    /// or a classified failed retry child establishes that the retry finished.
+    /// Only a new result for a retried check proves that its retry finished.
     pub fn ci_retry_has_failed_again(&self, work_item_id: &str, head: &str, checks: &str) -> Result<bool> {
-        let conn = self.connect()?;
-        Ok(conn.query_row(
-            "SELECT EXISTS(SELECT 1 FROM ci_remediations c
+        Ok(self.connect()?.query_row(
+            "SELECT EXISTS(SELECT 1 FROM ci_remediations c,
+                json_each(CASE WHEN json_valid(c.failed_checks) THEN c.failed_checks ELSE '[]' END) old,
+                json_each(CASE WHEN json_valid(?3) THEN ?3 ELSE '[]' END) fresh
              WHERE c.work_item_id = ?1 AND c.head_sha_at_trigger = ?2 AND c.status = 'retriggered'
-             AND (EXISTS(SELECT 1 FROM json_each(?3) fresh
-                 WHERE COALESCE(json_extract(fresh.value, '$.target_url'), '') != ''
-                 AND NOT EXISTS(SELECT 1 FROM json_each(c.failed_checks) old
-                     WHERE json_extract(old.value, '$.target_url') = json_extract(fresh.value, '$.target_url')))
+             AND json_extract(old.value, '$.name') = json_extract(fresh.value, '$.name')
+             AND ((COALESCE(json_extract(fresh.value, '$.target_url'), '') != ''
+                   AND COALESCE(json_extract(old.value, '$.target_url'), '') != json_extract(fresh.value, '$.target_url'))
                OR EXISTS(SELECT 1 FROM ci_failure_classifications f
-                 WHERE f.work_item_id = ?1 AND f.head_sha = ?2 AND f.retry_source_job_id IS NOT NULL
+                 WHERE f.work_item_id = ?1 AND f.head_sha = ?2
+                 AND f.check_name = json_extract(old.value, '$.name')
+                 AND f.retry_source_job_id IS NOT NULL
                  AND f.decision IN ('dispatch_fix', 'fallback_retry_limit')
                  AND CAST(f.created_at AS INTEGER) >= CAST(c.finished_at AS INTEGER))))",
             params![work_item_id, head, checks],
@@ -98,13 +118,34 @@ impl WorkDb {
         )?)
     }
 
-    pub fn ci_head_was_retried(&self, work_item_id: &str, head: &str) -> Result<bool> {
+    pub fn ci_check_was_retried(&self, work_item_id: &str, head: &str, check: &str) -> Result<bool> {
         Ok(self.connect()?.query_row(
-            "SELECT EXISTS(SELECT 1 FROM ci_remediations WHERE work_item_id = ?1
-             AND head_sha_at_trigger = ?2 AND status = 'retriggered')",
-            params![work_item_id, head],
+            "SELECT EXISTS(SELECT 1 FROM ci_remediations c,
+                json_each(CASE WHEN json_valid(c.failed_checks) THEN c.failed_checks ELSE '[]' END) f
+             WHERE c.work_item_id = ?1 AND c.head_sha_at_trigger = ?2 AND c.status = 'retriggered'
+             AND json_extract(f.value, '$.name') = ?3)",
+            params![work_item_id, head, check],
             |r| r.get(0),
         )?)
+    }
+
+    /// Unknown provider results require attention after the same 30-minute retry window.
+    pub fn ci_check_retry_is_overdue(&self, work_item_id: &str, head: &str, check: &str) -> Result<bool> {
+        Ok(self.connect()?.query_row(
+            "SELECT EXISTS(SELECT 1 FROM ci_remediations c,
+                json_each(CASE WHEN json_valid(c.failed_checks) THEN c.failed_checks ELSE '[]' END) f
+             WHERE c.work_item_id = ?1 AND c.head_sha_at_trigger = ?2 AND c.status = 'retriggered'
+             AND json_extract(f.value, '$.name') = ?3
+             AND CAST(c.finished_at AS INTEGER) <= CAST(strftime('%s', 'now') AS INTEGER) - 1800)",
+            params![work_item_id, head, check],
+            |r| r.get(0),
+        )?)
+    }
+
+    /// Once the retry child has a terminal classification, provider reads can stop.
+    pub fn ci_check_has_post_retry_classification(&self, work_item_id: &str, head: &str, check: &str) -> Result<bool> {
+        let conn = self.connect()?;
+        check_has_post_retry_classification(&conn, work_item_id, head, Some(check))
     }
 
     pub fn ci_retry_requires_repair_enabled(&self) -> Result<bool> {

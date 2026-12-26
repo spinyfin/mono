@@ -19,3 +19,6 @@ pub use ci_repair_outcomes::{
     CiHeadFirstObservation, CiRepairBandaid, CiRepairCiResult, CiRepairExclusion, CiRepairOutcome,
     CiRepairOutcomeTotals, CiRepairPush, TaskHeadSnapshot,
 };
+
+#[cfg(test)]
+mod ci_repair_status_tests;

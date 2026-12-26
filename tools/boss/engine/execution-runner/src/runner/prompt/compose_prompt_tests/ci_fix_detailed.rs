@@ -15,6 +15,26 @@ fn durable_flake_brief_requires_a_real_fix_and_names_the_test() {
     assert!(!treated_prompt(&attempt).contains("### A new commit is required"));
 }
 
+#[test]
+fn disabled_retry_repair_switch_omits_durable_flake_instruction() {
+    let mut attempt = sample_ci_attempt();
+    attempt.failed_checks = r#"[{"name":"flaky-changed-test: //example:race_test","conclusion":"FAILURE"}]"#.into();
+    let work_item = revision_task_with_created_via(None, "ci-fix:crm_frag_01");
+    let prompt = compose_execution_prompt(
+        ExecutionPromptParams::builder()
+            .review_signal_checks(|_| &[])
+            .execution(&revision_execution("https://github.com/org/repo/pull/77"))
+            .work_item(&work_item)
+            .workspace_path(std::path::Path::new("/tmp/workspace"))
+            .ci_attempt(&attempt)
+            .ci_retry_requires_repair(false)
+            .pr_template_set(&crate::pr_template::PrTemplateSet::default())
+            .build(),
+    );
+    assert!(!prompt.contains("### A new commit is required"));
+    assert!(!prompt.contains("Re-running the same commit cannot help"));
+}
+
 fn treated_prompt_with_bazel(attempt: &crate::work::CiRemediation, bazel_workspace: Option<bool>) -> String {
     let work_item = revision_task_with_created_via(None, "ci-fix:crm_frag_01");
     compose_execution_prompt(
