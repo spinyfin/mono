@@ -41,7 +41,7 @@ use tonic::transport::Server;
 pub use board_service::{BoardChange, BoardRuntime, NavigatorHub, NavigatorProductSnapshot};
 pub use boss_client_auth::ClientApiConfig as ApiConfig;
 pub use boss_protocol_client::v1::{
-    EngineHealth, EngineStatus, ProductSummary, ReviewGuide as ClientReviewGuide, WorkItem as ClientWorkItem,
+    EngineHealth, EngineStatus, GetReviewGuideResponse as ClientReviewGuide, ProductSummary, WorkItem as ClientWorkItem,
 };
 pub use coordinator_service::{CoordinatorRuntime, InstanceSnapshot};
 pub use tonic::Status;

@@ -74,12 +74,21 @@ struct FixtureBoardTransport: BoardTransport {
         capabilities.contains(name)
     }
 
-    func getReviewGuide(workItemID: String, onOpen: Bool) async throws -> Boss_Client_V1_ReviewGuide {
+    func getReviewGuide(workItemID: String, onOpen: Bool) async throws -> Boss_Client_V1_GetReviewGuideResponse {
         let _ = onOpen
+        var response = Boss_Client_V1_GetReviewGuideResponse()
         guard let guide = Self.guide(for: workItemID) else {
-            throw RPCError(code: .notFound, message: "No review guide.")
+            response.state = .none
+            return response
         }
-        return guide
+        response.state = .ready
+        response.guide = guide
+        if workItemID == Self.readyGuideRootID {
+            var findings = Boss_Client_V1_ReviewGuideFindings()
+            findings.statusText = "No open findings"
+            response.findings = findings
+        }
+        return response
     }
 
     static func fixtureCards(productID: String) -> [Boss_Client_V1_NavigatorCard] {
@@ -376,14 +385,13 @@ struct FixtureBoardTransport: BoardTransport {
         switch workItemID {
         case readyGuideRootID:
             var summary = Boss_Client_V1_ReviewGuideSummary()
-            summary.lifecycle = "ready"
+            summary.state = .ready
             summary.readableVersionID = "ver-ready"
             summary.current = true
-            summary.findingsStatusText = "No open findings"
             return summary
         case outdatedRootID:
             var summary = Boss_Client_V1_ReviewGuideSummary()
-            summary.lifecycle = "ready"
+            summary.state = .ready
             summary.readableVersionID = "ver-outdated"
             summary.current = false
             return summary
@@ -400,7 +408,6 @@ struct FixtureBoardTransport: BoardTransport {
             guide.markdown = longGuideMarkdown
             guide.generatedAt = "2026-12-26T12:00:00Z"
             guide.current = true
-            guide.findingsStatusText = "No open findings"
             return guide
         case outdatedRootID:
             var guide = Boss_Client_V1_ReviewGuide()
@@ -431,35 +438,36 @@ struct FixtureBoardTransport: BoardTransport {
 
         This pull request adds a read-only Navigator stream for the phone board.
 
+        ## Handshake
+
+        | Check | What to look for |
+        | --- | --- |
+        | Guide-first layout | Ready items with a readable guide open on that guide, including while a newer version is being written, with the brief collapsed underneath so the explanation is the first thing a person reads. |
+        | In-progress items | In-progress items still lead with the brief. The review guide sits in a disclosure the person expands, and opening the sheet does not count as reading the guide. |
+        | Missing capability | A missing capability keeps the brief as the lead even when a series exists, so an older engine never strands someone on an empty guide pane. |
+        | `review-guide/1` | Advertised when the flag is on; omitted on an older engine, which then returns `UNIMPLEMENTED` for GetReviewGuide. |
+
+        Wide tables wrap long prose to the phone width. Tables that cannot compress still scroll sideways.
+
         ## Why this is ready
 
         The engine already has the Mac review-guide handlers. The phone now reads the same rows without starting generation.
 
         ## What to check
 
-        1. Ready items with a readable guide open on that guide.
-        2. In-progress items still lead with the brief.
-        3. A missing capability keeps the brief as the lead.
-
-        ## Handshake
-
-        | Capability | Engine with flag on | Older engine |
-        | --- | --- | --- |
-        | `review-guide/1` | advertised | omitted |
-        | GetReviewGuide | markdown + generation time | `UNIMPLEMENTED` |
-        | WorkItem.review_guide | summary only | absent |
-
-        Wide tables scroll sideways on the phone instead of clipping cells.
+        1. Ready items with a readable guide open on that guide, including while a newer version is being written.
+        2. In-progress items still lead with the brief. The review guide sits in a disclosure the person expands.
+        3. A missing capability keeps the brief as the lead even when a series exists.
 
         ## Code
 
         ```swift
-        func loadReviewGuide(workItemID: String, onOpen: Bool) async throws -> Boss_Client_V1_ReviewGuide {
+        func loadReviewGuide(workItemID: String, onOpen: Bool) async throws -> Boss_Client_V1_GetReviewGuideResponse {
             try await transport.getReviewGuide(workItemID: workItemID, onOpen: onOpen)
         }
         ```
 
-        Opening the sheet sends `on_open=true` once. Retry sends `on_open=false`.
+        Opening a leading guide sends `on_open=true` once. Expanding a secondary guide sends it on first expand. Retry after a failed load still counts as that opening.
 
         ## Attachments
 

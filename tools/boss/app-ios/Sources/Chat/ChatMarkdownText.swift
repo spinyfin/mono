@@ -22,15 +22,20 @@ struct ChatMarkdownText: View, Equatable {
 }
 
 /// `![alt](url)` and `![alt](url "title")` become visible text. Serving the
-/// bytes is out of scope for the phone API.
+/// bytes is out of scope for the phone API. Fenced blocks and inline code
+/// keep the literal syntax so chat and review-guide samples stay intact.
 enum PhoneMarkdown {
     static func replacingUnservedImages(_ source: String) -> String {
+        let protected = protectedCodeRanges(in: source)
         let pattern = #"!\[([^\]]*)\]\(([^)\s]+)(?:\s+\"([^\"]*)\")?\)"#
         guard let regex = try? NSRegularExpression(pattern: pattern) else { return source }
         let ns = source as NSString
         let matches = regex.matches(in: source, range: NSRange(location: 0, length: ns.length))
         var result = source
         for match in matches.reversed() {
+            if protected.contains(where: { NSIntersectionRange($0, match.range).length > 0 }) {
+                continue
+            }
             let alt = range(at: 1, in: match, of: ns)
             let title = range(at: 3, in: match, of: ns)
             let replacement: String
@@ -46,6 +51,152 @@ enum PhoneMarkdown {
             }
         }
         return result
+    }
+
+    /// Fenced blocks (` ``` ` / `~~~`) and matching inline code spans.
+    static func protectedCodeRanges(in source: String) -> [NSRange] {
+        let fences = fencedCodeRanges(in: source)
+        let inline = inlineCodeRanges(in: source, excluding: fences)
+        return fences + inline
+    }
+
+    private static func fencedCodeRanges(in source: String) -> [NSRange] {
+        let utf16 = Array(source.utf16)
+        let n = utf16.count
+        var ranges: [NSRange] = []
+        var i = 0
+        var atLineStart = true
+        while i < n {
+            if atLineStart, let fence = openingFence(in: utf16, start: i) {
+                let end = closingFenceEnd(in: utf16, after: fence.contentStart, char: fence.char, length: fence.length)
+                    ?? n
+                ranges.append(NSRange(location: i, length: end - i))
+                i = end
+                atLineStart = true
+                continue
+            }
+            if utf16[i] == 0x0A {
+                atLineStart = true
+            } else {
+                atLineStart = false
+            }
+            i += 1
+        }
+        return ranges
+    }
+
+    private struct Fence {
+        let char: UInt16
+        let length: Int
+        let contentStart: Int
+    }
+
+    private static func openingFence(in utf16: [UInt16], start: Int) -> Fence? {
+        let n = utf16.count
+        var j = start
+        var spaces = 0
+        while j < n, spaces < 3, utf16[j] == 0x20 {
+            j += 1
+            spaces += 1
+        }
+        guard j < n else { return nil }
+        let char = utf16[j]
+        guard char == 0x60 || char == 0x7E else { return nil }
+        var k = j
+        while k < n, utf16[k] == char {
+            k += 1
+        }
+        let length = k - j
+        guard length >= 3 else { return nil }
+        while k < n, utf16[k] != 0x0A {
+            k += 1
+        }
+        let contentStart = k < n ? k + 1 : k
+        return Fence(char: char, length: length, contentStart: contentStart)
+    }
+
+    private static func closingFenceEnd(in utf16: [UInt16], after: Int, char: UInt16, length: Int) -> Int? {
+        let n = utf16.count
+        var search = after
+        while search < n {
+            var c = search
+            var spaces = 0
+            while c < n, spaces < 3, utf16[c] == 0x20 {
+                c += 1
+                spaces += 1
+            }
+            if c < n, utf16[c] == char {
+                var d = c
+                while d < n, utf16[d] == char {
+                    d += 1
+                }
+                if d - c >= length {
+                    var e = d
+                    while e < n, utf16[e] == 0x20 || utf16[e] == 0x09 {
+                        e += 1
+                    }
+                    if e == n || utf16[e] == 0x0A {
+                        return e < n ? e + 1 : e
+                    }
+                }
+            }
+            while search < n, utf16[search] != 0x0A {
+                search += 1
+            }
+            if search < n {
+                search += 1
+            }
+        }
+        return nil
+    }
+
+    private static func inlineCodeRanges(in source: String, excluding fences: [NSRange]) -> [NSRange] {
+        let utf16 = Array(source.utf16)
+        let n = utf16.count
+        var ranges: [NSRange] = []
+        var i = 0
+        while i < n {
+            if fences.contains(where: { NSLocationInRange(i, $0) }) {
+                i += 1
+                continue
+            }
+            guard utf16[i] == 0x60 else {
+                i += 1
+                continue
+            }
+            var k = i
+            while k < n, utf16[k] == 0x60 {
+                k += 1
+            }
+            let tickLen = k - i
+            var search = k
+            var closed: Int?
+            while search < n {
+                if fences.contains(where: { NSLocationInRange(search, $0) }) {
+                    break
+                }
+                if utf16[search] == 0x60 {
+                    var d = search
+                    while d < n, utf16[d] == 0x60 {
+                        d += 1
+                    }
+                    if d - search == tickLen {
+                        closed = d
+                        break
+                    }
+                    search = d
+                } else {
+                    search += 1
+                }
+            }
+            if let closed {
+                ranges.append(NSRange(location: i, length: closed - i))
+                i = closed
+            } else {
+                i = k
+            }
+        }
+        return ranges
     }
 
     private static func range(at index: Int, in match: NSTextCheckingResult, of ns: NSString) -> String {
@@ -79,13 +230,63 @@ struct PhoneCodeBlockStyle: StructuredText.CodeBlockStyle {
     }
 }
 
-/// Wide tables scroll inside the block; wrapping cells still wrap.
+/// Wide tables scroll when they cannot fit. Wrapping cells wrap because the
+/// table is proposed the container width: a bare horizontal `ScrollView`
+/// proposes `nil`, which makes every cell take its full single-line width.
 struct PhoneTableStyle: StructuredText.TableStyle {
     func makeBody(configuration: Configuration) -> some View {
-        ScrollView(.horizontal, showsIndicators: true) {
-            configuration.label
-                .fixedSize(horizontal: false, vertical: true)
+        AvailableWidthReader { availableWidth in
+            ScrollView(.horizontal, showsIndicators: true) {
+                ProposeWidthLayout(width: availableWidth) {
+                    configuration.label
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
         }
         .textual.blockSpacing(.init(top: 0, bottom: 12))
+    }
+}
+
+/// Proposes a fixed width to its subview and reports the subview's real size
+/// without clamping. Same rule as the Mac markdown table style: cells that
+/// can wrap do wrap, and a table that cannot fit keeps a real scroll extent.
+private struct ProposeWidthLayout: Layout {
+    var width: CGFloat?
+
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        subviews.reduce(into: CGSize.zero) { result, subview in
+            let size = subview.sizeThatFits(childProposal(proposal))
+            result.width = max(result.width, size.width)
+            result.height = max(result.height, size.height)
+        }
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        for subview in subviews {
+            subview.place(
+                at: CGPoint(x: bounds.minX, y: bounds.minY),
+                anchor: .topLeading,
+                proposal: childProposal(proposal)
+            )
+        }
+    }
+
+    private func childProposal(_ proposal: ProposedViewSize) -> ProposedViewSize {
+        ProposedViewSize(width: width ?? proposal.width, height: proposal.height)
+    }
+}
+
+/// Measures the parent's proposal before entering the horizontal scroll view.
+private struct AvailableWidthReader<Content: View>: View {
+    @State private var availableWidth: CGFloat?
+    @ViewBuilder let content: (CGFloat?) -> Content
+
+    var body: some View {
+        content(availableWidth)
+            .frame(minWidth: 0, maxWidth: .infinity)
+            .onGeometryChange(for: CGFloat.self, of: \.size.width) { width in
+                guard width > 0, availableWidth != width else { return }
+                availableWidth = width
+            }
     }
 }

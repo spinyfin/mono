@@ -174,15 +174,15 @@ enum WorkPresentation {
         case brief
     }
 
-    /// Ready items with a readable, finished guide lead with that guide.
-    /// In-progress items, engines without the capability, generating guides,
-    /// and items with no readable version keep the brief as the lead.
+    /// Ready items with a readable guide lead with that guide, including while
+    /// a newer version is being written. In-progress items, engines without
+    /// the capability, and items with no readable version keep the brief.
     static func detailLead(
         section: Boss_Client_V1_NavigatorSection,
         hasCapability: Bool,
         summary: Boss_Client_V1_ReviewGuideSummary?
     ) -> DetailLead {
-        guard hasCapability, hasReadableGuide(summary), !isGuideWriting(summary) else {
+        guard hasCapability, hasReadableGuide(summary) else {
             return .brief
         }
         return section == .ready ? .reviewGuide : .brief
@@ -190,8 +190,8 @@ enum WorkPresentation {
 
     static func isGuideWriting(_ summary: Boss_Client_V1_ReviewGuideSummary?) -> Bool {
         guard let summary else { return false }
-        switch summary.lifecycle.lowercased() {
-        case "queued", "generating": return true
+        switch summary.state {
+        case .queued, .generating: return true
         default: return false
         }
     }
@@ -199,6 +199,24 @@ enum WorkPresentation {
     static func hasReadableGuide(_ summary: Boss_Client_V1_ReviewGuideSummary?) -> Bool {
         guard let summary else { return false }
         return summary.hasReadableVersionID && !summary.readableVersionID.isEmpty
+    }
+
+    /// When the sheet should fetch the guide body.
+    enum GuideFetchMoment: Equatable, Sendable {
+        case onAppear
+        case onExpand
+        case never
+    }
+
+    static func guideFetchMoment(
+        section: Boss_Client_V1_NavigatorSection,
+        hasCapability: Bool,
+        summary: Boss_Client_V1_ReviewGuideSummary?
+    ) -> GuideFetchMoment {
+        guard hasCapability, hasReadableGuide(summary) else { return .never }
+        return detailLead(section: section, hasCapability: hasCapability, summary: summary) == .reviewGuide
+            ? .onAppear
+            : .onExpand
     }
 
     /// Fetch the body only when a readable version exists and the engine
@@ -210,11 +228,19 @@ enum WorkPresentation {
         hasCapability && hasReadableGuide(summary)
     }
 
-    /// First load of a sheet presentation is an open; Retry and refresh are not.
-    static func nextGuideOnOpen(hasAttempted: inout Bool) -> Bool {
-        let onOpen = !hasAttempted
-        hasAttempted = true
+    /// Keep `on_open` pending until a load succeeds so Retry after a failure
+    /// still counts as the opening, and a later refresh does not.
+    static func consumePendingGuideOpen(pending: inout Bool, succeeded: Bool) -> Bool {
+        let onOpen = pending
+        if succeeded {
+            pending = false
+        }
         return onOpen
+    }
+
+    /// Transport retry is unsafe for a counted open: a lost reply would record twice.
+    static func reviewGuideRetryPolicy(onOpen: Bool) -> BackoffPolicy {
+        onOpen ? .never : .interactive
     }
 
     static func reviewGuideSummary(from item: Boss_Client_V1_WorkItem?) -> Boss_Client_V1_ReviewGuideSummary? {
@@ -232,7 +258,11 @@ enum WorkPresentation {
             return "This engine does not serve review guides."
         case .notFound:
             return "This review guide is no longer available."
-        case .unavailable, .resourceExhausted, .deadlineExceeded:
+        case .resourceExhausted:
+            return rpc.message.contains("unary limit")
+                ? "This review guide is too large to load."
+                : "Could not reach the engine."
+        case .unavailable, .deadlineExceeded:
             return "Could not reach the engine."
         case .unauthenticated, .permissionDenied:
             return "This iPhone is no longer authorized to view this review guide."

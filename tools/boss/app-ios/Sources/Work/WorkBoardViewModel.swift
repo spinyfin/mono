@@ -109,7 +109,7 @@ final class WorkBoardViewModel {
     }
 
     /// Loads a readable review-guide body. Does not start generation.
-    func loadReviewGuide(workItemID: String, onOpen: Bool) async throws -> Boss_Client_V1_ReviewGuide {
+    func loadReviewGuide(workItemID: String, onOpen: Bool) async throws -> Boss_Client_V1_GetReviewGuideResponse {
         try await transport.getReviewGuide(workItemID: workItemID, onOpen: onOpen)
     }
 

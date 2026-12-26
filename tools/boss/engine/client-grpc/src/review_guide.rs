@@ -1,330 +1,251 @@
-//! Map work-db review-guide rows onto the phone `BoardService` types.
+//! Map a work-db [`ReviewGuideSnapshot`] onto phone `BoardService` types.
 //!
-//! Opening a guide on the phone never starts generation. Callers that want
-//! the Mac `on_open` marker (metrics + viewed audit) apply it after a
-//! successful load.
+//! This module does not query storage. Callers load a snapshot and pass it
+//! here. Markdown above [`MAX_REVIEW_GUIDE_MARKDOWN_BYTES`] is refused with
+//! `RESOURCE_EXHAUSTED` rather than truncated.
 
-use boss_protocol_client::v1::{ReviewGuide, ReviewGuideSummary, WorkItem};
-use boss_work_db::{ItemKind, WorkDb, classify_id};
+use boss_protocol_client::v1::{
+    GetReviewGuideResponse, ReviewGuide, ReviewGuideFindings, ReviewGuideState, ReviewGuideSummary, WorkItem,
+};
+use boss_work_db::{ReviewGuideLookupError, ReviewGuideSnapshot};
 use tonic::Status;
 
-/// Load the compact series summary for `root_task_id`, including live findings.
-pub fn summary_for_root(db: &WorkDb, root_task_id: &str) -> Result<Option<ReviewGuideSummary>, Box<Status>> {
-    let summary = db.get_pr_review_guide_summary_for_root(root_task_id).map_err(storage)?;
-    let Some(summary) = summary else {
-        return Ok(None);
-    };
-    let current = db.review_guide_is_current(root_task_id).map_err(storage)?;
-    let findings = db
-        .review_guide_findings(&summary.root_task_id, &summary.canonical_pr_url)
-        .map_err(storage)
-        .unwrap_or_else(|error| {
-            tracing::warn!(
-                root_task_id,
-                error = %error.message(),
-                "review guide findings unavailable for phone client"
-            );
-            None
-        });
-    Ok(Some(ReviewGuideSummary {
-        lifecycle: summary.lifecycle,
-        readable_version_id: summary.readable_version_id,
-        current,
-        error: summary.error,
-        findings_status_text: findings.as_ref().map(|findings| findings.status_text.clone()),
-        findings_addendum_markdown: findings.as_ref().map(|findings| findings.addendum_markdown.clone()),
-    }))
-}
+use crate::limits::TONIC_DEFAULT_MAX_RECV_MESSAGE_SIZE;
 
-/// Attach `WorkItem.review_guide` when a series exists. Lookup failures are
-/// logged and leave the field unset so GetWorkItem still returns the brief.
-pub fn attach_review_guide_summary(db: &WorkDb, item: &mut WorkItem, root_task_id: &str) {
-    match summary_for_root(db, root_task_id) {
-        Ok(summary) => item.review_guide = summary,
-        Err(error) => {
+/// Unary `GetReviewGuide` markdown cap. Leaves 1 MiB of the 4 MiB tonic/iOS
+/// default receive size for state, findings, and envelope so the whole reply
+/// fits without raising the client receive window.
+pub const MAX_REVIEW_GUIDE_MARKDOWN_BYTES: usize = TONIC_DEFAULT_MAX_RECV_MESSAGE_SIZE - (1024 * 1024);
+
+/// Map a stored lifecycle string onto the phone enum. Unknown values log and
+/// become `UNSPECIFIED`.
+pub fn review_guide_state(lifecycle: &str) -> ReviewGuideState {
+    match lifecycle {
+        "" => ReviewGuideState::None,
+        "idle" => ReviewGuideState::Idle,
+        "queued" => ReviewGuideState::Queued,
+        "generating" => ReviewGuideState::Generating,
+        "ready" => ReviewGuideState::Ready,
+        "failed" => ReviewGuideState::Failed,
+        other => {
             tracing::warn!(
-                root_task_id,
-                work_item_id = %item.work_item_id,
-                error = %error.message(),
-                "review guide summary unavailable for phone client"
+                lifecycle = other,
+                "unknown review guide lifecycle; mapping to UNSPECIFIED"
             );
+            ReviewGuideState::Unspecified
         }
     }
 }
 
-/// Successful `GetReviewGuide` payload plus the identities the Mac open
-/// marker needs.
-#[derive(Debug, Clone, bon::Builder)]
-#[builder(on(String, into))]
-pub struct LoadedReviewGuide {
-    pub wire: ReviewGuide,
-    pub current: bool,
-    pub root_task_id: String,
-    pub version_id: String,
-    pub series_id: String,
-    pub comparison_id: String,
-    pub pr_url: Option<String>,
-    pub head_sha: Option<String>,
+/// Compact `WorkItem.review_guide` from a snapshot. `None` when the item has
+/// no series.
+pub fn summary_from_snapshot(snapshot: &ReviewGuideSnapshot) -> Option<ReviewGuideSummary> {
+    let summary = snapshot.summary.as_ref()?;
+    Some(ReviewGuideSummary {
+        state: review_guide_state(&summary.lifecycle).into(),
+        readable_version_id: summary.readable_version_id.clone(),
+        current: snapshot.current,
+    })
 }
 
-/// Fetch a readable guide body. Does not create attempts, capture sources,
-/// or start generation.
-pub fn load_review_guide(db: &WorkDb, work_item_id: &str) -> Result<LoadedReviewGuide, Box<Status>> {
-    let kind = classify_id(work_item_id).map_err(|_| not_found(work_item_id))?;
-    if !matches!(kind, ItemKind::Task) {
-        return Err(not_found(work_item_id));
+/// Attach `WorkItem.review_guide` when a series exists.
+pub fn attach_review_guide_summary(item: &mut WorkItem, snapshot: &ReviewGuideSnapshot) {
+    item.review_guide = summary_from_snapshot(snapshot);
+}
+
+/// Successful `GetReviewGuide` payload. Oversized markdown is `RESOURCE_EXHAUSTED`.
+pub fn response_from_snapshot(snapshot: &ReviewGuideSnapshot) -> Result<GetReviewGuideResponse, Box<Status>> {
+    let state = match snapshot.summary.as_ref() {
+        Some(summary) => review_guide_state(&summary.lifecycle),
+        None => ReviewGuideState::None,
+    };
+    let guide = match snapshot.version.as_ref() {
+        Some(version) => {
+            if version.markdown.len() > MAX_REVIEW_GUIDE_MARKDOWN_BYTES {
+                return Err(Box::new(Status::resource_exhausted(format!(
+                    "review guide markdown is {} bytes; the unary limit is {MAX_REVIEW_GUIDE_MARKDOWN_BYTES}",
+                    version.markdown.len()
+                ))));
+            }
+            Some(ReviewGuide {
+                version_id: version.id.clone(),
+                markdown: version.markdown.clone(),
+                generated_at: version.generated_at.clone(),
+                current: snapshot.current,
+            })
+        }
+        None => None,
+    };
+    let findings = snapshot.findings.as_ref().map(|findings| ReviewGuideFindings {
+        status_text: findings.status_text.clone(),
+        addendum_markdown: findings.addendum_markdown.clone(),
+    });
+    let error = snapshot
+        .summary
+        .as_ref()
+        .and_then(|summary| summary.error.clone())
+        .filter(|text| !text.is_empty());
+    Ok(GetReviewGuideResponse {
+        state: state.into(),
+        guide,
+        findings,
+        error,
+    })
+}
+
+/// Map a lookup error onto the phone RPC status.
+pub fn status_from_lookup(work_item_id: &str, error: ReviewGuideLookupError) -> Box<Status> {
+    match error {
+        ReviewGuideLookupError::NotFound => Box::new(Status::not_found(format!("work item {work_item_id} not found"))),
+        ReviewGuideLookupError::Storage(error) => {
+            tracing::error!(%error, work_item_id, "review guide storage operation failed");
+            Box::new(Status::internal("review guide storage is unavailable"))
+        }
     }
-    let item = db.get_work_item(work_item_id).map_err(|error| {
-        if matches!(db.work_item_row_missing(work_item_id), Ok(true)) {
-            not_found(work_item_id)
-        } else {
-            tracing::error!(%error, work_item_id, "failed to load work item for GetReviewGuide");
-            Box::new(Status::internal("work item storage is unavailable"))
-        }
-    })?;
-    let task = match item {
-        boss_protocol::WorkItem::Task(task) | boss_protocol::WorkItem::Chore(task) => task,
-        boss_protocol::WorkItem::Product(_) | boss_protocol::WorkItem::Project(_) => {
-            return Err(not_found(work_item_id));
-        }
-    };
-    let root_task_id = {
-        let conn = db.connect().map_err(storage)?;
-        boss_work_db::chain_root(&conn, &task.id).map_err(storage)?
-    };
-    let summary = db
-        .get_pr_review_guide_summary_for_root(&root_task_id)
-        .map_err(storage)?
-        .ok_or_else(|| {
-            Box::new(Status::not_found(format!(
-                "work item {work_item_id} has no review guide"
-            )))
-        })?;
-    let version_id = summary.readable_version_id.clone().ok_or_else(|| {
-        Box::new(Status::not_found(format!(
-            "work item {work_item_id} has no readable review guide"
-        )))
-    })?;
-    let version = db
-        .get_pr_review_guide_version(&version_id)
-        .map_err(storage)?
-        .ok_or_else(|| {
-            Box::new(Status::not_found(format!(
-                "review guide version {version_id} not found"
-            )))
-        })?;
-    let current = db.review_guide_is_current(&root_task_id).map_err(storage)?;
-    let findings = db
-        .review_guide_findings(&summary.root_task_id, &summary.canonical_pr_url)
-        .map_err(storage)
-        .unwrap_or(None);
-    let head_sha = db
-        .get_pr_review_guide_comparison_by_id(&version.comparison_id)
-        .ok()
-        .flatten()
-        .map(|capture| capture.packet.head_sha);
-    Ok(LoadedReviewGuide::builder()
-        .wire(ReviewGuide {
-            version_id: version.id.clone(),
-            markdown: version.markdown,
-            generated_at: version.generated_at,
-            current,
-            findings_status_text: findings.as_ref().map(|findings| findings.status_text.clone()),
-            findings_addendum_markdown: findings.as_ref().map(|findings| findings.addendum_markdown.clone()),
-        })
-        .current(current)
-        .root_task_id(root_task_id)
-        .version_id(version.id)
-        .series_id(version.series_id)
-        .comparison_id(version.comparison_id)
-        .maybe_pr_url(Some(summary.canonical_pr_url).filter(|url| !url.is_empty()))
-        .maybe_head_sha(head_sha)
-        .build())
-}
-
-fn not_found(work_item_id: &str) -> Box<Status> {
-    Box::new(Status::not_found(format!("work item {work_item_id} not found")))
-}
-
-fn storage(error: impl std::fmt::Display) -> Box<Status> {
-    tracing::error!(%error, "review guide storage operation failed");
-    Box::new(Status::internal("review guide storage is unavailable"))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use boss_work_db::WorkItemPatch;
-    use boss_work_db::test_support::{
-        create_active_chore, create_product, open_db, seed_published_guide, seed_review_guide_series,
-        seed_review_guide_series_for_pr,
-    };
+    use boss_protocol::ReviewGuideFindings as WireFindings;
+    use boss_work_db::{PrReviewGuideSummary, PrReviewGuideVersion};
 
-    fn attempt_count(db: &WorkDb, series_id: &str) -> i64 {
-        db.connect()
-            .unwrap()
-            .query_row(
-                "SELECT COUNT(*) FROM pr_review_guide_attempts WHERE series_id = ?1",
-                [series_id],
-                |row| row.get(0),
-            )
-            .unwrap()
+    fn version(markdown: String) -> PrReviewGuideVersion {
+        PrReviewGuideVersion {
+            id: "ver-1".into(),
+            series_id: "series-1".into(),
+            comparison_id: "cmp-1".into(),
+            attempt_id: "att-1".into(),
+            markdown,
+            raw_output: "raw".into(),
+            content_hash: "hash".into(),
+            prompt_version: "review-guide-v1".into(),
+            generated_at: "2026-12-26T00:00:00Z".into(),
+        }
     }
 
-    fn bind_generating(db: &WorkDb, series_id: &str, comparison_id: &str) {
-        let attempt = db
-            .create_pr_review_guide_attempt(series_id, comparison_id, "review-guide-v1")
-            .unwrap();
-        let execution = db
-            .create_pr_review_guide_execution(comparison_id, "acme/widget")
-            .unwrap();
-        db.bind_pr_review_guide_attempt_execution(&attempt.id, &execution.id)
-            .unwrap();
-    }
-
-    #[test]
-    fn current_guide_summary_and_body() {
-        let (_dir, db) = open_db();
-        let (root, series) = seed_published_guide(&db, 9);
-        let summary = summary_for_root(&db, &root).unwrap().unwrap();
-        assert_eq!(summary.lifecycle, "ready");
-        assert!(summary.current);
-        assert!(summary.readable_version_id.is_some());
-
-        let loaded = load_review_guide(&db, &root).unwrap();
-        assert!(loaded.current);
-        assert!(loaded.wire.markdown.contains("Original quote"));
-        assert_eq!(loaded.root_task_id, root);
-        assert_eq!(attempt_count(&db, &series), 1, "loading must not start generation");
+    fn ready_snapshot(markdown: String) -> ReviewGuideSnapshot {
+        ReviewGuideSnapshot {
+            root_task_id: "task_root".into(),
+            summary: Some(PrReviewGuideSummary {
+                series_id: "series-1".into(),
+                root_task_id: "task_root".into(),
+                canonical_pr_url: "https://github.com/acme/widget/pull/9".into(),
+                lifecycle: "ready".into(),
+                request_epoch: 1,
+                selected_comparison_id: Some("cmp-1".into()),
+                readable_version_id: Some("ver-1".into()),
+                error: None,
+            }),
+            version: Some(version(markdown)),
+            current: true,
+            findings: Some(WireFindings {
+                status_text: "No open findings".into(),
+                addendum_markdown: "- none".into(),
+            }),
+            head_sha: Some("abc".into()),
+        }
     }
 
     #[test]
-    fn outdated_guide_is_readable_and_not_current() {
-        let (_dir, db) = open_db();
-        let (root, _series) = seed_published_guide(&db, 9);
-        let pr_url = "https://github.com/acme/widget/pull/9";
-        seed_review_guide_series_for_pr(&db, &root, pr_url, "base", "head-2");
-        let summary = summary_for_root(&db, &root).unwrap().unwrap();
-        assert!(summary.readable_version_id.is_some());
-        assert!(!summary.current);
-        let loaded = load_review_guide(&db, &root).unwrap();
-        assert!(!loaded.current);
-        assert!(!loaded.wire.current);
+    fn known_lifecycles_map_to_the_enum() {
+        assert_eq!(review_guide_state(""), ReviewGuideState::None);
+        assert_eq!(review_guide_state("idle"), ReviewGuideState::Idle);
+        assert_eq!(review_guide_state("queued"), ReviewGuideState::Queued);
+        assert_eq!(review_guide_state("generating"), ReviewGuideState::Generating);
+        assert_eq!(review_guide_state("ready"), ReviewGuideState::Ready);
+        assert_eq!(review_guide_state("failed"), ReviewGuideState::Failed);
+        assert_eq!(review_guide_state("unexpected"), ReviewGuideState::Unspecified);
     }
 
     #[test]
-    fn generating_summary_has_no_readable_body() {
-        let (_dir, db) = open_db();
-        let product = create_product(&db);
-        let root = create_active_chore(&db, &product, "generating");
-        db.update_work_item(
-            &root,
-            WorkItemPatch {
-                pr_url: Some("https://github.com/acme/widget/pull/11".into()),
-                ..WorkItemPatch::default()
-            },
-        )
-        .unwrap();
-        let (series, comparison) = seed_review_guide_series(&db, &root);
-        bind_generating(&db, &series, &comparison);
-        let summary = summary_for_root(&db, &root).unwrap().unwrap();
-        assert_eq!(summary.lifecycle, "generating");
-        assert!(summary.readable_version_id.is_none());
-        let error = load_review_guide(&db, &root).unwrap_err();
-        assert_eq!(error.code(), tonic::Code::NotFound);
-        assert_eq!(attempt_count(&db, &series), 1);
-    }
-
-    #[test]
-    fn failed_guide_without_readable_version() {
-        let (_dir, db) = open_db();
-        let product = create_product(&db);
-        let root = create_active_chore(&db, &product, "failed");
-        db.update_work_item(
-            &root,
-            WorkItemPatch {
-                pr_url: Some("https://github.com/acme/widget/pull/12".into()),
-                ..WorkItemPatch::default()
-            },
-        )
-        .unwrap();
-        let (series, comparison) = seed_review_guide_series(&db, &root);
-        let attempt = db
-            .create_pr_review_guide_attempt(&series, &comparison, "review-guide-v1")
-            .unwrap();
-        db.fail_pr_review_guide_attempt(&attempt.id, "model refused").unwrap();
-        let summary = summary_for_root(&db, &root).unwrap().unwrap();
-        assert_eq!(summary.lifecycle, "failed");
-        assert_eq!(summary.error.as_deref(), Some("model refused"));
-        let error = load_review_guide(&db, &root).unwrap_err();
-        assert_eq!(error.code(), tonic::Code::NotFound);
-    }
-
-    #[test]
-    fn item_with_no_series_has_no_summary() {
-        let (_dir, db) = open_db();
-        let root = create_active_chore(&db, &create_product(&db), "none");
-        assert!(summary_for_root(&db, &root).unwrap().is_none());
-        let error = load_review_guide(&db, &root).unwrap_err();
-        assert_eq!(error.code(), tonic::Code::NotFound);
-    }
-
-    #[test]
-    fn unknown_item_is_not_found() {
-        let (_dir, db) = open_db();
-        let error = load_review_guide(&db, "task_missing").unwrap_err();
-        assert_eq!(error.code(), tonic::Code::NotFound);
-        let error = load_review_guide(&db, "prod_missing").unwrap_err();
-        assert_eq!(error.code(), tonic::Code::NotFound);
-    }
-
-    #[test]
-    fn published_guide_survives_a_failed_refresh() {
-        let (_dir, db) = open_db();
-        let (root, series) = seed_published_guide(&db, 13);
-        let summary = db.get_pr_review_guide_summary_for_root(&root).unwrap().unwrap();
-        let comparison = summary.selected_comparison_id.unwrap();
-        let attempt = db
-            .create_pr_review_guide_attempt(&series, &comparison, "review-guide-v1")
-            .unwrap();
-        db.fail_pr_review_guide_attempt(&attempt.id, "later fail").unwrap();
-        let loaded = load_review_guide(&db, &root).unwrap();
-        assert!(loaded.wire.markdown.contains("Original quote"));
-        assert_eq!(attempt_count(&db, &series), 2);
-    }
-
-    #[test]
-    fn attach_leaves_markdown_off_the_work_item() {
-        let (_dir, db) = open_db();
-        let (root, _) = seed_published_guide(&db, 14);
-        let mut item = WorkItem {
-            work_item_id: root.clone(),
-            root_id: root.clone(),
-            ..Default::default()
+    fn none_snapshot_is_a_successful_typed_response() {
+        let snapshot = ReviewGuideSnapshot {
+            root_task_id: "task_root".into(),
+            summary: None,
+            version: None,
+            current: false,
+            findings: None,
+            head_sha: None,
         };
-        attach_review_guide_summary(&db, &mut item, &root);
-        let summary = item.review_guide.unwrap();
-        assert_eq!(summary.lifecycle, "ready");
-        assert!(summary.readable_version_id.is_some());
+        let response = response_from_snapshot(&snapshot).unwrap();
+        assert_eq!(response.state, i32::from(ReviewGuideState::None));
+        assert!(response.guide.is_none());
+        assert!(summary_from_snapshot(&snapshot).is_none());
     }
 
     #[test]
-    fn loading_does_not_publish_a_new_version() {
-        let (_dir, db) = open_db();
-        let (root, series) = seed_published_guide(&db, 15);
-        let before = attempt_count(&db, &series);
-        let _ = load_review_guide(&db, &root).unwrap();
-        let _ = load_review_guide(&db, &root).unwrap();
-        assert_eq!(attempt_count(&db, &series), before);
-        let versions: i64 = db
-            .connect()
-            .unwrap()
-            .query_row(
-                "SELECT COUNT(*) FROM pr_review_guide_versions WHERE series_id = ?1",
-                [&series],
-                |row| row.get(0),
-            )
-            .unwrap();
-        assert_eq!(versions, 1);
+    fn generating_and_failed_keep_state_without_a_guide() {
+        for (lifecycle, expected, error) in [
+            ("generating", ReviewGuideState::Generating, None),
+            ("failed", ReviewGuideState::Failed, Some("model refused")),
+        ] {
+            let snapshot = ReviewGuideSnapshot {
+                root_task_id: "task_root".into(),
+                summary: Some(PrReviewGuideSummary {
+                    series_id: "series-1".into(),
+                    root_task_id: "task_root".into(),
+                    canonical_pr_url: "https://github.com/acme/widget/pull/9".into(),
+                    lifecycle: lifecycle.into(),
+                    request_epoch: 1,
+                    selected_comparison_id: Some("cmp-1".into()),
+                    readable_version_id: None,
+                    error: error.map(str::to_owned),
+                }),
+                version: None,
+                current: false,
+                findings: None,
+                head_sha: None,
+            };
+            let response = response_from_snapshot(&snapshot).unwrap();
+            assert_eq!(response.state, i32::from(expected));
+            assert!(response.guide.is_none());
+            assert_eq!(response.error.as_deref(), error);
+        }
+    }
+
+    #[test]
+    fn markdown_at_the_bound_arrives_whole() {
+        let markdown = "a".repeat(MAX_REVIEW_GUIDE_MARKDOWN_BYTES);
+        let response = response_from_snapshot(&ready_snapshot(markdown.clone())).unwrap();
+        let guide = response.guide.expect("guide");
+        assert_eq!(guide.markdown, markdown);
+        assert_eq!(guide.version_id, "ver-1");
+        assert!(guide.current);
+        assert_eq!(
+            response.findings.as_ref().map(|f| f.status_text.as_str()),
+            Some("No open findings")
+        );
+    }
+
+    #[test]
+    fn markdown_above_the_bound_is_refused_not_truncated() {
+        let markdown = "a".repeat(MAX_REVIEW_GUIDE_MARKDOWN_BYTES + 1);
+        let error = response_from_snapshot(&ready_snapshot(markdown)).unwrap_err();
+        assert_eq!(error.code(), tonic::Code::ResourceExhausted);
+        assert!(!error.message().contains("aaaa"));
+    }
+
+    #[test]
+    fn unknown_lifecycle_is_unspecified() {
+        let snapshot = ReviewGuideSnapshot {
+            root_task_id: "task_root".into(),
+            summary: Some(PrReviewGuideSummary {
+                series_id: "series-1".into(),
+                root_task_id: "task_root".into(),
+                canonical_pr_url: "https://github.com/acme/widget/pull/9".into(),
+                lifecycle: "mystery".into(),
+                request_epoch: 1,
+                selected_comparison_id: None,
+                readable_version_id: None,
+                error: None,
+            }),
+            version: None,
+            current: false,
+            findings: None,
+            head_sha: None,
+        };
+        let response = response_from_snapshot(&snapshot).unwrap();
+        assert_eq!(response.state, i32::from(ReviewGuideState::Unspecified));
     }
 }

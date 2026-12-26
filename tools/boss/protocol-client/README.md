@@ -28,6 +28,14 @@ the capability; a new client then keeps the brief as the detail-screen lead.
 An older client ignores the field and never calls the RPC. The markdown body
 is fetched only when a detail screen opens; it is not on the Navigator stream.
 
+`GetReviewGuide` is unary and returns typed `ReviewGuideState` plus an optional
+guide sub-message. Ordinary none / generating / failed cases are successful
+replies with `guide` unset; `NOT_FOUND` is only for an unknown or non-task
+work item. Markdown larger than 3 MiB is refused with `RESOURCE_EXHAUSTED` so
+the whole reply fits in the 4 MiB tonic/iOS default receive size. An oversized
+guide is never truncated. Live findings travel on the response, not on the
+summary.
+
 Call `Validate::validate` before using decoded requests. Validation checks
 required identities, epoch ranges, cursors, supported board filters, retry keys
 and image source structure. It deliberately does not authenticate, authorize,

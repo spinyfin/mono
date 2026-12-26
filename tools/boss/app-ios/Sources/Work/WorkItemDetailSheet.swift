@@ -15,9 +15,11 @@ struct WorkItemDetailSheet: View {
     @State private var errorMessage: String?
     @State private var hasCapability = false
     @State private var guide: Boss_Client_V1_ReviewGuide?
+    @State private var guideFindings: Boss_Client_V1_ReviewGuideFindings?
     @State private var guideError: String?
     @State private var isLoadingGuide = false
-    @State private var hasAttemptedGuideOpen = false
+    @State private var pendingGuideOpen = true
+    @State private var secondaryGuideExpanded = false
 
     var body: some View {
         NavigationStack {
@@ -304,8 +306,12 @@ struct WorkItemDetailSheet: View {
 
     private var secondaryGuideSection: some View {
         Section {
-            DisclosureGroup("Review guide") {
+            DisclosureGroup("Review guide", isExpanded: $secondaryGuideExpanded) {
                 guideBody
+            }
+            .onChange(of: secondaryGuideExpanded) { _, expanded in
+                guard expanded else { return }
+                Task { await loadGuide() }
             }
         }
     }
@@ -336,21 +342,24 @@ struct WorkItemDetailSheet: View {
                     .foregroundStyle(.secondary)
                     .padding(.vertical, 2)
             }
-            if guide.hasFindingsStatusText, !guide.findingsStatusText.isEmpty {
-                Text(guide.findingsStatusText)
+            if let findings = guideFindings, !findings.statusText.isEmpty {
+                Text(findings.statusText)
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
-            ChatMarkdownText(text: displayedGuideMarkdown(guide))
+            ChatMarkdownText(text: displayedGuideMarkdown(guide, findings: guideFindings))
                 .padding(.vertical, 4)
         }
     }
 
-    private func displayedGuideMarkdown(_ guide: Boss_Client_V1_ReviewGuide) -> String {
+    private func displayedGuideMarkdown(
+        _ guide: Boss_Client_V1_ReviewGuide,
+        findings: Boss_Client_V1_ReviewGuideFindings?
+    ) -> String {
         var parts = [guide.markdown]
-        if guide.hasFindingsAddendumMarkdown, !guide.findingsAddendumMarkdown.isEmpty {
+        if let findings, !findings.addendumMarkdown.isEmpty {
             parts.append("### AI review findings")
-            parts.append(guide.findingsAddendumMarkdown)
+            parts.append(findings.addendumMarkdown)
         }
         return parts.joined(separator: "\n\n")
     }
@@ -391,7 +400,11 @@ struct WorkItemDetailSheet: View {
         do {
             workItem = try await board.loadWorkItem(workItemID: card.rootID)
             hasCapability = await board.hasReviewGuideCapability()
-            if WorkPresentation.shouldFetchReviewGuide(hasCapability: hasCapability, summary: summary) {
+            if WorkPresentation.guideFetchMoment(
+                section: displayCard.section,
+                hasCapability: hasCapability,
+                summary: summary
+            ) == .onAppear {
                 await loadGuide()
             }
         } catch {
@@ -401,12 +414,23 @@ struct WorkItemDetailSheet: View {
     }
 
     private func loadGuide() async {
+        guard !isLoadingGuide else { return }
         isLoadingGuide = true
         guideError = nil
-        let onOpen = WorkPresentation.nextGuideOnOpen(hasAttempted: &hasAttemptedGuideOpen)
+        var pending = pendingGuideOpen
+        let onOpen = WorkPresentation.consumePendingGuideOpen(pending: &pending, succeeded: false)
         do {
-            guide = try await board.loadReviewGuide(workItemID: card.rootID, onOpen: onOpen)
+            let response = try await board.loadReviewGuide(workItemID: card.rootID, onOpen: onOpen)
+            _ = WorkPresentation.consumePendingGuideOpen(pending: &pending, succeeded: true)
+            pendingGuideOpen = pending
+            if response.hasGuide {
+                guide = response.guide
+            } else {
+                guide = nil
+            }
+            guideFindings = response.hasFindings ? response.findings : nil
         } catch {
+            pendingGuideOpen = pending
             guideError = WorkPresentation.describeReviewGuide(error)
         }
         isLoadingGuide = false

@@ -17,7 +17,7 @@ protocol BoardTransport: Sendable {
     ) -> NavigatorStreamStore
     func getWorkItem(workItemID: String) async throws -> Boss_Client_V1_WorkItem
     func hasCapability(_ name: String) async -> Bool
-    func getReviewGuide(workItemID: String, onOpen: Bool) async throws -> Boss_Client_V1_ReviewGuide
+    func getReviewGuide(workItemID: String, onOpen: Bool) async throws -> Boss_Client_V1_GetReviewGuideResponse
 }
 
 extension BoardTransport {
@@ -26,7 +26,7 @@ extension BoardTransport {
         return false
     }
 
-    func getReviewGuide(workItemID: String, onOpen: Bool) async throws -> Boss_Client_V1_ReviewGuide {
+    func getReviewGuide(workItemID: String, onOpen: Bool) async throws -> Boss_Client_V1_GetReviewGuideResponse {
         let _ = (workItemID, onOpen)
         throw RPCError(code: .unimplemented, message: "review-guide/1 is not available")
     }
@@ -54,11 +54,11 @@ struct LiveBoardTransport: BoardTransport {
         await channel.serverInfo?.capabilities.contains(name) ?? false
     }
 
-    func getReviewGuide(workItemID: String, onOpen: Bool) async throws -> Boss_Client_V1_ReviewGuide {
+    func getReviewGuide(workItemID: String, onOpen: Bool) async throws -> Boss_Client_V1_GetReviewGuideResponse {
         var request = Boss_Client_V1_GetReviewGuideRequest()
         request.workItemID = workItemID
         request.onOpen = onOpen
-        return try await channel.call(retry: .interactive) { [request] client in
+        return try await channel.call(retry: WorkPresentation.reviewGuideRetryPolicy(onOpen: onOpen)) { [request] client in
             try await Boss_Client_V1_BoardService.Client(wrapping: client).getReviewGuide(request)
         }
     }
