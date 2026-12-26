@@ -149,6 +149,7 @@ members = [
   "tools/boss/engine/rpc-read-admission",
   "tools/boss/engine/rpc-session-queue",
   "tools/boss/engine/recovery-fixtures",
+  "tools/boss/engine/research-workspace",
   "tools/boss/engine/worker-bin",
   "tools/boss/engine/worker-policy",
   "tools/boss/log-files",

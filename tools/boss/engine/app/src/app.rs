@@ -187,6 +187,7 @@ mod quota_credit_tests;
 mod read_admission;
 pub(crate) mod readoption;
 mod republish_coalescer;
+mod research_workspace;
 mod review;
 mod review_ci_rebase;
 mod review_conflict_merge;

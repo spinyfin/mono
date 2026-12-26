@@ -287,3 +287,37 @@ pub struct WorkerPoolClaimEntry {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub spilled_from_pool: Option<String>,
 }
+
+/// Operations under [`crate::FrontendRequest::ResearchWorkspace`].
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(tag = "op", rename_all = "snake_case")]
+pub enum ResearchWorkspaceOperation {
+    /// Acquire and position a read-only research workspace lease for an
+    /// interactive coordinator research subagent.
+    Lease {
+        repo: String,
+        task: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pr: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        revision: Option<String>,
+    },
+    /// Release an engine-issued coordinator research workspace lease.
+    Release { lease_id: String },
+}
+
+/// Outcome of [`crate::FrontendRequest::ResearchWorkspace`], carried on
+/// [`crate::FrontendEvent::ResearchWorkspaceResult`].
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum ResearchWorkspaceOutcome {
+    Leased {
+        lease_id: String,
+        repo_id: String,
+        workspace_id: String,
+        workspace_path: String,
+    },
+    Released {
+        lease_id: String,
+    },
+}

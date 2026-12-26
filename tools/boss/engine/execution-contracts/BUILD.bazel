@@ -18,6 +18,7 @@ rust_library(
         "//tools/boss/engine/execution-runner:__pkg__",
         "//tools/boss/engine/live-worker-state:__pkg__",
         "//tools/boss/engine/merge-poller:__pkg__",
+        "//tools/boss/engine/research-workspace:__pkg__",
         "//tools/boss/engine/spoke-adapter:__pkg__",
     ],
     deps = [
@@ -54,6 +55,7 @@ rust_library(
         "//tools/boss/engine/execution-runner:__pkg__",
         "//tools/boss/engine/live-worker-state:__pkg__",
         "//tools/boss/engine/merge-poller:__pkg__",
+        "//tools/boss/engine/research-workspace:__pkg__",
         "//tools/boss/engine/spoke-adapter:__pkg__",
     ],
     deps = [

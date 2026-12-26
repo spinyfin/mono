@@ -128,7 +128,9 @@ pub(super) async fn prepare(
     let home = generation.join("codex-home");
     fs::create_dir(&home).context("creating isolated coordinator CODEX_HOME")?;
     fs::set_permissions(&home, fs::Permissions::from_mode(0o700))?;
-    let policy = codex_policy::CodexLaunchPolicy::from_enabled(ctx.is_some_and(|ctx| ctx.codex_routine_access));
+    let policy = ctx.map_or(codex_policy::CodexLaunchPolicy::ReadOnly, |ctx| {
+        codex_policy::CodexLaunchPolicy::from_flags(ctx.codex_routine_access, ctx.codex_auto_review)
+    });
     let provision_paths = paths.clone();
     let provision_home = home.clone();
     let provision_generation = generation.to_path_buf();

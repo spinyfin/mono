@@ -10,7 +10,7 @@
 //! Fresh-child and credential confidentiality instructions remain necessary.
 //! Execpolicy prefixes enumerate subcommands rather than preclearing whole tools.
 
-pub use super::codex_launch_policy::{CodexLaunchPolicy, SANDBOX_MODE};
+pub use super::codex_launch_policy::{APPROVALS_REVIEWER_AUTO_REVIEW, CodexLaunchPolicy, SANDBOX_MODE};
 
 use std::fs;
 #[cfg(test)]
@@ -274,7 +274,7 @@ def main():
         and isinstance(command, str)
         and external_write_without_prompt(command, PROMPT_PREFIXES, GH_READ_ALLOW)
     ):
-        deny("External writes require explicit approval. Put the tool, subcommand and write flag first, exactly as the canonical approval rule expects; retry that command to request approval.")
+        deny(EXTERNAL_WRITE_DENY)
 
     if bash_like(tool):
         if not isinstance(tool_input, dict):
@@ -311,25 +311,40 @@ fn spawn_agent_guard_script(policy: CodexLaunchPolicy) -> &'static str {
         }
         CodexLaunchPolicy::RoutineAccess => {
             static ROUTINE_ACCESS_SCRIPT: OnceLock<String> = OnceLock::new();
-            ROUTINE_ACCESS_SCRIPT.get_or_init(|| {
-                let perms = coordinator_permissions_policy();
-                let prefixes: Vec<_> = perms
-                    .shell_prompt
-                    .iter()
-                    .chain(perms.routine_access_shell_prompt.iter())
-                    .map(|rule| &rule.tokens)
-                    .collect();
-                let guard = format!(
-                    "EXTERNAL_WRITE_GUARD_ENABLED = True\nPROMPT_PREFIXES = {}\nGH_READ_ALLOW = {}\n{}",
-                    serde_json::to_string(&prefixes).expect("serializing prompt prefixes"),
-                    serde_json::to_string(&perms.routine_access_gh_read_allow).expect("serializing gh read allow list"),
-                    include_str!("codex_external_writes.py")
-                );
-                with_command_tokenizer(SPAWN_AGENT_GUARD_SCRIPT_TEMPLATE).replace("# EXTERNAL_WRITE_GUARD", &guard)
+            ROUTINE_ACCESS_SCRIPT.get_or_init(|| routine_guard_script(EXTERNAL_WRITE_APPROVAL_DENY))
+        }
+        CodexLaunchPolicy::RoutineAutoReview => {
+            static AUTO_REVIEW_SCRIPT: OnceLock<String> = OnceLock::new();
+            AUTO_REVIEW_SCRIPT.get_or_init(|| {
+                routine_guard_script(&format!(
+                    "External writes require the user's explicit consent. {USER_RUNS_IT_HANDOFF}"
+                ))
             })
         }
     }
 }
+
+/// Guard script with the external-write check enabled, refusing with `deny_reason`.
+fn routine_guard_script(deny_reason: &str) -> String {
+    let perms = coordinator_permissions_policy();
+    let prefixes: Vec<_> = perms
+        .shell_prompt
+        .iter()
+        .chain(perms.routine_access_shell_prompt.iter())
+        .map(|rule| &rule.tokens)
+        .collect();
+    let guard = format!(
+        "EXTERNAL_WRITE_GUARD_ENABLED = True\nEXTERNAL_WRITE_DENY = {}\nPROMPT_PREFIXES = {}\nGH_READ_ALLOW = {}\n{}",
+        serde_json::to_string(deny_reason).expect("serializing deny reason"),
+        serde_json::to_string(&prefixes).expect("serializing prompt prefixes"),
+        serde_json::to_string(&perms.routine_access_gh_read_allow).expect("serializing gh read allow list"),
+        include_str!("codex_external_writes.py")
+    );
+    with_command_tokenizer(SPAWN_AGENT_GUARD_SCRIPT_TEMPLATE).replace("# EXTERNAL_WRITE_GUARD", &guard)
+}
+
+const EXTERNAL_WRITE_APPROVAL_DENY: &str = "External writes require explicit approval. Put the tool, subcommand \
+     and write flag first, exactly as the canonical approval rule expects; retry that command to request approval.";
 
 /// Launch env for a Codex coordinator session. Always sets
 /// the selected generation policy; never the adapter Auto default.
@@ -337,12 +352,22 @@ pub fn coordinator_codex_launch_env(policy: CodexLaunchPolicy) -> Vec<(String, S
     vec![(INITIAL_AGENT_MODE_ENV.to_owned(), policy.mode().to_owned())]
 }
 
+/// Appended to the refusal of a mandatory-consent command when automatic
+/// review is on, so the agent knows how consent reaches the user.
+const USER_RUNS_IT_HANDOFF: &str = "Automatic review cannot show the user an approval card, so give the user \
+     this exact command and ask them to run it themselves. Do not retry it another way.";
+
 /// Render `$CODEX_HOME/rules/coordinator.rules` from the shared
 /// `coordinator_permissions.json` policy.
 ///
 /// Emits `prefix_rule(..., decision="allow")` for every enumerated Codex
 /// prefix and `prefix_rule(..., decision="prompt", justification=...)` for
-/// destructive subcommands (such as `boss project delete`). Codex has no
+/// destructive subcommands (such as `boss project delete`). Under
+/// [`CodexLaunchPolicy::RoutineAutoReview`] those rules are
+/// `decision="forbidden"` instead: codex-cli 0.177.3 sends a `prompt` rule to
+/// the automatic reviewer while `approvals_reviewer = "auto_review"`, and only
+/// admin-managed requirements can force it to the user, so the session hands
+/// the exact command to the user to run. Codex has no
 /// separate auto-mode classifier gate. Prefixes start at argv[0], so a
 /// global flag before the subcommand (`boss --json project delete`) does
 /// not match a verb prefix and is not precleared.
@@ -360,7 +385,7 @@ pub fn render_coordinator_codex_execpolicy(launch_policy: CodexLaunchPolicy) -> 
     }
     let prompt_rules: Vec<&ShellPromptRule> = match launch_policy {
         CodexLaunchPolicy::ReadOnly => policy.shell_prompt.iter().collect(),
-        CodexLaunchPolicy::RoutineAccess => policy
+        CodexLaunchPolicy::RoutineAccess | CodexLaunchPolicy::RoutineAutoReview => policy
             .shell_prompt
             .iter()
             .chain(policy.routine_access_shell_prompt.iter())
@@ -370,9 +395,14 @@ pub fn render_coordinator_codex_execpolicy(launch_policy: CodexLaunchPolicy) -> 
         out.push('\n');
         for rule in prompt_rules {
             let pattern = format_starlark_string_list(&rule.tokens);
-            let justification = toml_basic_string(&rule.justification);
+            let (decision, justification) = if launch_policy == CodexLaunchPolicy::RoutineAutoReview {
+                ("forbidden", format!("{} {USER_RUNS_IT_HANDOFF}", rule.justification))
+            } else {
+                ("prompt", rule.justification.clone())
+            };
+            let justification = toml_basic_string(&justification);
             out.push_str(&format!(
-                "prefix_rule(pattern={pattern}, decision=\"prompt\", justification={justification})\n"
+                "prefix_rule(pattern={pattern}, decision=\"{decision}\", justification={justification})\n"
             ));
         }
     }
@@ -765,13 +795,160 @@ mod tests {
 
     #[test]
     fn launch_env_pins_selected_policy_and_never_auto() {
-        for policy in [CodexLaunchPolicy::ReadOnly, CodexLaunchPolicy::RoutineAccess] {
+        for policy in [
+            CodexLaunchPolicy::ReadOnly,
+            CodexLaunchPolicy::RoutineAccess,
+            CodexLaunchPolicy::RoutineAutoReview,
+        ] {
             let env = coordinator_codex_launch_env(policy);
             assert_eq!(env, vec![(INITIAL_AGENT_MODE_ENV.to_owned(), policy.mode().to_owned())]);
             assert_ne!(policy.mode(), "agent");
             assert_ne!(policy.mode(), "agent-full-access");
         }
         assert_ne!(APPROVAL_POLICY, "untrusted");
+    }
+
+    #[test]
+    fn qualified_codex_cli_strict_config_reads_auto_review_with_managed_profile() {
+        let Some(codex_bin) = qualified_codex_cli() else {
+            return;
+        };
+        let tmp = tempfile::tempdir().unwrap();
+        let workspace = tmp.path().join("session");
+        fs::create_dir_all(&workspace).unwrap();
+
+        for (label, policy, expected_reviewer, expected_profile, expected_sandbox) in [
+            (
+                "routine_auto_review",
+                CodexLaunchPolicy::RoutineAutoReview,
+                Some(APPROVALS_REVIEWER_AUTO_REVIEW),
+                Some("boss-coordinator"),
+                None,
+            ),
+            (
+                "routine_manual",
+                CodexLaunchPolicy::RoutineAccess,
+                None,
+                Some("boss-coordinator"),
+                None,
+            ),
+            ("read_only", CodexLaunchPolicy::ReadOnly, None, None, Some(SANDBOX_MODE)),
+        ] {
+            let codex_home = tmp.path().join(label);
+            let rules_dir = codex_home.join("rules");
+            fs::create_dir_all(&rules_dir).unwrap();
+            let guard = materialize_guard_wrapper(&codex_home, policy);
+            fs::write(
+                rules_dir.join(EXECPOLICY_RULES_NAME),
+                render_coordinator_codex_execpolicy(policy),
+            )
+            .unwrap();
+            fs::write(
+                codex_home.join("config.toml"),
+                render_coordinator_codex_config(&workspace, &codex_home, &guard, policy),
+            )
+            .unwrap();
+
+            let mut child = Command::new(&codex_bin)
+                .env("CODEX_HOME", &codex_home)
+                .args(["--strict-config", "--dangerously-bypass-hook-trust", "app-server"])
+                .current_dir(&workspace)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .expect("spawn qualified codex-cli app-server");
+            let mut stdin = child.stdin.take().expect("app-server stdin");
+            let stdout_pipe = child.stdout.take().expect("app-server stdout");
+            let mut reader = BufReader::new(stdout_pipe);
+            writeln!(
+                stdin,
+                "{}",
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "initialize",
+                    "params": {
+                        "clientInfo": {"name": "policy-test", "version": "1.0.0"},
+                        "capabilities": {"experimentalApi": true}
+                    }
+                })
+            )
+            .unwrap();
+            stdin.flush().unwrap();
+
+            let deadline = Instant::now() + Duration::from_secs(10);
+            let mut saw_init = false;
+            let mut line = String::new();
+            while Instant::now() < deadline {
+                line.clear();
+                if reader.read_line(&mut line).unwrap() == 0 {
+                    break;
+                }
+                if serde_json::from_str::<Value>(&line)
+                    .ok()
+                    .is_some_and(|msg| msg.get("id") == Some(&json!(1)))
+                {
+                    saw_init = true;
+                    break;
+                }
+            }
+            assert!(saw_init, "missing initialize reply for {label}");
+
+            writeln!(
+                stdin,
+                "{}",
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": 2,
+                    "method": "config/read",
+                    "params": {"cwd": workspace, "includeLayers": false}
+                })
+            )
+            .unwrap();
+            stdin.flush().unwrap();
+
+            let mut found_reply = None;
+            while Instant::now() < deadline {
+                line.clear();
+                if reader.read_line(&mut line).unwrap() == 0 {
+                    break;
+                }
+                if let Ok(msg) = serde_json::from_str::<Value>(&line)
+                    && msg.get("id") == Some(&json!(2))
+                {
+                    found_reply = Some(msg);
+                    break;
+                }
+            }
+            drop(stdin);
+            let _ = child.kill();
+            let output = child.wait_with_output().expect("wait for codex-cli app-server");
+            let config_reply: Value = found_reply.unwrap_or_else(|| {
+                panic!(
+                    "missing config/read reply for {label} (status {}):\nstderr:\n{}",
+                    output.status,
+                    String::from_utf8_lossy(&output.stderr)
+                )
+            });
+            let cfg = &config_reply["result"]["config"];
+            assert_eq!(cfg["approval_policy"].as_str(), Some(APPROVAL_POLICY), "{label}: {cfg}");
+            assert_eq!(cfg["approvals_reviewer"].as_str(), expected_reviewer, "{label}: {cfg}");
+            assert_eq!(cfg["default_permissions"].as_str(), expected_profile, "{label}: {cfg}");
+            assert_eq!(cfg["sandbox_mode"].as_str(), expected_sandbox, "{label}: {cfg}");
+            if let Some(profile_id) = expected_profile {
+                assert_eq!(
+                    cfg["permissions"][profile_id]["extends"].as_str(),
+                    Some(":workspace"),
+                    "{label}: {cfg}"
+                );
+                assert_eq!(
+                    cfg["permissions"][profile_id]["network"]["enabled"].as_bool(),
+                    Some(true),
+                    "{label}: {cfg}"
+                );
+            }
+        }
     }
 
     #[test]
@@ -962,6 +1139,76 @@ mod tests {
                 "Claude rule {} has no Codex prefixes",
                 rule.claude_rule
             );
+        }
+    }
+
+    /// With automatic review on, a command that needs the user's consent must
+    /// never reach the automatic reviewer: the real CLI refuses it and the
+    /// refusal tells the agent to hand it to the user. Routine commands stay
+    /// precleared (no card), and turning automatic review off restores the card.
+    #[test]
+    fn auto_review_hands_consent_commands_to_the_user_instead_of_the_reviewer() {
+        let Some(codex_bin) = qualified_codex_cli() else {
+            return;
+        };
+        let tmp = tempfile::tempdir().unwrap();
+        let codex_home = tmp.path().join("codex-home");
+        fs::create_dir_all(&codex_home).unwrap();
+        let auto_rules = codex_home.join("auto.rules");
+        let manual_rules = codex_home.join("manual.rules");
+        fs::write(
+            &auto_rules,
+            render_coordinator_codex_execpolicy(CodexLaunchPolicy::RoutineAutoReview),
+        )
+        .unwrap();
+        fs::write(
+            &manual_rules,
+            render_coordinator_codex_execpolicy(CodexLaunchPolicy::RoutineAccess),
+        )
+        .unwrap();
+
+        for command in [
+            "boss project delete proj-1",
+            "gh pr merge 12",
+            "gh pr close 12",
+            "jj git push",
+        ] {
+            let argv: Vec<&str> = command.split_whitespace().collect();
+            let argv = argv.as_slice();
+            let auto = check_execpolicy(&codex_bin, &codex_home, &auto_rules, argv);
+            assert_eq!(auto["decision"].as_str(), Some("forbidden"), "{argv:?}: {auto}");
+            assert!(auto.to_string().contains("run it themselves"), "{argv:?}: {auto}");
+            let manual = check_execpolicy(&codex_bin, &codex_home, &manual_rules, argv);
+            assert_eq!(manual["decision"].as_str(), Some("prompt"), "{argv:?}: {manual}");
+        }
+        let routine = check_execpolicy(&codex_bin, &codex_home, &auto_rules, &["boss", "task", "list"]);
+        assert_eq!(routine["decision"].as_str(), Some("allow"), "{routine}");
+    }
+
+    /// A non-canonical spelling is refused by the guard; the refusal must not
+    /// promise an approval card that automatic review cannot show.
+    #[test]
+    fn guard_refusal_matches_how_the_policy_obtains_consent() {
+        for (policy, expected, unwanted) in [
+            (
+                CodexLaunchPolicy::RoutineAccess,
+                "request approval",
+                "run it themselves",
+            ),
+            (
+                CodexLaunchPolicy::RoutineAutoReview,
+                "run it themselves",
+                "request approval",
+            ),
+        ] {
+            let tmp = tempfile::tempdir().unwrap();
+            let guard = materialize_guard_wrapper(tmp.path(), policy);
+            let payload = json!({"tool_name":"exec_command", "tool_input":{"cmd":"env gh pr merge 12"}});
+            let SpawnAgentGuardVerdict::Deny { reason } = evaluate_spawn_agent_guard(&guard, &payload).unwrap() else {
+                panic!("{policy:?} must deny a non-canonical external write");
+            };
+            assert!(reason.contains(expected), "{policy:?}: {reason}");
+            assert!(!reason.contains(unwanted), "{policy:?}: {reason}");
         }
     }
 

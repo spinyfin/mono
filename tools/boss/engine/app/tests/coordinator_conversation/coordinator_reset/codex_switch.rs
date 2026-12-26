@@ -1412,6 +1412,121 @@ async fn routine_access_switch_is_sampled_without_replacing_live_session() {
 }
 
 #[tokio::test]
+async fn auto_review_is_opt_in_and_applies_on_replacement_without_replacing_live_session() {
+    let (state, sink, _session_dir, _gen, _src_claude, _src_codex, target_codex, _target_claude, store_root, _temp) =
+        setup_switch_fixture(CoordinatorDriver::Claude, true, false, true, Duration::from_secs(5)).await;
+    state
+        .settings
+        .set_string(COORDINATOR_DRIVER_SETTING, COORDINATOR_DRIVER_CODEX)
+        .unwrap();
+
+    // With default flags a fresh Codex replacement reviews with the user, so a
+    // consent command shows an approval card and runs once the user accepts.
+    sessions::handle_recreate_coordinator(
+        dispatch(&state, &sink, "req-codex-default-review"),
+        FrontendRequest::RecreateCoordinator {
+            expected_spawn_token: TOKEN.to_owned(),
+            reason: CoordinatorRecreateReason::OperatorReset,
+            force_without_handoff: true,
+        },
+    )
+    .await;
+    let _ = wait_for_recreate_and_attach(&state, &sink, "codex").await;
+
+    let first_rec = state.work_db.coordinator_tmux_record().unwrap().unwrap();
+    let first_gen_id = first_rec.chat_generation_id.as_deref().expect("first generation id");
+    let first_config = std::fs::read_to_string(store_root.join(first_gen_id).join("codex-home/config.toml")).unwrap();
+    assert!(
+        !first_config.contains("approvals_reviewer"),
+        "default flags must leave review with the user:\n{first_config}"
+    );
+    let first_rules =
+        std::fs::read_to_string(store_root.join(first_gen_id).join("codex-home/rules/coordinator.rules")).unwrap();
+    assert!(
+        first_rules.contains("decision=\"prompt\"") && !first_rules.contains("decision=\"forbidden\""),
+        "default flags must keep consent commands approvable:\n{first_rules}"
+    );
+    assert!(
+        first_config.contains("default_permissions = \"boss-coordinator\""),
+        "managed permission profile must remain active:\n{first_config}"
+    );
+
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while state.coordinator.reset_in_flight.load(Ordering::Acquire) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("first recreate must clear reset_in_flight");
+
+    // Flipping `coordinator_codex_auto_review` on leaves the running session
+    // untouched, and the next replacement enables automatic review while keeping
+    // `permission-profile:boss-coordinator`.
+    state
+        .feature_flags
+        .set(boss_feature_flags::COORDINATOR_CODEX_AUTO_REVIEW_FLAG, true)
+        .unwrap();
+    assert_eq!(
+        state.work_db.coordinator_tmux_record().unwrap().unwrap().spawn_token,
+        first_rec.spawn_token
+    );
+
+    sessions::handle_recreate_coordinator(
+        dispatch(&state, &sink, "req-codex-auto-review"),
+        FrontendRequest::RecreateCoordinator {
+            expected_spawn_token: first_rec.spawn_token.clone(),
+            reason: CoordinatorRecreateReason::OperatorReset,
+            force_without_handoff: true,
+        },
+    )
+    .await;
+    let mut saw_recreated = false;
+    let mut attached = false;
+    while !saw_recreated || !attached {
+        match next_event(&sink).await.1 {
+            FrontendEvent::CoordinatorRecreated => saw_recreated = true,
+            FrontendEvent::EngineRequest {
+                request_id,
+                request: EngineToAppRequest::AttachCoordinatorPane(_),
+            } => {
+                attached = true;
+                state
+                    .deliver_app_response(
+                        "session-app",
+                        &request_id,
+                        EngineToAppResponse::AttachCoordinatorPane {
+                            result: Ok(boss_protocol::AttachCoordinatorPaneResult {}),
+                        },
+                    )
+                    .await;
+            }
+            FrontendEvent::TopicEvent { .. } => {}
+            other => panic!("unexpected event during same-driver recreate: {other:?}"),
+        }
+    }
+
+    assert_eq!(
+        target_codex.selected_modes(),
+        vec![
+            "permission-profile:boss-coordinator".to_owned(),
+            "permission-profile:boss-coordinator".to_owned(),
+        ]
+    );
+    let second_rec = state.work_db.coordinator_tmux_record().unwrap().unwrap();
+    assert_ne!(second_rec.spawn_token, first_rec.spawn_token);
+    let second_gen_id = second_rec.chat_generation_id.as_deref().expect("second generation id");
+    let second_config = std::fs::read_to_string(store_root.join(second_gen_id).join("codex-home/config.toml")).unwrap();
+    assert!(
+        second_config.contains("approvals_reviewer = \"auto_review\""),
+        "opted-in replacement must materialize automatic review:\n{second_config}"
+    );
+    assert!(
+        second_config.contains("default_permissions = \"boss-coordinator\""),
+        "opted-in replacement must preserve boss-coordinator profile:\n{second_config}"
+    );
+}
+
+#[tokio::test]
 async fn saved_codex_selection_preserves_running_session_and_conversation_rpc_remains_background_only() {
     let (state, sink, _session_dir, _gen, _src_claude, _src_codex, _target_codex, _target_claude, _store, _temp) =
         setup_switch_fixture(CoordinatorDriver::Codex, true, false, true, Duration::from_secs(5)).await;

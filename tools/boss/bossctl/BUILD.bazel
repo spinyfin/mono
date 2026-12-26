@@ -44,6 +44,7 @@ rust_library(
         "src/work_executions.rs",
         "src/work_wait.rs",
         "src/work_wait_tests.rs",
+        "src/workspace.rs",
     ],
     crate_name = "bossctl",
     crate_root = "src/lib.rs",

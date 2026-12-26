@@ -793,6 +793,7 @@ pub fn request_contract(request: &FrontendRequest) -> RequestContract {
         R::RequestCriticalPriority { .. } => ordered_unreplayable(WorkerAccess::Taxonomy, ProgressionAccess::Deny),
         R::RequestExecution { .. } => ordered_unreplayable(WorkerAccess::Runtime, ProgressionAccess::Deny),
         R::RequestWorkerPaneAttach { .. } => ordered_unreplayable(WorkerAccess::Coordinator, ProgressionAccess::Deny),
+        R::ResearchWorkspace { .. } => ordered_unreplayable(WorkerAccess::Runtime, ProgressionAccess::Deny),
         R::ResolveCriticalPriorityRequest { .. } => {
             ordered_unreplayable(WorkerAccess::Taxonomy, ProgressionAccess::Deny)
         }

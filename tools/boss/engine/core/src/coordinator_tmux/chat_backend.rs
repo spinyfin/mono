@@ -193,6 +193,9 @@ pub struct ChatLaunchContext {
     /// Runtime policy snapshot for a newly provisioned Codex generation only.
     #[builder(default = true)]
     pub codex_routine_access: bool,
+    /// Runtime `coordinator_codex_auto_review` snapshot for a newly provisioned Codex generation.
+    #[builder(default)]
+    pub codex_auto_review: bool,
     /// Isolated fixture paths; production resolves the packaged binaries and operator auth.
     pub codex_runtime: Option<codex_backend::CodexRuntimePaths>,
     /// A separate session identity must not use the interactive credential.

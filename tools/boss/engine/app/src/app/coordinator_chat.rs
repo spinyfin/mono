@@ -888,6 +888,10 @@ impl ServerState {
                 self.feature_flags
                     .is_enabled(boss_feature_flags::COORDINATOR_CODEX_ROUTINE_ACCESS_FLAG),
             )
+            .codex_auto_review(
+                self.feature_flags
+                    .is_enabled(boss_feature_flags::COORDINATOR_CODEX_AUTO_REVIEW_FLAG),
+            )
             .maybe_adapter_cmd(self.coordinator.acp_adapter_cmd.clone())
             .maybe_host_socket_path_override(instance_paths.host_socket_path.clone())
             .maybe_generation_store_root_override(instance_paths.generation_store_root.clone())

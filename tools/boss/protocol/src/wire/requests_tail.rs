@@ -250,6 +250,17 @@ macro_rules! remaining_requests {
                 run_id: String,
             },
 
+            /// Interactive coordinator and operator research workspace lease/release
+            /// (`bossctl workspace lease` / `bossctl workspace release`). The
+            /// operation sits flat beside `type` under `op`; see
+            /// [`crate::ResearchWorkspaceOperation`]. Refused to `Worker`,
+            /// `Progression`, and `BackgroundCoordinator`. Replies with
+            /// [`FrontendEvent::ResearchWorkspaceResult`].
+            ResearchWorkspace {
+                #[serde(flatten)]
+                operation: crate::ResearchWorkspaceOperation,
+            },
+
             /// Consume an unexpired request after an app confirmation or denial.
             ResolveCriticalPriorityRequest {
                 id: String,

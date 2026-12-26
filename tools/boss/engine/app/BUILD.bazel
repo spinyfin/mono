@@ -30,6 +30,7 @@ APP_DEPS = [
     "//tools/boss/command-runner",
     "//tools/boss/engine/execution-runner",
     "//tools/boss/engine/execution-contracts",
+    "//tools/boss/engine/research-workspace",
     "//tools/boss/comment_anchor",
     "//tools/boss/engine/attachments",
     "//tools/boss/engine/board-gesture",

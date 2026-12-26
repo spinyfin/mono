@@ -64,6 +64,9 @@ pub(super) struct CoordinatorState {
     /// Lock order when both are needed: tmux_lock, then history_import_lock.
     #[builder(default = Arc::new(Mutex::new(())))]
     pub(super) history_import_lock: Arc<Mutex<()>>,
+    /// Serializes reads and updates of persisted coordinator research lease ownership.
+    #[builder(default = Arc::new(Mutex::new(())))]
+    pub(super) research_lease_lock: Arc<Mutex<()>>,
     #[builder(default)]
     pub(super) handoff_written: Arc<Notify>,
     /// How long a UI-confirmed coordinator reset waits for the fresh handoff.

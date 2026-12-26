@@ -452,6 +452,9 @@ async fn dispatch_attributed(mut ctx: Dispatch, request: FrontendRequest, bulk_r
         r @ FrontendRequest::RequestWorkerPaneAttach { .. } => {
             on_heap(|| panes::handle_request_worker_pane_attach(ctx, r))
         }
+        r @ FrontendRequest::ResearchWorkspace { .. } => {
+            on_heap(|| research_workspace::handle_research_workspace(ctx, r))
+        }
         r @ FrontendRequest::ResolveCriticalPriorityRequest { .. } => on_heap(|| critical_requests::handle(ctx, r)),
         r @ FrontendRequest::ResolveExecutionLabels { .. } => {
             on_heap(|| executions::handle_resolve_execution_labels(ctx, r))
