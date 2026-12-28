@@ -361,7 +361,11 @@ struct CoordinatorChatScrollLayoutCapture: NSViewRepresentable {
                 return
             }
 
-            guard rowChanged || (pending.saved.wasFollowing && docHeight != pending.documentHeight) || (pending.rowHeight == nil && docHeight != pending.documentHeight) else { return }
+            let documentChanged = abs(docHeight - pending.documentHeight) >= 0.5
+            // Isolated always-mounted reports can shrink the document in the
+            // same turn the native row frame is still the expanded height.
+            // Waiting only for rowChanged then misses the only layout event.
+            guard rowChanged || documentChanged else { return }
             let desiredY: CGFloat
             if pending.saved.wasFollowing {
                 desiredY = maxOffset
@@ -1032,14 +1036,18 @@ struct CoordinatorChatScrollLayoutCapture: NSViewRepresentable {
                 let documentFrameChanged = self.documentFrameChangedSinceCommit
                 self.documentFrameChangedSinceCommit = false
                 self.viewportFrameChangedSinceCommit = false
-                self.applyUnpinnedReadingAnchorIfNeeded()
-                if !self.follow.isFollowing, !self.follow.isUserScrollInProgress,
-                   !self.isLiveScrolling, !self.isSettlingRemountAnchor,
-                   self.pendingDetachedUnpinnedOffsetY == nil, !self.isExplicitJumpActive,
-                   self.requestedRealizeRowID == nil, !self.follow.nativeRows.hasBeenUsed,
-                   self.readingAnchor.map({ self.frameForReadingAnchor($0.rowID) != nil }) ?? true,
-                   let geometry = self.currentGeometry {
-                    self.captureReadingAnchor(from: geometry)
+                if self.pendingCollapseRestore != nil {
+                    self.applyPendingCollapseRestoreIfNeeded()
+                } else {
+                    self.applyUnpinnedReadingAnchorIfNeeded()
+                    if !self.follow.isFollowing, !self.follow.isUserScrollInProgress,
+                       !self.isLiveScrolling, !self.isSettlingRemountAnchor,
+                       self.pendingDetachedUnpinnedOffsetY == nil, !self.isExplicitJumpActive,
+                       self.requestedRealizeRowID == nil, !self.follow.nativeRows.hasBeenUsed,
+                       self.readingAnchor.map({ self.frameForReadingAnchor($0.rowID) != nil }) ?? true,
+                       let geometry = self.currentGeometry {
+                        self.captureReadingAnchor(from: geometry)
+                    }
                 }
                 self.recordRestingGeometry()
                 guard let layout = self.layout else { return }

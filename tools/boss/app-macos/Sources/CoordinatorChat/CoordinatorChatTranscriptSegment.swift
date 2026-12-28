@@ -7,9 +7,24 @@ import Foundation
 /// pages preserves `LazyVStack` identity, and naming live trailing runs by
 /// their first entry (`anchorAtEnd = false`) so appending new live messages
 /// preserves `LazyVStack` identity.
+///
+/// Compact automatic engine/peer reports over the mounting thresholds get
+/// their own always-mounted segment regardless of expansion, so an opened
+/// multi-screen report keeps a measured height. Neighbouring short runs stay
+/// lazy: opening or closing the report does not change neighbouring segment
+/// ids or containers, and collapsed compact cards do not force-mount neighbours.
 enum CoordinatorChatTimelineSegment: Identifiable {
     case mounted(CoordinatorChatTimelineEntry)
     case lazy([CoordinatorChatTimelineEntry], anchorAtEnd: Bool)
+
+    /// How an oversized message is split out of the surrounding lazy runs.
+    enum OversizedPlacement: Equatable {
+        case none
+        /// Own mounted segment; a short preceding run is mounted too.
+        case withShortNeighbours
+        /// Own mounted segment; neighbouring runs stay lazy.
+        case isolated
+    }
 
     /// Messages longer than this many UTF-8 bytes, newline breaks, or wrapped
     /// visual lines stay mounted so multi-screen markdown replies (including
@@ -22,8 +37,9 @@ enum CoordinatorChatTimelineSegment: Identifiable {
 
     /// A run this short that ends at an oversized message is mounted too:
     /// virtualizing it saves little, and an estimated height above the message
-    /// moves the message as the reader scrolls. The run at the tail is always
-    /// lazy, so rows do not change containers as it grows.
+    /// moves the message as the reader scrolls. Isolated automatic reports skip
+    /// this so collapsed compact cards do not force-mount neighbours. The run
+    /// at the tail is always lazy, so rows do not change containers as it grows.
     static let mountedRunLimit = 16
 
     var id: String {
@@ -39,8 +55,8 @@ enum CoordinatorChatTimelineSegment: Identifiable {
 
     static func segments(
         of entries: [CoordinatorChatTimelineEntry],
-        classify: (CoordinatorChatTimelineItem, CoordinatorChatMessageItem) -> Bool = { _, message in
-            isOversizedMessage(message)
+        classify: (CoordinatorChatTimelineItem, CoordinatorChatMessageItem) -> OversizedPlacement = { _, message in
+            oversizedPlacement(of: message)
         }
     ) -> [Self] {
         var segments: [Self] = []
@@ -63,14 +79,15 @@ enum CoordinatorChatTimelineSegment: Identifiable {
                 flushRun(beforeOversizedMessage: false)
                 segments.append(.mounted(entry))
             case let .item(timelineItem):
-                if case let .message(message) = timelineItem.item.kind,
-                   classify(timelineItem, message)
-                {
-                    flushRun(beforeOversizedMessage: true)
-                    segments.append(.mounted(entry))
-                } else {
-                    run.append(entry)
+                if case let .message(message) = timelineItem.item.kind {
+                    let placement = classify(timelineItem, message)
+                    if placement != .none {
+                        flushRun(beforeOversizedMessage: placement == .withShortNeighbours)
+                        segments.append(.mounted(entry))
+                        continue
+                    }
                 }
+                run.append(entry)
             case .compactionDivider:
                 run.append(entry)
             }
@@ -80,10 +97,19 @@ enum CoordinatorChatTimelineSegment: Identifiable {
     }
 
     static func isOversizedMessage(_ message: CoordinatorChatMessageItem) -> Bool {
+        oversizedPlacement(of: message) != .none
+    }
+
+    static func oversizedPlacement(of message: CoordinatorChatMessageItem) -> OversizedPlacement {
+        guard exceedsMountingThresholds(message) else { return .none }
         if CoordinatorChatLargeMessagePresentation.isAutomaticRole(message.role),
            CoordinatorChatLargeMessagePresentation(text: message.text, role: message.role).isCompactAutomatic {
-            return false
+            return .isolated
         }
+        return .withShortNeighbours
+    }
+
+    private static func exceedsMountingThresholds(_ message: CoordinatorChatMessageItem) -> Bool {
         if message.text.utf8.count > mountedMessageBytes {
             return true
         }
@@ -122,7 +148,7 @@ final class CoordinatorChatMessageSizeCache {
         let updatedSeq: UInt64
         let text: String
         let role: CoordinatorChatMessageRole
-        let oversized: Bool
+        let placement: CoordinatorChatTimelineSegment.OversizedPlacement
     }
 
     private var classifications: [String: Classification] = [:]
@@ -142,11 +168,11 @@ final class CoordinatorChatMessageSizeCache {
                     updatedSeq: entry.item.updatedSeq,
                     text: message.text,
                     role: message.role,
-                    oversized: CoordinatorChatTimelineSegment.isOversizedMessage(message)
+                    placement: CoordinatorChatTimelineSegment.oversizedPlacement(of: message)
                 )
             }
             retained[entry.id] = classification
-            return classification.oversized
+            return classification.placement
         }
         classifications = retained
         return result

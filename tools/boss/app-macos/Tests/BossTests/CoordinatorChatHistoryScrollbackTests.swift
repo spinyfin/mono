@@ -42,8 +42,16 @@ final class CoordinatorChatHistoryScrollbackTests: XCTestCase {
 
     func testCollapsedAutomaticMessagesStayLazyAndTogglingPreservesSegments() {
         let model = CoordinatorChatModel()
-        let prose = String(repeating: "Ordinary report text with wrapped prose. ", count: 90)
-        XCTAssertTrue((3000..<4096).contains(prose.utf8.count))
+        // Compact automatic (over 25 lines) but under the 4 KB / 40-line / 48
+        // visual-line mounting thresholds, so collapsed cards stay virtualized.
+        let prose = (1...(CoordinatorChatLargeMessagePresentation.automaticLineThreshold + 5))
+            .map { "Report \($0)" }
+            .joined(separator: "\n")
+        let sample = CoordinatorChatMessageItem(
+            role: .engine, text: prose, clientMessageId: nil, messageId: nil, sender: nil
+        )
+        XCTAssertTrue(CoordinatorChatLargeMessagePresentation(text: prose, role: .engine).isCompactAutomatic)
+        XCTAssertFalse(CoordinatorChatTimelineSegment.isOversizedMessage(sample))
         let items = (1...240).map { index in
             makeMessage(id: "report-\(index)", seq: UInt64(index), tsMs: 1,
                 role: index.isMultiple(of: 2) ? .engine : .peer, text: prose)
@@ -106,6 +114,15 @@ final class CoordinatorChatHistoryScrollbackTests: XCTestCase {
                     role: idx.isMultiple(of: 2) ? .coordinator : .operator, text: "After \(idx)"))
             }
             model.loadFixture(generation: "run-\(runLength)", items: items)
+            XCTAssertEqual(
+                model.timelineSegments.map(\.id),
+                [
+                    "lazy-start-gen:run-\(runLength):before-1",
+                    "mounted-gen:run-\(runLength):auto-mid",
+                    "lazy-start-gen:run-\(runLength):after-1",
+                ],
+                "Oversized automatic messages stay isolated; short neighbours stay lazy (runLength=\(runLength))"
+            )
             let before = model.timelineSegments.map { segment -> String in
                 switch segment {
                 case let .mounted(entry): return "mounted:\(entry.id)"
