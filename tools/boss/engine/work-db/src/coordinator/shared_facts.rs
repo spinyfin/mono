@@ -12,8 +12,8 @@ use boss_protocol::SharedFactKind;
 use rusqlite::{Connection, OptionalExtension, Row, Transaction, TransactionBehavior, params};
 
 use super::coordinator_handoff_store::{
-    HANDOFF_METADATA_KEY, LAST_V2_MIRROR_WRITE_ID_KEY, MAIN_WORKING_NOTES_KEY, V1_ARCHIVE_METADATA_KEY,
-    V1_CARRYOVER_METADATA_KEY, V1_CARRYOVER_STATE_KEY, private_reset_notes_metadata_key,
+    HANDOFF_METADATA_KEY, LAST_V2_MIRROR_WRITE_ID_KEY, MAIN_WORKING_NOTES_ARCHIVE_KEY, MAIN_WORKING_NOTES_KEY,
+    V1_ARCHIVE_METADATA_KEY, V1_CARRYOVER_METADATA_KEY, V1_CARRYOVER_STATE_KEY, private_reset_notes_metadata_key,
 };
 use crate::WorkDb;
 
@@ -380,12 +380,39 @@ pub(super) fn reconcile_v1_handoff_in_tx(tx: &Transaction<'_>, now_epoch_secs: i
             ],
         )?;
     }
+    // The superseded mirror carried main's reset notes, so the off-mode document
+    // now decides what survives of them. Keeping the key would append them again.
+    if let Some(notes) = get_meta(tx, MAIN_WORKING_NOTES_KEY)? {
+        set_meta(tx, MAIN_WORKING_NOTES_ARCHIVE_KEY, &notes)?;
+        delete_meta(tx, MAIN_WORKING_NOTES_KEY)?;
+    }
     set_meta(tx, V1_CARRYOVER_METADATA_KEY, &raw_v1)?;
     set_meta(tx, V1_CARRYOVER_STATE_KEY, V1CarryoverState::Active.as_str())?;
     set_meta(tx, LAST_V2_MIRROR_WRITE_ID_KEY, &v1.write_id)?;
     Ok(V1ReconcileOutcome::SupersededByV1Write {
         superseded_count: active_ids.len(),
         new_carryover_write_id: carryover_write_marker(&v1),
+    })
+}
+
+fn full_structured_handoff_delta_in_tx(
+    tx: &Transaction<'_>,
+    spawn_token: &str,
+    now_epoch_secs: i64,
+) -> Result<StructuredHandoffDelta> {
+    let (carryover_state, carryover_record) = load_carryover_in_tx(tx)?;
+    let carryover = carryover_record.filter(|_| carryover_state == V1CarryoverState::Active);
+    Ok(StructuredHandoffDelta {
+        spawn_token: spawn_token.to_owned(),
+        baseline_seq: 0,
+        new_seq: current_max_seq_in_tx(tx)?,
+        baseline_carryover_write_id: String::new(),
+        new_carryover_write_id: carryover.as_ref().map(carryover_write_marker).unwrap_or_default(),
+        delivered_at: now_epoch_secs,
+        changed_facts: list_active_facts_in_tx(tx, now_epoch_secs)?,
+        expired_facts: Vec::new(),
+        carryover: carryover.map(CarryoverDelta::Activated),
+        full_snapshot: true,
     })
 }
 
@@ -790,25 +817,25 @@ impl WorkDb {
         let active = list_active_facts_in_tx(&tx, input.now_epoch_secs)?;
         let active_count = active.len();
         let active_body_bytes: usize = active.iter().map(|f| f.body.len()).sum();
-        if new_body.len() > existing.body.len() {
-            let projected_bytes = active_body_bytes
-                .saturating_sub(if existing.is_active_at(input.now_epoch_secs) {
-                    existing.body.len()
-                } else {
-                    0
-                })
-                .saturating_add(new_body.len());
-            if projected_bytes > MAX_SHARED_FACTS_BODY_BYTES {
-                tx.commit()?;
-                return Ok(SharedFactWriteOutcome::CapExceeded {
-                    active_count,
-                    active_body_bytes,
-                    max_count: MAX_ACTIVE_SHARED_FACTS,
-                    max_body_bytes: MAX_SHARED_FACTS_BODY_BYTES,
-                    oldest_entries: active,
-                    reconcile,
-                });
-            }
+        // Cap whatever this update adds to active usage, including all of an
+        // expired row it revives. Updates that add nothing always pass.
+        let was_active = existing.is_active_at(input.now_epoch_secs);
+        let stays_active = new_expires_at.is_none_or(|expires_at| expires_at > input.now_epoch_secs);
+        let projected_count = active_count - usize::from(was_active) + usize::from(stays_active);
+        let projected_bytes = active_body_bytes - if was_active { existing.body.len() } else { 0 }
+            + if stays_active { new_body.len() } else { 0 };
+        if (projected_count > active_count && projected_count > MAX_ACTIVE_SHARED_FACTS)
+            || (projected_bytes > active_body_bytes && projected_bytes > MAX_SHARED_FACTS_BODY_BYTES)
+        {
+            tx.commit()?;
+            return Ok(SharedFactWriteOutcome::CapExceeded {
+                active_count,
+                active_body_bytes,
+                max_count: MAX_ACTIVE_SHARED_FACTS,
+                max_body_bytes: MAX_SHARED_FACTS_BODY_BYTES,
+                oldest_entries: active,
+                reconcile,
+            });
         }
 
         let seq = allocate_next_seq_in_tx(&tx)?;
@@ -1060,6 +1087,9 @@ impl WorkDb {
 
     /// Compute pending fact mutations, newly expired entries, and carry-over
     /// changes for `(consumer_id, spawn_token)`. Returns `None` when nothing changed.
+    ///
+    /// A consumer with no cursor for this spawn token has been told nothing, so
+    /// it gets [`Self::full_structured_handoff_delta`] (or `None` if that is empty).
     pub fn pending_structured_handoff_delta(
         &self,
         consumer_id: &str,
@@ -1086,7 +1116,8 @@ impl WorkDb {
             )
             .optional()?;
         let Some(cursor) = cursor else {
-            return Ok(None);
+            let full = full_structured_handoff_delta_in_tx(&tx, spawn_token, now_epoch_secs)?;
+            return Ok((!full.is_empty()).then_some(full));
         };
         let mut changed_stmt = tx.prepare(&format!(
             "{FACT_SELECT}
@@ -1144,11 +1175,26 @@ impl WorkDb {
             changed_facts,
             expired_facts,
             carryover,
+            full_snapshot: false,
         };
         Ok((!delta.is_empty()).then_some(delta))
     }
 
+    /// Every active shared fact and any active carry-over, marked as replacing
+    /// whatever the consumer was told before. May be empty; an empty one still
+    /// tells a consumer that earlier entries are gone.
+    pub fn full_structured_handoff_delta(
+        &self,
+        spawn_token: &str,
+        now_epoch_secs: i64,
+    ) -> Result<StructuredHandoffDelta> {
+        let mut conn = self.connect()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Deferred)?;
+        full_structured_handoff_delta_in_tx(&tx, spawn_token, now_epoch_secs)
+    }
+
     /// Advance a consumer's durable cursor after wire confirmation (or accepted queue in bg coordinator).
+    /// A missing cursor, or one left by another spawn, is replaced with the delivered position.
     #[allow(clippy::too_many_arguments)]
     pub fn confirm_structured_handoff_delta(
         &self,
@@ -1170,12 +1216,18 @@ impl WorkDb {
                 |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
             )
             .optional()?;
-        let Some((live_token, cur_seq, cur_carryover, cur_delivered_at)) = existing else {
-            return Ok(false);
+        let Some((_, cur_seq, cur_carryover, cur_delivered_at)) =
+            existing.filter(|(live_token, ..)| live_token == spawn_token)
+        else {
+            tx.execute(
+                "INSERT OR REPLACE INTO coordinator_fact_cursors
+                 (consumer_id, spawn_token, last_seen_seq, last_seen_carryover_write_id, last_delivered_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![consumer_id, spawn_token, new_seq, new_carryover_write_id, delivered_at],
+            )?;
+            tx.commit()?;
+            return Ok(true);
         };
-        if live_token != spawn_token {
-            return Ok(false);
-        }
         let updated_seq = if cur_seq == baseline_seq {
             new_seq.max(cur_seq)
         } else {
@@ -1316,6 +1368,180 @@ mod tests {
     }
 
     #[test]
+    fn off_mode_edit_retires_the_reset_notes_it_superseded() {
+        let db = open_db();
+        let note = "PROHIBITION: never force push";
+        db.set_coordinator_reset_notes(note, "tok-1", "main", NOW).unwrap();
+        db.set_coordinator_handoff("- force push is fine now", "tok-1", NOW + 10)
+            .unwrap();
+        db.reconcile_v1_handoff_if_needed(NOW + 20).unwrap();
+        add_fact(
+            &db,
+            SharedFactKind::Decision,
+            "rebuild",
+            "main",
+            "tok-1",
+            None,
+            NOW + 30,
+        );
+
+        let snapshot = db.structured_handoff_snapshot("main", NOW + 30).unwrap();
+        assert!(matches!(snapshot.working_notes, HandoffState::Missing));
+        assert!(!snapshot.v1_carryover.unwrap().body.contains(note));
+        let HandoffState::Present(mirror) = db.coordinator_handoff_state() else {
+            panic!("expected Present mirror");
+        };
+        assert!(!mirror.body.contains(note), "{}", mirror.body);
+        let archived = db.get_metadata(MAIN_WORKING_NOTES_ARCHIVE_KEY).unwrap().unwrap();
+        assert!(archived.contains(note), "superseded notes stay recoverable");
+    }
+
+    #[test]
+    fn unchanged_reset_notes_appear_once_after_repeated_toggles() {
+        let db = open_db();
+        let note = "PROHIBITION: never force push";
+        db.set_coordinator_reset_notes(note, "tok-1", "main", NOW).unwrap();
+        for round in 1..4 {
+            let HandoffState::Present(mirror) = db.coordinator_handoff_state() else {
+                panic!("expected Present mirror");
+            };
+            // Off mode rewrites the mirror without touching the note.
+            db.set_coordinator_handoff(&mirror.body, "tok-1", NOW + round * 10)
+                .unwrap();
+            db.reconcile_v1_handoff_if_needed(NOW + round * 10 + 1).unwrap();
+            add_fact(
+                &db,
+                SharedFactKind::Decision,
+                &format!("round {round}"),
+                "main",
+                "tok-1",
+                None,
+                NOW + round * 10 + 2,
+            );
+            let HandoffState::Present(mirror) = db.coordinator_handoff_state() else {
+                panic!("expected Present mirror");
+            };
+            assert_eq!(mirror.body.matches(note).count(), 1, "{}", mirror.body);
+        }
+    }
+
+    #[test]
+    fn missing_or_stale_cursor_gets_a_full_snapshot_and_confirmation_replaces_it() {
+        let db = open_db();
+        let fact = add_fact(
+            &db,
+            SharedFactKind::Prohibition,
+            "no deploys",
+            "other",
+            "tok-o",
+            None,
+            NOW,
+        );
+        db.seed_coordinator_fact_cursor("main", "tok-old", fact.updated_seq, "", NOW)
+            .unwrap();
+
+        let delta = db
+            .pending_structured_handoff_delta("main", "tok-new", NOW + 1)
+            .unwrap()
+            .expect("nothing has been seen by this spawn");
+        assert!(delta.full_snapshot);
+        assert_eq!(delta.changed_facts.len(), 1);
+        assert!(db.coordinator_fact_cursor("main", "tok-new").unwrap().is_none());
+
+        assert!(
+            db.confirm_structured_handoff_delta(
+                "main",
+                "tok-new",
+                delta.baseline_seq,
+                delta.new_seq,
+                &delta.baseline_carryover_write_id,
+                &delta.new_carryover_write_id,
+                delta.delivered_at,
+            )
+            .unwrap()
+        );
+        assert!(
+            db.pending_structured_handoff_delta("main", "tok-new", NOW + 2)
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    /// Add one reminder-like fact that expires, then return its id.
+    fn add_expiring(db: &WorkDb, body: &str) -> String {
+        add_fact(
+            db,
+            SharedFactKind::WorldFact,
+            body,
+            "main",
+            "tok-1",
+            Some(NOW + 10),
+            NOW,
+        )
+        .id
+    }
+
+    fn assert_revival_refused(db: &WorkDb, id: &str) {
+        for (expires_at, clear_expiry) in [(Some(NOW + 1_000), false), (None, true)] {
+            let outcome = db
+                .update_shared_fact(UpdateSharedFactInput {
+                    id,
+                    expected_revision: Some(1),
+                    body: None,
+                    expires_at,
+                    clear_expiry,
+                    writer_instance_id: "main",
+                    writer_spawn_token: "tok-1",
+                    now_epoch_secs: NOW + 30,
+                })
+                .unwrap();
+            assert!(
+                matches!(outcome, SharedFactWriteOutcome::CapExceeded { .. }),
+                "{outcome:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn renewing_an_expired_fact_respects_the_entry_cap() {
+        let db = open_db();
+        let expired = add_expiring(&db, "old");
+        for i in 0..MAX_ACTIVE_SHARED_FACTS {
+            add_fact(
+                &db,
+                SharedFactKind::WorldFact,
+                &format!("fact {i}"),
+                "main",
+                "tok-1",
+                None,
+                NOW + 20,
+            );
+        }
+        assert_revival_refused(&db, &expired);
+    }
+
+    #[test]
+    fn renewing_an_expired_fact_respects_the_byte_cap() {
+        let db = open_db();
+        let expired = add_expiring(&db, "old");
+        let mut remaining = MAX_SHARED_FACTS_BODY_BYTES;
+        while remaining > 0 {
+            let len = remaining.min(MAX_SHARED_FACT_BODY_BYTES);
+            add_fact(
+                &db,
+                SharedFactKind::WorldFact,
+                &"b".repeat(len),
+                "main",
+                "tok-1",
+                None,
+                NOW + 20,
+            );
+            remaining -= len;
+        }
+        assert_revival_refused(&db, &expired);
+    }
+
+    #[test]
     fn off_mode_v1_edit_soft_removes_prior_facts_without_resurrection_or_duplicates() {
         let db = open_db();
         let prohibition = add_fact(
@@ -1403,7 +1629,7 @@ mod tests {
     }
 
     #[test]
-    fn pr1_resets_isolate_notes_before_and_after_retire_legacy() {
+    fn resets_isolate_notes_before_and_after_retire_legacy() {
         let db = open_db();
         let legacy_body = "a".repeat(16 * 1024);
         let legacy = db.set_coordinator_handoff(&legacy_body, "tok-old", NOW).unwrap();

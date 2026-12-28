@@ -127,7 +127,15 @@ pub(super) async fn handle_get_coordinator_handoff(ctx: Dispatch, req: FrontendR
             }
         }
         match work_db.structured_handoff_snapshot(&caller_instance_id, now) {
-            Ok(snapshot) => Some(structured_handoff_view(&snapshot, current.as_deref(), now)),
+            Ok(snapshot) => {
+                let mut view = structured_handoff_view(&snapshot, current.as_deref(), now);
+                // The background coordinator shares `main`'s instance id but
+                // is not the session those notes are private to.
+                if peer_class == PeerClass::BackgroundCoordinator {
+                    view.working_notes = None;
+                }
+                Some(view)
+            }
             Err(err) => {
                 tracing::error!(?err, "get_coordinator_handoff failed to read structured handoff");
                 return send_work_error(
@@ -141,7 +149,17 @@ pub(super) async fn handle_get_coordinator_handoff(ctx: Dispatch, req: FrontendR
         None
     };
     let handoff_state = if structured.is_some() {
-        work_db.coordinator_handoff_state()
+        // The rollback mirror embeds `main`'s reset notes, so only `main` sees
+        // it; everything shared in it is already in the structured view.
+        match work_db.coordinator_handoff_state() {
+            HandoffState::Present(_)
+                if peer_class == PeerClass::BackgroundCoordinator
+                    || caller_instance_id != boss_work_db::MAIN_COORDINATOR_INSTANCE_ID =>
+            {
+                HandoffState::Missing
+            }
+            state => state,
+        }
     } else {
         work_db
             .coordinator_successor_handoff(&caller_instance_id, replaced)
@@ -1043,7 +1061,10 @@ fn handle_structured_mutation(
         SharedFactWriteOutcome, UpdateSharedFactInput,
     };
 
-    let mirror_view = |mirror: Option<boss_engine_storage_values::CoordinatorHandoff>| match mirror {
+    // The mirror embeds `main`'s reset notes; no other instance gets it back.
+    let mirror_view = |mirror: Option<boss_engine_storage_values::CoordinatorHandoff>| match mirror
+        .filter(|_| instance_id == boss_work_db::MAIN_COORDINATOR_INSTANCE_ID)
+    {
         Some(h) => handoff_view(&h, current_spawn_token, now),
         None => placeholder_handoff_view(writer, instance_id, now),
     };
@@ -1502,15 +1523,19 @@ pub(super) fn handoff_delta_source_for_instance(
                 return;
             }
             if let Some(structured) = &pending.structured {
-                if let Err(err) = mark_db.confirm_structured_handoff_delta(
-                    &mark_instance_id,
-                    &structured.spawn_token,
-                    structured.baseline_seq,
-                    structured.new_seq,
-                    &structured.baseline_carryover_write_id,
-                    &structured.new_carryover_write_id,
-                    structured.delivered_at,
-                ) {
+                // Confirmation replaces the cursor, so a delta composed for
+                // another spawn must not reach it.
+                if structured.spawn_token == record.spawn_token
+                    && let Err(err) = mark_db.confirm_structured_handoff_delta(
+                        &mark_instance_id,
+                        &structured.spawn_token,
+                        structured.baseline_seq,
+                        structured.new_seq,
+                        &structured.baseline_carryover_write_id,
+                        &structured.new_carryover_write_id,
+                        structured.delivered_at,
+                    )
+                {
                     tracing::warn!(
                         instance_id = %mark_instance_id,
                         error = %format!("{err:#}"),

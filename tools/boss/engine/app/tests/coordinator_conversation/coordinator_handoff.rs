@@ -509,3 +509,166 @@ fn inline_handoff_text_is_dropped_from_a_rejected_callers_argv() {
     let stdin = ["boss", "handoff", "write", "--authorization", "wrong", "-"].map(str::to_owned);
     assert_eq!(coordinator_handoff::redact_inline_handoff_text(&stdin), stdin.join(" "));
 }
+
+// Structured shared facts (`coordinator_structured_handoff` on).
+
+const PRIVATE_NOTE: &str = "MAIN PRIVATE NOTE";
+
+fn structured_server_state() -> (TestServer, tempfile::TempDir) {
+    let (state, dir) = server_state();
+    state
+        .feature_flags
+        .set(boss_feature_flags::COORDINATOR_STRUCTURED_HANDOFF_FLAG, true)
+        .unwrap();
+    state
+        .work_db
+        .set_coordinator_reset_notes(PRIVATE_NOTE, "tok-main", "main", 1_000)
+        .unwrap();
+    (state, dir)
+}
+
+async fn mutate_as(
+    state: &TestServer,
+    peer_pid: Option<libc::pid_t>,
+    instance_id: &str,
+    mutation: boss_protocol::CoordinatorHandoffMutation,
+) -> FrontendEvent {
+    let authorization = state
+        .work_db
+        .coordinator_handoff_authorization_for_instance(instance_id)
+        .unwrap()
+        .unwrap();
+    let sink = make_session_sink();
+    coordinator_handoff::handle_set_coordinator_handoff(
+        state.dispatch_ctx_with_peer_pid(&sink, "session-test", "req-1", peer_pid),
+        FrontendRequest::SetCoordinatorHandoff {
+            body: String::new(),
+            authorization,
+            expected_write_id: None,
+            mutation: Some(mutation),
+        },
+    )
+    .await;
+    sole_response(&sink).await
+}
+
+async fn show_as(state: &TestServer, peer_pid: libc::pid_t) -> FrontendEvent {
+    let sink = make_session_sink();
+    coordinator_handoff::handle_get_coordinator_handoff(
+        state.dispatch_ctx_with_peer_pid(&sink, "session-test", "req-1", Some(peer_pid)),
+        FrontendRequest::GetCoordinatorHandoff { redeliver: false },
+    )
+    .await;
+    sole_response(&sink).await
+}
+
+fn fact_add(body: &str) -> boss_protocol::CoordinatorHandoffMutation {
+    boss_protocol::CoordinatorHandoffMutation::FactAdd {
+        kind: boss_protocol::SharedFactKind::WorldFact,
+        product: None,
+        expires_at: None,
+        body: body.to_owned(),
+    }
+}
+
+fn stored_facts(state: &TestServer) -> Vec<boss_engine_storage_values::SharedFact> {
+    let now = boss_engine_utils::epoch_time::now_epoch_secs();
+    state
+        .work_db
+        .structured_handoff_snapshot("main", now)
+        .unwrap()
+        .active_facts
+}
+
+fn own_pid() -> libc::pid_t {
+    std::process::id() as libc::pid_t
+}
+
+#[tokio::test]
+async fn an_added_fact_shows_up_in_the_structured_view() {
+    let (state, _dir) = structured_server_state();
+    let reply = mutate_as(&state, Some(own_pid()), "main", fact_add("greyarea is offline")).await;
+    assert!(
+        matches!(reply, FrontendEvent::CoordinatorHandoffSet { .. }),
+        "{reply:?}"
+    );
+
+    let FrontendEvent::CoordinatorHandoffResult {
+        structured: Some(structured),
+        ..
+    } = show_as(&state, own_pid()).await
+    else {
+        panic!("expected a structured result");
+    };
+    assert_eq!(structured.facts.len(), 1);
+    assert_eq!(structured.facts[0].body, "greyarea is offline");
+}
+
+#[tokio::test]
+async fn fact_mutations_are_refused_for_non_coordinators_and_with_the_flag_off() {
+    let (state, _dir) = structured_server_state();
+    for peer in [None, Some(1)] {
+        let reply = mutate_as(&state, peer, "main", fact_add("nope")).await;
+        assert!(error_message(reply).contains("handoff write rejected"));
+    }
+
+    state
+        .feature_flags
+        .set(boss_feature_flags::COORDINATOR_STRUCTURED_HANDOFF_FLAG, false)
+        .unwrap();
+    let reply = mutate_as(&state, Some(own_pid()), "main", fact_add("nope")).await;
+    assert!(error_message(reply).contains("unavailable while coordinator_structured_handoff is off"));
+    assert!(stored_facts(&state).is_empty());
+}
+
+#[tokio::test]
+async fn a_stale_revision_is_reported_as_a_conflict() {
+    let (state, _dir) = structured_server_state();
+    mutate_as(&state, Some(own_pid()), "main", fact_add("first")).await;
+    let id = stored_facts(&state)[0].id.clone();
+
+    let reply = mutate_as(
+        &state,
+        Some(own_pid()),
+        "main",
+        boss_protocol::CoordinatorHandoffMutation::FactUpdate {
+            id,
+            expected_revision: Some(99),
+            body: Some("second".to_owned()),
+            expires_at: None,
+            clear_expiry: false,
+        },
+    )
+    .await;
+
+    assert!(
+        matches!(reply, FrontendEvent::CoordinatorHandoffConflict { detail: Some(_), .. }),
+        "{reply:?}"
+    );
+    assert_eq!(stored_facts(&state)[0].body, "first");
+}
+
+#[tokio::test]
+async fn the_background_coordinator_does_not_see_mains_notes() {
+    let (cfg, _temp) = boss_engine_test_support::frontend::handoff_config();
+    let state = TestServer::from_runtime_config(cfg, None, None, ServerStateOverrides::default()).unwrap();
+    state
+        .work_db
+        .set_coordinator_reset_notes(PRIVATE_NOTE, "tok-main", "main", 1_000)
+        .unwrap();
+    state.set_bg_coordinator_pid(Some(own_pid()));
+
+    let reply = show_as(&state, own_pid()).await;
+
+    assert!(
+        matches!(
+            reply,
+            FrontendEvent::CoordinatorHandoffResult {
+                structured: Some(_),
+                ..
+            }
+        ),
+        "{reply:?}"
+    );
+    assert!(!serde_json::to_string(&reply).unwrap().contains(PRIVATE_NOTE));
+}

@@ -678,6 +678,16 @@ pub fn compose_structured_handoff_delta(
 ) -> String {
     use boss_engine_storage_values::CarryoverDelta;
     let mut lines = Vec::new();
+    if delta.full_snapshot {
+        lines.push(
+            "- FULL SNAPSHOT: this replaces every shared fact and legacy carry-over you were told about \
+             earlier; anything not listed here is no longer active."
+                .to_owned(),
+        );
+        if delta.changed_facts.is_empty() && delta.carryover.is_none() {
+            lines.push("- No active shared facts or legacy carry-over.".to_owned());
+        }
+    }
     let mut emitted_expired = std::collections::BTreeSet::new();
     for fact in &delta.changed_facts {
         if fact.is_removed() {
@@ -845,6 +855,13 @@ pub fn render_structured_handoff_section(
                 out.push_str(&format!(
                     "\n## Session notes (private to this instance)\n\nHANDOFF UNREADABLE: {error}\n"
                 ));
+            }
+            HandoffState::Missing if previous.is_some() => {
+                out.push_str(
+                    "\n## Session notes (private to this instance)\n\n\
+                     NO SESSION NOTES: the previous session saved no reset notes. This is not the same as \
+                     having nothing to hand off; tell the operator and ask what to carry over.\n",
+                );
             }
             HandoffState::Missing => {}
         }
@@ -1463,6 +1480,39 @@ mod tests {
         let text = brief(&HandoffState::Missing, None, CoordinatorStartReason::FirstCreation);
         assert!(text.contains("NO HANDOFF: none is expected"), "{text}");
         assert!(!text.contains("NO HANDOFF AVAILABLE"), "{text}");
+    }
+
+    fn structured_brief_without_notes(previous: Option<&PreviousSession>) -> String {
+        let snapshot = boss_engine_storage_values::StructuredHandoffSnapshot {
+            active_facts: Vec::new(),
+            v1_carryover: None,
+            v1_carryover_state: boss_engine_storage_values::V1CarryoverState::Retired,
+            working_notes: HandoffState::Missing,
+            current_seq: 0,
+        };
+        compose_start_brief(
+            StartBriefInputs::builder()
+                .state(&HandoffState::Missing)
+                .maybe_previous(previous)
+                .reason(CoordinatorStartReason::SessionMissing)
+                .now_epoch_secs(NOW)
+                .guidance(&[])
+                .structured_handoff(&snapshot)
+                .build(),
+        )
+    }
+
+    #[test]
+    fn structured_brief_says_when_the_previous_session_left_no_notes() {
+        let out = structured_brief_without_notes(Some(&previous("tok-1", None)));
+        assert!(out.contains("NO SESSION NOTES"), "got: {out}");
+        assert!(out.contains("ask what to carry over"), "got: {out}");
+    }
+
+    #[test]
+    fn structured_brief_does_not_warn_about_notes_on_the_first_session() {
+        let out = structured_brief_without_notes(None);
+        assert!(!out.contains("NO SESSION NOTES"), "got: {out}");
     }
 
     #[test]

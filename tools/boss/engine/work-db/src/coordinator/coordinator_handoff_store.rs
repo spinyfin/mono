@@ -15,8 +15,12 @@ pub const V1_CARRYOVER_STATE_KEY: &str = "coordinator.handoff.v1_carryover_state
 pub const V1_ARCHIVE_METADATA_KEY: &str = "coordinator.handoff.v1_archive";
 /// Metadata key recording the last `write_id` written by the v2 rollback mirror.
 pub const LAST_V2_MIRROR_WRITE_ID_KEY: &str = "coordinator.handoff.last_v2_mirror_write_id";
-/// Metadata key holding `main`'s private PR 1 reset / pre-upgrade notes.
+/// Metadata key holding `main`'s private session notes: what it saved with
+/// `boss handoff write` before a reset, private to the next `main` session.
 pub const MAIN_WORKING_NOTES_KEY: &str = "coordinator.working_notes.main";
+/// Metadata key holding the recoverable copy of [`MAIN_WORKING_NOTES_KEY`] as it
+/// stood when an off-mode `coordinator.handoff` edit superseded it.
+pub const MAIN_WORKING_NOTES_ARCHIVE_KEY: &str = "coordinator.working_notes.main.superseded";
 
 /// Metadata key for the handoff body belonging to `instance_id`. For `main`
 /// this is [`HANDOFF_METADATA_KEY`]; for a secondary it is

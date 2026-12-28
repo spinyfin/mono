@@ -155,18 +155,14 @@ impl BgCoordinatorDispatcher {
                 last_write_id = None;
                 last_handoff_intent_id = None;
                 needs_persist = true;
-                if self.structured_handoff_enabled() {
-                    self.reset_structured_cursor_to_empty();
-                }
+                self.reset_structured_cursor_to_empty();
             } else if let Some(intent_id) = last_handoff_intent_id
                 && self.intent_withdrawn_before_dispatch(&session.record.generation_id, intent_id)?
             {
                 last_write_id = None;
                 last_handoff_intent_id = None;
                 needs_persist = true;
-                if self.structured_handoff_enabled() {
-                    self.reset_structured_cursor_to_empty();
-                }
+                self.reset_structured_cursor_to_empty();
             }
             if needs_persist
                 && let Err(error) = self.db.record_bg_coordinator_handoff_sync(
@@ -488,38 +484,19 @@ impl BgCoordinatorDispatcher {
                 next_unreadable = Some(error.clone());
             }
             match existing_cursor {
+                // Nothing is known about what this generation was told (for
+                // example a withdrawn delta after a restart), so replace it
+                // all, even when nothing is active any more.
                 None => {
-                    if let Ok(snapshot) = self
+                    let full = self
                         .db
-                        .structured_handoff_snapshot(boss_work_db::MAIN_COORDINATOR_INSTANCE_ID, now)
-                    {
-                        let carryover = (snapshot.v1_carryover_state
-                            == boss_engine_storage_values::V1CarryoverState::Active)
-                            .then_some(snapshot.v1_carryover.clone())
-                            .flatten()
-                            .map(boss_engine_storage_values::CarryoverDelta::Activated);
-                        let synth = boss_engine_storage_values::StructuredHandoffDelta {
-                            spawn_token: session.record.generation_id.clone(),
-                            baseline_seq: 0,
-                            new_seq: snapshot.current_seq,
-                            baseline_carryover_write_id: String::new(),
-                            new_carryover_write_id: snapshot.active_carryover_write_id(),
-                            delivered_at: now,
-                            changed_facts: snapshot.active_facts.clone(),
-                            expired_facts: Vec::new(),
-                            carryover,
-                        };
-                        if !synth.is_empty() {
-                            let rendered =
-                                crate::coordinator_handoff::compose_structured_handoff_delta(&synth, now, true);
-                            delta_text = Some(match delta_text {
-                                Some(prev) => format!("{prev}\n{rendered}"),
-                                None => rendered,
-                            });
-                        }
-                        structured_seed_after_queue =
-                            Some((snapshot.current_seq, snapshot.active_carryover_write_id(), now));
-                    }
+                        .full_structured_handoff_delta(&session.record.generation_id, now)?;
+                    let rendered = crate::coordinator_handoff::compose_structured_handoff_delta(&full, now, true);
+                    delta_text = Some(match delta_text {
+                        Some(prev) => format!("{prev}\n{rendered}"),
+                        None => rendered,
+                    });
+                    structured_seed_after_queue = Some((full.new_seq, full.new_carryover_write_id, now));
                 }
                 Some(prev_cursor) => {
                     if let Some(delta) = self.db.pending_structured_handoff_delta(
@@ -769,9 +746,7 @@ impl BgCoordinatorDispatcher {
                     (None, None)
                 }
             };
-            if let Some(rollback) = cursor_rollback
-                && self.structured_handoff_enabled()
-            {
+            if let Some(rollback) = cursor_rollback {
                 match rollback {
                     Some(prev) => {
                         let _ = self.db.seed_coordinator_fact_cursor(

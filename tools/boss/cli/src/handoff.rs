@@ -185,36 +185,16 @@ fn parse_fact_kind(raw: &str) -> Result<SharedFactKind, String> {
 }
 
 fn parse_duration_secs(raw: &str) -> Result<i64, CliError> {
-    let trimmed = raw.trim();
-    if trimmed.len() < 2 {
-        return Err(CliError::usage(format!(
-            "invalid duration {raw:?}; expected e.g. 30m, 4h, 2d, or 14d"
-        )));
-    }
-    let (digits, unit) = trimmed.split_at(trimmed.len() - 1);
-    let value: i64 = digits.parse().map_err(|_| {
+    let invalid = |detail: String| {
         CliError::usage(format!(
-            "invalid duration {raw:?}; expected positive integer + s|m|h|d|w"
+            "invalid duration {raw:?}; expected e.g. 30m, 4h, 2d, or 14d ({detail})"
         ))
-    })?;
-    if value <= 0 {
-        return Err(CliError::usage(format!("duration {raw:?} must be positive")));
-    }
-    let multiplier = match unit {
-        "s" => 1,
-        "m" => 60,
-        "h" => 3600,
-        "d" => 86_400,
-        "w" => 7 * 86_400,
-        _ => {
-            return Err(CliError::usage(format!(
-                "invalid duration unit in {raw:?}; expected s, m, h, d, or w"
-            )));
-        }
     };
-    value
-        .checked_mul(multiplier)
-        .ok_or_else(|| CliError::usage(format!("duration {raw:?} overflows")))
+    let secs = boss_engine_utils::duration::parse_compact_duration_secs(raw).map_err(invalid)?;
+    if secs == 0 {
+        return Err(invalid("must be positive".to_owned()));
+    }
+    i64::try_from(secs).map_err(|_| invalid("overflows".to_owned()))
 }
 
 fn parse_expiry(expires_in: Option<&str>, expires_at: Option<&str>) -> Result<Option<i64>, CliError> {
@@ -654,6 +634,22 @@ fn print_handoff(handoff: &Option<CoordinatorHandoffView>) {
 mod tests {
     use super::HandoffCommand;
     use clap::Parser;
+
+    #[test]
+    fn expiry_durations_are_accepted_or_refused_without_panicking() {
+        for (raw, secs) in [
+            ("45s", 45),
+            ("30m", 1_800),
+            ("4h", 14_400),
+            ("2d", 172_800),
+            ("1w", 604_800),
+        ] {
+            assert_eq!(super::parse_duration_secs(raw).ok(), Some(secs), "{raw}");
+        }
+        for raw in ["", "m", "0m", "-1h", "5y", "1é", "é", "99999999999999999999d"] {
+            assert!(super::parse_duration_secs(raw).is_err(), "{raw}");
+        }
+    }
 
     #[test]
     fn legacy_handoff_read_does_not_request_redelivery() {

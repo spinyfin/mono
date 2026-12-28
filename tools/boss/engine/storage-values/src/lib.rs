@@ -457,6 +457,10 @@ pub struct StructuredHandoffDelta {
     pub changed_facts: Vec<SharedFact>,
     pub expired_facts: Vec<SharedFact>,
     pub carryover: Option<CarryoverDelta>,
+    /// The consumer's delivered state is unknown, so this delta lists everything
+    /// active and replaces whatever the consumer was told before.
+    #[builder(default)]
+    pub full_snapshot: bool,
 }
 
 impl StructuredHandoffDelta {
