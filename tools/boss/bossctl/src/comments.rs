@@ -16,7 +16,8 @@ use anyhow::{Context, Result, bail};
 use boss_protocol::{AnswerAgentRun, CommentWithThread, WorkComment};
 use clap::Subcommand;
 
-use super::{dispatch_stats::parse_duration_ms, open_state_db};
+use super::open_state_db;
+use bossctl_offline_args::parse_duration_ms;
 
 #[derive(Subcommand, Debug)]
 pub(crate) enum CommentsAction {

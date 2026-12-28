@@ -59,3 +59,6 @@ pub use service::{EnrollmentService, ServiceLimits};
 pub use session::{CloseReason, StreamGuard, admit};
 pub use store::HostState;
 pub use token::{EnrollmentToken, TOKEN_BYTES};
+
+/// Override the hub host-credential directory for engine and offline tools.
+pub const CREDENTIALS_DIR_ENV: &str = "BOSS_HUB_CREDENTIALS_DIR";

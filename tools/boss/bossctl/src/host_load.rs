@@ -18,7 +18,7 @@ const MAX_TEXT_ROWS: usize = 120;
 
 /// Validate the shared duration syntax and the window's storage bounds.
 pub(crate) fn window_duration_ms(text: &str) -> Result<i64> {
-    let millis = crate::dispatch_stats::parse_duration_ms("--window", text)?;
+    let millis = bossctl_offline_args::parse_duration_ms("--window", text)?;
     if millis == 0 {
         bail!("invalid --window {text:?}: must be positive");
     }

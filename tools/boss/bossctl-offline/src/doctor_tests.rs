@@ -735,12 +735,9 @@ fn a_damaged_mirror_yields_recovered_events_and_reported_losses() {
 
     let damage = loaded.damage_for(exec_id);
     assert_eq!(damage.len(), 2, "both damaged lines must be reported: {damage:?}");
-    assert_eq!(damage[0].shape, boss_engine::dispatch_reader::DamageShape::Concatenated);
+    assert_eq!(damage[0].shape, boss_dispatch_reader::DamageShape::Concatenated);
     assert_eq!(damage[0].recovered, 2);
-    assert_eq!(
-        damage[1].shape,
-        boss_engine::dispatch_reader::DamageShape::Unrecoverable
-    );
+    assert_eq!(damage[1].shape, boss_dispatch_reader::DamageShape::Unrecoverable);
 }
 
 #[test]
@@ -1116,7 +1113,7 @@ fn the_trace_scan_keeps_in_scope_records_and_skips_unreadable_lines() {
 fn diagnose_wait_line_reports_the_engines_reason() {
     use boss_protocol::{CreateChoreInput, CreateExecutionInput, CreateProductInput, ExecutionKind, ExecutionStatus};
 
-    let db = boss_engine::work::WorkDb::open(":memory:".into()).unwrap();
+    let db = boss_work_db::WorkDb::open(":memory:".into()).unwrap();
     let product = db
         .create_product(
             CreateProductInput::builder()
@@ -1252,7 +1249,7 @@ fn diagnose_wait_line_reports_the_engines_reason() {
 #[test]
 fn diagnose_resolves_items_without_execution_or_event_history() {
     use boss_protocol::{CreateChoreInput, CreateProductInput};
-    let db = boss_engine::work::WorkDb::open(":memory:".into()).unwrap();
+    let db = boss_work_db::WorkDb::open(":memory:".into()).unwrap();
     let product = db
         .create_product(
             CreateProductInput::builder()
@@ -1294,7 +1291,7 @@ fn diagnose_resolves_items_without_execution_or_event_history() {
 fn diagnose_header_reports_current_execution_state() {
     use boss_protocol::{CreateChoreInput, CreateExecutionInput, CreateProductInput, ExecutionKind, ExecutionStatus};
 
-    let db = boss_engine::work::WorkDb::open(":memory:".into()).unwrap();
+    let db = boss_work_db::WorkDb::open(":memory:".into()).unwrap();
     let product = db
         .create_product(
             CreateProductInput::builder()

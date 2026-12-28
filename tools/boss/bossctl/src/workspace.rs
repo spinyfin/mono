@@ -206,7 +206,7 @@ mod tests {
             "spinyfin/mono",
         ])
         .expect("parse workspace lease");
-        assert!(cli.json);
+        assert!(cli.global.json);
         let Command::Workspace {
             action:
                 WorkspaceAction::Lease {
@@ -268,7 +268,7 @@ mod tests {
             "81e3a486-e931-47ef-8e57-4c5c8b36a553",
         ])
         .expect("parse workspace release");
-        assert!(rel_cli.json);
+        assert!(rel_cli.global.json);
         assert!(matches!(
             rel_cli.command,
             Command::Workspace {

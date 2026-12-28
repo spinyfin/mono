@@ -6,8 +6,9 @@
 
 use std::path::PathBuf;
 
-use anyhow::{Context, Result, bail};
-use boss_engine::dispatch_reader::{self, DispatchWaitReport, ExecutionKindQueueSummary, PoolQueueSummary};
+use anyhow::Result;
+use boss_dispatch_reader::{self as dispatch_reader, DispatchWaitReport, ExecutionKindQueueSummary, PoolQueueSummary};
+use bossctl_offline_args::parse_duration_ms;
 use serde::Serialize;
 
 use super::{now_epoch_ms, resolve_state_root};
@@ -30,29 +31,6 @@ struct DispatchStatsOutput {
     /// Integrity of the stream these numbers were computed over. See
     /// [`crate::stream_integrity`].
     stream_integrity: serde_json::Value,
-}
-
-/// Parse a relative duration (e.g. `30m`, `6h`, `2d`) into a millisecond
-/// count. Accepts a bare non-negative integer with a `s`/`m`/`h`/`d`
-/// suffix. Shared by every flag that measures "how long ago" — today
-/// `dispatch stats --since` (which subtracts the result from `now_ms` to
-/// get an absolute cutoff, see [`parse_since`]) and `comments list
-/// --older-than` (which compares it directly against an age). `flag` is
-/// the caller's flag name (e.g. `"--since"`, `"--older-than"`), used only
-/// to make the error message name the flag the caller actually passed.
-pub(crate) fn parse_duration_ms(flag: &str, value: &str) -> Result<u128> {
-    let value = value.trim();
-    let (digits, unit_ms) = match value.chars().last() {
-        Some('s') => (&value[..value.len() - 1], 1_000u128),
-        Some('m') => (&value[..value.len() - 1], 60_000u128),
-        Some('h') => (&value[..value.len() - 1], 3_600_000u128),
-        Some('d') => (&value[..value.len() - 1], 86_400_000u128),
-        _ => bail!("invalid {flag} `{value}`: expected a number followed by s/m/h/d, e.g. `30m`"),
-    };
-    let count: u128 = digits
-        .parse()
-        .with_context(|| format!("invalid {flag} `{value}`: expected a number followed by s/m/h/d"))?;
-    Ok(count.saturating_mul(unit_ms))
 }
 
 fn parse_since(value: &str, now_ms: u128) -> Result<u128> {

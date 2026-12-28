@@ -52,7 +52,7 @@ mod tests {
             "--json",
         ])
         .unwrap();
-        assert!(cli.json);
+        assert!(cli.global.json);
         assert!(matches!(
             cli.command,
             Command::Dispatch {

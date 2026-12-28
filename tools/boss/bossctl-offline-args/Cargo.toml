@@ -1,0 +1,9 @@
+[package]
+name = "bossctl-offline-args"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+anyhow = { workspace = true }
+boss-protocol = { path = "../protocol" }
+clap = { workspace = true, features = ["derive"] }

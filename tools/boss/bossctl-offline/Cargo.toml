@@ -1,0 +1,30 @@
+[package]
+name = "bossctl-offline"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+bossctl-offline-args = { path = "../bossctl-offline-args" }
+bossctl-render = { path = "../bossctl-render" }
+boss-command-runner = { path = "../command-runner" }
+boss-dispatch-events = { path = "../engine/dispatch-events" }
+boss-dispatch-reader = { path = "../engine/dispatch-reader" }
+boss-engine-utils = { path = "../engine/utils" }
+boss-execution-contracts = { path = "../engine/execution-contracts" }
+boss-host-enrollment = { path = "../engine/host-enrollment" }
+boss-log-files = { path = "../log-files" }
+boss-protocol = { path = "../protocol" }
+boss-tmux-preflight = { path = "../engine/tmux-preflight" }
+boss-work-db = { path = "../engine/work-db" }
+anyhow = { workspace = true }
+bon = { workspace = true }
+clap = { workspace = true, features = ["derive"] }
+serde = { workspace = true, features = ["derive"] }
+serde_json = { workspace = true }
+tokio = { workspace = true, features = ["full"] }
+
+[dev-dependencies]
+boss-work-db-fixtures = { path = "../engine/work-db-fixtures" }
+tempfile = { workspace = true }
+rcgen = { workspace = true }
+rustls = { workspace = true }

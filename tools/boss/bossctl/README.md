@@ -14,21 +14,12 @@ Boss-tier requests from ordinary worker traffic.
 
 ## Architecture
 
-`bossctl` is a single `clap`-derived binary organised as a tree of
-subcommands. Each verb resolves into one of two backends:
+`bossctl` uses a shared `clap` command surface for offline diagnostics and keeps its engine-facing commands in the main executable.
 
-- **Engine RPC.** Most steering verbs (`agents`, `probe`, `work`,
-  `workspace`, `reveal`, `metrics reset`, `metrics show --live`) open a
-  `BossClient` from `boss-client` and call into the long-running
-  `boss-engine` daemon. These require a live engine — they act on the
-  engine's in-memory `LiveWorkerState` registry and its scheduling and
-  dispatch machinery.
-- **Direct file/DB reads.** Diagnostic verbs that must work when the
-  engine is _wedged_ (`metrics list`, `metrics show`, `hosts *`,
-  `dispatch *`, `live-status debug`, `logs`) read the engine's `state.db`
-  or its on-disk JSONL event/log streams directly, bypassing RPC. This
-  is intentional: an operator needs to inspect a stuck engine, and the
-  file-scan path stays available even when the socket does not answer.
+- **Offline helper.** `logs`, `dispatch tail|stats|diagnose|ghost-active`, `dispatch state --history`, `doctor tmux`, and `enrollment` execute in `bossctl-offline`. Bossctl replaces its process with the helper and forwards the original arguments, standard streams, signals, and exit status. Diagnostics read log files and open existing `state.db` read-only without migrations. Enrollment retains its existing writes to the separate host-credential directory. No engine connection or autostart is needed.
+- **Engine commands.** Steering verbs use the engine connection. The remaining database-backed commands still use their existing database paths. Plain `dispatch state` uses the live engine; only `--history` selects the offline helper.
+
+The app bundle and installer place `bossctl-offline` beside `bossctl`. Set `BOSSCTL_OFFLINE_BIN` to override the helper path in development or tests. A missing or unexecutable helper exits 1 and names the attempted path. Help and argument errors remain available without the helper. Reports over unreadable dispatch records retain exit code 3.
 
 A recurring concern is **worker reference resolution**: an `agent`
 argument may be a run id, a numeric slot id, a crew name (e.g. `Riker`,

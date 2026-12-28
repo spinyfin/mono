@@ -7,7 +7,7 @@ use tokio::sync::broadcast;
 
 static SERVER_OBSERVATIONS: LazyLock<broadcast::Sender<Tmux>> = LazyLock::new(|| broadcast::channel(64).0);
 
-pub(crate) fn server_observed(tmux: &Tmux) {
+pub fn server_observed(tmux: &Tmux) {
     let _ = SERVER_OBSERVATIONS.send(tmux.clone());
 }
 

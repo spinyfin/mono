@@ -29,6 +29,7 @@ BUNDLED_APP_ADDITIONAL_CONTENTS = {
     "//tools/boss/codex-agent-acp:cli_notice": "Resources/licenses/codex-cli",
     "//tools/boss/cli:boss": "Resources/bin",
     "//tools/boss/bossctl:bossctl": "Resources/bin",
+    "//tools/boss/bossctl-offline:bossctl-offline": "Resources/bin",
     "//tools/boss/event-shim:boss-event": "Resources/bin",
     "//tools/boss/agent-host:boss-agent-host": "Resources/bin",
     "//tools/cube:cube": "Resources/bin",

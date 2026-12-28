@@ -2053,6 +2053,7 @@ dependencies = [
  "boss-task-scope",
  "boss-timer-wheel",
  "boss-tmux",
+ "boss-tmux-preflight",
  "boss-transcript-markdown",
  "boss-transcript-tail",
  "boss-usage-report",
@@ -3260,6 +3261,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "boss-tmux-preflight"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "boss-log-files",
+ "boss-protocol",
+ "boss-tmux",
+ "tokio",
+]
+
+[[package]]
 name = "boss-transcript-markdown"
 version = "0.1.0"
 dependencies = [
@@ -3487,16 +3499,15 @@ dependencies = [
  "boss-engine-utils",
  "boss-execution-contracts",
  "boss-github",
- "boss-host-enrollment",
  "boss-log-files",
  "boss-protocol",
  "boss-protocol-client",
  "boss-work-db-fixtures",
+ "bossctl-offline-args",
+ "bossctl-render",
  "clap",
  "hyper-util",
  "qrcode",
- "rcgen",
- "rustls",
  "serde",
  "serde_json",
  "tempfile",
@@ -3504,6 +3515,50 @@ dependencies = [
  "tokio-stream",
  "tonic",
  "tower 0.4.13",
+]
+
+[[package]]
+name = "bossctl-offline"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "bon",
+ "boss-command-runner",
+ "boss-dispatch-events",
+ "boss-dispatch-reader",
+ "boss-engine-utils",
+ "boss-execution-contracts",
+ "boss-host-enrollment",
+ "boss-log-files",
+ "boss-protocol",
+ "boss-tmux-preflight",
+ "boss-work-db",
+ "boss-work-db-fixtures",
+ "bossctl-offline-args",
+ "bossctl-render",
+ "clap",
+ "rcgen",
+ "rustls",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+]
+
+[[package]]
+name = "bossctl-offline-args"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "boss-protocol",
+ "clap",
+]
+
+[[package]]
+name = "bossctl-render"
+version = "0.1.0"
+dependencies = [
+ "boss-protocol",
 ]
 
 [[package]]

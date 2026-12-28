@@ -1,0 +1,7 @@
+[package]
+name = "bossctl-render"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+boss-protocol = { path = "../protocol" }

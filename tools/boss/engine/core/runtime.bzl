@@ -420,6 +420,7 @@ def runtime_libraries():
             "//tools/boss/engine/transcript-tail",
             "//tools/boss/engine/transient-error",
             "//tools/boss/engine/utility-model",
+            "//tools/boss/engine/tmux-preflight",
             "//tools/boss/engine/utils",
             "//tools/boss/engine/worker-bin",
             "//tools/boss/engine/work-db",

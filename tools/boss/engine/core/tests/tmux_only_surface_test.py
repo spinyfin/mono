@@ -49,6 +49,8 @@ def source_files(root):
         ("protocol/src", ".rs"),
         ("engine/driver/src", ".rs"),
         ("bossctl/src", ".rs"),
+        ("bossctl-offline/src", ".rs"),
+        ("engine/tmux-preflight/src", ".rs"),
         ("app-macos/Sources", ".swift"),
     ):
         count = 0

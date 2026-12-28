@@ -17,6 +17,7 @@ rust_library(
     edition = "2024",
     visibility = [
         "//tools/boss/bossctl:__pkg__",
+        "//tools/boss/bossctl-offline:__pkg__",
         "//tools/boss/engine/core:__pkg__",
         "//tools/boss/engine/spoke:__pkg__",
         "//tools/boss/engine/spoke-adapter:__pkg__",

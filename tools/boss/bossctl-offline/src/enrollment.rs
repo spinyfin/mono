@@ -16,54 +16,11 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, bail};
-use boss_engine::hub::CREDENTIALS_DIR_ENV;
+use boss_host_enrollment::CREDENTIALS_DIR_ENV;
 use boss_host_enrollment::{CredentialError, Denial, HostCredentials, HostState, HostSummary, Policy, SystemClock};
-use clap::Subcommand;
+use bossctl_offline_args::EnrollmentAction;
 
 const ACTOR: &str = "bossctl";
-
-#[derive(Subcommand, Debug)]
-pub(crate) enum EnrollmentAction {
-    /// Mint the single-use enrollment token for one named host.
-    ///
-    /// The token is bound to that host, works once, and expires after 15
-    /// minutes; minting again replaces an unused token. It is shown once. Carry
-    /// it to the host by hand (see the manual host enrollment runbook); it is
-    /// never needed on a command line there.
-    Token {
-        /// The host id to enroll: the id its spoke package was installed with.
-        host_id: String,
-        /// Write the token to this new owner-only file instead of printing it.
-        #[arg(long)]
-        token_out: Option<PathBuf>,
-        /// Open a revoked host again. Without this a revoked host is refused.
-        #[arg(long)]
-        reauthorize: bool,
-        /// The hub's host-credential directory. Defaults to $BOSS_HUB_CREDENTIALS_DIR.
-        #[arg(long)]
-        credentials_dir: Option<PathBuf>,
-    },
-    /// List the hosts the hub has authorized, with their enrollment state.
-    List {
-        /// The hub's host-credential directory. Defaults to $BOSS_HUB_CREDENTIALS_DIR.
-        #[arg(long)]
-        credentials_dir: Option<PathBuf>,
-    },
-    /// Revoke a host's identity.
-    ///
-    /// Its open stream is closed, and it cannot reconnect, renew or enroll
-    /// again until `token --reauthorize` opens it. Workers already running on
-    /// the host are not stopped.
-    Revoke {
-        host_id: String,
-        /// Why the host is being revoked; recorded in the audit trail.
-        #[arg(long)]
-        reason: String,
-        /// The hub's host-credential directory. Defaults to $BOSS_HUB_CREDENTIALS_DIR.
-        #[arg(long)]
-        credentials_dir: Option<PathBuf>,
-    },
-}
 
 pub(crate) fn run(json: bool, action: EnrollmentAction) -> Result<()> {
     let stdout = std::io::stdout();
@@ -234,7 +191,7 @@ fn unix_secs(at: SystemTime) -> u64 {
 }
 
 fn age(span: Duration) -> String {
-    crate::duration_fmt::format_compact_duration(i64::try_from(span.as_secs()).unwrap_or(i64::MAX))
+    bossctl_render::format_compact_duration(i64::try_from(span.as_secs()).unwrap_or(i64::MAX))
 }
 
 #[cfg(test)]

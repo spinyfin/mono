@@ -1,0 +1,39 @@
+load("@mono_crates_rs//bossctl-render:data.bzl", "all_crate_deps")
+load("@rules_rust//rust:defs.bzl", "rust_library", "rust_test")
+
+exports_files(["Cargo.toml"])
+
+rust_library(
+    name = "bossctl-render",
+    srcs = glob(
+        ["src/**/*.rs"],
+        exclude = ["src/main.rs"],
+    ),
+    crate_name = "bossctl_render",
+    crate_root = "src/lib.rs",
+    edition = "2024",
+    visibility = [
+        "//tools/boss/bossctl:__pkg__",
+        "//tools/boss/bossctl-offline:__pkg__",
+    ],
+    deps = [
+        "//tools/boss/protocol",
+    ] + all_crate_deps(
+        cargo_only = True,
+        normal = True,
+    ),
+)
+
+rust_test(
+    name = "bossctl-render_test",
+    size = "small",
+    crate = ":bossctl-render",
+    edition = "2024",
+    deps = [
+        "//tools/boss/protocol",
+    ] + all_crate_deps(
+        cargo_only = True,
+        normal = True,
+        normal_dev = True,
+    ),
+)
