@@ -405,17 +405,15 @@ Breakdown size: 4 entries (4 in-scope, 0 deferred) — Four PRs: three in mono a
 
 ### Extract the temporary-keychain signing code into one shared shell library
 
-Repository: `spinyfin/mono`. Goal delivered: "a repeatable, automated release process, sharing implementation". Move about 760 lines of `tools/boss/installer/sign-boss-app.sh` (the block from the logging and cleanup helpers to `probe_private_key`, excluding `usage` and the notary functions) into a sourced library, and write or edit about 130 more. The diff shows the moved lines twice. Values that are fixed today become variables the caller sets before sourcing: log prefix, setting names, expected certificate-name prefix, scratch and keychain names, and the table of Apple intermediate certificates with their SHA-256 digests. No behaviour change for the Mac app or for `sign-tool`. Keep bash 3.2 compatibility. Follow `sign-standalone-tool.sh`, which is already sourced by the signer for the same reason. Do not change an assertion in `//tools/boss/installer:sign_boss_app_test`, `:sign_boss_app_plan_test`, `//.buildkite/steps/tests:boss_release_signing_flow_test` or `//tools/remote-execution:macos_worker_signing_test`; only their `data` lists may change. The merge also starts a NativeLink worker release, because that pipeline watches the signer; check that it finishes. See section 2 of the design for the Mac release protection and how to go back.
+Repository: `spinyfin/mono`. Goal delivered: "a repeatable, automated release process, sharing implementation". Move about 760 lines of `tools/boss/installer/sign-boss-app.sh` (the block from the logging and cleanup helpers to `probe_private_key`, excluding `usage` and the notary functions) into a sourced library, and write or edit about 130 more. The diff shows the moved lines twice. Values that are fixed today become variables the caller sets before sourcing: log prefix, setting names, expected certificate-name prefix, scratch and keychain names, and the table of Apple intermediate certificates with their SHA-256 digests. No behaviour change for the Mac app or for `sign-tool`. Keep bash 3.2 compatibility. Follow `sign-standalone-tool.sh`, which is already sourced by the signer for the same reason. Do not change an assertion in `//tools/boss/installer:sign_boss_app_test`, `:sign_boss_app_plan_test`, `//.buildkite/steps/tests:boss_release_signing_flow_test` or `//tools/remote-execution:macos_worker_signing_test`; only their `data` lists may change. The merge also starts a NativeLink worker release, because that pipeline watches the signer; check that it finishes. See section 2 of the design for the Mac release protection and how to go back. Done when the existing signer tests pass with no edited assertion and a `BOSS_SIGNING_PREFLIGHT=1` build of the PR branch is green before the merge (or on `main` straight after it, if the secrets cannot be read from a branch).
 
 Task kind: project_task
 
 Major deliverables:
 
-1. `tools/boss/installer/signing-keychain.sh`: scratch directory and cleanup traps, temporary keychain, `.p12` import, key partition list, search-list add/remove, Apple intermediate lookup, identity resolution and the private-key probe, moved out of `sign-boss-app.sh`
-2. `sign-boss-app.sh` sources the library and keeps only what is specific to the Mac app: notarization, app-bundle signing, its subcommands and its settings
-3. `boss-signing-env.sh` gains one generic loader that takes a list of secret names, which its Mac loader calls
-4. Every place that copies or lists the signer also carries the new file: Bazel test data, the NativeLink worker bundle and the NativeLink change filter
-5. Existing signer tests pass with no edited assertion, and a `BOSS_SIGNING_PREFLIGHT=1` build of the PR branch is green before the merge
+1. `tools/boss/installer/signing-keychain.sh`, holding the keychain, certificate and identity code moved out of `sign-boss-app.sh`, which now sources it
+2. One settings loader in `boss-signing-env.sh` that takes a list of secret names, called by the Mac release
+3. The new file carried everywhere the signer is listed or copied: Bazel test data, the NativeLink worker bundle and its change filter
 
 Likely changed files:
 
@@ -448,11 +446,9 @@ Task kind: project_task
 
 Major deliverables:
 
-1. `//tools/testflight:testflight` with three separate commands, `notes`, `upload` and `finish`, and no product constants: bundle ID, repository, path globs, refs and build number are flags
-2. App Store Connect code moved from flunge's `asc.rs` and `notes.rs` with their tests, plus the check that Apple's `processingState` is `VALID`
-3. Release notes come from `//tools/changelog:git_changelog_lib`, linked in process
-4. `bin/testflight` in mono through `REPOBIN.toml`
-5. `testflight-aarch64-apple-darwin` and its checksum attached to each `release-v*` GitHub release by the existing `mono-release` pipeline
+1. `//tools/testflight:testflight` with the commands `notes`, `upload` and `finish`, and no product constants
+2. Tests for each command, including those moved from flunge and new ones for the `VALID` check
+3. `testflight-aarch64-apple-darwin` and its checksum on each `release-v*` GitHub release, and `bin/testflight` in mono
 
 Likely changed files:
 
@@ -486,19 +482,15 @@ Dependencies: none
 
 ### Release the Boss iOS app to TestFlight from a one-step Buildkite pipeline
 
-Repository: `spinyfin/mono`. Goal delivered: "Boss iOS builds reach TestFlight through a repeatable, automated release process". One Buildkite step on `macos-arm64` with concurrency 1, on `main` only, with job retry turned off. The script exits 0 when `BOSS_IOS_TESTFLIGHT_ENABLED` is not `1`; exits 0 on a scheduled run when `git diff --quiet` finds no change under the iOS paths since the last `boss-ios-v*` tag; then runs `bin/testflight notes`, `bazel test`, `bazel build`, `sign-boss-ios.sh`, `bin/testflight upload --validate`, `bin/testflight finish --wait-valid`, and pushes `boss-ios-v<version>-b<build>`. The marketing version is a constant in the script and the build number is `BUILDKITE_BUILD_NUMBER`. `sign-boss-ios.sh` sets `CFBundleShortVersionString`, `CFBundleVersion` and `BossFullVersion` with `plutil` before signing, so no Bazel stamping rule changes. It ships off: the account owner completes the portal steps, registers the pipeline and its hourly schedule, and sets the switch to `1`. The task is finished only when the first build is `VALID` and installed. Sections 2 to 7 of the design give the exact order, checks and failure behaviour.
+Repository: `spinyfin/mono`. Goal delivered: "Boss iOS builds reach TestFlight through a repeatable, automated release process". One Buildkite step on `macos-arm64` with concurrency 1, on `main` only, with job retry turned off. The script exits 0 when `BOSS_IOS_TESTFLIGHT_ENABLED` is not `1`; exits 0 on a scheduled run when `git diff --quiet` finds no change under the iOS paths since the last `boss-ios-v*` tag; then runs `bin/testflight notes`, `bazel test`, `bazel build`, `sign-boss-ios.sh`, `bin/testflight upload --validate`, `bin/testflight finish --wait-valid`, and pushes `boss-ios-v<version>-b<build>`. The marketing version is a constant in the script and the build number is `BUILDKITE_BUILD_NUMBER`. `sign-boss-ios.sh` sets `CFBundleShortVersionString`, `CFBundleVersion` and `BossFullVersion` with `plutil` before signing, so no Bazel stamping rule changes. It ships off: the account owner completes the portal steps, registers the pipeline and its hourly schedule, and sets the switch to `1`. The task is finished only when the first build is `VALID` and installed. Sections 2 to 7 of the design give the exact order, checks and failure behaviour. The PR also moves the IPA unpack, profile and entitlement code out of `install-on-iphone.sh` into `ipa-signing.sh`, which both iOS scripts use; adds the WWDR G3 and G6 certificates with pinned digests; and adds shell tests for the signer and for the skip check.
 
 Task kind: project_task
 
 Major deliverables:
 
-1. `sign-boss-ios.sh`: sets the version keys, embeds the profile, signs with the shared library and packs the IPA
-2. `ipa-signing.sh`: IPA unpack, profile decoding and entitlement code moved out of `install-on-iphone.sh` and used by both scripts
-3. `boss-ios-release.sh` and `pipeline-boss-ios-release.yml`: off switch, one skip check, build, sign, upload, wait for `VALID`, tag
-4. App icon PNG and asset catalog, and `ITSAppUsesNonExemptEncryption = false`
-5. Apple WWDR G3 and G6 intermediate certificates with pinned digests
-6. Shell tests for the signer and the release script, and a one-page runbook
-7. After the account owner's portal steps: a first `VALID` build installed from TestFlight that reports `1.0.0 (<build number>)`
+1. `sign-boss-ios.sh`, which sets the version, signs with the shared library and packs the `.ipa`
+2. The `mono-boss-ios-release` pipeline: one step with the off switch, the skip check, the upload, the wait for `VALID` and the tag, plus a short runbook
+3. A first `VALID` build, with the app icon and encryption key, installed from TestFlight and reporting `1.0.0 (<build number>)`
 
 Likely changed files:
 
@@ -535,17 +527,15 @@ Dependencies: Add `//tools/testflight` and publish it with the existing release-
 
 ### brianduff/flunge: call the shared TestFlight tool and delete flunge's copy
 
-Repository: `brianduff/flunge`, not `spinyfin/mono`. Goal delivered: "sharing implementation with flunge's iOS releases where that is worthwhile". About 130 lines added or edited and about 1,000 deleted. In `ios_testflight_mutate`, keep today's order: check out the commit, `notes`, archive and export, `upload`, push both tags, `finish`, PR comment. Pass neither `--validate` nor `--wait-valid`, so the release behaves as it does today; each can be turned on later by adding the flag. Keep the private-key formatting and key file, because `xcodebuild` reads them. Before merging, run `bin/testflight finish` once by hand against the newest flunge build already in TestFlight, passing its existing notes; it rewrites the same text and proves credentials, app lookup and notes on the real account. To go back, revert the PR: tags, secrets, metadata and pipelines are unchanged, and the old `changelog-v0.1.1` download stays published. Section 1 of the design lists each function that goes and each that stays.
+Repository: `brianduff/flunge`, not `spinyfin/mono`. Goal delivered: "sharing implementation with flunge's iOS releases where that is worthwhile". About 130 lines added or edited and about 1,000 deleted. In `ios_testflight_mutate`, keep today's order: check out the commit, `notes`, archive and export, `upload`, push both tags, `finish`, PR comment. Pass neither `--validate` nor `--wait-valid`, so the release behaves as it does today; each can be turned on later by adding the flag. Keep the private-key formatting and key file, because `xcodebuild` reads them. Before merging, run `bin/testflight finish` once by hand against the newest flunge build already in TestFlight, passing its existing notes; it rewrites the same text and proves credentials, app lookup and notes on the real account. To go back, revert the PR: tags, secrets, metadata and pipelines are unchanged, and the old `changelog-v0.1.1` download stays published. Section 1 of the design lists each function that goes and each that stays. Also delete the `altool` upload call, `capture_command_stderr`, and the fakes and tests that exist only for the deleted code. Archive and export, version bump, tags, build number, release rule, pipeline metadata and PR comment stay unchanged. Done when the first flunge release after the merge reaches TestFlight with its notes.
 
 Task kind: project_task
 
 Major deliverables:
 
-1. PR in `brianduff/flunge` that runs `bin/testflight notes`, `upload` and `finish` in place of its own App Store Connect, upload and release-notes code
-2. Deleted: `src/ios/asc.rs`, `src/ios/notes.rs`, the `altool` upload call, `capture_command_stderr`, and the fakes and tests that exist only for them, about 1,000 lines
-3. `bin/changelog`, its bootstrap script and its lock renamed to `bin/testflight`, pinned to a published `release-v*` version and checksum
-4. Archive and export, version bump, tags, build number, skip rule, pipeline metadata and PR comment unchanged
-5. First flunge release after the merge reaches TestFlight with its notes
+1. flunge's iOS release calls `bin/testflight` for notes, upload and finish
+2. flunge's own copy deleted, about 1,000 lines, including `src/ios/asc.rs` and `src/ios/notes.rs`
+3. `bin/testflight`, its downloader and its lock file, renamed from `bin/changelog` and pinned to a published version and checksum
 
 Likely changed files:
 
