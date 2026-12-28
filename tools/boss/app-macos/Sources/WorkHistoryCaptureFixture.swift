@@ -190,9 +190,18 @@ enum WorkHistoryCaptureFixture {
             append("pr_merged", "Pull request merged: PR #4879", at: morning + 3000, links: [pr])
         }
         if state.hasPrefix("history-merge") {
-            events = mergeEvents(task: task, morning: morning, links: (pr, transcript),
-                                 before: state.hasSuffix("before"))
-            if state == "history-merge-details" { events = events.filter { $0.id == "event-8" } }
+            if state == "history-merge-kinds" {
+                events = []
+                append("merge_requested", "You asked to merge when ready: PR #4879", at: morning + 3000, links: [pr])
+                append("merge_dequeued", "Removed from the merge queue (required checks failed): PR #4879",
+                       at: morning + 3300, links: [pr])
+                append("merge_cancelled", "Merge request cancelled (the task was deleted): PR #4879",
+                       at: morning + 3600, links: [pr])
+            } else {
+                events = mergeEvents(task: task, morning: morning, links: (pr, transcript),
+                                     before: state.hasSuffix("before"))
+                if state == "history-merge-details" { events = events.filter { $0.id == "event-8" } }
+            }
         }
         let runs = state == "history-empty" ? 0
             : state == "history-single" ? 1

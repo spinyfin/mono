@@ -398,7 +398,7 @@ impl Folder {
                 self.requests[r].seen.removed_from_queue = true;
                 self.requests[r].entries.queued = None;
                 let title = named(format!("Removed from the merge queue{plain_why}"), &pr);
-                self.separate(r, event, Kind::MergeDeferred, title);
+                self.separate(r, event, Kind::MergeDequeued, title);
                 self.requests[r].entries.dequeued = self.requests[r].entries.host;
             }
             E::Merged | E::HistoricalState => {
@@ -426,7 +426,7 @@ impl Folder {
                 } else {
                     self.requests[r].seen.ended = true;
                     let title = named(format!("Merge request cancelled{plain_why}"), &pr);
-                    self.separate(r, event, Kind::MergeEnded, title);
+                    self.separate(r, event, Kind::MergeCancelled, title);
                 }
             }
             E::ConfirmationRequired => {

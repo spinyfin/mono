@@ -810,7 +810,7 @@ remaining_requests! {
     /// significant events from `task_status_audit`; clients only display the
     /// resulting page. Replies with [`FrontendEvent::ActivityFeed`].
     GetActivityFeed {
-        /// Product id or slug; all products when omitted.
+        /// Product id, slug, or name; all products when omitted.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         product: Option<String>,
         /// Keep only these event kinds. Empty means every kind.

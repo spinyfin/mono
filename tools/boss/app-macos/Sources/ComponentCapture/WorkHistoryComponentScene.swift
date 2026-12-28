@@ -26,6 +26,7 @@ enum WorkHistoryComponentScene {
         "merge-before",
         "merge",
         "merge-details",
+        "merge-kinds",
         "drafts-before",
         "drafts",
         "lifecycle",

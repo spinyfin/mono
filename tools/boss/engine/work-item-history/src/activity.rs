@@ -418,11 +418,6 @@ fn append_merge_events(
         if ledger_id < scan_lo || ledger_id > scan_hi {
             continue;
         }
-        let host_event = event
-            .metadata
-            .get("merge_event")
-            .and_then(Value::as_str)
-            .unwrap_or_default();
         // An imported request may start with enqueued, without a press or
         // attempt row. Its queue entry then represents the accepted request.
         if event.kind == WorkItemHistoryEventKind::MergeQueued
@@ -441,8 +436,8 @@ fn append_merge_events(
             {
                 ActivityImportance::Normal
             }
-            WorkItemHistoryEventKind::MergeEnded if host_event == "cleared" => ActivityImportance::Key,
-            WorkItemHistoryEventKind::MergeDeferred if host_event == "dequeued" => ActivityImportance::Normal,
+            WorkItemHistoryEventKind::MergeCancelled => ActivityImportance::Key,
+            WorkItemHistoryEventKind::MergeDequeued => ActivityImportance::Normal,
             _ => continue,
         };
         event.id = format!("audit:{ledger_id}");
@@ -505,9 +500,10 @@ fn append_activity_rows(
         }
         let importance = match row.property.as_str() {
             "owner_question" if row.new_value.as_deref() == Some("needed") => ActivityImportance::Key,
+            "owner_question" if row.new_value.as_deref() == Some("answered") => ActivityImportance::Normal,
             "review_batch" if row.new_value.as_deref() == Some("failed") => ActivityImportance::Key,
             "required_ci_failure" => ActivityImportance::Key,
-            "review_batch" | "owner_question" => ActivityImportance::Normal,
+            "review_batch" => ActivityImportance::Normal,
             _ => continue,
         };
         let Some(event) = build_audit_event(row, root_short_id, root_pr_url) else {
