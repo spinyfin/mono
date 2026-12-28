@@ -87,6 +87,10 @@ pub(crate) struct GlobalFlags {
 
 #[derive(Debug, Subcommand)]
 pub(crate) enum Commands {
+    /// Show the significant things that happened across Boss, newest first.
+    /// The engine selects and groups these events; the command only displays
+    /// them. Use `--json` for the full event shape and paging cursor.
+    Activity(crate::activity_cmds::ActivityArgs),
     /// Review proposed work before creating a task.
     Candidate {
         #[command(subcommand)]

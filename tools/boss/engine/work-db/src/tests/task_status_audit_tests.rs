@@ -1724,3 +1724,35 @@ fn upgrading_keeps_old_ledger_rows_unattributed_and_records_new_abandonments() {
     db.mark_execution_redundant(&execution.id).unwrap();
     the_abandonment(&db, &chore.id, "redundant_duplicate");
 }
+
+#[test]
+fn delete_and_restore_record_the_real_actor_and_a_mapped_reason() {
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("audit-delete-restore")).unwrap();
+    let product = create_test_product_named(&db, "DeleteRestore");
+    let chore = create_test_chore_manual(&db, &product.id, "Doomed");
+    db.delete_work_item_as_actor(&chore.id, "engine").unwrap();
+    db.restore_work_item_as_actor(&chore.id, "human").unwrap();
+    let conn = db.connect().unwrap();
+    type DeletedAtRow = (Option<String>, Option<String>, String, Option<String>);
+    let rows: Vec<DeletedAtRow> = conn
+        .prepare(
+            "SELECT old_value, new_value, actor, reason_code FROM task_status_audit
+             WHERE work_item_id = ?1 AND property = 'deleted_at' ORDER BY id",
+        )
+        .unwrap()
+        .query_map([&chore.id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    assert_eq!(rows.len(), 2, "{rows:?}");
+    assert!(rows[0].0.is_none() && rows[0].1.is_some());
+    assert_eq!(
+        (rows[0].2.as_str(), rows[0].3.as_deref()),
+        ("engine", Some("task_deleted"))
+    );
+    assert!(rows[1].0.is_some() && rows[1].1.is_none());
+    assert_eq!(
+        (rows[1].2.as_str(), rows[1].3.as_deref()),
+        ("human", Some("restore_task"))
+    );
+}

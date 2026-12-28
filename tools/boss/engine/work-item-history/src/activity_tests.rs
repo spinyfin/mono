@@ -1,0 +1,1029 @@
+use std::collections::HashSet;
+
+use boss_engine_storage_values::work_item_history::{ActivityFeedSnapshot, HistoryAuditRow, HistoryTaskRecord};
+use boss_protocol::{ActivityFeedQuery, ActivityImportance, WorkItemHistoryEventKind as Kind};
+use serde_json::json;
+
+use super::*;
+
+const PR: &str = "https://github.com/example/repo/pull/7";
+
+fn task(id: &str, kind: &str, parent: Option<&str>) -> HistoryTaskRecord {
+    HistoryTaskRecord::builder()
+        .id(id)
+        .short_id(if id == "root" { 1 } else { 2 })
+        .name(if id == "root" { "Root item" } else { "Revision" })
+        .kind(kind)
+        .status("in_review")
+        .created_at("1790000000")
+        .updated_at("1790000000")
+        .created_via("cli")
+        .maybe_parent_task_id(parent)
+        .pr_url(PR)
+        .product_id("prod")
+        .product_name("Product")
+        .product_slug("product")
+        .build()
+}
+
+fn row(id: i64, item: &str, property: &str, old: Option<&str>, new: Option<&str>) -> HistoryAuditRow {
+    HistoryAuditRow::builder()
+        .id(id)
+        .work_item_id(item)
+        .property(property)
+        .maybe_old_value(old)
+        .maybe_new_value(new)
+        .actor("engine")
+        .changed_at((1_790_000_000 + id).to_string())
+        .basis("test")
+        .build()
+}
+
+fn operation(row: HistoryAuditRow, operation: &str) -> HistoryAuditRow {
+    HistoryAuditRow {
+        operation_id: Some(operation.to_owned()),
+        ..row
+    }
+}
+
+fn snapshot(rows: Vec<HistoryAuditRow>, tasks: Vec<HistoryTaskRecord>) -> ActivityFeedSnapshot {
+    let first = rows.iter().map(|row| row.id).max();
+    let last = rows.iter().map(|row| row.id).min();
+    ActivityFeedSnapshot::builder()
+        .context_rows(rows)
+        .tasks(tasks)
+        .maybe_scan_first_id(first)
+        .maybe_scan_last_id(last)
+        .build()
+}
+
+fn build(snapshot: &ActivityFeedSnapshot) -> boss_protocol::ActivityFeed {
+    build_activity_feed(
+        snapshot,
+        &ActivityFeedQuery {
+            limit: 100,
+            ..Default::default()
+        },
+    )
+}
+
+fn kinds(feed: &boss_protocol::ActivityFeed) -> Vec<Kind> {
+    feed.events.iter().map(|event| event.event.kind).collect()
+}
+
+#[test]
+fn retries_do_not_make_resumed_but_a_real_stop_does() {
+    let root = task("root", "chore", None);
+    let rows = vec![
+        row(1, "root", "status", None, Some("todo")),
+        row(2, "root", "status", Some("todo"), Some("active")),
+        HistoryAuditRow {
+            basis: "demote_active_work_item_to_todo".into(),
+            ..row(3, "root", "status", Some("active"), Some("todo"))
+        },
+        row(4, "root", "status", Some("todo"), Some("active")),
+        row(5, "root", "status", Some("active"), Some("blocked")),
+        HistoryAuditRow {
+            actor: "human".into(),
+            ..row(6, "root", "status", Some("blocked"), Some("active"))
+        },
+        // Engine moves blocked -> todo -> active (two rows): still a real stop.
+        row(7, "root", "status", Some("active"), Some("blocked")),
+        row(8, "root", "status", Some("blocked"), Some("todo")),
+        row(9, "root", "status", Some("todo"), Some("active")),
+    ];
+    let feed = build(&snapshot(rows, vec![root]));
+    assert_eq!(
+        kinds(&feed),
+        vec![
+            Kind::WorkItemResumed,
+            Kind::WorkItemResumed,
+            Kind::WorkItemStarted,
+            Kind::WorkItemCreated
+        ]
+    );
+    assert_eq!(feed.events[0].ledger_id, 9);
+    assert_eq!(feed.events[0].event.title, "Resumed work");
+    assert_eq!(feed.events[1].ledger_id, 6);
+    assert_eq!(feed.events[2].event.title, "Started work");
+    assert_eq!(feed.events[3].event.title, "Work item created from the command line");
+}
+
+#[test]
+fn archived_to_active_emits_only_restored_with_unique_ids_across_pages() {
+    let root = task("root", "chore", None);
+    let rows = vec![
+        row(1, "root", "status", None, Some("todo")),
+        row(2, "root", "status", Some("todo"), Some("archived")),
+        row(3, "root", "status", Some("archived"), Some("active")),
+    ];
+    let snap = snapshot(rows, vec![root]);
+    let full = build(&snap);
+    let ids: HashSet<_> = full.events.iter().map(|e| e.event.id.clone()).collect();
+    assert_eq!(ids.len(), full.events.len(), "duplicate ids in {:?}", full.events);
+    let at_3: Vec<_> = full.events.iter().filter(|e| e.ledger_id == 3).collect();
+    assert_eq!(at_3.len(), 1);
+    assert_eq!(at_3[0].event.kind, Kind::WorkItemRestored);
+
+    let page1 = build_activity_feed(
+        &snap,
+        &ActivityFeedQuery {
+            limit: 1,
+            ..Default::default()
+        },
+    );
+    assert_eq!(page1.events.len(), 1);
+    assert_eq!(page1.events[0].event.id, "audit:3");
+    assert_eq!(page1.events[0].event.kind, Kind::WorkItemRestored);
+    assert_eq!(page1.next_cursor.as_ref().unwrap().seq, 3);
+}
+
+#[test]
+fn repeated_failures_collapse_until_real_progress_or_real_restart() {
+    let root = task("root", "chore", None);
+    let rows = vec![
+        row(1, "root", "status", None, Some("todo")),
+        row(2, "root", "status", Some("todo"), Some("active")),
+        row(3, "root", "dispatch_failed_reason", None, Some("no_eligible_host")),
+        // Automatic retry (active -> todo -> active) does not reset the failure anchor.
+        row(4, "root", "status", Some("active"), Some("todo")),
+        row(5, "root", "status", Some("todo"), Some("active")),
+        row(6, "root", "dispatch_failed_reason", None, Some("no_eligible_host")),
+        // Clearing or replacing a PR URL does not count as progress.
+        row(7, "root", "pr_url", Some(PR), None),
+        row(
+            8,
+            "root",
+            "pr_url",
+            Some(PR),
+            Some("https://github.com/example/repo/pull/8"),
+        ),
+        row(9, "root", "dispatch_failed_reason", None, Some("no_eligible_host")),
+        // Real restart via blocked -> todo -> active resets the failure anchor.
+        row(10, "root", "status", Some("active"), Some("blocked")),
+        row(11, "root", "status", Some("blocked"), Some("todo")),
+        row(12, "root", "status", Some("todo"), Some("active")),
+        operation(row(13, "root", "status", Some("active"), Some("blocked")), "op3"),
+        operation(row(14, "root", "blocked_reason", None, Some("worker_failed")), "op3"),
+        // Binding an empty PR URL counts as progress and resets the anchor.
+        row(15, "root", "pr_url", None, Some(PR)),
+        operation(row(16, "root", "status", Some("active"), Some("blocked")), "op4"),
+        operation(row(17, "root", "blocked_reason", None, Some("worker_failed")), "op4"),
+    ];
+    let feed = build(&snapshot(rows, vec![root]));
+    let failures: Vec<_> = feed
+        .events
+        .iter()
+        .filter(|event| event.event.kind == Kind::WorkItemFailed)
+        .collect();
+    assert_eq!(
+        failures.iter().map(|e| e.ledger_id).collect::<Vec<_>>(),
+        vec![16, 13, 3]
+    );
+    assert_eq!(failures[0].event.title, "Work failed");
+}
+
+#[test]
+fn guide_and_review_start_failures_are_not_item_failed_events() {
+    let root = task("root", "chore", None);
+    let rows = vec![
+        row(1, "root", "status", None, Some("todo")),
+        row(2, "root", "status", Some("todo"), Some("in_review")),
+        HistoryAuditRow {
+            basis: boss_engine_storage_values::work_item_history::GUIDE_DISPATCH_FAILED_BASIS.into(),
+            ..row(3, "root", "dispatch_failed_reason", None, Some("no_eligible_host"))
+        },
+        HistoryAuditRow {
+            basis: boss_engine_storage_values::work_item_history::PR_REVIEW_DISPATCH_FAILED_BASIS.into(),
+            ..row(4, "root", "dispatch_failed_reason", None, Some("no_eligible_host"))
+        },
+        operation(row(5, "root", "status", Some("todo"), Some("in_review")), "rev_op"),
+        operation(
+            row(6, "root", "dispatch_failed_reason", None, Some("no_eligible_host")),
+            "rev_op",
+        ),
+    ];
+    let feed = build(&snapshot(rows, vec![root]));
+    assert!(
+        feed.events.iter().all(|event| event.event.kind != Kind::WorkItemFailed),
+        "unexpected failure events: {:?}",
+        feed.events
+    );
+}
+
+#[test]
+fn review_and_question_events_are_one_per_batch_with_revision_link() {
+    let root = task("root", "chore", None);
+    let rows = vec![
+        row(1, "root", "status", None, Some("todo")),
+        HistoryAuditRow {
+            property: "review_batch".into(),
+            new_value: Some("started".into()),
+            detail: Some(json!({"batch_id":"batch"}).to_string()),
+            ..row(2, "root", "review_batch", None, Some("started"))
+        },
+        HistoryAuditRow {
+            property: "review_batch".into(),
+            new_value: Some("completed".into()),
+            detail: Some(json!({"batch_id":"batch","findings_count":3,"revision_task_id":"rev"}).to_string()),
+            ..row(3, "root", "review_batch", None, Some("completed"))
+        },
+        HistoryAuditRow {
+            property: "owner_question".into(),
+            detail: Some(json!({"question_id":"q"}).to_string()),
+            ..row(4, "root", "owner_question", None, Some("needed"))
+        },
+        HistoryAuditRow {
+            property: "owner_question".into(),
+            detail: Some(json!({"question_id":"q"}).to_string()),
+            ..row(5, "root", "owner_question", None, Some("answered"))
+        },
+    ];
+    let feed = build(&snapshot(rows, vec![root, task("rev", "revision", Some("root"))]));
+    let review = feed
+        .events
+        .iter()
+        .find(|event| event.event.kind == Kind::ReviewCompleted)
+        .unwrap();
+    assert_eq!(review.event.title, "Review completed: 3 findings, revision created");
+    assert!(
+        review
+            .event
+            .links
+            .iter()
+            .any(|link| { link.kind == boss_protocol::WorkItemHistoryLinkKind::WorkItem && link.target == "rev" })
+    );
+    let needed = feed
+        .events
+        .iter()
+        .find(|event| event.event.kind == Kind::AttentionRaised)
+        .unwrap();
+    assert_eq!(needed.importance, ActivityImportance::Key);
+    assert_eq!(needed.event.title, "Needs your answer");
+}
+
+#[test]
+fn failed_review_batch_is_ranked_key() {
+    let root = task("root", "chore", None);
+    let rows = vec![
+        row(1, "root", "status", None, Some("todo")),
+        HistoryAuditRow {
+            property: "review_batch".into(),
+            new_value: Some("failed".into()),
+            detail: Some(json!({"batch_id":"batch"}).to_string()),
+            ..row(2, "root", "review_batch", None, Some("failed"))
+        },
+    ];
+    let feed = build(&snapshot(rows, vec![root]));
+    let failed = feed
+        .events
+        .iter()
+        .find(|event| event.event.kind == Kind::ReviewCompleted)
+        .unwrap();
+    assert_eq!(failed.importance, ActivityImportance::Key);
+    assert_eq!(failed.event.title, "Review failed");
+}
+
+#[test]
+fn revisions_are_not_separate_items_and_cleanup_is_quiet() {
+    let root = task("root", "chore", None);
+    let rev = task("rev", "revision", Some("root"));
+    let rows = vec![
+        row(1, "root", "status", None, Some("todo")),
+        row(2, "rev", "status", None, Some("todo")),
+        row(3, "rev", "status", Some("todo"), Some("active")),
+        row(4, "rev", "status", Some("active"), Some("archived")),
+        row(5, "rev", "deleted_at", None, Some("1790000100")),
+        row(6, "rev", "blocked_reason", None, Some("worker_failed")),
+    ];
+    let feed = build(&snapshot(rows, vec![root, rev]));
+    assert_eq!(kinds(&feed), vec![Kind::WorkItemFailed, Kind::WorkItemCreated]);
+    let failed = &feed.events[0];
+    assert_eq!(failed.event.work_item_id, "root");
+    assert_eq!(failed.event.title, "Revision failed");
+    assert!(
+        failed
+            .event
+            .links
+            .iter()
+            .any(|link| link.kind == boss_protocol::WorkItemHistoryLinkKind::WorkItem && link.target == "rev")
+    );
+    assert_eq!(feed.events[1].event.work_item_id, "root");
+}
+
+#[test]
+fn merge_rows_collapse_to_set_cancelled_and_one_merged() {
+    let root = task("root", "chore", None);
+    let accepted = |id| HistoryAuditRow {
+        reason_code: Some("active".into()),
+        ..row(
+            id,
+            "root",
+            "merge_intent",
+            None,
+            Some(&json!({"event":"accepted","intent_id":"mi","pr_url":PR}).to_string()),
+        )
+    };
+    let rows = vec![
+        row(1, "root", "status", None, Some("todo")),
+        accepted(2),
+        HistoryAuditRow {
+            reason_code: Some("new_request".into()),
+            ..row(
+                3,
+                "root",
+                "merge_intent",
+                None,
+                Some(&json!({"event":"cleared","intent_id":"mi","pr_url":PR}).to_string()),
+            )
+        },
+        accepted(4),
+        HistoryAuditRow {
+            reason_code: Some("task_deleted".into()),
+            ..row(
+                5,
+                "root",
+                "merge_intent",
+                None,
+                Some(&json!({"event":"cleared","intent_id":"mi2","pr_url":PR}).to_string()),
+            )
+        },
+        HistoryAuditRow {
+            reason_code: Some("merged".into()),
+            ..row(
+                6,
+                "root",
+                "merge_intent",
+                None,
+                Some(&json!({"event":"merged","intent_id":"mi2","pr_url":PR}).to_string()),
+            )
+        },
+        HistoryAuditRow {
+            reason_code: Some("merged".into()),
+            basis: "github_merge_intents.status".into(),
+            ..row(
+                7,
+                "root",
+                "merge_intent",
+                None,
+                Some(&json!({"event":"merged","intent_id":"gh","pr_url":PR}).to_string()),
+            )
+        },
+    ];
+    let feed = build(&snapshot(rows, vec![root]));
+    let merge: Vec<_> = feed
+        .events
+        .iter()
+        .filter(|event| {
+            matches!(
+                event.event.kind,
+                Kind::MergeRequested | Kind::MergeEnded | Kind::PrMerged
+            )
+        })
+        .collect();
+    assert_eq!(merge.len(), 3, "{:?}", kinds(&feed));
+    assert_eq!(merge[0].event.kind, Kind::PrMerged);
+    assert_eq!(merge[0].ledger_id, 6);
+    assert_eq!(merge[1].event.kind, Kind::MergeEnded);
+    assert!(
+        merge[1].event.title.contains("the task was deleted"),
+        "{}",
+        merge[1].event.title
+    );
+    assert_eq!(merge[2].event.kind, Kind::MergeRequested);
+}
+
+#[test]
+fn dequeue_rows_deduplicate_per_request_preferring_specific_reason() {
+    let root = task("root", "chore", None);
+    let dequeued = |id, reason: &str, head: &str| HistoryAuditRow {
+        reason_code: Some(reason.into()),
+        ..row(
+            id,
+            "root",
+            "merge_intent",
+            None,
+            Some(&json!({"event":"dequeued","pr_url":PR,"head_sha":head}).to_string()),
+        )
+    };
+    let accepted = |id, intent: &str| HistoryAuditRow {
+        reason_code: Some("active".into()),
+        ..row(
+            id,
+            "root",
+            "merge_intent",
+            None,
+            Some(&json!({"event":"accepted","intent_id":intent,"pr_url":PR}).to_string()),
+        )
+    };
+    let rows = vec![
+        row(1, "root", "status", None, Some("todo")),
+        accepted(2, "mi1"),
+        // Generic trigger lands first, specific trigger lands second.
+        dequeued(3, "dequeued", "abc"),
+        dequeued(4, "failed_checks", "abc"),
+        // New accepted request resets dedup so a later removal at the same head appears.
+        accepted(5, "mi2"),
+        dequeued(6, "failed_checks", "abc"),
+        dequeued(7, "dequeued", "abc"),
+    ];
+    let feed = build(&snapshot(rows, vec![root]));
+    let removals: Vec<_> = feed
+        .events
+        .iter()
+        .filter(|e| e.event.title.starts_with("Removed from the merge queue"))
+        .collect();
+    assert_eq!(removals.len(), 2, "expected one removal per request: {:?}", removals);
+    // The oldest row keeps the event's identity; the later row sharpens the reason.
+    assert_eq!(removals[1].ledger_id, 3);
+    for removal in &removals {
+        assert_eq!(removal.event.kind, Kind::MergeDeferred);
+        assert!(
+            removal.event.title.contains("required checks failed"),
+            "expected specific reason, got: {}",
+            removal.event.title
+        );
+    }
+}
+
+#[test]
+fn merged_falls_back_to_status_row_when_no_merge_intent_exists() {
+    let root = task("root", "chore", None);
+    let rows = vec![
+        row(1, "root", "status", None, Some("todo")),
+        HistoryAuditRow {
+            basis: "mark_chore_pr_merged".into(),
+            ..row(2, "root", "status", Some("in_review"), Some("done"))
+        },
+    ];
+    let feed = build(&snapshot(rows, vec![root]));
+    assert_eq!(kinds(&feed), vec![Kind::PrMerged, Kind::WorkItemCreated]);
+    assert_eq!(feed.events[0].importance, ActivityImportance::Key);
+}
+
+#[test]
+fn already_done_and_human_driven_items_emit_one_merged_from_merge_intent() {
+    for status in ["done", "in_review"] {
+        let mut root = task("root", "chore", None);
+        root.status = status.into();
+        let rows = vec![
+            row(1, "root", "status", None, Some("todo")),
+            HistoryAuditRow {
+                reason_code: Some("merged".into()),
+                ..row(
+                    2,
+                    "root",
+                    "merge_intent",
+                    None,
+                    Some(&json!({"event":"merged","intent_id":"mi","pr_url":PR}).to_string()),
+                )
+            },
+        ];
+        let feed = build(&snapshot(rows, vec![root]));
+        let merged: Vec<_> = feed.events.iter().filter(|e| e.event.kind == Kind::PrMerged).collect();
+        assert_eq!(merged.len(), 1, "status={status}");
+        assert_eq!(merged[0].importance, ActivityImportance::Key);
+    }
+}
+
+#[test]
+fn deleted_and_archived_carry_actor_and_reason() {
+    let mut root = task("root", "chore", None);
+    root.archived_reason = Some("duplicate".into());
+    let rows = vec![
+        row(1, "root", "status", None, Some("todo")),
+        HistoryAuditRow {
+            actor: "human".into(),
+            ..row(2, "root", "status", Some("done"), Some("archived"))
+        },
+        HistoryAuditRow {
+            actor: "human".into(),
+            basis: "manual_status_change".into(),
+            ..row(3, "root", "status", Some("archived"), Some("todo"))
+        },
+        HistoryAuditRow {
+            actor: "human".into(),
+            ..row(4, "root", "status", Some("todo"), Some("archived"))
+        },
+        HistoryAuditRow {
+            actor: "human".into(),
+            reason_code: Some("task_deleted".into()),
+            ..row(5, "root", "deleted_at", None, Some("1790000100"))
+        },
+        HistoryAuditRow {
+            actor: "human".into(),
+            reason_code: Some("restore_task".into()),
+            ..row(6, "root", "deleted_at", Some("1790000100"), None)
+        },
+    ];
+    let feed = build(&snapshot(rows, vec![root]));
+    let archives: Vec<_> = feed
+        .events
+        .iter()
+        .filter(|event| event.event.kind == Kind::WorkItemArchived)
+        .collect();
+    assert_eq!(archives.len(), 2);
+    assert_eq!(archives[0].ledger_id, 4);
+    assert_eq!(archives[0].event.detail.as_deref(), Some("duplicate"));
+    assert_eq!(archives[1].ledger_id, 2);
+    assert_eq!(
+        archives[1].event.detail, None,
+        "older archive must not inherit latest reason"
+    );
+    let deleted = feed
+        .events
+        .iter()
+        .find(|event| event.event.kind == Kind::WorkItemDeleted)
+        .unwrap();
+    assert_eq!(deleted.event.actor.as_deref(), Some("human"));
+    assert_eq!(deleted.event.detail.as_deref(), Some("Deleted by a person"));
+    let restored = feed
+        .events
+        .iter()
+        .find(|event| event.event.kind == Kind::WorkItemRestored && event.ledger_id == 6)
+        .unwrap();
+    assert_eq!(restored.event.detail.as_deref(), Some("Restored by a person"));
+}
+
+#[test]
+fn limits_keep_the_next_cursor_inside_the_scanned_window() {
+    let root = task("root", "chore", None);
+    let mut rows = vec![row(1, "root", "status", None, Some("todo"))];
+    for id in 2..8 {
+        rows.push(row(id, "root", "pr_url", None, Some(PR)));
+    }
+    let snapshot = ActivityFeedSnapshot::builder()
+        .context_rows(rows)
+        .tasks(vec![root])
+        .scan_first_id(7)
+        .scan_last_id(1)
+        .next_cursor(1)
+        .build();
+    let feed = build_activity_feed(
+        &snapshot,
+        &ActivityFeedQuery {
+            limit: 2,
+            ..Default::default()
+        },
+    );
+    assert_eq!(feed.events.len(), 2);
+    assert_eq!(feed.next_cursor.as_ref().unwrap().seq, 6);
+    let older = ActivityFeedSnapshot::builder()
+        .context_rows(vec![row(1, "root", "status", None, Some("todo"))])
+        .tasks(vec![task("root", "chore", None)])
+        .scan_first_id(1)
+        .scan_last_id(1)
+        .build();
+    let sparse = build_activity_feed(&older, &ActivityFeedQuery::default());
+    assert!(sparse.next_cursor.is_none());
+}
+
+#[test]
+fn sparse_pages_still_return_a_cursor() {
+    let root = task("root", "chore", None);
+    let snapshot = ActivityFeedSnapshot::builder()
+        .context_rows(vec![row(1, "root", "status", None, Some("todo"))])
+        .tasks(vec![root])
+        .scan_first_id(900)
+        .scan_last_id(801)
+        .next_cursor(801)
+        .build();
+    let feed = build_activity_feed(
+        &snapshot,
+        &ActivityFeedQuery {
+            kinds: vec![Kind::PrMerged],
+            limit: 50,
+            ..Default::default()
+        },
+    );
+    assert!(feed.events.is_empty());
+    assert_eq!(feed.next_cursor.unwrap().seq, 801);
+}
+
+#[test]
+fn common_events_agree_with_per_item_history() {
+    let mut root = task("root", "chore", None);
+    root.source_automation_id = Some("auto_1".into());
+    root.source_automation_name = Some("Nightly".into());
+    let rows = vec![
+        row(1, "root", "status", None, Some("todo")),
+        row(2, "root", "pr_url", None, Some(PR)),
+        row(
+            3,
+            "root",
+            "merge_intent",
+            None,
+            Some(&json!({"event":"merged","intent_id":"mi","pr_url":PR}).to_string()),
+        ),
+        HistoryAuditRow {
+            actor: "human".into(),
+            ..row(4, "root", "status", Some("done"), Some("archived"))
+        },
+        HistoryAuditRow {
+            actor: "human".into(),
+            reason_code: Some("task_deleted".into()),
+            ..row(5, "root", "deleted_at", None, Some("1790000100"))
+        },
+        HistoryAuditRow {
+            actor: "human".into(),
+            reason_code: Some("restore_task".into()),
+            ..row(6, "root", "deleted_at", Some("1790000100"), None)
+        },
+    ];
+    let snapshot = WorkItemHistorySnapshot::builder()
+        .requested_work_item_id("root")
+        .root(root.clone())
+        .source_automation_name("Nightly")
+        .audit_rows(rows.clone())
+        .build();
+    let history = build_work_item_history(&snapshot, false, 1_790_001_000);
+    let activity = build(&snapshot_for_agreement(root.clone(), rows));
+    for kind in [
+        Kind::WorkItemCreated,
+        Kind::PrOpened,
+        Kind::PrMerged,
+        Kind::WorkItemArchived,
+        Kind::WorkItemDeleted,
+        Kind::WorkItemRestored,
+    ] {
+        let from_history = history
+            .events
+            .iter()
+            .find(|event| event.kind == kind)
+            .unwrap_or_else(|| panic!("missing {kind:?} in history"));
+        let from_activity = activity
+            .events
+            .iter()
+            .find(|event| event.event.kind == kind)
+            .unwrap_or_else(|| panic!("missing {kind:?} in activity"));
+        assert_eq!(
+            from_activity.event.title, from_history.title,
+            "title mismatch for {kind:?}"
+        );
+        assert_eq!(
+            from_activity.event.detail, from_history.detail,
+            "detail mismatch for {kind:?}"
+        );
+        for link in &from_history.links {
+            assert!(
+                from_activity.event.links.contains(link),
+                "activity links {:?} must contain {link:?}",
+                from_activity.event.links
+            );
+        }
+    }
+}
+
+/// Merge events take the per-item history's default (plain timeline) path, so
+/// the feed and the history must word and classify them identically.
+#[test]
+fn merge_events_agree_with_plain_per_item_history() {
+    let root = task("root", "chore", None);
+    let merge_row = |id, reason: &str, payload: Value| HistoryAuditRow {
+        reason_code: Some(reason.into()),
+        ..row(id, "root", "merge_intent", None, Some(&payload.to_string()))
+    };
+    let rows = vec![
+        merge_row(10, "active", json!({"event":"accepted","intent_id":"a","pr_url":PR})),
+        merge_row(
+            11,
+            "moved_out_of_review",
+            json!({"event":"cleared","intent_id":"a","pr_url":PR}),
+        ),
+        merge_row(12, "dequeued", json!({"event":"dequeued","pr_url":PR,"head_sha":"h1"})),
+        merge_row(
+            13,
+            "failed_checks",
+            json!({"event":"dequeued","pr_url":PR,"head_sha":"h1"}),
+        ),
+    ];
+    let snapshot = WorkItemHistorySnapshot::builder()
+        .requested_work_item_id("root")
+        .root(root.clone())
+        .audit_rows(rows.clone())
+        .build();
+    let history = build_work_item_history(&snapshot, false, 1_790_001_000);
+    let activity = build(&snapshot_for_agreement(root, rows));
+    let merge_kinds = [Kind::MergeRequested, Kind::MergeEnded, Kind::MergeDeferred];
+    let feed_events: Vec<_> = activity
+        .events
+        .iter()
+        .filter(|event| merge_kinds.contains(&event.event.kind))
+        .collect();
+    assert_eq!(feed_events.len(), 3, "{:?}", kinds(&activity));
+    for from_activity in feed_events {
+        let from_history = history
+            .events
+            .iter()
+            .find(|event| event.id == from_activity.event.id)
+            .unwrap_or_else(|| panic!("history is missing {}", from_activity.event.id));
+        assert_eq!(from_activity.event.kind, from_history.kind);
+        assert_eq!(from_activity.event.title, from_history.title);
+        assert_eq!(from_activity.event.detail, from_history.detail);
+    }
+}
+
+#[test]
+fn activity_only_event_kinds_always_carry_normalized_times() {
+    let root = task("root", "chore", None);
+    let rows = vec![
+        row(1, "root", "status", None, Some("todo")),
+        row(2, "root", "status", Some("todo"), Some("active")),
+        row(3, "root", "status", Some("active"), Some("blocked")),
+        operation(row(4, "root", "blocked_reason", None, Some("worker_failed")), "op1"),
+        row(5, "root", "status", Some("blocked"), Some("active")),
+        HistoryAuditRow {
+            property: "review_batch".into(),
+            ..row(6, "root", "review_batch", None, Some("started"))
+        },
+        HistoryAuditRow {
+            reason_code: Some("task_deleted".into()),
+            ..row(
+                7,
+                "root",
+                "merge_intent",
+                None,
+                Some(&json!({"event":"cleared","intent_id":"a","pr_url":PR}).to_string()),
+            )
+        },
+        HistoryAuditRow {
+            reason_code: Some("failed_checks".into()),
+            ..row(
+                8,
+                "root",
+                "merge_intent",
+                None,
+                Some(&json!({"event":"dequeued","pr_url":PR,"head_sha":"h1"}).to_string()),
+            )
+        },
+        HistoryAuditRow {
+            reason_code: Some("task_deleted".into()),
+            ..row(9, "root", "deleted_at", None, Some("1790000100"))
+        },
+    ];
+    let feed = build(&snapshot(rows, vec![root]));
+    for kind in [
+        Kind::MergeEnded,
+        Kind::MergeDeferred,
+        Kind::ReviewStarted,
+        Kind::WorkItemDeleted,
+        Kind::WorkItemFailed,
+        Kind::WorkItemResumed,
+        Kind::WorkItemStarted,
+    ] {
+        let ev = feed
+            .events
+            .iter()
+            .find(|e| e.event.kind == kind)
+            .unwrap_or_else(|| panic!("missing {kind:?} in {:?}", kinds(&feed)));
+        assert!(ev.event.occurred_at_epoch_s.is_some(), "{kind:?} lacks epoch time");
+        assert!(ev.event.occurred_at_rfc3339.is_some(), "{kind:?} lacks rfc3339 time");
+    }
+}
+
+fn snapshot_for_agreement(root: HistoryTaskRecord, rows: Vec<HistoryAuditRow>) -> ActivityFeedSnapshot {
+    let first = rows.iter().map(|row| row.id).max();
+    let last = rows.iter().map(|row| row.id).min();
+    ActivityFeedSnapshot::builder()
+        .context_rows(rows)
+        .tasks(vec![root])
+        .maybe_scan_first_id(first)
+        .maybe_scan_last_id(last)
+        .build()
+}
+
+/// Measurement for the "do retries flip status?" question: a dispatch retry
+/// bounces `active -> todo -> active`, so every retry writes two status rows.
+/// The feed must treat those as churn, not as stops and resumptions.
+#[test]
+fn fifty_retry_cycles_flip_status_one_hundred_times_without_resumed_events() {
+    let root = task("root", "chore", None);
+    let mut rows = vec![
+        row(1, "root", "status", None, Some("todo")),
+        row(2, "root", "status", Some("todo"), Some("active")),
+    ];
+    let mut id = 3;
+    for _ in 0..50 {
+        rows.push(HistoryAuditRow {
+            basis: "demote_active_work_item_to_todo".into(),
+            ..row(id, "root", "status", Some("active"), Some("todo"))
+        });
+        id += 1;
+        rows.push(HistoryAuditRow {
+            basis: "start_execution_run_on_host_with_tmux_hosting".into(),
+            ..row(id, "root", "status", Some("todo"), Some("active"))
+        });
+        id += 1;
+    }
+    let flips = rows
+        .iter()
+        .filter(|row| row.property == "status" && row.old_value.is_some())
+        .count();
+    assert_eq!(flips, 101, "one real start plus 50 two-row retry cycles");
+    let feed = build(&snapshot(rows, vec![root]));
+    assert_eq!(
+        feed.events
+            .iter()
+            .filter(|event| event.event.kind == Kind::WorkItemStarted)
+            .count(),
+        1
+    );
+    assert_eq!(
+        feed.events
+            .iter()
+            .filter(|event| event.event.kind == Kind::WorkItemResumed)
+            .count(),
+        0,
+        "retry churn must not produce Resumed events"
+    );
+}
+
+#[test]
+fn deliberate_parks_are_not_failures_and_filters_apply() {
+    let root = task("root", "chore", None);
+    let rows = vec![
+        row(1, "root", "status", None, Some("todo")),
+        row(2, "root", "dispatch_failed_reason", None, Some("deliberate_park")),
+    ];
+    let feed = build(&snapshot(rows, vec![root.clone()]));
+    assert!(feed.events.iter().all(|event| event.event.kind != Kind::WorkItemFailed));
+
+    let key_only = build_activity_feed(
+        &snapshot(vec![row(1, "root", "status", None, Some("todo"))], vec![root]),
+        &ActivityFeedQuery {
+            importance: Some(ActivityImportance::Key),
+            ..Default::default()
+        },
+    );
+    assert!(key_only.events.is_empty());
+}
+
+#[test]
+fn accepted_requests_survive_real_github_and_trunk_write_order() {
+    for (path, names) in [
+        (
+            "github",
+            vec!["requested", "merge_attempted", "enqueued", "accepted", "merged"],
+        ),
+        (
+            "trunk",
+            vec![
+                "requested",
+                "merge_attempted",
+                "attempt_recorded",
+                "enqueued",
+                "accepted",
+                "merged",
+            ],
+        ),
+        ("queue first", vec!["enqueued", "accepted", "merged"]),
+        (
+            "attempt first",
+            vec!["merge_attempted", "enqueued", "accepted", "merged"],
+        ),
+    ] {
+        let rows: Vec<_> = names
+            .iter()
+            .enumerate()
+            .map(|(index, name)| {
+                row(
+                    index as i64 + 10,
+                    "root",
+                    "merge_intent",
+                    None,
+                    Some(&json!({"event": name, "pr_url": PR}).to_string()),
+                )
+            })
+            .collect();
+        let root = task("root", "chore", None);
+        let history = build_work_item_history(
+            &WorkItemHistorySnapshot::builder()
+                .requested_work_item_id("root")
+                .root(root.clone())
+                .audit_rows(rows.clone())
+                .build(),
+            false,
+            1_790_001_000,
+        );
+        let feed = build(&snapshot(rows, vec![root]));
+        let requests: Vec<_> = feed
+            .events
+            .iter()
+            .filter(|e| e.event.kind == Kind::MergeRequested)
+            .collect();
+        assert_eq!(requests.len(), 1, "{path}: {:?}", kinds(&feed));
+        assert_eq!(
+            requests[0].ledger_id, 10,
+            "{path}: the first request fact keeps its identity"
+        );
+        assert_eq!(
+            feed.events.iter().filter(|e| e.event.kind == Kind::PrMerged).count(),
+            1,
+            "{path}"
+        );
+        assert_eq!(
+            history.events.iter().filter(|e| e.kind == Kind::MergeQueued).count(),
+            1,
+            "{path}: timeline keeps its queue entry"
+        );
+        let queue = history.events.iter().find(|e| e.kind == Kind::MergeQueued).unwrap();
+        assert!(
+            queue.metadata["merge_records"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|record| record["event"] == "accepted"),
+            "{path}: acceptance stays grouped with queue entry"
+        );
+    }
+}
+
+#[test]
+fn queue_first_request_stays_visible_after_removal_and_cancellation() {
+    let rows = ["enqueued", "accepted", "dequeued", "cleared"]
+        .iter()
+        .enumerate()
+        .map(|(i, event)| {
+            row(
+                i as i64 + 10,
+                "root",
+                "merge_intent",
+                None,
+                Some(&json!({"event": event, "pr_url": PR}).to_string()),
+            )
+        })
+        .collect();
+    let feed = build(&snapshot(rows, vec![task("root", "chore", None)]));
+    assert_eq!(
+        feed.events
+            .iter()
+            .filter(|e| e.event.kind == Kind::MergeRequested)
+            .count(),
+        1
+    );
+    assert!(feed.events.iter().any(|e| e.event.kind == Kind::MergeEnded));
+    assert!(feed.events.iter().any(|e| e.event.kind == Kind::MergeDeferred));
+}
+
+#[test]
+fn merge_endings_use_plain_reasons_in_both_surfaces() {
+    for (reason, phrase) in [
+        ("", ""),
+        ("dequeued", ""),
+        ("pr_rebound", "the pull request changed"),
+        ("non_remediation_revision", "a revision replaced the request"),
+        ("failed_checks", "required checks failed"),
+        ("test_failure", "required checks failed"),
+        ("head_conflict", "the pull request has merge conflicts"),
+        ("base_branch_mismatch", "the target branch changed"),
+    ] {
+        for (ending, title) in [
+            ("dequeued", "Removed from the merge queue"),
+            ("cleared", "Merge request cancelled"),
+        ] {
+            let rows = vec![
+                row(
+                    10,
+                    "root",
+                    "merge_intent",
+                    None,
+                    Some(&json!({"event":"accepted","pr_url":PR}).to_string()),
+                ),
+                HistoryAuditRow {
+                    reason_code: Some(reason.into()),
+                    ..row(
+                        11,
+                        "root",
+                        "merge_intent",
+                        None,
+                        Some(&json!({"event":ending,"pr_url":PR}).to_string()),
+                    )
+                },
+            ];
+            let root = task("root", "chore", None);
+            let history = build_work_item_history(
+                &WorkItemHistorySnapshot::builder()
+                    .requested_work_item_id("root")
+                    .root(root.clone())
+                    .audit_rows(rows.clone())
+                    .build(),
+                false,
+                1_790_001_000,
+            );
+            let feed = build(&snapshot(rows, vec![root]));
+            let expected = if phrase.is_empty() {
+                format!("{title}: PR #7")
+            } else {
+                format!("{title} ({phrase}): PR #7")
+            };
+            assert_eq!(
+                feed.events.iter().find(|e| e.ledger_id == 11).unwrap().event.title,
+                expected
+            );
+            assert_eq!(
+                history.events.iter().find(|e| e.id == "audit:11").unwrap().title,
+                expected
+            );
+        }
+    }
+}

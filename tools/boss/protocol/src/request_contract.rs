@@ -533,6 +533,7 @@ pub fn request_contract(request: &FrontendRequest) -> RequestContract {
         }
         R::GatekeeperBossBug { .. } => ordered_unreplayable(WorkerAccess::Coordinator, ProgressionAccess::Deny),
         R::GenerateReviewGuide { .. } => ordered_unreplayable(WorkerAccess::Runtime, ProgressionAccess::Deny),
+        R::GetActivityFeed { .. } => bulk_read(WorkerAccess::Coordinator, ProgressionAccess::Deny),
         R::GetAttentionGroup { .. } => bulk_read(WorkerAccess::Allow, ProgressionAccess::Allow),
         R::GetAttentionItem { .. } => bulk_read(WorkerAccess::Allow, ProgressionAccess::Allow),
         // Attention health report is an operator/coordinator diagnostic read,

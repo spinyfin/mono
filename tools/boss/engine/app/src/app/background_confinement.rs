@@ -279,6 +279,7 @@ fn background_read(request: &FrontendRequest) -> bool {
             | R::GetTokenUsageStageBreakdown(_)
             | R::GetTopCostConsumers { .. }
             | R::GetWorkItemCostReport { .. }
+            | R::GetActivityFeed { .. }
             | R::GetWorkItemHistory { .. }
             | R::GetDoneHistory { .. }
             | R::GetWorkRepositoryUrls { .. }

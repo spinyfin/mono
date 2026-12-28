@@ -78,6 +78,8 @@ pub struct BoardExecutionPreparation {
     pub rollback: Option<BoardExecutionRollback>,
 }
 
+use boss_engine_storage_values::work_item_history::{GUIDE_DISPATCH_FAILED_BASIS, PR_REVIEW_DISPATCH_FAILED_BASIS};
+
 #[work_db_boundary::instrument]
 impl WorkDb {
     /// Returns or creates a ready execution for `work_item_id`, applying any
@@ -782,7 +784,7 @@ impl WorkDb {
             let review_kind = kind.as_ref().is_none_or(|kind| *kind == ExecutionKind::PrReview);
             if !review_kind {
                 drop(conn);
-                return self.stamp_dispatch_failed_for_status(work_item_id, reason, error_text, true);
+                return self.stamp_dispatch_failed_for_status(work_item_id, reason, error_text, reason, true);
             }
             // PR-bound review items must never be demoted to Backlog (`todo`)
             // or have `autostart` cleared; keep/restore `in_review` and stamp
@@ -790,7 +792,7 @@ impl WorkDb {
             // sweep retries the review once dispatch capacity returns.
             let updated = crate::task_status_audit::execute(
                 &conn,
-                reason,
+                PR_REVIEW_DISPATCH_FAILED_BASIS,
                 "engine",
                 "UPDATE tasks
                  SET status = 'in_review',
@@ -839,7 +841,7 @@ impl WorkDb {
         reason: &str,
         error_text: &str,
     ) -> Result<bool> {
-        self.stamp_dispatch_failed_for_status(work_item_id, reason, error_text, false)
+        self.stamp_dispatch_failed_for_status(work_item_id, reason, error_text, GUIDE_DISPATCH_FAILED_BASIS, false)
     }
 
     fn stamp_dispatch_failed_for_status(
@@ -847,6 +849,7 @@ impl WorkDb {
         work_item_id: &str,
         reason: &str,
         error_text: &str,
+        basis: &str,
         recoverable_only: bool,
     ) -> Result<bool> {
         let mut conn = self.connect()?;
@@ -854,7 +857,7 @@ impl WorkDb {
         let now = now_string();
         let updated = crate::task_status_audit::execute(
             &tx,
-            "stamp_dispatch_failed_preserving_status",
+            basis,
             "engine",
             "UPDATE tasks
              SET dispatch_failed_reason = ?2, dispatch_failed_error = ?3, dispatch_failed_at = ?4,

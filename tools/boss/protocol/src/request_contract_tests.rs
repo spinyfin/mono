@@ -943,6 +943,7 @@ R::FollowUpNonBlockingReviewFindings { .. } => {
         }
 R::GatekeeperBossBug { .. } => ordered_unreplayable(WorkerAccess::Coordinator, ProgressionAccess::Deny),
 R::GenerateReviewGuide { .. } => ordered_unreplayable(WorkerAccess::Runtime, ProgressionAccess::Deny),
+R::GetActivityFeed { .. } => bulk_read(WorkerAccess::Coordinator, ProgressionAccess::Deny),
 R::GetAttentionGroup { .. } => bulk_read(WorkerAccess::Allow, ProgressionAccess::Allow),
 R::GetAttentionItem { .. } => bulk_read(WorkerAccess::Allow, ProgressionAccess::Allow),
 R::GetAttentionReport { .. } => bulk_read(WorkerAccess::Coordinator, ProgressionAccess::Deny),

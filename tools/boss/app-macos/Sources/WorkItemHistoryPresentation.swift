@@ -133,6 +133,7 @@ enum WorkItemHistoryPresentation {
         case "attention_raised": "exclamationmark.bubble"
         case "attention_resolved", "decision_recorded": "checkmark.bubble"
         case "work_item_archived": "archivebox"
+        case "work_item_deleted": "trash"
         case "work_item_restored": "arrow.uturn.backward"
         case "park_schedule_changed": "alarm"
         default: "clock"

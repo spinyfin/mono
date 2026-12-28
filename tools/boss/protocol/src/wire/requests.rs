@@ -806,6 +806,27 @@ remaining_requests! {
         on_open: bool,
     },
 
+    /// Cross-item Activity feed, newest first. The engine selects and groups
+    /// significant events from `task_status_audit`; clients only display the
+    /// resulting page. Replies with [`FrontendEvent::ActivityFeed`].
+    GetActivityFeed {
+        /// Product id or slug; all products when omitted.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        product: Option<String>,
+        /// Keep only these event kinds. Empty means every kind.
+        #[serde(default)]
+        kinds: Vec<crate::WorkItemHistoryEventKind>,
+        /// Keep only `key` or `normal` events.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        importance: Option<crate::ActivityImportance>,
+        /// Maximum events in the page. The engine's bounded ledger scan is
+        /// independent, so a sparse page can still carry a cursor.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        limit: Option<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cursor: Option<crate::ActivityCursor>,
+    },
+
     /// Fetch one attention group by id (`atg_…` or `A<n>` short id).
     /// Replies with [`FrontendEvent::AttentionGroupResult`].
     GetAttentionGroup {

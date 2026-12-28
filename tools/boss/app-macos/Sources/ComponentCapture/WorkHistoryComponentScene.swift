@@ -28,6 +28,7 @@ enum WorkHistoryComponentScene {
         "merge-details",
         "drafts-before",
         "drafts",
+        "lifecycle",
     ]
 
     static let scene = ComponentCaptureScene(

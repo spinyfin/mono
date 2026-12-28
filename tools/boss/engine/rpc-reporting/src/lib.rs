@@ -17,6 +17,7 @@ pub trait ReportingServices: WorkItemResolver {
     fn kiro_allowance(&self) -> boss_protocol::KiroAllowance;
 }
 
+pub mod activity;
 pub mod attention_report;
 pub mod cost;
 pub mod history;

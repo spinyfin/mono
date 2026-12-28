@@ -17,6 +17,9 @@ use crate::{
 #[derive(Debug, Clone, Serialize, Deserialize, boss_protocol_macros::EventTraversal)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum FrontendEvent {
+    /// Response to [`FrontendRequest::GetActivityFeed`].
+    #[worker(passthrough)]
+    ActivityFeed { feed: Box<crate::ActivityFeed> },
     /// Reply to [`FrontendRequest::ListAnswerAgentRuns`]: every
     /// `answer_agent_runs` row for `comment_id`, oldest first.
     #[worker(passthrough)]

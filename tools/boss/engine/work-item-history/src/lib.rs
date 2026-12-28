@@ -20,6 +20,9 @@ use boss_protocol::{
 };
 use serde_json::{Value, json};
 
+pub use activity::{ACTIVITY_CURSOR_EPOCH, build_activity_feed};
+
+mod activity;
 mod attempts;
 mod drafts;
 mod merge;
@@ -117,6 +120,7 @@ pub fn build_work_item_history_with(
     let mut saw_root_deleted_audit = false;
 
     let mut merge_rows = Vec::new();
+    let latest_archive_id = latest_archive_row_id(snapshot.audit_rows.iter(), &snapshot.root.id);
     for row in &snapshot.audit_rows {
         // A PR opened as a draft is shown as drafted, not also as opened.
         if drafts::is_drafted_binding(row, &snapshot.audit_rows) {
@@ -129,6 +133,7 @@ pub fn build_work_item_history_with(
                 merge_rows.push(ev);
                 continue;
             }
+            apply_latest_archived_reason(&mut ev, row, latest_archive_id, &snapshot.root);
             if plain_timeline
                 && row.property == "pr_head_sha"
                 && let Some(head) = row.new_value.as_deref()
@@ -146,8 +151,7 @@ pub fn build_work_item_history_with(
                     saw_root_archived_audit = true;
                 }
                 "deleted_at"
-                    if row.work_item_id == snapshot.root.id
-                        && ev.kind == WorkItemHistoryEventKind::WorkItemArchived =>
+                    if row.work_item_id == snapshot.root.id && ev.kind == WorkItemHistoryEventKind::WorkItemDeleted =>
                 {
                     saw_root_deleted_audit = true;
                 }
@@ -304,8 +308,8 @@ pub fn build_work_item_history_with(
                 .id(format!("legacy_deleted:{}", snapshot.root.id))
                 .work_item_id(&snapshot.root.id)
                 .maybe_work_item_short_id(snapshot.root.short_id)
-                .kind(WorkItemHistoryEventKind::WorkItemArchived)
-                .title("Work item archived (deleted)")
+                .kind(WorkItemHistoryEventKind::WorkItemDeleted)
+                .title("Work item deleted")
                 .metadata(metadata)
                 .maybe_occurred_at_epoch_s(ts.as_ref().map(|t| t.epoch_s))
                 .maybe_occurred_at_rfc3339(ts.map(|t| t.rfc3339))
@@ -521,6 +525,7 @@ fn kind_priority(kind: WorkItemHistoryEventKind) -> u8 {
         WorkItemHistoryEventKind::RevisionDelivered => 7,
         WorkItemHistoryEventKind::CiResult => 8,
         WorkItemHistoryEventKind::ReviewCompleted => 9,
+        WorkItemHistoryEventKind::ReviewStarted => 9,
         WorkItemHistoryEventKind::ReviewGuideGenerated => 10,
         WorkItemHistoryEventKind::ReviewGuideFailed => 11,
         WorkItemHistoryEventKind::ReviewGuideViewed => 12,
@@ -528,13 +533,19 @@ fn kind_priority(kind: WorkItemHistoryEventKind) -> u8 {
         WorkItemHistoryEventKind::DecisionRecorded => 14,
         WorkItemHistoryEventKind::AttentionResolved => 15,
         WorkItemHistoryEventKind::MergeRequested => 16,
+        WorkItemHistoryEventKind::MergeCancelled => 18,
         WorkItemHistoryEventKind::MergeDeferred => 17,
+        WorkItemHistoryEventKind::MergeDequeued => 17,
         WorkItemHistoryEventKind::MergeEnded => 18,
         WorkItemHistoryEventKind::MergeQueued => 16,
         WorkItemHistoryEventKind::MergeNote => 18,
         WorkItemHistoryEventKind::PrMerged => 19,
         WorkItemHistoryEventKind::WorkItemArchived => 20,
+        WorkItemHistoryEventKind::WorkItemDeleted => 20,
+        WorkItemHistoryEventKind::WorkItemFailed => 13,
+        WorkItemHistoryEventKind::WorkItemResumed => 2,
         WorkItemHistoryEventKind::WorkItemRestored => 21,
+        WorkItemHistoryEventKind::WorkItemStarted => 2,
         WorkItemHistoryEventKind::ParkScheduleChanged => 22,
     }
 }
@@ -818,6 +829,141 @@ fn describe_head_update(event: &mut WorkItemHistoryEvent, rows: &[HistoryAuditRo
     });
 }
 
+/// The id of the root's most recent move into `archived`.
+pub(crate) fn latest_archive_row_id<'a>(rows: impl Iterator<Item = &'a HistoryAuditRow>, root_id: &str) -> Option<i64> {
+    rows.filter(|row| {
+        row.work_item_id == root_id
+            && row.property == "status"
+            && row.new_value.as_deref() == Some("archived")
+            && row.old_value.as_deref() != Some("archived")
+    })
+    .map(|row| row.id)
+    .max()
+}
+
+/// The task's stored `archived_reason` describes its latest archive only, so
+/// both surfaces apply it there and nowhere else.
+pub(crate) fn apply_latest_archived_reason(
+    event: &mut WorkItemHistoryEvent,
+    row: &HistoryAuditRow,
+    latest_archive_id: Option<i64>,
+    root: &HistoryTaskRecord,
+) {
+    if event.kind == WorkItemHistoryEventKind::WorkItemArchived
+        && row.work_item_id == root.id
+        && Some(row.id) == latest_archive_id
+        && root.archived_reason.is_some()
+    {
+        event.detail = root.archived_reason.clone();
+    }
+}
+
+pub(crate) fn plain_merge_reason(reason: &str) -> String {
+    match reason {
+        "" | "active" | "merged" | "dequeued" => String::new(),
+        "new_request" | "superseded" => "a newer merge request replaced it".to_owned(),
+        "task_deleted" => "the task was deleted".to_owned(),
+        "pr_rebound" => "the pull request changed".to_owned(),
+        "task_finished" => "the task was completed".to_owned(),
+        "moved_out_of_review" => "the task left review".to_owned(),
+        "parked" => "the task was parked".to_owned(),
+        "changes_requested" => "changes were requested".to_owned(),
+        "blocked" => "the task was blocked".to_owned(),
+        "non_remediation_revision" => "a revision replaced the request".to_owned(),
+        "failed_checks" | "checks_failed" | "test_failure" | "failed" => "required checks failed".to_owned(),
+        "head_conflict" | "merge_conflict" => "the pull request has merge conflicts".to_owned(),
+        "base_branch_mismatch" => "the target branch changed".to_owned(),
+        "withdrawn_by_user" => "you withdrew the request".to_owned(),
+        "removed_from_merge_queue" => "the pull request left the merge queue".to_owned(),
+        "repair_outside_scope" => "the repair changed work outside its scope".to_owned(),
+        "repair_reversed_owner_decision" => "the repair reversed an owner decision".to_owned(),
+        "repair_missing_main_snapshot" => "the repair could not be compared with the main branch".to_owned(),
+        "awaiting_owner_decision" => "an owner decision is needed".to_owned(),
+        "awaiting_delta_review" => "the repair needs review".to_owned(),
+        "owner_declined" => "the owner declined to continue".to_owned(),
+        "resolution_stopped" => "conflict resolution was stopped".to_owned(),
+        "ci_fix_declined" => "automatic check repairs will not continue".to_owned(),
+        "ci_failure_exhausted" | "queue_ci_budget_exhausted" => {
+            "automatic check repairs reached their limit".to_owned()
+        }
+        "changed_outside_remediation" => "the pull request changed outside an automatic repair".to_owned(),
+        "waiting_for_review_fix" => "review findings need a fix".to_owned(),
+        "attempt_ended" => "the merge attempt ended".to_owned(),
+        "remerge_limit" => "automatic merge retries reached their limit".to_owned(),
+        "github_retry_exhausted" | "remerge_unanswered" => {
+            "GitHub could not be reached after repeated attempts".to_owned()
+        }
+        "remerge_refused" => "GitHub refused the merge".to_owned(),
+        "no_decision" => "a decision is needed before merging again".to_owned(),
+        _ => "no reason was recorded".to_owned(),
+    }
+}
+
+pub(crate) fn merge_intent_title(event_name: &str, pr_label: Option<&str>, reason: &str) -> String {
+    let label = pr_label.unwrap_or("pull request");
+    let why = plain_merge_reason(reason);
+    match event_name {
+        "accepted" => format!("Set to merge: {label}"),
+        "cleared" => {
+            if why.is_empty() {
+                format!("Merge cancelled: {label}")
+            } else {
+                format!("Merge cancelled: {label} — {why}")
+            }
+        }
+        "dequeued" => {
+            if why.is_empty() {
+                format!("Removed from the merge queue: {label}")
+            } else {
+                format!("Removed from the merge queue: {label} — {why}")
+            }
+        }
+        _ => label.to_owned(),
+    }
+}
+
+fn actor_phrase(actor: &str) -> &str {
+    match actor {
+        "human" => "a person",
+        "engine" => "the engine",
+        "boss" => "a worker",
+        other => other,
+    }
+}
+
+/// Plain-language reason derived from a lifecycle row's recorded `reason_code`
+/// or `basis` when no explicit `detail` text was stored.
+pub(crate) fn lifecycle_reason(row: &HistoryAuditRow) -> Option<String> {
+    let code = row
+        .reason_code
+        .as_deref()
+        .filter(|s| !s.is_empty())
+        .or_else(|| (!row.basis.is_empty()).then_some(row.basis.as_str()))?;
+    let text = match code {
+        "task_deleted" | "delete_task" | "soft_delete" | "delete_work_item" => {
+            return Some(format!("Deleted by {}", actor_phrase(&row.actor)));
+        }
+        "restore_task" | "restore_work_item" | "undelete" | "undelete_task" => {
+            return Some(format!("Restored by {}", actor_phrase(&row.actor)));
+        }
+        "manual_status_change" => "Changed manually",
+        "boss_status_change" => "Changed by a worker",
+        "engine_status_change" => "Changed by the engine",
+        "parent_close_sweep" | "revision_parent_close_sweep" => "Parent pull request closed",
+        "revision_parent_close_dispatch_reconciliation" => "Parent pull request closed",
+        "ci_watch_supersession" => "Superseded by a newer CI run",
+        "conflict_watch_supersession" => "Superseded by a newer conflict check",
+        "progression_archive_revision" => "Archived during progression",
+        "test" | "unknown_legacy" | "unattributed_write" => return None,
+        _ => match row.actor.as_str() {
+            "human" => "Changed by a person",
+            "engine" => "Changed by the engine",
+            _ => return None,
+        },
+    };
+    Some(text.to_owned())
+}
+
 fn build_audit_event(
     row: &HistoryAuditRow,
     short_id: Option<i64>,
@@ -914,6 +1060,108 @@ fn build_audit_event(
                 links,
             )
         }
+        "review_batch" => {
+            let payload: Value = row
+                .detail
+                .as_deref()
+                .and_then(|s| serde_json::from_str(s).ok())
+                .unwrap_or(Value::Null);
+            let findings = payload.get("findings_count").and_then(Value::as_i64).unwrap_or(0);
+            let revision = payload.get("revision_task_id").and_then(Value::as_str);
+            if let Some(batch_id) = payload.get("batch_id").and_then(Value::as_str) {
+                metadata.insert("batch_id".into(), json!(batch_id));
+            }
+            metadata.insert("findings_count".into(), json!(findings));
+            if let Some(rev) = revision {
+                metadata.insert("revision_task_id".into(), json!(rev));
+            }
+            let state = row.new_value.as_deref().unwrap_or_default();
+            let mut links = Vec::new();
+            if let Some(url) = root_pr_url {
+                links.push(pr_link(url));
+            }
+            if let Some(rev) = revision {
+                links.push(WorkItemHistoryLink {
+                    kind: WorkItemHistoryLinkKind::WorkItem,
+                    label: "Revision".to_owned(),
+                    target: rev.to_owned(),
+                });
+            }
+            let (kind, title, outcome) = match state {
+                "started" => (
+                    WorkItemHistoryEventKind::ReviewStarted,
+                    "Review started".to_owned(),
+                    "started",
+                ),
+                "failed" => (
+                    WorkItemHistoryEventKind::ReviewCompleted,
+                    "Review failed".to_owned(),
+                    "failed",
+                ),
+                _ => {
+                    let findings_label = match findings {
+                        0 => "no findings".to_owned(),
+                        1 => "1 finding".to_owned(),
+                        n => format!("{n} findings"),
+                    };
+                    let mut title = format!("Review completed: {findings_label}");
+                    if revision.is_some() {
+                        title.push_str(", revision created");
+                    }
+                    (WorkItemHistoryEventKind::ReviewCompleted, title, "completed")
+                }
+            };
+            (kind, title, None, Some(outcome.to_owned()), links)
+        }
+        "owner_question" => {
+            let payload: Value = row
+                .detail
+                .as_deref()
+                .and_then(|s| serde_json::from_str(s).ok())
+                .unwrap_or(Value::Null);
+            if let Some(question_id) = payload.get("question_id").and_then(Value::as_str) {
+                metadata.insert("question_id".into(), json!(question_id));
+            }
+            let answered = row.new_value.as_deref() == Some("answered");
+            let (kind, title, outcome) = if answered {
+                (
+                    WorkItemHistoryEventKind::DecisionRecorded,
+                    "Owner answered".to_owned(),
+                    "answered",
+                )
+            } else {
+                (
+                    WorkItemHistoryEventKind::AttentionRaised,
+                    "Needs your answer".to_owned(),
+                    "needed",
+                )
+            };
+            (kind, title, None, Some(outcome.to_owned()), Vec::new())
+        }
+        "required_ci_failure" => {
+            let payload: Value = row
+                .detail
+                .as_deref()
+                .and_then(|s| serde_json::from_str(s).ok())
+                .unwrap_or(Value::Null);
+            if let Some(pr_url) = payload.get("pr_url").and_then(Value::as_str) {
+                metadata.insert("pr_url".into(), json!(pr_url));
+            }
+            if let Some(head) = payload.get("head_sha").and_then(Value::as_str) {
+                metadata.insert("head_sha".into(), json!(head));
+            }
+            let mut links = Vec::new();
+            if let Some(url) = payload.get("pr_url").and_then(Value::as_str).or(root_pr_url) {
+                links.push(pr_link(url));
+            }
+            (
+                WorkItemHistoryEventKind::CiResult,
+                "Required CI checks failed".to_owned(),
+                None,
+                Some("failed".to_owned()),
+                links,
+            )
+        }
         "execution_abandoned" => {
             let reason = row.reason_code.as_deref().unwrap_or("abandoned");
             let detail = row.detail.clone().or_else(|| row.failure_error.clone());
@@ -987,43 +1235,71 @@ fn build_audit_event(
                     metadata.insert(field.into(), val.clone());
                 }
             }
-            let reason = row.reason_code.as_deref().filter(|s| !s.is_empty());
-            let (kind, verb, outcome) = match event_name {
-                "accepted" => (WorkItemHistoryEventKind::MergeRequested, "Merge requested", "requested"),
+            let reason = row.reason_code.as_deref().unwrap_or_default();
+            let pr_label = pr_url.map(short_pr_label);
+            let (kind, title, outcome) = match event_name {
+                "accepted" => (
+                    WorkItemHistoryEventKind::MergeRequested,
+                    merge_intent_title("accepted", pr_label.as_deref(), reason),
+                    "requested",
+                ),
                 "enqueued" => (
                     WorkItemHistoryEventKind::MergeRequested,
-                    "Submitted to merge queue",
+                    "Submitted to merge queue".to_owned(),
                     "enqueued",
                 ),
                 "attempt_recorded" | "queue_state" => (
                     WorkItemHistoryEventKind::MergeRequested,
-                    "Merge queue state updated",
+                    "Merge queue state updated".to_owned(),
                     "queued",
                 ),
-                "deferred" => (WorkItemHistoryEventKind::MergeDeferred, "Merge deferred", "deferred"),
-                "dequeued" => (
+                "deferred" => (
                     WorkItemHistoryEventKind::MergeDeferred,
-                    "Removed from merge queue",
+                    "Merge deferred".to_owned(),
+                    "deferred",
+                ),
+                "dequeued" => (
+                    WorkItemHistoryEventKind::MergeDequeued,
+                    merge_intent_title("dequeued", pr_label.as_deref(), reason),
                     "dequeued",
                 ),
-                "merged" => (WorkItemHistoryEventKind::PrMerged, "Pull request merged", "merged"),
-                "cleared" | "attempt_ended" | "disarm_failed" => {
-                    (WorkItemHistoryEventKind::MergeEnded, "Merge request ended", "ended")
-                }
+                "merged" => (
+                    WorkItemHistoryEventKind::PrMerged,
+                    "Pull request merged".to_owned(),
+                    "merged",
+                ),
+                "cleared" => (
+                    WorkItemHistoryEventKind::MergeCancelled,
+                    merge_intent_title("cleared", pr_label.as_deref(), reason),
+                    "cancelled",
+                ),
+                "attempt_ended" | "disarm_failed" => (
+                    WorkItemHistoryEventKind::MergeEnded,
+                    "Merge request ended".to_owned(),
+                    "ended",
+                ),
                 "historical_state" => match status_field {
-                    Some("merged") => (WorkItemHistoryEventKind::PrMerged, "Pull request merged", "merged"),
-                    Some("active") => (WorkItemHistoryEventKind::MergeRequested, "Merge requested", "requested"),
-                    _ => (WorkItemHistoryEventKind::MergeEnded, "Merge request ended", "ended"),
+                    Some("merged") => (
+                        WorkItemHistoryEventKind::PrMerged,
+                        "Pull request merged".to_owned(),
+                        "merged",
+                    ),
+                    Some("active") | Some("requested") => (
+                        WorkItemHistoryEventKind::MergeRequested,
+                        merge_intent_title("accepted", pr_label.as_deref(), reason),
+                        "requested",
+                    ),
+                    _ => (
+                        WorkItemHistoryEventKind::MergeEnded,
+                        "Merge request ended".to_owned(),
+                        "ended",
+                    ),
                 },
                 _ => (
                     WorkItemHistoryEventKind::MergeEnded,
-                    "Merge lifecycle updated",
+                    "Merge lifecycle updated".to_owned(),
                     event_name,
                 ),
-            };
-            let title = match reason {
-                Some(r) if r != outcome && r != "active" => format!("{verb}: {}", humanize_code(r)),
-                _ => verb.to_owned(),
             };
             let mut links = Vec::new();
             if let Some(url) = pr_url {
@@ -1038,7 +1314,7 @@ fn build_audit_event(
                 (
                     WorkItemHistoryEventKind::WorkItemArchived,
                     "Work item archived".to_owned(),
-                    row.detail.clone(),
+                    row.detail.clone().or_else(|| lifecycle_reason(row)),
                     Some("archived".to_owned()),
                     Vec::new(),
                 )
@@ -1047,7 +1323,7 @@ fn build_audit_event(
                 (
                     WorkItemHistoryEventKind::WorkItemRestored,
                     format!("Work item restored to {}", humanize_code(target)),
-                    row.detail.clone(),
+                    row.detail.clone().or_else(|| lifecycle_reason(row)),
                     Some(target.to_owned()),
                     Vec::new(),
                 )
@@ -1061,9 +1337,9 @@ fn build_audit_event(
             if old.is_none() && new.is_some() {
                 metadata.insert("soft_deleted".into(), json!(true));
                 (
-                    WorkItemHistoryEventKind::WorkItemArchived,
-                    "Work item archived (deleted)".to_owned(),
-                    row.detail.clone(),
+                    WorkItemHistoryEventKind::WorkItemDeleted,
+                    "Work item deleted".to_owned(),
+                    row.detail.clone().or_else(|| lifecycle_reason(row)),
                     Some("deleted".to_owned()),
                     Vec::new(),
                 )
@@ -1072,7 +1348,7 @@ fn build_audit_event(
                 (
                     WorkItemHistoryEventKind::WorkItemRestored,
                     "Work item restored".to_owned(),
-                    row.detail.clone(),
+                    row.detail.clone().or_else(|| lifecycle_reason(row)),
                     Some("restored".to_owned()),
                     Vec::new(),
                 )
@@ -2530,3 +2806,6 @@ mod tests {
 
 #[cfg(test)]
 mod timestamp_tests;
+
+#[cfg(test)]
+mod activity_tests;

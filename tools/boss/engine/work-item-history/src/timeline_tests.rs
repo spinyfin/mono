@@ -129,7 +129,7 @@ fn events_in_one_second_keep_their_recorded_order() {
     assert_eq!(
         titles(&rows),
         [
-            "Removed from the merge queue (checks failed): PR #5428",
+            "Removed from the merge queue (required checks failed): PR #5428",
             "Added to the merge queue: PR #5428",
             "Could not withdraw the merge request: PR #5428",
             "Pull request merged: PR #5428",
@@ -152,7 +152,7 @@ fn a_cancelled_and_repeated_request_stays_two_requests() {
         titles(&rows),
         [
             "You asked to merge when ready: PR #5428",
-            "Merge request cancelled (changes requested): PR #5428",
+            "Merge request cancelled (changes were requested): PR #5428",
             "You asked to merge when ready: PR #5428",
             "Added to the merge queue: PR #5428",
             "Pull request merged: PR #5428",
@@ -176,7 +176,7 @@ fn removal_from_the_queue_then_a_successful_merge() {
         [
             "You asked to merge when ready: PR #5428",
             "Added to the merge queue: PR #5428",
-            "Removed from the merge queue (failed): PR #5428",
+            "Removed from the merge queue (required checks failed): PR #5428",
             "Added to the merge queue: PR #5428",
             "Pull request merged: PR #5428",
         ]
@@ -283,7 +283,7 @@ fn a_retired_submission_is_worded_for_what_happened() {
         titles(&cleared),
         [
             "You asked to merge when ready: PR #5428",
-            "Merge request cancelled (changes requested): PR #5428",
+            "Merge request cancelled (changes were requested): PR #5428",
         ]
     );
 }

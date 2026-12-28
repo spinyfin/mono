@@ -17,14 +17,14 @@ use rusqlite::{Connection, OptionalExtension, params, params_from_iter};
 
 use crate::WorkDb;
 
-const TASK_SELECT_COLS: &str = "id, short_id, name, kind, status, blocked_reason, parent_task_id,
+pub(crate) const TASK_SELECT_COLS: &str = "id, short_id, name, kind, status, blocked_reason, parent_task_id,
     created_at, updated_at, completed_at, deleted_at, archived_at, archived_by, archived_reason,
     created_via, pr_url, pr_head_sha, ci_required_state, ci_required_detail,
     external_ref_kind, external_ref_canonical_id, external_ref_raw, external_ref_upstream_title,
     origin_task_short_id, origin_pr_number, source_automation_id,
     doc_path, doc_repo_remote_url, doc_branch, revision_delivered_at";
 
-fn map_history_task(row: &rusqlite::Row<'_>) -> rusqlite::Result<HistoryTaskRecord> {
+pub(crate) fn map_history_task(row: &rusqlite::Row<'_>) -> rusqlite::Result<HistoryTaskRecord> {
     let external_ref_kind: Option<String> = row.get(19)?;
     let external_ref_canonical_id: Option<String> = row.get(20)?;
     let external_ref_web_url = match (external_ref_kind.as_deref(), external_ref_canonical_id.as_deref()) {
@@ -66,6 +66,30 @@ fn map_history_task(row: &rusqlite::Row<'_>) -> rusqlite::Result<HistoryTaskReco
         doc_repo_remote_url: row.get(27)?,
         doc_branch: row.get(28)?,
         revision_delivered_at: row.get(29)?,
+        product_id: None,
+        product_name: None,
+        product_slug: None,
+        source_automation_name: None,
+    })
+}
+
+pub(crate) fn map_history_audit_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<HistoryAuditRow> {
+    let lower_bound: i64 = row.get(8)?;
+    Ok(HistoryAuditRow {
+        id: row.get(0)?,
+        work_item_id: row.get(1)?,
+        property: row.get(2)?,
+        old_value: row.get(3)?,
+        new_value: row.get(4)?,
+        actor: row.get(5)?,
+        changed_at: row.get(6)?,
+        basis: row.get(7)?,
+        age_is_lower_bound: lower_bound != 0,
+        reason_code: row.get(9)?,
+        detail: row.get(10)?,
+        operation_id: row.get(11)?,
+        execution_id: row.get(12)?,
+        failure_error: row.get(13)?,
     })
 }
 
@@ -244,25 +268,7 @@ fn load_audit_rows(conn: &Connection, family_ids: &[String]) -> Result<Vec<Histo
     );
     let mut stmt = conn.prepare(&sql)?;
     let mut rows = stmt
-        .query_map(params_from_iter(family_ids.iter()), |row| {
-            let lower_bound: i64 = row.get(8)?;
-            Ok(HistoryAuditRow {
-                id: row.get(0)?,
-                work_item_id: row.get(1)?,
-                property: row.get(2)?,
-                old_value: row.get(3)?,
-                new_value: row.get(4)?,
-                actor: row.get(5)?,
-                changed_at: row.get(6)?,
-                basis: row.get(7)?,
-                age_is_lower_bound: lower_bound != 0,
-                reason_code: row.get(9)?,
-                detail: row.get(10)?,
-                operation_id: row.get(11)?,
-                execution_id: row.get(12)?,
-                failure_error: row.get(13)?,
-            })
-        })?
+        .query_map(params_from_iter(family_ids.iter()), map_history_audit_row)?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     rows.extend(crate::park_wake::history_rows(conn, family_ids)?);
     Ok(rows)

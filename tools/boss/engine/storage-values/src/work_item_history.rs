@@ -3,6 +3,15 @@
 
 use crate::CostRunRecord;
 
+/// Audit basis recorded when a review-guide start failure is stamped on the
+/// owning item without moving its status. The writer in `work-db` and the
+/// Activity feed's failure filter in `boss-work-item-history` both use it.
+pub const GUIDE_DISPATCH_FAILED_BASIS: &str = "stamp_dispatch_failed_preserving_status";
+
+/// Audit basis recorded when a `pr_review` execution fails before start and
+/// stamps `dispatch_failed_reason` on its PR-bound owning item.
+pub const PR_REVIEW_DISPATCH_FAILED_BASIS: &str = "pr_review_dispatch_failed";
+
 /// Complete raw database snapshot for one work item's revision family and
 /// bound PR. All timestamp fields remain in their stored string form so the
 /// pure assembly crate can normalize them uniformly and treat missing or
@@ -78,6 +87,11 @@ pub struct HistoryTaskRecord {
     pub doc_path: Option<String>,
     pub doc_repo_remote_url: Option<String>,
     pub doc_branch: Option<String>,
+    /// Activity-feed context. Per-item history leaves these unset.
+    pub product_id: Option<String>,
+    pub product_name: Option<String>,
+    pub product_slug: Option<String>,
+    pub source_automation_name: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, bon::Builder)]
@@ -265,4 +279,23 @@ pub struct HistoryDecisionRecord {
     pub detail: Option<String>,
     pub created_at: String,
     pub answered_at: Option<String>,
+}
+
+/// Raw inputs for one Activity-feed page. `rows` is the bounded ledger window
+/// (newest first); `context_rows` adds the relevant history of the work-item
+/// families those rows belong to, so grouping is independent of where a page
+/// boundary falls. `scan_first_id`/`scan_last_id` delimit the window that
+/// produced `next_cursor`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, bon::Builder)]
+#[builder(on(String, into))]
+pub struct ActivityFeedSnapshot {
+    #[builder(default)]
+    pub rows: Vec<HistoryAuditRow>,
+    #[builder(default)]
+    pub context_rows: Vec<HistoryAuditRow>,
+    #[builder(default)]
+    pub tasks: Vec<HistoryTaskRecord>,
+    pub scan_first_id: Option<i64>,
+    pub scan_last_id: Option<i64>,
+    pub next_cursor: Option<i64>,
 }
