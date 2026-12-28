@@ -605,6 +605,22 @@ async fn an_added_fact_shows_up_in_the_structured_view() {
 }
 
 #[tokio::test]
+async fn unreadable_reset_notes_are_an_error_not_an_empty_success() {
+    let (state, _dir) = structured_server_state();
+    state
+        .work_db
+        .set_metadata(boss_work_db::MAIN_WORKING_NOTES_KEY, "{not valid json")
+        .unwrap();
+
+    let reply = show_as(&state, own_pid()).await;
+    let message = error_message(reply);
+    assert!(
+        message.contains("stored coordinator reset notes are not valid JSON"),
+        "{message}"
+    );
+}
+
+#[tokio::test]
 async fn fact_mutations_are_refused_for_non_coordinators_and_with_the_flag_off() {
     let (state, _dir) = structured_server_state();
     for peer in [None, Some(1)] {

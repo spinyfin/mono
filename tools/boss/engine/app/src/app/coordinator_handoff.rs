@@ -128,10 +128,18 @@ pub(super) async fn handle_get_coordinator_handoff(ctx: Dispatch, req: FrontendR
         }
         match work_db.structured_handoff_snapshot(&caller_instance_id, now) {
             Ok(snapshot) => {
+                if peer_class != PeerClass::BackgroundCoordinator
+                    && let HandoffState::Unreadable(reason) = &snapshot.working_notes
+                {
+                    tracing::error!(%reason, "get_coordinator_handoff: stored reset notes are unreadable");
+                    return send_work_error(&sink, &request_id, reason.clone());
+                }
                 let mut view = structured_handoff_view(&snapshot, current.as_deref(), now);
                 // The background coordinator shares `main`'s instance id but
                 // is not the session those notes are private to.
                 if peer_class == PeerClass::BackgroundCoordinator {
+                    view.working_notes_withheld =
+                        view.working_notes.is_some() || matches!(&snapshot.working_notes, HandoffState::Unreadable(_));
                     view.working_notes = None;
                 }
                 Some(view)
@@ -829,11 +837,13 @@ pub(super) async fn handle_set_coordinator_handoff(ctx: Dispatch, req: FrontendR
             &work_db,
             &sink,
             &request_id,
-            peer_pid,
-            &instance_id,
-            writer,
-            current.as_deref(),
-            now,
+            StructuredMutationCaller {
+                peer_pid,
+                instance_id: &instance_id,
+                writer,
+                current_spawn_token: current.as_deref(),
+                now,
+            },
             mutation,
         );
         return;
@@ -1041,18 +1051,28 @@ pub(super) async fn handle_set_coordinator_handoff(ctx: Dispatch, req: FrontendR
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+struct StructuredMutationCaller<'a> {
+    peer_pid: Option<libc::pid_t>,
+    instance_id: &'a str,
+    writer: &'a str,
+    current_spawn_token: Option<&'a str>,
+    now: i64,
+}
+
 fn handle_structured_mutation(
     work_db: &WorkDb,
     sink: &Arc<SessionSink>,
     request_id: &str,
-    peer_pid: Option<libc::pid_t>,
-    instance_id: &str,
-    writer: &str,
-    current_spawn_token: Option<&str>,
-    now: i64,
+    caller: StructuredMutationCaller<'_>,
     mutation: boss_protocol::CoordinatorHandoffMutation,
 ) {
+    let StructuredMutationCaller {
+        peer_pid,
+        instance_id,
+        writer,
+        current_spawn_token,
+        now,
+    } = caller;
     use boss_protocol::{
         CoordinatorHandoffConflictDetail, CoordinatorHandoffMutation, CoordinatorHandoffMutationResult,
     };
@@ -1528,12 +1548,14 @@ pub(super) fn handoff_delta_source_for_instance(
                 if structured.spawn_token == record.spawn_token
                     && let Err(err) = mark_db.confirm_structured_handoff_delta(
                         &mark_instance_id,
-                        &structured.spawn_token,
-                        structured.baseline_seq,
-                        structured.new_seq,
-                        &structured.baseline_carryover_write_id,
-                        &structured.new_carryover_write_id,
-                        structured.delivered_at,
+                        boss_work_db::StructuredHandoffCursorAdvance {
+                            spawn_token: &structured.spawn_token,
+                            baseline_seq: structured.baseline_seq,
+                            new_seq: structured.new_seq,
+                            baseline_carryover_write_id: &structured.baseline_carryover_write_id,
+                            new_carryover_write_id: &structured.new_carryover_write_id,
+                            delivered_at: structured.delivered_at,
+                        },
                     )
                 {
                     tracing::warn!(

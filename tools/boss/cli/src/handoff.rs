@@ -529,31 +529,65 @@ async fn run_show(ctx: &RunContext, redeliver: bool) -> Result<(), CliError> {
 }
 
 fn format_fact_line(fact: &SharedFactView) -> String {
-    let ts = boss_engine_utils::iso8601::format_epoch_iso8601(fact.updated_at);
-    let mut meta = format!("{} · rev {} · {}", fact.id, fact.revision, fact.kind);
-    if let Some(product_id) = &fact.product_id {
-        meta.push_str(&format!(" · {product_id}"));
+    fact.format_line_with(boss_engine_utils::iso8601::format_epoch_iso8601)
+}
+
+fn print_no_handoff() {
+    println!(
+        "No coordinator handoff is stored: no coordinator session has ever written one. \
+         Write one with `boss handoff write --authorization AUTHORIZATION -` (stdin), `boss handoff write --authorization AUTHORIZATION <file>`, or `boss handoff write --authorization AUTHORIZATION --text '<handoff>'`."
+    );
+}
+
+fn handoff_provenance_lines(handoff: &CoordinatorHandoffView) -> (String, Option<String>) {
+    let writer = if handoff.written_by_current_session {
+        "this coordinator session".to_owned()
+    } else if handoff.writer_spawn_token.is_empty() {
+        "an unknown session (no coordinator was on record at write time)".to_owned()
+    } else {
+        format!(
+            "an EARLIER coordinator session (spawn token {}); nothing said to the current session is in it",
+            handoff.writer_spawn_token
+        )
+    };
+    let age = boss_engine_utils::iso8601::format_elapsed_ago(handoff.written_at, handoff.written_at + handoff.age_secs)
+        .unwrap_or_else(|| handoff.written_at_iso8601.clone());
+    let written = crate::time_fmt::format_epoch(handoff.written_at, &crate::time_fmt::resolve_display_tz(false));
+    let write_id = (!handoff.write_id.is_empty()).then(|| {
+        format!(
+            "Write ID: {} (instance: {})",
+            handoff.write_id, handoff.writer_instance_id
+        )
+    });
+    (format!("Written: {written} ({age}) by {writer}"), write_id)
+}
+
+fn print_handoff_provenance(handoff: &CoordinatorHandoffView) {
+    let (written, write_id) = handoff_provenance_lines(handoff);
+    println!("{written}");
+    if let Some(write_id) = write_id {
+        println!("{write_id}");
     }
-    meta.push_str(&format!(" · {} · {ts}", fact.updated_by_instance));
-    if let Some(expires_at) = fact.expires_at {
-        meta.push_str(&format!(
-            " · expires {}",
-            boss_engine_utils::iso8601::format_epoch_iso8601(expires_at)
-        ));
-    }
-    if fact.stale_undated {
-        meta.push_str(" · 14d+ old — remove or update if obsolete");
-    }
-    format!("- [{meta}] {}", fact.body)
+}
+
+fn structured_has_no_handoff(structured: &StructuredHandoffView) -> bool {
+    structured.facts.is_empty()
+        && structured.v1_carryover_state != "retired"
+        && structured.v1_carryover.is_none()
+        && structured.working_notes.is_none()
+        && !structured.working_notes_withheld
 }
 
 fn print_structured_handoff(structured: &StructuredHandoffView) {
+    let no_handoff_ever = structured_has_no_handoff(structured);
     println!(
         "Shared facts ({}/{} entries, {}/{} body bytes):",
         structured.active_count, structured.max_count, structured.active_body_bytes, structured.max_body_bytes
     );
     if structured.facts.is_empty() {
-        println!("  (none)");
+        if !no_handoff_ever {
+            println!("  (none)");
+        }
     } else {
         for fact in &structured.facts {
             println!("{}", format_fact_line(fact));
@@ -564,6 +598,7 @@ fn print_structured_handoff(structured: &StructuredHandoffView) {
             "\nLegacy handoff (unretired v1 carry-over, write_id: {}):",
             carryover.write_id
         );
+        print_handoff_provenance(carryover);
         println!("---");
         println!("{}", carryover.body);
     } else if structured.v1_carryover_state == "retired" {
@@ -571,8 +606,13 @@ fn print_structured_handoff(structured: &StructuredHandoffView) {
     }
     if let Some(notes) = &structured.working_notes {
         println!("\nSession notes (private to this instance):");
+        print_handoff_provenance(notes);
         println!("---");
         println!("{}", notes.body);
+    }
+    if no_handoff_ever {
+        println!();
+        print_no_handoff();
     }
 }
 
@@ -595,35 +635,9 @@ fn describe_authorization_delivery(delivery: &CoordinatorHandoffAuthorizationDel
 
 fn print_handoff(handoff: &Option<CoordinatorHandoffView>) {
     match handoff {
-        None => println!(
-            "No coordinator handoff is stored: no coordinator session has ever written one. \
-             Write one with `boss handoff write --authorization AUTHORIZATION -` (stdin), `boss handoff write --authorization AUTHORIZATION <file>`, or `boss handoff write --authorization AUTHORIZATION --text '<handoff>'`."
-        ),
+        None => print_no_handoff(),
         Some(handoff) => {
-            let writer = if handoff.written_by_current_session {
-                "this coordinator session".to_owned()
-            } else if handoff.writer_spawn_token.is_empty() {
-                "an unknown session (no coordinator was on record at write time)".to_owned()
-            } else {
-                format!(
-                    "an EARLIER coordinator session (spawn token {}); nothing said to the current session is in it",
-                    handoff.writer_spawn_token
-                )
-            };
-            let age = boss_engine_utils::iso8601::format_elapsed_ago(
-                handoff.written_at,
-                handoff.written_at + handoff.age_secs,
-            )
-            .unwrap_or_else(|| handoff.written_at_iso8601.clone());
-            let written =
-                crate::time_fmt::format_epoch(handoff.written_at, &crate::time_fmt::resolve_display_tz(false));
-            println!("Written: {written} ({age}) by {writer}");
-            if !handoff.write_id.is_empty() {
-                println!(
-                    "Write ID: {} (instance: {})",
-                    handoff.write_id, handoff.writer_instance_id
-                );
-            }
+            print_handoff_provenance(handoff);
             println!("---");
             println!("{}", handoff.body);
         }
@@ -659,6 +673,73 @@ mod tests {
             request,
             boss_protocol::FrontendRequest::GetCoordinatorHandoff { redeliver: false }
         ));
+    }
+
+    fn test_handoff_view() -> super::CoordinatorHandoffView {
+        super::CoordinatorHandoffView::builder()
+            .age_secs(3_600)
+            .body("note")
+            .write_id("w-1")
+            .writer_instance_id("main")
+            .writer_spawn_token("old-token")
+            .written_at(1_000)
+            .written_at_iso8601("1970-01-01T00:16:40Z")
+            .written_by_current_session(false)
+            .build()
+    }
+
+    fn empty_structured(state: &str) -> super::StructuredHandoffView {
+        super::StructuredHandoffView::builder()
+            .structured_enabled(true)
+            .active_count(0)
+            .active_body_bytes(0)
+            .max_count(64)
+            .max_body_bytes(8_192)
+            .v1_carryover_state(state)
+            .build()
+    }
+
+    #[test]
+    fn structured_sections_reuse_handoff_provenance_header() {
+        let (written, write_id) = super::handoff_provenance_lines(&test_handoff_view());
+        assert!(written.starts_with("Written: "), "{written}");
+        assert!(
+            written.contains("an EARLIER coordinator session (spawn token old-token)"),
+            "{written}"
+        );
+        assert_eq!(write_id.as_deref(), Some("Write ID: w-1 (instance: main)"));
+    }
+
+    #[test]
+    fn structured_empty_output_distinguishes_never_written_from_retired_or_present_notes() {
+        assert!(super::structured_has_no_handoff(&empty_structured("none")));
+        assert!(!super::structured_has_no_handoff(&empty_structured("retired")));
+
+        let mut withheld = empty_structured("none");
+        withheld.working_notes_withheld = true;
+        assert!(!super::structured_has_no_handoff(&withheld));
+
+        let with_notes = super::StructuredHandoffView::builder()
+            .structured_enabled(true)
+            .active_count(0)
+            .active_body_bytes(0)
+            .max_count(64)
+            .max_body_bytes(8_192)
+            .v1_carryover_state("none")
+            .working_notes(test_handoff_view())
+            .build();
+        assert!(!super::structured_has_no_handoff(&with_notes));
+
+        let with_carryover = super::StructuredHandoffView::builder()
+            .structured_enabled(true)
+            .active_count(0)
+            .active_body_bytes(0)
+            .max_count(64)
+            .max_body_bytes(8_192)
+            .v1_carryover_state("active")
+            .v1_carryover(test_handoff_view())
+            .build();
+        assert!(!super::structured_has_no_handoff(&with_carryover));
     }
 
     #[test]

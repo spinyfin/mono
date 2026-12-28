@@ -135,6 +135,32 @@ pub struct SharedFactView {
     pub stale_undated: bool,
 }
 
+impl SharedFactView {
+    /// Render the one-line shared-fact form used by start briefs, deltas, the
+    /// CLI, and the rollback mirror. Callers supply their timestamp renderer so
+    /// this crate does not need to depend on the engine's clock formatting.
+    pub fn format_line_with(&self, format_timestamp: impl Fn(i64) -> String) -> String {
+        const REVIEW_MARKER: &str = "14d+ old — remove or update if obsolete";
+
+        let mut meta = format!("{} · rev {} · {}", self.id, self.revision, self.kind.as_str());
+        if let Some(product_id) = &self.product_id {
+            meta.push_str(&format!(" · {product_id}"));
+        }
+        meta.push_str(&format!(
+            " · {} · {}",
+            self.updated_by_instance,
+            format_timestamp(self.updated_at)
+        ));
+        if let Some(expires_at) = self.expires_at {
+            meta.push_str(&format!(" · expires {}", format_timestamp(expires_at)));
+        }
+        if self.stale_undated {
+            meta.push_str(&format!(" · {REVIEW_MARKER}"));
+        }
+        format!("- [{meta}] {}", self.body)
+    }
+}
+
 /// Structured mutation carried optionally inside `SetCoordinatorHandoff`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
@@ -190,6 +216,12 @@ pub struct StructuredHandoffView {
     pub v1_carryover_state: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub working_notes: Option<CoordinatorHandoffView>,
+    /// True when the caller's structured view hides private notes that do
+    /// exist for another coordinator session. Lets the CLI avoid claiming
+    /// that no handoff has ever been written.
+    #[serde(default)]
+    #[builder(default)]
+    pub working_notes_withheld: bool,
 }
 
 /// Outcome payload for structured `SetCoordinatorHandoff` mutations.
@@ -230,6 +262,28 @@ pub struct CoordinatorHandoffConflictDetail {
 mod tests {
     use super::*;
     use crate::FrontendEvent;
+
+    #[test]
+    fn shared_fact_line_formatting_is_shared_by_all_renderers() {
+        let fact = SharedFactView::builder()
+            .id("fact_1")
+            .kind(SharedFactKind::Prohibition)
+            .product_id("prod")
+            .body("do not deploy")
+            .revision(2)
+            .updated_seq(7)
+            .created_at(90)
+            .updated_at(100)
+            .created_by_instance("main")
+            .updated_by_instance("device:phone")
+            .expires_at(200)
+            .stale_undated(true)
+            .build();
+        assert_eq!(
+            fact.format_line_with(|ts| format!("ts({ts})")),
+            "- [fact_1 · rev 2 · prohibition · prod · device:phone · ts(100) · expires ts(200) · 14d+ old — remove or update if obsolete] do not deploy"
+        );
+    }
 
     #[test]
     fn structured_handoff_event_payloads_round_trip() {

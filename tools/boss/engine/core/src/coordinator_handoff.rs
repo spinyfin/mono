@@ -654,19 +654,7 @@ pub(crate) struct StartBriefInputs<'a> {
 
 /// Format one active shared fact entry with metadata prefix and 14-day review marker.
 pub fn format_shared_fact_line(fact: &boss_engine_storage_values::SharedFact, now_epoch_secs: i64) -> String {
-    let ts = format_epoch_iso8601(fact.updated_at);
-    let mut meta = format!("{} · rev {} · {}", fact.id, fact.revision, fact.kind.as_str());
-    if let Some(product_id) = &fact.product_id {
-        meta.push_str(&format!(" · {product_id}"));
-    }
-    meta.push_str(&format!(" · {} · {ts}", fact.updated_by_instance));
-    if let Some(expires_at) = fact.expires_at {
-        meta.push_str(&format!(" · expires {}", format_epoch_iso8601(expires_at)));
-    }
-    if fact.is_stale_undated_at(now_epoch_secs) {
-        meta.push_str(" · 14d+ old — remove or update if obsolete");
-    }
-    format!("- [{meta}] {}", fact.body)
+    fact.to_view(now_epoch_secs).format_line_with(format_epoch_iso8601)
 }
 
 /// Format a passive structured shared-facts and carry-over delta notice for
