@@ -2076,3 +2076,214 @@ fn editorial_escalation_examples_follow_merge_approval_mode() {
     assert!(legacy.contains("such as plan size, scope decisions, or an ambiguous brief"));
     assert!(!legacy.contains("non-size/scope blocker"));
 }
+
+#[test]
+fn delivery_refusals_state_real_reason_and_end_turn_instruction() {
+    let instruction = "Do not sleep or poll, and do not declare yourself blocked; end your turn now, and the decision will be sent to you.";
+
+    // Case 1: pending plan.
+    let (_dir, db, design, execution) = fixture();
+    assert_eq!(
+        db.awaiting_project_plan_decision_for_execution(&execution, true)
+            .unwrap(),
+        None,
+        "design with no plan submitted must not report awaiting a decision"
+    );
+    submit_with_bg(&db, &design, &execution, &plan("Pending plan"), "pending-1");
+    let pending_refusal = submit_run_done_delivered(&db, &execution, "done-pending");
+    assert_eq!(pending_refusal.state, ProposalState::Rejected);
+    let reason = pending_refusal.decision_reason.as_deref().unwrap();
+    assert!(reason.contains("round 1 of 3"), "{reason}");
+    assert!(reason.contains(instruction), "{reason}");
+    assert!(
+        db.awaiting_project_plan_decision_for_execution(&execution, true)
+            .unwrap()
+            .is_some()
+    );
+    assert_eq!(
+        db.awaiting_project_plan_decision_for_execution(&execution, false)
+            .unwrap(),
+        None
+    );
+
+    // Round 1: request changes -> worker must act, so awaiting decision is None.
+    let binding = claim_review_event(&db, &design);
+    db.resolve_structured_gatekeeper_event(
+        &binding,
+        &review_outcome("Split storage."),
+        GatekeeperResolution::ProjectPlanReview {
+            verdict: ProjectPlanReviewVerdict::RequestChanges,
+            findings: vec!["Split storage.".into()],
+            question: None,
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        db.awaiting_project_plan_decision_for_execution(&execution, true)
+            .unwrap(),
+        None,
+        "changes_requested requires worker action and must not suppress nudges"
+    );
+
+    // Round 2 of 3: explicit coordinator escalation for an owner question (NOT cap hit).
+    submit_with_bg(&db, &design, &execution, &plan("Round 2 plan"), "pending-2");
+    let binding2 = claim_review_event(&db, &design);
+    db.resolve_structured_gatekeeper_event(
+        &binding2,
+        &review_outcome("Needs owner call."),
+        GatekeeperResolution::ProjectPlanReview {
+            verdict: ProjectPlanReviewVerdict::Escalate,
+            findings: vec![],
+            question: Some(Box::new(OperatorQuestion {
+                text: "Approve bundled scope?".into(),
+                explanation: "Context:\nTwo items bundled.\nYes:\nApprove.\nNo:\nReturn.\nRecommendation:\nNo.".into(),
+                answer_type: OperatorAnswerType::YesNo,
+            })),
+        },
+    )
+    .unwrap();
+    let esc_refusal = submit_run_done_delivered(&db, &execution, "done-escalated-q");
+    assert_eq!(esc_refusal.state, ProposalState::Rejected);
+    let reason = esc_refusal.decision_reason.as_deref().unwrap();
+    assert!(reason.contains("round 2 of 3"), "{reason}");
+    assert!(
+        reason.contains("question that needs the owner"),
+        "expected owner-question reason, got: {reason}"
+    );
+    assert!(
+        !reason.contains("editorial review cap"),
+        "must not claim review cap was reached on round 2 of 3: {reason}"
+    );
+    assert!(reason.contains(instruction), "{reason}");
+    assert!(
+        db.awaiting_project_plan_decision_for_execution(&execution, true)
+            .unwrap()
+            .is_some()
+    );
+    let replacement = submit_with_bg(&db, &design, &execution, &plan("Replacement"), "replace-esc");
+    assert_eq!(replacement.state, ProposalState::Rejected);
+    assert!(
+        replacement.decision_reason.as_deref().unwrap().contains(instruction),
+        "{:?}",
+        replacement.decision_reason
+    );
+
+    // Case 2: round cap reached on round 3 of 3.
+    let (_dir2, db2, design2, execution2) = fixture();
+    for round in 1..=DEFAULT_MAX_PROJECT_PLAN_REVIEW_ROUNDS {
+        submit_with_bg(
+            &db2,
+            &design2,
+            &execution2,
+            &plan(&format!("Cap plan r{round}")),
+            &format!("cap-{round}"),
+        );
+        let b = claim_review_event(&db2, &design2);
+        db2.resolve_structured_gatekeeper_event(
+            &b,
+            &review_outcome("Still needs split."),
+            GatekeeperResolution::ProjectPlanReview {
+                verdict: ProjectPlanReviewVerdict::RequestChanges,
+                findings: vec!["Split further.".into()],
+                question: None,
+            },
+        )
+        .unwrap();
+    }
+    let cap_refusal = submit_run_done_delivered(&db2, &execution2, "done-cap");
+    assert_eq!(cap_refusal.state, ProposalState::Rejected);
+    let reason = cap_refusal.decision_reason.as_deref().unwrap();
+    assert!(reason.contains("editorial review cap"), "{reason}");
+    assert!(reason.contains("round 3 of 3"), "{reason}");
+    assert!(reason.contains(instruction), "{reason}");
+
+    // Case 3: awaiting merge approval with merge signoff turned off.
+    let (_dir3, db3, design3, execution3) = fixture();
+    submit_with_bg(&db3, &design3, &execution3, &plan("Merge signoff plan"), "ms-1");
+    let b3 = claim_review_event(&db3, &design3);
+    db3.resolve_structured_gatekeeper_event(
+        &b3,
+        &review_outcome("Disclose S1."),
+        GatekeeperResolution::ProjectPlanMergeSignoff {
+            size_signoff: false,
+            size_note: None,
+            scope_decisions: vec!["Decision S1: Keep v1 local.".into()],
+        },
+    )
+    .unwrap();
+    db3.connect()
+        .unwrap()
+        .execute(
+            "INSERT INTO metadata(key, value) VALUES ('project_plan_merge_approval', 'false')
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            [],
+        )
+        .unwrap();
+    let ms_refusal = submit_run_done_delivered(&db3, &execution3, "done-ms");
+    assert_eq!(ms_refusal.state, ProposalState::Rejected);
+    let reason = ms_refusal.decision_reason.as_deref().unwrap();
+    assert!(reason.contains("size and scope disclosures"), "{reason}");
+    assert!(reason.contains(instruction), "{reason}");
+    assert!(
+        db3.awaiting_project_plan_decision_for_execution(&execution3, true)
+            .unwrap()
+            .is_some()
+    );
+}
+
+#[test]
+fn design_revision_that_did_not_submit_pending_plan_is_not_held_and_is_not_promised_delivery() {
+    let instruction = "Do not sleep or poll, and do not declare yourself blocked; end your turn now, and the decision will be sent to you.";
+    let not_routed = "This run did not submit that plan and will not receive the decision";
+
+    let (_dir, db, design, execution) = fixture();
+    submit_with_bg(&db, &design, &execution, &plan("Pending plan"), "pending-1");
+    assert!(
+        db.awaiting_project_plan_decision_for_execution(&execution, true)
+            .unwrap()
+            .is_some(),
+        "submitting run must be held while the plan is pending"
+    );
+
+    let revision = db
+        .create_task(
+            boss_protocol::CreateTaskInput::builder()
+                .product_id(task(&db, &design).product_id)
+                .project_id(task(&db, &design).project_id.unwrap())
+                .name("Revise design while plan pending")
+                .build(),
+        )
+        .unwrap();
+    db.connect()
+        .unwrap()
+        .execute(
+            "UPDATE tasks SET kind = 'revision', parent_task_id = ?2, status = 'active', pr_url = 'https://github.com/o/r/pull/7', pr_head_sha = 'head-1' WHERE id = ?1",
+            rusqlite::params![revision.id, design],
+        )
+        .unwrap();
+    let rev_exec = db
+        .create_execution(
+            crate::CreateExecutionInput::builder()
+                .work_item_id(revision.id.clone())
+                .kind(ExecutionKind::RevisionImplementation)
+                .status(ExecutionStatus::Running)
+                .build(),
+        )
+        .unwrap();
+
+    assert_eq!(
+        db.awaiting_project_plan_decision_for_execution(&rev_exec.id, true)
+            .unwrap(),
+        None,
+        "a revision that did not submit the pending plan must not be held for a decision that is not routed to it"
+    );
+
+    let refusal = submit_run_done_delivered(&db, &rev_exec.id, "done-revision");
+    assert_eq!(refusal.state, ProposalState::Rejected);
+    let reason = refusal.decision_reason.as_deref().unwrap();
+    assert!(reason.contains(not_routed), "{reason}");
+    assert!(
+        !reason.contains(instruction),
+        "must not promise delivery to a run that will not receive it: {reason}"
+    );
+}

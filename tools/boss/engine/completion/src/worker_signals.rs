@@ -592,6 +592,38 @@ impl WorkerCompletionHandler {
         )))
     }
 
+    /// `Some(reason)` when `execution` belongs to a design task (or design
+    /// revision) whose stored project plan is waiting on editorial review or an
+    /// owner decision (`pending`, `escalated`, or `awaiting_merge_approval`
+    /// with Merge plan signoff turned off). Returns `None` for
+    /// `changes_requested` (the worker must revise), `approved`, or no plan.
+    pub(super) fn awaiting_project_plan_decision_reason(
+        &self,
+        execution: &crate::work::WorkExecution,
+    ) -> Option<String> {
+        if !self
+            .feature_flags
+            .is_enabled(crate::feature_flags::HOLD_DESIGN_WORKER_WHILE_PLAN_PENDING_FLAG)
+        {
+            return None;
+        }
+        let background_coordinator_enabled = self.feature_flags.is_enabled("background_coordinator");
+        match self
+            .work_db
+            .awaiting_project_plan_decision_for_execution(&execution.id, background_coordinator_enabled)
+        {
+            Ok(reason) => reason,
+            Err(err) => {
+                tracing::warn!(
+                    execution_id = %execution.id,
+                    ?err,
+                    "failed to check awaiting project-plan decision state; continuing without suppression",
+                );
+                None
+            }
+        }
+    }
+
     /// Whether the worker declared that its run had nothing to produce —
     /// the "verified already done, nothing to commit/push/open a PR for"
     /// claim that closes a task without a PR.

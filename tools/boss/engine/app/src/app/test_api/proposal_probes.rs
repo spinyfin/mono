@@ -50,3 +50,12 @@ pub async fn handle_undelivered_project_plan_review_probe(
     crate::app::gatekeeper::handle_undelivered_project_plan_review_probe(server.inner.clone(), run, id, state, detail)
         .await;
 }
+
+pub fn install_live_tmux_delivery(
+    server: &TestServer,
+    run_id: &str,
+    slot_id: u8,
+    session_name: &str,
+) -> Arc<super::tmux_stub::RecordingPaneRunner> {
+    super::fixtures::install_live_tmux_delivery(server, run_id, slot_id, session_name)
+}

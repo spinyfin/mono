@@ -1286,6 +1286,21 @@ impl WorkDb {
         refuse_unapproved_design_delivery_in_tx(&conn, execution_id, background_coordinator_enabled)
     }
 
+    /// Return a human-readable wait reason if `execution_id` is a run that
+    /// will receive the pending project-plan decision (the submitting
+    /// execution, or another live run on the submitting work item) and that
+    /// plan is waiting on editorial review or an owner decision (`pending`,
+    /// `escalated`, or `awaiting_merge_approval` with Merge plan signoff
+    /// turned off). Revisions that did not submit the plan return `Ok(None)`.
+    pub fn awaiting_project_plan_decision_for_execution(
+        &self,
+        execution_id: &str,
+        background_coordinator_enabled: bool,
+    ) -> Result<Option<String>> {
+        let conn = self.connect()?;
+        awaiting_project_plan_decision_in_tx(&conn, execution_id, background_coordinator_enabled)
+    }
+
     /// Look up an open escalated project-plan card by question id or owning
     /// work item id, if one exists.
     pub fn open_project_plan_escalation_for_target(&self, id: &str) -> Result<Option<OpenProjectPlanEscalation>> {
@@ -1718,11 +1733,11 @@ pub(super) fn apply_project_plan(
         && let Some(ref prev) = previous
         && prev.review.status == ProjectPlanReviewStatus::Escalated
     {
-        return Ok(proposal_apply::ApplyDecision::Rejected(
+        let instruction = plan_wait_instruction(execution_receives_plan_decision_in_tx(tx, execution_id, prev)?);
+        return Ok(proposal_apply::ApplyDecision::Rejected(format!(
             "The current project plan is escalated for an owner decision; \
-             wait for the owner's decision before submitting a replacement plan."
-                .to_owned(),
-        ));
+             wait for the owner's decision before submitting a replacement plan. {instruction}"
+        )));
     }
 
     if gated
@@ -2014,13 +2029,49 @@ pub(super) fn apply_project_plan(
     ))
 }
 
-/// Refuse `run_done --outcome delivered` on a design task (or design revision)
-/// whose stored project plan has not yet been approved by editorial review.
-pub(super) fn refuse_unapproved_design_delivery_in_tx(
+const WAIT_FOR_PLAN_DECISION_INSTRUCTION: &str = "Do not sleep or poll, and do not declare yourself blocked; end your turn now, and the decision will be sent to you.";
+const PLAN_DECISION_NOT_ROUTED_HERE_INSTRUCTION: &str = "This run did not submit that plan and will not receive the decision. Do not wait here for it; you may declare blocked or wait-prerequisites, but not delivered.";
+
+fn plan_wait_instruction(receives_decision: bool) -> &'static str {
+    if receives_decision {
+        WAIT_FOR_PLAN_DECISION_INSTRUCTION
+    } else {
+        PLAN_DECISION_NOT_ROUTED_HERE_INSTRUCTION
+    }
+}
+
+/// True when `execution_id` is the run delivery will target: the submitting
+/// execution, or another run on the same work item (a re-dispatch of the
+/// design task). A design revision has its own work item, so it is false.
+fn execution_receives_plan_decision_in_tx(
+    tx: &Connection,
+    execution_id: &str,
+    stored: &ProjectPlanRecord,
+) -> Result<bool> {
+    if stored.submitted_execution_id == execution_id {
+        return Ok(true);
+    }
+    let work_item_id: Option<String> = tx
+        .query_row(
+            "SELECT work_item_id FROM work_executions WHERE id = ?1",
+            [execution_id],
+            |row| row.get(0),
+        )
+        .optional()?;
+    let Some(work_item_id) = work_item_id else {
+        return Ok(false);
+    };
+    Ok(work_item_id == submitting_work_item_id_in_tx(tx, stored)?)
+}
+
+/// Load the stored project plan for `execution_id`'s design task (or design
+/// revision parent) when editorial approval is required under
+/// `background_coordinator_enabled`.
+fn load_design_plan_requiring_review_in_tx(
     tx: &Connection,
     execution_id: &str,
     background_coordinator_enabled: bool,
-) -> Result<Option<String>> {
+) -> Result<Option<ProjectPlanRecord>> {
     let design_task_id: Option<String> = tx
         .query_row(
             "SELECT t.id
@@ -2041,46 +2092,97 @@ pub(super) fn refuse_unapproved_design_delivery_in_tx(
     if !project_plan_requires_editorial_approval_in_tx(tx, &stored, background_coordinator_enabled)? {
         return Ok(None);
     }
+    Ok(Some(stored))
+}
+
+fn format_plan_wait_reason(tx: &Connection, stored: &ProjectPlanRecord, execution_id: &str) -> Result<Option<String>> {
+    let round = stored.review.round.max(1);
+    let max_rounds = DEFAULT_MAX_PROJECT_PLAN_REVIEW_ROUNDS;
+    let instruction = plan_wait_instruction(execution_receives_plan_decision_in_tx(tx, execution_id, stored)?);
     match stored.review.status {
-        ProjectPlanReviewStatus::Approved => Ok(None),
+        ProjectPlanReviewStatus::Approved | ProjectPlanReviewStatus::ChangesRequested => Ok(None),
         ProjectPlanReviewStatus::AwaitingMergeApproval => {
             if project_plan_merge_approval_enabled(tx)? {
                 Ok(None)
             } else {
                 Ok(Some(format!(
-                    "Submitted project plan requires owner approval of its size and scope disclosures (round {}) because Merge plan signoff is turned off; wait for the owner's decision before declaring delivery.",
-                    stored.review.round.max(1)
+                    "Submitted project plan requires owner approval of its size and scope disclosures (round {round} of {max_rounds}) because Merge plan signoff is turned off; wait for the owner's decision before declaring delivery. {instruction}"
                 )))
             }
         }
         ProjectPlanReviewStatus::Pending => Ok(Some(format!(
-            "Submitted project plan is still awaiting background coordinator editorial review (round {}); \
-             wait for approval or findings before declaring delivery.",
-            stored.review.round.max(1)
+            "Submitted project plan is still awaiting background coordinator editorial review (round {round} of {max_rounds}); \
+             wait for approval or findings before declaring delivery. {instruction}"
         ))),
-        ProjectPlanReviewStatus::ChangesRequested => {
-            let findings = if stored.review.findings.is_empty() {
-                stored
-                    .review
-                    .summary
-                    .as_deref()
-                    .unwrap_or("see editorial review feedback")
-                    .to_owned()
+        ProjectPlanReviewStatus::Escalated => {
+            let reason = if stopped_at_round_limit(&stored.review) {
+                format!(
+                    "Submitted project plan reached the editorial review cap (round {round} of {max_rounds}) and was escalated for an owner decision"
+                )
+            } else if stored.review.verdict == Some(ProjectPlanReviewVerdict::Escalate) {
+                format!(
+                    "Submitted project plan was escalated for an owner decision (round {round} of {max_rounds}) because the review raised a question that needs the owner"
+                )
             } else {
-                stored.review.findings.join("; ")
+                format!("Submitted project plan is awaiting an owner decision (round {round} of {max_rounds})")
             };
             Ok(Some(format!(
-                "Submitted project plan has unresolved editorial review findings (round {}): {findings}. \
-                 Revise the plan and resubmit with `boss propose project-plan` before declaring delivery.",
-                stored.review.round.max(1)
+                "{reason}; wait for the owner's decision before declaring delivery. {instruction}"
             )))
         }
-        ProjectPlanReviewStatus::Escalated => Ok(Some(format!(
-            "Submitted project plan reached the editorial review cap (round {}) and was escalated for an owner decision; \
-             wait for the owner's decision before declaring delivery.",
-            stored.review.round.max(1)
-        ))),
     }
+}
+
+/// Refuse `run_done --outcome delivered` on a design task (or design revision)
+/// whose stored project plan has not yet been approved by editorial review.
+pub(super) fn refuse_unapproved_design_delivery_in_tx(
+    tx: &Connection,
+    execution_id: &str,
+    background_coordinator_enabled: bool,
+) -> Result<Option<String>> {
+    let Some(stored) = load_design_plan_requiring_review_in_tx(tx, execution_id, background_coordinator_enabled)?
+    else {
+        return Ok(None);
+    };
+    if stored.review.status == ProjectPlanReviewStatus::ChangesRequested {
+        let findings = if stored.review.findings.is_empty() {
+            stored
+                .review
+                .summary
+                .as_deref()
+                .unwrap_or("see editorial review feedback")
+                .to_owned()
+        } else {
+            stored.review.findings.join("; ")
+        };
+        return Ok(Some(format!(
+            "Submitted project plan has unresolved editorial review findings (round {}): {findings}. \
+             Revise the plan and resubmit with `boss propose project-plan` before declaring delivery.",
+            stored.review.round.max(1)
+        )));
+    }
+    format_plan_wait_reason(tx, &stored, execution_id)
+}
+
+/// Return a human-readable wait reason when `execution_id` is a run that will
+/// receive the pending project-plan decision and that plan is waiting on
+/// editorial review or an owner decision (`pending`, `escalated`, or
+/// `awaiting_merge_approval` with Merge plan signoff turned off). Returns
+/// `Ok(None)` for `changes_requested` (the worker must act), `approved`, no
+/// plan, or a design revision that did not submit the plan.
+pub(super) fn awaiting_project_plan_decision_in_tx(
+    tx: &Connection,
+    execution_id: &str,
+    background_coordinator_enabled: bool,
+) -> Result<Option<String>> {
+    let Some(stored) = load_design_plan_requiring_review_in_tx(tx, execution_id, background_coordinator_enabled)?
+    else {
+        return Ok(None);
+    };
+    if !execution_receives_plan_decision_in_tx(tx, execution_id, &stored)? {
+        return Ok(None);
+    }
+    format_plan_wait_reason(tx, &stored, execution_id)
 }
 
 /// Apply the background coordinator's editorial review verdict inside the

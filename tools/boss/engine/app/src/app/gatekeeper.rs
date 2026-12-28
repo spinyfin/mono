@@ -872,7 +872,7 @@ fn deliver_project_plan_review_feedback(ctx: &Dispatch, detail: &boss_protocol::
             "[project-plan-review] Background coordinator editorial review cleared your submitted project plan for owner size/scope signoff via Merge in Review (round {review_round}/{max_rounds}). You may proceed with declaring delivery."
         ),
         "escalated" => format!(
-            "[project-plan-review] Background coordinator editorial review escalated your submitted project plan for an owner decision (round {review_round}/{max_rounds}). Wait for the owner's decision before declaring delivery or resubmitting."
+            "[project-plan-review] Background coordinator editorial review escalated your submitted project plan for an owner decision (round {review_round}/{max_rounds}). Do not sleep or poll, and do not declare yourself blocked; end your turn now, and the decision will be sent to you."
         ),
         _ => return,
     };

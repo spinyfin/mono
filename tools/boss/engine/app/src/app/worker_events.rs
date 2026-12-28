@@ -236,6 +236,14 @@ pub(super) async fn dispatch_staged_worker_event_fanout(
     if server_state.defer_native_boundary(incoming) {
         return;
     }
+    // Restart the idle delivery budget for queued project-plan review probes
+    // before activity leaves Working, so a decision recorded during a long
+    // turn is not expired in the gap between going idle and dispatch.
+    if incoming.is_turn_boundary()
+        && let Some(run_id) = incoming.run_id.as_deref()
+    {
+        server_state.restart_queued_project_plan_review_probe_deadlines(run_id);
+    }
     let fanout_seq = server_state.next_fanout_seq();
     // Audit *before* the live-state fan-out
     // so an engine-side mismatch in the
@@ -1934,6 +1942,7 @@ pub(super) async fn dispatch_probe_on_stop(
         tracing::debug!("probe on Stop: hook event carried no run_id; nothing to dispatch against");
         return ProbeDispatchOutcome::NoRunId;
     };
+    server_state.restart_queued_project_plan_review_probe_deadlines(run_id);
     // Peek before doing anything else so the branches below can be honest
     // about *why* they exited. This does not weaken the fail-closed ordering:
     // the claim still happens only after the posture guard passes. It only
