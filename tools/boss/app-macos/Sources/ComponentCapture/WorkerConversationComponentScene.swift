@@ -8,8 +8,9 @@ enum WorkerConversationComponentScene {
         name: "worker-conversation",
         summary: "Worker pane conversation for a worker without terminal output",
         defaultSize: CGSize(width: 520, height: 640),
-        states: ["busy", "rate-limited", "waiting", "stuck", "denied", "finished", "load-failed",
-                 "load-failed-then-push", "short-retry", "queued-at-run-end"]
+        states: ["busy", "rate-limited", "recovering", "waiting", "stuck", "permission", "input", "denied",
+                 "finished", "failed", "cancelled", "load-failed", "load-failed-then-push", "connection-lost",
+                 "short-retry", "queued-at-run-end"]
     ) { context in
         let fixture = Fixture(state: context.state ?? "busy")
         let store = WorkerConversationStore()
@@ -20,6 +21,7 @@ enum WorkerConversationComponentScene {
                 guard let model = store?.model(runId: runId) else { return }
                 model.receivePage(fixture.snapshot, requestId: requestId)
                 if let push = fixture.push { model.receiveUpdate(push) }
+                if fixture.losesConnection { model.connectionLost() }
                 if let message = fixture.queuedMessage {
                     model.draft = message
                     model.sendDraft()
@@ -42,6 +44,8 @@ enum WorkerConversationComponentScene {
         var push: WorkerConversationSnapshot?
         /// Sent after the page, and answered "queued".
         var queuedMessage: String?
+        /// The engine connection drops after the page.
+        var losesConnection = false
 
         init(state: String) {
             var items = [
@@ -57,6 +61,7 @@ enum WorkerConversationComponentScene {
             var apiRetry: CoordinatorChatApiRetry?
             var runStatus = "running"
             var isReleased = false
+            var recoveryReason: String?
 
             switch state {
             case "busy":
@@ -88,6 +93,25 @@ enum WorkerConversationComponentScene {
                 activity = .waitingOnWork
                 waitReason = "the retry test run"
                 phase = .idle
+            case "recovering":
+                recoveryReason = "Recovering from an API error (attempt 2 of 5)"
+                activity = .idle
+                phase = .idle
+            case "permission":
+                phase = .waitingForPermission
+            case "input":
+                activity = .waitingForInput
+                phase = .idle
+            case "failed":
+                phase = .failed(reason: "The model provider denied access to the model.")
+                runStatus = "failed"
+                isReleased = true
+            case "cancelled":
+                phase = .idle
+                runStatus = "cancelled"
+                isReleased = true
+            case "connection-lost":
+                losesConnection = true
             case "stuck":
                 hungSince = FriendlyDate.rfc3339(Date().addingTimeInterval(-12 * 60))
             case "denied":
@@ -119,7 +143,7 @@ enum WorkerConversationComponentScene {
             live = isReleased ? nil : WorkerLiveState(
                 slotId: 1, runId: "capture", model: "claude-opus-5-6", shellPid: 0,
                 lastEventAt: nil, currentTool: nil, lastToolEndedAt: nil, activity: activity,
-                liveStatus: nil, liveStatusAt: nil, recoveryStatus: nil, tmuxHosted: true,
+                liveStatus: nil, liveStatusAt: nil, recoveryStatus: recoveryReason, tmuxHosted: true,
                 waitReason: waitReason, hungSince: hungSince, conversationFeed: true
             )
         }

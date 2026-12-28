@@ -1,20 +1,17 @@
 import Foundation
 
-/// The one line above a worker's conversation that says what the worker is
-/// doing now. Derived only from what the engine says about the run.
+/// The banner above a worker's conversation, for a run that needs telling
+/// about: something failed or is held up, or it ended in a way the pane does
+/// not otherwise say. Derived only from what the engine says about the run.
 struct WorkerConversationStatus: Equatable {
     enum Kind: Equatable {
-        case loading
         case unavailable
-        case starting
-        case working
         /// Backing off before the next request to the model provider.
         case retrying
         /// Parked on something expected to end by itself or with a reply.
         case waiting
         /// Nothing is expected to happen without someone looking.
         case stuck
-        case idle
         case failed
         case finished
     }
@@ -47,20 +44,26 @@ struct WorkerConversationStatus: Equatable {
         return input.live == nil || input.live?.activity == .terminated
     }
 
-    static func resolve(_ input: Input, now: Date = Date()) -> Self {
+    /// Nil when there is nothing to tell: the run is starting, working, idle
+    /// or finished normally.
+    static func resolve(_ input: Input, now: Date = Date()) -> Self? {
         if case let .failed(reason) = input.loadPhase {
+            // With nothing to show, the timeline states the failure itself.
+            guard input.hasContent else { return nil }
             return Self(kind: .unavailable, title: "Conversation could not be loaded", detail: reason)
         }
         var failureReason: String?
         if case let .failed(reason) = input.phase { failureReason = reason }
         if let runStatus = input.runStatus, let (kind, title) = terminalRunStatuses[runStatus] {
+            // The composer already says that a completed run is over.
+            if runStatus == "completed", failureReason == nil { return nil }
             return Self(kind: kind, title: title, detail: failureReason)
         }
         guard let live = input.live else {
-            return Self(kind: .finished, title: "Finished", detail: failureReason)
+            return failureReason.map { Self(kind: .finished, title: "Finished", detail: $0) }
         }
         if live.activity == .terminated {
-            return Self(kind: .finished, title: "Exited", detail: failureReason)
+            return failureReason.map { Self(kind: .finished, title: "Exited", detail: $0) }
         }
         if let failureReason {
             return Self(kind: .failed, title: "Failed", detail: failureReason)
@@ -91,22 +94,9 @@ struct WorkerConversationStatus: Equatable {
         if input.phase == .waitingForPermission {
             return Self(kind: .waiting, title: "Waiting for permission")
         }
-        if !input.hasContent, input.loadPhase == .loading {
-            return Self(kind: .loading, title: "Loading the conversation…")
+        if live.activity == .waitingForInput {
+            return Self(kind: .waiting, title: "Waiting for input")
         }
-        if live.activity == .spawning || input.phase == .starting || input.phase == .initializing {
-            return Self(kind: .starting, title: "Starting")
-        }
-        if !input.hasContent {
-            return Self(kind: .starting, title: "Waiting for the first message")
-        }
-        switch live.activity {
-        case .working:
-            return Self(kind: .working, title: "Working", detail: live.liveStatus)
-        case .waitingForInput:
-            return Self(kind: .waiting, title: "Waiting for input", detail: live.liveStatus)
-        default:
-            return Self(kind: .idle, title: "Idle", detail: live.liveStatus)
-        }
+        return nil
     }
 }

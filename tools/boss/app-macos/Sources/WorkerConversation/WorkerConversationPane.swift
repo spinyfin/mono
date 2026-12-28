@@ -1,8 +1,9 @@
 import SwiftUI
 
-/// A worker pane's body for a run whose conversation the engine serves: what
-/// the worker is doing, its conversation, and a box to message or interrupt
-/// it. Draws with the coordinator chat's row views, and is never blank.
+/// A worker pane's body for a run whose conversation the engine serves: its
+/// conversation and a box to message or interrupt it, under a banner when the
+/// run needs telling about. Draws with the coordinator chat's row views, and
+/// is never blank.
 struct WorkerConversationPane: View {
     let store: WorkerConversationStore
     let runId: String
@@ -17,11 +18,7 @@ struct WorkerConversationPane: View {
     var body: some View {
         let model = store.model(runId: runId)
         VStack(spacing: 0) {
-            // With nothing to show, the timeline states the failure itself.
-            if model.hasContent || !model.loadFailed {
-                WorkerConversationStatusBar(model: model, live: live) { store.reload(runId: runId) }
-                Divider()
-            }
+            WorkerConversationStatusBar(model: model, live: live) { store.reload(runId: runId) }
             WorkerConversationTimeline(model: model) { store.reload(runId: runId) }
                 .id(runId)
             Divider()
@@ -79,10 +76,6 @@ extension CoordinatorChatSpeakers {
 }
 
 extension WorkerConversationModel {
-    fileprivate var loadFailed: Bool {
-        if case .failed = loadPhase { true } else { false }
-    }
-
     func statusInput(live: WorkerSlotLiveSlice?) -> WorkerConversationStatus.Input {
         WorkerConversationStatus.Input(
             loadPhase: loadPhase,
@@ -102,8 +95,15 @@ private struct WorkerConversationStatusBar: View {
     let live: WorkerSlotLiveSlice?
     let onRetry: () -> Void
 
+    /// Draws nothing, divider included, when there is no status.
     var body: some View {
-        let status = WorkerConversationStatus.resolve(model.statusInput(live: live))
+        if let status = WorkerConversationStatus.resolve(model.statusInput(live: live)) {
+            banner(status)
+            Divider()
+        }
+    }
+
+    private func banner(_ status: WorkerConversationStatus) -> some View {
         HStack(alignment: .firstTextBaseline, spacing: 6) {
             icon(status.kind)
                 .frame(width: 14)
@@ -136,17 +136,12 @@ private struct WorkerConversationStatusBar: View {
     @ViewBuilder
     private func icon(_ kind: WorkerConversationStatus.Kind) -> some View {
         switch kind {
-        case .loading, .starting, .working:
-            ProgressView()
-                .controlSize(.mini)
         case .retrying:
             Image(systemName: "clock.arrow.circlepath").foregroundStyle(.orange)
         case .waiting:
             Image(systemName: "hourglass").foregroundStyle(.blue)
         case .stuck:
             Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.red)
-        case .idle:
-            Image(systemName: "pause.circle").foregroundStyle(.secondary)
         case .unavailable, .failed:
             Image(systemName: "xmark.octagon.fill").foregroundStyle(.red)
         case .finished:
@@ -159,7 +154,7 @@ private struct WorkerConversationStatusBar: View {
         case .retrying: Color.orange.opacity(0.12)
         case .waiting: Color.blue.opacity(0.08)
         case .stuck, .failed, .unavailable: Color.red.opacity(0.10)
-        case .loading, .starting, .working, .idle, .finished: Color.clear
+        case .finished: Color.clear
         }
     }
 }
