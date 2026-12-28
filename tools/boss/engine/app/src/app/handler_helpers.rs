@@ -8,6 +8,7 @@ pub(super) use boss_rpc_handler_context::{send_push, send_response, send_respons
 
 use boss_engine_utils::iso8601::{format_epoch_iso8601, format_paused_since_phrase};
 use boss_protocol::DispatchPauseScope;
+use boss_work_db::DriverAvailability;
 
 use boss_execution_contracts::DispatchPauseOrigin;
 use boss_rpc_work_catalog::CatalogServices;
@@ -153,6 +154,16 @@ pub(super) fn build_engine_health_report_with_post_start(
     server_state: &Arc<ServerState>,
     post_start: &[boss_protocol::SpawnFailureStreak],
 ) -> boss_protocol::EngineHealthReport {
+    build_engine_health_report_with_post_start_and_availability(server_state, post_start, None)
+}
+
+/// Build the health report from an availability snapshot the caller already
+/// read, so the same refresh does not re-run the Bedrock spend query.
+pub(super) fn build_engine_health_report_with_post_start_and_availability(
+    server_state: &Arc<ServerState>,
+    post_start: &[boss_protocol::SpawnFailureStreak],
+    availability: Option<&DriverAvailability>,
+) -> boss_protocol::EngineHealthReport {
     use boss_protocol::{EngineHealthIssue, EngineHealthReport};
 
     let anthropic_api_key_present = server_state.anthropic_api_key.is_some();
@@ -182,7 +193,10 @@ pub(super) fn build_engine_health_report_with_post_start(
     // One notice per exhausted driver. Dispatch already reroutes around
     // them; this is the visible reason, reset/re-probe time, and
     // remaining routing — or a waiting message when none remain.
-    issues.extend(server_state.quota_health_issues());
+    issues.extend(match availability {
+        Some(availability) => driver_availability::quota_health_issues(availability, streak_now),
+        None => server_state.quota_health_issues(),
+    });
 
     // Progression waiting out the cooldown after a failed agent launch. Without
     // this entry that wait looks exactly like progression having stopped.
@@ -481,7 +495,11 @@ pub(super) fn build_engine_health_report_with_post_start(
         review_guide_reenqueue: server_state.review_guide_reenqueue_summary(),
         issues,
         spawn_failure_streaks,
-        conditions: conditions::build_current_conditions_with_post_start(server_state, post_start),
+        conditions: conditions::build_current_conditions_with_post_start_and_availability(
+            server_state,
+            post_start,
+            availability,
+        ),
         conditions_enabled: conditions::conditions_feed_enabled(server_state),
         post_bind_startup: server_state.post_bind_startup_ledger(),
         background_startup: server_state

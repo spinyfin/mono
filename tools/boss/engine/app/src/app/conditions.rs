@@ -150,7 +150,17 @@ pub(super) fn record_fleet_episodes(server_state: &ServerState) -> anyhow::Resul
     )
 }
 
+#[cfg(any(test, feature = "test-support"))]
 pub(super) fn build_current_conditions(server_state: &ServerState) -> Vec<EngineCondition> {
+    build_current_conditions_with_availability(server_state, None)
+}
+
+/// Build conditions from the availability snapshot a caller already read, so
+/// one availability refresh does not re-run the Bedrock spend query.
+pub(super) fn build_current_conditions_with_availability(
+    server_state: &ServerState,
+    availability: Option<&DriverAvailability>,
+) -> Vec<EngineCondition> {
     if !conditions_feed_enabled(server_state) {
         return build_current_conditions_with_post_start(server_state, &[]);
     }
@@ -161,18 +171,26 @@ pub(super) fn build_current_conditions(server_state: &ServerState) -> Vec<Engine
             tracing::warn!(?error, "conditions: could not load post-start failure streaks");
             Vec::new()
         });
-    build_current_conditions_with_post_start(server_state, &post_start)
+    build_current_conditions_with_post_start_and_availability(server_state, &post_start, availability)
 }
 
 pub(super) fn build_current_conditions_with_post_start(
     server_state: &ServerState,
     post_start: &[SpawnFailureStreak],
 ) -> Vec<EngineCondition> {
+    build_current_conditions_with_post_start_and_availability(server_state, post_start, None)
+}
+
+pub(super) fn build_current_conditions_with_post_start_and_availability(
+    server_state: &ServerState,
+    post_start: &[SpawnFailureStreak],
+    availability: Option<&DriverAvailability>,
+) -> Vec<EngineCondition> {
     if !conditions_feed_enabled(server_state) {
         server_state.condition_since_tracker.clear_display_conditions();
         return Vec::new();
     }
-    build_registry_conditions_with_post_start(server_state, post_start).unwrap_or_else(|error| {
+    build_registry_conditions_with_post_start(server_state, post_start, availability).unwrap_or_else(|error| {
         tracing::warn!(?error, "conditions: could not read fleet signals");
         Vec::new()
     })
@@ -186,7 +204,7 @@ pub(super) fn build_registry_conditions(server_state: &ServerState) -> anyhow::R
         return build_fleet_registry_conditions(server_state);
     }
     let post_start = server_state.work_db.active_post_start_failure_streaks()?;
-    build_registry_conditions_with_post_start(server_state, &post_start)
+    build_registry_conditions_with_post_start(server_state, &post_start, None)
 }
 
 /// Fleet-review kinds only: network outages, CI stall, and merge-detection stall.
@@ -205,18 +223,24 @@ fn build_fleet_registry_conditions(server_state: &ServerState) -> anyhow::Result
 fn build_registry_conditions_with_post_start(
     server_state: &ServerState,
     post_start: &[SpawnFailureStreak],
+    availability: Option<&DriverAvailability>,
 ) -> anyhow::Result<Vec<EngineCondition>> {
     if !conditions_feed_enabled(server_state) {
         return build_fleet_registry_conditions(server_state);
     }
     let now_epoch_s = boss_engine_utils::epoch_time::now_epoch_secs();
-    let availability = match server_state.work_db.driver_availability() {
-        Ok(avail) => Some(avail),
-        Err(error) => {
-            tracing::warn!(?error, "conditions: could not load driver availability");
-            None
+    let loaded_availability = if availability.is_none() {
+        match server_state.work_db.driver_availability() {
+            Ok(avail) => Some(avail),
+            Err(error) => {
+                tracing::warn!(?error, "conditions: could not load driver availability");
+                None
+            }
         }
+    } else {
+        None
     };
+    let availability = availability.or(loaded_availability.as_ref());
     let exhaustion_entries = server_state.work_db.list_driver_exhaustion().unwrap_or_default();
     let mut quota_snapshot = server_state.driver_quota.cached_snapshot();
     // An in-flight probe does not retract what was last observed: conditions
@@ -266,7 +290,7 @@ fn build_registry_conditions_with_post_start(
                 .feature_flags
                 .is_enabled(boss_feature_flags::AGY_CREDIT_AWARE_FLAG),
             cli_refusals: &cli_refusals,
-            availability: availability.as_ref(),
+            availability,
             exhaustion_entries: &exhaustion_entries,
             quota_snapshot: &quota_snapshot,
             spawn_streaks: &spawn_streaks,

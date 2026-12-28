@@ -1874,7 +1874,25 @@ pub(super) async fn handle_get_driver_quota_usage(ctx: Dispatch, req: FrontendRe
 
 pub(super) fn with_driver_pacing(
     work_db: &boss_work_db::WorkDb,
+    snapshot: boss_protocol::DriverQuotaSnapshot,
+) -> boss_protocol::DriverQuotaSnapshot {
+    with_driver_pacing_inner(work_db, snapshot, None)
+}
+
+/// Reuse the availability refresh's dispatch projection instead of running
+/// the Bedrock spend read again for the quota card.
+pub(super) fn with_driver_pacing_and_dispatch(
+    work_db: &boss_work_db::WorkDb,
+    snapshot: boss_protocol::DriverQuotaSnapshot,
+    dispatch: Vec<boss_protocol::DriverDispatchStatus>,
+) -> boss_protocol::DriverQuotaSnapshot {
+    with_driver_pacing_inner(work_db, snapshot, Some(dispatch))
+}
+
+fn with_driver_pacing_inner(
+    work_db: &boss_work_db::WorkDb,
     mut snapshot: boss_protocol::DriverQuotaSnapshot,
+    dispatch: Option<Vec<boss_protocol::DriverDispatchStatus>>,
 ) -> boss_protocol::DriverQuotaSnapshot {
     let now = boss_engine_utils::epoch_time::now_epoch_secs();
     if let Err(err) = work_db.annotate_usage_credit_capacity(&mut snapshot) {
@@ -1887,12 +1905,15 @@ pub(super) fn with_driver_pacing(
             Vec::new()
         }
     };
-    snapshot.dispatch = match work_db.driver_dispatch_statuses() {
-        Ok(dispatch) => dispatch,
-        Err(err) => {
-            tracing::warn!(?err, "could not load driver dispatch status for quota snapshot");
-            Vec::new()
-        }
+    snapshot.dispatch = match dispatch {
+        Some(dispatch) => dispatch,
+        None => match work_db.driver_dispatch_statuses() {
+            Ok(dispatch) => dispatch,
+            Err(err) => {
+                tracing::warn!(?err, "could not load driver dispatch status for quota snapshot");
+                Vec::new()
+            }
+        },
     };
     snapshot
 }

@@ -10,18 +10,29 @@ use boss_protocol::{DRIVER_QUOTA_ORDER, DriverDispatchState, DriverDispatchStatu
 
 pub(crate) fn driver_dispatch_statuses(conn: &Connection, now: i64) -> Result<Vec<DriverDispatchStatus>> {
     let availability = super::driver_exhaustion::driver_availability(conn)?;
+    driver_dispatch_statuses_with_availability(conn, now, &availability)
+}
+
+/// Build the dispatch projection from an availability snapshot the caller
+/// already computed. The availability refresh uses this so the Bedrock spend
+/// read is not repeated for the routing snapshot and the dispatch projection.
+pub(crate) fn driver_dispatch_statuses_with_availability(
+    conn: &Connection,
+    now: i64,
+    availability: &DriverAvailability,
+) -> Result<Vec<DriverDispatchStatus>> {
     let raw = super::driver_exhaustion::load_exhaustion(conn)?;
     let refusals = crate::driver_cli_admission::refusals(conn)?;
     let mut statuses: Vec<_> = DRIVER_QUOTA_ORDER
         .iter()
-        .map(|driver| classify(conn, driver, now, &availability, &raw, &refusals))
+        .map(|driver| classify(conn, driver, now, availability, &raw, &refusals))
         .collect::<Result<_>>()?;
     if availability.bedrock_budget.as_ref().is_some_and(|budget| budget.held) {
         statuses.push(classify(
             conn,
             boss_protocol::DRIVER_SLUG_BEDROCK,
             now,
-            &availability,
+            availability,
             &raw,
             &refusals,
         )?);
@@ -237,6 +248,17 @@ impl WorkDb {
         let conn = self.connect()?;
         let now = boss_engine_utils::epoch_time::now_epoch_secs();
         driver_dispatch_statuses(&conn, now)
+    }
+
+    /// The same projection as [`Self::driver_dispatch_statuses`], reusing the
+    /// caller's availability snapshot instead of reading Bedrock spend again.
+    pub fn driver_dispatch_statuses_with_availability(
+        &self,
+        availability: &DriverAvailability,
+    ) -> Result<Vec<DriverDispatchStatus>> {
+        let conn = self.connect()?;
+        let now = boss_engine_utils::epoch_time::now_epoch_secs();
+        driver_dispatch_statuses_with_availability(&conn, now, availability)
     }
 }
 

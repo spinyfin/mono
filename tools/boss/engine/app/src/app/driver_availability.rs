@@ -390,15 +390,15 @@ impl ServerState {
         };
         let event = traffic_split_event(&availability, levels);
         let now = boss_engine_utils::epoch_time::now_epoch_secs();
-        let current_conditions = conditions::build_current_conditions(self);
-        let dispatch = match self.work_db.driver_dispatch_statuses() {
+        let current_conditions = conditions::build_current_conditions_with_availability(self, Some(&availability));
+        let dispatch = match self.work_db.driver_dispatch_statuses_with_availability(&availability) {
             Ok(dispatch) => dispatch,
             Err(error) => {
                 tracing::warn!(?error, "driver availability: could not load dispatch projection");
                 Vec::new()
             }
         };
-        let fingerprint = AvailabilityFingerprint::of(&availability, &current_conditions, dispatch, now);
+        let fingerprint = AvailabilityFingerprint::of(&availability, &current_conditions, dispatch.clone(), now);
         let changed = {
             let mut last = self
                 .driver_availability
@@ -425,17 +425,17 @@ impl ServerState {
         self.reschedule_reset_deadline(&availability);
         let Some(credit_presentation_changed) = changed else {
             if force_health_broadcast {
-                self.broadcast_engine_health().await;
+                self.broadcast_engine_health_with_availability(&availability).await;
             }
-            self.publish_quota_snapshot(false).await;
+            self.publish_quota_snapshot(false, dispatch).await;
             return event;
         };
-        self.broadcast_engine_health().await;
+        self.broadcast_engine_health_with_availability(&availability).await;
         let envelope = FrontendEventEnvelope::push(event.clone());
         self.topic_broker.publish(TOPIC_DRIVER_TRAFFIC_SPLIT, envelope).await;
         // Routing subscribers must also see credit rollback, expiry and real
         // refusals in the quota row without waiting for Preferences to reopen.
-        self.publish_quota_snapshot(credit_presentation_changed).await;
+        self.publish_quota_snapshot(credit_presentation_changed, dispatch).await;
         event
     }
 
@@ -443,7 +443,7 @@ impl ServerState {
     /// earlier push that listed drivers as still in flight: the app shows
     /// "Checking" until it receives an empty pending list. The lock spans the
     /// read and the publish so a partial cannot arrive after the final one.
-    async fn publish_quota_snapshot(&self, changed: bool) {
+    async fn publish_quota_snapshot(&self, changed: bool, dispatch: Vec<boss_protocol::DriverDispatchStatus>) {
         let mut pending_sent = self.driver_availability.quota_pending_sent.lock().await;
         let snapshot = self.driver_quota.cached_snapshot();
         let final_owed = *pending_sent && snapshot.pending_drivers.is_empty();
@@ -451,7 +451,7 @@ impl ServerState {
             return;
         }
         *pending_sent = !snapshot.pending_drivers.is_empty();
-        let snapshot = engine_meta::with_driver_pacing(&self.work_db, snapshot);
+        let snapshot = engine_meta::with_driver_pacing_and_dispatch(&self.work_db, snapshot, dispatch);
         self.topic_broker
             .publish(
                 TOPIC_DRIVER_TRAFFIC_SPLIT,

@@ -367,6 +367,11 @@ pub(super) fn all() -> Vec<Migration> {
             apply: bg_coordinator::migrate,
         },
         Migration {
+            id: bedrock_budget::BEDROCK_DRIVER_INDEXES_MIGRATION_ID.into(),
+            legacy_version: None,
+            apply: bedrock_budget::migrate_driver_indexes,
+        },
+        Migration {
             id: bedrock_budget::BEDROCK_MONTHLY_USAGE_MIGRATION_ID.into(),
             legacy_version: None,
             apply: bedrock_budget::migrate,
