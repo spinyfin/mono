@@ -190,7 +190,7 @@ async fn escalation_dismissal(flag_off: bool, retry_old_card: bool) {
         delivered.contains("until the owner explicitly starts it"),
         "{delivered}"
     );
-    let task = fx.server_state.work_db.get_task(&fx.work_item_id).unwrap().unwrap();
+    let task = question_task(&fx.server_state, &fx.work_item_id);
     assert_eq!(task.blocked_reason.as_deref(), Some("question_dismissed"));
     assert!(!task.autostart);
 
