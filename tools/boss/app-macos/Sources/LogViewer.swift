@@ -456,8 +456,20 @@ final class LogViewerModel: ObservableObject {
         label: "boss.logviewer.engine-decode", qos: .utility
     )
 
+    /// True when the entries were supplied up front, so no log is read.
+    private let usesFixture: Bool
+
+    init(fixtureEntries: [LogEntry]? = nil) {
+        usesFixture = fixtureEntries != nil
+        if let fixtureEntries {
+            entries = fixtureEntries
+            displayedEntries = fixtureEntries
+            entryCount = fixtureEntries.count
+        }
+    }
+
     func start() {
-        guard engineTailer == nil else { return }
+        guard !usesFixture, engineTailer == nil else { return }
         startEngineTrace()
         startDispatch()
         startAppLogs()
@@ -574,8 +586,13 @@ final class LogViewerModel: ObservableObject {
 // MARK: - SwiftUI views
 
 struct LogViewer: View {
-    @StateObject private var model = LogViewerModel()
+    @StateObject private var model: LogViewerModel
     @State private var selected: LogEntry?
+
+    /// `fixtureEntries` replaces the live logs, for captures and tests.
+    init(fixtureEntries: [LogEntry]? = nil) {
+        _model = StateObject(wrappedValue: LogViewerModel(fixtureEntries: fixtureEntries))
+    }
 
     var body: some View {
         VStack(spacing: 0) {

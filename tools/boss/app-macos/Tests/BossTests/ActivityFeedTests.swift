@@ -166,11 +166,17 @@ final class ActivityFeedTests: XCTestCase {
         paged.receive(
             ActivityFeedPage(events: Array(events.prefix(50)), nextCursor: ActivityFeedCursor(epochId: "task_status_audit_v1", seq: 9950)),
             requestID: "refresh")
-        XCTAssertEqual(paged.waitingCount, 50)
+        XCTAssertEqual(paged.waitingCount, 0, "an unchanged head page holds nothing new")
+        let arrived = ActivityFeedFixtures.many(10_003)
+        paged.begin(requestID: "newer", purpose: .refresh, key: paged.key!)
+        paged.receive(
+            ActivityFeedPage(events: Array(arrived.prefix(50)), nextCursor: ActivityFeedCursor(epochId: "task_status_audit_v1", seq: 9954)),
+            requestID: "newer")
+        XCTAssertEqual(paged.waitingCount, 3)
         paged.showWaiting()
         XCTAssertFalse(paged.hasDroppedNewer)
-        XCTAssertEqual(paged.events.first?.id, events.first?.id)
-        XCTAssertEqual(paged.nextCursor?.seq, 9950)
+        XCTAssertEqual(paged.events.first?.id, arrived.first?.id)
+        XCTAssertEqual(paged.nextCursor?.seq, 9954)
     }
 
     func testAttentionEventTypeIncludesQuestionsDecisionsAndCIResult() {
@@ -478,6 +484,133 @@ final class ActivityFeedTests: XCTestCase {
         model.activityFeedSelectionChanged()
         XCTAssertEqual(sent().count, 2)
         XCTAssertEqual(sent()[1]["product"] as? String, "prod_docs")
+    }
+
+    func testShowingNewEventsOnAFullListSkipsNoHistory() {
+        // `many` numbers the newest event highest, so the last 1,100 of 1,103
+        // are the history before three new events arrive.
+        let all = ActivityFeedFixtures.many(1_103)
+        let history = Array(all.dropFirst(3))
+        func cursor(after event: ActivityFeedEvent) -> ActivityFeedCursor {
+            ActivityFeedCursor(epochId: "task_status_audit_v1", seq: event.ledgerId)
+        }
+        var state = ActivityFeedFixtures.loaded(Array(history.prefix(1_000)))
+        state.begin(requestID: "o0", purpose: .older, key: state.key!)
+        state.receive(ActivityFeedPage(events: [], nextCursor: cursor(after: history[999])), requestID: "o0")
+
+        state.begin(requestID: "r", purpose: .refresh, key: state.key!)
+        state.receive(
+            ActivityFeedPage(events: Array(all.prefix(50)), nextCursor: cursor(after: all[49])), requestID: "r")
+        state.showWaiting()
+        XCTAssertEqual(state.events.map(\.id), all.prefix(1_000).map(\.id))
+
+        // Answer the next older page as the engine would: rows before the cursor.
+        let seq = state.nextCursor!.seq
+        let page = Array(all.filter { $0.ledgerId < seq }.prefix(50))
+        var seen = Set(state.events.map(\.id))
+        state.begin(requestID: "o1", purpose: .older, key: state.key!)
+        state.receive(ActivityFeedPage(events: page), requestID: "o1")
+        seen.formUnion(state.events.map(\.id))
+        XCTAssertEqual(seen, Set(all.prefix(1_050).map(\.id)))
+    }
+
+    func testSlidingTheWindowKeepsTheRowBeingReadInPlace() throws {
+        let all = ActivityFeedFixtures.many(1_200)
+        func cursor(after index: Int) -> ActivityFeedCursor {
+            ActivityFeedCursor(epochId: "task_status_audit_v1", seq: all[index].ledgerId)
+        }
+        let (model, sent) = connectedModel()
+        model.activityFeedAppeared()
+        reply(model, Array(all.prefix(1_000)), cursor: cursor(after: 999))
+
+        var positions: [String: CGFloat] = [:]
+        let window = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 760, height: 640),
+            styleMask: [.titled], backing: .buffered, defer: false)
+        let host = NSHostingView(rootView: ActivityFeedWindow(
+            loadsOnAppear: false, rowPositionProbe: { positions[$0] = $1 })
+            .environmentObject(model).frame(width: 760, height: 640))
+        window.contentView = host
+        func settle() {
+            for _ in 0..<5 {
+                host.layoutSubtreeIfNeeded()
+                RunLoop.current.run(until: Date().addingTimeInterval(0.05))
+            }
+        }
+        settle()
+
+        // Scroll to the end until the footer asks for the older page. The
+        // lazy stack refines its height estimate as it goes.
+        let scroll = try XCTUnwrap(Self.scrollView(in: host))
+        for _ in 0..<40 where sent().count < 2 {
+            let document = try XCTUnwrap(scroll.documentView)
+            let bottom = max(0, document.frame.height - scroll.contentView.bounds.height)
+            scroll.contentView.scroll(to: NSPoint(x: 0, y: document.isFlipped ? bottom : 0))
+            scroll.reflectScrolledClipView(scroll.contentView)
+            settle()
+        }
+        XCTAssertEqual(sent().count, 2, "reaching the end asks for one older page")
+
+        // The list only tracks a row once the reader scrolls it, so finish
+        // with wheel events, as a reader would.
+        for delta in [40, 40, -40, -40, -40] {
+            let event = try XCTUnwrap(
+                CGEvent(
+                    scrollWheelEvent2Source: nil, units: .pixel, wheelCount: 1,
+                    wheel1: Int32(delta), wheel2: 0, wheel3: 0))
+            scroll.scrollWheel(with: try XCTUnwrap(NSEvent(cgEvent: event)))
+            settle()
+        }
+
+        // The last loaded row is on screen at the end of the list.
+        let reading = all[999].id
+        let before = try XCTUnwrap(positions[reading])
+        XCTAssertTrue((0..<640).contains(before), "row being read is visible, at \(before)")
+
+        reply(model, Array(all[1_000..<1_050]), cursor: cursor(after: 1_049))
+        XCTAssertTrue(model.activityFeed.hasDroppedNewer, "the page slid the window")
+        settle()
+
+        XCTAssertEqual(try XCTUnwrap(positions[reading]), before, accuracy: 2, "the row being read must not move")
+        XCTAssertEqual(sent().count, 2, "no further page is requested without scrolling")
+        withExtendedLifetime(window) {}
+    }
+
+    private static func scrollView(in view: NSView) -> NSScrollView? {
+        if let found = view as? NSScrollView { return found }
+        return view.subviews.lazy.compactMap { scrollView(in: $0) }.first
+    }
+
+    func testTopicsAddedByTheWindowRecoverRemediationState() {
+        let (model, _) = connectedModel()
+        let now = "2026-12-01T00:00:00Z"
+        model.products.append(WorkProduct(
+            id: "prod_docs", name: "Docs site", slug: "docs-site", description: "", repoRemoteURL: nil,
+            status: "active", createdAt: now, updatedAt: now))
+        var reads = 0
+        model.engine.outboundRecorder = { payload in
+            if payload["type"] as? String == "list_engine_attempts" { reads += 1 }
+        }
+        model.activityFeedAppeared()
+        let afterOpening = reads
+
+        var filters = model.activityFeed.filters
+        filters.scope = .allProducts
+        model.setActivityFeedFilters(filters)
+        XCTAssertEqual(reads, afterOpening + 1, "a newly subscribed product recovers missed pushes")
+
+        model.activityFeedDisappeared()
+        XCTAssertEqual(reads, afterOpening + 1, "dropping topics reads nothing")
+        model.activityFeedAppeared()
+        XCTAssertEqual(reads, afterOpening + 2)
+    }
+
+    func testFixtureLogViewerReadsNoLogs() {
+        let fixture = DiagnosticsComponentScene.logFixture
+        let logs = LogViewerModel(fixtureEntries: fixture)
+        logs.start()
+        RunLoop.current.run(until: Date().addingTimeInterval(0.2))
+        XCTAssertEqual(logs.entries.map(\.id), fixture.map(\.id))
     }
 
     // MARK: Windows

@@ -9,6 +9,11 @@ struct ActivityFeedWindow: View {
     @Environment(\.openURL) private var openURL
     /// Off for static captures, which preset the state and must not read.
     var loadsOnAppear = true
+    /// Reports each row's top edge in the list's visible area, for hosted tests.
+    var rowPositionProbe: ((String, CGFloat) -> Void)?
+    /// The row at the top of the list. The scroll view holds it in place when
+    /// rows above it are dropped.
+    @State private var topRowID: String?
     @AppStorage(SecondaryWindowMenu.activity.defaultsKey, store: BossDefaults.store) private var isOpen = false
 
     var body: some View {
@@ -134,6 +139,11 @@ struct ActivityFeedWindow: View {
                                 openLink: { link, _ in open(link, row: row) },
                                 reveal: { reveal(row.event.event.workItemId, row: row) }
                             )
+                            .onGeometryChange(for: CGFloat.self) { proxy in
+                                proxy.frame(in: .scrollView).minY
+                            } action: { minY in
+                                rowPositionProbe?(row.id, minY)
+                            }
                         }
                     } header: {
                         Text(WorkItemHistoryPresentation.dayLabel(section.date))
@@ -144,9 +154,13 @@ struct ActivityFeedWindow: View {
                 }
                 footer(state)
             }
+            .scrollTargetLayout()
             .padding(16)
         }
+        .scrollPosition(id: $topRowID, anchor: .top)
+        .id(state.headRevision)
         .accessibilityIdentifier("activity-feed-list")
+        .onDisappear { topRowID = nil }
     }
 
     @ViewBuilder private func footer(_ state: ActivityFeedState) -> some View {
@@ -186,6 +200,7 @@ struct ActivityFeedWindow: View {
 
     private func waitingButton(_ count: Int) -> some View {
         Button {
+            topRowID = nil
             model.showWaitingActivity()
         } label: {
             Label(count == 1 ? "Show 1 new event" : "Show \(count) new events", systemImage: "arrow.up")

@@ -17,7 +17,7 @@ extension ChatViewModel {
     /// The window appeared: load for the current filters, or catch up.
     func activityFeedAppeared() {
         activityFeedVisible = true
-        refreshWorkSubscriptions(refreshRemediation: false)
+        refreshWorkSubscriptions()
         if activityFeed.key != activityFeedRequestKey || !activityFeed.hasLoaded {
             reloadActivityFeed()
         } else {
@@ -37,7 +37,7 @@ extension ChatViewModel {
         let scopeChanged = filters.scope != activityFeed.filters.scope
         activityFeed.filters = filters
         if scopeChanged {
-            refreshWorkSubscriptions(refreshRemediation: false)
+            refreshWorkSubscriptions()
         }
         reloadActivityFeed()
     }

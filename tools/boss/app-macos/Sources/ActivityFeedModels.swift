@@ -191,6 +191,12 @@ struct ActivityFeedState {
     private(set) var pending: ActivityFeedPendingRequest?
     /// A newer first page held back so it cannot shift rows being read.
     private(set) var waiting: ActivityFeedPage?
+    /// The ledger position of the newest event this feed has shown. Kept apart
+    /// from `events`, whose newest rows the sliding window may drop.
+    private var newestSeenLedgerID: Int64 = 0
+    /// Counts the times the reader asked for the newest events, so the view
+    /// starts again at the top instead of holding its place.
+    private(set) var headRevision = 0
     var error: String?
     var olderError: String?
     private(set) var disabled = false
@@ -204,10 +210,11 @@ struct ActivityFeedState {
 
     /// How many events arrived while reading that are not shown yet.
     var waitingCount: Int {
-        guard let waiting else { return 0 }
-        if hasDroppedNewer { return waiting.events.count }
-        let shown = Set(events.map(\.id))
-        return waiting.events.filter { !shown.contains($0.id) }.count
+        waiting.map(unseenCount) ?? 0
+    }
+
+    private func unseenCount(in page: ActivityFeedPage) -> Int {
+        page.events.count { $0.ledgerId > newestSeenLedgerID }
     }
 
     var canLoadOlder: Bool {
@@ -234,6 +241,7 @@ struct ActivityFeedState {
             nextCursor = nil
             hasLoaded = false
             droppedNewerCount = 0
+            newestSeenLedgerID = 0
             waiting = nil
             olderError = nil
             disabled = false
@@ -300,13 +308,16 @@ struct ActivityFeedState {
     mutating func showWaiting() {
         guard let page = waiting else { return }
         waiting = nil
+        headRevision += 1
+        // An older page still in flight continues from a cursor this replaces.
+        if pending?.purpose == .older { pending = nil }
         let shown = Set(events.map(\.id))
         if !hasDroppedNewer, page.events.contains(where: { shown.contains($0.id) }) {
             // Contiguous with what is shown: put the new rows above it.
             let incoming = Set(page.events.map(\.id))
             let floor = page.events.last?.ledgerId ?? Int64.max
             let older = events.filter { !incoming.contains($0.id) && $0.ledgerId < floor }
-            setEvents(page.events + older, cursor: nextCursor)
+            setEvents(page.events + older, cursor: nextCursor ?? page.nextCursor)
         } else {
             // More new events than one page, or the window had slid past the newest rows.
             droppedNewerCount = 0
@@ -329,8 +340,7 @@ struct ActivityFeedState {
             hasLoaded = true
             return
         }
-        let shown = Set(events.map(\.id))
-        waiting = page.events.contains { !shown.contains($0.id) } ? page : nil
+        waiting = unseenCount(in: page) > 0 ? page : nil
     }
 
     private mutating func appendOlder(_ page: ActivityFeedPage) {
@@ -346,15 +356,24 @@ struct ActivityFeedState {
         nextCursor = page.nextCursor
     }
 
+    /// Replace the rows with `incoming`, whose first row is the newest event.
+    /// `cursor` continues after the last incoming row; when rows are trimmed
+    /// it moves back to continue after the last one kept (the engine's cursor
+    /// is the ledger position to read before).
     private mutating func setEvents(_ incoming: [ActivityFeedEvent], cursor: ActivityFeedCursor?) {
         var seen = Set<String>()
         var kept = incoming.filter { seen.insert($0.id).inserted }
+        var next = cursor
         if kept.count > Self.displayLimit {
             kept.removeLast(kept.count - Self.displayLimit)
+            if let cursor, let last = kept.last {
+                next = ActivityFeedCursor(epochId: cursor.epochId, seq: last.ledgerId)
+            }
         }
+        newestSeenLedgerID = max(newestSeenLedgerID, kept.first?.ledgerId ?? 0)
         events = kept
         sections = Self.sections(kept)
-        nextCursor = cursor
+        nextCursor = next
     }
 
     /// The per-item history's day grouping, applied to the newest-first feed.
