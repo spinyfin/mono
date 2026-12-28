@@ -740,6 +740,7 @@ final class CoordinatorChatLargeMessageTests: XCTestCase {
             settle(host)
 
             let scroll = try XCTUnwrap(findTranscriptScroll(in: host))
+            if !openWhileFollowing { model.followState.pauseFollowing() }
             if precedingCount > CoordinatorChatTimelineSegment.mountedRunLimit,
                probe.rowFrames["gen:fixture-gen-1:handoff-mid"] == nil {
                 // Step upward through the lazy transcript until the collapsed target row is realized.
@@ -756,7 +757,6 @@ final class CoordinatorChatLargeMessageTests: XCTestCase {
             }
             let midRowFrame = try XCTUnwrap(probe.rowFrames["gen:fixture-gen-1:handoff-mid"])
             let preOpenMinY = openWhileFollowing ? scroll.documentVisibleRect.minY : max(0, midRowFrame.minY - 90)
-            if !openWhileFollowing { model.followState.pauseFollowing() }
             XCTAssertEqual(model.followState.isFollowing, openWhileFollowing)
             scroll.contentView.scroll(to: NSPoint(x: 0, y: preOpenMinY))
             scroll.reflectScrolledClipView(scroll.contentView)
