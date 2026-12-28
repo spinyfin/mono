@@ -78,7 +78,7 @@ fn agy_requires_session_and_weekly_and_preserves_reset() {
 }
 
 #[test]
-fn agy_claude_admission_uses_third_party_windows() {
+fn agy_captured_overshoot_verifies_gemini_and_claude_admission() {
     let fixture: Value = serde_json::from_str(include_str!("../agy_usage_all_groups_fixture.json")).unwrap();
     assert_eq!(
         agy(&fixture.to_string(), "claude-sonnet-5-5-medium"),

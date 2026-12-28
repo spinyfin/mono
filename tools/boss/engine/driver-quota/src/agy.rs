@@ -6,6 +6,10 @@ use boss_protocol::{
 
 use crate::parse::unavailable;
 
+// agy can report a small provider accounting overshoot (observed 1.0000765).
+// Bound the tolerance to one percentage point; never allow negative usage.
+const MAX_REMAINING_FRACTION: f64 = 1.01;
+
 /// Preserve all reported groups and buckets. Combined form: Gemini gates `agy`
 /// dispatch; third-party buckets stay display-only until [`fanout_entry`].
 pub fn parse_usage_json(stdout: &str) -> DriverQuotaOutcome {
@@ -28,19 +32,40 @@ pub fn parse_usage_json(stdout: &str) -> DriverQuotaOutcome {
         return malformed();
     };
     let mut windows = Vec::new();
-    for group in groups {
+    for (group_index, group) in groups.iter().enumerate() {
         let Some(name) = group.get("name").and_then(|v| v.as_str()) else {
             return malformed();
         };
         let Some(buckets) = group.get("buckets").and_then(|v| v.as_array()) else {
             return malformed();
         };
-        for bucket in buckets {
+        for (bucket_index, bucket) in buckets.iter().enumerate() {
+            let rejected = |field: &str| {
+                // Only known provider bucket ids and scalar numbers are safe to echo.
+                let id = bucket
+                    .get("id")
+                    .and_then(|v| v.as_str())
+                    .filter(|id| matches!(*id, "gemini-weekly" | "gemini-5h" | "3p-weekly" | "3p-5h"))
+                    .unwrap_or("unrecognized");
+                let value = match bucket.get(field) {
+                    None => "missing".to_owned(),
+                    Some(serde_json::Value::Number(n)) => n.to_string(),
+                    Some(serde_json::Value::Null) => "null".to_owned(),
+                    Some(serde_json::Value::Bool(v)) => v.to_string(),
+                    Some(_) => "[redacted non-numeric value]".to_owned(),
+                };
+                unavailable(
+                    DriverQuotaFailureKind::Unparseable,
+                    format!(
+                        "Unrecognized agy quota output: bucket {id} (groups[{group_index}].buckets[{bucket_index}]), {field}={value}"
+                    ),
+                )
+            };
             let Some(id) = bucket.get("id").and_then(|v| v.as_str()) else {
-                return malformed();
+                return rejected("id");
             };
             let Some(label) = bucket.get("window").and_then(|v| v.as_str()) else {
-                return malformed();
+                return rejected("window");
             };
             let window = match label {
                 "weekly" => DriverQuotaWindow::Weekly,
@@ -50,10 +75,11 @@ pub fn parse_usage_json(stdout: &str) -> DriverQuotaOutcome {
             let Some(remaining) = bucket
                 .get("remaining_fraction")
                 .and_then(|v| v.as_f64())
-                .filter(|r| r.is_finite() && (0.0..=1.0).contains(r))
+                .filter(|r| r.is_finite() && (0.0..=MAX_REMAINING_FRACTION).contains(r))
             else {
-                return malformed();
+                return rejected("remaining_fraction");
             };
+            let remaining = remaining.min(1.0);
             let reset = match bucket.get("reset_time") {
                 None | Some(serde_json::Value::Null) => None,
                 Some(value) if value.as_i64() == Some(0) => None,
@@ -63,7 +89,7 @@ pub fn parse_usage_json(stdout: &str) -> DriverQuotaOutcome {
                 {
                     // agy reports epoch zero for an unused bucket with no known reset.
                     Some(time) => (time.timestamp() > 0).then_some(time.timestamp()),
-                    None => return malformed(),
+                    None => return rejected("reset_time"),
                 },
             };
             if windows.iter().any(|w: &DriverQuotaLimit| w.id == id) {
@@ -323,6 +349,7 @@ mod tests {
             let mut payload: serde_json::Value =
                 serde_json::from_str(include_str!("agy_usage_all_groups_fixture.json")).unwrap();
             let bucket = &mut payload["command"]["data"]["groups"][1]["buckets"][1];
+            bucket["remaining_fraction"] = serde_json::json!(1);
             bucket.as_object_mut().unwrap().remove("reset_time");
             if let Some(reset) = reset {
                 bucket["reset_time"] = reset;
@@ -351,6 +378,9 @@ mod tests {
         for (field, value) in [
             ("remaining_fraction", serde_json::json!(-0.1)),
             ("remaining_fraction", serde_json::json!(1.1)),
+            ("remaining_fraction", serde_json::json!(1.010001)),
+            ("remaining_fraction", serde_json::json!("NaN")),
+            ("remaining_fraction", serde_json::json!("Infinity")),
             ("remaining_fraction", serde_json::Value::Null),
             ("reset_time", serde_json::json!("secret")),
             ("window", serde_json::Value::Null),
@@ -365,8 +395,27 @@ mod tests {
                     ..
                 }
             ));
-            assert!(!format!("{outcome:?}").contains("secret"));
+            let details = format!("{outcome:?}");
+            assert!(details.contains("gemini-weekly"));
+            assert!(details.contains(field));
+            assert!(!details.contains("secret"));
         }
+    }
+
+    #[test]
+    fn remaining_fraction_tolerance_is_bounded_and_clamped() {
+        for fraction in [0.0, 1.0, 1.0000765323638916, MAX_REMAINING_FRACTION] {
+            let mut payload = fixture();
+            payload["command"]["data"]["groups"][0]["buckets"][0]["remaining_fraction"] = serde_json::json!(fraction);
+            let DriverQuotaOutcome::Reading(reading) = parse_usage_json(&payload.to_string()) else {
+                panic!("expected bounded fraction to parse");
+            };
+            assert_eq!(reading.used_percent, (1.0 - fraction.min(1.0)) * 100.0);
+        }
+        let mut payload = fixture();
+        payload["command"]["data"]["groups"][0]["buckets"][0]["remaining_fraction"] = serde_json::json!(1.1);
+        let details = format!("{:?}", parse_usage_json(&payload.to_string()));
+        assert!(details.contains("remaining_fraction=1.1"));
     }
 
     #[test]
@@ -406,14 +455,14 @@ mod tests {
         assert_eq!(agy.windows[0].id, "gemini-weekly");
         assert!(agy.windows[0].covers_all_models);
         assert!(agy.windows.iter().all(|w| w.applies_to_dispatch));
-        assert!((agy.used_percent - 0.84230303764343).abs() < 0.000001);
+        assert_eq!(agy.used_percent, 0.0);
         assert_eq!(third_party.windows.len(), 2);
         assert_eq!(third_party.windows[0].id, "3p-weekly");
         assert_eq!(third_party.windows[1].id, "3p-5h");
         assert!(third_party.windows[0].covers_all_models);
         assert!(!third_party.windows[1].covers_all_models);
         assert!(third_party.windows.iter().all(|w| w.applies_to_dispatch));
-        assert_eq!(third_party.used_percent, 0.0);
+        assert!((third_party.used_percent - 95.77507637441158).abs() < 0.000001);
         assert_eq!(third_party.window, DriverQuotaWindow::Weekly);
     }
 
