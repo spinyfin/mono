@@ -333,11 +333,12 @@ async fn packaged_opencode_streams_joined_messages_replays_encrypted_reasoning_a
     let snapshot = fixture.mock.snapshot()?;
     let requests = snapshot["requests"].as_array().context("mock requests")?;
     assert_eq!(requests.len(), 2, "expected tool-use step then summary step");
-    assert!(
+    assert_eq!(
         requests[0]
-            .pointer("/additionalModelRequestFields/reasoningConfig")
-            .is_none(),
-        "opencode must not send an unqualified Nova reasoningConfig on ConverseStream: {}",
+            .pointer("/additionalModelRequestFields/reasoningConfig/maxReasoningEffort")
+            .and_then(|value| value.as_str()),
+        Some("low"),
+        "default packaged opencode requests should use low reasoning effort: {}",
         requests[0]
     );
     let replayed_redacted = requests[1]["messages"]
