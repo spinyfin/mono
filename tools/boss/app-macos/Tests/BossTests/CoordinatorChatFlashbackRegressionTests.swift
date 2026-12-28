@@ -699,7 +699,7 @@ final class CoordinatorChatFlashbackRegressionTests: XCTestCase {
             // within one synchronous layout pass. Check every frame about to be
             // drawn, rather than pairing new bounds with an old row rectangle.
             let phaseSamples = samples(for: phase).filter {
-                ($0.source == "will-draw" || $0.source == "did-draw") && $0.docHeight > 1_000
+                $0.source == "will-draw" || $0.source == "did-draw"
             }
             XCTAssertFalse(phaseSamples.isEmpty, "Expected presentation samples during \(phase)", file: file, line: line)
             for sample in phaseSamples {
@@ -719,7 +719,7 @@ final class CoordinatorChatFlashbackRegressionTests: XCTestCase {
             line: UInt = #line
         ) {
             let phaseSamples = samples(for: phase).filter {
-                ($0.source == "will-draw" || $0.source == "did-draw") && $0.docHeight > 1_000
+                $0.source == "will-draw" || $0.source == "did-draw"
             }
             XCTAssertFalse(phaseSamples.isEmpty, "Expected recorded scroll samples in phase \(phase)", file: file, line: line)
             for sample in phaseSamples {
