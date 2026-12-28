@@ -1942,7 +1942,6 @@ pub(super) async fn dispatch_probe_on_stop(
         tracing::debug!("probe on Stop: hook event carried no run_id; nothing to dispatch against");
         return ProbeDispatchOutcome::NoRunId;
     };
-    server_state.restart_queued_project_plan_review_probe_deadlines(run_id);
     // Peek before doing anything else so the branches below can be honest
     // about *why* they exited. This does not weaken the fail-closed ordering:
     // the claim still happens only after the posture guard passes. It only

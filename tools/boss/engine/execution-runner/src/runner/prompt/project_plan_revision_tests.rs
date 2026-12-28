@@ -52,7 +52,7 @@ fn project_plan_value_requirements_follow_the_kill_switch() {
                 enabled
             );
             assert_eq!(
-                prompt.contains(super::super::design::PROJECT_PLAN_REVISION_UNCHANGED_ENTRIES),
+                prompt.contains(&super::super::design::project_plan_revision_unchanged_entries()),
                 enabled && kind == ExecutionKind::RevisionImplementation
             );
             if kind == ExecutionKind::ProjectDesign {

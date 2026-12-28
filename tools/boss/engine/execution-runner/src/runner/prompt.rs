@@ -1467,7 +1467,7 @@ fn compose_revision_directive(
             out.push_str(design::PROJECT_PLAN_SCOPE_REQUIREMENTS);
         }
         if project_plan_keep_approved_entries {
-            out.push_str(design::PROJECT_PLAN_REVISION_UNCHANGED_ENTRIES);
+            out.push_str(&design::project_plan_revision_unchanged_entries());
         }
     }
     out.push_str("- This is a **REVISION** task. Your deliverable is an update to an EXISTING pull request — typically a new commit on the PR branch, or a rebase if that is all that is needed. A revision never opens a new PR. The engine preserves unpublished workspace edits at teardown.\n");

@@ -592,11 +592,14 @@ impl WorkerCompletionHandler {
         )))
     }
 
-    /// `Some(reason)` when `execution` belongs to a design task (or design
-    /// revision) whose stored project plan is waiting on editorial review or an
-    /// owner decision (`pending`, `escalated`, or `awaiting_merge_approval`
-    /// with Merge plan signoff turned off). Returns `None` for
-    /// `changes_requested` (the worker must revise), `approved`, or no plan.
+    /// `Some(reason)` when `hold_design_worker_while_plan_pending` is on and
+    /// `execution` belongs to a design task (or the design revision that
+    /// submitted the plan) whose stored project plan is waiting on editorial
+    /// review or an owner decision (`pending`, `escalated`, or
+    /// `awaiting_merge_approval` with Merge plan signoff turned off). Returns
+    /// `None` for `changes_requested` (the worker must revise), `approved`, no
+    /// plan, a design revision that did not submit the plan, or any run when
+    /// the hold flag is off.
     pub(super) fn awaiting_project_plan_decision_reason(
         &self,
         execution: &crate::work::WorkExecution,

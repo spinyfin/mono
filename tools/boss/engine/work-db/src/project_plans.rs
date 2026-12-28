@@ -2095,6 +2095,17 @@ fn load_design_plan_requiring_review_in_tx(
     Ok(Some(stored))
 }
 
+/// True when the latest history round is a coordinator `Escalate` verdict
+/// (those rounds carry a gatekeeper `event_id`). Engine-driven escalations
+/// from [`mark_plan_escalated_in_tx`] write `review_verdict = escalate` too,
+/// but their history rounds have no `event_id`.
+fn last_history_round_is_coordinator_escalate(review: &ProjectPlanEditorialReview) -> bool {
+    review
+        .history
+        .last()
+        .is_some_and(|round| round.verdict == ProjectPlanReviewVerdict::Escalate && round.event_id.is_some())
+}
+
 fn format_plan_wait_reason(tx: &Connection, stored: &ProjectPlanRecord, execution_id: &str) -> Result<Option<String>> {
     let round = stored.review.round.max(1);
     let max_rounds = DEFAULT_MAX_PROJECT_PLAN_REVIEW_ROUNDS;
@@ -2119,9 +2130,19 @@ fn format_plan_wait_reason(tx: &Connection, stored: &ProjectPlanRecord, executio
                 format!(
                     "Submitted project plan reached the editorial review cap (round {round} of {max_rounds}) and was escalated for an owner decision"
                 )
-            } else if stored.review.verdict == Some(ProjectPlanReviewVerdict::Escalate) {
+            } else if last_history_round_is_coordinator_escalate(&stored.review) {
                 format!(
                     "Submitted project plan was escalated for an owner decision (round {round} of {max_rounds}) because the review raised a question that needs the owner"
+                )
+            } else if let Some(summary) = stored
+                .review
+                .summary
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                format!(
+                    "Submitted project plan is awaiting an owner decision (round {round} of {max_rounds}): {summary}"
                 )
             } else {
                 format!("Submitted project plan is awaiting an owner decision (round {round} of {max_rounds})")
