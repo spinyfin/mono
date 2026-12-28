@@ -182,6 +182,7 @@ async fn write_handoff(
             body: body.to_owned(),
             authorization: auth,
             expected_write_id,
+            mutation: None,
         },
     )
     .await;
@@ -225,7 +226,7 @@ async fn expect_handoff_written(
     expected_write_id: Option<String>,
 ) -> CoordinatorHandoffView {
     match write_handoff(state, session, body, expected_write_id).await {
-        FrontendEvent::CoordinatorHandoffSet { handoff } => handoff,
+        FrontendEvent::CoordinatorHandoffSet { handoff, .. } => handoff,
         other => panic!("expected CoordinatorHandoffSet, got {other:?}"),
     }
 }
@@ -282,6 +283,10 @@ fn on_disk_server(root: &std::path::Path) -> Arc<ServerState> {
 #[tokio::test]
 async fn two_live_sessions_collapse_writes_avoid_wakeup_and_hide_notice_from_chat() {
     let (state, dir) = test_server_state();
+    state
+        .feature_flags
+        .set(boss_feature_flags::COORDINATOR_STRUCTURED_HANDOFF_FLAG, false)
+        .unwrap();
     let main = spawn_live_session(&state, dir.path(), "main", "main-tok", true).await;
     let phone = spawn_live_session(&state, dir.path(), "device:iphone-1", "phone-tok", false).await;
 
@@ -346,6 +351,7 @@ async fn two_live_sessions_collapse_writes_avoid_wakeup_and_hide_notice_from_cha
         FrontendEvent::CoordinatorHandoffConflict {
             current_write_id,
             current_body,
+            ..
         } => {
             assert_eq!(current_write_id, w3.write_id);
             assert_eq!(current_body, format!("{unchanged}\n- status: final"));
@@ -356,6 +362,7 @@ async fn two_live_sessions_collapse_writes_avoid_wakeup_and_hide_notice_from_cha
         FrontendEvent::CoordinatorHandoffConflict {
             current_write_id,
             current_body,
+            ..
         } => {
             assert_eq!(current_write_id, w3.write_id);
             assert_eq!(current_body, format!("{unchanged}\n- status: final"));
@@ -443,6 +450,10 @@ async fn two_live_sessions_collapse_writes_avoid_wakeup_and_hide_notice_from_cha
 async fn restart_between_write_and_delivery_preserves_collapsed_diff() {
     let dir = tempfile::tempdir().unwrap();
     let state1 = on_disk_server(dir.path());
+    state1
+        .feature_flags
+        .set(boss_feature_flags::COORDINATOR_STRUCTURED_HANDOFF_FLAG, false)
+        .unwrap();
     let main = spawn_live_session(&state1, dir.path(), "main", "main-tok", true).await;
     let phone = spawn_live_session(&state1, dir.path(), "device:iphone-2", "phone-tok", false).await;
     let phone_store_root = phone.store_root.clone();
@@ -481,6 +492,10 @@ async fn restart_between_write_and_delivery_preserves_collapsed_diff() {
     drop(state1);
 
     let state2 = on_disk_server(dir.path());
+    state2
+        .feature_flags
+        .set(boss_feature_flags::COORDINATOR_STRUCTURED_HANDOFF_FLAG, false)
+        .unwrap();
     state2.set_boss_pid(main.peer_pid);
     let restarted_main = LiveSession {
         service: start_service(
@@ -540,6 +555,10 @@ async fn restart_between_write_and_delivery_preserves_collapsed_diff() {
 #[tokio::test]
 async fn large_handoff_change_is_summarized_on_next_operator_input() {
     let (state, dir) = test_server_state();
+    state
+        .feature_flags
+        .set(boss_feature_flags::COORDINATOR_STRUCTURED_HANDOFF_FLAG, false)
+        .unwrap();
     let main = spawn_live_session(&state, dir.path(), "main", "main-tok", true).await;
     let phone = spawn_live_session(&state, dir.path(), "device:iphone-3", "phone-tok", false).await;
 
@@ -659,6 +678,10 @@ async fn large_handoff_change_is_summarized_on_next_operator_input() {
 #[tokio::test]
 async fn slash_command_leaves_handoff_notice_for_next_ordinary_input() {
     let (state, dir) = test_server_state();
+    state
+        .feature_flags
+        .set(boss_feature_flags::COORDINATOR_STRUCTURED_HANDOFF_FLAG, false)
+        .unwrap();
     let main = spawn_live_session(&state, dir.path(), "main", "main-tok", true).await;
     let phone = spawn_live_session(&state, dir.path(), "device:slash", "phone-tok", false).await;
     let current = expect_handoff_written(&state, &main, "- new fact", None).await;
@@ -681,6 +704,10 @@ async fn slash_command_leaves_handoff_notice_for_next_ordinary_input() {
 #[tokio::test]
 async fn own_handoff_write_between_prepare_and_confirmation_keeps_newer_baseline() {
     let (state, dir) = test_server_state();
+    state
+        .feature_flags
+        .set(boss_feature_flags::COORDINATOR_STRUCTURED_HANDOFF_FLAG, false)
+        .unwrap();
     let main = spawn_live_session(&state, dir.path(), "main", "main-tok", true).await;
     let phone = spawn_live_session(&state, dir.path(), "device:race", "phone-tok", false).await;
     let sibling = expect_handoff_written(&state, &main, "- sibling fact", None).await;
@@ -703,6 +730,10 @@ async fn own_handoff_write_between_prepare_and_confirmation_keeps_newer_baseline
 #[tokio::test]
 async fn undiffable_handoff_notice_preserves_legacy_baseline_and_conflicts() {
     let (state, dir) = test_server_state();
+    state
+        .feature_flags
+        .set(boss_feature_flags::COORDINATOR_STRUCTURED_HANDOFF_FLAG, false)
+        .unwrap();
     let main = spawn_live_session(&state, dir.path(), "main", "main-tok", true).await;
     let phone = spawn_live_session(&state, dir.path(), "device:legacy", "phone-tok", false).await;
     let old = expect_handoff_written(&state, &main, "- old fact", None).await;
@@ -799,6 +830,10 @@ async fn wait_for_steering_request(session: &LiveSession) -> serde_json::Value {
 
 async fn exercise_handoff_steering(inserted: bool) {
     let (state, dir) = test_server_state();
+    state
+        .feature_flags
+        .set(boss_feature_flags::COORDINATOR_STRUCTURED_HANDOFF_FLAG, false)
+        .unwrap();
     let main = spawn_live_session(&state, dir.path(), "main", "main-tok", true).await;
     let phone = spawn_live_session_with_steering(&state, dir.path(), "device:steer", "phone-tok", false, true).await;
     phone.host.set_auto_reply(false);
@@ -884,4 +919,294 @@ async fn inserted_steering_confirms_handoff_baseline() {
 #[tokio::test]
 async fn rejected_steering_keeps_handoff_pending_for_resent_prompt() {
     exercise_handoff_steering(false).await;
+}
+
+#[tokio::test]
+async fn live_chat_receives_changed_and_retired_v1_carryover_once_via_cursor() {
+    let (state, dir) = test_server_state();
+    assert!(
+        state
+            .feature_flags
+            .is_enabled(boss_feature_flags::COORDINATOR_STRUCTURED_HANDOFF_FLAG)
+    );
+    let phone = spawn_live_session(&state, dir.path(), "device:iphone-v2", "phone-v2-tok", false).await;
+    let now = boss_engine_utils::epoch_time::now_epoch_secs();
+
+    // Seed initial v1 doc, reconcile into v1_carryover (w1), and add a discrete fact.
+    let w1 = state
+        .work_db
+        .set_coordinator_handoff("- initial v1", "tok-0", now)
+        .unwrap();
+    let _ = state.work_db.reconcile_v1_handoff_if_needed(now).unwrap();
+    let boss_work_db::SharedFactWriteOutcome::Written { fact, .. } = state
+        .work_db
+        .add_shared_fact(boss_work_db::AddSharedFactInput {
+            kind: boss_protocol::SharedFactKind::Prohibition,
+            product_id: None,
+            body: "do not touch prod",
+            writer_instance_id: "main",
+            writer_spawn_token: "main-v2-tok",
+            expires_at: None,
+            now_epoch_secs: now,
+        })
+        .unwrap()
+    else {
+        panic!("expected Written");
+    };
+    state
+        .work_db
+        .seed_coordinator_fact_cursor(
+            &phone.instance_id,
+            &phone.spawn_token,
+            fact.updated_seq,
+            &w1.write_id,
+            now,
+        )
+        .unwrap();
+
+    // Toggle off -> edit v1 -> toggle on.
+    state
+        .feature_flags
+        .set(boss_feature_flags::COORDINATOR_STRUCTURED_HANDOFF_FLAG, false)
+        .unwrap();
+    let w2 = state
+        .work_db
+        .set_coordinator_handoff("- edited while off", "main-v2-tok", now + 1)
+        .unwrap();
+    state
+        .feature_flags
+        .set(boss_feature_flags::COORDINATOR_STRUCTURED_HANDOFF_FLAG, true)
+        .unwrap();
+
+    // First real operator message receives REMOVED fact + updated carryover (w2) once.
+    send_operator_message(&phone.service, "v2-1", "status check").await;
+    let prompts = phone.host.wait_for_prompt_count(1).await;
+    let wire1 = &prompts[0].1;
+    assert!(wire1.contains(&format!("- REMOVED {}", fact.id)), "{wire1}");
+    assert!(wire1.contains(&w2.write_id), "{wire1}");
+    assert!(wire1.contains("- edited while off"), "{wire1}");
+    assert_eq!(
+        boss_engine_coordinator_chat::strip_wire_header(wire1),
+        "status check",
+        "strip_wire_header must remove structured delta preamble cleanly"
+    );
+
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if state
+                .work_db
+                .coordinator_fact_cursor(&phone.instance_id, &phone.spawn_token)
+                .unwrap()
+                .is_some_and(|c| c.last_seen_carryover_write_id == w2.write_id)
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("carryover cursor did not advance to w2");
+
+    // Second operator message carries no repeat notice.
+    send_operator_message(&phone.service, "v2-2", "follow up").await;
+    let prompts = phone.host.wait_for_prompt_count(2).await;
+    assert_eq!(prompts[1].1, "follow up");
+
+    // Retire legacy carry-over (with confirm_empty) -> next turn gets RETIRED notice once.
+    let retired = state
+        .work_db
+        .retire_legacy_handoff("main", "main-v2-tok", true, now + 2)
+        .unwrap();
+    assert!(matches!(retired, boss_work_db::RetireLegacyOutcome::Retired { .. }));
+    send_operator_message(&phone.service, "v2-3", "after retire").await;
+    let prompts = phone.host.wait_for_prompt_count(3).await;
+    let wire3 = &prompts[2].1;
+    assert!(
+        wire3.contains(&format!("- RETIRED legacy carry-over ({})", w2.write_id)),
+        "{wire3}"
+    );
+    assert_eq!(boss_engine_coordinator_chat::strip_wire_header(wire3), "after retire");
+
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if state
+                .work_db
+                .coordinator_fact_cursor(&phone.instance_id, &phone.spawn_token)
+                .unwrap()
+                .is_some_and(|c| c.last_seen_carryover_write_id.is_empty())
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("carryover cursor did not clear after retirement");
+
+    send_operator_message(&phone.service, "v2-4", "final ping").await;
+    let prompts = phone.host.wait_for_prompt_count(4).await;
+    assert_eq!(prompts[3].1, "final ping");
+
+    state.shutdown_coordinator_chat().await;
+}
+
+/// Publish one prohibition from another instance, then check that `session`,
+/// which has no cursor, gets it on its next operator input and only once.
+async fn assert_cursorless_session_is_told_everything_once(
+    state: &Arc<ServerState>,
+    session: &LiveSession,
+    seen: usize,
+) {
+    let now = boss_engine_utils::epoch_time::now_epoch_secs();
+    state
+        .work_db
+        .add_shared_fact(boss_work_db::AddSharedFactInput {
+            kind: boss_protocol::SharedFactKind::Prohibition,
+            product_id: None,
+            body: "do not touch prod",
+            writer_instance_id: "device:other",
+            writer_spawn_token: "tok-other",
+            expires_at: None,
+            now_epoch_secs: now,
+        })
+        .unwrap();
+
+    send_operator_message(&session.service, "cursorless-1", "status check").await;
+    let prompts = session.host.wait_for_prompt_count(seen + 1).await;
+    let wire = &prompts[seen].1;
+    assert!(wire.contains("FULL SNAPSHOT"), "{wire}");
+    assert!(wire.contains("do not touch prod"), "{wire}");
+
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while state
+            .work_db
+            .coordinator_fact_cursor(&session.instance_id, &session.spawn_token)
+            .unwrap()
+            .is_none()
+        {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("confirmed delivery did not create the cursor");
+
+    send_operator_message(&session.service, "cursorless-2", "follow up").await;
+    let prompts = session.host.wait_for_prompt_count(seen + 2).await;
+    assert_eq!(prompts[seen + 1].1, "follow up");
+}
+
+/// A session already live (or adopted) when structured handoff ships has no
+/// cursor row: nothing seeded one at its start.
+#[tokio::test]
+async fn session_live_at_upgrade_receives_a_full_snapshot() {
+    let (state, dir) = test_server_state();
+    let session = spawn_live_session(&state, dir.path(), "main", "tok-adopted", true).await;
+
+    assert_cursorless_session_is_told_everything_once(&state, &session, 0).await;
+
+    state.shutdown_coordinator_chat().await;
+}
+
+#[tokio::test]
+async fn session_created_with_the_flag_off_receives_a_full_snapshot_once_enabled() {
+    let (state, dir) = test_server_state();
+    let flag = boss_feature_flags::COORDINATOR_STRUCTURED_HANDOFF_FLAG;
+    state.feature_flags.set(flag, false).unwrap();
+    let session = spawn_live_session(&state, dir.path(), "main", "tok-off", true).await;
+    send_operator_message(&session.service, "off-1", "before enabling").await;
+    session.host.wait_for_prompt_count(1).await;
+    state.feature_flags.set(flag, true).unwrap();
+
+    assert_cursorless_session_is_told_everything_once(&state, &session, 1).await;
+
+    state.shutdown_coordinator_chat().await;
+}
+
+/// `main`'s reset notes are private: a secondary must not receive them in a
+/// show or a mutation reply, while the stored rollback mirror stays complete.
+#[tokio::test]
+async fn a_secondary_never_receives_mains_notes_in_reads_or_mutation_replies() {
+    const PRIVATE_NOTE: &str = "MAIN PRIVATE NOTE";
+    let (state, dir) = test_server_state();
+    let now = boss_engine_utils::epoch_time::now_epoch_secs();
+    state
+        .work_db
+        .set_coordinator_reset_notes(PRIVATE_NOTE, "main-tok", "main", now)
+        .unwrap();
+    let main = spawn_live_session(&state, dir.path(), "main", "main-tok", true).await;
+    let phone = spawn_live_session(&state, dir.path(), "device:iphone-1", "phone-tok", false).await;
+
+    let added = dispatch_handoff(
+        &state,
+        &phone,
+        FrontendRequest::SetCoordinatorHandoff {
+            body: String::new(),
+            authorization: state
+                .work_db
+                .coordinator_handoff_authorization_for_instance(&phone.instance_id)
+                .unwrap()
+                .unwrap(),
+            expected_write_id: None,
+            mutation: Some(boss_protocol::CoordinatorHandoffMutation::FactAdd {
+                kind: boss_protocol::SharedFactKind::WorldFact,
+                product: None,
+                expires_at: None,
+                body: "from the phone".to_owned(),
+            }),
+        },
+    )
+    .await;
+    assert!(
+        matches!(added, FrontendEvent::CoordinatorHandoffSet { .. }),
+        "{added:?}"
+    );
+    let shown = dispatch_handoff(
+        &state,
+        &phone,
+        FrontendRequest::GetCoordinatorHandoff { redeliver: false },
+    )
+    .await;
+    for reply in [added, shown] {
+        assert!(
+            !serde_json::to_string(&reply).unwrap().contains(PRIVATE_NOTE),
+            "{reply:?}"
+        );
+    }
+
+    let shown = dispatch_handoff(
+        &state,
+        &main,
+        FrontendRequest::GetCoordinatorHandoff { redeliver: false },
+    )
+    .await;
+    assert!(
+        serde_json::to_string(&shown).unwrap().contains(PRIVATE_NOTE),
+        "{shown:?}"
+    );
+    let boss_engine_storage_values::HandoffState::Present(mirror) = state.work_db.coordinator_handoff_state() else {
+        panic!("expected a stored mirror");
+    };
+    assert!(mirror.body.contains(PRIVATE_NOTE));
+    state.shutdown_coordinator_chat().await;
+}
+
+async fn dispatch_handoff(state: &Arc<ServerState>, session: &LiveSession, request: FrontendRequest) -> FrontendEvent {
+    let sink = make_session_sink();
+    let ctx = Dispatch::builder()
+        .server_state(state.clone())
+        .work_db(state.work_db.clone())
+        .sink(sink.clone())
+        .session_id("session-test")
+        .request_id("req-secondary")
+        .recv_instant(std::time::Instant::now())
+        .decode_ms(0.0)
+        .peer_pid(session.peer_pid)
+        .build();
+    if matches!(request, FrontendRequest::GetCoordinatorHandoff { .. }) {
+        super::coordinator_handoff::handle_get_coordinator_handoff(ctx, request).await;
+    } else {
+        super::coordinator_handoff::handle_set_coordinator_handoff(ctx, request).await;
+    }
+    sink.close();
+    sink.next().await.expect("handler must reply").payload
 }

@@ -717,6 +717,8 @@ pub enum FrontendEvent {
     CoordinatorHandoffConflict {
         current_write_id: String,
         current_body: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        detail: Option<crate::types::CoordinatorHandoffConflictDetail>,
     },
     /// Reply for [`FrontendRequest::GetCoordinatorHandoff`]. `handoff` is
     /// `None` only when no coordinator session has ever written one; a
@@ -730,11 +732,17 @@ pub enum FrontendEvent {
         handoff: Option<CoordinatorHandoffView>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         authorization_delivery: Option<CoordinatorHandoffAuthorizationDelivery>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        structured: Option<crate::types::StructuredHandoffView>,
     },
     /// Reply for [`FrontendRequest::SetCoordinatorHandoff`]: the handoff
     /// as persisted, stamped with the write time and writer session.
     #[worker(passthrough)]
-    CoordinatorHandoffSet { handoff: CoordinatorHandoffView },
+    CoordinatorHandoffSet {
+        handoff: CoordinatorHandoffView,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        mutation_result: Option<crate::types::CoordinatorHandoffMutationResult>,
+    },
     /// Response to [`FrontendRequest::RecreateCoordinator`] once the
     /// replacement coordinator session exists. Carries the request's id so
     /// the app can settle its in-flight/retry ledger; the attachment itself

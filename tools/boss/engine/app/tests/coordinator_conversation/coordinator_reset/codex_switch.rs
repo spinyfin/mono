@@ -785,9 +785,10 @@ async fn claude_to_codex_fresh_handoff_switch_updates_driver_identity_and_preser
     assert!(prompt_text.contains("[Boss reset request id="), "{prompt_text}");
     state
         .work_db
-        .set_coordinator_handoff(
+        .set_coordinator_reset_notes(
             "Fresh handoff before switching to Codex",
             TOKEN,
+            boss_work_db::MAIN_COORDINATOR_INSTANCE_ID,
             boss_engine_utils::epoch_time::now_epoch_secs(),
         )
         .unwrap();
@@ -832,9 +833,10 @@ async fn codex_to_claude_switch_sends_session_close_and_restores_claude() {
         if text.contains("[Boss reset request id=") {
             state_writer
                 .work_db
-                .set_coordinator_handoff(
+                .set_coordinator_reset_notes(
                     "Fresh handoff from Codex back to Claude",
                     TOKEN,
+                    boss_work_db::MAIN_COORDINATOR_INSTANCE_ID,
                     boss_engine_utils::epoch_time::now_epoch_secs(),
                 )
                 .unwrap();
@@ -1100,9 +1102,10 @@ async fn stale_apply_rejected_when_target_settings_change_during_handoff_wait() 
         .unwrap();
     state
         .work_db
-        .set_coordinator_handoff(
+        .set_coordinator_reset_notes(
             "Fresh handoff before drift",
             TOKEN,
+            boss_work_db::MAIN_COORDINATOR_INSTANCE_ID,
             boss_engine_utils::epoch_time::now_epoch_secs(),
         )
         .unwrap();

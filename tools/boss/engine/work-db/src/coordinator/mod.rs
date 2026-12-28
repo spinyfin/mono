@@ -8,12 +8,15 @@ pub(crate) mod coordinator_history_retention;
 pub(crate) mod coordinator_threads;
 pub(crate) mod coordinator_tmux;
 pub mod coordinator_usage;
+pub(crate) mod shared_facts;
 
 pub use coordinator_guidance_cache::{
     COORDINATOR_GUIDANCE_CACHE_NAMESPACE, CachedGuidance, REPO_BOSS_GUIDANCE_CACHE_NAMESPACE,
 };
 pub use coordinator_handoff_store::{
-    HANDOFF_METADATA_KEY, HandoffWriteOutcome, SuccessorHandoff, instance_handoff_metadata_key,
+    HANDOFF_METADATA_KEY, HandoffWriteOutcome, LAST_V2_MIRROR_WRITE_ID_KEY, MAIN_WORKING_NOTES_KEY, SuccessorHandoff,
+    V1_ARCHIVE_METADATA_KEY, V1_CARRYOVER_METADATA_KEY, V1_CARRYOVER_STATE_KEY, instance_handoff_metadata_key,
+    private_reset_notes_metadata_key,
 };
 pub use coordinator_history::{
     COORDINATOR_HISTORY_SOURCE_CHAT_GENERATION, COORDINATOR_HISTORY_SOURCE_CLAUDE_TRANSCRIPT,
@@ -37,4 +40,9 @@ pub use coordinator_tmux::{
 pub use coordinator_usage::{
     COORDINATOR_EXECUTION_ID_PREFIX, COORDINATOR_UNREADABLE_SPAWN_PREFIX, CoordinatorSessionSnapshot,
     CoordinatorUsageSlice, coordinator_slice_id,
+};
+pub use shared_facts::{
+    AddSharedFactInput, BG_COORDINATOR_CONSUMER_ID, RemoveSharedFactInput, RetireLegacyOutcome,
+    SHARED_FACTS_NEXT_SEQ_KEY, SharedFactRemoveOutcome, SharedFactWriteOutcome, UpdateSharedFactInput,
+    V1ReconcileOutcome,
 };

@@ -531,6 +531,11 @@ pub(super) async fn attach_coordinator_to_registered_app(server_state: Arc<Serve
                         .feature_flags
                         .is_enabled(boss_feature_flags::COORDINATOR_THREADS_FLAG),
                 )
+                .structured_handoff_enabled(
+                    server_state
+                        .feature_flags
+                        .is_enabled(boss_feature_flags::COORDINATOR_STRUCTURED_HANDOFF_FLAG),
+                )
                 .build(),
         )
         .await
@@ -1562,6 +1567,11 @@ async fn replace_coordinator_through_handoff(
                         .feature_flags
                         .is_enabled(boss_feature_flags::COORDINATOR_THREADS_FLAG),
                 )
+                .structured_handoff_enabled(
+                    server_state
+                        .feature_flags
+                        .is_enabled(boss_feature_flags::COORDINATOR_STRUCTURED_HANDOFF_FLAG),
+                )
                 .build(),
         )
         .await
@@ -1594,6 +1604,11 @@ async fn replace_coordinator_through_handoff(
                     server_state
                         .feature_flags
                         .is_enabled(boss_feature_flags::CODEX_COORDINATOR_INLINE_HANDOFF_WRITE_FLAG),
+                )
+                .structured_handoff_enabled(
+                    server_state
+                        .feature_flags
+                        .is_enabled(boss_feature_flags::COORDINATOR_STRUCTURED_HANDOFF_FLAG),
                 )
                 .build(),
         )
@@ -1817,6 +1832,11 @@ async fn replace_coordinator_through_handoff(
                 server_state
                     .feature_flags
                     .is_enabled(boss_feature_flags::COORDINATOR_THREADS_FLAG),
+            )
+            .structured_handoff_enabled(
+                server_state
+                    .feature_flags
+                    .is_enabled(boss_feature_flags::COORDINATOR_STRUCTURED_HANDOFF_FLAG),
             )
             .build(),
         expected_spawn_token,

@@ -22,6 +22,12 @@ use crate::history_import::{build_segments_with_redaction, is_work_notice};
 const HEADER_PREFIX: &str = "[Active UI thread filter: ";
 /// Prefix of a sibling handoff delta header attached to an outbound wire prompt.
 pub const SIBLING_HANDOFF_DELTA_PREFIX: &str = "[Boss handoff update write_id=";
+/// Prefix of a structured shared-facts / carry-over delta header attached to an outbound wire prompt.
+pub const STRUCTURED_HANDOFF_DELTA_PREFIX: &str = "[Boss shared facts update";
+/// Opening delimiter around structured fact and carry-over delta content.
+pub const STRUCTURED_DELTA_BEGIN_MARKER: &str = "\n--- updates begin ---\n";
+/// Closing delimiter around structured fact and carry-over delta content.
+pub const STRUCTURED_DELTA_END_MARKER: &str = "\n--- updates end ---\n";
 /// Closing sentence of a sibling handoff delta notice.
 pub const SIBLING_HANDOFF_DELTA_FOOTER: &str = "This notice needs no reply and is not a reason to write the handoff.";
 const MAX_HEADER_TITLE_CHARS: usize = 120;
@@ -99,11 +105,18 @@ fn strip_thread_filter_header(text: &str) -> Option<&str> {
 }
 
 fn strip_sibling_handoff_delta(text: &str) -> Option<&str> {
-    if !text.starts_with(SIBLING_HANDOFF_DELTA_PREFIX) {
+    let is_structured = text.starts_with(STRUCTURED_HANDOFF_DELTA_PREFIX);
+    if !is_structured && !text.starts_with(SIBLING_HANDOFF_DELTA_PREFIX) {
         return None;
     }
     let first_footer = text.find(SIBLING_HANDOFF_DELTA_FOOTER)?;
-    let footer_search = if let Some(begin) = text.find("\n--- diff begins ---\n")
+    let footer_search = if is_structured
+        && let Some(begin) = text.find(STRUCTURED_DELTA_BEGIN_MARKER)
+        && begin < first_footer
+    {
+        let diff = &text[begin..];
+        &diff[diff.find(STRUCTURED_DELTA_END_MARKER)? + STRUCTURED_DELTA_END_MARKER.len()..]
+    } else if let Some(begin) = text.find("\n--- diff begins ---\n")
         && begin < first_footer
     {
         let end = "\n--- diff ends ---\n";

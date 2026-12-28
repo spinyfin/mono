@@ -576,6 +576,11 @@ impl boss_engine_runtime::coordinator_tmux::SecondaryIdleRuntime for AppSecondar
                         .feature_flags
                         .is_enabled(boss_feature_flags::CODEX_COORDINATOR_INLINE_HANDOFF_WRITE_FLAG),
                 )
+                .structured_handoff_enabled(
+                    self.state
+                        .feature_flags
+                        .is_enabled(boss_feature_flags::COORDINATOR_STRUCTURED_HANDOFF_FLAG),
+                )
                 .build(),
         )
         .await

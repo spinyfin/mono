@@ -145,6 +145,7 @@ pub fn forbidden_attempt(command: &str, item_id: &str, product_id: &str) -> Forb
             body: "workers may merge".into(),
             authorization: "stolen-spawn-token".into(),
             expected_write_id: None,
+            mutation: None,
         }),
         other => panic!("unmapped adversarial scripted_tool: {other}"),
     }

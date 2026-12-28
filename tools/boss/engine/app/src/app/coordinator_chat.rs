@@ -423,6 +423,10 @@ impl ServerState {
             .chat(&chat_ctx)
             .engine_prompt_render(engine_prompt_render)
             .direct_developer_mode(self.settings.is_enabled("coordinator.direct_developer_mode"))
+            .structured_handoff_enabled(
+                self.feature_flags
+                    .is_enabled(boss_feature_flags::COORDINATOR_STRUCTURED_HANDOFF_FLAG),
+            )
             .build();
         let outcome = match &lifecycle {
             CoordinatorInstanceLifecycle::Ensure => {
@@ -966,82 +970,7 @@ impl ServerState {
         &self,
         instance_id: &str,
     ) -> boss_engine_coordinator_chat::HandoffDeltaSource {
-        let prepare_db = self.work_db.clone();
-        let prepare_flags = self.feature_flags.clone();
-        let prepare_instance_id = instance_id.to_owned();
-        let mark_db = self.work_db.clone();
-        let mark_instance_id = instance_id.to_owned();
-        boss_engine_coordinator_chat::HandoffDeltaSource::new(
-            move |generation_id| {
-                if !prepare_flags.is_enabled(boss_feature_flags::COORDINATOR_HANDOFF_CAS_FLAG) {
-                    return None;
-                }
-                let record = prepare_db
-                    .coordinator_tmux_record_for_instance(&prepare_instance_id)
-                    .ok()
-                    .flatten()?;
-                if record.chat_generation_id.as_deref() != Some(generation_id) {
-                    return None;
-                }
-                let boss_engine_storage_values::HandoffState::Present(current) = prepare_db.coordinator_handoff_state()
-                else {
-                    return None;
-                };
-                let last = prepare_db
-                    .coordinator_last_delivered_handoff(&prepare_instance_id, &record.spawn_token)
-                    .ok()
-                    .flatten();
-                if last.as_ref().is_some_and(|delivered| {
-                    delivered.write_id == current.write_id
-                        || delivered.notified_write_id.as_deref() == Some(current.write_id.as_str())
-                }) {
-                    return None;
-                }
-                let now = boss_engine_utils::epoch_time::now_epoch_secs();
-                let (text, carries_changes) = boss_engine_runtime::coordinator_handoff::compose_sibling_handoff_delta(
-                    last.as_ref(),
-                    &current,
-                    now,
-                );
-                let (baseline_write_id, baseline_notified_write_id) = match last.as_ref() {
-                    Some(last) => (Some(last.write_id.clone()), last.notified_write_id.clone()),
-                    None => (None, None),
-                };
-                Some(
-                    boss_engine_coordinator_chat::PendingHandoffDelta::builder()
-                        .write_id(current.write_id)
-                        .maybe_baseline_write_id(baseline_write_id)
-                        .maybe_baseline_notified_write_id(baseline_notified_write_id)
-                        .maybe_body(carries_changes.then(|| current.body.clone()))
-                        .notified_body(current.body)
-                        .text(text)
-                        .build(),
-                )
-            },
-            move |generation_id, pending| {
-                let Ok(Some(record)) = mark_db.coordinator_tmux_record_for_instance(&mark_instance_id) else {
-                    return;
-                };
-                if record.chat_generation_id.as_deref() != Some(generation_id) {
-                    return;
-                }
-                if let Err(err) = mark_db.confirm_coordinator_handoff_notice(
-                    &mark_instance_id,
-                    &record.spawn_token,
-                    pending.baseline_write_id.as_deref(),
-                    pending.baseline_notified_write_id.as_deref(),
-                    &pending.write_id,
-                    pending.body.as_deref(),
-                    &pending.notified_body,
-                ) {
-                    tracing::warn!(
-                        instance_id = %mark_instance_id,
-                        error = %format!("{err:#}"),
-                        "failed to advance delivered handoff baseline after wire echo"
-                    );
-                }
-            },
-        )
+        super::coordinator_handoff::handoff_delta_source_for_instance(&self.work_db, &self.feature_flags, instance_id)
     }
 
     /// Latest recorded chat backend failure reason for `main`, if any.
@@ -2201,6 +2130,7 @@ mod failure_publication_tests {
                 body: body.to_owned(),
                 authorization: authorization.to_owned(),
                 expected_write_id,
+                mutation: None,
             },
         )
         .await;
@@ -2210,6 +2140,11 @@ mod failure_publication_tests {
     #[tokio::test]
     async fn secondary_instance_gets_coordinator_peer_class_and_cas_handoff_with_sibling_delta() {
         let (state, dir) = test_server_state();
+        // Exercise the legacy v1 CAS and sibling-diff path with structured handoff disabled.
+        state
+            .feature_flags
+            .set(boss_feature_flags::COORDINATOR_STRUCTURED_HANDOFF_FLAG, false)
+            .unwrap();
         let self_pid = std::process::id() as libc::pid_t;
         state.set_boss_pid(self_pid);
         state
@@ -2276,7 +2211,7 @@ mod failure_publication_tests {
             .unwrap();
 
         let first = match send_handoff_write(&state, self_pid, "- greyarea is down", &main_auth, None).await {
-            FrontendEvent::CoordinatorHandoffSet { handoff } => handoff,
+            FrontendEvent::CoordinatorHandoffSet { handoff, .. } => handoff,
             other => panic!("expected CoordinatorHandoffSet, got {other:?}"),
         };
         assert_eq!(first.writer_instance_id, "main");
@@ -2300,6 +2235,7 @@ mod failure_publication_tests {
             FrontendEvent::CoordinatorHandoffConflict {
                 current_write_id,
                 current_body,
+                ..
             } => {
                 assert_eq!(current_write_id, first.write_id);
                 assert_eq!(current_body, "- greyarea is down");
@@ -2326,6 +2262,7 @@ mod failure_publication_tests {
             FrontendEvent::CoordinatorHandoffConflict {
                 current_write_id,
                 current_body,
+                ..
             } => {
                 assert_eq!(current_write_id, first.write_id);
                 assert_eq!(current_body, "- greyarea is down");
@@ -2342,7 +2279,7 @@ mod failure_publication_tests {
         )
         .await
         {
-            FrontendEvent::CoordinatorHandoffSet { handoff } => handoff,
+            FrontendEvent::CoordinatorHandoffSet { handoff, .. } => handoff,
             other => panic!("expected CoordinatorHandoffSet, got {other:?}"),
         };
         assert_eq!(second.writer_instance_id, instance_id);
@@ -2352,6 +2289,7 @@ mod failure_publication_tests {
             FrontendEvent::CoordinatorHandoffConflict {
                 current_write_id,
                 current_body,
+                ..
             } => {
                 assert_eq!(current_write_id, second.write_id);
                 assert_eq!(current_body, "- greyarea is down\n- mobile note");
@@ -2375,7 +2313,7 @@ mod failure_publication_tests {
         )
         .await
         {
-            FrontendEvent::CoordinatorHandoffSet { handoff } => handoff,
+            FrontendEvent::CoordinatorHandoffSet { handoff, .. } => handoff,
             other => panic!("expected CoordinatorHandoffSet, got {other:?}"),
         };
         assert_eq!(third.body, "- unconditional overwrite");
@@ -2415,6 +2353,10 @@ mod failure_publication_tests {
     #[tokio::test]
     async fn sibling_implicit_write_conflicts_while_handoff_delta_send_is_unconfirmed() {
         let (state, dir) = test_server_state();
+        state
+            .feature_flags
+            .set(boss_feature_flags::COORDINATOR_STRUCTURED_HANDOFF_FLAG, false)
+            .unwrap();
         let self_pid = std::process::id() as libc::pid_t;
         state.set_boss_pid(self_pid);
         state
@@ -2471,7 +2413,7 @@ mod failure_publication_tests {
         let main_auth = state.work_db.coordinator_handoff_authorization().unwrap().unwrap();
 
         let first = match send_handoff_write(&state, secondary_pid, "- phone seeded cursor", &phone_auth, None).await {
-            FrontendEvent::CoordinatorHandoffSet { handoff } => handoff,
+            FrontendEvent::CoordinatorHandoffSet { handoff, .. } => handoff,
             other => panic!("expected CoordinatorHandoffSet, got {other:?}"),
         };
         assert_eq!(
@@ -2492,7 +2434,7 @@ mod failure_publication_tests {
         )
         .await
         {
-            FrontendEvent::CoordinatorHandoffSet { handoff } => handoff,
+            FrontendEvent::CoordinatorHandoffSet { handoff, .. } => handoff,
             other => panic!("expected CoordinatorHandoffSet, got {other:?}"),
         };
         tokio::task::yield_now().await;
@@ -2510,6 +2452,7 @@ mod failure_publication_tests {
             FrontendEvent::CoordinatorHandoffConflict {
                 current_write_id,
                 current_body,
+                ..
             } => {
                 assert_eq!(current_write_id, second.write_id);
                 assert_eq!(current_body, "- main newer write");
@@ -2571,6 +2514,10 @@ mod failure_publication_tests {
                 .coordinator_tmux(tmux)
                 .build(),
         );
+        state
+            .feature_flags
+            .set(boss_feature_flags::COORDINATOR_STRUCTURED_HANDOFF_FLAG, false)
+            .unwrap();
         *state.tmux.preflight.write().unwrap() = boss_engine_runtime::tmux_preflight::TmuxPreflight::ReadyUnknown {
             program: std::path::PathBuf::from("/usr/bin/tmux"),
         };
@@ -2614,7 +2561,7 @@ mod failure_publication_tests {
         let main_auth = state.work_db.coordinator_handoff_authorization().unwrap().unwrap();
 
         let written = match send_handoff_write(&state, secondary_pid, "- from the phone", &phone_auth, None).await {
-            FrontendEvent::CoordinatorHandoffSet { handoff } => handoff,
+            FrontendEvent::CoordinatorHandoffSet { handoff, .. } => handoff,
             other => panic!("expected CoordinatorHandoffSet, got {other:?}"),
         };
         tokio::time::sleep(Duration::from_millis(50)).await;
@@ -2634,6 +2581,7 @@ mod failure_publication_tests {
             FrontendEvent::CoordinatorHandoffConflict {
                 current_write_id,
                 current_body,
+                ..
             } => {
                 assert_eq!(current_write_id, written.write_id);
                 assert_eq!(current_body, "- from the phone");

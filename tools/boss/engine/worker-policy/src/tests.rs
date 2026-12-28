@@ -432,6 +432,7 @@ fn coordinator_verbs_stay_closed() {
             authorization: String::new(),
             body: "- greyarea is down".into(),
             expected_write_id: None,
+            mutation: None,
         },
         FrontendRequest::VerifyCoordinatorResetRequest {
             authorization: false,

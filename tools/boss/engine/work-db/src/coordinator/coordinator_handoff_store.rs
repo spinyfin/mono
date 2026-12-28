@@ -7,6 +7,20 @@ use crate::*;
 
 /// Metadata key holding the JSON-encoded [`CoordinatorHandoff`].
 pub const HANDOFF_METADATA_KEY: &str = "coordinator.handoff";
+/// Metadata key holding the unretired v1 handoff record verbatim.
+pub const V1_CARRYOVER_METADATA_KEY: &str = "coordinator.handoff.v1_carryover";
+/// Metadata key tracking `"active"` or `"retired"` state of [`V1_CARRYOVER_METADATA_KEY`].
+pub const V1_CARRYOVER_STATE_KEY: &str = "coordinator.handoff.v1_carryover_state";
+/// Metadata key holding the immediate/retired backup of the v1 handoff record.
+pub const V1_ARCHIVE_METADATA_KEY: &str = "coordinator.handoff.v1_archive";
+/// Metadata key recording the last `write_id` written by the v2 rollback mirror.
+pub const LAST_V2_MIRROR_WRITE_ID_KEY: &str = "coordinator.handoff.last_v2_mirror_write_id";
+/// Metadata key holding `main`'s private session notes: what it saved with
+/// `boss handoff write` before a reset, private to the next `main` session.
+pub const MAIN_WORKING_NOTES_KEY: &str = "coordinator.working_notes.main";
+/// Metadata key holding the recoverable copy of [`MAIN_WORKING_NOTES_KEY`] as it
+/// stood when an off-mode `coordinator.handoff` edit superseded it.
+pub const MAIN_WORKING_NOTES_ARCHIVE_KEY: &str = "coordinator.working_notes.main.superseded";
 
 /// Metadata key for the handoff body belonging to `instance_id`. For `main`
 /// this is [`HANDOFF_METADATA_KEY`]; for a secondary it is
@@ -14,6 +28,17 @@ pub const HANDOFF_METADATA_KEY: &str = "coordinator.handoff";
 /// main's record.
 pub fn instance_handoff_metadata_key(instance_id: &str) -> String {
     super::coordinator_tmux::instance_handoff_key(instance_id)
+}
+
+/// Metadata key for private reset / pre-upgrade `boss handoff write` notes
+/// while `coordinator_structured_handoff` is enabled. Isolates `main` resets
+/// from `v1_carryover` and keeps secondaries on `coordinator.instance.<id>.handoff`.
+pub fn private_reset_notes_metadata_key(instance_id: &str) -> String {
+    if instance_id == crate::MAIN_COORDINATOR_INSTANCE_ID {
+        MAIN_WORKING_NOTES_KEY.to_owned()
+    } else {
+        instance_handoff_metadata_key(instance_id)
+    }
 }
 
 /// Result of a compare-and-swap handoff write.
@@ -49,6 +74,68 @@ impl WorkDb {
     /// [`HandoffState::Missing`] when this instance has never written one.
     pub fn coordinator_handoff_state_for_instance(&self, instance_id: &str) -> HandoffState {
         self.coordinator_handoff_state_at(&instance_handoff_metadata_key(instance_id))
+    }
+
+    /// Private reset / pre-upgrade `boss handoff write` notes stored for `instance_id`
+    /// while `coordinator_structured_handoff` is enabled.
+    pub fn coordinator_reset_notes_state(&self, instance_id: &str) -> HandoffState {
+        self.coordinator_handoff_state_at(&private_reset_notes_metadata_key(instance_id))
+    }
+
+    /// Persist a legacy/reset `boss handoff write` strictly to `instance_id`'s
+    /// private metadata key (`coordinator.working_notes.main` for `main`,
+    /// `coordinator.instance.<id>.handoff` for secondaries) without modifying
+    /// `v1_carryover` or `v1_carryover_state`. For `main`, reconciles any
+    /// unmigrated v1 record first and refreshes the `coordinator.handoff`
+    /// rollback mirror.
+    pub fn set_coordinator_reset_notes(
+        &self,
+        body: &str,
+        writer_spawn_token: &str,
+        writer_instance_id: &str,
+        now_epoch_secs: i64,
+    ) -> Result<(
+        CoordinatorHandoff,
+        super::shared_facts::V1ReconcileOutcome,
+        Option<CoordinatorHandoff>,
+    )> {
+        let mut conn = self.connect()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let reconcile = if writer_instance_id == crate::MAIN_COORDINATOR_INSTANCE_ID {
+            super::shared_facts::reconcile_v1_handoff_in_tx(&tx, now_epoch_secs)?
+        } else {
+            super::shared_facts::V1ReconcileOutcome::Unchanged
+        };
+        let key = private_reset_notes_metadata_key(writer_instance_id);
+        let note = CoordinatorHandoff {
+            write_id: (self.token_generator)(),
+            body: body.to_owned(),
+            written_at: now_epoch_secs,
+            writer_spawn_token: writer_spawn_token.to_owned(),
+            writer_instance_id: writer_instance_id.to_owned(),
+        };
+        let raw = serde_json::to_string(&note).context("encoding coordinator reset notes")?;
+        tx.execute(
+            "INSERT INTO metadata (key, value) VALUES (?1, ?2)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            params![key, raw],
+        )
+        .context("persisting coordinator reset notes")?;
+        let mirror = if writer_instance_id == crate::MAIN_COORDINATOR_INSTANCE_ID
+            && !matches!(reconcile, super::shared_facts::V1ReconcileOutcome::Unreadable(_))
+        {
+            super::shared_facts::rebuild_v2_mirror_in_tx(
+                &tx,
+                self.token_generator.as_ref(),
+                writer_spawn_token,
+                writer_instance_id,
+                now_epoch_secs,
+            )?
+        } else {
+            None
+        };
+        tx.commit()?;
+        Ok((note, reconcile, mirror))
     }
 
     /// The handoff for the session of `instance_id` that replaces the one

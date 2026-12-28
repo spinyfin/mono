@@ -298,9 +298,10 @@ async fn size_rotation_rotates_through_handoff_when_fake_context_passes_threshol
     );
     f.state
         .work_db
-        .set_coordinator_handoff(
+        .set_coordinator_reset_notes(
             "kept across size rotation",
             TOKEN,
+            boss_work_db::MAIN_COORDINATOR_INSTANCE_ID,
             boss_engine_utils::epoch_time::now_epoch_secs(),
         )
         .unwrap();
@@ -351,9 +352,10 @@ async fn size_rotation_rotates_through_handoff_when_fake_context_passes_threshol
     wait_for_prompt_count(&f.runner, 2).await;
     f.state
         .work_db
-        .set_coordinator_handoff(
+        .set_coordinator_reset_notes(
             "second handoff",
             &rotated.spawn_token,
+            boss_work_db::MAIN_COORDINATOR_INSTANCE_ID,
             boss_engine_utils::epoch_time::now_epoch_secs(),
         )
         .unwrap();
@@ -466,9 +468,10 @@ async fn size_rotation_applies_at_next_session_honors_kill_switch_and_backs_off_
     wait_for_prompt_count(&f.runner, 1).await;
     f.state
         .work_db
-        .set_coordinator_handoff(
+        .set_coordinator_reset_notes(
             "after backoff",
             &enrolled.spawn_token,
+            boss_work_db::MAIN_COORDINATOR_INSTANCE_ID,
             boss_engine_utils::epoch_time::now_epoch_secs(),
         )
         .unwrap();

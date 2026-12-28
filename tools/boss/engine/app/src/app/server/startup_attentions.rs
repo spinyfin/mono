@@ -88,6 +88,11 @@ pub(super) fn spawn_coordinator_supervisor(coordinator_supervisor_state: Arc<Ser
                                         .feature_flags
                                         .is_enabled(boss_feature_flags::COORDINATOR_THREADS_FLAG),
                                 )
+                                .structured_handoff_enabled(
+                                    coordinator_supervisor_state
+                                        .feature_flags
+                                        .is_enabled(boss_feature_flags::COORDINATOR_STRUCTURED_HANDOFF_FLAG),
+                                )
                                 .build(),
                             restart_failures.restart_churn(),
                         )

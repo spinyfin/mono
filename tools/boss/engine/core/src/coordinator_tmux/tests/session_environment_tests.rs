@@ -29,6 +29,7 @@ fn prepare_session_start_brief_writes_gatekeeper_digest_into_handoff_brief() {
             spawn_token: "brief-token",
             codex_inline_handoff_write: false,
             threads_enabled: true,
+            structured_handoff_enabled: true,
         },
     );
     let written = start_brief(dir.path());
