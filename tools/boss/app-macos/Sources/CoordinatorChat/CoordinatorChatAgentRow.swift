@@ -18,13 +18,25 @@ struct CoordinatorChatAgentItem: Equatable, Sendable {
     var launchMode: CoordinatorChatAgentLaunchMode = .unknown
     var durationMs: UInt64? = nil
 
-    func modeLabel(coordinatorIsWaiting: Bool = false) -> String {
+    /// Nil when the launch mode is not known: there is nothing to tell the
+    /// reader, so the agent's name heads its card instead.
+    func modeLabel(coordinatorIsWaiting: Bool = false) -> String? {
         if coordinatorIsWaiting { return "Coordinator is waiting on this agent" }
         return switch launchMode {
         case .foreground: "Foreground agent"
         case .background: status == .running ? "Running in the background" : "Background agent"
-        case .unknown: "Launch mode unavailable"
+        case .unknown: nil
         }
+    }
+
+    /// "running · 8m 4s · 3 tool calls". A count of zero is left out: it can
+    /// also mean that the agent's tool calls never reached this conversation.
+    func statusText(elapsed: String, toolCallCount: Int) -> String {
+        var parts = [status.rawValue, elapsed]
+        if toolCallCount > 0 {
+            parts.append("\(toolCallCount) tool call\(toolCallCount == 1 ? "" : "s")")
+        }
+        return parts.joined(separator: " · ")
     }
 
     /// Old journals have parent tool ids but no native completion events.
@@ -33,22 +45,21 @@ struct CoordinatorChatAgentItem: Equatable, Sendable {
         guard tool.toolName == "Agent" || tool.toolName == "Task" else { return nil }
         let input = tool.input?.data(using: .utf8)
             .flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }
-        let mode: CoordinatorChatAgentLaunchMode
-        if let background = input?["run_in_background"] as? Bool {
-            mode = background ? .background : .foreground
-        } else {
-            mode = .unknown
-        }
-        let background = mode == .background
-        let status: CoordinatorChatAgentStatus = if background || input == nil {
-            tool.status == .failed ? .failed : .unknown
-        } else {
-            switch tool.status {
-            case .completed: .completed
-            case .failed: .failed
-            case .pending, .inProgress: .running
-            case .unknown: .unknown
+        let mode: CoordinatorChatAgentLaunchMode = if let input {
+            switch input["run_in_background"] {
+            // Agents run in the background unless the caller opts out.
+            case nil: .background
+            case let background as Bool: background ? .background : .foreground
+            default: .unknown
             }
+        } else {
+            .unknown
+        }
+        let status: CoordinatorChatAgentStatus = switch tool.status {
+        case .failed: .failed
+        case .completed: mode == .background || input == nil ? .unknown : .completed
+        case .pending, .inProgress: input == nil ? .unknown : .running
+        case .unknown: .unknown
         }
         return Self(sessionId: tool.toolCallId, name: tool.title, status: status,
                     parentSessionId: tool.parentToolCallId, endedTsMs: nil, latestActivity: nil, launchMode: mode)
@@ -167,14 +178,19 @@ struct CoordinatorChatAgentRow: View {
                 HStack(alignment: .top, spacing: 8) {
                     Image(systemName: "person.crop.rectangle.stack")
                     VStack(alignment: .leading, spacing: 4) {
-                        HStack(spacing: 6) {
-                            if coordinatorIsWaiting { ProgressView().controlSize(.mini) }
-                            Text(agent.modeLabel(coordinatorIsWaiting: coordinatorIsWaiting))
-                                .font(.caption.weight(.semibold))
-                                .lineLimit(1)
-                                .help(agent.modeLabel(coordinatorIsWaiting: coordinatorIsWaiting))
+                        let modeLabel = agent.modeLabel(coordinatorIsWaiting: coordinatorIsWaiting)
+                        if let modeLabel {
+                            HStack(spacing: 6) {
+                                if coordinatorIsWaiting { ProgressView().controlSize(.mini) }
+                                Text(modeLabel)
+                                    .font(.caption.weight(.semibold))
+                                    .lineLimit(1)
+                                    .help(modeLabel)
+                            }
                         }
-                        Text(agent.name).font(.callout).lineLimit(2, reservesSpace: true)
+                        Text(agent.name)
+                            .font(modeLabel == nil ? .callout.weight(.semibold) : .callout)
+                            .lineLimit(2, reservesSpace: true)
                         if agent.status == .running {
                             TimelineView(.periodic(from: .now, by: 1)) { context in
                                 statusLine(at: context.date)
@@ -229,7 +245,7 @@ struct CoordinatorChatAgentRow: View {
     }
 
     private func statusLine(at date: Date) -> some View {
-        Text("\(agent.status.rawValue) · \(elapsed(at: date)) · \(toolCount) tool call\(toolCount == 1 ? "" : "s")")
+        Text(agent.statusText(elapsed: elapsed(at: date), toolCallCount: toolCount))
             .font(.caption).monospacedDigit().foregroundStyle(.secondary)
             .lineLimit(1)
     }

@@ -22,7 +22,7 @@ final class CoordinatorChatAgentTests: XCTestCase {
         apply(try item("agent", seq: 1, kind: running))
         apply(try item("end", seq: 2, kind: ["type": "turn_boundary", "stop_reason": "end_turn"]))
         XCTAssertEqual(model.runningAgentCount, 1)
-        XCTAssertEqual(model.statusSummary.runningAgentsLabel, "1 agent running (launch mode unavailable)")
+        XCTAssertEqual(model.statusSummary.runningAgentsLabel, "1 agent running")
 
         let child = try item("tool", seq: 3, kind: [
             "type": "tool_call", "tool_call_id": "bash", "title": "bazel test", "status": "completed",
@@ -80,6 +80,38 @@ final class CoordinatorChatAgentTests: XCTestCase {
         XCTAssertEqual(model.agentDescendants(of: parentItem), [childItem])
     }
 
+    func testLegacyLaunchModeFollowsTheToolsBackgroundDefault() throws {
+        func legacy(_ input: String?, _ status: CoordinatorChatToolStatus) throws -> CoordinatorChatAgentItem {
+            try XCTUnwrap(CoordinatorChatAgentItem.legacy(CoordinatorChatToolCallItem(
+                toolCallId: "launch", blockedByAutoMode: false, status: status, title: "Build app",
+                toolKind: .think, input: input, nonExecutionKind: nil,
+                output: nil, parentToolCallId: nil, toolName: "Agent"
+            )))
+        }
+        let omitted = try legacy(#"{"prompt":"Build"}"#, .inProgress)
+        XCTAssertEqual(omitted.launchMode, .background)
+        XCTAssertEqual(omitted.modeLabel(), "Running in the background")
+        // The launch call returning does not mean that the agent finished.
+        XCTAssertEqual(try legacy(#"{"prompt":"Build"}"#, .completed).status, .unknown)
+        XCTAssertEqual(try legacy(#"{"prompt":"Build"}"#, .failed).status, .failed)
+        XCTAssertEqual(try legacy(#"{"run_in_background":false}"#, .inProgress).launchMode, .foreground)
+        for input in [nil, "broken", #"{"run_in_background":"true"}"#] {
+            let unknown = try legacy(input, .inProgress)
+            XCTAssertEqual(unknown.launchMode, .unknown)
+            XCTAssertNil(unknown.modeLabel())
+        }
+    }
+
+    func testStatusTextLeavesOutAToolCountThatIsNotKnown() {
+        let agent = CoordinatorChatAgentItem(
+            sessionId: "child", name: "Build app", status: .running,
+            parentSessionId: nil, endedTsMs: nil, latestActivity: nil
+        )
+        XCTAssertEqual(agent.statusText(elapsed: "8m 4s", toolCallCount: 0), "running · 8m 4s")
+        XCTAssertEqual(agent.statusText(elapsed: "8m 4s", toolCallCount: 1), "running · 8m 4s · 1 tool call")
+        XCTAssertEqual(agent.statusText(elapsed: "8m 4s", toolCallCount: 12), "running · 8m 4s · 12 tool calls")
+    }
+
     @MainActor
     func testNestedAgentSummaryExcludesSiblingTools() {
         func agent(_ id: String, parent: String?, seq: UInt64) -> CoordinatorChatItem {
@@ -105,7 +137,7 @@ final class CoordinatorChatAgentTests: XCTestCase {
         model.loadFixture(generation: "agents", items: [parent, nested, nestedTool, siblingTool])
         XCTAssertEqual(model.transcriptItems, [parent])
         XCTAssertEqual(model.runningAgentCount, 2)
-        XCTAssertEqual(model.statusSummary.runningAgentsLabel, "2 agents running (launch mode unavailable)")
+        XCTAssertEqual(model.statusSummary.runningAgentsLabel, "2 agents running")
         XCTAssertEqual(model.agentDescendants(of: parent), [nested, nestedTool, siblingTool])
         XCTAssertEqual(CoordinatorChatAgentItem.descendants(of: nested, in: model.items), [nestedTool])
         let parentBox = model.liveAgentBox(for: parent)
@@ -210,11 +242,12 @@ final class CoordinatorChatAgentTests: XCTestCase {
             let base = "Queued — waiting for the coordinator to receive this message"
             XCTAssertEqual(model.queuedMessageLabel, mode == .foreground ? "\(base) (waiting on agent: Find quota notices)" : base)
             XCTAssertEqual(model.statusSummary.runningAgentsLabel, mode == .background ? "1 background agent running" :
-                mode == .unknown ? "1 agent running (launch mode unavailable)" : nil)
+                mode == .unknown ? "1 agent running" : nil)
             if mode == .foreground {
                 XCTAssertEqual(item.agent?.modeLabel(coordinatorIsWaiting: true), "Coordinator is waiting on this agent")
             }
             if mode == .background { XCTAssertEqual(item.agent?.modeLabel(), "Running in the background") }
+            if mode == .unknown { XCTAssertNil(try XCTUnwrap(item.agent).modeLabel(), "the name heads the card") }
             model.loadFixture(items: [item], state: agentState(.idle))
             XCTAssertTrue(model.waitingAgents.isEmpty)
             XCTAssertEqual(model.statusSummary.title, "Idle")
@@ -264,7 +297,7 @@ final class CoordinatorChatAgentTests: XCTestCase {
         XCTAssertEqual(model.backgroundAgentCount, 1)
         XCTAssertEqual(model.unknownRunningAgentCount, 2)
         XCTAssertEqual(model.statusSummary.runningAgentsLabel,
-                       "1 background agent running · 2 agents running (launch mode unavailable)")
+                       "1 background agent running · 2 other agents running")
         XCTAssertEqual(model.backgroundAgentsSnapshot().running.map(\.id).sorted(),
                        ["child:generation:2", "future", "missing"])
         XCTAssertTrue(model.waitingAgents.isEmpty)

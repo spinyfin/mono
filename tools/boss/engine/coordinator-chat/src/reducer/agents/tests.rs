@@ -310,6 +310,73 @@ fn launch_modes_and_late_updates_survive_snapshots_without_changing_lifecycle() 
 }
 
 #[test]
+fn a_resumed_agent_is_a_background_card_that_owns_its_tool_calls() {
+    let spawned = |session: &str| {
+        update(
+            "root",
+            json!({"sessionUpdate":"subagent_spawned","subagentSessionId":session,"name":"Build app","launchMode":"background"}),
+        )
+    };
+    let tool = |session: &str, id: &str| {
+        update(
+            session,
+            json!({"sessionUpdate":"tool_call","toolCallId":id,"name":"Bash","title":id,"status":"completed","kind":"execute",
+                "_meta":{"claudeCode":{"parentToolUseId":"launch"}}}),
+        )
+    };
+    let frames = [
+        spawned("child"),
+        tool("child", "first-run"),
+        update(
+            "root",
+            json!({"sessionUpdate":"subagent_state_update","subagentSessionId":"child","state":"completed"}),
+        ),
+        spawned("child:generation:2"),
+        tool("child:generation:2", "second-run"),
+    ];
+    let mut live = ConversationReducer::new(CredentialRedactor::none());
+    live.state.supports_native_subagent_launch_mode = true;
+    for (index, frame) in frames.into_iter().enumerate() {
+        live.apply_record(&WireRecord {
+            seq: index as u64 + 1,
+            ts_ms: 1000 * (index as u64 + 1),
+            dir: Direction::FromAgent,
+            line: frame.to_string(),
+            invalid: None,
+        });
+    }
+    // The app rebuilds its cards from these items after a restart.
+    let encoded = serde_json::to_vec(&live.snapshot()).unwrap();
+    let restored =
+        ConversationReducer::from_snapshot(serde_json::from_slice(&encoded).unwrap(), CredentialRedactor::none())
+            .unwrap();
+    for reducer in [&live, &restored] {
+        for (session, status, call) in [
+            ("child", CoordinatorChatAgentStatus::Completed, "first-run"),
+            ("child:generation:2", CoordinatorChatAgentStatus::Running, "second-run"),
+        ] {
+            let idx = reducer.agent_index(session).unwrap();
+            let CoordinatorChatItemKind::Agent(agent) = &reducer.items()[idx].kind else {
+                panic!()
+            };
+            assert_eq!(agent.launch_mode, CoordinatorChatAgentLaunchMode::Background);
+            assert_eq!(agent.status, status);
+            let calls: Vec<_> = reducer
+                .items()
+                .iter()
+                .filter_map(|item| match &item.kind {
+                    CoordinatorChatItemKind::ToolCall(tool) if tool.agent_session_id.as_deref() == Some(session) => {
+                        Some(tool.tool_call_id.as_str())
+                    }
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(calls, [call]);
+        }
+    }
+}
+
+#[test]
 fn native_launch_capability_is_read_from_initialize_and_defaults_to_false() {
     for capabilities in [json!([]), json!(["nativeSubagentLaunchMode"])] {
         let mut reducer = ConversationReducer::new(CredentialRedactor::none());
@@ -422,11 +489,7 @@ fn legacy_lifecycle_diagnostic_only_identifies_new_unresolved_root_launches() {
                 line: update("root", json!({"sessionUpdate":"tool_call", "toolCallId":"legacy", "name":"Agent", "title":"Launch", "rawInput":input})).to_string(),
             };
             let delta = reducer.apply_record(&record);
-            let expected = !native
-                && (input.as_object().is_none()
-                    || input
-                        .get("run_in_background")
-                        .is_some_and(|v| v.as_bool() != Some(false)));
+            let expected = !native && input != json!({"run_in_background":false});
             assert_eq!(
                 reducer.unresolved_legacy_agent_call(seq, &delta),
                 expected.then_some("legacy")

@@ -96,7 +96,7 @@ for (const tool of ["Agent", "Task"]) {
   for (const [input, mode] of [
     [{ run_in_background: false }, "foreground"],
     [{ run_in_background: true }, "background"],
-    [{}, "foreground"],
+    [{}, "background"],
     [{ run_in_background: "true" }, "unknown"],
   ] as const) {
     const f = fixture();
@@ -130,10 +130,10 @@ for (const input of [{ run_in_background: true }, { run_in_background: false }, 
   await f.start("child", "late");
   assert.equal(launch(f.events[0]).launchMode, "unknown");
   await f.route(renderer.partialRefinement(call, { description: "partial" }));
-  assert.equal(f.events.length, 1, "partial input must not invent foreground");
+  assert.equal(f.events.length, 1, "partial input must not invent a mode");
   await f.route(renderer.refinement({ ...call, input }));
   const expected =
-    "run_in_background" in input && input.run_in_background ? "background" : "foreground";
+    "run_in_background" in input && !input.run_in_background ? "foreground" : "background";
   assert.equal(f.events.at(-1)?.update.sessionUpdate, "subagent_launch_update");
   assert.equal(launch(f.events.at(-1)).launchMode, expected);
   const count = f.events.length;
@@ -156,7 +156,7 @@ for (const input of [{ run_in_background: true }, { run_in_background: false }, 
   await f.route(renderer.toolCall({ id: "inner-call", name: "Task", input: {} }), "outer-call");
   const inner = f.events.at(-1)!;
   assert.equal(inner.sessionId, "outer");
-  assert.equal(launch(inner).launchMode, "foreground");
+  assert.equal(launch(inner).launchMode, "background");
   assert.equal(launch(inner).launchTool, "Task");
   await f.runtime.finishTask("inner", "completed", f.publish);
   await f.runtime.finishTask("outer", "completed", f.publish);
@@ -175,14 +175,16 @@ for (const input of [{ run_in_background: true }, { run_in_background: false }, 
   const restored = fixture(true);
   await restored.runtime.taskResumed("restored", restored.publish);
   assert.equal(restored.events[0].update.sessionUpdate, "subagent_spawned");
-  assert.equal(launch(restored.events[0]).launchMode, "unknown");
+  assert.equal(launch(restored.events[0]).launchMode, "background");
   assert.equal(launch(restored.events[0]).launchTool, undefined);
-  console.log("PASS: unknown and restored launches remain unknown without original input");
+  console.log(
+    "PASS: a launch without facts stays unknown; an agent resumed after a restart is background",
+  );
 }
 
 {
   const f = fixture();
-  const call = { id: "launch", name: "Agent", input: { run_in_background: true } };
+  const call = { id: "launch", name: "Agent", input: { run_in_background: false } };
   await f.route(renderer.toolCall(call));
   await f.start("child", "launch");
   await f.runtime.finishTask("child", "completed", f.publish);
@@ -196,15 +198,15 @@ for (const input of [{ run_in_background: true }, { run_in_background: false }, 
   assert.equal(f.events.length, count, "late result must not erase known launch facts");
   await f.runtime.taskResumed("child", f.publish);
   assert.equal(f.events.at(-1)?.update.sessionUpdate, "subagent_spawned");
-  assert.equal(launch(f.events.at(-1)).launchMode, "unknown");
+  assert.equal(launch(f.events.at(-1)).launchMode, "background");
   await f.route({
     sessionUpdate: "tool_call_update",
     toolCallId: "launch",
     status: "completed",
     _meta: { claudeCode: { toolName: "Agent", toolResponse: { late: true } } },
   });
-  assert.equal(launch(f.events.at(-1)).launchMode, "unknown");
-  console.log("PASS: late terminal result preserves mode; resumed generation does not inherit it");
+  assert.equal(launch(f.events.at(-1)).launchMode, "background");
+  console.log("PASS: late terminal result preserves mode; a resumed generation is background");
 }
 
 {
@@ -215,7 +217,7 @@ for (const input of [{ run_in_background: true }, { run_in_background: false }, 
   await f.runtime.finishTask("child", "completed", f.publish);
   await f.route(renderer.refinement(call));
   assert.equal(f.events.at(-1)?.update.sessionUpdate, "subagent_launch_update");
-  assert.equal(launch(f.events.at(-1)).launchMode, "foreground");
+  assert.equal(launch(f.events.at(-1)).launchMode, "background");
   assert.equal(f.events.filter((e) => e.update.sessionUpdate === "subagent_spawned").length, 1);
   assert.equal(
     f.events.filter((e) => e.update.sessionUpdate === "subagent_state_update").length,
@@ -227,7 +229,8 @@ for (const input of [{ run_in_background: true }, { run_in_background: false }, 
 const { replayedLaunch } = await import("./native-launch.js");
 for (const [input, mode] of [
   [undefined, "unknown"],
-  [{}, "foreground"],
+  [{}, "background"],
+  [{ run_in_background: false }, "foreground"],
   [{ run_in_background: true }, "background"],
 ] as const) {
   assert.deepEqual(replayedLaunch("Task", "persisted", input), {
@@ -241,7 +244,7 @@ console.log("PASS: replay uses persisted launch input and keeps missing input un
 {
   const f = fixture();
   await f.route(
-    renderer.toolCall({ id: "original", name: "Agent", input: { run_in_background: true } }),
+    renderer.toolCall({ id: "original", name: "Agent", input: { run_in_background: false } }),
   );
   await f.start("child", "original");
   await f.runtime.finishTask("child", "completed", f.publish);
@@ -252,15 +255,118 @@ console.log("PASS: replay uses persisted launch input and keeps missing input un
     _meta: { claudeCode: { toolName: "Agent" } },
   });
   await f.start("child", "original", { isBackgrounded: true });
-  assert.equal(launch(f.events.at(-1)).launchMode, "unknown");
+  assert.equal(launch(f.events.at(-1)).launchMode, "background");
   assert.equal(launch(f.events.at(-1)).launchTool, undefined);
   assert.equal(launch(f.events.at(-1)).launchToolCallId, undefined);
   console.log(
-    "PASS: task_started with a reused launch ID does not inherit original launch facts or SDK backgrounded flag",
+    "PASS: task_started with a reused launch ID is background and does not inherit original launch facts",
   );
 }
 
-// SDK task_started.is_backgrounded is authoritative for non-resumed generations.
+// Claude Code sends a resumed run's lifecycle under the SendMessage call, but its
+// messages and tool calls under the Agent call that first launched the agent.
+{
+  const f = fixture();
+  const bash = async (id: string, parent: string) => {
+    const call = renderer.toolCall({ id, name: "Bash", input: { command: "true" } });
+    await f.route(call, parent);
+    const event = f.events.at(-1)!;
+    assert.equal(event.update.sessionUpdate, "tool_call");
+    return event.sessionId;
+  };
+  await f.route(
+    renderer.toolCall({ id: "launch", name: "Agent", input: { run_in_background: false } }),
+  );
+  await f.start("child", "launch", { isBackgrounded: false });
+  assert.equal(launch(f.events[0]).launchMode, "foreground");
+  assert.equal(await bash("first-run", "launch"), "child");
+  await f.runtime.finishTask("child", "completed", f.publish, "launch", { foreground: true });
+
+  for (const generation of [2, 3]) {
+    const resume = `resume-${generation}`;
+    const session = `child:generation:${generation}`;
+    await f.start("child", resume, { launchTool: "SendMessage" });
+    const spawned = launch(f.events.at(-1));
+    assert.equal(spawned.subagentSessionId, session);
+    assert.equal(spawned.launchMode, "background", "a resume needs no flag to be background");
+    assert.equal(await bash(`run-${generation}`, "launch"), session);
+
+    // A child that the resumed run launches belongs to that run.
+    const nested = `nested-${generation}`;
+    await f.route(renderer.toolCall({ id: nested, name: "Agent", input: {} }), "launch");
+    await f.start(nested, nested);
+    assert.equal(f.events.at(-1)?.sessionId, session);
+    await f.runtime.finishTask(nested, "completed", f.publish, nested, { foreground: true });
+
+    await f.runtime.finishTask("child", "completed", f.publish, resume, { foreground: true });
+    const ended = f.events.at(-1)!.update;
+    assert.equal(ended.sessionUpdate, "subagent_state_update");
+    assert.equal(ended.subagentSessionId, session);
+  }
+  console.log("PASS: output of every resumed run reaches that run's own generation");
+}
+
+{
+  // Output that arrives while a resumed generation is being announced waits for it.
+  const f = fixture();
+  await f.route(renderer.toolCall({ id: "launch", name: "Agent", input: {} }));
+  await f.start("child", "launch");
+  await f.runtime.finishTask("child", "completed", f.publish, "launch", { foreground: true });
+  // The adapter delivers a buffered update by routing it again.
+  const starting = f.runtime.taskStarted(
+    { taskId: "child", toolUseId: "resume", subagentType: "Explore" },
+    (event) => f.route(event.update),
+  );
+  await f.route(
+    renderer.toolCall({ id: "early", name: "Bash", input: { command: "true" } }),
+    "launch",
+  );
+  await starting;
+  const early = f.events.filter((event) => event.update.sessionUpdate === "tool_call");
+  assert.deepEqual(
+    early.map((event) => event.sessionId),
+    ["child:generation:2"],
+  );
+  console.log("PASS: output that beats a resumed generation's announcement is delivered once");
+}
+
+{
+  // An agent from before a restart, then resumed again in this process.
+  const f = fixture(true);
+  await f.runtime.taskResumed("restored", f.publish);
+  const first = launch(f.events.at(-1)).subagentSessionId;
+  await f.runtime.finishTask("restored", "completed", f.publish, "old-call", { foreground: true });
+  await f.start("restored", "resume");
+  const second = launch(f.events.at(-1));
+  assert.notEqual(second.subagentSessionId, first);
+  assert.equal(second.launchMode, "background");
+  await f.route(
+    renderer.toolCall({ id: "after", name: "Bash", input: { command: "true" } }),
+    "old-call",
+  );
+  assert.equal(f.events.at(-1)?.update.sessionUpdate, "tool_call");
+  assert.equal(f.events.at(-1)?.sessionId, second.subagentSessionId);
+  console.log("PASS: a restored agent's second resume keeps its output and is background");
+}
+
+{
+  const f = fixture();
+  await f.route(
+    renderer.toolCall({ id: "launch", name: "Agent", input: { run_in_background: false } }),
+  );
+  await f.start("child", "launch", { isBackgrounded: false });
+  await f.runtime.taskBackgrounded("child");
+  assert.equal(f.events.at(-1)?.update.sessionUpdate, "subagent_launch_update");
+  assert.equal(launch(f.events.at(-1)).launchMode, "background");
+  assert.equal(launch(f.events.at(-1)).launchTool, "Agent");
+  const count = f.events.length;
+  await f.runtime.taskBackgrounded("child");
+  await f.runtime.taskBackgrounded("not-an-agent");
+  assert.equal(f.events.length, count, "only a change of mode is published");
+  console.log("PASS: an agent moved to the background is reported as background");
+}
+
+// SDK task_started.is_backgrounded is authoritative when present.
 {
   const fBg = fixture();
   await fBg.route(renderer.toolCall({ id: "sdk-bg", name: "Agent", input: {} }));
@@ -367,6 +473,12 @@ console.log("PASS: replay uses persisted launch input and keeps missing input un
           },
           {
             type: "tool_use",
+            id: "replay-omitted",
+            name: "Agent",
+            input: { prompt: "Build the app" },
+          },
+          {
+            type: "tool_use",
             id: "replay-no-input",
             name: "Task",
           },
@@ -383,6 +495,18 @@ console.log("PASS: replay uses persisted launch input and keeps missing input un
         role: "assistant",
         type: "message",
         content: [{ type: "text", text: "bg progress" }],
+      },
+    },
+    {
+      type: "assistant",
+      uuid: "child-omitted-msg",
+      session_id: "s-replay",
+      parent_tool_use_id: "replay-omitted",
+      message: {
+        id: "msg-child-omitted",
+        role: "assistant",
+        type: "message",
+        content: [{ type: "text", text: "build progress" }],
       },
     },
     {
@@ -430,6 +554,11 @@ console.log("PASS: replay uses persisted launch input and keeps missing input un
   assert.equal(bgSpawn.launchMode, "background");
   assert.equal(bgSpawn.launchTool, "Agent");
   assert.equal(bgSpawn.launchToolCallId, "replay-bg");
+
+  const omittedSpawn = spawns.find(
+    (u) => u.subagentSessionId === "s-replay:replay-subagent:replay-omitted",
+  );
+  assert.equal(omittedSpawn?.launchMode, "background");
 
   const noInputSpawn = spawns.find(
     (u) => u.subagentSessionId === "s-replay:replay-subagent:replay-no-input",

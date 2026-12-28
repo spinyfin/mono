@@ -90,6 +90,7 @@ final class CoordinatorChatBackgroundAgentsTests: XCTestCase {
 
         XCTAssertEqual(snapshot.running.map(\.id), ["unknown-running"])
         XCTAssertEqual(snapshot.running[0].launchMode, .unknown)
+        XCTAssertEqual(snapshot.running[0].rowTexts(now: now).count, 2, "name and timing only")
         XCTAssertTrue(snapshot.recent.isEmpty)
     }
 
