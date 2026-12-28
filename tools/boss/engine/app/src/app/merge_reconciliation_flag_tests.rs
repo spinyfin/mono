@@ -68,3 +68,53 @@ async fn assert_cli_switch_reaches_app(name: &str) {
         assert_eq!(flags.iter().find(|flag| flag.name == name).unwrap().enabled, expected);
     }
 }
+
+#[tokio::test]
+async fn ci_retry_repair_switch_reaches_database_through_requests() {
+    let (state, _dir) = test_server_state();
+    let name = boss_feature_flags::CI_RETRY_REQUIRES_REPAIR_FLAG;
+    assert_eq!(state.work_db.get_metadata(name).unwrap().as_deref(), Some("true"));
+    for enabled in [false, true, false] {
+        let cli = make_session_sink();
+        let ctx = Dispatch::builder()
+            .server_state(state.clone())
+            .work_db(Arc::new(state.work_db.query_connection().unwrap()))
+            .sink(cli)
+            .session_id("cli")
+            .request_id("toggle")
+            .recv_instant(std::time::Instant::now())
+            .decode_ms(0.0)
+            .build();
+        super::super::dispatch::dispatch_request(
+            ctx,
+            FrontendRequest::SetFeatureFlag {
+                name: name.into(),
+                enabled,
+                source: Some("cli".into()),
+            },
+            false,
+        )
+        .await;
+        assert_eq!(state.work_db.ci_retry_requires_repair_enabled().unwrap(), enabled);
+    }
+    let cli = make_session_sink();
+    let ctx = Dispatch::builder()
+        .server_state(state.clone())
+        .work_db(Arc::new(state.work_db.query_connection().unwrap()))
+        .sink(cli)
+        .session_id("cli")
+        .request_id("unset")
+        .recv_instant(std::time::Instant::now())
+        .decode_ms(0.0)
+        .build();
+    super::super::dispatch::dispatch_request(
+        ctx,
+        FrontendRequest::UnsetFeatureFlag {
+            name: name.into(),
+            source: Some("cli".into()),
+        },
+        false,
+    )
+    .await;
+    assert!(state.work_db.ci_retry_requires_repair_enabled().unwrap());
+}

@@ -1249,6 +1249,7 @@ async fn apply_driver_flags(server_state: &Arc<ServerState>, name: &str, enabled
         || name == boss_feature_flags::COORDINATOR_THREAD_PER_REQUEST_FLAG
         || name == boss_feature_flags::ACTIVITY_EVENTS_FLAG
         || name == boss_feature_flags::RECONCILE_FINAL_COST_CAPTURE_FLAG
+        || name == boss_feature_flags::CI_RETRY_REQUIRES_REPAIR_FLAG
         || name == boss_feature_flags::TERMINAL_RUN_CLOSURE_FLAG
         || name == boss_feature_flags::FOLLOWUP_KEEP_ORIGIN_PROJECT_FLAG
         || name == boss_feature_flags::COORDINATOR_THREAD_TOPIC_GROUPING_FLAG

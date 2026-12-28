@@ -17,5 +17,6 @@ mod stale_revision;
 mod trunk_eviction;
 
 mod failure_identity;
+mod retry_repair;
 
 mod merge_intent;

@@ -315,7 +315,7 @@ fn known_blocked_reason(reason: &str) -> Option<(&'static str, &'static str)> {
         "human" => Some(("attention", "needs human action")),
         "review_feedback" => Some(("attention", "reviewer requested changes")),
         "merge_conflict" => Some(("attention", "merge conflict needs attention")),
-        "ci_failure" => Some(("pending", "CI failure repair in progress")),
+        "ci_failure" => Some(("pending", "CI failed")),
         "ci_failure_exhausted" => Some(("attention", "CI auto-fix exhausted")),
         BLOCKED_REASON_CI_FLAKY_RETRIGGERED => Some(("pending", "CI re-run after flaky failure")),
         BLOCKED_REASON_WAITING_MAIN_CI => Some(("pending", "waiting for main CI")),
@@ -1069,15 +1069,19 @@ pub(crate) fn attach(
     // 4. Populate `blocked_status_summary` and `in_progress_revision_status`.
     for task in tasks.iter_mut().chain(chores.iter_mut()) {
         if task.status == TaskStatus::Blocked {
-            task.blocked_status_summary = Some(Box::new(classify_blocked_task(
-                task,
-                runtimes.get(task.id.as_str()).copied(),
-                gating_by_item.get(&task.id).map(Vec::as_slice),
-                &blocker_rows,
-                wait_roots.get(&task.id),
-                &main_red_waits,
-                false,
-            )));
+            task.blocked_status_summary = Some(Box::new(
+                crate::ci::ci_repair_status::summary(conn, task)?.unwrap_or_else(|| {
+                    classify_blocked_task(
+                        task,
+                        runtimes.get(task.id.as_str()).copied(),
+                        gating_by_item.get(&task.id).map(Vec::as_slice),
+                        &blocker_rows,
+                        wait_roots.get(&task.id),
+                        &main_red_waits,
+                        false,
+                    )
+                }),
+            ));
         } else {
             task.blocked_status_summary = None;
         }
@@ -1190,6 +1194,13 @@ mod tests {
                 "{code}: {}",
                 summary.summary
             );
+            // CI summaries now use the fixture's actual repair state, while
+            // the context-free mapping deliberately makes no progress claim.
+            let phrase = match *code {
+                "ci_failure" | BLOCKED_REASON_CI_FLAKY_RETRIGGERED => "No CI repair running: no repair queued",
+                "ci_failure_exhausted" => "CI repair attempts used up (0/3)",
+                _ => phrase,
+            };
             assert!(
                 summary
                     .summary

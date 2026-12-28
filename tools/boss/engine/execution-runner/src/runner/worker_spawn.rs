@@ -2197,6 +2197,7 @@ pub async fn compose_worker_spawn(
                 .ci_release(ci_release)
                 .maybe_ci_release_root_item(ci_release_root_item.as_ref())
                 .ci_fix_detailed_brief(ci_fix_detailed_brief)
+                .ci_retry_requires_repair(work_db.ci_retry_requires_repair_enabled().unwrap_or(true))
                 .review_fix_evidence_v1(review_fix_evidence_v1)
                 .maybe_review_fix_evidence(review_fix_evidence.as_ref())
                 .review_finding_ids(review_finding_ids)

@@ -117,3 +117,14 @@ pub(super) fn render_failed_checks_markdown(failed_checks_json: &str) -> Option<
     }
     Some(out)
 }
+
+/// Durable flake failures override the generic retry playbook.
+pub(super) fn push_durable_flake_guidance(out: &mut String, attempt: &CiRemediation) {
+    let durable_flakes = boss_work_db::failed_flaky_changed_tests(&attempt.failed_checks);
+    if !durable_flakes.is_empty() {
+        out.push_str(&format!(
+            "### A new commit is required\n\n{}\n\nThese failed `flaky-changed-test:` statuses are durable records on the head commit. Re-running the same commit cannot help, even if Bazel reports a cached pass. Classify this as `tractable`, not `flaky_or_infra`, and fix the flaky test. An empty commit or weakening the check is not a fix. If the test is unrelated to this PR and already fixed on `main`, bring that fix into a new head commit and validate it. This rule overrides the retrigger playbook below.\n\n",
+            durable_flakes.iter().map(|name| format!("- `{name}`")).collect::<Vec<_>>().join("\n"),
+        ));
+    }
+}

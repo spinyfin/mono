@@ -100,6 +100,7 @@ pub use host::{
 mod ci_infra_triage;
 pub use ci_infra_triage::incomplete_build_classification_input;
 mod ci_repair_note;
+mod ci_retry_policy;
 mod classify;
 mod deferred_review_admission;
 mod disarm_drain;
@@ -670,6 +671,7 @@ mod coordinator_exhausted_grant_tests {
 
 #[cfg(test)]
 mod coordinator_judgement_routing_tests {
+    mod retry_policy;
     use std::sync::atomic::AtomicUsize;
 
     use boss_protocol::{FrontendEvent, GatekeeperResolution, GatekeeperTriggerKind};
