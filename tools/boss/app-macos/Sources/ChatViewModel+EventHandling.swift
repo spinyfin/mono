@@ -158,6 +158,10 @@ extension ChatViewModel {
                     automationsFetchStateByProductID[productID] = .failed("Connection lost")
                 }
             }
+            for productID in automationsProvenanceFetchInFlight where automationsFetchStateByProductID[productID] != .loaded {
+                automationsFetchStateByProductID[productID] = .failed("Connection lost")
+            }
+            automationsProvenanceFetchInFlight.removeAll()
             // A request in flight when the link drops can never complete;
             // without this, a disconnect mid-request leaves the row
             // permanently disabled since no work_error will ever arrive.
@@ -313,9 +317,14 @@ extension ChatViewModel {
                 appliedWorkTreeSequenceByProductID.removeValue(forKey: product.id)
             }
             updateBoardLoad { $0.noteSnapshot(product.id) }
-            applyDoneMetadata(doneMetadata, productID: product.id)
+            let doneReferenceChanges = applyDoneMetadata(doneMetadata, productID: product.id)
+            let changedItemIDs = doneReferenceChanges.map { (doneMetadata.changedItemIDs ?? []).union($0) }
+                ?? doneMetadata.changedItemIDs
             clearWorkErrorAfterUpdate()
             if doneMetadata.countsOnly {
+                if let doneReferenceChanges {
+                    finishKeyedCardRefresh(beginKeyedCardRefresh(productID: product.id, changedIDs: doneReferenceChanges))
+                }
                 finishDoneRevealLoad(productID: product.id)
                 finishPendingDoneReveal(productID: product.id)
                 drainRuntimePatchesAfterWorkTree(productID: product.id)
@@ -334,7 +343,7 @@ extension ChatViewModel {
                 attentionMembers: attentionMembers,
                 plannerRuns: plannerRuns,
                 requestID: requestID,
-                changedItemIDs: doneMetadata.changedItemIDs
+                changedItemIDs: changedItemIDs
             )
             drainRuntimePatchesAfterWorkTree(productID: product.id)
         case .boardPopulationProgress(let productId, let phase, let stage, let elapsedMs, let items, _):
@@ -1071,6 +1080,7 @@ extension ChatViewModel {
         case .automationsList(let productID, let automations, let openTaskCounts, let lastRuns):
             automationsByProductID[productID] = automations
             automationsFetchStateByProductID[productID] = .loaded
+            automationsProvenanceFetchInFlight.remove(productID)
             for (id, count) in openTaskCounts {
                 openTaskCountByAutomationID[id] = count
             }

@@ -443,20 +443,37 @@ extension ChatViewModel {
         return selection == current
     }
 
-    func applyDoneMetadata(_ metadata: WorkDoneMetadata, productID: String) {
+    /// Applies the Done-section metadata an update carries. For a keyed update
+    /// (a delta, with the card refresh keyed) it returns the ids of the done
+    /// references whose content changed, for the caller to add to the update's
+    /// changed ids, and it refreshes only the board chrome here; otherwise it
+    /// returns `nil` and a layout change refreshes every card.
+    @discardableResult
+    func applyDoneMetadata(_ metadata: WorkDoneMetadata, productID: String) -> Set<String>? {
         for task in metadata.references { reconcileMergeRequest(from: task) }
         let previous = doneMetadataByProductID[productID]
         let referencesChanged = previous?.references != metadata.references
         let layoutChanged = referencesChanged || previous?.selection != metadata.selection
             || previous?.summaries != metadata.summaries
+        let keyed = keyedCardRefreshEnabled && metadata.changedItemIDs != nil
+        var changedReferenceIDs: Set<String> = []
+        if keyed && referencesChanged {
+            let priorByID = Dictionary((previous?.references ?? []).map { ($0.id, $0) }, uniquingKeysWith: { _, new in new })
+            let nextByID = Dictionary(metadata.references.map { ($0.id, $0) }, uniquingKeysWith: { _, new in new })
+            changedReferenceIDs = Set(priorByID.keys).union(nextByID.keys).filter { priorByID[$0] != nextByID[$0] }
+        }
         doneMetadataByProductID[productID] = metadata
         if referencesChanged {
             doneReferencesByProductID[productID] = Dictionary(metadata.references.map { ($0.id, $0) }, uniquingKeysWith: { _, new in new })
         }
         if layoutChanged {
             // The references also resolve revision chains through hidden Done rows.
-            invalidateWorkCache(referencesChanged ? [.boardLayout, .dependencies, .revisions] : .boardLayout)
+            invalidateWorkCache(
+                referencesChanged ? [.boardLayout, .dependencies, .revisions] : .boardLayout,
+                signalsPresentation: !keyed)
+            if keyed { presentationUpdates.workDataChanged(taskIDs: []) }
         }
+        return keyed ? changedReferenceIDs : nil
     }
 
     func doneExpansionChanged(sectionID: String, expanded: Bool) {

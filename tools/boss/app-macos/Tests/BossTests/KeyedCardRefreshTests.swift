@@ -43,13 +43,19 @@ final class KeyedCardRefreshTests: XCTestCase {
 
     private func makeBoard(
         chores: [WorkTask]? = nil, tasks: [WorkTask] = [], dependencies: [WorkItemDependency] = [],
-        keyedRefresh: Bool = true
+        keyedRefresh: Bool = true, connected: Bool = false, configure: (ChatViewModel) -> Void = { _ in }
     ) -> Board {
         let chores = chores ?? (0..<Self.cardCount).map(chore)
         let model = ChatViewModel(socketPath: "/tmp/boss-keyed-refresh-\(UUID().uuidString).sock")
         model.products = [product]
         model.selectedWorkProductID = "product"
         model.navigator.mode = .kanban
+        if connected {
+            model.isConnected = true
+            model.engine.simulateConnectedForTesting = true
+            model.outboundRecorder = { _ in }
+        }
+        configure(model)
         if !keyedRefresh {
             model.featureFlags = [FeatureFlag(name: "keyed_card_refresh", description: "", category: "board",
                 defaultEnabled: true, enabled: false, capabilityPresent: nil)]
@@ -81,16 +87,25 @@ final class KeyedCardRefreshTests: XCTestCase {
     }
 
     /// A work-tree delta: the whole product tree plus the ids the delta changed.
-    private func applyDelta(_ board: inout Board, changed: Set<String>?) -> Outcome {
+    private func applyDelta(
+        _ board: inout Board, changed: Set<String>?, doneSummaryTotal: Int? = nil, doneReferences: [WorkTask] = [],
+        alongside: (ChatViewModel) -> Void = { _ in }
+    ) -> Outcome {
         board.sequence += 1
         let snapshot = board
+        var done = WorkDoneMetadata(deltaSequence: snapshot.sequence, deltaBaseSequence: snapshot.sequence - 1,
+                                    changedItemIDs: changed)
+        if let doneSummaryTotal {
+            done.selection = WorkDoneSelection()
+            done.summaries = [WorkDoneSummary(["id": "today", "expanded": true, "total_count": doneSummaryTotal])!]
+        }
+        done.references = doneReferences
+        let metadata = done
         return measure(snapshot) {
             snapshot.model.applyEventForTest(.workTree(
                 product: product, projects: [], tasks: snapshot.tasks, chores: snapshot.chores,
-                taskRuntimes: [], dependencies: snapshot.dependencies, ideas: [],
-                doneMetadata: WorkDoneMetadata(deltaSequence: snapshot.sequence,
-                                               deltaBaseSequence: snapshot.sequence - 1,
-                                               changedItemIDs: changed)))
+                taskRuntimes: [], dependencies: snapshot.dependencies, ideas: [], doneMetadata: metadata))
+            alongside(snapshot.model)
         }
     }
 
@@ -191,6 +206,111 @@ final class KeyedCardRefreshTests: XCTestCase {
         XCTAssertEqual(outcome.rebuilds, Self.cardCount)
     }
 
+    // MARK: - Signals raised before the keyed scope opens
+
+    func testConnectedDeltaWithAnAutomationCardAndItsListReplyRebuildsOnlyTheChangedCard() {
+        var chores = (0..<Self.cardCount).map(chore)
+        chores[3].sourceAutomationId = "automation"
+        var board = makeBoard(chores: chores, connected: true)
+        let reply = EngineEvent.automationsList(productID: "product", automations: [], openTaskCounts: [:])
+        // The first reply names the automations; later ones repeat the same list.
+        board.model.applyEventForTest(reply)
+        board.model.presentationUpdates.flush()
+        board.chores[7].status = "active"
+        let outcome = applyDelta(&board, changed: ["card-7"]) { $0.applyEventForTest(reply) }
+        XCTAssertEqual(outcome.rebuilds, 1)
+        XCTAssertEqual(outcome.affected, ["card-7"])
+        XCTAssertEqual(outcome.fullRefreshCauses, [])
+        XCTAssertEqual(board.model.automationsFetchStateByProductID["product"], .loaded)
+        XCTAssertTrue(board.model.automationsProvenanceFetchInFlight.isEmpty)
+    }
+
+    func testAutomationRefetchKeepsALoadedProductLoadedAndCoalescesRequests() {
+        var chores = (0..<Self.cardCount).map(chore)
+        chores[3].sourceAutomationId = "automation"
+        let board = makeBoard(chores: chores, connected: true)
+        let model = board.model
+        model.applyEventForTest(.automationsList(productID: "product", automations: [], openTaskCounts: [:]))
+        model.refreshAutomationProvenance(for: [chores[3]], productID: "product")
+        XCTAssertEqual(model.automationsFetchStateByProductID["product"], .loaded)
+        XCTAssertEqual(model.automationsProvenanceFetchInFlight, ["product"])
+        model.applyEventForTest(.disconnected)
+        XCTAssertTrue(model.automationsProvenanceFetchInFlight.isEmpty)
+    }
+
+    func testAnItemLandingInDoneChangesTheSummariesWithoutRefreshingEveryCard() {
+        var board = makeBoard(connected: true)
+        board.chores[7].status = "done"
+        let outcome = applyDelta(&board, changed: ["card-7"], doneSummaryTotal: 1)
+        XCTAssertEqual(outcome.rebuilds, 1)
+        XCTAssertEqual(outcome.affected, ["card-7"])
+        XCTAssertEqual(outcome.fullRefreshCauses, [])
+        XCTAssertEqual(board.model.doneMetadataByProductID["product"]?.summaries.first?.total, 1)
+    }
+
+    func testAChangedDoneReferenceRefreshesTheRevisionParentThatReadsIt() {
+        var board = makeBoard(connected: true)
+        var reference = item("done-revision", kind: "revision", name: "Done revision")
+        reference.parentTaskId = "card-9"
+        reference.status = "done"
+        _ = applyDelta(&board, changed: [], doneSummaryTotal: 1, doneReferences: [reference])
+        reference.name = "Done revision, renamed"
+        let outcome = applyDelta(&board, changed: ["card-7"], doneSummaryTotal: 1, doneReferences: [reference])
+        XCTAssertEqual(outcome.affected, ["card-7", "done-revision", "card-9"])
+        XCTAssertEqual(outcome.rebuilds, 2)
+        XCTAssertEqual(outcome.fullRefreshCauses, [])
+    }
+
+    // MARK: - Board-wide labels
+
+    func testHidingOneOfTwoSameNamedReposRelabelsTheRemainingCard() {
+        var chores = (0..<Self.cardCount).map(chore)
+        for (index, org) in [(1, "acme"), (2, "other")] {
+            chores[index].status = "blocked"
+            chores[index].prURL = "https://github.com/\(org)/widgets/pull/\(index)"
+        }
+        var board = makeBoard(chores: chores) { $0.showBlockedOnly = true }
+        XCTAssertEqual(board.cards["card-1"]?.value?.snapshot.ambiguousRepoNames, ["widgets"])
+        board.chores[2].status = "todo"
+        let outcome = applyDelta(&board, changed: ["card-2"])
+        XCTAssertEqual(board.cards["card-1"]?.value?.snapshot.ambiguousRepoNames, [])
+        XCTAssertNil(outcome.affected)
+    }
+
+    // MARK: - Deferred follow-ups
+
+    private func followupBoard(createdVia: String) -> Board {
+        var chores = (0..<Self.cardCount).map(chore)
+        for index in [1, 2] { chores[index].parentTaskId = "card-0" }
+        var followup = chores[5]
+        followup.createdVia = createdVia
+        chores[5] = followup
+        return makeBoard(chores: chores)
+    }
+
+    private func listedFollowups(_ board: Board, _ id: String) -> [String] {
+        board.cards[id]?.value?.snapshot.deferredScopeItems.map(\.item.id) ?? []
+    }
+
+    func testRewiringAFollowupsOriginRefreshesEverySiblingInTheOldFamily() {
+        var board = followupBoard(createdVia: "deferred-scope:card-1:x")
+        XCTAssertEqual(listedFollowups(board, "card-2"), ["card-5"])
+        board.chores[5].createdVia = "deferred-scope:card-20:x"
+        let outcome = applyDelta(&board, changed: ["card-5"])
+        XCTAssertEqual(listedFollowups(board, "card-2"), [])
+        XCTAssertEqual(listedFollowups(board, "card-20"), ["card-5"])
+        XCTAssertEqual(outcome.affected, ["card-5", "card-0", "card-1", "card-2", "card-20"])
+    }
+
+    func testUpdatingAFollowupWithNoResolvableOriginRebuildsOnlyThatCard() {
+        var board = followupBoard(createdVia: "deferred-scope:missing:x")
+        board.chores[5].name = "Renamed follow-up"
+        let outcome = applyDelta(&board, changed: ["card-5"])
+        XCTAssertEqual(outcome.affected, ["card-5"])
+        XCTAssertEqual(outcome.rebuilds, 1)
+        XCTAssertEqual(outcome.fullRefreshCauses, [])
+    }
+
     func testRelationIndexNamesEveryCardThatReadsAChangedItem() {
         func make(_ id: String, parent: String? = nil, origin: Int? = nil, findings: String? = nil, short: Int? = nil) -> WorkTask {
             var task = item(id)
@@ -218,7 +338,7 @@ final class KeyedCardRefreshTests: XCTestCase {
                        ["unrelated", "dependent"])
     }
 
-    // MARK: - Lookups that used to scan
+    // MARK: - Indexed lookups
 
     func testOriginLookupIsIndexedAndStaysCurrent() {
         var older = item("card-00")

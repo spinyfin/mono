@@ -824,8 +824,11 @@ final class ChatViewModel: ObservableObject {
     /// `paged_done_history`, as of the last `featureFlags` change.
     private(set) var pagedDoneHistoryEnabled = true
     /// `keyed_card_refresh`, as of the last `featureFlags` change. Off makes
-    /// every engine update refresh every mounted card, as before keying.
+    /// every engine update refresh every mounted card.
     private(set) var keyedCardRefreshEnabled = true
+    /// Products whose automations list was requested to name automation-created
+    /// cards. Not published: tracking a refetch must not refresh any card.
+    var automationsProvenanceFetchInFlight: Set<String> = []
     /// The engine update that is applying right now, when it is keyed.
     var keyedCardRefresh: KeyedCardRefresh?
     @Published var flagCleanupResponses: [String: FlagCleanupPreview] = [:]
@@ -1664,9 +1667,12 @@ final class ChatViewModel: ObservableObject {
     /// the full id index when bucket membership is unchanged.
     func invalidateWorkCache(
         _ keys: WorkCacheInvalidation,
+        signalsPresentation: Bool = true,
         file: StaticString = #fileID, line: UInt = #line, function: StaticString = #function
     ) {
-        presentationUpdateStore?.workDataChanged(source: "invalidateWorkCache from \(file):\(line) \(function)")
+        if signalsPresentation {
+            presentationUpdateStore?.workDataChanged(source: "invalidateWorkCache from \(file):\(line) \(function)")
+        }
         boardDiagnostics.recordInvalidation(keys: String(keys.rawValue),
             source: "\(file):\(line):\(function)", affectsLayout: keys.contains(.boardLayout))
         if keys.contains(.boardLayout) {

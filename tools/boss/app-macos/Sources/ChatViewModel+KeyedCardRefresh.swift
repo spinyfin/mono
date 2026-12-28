@@ -124,9 +124,21 @@ final class KeyedCardRefresh {
     /// Something happened that the id set cannot describe.
     var escalated = false
 
-    init(productID: String, changedIDs: Set<String>) {
+    /// The board as it was when the update started applying, for the checks
+    /// that compare it with the board the update produced.
+    private let priorTasks: [String: WorkTask]
+    private let priorDependencies: [String: [WorkItemDependency]]
+    private let priorAmbiguousRepoNames: Set<String>
+    private let priorRepoMode: WorkBoardRepoMode
+
+    init(productID: String, changedIDs: Set<String>, model: ChatViewModel) {
         self.productID = productID
         self.changedIDs = changedIDs
+        priorTasks = model.taskIndexByID
+            ?? Dictionary(model.boardItems(productID: productID).map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        priorDependencies = model.dependenciesByProductID
+        priorAmbiguousRepoNames = model.ambiguousVisibleRepoNames
+        priorRepoMode = model.workBoardRepoMode
     }
 
     /// `previous` is the item as the board held it before this update, `nil`
@@ -144,12 +156,37 @@ final class KeyedCardRefresh {
         }
     }
 
+    /// Compares the visible-item derived inputs with the start of the update.
+    /// Caches the update dropped are recomputed to compare and dropped again, so
+    /// they stay lazy until a card reads them.
+    private func boardLabelInputsChanged(in model: ChatViewModel) -> Bool {
+        let namesWereDropped = model.cachedAmbiguousRepoNames == nil
+        let modeWasDropped = model.cachedWorkBoardRepoMode == nil
+        defer {
+            if namesWereDropped { model.cachedAmbiguousRepoNames = nil }
+            if modeWasDropped { model.cachedWorkBoardRepoMode = nil }
+        }
+        return model.ambiguousVisibleRepoNames != priorAmbiguousRepoNames || model.workBoardRepoMode != priorRepoMode
+    }
+
+    /// The follow-up lookup the cards read, built from the same task index and
+    /// dependencies without populating the model's cached copy.
+    private func currentDeferredIndex(in model: ChatViewModel) -> DeferredWorkIndex {
+        if model.taskIndexByID == nil { model.rebuildTaskIndex() }
+        return DeferredWorkIndex(tasks: model.taskIndexByID ?? [:], dependencies: model.dependenciesByProductID)
+    }
+
     /// The cards to refresh, or `nil` when every card must refresh.
     func affectedCards(in model: ChatViewModel) -> Set<String>? {
         if escalated { return nil }
         guard !changedIDs.isEmpty else { return [] }
+        // Repo chips and PR-link labels read which items are visible.
+        if boardLabelInputsChanged(in: model) { return nil }
+        // Done references resolve revision chains through hidden Done rows, so a
+        // changed reference reaches the cards that read it.
         let index = CardRelationIndex(
-            items: model.boardItems(productID: productID),
+            items: model.boardItems(productID: productID)
+                + Array((model.doneReferencesByProductID[productID] ?? [:]).values),
             edges: model.dependenciesByProductID[productID] ?? [])
         for (id, prior) in priorByID
         where BoardWideCardInputs(prior.task) != BoardWideCardInputs(index.byID[id]) {
@@ -158,18 +195,25 @@ final class KeyedCardRefresh {
         var previous: [String: WorkTask] = [:]
         for (id, prior) in priorByID { previous[id] = prior.task }
         var affected = index.cardsAffected(by: changedIDs, previous: previous)
+        // A follow-up is listed on every card of its origin's family, before and
+        // after the update. The current lookup is the one the cards read; the
+        // prior one is built at most once, from the board as it was.
+        var deferredIndexes: [DeferredWorkIndex]?
         for id in changedIDs {
             let versions = [index.byID[id], previous[id]].compactMap { $0 }
             guard versions.contains(where: DeferredWorkIndex.isDeferredScopeFollowup) else { continue }
-            // A follow-up is listed on every card of its origin's family. Build the
-            // lookup from this product's items rather than through the model's cached
-            // index, which stays dropped until a card actually reads it.
-            let deferred = DeferredWorkIndex(
-                tasks: index.byID, dependencies: [productID: model.dependenciesByProductID[productID] ?? []])
-            guard let originID = deferred.originByFollowupID[id] else { return nil }
-            let root = deferred.rootByTaskID[originID] ?? originID
-            for (taskID, taskRoot) in deferred.rootByTaskID where taskRoot == root { affected.insert(taskID) }
-            affected.insert(root)
+            let indexes = deferredIndexes ?? [
+                DeferredWorkIndex(tasks: priorTasks, dependencies: priorDependencies),
+                currentDeferredIndex(in: model),
+            ]
+            deferredIndexes = indexes
+            for deferred in indexes {
+                // A follow-up whose origin does not resolve is listed on no card.
+                guard let originID = deferred.originByFollowupID[id] else { continue }
+                let root = deferred.rootByTaskID[originID] ?? originID
+                for (taskID, taskRoot) in deferred.rootByTaskID where taskRoot == root { affected.insert(taskID) }
+                affected.insert(root)
+            }
         }
         return affected
     }
@@ -196,7 +240,7 @@ extension ChatViewModel {
             outer.escalated = true
             return nil
         }
-        let scope = KeyedCardRefresh(productID: productID, changedIDs: changedIDs)
+        let scope = KeyedCardRefresh(productID: productID, changedIDs: changedIDs, model: self)
         keyedCardRefresh = scope
         return scope
     }
@@ -215,8 +259,7 @@ extension ChatViewModel {
     // MARK: - Origin lookup
 
     /// Id of the live item an origin reference names. Built from the task index
-    /// on first use; when two items share a short id the lowest id wins, as
-    /// the scan this replaces did.
+    /// on first use; when two items share a short id the lowest id wins.
     private var liveOriginTaskIDs: [OriginKey: String] {
         if let cachedOriginTaskIDs { return cachedOriginTaskIDs }
         var index: [OriginKey: String] = [:]
