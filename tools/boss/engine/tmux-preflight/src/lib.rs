@@ -5,6 +5,8 @@ use std::time::Duration;
 
 use boss_tmux::{MINIMUM_VERSION, Tmux, TmuxVersion};
 
+pub mod health;
+
 const TMUX_VERSION_PROBE_TIMEOUT: Duration = Duration::from_secs(3);
 
 /// Result of resolving and version-checking the one tmux executable the
@@ -197,5 +199,3 @@ mod tests {
         assert!(reason.contains("within 3s"));
     }
 }
-
-pub mod health;

@@ -52,12 +52,12 @@ use boss_protocol::{
     MetricLiveEntry, ROSTER, RequestExecutionInput, TmuxAdoptionState, TmuxWorkerStatus, WorkExecution, WorkItem,
     WorkRun,
 };
-use bossctl_offline_args::{
-    DiagnoseArgs, DoctorAction, EnrollmentAction, GhostActiveArgs, GlobalArgs, LogsArgs, StateArgs, StatsArgs, TailArgs,
-};
+use bossctl_offline_args::{GlobalArgs, OfflineDispatchAction, OfflineTopCommand, StateArgs};
 use clap::{Parser, Subcommand};
 use command_types::TranscriptFormat;
 mod offline_exec;
+
+pub(crate) use boss_engine_utils::state_db::resolve_db_path;
 
 #[derive(Parser, Debug)]
 #[command(
@@ -172,11 +172,8 @@ enum Command {
         #[command(subcommand)]
         action: LiveStatusAction,
     },
-    /// Run local runtime diagnostics that do not require an engine connection.
-    Doctor {
-        #[command(subcommand)]
-        action: DoctorAction,
-    },
+    #[command(flatten)]
+    Offline(OfflineTopCommand),
     /// Pause one or more Boss systems in a single call. Defaults to every
     /// pausable system when no SYSTEMS are given — `bossctl pause` alone
     /// pauses everything the systems registry currently knows about, so
@@ -185,6 +182,7 @@ enum Command {
     /// wrapper over the same per-system pause logic `dispatch pause` /
     /// `automation pause` already use — those verbs are unchanged and
     /// remain the way to pause exactly one system.
+    #[command(display_order = 13)]
     Pause {
         /// Systems to pause: `dispatch`, `automation`, or `state` (prints
         /// pause status instead of pausing — equivalent to `bossctl
@@ -208,6 +206,7 @@ enum Command {
     /// every pausable system when no SYSTEMS are given. Symmetric with
     /// `pause` — see its help for the systems registry and the
     /// relationship to `dispatch resume` / `automation resume`.
+    #[command(display_order = 14)]
     Resume {
         /// Systems to resume. Omit to resume every system.
         systems: Vec<PauseSystem>,
@@ -217,14 +216,17 @@ enum Command {
     /// any active pre-start spawn-failure streak alert (a driver and worker
     /// kind whose spawns keep failing, with the count and latest error).
     /// Equivalent to `bossctl pause state`.
+    #[command(display_order = 15)]
     State,
     /// Inspect live engine-known operational conditions (quota, spawn streaks, CI infra failures, host disk).
+    #[command(display_order = 16)]
     Conditions,
     /// Inspect the dispatch-pipeline event stream (file-scan only —
     /// works when the engine is wedged), and pause/resume/inspect
     /// dispatch specifically via its `pause`/`resume`/`state` subcommands
     /// (see top-level `bossctl pause`/`resume`/`state` to act on every
     /// system at once instead of dispatch alone).
+    #[command(display_order = 17)]
     Dispatch {
         #[command(subcommand)]
         action: DispatchAction,
@@ -232,6 +234,7 @@ enum Command {
     /// Pause, resume, and inspect automation-originated activity —
     /// independent of `dispatch pause`/`resume`/`state`. See
     /// [`AutomationAction`] for the exact scope each verb holds.
+    #[command(display_order = 18)]
     Automation {
         #[command(subcommand)]
         action: AutomationAction,
@@ -244,6 +247,7 @@ enum Command {
     /// by reading in-memory atomics via engine RPC. `reset` always
     /// goes through engine RPC so the in-memory atomic and the
     /// database row are cleared in lockstep.
+    #[command(display_order = 19)]
     Metrics {
         #[command(subcommand)]
         action: MetricsAction,
@@ -251,12 +255,14 @@ enum Command {
     /// List and change engine feature flags, including token-experiment
     /// splits, through the same engine store the app's Feature Flags pane
     /// uses.
+    #[command(display_order = 20)]
     Flags {
         #[command(subcommand)]
         action: flags::FlagsAction,
     },
     /// Set up the engine's Tailscale listener and pair, list and revoke the
     /// devices that connect to it.
+    #[command(display_order = 21)]
     Devices {
         #[command(subcommand)]
         action: devices::DevicesAction,
@@ -268,18 +274,10 @@ enum Command {
     /// auto-registered at engine first start with capabilities
     /// discovered from the local machine; a remote host discovers its
     /// capabilities over SSH when `hosts add` provisions it.
+    #[command(display_order = 22)]
     Hosts {
         #[command(subcommand)]
         action: hosts::HostsAction,
-    },
-    /// Enroll spoke worker hosts by hand: mint a single-use token, list the
-    /// hosts the hub has authorized, and revoke one.
-    ///
-    /// Opens the hub's host-credential directory directly, so it works while
-    /// the engine is stopped. See the manual host enrollment runbook.
-    Enrollment {
-        #[command(subcommand)]
-        action: EnrollmentAction,
     },
     /// Cancel never-started executions, or prune terminal ones (retention).
     ///
@@ -289,6 +287,7 @@ enum Command {
     /// already-terminal rows and reads/writes `state.db` directly
     /// (scoped to this install's state root — `--state-root`,
     /// `BOSS_DB_PATH`, or `$HOME/Library/Application Support/Boss`).
+    #[command(display_order = 24)]
     Executions {
         #[command(subcommand)]
         action: ExecutionsAction,
@@ -302,6 +301,7 @@ enum Command {
     /// runs this on a background sweep (`codex_home_retention_sweep`); this
     /// verb is for on-demand cleanup between sweeps or while the engine is
     /// stopped.
+    #[command(display_order = 25)]
     CodexHomes {
         #[command(subcommand)]
         action: homes::CodexHomesAction,
@@ -318,6 +318,7 @@ enum Command {
     /// reclaim removes the whole container. The credential symlink under
     /// `grok-home/auth.json` is removed as a directory entry, never
     /// followed to its target.
+    #[command(display_order = 26)]
     GrokHomes {
         #[command(subcommand)]
         action: homes::GrokHomesAction,
@@ -335,6 +336,7 @@ enum Command {
     /// container. The login-keychain symlink under
     /// `process-home/Library/Keychains/login.keychain-db` is removed as a
     /// directory entry, never followed to its target.
+    #[command(display_order = 27)]
     AgyHomes {
         #[command(subcommand)]
         action: homes::AgyHomesAction,
@@ -354,6 +356,7 @@ enum Command {
     /// rather than 404ing. Blobs shared by several rows (identical renders
     /// are stored once) survive until the last row referencing them is
     /// reclaimed.
+    #[command(display_order = 28)]
     Attachments {
         #[command(subcommand)]
         action: AttachmentsAction,
@@ -364,6 +367,7 @@ enum Command {
     /// works even when the engine is wedged. Exists so diagnosing a stuck
     /// comment thread or a missing answer-agent reply doesn't require raw
     /// `sqlite3` against `state.db`.
+    #[command(display_order = 29)]
     Comments {
         #[command(subcommand)]
         action: comments::CommentsAction,
@@ -386,11 +390,13 @@ enum Command {
     /// `name`, `slug`, `reported_at`), `app_not_connected`,
     /// `no_selection`, or `product_unknown` — so a caller can branch on
     /// the case rather than parse a message.
+    #[command(display_order = 30)]
     SelectedProduct,
     /// Scroll the kanban in the macOS app to a work item's card and
     /// play a short transient highlight. Accepts a short id (`T<n>`)
     /// or a canonical id. Returns an error when the app is not
     /// running, the item is deleted, or the id is unknown.
+    #[command(display_order = 31)]
     Reveal {
         /// Work item to reveal: short id (`T<n>`) or canonical id.
         #[arg(value_name = boss_protocol::WORK_ITEM_ID_VALUE_NAME)]
@@ -406,6 +412,7 @@ enum Command {
     /// non-zero exit with an actionable message when the Boss app is
     /// not running (no app session registered) — this verb never
     /// silently no-ops.
+    #[command(display_order = 32)]
     Open {
         /// Path to the markdown file to open. May be relative to the
         /// current directory or absolute.
@@ -417,30 +424,11 @@ enum Command {
     /// request ids, next to the merge requests the engine received. Click
     /// totals and engine request totals are reported separately; coverage
     /// gaps, inferred legacy IPC entries and truncation are called out.
-    #[command(name = "merge-clicks")]
+    #[command(name = "merge-clicks", display_order = 33)]
     MergeClicks {
         #[command(flatten)]
         args: merge_clicks::MergeClicksArgs,
     },
-    /// Read engine diagnostic logs. Works file-scan-only — no running engine
-    /// required. Resolves log paths automatically from the Boss state root.
-    ///
-    /// Spans rotated and day-dated files transparently as one chronological
-    /// stream. Default behaviour is still a short tail; use `--since` /
-    /// field filters / a larger `--tail` (or `--tail 0` for unlimited) for
-    /// incident queries. When the result is capped, a truncation notice is
-    /// printed to stderr so a short answer is never mistaken for absence.
-    /// Global `--json` emits original JSONL records one per line (no wrapper)
-    /// so `jq` pipelines keep working; notices stay on stderr.
-    ///
-    /// Sources:
-    /// - `engine` (default) — `engine-trace.jsonl` + rotated segments
-    /// - `audit` — `engine-audit.log` (+ rotated, if any)
-    /// - `dispatch` — `dispatch-events/current.jsonl`
-    /// - `spawn` — `diagnostics/spawn-YYYY-MM-DD.jsonl`
-    /// - `population-timing` — `diagnostics/population-timing-*.jsonl` (app)
-    ///   and `diagnostics/engine-population-timing-*.jsonl` (engine)
-    Logs(LogsArgs),
 }
 
 #[derive(Subcommand, Debug)]
@@ -506,31 +494,8 @@ enum DispatchAction {
         #[arg(long = "min-age")]
         min_age: Option<String>,
     },
-    /// Print recent dispatch events from `current.jsonl`. Filterable
-    /// by stage / outcome. Defaults to the last 50 events.
-    Tail(TailArgs),
-    /// Print the dispatch timeline for one execution or work item and
-    /// match known failure signatures (stall, zombie redundant_spawn,
-    /// spawn_ack_timeout, lease timeout, untracked-lease storm, SlotBusy,
-    /// queue-side CI, …) with evidence lines and known recovery.
-    ///
-    /// Accepts an execution id (`exec_…`) or a work-item id (`task_…`,
-    /// friendly `T<n>` / `#n` / bare `n` / `slug/n`). Short ids resolve
-    /// via the shared WorkDb choke point and hard-error when missing or
-    /// ambiguous — never an empty "no dispatch events" result.
-    /// File-scan over dispatch JSONL + engine-trace works when the
-    /// engine is wedged (state.db still required for short-id resolve).
-    /// Signature catalog:
-    /// `tools/boss/docs/investigations/bossctl-doctor-failure-signatures-*.md`.
-    Diagnose(DiagnoseArgs),
-    /// List executions whose dispatch timeline started but never
-    /// reached a terminal stage (`pane_spawned ok`, any error, or a
-    /// post-dispatch observation such as `tmux_adopt` / `execution_finalized`),
-    /// and whose bound work item is not already closed (`done` /
-    /// `archived`, or a closed comment). Useful when the engine logs
-    /// a successful dispatch but no worker pane ever appeared in the
-    /// Doing column.
-    GhostActive(GhostActiveArgs),
+    #[command(flatten)]
+    Offline(OfflineDispatchAction),
     /// Pause global dispatch. The engine stops dispatching new executions
     /// from all sources (auto-dispatch, reconciliation, dependency-gate-clear,
     /// manual start). Already-running executions are not interrupted. The
@@ -548,6 +513,7 @@ enum DispatchAction {
     /// Equivalent to `bossctl pause dispatch`. To also stop automation
     /// (the scope operators usually want), use `bossctl pause` (defaults
     /// to every system) or `bossctl pause dispatch automation`.
+    #[command(display_order = 7)]
     Pause {
         /// Why dispatch is being paused. Required — a pause with no
         /// stated reason is worse than no reason field at all, since a
@@ -571,17 +537,8 @@ enum DispatchAction {
     /// that queued while paused and resumes normal dispatch. Idempotent —
     /// resuming while already running is a no-op. Does not affect the
     /// independent automation-pause flag — see `Pause` above.
+    #[command(display_order = 8)]
     Resume,
-    /// Show the current dispatch-pause state (paused/running and, if paused,
-    /// when it was paused).
-    State(StateArgs),
-    /// Aggregate how long ready work items wait for a worker slot,
-    /// broken down by the defer reason that finally cleared
-    /// (`chain_serialized`, `pool_exhausted`, ...), plus the current
-    /// top blocked items with their reason and wait so far. Read-only
-    /// over `dispatch-events/current.jsonl` — no engine RPC, no
-    /// change to dispatch behavior.
-    Stats(StatsArgs),
     /// Restrict automatic dispatch to chosen projects and products ("focus
     /// mode"). While the focus set is non-empty, only rows in a focused
     /// project or product — plus the revisions and followups the engine
@@ -595,6 +552,7 @@ enum DispatchAction {
     /// and followups through focus for the item's lifetime, including review,
     /// CI-fix, merge-conflict and post-merge review. This launch intent and
     /// the focus set persist across engine restarts.
+    #[command(display_order = 11)]
     Focus {
         #[command(subcommand)]
         action: focus::FocusAction,
@@ -608,6 +566,7 @@ enum DispatchAction {
     /// `state.db`, so a change survives an engine restart. Does not affect
     /// the review pool (slots 25–40), which always dispatches from its own
     /// pool. With no `--set`, prints the current cap.
+    #[command(display_order = 12)]
     Concurrency {
         /// Set the cap to this value instead of just printing it. Must be
         /// at least 1; values above the 32-slot worker-pool ceiling are
@@ -620,6 +579,7 @@ enum DispatchAction {
     /// maximum, not the live limit: the live limit starts at 1 and steps up
     /// only after sustained unthrottled use. Lowering it stops no running
     /// worker. With no `--set`, prints the maximum and the live state.
+    #[command(display_order = 13)]
     BedrockConcurrency {
         /// Set the maximum; the engine refuses values outside its bounds.
         #[arg(long)]
@@ -1499,7 +1459,7 @@ async fn dispatch(cli: Cli) -> Result<()> {
             action: DispatchAction::Resume,
         } => pause::dispatch_set_paused(&cli.socket_path, cli.json, None, Default::default()).await,
         Command::Dispatch {
-            action: DispatchAction::State(StateArgs { history: false, .. }),
+            action: DispatchAction::Offline(OfflineDispatchAction::State(StateArgs { history: false, .. })),
         } => pause::dispatch_state(&cli.socket_path, cli.json).await,
         Command::Dispatch {
             action: DispatchAction::Focus { action },
@@ -1719,16 +1679,9 @@ async fn dispatch(cli: Cli) -> Result<()> {
         Command::Reveal { id } => agents::reveal_work_item(&cli.socket_path, cli.json, id).await,
         Command::MergeClicks { args } => merge_clicks::run(&cli.socket_path, cli.json, &args).await,
         Command::Open { path } => agents::open_document(&cli.socket_path, cli.json, path).await,
-        Command::Logs(_)
-        | Command::Doctor { .. }
-        | Command::Enrollment { .. }
+        Command::Offline(_)
         | Command::Dispatch {
-            action:
-                DispatchAction::Tail(_)
-                | DispatchAction::Diagnose(_)
-                | DispatchAction::GhostActive(_)
-                | DispatchAction::Stats(_)
-                | DispatchAction::State(_),
+            action: DispatchAction::Offline(_),
         } => {
             unreachable!("offline commands execute before the runtime starts")
         }
@@ -1773,23 +1726,6 @@ fn print_execution(json: bool, execution: &WorkExecution) {
             println!("  workspace: {p}");
         }
     }
-}
-
-/// Resolve the path to `state.db`. Checks `BOSS_DB_PATH` env var
-/// first (the same override the engine uses), then falls back to the
-/// default under `state_root` (which itself defaults to
-/// `$HOME/Library/Application Support/Boss`). The explicit
-/// `state_root` arg takes priority over `BOSS_DB_PATH`.
-pub(crate) fn resolve_db_path(state_root: Option<PathBuf>) -> Result<PathBuf> {
-    if let Some(root) = state_root {
-        return Ok(root.join("state.db"));
-    }
-    if let Some(path) = std::env::var_os("BOSS_DB_PATH") {
-        return Ok(PathBuf::from(path));
-    }
-    let home = std::env::var_os("HOME")
-        .ok_or_else(|| anyhow::anyhow!("cannot resolve Boss state.db: HOME is unset; pass --state-root"))?;
-    Ok(PathBuf::from(home).join("Library/Application Support/Boss/state.db"))
 }
 
 /// Open an existing database for inspection without running migrations.
