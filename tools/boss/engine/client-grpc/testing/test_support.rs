@@ -8,7 +8,7 @@ use boss_engine_coordinator_chat::{
     ServiceTuning, read_stored,
 };
 use boss_engine_coordinator_chat_mock_host::{MockHost, session_established_records};
-use boss_protocol::CoordinatorChatHistoryPage;
+use boss_protocol::{CoordinatorChatClearPoint, CoordinatorChatHistoryPage, CoordinatorChatView};
 use boss_work_db::{CoordinatorHistoryCursor, WorkDb};
 use hyper_util::rt::TokioIo;
 use std::collections::HashMap;
@@ -33,23 +33,30 @@ struct InstanceHome {
 
 /// Shared in-process [`CoordinatorRuntime`] double backed by [`MockHost`] and
 /// an optional [`WorkDb`] for history queries.
+#[derive(bon::Builder)]
+#[builder(on(String, into))]
 pub struct TestRuntime {
+    #[builder(setters(vis = ""))]
     instances: Mutex<HashMap<String, InstanceHome>>,
     stopped: Mutex<Vec<String>>,
     pub work_db: WorkDb,
     pub remote_instances: AtomicBool,
     pub send_idempotency: Arc<AtomicBool>,
+    pub view_changes: tokio::sync::watch::Sender<u64>,
 }
 
 impl TestRuntime {
     pub fn new(work_db: WorkDb) -> Arc<Self> {
-        Arc::new(Self {
-            instances: Mutex::new(HashMap::new()),
-            stopped: Mutex::new(Vec::new()),
-            work_db,
-            remote_instances: AtomicBool::new(true),
-            send_idempotency: Arc::new(AtomicBool::new(true)),
-        })
+        Arc::new(
+            Self::builder()
+                .instances(Mutex::default())
+                .stopped(Mutex::default())
+                .work_db(work_db)
+                .remote_instances(AtomicBool::new(true))
+                .send_idempotency(Arc::new(AtomicBool::new(true)))
+                .view_changes(tokio::sync::watch::Sender::default())
+                .build(),
+        )
     }
 
     pub async fn host(&self, instance_id: &str) -> Arc<MockHost> {
@@ -81,10 +88,42 @@ impl TestRuntime {
     }
 }
 
+fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64
+}
+
 #[async_trait::async_trait]
 impl CoordinatorRuntime for TestRuntime {
     fn remote_instances_enabled(&self) -> bool {
         self.remote_instances.load(Ordering::SeqCst)
+    }
+
+    fn chat_view(&self, instance_id: &str) -> CoordinatorChatView {
+        self.work_db.coordinator_chat_view(instance_id).unwrap()
+    }
+
+    async fn set_chat_cleared(&self, instance_id: &str, cleared: bool) -> Result<CoordinatorChatView, Box<Status>> {
+        let point = match self.live(instance_id).await? {
+            Some(service) if cleared => Some(service.clear_point(now_ms()).await.unwrap()),
+            None if cleared => Some(CoordinatorChatClearPoint {
+                cleared_before_ms: now_ms(),
+                kept: Vec::new(),
+            }),
+            _ => None,
+        };
+        let view = self
+            .work_db
+            .set_coordinator_chat_clear_point(instance_id, point.as_ref())
+            .unwrap();
+        self.view_changes.send_modify(|ticks| *ticks += 1);
+        Ok(view)
+    }
+
+    fn chat_view_changes(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.view_changes.subscribe()
     }
 
     fn route_remote_instance(&self, requested: &str) -> String {
@@ -201,15 +240,18 @@ impl CoordinatorRuntime for TestRuntime {
         before: Option<&CoordinatorHistoryCursor>,
     ) -> Result<CoordinatorChatHistoryPage, Box<Status>> {
         let db = self.work_db.clone();
+        let shown = instance_ids.and_then(|ids| ids.first());
+        let clear = self.chat_view(shown.map_or("main", String::as_str)).point;
         let instances = instance_ids.map(|ids| ids.to_vec());
         let product = product_id.map(str::to_owned);
         let cursor = before.cloned();
         tokio::task::spawn_blocking(move || {
-            db.fetch_coordinator_instance_history_page(
+            db.fetch_coordinator_history_page_since(
                 cursor.as_ref(),
                 product.as_deref(),
                 None,
                 instances.as_deref(),
+                clear.as_ref(),
                 page_size,
             )
         })

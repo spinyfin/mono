@@ -27,6 +27,7 @@ final class SimulatorCapture {
         case tabsInProgress = "tabs-in-progress"
         case tabsReady = "tabs-ready"
         case chatAttachments = "chat-attachments"
+        case chatCleared = "chat-cleared"
         case chatLargeMessageOpen = "chat-large-message-open"
         case chatLargeMessages = "chat-large-messages"
         case chatKeyboardSend = "chat-keyboard-send"
@@ -164,13 +165,16 @@ final class SimulatorCapture {
             await chat.addAttachment(FixtureChatTransport.png(width: 8001, height: 40))
             chat.draft = "Is this the right spacing?"
         }
-        if [.chatWorking, .chatStopping, .chatStopFailed].contains(scene), let chat = model.chat {
+        if [.chatCleared, .chatWorking, .chatStopping, .chatStopFailed].contains(scene), let chat = model.chat {
             chat.activate()
             let chatDeadline = ContinuousClock.now + .seconds(2)
             while chat.store.status != .live, ContinuousClock.now < chatDeadline {
                 try? await Task.sleep(for: .milliseconds(20))
             }
-            if scene == .chatStopping {
+            if scene == .chatCleared {
+                await chat.refreshClearSupport()
+                await chat.clearChat()?.value
+            } else if scene == .chatStopping {
                 chat.stopTurn()
             } else if scene == .chatStopFailed {
                 await chat.stopTurn()?.value
@@ -194,7 +198,7 @@ final class SimulatorCapture {
 
     private var needsSavedPairing: Bool {
         switch scene {
-        case .pairingLoadFailed, .tabsChat, .tabsInProgress, .tabsReady, .chatAttachments,
+        case .pairingLoadFailed, .tabsChat, .tabsInProgress, .tabsReady, .chatAttachments, .chatCleared,
             .chatWorking, .chatStopping, .chatStopFailed, .chatLargeMessages, .chatLargeMessageOpen,
             .chatKeyboardSend, .chatScrollStress, .bannerConnecting, .bannerLive, .bannerUnavailable, .sessionSheet, .sessionUnpair,
             .sessionUnavailable, .workDetailReadyGuide, .workDetailOutdatedGuide, .workDetailNoGuide:
@@ -206,7 +210,7 @@ final class SimulatorCapture {
 
     private var needsWatch: Bool {
         switch scene {
-        case .tabsChat, .tabsInProgress, .tabsReady, .chatAttachments,
+        case .tabsChat, .tabsInProgress, .tabsReady, .chatAttachments, .chatCleared,
             .chatWorking, .chatStopping, .chatStopFailed, .chatLargeMessages, .chatLargeMessageOpen,
             .chatKeyboardSend, .chatScrollStress, .bannerConnecting, .bannerLive, .bannerUnavailable, .sessionSheet, .sessionUnpair,
             .sessionUnavailable, .workDetailReadyGuide, .workDetailOutdatedGuide, .workDetailNoGuide:
@@ -256,7 +260,7 @@ final class SimulatorCapture {
             model.connectionStatus == .connecting
         case .bannerUnavailable, .sessionUnavailable:
             if case .failed = model.connectionStatus { true } else { false }
-        case .tabsChat, .tabsInProgress, .tabsReady, .chatAttachments,
+        case .tabsChat, .tabsInProgress, .tabsReady, .chatAttachments, .chatCleared,
             .chatWorking, .chatStopping, .chatStopFailed, .chatLargeMessages, .chatLargeMessageOpen,
             .chatKeyboardSend, .chatScrollStress, .bannerLive, .sessionSheet, .sessionUnpair,
             .workDetailReadyGuide, .workDetailOutdatedGuide, .workDetailNoGuide:

@@ -14,6 +14,10 @@ protocol CoordinatorChatTransport: Sendable {
     func answerPermission(_ request: Boss_Client_V1_AnswerPermissionRequest) async throws
     func stopTurn(_ request: Boss_Client_V1_StopTurnRequest) async throws -> Boss_Client_V1_StopTurnResponse
     func history(_ request: Boss_Client_V1_ListHistoryRequest) async throws -> Boss_Client_V1_ListHistoryResponse
+    /// Whether the connected engine can clear a chat.
+    func supportsClearing() async -> Bool
+    /// Hides everything the chat shows now, or with `false` brings it back.
+    func setCleared(_ cleared: Bool, instanceID: String) async throws
 }
 
 /// The image stream ended early, skipped bytes or did not add up to the image's size.
@@ -102,6 +106,21 @@ struct LiveCoordinatorChatTransport: CoordinatorChatTransport {
     func history(_ request: Boss_Client_V1_ListHistoryRequest) async throws -> Boss_Client_V1_ListHistoryResponse {
         try await channel.call(retry: .interactive) { client in
             try await Boss_Client_V1_CoordinatorService.Client(wrapping: client).listHistory(request)
+        }
+    }
+
+    func supportsClearing() async -> Bool {
+        await channel.serverInfo?.capabilities.contains("chat-clear/1") ?? false
+    }
+
+    // Not repeated: clearing again later would hide what arrived in between.
+    func setCleared(_ cleared: Bool, instanceID: String) async throws {
+        var request = Boss_Client_V1_SetConversationClearedRequest()
+        request.instanceID = instanceID
+        request.cleared = cleared
+        try await channel.call(retry: .never) { [request] client in
+            _ = try await Boss_Client_V1_CoordinatorService.Client(wrapping: client)
+                .setConversationCleared(request)
         }
     }
 }

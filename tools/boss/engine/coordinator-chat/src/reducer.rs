@@ -12,6 +12,7 @@ mod agents;
 mod api_retry;
 #[cfg(test)]
 mod api_retry_tests;
+mod clear;
 mod codex;
 mod steering;
 pub use codex::{codex_auth_state, is_codex_agent};

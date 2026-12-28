@@ -42,6 +42,16 @@ public struct ConversationProjection: StreamProjection {
         return cursor
     }
 
+    /// The subscription that continues from what is held. The view revision
+    /// tells the engine whether a clear or restore happened since.
+    public func watchRequest(instanceID: String) -> Boss_Client_V1_WatchConversationRequest {
+        var request = Boss_Client_V1_WatchConversationRequest()
+        request.instanceID = instanceID
+        if let resumeCursor { request.resumeCursor = resumeCursor }
+        request.viewRevision = state.viewRevision
+        return request
+    }
+
     public mutating func prepareForSubscription() {
         isReplaying = epochID != nil
         isInProgressStale = inProgress != nil
@@ -98,6 +108,13 @@ public struct ConversationProjection: StreamProjection {
     private mutating func applyIdle(_ body: Boss_Client_V1_ConversationFrame.OneOf_Body) -> StreamFrameOutcome {
         switch body {
         case .state(let newState):
+            // Cleared or restored while nothing runs: the held items belong to
+            // the old view, so drop them and ask for a snapshot next time.
+            if newState.viewRevision != state.viewRevision {
+                epochID = nil
+                items = []
+                inProgress = nil
+            }
             state = newState
             return .applied
         case .caughtUp:
@@ -165,18 +182,19 @@ public typealias CoordinatorStreamStore = StreamStore<ConversationProjection>
 
 extension StreamStore where Projection == ConversationProjection {
     public convenience init(instanceID: String, channel: BossChannelManager) {
-        self.init(projection: ConversationProjection(), retrier: Retrier(policy: .untilCancelled)) { cursor, deliver in
-            var request = Boss_Client_V1_WatchConversationRequest()
-            request.instanceID = instanceID
-            if let cursor { request.resumeCursor = cursor }
-            try await channel.withClient { [request] client in
-                try await Boss_Client_V1_CoordinatorService.Client(wrapping: client)
-                    .watchConversation(request) { response in
-                        for try await frame in response.messages {
-                            guard await deliver(frame) else { return }
+        self.init(
+            retrier: Retrier(policy: .untilCancelled),
+            subscribeHolding: { held, deliver in
+                let request = held.watchRequest(instanceID: instanceID)
+                try await channel.withClient { [request] client in
+                    try await Boss_Client_V1_CoordinatorService.Client(wrapping: client)
+                        .watchConversation(request) { response in
+                            for try await frame in response.messages {
+                                guard await deliver(frame) else { return }
+                            }
                         }
-                    }
-            }
-        }
+                }
+            },
+            projection: ConversationProjection())
     }
 }

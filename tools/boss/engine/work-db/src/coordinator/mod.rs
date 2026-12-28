@@ -1,5 +1,6 @@
-//! Coordinator guidance cache, handoff storage, history, threads, tmux driver, and usage.
+//! Coordinator chat clear points, guidance cache, handoff storage, history, threads, tmux driver, and usage.
 
+pub(crate) mod coordinator_chat_clear;
 pub(crate) mod coordinator_guidance_cache;
 pub(crate) mod coordinator_handoff_store;
 pub(crate) mod coordinator_history;

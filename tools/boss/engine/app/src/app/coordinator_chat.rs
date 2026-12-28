@@ -26,6 +26,8 @@ use boss_protocol::{
 use boss_work_db::MAIN_COORDINATOR_INSTANCE_ID;
 use std::path::PathBuf;
 
+pub(super) mod clear;
+
 /// Answer while there is no chat service and no recorded startup/runtime error.
 const NOT_RUNNING: &str = "the chat backend is not running";
 
@@ -1341,7 +1343,9 @@ pub(super) async fn forward_chat_service_events_for_instance(
                             CoordinatorChatTopicUpdate::Item { item } => Some(item.clone()),
                             _ => None,
                         };
-                        if publish_legacy_topic {
+                        if publish_legacy_topic
+                            && !clear::hides(&server_state, &instance_id, &push.update)
+                        {
                             server_state.publish_coordinator_chat_payload(push.into()).await;
                         }
                         if let Some(item) = archived_item {
@@ -1515,6 +1519,11 @@ pub(super) async fn handle_coordinator_chat(ctx: Dispatch, req: FrontendRequest)
         send_response(&sink, &request_id, event);
         return;
     }
+    if let boss_protocol::CoordinatorChatOperation::SetCleared { cleared } = operation {
+        let event = clear::handle(&server_state, cleared).await;
+        send_response(&sink, &request_id, event);
+        return;
+    }
     if let Some(event) = super::coordinator_threads::handle(&server_state, &operation).await {
         send_response(&sink, &request_id, event);
         return;
@@ -1553,7 +1562,8 @@ pub(super) async fn handle_coordinator_chat(ctx: Dispatch, req: FrontendRequest)
                 tracing::warn!(?err, "active-filter thread reopen failed");
             }
             match result {
-                Ok(CoordinatorChatOutcome::Fetch(fetch)) => {
+                Ok(CoordinatorChatOutcome::Fetch(mut fetch)) => {
+                    clear::filter_fetch(&server_state, MAIN_COORDINATOR_INSTANCE_ID, &mut fetch);
                     match super::coordinator_threads::hydrate(&server_state, fetch).await {
                         Ok(fetch) => FrontendEvent::CoordinatorChatResult {
                             outcome: CoordinatorChatOutcome::Fetch(fetch),
@@ -1762,6 +1772,24 @@ impl boss_client_grpc::CoordinatorRuntime for AppCoordinatorRuntime {
         self.state.stop_coordinator_instance(&parsed).await.map_err(grpc_status)
     }
 
+    fn chat_view(&self, instance_id: &str) -> boss_protocol::CoordinatorChatView {
+        clear::view(&self.state, instance_id)
+    }
+
+    async fn set_chat_cleared(
+        &self,
+        instance_id: &str,
+        cleared: bool,
+    ) -> Result<boss_protocol::CoordinatorChatView, Box<boss_client_grpc::Status>> {
+        clear::set_cleared(&self.state, instance_id, cleared)
+            .await
+            .map_err(|message| Box::new(boss_client_grpc::Status::failed_precondition(message)))
+    }
+
+    fn chat_view_changes(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.state.coordinator.chat_views.subscribe()
+    }
+
     async fn list_history(
         &self,
         instance_ids: Option<&[String]>,
@@ -1770,15 +1798,20 @@ impl boss_client_grpc::CoordinatorRuntime for AppCoordinatorRuntime {
         before: Option<&boss_work_db::CoordinatorHistoryCursor>,
     ) -> Result<boss_protocol::CoordinatorChatHistoryPage, Box<boss_client_grpc::Status>> {
         let db = self.state.work_db.clone();
+        // The chat being paged is the first one asked for; unscoped is `main`.
+        let shown = instance_ids.and_then(|ids| ids.first());
+        let shown = shown.map_or(MAIN_COORDINATOR_INSTANCE_ID, String::as_str);
+        let clear = clear::view(&self.state, shown).point;
         let instances = instance_ids.map(|ids| ids.to_vec());
         let product = product_id.map(str::to_owned);
         let cursor = before.cloned();
         tokio::task::spawn_blocking(move || {
-            db.fetch_coordinator_instance_history_page(
+            db.fetch_coordinator_history_page_since(
                 cursor.as_ref(),
                 product.as_deref(),
                 None,
                 instances.as_deref(),
+                clear.as_ref(),
                 page_size,
             )
         })
@@ -2935,43 +2968,4 @@ mod failure_publication_tests {
 }
 
 #[cfg(test)]
-mod grpc_status_tests {
-    use super::*;
-
-    #[test]
-    fn typed_errors_keep_their_codes_and_internal_failures_are_opaque() {
-        let stale = grpc_status(
-            CoordinatorInstanceError::StaleGeneration {
-                expected: "old".into(),
-                current: "new".into(),
-            }
-            .into(),
-        );
-        assert_eq!(stale.code(), boss_client_grpc::Status::failed_precondition("x").code());
-        assert!(stale.message().contains("expected_generation_id"));
-
-        let invalid = grpc_status(CoordinatorInstanceError::InvalidArgument("bad id".into()).into());
-        assert_eq!(invalid.code(), boss_client_grpc::Status::invalid_argument("x").code());
-        assert_eq!(invalid.message(), "bad id");
-
-        let revoked = grpc_status(CoordinatorInstanceError::DeviceRevoked.into());
-        assert_eq!(
-            revoked.code(),
-            boss_client_grpc::Status::failed_precondition("x").code()
-        );
-
-        for precondition in [
-            CoordinatorInstanceError::ResetInProgress,
-            CoordinatorInstanceError::SessionChanged,
-            CoordinatorInstanceError::ReplacementBusy,
-        ] {
-            let status = grpc_status(precondition.into());
-            assert_eq!(status.code(), boss_client_grpc::Status::failed_precondition("x").code());
-        }
-
-        let internal = grpc_status(anyhow::anyhow!("tmux socket vanished"));
-        assert_eq!(internal.code(), boss_client_grpc::Status::internal("x").code());
-        assert_eq!(internal.message(), "coordinator instance operation failed");
-        assert!(!internal.message().contains("tmux"));
-    }
-}
+mod grpc_status_tests;

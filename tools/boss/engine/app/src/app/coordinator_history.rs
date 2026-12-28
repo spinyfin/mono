@@ -238,11 +238,14 @@ pub(super) async fn handle_fetch_history(
         _ => None,
     };
 
+    let clear = super::coordinator_chat::clear::view(server_state, boss_work_db::MAIN_COORDINATOR_INSTANCE_ID).point;
     match tokio::task::spawn_blocking(move || {
-        let mut page = work_db.fetch_coordinator_thread_history_page(
+        let mut page = work_db.fetch_coordinator_history_page_since(
             parsed_cursor.as_ref(),
             product_id.as_deref(),
             thread_id.as_deref(),
+            None,
+            clear.as_ref(),
             limit,
         )?;
         if !threads_enabled {

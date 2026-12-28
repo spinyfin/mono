@@ -67,6 +67,15 @@ final class CoordinatorChatViewModel {
         var refusedAttachments: [UUID: String] = [:]
     }
 
+    /// Earlier sessions read back under one view revision. A clear or restore
+    /// moves the revision on, and pages read before it no longer apply.
+    private struct LoadedHistory {
+        var revision: UInt64 = 0
+        var pages = ChatHistory()
+        var isLoading = false
+        var error: String?
+    }
+
     static let historyPageSize: UInt32 = 50
     /// Pages one "load earlier" reads while looking for something new to show.
     private static let historyPagesPerLoad = 5
@@ -81,10 +90,10 @@ final class CoordinatorChatViewModel {
     private var stopStates: [Instance: StopRecord] = [:]
     private var images: [ImageKey: ImageState] = [:]
 
-    private(set) var history = ChatHistory()
+    private var loadedHistory = LoadedHistory()
     private(set) var historyProductID: String?
-    private(set) var historyLoading = false
-    private(set) var historyError: String?
+    private(set) var supportsClearing = false
+    private var clearErrors: [Instance: String] = [:]
 
     @ObservationIgnored private let deviceID: String
     @ObservationIgnored private let transport: any CoordinatorChatTransport
@@ -157,6 +166,7 @@ final class CoordinatorChatViewModel {
         let task = Task {
             // A failure keeps the choices as they were; the stream says why.
             guard let instances = try? await transport.listInstances(), !Task.isCancelled else { return }
+            await refreshClearSupport()
             let hasMobile = instances.contains { $0.instanceID == instanceID(for: .mobile) }
             availableInstances = hasMobile ? [.mobile, .main] : [.main]
             if !hasMobile {
@@ -166,6 +176,11 @@ final class CoordinatorChatViewModel {
         }
         instanceTask = task
         return task
+    }
+
+    /// Read from the handshake, so it is only known once a call has connected.
+    func refreshClearSupport() async {
+        supportsClearing = await transport.supportsClearing()
     }
 
     func select(_ instance: Instance) {
@@ -644,7 +659,59 @@ final class CoordinatorChatViewModel {
         composers[destination] = composer
     }
 
+    // MARK: - Clearing
+
+    var canClearChat: Bool { supportsClearing && store.status == .live }
+
+    var canShowEarlierMessages: Bool { canClearChat && store.projection.state.cleared }
+
+    var clearError: String? { clearErrors[selected] }
+
+    /// Hides what the chat shows now. The session and its memory carry on.
+    @discardableResult
+    func clearChat() -> Task<Void, Never>? { setCleared(true) }
+
+    @discardableResult
+    func showEarlierMessages() -> Task<Void, Never>? { setCleared(false) }
+
+    /// The engine answers by sending the conversation again on the stream.
+    private func setCleared(_ cleared: Bool) -> Task<Void, Never>? {
+        guard canClearChat else { return nil }
+        // A sent message the chat shows now must not come back as pending.
+        pruneOutbox()
+        let instance = selected
+        let target = instanceID
+        clearErrors[instance] = nil
+        return Task {
+            do {
+                try await transport.setCleared(cleared, instanceID: target)
+            } catch {
+                let action = cleared ? "clear the chat" : "show earlier messages"
+                clearErrors[instance] = "Could not \(action). \(Self.describe(error))"
+            }
+        }
+    }
+
     // MARK: - History
+
+    private var viewRevision: UInt64 { store.projection.state.viewRevision }
+
+    private var currentHistory: LoadedHistory {
+        loadedHistory.revision == viewRevision ? loadedHistory : LoadedHistory(revision: viewRevision)
+    }
+
+    var history: ChatHistory { currentHistory.pages }
+    var historyLoading: Bool { currentHistory.isLoading }
+    var historyError: String? { currentHistory.error }
+
+    /// Whether to read a page unasked: after a clear or restore the chat may be
+    /// empty, and only a read says whether anything belongs above it.
+    var needsHistoryProbe: Bool {
+        let state = store.projection.state
+        return store.status == .live && !historyLoading && historyError == nil
+            && !history.isExhausted && history.nextPageToken.isEmpty
+            && (state.cleared || (state.viewRevision > 0 && store.projection.items.isEmpty))
+    }
 
     /// Narrows the earlier sessions read back to one product.
     func selectHistoryProduct(_ productID: String?) {
@@ -656,16 +723,15 @@ final class CoordinatorChatViewModel {
 
     private func resetHistory() {
         historyGeneration += 1
-        history = ChatHistory()
-        historyError = nil
-        historyLoading = false
+        loadedHistory = LoadedHistory(revision: viewRevision)
     }
 
     @discardableResult
     func loadOlder() -> Task<Void, Never>? {
         guard isActive, !historyLoading, !history.isExhausted else { return nil }
-        historyLoading = true
-        historyError = nil
+        if loadedHistory.revision != viewRevision { resetHistory() }
+        loadedHistory.isLoading = true
+        loadedHistory.error = nil
         let generation = historyGeneration
         return Task { await readHistory(generation: generation) }
     }
@@ -674,10 +740,11 @@ final class CoordinatorChatViewModel {
     /// conversation already on screen.
     private func readHistory(generation: Int) async {
         defer {
-            if generation == historyGeneration { historyLoading = false }
+            if generation == historyGeneration { loadedHistory.isLoading = false }
         }
+        let revision = loadedHistory.revision
         for _ in 0..<Self.historyPagesPerLoad {
-            guard generation == historyGeneration else { return }
+            guard generation == historyGeneration, revision == viewRevision else { return }
             var request = Boss_Client_V1_ListHistoryRequest()
             request.instanceID = instanceID
             request.pageSize = Self.historyPageSize
@@ -685,16 +752,16 @@ final class CoordinatorChatViewModel {
             if let historyProductID { request.productID = historyProductID }
             do {
                 let response = try await transport.history(request)
-                guard generation == historyGeneration else { return }
+                guard generation == historyGeneration, revision == viewRevision else { return }
                 let before = history.rows(excluding: store.projection.items).count
-                history.merge(response)
+                loadedHistory.pages.merge(response)
                 if history.isExhausted { return }
                 if history.rows(excluding: store.projection.items).count > before { return }
             } catch {
-                guard generation == historyGeneration else { return }
+                guard generation == historyGeneration, revision == viewRevision else { return }
                 // A page token the engine no longer takes: start over next time.
-                if (error as? RPCError)?.code == .invalidArgument { history = ChatHistory() }
-                historyError = Self.describe(error)
+                if (error as? RPCError)?.code == .invalidArgument { loadedHistory.pages = ChatHistory() }
+                loadedHistory.error = Self.describe(error)
                 return
             }
         }

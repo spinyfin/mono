@@ -50,7 +50,10 @@ public final class StreamStore<Projection: StreamProjection> {
     public private(set) var projection: Projection
     public private(set) var status: StreamStatus = .idle
 
-    @ObservationIgnored private let subscribe: Subscribe
+    /// `Subscribe` for a request that needs more of the held state than the cursor.
+    typealias SubscribeHolding = @Sendable (Projection, @escaping Deliver) async throws -> Void
+
+    @ObservationIgnored private let subscribe: SubscribeHolding
     @ObservationIgnored private let retrier: Retrier
     /// Which `run()` call owns the store; older ones must not write state.
     @ObservationIgnored private var runGeneration = 0
@@ -70,10 +73,18 @@ public final class StreamStore<Projection: StreamProjection> {
         case stopped(StreamStatus)
     }
 
-    init(projection: Projection, retrier: Retrier, subscribe: @escaping Subscribe) {
+    // The closure is not the last parameter, so a trailing closure always means `Subscribe`.
+    init(retrier: Retrier, subscribeHolding: @escaping SubscribeHolding, projection: Projection) {
         self.projection = projection
         self.retrier = retrier
-        self.subscribe = subscribe
+        self.subscribe = subscribeHolding
+    }
+
+    convenience init(projection: Projection, retrier: Retrier, subscribe: @escaping Subscribe) {
+        self.init(
+            retrier: retrier,
+            subscribeHolding: { held, deliver in try await subscribe(held.resumeCursor, deliver) },
+            projection: projection)
     }
 
     /// Creates a stream using the standard reconnect backoff.
@@ -155,7 +166,7 @@ public final class StreamStore<Projection: StreamProjection> {
             }
             try Task.checkCancellation()
             projection.prepareForSubscription()
-            try await subscribe(projection.resumeCursor) { frame in
+            try await subscribe(projection) { frame in
                 await self.receive(frame)
             }
             return reopenRequested ? .reopen : .disconnected

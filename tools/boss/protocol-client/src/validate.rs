@@ -57,6 +57,7 @@ required_fields! {
     CancelTurnRequest { instance_id, generation_id },
     RecreateInstanceRequest { instance_id, expected_generation_id },
     StopTurnRequest { instance_id, generation_id },
+    SetConversationClearedRequest { instance_id },
     GetWorkItemRequest { work_item_id },
     GetReviewGuideRequest { work_item_id },
     Cursor { epoch_id },

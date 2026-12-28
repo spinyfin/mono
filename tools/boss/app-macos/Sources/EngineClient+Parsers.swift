@@ -992,6 +992,8 @@ extension EngineClient {
                   let state = parseCoordinatorChatConnectionState(statePayload)
             else { return nil }
             return .state(state)
+        case "clear_state":
+            return parseCoordinatorChatClearState(payload["clear"]).map { .clearState($0) }
         case "threads":
             return .threads(
                 upserted: parseCoordinatorThreadSummaries(payload["upserted"]),
@@ -1003,6 +1005,14 @@ extension EngineClient {
         default:
             return nil
         }
+    }
+
+    func parseCoordinatorChatClearState(_ value: Any?) -> CoordinatorChatClearState? {
+        guard let payload = value as? [String: Any],
+              let cleared = payload["cleared"] as? Bool,
+              let revision = parseCoordinatorUInt64(payload["revision"])
+        else { return nil }
+        return CoordinatorChatClearState(cleared: cleared, revision: revision)
     }
 
     func parseCoordinatorThreadSummaries(_ value: Any?) -> [CoordinatorThreadSummary] {
@@ -1111,8 +1121,11 @@ extension EngineClient {
                     )
                 },
                 threads: parseCoordinatorThreadSummaries(payload["threads"]),
-                itemThreads: parseCoordinatorChatItemThreadTags(payload["item_threads"])
+                itemThreads: parseCoordinatorChatItemThreadTags(payload["item_threads"]),
+                clear: parseCoordinatorChatClearState(payload["clear"])
             ))
+        case "clear_state":
+            return parseCoordinatorChatClearState(payload).map { .clearState($0) }
         case "history":
             return .history(parseCoordinatorChatHistoryPage(payload))
         case "threads":

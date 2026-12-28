@@ -121,6 +121,10 @@ pub(super) enum Command {
         after_seq: u64,
         reply: oneshot::Sender<Box<CoordinatorChatFetchOutcome>>,
     },
+    ClearPoint {
+        now_ms: u64,
+        reply: oneshot::Sender<boss_protocol::CoordinatorChatClearPoint>,
+    },
     ActivitySnapshot {
         reply: oneshot::Sender<ChatActivitySnapshot>,
     },
@@ -546,6 +550,9 @@ impl Actor {
             }
             Command::Fetch { after_seq, reply } => {
                 let _ = reply.send(Box::new(self.fetch(after_seq)));
+            }
+            Command::ClearPoint { now_ms, reply } => {
+                let _ = reply.send(self.convo.reducer.clear_point(now_ms));
             }
             Command::ActivitySnapshot { reply } => {
                 let _ = reply.send(self.activity_snapshot());
@@ -1143,6 +1150,8 @@ impl Actor {
             state.supports_native_subagent_launch_mode = false;
         }
         CoordinatorChatFetchOutcome {
+            // The app filters what was cleared and fills this in.
+            clear: None,
             message_queue: Some(boss_protocol::CoordinatorChatMessageQueue {
                 withdrawal_enabled: self.wiring.tuning.withdrawal_gate.enabled(),
                 queued_client_message_ids: self

@@ -407,6 +407,15 @@ struct CoordinatorChatFetchOutcome: Equatable, Sendable {
     /// Threads for the product the engine had selected, open and closed.
     var threads: [CoordinatorThreadSummary] = []
     var itemThreads: [CoordinatorChatItemThreadTags] = []
+    /// Absent when the engine cannot clear the chat.
+    var clear: CoordinatorChatClearState? = nil
+}
+
+/// Whether the engine is hiding older messages. `revision` moves on every clear
+/// and restore, so anything loaded under another one is out of date.
+struct CoordinatorChatClearState: Equatable, Sendable {
+    let cleared: Bool
+    let revision: UInt64
 }
 
 /// Outcome of `FrontendRequest::CoordinatorChat`.
@@ -420,6 +429,7 @@ enum CoordinatorChatOutcome: Equatable, Sendable {
     case permissionAnswered(requestId: String)
     case fetch(CoordinatorChatFetchOutcome)
     case history(CoordinatorChatHistoryPage)
+    case clearState(CoordinatorChatClearState)
     /// Thread list, or the snapshots changed by a close, reopen, or seen mark.
     case threads(threads: [CoordinatorThreadSummary], threadsEnabled: Bool)
 }
@@ -429,6 +439,8 @@ enum CoordinatorChatTopicUpdate: Equatable, Sendable {
     case item(CoordinatorChatItem)
     case delta(CoordinatorChatMessageDelta)
     case state(CoordinatorChatConnectionState)
+    /// The chat was cleared or restored, possibly on another device.
+    case clearState(CoordinatorChatClearState)
     case threads(
         upserted: [CoordinatorThreadSummary],
         removedIds: [String],

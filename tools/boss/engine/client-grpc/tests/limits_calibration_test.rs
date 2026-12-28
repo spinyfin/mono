@@ -170,6 +170,8 @@ fn measure_protobuf_payload_sizes() {
                     cancel_requested: false,
                     model: "claude-opus-4-6".into(),
                     agent_name: "claude-code".into(),
+                    cleared: false,
+                    view_revision: 0,
                 }),
                 in_progress: Some(InProgressMessage {
                     item_id: format!("item-{}", turns + 1),
@@ -350,6 +352,7 @@ async fn measure_live_tonic_defaults_and_reconnect_burst() {
         .watch_conversation(with_epoch(WatchConversationRequest {
             instance_id: "main".into(),
             resume_cursor: None,
+            view_revision: 0,
         }))
         .await
         .unwrap()
@@ -375,6 +378,7 @@ async fn measure_live_tonic_defaults_and_reconnect_burst() {
                 epoch_id: epoch,
                 seq: 1,
             }),
+            view_revision: 0,
         }))
         .await
         .unwrap()
@@ -614,6 +618,7 @@ async fn live_cold_start_and_large_replay_succeed_with_limits_enabled() {
                 .watch_conversation(with_epoch(WatchConversationRequest {
                     instance_id: "main".into(),
                     resume_cursor: None,
+                    view_revision: 0,
                 }))
                 .await
                 .unwrap()
@@ -635,6 +640,7 @@ async fn live_cold_start_and_large_replay_succeed_with_limits_enabled() {
         .watch_conversation(with_epoch(WatchConversationRequest {
             instance_id: "main".into(),
             resume_cursor: None,
+            view_revision: 0,
         }))
         .await
         .unwrap()
@@ -661,6 +667,7 @@ async fn live_cold_start_and_large_replay_succeed_with_limits_enabled() {
                 epoch_id: epoch,
                 seq: 1,
             }),
+            view_revision: 0,
         }))
         .await
         .unwrap()
@@ -720,6 +727,7 @@ async fn flag_reload_accepts_new_connections_with_stalled_watch_stream() {
                 .watch_conversation(with_epoch(WatchConversationRequest {
                     instance_id: "main".into(),
                     resume_cursor: None,
+                    view_revision: 0,
                 }))
                 .await
                 .unwrap()
@@ -742,6 +750,7 @@ async fn flag_reload_accepts_new_connections_with_stalled_watch_stream() {
         .watch_conversation(with_epoch(WatchConversationRequest {
             instance_id: "main".into(),
             resume_cursor: None,
+            view_revision: 0,
         }))
         .await
         .unwrap()
@@ -865,6 +874,7 @@ async fn live_near_limit_images_and_subagent_burst_succeed_with_limits_enabled()
                 .watch_conversation(with_epoch(WatchConversationRequest {
                     instance_id: "main".into(),
                     resume_cursor: None,
+                    view_revision: 0,
                 }))
                 .await
                 .unwrap()
@@ -886,6 +896,7 @@ async fn live_near_limit_images_and_subagent_burst_succeed_with_limits_enabled()
         .watch_conversation(with_epoch(WatchConversationRequest {
             instance_id: "main".into(),
             resume_cursor: None,
+            view_revision: 0,
         }))
         .await
         .unwrap()
@@ -906,6 +917,7 @@ async fn live_near_limit_images_and_subagent_burst_succeed_with_limits_enabled()
                 epoch_id: accepted.generation_id,
                 seq: 1,
             }),
+            view_revision: 0,
         }))
         .await
         .unwrap()

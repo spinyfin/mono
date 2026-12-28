@@ -151,6 +151,7 @@ fn result_fetch_and_sent_round_trip() {
                 role: CoordinatorChatMessageRole::Coordinator,
                 text: "partial".into(),
             }),
+            clear: None,
         })),
     };
     let value = serde_json::to_value(&fetch).unwrap();

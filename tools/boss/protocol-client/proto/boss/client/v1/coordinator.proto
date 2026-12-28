@@ -19,6 +19,19 @@ service CoordinatorService {
   rpc StopTurn(StopTurnRequest) returns (StopTurnResponse);
   rpc RecreateInstance(RecreateInstanceRequest) returns (CoordinatorInstance);
   rpc ListHistory(ListHistoryRequest) returns (ListHistoryResponse);
+  // "Clear chat": hide everything shown so far, or bring it back. Changes only
+  // what WatchConversation and ListHistory return; the session is untouched.
+  // Advertised by the chat-clear/1 capability.
+  rpc SetConversationCleared(SetConversationClearedRequest) returns (SetConversationClearedResponse);
+}
+
+message SetConversationClearedRequest {
+  string instance_id = 1;
+  bool cleared = 2; // False restores the hidden history.
+}
+message SetConversationClearedResponse {
+  bool cleared = 1;
+  uint64 view_revision = 2;
 }
 
 message ListInstancesRequest {}
@@ -34,6 +47,9 @@ message EnsureInstanceRequest { string instance_id = 1; }
 message WatchConversationRequest {
   string instance_id = 1;
   Cursor resume_cursor = 2; // Omit for a cold-start snapshot.
+  // The ConversationState.view_revision of the items the client holds. A resume
+  // across a different revision answers with a SNAPSHOT instead of a replay.
+  uint64 view_revision = 3;
 }
 // Cold start: SNAPSHOT, CAUGHT_UP, live frames. Resume: replay, CAUGHT_UP, live.
 // A resume replays missing items and current state, then IN_PROGRESS if a message
@@ -77,6 +93,10 @@ message ConversationState {
   bool cancel_requested = 3;
   string model = 4;
   string agent_name = 5;
+  bool cleared = 6; // Older history is hidden.
+  // Changes on every clear or restore. Discard any ListHistory pages held under
+  // another revision.
+  uint64 view_revision = 7;
 }
 enum MessageRole {
   MESSAGE_ROLE_UNSPECIFIED = 0;

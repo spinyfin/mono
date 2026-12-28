@@ -68,7 +68,7 @@ struct CoordinatorChatPanel: View {
                     VStack(spacing: 0) {
                         // A failed initial history fetch leaves the transcript
                         // empty; keep its Retry control reachable.
-                        if model.historyLoadError != nil {
+                        if model.historyLoadError != nil || model.canShowEarlierMessages {
                             historyPaginationHeader
                                 .padding(.horizontal, 12)
                         }
@@ -384,6 +384,8 @@ struct CoordinatorChatPanel: View {
                 Spacer()
             }
             .padding(.vertical, 2)
+        } else {
+            CoordinatorChatShowEarlierButton(model: model)
         }
     }
 

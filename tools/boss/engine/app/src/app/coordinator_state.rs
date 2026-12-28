@@ -151,6 +151,9 @@ pub(super) struct CoordinatorState {
     /// `device:<device_id>` ACP instances). See [`super::coordinator_chat`].
     #[builder(default)]
     pub(super) chat: Arc<StdMutex<CoordinatorRegistry>>,
+    /// Per-conversation "clear chat" points. See [`super::coordinator_chat::clear`].
+    #[builder(default)]
+    pub(super) chat_views: Arc<super::coordinator_chat::clear::ChatViews>,
     /// Optional `BOSS_COORDINATOR_ACP_ADAPTER_CMD` override.
     pub(super) acp_adapter_cmd: Option<Vec<String>>,
     /// Work-item ids waiting for a coalesced coordinator-thread pass.

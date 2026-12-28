@@ -14,6 +14,7 @@ private final class FixtureChatTransportState: Sendable {
         var delivery: (@Sendable (Boss_Client_V1_ConversationFrame) async -> Bool)?
         var historyPage = 0
         var imageRequests: [String] = []
+        var viewRevision: UInt64 = 0
     }
 
     private let state = Mutex<State>(State())
@@ -35,6 +36,13 @@ private final class FixtureChatTransportState: Sendable {
         state.withLock {
             $0.historyPage += 1
             return $0.historyPage
+        }
+    }
+
+    func nextViewRevision() -> UInt64 {
+        state.withLock {
+            $0.viewRevision += 1
+            return $0.viewRevision
         }
     }
 
@@ -63,15 +71,12 @@ struct FixtureChatTransport: CoordinatorChatTransport {
         let phase = self.phase
         let largeMessages = self.largeMessages
         let longReplies = self.longReplies
-        let respondsToSend = self.respondsToSend
         let state = self.state
         return CoordinatorStreamStore(projection: ConversationProjection()) { _, deliver in
             for frame in Self.frames(phase: phase, largeMessages: largeMessages, longReplies: longReplies) {
                 guard await deliver(frame) else { return }
             }
-            if respondsToSend {
-                state.setDelivery(deliver)
-            }
+            state.setDelivery(deliver)
             #if targetEnvironment(simulator)
             if longReplies {
                 await MainActor.run {
@@ -101,7 +106,7 @@ struct FixtureChatTransport: CoordinatorChatTransport {
                 }
             }
             #endif
-            defer { if respondsToSend { state.clearDelivery() } }
+            defer { state.clearDelivery() }
             try await Task.sleep(for: .seconds(3600))
         }
     }
@@ -214,6 +219,28 @@ struct FixtureChatTransport: CoordinatorChatTransport {
         response.entries = [entry]
         response.nextPageToken = page < historyPages ? "\(page + 1)" : ""
         return response
+    }
+
+    func supportsClearing() async -> Bool { true }
+
+    /// What a clear leaves is what is still live: the question waiting for an
+    /// answer and any running agent.
+    func setCleared(_ cleared: Bool, instanceID: String) async throws {
+        var frames = Self.frames(phase: phase, largeMessages: largeMessages, longReplies: longReplies)
+        var snapshot = frames[0].snapshot
+        if cleared {
+            snapshot.items = snapshot.items.filter {
+                switch $0.body {
+                case .permission: true
+                case .activity(let activity): activity.kind == .agent && activity.status == "running"
+                default: false
+                }
+            }
+        }
+        snapshot.state.cleared = cleared
+        snapshot.state.viewRevision = state.nextViewRevision()
+        frames[0].body = .snapshot(snapshot)
+        for frame in frames { _ = await state.deliver(frame) }
     }
 
     private static let offline = RPCError(code: .unavailable, message: "Screenshot fixture")

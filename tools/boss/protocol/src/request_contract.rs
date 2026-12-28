@@ -431,6 +431,7 @@ pub fn request_contract(request: &FrontendRequest) -> RequestContract {
             }
             CoordinatorChatOperation::Send { .. }
             | CoordinatorChatOperation::Cancel
+            | CoordinatorChatOperation::SetCleared { .. }
             | CoordinatorChatOperation::WithdrawMessage { .. }
             | CoordinatorChatOperation::AnswerPermission { .. }
             | CoordinatorChatOperation::CloseThread { .. }

@@ -94,6 +94,74 @@ pub struct CoordinatorChatApiRetry {
     pub message: String,
 }
 
+/// The "show from here" point of a cleared chat. Clearing changes only what
+/// the chat shows: every record stays on disk and in the running session.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CoordinatorChatClearPoint {
+    /// Items created at or before this time are hidden.
+    pub cleared_before_ms: u64,
+    /// Items that were still live when the chat was cleared (an unanswered
+    /// question, a reply still arriving, a running agent) and so stay.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub kept: Vec<CoordinatorChatKeptItem>,
+}
+
+/// One item a [`CoordinatorChatClearPoint`] does not hide. Item ids repeat
+/// across sessions, so the creation time is part of the identity.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CoordinatorChatKeptItem {
+    pub item_id: String,
+    pub ts_ms: u64,
+}
+
+impl CoordinatorChatClearPoint {
+    pub fn shows(&self, item_id: &str, ts_ms: u64) -> bool {
+        ts_ms > self.cleared_before_ms
+            || self
+                .kept
+                .iter()
+                .any(|kept| kept.ts_ms == ts_ms && kept.item_id == item_id)
+    }
+}
+
+/// What one conversation currently shows.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CoordinatorChatView {
+    /// Moves on every clear and restore, so a client can tell that what it
+    /// holds no longer matches.
+    pub revision: u64,
+    /// `None` while the whole history is shown.
+    pub point: Option<CoordinatorChatClearPoint>,
+}
+
+impl CoordinatorChatView {
+    pub fn cleared(&self) -> bool {
+        self.point.is_some()
+    }
+
+    pub fn shows(&self, item_id: &str, ts_ms: u64) -> bool {
+        self.point.as_ref().is_none_or(|point| point.shows(item_id, ts_ms))
+    }
+
+    pub fn retain(&self, items: &mut Vec<CoordinatorChatItem>) {
+        items.retain(|item| self.shows(&item.id, item.ts_ms));
+    }
+
+    pub fn state(&self) -> CoordinatorChatClearState {
+        CoordinatorChatClearState {
+            cleared: self.cleared(),
+            revision: self.revision,
+        }
+    }
+}
+
+/// The part of a [`CoordinatorChatView`] an app needs to draw it.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CoordinatorChatClearState {
+    pub cleared: bool,
+    pub revision: u64,
+}
+
 /// Snapshot of a message currently being streamed by the coordinator.
 ///
 /// Streaming text is not stored per chunk in the completed item list; this
