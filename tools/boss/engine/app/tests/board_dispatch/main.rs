@@ -8,6 +8,7 @@ mod board_drag_launch;
 mod board_drag_refusal;
 mod dispatch_focus;
 mod dispatch_pause;
+mod human_step_completion;
 mod pause_broadcast;
 mod pause_bypass_held_ready;
 mod project_archive_cascade;

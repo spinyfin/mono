@@ -1273,7 +1273,7 @@ pub(super) async fn apply_work_item_patch(
 pub(super) async fn apply_work_item_patch_from(
     ctx: Dispatch,
     id: String,
-    patch: WorkItemPatch,
+    mut patch: WorkItemPatch,
     pause_bypass: Option<BoardDragPauseBypass>,
     board_gesture: bool,
     source: &str,
@@ -1339,6 +1339,18 @@ pub(super) async fn apply_work_item_patch_from(
             WorkItem::Task(t) | WorkItem::Chore(t) => Some(t),
             _ => None,
         });
+        // Only the registered app connection represents a person moving a card.
+        // CLI and worker patches still need an explicit completion summary.
+        if patch.status.as_deref() == Some("done")
+            && previous_task
+                .as_ref()
+                .is_some_and(|task| task.human_driven && task.status != TaskStatus::Done)
+            && server_state.feature_flags.is_enabled("app_human_step_completion")
+            && server_state.classify_peer(peer_pid) == PeerClass::Other
+            && coordinator_chat::is_app_session(&server_state, &session_id).await
+        {
+            patch.completion_summary = Some("Marked done in the app".to_owned());
+        }
         let previous_task_status = previous_task.as_ref().map(|task| task.status.clone());
         let previous_deferred = previous_task.as_ref().is_some_and(|task| task.deferred);
         let previous_block = previous_task
