@@ -524,6 +524,19 @@ pub(crate) fn mark_active_trunk_intent_awaiting_resubmit_in_tx(
     else {
         return Ok(false);
     };
+    // A PR whose draft has not been published yet cannot be submitted: hand
+    // the request back to the publication wait instead, so publication
+    // advances it to a resubmit as it would have before the hold.
+    let still_draft: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pr_draft_publications WHERE pr_url = ?1 AND published_at IS NULL)",
+        params![intent.pr_url],
+        |row| row.get(0),
+    )?;
+    let target = if still_draft {
+        crate::draft_publication_watch::TRUNK_INTENT_AWAITING_PUBLICATION
+    } else {
+        TRUNK_INTENT_AWAITING_RESUBMIT
+    };
     // Releasing a hold is the one way out of a confirmed-cancelled submission,
     // which `record_trunk_merge_intent_state_in_tx` refuses to overwrite.
     if from == TRUNK_INTENT_HELD_CANCELLED {
@@ -531,11 +544,11 @@ pub(crate) fn mark_active_trunk_intent_awaiting_resubmit_in_tx(
             "UPDATE trunk_merge_intents
              SET last_trunk_state = ?2, last_trunk_state_at = ?3
              WHERE id = ?1 AND status = 'active' AND last_trunk_state = ?4",
-            params![intent.id, TRUNK_INTENT_AWAITING_RESUBMIT, now_string(), from],
+            params![intent.id, target, now_string(), from],
         )?;
         return Ok(changed > 0);
     }
-    record_trunk_merge_intent_state_in_tx(conn, &intent.id, TRUNK_INTENT_AWAITING_RESUBMIT)
+    record_trunk_merge_intent_state_in_tx(conn, &intent.id, target)
 }
 
 #[cfg(test)]
@@ -930,5 +943,46 @@ mod tests {
             Some(TRUNK_INTENT_SUPERSEDED_BY_CONFLICT)
         );
         assert!(intent.last_trunk_state_at.is_some());
+    }
+
+    /// Releasing a hold on a PR whose draft is still unpublished goes back to
+    /// waiting for publication, never to a resubmit the queue would refuse;
+    /// once published, release resubmits.
+    #[test]
+    fn releasing_a_hold_on_an_unpublished_draft_waits_for_publication() {
+        let db = test_db();
+        let (_, task_id) = seed_task(&db, "held-draft");
+        let pr_url = "https://github.com/brianduff/flunge/pull/978";
+        db.record_draft_pr_created(pr_url, &task_id, false).unwrap();
+        db.insert_trunk_merge_intent(
+            TrunkMergeIntentInsertInput::builder()
+                .work_item_id(task_id.clone())
+                .pr_url(pr_url)
+                .pr_number(978)
+                .repo("brianduff/flunge")
+                .target_branch("main")
+                .initial_trunk_state(TRUNK_INTENT_HELD_CANCELLED)
+                .build(),
+        )
+        .unwrap()
+        .expect("inserted");
+
+        assert!(
+            db.mark_active_trunk_intent_awaiting_resubmit(&task_id, &[TRUNK_INTENT_HELD_CANCELLED])
+                .unwrap()
+        );
+        let state = |db: &WorkDb| {
+            db.get_active_trunk_merge_intent(&task_id)
+                .unwrap()
+                .unwrap()
+                .last_trunk_state
+        };
+        assert_eq!(
+            state(&db).as_deref(),
+            Some(crate::draft_publication_watch::TRUNK_INTENT_AWAITING_PUBLICATION)
+        );
+
+        db.record_draft_pr_published(pr_url, None, "test").unwrap();
+        assert_eq!(state(&db).as_deref(), Some(TRUNK_INTENT_AWAITING_RESUBMIT));
     }
 }
