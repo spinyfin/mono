@@ -258,9 +258,34 @@ final class WorkerConversationStatusTests: XCTestCase {
             runId: "run", activity: .waitOverdue, waitReason: "bazel test"
         ))
         let hung = resolve(live: conversationState(runId: "run", hungSince: "2026-12-23T10:00:00Z"))
-        XCTAssertEqual(waiting.kind, .waiting)
-        XCTAssertEqual(overdue.kind, .stuck)
-        XCTAssertEqual(hung.kind, .stuck)
+        XCTAssertEqual(waiting?.kind, .waiting)
+        XCTAssertEqual(overdue?.kind, .stuck)
+        XCTAssertEqual(hung?.kind, .stuck)
+    }
+
+    func testARunGoingNormallyHasNoBanner() {
+        for activity in [WorkerActivity.spawning, .working, .idle] {
+            XCTAssertNil(resolve(live: conversationState(runId: "run", activity: activity)), "\(activity)")
+        }
+        XCTAssertEqual(
+            resolve(live: conversationState(runId: "run", activity: .waitingForInput))?.title,
+            "Waiting for input"
+        )
+
+        var completed = WorkerConversationStatus.Input()
+        completed.runStatus = "completed"
+        XCTAssertNil(WorkerConversationStatus.resolve(completed))
+        completed.runStatus = "cancelled"
+        XCTAssertEqual(WorkerConversationStatus.resolve(completed)?.title, "Cancelled")
+    }
+
+    func testALoadFailureIsBanneredOnlyOverAConversation() {
+        var input = WorkerConversationStatus.Input()
+        input.loadPhase = .failed(reason: "Lost the connection to the engine.")
+        XCTAssertEqual(WorkerConversationStatus.resolve(input)?.kind, .unavailable)
+        // With nothing to show, the timeline states the failure itself.
+        input.hasContent = false
+        XCTAssertNil(WorkerConversationStatus.resolve(input))
     }
 
     func testARateLimitWaitSaysWhy() {
@@ -271,13 +296,13 @@ final class WorkerConversationStatusTests: XCTestCase {
             attempt: 2, maxRetries: 8, retryDelayMs: 30_000, message: "Rate limited by the provider"
         )
         let status = WorkerConversationStatus.resolve(input)
-        XCTAssertEqual(status.kind, .retrying)
-        XCTAssertEqual(status.detail, "Rate limited by the provider · retrying after a 30s delay")
+        XCTAssertEqual(status?.kind, .retrying)
+        XCTAssertEqual(status?.detail, "Rate limited by the provider · retrying after a 30s delay")
 
         input.apiRetry = CoordinatorChatApiRetry(
             attempt: 1, maxRetries: 8, retryDelayMs: 2_000, message: "Overloaded"
         )
-        XCTAssertEqual(WorkerConversationStatus.resolve(input).detail, "Overloaded · retrying shortly")
+        XCTAssertEqual(WorkerConversationStatus.resolve(input)?.detail, "Overloaded · retrying shortly")
     }
 
     func testARunThatIsOverSaysHowItEnded() {
@@ -285,16 +310,16 @@ final class WorkerConversationStatusTests: XCTestCase {
         input.runStatus = "failed"
         input.phase = .failed(reason: "model access denied")
         let failed = WorkerConversationStatus.resolve(input)
-        XCTAssertEqual(failed.kind, .failed)
-        XCTAssertEqual(failed.detail, "model access denied")
+        XCTAssertEqual(failed?.kind, .failed)
+        XCTAssertEqual(failed?.detail, "model access denied")
         XCTAssertTrue(WorkerConversationStatus.runIsOver(input))
 
         // Released by the engine, with no status on the feed yet.
-        let released = WorkerConversationStatus.resolve(WorkerConversationStatus.Input())
-        XCTAssertEqual(released.kind, .finished)
+        XCTAssertTrue(WorkerConversationStatus.runIsOver(WorkerConversationStatus.Input()))
+        XCTAssertNil(WorkerConversationStatus.resolve(WorkerConversationStatus.Input()))
     }
 
-    private func resolve(live: WorkerLiveState) -> WorkerConversationStatus {
+    private func resolve(live: WorkerLiveState) -> WorkerConversationStatus? {
         var input = WorkerConversationStatus.Input()
         input.live = WorkerSlotLiveSlice(live)
         return WorkerConversationStatus.resolve(input)
