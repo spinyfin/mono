@@ -6,6 +6,21 @@ import XCTest
 
 @MainActor
 final class CoordinatorChatLargeMessageTests: XCTestCase {
+    func testOpenedPeerPreservesLiteralMarkupAndLineBreaks() throws {
+        try AccessibilityTestHelpers.withAccessibilityTree {
+            let text = "# literal heading\n<tag>literal payload</tag>\n*asterisks* and _underscores_\n" +
+                String(repeating: "{\"key\": \"value\"}\n", count: 100)
+            let item = makeMessageItem(id: "literal-peer", seq: 1, role: .peer, text: text)
+            let hosted = hostedRow(CoordinatorChatItemRow(item: item))
+            defer { hosted.window.orderOut(nil) }
+            let toggle = try XCTUnwrap(findToggleElement(in: hosted.hosting))
+            toggle.press()
+            settle(hosted.hosting)
+            XCTAssertTrue(visibleText(in: hosted.hosting).contains(text),
+                "Opening a peer report must preserve its exact text, including markup and single newlines")
+        }
+    }
+
     func testByteThresholdBoundary() {
         let atLimit = String(repeating: "a", count: CoordinatorChatLargeMessagePresentation.byteThreshold)
         let atPresentation = CoordinatorChatLargeMessagePresentation(text: atLimit)
@@ -993,7 +1008,20 @@ final class CoordinatorChatLargeMessageTests: XCTestCase {
     }
 
     private func selectablePlainTexts(in root: NSView) -> [String] {
-        CoordinatorChatSelectionQuoteView.descendants(of: root, as: (any TextualSelectionHost).self)
+        var plain: [String] = []
+        AccessibilityTestHelpers.walk(root) { node in
+            let setter = NSSelectorFromString("setAccessibilitySelectedTextRange:")
+            guard node.responds(to: setter),
+                  let text = AccessibilityTestHelpers.value(of: node) as? String else { return }
+            typealias SetRange = @convention(c) (AnyObject, Selector, NSRange) -> Void
+            let setRange = unsafeBitCast(node.method(for: setter), to: SetRange.self)
+            setRange(node, setter, NSRange(location: 0, length: text.utf16.count))
+            if let selected = AccessibilityTestHelpers.property("accessibilitySelectedText", of: node) as? String {
+                plain.append(selected)
+            }
+            setRange(node, setter, NSRange(location: 0, length: 0))
+        }
+        return plain + CoordinatorChatSelectionQuoteView.descendants(of: root, as: (any TextualSelectionHost).self)
             .compactMap { textHost in
                 textHost.selectAll(nil)
                 defer { textHost.clearSelection() }

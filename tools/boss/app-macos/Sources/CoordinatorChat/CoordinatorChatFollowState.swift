@@ -62,6 +62,7 @@ final class CoordinatorChatFollowState {
     @ObservationIgnored var rowFrameDidReport: (@MainActor (String) -> Void)?
     @ObservationIgnored var userScrollDidEnd: (@MainActor () -> Void)?
     @ObservationIgnored var rowFramesDidUpdate: (@MainActor () -> Void)?
+    @ObservationIgnored var pendingTailRealizationID: String?
     @ObservationIgnored var tailRowDidRealize: (@MainActor (String) -> Void)?
     @ObservationIgnored var releaseRealizedAnchorRow: (@MainActor () -> Void)?
     @ObservationIgnored var positionReadingAnchorRow: (@MainActor (String, UnitPoint?, CGFloat) -> Void)?
@@ -115,6 +116,7 @@ final class CoordinatorChatFollowState {
     var hasPendingPrePhaseScroll: Bool { sawPrePhaseClipJump }
 
     func resetForFixture() {
+        pendingTailRealizationID = nil
         clearPrependAnchor?()
         pendingExplicitJump = nil
         pendingScroll = nil
@@ -236,6 +238,7 @@ final class CoordinatorChatFollowState {
     }
 
     func setNativeLiveScrolling(_ active: Bool) {
+        if active { pendingTailRealizationID = nil }
         let wasActive = isNativeLiveScrolling
         isNativeLiveScrolling = active
         if wasActive, !active, !isUserScrollInProgress {

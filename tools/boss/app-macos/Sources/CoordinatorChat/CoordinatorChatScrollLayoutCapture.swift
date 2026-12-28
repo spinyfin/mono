@@ -196,7 +196,9 @@ struct CoordinatorChatScrollLayoutCapture: NSViewRepresentable {
             }
             follow.prepareNativeDrawing = { [weak self] in self?.prepareForDrawing() }
             follow.nativeRowGeometryDidUpdate = { [weak self] rowID in
-                guard let self, self.readingAnchor?.rowID == rowID else { return }
+                guard let self else { return }
+                if self.pendingCollapseRestore?.entryID == rowID { self.applyPendingCollapseRestoreIfNeeded() }
+                guard self.readingAnchor?.rowID == rowID else { return }
                 self.observeReadingAnchorGeometry()
                 self.applyUnpinnedReadingAnchorIfNeeded()
             }
@@ -205,6 +207,7 @@ struct CoordinatorChatScrollLayoutCapture: NSViewRepresentable {
             }
             follow.rowFrameDidReport = { [weak self] rowID in
                 guard let self else { return }
+                if self.pendingCollapseRestore?.entryID == rowID { self.applyPendingCollapseRestoreIfNeeded() }
                 if rowID == self.readingAnchor?.rowID || rowID == self.follow.savedReadingAnchor?.rowID {
                     self.reportedAnchorRowID = rowID
                 }
@@ -316,12 +319,12 @@ struct CoordinatorChatScrollLayoutCapture: NSViewRepresentable {
             } else {
                 rowChanged = false
             }
-            guard docHeight != pending.documentHeight || rowChanged else { return }
+            guard rowChanged || (pending.rowHeight == nil && docHeight != pending.documentHeight) else { return }
             let maxOffset = max(0, docHeight + scroll.contentInsets.bottom - viewportHeight)
             let desiredY: CGFloat
             if pending.saved.wasFollowing {
                 desiredY = maxOffset
-            } else if let rowFrame = follow.rowFrames[pending.entryID],
+            } else if let rowFrame = frameForReadingAnchor(pending.entryID),
                let rowViewportOffset = pending.saved.rowViewportOffset
             {
                 desiredY = min(maxOffset, max(0, rowFrame.minY - rowViewportOffset))
@@ -329,8 +332,11 @@ struct CoordinatorChatScrollLayoutCapture: NSViewRepresentable {
                 desiredY = min(maxOffset, max(0, pending.saved.offsetY))
             }
 
-            scrollProgrammatically(to: desiredY, updateReadingAnchor: true)
             pendingCollapseRestore = nil
+            scrollProgrammatically(to: desiredY, updateReadingAnchor: false)
+            if !pending.saved.wasFollowing, let geometry = currentGeometry {
+                captureReadingAnchor(from: geometry, preservingRowID: pending.entryID)
+            }
             if pending.saved.wasFollowing, currentGeometry?.isAtBottom == true {
                 readingAnchor = nil
                 follow.resumeFollowingFromCollapseRestore()
@@ -506,7 +512,19 @@ struct CoordinatorChatScrollLayoutCapture: NSViewRepresentable {
 
         /// Reconcile actual row placement before AppKit draws it. This is a
         /// layout event, not a delayed scroll correcting a visible frame.
+        private var lastPresentationTrace: String?
+
         private func prepareForDrawing() {
+            defer {
+                if CoordinatorChatFollowState.traceEnabled, let geometry = currentGeometry {
+                    let frame = readingAnchor.flatMap { frameForReadingAnchor($0.rowID) }
+                    let sample = "present offset=\(geometry.offsetY) docH=\(geometry.contentSize.height) viewportH=\(geometry.containerSize.height) row=\(readingAnchor?.rowID ?? "nil") rowY=\(frame?.minY ?? -1) rowH=\(frame?.height ?? -1) remount=\(isSettlingRemountAnchor) following=\(follow.shouldFollowLayout)"
+                    if sample != lastPresentationTrace {
+                        lastPresentationTrace = sample
+                        follow.trace(sample)
+                    }
+                }
+            }
             guard !isPreparingNativeDrawing, !readingRange.isAdjusting, !follow.isFollowing,
                   !follow.isUserScrollInProgress, !isLiveScrolling,
                   !isExplicitJumpActive, anchorDistanceFromBottom == nil,
@@ -520,11 +538,11 @@ struct CoordinatorChatScrollLayoutCapture: NSViewRepresentable {
             if !isSettlingRemountAnchor, pendingDetachedUnpinnedOffsetY == nil,
                requestedRealizeRowID == nil, let geometry = currentGeometry,
                readingAnchor == nil || (readingAnchorIsAligned && readingAnchor.map({ abs($0.docWidthAtCapture - geometry.contentSize.width) >= 1 }) == true) {
-                captureReadingAnchor(from: geometry)
+                captureReadingAnchor(from: geometry, preservingRowID: readingAnchor?.rowID)
             }
         }
 
-        private func captureReadingAnchor(from geometry: CoordinatorChatScrollGeometry) {
+        private func captureReadingAnchor(from geometry: CoordinatorChatScrollGeometry, preservingRowID: String? = nil) {
             guard !follow.isFollowing else {
                 readingAnchor = nil
                 follow.savedReadingAnchor = nil
@@ -544,6 +562,7 @@ struct CoordinatorChatScrollLayoutCapture: NSViewRepresentable {
             var bestID: String?
             var bestFrame: CGRect?
             for (id, frame) in frames {
+                if let preservingRowID, id != preservingRowID { continue }
                 guard frame.height > 0,
                       frame.maxY > viewportMinY + 2,
                       frame.minY < viewportMaxY - 1
@@ -839,6 +858,17 @@ struct CoordinatorChatScrollLayoutCapture: NSViewRepresentable {
 
         private func recordClipBounds() {
             guard !readingRange.isAdjusting, !follow.isUserScrollInProgress, !isLiveScrolling, let geometry = currentGeometry else { return }
+            // A message-target scroll realizes lazy text but aligns above the
+            // transcript padding. Recognize that exact programmatic placement
+            // before interpreting it as a wheel movement away from the bottom.
+            if follow.shouldFollowLayout, let id = follow.pendingTailRealizationID,
+               let frame = frameForReadingAnchor(id),
+               abs(frame.maxY - geometry.containerSize.height - geometry.offsetY) < 1 {
+                follow.pendingTailRealizationID = nil
+                follow.noteProgrammaticAnchorAdjustment(geometry)
+                applySynchronousPinnedFollowIfNeeded(reason: "tailRealized")
+                return
+            }
             let previous = lastKnownGeometry
             let previousWidth = previous?.contentSize.width
             let discreteMovement = previous.map {

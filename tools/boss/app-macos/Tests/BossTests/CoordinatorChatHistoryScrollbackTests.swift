@@ -40,6 +40,42 @@ final class CoordinatorChatHistoryScrollbackTests: XCTestCase {
         guard case .lazy? = model.timelineSegments.last else { return XCTFail("New generation must not reuse old segments") }
     }
 
+    func testCollapsedAutomaticMessagesStayLazyAndExpansionInvalidatesClassification() {
+        let model = CoordinatorChatModel()
+        let prose = String(repeating: "Ordinary report text with wrapped prose. ", count: 90)
+        XCTAssertTrue((3000..<4096).contains(prose.utf8.count))
+        let items = (1...240).map { index in
+            makeMessage(id: "report-\(index)", seq: UInt64(index), tsMs: 1,
+                role: index.isMultiple(of: 2) ? .engine : .peer, text: prose)
+        }
+        model.loadFixture(generation: "reports", items: items)
+        func mountedMessages() -> [String] {
+            model.timelineSegments.compactMap {
+                if case let .mounted(.item(entry)) = $0 { return entry.id }
+                return nil
+            }
+        }
+        XCTAssertTrue(mountedMessages().isEmpty, "Single-row reports must remain virtualized")
+        let entryID = "gen:reports:report-240"
+        model.setMessageExpanded(entryID, true)
+        XCTAssertEqual(mountedMessages(), [entryID], "Only the expanded report needs permanent measurement")
+        model.setMessageExpanded(entryID, false)
+        XCTAssertTrue(mountedMessages().isEmpty, "Closing must release the oversized classification")
+
+        let probe = CoordinatorChatRenderProbe()
+        let host = NSHostingView(rootView: HostedCoordinatorChatPanel(model: model)
+            .environment(\.coordinatorChatRenderProbe, probe))
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 480, height: 680),
+            styleMask: [.titled], backing: .buffered, defer: false)
+        window.contentView = host
+        defer { window.contentView = nil }
+        settle(host)
+        let realized = probe.nativeRows.frames(in: host).count
+        print("COLLAPSED_REPORT_ROWS total=\(items.count) oversized=\(mountedMessages().count) realized=\(realized)")
+        XCTAssertGreaterThan(realized, 0)
+        XCTAssertLessThan(realized, items.count / 2, "A long collapsed transcript must virtualize most rows")
+    }
+
     // MARK: - Helpers
 
     private func makeState(

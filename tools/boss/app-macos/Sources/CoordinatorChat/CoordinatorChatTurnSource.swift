@@ -299,6 +299,13 @@ struct CoordinatorChatTurnSourceView: View {
         isExpanded ?? expansion ?? ((presentation.isCompactAutomatic && onSetExpanded != nil) ? false : startsExpanded)
     }
 
+    private var sourceBody: some View {
+        Text(source.content)
+            .font(.callout)
+            .textSelection(.enabled)
+            .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
     private func setExpanded(_ next: Bool, current: Bool) {
         setCoordinatorChatMessageExpanded(next, current: current, entryID: entryID, control: tailFollowControl) { value in
             onSetExpanded?(value)
@@ -316,7 +323,7 @@ struct CoordinatorChatTurnSourceView: View {
         VStack(alignment: .leading, spacing: 6) {
             if isCompact {
                 CoordinatorChatCompactAutomaticMessage(
-                    presentation: presentation, text: source.content, label: source.label,
+                    presentation: presentation, content: { sourceBody }, label: source.label,
                     icon: "person.crop.rectangle.stack", expanded: isOpen, setExpanded: toggle
                 )
             } else {
@@ -337,10 +344,7 @@ struct CoordinatorChatTurnSourceView: View {
             }
 
             if isOpen && !isCompact {
-                Text(source.content)
-                    .font(.callout)
-                    .textSelection(.enabled)
-                    .frame(maxWidth: .infinity, alignment: .leading)
+                sourceBody
             }
             CoordinatorChatThreadBadgeStrip(
                 badges: threadBadges,

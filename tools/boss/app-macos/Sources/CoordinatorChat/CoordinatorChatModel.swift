@@ -244,7 +244,7 @@ final class CoordinatorChatModel: ObservableObject {
 
     var timelineSegments: [CoordinatorChatTimelineSegment] {
         if let cachedTimelineSegments { return cachedTimelineSegments }
-        let segments = messageSizeCache.segments(of: timelineEntries)
+        let segments = messageSizeCache.segments(of: timelineEntries, expansionOverrides: messageExpansionOverrides)
         cachedTimelineSegments = segments
         return segments
     }
@@ -2745,6 +2745,7 @@ final class CoordinatorChatModel: ObservableObject {
     func setMessageExpanded(_ entryID: String, _ isExpanded: Bool) {
         guard messageExpansionOverrides[entryID] != isExpanded else { return }
         messageExpansionOverrides[entryID] = isExpanded
+        cachedTimelineSegments = nil
     }
 
     func invalidateTimelineProjectionCaches() {
