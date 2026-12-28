@@ -93,7 +93,6 @@ struct CoordinatorChatScrollLayoutCapture: NSViewRepresentable {
         }
         private var pendingDetachedUnpinnedOffsetY: CGFloat?
         private var pendingCollapseRestore: (entryID: String, saved: CoordinatorChatPreExpandPosition, documentHeight: CGFloat, rowHeight: CGFloat?)?
-        private var collapseRestoreRequestedRealizeRowID: String?
         private var lastPresentationTrace: String?
         var tailTargetID: String?
         private(set) var hasPendingEntryJump = false
@@ -307,10 +306,6 @@ struct CoordinatorChatScrollLayoutCapture: NSViewRepresentable {
 
         private func clearPendingCollapseRestore() {
             pendingCollapseRestore = nil
-            if collapseRestoreRequestedRealizeRowID != nil {
-                collapseRestoreRequestedRealizeRowID = nil
-                follow.releaseRealizedAnchorRow?()
-            }
         }
 
         private func beginCollapseRestore(entryID: String, saved: CoordinatorChatPreExpandPosition) {
@@ -352,16 +347,16 @@ struct CoordinatorChatScrollLayoutCapture: NSViewRepresentable {
                     return
                 }
                 let targetY = min(maxOffset, max(0, pending.saved.offsetY))
+                // Move the clip view directly so LazyVStack realizes rows
+                // around the saved offset without queuing a competing SwiftUI
+                // ScrollPosition update that could overwrite the measured
+                // rowViewportOffset correction after pending state clears.
                 scrollProgrammatically(to: targetY, updateReadingAnchor: false)
                 if pending.saved.rowViewportOffset == nil {
                     clearPendingCollapseRestore()
                     if let geometry = currentGeometry {
                         captureReadingAnchor(from: geometry)
                     }
-                } else if collapseRestoreRequestedRealizeRowID != pending.entryID,
-                          follow.positionReadingAnchorRow != nil {
-                    collapseRestoreRequestedRealizeRowID = pending.entryID
-                    follow.positionReadingAnchorRow?(pending.entryID, .top, targetY)
                 }
                 return
             }

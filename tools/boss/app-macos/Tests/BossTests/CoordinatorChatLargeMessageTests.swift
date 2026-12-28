@@ -785,12 +785,25 @@ final class CoordinatorChatLargeMessageTests: XCTestCase {
             XCTAssertTrue(AccessibilityTestHelpers.performPress(closeBottom))
             settle(host)
 
-            XCTAssertEqual(
-                scroll.documentVisibleRect.minY,
-                preOpenMinY,
-                accuracy: 4,
-                "Closing an opened automatic message must return the reader to their pre-open position"
-            )
+            if !openWhileFollowing && precedingCount > CoordinatorChatTimelineSegment.mountedRunLimit {
+                // Preceding lazy rows may finish measuring while the message is open,
+                // shifting document Y; assert the row returns to the same viewport offset.
+                let restoredMidFrame = try XCTUnwrap(probe.rowFrames["gen:fixture-gen-1:handoff-mid"])
+                let preOpenRowViewportOffset = midRowFrame.minY - preOpenMinY
+                XCTAssertEqual(
+                    restoredMidFrame.minY - scroll.documentVisibleRect.minY,
+                    preOpenRowViewportOffset,
+                    accuracy: 4,
+                    "Closing an opened automatic message must return the row to its pre-open viewport offset"
+                )
+            } else {
+                XCTAssertEqual(
+                    scroll.documentVisibleRect.minY,
+                    preOpenMinY,
+                    accuracy: 4,
+                    "Closing an opened automatic message must return the reader to their pre-open position"
+                )
+            }
             XCTAssertEqual(model.followState.isFollowing, openWhileFollowing)
 
             if !openWhileFollowing && followingCount > CoordinatorChatTimelineSegment.mountedRunLimit {
