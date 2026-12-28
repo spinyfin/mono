@@ -438,8 +438,11 @@ async fn flag_off_leaves_merge_flow_sweep_driven_as_before() {
     f.db.note_merge_intent_left_queue_at_head(&f.id, &f.pr, "merge_conflict", dequeue_at, Some(REJECTED))
         .unwrap();
 
-    // Await the same handler used by the subscriber so the negative assertions
-    // follow a completed delivery attempt, regardless of subscriber scheduling.
+    // Let the already-woken live subscriber receive and ignore the event before
+    // checking that the disabled flag leaves reconciliation to the sweep.
+    tokio::task::yield_now().await;
+
+    // Also exercise the gated handler directly with the flag disabled.
     let services = MergeFlowSubscriberServices::builder()
         .work_db(f.db.clone())
         .probe(f.probe.clone())
@@ -466,6 +469,12 @@ async fn flag_off_leaves_merge_flow_sweep_driven_as_before() {
     assert!(
         !f.has_deferred_conflict_observation(),
         "flag OFF must not record waiting_for_conflict_resolution before a sweep tick",
+    );
+
+    assert_eq!(
+        f.probe.call_count(&f.pr),
+        0,
+        "flag OFF must not probe before a sweep tick"
     );
 
     // Once a periodic sweep tick runs, it drives conflict resolution as before.
