@@ -2,11 +2,8 @@ import AppKit
 import QuartzCore
 import SwiftUI
 
-/// Indefinite status animation belongs to the compositor. SwiftUI's repeating
-/// symbol effect keeps its hosting graph rendering and laying out even when
-/// neither the symbol nor any model value changes (including mounted tabs).
-/// A layer opacity animation preserves the whole-symbol pulse without asking
-/// the main thread to render every frame.
+/// Working status is steady by default: neither the app nor WindowServer
+/// needs to draw idle frames. The runtime switch restores the old layer pulse.
 struct ProgressSymbol: NSViewRepresentable {
     let name: String
     let size: CGFloat
@@ -14,12 +11,20 @@ struct ProgressSymbol: NSViewRepresentable {
     let color: Color
     var isPulsing = true
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.compositorPolicy) private var policy
+    @Environment(\.compositorSurfaceVisible) private var surfaceVisible
+    @Environment(\.compositorReduceMotion) private var inheritedReduceMotion
 
     func makeNSView(context: Context) -> ProgressSymbolView { ProgressSymbolView() }
 
     func updateNSView(_ view: ProgressSymbolView, context: Context) {
         view.configure(name: name, size: size, weight: weight, color: NSColor(color),
-            pulsing: isPulsing && !reduceMotion)
+            pulsing: isPulsing && policy.animates(visible: surfaceVisible, reduceMotion: reduceMotion || inheritedReduceMotion),
+            suspendWhenHidden: policy.suspendHiddenAnimations)
+    }
+
+    static func dismantleNSView(_ view: ProgressSymbolView, coordinator: ()) {
+        view.layer?.removeAnimation(forKey: "progress")
     }
 
     func sizeThatFits(_ proposal: ProposedViewSize, nsView: ProgressSymbolView, context: Context) -> CGSize? {
@@ -31,6 +36,8 @@ final class ProgressSymbolView: NSImageView {
     private var symbol: String?
     private var pointSize: CGFloat = 0
     private var weight: NSFont.Weight?
+    private var requestedPulse = false
+    private var suspendWhenHidden = true
 
     init() {
         super.init(frame: .zero)
@@ -44,7 +51,8 @@ final class ProgressSymbolView: NSImageView {
     // The enclosing SwiftUI button owns clicks, tooltips, and accessibility.
     override func hitTest(_ point: NSPoint) -> NSView? { nil }
 
-    func configure(name: String, size: CGFloat, weight: NSFont.Weight, color: NSColor, pulsing: Bool) {
+    func configure(name: String, size: CGFloat, weight: NSFont.Weight, color: NSColor,
+                   pulsing: Bool, suspendWhenHidden: Bool = true) {
         if symbol != name || pointSize != size || self.weight != weight {
             symbol = name
             pointSize = size
@@ -53,8 +61,26 @@ final class ProgressSymbolView: NSImageView {
                 .withSymbolConfiguration(.init(pointSize: size, weight: weight))
         }
         if contentTintColor != color { contentTintColor = color }
+        requestedPulse = pulsing
+        self.suspendWhenHidden = suspendWhenHidden
+        updateAnimation()
+    }
+
+    // Lazy stacks can hide retained AppKit views without updating the SwiftUI
+    // environment. Observe that lifecycle as well as explicit pane visibility.
+    override func viewDidHide() {
+        super.viewDidHide()
+        updateAnimation()
+    }
+
+    override func viewDidUnhide() {
+        super.viewDidUnhide()
+        updateAnimation()
+    }
+
+    private func updateAnimation() {
         guard let layer else { return }
-        if pulsing {
+        if requestedPulse && (!suspendWhenHidden || !isHiddenOrHasHiddenAncestor) {
             guard layer.animation(forKey: "progress") == nil else { return }
             let pulse = CABasicAnimation(keyPath: "opacity")
             pulse.fromValue = 1

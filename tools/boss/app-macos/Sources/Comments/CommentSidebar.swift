@@ -282,19 +282,35 @@ private struct ThreadEntriesView: View {
     }
 }
 
-/// The bucket-2 "other party is typing" indicator, shown under a comment
-/// while its answer agent run is `.answering` (design § "Bucket 2" —
-/// "Thinking indicator"). Pulses via opacity rather than a canned SF Symbol
-/// content-transition effect so it doesn't require a newer macOS deployment
-/// target.
-private struct ThinkingIndicatorView: View {
+/// An answer in progress; shares the runtime animation and visibility policy.
+struct ThinkingIndicatorView: View {
+    @Environment(\.compositorPolicy) private var policy
+    @Environment(\.compositorSurfaceVisible) private var visible
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.compositorReduceMotion) private var inheritedReduceMotion
+
+    var body: some View {
+        if policy.animates(visible: visible, reduceMotion: reduceMotion || inheritedReduceMotion) {
+            LegacyThinkingIndicator()
+        } else {
+            Self.label
+        }
+    }
+
+    static var label: some View {
+        Label("Thinking…", systemImage: "ellipsis.bubble")
+        .font(.caption2)
+        .foregroundStyle(.secondary)
+    }
+}
+
+/// Removed from the graph when hidden, static, or Reduce Motion is selected.
+private struct LegacyThinkingIndicator: View {
     @State private var isPulsing = false
 
     var body: some View {
-        Label("Thinking…", systemImage: "ellipsis.bubble")
-            .font(.caption2)
-            .foregroundStyle(.secondary)
-            .opacity(isPulsing ? 0.35 : 1.0)
+        ThinkingIndicatorView.label
+            .opacity(isPulsing ? 0.35 : 1)
             .onAppear {
                 withAnimation(.easeInOut(duration: 0.8).repeatForever(autoreverses: true)) {
                     isPulsing = true

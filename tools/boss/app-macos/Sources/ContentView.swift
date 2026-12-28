@@ -158,6 +158,7 @@ private struct WindowContentView: View, @MainActor Equatable {
                 detail
             }
             .toolbar(removing: .sidebarToggle)
+            .compositorSurface(visible: model.navigationMode == .work)
             .opacity(model.navigationMode == .work ? 1 : 0)
             .allowsHitTesting(model.navigationMode == .work)
             .background {
@@ -171,6 +172,7 @@ private struct WindowContentView: View, @MainActor Equatable {
             }
 
             agentsView
+                .compositorSurface(visible: model.navigationMode == .agents)
                 .opacity(model.navigationMode == .agents ? 1 : 0)
                 .allowsHitTesting(model.navigationMode == .agents)
 
@@ -450,6 +452,7 @@ private struct WindowContentView: View, @MainActor Equatable {
         let _ = windowUpdates.generation
         let _ = UIUpdateCounters.shared.recordWindowBodyEvaluation()
         configuredContent
+            .compositorPolicy(CompositorPolicy(flags: model.featureFlags))
         // `model.workErrorMessage` is deliberately NOT an `.alert` here: it
         // renders as the passive `WorkNoticeBanner` in `chromeBanners`
         // below. The two alerts that remain are decisions about an action
@@ -890,6 +893,7 @@ private struct WindowContentView: View, @MainActor Equatable {
                 BoardRefreshOverlay {
                     ZStack {
                         workBoard()
+                            .compositorSurface(visible: model.navigator.mode == .kanban)
                             .opacity(model.navigator.mode == .kanban ? 1 : 0)
                             .allowsHitTesting(model.navigator.mode == .kanban)
                             .disabled(model.navigator.mode != .kanban)
@@ -1177,12 +1181,17 @@ struct HostedCoordinatorChatPanel: View {
 /// boundary for Agents so status text cannot remeasure sibling surfaces.
 struct ParentSizedPanel<Content: View & Equatable>: NSViewRepresentable {
     let content: Content
+    @Environment(\.compositorPolicy) private var compositorPolicy
+    @Environment(\.compositorSurfaceVisible) private var surfaceVisible
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.compositorReduceMotion) private var inheritedReduceMotion
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.isEnabled) private var isEnabled
 
     private var root: ParentSizedPanelContent<Content> {
         ParentSizedPanelContent(content: content, colorScheme: colorScheme,
-            isEnabled: isEnabled)
+            isEnabled: isEnabled, compositorPolicy: compositorPolicy, surfaceVisible: surfaceVisible,
+            reduceMotion: reduceMotion || inheritedReduceMotion)
     }
 
     func makeNSView(context: Context) -> AppIdleHostingView<ParentSizedPanelContent<Content>> {
@@ -1205,9 +1214,15 @@ struct ParentSizedPanelContent<Content: View & Equatable>: View, @MainActor Equa
     let content: Content
     let colorScheme: ColorScheme
     let isEnabled: Bool
+    var compositorPolicy = CompositorPolicy()
+    var surfaceVisible = true
+    var reduceMotion = false
 
     var body: some View {
         content.environment(\.colorScheme, colorScheme).environment(\.isEnabled, isEnabled)
+            .compositorPolicy(compositorPolicy)
+            .environment(\.compositorSurfaceVisible, surfaceVisible)
+            .environment(\.compositorReduceMotion, reduceMotion)
     }
 }
 

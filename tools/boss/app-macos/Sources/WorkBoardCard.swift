@@ -741,9 +741,9 @@ struct WorkBoardCardView: View, @MainActor Equatable {
                         .strokeBorder(borderColor, lineWidth: snap.isSelected ? 2 : 1)
                 )
         )
-        .shadow(
-            color: (snap.boardStyle == .airy || snap.boardStyle == .elevated) ? Color.black.opacity(0.07) : .clear,
-            radius: 4, x: 0, y: 1.5
+        .compositorShadow(
+            opacity: (snap.boardStyle == .airy || snap.boardStyle == .elevated) ? 0.07 : 0,
+            radius: 4, y: 1.5, cornerRadius: 12
         )
         .draggable(snap.id)
         // Plain assignment, NOT `withAnimation`. `withAnimation` sets

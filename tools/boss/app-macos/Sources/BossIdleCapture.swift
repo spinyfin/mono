@@ -19,7 +19,7 @@ final class BossIdleScenario {
     private let doingSections: [String: DoingSection]
     private var publishedWorkers: [WorkerLiveState] = []
 
-    init(hostWindow: Bool = true) {
+    init(compositor: Bool = false, hostWindow: Bool = true) {
         let defaults = UserDefaults(suiteName: defaultsName)!
         model = ChatViewModel(socketPath: "/tmp/boss-idle-\(UUID().uuidString).sock", defaults: defaults)
         model.engine.simulateConnectedForTesting = true
@@ -55,7 +55,8 @@ final class BossIdleScenario {
                 projectId: projects[index % 10].id, projectName: projects[index % 10].name,
                 hostId: WorkerLiveState.localHostId, startedAt: "2026-12-14T12:00:00Z", pool: "main",
                 workItemId: tasks[index].id,
-                workItemName: tasks[index].name, productId: product.id)
+                workItemName: tasks[index].name, productId: product.id,
+                conversationFeed: compositor && index == 0)
         }
         let runtimes = tasks.prefix(50).enumerated().map { index, task in
             WorkTaskRuntime(workItemID: task.id, executionStatus: "running", runStatus: "running",
@@ -69,12 +70,19 @@ final class BossIdleScenario {
         model.applyEventForTest(.workTree(product: product, projects: projects, tasks: tasks, chores: [],
             taskRuntimes: runtimes, dependencies: [], ideas: []))
         model.applyEventForTest(.workerLiveStatesList(states: workers, doingSections: doingSections))
+        if compositor { CompositorFixtureData.seed(model) }
         model.coordinatorChat.appSessionRegistered()
         model.coordinatorChat.loadFixture(items: CoordinatorChatPerformanceFixture.model(historyItems: 500).items)
         model.isBossPanelCollapsed = false
         model.bossPanelWidth = 420
-        window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1500, height: 900),
-            styleMask: [.titled, .closable, .resizable], backing: .buffered, defer: false)
+        let rect = NSRect(x: 0, y: 0, width: 1500, height: 900)
+        if compositor {
+            window = CompositorTestWindow(contentRect: rect,
+                styleMask: [.titled, .closable, .resizable], backing: .buffered, defer: false)
+        } else {
+            window = NSWindow(contentRect: rect,
+                styleMask: [.titled, .closable, .resizable], backing: .buffered, defer: false)
+        }
         window.isReleasedWhenClosed = false
         if hostWindow {
             window.contentView = AppIdleHostingView(rootView: ContentView(model: model)

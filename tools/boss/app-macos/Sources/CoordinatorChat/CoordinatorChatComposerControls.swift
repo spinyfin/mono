@@ -80,6 +80,6 @@ struct CoordinatorChatJumpToLatestButton: View {
         }
         .buttonStyle(.borderedProminent)
         .controlSize(.small)
-        .shadow(color: .black.opacity(0.18), radius: 4, y: 2)
+        .compositorShadow(opacity: 0.18, radius: 4, y: 2, cornerRadius: 6)
     }
 }

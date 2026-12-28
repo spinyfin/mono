@@ -29,6 +29,7 @@ struct WorkerConversationPane: View {
         .background(Color(nsColor: .textBackgroundColor))
         .environment(\.coordinatorChatSpeakers, .worker)
         .environment(\.coordinatorChatAgentStatusClock, store.usesAgentStatusClock)
+        .compositorSurface(visible: isVisible)
         .onAppear { store.watch(watchTarget, owner: owner) }
         .onChange(of: watchTarget) { _, target in store.watch(target, owner: owner) }
         .onDisappear { store.watch(nil, owner: owner) }

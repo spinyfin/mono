@@ -20,6 +20,7 @@ struct AgentSurfaceCollection<Content: View>: View {
                 content(runId, location.visible)
                     .frame(width: location.frame.width, height: location.frame.height)
                     .position(x: location.frame.midX, y: location.frame.midY)
+                    .compositorSurface(visible: location.visible)
                     .opacity(location.visible ? 1 : 0)
                     .allowsHitTesting(location.visible)
                     .accessibilityHidden(!location.visible)
