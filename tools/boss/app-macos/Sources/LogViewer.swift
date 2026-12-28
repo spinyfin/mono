@@ -592,7 +592,7 @@ struct LogViewer: View {
 
     private var header: some View {
         HStack(spacing: 12) {
-            Text("Activity Log")
+            Text("Diagnostics Logs")
                 .font(.headline)
             Spacer()
             Text("\(model.entryCount) entries")

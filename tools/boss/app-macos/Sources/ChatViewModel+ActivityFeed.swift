@@ -17,6 +17,7 @@ extension ChatViewModel {
     /// The window appeared: load for the current filters, or catch up.
     func activityFeedAppeared() {
         activityFeedVisible = true
+        refreshWorkSubscriptions(refreshRemediation: false)
         if activityFeed.key != activityFeedRequestKey || !activityFeed.hasLoaded {
             reloadActivityFeed()
         } else {
@@ -28,11 +29,16 @@ extension ChatViewModel {
         activityFeedVisible = false
         activityFeedRefreshTask?.cancel()
         activityFeedRefreshTask = nil
+        refreshWorkSubscriptions(refreshRemediation: false)
     }
 
     func setActivityFeedFilters(_ filters: ActivityFeedFilters) {
         guard filters != activityFeed.filters else { return }
+        let scopeChanged = filters.scope != activityFeed.filters.scope
         activityFeed.filters = filters
+        if scopeChanged {
+            refreshWorkSubscriptions(refreshRemediation: false)
+        }
         reloadActivityFeed()
     }
 
@@ -74,6 +80,10 @@ extension ChatViewModel {
         activityFeed.showWaiting()
     }
 
+    func jumpToLatestActivity() {
+        reloadActivityFeed()
+    }
+
     private func requestActivityFeed(purpose: ActivityFeedPurpose, key: ActivityFeedRequestKey, cursor: ActivityFeedCursor?) {
         let requestID = isConnected
             ? engine.sendGetActivityFeed(key: key, cursor: cursor, limit: ActivityFeedState.pageSize)
@@ -86,7 +96,10 @@ extension ChatViewModel {
     }
 
     func receiveActivityFeed(_ page: ActivityFeedPage, requestId: String?) {
-        _ = activityFeed.receive(page, requestID: requestId)
+        guard activityFeed.receive(page, requestID: requestId) else { return }
+        if activityFeedVisible, activityFeed.needsOlderPageToFill {
+            loadOlderActivity()
+        }
     }
 
     func receiveActivityFeedError(message: String, requestId: String?) -> Bool {

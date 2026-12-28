@@ -256,7 +256,7 @@ struct ActivityLogView: View {
 
     private var headerBar: some View {
         HStack(spacing: 12) {
-            Text("Activity Log")
+            Text("Diagnostics Events")
                 .font(.title3.bold())
             Spacer()
             VStack(alignment: .trailing, spacing: 2) {

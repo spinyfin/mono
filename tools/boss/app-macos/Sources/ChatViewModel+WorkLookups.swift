@@ -241,6 +241,11 @@ extension ChatViewModel {
         if let productID = currentSelectedProductID {
             topics.insert(workTopic(forProductID: productID))
         }
+        if activityFeedVisible, activityFeed.filters.scope == .allProducts {
+            for product in products {
+                topics.insert(workTopic(forProductID: product.id))
+            }
+        }
         return topics
     }
 

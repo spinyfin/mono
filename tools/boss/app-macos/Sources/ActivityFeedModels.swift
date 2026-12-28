@@ -66,7 +66,7 @@ struct ActivityFeedPage: Decodable, Equatable, Sendable {
 /// Event types offered by the type filter. Each passes its kinds to the engine
 /// unchanged; the engine decides what the feed contains.
 enum ActivityEventType: String, CaseIterable, Identifiable, Sendable {
-    case created, started, failed, pullRequest, review, merge, removed
+    case created, started, failed, attention, pullRequest, review, merge, removed
 
     var id: String { rawValue }
 
@@ -75,6 +75,7 @@ enum ActivityEventType: String, CaseIterable, Identifiable, Sendable {
         case .created: "Created"
         case .started: "Started"
         case .failed: "Failed"
+        case .attention: "Needs attention"
         case .pullRequest: "Pull request"
         case .review: "Review"
         case .merge: "Merge"
@@ -87,6 +88,7 @@ enum ActivityEventType: String, CaseIterable, Identifiable, Sendable {
         case .created: ["work_item_created"]
         case .started: ["work_item_started", "work_item_resumed"]
         case .failed: ["work_item_failed"]
+        case .attention: ["attention_raised", "decision_recorded", "ci_result"]
         case .pullRequest: ["pr_opened", "pr_drafted", "pr_published", "pr_returned_to_draft"]
         case .review: ["review_started", "review_completed"]
         case .merge: ["merge_requested", "merge_queued", "merge_deferred", "merge_dequeued", "merge_ended", "pr_merged"]
@@ -171,9 +173,9 @@ struct ActivityFeedPendingRequest: Equatable, Sendable {
 /// Everything the Activity window shows, with the rules that keep rendering
 /// bounded and keep the row being read where it is.
 struct ActivityFeedState {
-    /// The most rows kept and rendered. Older events stay reachable by narrowing
-    /// the filters, so a window left open and scrolled for hours cannot grow
-    /// without bound.
+    /// The most rows kept and rendered in memory at once. As older pages arrive
+    /// past this limit, the newest rows are dropped from the front so scrolling
+    /// continues through the full history without unbounded growth.
     static let displayLimit = 1_000
     static let pageSize = 50
     static let disabledErrorPrefix = "activity feed is disabled"
@@ -185,7 +187,7 @@ struct ActivityFeedState {
     private(set) var sections: [ActivityFeedSection] = []
     private(set) var nextCursor: ActivityFeedCursor?
     private(set) var hasLoaded = false
-    private(set) var reachedDisplayLimit = false
+    private(set) var droppedNewerCount = 0
     private(set) var pending: ActivityFeedPendingRequest?
     /// A newer first page held back so it cannot shift rows being read.
     private(set) var waiting: ActivityFeedPage?
@@ -198,16 +200,24 @@ struct ActivityFeedState {
     var loadingFirstPage: Bool { pending?.purpose == .reload }
     var loadingOlder: Bool { pending?.purpose == .older }
     var isEmpty: Bool { events.isEmpty }
+    var hasDroppedNewer: Bool { droppedNewerCount > 0 }
 
     /// How many events arrived while reading that are not shown yet.
     var waitingCount: Int {
         guard let waiting else { return 0 }
+        if hasDroppedNewer { return waiting.events.count }
         let shown = Set(events.map(\.id))
         return waiting.events.filter { !shown.contains($0.id) }.count
     }
 
     var canLoadOlder: Bool {
-        hasLoaded && nextCursor != nil && !loading && olderError == nil && !reachedDisplayLimit
+        hasLoaded && nextCursor != nil && !loading && olderError == nil
+    }
+
+    /// True when the feed has no visible rows yet but the engine still has
+    /// older ledger rows to scan.
+    var needsOlderPageToFill: Bool {
+        isEmpty && canLoadOlder
     }
 
     /// Start a request. Returns the generation to watch for a timeout, or nil
@@ -223,7 +233,7 @@ struct ActivityFeedState {
             sections = []
             nextCursor = nil
             hasLoaded = false
-            reachedDisplayLimit = false
+            droppedNewerCount = 0
             waiting = nil
             olderError = nil
             disabled = false
@@ -291,14 +301,15 @@ struct ActivityFeedState {
         guard let page = waiting else { return }
         waiting = nil
         let shown = Set(events.map(\.id))
-        if page.events.contains(where: { shown.contains($0.id) }) {
+        if !hasDroppedNewer, page.events.contains(where: { shown.contains($0.id) }) {
             // Contiguous with what is shown: put the new rows above it.
             let incoming = Set(page.events.map(\.id))
             let floor = page.events.last?.ledgerId ?? Int64.max
             let older = events.filter { !incoming.contains($0.id) && $0.ledgerId < floor }
             setEvents(page.events + older, cursor: nextCursor)
         } else {
-            // More new events than one page: the older shown rows are no longer adjacent.
+            // More new events than one page, or the window had slid past the newest rows.
+            droppedNewerCount = 0
             setEvents(page.events, cursor: page.nextCursor)
         }
     }
@@ -309,6 +320,11 @@ struct ActivityFeedState {
 
     private mutating func refreshed(_ page: ActivityFeedPage) {
         guard hasLoaded, !events.isEmpty else {
+            // Do not rewind the cursor to the first page while scanning sparse empty pages.
+            if hasLoaded && events.isEmpty && page.events.isEmpty {
+                return
+            }
+            droppedNewerCount = 0
             setEvents(page.events, cursor: page.nextCursor)
             hasLoaded = true
             return
@@ -318,9 +334,16 @@ struct ActivityFeedState {
     }
 
     private mutating func appendOlder(_ page: ActivityFeedPage) {
-        let shown = Set(events.map(\.id))
-        let older = page.events.filter { !shown.contains($0.id) }
-        setEvents(events + older, cursor: page.nextCursor)
+        var seen = Set<String>()
+        var kept = (events + page.events).filter { seen.insert($0.id).inserted }
+        if kept.count > Self.displayLimit {
+            let dropCount = kept.count - Self.displayLimit
+            kept.removeFirst(dropCount)
+            droppedNewerCount += dropCount
+        }
+        events = kept
+        sections = Self.sections(kept)
+        nextCursor = page.nextCursor
     }
 
     private mutating func setEvents(_ incoming: [ActivityFeedEvent], cursor: ActivityFeedCursor?) {
@@ -328,14 +351,10 @@ struct ActivityFeedState {
         var kept = incoming.filter { seen.insert($0.id).inserted }
         if kept.count > Self.displayLimit {
             kept.removeLast(kept.count - Self.displayLimit)
-            reachedDisplayLimit = true
-            nextCursor = nil
-        } else {
-            reachedDisplayLimit = false
-            nextCursor = cursor
         }
         events = kept
         sections = Self.sections(kept)
+        nextCursor = cursor
     }
 
     /// The per-item history's day grouping, applied to the newest-first feed.

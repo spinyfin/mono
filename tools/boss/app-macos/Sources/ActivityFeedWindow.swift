@@ -16,15 +16,11 @@ struct ActivityFeedWindow: View {
         VStack(spacing: 0) {
             ActivityFeedFilterBar(model: model, state: state)
             Divider()
-            if !model.isConnected {
-                Label("Offline · reconnect to update activity", systemImage: "wifi.slash")
-                    .font(.callout).foregroundStyle(.secondary)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(.horizontal, 16).padding(.vertical, 6)
-            }
-            if state.error != nil, !state.isEmpty { errorBanner(state) }
-            if state.waitingCount > 0 { waitingButton(state.waitingCount) }
-            content(state).frame(maxWidth: .infinity, maxHeight: .infinity)
+            content(state)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .overlay(alignment: .top) {
+                    topOverlays(state)
+                }
         }
         .frame(minWidth: 620, minHeight: 360)
         .accessibilityIdentifier("activity-feed-window")
@@ -43,6 +39,29 @@ struct ActivityFeedWindow: View {
         }
         .onChange(of: model.isConnected) { _, connected in
             if loadsOnAppear, connected { model.activityFeedAppeared() }
+        }
+    }
+
+    @ViewBuilder private func topOverlays(_ state: ActivityFeedState) -> some View {
+        let showOffline = !model.isConnected
+        let showError = state.error != nil && !state.isEmpty
+        let showWaiting = state.waitingCount > 0
+        let showBackToLatest = state.hasDroppedNewer && !showWaiting
+        if showOffline || showError || showWaiting || showBackToLatest {
+            VStack(spacing: 6) {
+                if showOffline {
+                    Label("Offline · reconnect to update activity", systemImage: "wifi.slash")
+                        .font(.callout).foregroundStyle(.secondary)
+                        .padding(.horizontal, 12).padding(.vertical, 6)
+                        .background(.regularMaterial, in: Capsule())
+                        .overlay(Capsule().strokeBorder(Color.primary.opacity(0.08), lineWidth: 1))
+                }
+                if showError { errorBanner(state) }
+                if showWaiting { waitingButton(state.waitingCount) }
+                if showBackToLatest { backToLatestButton() }
+            }
+            .padding(.top, 8)
+            .padding(.horizontal, 16)
         }
     }
 
@@ -65,6 +84,21 @@ struct ActivityFeedWindow: View {
             }
         } else if !state.hasLoaded {
             ProgressView("Loading activity…").frame(maxWidth: .infinity, maxHeight: .infinity)
+        } else if state.isEmpty, let cursor = state.nextCursor {
+            if let error = state.olderError {
+                ContentUnavailableView {
+                    Label("Older activity could not be loaded", systemImage: "exclamationmark.triangle")
+                } description: {
+                    Text(FriendlyDateProse.engine(error).text)
+                } actions: {
+                    Button("Retry") { model.retryOlderActivity() }
+                }
+            } else {
+                ProgressView("Loading older activity…")
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .id(cursor.seq)
+                    .onAppear { model.loadOlderActivity() }
+            }
         } else if state.isEmpty {
             ContentUnavailableView {
                 Label("No activity yet", systemImage: "list.bullet.rectangle")
@@ -89,13 +123,11 @@ struct ActivityFeedWindow: View {
 
     private func feed(_ state: ActivityFeedState) -> some View {
         let showsProduct = state.filters.scope == .allProducts
+        let firstSectionID = state.sections.first?.id
         return ScrollView {
-            LazyVStack(alignment: .leading, spacing: 20) {
+            LazyVStack(alignment: .leading, spacing: 0, pinnedViews: []) {
                 ForEach(state.sections) { section in
-                    VStack(alignment: .leading, spacing: 0) {
-                        Text(WorkItemHistoryPresentation.dayLabel(section.date))
-                            .font(.headline)
-                            .padding(.bottom, 6)
+                    Section {
                         ForEach(section.rows) { row in
                             ActivityFeedRowView(
                                 row: row, showsProduct: showsProduct,
@@ -103,6 +135,11 @@ struct ActivityFeedWindow: View {
                                 reveal: { reveal(row.event.event.workItemId, row: row) }
                             )
                         }
+                    } header: {
+                        Text(WorkItemHistoryPresentation.dayLabel(section.date))
+                            .font(.headline)
+                            .padding(.top, section.id == firstSectionID ? 0 : 14)
+                            .padding(.bottom, 6)
                     }
                 }
                 footer(state)
@@ -113,10 +150,7 @@ struct ActivityFeedWindow: View {
     }
 
     @ViewBuilder private func footer(_ state: ActivityFeedState) -> some View {
-        if state.reachedDisplayLimit {
-            Text("Showing the newest \(state.events.count) events. Narrow the filters to see older ones.")
-                .font(.callout).foregroundStyle(.secondary)
-        } else if let error = state.olderError {
+        if let error = state.olderError {
             HStack {
                 Label("Older activity could not be loaded.", systemImage: "exclamationmark.triangle")
                     .foregroundStyle(.orange)
@@ -124,8 +158,11 @@ struct ActivityFeedWindow: View {
                 Button("Retry") { model.retryOlderActivity() }
             }
             .font(.callout)
+            .padding(.top, 12)
         } else if state.loadingOlder {
-            ProgressView().controlSize(.small).frame(maxWidth: .infinity)
+            ProgressView().controlSize(.small)
+                .frame(maxWidth: .infinity)
+                .padding(.top, 12)
         } else if let cursor = state.nextCursor {
             // A new cursor is a new view, so it reads again while still on screen.
             Color.clear.frame(height: 1)
@@ -140,10 +177,11 @@ struct ActivityFeedWindow: View {
                 .foregroundStyle(.orange)
                 .help(FriendlyDateProse.engine(state.error ?? "").text)
             Button("Retry") { model.retryActivityFeed() }
-            Spacer()
         }
         .font(.callout)
-        .padding(.horizontal, 16).padding(.vertical, 6)
+        .padding(.horizontal, 12).padding(.vertical, 6)
+        .background(.regularMaterial, in: Capsule())
+        .overlay(Capsule().strokeBorder(Color.orange.opacity(0.35), lineWidth: 1))
     }
 
     private func waitingButton(_ count: Int) -> some View {
@@ -152,13 +190,26 @@ struct ActivityFeedWindow: View {
         } label: {
             Label(count == 1 ? "Show 1 new event" : "Show \(count) new events", systemImage: "arrow.up")
                 .font(.callout)
-                .padding(.horizontal, 12).padding(.vertical, 4)
-                .background(Color.accentColor.opacity(0.14), in: Capsule())
+                .padding(.horizontal, 12).padding(.vertical, 5)
+                .background(.regularMaterial, in: Capsule())
+                .overlay(Capsule().strokeBorder(Color.accentColor.opacity(0.4), lineWidth: 1))
         }
         .buttonStyle(.plain)
-        .frame(maxWidth: .infinity)
-        .padding(.vertical, 6)
         .accessibilityIdentifier("activity-feed-show-new")
+    }
+
+    private func backToLatestButton() -> some View {
+        Button {
+            model.jumpToLatestActivity()
+        } label: {
+            Label("Showing older activity · Back to latest", systemImage: "arrow.up.to.line")
+                .font(.callout)
+                .padding(.horizontal, 12).padding(.vertical, 5)
+                .background(.regularMaterial, in: Capsule())
+                .overlay(Capsule().strokeBorder(Color.primary.opacity(0.12), lineWidth: 1))
+        }
+        .buttonStyle(.plain)
+        .accessibilityIdentifier("activity-feed-back-to-latest")
     }
 
     private func open(_ link: WorkItemHistoryLink, row: ActivityFeedRow) {
