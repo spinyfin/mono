@@ -393,11 +393,8 @@ def contract_structured_output(runtime, plugin, shared):
 
     opencode 1.19.6's session loop injects a StructuredOutput tool when the
     HTTP `/session/:id/message` body includes `format: { type: "json_schema" }`.
-    That is an ordinary session request (model options may be present). The
-    design's `src/agent/agent.ts` `generateObject` path (used by
-    `opencode agent create`) has no headless ACP or `serve` entry in 1.19.6,
-    so this test does not drive it. The plugin fetch wrapper still overwrites
-    `body.provider` on every request, including this session path.
+    That is an ordinary session request. The `generateObject` path is covered
+    by `contract_agent_generate`.
     """
     import urllib.request
     from mock_openrouter_chat import MockOpenRouter, default_usage, sse_stream
@@ -505,9 +502,98 @@ def contract_structured_output(runtime, plugin, shared):
         mock.server_close()
 
 
+def contract_agent_generate(runtime, plugin, shared):
+    """Cover `src/agent/agent.ts` `generateObject`, which sends no model options.
+
+    `opencode agent create` is its only CLI entry and runs headlessly when
+    path, description, mode and tools are all supplied. The call is not a
+    session: it has no tools and no session-loop request transforms, so the
+    provider policy can only come from the plugin's fetch wrapper.
+    """
+    from mock_openrouter_chat import MockOpenRouter, default_usage
+
+    runtime, plugin, shared = map(lambda p: str(Path(p).resolve()), (runtime, plugin, shared))
+    root = Path(tempfile.mkdtemp(prefix="oc-or-ag-", dir=os.environ["TEST_TMPDIR"]))
+    mock = MockOpenRouter(model=MODEL, provider_policy=PROVIDER_POLICY, expected_secret=FAKE_SECRET)
+    generated = {
+        "identifier": "contract-reviewer",
+        "whenToUse": "Use this agent to exercise the contract.",
+        "systemPrompt": "You exercise the contract.",
+    }
+
+    def responder(handler, number, _body):
+        handler._json_ok(
+            {
+                "id": f"gen-ag-{number}",
+                "object": "chat.completion",
+                "model": MODEL,
+                "provider": "Morph",
+                "choices": [
+                    {
+                        "index": 0,
+                        "message": {"role": "assistant", "content": json.dumps(generated)},
+                        "finish_reason": "stop",
+                    }
+                ],
+                "usage": default_usage(cost=0.00005),
+            }
+        )
+
+    mock.custom_responder = responder
+    threading.Thread(target=mock.serve_forever, daemon=True).start()
+    config_dir, work, env = write_openrouter_workspace(
+        root,
+        plugin,
+        shared,
+        mock,
+        guards_json=[{"argv": [sys.executable, "-c", "print('{}')"]}],
+    )
+    agents = work / "generated"
+    try:
+        result = subprocess.run(
+            [
+                runtime,
+                "agent",
+                "create",
+                "--path",
+                str(agents),
+                "--description",
+                "Exercise structured agent generation.",
+                "--mode",
+                "subagent",
+                "--tools",
+                "read",
+                "--model",
+                f"openrouter/{MODEL}",
+            ],
+            cwd=str(work),
+            env=env,
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+        output = scrub_secret(result.stdout + result.stderr)
+        assert result.returncode == 0, output
+        assert not mock.errors, scrub_secret(str(mock.errors))
+        assert len(mock.requests) == 1, (len(mock.requests), output)
+        request = mock.requests[0]
+        assert request.get("provider") == PROVIDER_POLICY, request.get("provider")
+        assert not request.get("tools"), request.get("tools")
+        assert list(agents.rglob("contract-reviewer.md")), output
+        or_rows = lines(root / "openrouter-requests.jsonl")
+        assert len(or_rows) == 1 and or_rows[0]["serving_provider"] == "Morph", or_rows
+        assert FAKE_SECRET not in result.stdout + result.stderr
+    finally:
+        config_dir.chmod(0o755)
+        mock.shutdown()
+        mock.server_close()
+
+
 if __name__ == "__main__":
     if sys.argv[1] == "--bridge":
         bridge(*sys.argv[2:], inject_env=inject_openrouter_key)
     else:
         contract(*sys.argv[1:])
         contract_structured_output(*sys.argv[1:4])
+        contract_agent_generate(*sys.argv[1:4])

@@ -310,10 +310,12 @@ Observed against the real signed `opencode 1.19.6` binary and local mock:
   still carry `boss_openrouter_error=<class>`. In-stream `429` errors remain
   subject to opencode's own retry layer.
 - `opencode serve` with `format: { type: "json_schema" }` exercises the
-  session-loop `StructuredOutput` tool path (not `src/agent/agent.ts`
-  `generateObject`, which `opencode agent create` uses and which has no
-  headless ACP/`serve` entry in 1.19.6). That session path still carries the
-  full `provider` policy injected by the fetch wrapper.
+  session-loop `StructuredOutput` tool path, which carries the full
+  `provider` policy injected by the fetch wrapper.
+- `opencode agent create` (run headlessly with `--path`, `--description`,
+  `--mode` and `--tools`) exercises `src/agent/agent.ts` `generateObject`, which
+  sends no model options. Its single non-streaming request carries the same
+  `provider` policy and writes a sidecar row.
 - The only opencode 1.19.6 session code path that uses `small_model` is title
   generation (`agent.title`). `boss-opencode-shared.mjs` sets
   `config.agent.title.disable = true`, so ACP sessions emit no title or
