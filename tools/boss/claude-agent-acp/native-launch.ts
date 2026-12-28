@@ -17,12 +17,15 @@ export function sdkLaunchMode(
   return undefined;
 }
 
-/** Called only for complete Agent/Task input; omission uses the tool's default. */
+/**
+ * Called only for complete Agent/Task input. Claude Code runs an agent in the
+ * background unless `run_in_background` is false, so callers normally omit it.
+ */
 export function launchMode(input: unknown): NativeLaunch["launchMode"] {
   if (typeof input !== "object" || input === null || Array.isArray(input)) return "unknown";
   const value = (input as { run_in_background?: unknown }).run_in_background;
-  if (value === true) return "background";
-  if (value === false || value === undefined) return "foreground";
+  if (value === true || value === undefined) return "background";
+  if (value === false) return "foreground";
   return "unknown";
 }
 

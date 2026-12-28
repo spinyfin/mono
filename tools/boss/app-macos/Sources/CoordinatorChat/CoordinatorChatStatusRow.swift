@@ -104,7 +104,8 @@ struct CoordinatorChatStatusSummary: Equatable, Sendable {
             labels.append("\(backgroundAgentCount) background agent\(backgroundAgentCount == 1 ? "" : "s") running")
         }
         if unknownRunningAgentCount > 0 {
-            labels.append("\(unknownRunningAgentCount) agent\(unknownRunningAgentCount == 1 ? "" : "s") running (launch mode unavailable)")
+            let other = backgroundAgentCount > 0 ? "other " : ""
+            labels.append("\(unknownRunningAgentCount) \(other)agent\(unknownRunningAgentCount == 1 ? "" : "s") running")
         }
         return labels.isEmpty ? nil : labels.joined(separator: " · ")
     }

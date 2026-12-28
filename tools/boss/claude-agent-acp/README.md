@@ -1,6 +1,6 @@
 # Bundled Claude ACP adapter
 
-Boss ships `0.110.0-boss.4`, a maintained patch of upstream
+Boss ships `0.110.0-boss.5`, a maintained patch of upstream
 `agentclientprotocol/claude-agent-acp` v0.110.0. Boss maintains this patch
 to expose authoritative native subagent launch modes, API retry activity,
 verified session context limits, subagent lifecycle durations, and correct
@@ -58,13 +58,23 @@ authoritative: `true` yields `background` and `false` yields `foreground`,
 winning over any tool-input value (including late or conflicting input). When
 `is_backgrounded` is absent, complete Agent/Task input establishes mode: boolean
 `run_in_background` selects `background` or `foreground`, and omission in a
-complete object means the `foreground` default. Missing input, malformed input,
-partial streaming input, and restored launches without their original input
-remain `unknown`. Saved-history replay uses the persisted launch input when it
-is available. Neither turn completion nor task duration establishes launch mode.
-A resumed generation always reports `unknown` and does not inherit its previous
-generation's mode (the SDK reports resumed subagents as backgrounded regardless
-of how they originally launched).
+complete object means the tool's default, `background`. Missing input, malformed
+input, partial streaming input, and replayed launches without their original
+input remain `unknown`. Saved-history replay uses the persisted launch input when
+it is available. Neither turn completion nor task duration establishes launch
+mode.
+
+A resumed generation reports `background`, whatever its previous generation's
+mode was, because Claude Code always resumes a subagent in the background. This
+also holds for an agent from before a restart. When a running foreground agent is
+moved to the background (`task_updated` with `is_backgrounded: true`),
+`subagent_launch_update` reports `background`.
+
+Claude Code sends the lifecycle of a resumed run under the `SendMessage` call
+that resumed it, but the run's messages and tool calls under the `Agent` call
+that first launched the agent. The adapter routes that output to the current
+generation, and still matches a late end of the first launch to the generation
+that the launch started.
 
 If input arrives after the spawn, `subagent_launch_update` carries
 `subagentSessionId` and the same launch fields, addressed to the child's

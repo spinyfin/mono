@@ -48,11 +48,10 @@ struct CoordinatorChatBackgroundAgentEntry: Identifiable, Equatable, Sendable {
         return "\(status.rawValue) · started \(started) · \(durationLabel(now: now))"
     }
 
-    /// Text lines of the popover row, top to bottom: name, status/timing, an
-    /// optional launch-mode note, and the latest activity when known.
+    /// Text lines of the popover row, top to bottom: name, status/timing, and
+    /// the latest activity when known.
     func rowTexts(now: Date) -> [String] {
         var texts = [name, detailLine(now: now)]
-        if launchMode == .unknown { texts.append("Launch mode unavailable") }
         if let latestActivity { texts.append(latestActivity) }
         return texts
     }
@@ -277,11 +276,6 @@ struct CoordinatorChatBackgroundAgentRowView: View {
                     .font(.caption)
                     .monospacedDigit()
                     .foregroundStyle(.secondary)
-                if entry.launchMode == .unknown {
-                    Text(entry.rowTexts(now: now)[2])
-                        .font(.caption2)
-                        .foregroundStyle(.secondary)
-                }
                 if let activity = entry.latestActivity {
                     Text(activity)
                         .font(.caption)

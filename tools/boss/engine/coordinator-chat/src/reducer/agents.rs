@@ -31,11 +31,12 @@ impl ConversationReducer {
                 .input
                 .as_deref()
                 .and_then(|input| serde_json::from_str::<Value>(input).ok());
-            let foreground = input.as_ref().and_then(Value::as_object).is_some_and(|input| {
-                input
-                    .get("run_in_background")
-                    .is_none_or(|value| value.as_bool() == Some(false))
-            });
+            // Agents run in the background unless the caller opts out.
+            let foreground = input
+                .as_ref()
+                .and_then(|input| input.get("run_in_background"))
+                .and_then(Value::as_bool)
+                == Some(false);
             (!foreground).then_some(tool.tool_call_id.as_str())
         })
     }
