@@ -94,6 +94,7 @@ struct CoordinatorChatPanel: View {
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(Color(nsColor: .textBackgroundColor))
+        .environment(\.coordinatorChatAgentStatusClock, model.usesAgentStatusClock)
         .environment(\.coordinatorChatTailFollowControl, CoordinatorChatTailFollowControl(state: follow))
         .environment(\.openURL, OpenURLAction { url in
             if let workItemID = CoordinatorChatLinks.workItemID(from: url) {

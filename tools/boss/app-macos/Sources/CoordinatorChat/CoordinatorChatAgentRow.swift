@@ -162,6 +162,7 @@ struct CoordinatorChatAgentRow: View {
     let items: [CoordinatorChatItem]
     var coordinatorIsWaiting = false
     @Environment(\.coordinatorChatDetailsStartExpanded) private var startsExpanded
+    @Environment(\.coordinatorChatAgentStatusClock) private var usesStatusClock
     @State private var expanded = false
 
     private var children: [CoordinatorChatItem] {
@@ -173,6 +174,7 @@ struct CoordinatorChatAgentRow: View {
     }
 
     var body: some View {
+        let _ = AppIdleMeasurement.active?.work["chat_agent_body", default: 0] += 1
         VStack(alignment: .leading, spacing: 6) {
             FullRowDisclosureHeader(isExpanded: $expanded) {
                 HStack(alignment: .top, spacing: 8) {
@@ -192,8 +194,14 @@ struct CoordinatorChatAgentRow: View {
                             .font(modeLabel == nil ? .callout.weight(.semibold) : .callout)
                             .lineLimit(2, reservesSpace: true)
                         if agent.status == .running {
-                            TimelineView(.periodic(from: .now, by: 1)) { context in
-                                statusLine(at: context.date)
+                            if usesStatusClock {
+                                CoordinatorChatStatusClock { date in
+                                    statusLine(at: date)
+                                }
+                            } else {
+                                TimelineView(.periodic(from: .now, by: 1)) { context in
+                                    statusLine(at: context.date)
+                                }
                             }
                         } else {
                             statusLine(at: .now)

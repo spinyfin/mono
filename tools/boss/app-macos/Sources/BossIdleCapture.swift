@@ -18,7 +18,7 @@ final class BossIdleScenario {
     private let tasks: [WorkTask]
     private let doingSections: [String: DoingSection]
 
-    init() {
+    init(hostWindow: Bool = true) {
         let defaults = UserDefaults(suiteName: defaultsName)!
         model = ChatViewModel(socketPath: "/tmp/boss-idle-\(UUID().uuidString).sock", defaults: defaults)
         model.engine.simulateConnectedForTesting = true
@@ -75,9 +75,11 @@ final class BossIdleScenario {
         window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1500, height: 900),
             styleMask: [.titled, .closable, .resizable], backing: .buffered, defer: false)
         window.isReleasedWhenClosed = false
-        window.contentView = AppIdleHostingView(rootView: ContentView(model: model)
-            .environmentObject(model).environmentObject(UpdateModel.placeholder()))
-        window.contentView?.layoutSubtreeIfNeeded()
+        if hostWindow {
+            window.contentView = AppIdleHostingView(rootView: ContentView(model: model)
+                .environmentObject(model).environmentObject(UpdateModel.placeholder()))
+            window.contentView?.layoutSubtreeIfNeeded()
+        }
     }
 
     func show(_ surface: Surface) async throws {

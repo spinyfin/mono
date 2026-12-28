@@ -119,6 +119,22 @@ struct AppIdleTypingSample: Sendable {
 final class AppIdleMeasurement {
     static var active: AppIdleMeasurement?
     var work: [String: Int] = [:]
+    var durations: [String: Double] = [:]
+    private var invalidationAddresses: [String: [[UInt]: Int]] = [:]
+    var invalidationStacks: [String: [String]] {
+        invalidationAddresses.flatMap { surface, stacks in
+            stacks.enumerated().map { index, entry in
+                ("\(surface)_\(index)_count_\(entry.value)", MainThreadBacktrace.symbolicatedStrings(entry.key))
+            }
+        }.reduce(into: [:]) { $0[$1.0] = $1.1 }
+    }
+
+    func recordInvalidation(_ key: String) {
+        guard captureInvalidationStacks, work[key, default: 0] <= 128 else { return }
+        let addresses = Thread.callStackReturnAddresses.prefix(32).map(\.uintValue)
+        invalidationAddresses[key, default: [:]][addresses, default: 0] += 1
+    }
+    var captureInvalidationStacks = false
     private var observers: [CFRunLoopObserver] = []
     private var awakeSince: Double?
     private var awakeSeconds = 0.0
@@ -165,6 +181,7 @@ final class AppIdleMeasurement {
         Self.active = nil
         let seconds = now - started
         var result = work.mapValues(Double.init)
+        result.merge(durations, uniquingKeysWith: +)
         result["seconds"] = seconds
         result["main_cpu_percent"] = 100 * (try Self.cpuSeconds() - cpuStarted) / seconds
         result["main_awake_percent"] = 100 * awakeSeconds / seconds
@@ -235,10 +252,3 @@ final class AppIdleThreadCPU: @unchecked Sendable {
     }
 }
 
-/// Counts actual AppKit layout passes, not calls by a test to force layout.
-final class AppIdleHostingView<Content: View>: NSHostingView<Content> {
-    override func layout() {
-        AppIdleMeasurement.active?.work["window_layout", default: 0] += 1
-        super.layout()
-    }
-}
