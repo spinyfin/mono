@@ -5,7 +5,7 @@ use std::sync::Arc;
 use boss_execution_contracts::{CubeClient, CubeRepoSummary};
 
 /// Match a repository selector (`<repo_id>`, `<owner>/<name>`, or git remote
-/// URL) against `cube repo list` summaries without invoking `cube repo ensure`.
+/// URL) against `cube repo list` summaries.
 fn match_registered_repo<'a>(repos: &'a [CubeRepoSummary], selector: &str) -> Option<&'a CubeRepoSummary> {
     let trimmed = selector.trim();
     if trimmed.is_empty() {
@@ -24,15 +24,19 @@ fn match_registered_repo<'a>(repos: &'a [CubeRepoSummary], selector: &str) -> Op
         .find(|repo| git_utils::repo_slug::origin_urls_equivalent(&repo.origin, trimmed))
 }
 
-/// Resolve `selector` to a registered Cube `repo_id`, registering it with Cube
-/// only when no registered repository matches.
+/// Resolve `selector` to an already-registered Cube `repo_id`. An unknown
+/// selector is refused: registering a repository clones it and runs its setup
+/// steps, so it must be a separate action the user takes.
 pub(crate) async fn resolve_repo_id(cube: &Arc<dyn CubeClient>, selector: &str) -> anyhow::Result<String> {
-    if let Ok(repos) = cube.list_repos().await
-        && let Some(found) = match_registered_repo(&repos, selector)
-    {
-        return Ok(found.repo_id.clone());
+    let repos = cube.list_repos().await?;
+    match match_registered_repo(&repos, selector) {
+        Some(found) => Ok(found.repo_id.clone()),
+        None => anyhow::bail!(
+            "repository `{}` is not registered with Cube; research leases only use registered repositories, \
+             so ask the user to register it first",
+            selector.trim()
+        ),
     }
-    Ok(cube.ensure_repo(selector.trim()).await?.repo_id)
 }
 
 #[cfg(test)]

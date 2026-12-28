@@ -250,7 +250,7 @@ macro_rules! remaining_requests {
                 run_id: String,
             },
 
-            /// Interactive coordinator and operator research workspace lease/release
+            /// Interactive coordinator and user research workspace lease/release
             /// (`bossctl workspace lease` / `bossctl workspace release`). The
             /// operation sits flat beside `type` under `op`; see
             /// [`crate::ResearchWorkspaceOperation`]. Refused to `Worker`,
