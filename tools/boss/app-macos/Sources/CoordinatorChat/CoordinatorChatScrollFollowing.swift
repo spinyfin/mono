@@ -86,6 +86,7 @@ struct CoordinatorChatScrollFollowing: ViewModifier {
                 if beginsUserScroll {
                     follow.pendingTailRealizationID = nil
                     follow.clearPrependAnchor?()
+                    follow.clearPendingCollapseRestore?()
                     pendingMessageTarget = nil
                     pendingEdgeCatchUp = false
                     followsMeasuredEdge = false

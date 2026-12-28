@@ -79,8 +79,8 @@ enum CoordinatorChatTimelineSegment: Identifiable {
         return segments
     }
 
-    static func isOversizedMessage(_ message: CoordinatorChatMessageItem, expanded: Bool = false) -> Bool {
-        if !expanded, CoordinatorChatLargeMessagePresentation.isAutomaticRole(message.role),
+    static func isOversizedMessage(_ message: CoordinatorChatMessageItem) -> Bool {
+        if CoordinatorChatLargeMessagePresentation.isAutomaticRole(message.role),
            CoordinatorChatLargeMessagePresentation(text: message.text, role: message.role).isCompactAutomatic {
             return false
         }
@@ -122,25 +122,19 @@ final class CoordinatorChatMessageSizeCache {
         let updatedSeq: UInt64
         let text: String
         let role: CoordinatorChatMessageRole
-        let expanded: Bool
         let oversized: Bool
     }
 
     private var classifications: [String: Classification] = [:]
 
-    func segments(
-        of entries: [CoordinatorChatTimelineEntry],
-        expansionOverrides: [String: Bool] = [:]
-    ) -> [CoordinatorChatTimelineSegment] {
+    func segments(of entries: [CoordinatorChatTimelineEntry]) -> [CoordinatorChatTimelineSegment] {
         var retained: [String: Classification] = [:]
         let result = CoordinatorChatTimelineSegment.segments(of: entries) { entry, message in
-            let expanded = expansionOverrides[entry.id] == true
             let classification: Classification
             if let cached = self.classifications[entry.id],
                cached.updatedSeq == entry.item.updatedSeq,
                cached.text == message.text,
-               cached.role == message.role,
-               cached.expanded == expanded
+               cached.role == message.role
             {
                 classification = cached
             } else {
@@ -148,8 +142,7 @@ final class CoordinatorChatMessageSizeCache {
                     updatedSeq: entry.item.updatedSeq,
                     text: message.text,
                     role: message.role,
-                    expanded: expanded,
-                    oversized: CoordinatorChatTimelineSegment.isOversizedMessage(message, expanded: expanded)
+                    oversized: CoordinatorChatTimelineSegment.isOversizedMessage(message)
                 )
             }
             retained[entry.id] = classification

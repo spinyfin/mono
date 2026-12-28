@@ -680,14 +680,22 @@ final class CoordinatorChatLargeMessageTests: XCTestCase {
         try exerciseClosingAutomaticMessage(openWhileFollowing: true)
     }
 
-    private func exerciseClosingAutomaticMessage(openWhileFollowing: Bool) throws {
+    func testClosingAutomaticMessageWithLongSurroundingRunsRestoresPositionAndFollow() throws {
+        try exerciseClosingAutomaticMessage(openWhileFollowing: false, precedingCount: 24, followingCount: 24)
+    }
+
+    private func exerciseClosingAutomaticMessage(
+        openWhileFollowing: Bool,
+        precedingCount: Int = 12,
+        followingCount: Int = 16
+    ) throws {
         try AccessibilityTestHelpers.withAccessibilityTree {
             let handoffText = "[Boss handoff update write_id=hw_mid from=main]\n"
                 + (1...180).map { "HANDOFF_MID_LINE_\($0): detailed session handoff entry for scroll restoration." }
                     .joined(separator: "\n")
 
             var items: [CoordinatorChatItem] = []
-            for idx in 1...12 {
+            for idx in 1...precedingCount {
                 items.append(makeMessageItem(
                     id: "before-\(idx)",
                     seq: UInt64(idx),
@@ -695,13 +703,16 @@ final class CoordinatorChatLargeMessageTests: XCTestCase {
                     text: "Earlier message \(idx) above the handoff update.\n\nSecond paragraph for realistic row height."
                 ))
             }
-            items.append(makeMessageItem(id: "handoff-mid", seq: 20, role: .engine, text: handoffText))
-            for idx in (openWhileFollowing ? [] : Array(21...36)) {
+            let midSeq = precedingCount + 10
+            items.append(makeMessageItem(id: "handoff-mid", seq: UInt64(midSeq), role: .engine, text: handoffText))
+            let tailCount = openWhileFollowing ? 0 : followingCount
+            for idx in 0..<tailCount {
+                let seq = midSeq + 1 + idx
                 items.append(makeMessageItem(
-                    id: "after-\(idx)",
-                    seq: UInt64(idx),
-                    role: idx.isMultiple(of: 2) ? .coordinator : .operator,
-                    text: "Later message \(idx) below the handoff update.\n\nSecond paragraph for realistic row height."
+                    id: "after-\(seq)",
+                    seq: UInt64(seq),
+                    role: seq.isMultiple(of: 2) ? .coordinator : .operator,
+                    text: "Later message \(seq) below the handoff update.\n\nSecond paragraph for realistic row height."
                 ))
             }
 
@@ -729,6 +740,20 @@ final class CoordinatorChatLargeMessageTests: XCTestCase {
             settle(host)
 
             let scroll = try XCTUnwrap(findTranscriptScroll(in: host))
+            if precedingCount > CoordinatorChatTimelineSegment.mountedRunLimit,
+               probe.rowFrames["gen:fixture-gen-1:handoff-mid"] == nil {
+                // Step upward through the lazy transcript until the collapsed target row is realized.
+                let doc = try XCTUnwrap(scroll.documentView)
+                let step = max(120, scroll.contentView.bounds.height * 0.7)
+                var y = max(0, doc.frame.height - scroll.contentView.bounds.height)
+                for _ in 0..<20 where probe.rowFrames["gen:fixture-gen-1:handoff-mid"] == nil {
+                    y = max(0, y - step)
+                    scroll.contentView.scroll(to: NSPoint(x: 0, y: y))
+                    scroll.reflectScrolledClipView(scroll.contentView)
+                    settle(host)
+                    if y == 0 { break }
+                }
+            }
             let midRowFrame = try XCTUnwrap(probe.rowFrames["gen:fixture-gen-1:handoff-mid"])
             let preOpenMinY = openWhileFollowing ? scroll.documentVisibleRect.minY : max(0, midRowFrame.minY - 90)
             if !openWhileFollowing { model.followState.pauseFollowing() }
@@ -767,6 +792,23 @@ final class CoordinatorChatLargeMessageTests: XCTestCase {
                 "Closing an opened automatic message must return the reader to their pre-open position"
             )
             XCTAssertEqual(model.followState.isFollowing, openWhileFollowing)
+
+            if !openWhileFollowing && followingCount > CoordinatorChatTimelineSegment.mountedRunLimit {
+                // Verify follow and anchoring remain active after collapse restore finishes.
+                model.followState.pinToBottom()
+                XCTAssertTrue(model.followState.isFollowing)
+                let doc = try XCTUnwrap(scroll.documentView)
+                let bottomSeq = UInt64(midSeq + tailCount + 10)
+                model.apply(CoordinatorChatTopicEvent(generation: "fixture-gen-1", update: .item(
+                    makeMessageItem(id: "after-follow", seq: bottomSeq, role: .coordinator,
+                                    text: "New tail message verifying follow still works after collapse."))))
+                settle(host)
+                XCTAssertGreaterThanOrEqual(
+                    scroll.documentVisibleRect.maxY,
+                    doc.frame.height - 4,
+                    "Pinned follow must still advance to new tail messages after collapse restore"
+                )
+            }
         }
     }
 

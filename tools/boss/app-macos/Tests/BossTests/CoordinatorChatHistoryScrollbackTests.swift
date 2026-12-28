@@ -40,7 +40,7 @@ final class CoordinatorChatHistoryScrollbackTests: XCTestCase {
         guard case .lazy? = model.timelineSegments.last else { return XCTFail("New generation must not reuse old segments") }
     }
 
-    func testCollapsedAutomaticMessagesStayLazyAndExpansionInvalidatesClassification() {
+    func testCollapsedAutomaticMessagesStayLazyAndTogglingPreservesSegments() {
         let model = CoordinatorChatModel()
         let prose = String(repeating: "Ordinary report text with wrapped prose. ", count: 90)
         XCTAssertTrue((3000..<4096).contains(prose.utf8.count))
@@ -55,12 +55,25 @@ final class CoordinatorChatHistoryScrollbackTests: XCTestCase {
                 return nil
             }
         }
+        func segmentSignatures() -> [String] {
+            model.timelineSegments.map { segment in
+                switch segment {
+                case let .mounted(entry):
+                    return "mounted:\(entry.id)"
+                case let .lazy(entries, anchorAtEnd):
+                    return "lazy:\(segment.id):\(anchorAtEnd):\(entries.count)"
+                }
+            }
+        }
+        let baselineSegments = segmentSignatures()
         XCTAssertTrue(mountedMessages().isEmpty, "Single-row reports must remain virtualized")
-        let entryID = "gen:reports:report-240"
-        model.setMessageExpanded(entryID, true)
-        XCTAssertEqual(mountedMessages(), [entryID], "Only the expanded report needs permanent measurement")
-        model.setMessageExpanded(entryID, false)
-        XCTAssertTrue(mountedMessages().isEmpty, "Closing must release the oversized classification")
+        for entryID in ["gen:reports:report-10", "gen:reports:report-100", "gen:reports:report-240"] {
+            model.setMessageExpanded(entryID, true)
+            XCTAssertEqual(segmentSignatures(), baselineSegments, "Opening \(entryID) must not re-segment neighbouring rows")
+            XCTAssertTrue(mountedMessages().isEmpty, "Opening \(entryID) must not force neighbour rows to mount")
+            model.setMessageExpanded(entryID, false)
+            XCTAssertEqual(segmentSignatures(), baselineSegments, "Closing \(entryID) must not re-segment neighbouring rows")
+        }
 
         let probe = CoordinatorChatRenderProbe()
         let host = NSHostingView(rootView: HostedCoordinatorChatPanel(model: model)
@@ -74,6 +87,49 @@ final class CoordinatorChatHistoryScrollbackTests: XCTestCase {
         print("COLLAPSED_REPORT_ROWS total=\(items.count) oversized=\(mountedMessages().count) realized=\(realized)")
         XCTAssertGreaterThan(realized, 0)
         XCTAssertLessThan(realized, items.count / 2, "A long collapsed transcript must virtualize most rows")
+    }
+
+    func testTogglingLargeAutomaticMessageLeavesNeighbourSegmentsAndContainersUnchanged() {
+        let model = CoordinatorChatModel()
+        let largeAutomatic = "[Boss handoff update write_id=hw_mid from=main]\n"
+            + (1...180).map { "Line \($0): detailed automatic handoff entry." }.joined(separator: "\n")
+        for runLength in [8, 24] {
+            var items: [CoordinatorChatItem] = []
+            for idx in 1...runLength {
+                items.append(makeMessage(id: "before-\(idx)", seq: UInt64(idx), tsMs: 1,
+                    role: idx.isMultiple(of: 2) ? .coordinator : .operator, text: "Before \(idx)"))
+            }
+            items.append(makeMessage(id: "auto-mid", seq: UInt64(runLength + 1), tsMs: 1,
+                role: .engine, text: largeAutomatic))
+            for idx in 1...runLength {
+                items.append(makeMessage(id: "after-\(idx)", seq: UInt64(runLength + 1 + idx), tsMs: 1,
+                    role: idx.isMultiple(of: 2) ? .coordinator : .operator, text: "After \(idx)"))
+            }
+            model.loadFixture(generation: "run-\(runLength)", items: items)
+            let before = model.timelineSegments.map { segment -> String in
+                switch segment {
+                case let .mounted(entry): return "mounted:\(entry.id)"
+                case let .lazy(entries, anchorAtEnd): return "lazy:\(segment.id):\(anchorAtEnd):\(entries.map(\.id).joined(separator: ","))"
+                }
+            }
+            let entryID = "gen:run-\(runLength):auto-mid"
+            model.setMessageExpanded(entryID, true)
+            let during = model.timelineSegments.map { segment -> String in
+                switch segment {
+                case let .mounted(entry): return "mounted:\(entry.id)"
+                case let .lazy(entries, anchorAtEnd): return "lazy:\(segment.id):\(anchorAtEnd):\(entries.map(\.id).joined(separator: ","))"
+                }
+            }
+            model.setMessageExpanded(entryID, false)
+            let after = model.timelineSegments.map { segment -> String in
+                switch segment {
+                case let .mounted(entry): return "mounted:\(entry.id)"
+                case let .lazy(entries, anchorAtEnd): return "lazy:\(segment.id):\(anchorAtEnd):\(entries.map(\.id).joined(separator: ","))"
+                }
+            }
+            XCTAssertEqual(during, before, "Expanding must not change neighbouring segment ids or containers (runLength=\(runLength))")
+            XCTAssertEqual(after, before, "Collapsing must not change neighbouring segment ids or containers (runLength=\(runLength))")
+        }
     }
 
     // MARK: - Helpers
