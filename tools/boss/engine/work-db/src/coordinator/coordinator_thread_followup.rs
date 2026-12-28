@@ -36,6 +36,18 @@ fn map_turn(row: &rusqlite::Row<'_>) -> rusqlite::Result<CoordinatorTurnExcerpt>
 
 #[work_db_boundary::instrument]
 impl WorkDb {
+    /// Read one archived exchange by its durable turn identifier.
+    pub fn coordinator_turn_excerpt(&self, turn_uid: &str) -> Result<Option<CoordinatorTurnExcerpt>> {
+        let conn = self.connect()?;
+        conn.query_row(
+            &format!("SELECT {TURN_COLUMNS} FROM coordinator_history_turns t WHERE t.turn_uid = ?1"),
+            [turn_uid],
+            map_turn,
+        )
+        .optional()
+        .map_err(Into::into)
+    }
+
     /// Recent turns in a product that no thread has claimed, newest first.
     ///
     /// Only turns that started in `[since_ms, before_ms]` and carry an owner
