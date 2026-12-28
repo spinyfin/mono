@@ -19,10 +19,25 @@ fn command(binary: &Path, root: &Path) -> Command {
     command
 }
 
+/// Copy an executable in a child process. A write descriptor opened by this
+/// process is inherited by any other test thread's fork, and executing the file
+/// before that child execs fails with "Text file busy".
+fn install(source: &Path, destination: &Path) {
+    let status = Command::new("cp")
+        .arg("-p")
+        .arg(source)
+        .arg(destination)
+        .status()
+        .unwrap();
+    assert!(status.success(), "cp {source:?} {destination:?}: {status}");
+}
+
 fn script(root: &Path, text: &str) -> PathBuf {
+    let source = root.join("helper.source");
+    std::fs::write(&source, format!("#!/bin/sh\n{text}\n")).unwrap();
+    std::fs::set_permissions(&source, std::fs::Permissions::from_mode(0o700)).unwrap();
     let path = root.join("helper");
-    std::fs::write(&path, format!("#!/bin/sh\n{text}\n")).unwrap();
-    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
+    install(&source, &path);
     path
 }
 
@@ -77,7 +92,7 @@ fn exec_preserves_the_process_id_and_signal_status() {
 fn sibling_discovery_and_missing_helper_name_the_actual_location() {
     let root = tempfile::tempdir().unwrap();
     let cli = root.path().join("bossctl");
-    std::fs::copy(binary("BOSSCTL_TEST_BINARY"), &cli).unwrap();
+    install(&binary("BOSSCTL_TEST_BINARY"), &cli);
     let missing = root.path().join("bossctl-offline");
     let output = command(&cli, root.path())
         .env_remove("BOSSCTL_OFFLINE_BIN")
@@ -119,7 +134,7 @@ fn falls_back_to_the_helper_in_runfiles_and_names_every_attempt() {
     let root = tempfile::tempdir().unwrap();
     let base = std::fs::canonicalize(root.path()).unwrap();
     let cli = base.join("bossctl");
-    std::fs::copy(binary("BOSSCTL_TEST_BINARY"), &cli).unwrap();
+    install(&binary("BOSSCTL_TEST_BINARY"), &cli);
     let in_runfiles = base.join("bossctl.runfiles/_main/tools/boss/bossctl-offline/bossctl-offline");
     let run = || {
         command(&cli, &base)
@@ -150,7 +165,7 @@ fn a_symlinked_bossctl_finds_the_helper_beside_its_target() {
     let links = root.path().join("links");
     std::fs::create_dir_all(&installed).unwrap();
     std::fs::create_dir_all(&links).unwrap();
-    std::fs::copy(binary("BOSSCTL_TEST_BINARY"), installed.join("bossctl")).unwrap();
+    install(&binary("BOSSCTL_TEST_BINARY"), &installed.join("bossctl"));
     symlink(
         script(root.path(), "printf 'beside target\\n'; exit 3"),
         installed.join("bossctl-offline"),
