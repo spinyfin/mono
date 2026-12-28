@@ -324,3 +324,93 @@ async fn blocking_dialog_failure_without_bounce_keeps_pinned_path_live() {
     assert!(!state.withdraw_disabled_traffic_pre_start_streaks());
     assert_eq!(tracker.active_alerts().len(), 1);
 }
+
+#[tokio::test]
+async fn superseded_or_reviewer_only_spawn_failures_withdraw_off_driver_alert() {
+    for case in ["superseded_standard", "reviewer_only"] {
+        let (state, dir) = test_server_state();
+        state
+            .work_db
+            .set_driver_traffic_split(DriverTrafficSplit::new(0, 100, 0, 0))
+            .unwrap();
+        let product = create_test_product(&state.work_db).id;
+        let item = create_test_chore_manual(&state.work_db, &product, format!("Pinned {case}")).id;
+        state
+            .work_db
+            .connect()
+            .unwrap()
+            .execute(
+                "UPDATE tasks SET status = 'in_review', driver = ?2, dispatch_failed_reason = NULL WHERE id = ?1",
+                rusqlite::params![item, DRIVER_SLUG_BEDROCK],
+            )
+            .unwrap();
+
+        let failed_kind = match case {
+            "superseded_standard" => ExecutionKind::TaskImplementation,
+            _ => ExecutionKind::PrReview,
+        };
+        let failed_exec = state
+            .work_db
+            .create_execution(
+                CreateExecutionInput::builder()
+                    .work_item_id(&item)
+                    .kind(failed_kind)
+                    .status(ExecutionStatus::Ready)
+                    .build(),
+            )
+            .unwrap();
+        let (_, run) = state
+            .work_db
+            .start_execution_run(
+                &failed_exec.id,
+                "worker-1",
+                "repo",
+                "lease",
+                "workspace",
+                dir.path().to_str().unwrap(),
+            )
+            .unwrap();
+        state
+            .work_db
+            .finish_execution_run(
+                FinishExecutionRunInput::builder()
+                    .execution_id(&failed_exec.id)
+                    .run_id(&run.id)
+                    .execution_status(ExecutionStatus::Failed)
+                    .run_status("failed")
+                    .error_text("spawn failed")
+                    .launch_failed(true)
+                    .increment_pre_start_failure_count(true)
+                    .record_last_error(true)
+                    .build(),
+            )
+            .unwrap();
+
+        if case == "superseded_standard" {
+            let succeeded = state
+                .work_db
+                .create_execution(
+                    CreateExecutionInput::builder()
+                        .work_item_id(&item)
+                        .kind(ExecutionKind::TaskImplementation)
+                        .status(ExecutionStatus::Completed)
+                        .build(),
+                )
+                .unwrap();
+            assert_eq!(succeeded.status, ExecutionStatus::Completed);
+        }
+
+        let tracker = state.execution_coordinator.pre_start_streaks();
+        for i in 0..2 {
+            tracker.record_failure(
+                StreakKey::for_execution(Some(DRIVER_SLUG_BEDROCK), &ExecutionKind::TaskImplementation),
+                &format!("{case}_{i}"),
+                "spawn failed",
+                100 + i,
+            );
+        }
+        assert_eq!(tracker.active_alerts().len(), 1, "{case}");
+        assert!(state.withdraw_disabled_traffic_pre_start_streaks(), "{case}");
+        assert!(tracker.active_alerts().is_empty(), "{case}");
+    }
+}
