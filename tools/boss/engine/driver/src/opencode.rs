@@ -34,7 +34,7 @@ pub use launch_scope::check_launch_scope;
 pub use profile::{BEDROCK_PROFILE, OPENROUTER_PROFILE, OpencodeModelSpec, OpencodeProviderProfile};
 
 static DURABLE_PROGRESS_ROOT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
-static SKIP_LOW_REASONING_EFFORT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+static SKIP_LOW_REASONING_EFFORT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// Mirror the runtime kill switch; already prepared readers retain their root.
 pub fn set_durable_progress_root_enabled(enabled: bool) {
@@ -43,15 +43,15 @@ pub fn set_durable_progress_root_enabled(enabled: bool) {
 
 /// Whether new OpenCode homes render `reasoning: false` to suppress the
 /// unqualified Amazon Nova `maxReasoningEffort = "low"` request field.
-/// Mirrors the default-on `bedrock_opencode_skip_low_reasoning_effort` flag.
+/// Mirrors the default-off `bedrock_opencode_skip_low_reasoning_effort` flag.
 pub fn bedrock_opencode_skip_low_reasoning_effort_enabled() -> bool {
     crate::test_support::BEDROCK_OPENCODE_SKIP_LOW_REASONING_EFFORT_OVERRIDE
         .with(|value| value.get())
         .unwrap_or_else(|| SKIP_LOW_REASONING_EFFORT.load(std::sync::atomic::Ordering::Acquire))
 }
 
-/// Apply the runtime kill switch. When off, newly rendered homes restore
-/// `"reasoning": true` and the prior low-effort request shape.
+/// Apply the runtime kill switch. When off (the default), newly rendered homes keep
+/// `"reasoning": true` and the low-effort request shape.
 pub fn set_bedrock_opencode_skip_low_reasoning_effort_enabled(enabled: bool) {
     let scoped = crate::test_support::BEDROCK_OPENCODE_SKIP_LOW_REASONING_EFFORT_OVERRIDE.with(|value| {
         if value.get().is_some() {
