@@ -1,8 +1,0 @@
-# Shared helper for genquery-based Rust compile-input boundary tests.
-
-exports_files(
-    ["compile_query_graph.py"],
-    visibility = [
-        "//tools/boss/bossctl-offline:__pkg__",
-    ],
-)

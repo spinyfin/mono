@@ -583,3 +583,35 @@ checks:
           require:
             - "//tools/boss/build-provenance:build-provenance"
             - "//tools/boss/build-info:build-info"
+
+        - name: bossctl-offline-lib-no-engine
+          reason: "bossctl_offline_lib reads logs and the work database without talking to the engine; linking engine_lib, the runtime, app, or client would pull the helper into the engine rebuild graph."
+          from:
+            - "//tools/boss/bossctl-offline:bossctl_offline_lib"
+          forbid:
+            - "//tools/boss/engine/core:engine_lib"
+            - "//tools/boss/engine/core:engine_lib_test"
+            - "//tools/boss/engine/core:runtime"
+            - "//tools/boss/engine/core:runtime_test_support"
+            - "//tools/boss/engine/app:app"
+            - "//tools/boss/engine/app:app_test_support"
+            - "//tools/boss/client:client"
+          require:
+            - "//tools/boss/bossctl-offline:src/lib.rs"
+            - "//tools/boss/engine/work-db"
+
+        - name: bossctl-offline-bin-no-engine
+          reason: "The bossctl-offline helper reads logs and the work database without talking to the engine; linking engine_lib, the runtime, app, or client would pull the helper into the engine rebuild graph."
+          from:
+            - "//tools/boss/bossctl-offline:bossctl-offline"
+          forbid:
+            - "//tools/boss/engine/core:engine_lib"
+            - "//tools/boss/engine/core:engine_lib_test"
+            - "//tools/boss/engine/core:runtime"
+            - "//tools/boss/engine/core:runtime_test_support"
+            - "//tools/boss/engine/app:app"
+            - "//tools/boss/engine/app:app_test_support"
+            - "//tools/boss/client:client"
+          require:
+            - "//tools/boss/bossctl-offline:src/main.rs"
+            - "//tools/boss/engine/work-db"
