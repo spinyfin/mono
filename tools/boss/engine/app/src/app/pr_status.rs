@@ -17,6 +17,8 @@
 //! Design: `tools/boss/docs/designs/worker-proposal-api-replace-fragile-worker-to-engine-seams.md`
 //! §"Read-only model access and the exposure boundary".
 
+pub(super) mod first_ci_watch;
+
 use super::context::own_task;
 use super::proposals::{attribute_caller, send_rejection};
 use super::*;
@@ -1036,7 +1038,7 @@ pub(super) async fn handle_get_pr_checks(ctx: Dispatch, req: FrontendRequest) {
                         let view = view_from_observation(&pr_url, &observation);
                         last_view = Some(view.clone());
                         if let Ok(checks) = &observation.result
-                            && let Some(state) = super::first_ci_watch::first_ci_state(checks)
+                            && let Some(state) = first_ci_watch::first_ci_state(checks)
                             && let Err(err) = work_db.record_family_ci_observation(&caller.work_item_id, head, state)
                         {
                             tracing::warn!(?err, "get_pr_checks: could not record family first CI");

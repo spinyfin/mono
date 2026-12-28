@@ -1159,7 +1159,7 @@ async fn dispatch_live_worker_state_outcome(
                             .as_deref()
                             .filter(|_| !pr_status::publication_pushed_nothing(&feed.output_text))
                         {
-                            first_ci_watch::record_publication(
+                            pr_status::first_ci_watch::record_publication(
                                 server_state,
                                 execution_id,
                                 sha,

@@ -10,7 +10,7 @@
 
 use std::time::Duration;
 
-use super::*;
+use crate::app::*;
 use boss_feature_flags::FeatureFlagsStore;
 use boss_github::LeafVerdict;
 use boss_observation_contracts::ci_observations::{CheckRole, CiChecks, CiObservations, CiReading};
@@ -21,14 +21,14 @@ const WATCH_DEADLINE: Duration = Duration::from_secs(4 * 60 * 60);
 
 /// Timing of one watcher.
 #[derive(Clone, Copy)]
-pub(super) struct Bounds {
+pub(in crate::app) struct Bounds {
     /// How long the watcher may run.
-    pub(super) deadline: Duration,
+    pub(in crate::app) deadline: Duration,
     /// Longest it sleeps before re-reading the kill switch and the ledger,
     /// however quiet its interest is.
-    pub(super) recheck: Duration,
+    pub(in crate::app) recheck: Duration,
     /// Pause between commit-addressed lookups of a head the PR has moved past.
-    pub(super) retry: Duration,
+    pub(in crate::app) retry: Duration,
 }
 
 const DEFAULT_BOUNDS: Bounds = Bounds {
@@ -44,7 +44,7 @@ const LOOKUP_TIMEOUT: Duration = Duration::from_secs(60);
 /// check has failed, `success` once every check has settled clean, and `None`
 /// while the result is not terminal. The single definition both the worker's
 /// `boss pr checks` and the engine watcher record with.
-pub(super) fn first_ci_state(checks: &CiChecks) -> Option<&'static str> {
+pub(in crate::app) fn first_ci_state(checks: &CiChecks) -> Option<&'static str> {
     let failed = checks
         .checks
         .iter()
@@ -58,7 +58,12 @@ pub(super) fn first_ci_state(checks: &CiChecks) -> Option<&'static str> {
 /// Handle a verified publication that pushed something: pin the family's first
 /// head (always, independent of the history display flag), date the head for
 /// history when that flag is on, and start the first-CI watcher.
-pub(super) fn record_publication(server_state: &Arc<ServerState>, execution_id: &str, sha: &str, pr_url: Option<&str>) {
+pub(in crate::app) fn record_publication(
+    server_state: &Arc<ServerState>,
+    execution_id: &str,
+    sha: &str,
+    pr_url: Option<&str>,
+) {
     let work_item_id = match server_state.work_db.get_execution(execution_id) {
         Ok(execution) => execution.work_item_id,
         Err(err) => {
@@ -117,7 +122,7 @@ fn spawn(server_state: &Arc<ServerState>, work_item_id: String, pr_url: String, 
 /// Start a watcher for every open family whose first head is pinned but whose
 /// first CI result was never recorded, such as one a restart interrupted.
 /// Each gets a fresh bounded deadline.
-pub(super) fn rearm(server_state: &Arc<ServerState>) {
+pub(in crate::app) fn rearm(server_state: &Arc<ServerState>) {
     if !server_state
         .feature_flags
         .is_enabled(boss_feature_flags::FAMILY_FIRST_CI_WATCH_FLAG)
@@ -136,10 +141,10 @@ pub(super) fn rearm(server_state: &Arc<ServerState>) {
 
 /// The ledger row and PR head one watcher resolves.
 #[derive(Clone, Copy)]
-pub(super) struct Target<'a> {
-    pub(super) work_item_id: &'a str,
-    pub(super) pr_url: &'a str,
-    pub(super) head: &'a str,
+pub(in crate::app) struct Target<'a> {
+    pub(in crate::app) work_item_id: &'a str,
+    pub(in crate::app) pr_url: &'a str,
+    pub(in crate::app) head: &'a str,
 }
 
 /// Resolve `target.head`'s first terminal required-CI result into the ledger:
@@ -149,7 +154,7 @@ pub(super) struct Target<'a> {
 /// `family_first_ci_watch` switch is turned off, GitHub has no result for the
 /// commit, or the deadline in `bounds` passes. The shared interest is held only while the PR
 /// is on `head`.
-pub(super) async fn watch(
+pub(in crate::app) async fn watch(
     work_db: &WorkDb,
     observations: &CiObservations,
     probe: &dyn MergeProbe,

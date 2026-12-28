@@ -56,11 +56,11 @@ pub mod pr_status {
         sha: &str,
         pr_url: Option<&str>,
     ) {
-        crate::app::first_ci_watch::record_publication(&server_state.inner, execution_id, sha, pr_url)
+        crate::app::pr_status::first_ci_watch::record_publication(&server_state.inner, execution_id, sha, pr_url)
     }
 
     pub fn rearm_first_ci_watch(server_state: &super::super::TestServer) {
-        crate::app::first_ci_watch::rearm(&server_state.inner)
+        crate::app::pr_status::first_ci_watch::rearm(&server_state.inner)
     }
 
     /// Run one first-CI watcher to completion with short bounds.
@@ -71,7 +71,7 @@ pub mod pr_status {
         head: &str,
         recheck: std::time::Duration,
     ) {
-        use crate::app::first_ci_watch::{Bounds, Target, watch};
+        use crate::app::pr_status::first_ci_watch::{Bounds, Target, watch};
         let state = &server_state.inner;
         let bounds = Bounds {
             deadline: std::time::Duration::from_secs(30),

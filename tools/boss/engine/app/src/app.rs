@@ -130,7 +130,6 @@ mod events_accept;
 mod executions;
 mod external_tracker;
 pub(super) mod finding_decision;
-mod first_ci_watch;
 mod frontend_connection;
 pub(crate) use boss_rpc_session_queue::frontend_metrics;
 mod gatekeeper;

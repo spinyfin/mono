@@ -2314,7 +2314,7 @@ async fn serve_scoped(
 
     // Re-arm first-CI watchers a restart interrupted, so a family's first head
     // is still resolved after the engine comes back.
-    super::first_ci_watch::rearm(&server_state);
+    super::pr_status::first_ci_watch::rearm(&server_state);
 
     // One-shot cleanup of the per-execution bookmarks earlier engines left in
     // the shared jj stores. It starts a minute after boot, never delays
