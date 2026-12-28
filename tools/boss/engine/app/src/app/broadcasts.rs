@@ -309,8 +309,10 @@ impl ServerState {
             return;
         };
         tracing::info!(execution_id, slot_id, ?condition, "tool call moved to the background");
-        // Persisted so an engine restart restores the call as yielded.
-        let persisted = self
+        // Capture under the persist lock, then wait after releasing it so an
+        // engine restart restores the call as yielded. Enqueue-only left a
+        // window where the durable column was still empty.
+        let pending = self
             .live_worker_states
             .with_semantic_progress(slot_id, execution_id, |checkpoint| {
                 checkpoint.map(|checkpoint| {
@@ -318,9 +320,7 @@ impl ServerState {
                         .enqueue_record_semantic_checkpoint(execution_id, &checkpoint)
                 })
             });
-        if let Some(Err(error)) = persisted {
-            tracing::warn!(execution_id, %error, "failed to persist a backgrounded tool call");
-        }
+        super::worker_events::finish_semantic_progress(execution_id, pending);
     }
 
     fn agy_has_live_background_task(&self, execution_id: &str, now: i64) -> bool {

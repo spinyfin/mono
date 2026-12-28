@@ -43,6 +43,7 @@ fn project_plan_value_requirements_follow_the_kill_switch() {
                     .revision_parent_is_design(kind == ExecutionKind::RevisionImplementation)
                     .project_plan_value_review(enabled)
                     .project_plan_scope_review(enabled)
+                    .project_plan_unrequested_scope_review(enabled)
                     .project_plan_keep_approved_entries(enabled)
                     .pr_template_set(&crate::pr_template::PrTemplateSet::default())
                     .build(),
@@ -57,13 +58,93 @@ fn project_plan_value_requirements_follow_the_kill_switch() {
             );
             if kind == ExecutionKind::ProjectDesign {
                 assert_eq!(
-                    prompt.contains(super::super::design::SCOPE_VS_ASK_SECTION_REQUIREMENT),
+                    prompt.contains(super::super::design::SCOPE_VS_ASK_SECTION_REQUIREMENT_WITH_UNREQUESTED_CHECK),
                     enabled
+                );
+                assert!(!prompt.contains(super::super::design::SCOPE_VS_ASK_SECTION_REQUIREMENT));
+            } else {
+                assert_eq!(
+                    prompt.contains(super::super::design::PROJECT_PLAN_SCOPE_REQUIREMENTS_WITH_UNREQUESTED_CHECK),
+                    enabled
+                );
+                assert!(!prompt.contains(super::super::design::PROJECT_PLAN_SCOPE_REQUIREMENTS));
+            }
+        }
+    }
+}
+
+#[test]
+fn unrequested_scope_review_flag_restores_previous_scope_instructions() {
+    for (kind, work_item) in [
+        (ExecutionKind::ProjectDesign, design_task()),
+        (
+            ExecutionKind::RevisionImplementation,
+            chore_with_pr("https://github.com/org/repo/pull/42"),
+        ),
+    ] {
+        for unrequested_enabled in [true, false] {
+            let mut execution = base_execution();
+            execution.kind = kind.clone();
+            let prompt = compose_execution_prompt(
+                ExecutionPromptParams::builder()
+                    .review_signal_checks(|_| &[])
+                    .execution(&execution)
+                    .work_item(&work_item)
+                    .workspace_path(Path::new("/tmp/workspace"))
+                    .revision_parent_is_design(kind == ExecutionKind::RevisionImplementation)
+                    .project_plan_value_review(true)
+                    .project_plan_scope_review(true)
+                    .project_plan_unrequested_scope_review(unrequested_enabled)
+                    .pr_template_set(&crate::pr_template::PrTemplateSet::default())
+                    .build(),
+            );
+            assert_eq!(
+                prompt.contains("A question in a brief") || prompt.contains("A question in the brief"),
+                unrequested_enabled
+            );
+            assert_eq!(
+                prompt.contains(
+                    "Removing something the user never asked for from an earlier draft is not a scope change"
+                ),
+                unrequested_enabled
+            );
+            assert_eq!(
+                prompt.contains("removing something the user did ask for still is"),
+                unrequested_enabled
+            );
+            assert_eq!(
+                prompt.contains(
+                    "Do not ask the user whether to add it, either in the questions manifest or under Risks / open questions"
+                ),
+                unrequested_enabled
+            );
+            assert_eq!(
+                prompt.contains(
+                    "Something the user asked for later (quoted in the doc with where they asked) is not unrequested and is not removed by this rule"
+                ),
+                unrequested_enabled
+            );
+            assert_eq!(
+                prompt.contains("That later ask is not itself approval"),
+                unrequested_enabled
+            );
+            if kind == ExecutionKind::ProjectDesign {
+                assert_eq!(
+                    prompt.contains(super::super::design::SCOPE_VS_ASK_SECTION_REQUIREMENT_WITH_UNREQUESTED_CHECK),
+                    unrequested_enabled
+                );
+                assert_eq!(
+                    prompt.contains(super::super::design::SCOPE_VS_ASK_SECTION_REQUIREMENT),
+                    !unrequested_enabled
                 );
             } else {
                 assert_eq!(
+                    prompt.contains(super::super::design::PROJECT_PLAN_SCOPE_REQUIREMENTS_WITH_UNREQUESTED_CHECK),
+                    unrequested_enabled
+                );
+                assert_eq!(
                     prompt.contains(super::super::design::PROJECT_PLAN_SCOPE_REQUIREMENTS),
-                    enabled
+                    !unrequested_enabled
                 );
             }
         }

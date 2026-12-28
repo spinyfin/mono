@@ -626,7 +626,7 @@ fn persist_semantic_progress(
     Some(result)
 }
 
-fn finish_semantic_progress(
+pub(super) fn finish_semantic_progress(
     run_id: &str,
     pending: Option<anyhow::Result<boss_engine_runtime::work::IngressReceipt<bool>>>,
 ) {

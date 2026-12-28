@@ -19,6 +19,32 @@ use super::*;
 use boss_protocol::{PauseReason, ReviewDrivers};
 use boss_work_db::eligible_review_drivers;
 
+/// Copy project-plan review kill switches from the flag store into work-db
+/// metadata at engine startup. The same setters run from `SetFeatureFlag` /
+/// `UnsetFeatureFlag` so a live toggle matches the next restart.
+pub(super) fn mirror_project_plan_flags(
+    work_db: &WorkDb,
+    feature_flags: &boss_feature_flags::FeatureFlagsStore,
+) -> Result<()> {
+    work_db.set_project_plan_review_delivery(
+        feature_flags.is_enabled(boss_feature_flags::PROJECT_PLAN_REVIEW_DELIVERY_FLAG),
+    )?;
+    work_db
+        .set_project_plan_value_review(feature_flags.is_enabled(boss_feature_flags::PROJECT_PLAN_VALUE_REVIEW_FLAG))?;
+    work_db.set_project_plan_keep_approved_entries(
+        feature_flags.is_enabled(boss_feature_flags::PROJECT_PLAN_KEEP_APPROVED_ENTRIES_FLAG),
+    )?;
+    work_db
+        .set_project_plan_scope_review(feature_flags.is_enabled(boss_feature_flags::PROJECT_PLAN_SCOPE_REVIEW_FLAG))?;
+    work_db.set_project_plan_unrequested_scope_review(
+        feature_flags.is_enabled(boss_feature_flags::PROJECT_PLAN_UNREQUESTED_SCOPE_REVIEW_FLAG),
+    )?;
+    work_db.set_project_plan_merge_approval(
+        feature_flags.is_enabled(boss_feature_flags::PROJECT_PLAN_MERGE_APPROVAL_FLAG),
+    )?;
+    Ok(())
+}
+
 pub(super) async fn handle_workspace_pool_summary(ctx: Dispatch, req: FrontendRequest) {
     let Dispatch {
         server_state,
@@ -722,6 +748,12 @@ pub(super) async fn handle_set_feature_flag(ctx: Dispatch, req: FrontendRequest)
                 send_work_error(&sink, &request_id, &err);
                 return;
             }
+            if name == boss_feature_flags::PROJECT_PLAN_UNREQUESTED_SCOPE_REVIEW_FLAG
+                && let Err(err) = server_state.work_db.set_project_plan_unrequested_scope_review(enabled)
+            {
+                send_work_error(&sink, &request_id, &err);
+                return;
+            }
             if name == boss_feature_flags::PROJECT_PLAN_MERGE_APPROVAL_FLAG
                 && let Err(err) = server_state.work_db.set_project_plan_merge_approval(enabled)
             {
@@ -1195,6 +1227,12 @@ pub(super) async fn handle_unset_feature_flag(ctx: Dispatch, req: FrontendReques
             }
             if name == boss_feature_flags::PROJECT_PLAN_SCOPE_REVIEW_FLAG
                 && let Err(err) = server_state.work_db.set_project_plan_scope_review(enabled)
+            {
+                send_work_error(&sink, &request_id, &err);
+                return;
+            }
+            if name == boss_feature_flags::PROJECT_PLAN_UNREQUESTED_SCOPE_REVIEW_FLAG
+                && let Err(err) = server_state.work_db.set_project_plan_unrequested_scope_review(enabled)
             {
                 send_work_error(&sink, &request_id, &err);
                 return;
