@@ -250,22 +250,27 @@ pub struct OfflineCli {
     pub command: OfflineCommand,
 }
 
+/// Top-level offline verbs shared with `bossctl` via `#[command(flatten)]`.
+///
+/// `display_order` matches `bossctl --help`. Values are offset by four because
+/// `GlobalArgs` consumes 0–3 before any subcommand is added.
 #[derive(Subcommand, Debug)]
-pub enum OfflineCommand {
+pub enum OfflineTopCommand {
     /// Run local runtime diagnostics that do not require an engine connection.
+    #[command(display_order = 12)]
     Doctor {
         #[command(subcommand)]
         action: DoctorAction,
     },
-    /// Manage manual spoke host enrollment.
+    /// Enroll spoke worker hosts by hand: mint a single-use token, list the
+    /// hosts the hub has authorized, and revoke one.
+    ///
+    /// Opens the hub's host-credential directory directly, so it works while
+    /// the engine is stopped. See the manual host enrollment runbook.
+    #[command(display_order = 23)]
     Enrollment {
         #[command(subcommand)]
         action: EnrollmentAction,
-    },
-    /// Inspect dispatch events without an engine connection.
-    Dispatch {
-        #[command(subcommand)]
-        action: OfflineDispatchAction,
     },
     /// Read engine diagnostic logs. Works file-scan-only — no running engine
     /// required. Resolves log paths automatically from the Boss state root.
@@ -285,13 +290,32 @@ pub enum OfflineCommand {
     /// - `spawn` — `diagnostics/spawn-YYYY-MM-DD.jsonl`
     /// - `population-timing` — `diagnostics/population-timing-*.jsonl` (app)
     ///   and `diagnostics/engine-population-timing-*.jsonl` (engine)
+    #[command(display_order = 34)]
     Logs(LogsArgs),
 }
 
 #[derive(Subcommand, Debug)]
+pub enum OfflineCommand {
+    #[command(flatten)]
+    Top(OfflineTopCommand),
+    /// Inspect dispatch events without an engine connection.
+    ///
+    /// `display_order` sits between enrollment (23) and logs (34) so the
+    /// helper's `--help` listing stays Doctor, Enrollment, Dispatch, Logs.
+    #[command(display_order = 24)]
+    Dispatch {
+        #[command(subcommand)]
+        action: OfflineDispatchAction,
+    },
+}
+
+/// Dispatch verbs that the offline helper can run. Flattened into
+/// `bossctl`'s `DispatchAction`. `display_order` matches that listing.
+#[derive(Subcommand, Debug)]
 pub enum OfflineDispatchAction {
     /// Print recent dispatch events from `current.jsonl`. Filterable
     /// by stage / outcome. Defaults to the last 50 events.
+    #[command(display_order = 4)]
     Tail(TailArgs),
     /// Print the dispatch timeline for one execution or work item and
     /// match known failure signatures (stall, zombie redundant_spawn,
@@ -306,6 +330,7 @@ pub enum OfflineDispatchAction {
     /// engine is wedged (state.db still required for short-id resolve).
     /// Signature catalog:
     /// `tools/boss/docs/investigations/bossctl-doctor-failure-signatures-*.md`.
+    #[command(display_order = 5)]
     Diagnose(DiagnoseArgs),
     /// List executions whose dispatch timeline started but never
     /// reached a terminal stage (`pane_spawned ok`, any error, or a
@@ -314,9 +339,11 @@ pub enum OfflineDispatchAction {
     /// `archived`, or a closed comment). Useful when the engine logs
     /// a successful dispatch but no worker pane ever appeared in the
     /// Doing column.
+    #[command(display_order = 6)]
     GhostActive(GhostActiveArgs),
     /// Show the current dispatch-pause state (paused/running and, if paused,
     /// when it was paused).
+    #[command(display_order = 9)]
     State(StateArgs),
     /// Aggregate how long ready work items wait for a worker slot,
     /// broken down by the defer reason that finally cleared
@@ -324,7 +351,19 @@ pub enum OfflineDispatchAction {
     /// top blocked items with their reason and wait so far. Read-only
     /// over `dispatch-events/current.jsonl` — no engine RPC, no
     /// change to dispatch behavior.
+    #[command(display_order = 10)]
     Stats(StatsArgs),
+}
+
+impl OfflineDispatchAction {
+    /// True when `bossctl` should exec the offline helper for this verb.
+    /// `state` is live engine RPC unless `--history`.
+    pub fn is_offline(&self) -> bool {
+        match self {
+            Self::State(StateArgs { history, .. }) => *history,
+            _ => true,
+        }
+    }
 }
 
 /// Parse a relative duration (e.g. `30m`, `6h`, `2d`) into a millisecond

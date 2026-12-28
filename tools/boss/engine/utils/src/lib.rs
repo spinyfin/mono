@@ -20,6 +20,7 @@ pub mod notes_fence;
 pub mod process_args;
 pub mod quoted_field;
 pub mod reset_time;
+pub mod state_db;
 pub mod string_clip;
 pub mod thread_cpu;
 pub mod token;

@@ -8,6 +8,8 @@ use clap::Parser;
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::{SystemTime, UNIX_EPOCH};
+
+pub(crate) use boss_engine_utils::state_db::resolve_db_path;
 mod dispatch_stats;
 mod doctor;
 mod doctor_spawn;
@@ -39,10 +41,10 @@ pub fn run() -> ExitCode {
 async fn dispatch(cli: OfflineCli) -> Result<()> {
     let json = cli.global.json;
     match cli.command {
-        OfflineCommand::Doctor {
+        OfflineCommand::Top(OfflineTopCommand::Doctor {
             action: DoctorAction::Tmux,
-        } => doctor::run_tmux_preflight(json).await,
-        OfflineCommand::Enrollment { action } => enrollment::run(json, action),
+        }) => doctor::run_tmux_preflight(json).await,
+        OfflineCommand::Top(OfflineTopCommand::Enrollment { action }) => enrollment::run(json, action),
         OfflineCommand::Dispatch { action } => match action {
             OfflineDispatchAction::Tail(TailArgs {
                 state_root,
@@ -72,7 +74,7 @@ async fn dispatch(cli: OfflineCli) -> Result<()> {
                 bail!("live dispatch state requires bossctl; use --history for offline inspection")
             }
         },
-        OfflineCommand::Logs(LogsArgs {
+        OfflineCommand::Top(OfflineTopCommand::Logs(LogsArgs {
             source,
             tail,
             follow,
@@ -84,7 +86,7 @@ async fn dispatch(cli: OfflineCli) -> Result<()> {
             fields,
             execution_id,
             state_root,
-        }) => {
+        })) => {
             let query = logs::LogsQuery {
                 tail,
                 grep,
@@ -337,18 +339,6 @@ fn print_dispatch_event_short(event: &DispatchEvent) {
             event.ts_epoch_ms, event.stage, event.outcome, event.execution_id, worker, err,
         );
     }
-}
-
-pub(crate) fn resolve_db_path(state_root: Option<PathBuf>) -> Result<PathBuf> {
-    if let Some(root) = state_root {
-        return Ok(root.join("state.db"));
-    }
-    if let Some(path) = std::env::var_os("BOSS_DB_PATH") {
-        return Ok(PathBuf::from(path));
-    }
-    let home = std::env::var_os("HOME")
-        .ok_or_else(|| anyhow::anyhow!("cannot resolve Boss state.db: HOME is unset; pass --state-root"))?;
-    Ok(PathBuf::from(home).join("Library/Application Support/Boss/state.db"))
 }
 
 /// Inspect existing state without migrations or writes.
