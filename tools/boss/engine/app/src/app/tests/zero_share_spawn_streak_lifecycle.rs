@@ -252,3 +252,75 @@ async fn disabling_route_trial_after_off_withdraws_alert() {
     let _ = next_event(&caller, Some("trial-disabled")).await;
     assert!(tracker.active_alerts().is_empty());
 }
+
+#[tokio::test]
+async fn blocking_dialog_failure_without_bounce_keeps_pinned_path_live() {
+    let (state, dir) = test_server_state();
+    state
+        .work_db
+        .set_driver_traffic_split(DriverTrafficSplit::new(0, 100, 0, 0))
+        .unwrap();
+    let product = create_test_product(&state.work_db).id;
+    let item = create_test_chore_manual(&state.work_db, &product, "Pinned dialog failure").id;
+    state
+        .work_db
+        .connect()
+        .unwrap()
+        .execute(
+            "UPDATE tasks SET status = 'active', driver = ?2 WHERE id = ?1",
+            rusqlite::params![item, DRIVER_SLUG_BEDROCK],
+        )
+        .unwrap();
+    for i in 0..2 {
+        let execution = state
+            .work_db
+            .create_execution(
+                CreateExecutionInput::builder()
+                    .work_item_id(&item)
+                    .kind(ExecutionKind::TaskImplementation)
+                    .status(ExecutionStatus::Ready)
+                    .build(),
+            )
+            .unwrap();
+        let (_, run) = state
+            .work_db
+            .start_execution_run(
+                &execution.id,
+                "worker-1",
+                "repo",
+                "lease",
+                "workspace",
+                dir.path().to_str().unwrap(),
+            )
+            .unwrap();
+        state.execution_coordinator.pre_start_streaks().record_failure(
+            StreakKey::for_execution(Some(DRIVER_SLUG_BEDROCK), &ExecutionKind::TaskImplementation),
+            &execution.id,
+            "blocking dialog",
+            100 + i,
+        );
+        state
+            .work_db
+            .finish_execution_run(
+                FinishExecutionRunInput::builder()
+                    .execution_id(&execution.id)
+                    .run_id(&run.id)
+                    .execution_status(ExecutionStatus::Failed)
+                    .run_status("failed")
+                    .error_text("blocking dialog")
+                    .launch_failed(true)
+                    .increment_pre_start_failure_count(true)
+                    .record_last_error(true)
+                    .worker_failure_basis(boss_protocol::WorkerFailureBasis::BlockingDialogOnScreen)
+                    .build(),
+            )
+            .unwrap();
+    }
+    let task = state.work_db.get_task_including_deleted(&item).unwrap().unwrap();
+    assert_eq!(task.status, boss_protocol::TaskStatus::Blocked);
+    assert!(task.dispatch_failed_reason.is_none());
+    let tracker = state.execution_coordinator.pre_start_streaks();
+    assert_eq!(tracker.active_alerts().len(), 1);
+    assert!(!state.withdraw_disabled_traffic_pre_start_streaks());
+    assert_eq!(tracker.active_alerts().len(), 1);
+}

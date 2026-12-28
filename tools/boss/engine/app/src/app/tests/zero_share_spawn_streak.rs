@@ -1044,7 +1044,7 @@ async fn in_flight_failure_after_off_is_reconciled_and_concurrent_reenable_is_no
         now + 20,
         dir.path(),
     );
-    // Simulate a stale caller saying bedrock was switched off while DB now shows bedrock=50.
+    // A driver with a non-zero persisted share (bedrock=50) keeps its streak.
     let withdrew = state.withdraw_disabled_traffic_pre_start_streaks();
     assert!(
         !withdrew,
