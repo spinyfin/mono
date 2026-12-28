@@ -392,6 +392,23 @@ impl ServerState {
         self.broadcast_engine_health_with_post_start(&post_start).await;
     }
 
+    /// Broadcast health using the availability snapshot the caller already
+    /// read, keeping one availability refresh to one Bedrock spend read.
+    pub(super) async fn broadcast_engine_health_with_availability(
+        self: &Arc<Self>,
+        availability: &boss_work_db::DriverAvailability,
+    ) {
+        let post_start = match self.read_post_start_streaks().await {
+            Ok(snapshot) => snapshot,
+            Err(error) => {
+                tracing::warn!(?error, "failed to read post-start streaks for health broadcast");
+                return;
+            }
+        };
+        self.broadcast_engine_health_with_post_start_and_availability(&post_start, Some(availability))
+            .await;
+    }
+
     pub(super) async fn read_post_start_streaks(&self) -> anyhow::Result<Vec<boss_protocol::SpawnFailureStreak>> {
         let db = Arc::clone(&self.work_db);
         tokio::task::spawn_blocking(move || db.active_post_start_failure_streaks()).await?
@@ -401,7 +418,20 @@ impl ServerState {
         self: &Arc<Self>,
         post_start: &[boss_protocol::SpawnFailureStreak],
     ) {
-        let report = build_engine_health_report_with_post_start(self, post_start);
+        self.broadcast_engine_health_with_post_start_and_availability(post_start, None)
+            .await;
+    }
+
+    async fn broadcast_engine_health_with_post_start_and_availability(
+        self: &Arc<Self>,
+        post_start: &[boss_protocol::SpawnFailureStreak],
+        availability: Option<&boss_work_db::DriverAvailability>,
+    ) {
+        let report = super::handler_helpers::build_engine_health_report_with_post_start_and_availability(
+            self,
+            post_start,
+            availability,
+        );
         let envelope = FrontendEventEnvelope::push(FrontendEvent::EngineHealthResult { report });
         self.topic_broker.publish(TOPIC_ENGINE_HEALTH, envelope).await;
     }

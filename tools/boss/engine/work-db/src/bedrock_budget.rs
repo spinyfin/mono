@@ -45,6 +45,7 @@ use super::*;
 
 pub const METADATA_KEY_BEDROCK_MONTHLY_BUDGET_USD: &str = "bedrock_monthly_budget_usd";
 pub const BEDROCK_MONTHLY_USAGE_MIGRATION_ID: &str = "20261223_1655_bedrock_monthly_usage";
+pub const BEDROCK_DRIVER_INDEXES_MIGRATION_ID: &str = "20261228_1200_bedrock_budget_driver_indexes";
 /// Recheck interval for fail-closed holds that are not resolved solely by
 /// waiting for the calendar month rollover (e.g. usage capture off).
 pub const BEDROCK_BUDGET_UNAVAILABLE_RECHECK_SECS: i64 = 60;
@@ -77,6 +78,22 @@ pub(super) fn migrate(conn: &Connection) -> Result<()> {
              ON bedrock_monthly_usage(month_key);",
     )?;
     Ok(())
+}
+
+/// Indexes that let the monthly spend read start from Bedrock executions
+/// instead of walking every run. One serves executions whose own driver is
+/// Bedrock; the other serves executions whose driver is unset and whose
+/// allocation decision chose Bedrock.
+pub(super) fn migrate_driver_indexes(conn: &Connection) -> Result<()> {
+    crate::recurring_read_indexes::apply_with_stat1_guard(
+        conn,
+        "CREATE INDEX IF NOT EXISTS work_executions_driver_idx
+             ON work_executions(driver);
+         CREATE INDEX IF NOT EXISTS execution_driver_decisions_driver_idx
+             ON execution_driver_decisions(driver);",
+        "ANALYZE work_executions_driver_idx;
+         ANALYZE execution_driver_decisions_driver_idx;",
+    )
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -637,6 +654,7 @@ fn unavailable_status(
 
 #[derive(bon::Builder)]
 #[builder(on(String, into))]
+#[cfg_attr(test, derive(Debug, PartialEq, Eq))]
 struct RunAuditRow {
     id: String,
     execution_id: String,
@@ -658,6 +676,163 @@ struct RunAuditRow {
     has_curr_month_row: bool,
 }
 
+/// `run_rowid` keeps the union branches in the old `SCAN work_runs` order, so
+/// error and sample-run ordering (and therefore the status text) is unchanged.
+macro_rules! run_audit_columns {
+    () => {
+        "wr.id, wr.execution_id, wr.status, wr.transcript_path, wr.model, we.model, \
+         wr.provider_never_reached, wr.created_at, wr.started_at, wr.finished_at, wr.usage_updated_at, \
+         wr.usage_unavailable, wr.input_tokens, wr.output_tokens, wr.cache_creation_tokens, \
+         wr.cache_read_tokens, \
+         EXISTS(SELECT 1 FROM bedrock_monthly_usage m WHERE m.run_id = wr.id), \
+         EXISTS(SELECT 1 FROM bedrock_monthly_usage m WHERE m.run_id = wr.id AND m.month_key = ?1), \
+         wr.rowid AS run_rowid"
+    };
+}
+
+/// The two disjoint ways an execution resolves to Bedrock: its own driver is
+/// Bedrock, or its driver is unset and the allocation decision is Bedrock.
+/// `COALESCE(we.driver, edd.driver)` cannot use an index; these branches can.
+const BEDROCK_RUN_AUDIT_SQL: &str = concat!(
+    "SELECT ",
+    run_audit_columns!(),
+    " FROM work_executions we
+       CROSS JOIN work_runs wr ON wr.execution_id = we.id
+      WHERE we.driver = ?2
+      UNION ALL
+      SELECT ",
+    run_audit_columns!(),
+    " FROM execution_driver_decisions edd
+       CROSS JOIN work_executions we ON we.id = edd.execution_id
+       CROSS JOIN work_runs wr ON wr.execution_id = we.id
+      WHERE edd.driver = ?2 AND we.driver IS NULL
+      ORDER BY run_rowid"
+);
+
+macro_rules! monthly_usage_columns {
+    () => {
+        "m.run_id, m.model, we.model, m.input_tokens, m.output_tokens, \
+         m.cache_creation_tokens, m.cache_read_tokens, m.rowid AS month_rowid"
+    };
+}
+
+const BEDROCK_MONTHLY_USAGE_SQL: &str = concat!(
+    "SELECT ",
+    monthly_usage_columns!(),
+    " FROM bedrock_monthly_usage m
+       CROSS JOIN work_runs wr ON wr.id = m.run_id
+       CROSS JOIN work_executions we ON we.id = wr.execution_id
+      WHERE m.month_key = ?1 AND we.driver = ?2
+      UNION ALL
+      SELECT ",
+    monthly_usage_columns!(),
+    " FROM bedrock_monthly_usage m
+       CROSS JOIN work_runs wr ON wr.id = m.run_id
+       CROSS JOIN work_executions we ON we.id = wr.execution_id
+       CROSS JOIN execution_driver_decisions edd ON edd.execution_id = we.id
+      WHERE m.month_key = ?1 AND we.driver IS NULL AND edd.driver = ?2
+      ORDER BY month_rowid"
+);
+
+#[cfg(test)]
+const LEGACY_BEDROCK_RUN_AUDIT_SQL: &str = concat!(
+    "SELECT ",
+    run_audit_columns!(),
+    " FROM work_runs wr
+       JOIN work_executions we ON we.id = wr.execution_id
+       LEFT JOIN execution_driver_decisions edd ON edd.execution_id = we.id
+      WHERE COALESCE(we.driver, edd.driver) = ?2"
+);
+
+#[cfg(test)]
+const LEGACY_BEDROCK_MONTHLY_USAGE_SQL: &str = concat!(
+    "SELECT ",
+    monthly_usage_columns!(),
+    " FROM bedrock_monthly_usage m
+       JOIN work_runs wr ON wr.id = m.run_id
+       JOIN work_executions we ON we.id = wr.execution_id
+       LEFT JOIN execution_driver_decisions edd ON edd.execution_id = we.id
+      WHERE m.month_key = ?1
+        AND COALESCE(we.driver, edd.driver) = ?2"
+);
+
+struct SpendQueries {
+    monthly: &'static str,
+    audit: &'static str,
+}
+
+const SPEND_QUERIES: SpendQueries = SpendQueries {
+    monthly: BEDROCK_MONTHLY_USAGE_SQL,
+    audit: BEDROCK_RUN_AUDIT_SQL,
+};
+
+#[cfg(test)]
+const LEGACY_SPEND_QUERIES: SpendQueries = SpendQueries {
+    monthly: LEGACY_BEDROCK_MONTHLY_USAGE_SQL,
+    audit: LEGACY_BEDROCK_RUN_AUDIT_SQL,
+};
+
+#[cfg_attr(test, derive(Debug, PartialEq, Eq))]
+struct MonthlyUsageRow {
+    run_id: String,
+    model: Option<String>,
+    exec_model: Option<String>,
+    tokens: TokenCounts,
+}
+
+fn map_monthly_usage_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<MonthlyUsageRow> {
+    Ok(MonthlyUsageRow {
+        run_id: r.get(0)?,
+        model: r.get(1)?,
+        exec_model: r.get(2)?,
+        tokens: TokenCounts {
+            input: r.get(3)?,
+            output: r.get(4)?,
+            cache_creation: r.get(5)?,
+            cache_read: r.get(6)?,
+        },
+    })
+}
+
+fn query_monthly_usage_rows(conn: &Connection, sql: &str, month_key: &str) -> Result<Vec<MonthlyUsageRow>> {
+    let mut stmt = conn.prepare(sql)?;
+    let rows = stmt
+        .query_map(params![month_key, DRIVER_SLUG_BEDROCK], map_monthly_usage_row)?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(rows)
+}
+
+fn map_run_audit_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<RunAuditRow> {
+    Ok(RunAuditRow {
+        id: r.get(0)?,
+        execution_id: r.get(1)?,
+        status: r.get(2)?,
+        transcript_path: r.get(3)?,
+        model: r.get(4)?,
+        exec_model: r.get(5)?,
+        provider_never_reached: r.get(6)?,
+        created_at: r.get(7)?,
+        started_at: r.get(8)?,
+        finished_at: r.get(9)?,
+        usage_updated_at: r.get(10)?,
+        usage_unavailable: r.get(11)?,
+        input: r.get(12)?,
+        output: r.get(13)?,
+        cache_creation: r.get(14)?,
+        cache_read: r.get(15)?,
+        has_monthly_rows: r.get(16)?,
+        has_curr_month_row: r.get(17)?,
+    })
+}
+
+fn query_run_audit_rows(conn: &Connection, sql: &str, month_key: &str) -> Result<Vec<RunAuditRow>> {
+    let mut stmt = conn.prepare(sql)?;
+    let rows = stmt
+        .query_map(params![month_key, DRIVER_SLUG_BEDROCK], map_run_audit_row)?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(rows)
+}
+
 /// Spend charged as per-run reservations (tokenless runs) rather than measured.
 #[derive(Clone, Copy, Debug, Default)]
 struct Reserved {
@@ -671,6 +846,24 @@ fn evaluate_inner(
     tz: MonthZone,
     exclude_unstarted_execution_id: Option<&str>,
     reserved: &mut Reserved,
+) -> Result<BedrockMonthlyBudgetStatus> {
+    evaluate_inner_with_queries(
+        conn,
+        now_epoch_s,
+        tz,
+        exclude_unstarted_execution_id,
+        reserved,
+        &SPEND_QUERIES,
+    )
+}
+
+fn evaluate_inner_with_queries(
+    conn: &Connection,
+    now_epoch_s: i64,
+    tz: MonthZone,
+    exclude_unstarted_execution_id: Option<&str>,
+    reserved: &mut Reserved,
+    queries: &SpendQueries,
 ) -> Result<BedrockMonthlyBudgetStatus> {
     let window = month_window_in_tz(now_epoch_s, tz)?;
     let limit_usd = match load_limit_usd(conn) {
@@ -716,39 +909,7 @@ fn evaluate_inner(
     let mut unavailable_run_ids: Vec<String> = Vec::new();
     let mut legacy_attributed_runs: u32 = 0;
 
-    struct MonthlyUsageRow {
-        run_id: String,
-        model: Option<String>,
-        exec_model: Option<String>,
-        tokens: TokenCounts,
-    }
-
-    let monthly_rows: Vec<MonthlyUsageRow> = {
-        let mut stmt = conn.prepare(
-            "SELECT m.run_id, m.model, we.model,
-                    m.input_tokens, m.output_tokens, m.cache_creation_tokens, m.cache_read_tokens
-               FROM bedrock_monthly_usage m
-               JOIN work_runs wr ON wr.id = m.run_id
-               JOIN work_executions we ON we.id = wr.execution_id
-               LEFT JOIN execution_driver_decisions edd ON edd.execution_id = we.id
-              WHERE m.month_key = ?1
-                AND COALESCE(we.driver, edd.driver) = ?2",
-        )?;
-        stmt.query_map(params![window.month_key, DRIVER_SLUG_BEDROCK], |r| {
-            Ok(MonthlyUsageRow {
-                run_id: r.get(0)?,
-                model: r.get(1)?,
-                exec_model: r.get(2)?,
-                tokens: TokenCounts {
-                    input: r.get(3)?,
-                    output: r.get(4)?,
-                    cache_creation: r.get(5)?,
-                    cache_read: r.get(6)?,
-                },
-            })
-        })?
-        .collect::<rusqlite::Result<Vec<_>>>()?
-    };
+    let monthly_rows = query_monthly_usage_rows(conn, queries.monthly, &window.month_key)?;
 
     for row in monthly_rows {
         let resolved_model = non_empty(row.model.as_deref())
@@ -767,43 +928,7 @@ fn evaluate_inner(
         }
     }
 
-    let audit_rows: Vec<RunAuditRow> = {
-        let mut stmt = conn.prepare(
-            "SELECT wr.id, wr.execution_id, wr.status, wr.transcript_path, wr.model, we.model, wr.provider_never_reached,
-                    wr.created_at, wr.started_at, wr.finished_at, wr.usage_updated_at,
-                    wr.usage_unavailable, wr.input_tokens, wr.output_tokens,
-                    wr.cache_creation_tokens, wr.cache_read_tokens,
-                    EXISTS(SELECT 1 FROM bedrock_monthly_usage m WHERE m.run_id = wr.id),
-                    EXISTS(SELECT 1 FROM bedrock_monthly_usage m WHERE m.run_id = wr.id AND m.month_key = ?1)
-               FROM work_runs wr
-               JOIN work_executions we ON we.id = wr.execution_id
-               LEFT JOIN execution_driver_decisions edd ON edd.execution_id = we.id
-              WHERE COALESCE(we.driver, edd.driver) = ?2",
-        )?;
-        stmt.query_map(params![window.month_key, DRIVER_SLUG_BEDROCK], |r| {
-            Ok(RunAuditRow {
-                id: r.get(0)?,
-                execution_id: r.get(1)?,
-                status: r.get(2)?,
-                transcript_path: r.get(3)?,
-                model: r.get(4)?,
-                exec_model: r.get(5)?,
-                provider_never_reached: r.get(6)?,
-                created_at: r.get(7)?,
-                started_at: r.get(8)?,
-                finished_at: r.get(9)?,
-                usage_updated_at: r.get(10)?,
-                usage_unavailable: r.get(11)?,
-                input: r.get(12)?,
-                output: r.get(13)?,
-                cache_creation: r.get(14)?,
-                cache_read: r.get(15)?,
-                has_monthly_rows: r.get(16)?,
-                has_curr_month_row: r.get(17)?,
-            })
-        })?
-        .collect::<rusqlite::Result<Vec<_>>>()?
-    };
+    let audit_rows = query_run_audit_rows(conn, queries.audit, &window.month_key)?;
 
     let in_window = |ts: Option<i64>| ts.is_some_and(|t| t >= window.start_epoch_s && t < window.resets_at_epoch_s);
     for row in audit_rows {
@@ -2335,5 +2460,354 @@ mod tests {
             .collect::<rusqlite::Result<_>>()
             .unwrap();
         assert_eq!(months, ["2026-11"]);
+    }
+
+    fn spend_test_insert_exec(conn: &Connection, id: &str, driver: Option<&str>) {
+        conn.execute(
+            "INSERT INTO work_executions(id, work_item_id, kind, status, repo_remote_url, created_at, driver)
+             VALUES (?1, ?2, 'chore_implementation', 'completed', 'repo', '100', ?3)",
+            params![id, format!("item-{id}"), driver],
+        )
+        .unwrap();
+    }
+
+    fn spend_test_insert_decision(conn: &Connection, exec_id: &str, driver: &str) {
+        conn.execute(
+            "INSERT INTO execution_driver_decisions(execution_id, work_item_id, driver, reason, created_at)
+             VALUES (?1, ?2, ?3, 'allocation', '100')",
+            params![exec_id, format!("item-{exec_id}"), driver],
+        )
+        .unwrap();
+    }
+
+    fn spend_test_insert_run(
+        conn: &Connection,
+        id: &str,
+        exec_id: &str,
+        status: &str,
+        tokens: Option<(i64, i64, i64, i64)>,
+        at: i64,
+    ) {
+        conn.execute(
+            "INSERT INTO work_runs(
+                 id, execution_id, agent_id, status, created_at, started_at, finished_at,
+                 model, input_tokens, output_tokens, cache_creation_tokens, cache_read_tokens,
+                 usage_updated_at, usage_unavailable
+             ) VALUES (?1, ?2, 'agent', ?3, ?4, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?4, NULL)",
+            params![
+                id,
+                exec_id,
+                status,
+                at.to_string(),
+                (status == "completed").then(|| at.to_string()),
+                ERGO_GLOBAL,
+                tokens.map(|t| t.0),
+                tokens.map(|t| t.1),
+                tokens.map(|t| t.2),
+                tokens.map(|t| t.3),
+            ],
+        )
+        .unwrap();
+    }
+
+    fn spend_test_insert_month_row(
+        conn: &Connection,
+        run_id: &str,
+        month_key: &str,
+        input_tokens: i64,
+        recorded_at: i64,
+    ) {
+        conn.execute(
+            "INSERT INTO bedrock_monthly_usage(
+                 run_id, month_key, model, input_tokens, output_tokens,
+                 cache_creation_tokens, cache_read_tokens, recorded_at
+             ) VALUES (?1, ?2, ?3, ?4, 0, 0, 0, ?5)",
+            params![run_id, month_key, ERGO_GLOBAL, input_tokens, recorded_at],
+        )
+        .unwrap();
+    }
+
+    fn spend_query_plan(conn: &Connection, sql: &str, month_key: &str) -> String {
+        conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}"))
+            .unwrap()
+            .query_map(params![month_key, DRIVER_SLUG_BEDROCK], |row| row.get::<_, String>(3))
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap()
+            .join("\n")
+    }
+
+    /// A mixed run history covering explicit Bedrock drivers, decision-only
+    /// Bedrock drivers, non-Bedrock overrides, missing/partial/in-progress
+    /// usage, cross-month ledger rows, and never-launched runs.
+    fn seed_mixed_bedrock_spend_fixture(conn: &Connection) -> (i64, String) {
+        let now = boss_engine_utils::epoch_time::now_epoch_secs();
+        let month_key = month_key_for_epoch_in_tz(now, MonthZone::Local).unwrap();
+        let previous_month = now - 40 * 86_400;
+
+        // Explicit execution driver.
+        spend_test_insert_exec(conn, "exec-a", Some(DRIVER_SLUG_BEDROCK));
+        spend_test_insert_run(conn, "run-a", "exec-a", "completed", Some((1_000_000, 0, 0, 0)), now);
+        spend_test_insert_run(conn, "run-a2", "exec-a", "completed", Some((500_000, 0, 0, 0)), now);
+        spend_test_insert_month_row(conn, "run-a", &month_key, 1_000_000, now);
+
+        // Unset execution driver, Bedrock allocation decision.
+        spend_test_insert_exec(conn, "exec-b", None);
+        spend_test_insert_decision(conn, "exec-b", DRIVER_SLUG_BEDROCK);
+        spend_test_insert_run(conn, "run-b", "exec-b", "completed", Some((2_000_000, 0, 0, 0)), now);
+        spend_test_insert_month_row(conn, "run-b", &month_key, 2_000_000, now);
+
+        // The execution's own driver wins over the decision.
+        spend_test_insert_exec(conn, "exec-c", Some("claude"));
+        spend_test_insert_decision(conn, "exec-c", DRIVER_SLUG_BEDROCK);
+        spend_test_insert_run(conn, "run-c", "exec-c", "completed", Some((9_000_000, 0, 0, 0)), now);
+        spend_test_insert_month_row(conn, "run-c", &month_key, 9_000_000, now);
+
+        // Non-Bedrock decision with an unset execution driver.
+        spend_test_insert_exec(conn, "exec-d", None);
+        spend_test_insert_decision(conn, "exec-d", "claude");
+        spend_test_insert_run(conn, "run-d", "exec-d", "completed", Some((8_000_000, 0, 0, 0)), now);
+
+        // Unset driver and no decision.
+        spend_test_insert_exec(conn, "exec-e", None);
+        spend_test_insert_run(conn, "run-e", "exec-e", "completed", Some((7_000_000, 0, 0, 0)), now);
+
+        // Bedrock overrides a non-Bedrock decision; incomplete token classes.
+        spend_test_insert_exec(conn, "exec-f", Some(DRIVER_SLUG_BEDROCK));
+        spend_test_insert_decision(conn, "exec-f", "claude");
+        spend_test_insert_run(conn, "run-f", "exec-f", "completed", Some((1_000_000, 0, 0, 0)), now);
+        conn.execute(
+            "UPDATE work_runs SET output_tokens = NULL, cache_creation_tokens = NULL, cache_read_tokens = NULL
+              WHERE id = 'run-f'",
+            [],
+        )
+        .unwrap();
+
+        // In-progress tokenless run inside the grace window.
+        spend_test_insert_exec(conn, "exec-g", Some(DRIVER_SLUG_BEDROCK));
+        spend_test_insert_run(conn, "run-g", "exec-g", "active", None, now);
+
+        // Explicit usage-unavailable reason.
+        spend_test_insert_exec(conn, "exec-h", Some(DRIVER_SLUG_BEDROCK));
+        spend_test_insert_run(conn, "run-h", "exec-h", "completed", None, now);
+        conn.execute(
+            "UPDATE work_runs SET usage_unavailable = 'collector failed' WHERE id = 'run-h'",
+            [],
+        )
+        .unwrap();
+
+        // A previous-month-only ledger row and activity.
+        spend_test_insert_exec(conn, "exec-i", Some(DRIVER_SLUG_BEDROCK));
+        spend_test_insert_run(
+            conn,
+            "run-i",
+            "exec-i",
+            "completed",
+            Some((3_000_000, 0, 0, 0)),
+            previous_month,
+        );
+        let previous_month_key = month_key_for_epoch_in_tz(previous_month, MonthZone::Local).unwrap();
+        spend_test_insert_month_row(conn, "run-i", &previous_month_key, 3_000_000, previous_month);
+
+        // Decision-only Bedrock run spanning both months.
+        spend_test_insert_exec(conn, "exec-j", None);
+        spend_test_insert_decision(conn, "exec-j", DRIVER_SLUG_BEDROCK);
+        spend_test_insert_run(conn, "run-j", "exec-j", "completed", Some((4_000_000, 0, 0, 0)), now);
+        spend_test_insert_month_row(conn, "run-j", &previous_month_key, 1_000_000, previous_month);
+        spend_test_insert_month_row(conn, "run-j", &month_key, 3_000_000, now);
+
+        // Never reached the provider: no transcript and no tokens.
+        spend_test_insert_exec(conn, "exec-k", Some(DRIVER_SLUG_BEDROCK));
+        spend_test_insert_run(conn, "run-k", "exec-k", "completed", None, now);
+        conn.execute("UPDATE work_runs SET provider_never_reached = 1 WHERE id = 'run-k'", [])
+            .unwrap();
+
+        // Stale in-progress tokenless run past the grace window.
+        spend_test_insert_exec(conn, "exec-l", Some(DRIVER_SLUG_BEDROCK));
+        spend_test_insert_run(
+            conn,
+            "run-l",
+            "exec-l",
+            "active",
+            None,
+            now - BEDROCK_PENDING_RUN_GRACE_SECS - 60,
+        );
+
+        (now, month_key)
+    }
+
+    #[test]
+    fn bedrock_spend_queries_use_indexes_instead_of_scanning_runs() {
+        let (_dir, db) = test_support::open_db();
+        let conn = db.connect().unwrap();
+        let (_now, month_key) = seed_mixed_bedrock_spend_fixture(&conn);
+
+        let audit_plan = spend_query_plan(&conn, BEDROCK_RUN_AUDIT_SQL, &month_key);
+        eprintln!("bedrock audit plan:\n{audit_plan}");
+        let audit_lower = audit_plan.to_ascii_lowercase();
+        assert!(!audit_lower.contains("scan wr"), "audit scans work_runs:\n{audit_plan}");
+        assert!(
+            !audit_lower.contains("scan we"),
+            "audit scans work_executions:\n{audit_plan}"
+        );
+        assert!(
+            audit_plan.contains("work_executions_driver_idx"),
+            "audit must seek explicit-driver executions:\n{audit_plan}"
+        );
+        assert!(
+            audit_plan.contains("execution_driver_decisions_driver_idx"),
+            "audit must seek decision-only Bedrock executions:\n{audit_plan}"
+        );
+
+        let monthly_plan = spend_query_plan(&conn, BEDROCK_MONTHLY_USAGE_SQL, &month_key);
+        eprintln!("bedrock monthly plan:\n{monthly_plan}");
+        let monthly_lower = monthly_plan.to_ascii_lowercase();
+        assert!(
+            !monthly_lower.contains("scan wr"),
+            "monthly query scans work_runs:\n{monthly_plan}"
+        );
+        assert!(
+            !monthly_lower.contains("scan we"),
+            "monthly query scans work_executions:\n{monthly_plan}"
+        );
+        assert!(
+            monthly_plan.contains("bedrock_monthly_usage_month_idx"),
+            "monthly query must start from the month index:\n{monthly_plan}"
+        );
+    }
+
+    #[test]
+    fn indexed_bedrock_spend_queries_match_legacy_results_on_mixed_runs() {
+        let (_dir, db) = test_support::open_db();
+        let conn = db.connect().unwrap();
+        let (now, month_key) = seed_mixed_bedrock_spend_fixture(&conn);
+
+        let old_audit = query_run_audit_rows(&conn, LEGACY_BEDROCK_RUN_AUDIT_SQL, &month_key).unwrap();
+        let new_audit = query_run_audit_rows(&conn, BEDROCK_RUN_AUDIT_SQL, &month_key).unwrap();
+        assert_eq!(new_audit, old_audit);
+
+        let old_monthly = query_monthly_usage_rows(&conn, LEGACY_BEDROCK_MONTHLY_USAGE_SQL, &month_key).unwrap();
+        let new_monthly = query_monthly_usage_rows(&conn, BEDROCK_MONTHLY_USAGE_SQL, &month_key).unwrap();
+        assert_eq!(new_monthly, old_monthly);
+
+        let mut old_reserved = Reserved::default();
+        let old_status = evaluate_inner_with_queries(
+            &conn,
+            now,
+            MonthZone::Local,
+            None,
+            &mut old_reserved,
+            &LEGACY_SPEND_QUERIES,
+        )
+        .unwrap();
+        let mut new_reserved = Reserved::default();
+        let new_status =
+            evaluate_inner_with_queries(&conn, now, MonthZone::Local, None, &mut new_reserved, &SPEND_QUERIES).unwrap();
+        assert_eq!(new_status, old_status);
+        assert_eq!(new_reserved.runs, old_reserved.runs);
+        assert_eq!(new_reserved.microusd, old_reserved.microusd);
+        assert!(
+            new_status.held,
+            "the stale tokenless in-progress run must hold: {new_status:?}"
+        );
+    }
+
+    #[test]
+    #[ignore = "production-cardinality scale measurement; run by //tools/boss/engine/work-db:work_db_scale_test"]
+    fn bedrock_spend_driver_lookup_scale_measurement() {
+        let now = boss_engine_utils::epoch_time::now_epoch_secs();
+        let month_key = month_key_for_epoch_in_tz(now, MonthZone::Local).unwrap();
+        let (_dir, db) = crate::test_support::open_seeded_wal_db(|conn| {
+            conn.execute_batch(&format!(
+                "BEGIN;
+                 WITH RECURSIVE n(v) AS (SELECT 1 UNION ALL SELECT v + 1 FROM n WHERE v < 50000)
+                 INSERT INTO work_executions(id, work_item_id, kind, status, repo_remote_url, created_at, driver)
+                 SELECT 'exec_' || v, 'item_' || v, 'chore_implementation', 'completed',
+                        'https://github.com/test/repo', '{now}',
+                        CASE WHEN v <= 10 THEN 'bedrock' WHEN v <= 20 THEN NULL ELSE 'claude' END
+                 FROM n;
+                 WITH RECURSIVE n(v) AS (SELECT 1 UNION ALL SELECT v + 1 FROM n WHERE v < 50000)
+                 INSERT INTO execution_driver_decisions(execution_id, work_item_id, driver, reason, created_at)
+                 SELECT 'exec_' || v, 'item_' || v,
+                        CASE WHEN v BETWEEN 11 AND 20 THEN 'bedrock' ELSE 'claude' END,
+                        'allocation', '{now}'
+                 FROM n;
+                 WITH RECURSIVE n(v) AS (SELECT 1 UNION ALL SELECT v + 1 FROM n WHERE v < 50000)
+                 INSERT INTO work_runs(
+                     id, execution_id, agent_id, status, created_at, started_at, finished_at,
+                     model, input_tokens, output_tokens, cache_creation_tokens, cache_read_tokens,
+                     usage_updated_at, usage_unavailable
+                 )
+                 SELECT 'run_' || v, 'exec_' || v, 'agent', 'completed', '{now}', '{now}', '{now}',
+                        CASE WHEN v <= 20 THEN '{ERGO_GLOBAL}' ELSE 'claude-sonnet-4-5' END,
+                        CASE WHEN v <= 20 THEN 1000000 ELSE NULL END,
+                        CASE WHEN v <= 20 THEN 0 ELSE NULL END,
+                        CASE WHEN v <= 20 THEN 0 ELSE NULL END,
+                        CASE WHEN v <= 20 THEN 0 ELSE NULL END,
+                        CASE WHEN v <= 20 THEN {now} ELSE NULL END,
+                        NULL
+                 FROM n;
+                 COMMIT;
+                 ANALYZE;"
+            ))
+            .unwrap();
+        });
+        let conn = db.connect().unwrap();
+        let counts: (i64, i64) = conn
+            .query_row(
+                "SELECT (SELECT COUNT(*) FROM work_runs),
+                        (SELECT COUNT(*) FROM work_runs wr
+                           JOIN work_executions we ON we.id = wr.execution_id
+                           LEFT JOIN execution_driver_decisions edd ON edd.execution_id = we.id
+                          WHERE COALESCE(we.driver, edd.driver) = 'bedrock')",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(counts, (50_000, 20));
+
+        let old_plan = spend_query_plan(&conn, LEGACY_BEDROCK_RUN_AUDIT_SQL, &month_key);
+        let new_plan = spend_query_plan(&conn, BEDROCK_RUN_AUDIT_SQL, &month_key);
+        eprintln!("bedrock scale legacy plan:\n{old_plan}");
+        eprintln!("bedrock scale indexed plan:\n{new_plan}");
+        assert!(!new_plan.to_ascii_lowercase().contains("scan wr"));
+        assert!(!new_plan.to_ascii_lowercase().contains("scan we"));
+
+        let mut old_samples = Vec::new();
+        let mut new_samples = Vec::new();
+        for _ in 0..7 {
+            let started = std::time::Instant::now();
+            let mut old_reserved = Reserved::default();
+            let old_status = evaluate_inner_with_queries(
+                &conn,
+                now,
+                MonthZone::Local,
+                None,
+                &mut old_reserved,
+                &LEGACY_SPEND_QUERIES,
+            )
+            .unwrap();
+            old_samples.push(started.elapsed());
+
+            let started = std::time::Instant::now();
+            let mut new_reserved = Reserved::default();
+            let new_status =
+                evaluate_inner_with_queries(&conn, now, MonthZone::Local, None, &mut new_reserved, &SPEND_QUERIES)
+                    .unwrap();
+            new_samples.push(started.elapsed());
+
+            assert_eq!(new_status, old_status);
+            assert_eq!(new_reserved.runs, old_reserved.runs);
+            assert_eq!(new_reserved.microusd, old_reserved.microusd);
+        }
+        let median = |mut samples: Vec<std::time::Duration>| {
+            samples.sort();
+            samples[samples.len() / 2]
+        };
+        eprintln!(
+            "bedrock spend scale: {counts:?}; legacy median {:?}, indexed median {:?} (7 runs each)",
+            median(old_samples),
+            median(new_samples)
+        );
     }
 }
