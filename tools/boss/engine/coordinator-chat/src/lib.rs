@@ -89,8 +89,8 @@ pub use service::{
     AgentLifecycleEntry, CancelOutcome, ChatActivitySnapshot, ChatBackend, ChatError, ChatPush, ChatService,
     ChatWatcher, CodexLaunchModeGate, ConnectionStatus, DELTA_PUBLISH_INTERVAL, EnginePromptDelivery,
     EnginePromptTurnEnd, EnginePromptWaitReason, EngineWithdrawal, HandoffDeltaSource, HostEndpoint,
-    PendingHandoffDelta, PendingStructuredDelta, ServiceConfig, ServiceTuning, StalePromptFilter, TakeoverDrainHook,
-    WriteHook,
+    IDLE_REAP_SUBAGENT_WAIT_MS, PendingHandoffDelta, PendingStructuredDelta, ServiceConfig, ServiceTuning,
+    StalePromptFilter, TakeoverDrainHook, WriteHook,
 };
 pub use snapshot::{
     DEFAULT_SNAPSHOT_INTERVAL_RECORDS, RecoveryResult, ReducerSnapshot, SNAPSHOT_SCHEMA_VERSION, SnapshotCursor,

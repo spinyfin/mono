@@ -3,7 +3,7 @@
 
 use anyhow::{Context, Result, bail};
 use boss_engine_storage_values::{
-    CarryoverDelta, CoordinatorHandoff, HandoffState, MAX_ACTIVE_SHARED_FACTS, MAX_SHARED_FACT_BODY_BYTES,
+    CarryoverDelta, CoordinatorHandoff, MAX_ACTIVE_SHARED_FACTS, MAX_SHARED_FACT_BODY_BYTES,
     MAX_SHARED_FACTS_BODY_BYTES, SHARED_FACTS_GC_RETENTION_SECS, SHARED_FACTS_SOFT_BYTES, SHARED_FACTS_SOFT_COUNT,
     SHARED_FACTS_V1_SUPERSEDE_INSTANCE, SharedFact, SharedFactCursor, StructuredHandoffDelta,
     StructuredHandoffSnapshot, V1CarryoverState, carryover_write_marker,
@@ -13,7 +13,7 @@ use rusqlite::{Connection, OptionalExtension, Row, Transaction, TransactionBehav
 
 use super::coordinator_handoff_store::{
     HANDOFF_METADATA_KEY, LAST_V2_MIRROR_WRITE_ID_KEY, MAIN_WORKING_NOTES_ARCHIVE_KEY, MAIN_WORKING_NOTES_KEY,
-    V1_ARCHIVE_METADATA_KEY, V1_CARRYOVER_METADATA_KEY, V1_CARRYOVER_STATE_KEY, private_reset_notes_metadata_key,
+    V1_ARCHIVE_METADATA_KEY, V1_CARRYOVER_METADATA_KEY, V1_CARRYOVER_STATE_KEY,
 };
 use crate::WorkDb;
 
@@ -191,13 +191,13 @@ pub enum RetireLegacyOutcome {
     },
 }
 
-fn get_meta(tx: &Transaction<'_>, key: &str) -> Result<Option<String>> {
+pub(super) fn get_meta(tx: &Transaction<'_>, key: &str) -> Result<Option<String>> {
     Ok(tx
         .query_row("SELECT value FROM metadata WHERE key = ?1", [key], |row| row.get(0))
         .optional()?)
 }
 
-fn set_meta(tx: &Transaction<'_>, key: &str, value: &str) -> Result<()> {
+pub(super) fn set_meta(tx: &Transaction<'_>, key: &str, value: &str) -> Result<()> {
     tx.execute(
         "INSERT INTO metadata (key, value) VALUES (?1, ?2)
          ON CONFLICT(key) DO UPDATE SET value = excluded.value",
@@ -206,7 +206,7 @@ fn set_meta(tx: &Transaction<'_>, key: &str, value: &str) -> Result<()> {
     Ok(())
 }
 
-fn delete_meta(tx: &Transaction<'_>, key: &str) -> Result<()> {
+pub(super) fn delete_meta(tx: &Transaction<'_>, key: &str) -> Result<()> {
     tx.execute("DELETE FROM metadata WHERE key = ?1", [key])?;
     Ok(())
 }
@@ -734,23 +734,15 @@ impl WorkDb {
         now_epoch_secs: i64,
     ) -> Result<StructuredHandoffSnapshot> {
         let mut conn = self.connect()?;
-        let tx = conn.transaction_with_behavior(TransactionBehavior::Deferred)?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let active_facts = list_active_facts_in_tx(&tx, now_epoch_secs)?;
         let (v1_carryover_state, raw_carryover) = load_carryover_in_tx(&tx)?;
         let v1_carryover = (v1_carryover_state == V1CarryoverState::Active)
             .then_some(raw_carryover)
             .flatten();
-        let notes_key = private_reset_notes_metadata_key(instance_id);
-        let working_notes = match get_meta(&tx, &notes_key)? {
-            None => HandoffState::Missing,
-            Some(raw) => match serde_json::from_str::<CoordinatorHandoff>(&raw) {
-                Ok(h) => HandoffState::Present(h),
-                Err(error) => {
-                    HandoffState::Unreadable(format!("stored coordinator reset notes are not valid JSON: {error}"))
-                }
-            },
-        };
+        let working_notes = super::working_notes::working_notes_state_in_tx(&tx, instance_id)?;
         let current_seq = current_max_seq_in_tx(&tx)?;
+        tx.commit()?;
         Ok(StructuredHandoffSnapshot {
             active_facts,
             v1_carryover,
@@ -1354,7 +1346,7 @@ impl WorkDb {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use boss_engine_storage_values::SHARED_FACTS_REVIEW_AGE_SECS;
+    use boss_engine_storage_values::{HandoffState, SHARED_FACTS_REVIEW_AGE_SECS};
     use std::path::PathBuf;
 
     const NOW: i64 = 1_756_800_000;

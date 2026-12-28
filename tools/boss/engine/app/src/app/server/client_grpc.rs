@@ -671,6 +671,20 @@ struct AppSecondaryIdleRuntime {
     state: Arc<ServerState>,
 }
 
+impl AppSecondaryIdleRuntime {
+    /// Off, the reaper judges only root turns and the prompt queue.
+    fn waits_for_subagents(&self) -> bool {
+        self.state
+            .feature_flags
+            .is_enabled(boss_feature_flags::COORDINATOR_STRUCTURED_HANDOFF_FLAG)
+    }
+
+    fn quiescent_for_idle_reap(&self, snapshot: &boss_engine_coordinator_chat::ChatActivitySnapshot) -> bool {
+        let now_ms = u64::try_from(boss_engine_utils::epoch_time::now_epoch_ms()).unwrap_or(u64::MAX);
+        snapshot.is_quiescent_for_idle_reap(self.waits_for_subagents(), now_ms)
+    }
+}
+
 #[async_trait::async_trait]
 impl boss_engine_runtime::coordinator_tmux::SecondaryIdleRuntime for AppSecondaryIdleRuntime {
     fn idle_timeout(&self) -> Option<Duration> {
@@ -696,7 +710,7 @@ impl boss_engine_runtime::coordinator_tmux::SecondaryIdleRuntime for AppSecondar
             live.push(boss_engine_runtime::coordinator_tmux::SecondaryIdleActivity {
                 instance_id: summary.instance_id,
                 generation_id: service.generation_id().to_owned(),
-                quiescent: snapshot.is_quiescent(),
+                quiescent: self.quiescent_for_idle_reap(&snapshot),
                 last_wire_seq: snapshot.last_wire_seq,
                 last_intent_seq: snapshot.last_intent_seq,
                 last_operator_seq: snapshot.last_operator_seq,
@@ -724,7 +738,7 @@ impl boss_engine_runtime::coordinator_tmux::SecondaryIdleRuntime for AppSecondar
         Ok(Some(boss_engine_runtime::coordinator_tmux::SecondaryIdleActivity {
             instance_id: instance_id.to_owned(),
             generation_id: service.generation_id().to_owned(),
-            quiescent: snapshot.is_quiescent(),
+            quiescent: self.quiescent_for_idle_reap(&snapshot),
             last_wire_seq: snapshot.last_wire_seq,
             last_intent_seq: snapshot.last_intent_seq,
             last_operator_seq: snapshot.last_operator_seq,
@@ -821,7 +835,7 @@ impl boss_engine_runtime::coordinator_tmux::SecondaryIdleRuntime for AppSecondar
             .activity_snapshot()
             .await
             .map_err(|error| format!("reading idle secondary coordinator activity: {error}"))?;
-        if !snapshot.is_quiescent() {
+        if !self.quiescent_for_idle_reap(&snapshot) {
             return Ok(ReapPreparation::Busy);
         }
         self.state
@@ -832,7 +846,7 @@ impl boss_engine_runtime::coordinator_tmux::SecondaryIdleRuntime for AppSecondar
         self.state
             .preflight_tmux()
             .map_err(|error| format!("tmux unavailable while reaping idle secondary coordinator: {error:#}"))?;
-        match current.freeze_if_quiescent().await {
+        match current.freeze_for_idle_reap(self.waits_for_subagents()).await {
             Ok(Ok(())) => Ok(ReapPreparation::Ready),
             Ok(Err(_)) => Ok(ReapPreparation::Busy),
             Err(error) => Err(format!("freezing idle secondary coordinator: {error}")),

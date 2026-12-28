@@ -2841,3 +2841,32 @@ async fn oversized_batches_leave_no_intent_or_files_and_multi_image_delivery_wor
     wait_live(&service).await;
     service.shutdown().await;
 }
+
+#[test]
+fn idle_reap_waits_for_a_recent_subagent_only_when_asked_to() {
+    use boss_engine_coordinator_chat::{ChatActivitySnapshot, IDLE_REAP_SUBAGENT_WAIT_MS};
+
+    let launched = 10_000_000_u64;
+    let snapshot = ChatActivitySnapshot::builder()
+        .is_live(true)
+        .phase(CoordinatorChatConnectionPhase::Idle)
+        .has_session(true)
+        .has_active_turn(false)
+        .queued_prompts(0_usize)
+        .running_subagents(1_usize)
+        .latest_running_subagent_started_ms(launched)
+        .build();
+    let just_inside = launched + IDLE_REAP_SUBAGENT_WAIT_MS - 1;
+
+    assert!(!snapshot.is_quiescent_for_idle_reap(true, just_inside));
+    assert!(
+        snapshot.is_quiescent_for_idle_reap(true, just_inside + 1),
+        "a wedged subagent is capped"
+    );
+    assert!(snapshot.is_quiescent_for_idle_reap(false, just_inside));
+    let mid_turn = ChatActivitySnapshot {
+        has_active_turn: true,
+        ..snapshot
+    };
+    assert!(!mid_turn.is_quiescent_for_idle_reap(false, just_inside));
+}

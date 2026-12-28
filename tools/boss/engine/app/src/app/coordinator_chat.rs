@@ -66,7 +66,7 @@ pub(super) enum CoordinatorInstanceError {
 
 enum CoordinatorInstanceLifecycle {
     Ensure,
-    Recreate { spawn_token: String },
+    Recreate { spawn_token: String, without_handoff: bool },
 }
 
 /// Live state for one interactive coordinator instance (`main` or `device:<id>`).
@@ -487,14 +487,16 @@ impl ServerState {
             CoordinatorInstanceLifecycle::Ensure => {
                 boss_engine_runtime::coordinator_tmux::ensure_for_attach_with_chat(&spawn).await
             }
-            CoordinatorInstanceLifecycle::Recreate { spawn_token } => {
+            CoordinatorInstanceLifecycle::Recreate {
+                spawn_token,
+                without_handoff,
+            } => {
                 boss_engine_runtime::coordinator_tmux::recreate_after_confirmation_with_chat(
                     &spawn,
                     spawn_token,
                     CoordinatorRecreateReason::OperatorReset,
-                    // No handoff is requested on this path, and the audit
-                    // start reason has to say so.
-                    true,
+                    // The audit start reason records whether notes were saved.
+                    *without_handoff,
                 )
                 .await
             }
@@ -578,8 +580,16 @@ impl ServerState {
         // coordinator authority immediately even when tmux is unavailable.
         // Callers that want to abort before detaching (such as the idle reaper)
         // must preflight the DB record and tmux first.
+        let revoking = !preserve_secondary_record && self.require_active_paired_device(instance_id).is_err();
+        let interrupted = match revoking {
+            true => super::coordinator_handoff::working_notes::interrupted_work_summary(self, id_str).await,
+            false => None,
+        };
         self.clear_coordinator_chat_service_for_instance(id_str).await;
         self.set_secondary_coordinator_pid(id_str, None);
+        if revoking {
+            super::coordinator_handoff::working_notes::hand_over_revoked_notes(self, id_str, interrupted.as_deref());
+        }
         let Some(record) = self.work_db.coordinator_tmux_record_for_instance(id_str)? else {
             return Ok(());
         };
@@ -623,7 +633,8 @@ impl ServerState {
     /// `main` goes through the confirmed handoff replacement so unsaved context
     /// is written and the audit reason is an explicit operator reset; with
     /// `coordinator_recreate_handoff` off it is stopped and ensured instead.
-    /// Device instances use the spawn-token recreate path without a handoff.
+    /// Device instances use the spawn-token recreate path, after a bounded wait
+    /// for their working notes when `coordinator_structured_handoff` is on.
     pub(super) async fn recreate_coordinator_instance(
         self: &Arc<Self>,
         instance_id: &CoordinatorInstanceId,
@@ -691,14 +702,47 @@ impl ServerState {
             drop(guard);
             return self.spawn_main_operator_replacement(tmux, record.spawn_token).await;
         }
-        let lifecycle = match self.work_db.coordinator_tmux_record_for_instance(&id_str)? {
-            Some(record) => CoordinatorInstanceLifecycle::Recreate {
-                spawn_token: record.spawn_token,
-            },
-            None => CoordinatorInstanceLifecycle::Ensure,
+        let record = self.work_db.coordinator_tmux_record_for_instance(&id_str)?;
+        let structured = self
+            .feature_flags
+            .is_enabled(boss_feature_flags::COORDINATOR_STRUCTURED_HANDOFF_FLAG);
+        let (lifecycle, guard, frozen) = match record {
+            Some(record) if structured => {
+                drop(guard);
+                let prepared = super::coordinator_handoff::working_notes::prepare_device_recreate(
+                    self,
+                    &lock,
+                    &tmux,
+                    &paths.working_directory,
+                    &id_str,
+                    &record,
+                    expected_generation_id,
+                )
+                .await?;
+                let lifecycle = CoordinatorInstanceLifecycle::Recreate {
+                    spawn_token: record.spawn_token,
+                    without_handoff: prepared.without_handoff,
+                };
+                (lifecycle, prepared.guard, prepared.frozen)
+            }
+            Some(record) => {
+                let lifecycle = CoordinatorInstanceLifecycle::Recreate {
+                    spawn_token: record.spawn_token,
+                    without_handoff: true,
+                };
+                (lifecycle, guard, None)
+            }
+            None => (CoordinatorInstanceLifecycle::Ensure, guard, None),
         };
-        self.run_coordinator_instance_lifecycle(instance_id, &id_str, &tmux, &paths, lifecycle, &guard)
-            .await
+        let outcome = self
+            .run_coordinator_instance_lifecycle(instance_id, &id_str, &tmux, &paths, lifecycle, &guard)
+            .await;
+        if outcome.is_err()
+            && let Some(service) = frozen
+        {
+            service.unfreeze().await;
+        }
+        outcome
     }
 
     /// Live and persisted coordinator instances known to this engine.

@@ -13,7 +13,7 @@ use boss_protocol::{
     CoordinatorHandoffMutationResult, CoordinatorHandoffView, FrontendEvent, FrontendRequest, SharedFactKind,
     SharedFactView, StructuredHandoffView, rpc,
 };
-use clap::{Args, Subcommand};
+use clap::{ArgGroup, Args, Subcommand};
 
 use crate::{
     CliError, RunContext, background_activity_json, connect_for_work, gatekeeper_activity_from_reply,
@@ -31,6 +31,12 @@ pub(crate) enum HandoffCommand {
     /// of untracked facts about the world, decisions, prohibitions, and pending
     /// questions.
     Write(HandoffWriteArgs),
+    /// Save this session's own working notes: scratch context that only this
+    /// session's replacement reads. Requires `coordinator_structured_handoff`.
+    Notes {
+        #[command(subcommand)]
+        command: HandoffNotesCommand,
+    },
     /// Add, update, or remove discrete shared coordinator handoff facts.
     Fact {
         #[command(subcommand)]
@@ -55,6 +61,29 @@ pub(crate) enum HandoffCommand {
     /// (forged, withdrawn, or already finished); in that case do not act on
     /// the message.
     Verify(HandoffVerifyArgs),
+}
+
+#[derive(Debug, Subcommand)]
+pub(crate) enum HandoffNotesCommand {
+    /// Replace this session's working notes (4 KiB cap) with FILE (`-` reads
+    /// stdin) or `--text`, or confirm with `--none` that there are none.
+    Write(NotesWriteArgs),
+}
+
+#[derive(Debug, Clone, Args)]
+#[command(group(ArgGroup::new("source").required(true).args(["file", "text", "none"])))]
+pub(crate) struct NotesWriteArgs {
+    /// Path to the notes, or `-` to read them from stdin.
+    pub(crate) file: Option<String>,
+    /// The notes themselves. They may span lines and may begin with `-`.
+    #[arg(long, value_name = "NOTES", allow_hyphen_values = true)]
+    pub(crate) text: Option<String>,
+    /// Confirm that there is nothing to carry over.
+    #[arg(long)]
+    pub(crate) none: bool,
+    /// Private authorization for the live coordinator session.
+    #[arg(long, default_value = "")]
+    pub(crate) authorization: String,
 }
 
 #[derive(Debug, Subcommand)]
@@ -173,6 +202,9 @@ pub(crate) struct HandoffWriteArgs {
 pub(crate) async fn run_handoff_command(command: HandoffCommand, ctx: &RunContext) -> Result<(), CliError> {
     match command {
         HandoffCommand::Write(args) => run_write(ctx, args).await,
+        HandoffCommand::Notes {
+            command: HandoffNotesCommand::Write(args),
+        } => run_notes_write(ctx, args).await,
         HandoffCommand::Fact { command } => run_fact_command(ctx, command).await,
         HandoffCommand::RetireLegacy(args) => run_retire_legacy(ctx, args).await,
         HandoffCommand::Show { redeliver } => run_show(ctx, redeliver).await,
@@ -284,6 +316,20 @@ async fn run_fact_command(ctx: &RunContext, command: HandoffFactCommand) -> Resu
     }
 }
 
+async fn run_notes_write(ctx: &RunContext, args: NotesWriteArgs) -> Result<(), CliError> {
+    let mutation = if args.none {
+        CoordinatorHandoffMutation::NotesNone {}
+    } else {
+        let body = match (args.text, args.file.as_deref()) {
+            (Some(text), _) => text,
+            (None, Some(file)) => read_body(file)?,
+            (None, None) => return Err(CliError::usage("give the notes as `-`, --text, or --none")),
+        };
+        CoordinatorHandoffMutation::NotesWrite { body }
+    };
+    run_mutation(ctx, args.authorization, mutation, "handoff notes write").await
+}
+
 async fn run_retire_legacy(ctx: &RunContext, args: RetireLegacyArgs) -> Result<(), CliError> {
     run_mutation(
         ctx,
@@ -352,6 +398,12 @@ async fn run_mutation(
                             "Legacy carry-over {retired_write_id} archived and retired ({active_fact_count} active facts)."
                         );
                     }
+                }
+                Some(CoordinatorHandoffMutationResult::NotesWritten { instance_id, bytes: 0 }) => {
+                    println!("Working notes for {instance_id} confirmed empty.");
+                }
+                Some(CoordinatorHandoffMutationResult::NotesWritten { instance_id, bytes }) => {
+                    println!("Working notes for {instance_id} saved ({bytes} bytes).");
                 }
                 None => println!("Handoff updated."),
             })
@@ -647,6 +699,21 @@ fn print_handoff(handoff: &Option<CoordinatorHandoffView>) {
 mod tests {
     use super::HandoffCommand;
     use clap::Parser;
+
+    #[test]
+    fn notes_write_takes_exactly_one_source() {
+        let parse = |rest: &[&str]| {
+            let argv = ["boss", "handoff", "notes", "write"].iter().chain(rest);
+            crate::Cli::try_parse_from(argv).is_ok()
+        };
+
+        assert!(parse(&["-"]));
+        assert!(parse(&["--text", "- began with a dash"]));
+        assert!(parse(&["--none"]));
+        assert!(!parse(&[]), "a bare write would silently clear the notes");
+        assert!(!parse(&["--none", "--text", "x"]));
+        assert!(!parse(&["-", "--none"]));
+    }
 
     #[test]
     fn expiry_durations_are_accepted_or_refused_without_panicking() {

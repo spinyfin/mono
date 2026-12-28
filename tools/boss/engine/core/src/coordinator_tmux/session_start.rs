@@ -114,7 +114,7 @@ pub(super) async fn start_new(
         boss_engine_utils::epoch_time::now_epoch_secs(),
     )
     .await;
-    let initial_prompt = prepare_session_start_brief_for_instance(
+    let mut initial_prompt = prepare_session_start_brief_for_instance(
         work_db,
         instance_id,
         working_directory,
@@ -130,6 +130,13 @@ pub(super) async fn start_new(
             threads_enabled: spawn.threads_enabled,
             structured_handoff_enabled: spawn.structured_handoff_enabled,
         },
+    );
+    // Retired only once the session exists, so a failed start keeps them.
+    let orphaned_notes = append_orphaned_working_notes(
+        &mut initial_prompt,
+        work_db,
+        instance_id,
+        spawn.structured_handoff_enabled,
     );
 
     let mut environment = BTreeMap::from([
@@ -246,6 +253,13 @@ pub(super) async fn start_new(
         crate::startup_timing::finish_engine_to_coordinator("engine_start_to_launch");
     }
     seed_prompt_nudge_baseline_for_instance(work_db, instance_id, working_directory);
+    if let Err(error) = work_db.delete_delivered_orphaned_notes(&orphaned_notes) {
+        tracing::warn!(
+            instance_id,
+            error = %format!("{error:#}"),
+            "coordinator handoff: could not retire delivered revoked-phone notes"
+        );
+    }
     let persisted = work_db.coordinator_tmux_record_for_instance(instance_id).ok().flatten();
     let default_src = effort.map_or("driver_default", |_| "coordinator_setting");
     let effort_source = persisted.as_ref().and_then(|r| r.effort_source.clone());
@@ -273,6 +287,34 @@ pub(super) async fn start_new(
         command,
         chat_service,
     })
+}
+
+/// Add the notes revoked phones left for `main` to its start brief, returning
+/// the delivery keys to retire once the session has started.
+fn append_orphaned_working_notes(
+    brief: &mut String,
+    work_db: &WorkDb,
+    instance_id: &str,
+    structured_handoff_enabled: bool,
+) -> Vec<(String, String)> {
+    if !structured_handoff_enabled || instance_id != crate::work::MAIN_COORDINATOR_INSTANCE_ID {
+        return Vec::new();
+    }
+    match work_db.pending_orphaned_working_notes() {
+        Ok(notes) if !notes.is_empty() => {
+            brief.push_str("\n## Notes from revoked phones\n\n");
+            brief.push_str(&coordinator_handoff::render_orphaned_working_notes(
+                &notes,
+                boss_engine_utils::epoch_time::now_epoch_secs(),
+            ));
+            notes.iter().map(|note| note.delivery_key()).collect()
+        }
+        Ok(_) => Vec::new(),
+        Err(error) => {
+            tracing::warn!(error = %format!("{error:#}"), "coordinator handoff: could not read revoked-phone notes");
+            Vec::new()
+        }
+    }
 }
 
 /// Product guidance loaded for a session-start brief, with the load failure
@@ -564,14 +606,16 @@ pub(super) fn prepare_session_start_brief_for_instance(
     match work_db.coordinator_handoff_authorization_for_instance(instance_id) {
         Ok(Some(authorization)) => {
             let form = HandoffWriteForm::for_driver(driver, codex_inline_handoff_write);
-            let structured_hint = if structured_handoff_enabled {
-                " Discrete shared facts also use this authorization with `boss handoff fact add|update|remove` and `boss handoff retire-legacy`."
+            let (command, structured_hint) = if structured_handoff_enabled {
+                (
+                    form.notes_command(&authorization),
+                    " That saves this session's private working notes (4 KiB cap; `--none` in place of the notes confirms there is nothing to carry over). Discrete shared facts also use this authorization with `boss handoff fact add|update|remove` and `boss handoff retire-legacy`.",
+                )
             } else {
-                ""
+                (form.command(&authorization), "")
             };
             delivered.push_str(&format!(
                 "\nPrivate handoff write authorization: {authorization}\nUse `{command}`.{instructions}{structured_hint} Never share this credential with subagents or store it in shared files. After compaction, run `boss handoff show --redeliver` to request delivery to this main session.\n",
-                command = form.command(&authorization),
                 instructions = form.instructions(),
             ));
             // The brief is the fresh session's first prompt, so adoption
@@ -671,17 +715,20 @@ mod tests {
         let authorization = db.ensure_coordinator_handoff_authorization("codex-token").unwrap();
         let inline = codex_brief(&db, dir.path(), true);
         assert!(
-            inline.contains(&format!("`{}`", HandoffWriteForm::InlineText.command(&authorization))),
+            inline.contains(&format!(
+                "`{}`",
+                HandoffWriteForm::InlineText.notes_command(&authorization)
+            )),
             "{inline}"
         );
         assert!(inline.contains(HandoffWriteForm::InlineText.instructions()), "{inline}");
         assert!(
-            !inline.contains(&format!("`{}`", HandoffWriteForm::Stdin.command(&authorization))),
+            !inline.contains(&format!("`{}`", HandoffWriteForm::Stdin.notes_command(&authorization))),
             "{inline}"
         );
         let stdin = codex_brief(&db, dir.path(), false);
         assert!(
-            stdin.contains(&format!("`{}`.", HandoffWriteForm::Stdin.command(&authorization))),
+            stdin.contains(&format!("`{}`.", HandoffWriteForm::Stdin.notes_command(&authorization))),
             "{stdin}"
         );
         assert!(!stdin.contains("--text"), "{stdin}");
@@ -821,5 +868,73 @@ mod tests {
             prompt.contains("stopped after sitting idle with no attached watchers"),
             "{prompt}"
         );
+    }
+
+    /// A phone that was reaped while idle wakes to everything that is shared
+    /// and to its own notes, never another session's.
+    #[test]
+    fn woken_phone_brief_carries_shared_facts_and_its_own_pre_sleep_notes() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = boss_work_db::test_support::open_with_cached_schema(std::path::PathBuf::from(":memory:")).unwrap();
+        let now = boss_engine_utils::epoch_time::now_epoch_secs();
+        db.add_shared_fact(boss_work_db::AddSharedFactInput {
+            kind: boss_protocol::SharedFactKind::Decision,
+            product_id: None,
+            body: "ship on fridays",
+            writer_instance_id: "main",
+            writer_spawn_token: "token-main",
+            expires_at: None,
+            now_epoch_secs: now,
+        })
+        .unwrap();
+        db.set_coordinator_reset_notes("- main scratch", "token-main", "main", now)
+            .unwrap();
+        db.set_coordinator_reset_notes("- phone scratch", "token-phone", "device:phone", now)
+            .unwrap();
+
+        let prompt = prepare_session_start_brief_for_instance(
+            &db,
+            "device:phone",
+            dir.path(),
+            Some(&PreviousSession {
+                spawn_token: "token-phone".to_owned(),
+                spawned_at: Some(now - 100),
+            }),
+            CoordinatorStartReason::IdleReap,
+            SessionStartGuidance {
+                views: &[],
+                error: None,
+            },
+            BriefCredential {
+                spawn_token: "token-new",
+                codex_inline_handoff_write: true,
+                threads_enabled: true,
+                structured_handoff_enabled: true,
+            },
+        );
+        assert!(prompt.contains("ship on fridays"), "{prompt}");
+        assert!(prompt.contains("- phone scratch"), "{prompt}");
+        assert!(!prompt.contains("- main scratch"), "{prompt}");
+
+        db.set_coordinator_reset_notes("", "token-phone", "device:phone", now)
+            .unwrap();
+        let prompt = prepare_session_start_brief_for_instance(
+            &db,
+            "device:phone",
+            dir.path(),
+            None,
+            CoordinatorStartReason::IdleReap,
+            SessionStartGuidance {
+                views: &[],
+                error: None,
+            },
+            BriefCredential {
+                spawn_token: "token-newer",
+                codex_inline_handoff_write: true,
+                threads_enabled: true,
+                structured_handoff_enabled: true,
+            },
+        );
+        assert!(prompt.contains("WORKING NOTES: NONE"), "{prompt}");
     }
 }

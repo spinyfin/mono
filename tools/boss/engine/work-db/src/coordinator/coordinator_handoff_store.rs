@@ -79,7 +79,14 @@ impl WorkDb {
     /// Private reset / pre-upgrade `boss handoff write` notes stored for `instance_id`
     /// while `coordinator_structured_handoff` is enabled.
     pub fn coordinator_reset_notes_state(&self, instance_id: &str) -> HandoffState {
-        self.coordinator_handoff_state_at(&private_reset_notes_metadata_key(instance_id))
+        let read = || -> Result<HandoffState> {
+            let mut conn = self.connect()?;
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let state = super::working_notes::working_notes_state_in_tx(&tx, instance_id)?;
+            tx.commit()?;
+            Ok(state)
+        };
+        read().unwrap_or_else(|error| HandoffState::Unreadable(format!("reading coordinator working notes: {error:#}")))
     }
 
     /// Persist a legacy/reset `boss handoff write` strictly to `instance_id`'s
@@ -106,7 +113,6 @@ impl WorkDb {
         } else {
             super::shared_facts::V1ReconcileOutcome::Unchanged
         };
-        let key = private_reset_notes_metadata_key(writer_instance_id);
         let note = CoordinatorHandoff {
             write_id: (self.token_generator)(),
             body: body.to_owned(),
@@ -114,13 +120,7 @@ impl WorkDb {
             writer_spawn_token: writer_spawn_token.to_owned(),
             writer_instance_id: writer_instance_id.to_owned(),
         };
-        let raw = serde_json::to_string(&note).context("encoding coordinator reset notes")?;
-        tx.execute(
-            "INSERT INTO metadata (key, value) VALUES (?1, ?2)
-             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-            params![key, raw],
-        )
-        .context("persisting coordinator reset notes")?;
+        super::working_notes::write_working_notes_in_tx(&tx, &note)?;
         let mirror = if writer_instance_id == crate::MAIN_COORDINATOR_INSTANCE_ID
             && !matches!(reconcile, super::shared_facts::V1ReconcileOutcome::Unreadable(_))
         {

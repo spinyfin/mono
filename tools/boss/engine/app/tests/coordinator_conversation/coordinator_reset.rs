@@ -30,12 +30,21 @@ mod startup_attach;
 /// Models a live coordinator tmux server: answers the read-only probes,
 /// records every call, and adopts the spawn token of a `new-session` so a
 /// replacement is observable the way a real server would show it.
+#[derive(bon::Builder)]
 struct LiveCoordinatorRunner {
+    #[builder(default = StdMutex::new(std::process::id().to_string()))]
     pane_pid: StdMutex<String>,
+    #[builder(default = StdMutex::new(TOKEN.to_owned()))]
     token: StdMutex<String>,
+    #[builder(default)]
     options: StdMutex<BTreeMap<String, String>>,
+    #[builder(default)]
     calls: StdMutex<Vec<Vec<String>>>,
+    #[builder(default)]
     faults: StdMutex<DeliveryFaults>,
+    /// `list-sessions` rows reported beside the main coordinator's.
+    #[builder(default)]
+    extra_sessions: StdMutex<String>,
 }
 
 /// Inbox delivery failure modes the runner can be told to simulate.
@@ -62,13 +71,7 @@ struct DeliveryFaults {
 
 impl Default for LiveCoordinatorRunner {
     fn default() -> Self {
-        Self {
-            pane_pid: StdMutex::new(std::process::id().to_string()),
-            token: StdMutex::new(TOKEN.to_owned()),
-            options: StdMutex::default(),
-            calls: StdMutex::default(),
-            faults: StdMutex::default(),
-        }
+        Self::builder().build()
     }
 }
 
@@ -103,7 +106,7 @@ impl CommandRunner for LiveCoordinatorRunner {
             release.notified().await;
         }
         let stdout = match args.get(2).map(String::as_str) {
-            Some("list-sessions") => "boss-coordinator\t\n".to_owned(),
+            Some("list-sessions") => format!("boss-coordinator\t\n{}", self.extra_sessions.lock().unwrap()),
             Some("show-environment") => format!("BOSS_SPAWN_TOKEN={}\n", self.token.lock().unwrap()),
             Some("display-message") => match args.last().map(String::as_str) {
                 Some("#{pane_pid}") => self.pane_pid.lock().unwrap().clone(),
