@@ -75,10 +75,6 @@ extension EngineClient {
 }
 
 extension ChatViewModel {
-    var pagedDoneHistoryEnabled: Bool {
-        featureFlags.first { $0.name == "paged_done_history" }?.enabled ?? true
-    }
-
     var usesPagedDoneHistory: Bool { pagedDoneHistoryEnabled && navigator.mode == .navigator }
     var doneHistoryScope: String { navigatorScopeKey + "|" + (activeWorkSearchQuery ?? "") }
 

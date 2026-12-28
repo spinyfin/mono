@@ -39,6 +39,7 @@ extension ChatViewModel {
             for task in tasks where index[task.id] == nil { index[task.id] = task }
         }
         taskIndexByID = index
+        cachedOriginTaskIDs = nil
     }
 
     /// Resolve the human-readable label for the rows currently gating

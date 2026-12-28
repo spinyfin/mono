@@ -1244,7 +1244,8 @@ final class EngineClient: @unchecked Sendable {
                 countsOnly: doneCountsOnly,
                 deltaSequence: deltaSequence,
                 deltaBaseSequence: deltaBaseSequence,
-                repositoryURLs: repositoryURLs
+                repositoryURLs: repositoryURLs,
+                changedItemIDs: snapshot.changedItemIDs
             )
             if doneCountsOnly || repositoryHistory {
                 emit(.workTree(product: snapshot.product, projects: [], tasks: [], chores: [], taskRuntimes: [],

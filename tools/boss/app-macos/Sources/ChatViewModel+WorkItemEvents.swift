@@ -23,7 +23,8 @@ extension ChatViewModel {
         attentionGroups: [AttentionGroup],
         attentionMembers: [Attention],
         plannerRuns: [PlannerRunSummary] = [],
-        requestID: String? = nil
+        requestID: String? = nil,
+        changedItemIDs: Set<String>? = nil
     ) {
         captureNavigatorReadyMergeOrder()
         boardDiagnostics.record("tree-apply", ["product": boardDiagnostics.token(product.id),
@@ -44,10 +45,15 @@ extension ChatViewModel {
         let sortedProjects = projects.sorted(by: projectSort)
         if projectsByProductID[product.id] != sortedProjects { projectsByProductID[product.id] = sortedProjects }
         let popBucketStartNanos = PopulationTiming.now()
+        let keyedRefresh = beginKeyedCardRefresh(productID: product.id, changedIDs: changedItemIDs)
         let (popBucketEndNanos, popSortEndNanos) = applyWorkTreeBuckets(
             productID: product.id, tasks: tasks, chores: chores)
         mergeTaskRuntimes(taskRuntimes, for: product.id, tasks: tasks, chores: chores)
-        if dependenciesByProductID[product.id] != dependencies { dependenciesByProductID[product.id] = dependencies }
+        if dependenciesByProductID[product.id] != dependencies {
+            keyedRefresh?.noteDependencyChange(prior: dependenciesByProductID[product.id] ?? [], next: dependencies)
+            dependenciesByProductID[product.id] = dependencies
+        }
+        finishKeyedCardRefresh(keyedRefresh)
         if ideasByProductID[product.id] != ideas { ideasByProductID[product.id] = ideas }
         if attentionItemsByWorkItemID[product.id] != attentionItems { attentionItemsByWorkItemID[product.id] = attentionItems }
         applyAttentionGroupsList(productID: product.id, groups: attentionGroups, members: attentionMembers)
@@ -310,6 +316,10 @@ extension ChatViewModel {
             updated: updatedTask,
             isChore: isChore
         )
+        // Only this item changed; its dependents are found when the update ends.
+        let keyedRefresh = beginKeyedCardRefresh(productID: updatedTask.productID, changedIDs: [updatedTask.id])
+        keyedRefresh?.noteTransition(updatedTask.id, previous: previous)
+        defer { finishKeyedCardRefresh(keyedRefresh) }
 
         // Suppress the bucket didSet → full invalidate so we can apply a
         // keyed drop after the mutation instead of discarding all ten caches

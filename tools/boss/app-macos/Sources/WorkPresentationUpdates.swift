@@ -24,6 +24,10 @@ final class WorkPresentationUpdates {
     private var pendingCardIDs: Set<String> = []
     private(set) var changedCardIDs: Set<String>?
     private var liveDirty = false
+    /// How many times each cause asked every mounted card to refresh. A keyed
+    /// update never counts here, so a source that keeps growing is a field or
+    /// code path that still defeats keying.
+    private(set) var fullRefreshSources: [String: Int] = [:]
 
     init(model: ChatViewModel) {
         self.model = model
@@ -104,17 +108,17 @@ final class WorkPresentationUpdates {
         schedule()
     }
 
-    private func observe<Value>(_ publisher: Published<Value>.Publisher) {
+    private func observe<Value>(_ publisher: Published<Value>.Publisher, line: UInt = #line) {
         publisher.dropFirst().sink { [weak self] _ in
             guard self?.model?.suppressWorkCacheInvalidation != true else { return }
-            self?.workDataChanged()
+            self?.workDataChanged(source: "observed field at WorkPresentationUpdates.swift:\(line)")
         }.store(in: &subscriptions)
     }
 
-    private func observe<Value: Equatable>(_ publisher: Published<Value>.Publisher) {
+    private func observe<Value: Equatable>(_ publisher: Published<Value>.Publisher, line: UInt = #line) {
         publisher.removeDuplicates().dropFirst().sink { [weak self] _ in
             guard self?.model?.suppressWorkCacheInvalidation != true else { return }
-            self?.workDataChanged()
+            self?.workDataChanged(source: "observed field at WorkPresentationUpdates.swift:\(line)")
         }.store(in: &subscriptions)
     }
 
@@ -154,9 +158,22 @@ final class WorkPresentationUpdates {
         }.store(in: &subscriptions)
     }
 
-    func workDataChanged(taskIDs: Set<String>? = nil) {
+    /// `taskIDs` names the cards that changed; `nil` refreshes every mounted
+    /// card and is attributed to `source`. While a keyed update is applying,
+    /// an unkeyed signal only marks it, and the update refreshes the cards it
+    /// affects when it finishes.
+    func workDataChanged(taskIDs: Set<String>? = nil, source: String = #function) {
+        if taskIDs == nil, let keyed = model?.keyedCardRefresh {
+            keyed.invalidated = true
+            return
+        }
         chromeDirty = true
-        if let taskIDs { pendingCardIDs.formUnion(taskIDs) } else { cardsDirty = true }
+        if let taskIDs {
+            pendingCardIDs.formUnion(taskIDs)
+        } else {
+            cardsDirty = true
+            fullRefreshSources[source, default: 0] += 1
+        }
         schedule()
     }
 

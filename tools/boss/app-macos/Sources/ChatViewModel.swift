@@ -812,8 +812,22 @@ final class ChatViewModel: ObservableObject {
             if coordinatorChat.reconcilesBottomVisibility != enabled {
                 coordinatorChat.reconcilesBottomVisibility = enabled
             }
+            // Read on every board lookup and every card refresh; scan the
+            // array once per change, not once per read. Both default on until
+            // the engine's snapshot arrives.
+            let paged = featureFlags.first { $0.name == "paged_done_history" }?.enabled ?? true
+            if pagedDoneHistoryEnabled != paged { pagedDoneHistoryEnabled = paged }
+            let keyed = featureFlags.first { $0.name == "keyed_card_refresh" }?.enabled ?? true
+            if keyedCardRefreshEnabled != keyed { keyedCardRefreshEnabled = keyed }
         }
     }
+    /// `paged_done_history`, as of the last `featureFlags` change.
+    private(set) var pagedDoneHistoryEnabled = true
+    /// `keyed_card_refresh`, as of the last `featureFlags` change. Off makes
+    /// every engine update refresh every mounted card, as before keying.
+    private(set) var keyedCardRefreshEnabled = true
+    /// The engine update that is applying right now, when it is keyed.
+    var keyedCardRefresh: KeyedCardRefresh?
     @Published var flagCleanupResponses: [String: FlagCleanupPreview] = [:]
     @Published var flagCleanupErrors: [String: String] = [:]
     var flagCleanupRequests: [String: String] = [:]
@@ -1575,6 +1589,10 @@ final class ChatViewModel: ObservableObject {
     /// Full invalidation drops this; a same-bucket single-item update patches
     /// the entry in place via `patchTaskIndex(with:)` instead.
     var taskIndexByID: [String: WorkTask]?
+    /// Id of the live item for each (product, short id), for origin links.
+    /// Dropped with the task index; `patchTaskIndex` drops it only when an
+    /// entry's short id or product changes, or an entry is new.
+    var cachedOriginTaskIDs: [OriginKey: String]?
     var cachedDeferredWorkIndex: DeferredWorkIndex?
     var cachedDeferredScopeAttentions: [String: [String: [DeferredScopeAttention]]]?
     /// Backing storage for the `dependencyPrereqsByTaskID` / `gatingPrereqsByTaskID`
@@ -1648,7 +1666,7 @@ final class ChatViewModel: ObservableObject {
         _ keys: WorkCacheInvalidation,
         file: StaticString = #fileID, line: UInt = #line, function: StaticString = #function
     ) {
-        presentationUpdateStore?.workDataChanged()
+        presentationUpdateStore?.workDataChanged(source: "invalidateWorkCache from \(file):\(line) \(function)")
         boardDiagnostics.recordInvalidation(keys: String(keys.rawValue),
             source: "\(file):\(line):\(function)", affectsLayout: keys.contains(.boardLayout))
         if keys.contains(.boardLayout) {
@@ -1665,6 +1683,7 @@ final class ChatViewModel: ObservableObject {
         }
         if keys.contains(.taskIndex) {
             taskIndexByID = nil
+            cachedOriginTaskIDs = nil
             cachedDeferredWorkIndex = nil
         }
         if keys.contains(.dependencies) {
@@ -1694,6 +1713,9 @@ final class ChatViewModel: ObservableObject {
         previous?.updatedAt = task.updatedAt
         if previous != task { cachedDeferredWorkIndex = nil }
         guard taskIndexByID != nil else { return }
+        if previous == nil || previous?.shortID != task.shortID || previous?.productID != task.productID {
+            cachedOriginTaskIDs = nil
+        }
         taskIndexByID?[task.id] = task
     }
 
