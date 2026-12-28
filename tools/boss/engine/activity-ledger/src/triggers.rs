@@ -5,11 +5,12 @@ use rusqlite::Connection;
 use crate::event::{BACKGROUND_ANSWERERS, CONTEXT_ACTOR, Event, NOW, enabled};
 use crate::{ACTIVITY_BASIS, OWNER_QUESTION_PROPERTY, REQUIRED_CI_FAILURE_PROPERTY};
 
-const TRIGGERS: [&str; 5] = [
+const TRIGGERS: [&str; 6] = [
     "activity_question_raised",
     "activity_question_opened",
     "activity_question_answered",
     "activity_question_renamed",
+    "activity_question_closed",
     "activity_required_ci_failed",
 ];
 
@@ -23,8 +24,19 @@ pub(crate) fn drop_all(conn: &Connection) -> rusqlite::Result<()> {
 pub(crate) fn install(conn: &Connection) -> rusqlite::Result<()> {
     drop_all(conn)?;
     let enabled = enabled();
-    let [raised, opened, answered, renamed, ci_failed] = TRIGGERS;
+    let [raised, opened, answered, renamed, closed, ci_failed] = TRIGGERS;
 
+    // Keep generation zero's shipped key for backfill compatibility. Each new
+    // ask increments the generation, including after a withdrawal.
+    let asks = format!(
+        "(SELECT COUNT(*) FROM task_status_audit WHERE basis = '{ACTIVITY_BASIS}'
+          AND work_item_id = NEW.work_item_id
+          AND property = '{OWNER_QUESTION_PROPERTY}' AND new_value = 'needed'
+          AND json_extract(detail, '$.question_id') = NEW.id)"
+    );
+    let needed_key = format!("'question_needed:' || NEW.id || CASE WHEN {asks} = 0 THEN '' ELSE ':' || {asks} END");
+    let closing_key =
+        |kind| format!("'question_{kind}:' || NEW.id || CASE WHEN {asks} <= 1 THEN '' ELSE ':' || ({asks} - 1) END");
     // `open` is a card the owner can see; `pending_gatekeeper` is being handled
     // in the background and records nothing.
     let needed = Event::builder()
@@ -34,7 +46,7 @@ pub(crate) fn install(conn: &Connection) -> rusqlite::Result<()> {
         .new_value("'needed'")
         .actor(CONTEXT_ACTOR)
         .changed_at(NOW)
-        .once("'question_needed:' || NEW.id")
+        .once(&needed_key)
         .detail(", 'question_id', NEW.id")
         .source("WHERE 1")
         .build()
@@ -58,7 +70,7 @@ pub(crate) fn install(conn: &Connection) -> rusqlite::Result<()> {
         .new_value("'answered'")
         .actor("COALESCE(NULLIF(NEW.answered_by, ''), 'engine')")
         .changed_at("COALESCE(NEW.answered_at, strftime('%s','now'))")
-        .once("'question_answered:' || NEW.id")
+        .once(&closing_key("answered"))
         .detail(", 'question_id', NEW.id")
         .source("WHERE 1")
         .build()
@@ -72,6 +84,27 @@ pub(crate) fn install(conn: &Connection) -> rusqlite::Result<()> {
          BEGIN {answer} END;"
     ))?;
 
+    let closure = Event::builder()
+        .property(OWNER_QUESTION_PROPERTY)
+        .reason("owner_question_closed")
+        .work_item_id("NEW.work_item_id")
+        .new_value("'closed'")
+        .actor(CONTEXT_ACTOR)
+        .changed_at(NOW)
+        .once(&closing_key("closed"))
+        .detail(", 'question_id', NEW.id, 'status', NEW.status, 'withdrawn_reason', NEW.withdrawn_reason, 'answered_by', NEW.answered_by")
+        .source("WHERE 1")
+        .build()
+        .insert_sql();
+    conn.execute_batch(&format!(
+        "CREATE TRIGGER {closed}
+         AFTER UPDATE OF status ON operator_questions
+         WHEN OLD.status = 'open' AND NEW.status <> 'open'
+              AND (NEW.status <> 'answered' OR COALESCE(NEW.answered_by, '') IN {BACKGROUND_ANSWERERS})
+              AND {enabled}
+         BEGIN {closure} END;"
+    ))?;
+
     // Some writers prefix the question id after inserting the row.
     conn.execute_batch(&format!(
         "CREATE TRIGGER {renamed}
@@ -79,9 +112,12 @@ pub(crate) fn install(conn: &Connection) -> rusqlite::Result<()> {
          WHEN OLD.id IS NOT NEW.id
          BEGIN
             UPDATE task_status_audit
-            SET detail = json_set(detail, '$.once', 'question_needed:' || NEW.id, '$.question_id', NEW.id)
+            SET detail = json_set(detail, '$.once', 'question_' || new_value || ':' || NEW.id ||
+                substr(json_extract(detail, '$.once'), length('question_' || new_value || ':' || OLD.id) + 1),
+                '$.question_id', NEW.id)
             WHERE basis = '{ACTIVITY_BASIS}'
-              AND json_extract(detail, '$.once') = 'question_needed:' || OLD.id;
+              AND property = '{OWNER_QUESTION_PROPERTY}'
+              AND json_extract(detail, '$.question_id') = OLD.id;
          END;"
     ))?;
 

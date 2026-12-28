@@ -32,20 +32,32 @@ pub const MIGRATION_ID: &str = "20261223_1200_activity_events";
 
 /// `basis` of every row written here.
 pub const ACTIVITY_BASIS: &str = "activity_event";
-/// `new_value` is `started`, `completed` or `failed`.
-pub const REVIEW_BATCH_PROPERTY: &str = "review_batch";
-/// `new_value` is `needed` or `answered`.
-pub const OWNER_QUESTION_PROPERTY: &str = "owner_question";
-/// `new_value` is the pull-request head that failed.
-pub const REQUIRED_CI_FAILURE_PROPERTY: &str = "required_ci_failure";
-
-/// The three properties above as SQL literals, for lists built with `concat!`.
-/// Recording one of them must not reset how long an item looks stuck.
-#[macro_export]
-macro_rules! property_sql_list {
-    () => {
-        "'review_batch','owner_question','required_ci_failure'"
+// Declare each property once so stuck-age exclusions cannot drift from writers.
+macro_rules! properties {
+    ($(#[$first_meta:meta])* $first:ident = $first_value:literal,
+     $( $(#[$meta:meta])* $name:ident = $value:literal ),* $(,)?) => {
+        $(#[$first_meta])* pub const $first: &str = $first_value;
+        $( $(#[$meta])* pub const $name: &str = $value; )*
+        /// Activity properties as SQL literals for lists built with `concat!`.
+        #[macro_export]
+        macro_rules! property_sql_list {
+            () => { concat!("'", $first_value, "'", $(",'", $value, "'",)*) };
+        }
     };
+}
+
+properties! {
+    /// `new_value` is `started`, `completed` or `failed`.
+    REVIEW_BATCH_PROPERTY = "review_batch",
+    /// `new_value` is `needed`, `answered` or `closed`.
+    OWNER_QUESTION_PROPERTY = "owner_question",
+    /// `new_value` is the pull-request head that failed.
+    REQUIRED_CI_FAILURE_PROPERTY = "required_ci_failure",
+}
+
+/// Refresh lifecycle triggers on databases that already installed the ledger.
+pub fn migrate_question_lifecycle(conn: &Connection) -> rusqlite::Result<()> {
+    triggers::install(conn)
 }
 
 const ONCE_INDEX: &str = "task_status_audit_activity_once";

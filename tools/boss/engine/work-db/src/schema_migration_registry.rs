@@ -267,6 +267,14 @@ pub(super) fn all() -> Vec<Migration> {
             },
         },
         Migration {
+            id: "20261226_1000_activity_question_lifecycle".into(),
+            legacy_version: None,
+            apply: |conn| {
+                boss_activity_ledger::migrate_question_lifecycle(conn)?;
+                Ok(())
+            },
+        },
+        Migration {
             id: review_drivers::AGY_REVIEWER_ROLE_MIGRATION_ID.into(),
             legacy_version: None,
             apply: review_drivers::migrate_agy_reviewer_role,
