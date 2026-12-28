@@ -91,7 +91,6 @@ enum CoordinatorIntSettingsComponentScene {
                 restartPending: false,
                 busy: false,
                 enabled: true,
-                codexFlagEnabled: true,
                 nativeChatEnabled: true
             ),
             background: CoordinatorConfigStatus(
