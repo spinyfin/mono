@@ -7,8 +7,8 @@
 pub enum Event {
     /// A committed task mutation changed inputs used by the work board.
     WorkItemChanged { product_id: String, task_id: String },
-    /// A product pin or lifecycle change can alter independent dispatch paths.
-    ProductChanged { product_id: String },
+    /// A pin or lifecycle change can alter independent dispatch paths.
+    DispatchPathChanged { work_item_id: String },
     /// A task reached a terminal status (`done`/`archived`).
     TaskTerminal { task_id: String, project_id: String },
     /// The last non-terminal impl task of a project reached terminal.
@@ -106,7 +106,7 @@ pub enum Event {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum EventKind {
     WorkItemChanged,
-    ProductChanged,
+    DispatchPathChanged,
     TaskTerminal,
     ProjectImplDrained,
     ExecutionTerminal,
@@ -136,7 +136,7 @@ impl EventKind {
     pub fn topic_name(&self) -> &'static str {
         match self {
             EventKind::WorkItemChanged => "work_item_changed",
-            EventKind::ProductChanged => "product_changed",
+            EventKind::DispatchPathChanged => "dispatch_path_changed",
             EventKind::TaskTerminal => "task_terminal",
             EventKind::ProjectImplDrained => "project_impl_drained",
             EventKind::ExecutionTerminal => "execution_terminal",
@@ -164,7 +164,7 @@ impl Event {
     pub fn kind(&self) -> EventKind {
         match self {
             Event::WorkItemChanged { .. } => EventKind::WorkItemChanged,
-            Event::ProductChanged { .. } => EventKind::ProductChanged,
+            Event::DispatchPathChanged { .. } => EventKind::DispatchPathChanged,
             Event::TaskTerminal { .. } => EventKind::TaskTerminal,
             Event::ProjectImplDrained { .. } => EventKind::ProjectImplDrained,
             Event::ExecutionTerminal { .. } => EventKind::ExecutionTerminal,
@@ -198,7 +198,7 @@ impl Event {
     pub fn coalesce_key(&self) -> String {
         match self {
             Event::WorkItemChanged { task_id, .. } => task_id.clone(),
-            Event::ProductChanged { product_id } => product_id.clone(),
+            Event::DispatchPathChanged { work_item_id } => work_item_id.clone(),
             Event::TaskTerminal { task_id, .. } => task_id.clone(),
             Event::ProjectImplDrained { project_id } => project_id.clone(),
             Event::ExecutionTerminal { execution_id, .. } => execution_id.clone(),

@@ -282,8 +282,8 @@ impl WorkDb {
 
         let updated = query_product(&tx, id).require("product", id)?;
         tx.commit()?;
-        self.event_bus.publish(boss_event_bus::Event::ProductChanged {
-            product_id: id.to_owned(),
+        self.event_bus.publish(boss_event_bus::Event::DispatchPathChanged {
+            work_item_id: id.to_owned(),
         });
         Ok(WorkItem::Product(updated))
     }
@@ -975,7 +975,9 @@ impl WorkDb {
             || before.human_driven != updated.human_driven
             || before.dispatch_failed_reason != updated.dispatch_failed_reason
         {
-            stage_task_board_change(pending, tx, id)?;
+            pending.push(boss_event_bus::Event::DispatchPathChanged {
+                work_item_id: id.to_owned(),
+            });
         }
         // Same single-item projection `get_work_item` runs, so SetStatus's
         // WorkItemUpdated does not flicker derived flags to mapper zeros

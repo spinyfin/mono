@@ -498,7 +498,7 @@ impl ServerState {
                     EventKind::ExecutionStatusChanged,
                     EventKind::DispatchReady,
                     EventKind::WorkItemChanged,
-                    EventKind::ProductChanged,
+                    EventKind::DispatchPathChanged,
                     EventKind::TaskTerminal,
                     EventKind::PrMerged,
                     EventKind::Timer,
