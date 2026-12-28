@@ -27,8 +27,8 @@ pub use coordinator_threads::reconciliation::{
 };
 pub use coordinator_threads::requests::{coordinator_owner_discussing, coordinator_reply_asks};
 pub use coordinator_threads::{
-    CoordinatorThreadEvidence, CoordinatorThreadFinish, CoordinatorThreadLifecycleFacts, CoordinatorThreadMerge,
-    CoordinatorThreadTurn, CoordinatorTurnExcerpt,
+    CoordinatorOngoingEffortPromotion, CoordinatorThreadEvidence, CoordinatorThreadFinish,
+    CoordinatorThreadLifecycleFacts, CoordinatorThreadMerge, CoordinatorThreadTurn, CoordinatorTurnExcerpt,
 };
 pub use coordinator_tmux::{
     CoordinatorDriver, CoordinatorSpawnTarget, CoordinatorTmuxRecord, DeliveredHandoff, MAIN_COORDINATOR_INSTANCE_ID,

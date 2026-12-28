@@ -9,7 +9,7 @@ pub(super) fn thread(id: &str, product: &str) -> Thread {
         .id(id)
         .primary_product_id(product)
         .title("Cache rollout")
-        .creation_trigger(Trigger::OngoingEffort)
+        .creation_trigger(Trigger::Followup)
         .created_at(100)
         .updated_at(100)
         .last_activity_at(100)

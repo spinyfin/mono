@@ -156,6 +156,7 @@ mod metrics;
 mod mod_order_test;
 mod native_boundary;
 mod non_blocking_review_routing;
+mod ongoing_effort_threads;
 mod pane_delivery;
 mod pane_ops;
 mod pane_provider_limit;
@@ -1627,6 +1628,12 @@ impl ServerState {
                 .unwrap_or(true),
         );
         work_db.set_metadata(
+            boss_feature_flags::COORDINATOR_ONGOING_EFFORT_THREADS_FLAG,
+            &feature_flags
+                .is_enabled(boss_feature_flags::COORDINATOR_ONGOING_EFFORT_THREADS_FLAG)
+                .to_string(),
+        )?;
+        work_db.set_metadata(
             boss_feature_flags::COORDINATOR_THREAD_PER_REQUEST_FLAG,
             &feature_flags
                 .is_enabled(boss_feature_flags::COORDINATOR_THREAD_PER_REQUEST_FLAG)
@@ -2981,15 +2988,6 @@ impl boss_engine_runtime::transient_recovery::WorkerNudger for ServerState {
 
     async fn broadcast_live_states(&self) {
         ServerState::broadcast_live_worker_states(self).await;
-    }
-}
-
-#[async_trait::async_trait]
-impl boss_engine_runtime::external_tracker::reconcile::WorkInvalidationPublisher for ServerState {
-    async fn publish_work_item_invalidated(&self, product_id: &str, work_item_id: &str, reason: &str) {
-        self.publisher
-            .publish_work_item_changed(product_id, work_item_id, reason)
-            .await;
     }
 }
 

@@ -89,8 +89,10 @@ pub(super) fn test_server_state_with_fakes_branch_verifier_and_pr_state(
 pub(super) use boss_engine_app_test_support::tmux_stub;
 pub(super) use boss_engine_app_test_support::worker_helpers::*;
 mod capture;
+mod coordinator_model_loopback;
 mod coordinator_thread_followup;
 mod coordinator_threads;
+mod ongoing_effort_threads;
 
 mod driver_traffic_levels;
 mod wait_resume;

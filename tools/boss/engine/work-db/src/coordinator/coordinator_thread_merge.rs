@@ -196,21 +196,33 @@ impl WorkDb {
     ) -> Result<Option<CoordinatorThreadMerge>> {
         let mut conn = self.connect()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let (survivor, retired) = (canonical_id(&tx, survivor)?, canonical_id(&tx, retired)?);
-        let (Some(keep), Some(gone)) = (read_thread(&tx, &survivor)?, read_thread(&tx, &retired)?) else {
-            return Ok(None);
-        };
-        let open = |t: &CoordinatorThreadSummary| {
-            matches!(
-                t.status,
-                CoordinatorThreadStatus::Active | CoordinatorThreadStatus::Reported
-            )
-        };
-        let separate_projects = matches!(
-            (&keep.primary_project_id, &gone.primary_project_id),
-            (Some(a), Some(b)) if a != b
-        );
-        if survivor == retired
+        let merged = merge_threads(&tx, survivor, retired, now_ms)?;
+        tx.commit()?;
+        Ok(merged)
+    }
+}
+
+pub(super) fn merge_threads(
+    tx: &Connection,
+    survivor: &str,
+    retired: &str,
+    now_ms: i64,
+) -> Result<Option<CoordinatorThreadMerge>> {
+    let (survivor, retired) = (canonical_id(tx, survivor)?, canonical_id(tx, retired)?);
+    let (Some(keep), Some(gone)) = (read_thread(tx, &survivor)?, read_thread(tx, &retired)?) else {
+        return Ok(None);
+    };
+    let open = |t: &CoordinatorThreadSummary| {
+        matches!(
+            t.status,
+            CoordinatorThreadStatus::Active | CoordinatorThreadStatus::Reported
+        )
+    };
+    let separate_projects = matches!(
+        (&keep.primary_project_id, &gone.primary_project_id),
+        (Some(a), Some(b)) if a != b
+    );
+    if survivor == retired
             || !open(&keep)
             // A turn's own filing thread is resolved at birth; it may still
             // turn out to be part of this conversation.
@@ -220,127 +232,136 @@ impl WorkDb {
             || separate_projects
             || gone.creation_trigger == CoordinatorThreadCreationTrigger::Manual
             || !keep.product_ids.iter().any(|p| gone.product_ids.contains(p))
-        {
-            return Ok(None);
-        }
+    {
+        return Ok(None);
+    }
 
-        let item_uids = tx
-            .prepare("SELECT item_uid FROM coordinator_thread_items WHERE thread_id=?1 ORDER BY item_uid")?
-            .query_map([&retired], |r| r.get(0))?
-            .collect::<rusqlite::Result<Vec<String>>>()?;
-        let ids = params![survivor, retired];
-        tx.execute(
-            "INSERT INTO coordinator_thread_items (thread_id,item_uid,turn_uid,tag_source,created_at)
+    let item_uids = tx
+        .prepare("SELECT item_uid FROM coordinator_thread_items WHERE thread_id=?1 ORDER BY item_uid")?
+        .query_map([&retired], |r| r.get(0))?
+        .collect::<rusqlite::Result<Vec<String>>>()?;
+    let ids = params![survivor, retired];
+    tx.execute(
+        "INSERT INTO coordinator_thread_items (thread_id,item_uid,turn_uid,tag_source,created_at)
              SELECT ?1,item_uid,turn_uid,tag_source,created_at FROM coordinator_thread_items WHERE thread_id=?2
              ON CONFLICT DO NOTHING",
-            ids,
-        )?;
-        tx.execute(
-            "INSERT INTO coordinator_thread_links (thread_id,target_kind,target_id,product_id,created_at,derived)
+        ids,
+    )?;
+    tx.execute(
+        "INSERT INTO coordinator_thread_links (thread_id,target_kind,target_id,product_id,created_at,derived)
              SELECT ?1,target_kind,target_id,product_id,created_at,derived FROM coordinator_thread_links
              WHERE thread_id=?2
              ON CONFLICT(thread_id,target_kind,target_id) DO UPDATE SET
                 created_at=MIN(created_at,excluded.created_at), derived=MIN(derived,excluded.derived)",
-            ids,
-        )?;
-        tx.execute(
-            "INSERT INTO coordinator_thread_products (thread_id,product_id,added_at)
+        ids,
+    )?;
+    tx.execute(
+        "INSERT INTO coordinator_thread_products (thread_id,product_id,added_at)
              SELECT ?1,product_id,added_at FROM coordinator_thread_products WHERE thread_id=?2
              ON CONFLICT DO NOTHING",
-            ids,
-        )?;
-        // Two captions cannot be added up here; the next chat pass recounts.
-        tx.execute(
-            "INSERT INTO coordinator_thread_agent_activity (thread_id,status_line)
+        ids,
+    )?;
+    // Two captions cannot be added up here; the next chat pass recounts.
+    tx.execute(
+        "INSERT INTO coordinator_thread_agent_activity (thread_id,status_line)
              SELECT ?1,status_line FROM coordinator_thread_agent_activity WHERE thread_id=?2
              ON CONFLICT(thread_id) DO UPDATE SET status_line=CASE
                 WHEN status_line='' THEN excluded.status_line
                 WHEN excluded.status_line='' THEN status_line ELSE 'Several agents running' END",
-            ids,
-        )?;
-        tx.execute(
-            "UPDATE coordinator_thread_notices SET thread_ids=(
+        ids,
+    )?;
+    tx.execute(
+        "UPDATE coordinator_thread_notices SET thread_ids=(
                 SELECT json_group_array(member) FROM (
                     SELECT CASE WHEN value=?2 THEN ?1 ELSE value END AS member, MIN(key) AS position
                     FROM json_each(thread_ids) GROUP BY member ORDER BY position))
              WHERE EXISTS(SELECT 1 FROM json_each(thread_ids) WHERE value=?2)",
-            ids,
-        )?;
-        tx.execute(
-            "UPDATE coordinator_thread_aliases SET thread_id=?1 WHERE thread_id=?2",
-            ids,
-        )?;
-        // A status set by hand carries over; the survivor's own one wins.
-        tx.execute(
-            "UPDATE coordinator_threads
+        ids,
+    )?;
+    tx.execute(
+        "UPDATE coordinator_thread_aliases SET thread_id=?1 WHERE thread_id=?2",
+        ids,
+    )?;
+    // A status set by hand carries over; the survivor's own one wins.
+    tx.execute(
+        "UPDATE coordinator_threads
              SET manual_status_line=(SELECT manual_status_line FROM coordinator_threads WHERE id=?2)
              WHERE id=?1 AND manual_status_line IS NULL",
-            ids,
-        )?;
-        tx.execute(
-            "UPDATE coordinator_threads SET reopened_at=NULLIF(MAX(COALESCE(reopened_at,0),
+        ids,
+    )?;
+    tx.execute(
+        "UPDATE coordinator_threads SET reopened_at=NULLIF(MAX(COALESCE(reopened_at,0),
                  COALESCE((SELECT reopened_at FROM coordinator_threads WHERE id=?2),0)),0)
              WHERE id=?1",
-            ids,
-        )?;
-        requests::merge_requests(&tx, &survivor, &retired, open(&gone))?;
-        // Before the survivor takes over the project: only one open thread may own it.
-        tx.execute("DELETE FROM coordinator_threads WHERE id=?1", [&retired])?;
-        tx.execute(
-            "INSERT INTO coordinator_thread_aliases (retired_id,thread_id) VALUES (?2,?1)",
-            ids,
-        )?;
+        ids,
+    )?;
+    requests::merge_requests(tx, &survivor, &retired, open(&gone))?;
+    tx.execute(
+        "INSERT INTO coordinator_effort_removals(thread_id,kind,target_id)
+            SELECT ?1,kind,target_id FROM coordinator_effort_removals WHERE thread_id=?2 ON CONFLICT DO NOTHING",
+        ids,
+    )?;
+    tx.execute(
+        "INSERT INTO coordinator_effort_backfilled_links(thread_id,target_kind,target_id)
+            SELECT ?1,target_kind,target_id FROM coordinator_effort_backfilled_links WHERE thread_id=?2
+            ON CONFLICT DO NOTHING",
+        ids,
+    )?;
+    // Before the survivor takes over the project: only one open thread may own it.
+    tx.execute("DELETE FROM coordinator_threads WHERE id=?1", [&retired])?;
+    tx.execute(
+        "INSERT INTO coordinator_thread_aliases (retired_id,thread_id) VALUES (?2,?1)",
+        ids,
+    )?;
 
-        let mut thread = combined(&keep, &gone, now_ms);
-        thread.pending_notice_text = tx
-            .query_row(
-                "SELECT text FROM coordinator_thread_notices n WHERE n.item_uid IS NULL
+    let mut thread = combined(&keep, &gone, now_ms);
+    thread.pending_notice_text = tx
+        .query_row(
+            "SELECT text FROM coordinator_thread_notices n WHERE n.item_uid IS NULL
                  AND EXISTS(SELECT 1 FROM json_each(n.thread_ids) WHERE value=?1) ORDER BY created_at,id LIMIT 1",
-                [&survivor],
-                |r| r.get(0),
-            )
-            .optional()?;
-        let live: bool = tx.query_row(
-            "SELECT EXISTS(SELECT 1 FROM coordinator_thread_agent_activity WHERE thread_id=?1 AND status_line!='')",
             [&survivor],
             |r| r.get(0),
-        )?;
-        if live || reconciliation::has_open_work(&tx, &survivor)? {
-            thread.status = CoordinatorThreadStatus::Active;
-        }
-        if thread.status == CoordinatorThreadStatus::Active {
-            thread.reported_at = None;
-            thread.unrelated_turns_since_report = 0;
-        }
-        let stored = read_thread(&tx, &survivor)?.context("surviving thread missing")?;
-        thread.product_ids = stored.product_ids;
-        thread.links = stored.links;
-        tx.execute(
-            "UPDATE coordinator_threads SET created_at=?2 WHERE id=?1",
-            params![survivor, thread.created_at],
-        )?;
-        let thread = save_thread(&tx, &thread)?;
-        // Written directly: `save_thread` keeps the stored line under a manual
-        // override, which would hide the override just carried over.
-        tx.execute(
-            "UPDATE coordinator_threads SET status_line=?2 WHERE id=?1",
-            params![survivor, status::project(&tx, &thread)?],
-        )?;
-        let thread = read_thread(&tx, &survivor)?.context("surviving thread missing")?;
-        tx.execute(
-            "INSERT INTO coordinator_history_turn_products (turn_uid,product_id)
+        )
+        .optional()?;
+    let live: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM coordinator_thread_agent_activity WHERE thread_id=?1 AND status_line!='')",
+        [&survivor],
+        |r| r.get(0),
+    )?;
+    if live || reconciliation::has_open_work(tx, &survivor)? {
+        thread.status = CoordinatorThreadStatus::Active;
+    }
+    if thread.status == CoordinatorThreadStatus::Active {
+        thread.reported_at = None;
+        thread.unrelated_turns_since_report = 0;
+    }
+    let stored = read_thread(tx, &survivor)?.context("surviving thread missing")?;
+    thread.product_ids = stored.product_ids;
+    thread.links = stored.links;
+    tx.execute(
+        "UPDATE coordinator_threads SET created_at=?2 WHERE id=?1",
+        params![survivor, thread.created_at],
+    )?;
+    let thread = save_thread(tx, &thread)?;
+    // Written directly: `save_thread` keeps the stored line under a manual
+    // override, which would hide the override just carried over.
+    tx.execute(
+        "UPDATE coordinator_threads SET status_line=?2 WHERE id=?1",
+        params![survivor, status::project(tx, &thread)?],
+    )?;
+    let thread = read_thread(tx, &survivor)?.context("surviving thread missing")?;
+    tx.execute(
+        "INSERT INTO coordinator_history_turn_products (turn_uid,product_id)
              SELECT DISTINCT i.turn_uid,p.product_id FROM coordinator_thread_items i
              JOIN coordinator_thread_products p ON p.thread_id=i.thread_id WHERE i.thread_id=?1
              ON CONFLICT DO NOTHING",
-            [&survivor],
-        )?;
-        tx.commit()?;
-        Ok(Some(CoordinatorThreadMerge {
-            thread,
-            retired_id: retired,
-            item_uids,
-        }))
-    }
+        [&survivor],
+    )?;
+    Ok(Some(CoordinatorThreadMerge {
+        thread,
+        retired_id: retired,
+        item_uids,
+    }))
 }
 
 pub(super) fn is_unread(thread: &CoordinatorThreadSummary) -> bool {

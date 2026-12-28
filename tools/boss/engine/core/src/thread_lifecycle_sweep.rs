@@ -15,7 +15,8 @@ use boss_protocol::CoordinatorThreadSummary;
 
 use crate::feature_flags::{COORDINATOR_THREAD_LIFECYCLE_SWEEP_FLAG, COORDINATOR_THREADS_FLAG, FeatureFlagsStore};
 use crate::settings::{
-    COORDINATOR_HISTORY_RETENTION_DAYS_SETTING, COORDINATOR_THREAD_INACTIVITY_HOURS_SETTING, SettingsStore,
+    COORDINATOR_HISTORY_RETENTION_DAYS_SETTING, COORDINATOR_ONGOING_EFFORT_INACTIVITY_DAYS_SETTING,
+    COORDINATOR_THREAD_INACTIVITY_HOURS_SETTING, SettingsStore,
 };
 use crate::work::WorkDb;
 
@@ -83,7 +84,12 @@ impl ThreadLifecycleSweep {
             self.feature_flags.is_enabled(COORDINATOR_THREADS_FLAG),
             int(COORDINATOR_THREAD_INACTIVITY_HOURS_SETTING, 72),
             int(COORDINATOR_HISTORY_RETENTION_DAYS_SETTING, 0),
-        );
+        )
+        .with_ongoing_efforts_enabled(
+            self.feature_flags
+                .is_enabled(boss_feature_flags::COORDINATOR_ONGOING_EFFORT_THREADS_FLAG),
+        )
+        .with_ongoing_effort_inactivity_days(int(COORDINATOR_ONGOING_EFFORT_INACTIVITY_DAYS_SETTING, 14));
         let now_ms = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_or(0, |elapsed| i64::try_from(elapsed.as_millis()).unwrap_or(i64::MAX));

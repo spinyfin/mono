@@ -159,7 +159,7 @@ impl WorkDb {
             tx.execute(
                 "INSERT OR IGNORE INTO coordinator_thread_requests (thread_id,settled_filed_at)
                  SELECT t.id,-2 FROM coordinator_threads t
-                 WHERE t.status IN ('active','reported') AND t.creation_trigger!='manual'
+                 WHERE t.status IN ('active','reported') AND t.creation_trigger NOT IN ('manual','ongoing_effort')
                    AND EXISTS(SELECT 1 FROM coordinator_thread_links l WHERE l.thread_id=t.id
                        AND l.target_kind IN ('work_item','project')
                        AND (t.creation_trigger IN ('work_item','subagent') OR t.id='thr_followup_' || l.target_id))",
@@ -170,7 +170,7 @@ impl WorkDb {
                 &format!(
                     "INSERT OR IGNORE INTO coordinator_thread_requests (thread_id,settled_filed_at)
                      SELECT t.id, COALESCE(({FILED_AT}),-1) FROM coordinator_threads t
-                     WHERE t.creation_trigger!='manual' AND COALESCE(({FILED_AT}),-1)>-1"
+                     WHERE t.creation_trigger NOT IN ('manual','ongoing_effort') AND COALESCE(({FILED_AT}),-1)>-1"
                 ),
                 [],
             )?;
@@ -181,7 +181,7 @@ impl WorkDb {
                     SELECT t.id, t.status, ({FILED_AT}) AS filed, r.settled_filed_at AS settled
                     FROM coordinator_threads t
                     LEFT JOIN coordinator_thread_requests r ON r.thread_id=t.id
-                    WHERE t.creation_trigger!='manual') c
+                    WHERE t.creation_trigger NOT IN ('manual','ongoing_effort')) c
                  WHERE COALESCE(c.filed,-1)>COALESCE(c.settled,-1) ORDER BY c.id"
             ))?
             .query_map([], |r| {
