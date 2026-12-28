@@ -1665,6 +1665,7 @@ fn tag_cases_6() -> Vec<TagCase> {
                         .detail("accepted by the main session's inbox")
                         .build(),
                 ),
+                structured: None,
             },
             expected_tag: "coordinator_handoff_result",
         },
@@ -1677,6 +1678,7 @@ fn tag_cases_6() -> Vec<TagCase> {
             label: "CoordinatorHandoffSet",
             event: FrontendEvent::CoordinatorHandoffSet {
                 handoff: coordinator_handoff(),
+                mutation_result: None,
             },
             expected_tag: "coordinator_handoff_set",
         },
@@ -1685,6 +1687,7 @@ fn tag_cases_6() -> Vec<TagCase> {
             event: FrontendEvent::CoordinatorHandoffConflict {
                 current_write_id: "write-2".into(),
                 current_body: "- latest operator note".into(),
+                detail: None,
             },
             expected_tag: "coordinator_handoff_conflict",
         },

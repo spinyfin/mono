@@ -307,6 +307,187 @@ impl HandoffState {
     }
 }
 
+/// Maximum byte length of one shared fact entry body.
+pub const MAX_SHARED_FACT_BODY_BYTES: usize = 768;
+/// Hard cap on active shared fact entries (calibrated >2x above the ~30-bullet baseline).
+pub const MAX_ACTIVE_SHARED_FACTS: usize = 64;
+/// Hard cap on aggregate body bytes across active shared facts (8 KiB).
+pub const MAX_SHARED_FACTS_BODY_BYTES: usize = 8 * 1024;
+/// Soft warning threshold (75% of [`MAX_ACTIVE_SHARED_FACTS`]).
+pub const SHARED_FACTS_SOFT_COUNT: usize = 48;
+/// Soft warning threshold (75% of [`MAX_SHARED_FACTS_BODY_BYTES`]).
+pub const SHARED_FACTS_SOFT_BYTES: usize = 6 * 1024;
+/// Retention window before soft-removed or expired rows are purged on write (7 days).
+pub const SHARED_FACTS_GC_RETENTION_SECS: i64 = 7 * 24 * 60 * 60;
+/// Age threshold after which undated active facts carry a review badge (14 days).
+pub const SHARED_FACTS_REVIEW_AGE_SECS: i64 = 14 * 24 * 60 * 60;
+/// Synthetic instance label recorded when an off-mode v1 write supersedes active fact rows.
+pub const SHARED_FACTS_V1_SUPERSEDE_INSTANCE: &str = "v1_supersede";
+
+/// A single row in `coordinator_shared_facts`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, bon::Builder)]
+#[builder(on(String, into))]
+pub struct SharedFact {
+    pub id: String,
+    pub kind: boss_protocol::SharedFactKind,
+    pub product_id: Option<String>,
+    pub body: String,
+    #[builder(default = 1)]
+    pub revision: i64,
+    pub updated_seq: i64,
+    pub created_at: i64,
+    pub updated_at: i64,
+    pub created_by_instance: String,
+    pub updated_by_instance: String,
+    #[builder(default)]
+    pub updated_by_spawn_token: String,
+    pub expires_at: Option<i64>,
+    pub removed_at: Option<i64>,
+    pub removed_by_instance: Option<String>,
+    pub removal_reason: Option<String>,
+}
+
+impl SharedFact {
+    /// Returns true when the fact is soft-removed.
+    pub fn is_removed(&self) -> bool {
+        self.removed_at.is_some()
+    }
+
+    /// Returns true when the fact has expired as of `now_epoch_secs`.
+    pub fn is_expired_at(&self, now_epoch_secs: i64) -> bool {
+        self.expires_at.is_some_and(|exp| exp <= now_epoch_secs)
+    }
+
+    /// Returns true when the fact is neither removed nor expired.
+    pub fn is_active_at(&self, now_epoch_secs: i64) -> bool {
+        !self.is_removed() && !self.is_expired_at(now_epoch_secs)
+    }
+
+    /// Returns true when an undated active fact is at least 14 days old.
+    pub fn is_stale_undated_at(&self, now_epoch_secs: i64) -> bool {
+        self.is_active_at(now_epoch_secs)
+            && self.expires_at.is_none()
+            && now_epoch_secs.saturating_sub(self.updated_at) >= SHARED_FACTS_REVIEW_AGE_SECS
+    }
+
+    /// Convert to the wire-facing view.
+    pub fn to_view(&self, now_epoch_secs: i64) -> boss_protocol::SharedFactView {
+        boss_protocol::SharedFactView::builder()
+            .id(self.id.clone())
+            .kind(self.kind)
+            .maybe_product_id(self.product_id.clone())
+            .body(self.body.clone())
+            .revision(self.revision)
+            .updated_seq(self.updated_seq)
+            .created_at(self.created_at)
+            .updated_at(self.updated_at)
+            .created_by_instance(self.created_by_instance.clone())
+            .updated_by_instance(self.updated_by_instance.clone())
+            .maybe_expires_at(self.expires_at)
+            .stale_undated(self.is_stale_undated_at(now_epoch_secs))
+            .build()
+    }
+}
+
+/// Lifecycle state of `metadata["coordinator.handoff.v1_carryover"]`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum V1CarryoverState {
+    #[default]
+    None,
+    Active,
+    Retired,
+}
+
+impl V1CarryoverState {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::Active => "active",
+            Self::Retired => "retired",
+        }
+    }
+
+    pub fn from_metadata(raw: Option<&str>) -> Self {
+        match raw {
+            Some("active") => Self::Active,
+            Some("retired") => Self::Retired,
+            _ => Self::None,
+        }
+    }
+}
+
+/// Stable identifier for a `v1_carryover` record, including legacy rows with empty `write_id`.
+pub fn carryover_write_marker(handoff: &CoordinatorHandoff) -> String {
+    if !handoff.write_id.is_empty() {
+        handoff.write_id.clone()
+    } else {
+        format!("legacy:{}:{}", handoff.written_at, handoff.body.len())
+    }
+}
+
+/// Durable cursor for one consumer (`main`, `device:<id>`, or `bg_coordinator`).
+#[derive(Debug, Clone, PartialEq, Eq, bon::Builder)]
+#[builder(on(String, into))]
+pub struct SharedFactCursor {
+    pub consumer_id: String,
+    pub spawn_token: String,
+    pub last_seen_seq: i64,
+    #[builder(default)]
+    pub last_seen_carryover_write_id: String,
+    pub last_delivered_at: i64,
+}
+
+/// Carry-over transition delivered passively on a consumer's next turn.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CarryoverDelta {
+    Activated(CoordinatorHandoff),
+    Retired { previous_write_id: String },
+}
+
+/// Pending structured handoff delta for a consumer since its durable cursor.
+#[derive(Debug, Clone, PartialEq, Eq, bon::Builder)]
+#[builder(on(String, into))]
+pub struct StructuredHandoffDelta {
+    pub spawn_token: String,
+    pub baseline_seq: i64,
+    pub new_seq: i64,
+    pub baseline_carryover_write_id: String,
+    pub new_carryover_write_id: String,
+    pub delivered_at: i64,
+    pub changed_facts: Vec<SharedFact>,
+    pub expired_facts: Vec<SharedFact>,
+    pub carryover: Option<CarryoverDelta>,
+}
+
+impl StructuredHandoffDelta {
+    pub fn is_empty(&self) -> bool {
+        self.changed_facts.is_empty() && self.expired_facts.is_empty() && self.carryover.is_none()
+    }
+}
+
+/// Snapshot of structured handoff state used for start briefs and `boss handoff show`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StructuredHandoffSnapshot {
+    pub active_facts: Vec<SharedFact>,
+    pub v1_carryover: Option<CoordinatorHandoff>,
+    pub v1_carryover_state: V1CarryoverState,
+    pub working_notes: HandoffState,
+    pub current_seq: i64,
+}
+
+impl StructuredHandoffSnapshot {
+    pub fn active_carryover_write_id(&self) -> String {
+        match (self.v1_carryover_state, self.v1_carryover.as_ref()) {
+            (V1CarryoverState::Active, Some(carryover)) => carryover_write_marker(carryover),
+            _ => String::new(),
+        }
+    }
+
+    pub fn active_body_bytes(&self) -> usize {
+        self.active_facts.iter().map(|fact| fact.body.len()).sum()
+    }
+}
+
 #[cfg(test)]
 mod tests;
 

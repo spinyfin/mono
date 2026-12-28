@@ -500,6 +500,7 @@ macro_rules! remaining_requests {
             /// Requires coordinator peer ancestry and the private session authorization;
             /// an omitted credential from an older client fails closed.
             SetCoordinatorHandoff {
+                #[serde(default)]
                 body: String,
                 /// Session credential from the private start brief, never an environment variable.
                 #[serde(default)]
@@ -512,6 +513,12 @@ macro_rules! remaining_requests {
                 /// rather than writing unconditionally.
                 #[serde(default, skip_serializing_if = "Option::is_none")]
                 expected_write_id: Option<String>,
+                /// Optional structured shared-facts mutation (`fact add|update|remove`
+                /// or `retire-legacy`). When absent, performs a legacy/reset write
+                /// (routed to per-instance reset notes while
+                /// `coordinator_structured_handoff` is enabled).
+                #[serde(default, skip_serializing_if = "Option::is_none")]
+                mutation: Option<crate::types::CoordinatorHandoffMutation>,
             },
 
             /// Set the interactive-pool concurrency cap that `drain_ready_queue`

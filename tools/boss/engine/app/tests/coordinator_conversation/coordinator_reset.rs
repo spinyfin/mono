@@ -334,6 +334,7 @@ async fn coordinator_pid_refresh_works_without_app_and_clears_stale_pid() {
             body: "preserve context while the app is closed".to_owned(),
             authorization: f.state.work_db.coordinator_handoff_authorization().unwrap().unwrap(),
             expected_write_id: None,
+            mutation: None,
         },
     )
     .await;
@@ -367,6 +368,7 @@ async fn handoff_show_only_reads_without_minting_or_delivering_authorization() {
         let FrontendEvent::CoordinatorHandoffResult {
             handoff: Some(handoff),
             authorization_delivery: None,
+            ..
         } = response
         else {
             panic!("expected a read without a delivery report, got {response:?}");
@@ -404,6 +406,7 @@ async fn handoff_show_recovers_authorization_only_through_main_session_inbox() {
     let FrontendEvent::CoordinatorHandoffResult {
         handoff: None,
         authorization_delivery: Some(delivery),
+        ..
     } = &response
     else {
         panic!("expected an empty handoff with a delivery report, got {response:?}");
@@ -572,6 +575,7 @@ async fn surviving_coordinator_without_authorization_can_reset_with_fresh_handof
             body: "- facts preserved across the upgrade".to_owned(),
             authorization,
             expected_write_id: None,
+            mutation: None,
         },
     )
     .await;
@@ -639,6 +643,7 @@ async fn handoff_show_mints_authorization_for_a_surviving_pre_auth_coordinator()
                 requested: true,
                 ..
             }),
+            ..
         }
     ));
     wait_for_credential_prompt(&f.runner).await;
@@ -671,6 +676,7 @@ async fn handoff_show_mints_authorization_for_a_surviving_pre_auth_coordinator()
             body: "- bootstrapped after show".to_owned(),
             authorization,
             expected_write_id: None,
+            mutation: None,
         },
     )
     .await;
@@ -790,6 +796,7 @@ async fn handoff_write_through_the_handler_replaces_the_coordinator() {
             body: "- fresh facts".to_owned(),
             authorization: state.work_db.coordinator_handoff_authorization().unwrap().unwrap(),
             expected_write_id: None,
+            mutation: None,
         },
     )
     .await;
@@ -1111,6 +1118,7 @@ async fn adopted_coordinator_from_before_authorization_receives_its_credential_a
             body: "- facts from the session that outlived the upgrade".to_owned(),
             authorization,
             expected_write_id: None,
+            mutation: None,
         },
     )
     .await;
@@ -1235,6 +1243,7 @@ async fn handoff_show_reports_a_failed_credential_redelivery() {
         let FrontendEvent::CoordinatorHandoffResult {
             handoff: None,
             authorization_delivery: Some(delivery),
+            ..
         } = &response
         else {
             panic!("attempt {attempt}: expected a delivery report, got {response:?}");
@@ -1272,6 +1281,7 @@ async fn handoff_show_reports_a_failed_credential_redelivery() {
         FrontendEvent::CoordinatorHandoffResult {
             handoff: None,
             authorization_delivery: None,
+            ..
         }
     ));
 }

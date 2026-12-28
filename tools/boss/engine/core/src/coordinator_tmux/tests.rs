@@ -189,6 +189,7 @@ fn spawn_ctx<'a>(
         engine_prompt_render: false,
         direct_developer_mode: false,
         threads_enabled: true,
+        structured_handoff_enabled: false,
     }
 }
 
@@ -1100,6 +1101,7 @@ async fn fresh_session_launches_with_the_start_brief_as_its_initial_prompt() {
                 spawn_token: &db.coordinator_tmux_record().unwrap().unwrap().spawn_token,
                 codex_inline_handoff_write: false,
                 threads_enabled: true,
+                structured_handoff_enabled: false,
             },
         ),
     );

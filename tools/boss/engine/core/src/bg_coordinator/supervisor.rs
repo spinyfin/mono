@@ -98,6 +98,7 @@ pub fn spawn_bg_coordinator_supervisor(supervisor: Supervisor) -> (watch::Sender
             .generations(supervisor.host.paths.generations.clone())
             .sweep(sweep.clone())
             .design_docs(supervisor.design_docs.clone())
+            .feature_flags(supervisor.feature_flags.clone())
             .build();
         let mut session = None;
         let mut consecutive_failures: u32 = 0;

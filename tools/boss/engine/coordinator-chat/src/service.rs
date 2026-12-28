@@ -155,6 +155,18 @@ pub struct ServiceTuning {
     pub handoff_delta_source: Option<HandoffDeltaSource>,
 }
 
+/// Cursor confirmation metadata for a structured shared-facts / carry-over delta.
+#[derive(Debug, Clone, PartialEq, Eq, bon::Builder)]
+#[builder(on(String, into))]
+pub struct PendingStructuredDelta {
+    pub spawn_token: String,
+    pub baseline_seq: i64,
+    pub new_seq: i64,
+    pub baseline_carryover_write_id: String,
+    pub new_carryover_write_id: String,
+    pub delivered_at: i64,
+}
+
 /// A pending sibling handoff delta prepared to ride along with the next real
 /// operator prompt on the wire.
 #[derive(Debug, Clone, PartialEq, Eq, bon::Builder)]
@@ -172,6 +184,9 @@ pub struct PendingHandoffDelta {
     pub notified_body: String,
     /// Formatted notice text prepended to the outbound wire prompt only.
     pub text: String,
+    /// Present when this delta advances `coordinator_fact_cursors` rather than
+    /// the legacy v1 `handoff_last_delivered` cursor.
+    pub structured: Option<PendingStructuredDelta>,
 }
 
 type PrepareHandoffDeltaFn = Arc<dyn Fn(&str) -> Option<PendingHandoffDelta> + Send + Sync>;

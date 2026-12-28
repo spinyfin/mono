@@ -62,3 +62,223 @@ pub struct CoordinatorHandoffAuthorizationDelivery {
     /// step failed and why.
     pub detail: String,
 }
+
+/// Category of a discrete shared coordinator handoff fact.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SharedFactKind {
+    WorldFact,
+    Decision,
+    Prohibition,
+    PendingQuestion,
+    Reminder,
+}
+
+impl SharedFactKind {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::WorldFact => "world_fact",
+            Self::Decision => "decision",
+            Self::Prohibition => "prohibition",
+            Self::PendingQuestion => "pending_question",
+            Self::Reminder => "reminder",
+        }
+    }
+
+    pub const fn requires_expiry(self) -> bool {
+        matches!(self, Self::Reminder)
+    }
+}
+
+impl std::fmt::Display for SharedFactKind {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl std::str::FromStr for SharedFactKind {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "world_fact" => Ok(Self::WorldFact),
+            "decision" => Ok(Self::Decision),
+            "prohibition" => Ok(Self::Prohibition),
+            "pending_question" => Ok(Self::PendingQuestion),
+            "reminder" => Ok(Self::Reminder),
+            other => Err(format!(
+                "unknown shared fact kind {other:?}; expected one of world_fact, decision, prohibition, pending_question, reminder"
+            )),
+        }
+    }
+}
+
+/// Wire-facing representation of one active shared coordinator fact.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, bon::Builder)]
+#[builder(on(String, into))]
+pub struct SharedFactView {
+    pub id: String,
+    pub kind: SharedFactKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub product_id: Option<String>,
+    pub body: String,
+    pub revision: i64,
+    pub updated_seq: i64,
+    pub created_at: i64,
+    pub updated_at: i64,
+    pub created_by_instance: String,
+    pub updated_by_instance: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at: Option<i64>,
+    #[serde(default)]
+    #[builder(default)]
+    pub stale_undated: bool,
+}
+
+/// Structured mutation carried optionally inside `SetCoordinatorHandoff`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case")]
+pub enum CoordinatorHandoffMutation {
+    FactAdd {
+        kind: SharedFactKind,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        product: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expires_at: Option<i64>,
+        body: String,
+    },
+    FactUpdate {
+        id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expected_revision: Option<i64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        body: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expires_at: Option<i64>,
+        #[serde(default)]
+        clear_expiry: bool,
+    },
+    FactRemove {
+        id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expected_revision: Option<i64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
+    },
+    RetireLegacy {
+        #[serde(default)]
+        confirm_empty: bool,
+    },
+}
+
+/// Structured handoff payload attached to `CoordinatorHandoffResult` when
+/// `coordinator_structured_handoff` is enabled.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, bon::Builder)]
+#[builder(on(String, into))]
+pub struct StructuredHandoffView {
+    pub structured_enabled: bool,
+    #[serde(default)]
+    #[builder(default)]
+    pub facts: Vec<SharedFactView>,
+    pub active_count: usize,
+    pub active_body_bytes: usize,
+    pub max_count: usize,
+    pub max_body_bytes: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub v1_carryover: Option<CoordinatorHandoffView>,
+    /// One of `"none"`, `"active"`, or `"retired"`.
+    pub v1_carryover_state: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub working_notes: Option<CoordinatorHandoffView>,
+}
+
+/// Outcome payload for structured `SetCoordinatorHandoff` mutations.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case")]
+pub enum CoordinatorHandoffMutationResult {
+    FactWritten {
+        fact: SharedFactView,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        soft_warning_oldest: Vec<SharedFactView>,
+    },
+    FactRemoved {
+        id: String,
+        revision: i64,
+    },
+    LegacyRetired {
+        retired_write_id: String,
+        active_fact_count: usize,
+        already_retired: bool,
+    },
+}
+
+/// Structured conflict detail attached to `CoordinatorHandoffConflict` for
+/// revision mismatches and hard-cap refusals.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, bon::Builder)]
+#[builder(on(String, into))]
+pub struct CoordinatorHandoffConflictDetail {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fact: Option<SharedFactView>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[builder(default)]
+    pub oldest_entries: Vec<SharedFactView>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::FrontendEvent;
+
+    #[test]
+    fn structured_handoff_event_payloads_round_trip() {
+        let events = [
+            FrontendEvent::CoordinatorHandoffResult {
+                handoff: None,
+                authorization_delivery: None,
+                structured: Some(
+                    StructuredHandoffView::builder()
+                        .structured_enabled(true)
+                        .active_count(0)
+                        .active_body_bytes(0)
+                        .max_count(64)
+                        .max_body_bytes(8192)
+                        .v1_carryover_state("none")
+                        .build(),
+                ),
+            },
+            FrontendEvent::CoordinatorHandoffSet {
+                handoff: CoordinatorHandoffView::builder()
+                    .write_id("w-1")
+                    .body("note")
+                    .written_at(1)
+                    .written_at_iso8601("1970-01-01T00:00:01Z")
+                    .writer_spawn_token("tok")
+                    .writer_instance_id("main")
+                    .age_secs(0)
+                    .written_by_current_session(true)
+                    .build(),
+                mutation_result: Some(CoordinatorHandoffMutationResult::LegacyRetired {
+                    retired_write_id: "w-1".into(),
+                    active_fact_count: 1,
+                    already_retired: false,
+                }),
+            },
+            FrontendEvent::CoordinatorHandoffConflict {
+                current_write_id: "w-2".into(),
+                current_body: "body".into(),
+                detail: Some(
+                    CoordinatorHandoffConflictDetail::builder()
+                        .reason("revision mismatch")
+                        .build(),
+                ),
+            },
+        ];
+        for event in events {
+            let encoded = serde_json::to_value(&event).unwrap();
+            let decoded: FrontendEvent = serde_json::from_value(encoded.clone()).unwrap();
+            assert_eq!(serde_json::to_value(&decoded).unwrap(), encoded);
+        }
+    }
+}

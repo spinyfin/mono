@@ -39,6 +39,7 @@ struct HandoffSyncState {
     last_delivered_handoff_write_id: Option<String>,
     last_delivered_handoff_intent_id: Option<u64>,
     last_delivered_unreadable: Option<String>,
+    structured_prev_cursor: Option<boss_engine_storage_values::SharedFactCursor>,
 }
 
 struct SyncSnapshot {
@@ -56,11 +57,29 @@ pub struct BgCoordinatorDispatcher {
     pub generations: std::path::PathBuf,
     pub sweep: Arc<crate::gatekeeper_timeout_sweep::GatekeeperTimeoutSweep>,
     pub design_docs: Arc<DesignDocsService>,
+    pub feature_flags: Option<Arc<boss_feature_flags::FeatureFlagsStore>>,
     #[builder(skip)]
     handoff_sync: Mutex<HandoffSyncState>,
 }
 
 impl BgCoordinatorDispatcher {
+    fn structured_handoff_enabled(&self) -> bool {
+        self.feature_flags
+            .as_ref()
+            .is_some_and(|flags| flags.is_enabled(boss_feature_flags::COORDINATOR_STRUCTURED_HANDOFF_FLAG))
+    }
+
+    fn reset_structured_cursor_to_empty(&self) {
+        if let Err(error) = self
+            .db
+            .seed_coordinator_fact_cursor(boss_work_db::BG_COORDINATOR_CONSUMER_ID, "", 0, "", 0)
+        {
+            tracing::warn!(
+                ?error,
+                "failed to reset withdrawn background coordinator structured handoff cursor"
+            );
+        }
+    }
     /// Most recent `coordinator.handoff` `write_id` delivered to the active
     /// background coordinator generation (either in its session-start brief or
     /// as a mid-session delta).
@@ -136,12 +155,18 @@ impl BgCoordinatorDispatcher {
                 last_write_id = None;
                 last_handoff_intent_id = None;
                 needs_persist = true;
+                if self.structured_handoff_enabled() {
+                    self.reset_structured_cursor_to_empty();
+                }
             } else if let Some(intent_id) = last_handoff_intent_id
                 && self.intent_withdrawn_before_dispatch(&session.record.generation_id, intent_id)?
             {
                 last_write_id = None;
                 last_handoff_intent_id = None;
                 needs_persist = true;
+                if self.structured_handoff_enabled() {
+                    self.reset_structured_cursor_to_empty();
+                }
             }
             if needs_persist
                 && let Err(error) = self.db.record_bg_coordinator_handoff_sync(
@@ -168,6 +193,7 @@ impl BgCoordinatorDispatcher {
             state.last_delivered_handoff_write_id = last_write_id;
             state.last_delivered_handoff_intent_id = last_handoff_intent_id;
             state.last_delivered_unreadable = None;
+            state.structured_prev_cursor = None;
         }
         let state = self
             .handoff_sync
@@ -379,6 +405,36 @@ impl BgCoordinatorDispatcher {
             last_delivered_unreadable: last_unreadable,
         } = self.sync_state_for(session)?;
         let now = boss_engine_utils::epoch_time::now_epoch_secs();
+        let structured_enabled = self.structured_handoff_enabled();
+        let mut structured_seed_after_queue: Option<(i64, String, i64)> = None;
+        let mut structured_confirm_after_queue: Option<(
+            boss_engine_storage_values::SharedFactCursor,
+            boss_engine_storage_values::StructuredHandoffDelta,
+        )> = None;
+        if structured_enabled {
+            match self.db.reconcile_v1_handoff_if_needed(now) {
+                Ok(boss_work_db::V1ReconcileOutcome::SupersededByV1Write {
+                    superseded_count,
+                    new_carryover_write_id,
+                }) => {
+                    crate::audit::record_event(
+                        "coordinator_facts_superseded_by_v1_write",
+                        &serde_json::json!({
+                            "superseded_count": superseded_count,
+                            "new_carryover_write_id": new_carryover_write_id,
+                            "consumer_id": boss_work_db::BG_COORDINATOR_CONSUMER_ID,
+                        }),
+                    );
+                }
+                Ok(_) => {}
+                Err(error) => {
+                    tracing::warn!(
+                        ?error,
+                        "failed to reconcile v1 coordinator handoff before background turn"
+                    );
+                }
+            }
+        }
         let handoff_state = self.db.coordinator_handoff_state();
 
         let (start_brief, handoff_delta, next_write_id, next_unreadable) = if !start_brief_delivered {
@@ -387,6 +443,13 @@ impl BgCoordinatorDispatcher {
             let (existing_notes, existing_notes_error) = match self.db.gatekeeper_notes() {
                 Ok(notes) => (Some(notes), None),
                 Err(error) => (None, Some(error.to_string())),
+            };
+            let structured_snapshot = if structured_enabled {
+                self.db
+                    .structured_handoff_snapshot(boss_work_db::MAIN_COORDINATOR_INSTANCE_ID, now)
+                    .ok()
+            } else {
+                None
             };
             let brief = compose_bg_start_brief(
                 BgStartBriefInputs::builder()
@@ -397,8 +460,12 @@ impl BgCoordinatorDispatcher {
                     .notes_credential(&session.record.spawn_token)
                     .maybe_existing_notes(existing_notes.as_deref())
                     .maybe_existing_notes_error(existing_notes_error.as_deref())
+                    .maybe_structured_handoff(structured_snapshot.as_ref())
                     .build(),
             );
+            if let Some(snapshot) = &structured_snapshot {
+                structured_seed_after_queue = Some((snapshot.current_seq, snapshot.active_carryover_write_id(), now));
+            }
             let next_write_id = match &handoff_state {
                 HandoffState::Present(handoff) => Some(handoff_write_marker(handoff)),
                 HandoffState::Missing | HandoffState::Unreadable(_) => None,
@@ -408,6 +475,72 @@ impl BgCoordinatorDispatcher {
                 HandoffState::Present(_) | HandoffState::Missing => None,
             };
             (Some(brief), None, next_write_id, next_unreadable)
+        } else if structured_enabled {
+            let existing_cursor = self
+                .db
+                .coordinator_fact_cursor(boss_work_db::BG_COORDINATOR_CONSUMER_ID, &session.record.generation_id)?;
+            let mut delta_text = None;
+            let mut next_unreadable = None;
+            if let HandoffState::Unreadable(error) = &handoff_state {
+                if last_unreadable.as_deref() != Some(error.as_str()) {
+                    delta_text = compose_handoff_delta(&handoff_state, now);
+                }
+                next_unreadable = Some(error.clone());
+            }
+            match existing_cursor {
+                None => {
+                    if let Ok(snapshot) = self
+                        .db
+                        .structured_handoff_snapshot(boss_work_db::MAIN_COORDINATOR_INSTANCE_ID, now)
+                    {
+                        let carryover = (snapshot.v1_carryover_state
+                            == boss_engine_storage_values::V1CarryoverState::Active)
+                            .then_some(snapshot.v1_carryover.clone())
+                            .flatten()
+                            .map(boss_engine_storage_values::CarryoverDelta::Activated);
+                        let synth = boss_engine_storage_values::StructuredHandoffDelta {
+                            spawn_token: session.record.generation_id.clone(),
+                            baseline_seq: 0,
+                            new_seq: snapshot.current_seq,
+                            baseline_carryover_write_id: String::new(),
+                            new_carryover_write_id: snapshot.active_carryover_write_id(),
+                            delivered_at: now,
+                            changed_facts: snapshot.active_facts.clone(),
+                            expired_facts: Vec::new(),
+                            carryover,
+                        };
+                        if !synth.is_empty() {
+                            let rendered =
+                                crate::coordinator_handoff::compose_structured_handoff_delta(&synth, now, true);
+                            delta_text = Some(match delta_text {
+                                Some(prev) => format!("{prev}\n{rendered}"),
+                                None => rendered,
+                            });
+                        }
+                        structured_seed_after_queue =
+                            Some((snapshot.current_seq, snapshot.active_carryover_write_id(), now));
+                    }
+                }
+                Some(prev_cursor) => {
+                    if let Some(delta) = self.db.pending_structured_handoff_delta(
+                        boss_work_db::BG_COORDINATOR_CONSUMER_ID,
+                        &session.record.generation_id,
+                        now,
+                    )? {
+                        let rendered = crate::coordinator_handoff::compose_structured_handoff_delta(&delta, now, true);
+                        delta_text = Some(match delta_text {
+                            Some(prev) => format!("{prev}\n{rendered}"),
+                            None => rendered,
+                        });
+                        structured_confirm_after_queue = Some((prev_cursor, delta));
+                    }
+                }
+            }
+            let next_write_id = match &handoff_state {
+                HandoffState::Present(handoff) => Some(handoff_write_marker(handoff)),
+                HandoffState::Missing | HandoffState::Unreadable(_) => last_write_id,
+            };
+            (None, delta_text, next_write_id, next_unreadable)
         } else {
             match &handoff_state {
                 HandoffState::Present(handoff) => {
@@ -481,6 +614,40 @@ impl BgCoordinatorDispatcher {
             spawn_token: session.record.spawn_token.clone(),
         }));
         let intent_id = session.service.queue_engine_prompt(prompt).await?;
+        let mut prev_cursor_to_save = None;
+        if let Some((seq, carryover_id, delivered_at)) = structured_seed_after_queue
+            && let Err(error) = self.db.seed_coordinator_fact_cursor(
+                boss_work_db::BG_COORDINATOR_CONSUMER_ID,
+                &session.record.generation_id,
+                seq,
+                &carryover_id,
+                delivered_at,
+            )
+        {
+            tracing::warn!(
+                ?error,
+                generation_id = %session.record.generation_id,
+                "failed to seed background coordinator structured handoff cursor"
+            );
+        }
+        if let Some((prev_cursor, delta)) = structured_confirm_after_queue {
+            prev_cursor_to_save = Some(prev_cursor);
+            if let Err(error) = self.db.confirm_structured_handoff_delta(
+                boss_work_db::BG_COORDINATOR_CONSUMER_ID,
+                &session.record.generation_id,
+                delta.baseline_seq,
+                delta.new_seq,
+                &delta.baseline_carryover_write_id,
+                &delta.new_carryover_write_id,
+                delta.delivered_at,
+            ) {
+                tracing::warn!(
+                    ?error,
+                    generation_id = %session.record.generation_id,
+                    "failed to advance background coordinator structured handoff cursor"
+                );
+            }
+        }
         let next_brief_intent_id = if start_brief.is_some() {
             Some(intent_id)
         } else {
@@ -503,6 +670,9 @@ impl BgCoordinatorDispatcher {
             state.last_delivered_handoff_write_id = next_write_id.clone();
             state.last_delivered_handoff_intent_id = next_handoff_intent_id;
             state.last_delivered_unreadable = next_unreadable;
+            if prev_cursor_to_save.is_some() || start_brief.is_some() || handoff_delta.is_some() {
+                state.structured_prev_cursor = prev_cursor_to_save;
+            }
         }
         if let Err(error) = self.db.record_bg_coordinator_handoff_sync(
             &session.record.generation_id,
@@ -569,7 +739,7 @@ impl BgCoordinatorDispatcher {
             // on this generation (e.g. an adopted session whose queued intent
             // is cancelled before the first local `deliver()` call).
             let _ = self.sync_state_for(session)?;
-            let persist_update = {
+            let (persist_update, cursor_rollback) = {
                 let mut state = self
                     .handoff_sync
                     .lock()
@@ -581,19 +751,40 @@ impl BgCoordinatorDispatcher {
                         state.last_delivered_handoff_write_id = None;
                         state.last_delivered_handoff_intent_id = None;
                         state.last_delivered_unreadable = None;
-                        Some((false, None, None, None))
+                        state.structured_prev_cursor = None;
+                        (Some((false, None, None, None)), Some(None))
                     } else if state.last_delivered_handoff_intent_id == Some(intent_id) {
+                        let prev = state.structured_prev_cursor.take();
                         state.last_delivered_handoff_write_id = None;
                         state.last_delivered_handoff_intent_id = None;
                         state.last_delivered_unreadable = None;
-                        Some((state.start_brief_delivered, state.start_brief_intent_id, None, None))
+                        (
+                            Some((state.start_brief_delivered, state.start_brief_intent_id, None, None)),
+                            Some(prev),
+                        )
                     } else {
-                        None
+                        (None, None)
                     }
                 } else {
-                    None
+                    (None, None)
                 }
             };
+            if let Some(rollback) = cursor_rollback
+                && self.structured_handoff_enabled()
+            {
+                match rollback {
+                    Some(prev) => {
+                        let _ = self.db.seed_coordinator_fact_cursor(
+                            &prev.consumer_id,
+                            &prev.spawn_token,
+                            prev.last_seen_seq,
+                            &prev.last_seen_carryover_write_id,
+                            prev.last_delivered_at,
+                        );
+                    }
+                    None => self.reset_structured_cursor_to_empty(),
+                }
+            }
             if let Some((brief_delivered, brief_intent_id, write_id, handoff_intent_id)) = persist_update
                 && let Err(error) = self.db.record_bg_coordinator_handoff_sync(
                     &session.record.generation_id,

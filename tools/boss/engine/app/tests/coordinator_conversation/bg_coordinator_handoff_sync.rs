@@ -221,6 +221,7 @@ async fn write_interactive_handoff(state: &TestServer, body: &str) -> String {
             body: body.to_owned(),
             authorization: auth,
             expected_write_id: None,
+            mutation: None,
         },
     )
     .await;
@@ -476,6 +477,10 @@ async fn interactive_handoff_and_shared_guidance_flow_to_bg_coordinator_with_wri
 #[tokio::test]
 async fn background_coordinator_has_readonly_handoff_access_and_neither_bg_nor_workers_can_write() {
     let (state, _dir) = test_server_state();
+    state
+        .feature_flags
+        .set(boss_feature_flags::COORDINATOR_STRUCTURED_HANDOFF_FLAG, false)
+        .unwrap();
     let my_pid = std::process::id() as libc::pid_t;
     state.set_boss_pid(my_pid);
     state
@@ -527,6 +532,7 @@ async fn background_coordinator_has_readonly_handoff_access_and_neither_bg_nor_w
             body: "direct bg hijack".into(),
             authorization: real_interactive_auth.clone(),
             expected_write_id: None,
+            mutation: None,
         },
     )
     .await;

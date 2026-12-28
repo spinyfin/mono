@@ -128,6 +128,7 @@ pub(super) async fn start_new(
             spawn_token: &spawn_token,
             codex_inline_handoff_write: chat.is_some_and(|ctx| ctx.codex_inline_handoff_write),
             threads_enabled: spawn.threads_enabled,
+            structured_handoff_enabled: spawn.structured_handoff_enabled,
         },
     );
 
@@ -288,6 +289,8 @@ pub(super) struct BriefCredential<'a> {
     /// The `coordinator_threads` kill switch: when enabled, injects the
     /// engine-rendered `## Active coordinator threads` section.
     pub(super) threads_enabled: bool,
+    /// The `coordinator_structured_handoff` kill switch.
+    pub(super) structured_handoff_enabled: bool,
 }
 
 /// Compose the session-start handoff brief for a fresh coordinator
@@ -340,7 +343,62 @@ pub(super) fn prepare_session_start_brief_for_instance(
         spawn_token,
         codex_inline_handoff_write,
         threads_enabled,
+        structured_handoff_enabled,
     } = credential;
+    let now = boss_engine_utils::epoch_time::now_epoch_secs();
+    let structured_handoff = if structured_handoff_enabled {
+        match work_db.reconcile_v1_handoff_if_needed(now) {
+            Ok(crate::work::V1ReconcileOutcome::SupersededByV1Write {
+                superseded_count,
+                new_carryover_write_id,
+            }) => {
+                audit::record_event(
+                    "coordinator_facts_superseded_by_v1_write",
+                    &json!({
+                        "superseded_count": superseded_count,
+                        "new_carryover_write_id": new_carryover_write_id,
+                        "instance_id": instance_id,
+                    }),
+                );
+            }
+            Ok(_) => {}
+            Err(error) => {
+                tracing::warn!(
+                    instance_id,
+                    error = %format!("{error:#}"),
+                    "coordinator handoff: failed to reconcile v1 handoff into carry-over"
+                );
+            }
+        }
+        match work_db.structured_handoff_snapshot(instance_id, now) {
+            Ok(snapshot) => {
+                if let Err(error) = work_db.seed_coordinator_fact_cursor(
+                    instance_id,
+                    spawn_token,
+                    snapshot.current_seq,
+                    &snapshot.active_carryover_write_id(),
+                    now,
+                ) {
+                    tracing::warn!(
+                        instance_id,
+                        error = %format!("{error:#}"),
+                        "coordinator handoff: could not seed initial structured fact cursor"
+                    );
+                }
+                Some(snapshot)
+            }
+            Err(error) => {
+                tracing::warn!(
+                    instance_id,
+                    error = %format!("{error:#}"),
+                    "coordinator handoff: could not read structured handoff snapshot"
+                );
+                None
+            }
+        }
+    } else {
+        None
+    };
     let crate::work::SuccessorHandoff { state, cas_cursor } =
         work_db.coordinator_successor_handoff(instance_id, previous.map(|p| p.spawn_token.as_str()));
     if let Some(write_id) = cas_cursor {
@@ -362,7 +420,6 @@ pub(super) fn prepare_session_start_brief_for_instance(
             );
         }
     }
-    let now = boss_engine_utils::epoch_time::now_epoch_secs();
     let driver = work_db
         .coordinator_tmux_record_for_instance(instance_id)
         .ok()
@@ -434,6 +491,7 @@ pub(super) fn prepare_session_start_brief_for_instance(
             .maybe_active_threads_product_slugs(active_threads_product_slugs.as_ref())
             .active_threads_truncated(active_threads_truncated)
             .maybe_active_threads_error(active_threads_error.as_deref())
+            .maybe_structured_handoff(structured_handoff.as_ref())
             .build(),
     );
     let (handoff_written_at, written_by_previous) = match &state {
@@ -503,8 +561,13 @@ pub(super) fn prepare_session_start_brief_for_instance(
     match work_db.coordinator_handoff_authorization_for_instance(instance_id) {
         Ok(Some(authorization)) => {
             let form = HandoffWriteForm::for_driver(driver, codex_inline_handoff_write);
+            let structured_hint = if structured_handoff_enabled {
+                " Discrete shared facts also use this authorization with `boss handoff fact add|update|remove` and `boss handoff retire-legacy`."
+            } else {
+                ""
+            };
             delivered.push_str(&format!(
-                "\nPrivate handoff write authorization: {authorization}\nUse `{command}`.{instructions} Never share this credential with subagents or store it in shared files. After compaction, run `boss handoff show --redeliver` to request delivery to this main session.\n",
+                "\nPrivate handoff write authorization: {authorization}\nUse `{command}`.{instructions}{structured_hint} Never share this credential with subagents or store it in shared files. After compaction, run `boss handoff show --redeliver` to request delivery to this main session.\n",
                 command = form.command(&authorization),
                 instructions = form.instructions(),
             ));
@@ -549,6 +612,7 @@ mod tests {
                 spawn_token: "fallback-token",
                 codex_inline_handoff_write: true,
                 threads_enabled: true,
+                structured_handoff_enabled: true,
             },
         );
         assert!(prompt.contains(&db.coordinator_handoff_authorization().unwrap().unwrap()));
@@ -592,6 +656,7 @@ mod tests {
                 spawn_token: "codex-token",
                 codex_inline_handoff_write,
                 threads_enabled: true,
+                structured_handoff_enabled: true,
             },
         )
     }
@@ -672,6 +737,7 @@ mod tests {
                 spawn_token: "codex-token",
                 codex_inline_handoff_write: true,
                 threads_enabled: true,
+                structured_handoff_enabled: true,
             },
         );
         assert!(
@@ -697,6 +763,7 @@ mod tests {
                 spawn_token: "codex-token",
                 codex_inline_handoff_write: true,
                 threads_enabled: false,
+                structured_handoff_enabled: true,
             },
         );
         assert!(
@@ -742,6 +809,7 @@ mod tests {
                 spawn_token: "token-new",
                 codex_inline_handoff_write: true,
                 threads_enabled: true,
+                structured_handoff_enabled: false,
             },
         );
         assert!(prompt.contains("- secondary fact"), "{prompt}");

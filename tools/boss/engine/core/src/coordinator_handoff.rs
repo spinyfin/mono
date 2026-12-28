@@ -647,6 +647,209 @@ pub(crate) struct StartBriefInputs<'a> {
     pub(crate) active_threads_truncated: bool,
     /// A failed active-threads read must not look like no active threads exist.
     pub(crate) active_threads_error: Option<&'a str>,
+    /// Discrete shared facts, unretired v1 carry-over, and instance reset notes
+    /// when `coordinator_structured_handoff` is enabled.
+    pub(crate) structured_handoff: Option<&'a boss_engine_storage_values::StructuredHandoffSnapshot>,
+}
+
+/// Format one active shared fact entry with metadata prefix and 14-day review marker.
+pub fn format_shared_fact_line(fact: &boss_engine_storage_values::SharedFact, now_epoch_secs: i64) -> String {
+    let ts = format_epoch_iso8601(fact.updated_at);
+    let mut meta = format!("{} · rev {} · {}", fact.id, fact.revision, fact.kind.as_str());
+    if let Some(product_id) = &fact.product_id {
+        meta.push_str(&format!(" · {product_id}"));
+    }
+    meta.push_str(&format!(" · {} · {ts}", fact.updated_by_instance));
+    if let Some(expires_at) = fact.expires_at {
+        meta.push_str(&format!(" · expires {}", format_epoch_iso8601(expires_at)));
+    }
+    if fact.is_stale_undated_at(now_epoch_secs) {
+        meta.push_str(" · 14d+ old — remove or update if obsolete");
+    }
+    format!("- [{meta}] {}", fact.body)
+}
+
+/// Format a passive structured shared-facts and carry-over delta notice for
+/// interactive `ChatService` wire preambles or read-only `BgCoordinatorDispatcher` turns.
+pub fn compose_structured_handoff_delta(
+    delta: &boss_engine_storage_values::StructuredHandoffDelta,
+    now_epoch_secs: i64,
+    read_only: bool,
+) -> String {
+    use boss_engine_storage_values::CarryoverDelta;
+    let mut lines = Vec::new();
+    let mut emitted_expired = std::collections::BTreeSet::new();
+    for fact in &delta.changed_facts {
+        if fact.is_removed() {
+            let reason = fact
+                .removal_reason
+                .as_deref()
+                .filter(|s| !s.is_empty())
+                .map(|r| format!(" ({r})"))
+                .unwrap_or_default();
+            let by = fact.removed_by_instance.as_deref().unwrap_or(&fact.updated_by_instance);
+            lines.push(format!("- REMOVED {} (by {by}){reason}", fact.id));
+        } else if fact.is_expired_at(now_epoch_secs) {
+            emitted_expired.insert(fact.id.as_str());
+            lines.push(format!("- EXPIRED {}", fact.id));
+        } else {
+            lines.push(format_shared_fact_line(fact, now_epoch_secs));
+        }
+    }
+    for fact in &delta.expired_facts {
+        if !emitted_expired.contains(fact.id.as_str()) {
+            lines.push(format!("- EXPIRED {}", fact.id));
+        }
+    }
+    if let Some(carryover) = &delta.carryover {
+        match carryover {
+            CarryoverDelta::Activated(handoff) => {
+                let written = when(handoff.written_at, now_epoch_secs);
+                let body = handoff.body.trim_end();
+                let line_count = body.lines().count();
+                if body.len() <= MAX_INLINE_HANDOFF_DIFF_BYTES && line_count <= MAX_INLINE_HANDOFF_DIFF_LINES {
+                    lines.push(format!(
+                        "- LEGACY CARRY-OVER UPDATED (write_id={}, written {written}):\n{body}",
+                        boss_engine_storage_values::carryover_write_marker(handoff)
+                    ));
+                } else {
+                    lines.push(format!(
+                        "- LEGACY CARRY-OVER UPDATED (write_id={}, written {written}, {} bytes, {line_count} lines; too large to inline — run `boss handoff show`)",
+                        boss_engine_storage_values::carryover_write_marker(handoff),
+                        handoff.body.len()
+                    ));
+                }
+            }
+            CarryoverDelta::Retired { previous_write_id } => {
+                lines.push(format!("- RETIRED legacy carry-over ({previous_write_id})"));
+            }
+        }
+    }
+    if read_only {
+        format!(
+            "[Updated interactive coordinator shared facts (read-only)]\n\
+             The interactive coordinator updated shared handoff facts since your last turn:\n\
+             {}\n",
+            lines.join("\n")
+        )
+    } else {
+        let prefix = boss_engine_coordinator_chat::STRUCTURED_HANDOFF_DELTA_PREFIX;
+        let begin = boss_engine_coordinator_chat::STRUCTURED_DELTA_BEGIN_MARKER;
+        let end = boss_engine_coordinator_chat::STRUCTURED_DELTA_END_MARKER;
+        let footer = boss_engine_coordinator_chat::SIBLING_HANDOFF_DELTA_FOOTER;
+        format!(
+            "{prefix} seq={} carryover={}]{begin}{}{end}\
+             Use `boss handoff fact update|remove <id>` with the revision shown above if a fact changes; \
+             run `boss handoff show` to inspect everything. {footer}",
+            delta.new_seq,
+            if delta.new_carryover_write_id.is_empty() {
+                "none"
+            } else {
+                delta.new_carryover_write_id.as_str()
+            },
+            lines.join("\n"),
+        )
+    }
+}
+
+/// Render active shared facts, unretired v1 carry-over, and optional instance
+/// reset notes for a start brief.
+pub fn render_structured_handoff_section(
+    snapshot: &boss_engine_storage_values::StructuredHandoffSnapshot,
+    now_epoch_secs: i64,
+    include_working_notes: bool,
+    previous: Option<(&str, Option<i64>)>,
+    forced_without_handoff: bool,
+    context_size_rotation: bool,
+) -> String {
+    let mut out = String::new();
+    out.push_str("## Shared facts (active)\n\n");
+    if snapshot.active_facts.is_empty() {
+        out.push_str("No active shared facts stored yet.\n");
+    } else {
+        out.push_str(&format!(
+            "{}/{} active facts ({}/{} body bytes). If two active entries contradict, `prohibition` fails closed until confirmed; otherwise the newer `updated_at` governs.\n",
+            snapshot.active_facts.len(),
+            boss_engine_storage_values::MAX_ACTIVE_SHARED_FACTS,
+            snapshot.active_body_bytes(),
+            boss_engine_storage_values::MAX_SHARED_FACTS_BODY_BYTES,
+        ));
+        for fact in &snapshot.active_facts {
+            out.push_str(&format_shared_fact_line(fact, now_epoch_secs));
+            out.push('\n');
+        }
+    }
+    if snapshot.v1_carryover_state == boss_engine_storage_values::V1CarryoverState::Active
+        && let Some(carryover) = &snapshot.v1_carryover
+    {
+        let written = when(carryover.written_at, now_epoch_secs);
+        let by_previous = previous.is_some_and(|(tok, _)| !tok.is_empty() && tok == carryover.writer_spawn_token);
+        let label = if context_size_rotation {
+            format!(
+                "HANDOFF STALE: the engine rotated the session for context size without receiving a fresh handoff. \
+                 This legacy carry-over was written {written}."
+            )
+        } else if forced_without_handoff {
+            format!(
+                "HANDOFF STALE: the operator reset without waiting for a fresh handoff. \
+                 This legacy carry-over was written {written}."
+            )
+        } else if by_previous {
+            format!("HANDOFF PRESENT: legacy carry-over written by the session that just ended, {written}.")
+        } else if carryover.writer_spawn_token.is_empty() {
+            format!("HANDOFF PRESENT (writer unknown): legacy carry-over written {written}.")
+        } else if previous.is_some() {
+            format!(
+                "HANDOFF STALE: the previous session recorded no update to this legacy carry-over \
+                 (written by an earlier session, {written})."
+            )
+        } else {
+            format!("HANDOFF PRESENT (writer unknown): legacy carry-over written {written}.")
+        };
+        out.push_str(&format!(
+            "\n## Legacy handoff (unretired v1 carry-over, written {written})\n\n\
+             {label}\n\
+             Move still-true items into discrete facts with `boss handoff fact add`, then run `boss handoff retire-legacy`.\n\
+             --- handoff begins ---\n{}\n--- handoff ends ---\n",
+            carryover.body
+        ));
+    }
+    if include_working_notes {
+        match &snapshot.working_notes {
+            HandoffState::Present(notes) => {
+                let written = when(notes.written_at, now_epoch_secs);
+                let by_previous = previous.is_some_and(|(tok, _)| !tok.is_empty() && tok == notes.writer_spawn_token);
+                let label = if context_size_rotation {
+                    format!(
+                        "HANDOFF STALE: session notes from an earlier write (context-size rotation without fresh write; written {written})."
+                    )
+                } else if forced_without_handoff {
+                    format!(
+                        "HANDOFF STALE: session notes from an earlier write (reset without waiting for fresh write; written {written})."
+                    )
+                } else if by_previous {
+                    format!("HANDOFF PRESENT: session notes written by the session that just ended, {written}.")
+                } else if notes.writer_spawn_token.is_empty() {
+                    format!("HANDOFF PRESENT (writer unknown): session notes written {written}.")
+                } else if previous.is_some() {
+                    format!("HANDOFF STALE: session notes written by an earlier session, {written}.")
+                } else {
+                    format!("HANDOFF PRESENT (writer unknown): session notes written {written}.")
+                };
+                out.push_str(&format!(
+                    "\n## Session notes (private to this instance)\n\n{label}\n--- notes begin ---\n{}\n--- notes end ---\n",
+                    notes.body
+                ));
+            }
+            HandoffState::Unreadable(error) => {
+                out.push_str(&format!(
+                    "\n## Session notes (private to this instance)\n\nHANDOFF UNREADABLE: {error}\n"
+                ));
+            }
+            HandoffState::Missing => {}
+        }
+    }
+    out
 }
 
 pub(crate) fn when(epoch: i64, now: i64) -> String {
@@ -851,6 +1054,7 @@ pub(crate) fn compose_start_brief(inputs: StartBriefInputs<'_>) -> String {
         active_threads_product_slugs,
         active_threads_truncated,
         active_threads_error,
+        structured_handoff,
     } = inputs;
     let mut out = String::new();
     out.push_str("[Boss coordinator session start: automatic handoff brief from the engine]\n\n");
@@ -867,74 +1071,97 @@ pub(crate) fn compose_start_brief(inputs: StartBriefInputs<'_>) -> String {
         (None, None) => "the previous session".to_owned(),
     };
 
-    match state {
-        HandoffState::Present(handoff) => {
-            let written = when(handoff.written_at, now);
-            let by_previous =
-                previous.is_some_and(|p| !p.spawn_token.is_empty() && p.spawn_token == handoff.writer_spawn_token);
-            if matches!(
-                reason,
-                CoordinatorStartReason::RecreateWithoutHandoff(CoordinatorRecreateReason::ContextSizeRotation)
-            ) {
-                out.push_str(&format!(
-                    "HANDOFF STALE: the engine rotated the session for context size without receiving a fresh handoff. The saved handoff was written {written}; confirm what changed with the operator before relying on it.\n"
-                ));
-            } else if matches!(reason, CoordinatorStartReason::RecreateWithoutHandoff(_)) {
-                out.push_str(&format!(
-                    "HANDOFF STALE: the operator reset without waiting for a fresh handoff. The saved handoff was written {written}; confirm what changed with the operator before relying on it.\n"
-                ));
-            } else if by_previous {
-                out.push_str(&format!(
-                    "HANDOFF PRESENT: written by {previous_phrase}, {written}. Facts in it are current as of that \
-                     time, not now.\n"
-                ));
-            } else if handoff.writer_spawn_token.is_empty() {
-                out.push_str(&format!(
-                    "HANDOFF PRESENT (writer unknown): a handoff was written {written}, but the engine has no record \
-                     of the session that wrote it. Treat it as possibly stale and confirm its facts with the \
-                     operator.\n"
-                ));
-            } else if previous.is_some() {
-                out.push_str(&format!(
-                    "HANDOFF STALE: {previous_phrase} recorded no handoff update. The newest handoff, below, was written \
-                     by an EARLIER session, {written}. Either nothing untracked changed since, or that session ended \
-                     before recording it. Say so in your first reply, report the handoff's age, and confirm its \
-                     facts with the operator before acting on them.\n"
-                ));
-            } else {
-                out.push_str(&format!(
-                    "HANDOFF PRESENT (writer unknown): a handoff was written {written}, but the engine has no record \
-                     of the session that wrote it. Treat it as possibly stale and confirm its facts with the \
-                     operator.\n"
-                ));
-            }
-            out.push_str("--- handoff begins ---\n");
-            out.push_str(handoff.body.trim_end());
-            out.push_str("\n--- handoff ends ---\n");
-        }
-        HandoffState::Missing => {
-            if reason == CoordinatorStartReason::FirstCreation && previous.is_none() {
-                out.push_str(
-                    "NO HANDOFF: none is expected. This is the first coordinator session on this engine, so there \
-                     is no previous session to hand anything off.\n",
-                );
-            } else {
-                out.push_str(&format!(
-                    "NO HANDOFF AVAILABLE: no coordinator session has ever written one, so {previous_phrase} left \
-                     nothing behind. This is NOT the same as \"nothing to hand off\": anything the operator said \
-                     in that session (infrastructure taken down or brought back, flags flipped, decisions, things \
-                     not to do) is lost unless they repeat it. Say so in your first reply and ask the operator \
-                     what you should know before you act on anything.\n"
-                ));
-            }
-        }
-        HandoffState::Unreadable(error) => {
+    if let Some(snapshot) = structured_handoff {
+        let context_size_rotation = matches!(
+            reason,
+            CoordinatorStartReason::RecreateWithoutHandoff(CoordinatorRecreateReason::ContextSizeRotation)
+        );
+        let forced_without_handoff = matches!(reason, CoordinatorStartReason::RecreateWithoutHandoff(_));
+        let prev_ref = previous.map(|p| (p.spawn_token.as_str(), p.spawned_at));
+        if let HandoffState::Unreadable(error) = state {
             out.push_str(&format!(
-                "HANDOFF UNREADABLE: a handoff is stored but the engine could not read it: {error}. Treat this \
-                 exactly like a missing handoff ({previous_phrase} may have written facts you cannot see), tell \
-                 the operator the stored handoff is unreadable so it can be investigated, and ask them what you \
-                 should know before you act on anything.\n"
+                "HANDOFF UNREADABLE: a legacy handoff is stored but the engine could not read it: {error}. \
+                 Tell the operator so it can be investigated.\n\n"
             ));
+        }
+        out.push_str(&render_structured_handoff_section(
+            snapshot,
+            now,
+            true,
+            prev_ref,
+            forced_without_handoff,
+            context_size_rotation,
+        ));
+    } else {
+        match state {
+            HandoffState::Present(handoff) => {
+                let written = when(handoff.written_at, now);
+                let by_previous =
+                    previous.is_some_and(|p| !p.spawn_token.is_empty() && p.spawn_token == handoff.writer_spawn_token);
+                if matches!(
+                    reason,
+                    CoordinatorStartReason::RecreateWithoutHandoff(CoordinatorRecreateReason::ContextSizeRotation)
+                ) {
+                    out.push_str(&format!(
+                        "HANDOFF STALE: the engine rotated the session for context size without receiving a fresh handoff. The saved handoff was written {written}; confirm what changed with the operator before relying on it.\n"
+                    ));
+                } else if matches!(reason, CoordinatorStartReason::RecreateWithoutHandoff(_)) {
+                    out.push_str(&format!(
+                        "HANDOFF STALE: the operator reset without waiting for a fresh handoff. The saved handoff was written {written}; confirm what changed with the operator before relying on it.\n"
+                    ));
+                } else if by_previous {
+                    out.push_str(&format!(
+                        "HANDOFF PRESENT: written by {previous_phrase}, {written}. Facts in it are current as of that \
+                         time, not now.\n"
+                    ));
+                } else if handoff.writer_spawn_token.is_empty() {
+                    out.push_str(&format!(
+                        "HANDOFF PRESENT (writer unknown): a handoff was written {written}, but the engine has no record \
+                         of the session that wrote it. Treat it as possibly stale and confirm its facts with the \
+                         operator.\n"
+                    ));
+                } else if previous.is_some() {
+                    out.push_str(&format!(
+                        "HANDOFF STALE: {previous_phrase} recorded no handoff update. The newest handoff, below, was written \
+                         by an EARLIER session, {written}. Either nothing untracked changed since, or that session ended \
+                         before recording it. Say so in your first reply, report the handoff's age, and confirm its \
+                         facts with the operator before acting on them.\n"
+                    ));
+                } else {
+                    out.push_str(&format!(
+                        "HANDOFF PRESENT (writer unknown): a handoff was written {written}, but the engine has no record \
+                         of the session that wrote it. Treat it as possibly stale and confirm its facts with the \
+                         operator.\n"
+                    ));
+                }
+                out.push_str("--- handoff begins ---\n");
+                out.push_str(handoff.body.trim_end());
+                out.push_str("\n--- handoff ends ---\n");
+            }
+            HandoffState::Missing => {
+                if reason == CoordinatorStartReason::FirstCreation && previous.is_none() {
+                    out.push_str(
+                        "NO HANDOFF: none is expected. This is the first coordinator session on this engine, so there \
+                         is no previous session to hand anything off.\n",
+                    );
+                } else {
+                    out.push_str(&format!(
+                        "NO HANDOFF AVAILABLE: no coordinator session has ever written one, so {previous_phrase} left \
+                         nothing behind. This is NOT the same as \"nothing to hand off\": anything the operator said \
+                         in that session (infrastructure taken down or brought back, flags flipped, decisions, things \
+                         not to do) is lost unless they repeat it. Say so in your first reply and ask the operator \
+                         what you should know before you act on anything.\n"
+                    ));
+                }
+            }
+            HandoffState::Unreadable(error) => {
+                out.push_str(&format!(
+                    "HANDOFF UNREADABLE: a handoff is stored but the engine could not read it: {error}. Treat this \
+                     exactly like a missing handoff ({previous_phrase} may have written facts you cannot see), tell \
+                     the operator the stored handoff is unreadable so it can be investigated, and ask them what you \
+                     should know before you act on anything.\n"
+                ));
+            }
         }
     }
 
@@ -1029,14 +1256,27 @@ pub(crate) fn compose_start_brief(inputs: StartBriefInputs<'_>) -> String {
          successfully: report it as \"fetch failed, serving cached @ sha read <time>\", never as loaded.\n\
          2. Treat every infrastructure, host, flag, tmux, or pause fact from the handoff as \"as of the time it was \
          written\". Before filing work, briefing an agent, or raising an alarm that depends on such a fact, \
-         confirm it is still true (a fresh read, or ask the operator).\n\
-         3. Current work, PRs, and status are not in the handoff. Query them with `boss task list --all-products --status backlog,doing,blocked,review --json`, \
-         `boss execution list --since 24h`, `bossctl agents list`, `gh pr list --repo <owner/repo>`, and \
-         `boss project list --json` with `--product <slug>` for each product \
-         (required when several are registered), as needed. Write a fresh handoff via `boss handoff write` only when an untracked fact, \
-         decision, prohibition, or pending question changes, or before a requested restart or reset — not merely \
-         because this session started. The \"Session handoff\" section of your instructions has the format.\n",
+         confirm it is still true (a fresh read, or ask the operator).\n",
     );
+    if structured_handoff.is_some() {
+        out.push_str(
+            "3. Current work, PRs, and status are not in the handoff. Query them with `boss task list --all-products --status backlog,doing,blocked,review --json`, \
+             `boss execution list --since 24h`, `bossctl agents list`, `gh pr list --repo <owner/repo>`, and \
+             `boss project list --json` with `--product <slug>` for each product \
+             (required when several are registered), as needed. Update discrete shared facts with `boss handoff fact add|update|remove` \
+             (and retire unretired legacy carry-over with `boss handoff retire-legacy` once migrated); do not rewrite one shared \
+             document. The \"Session handoff\" section of your instructions has the commands.\n",
+        );
+    } else {
+        out.push_str(
+            "3. Current work, PRs, and status are not in the handoff. Query them with `boss task list --all-products --status backlog,doing,blocked,review --json`, \
+             `boss execution list --since 24h`, `bossctl agents list`, `gh pr list --repo <owner/repo>`, and \
+             `boss project list --json` with `--product <slug>` for each product \
+             (required when several are registered), as needed. Write a fresh handoff via `boss handoff write` only when an untracked fact, \
+             decision, prohibition, or pending question changes, or before a requested restart or reset — not merely \
+             because this session started. The \"Session handoff\" section of your instructions has the format.\n",
+        );
+    }
     if switch_recovery.is_some() {
         out.push_str(
             "4. Because prior-conversation recovery context was included, your first reply must explicitly state \

@@ -130,6 +130,9 @@ pub struct CoordinatorSpawn<'a> {
     /// whether the session-start brief injects `## Active coordinator threads`.
     #[builder(default = true)]
     pub(crate) threads_enabled: bool,
+    /// Whether the `coordinator_structured_handoff` feature flag is enabled.
+    #[builder(default = true)]
+    pub(crate) structured_handoff_enabled: bool,
 }
 
 impl CoordinatorSpawn<'_> {

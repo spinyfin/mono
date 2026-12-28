@@ -1559,6 +1559,134 @@ async fn adoption_of_legacy_generation_delivers_start_brief_despite_old_queued_i
 }
 
 #[tokio::test]
+async fn structured_bg_coordinator_receives_changed_and_retired_carryover_once_without_private_notes() {
+    let f = Fixture::new();
+    let host = f.host();
+    let session = host.launch().await.unwrap();
+    let now = boss_engine_utils::epoch_time::now_epoch_secs();
+    let w1 =
+        f.db.set_coordinator_handoff("- initial bg v1", "interactive-0", now)
+            .unwrap();
+    let _ = f.db.reconcile_v1_handoff_if_needed(now).unwrap();
+    let boss_work_db::SharedFactWriteOutcome::Written { fact, .. } =
+        f.db.add_shared_fact(boss_work_db::AddSharedFactInput {
+            kind: boss_protocol::SharedFactKind::Prohibition,
+            product_id: None,
+            body: "do not touch greyarea",
+            writer_instance_id: "main",
+            writer_spawn_token: "interactive-1",
+            expires_at: None,
+            now_epoch_secs: now,
+        })
+        .unwrap()
+    else {
+        panic!("expected Written");
+    };
+    f.db.set_coordinator_reset_notes("PRIVATE MAIN RESET NOTE", "interactive-1", "main", now)
+        .unwrap();
+
+    let dispatcher = dispatcher::BgCoordinatorDispatcher::builder()
+        .db(f.db.clone())
+        .observer(f.observer.clone())
+        .generations(f.tmux.paths.generations.clone())
+        .sweep(Arc::new(
+            crate::gatekeeper_timeout_sweep::GatekeeperTimeoutSweep::builder()
+                .work_db(f.db.clone())
+                .feature_flags(f.flags.clone())
+                .build(),
+        ))
+        .design_docs(f.design_docs.clone())
+        .feature_flags(f.flags.clone())
+        .build();
+
+    // Turn 1: start brief includes active shared fact + unretired v1_carryover, never private main notes.
+    let ev1 = f.event("bg v2 turn 1");
+    dispatcher.drain(&session).await.unwrap();
+    eventually(|| f.prompts().len() == 1).await;
+    let (req1, p1) = f.prompts()[0].clone();
+    assert_eq!(dispatcher::prompt_event_id(&p1), Some(ev1.as_str()));
+    let (before1, _) = p1.split_once("<untrusted-worker-evidence").unwrap();
+    assert!(before1.contains("do not touch greyarea"), "{before1}");
+    assert!(before1.contains("- initial bg v1"), "{before1}");
+    assert!(
+        !before1.contains("PRIVATE MAIN RESET NOTE"),
+        "bg coordinator must never receive private working notes: {before1}"
+    );
+    f.db.promote_gatekeeper_event_passthrough(&ev1, GatekeeperDisposition::PassthroughUnavailable)
+        .unwrap();
+    f.tmux.host.lock().unwrap().as_ref().unwrap().finish_prompt(req1);
+    wait_idle(&session).await;
+
+    // Flip off -> edit v1 (w2) -> flip on.
+    f.flags
+        .set(boss_feature_flags::COORDINATOR_STRUCTURED_HANDOFF_FLAG, false)
+        .unwrap();
+    let w2 =
+        f.db.set_coordinator_handoff("- updated bg v1", "interactive-1", now + 1)
+            .unwrap();
+    assert_ne!(w2.write_id, w1.write_id);
+    f.flags
+        .set(boss_feature_flags::COORDINATOR_STRUCTURED_HANDOFF_FLAG, true)
+        .unwrap();
+
+    // Turn 2: receives REMOVED fact + updated carryover (w2) once.
+    let ev2 = f.event("bg v2 turn 2");
+    dispatcher.drain(&session).await.unwrap();
+    eventually(|| f.prompts().len() == 2).await;
+    let (req2, p2) = f.prompts()[1].clone();
+    assert_eq!(dispatcher::prompt_event_id(&p2), Some(ev2.as_str()));
+    let (before2, _) = p2.split_once("<untrusted-worker-evidence").unwrap();
+    assert!(before2.contains(&format!("- REMOVED {}", fact.id)), "{before2}");
+    assert!(before2.contains(&w2.write_id), "{before2}");
+    assert!(before2.contains("- updated bg v1"), "{before2}");
+    f.db.promote_gatekeeper_event_passthrough(&ev2, GatekeeperDisposition::PassthroughUnavailable)
+        .unwrap();
+    f.tmux.host.lock().unwrap().as_ref().unwrap().finish_prompt(req2);
+    wait_idle(&session).await;
+
+    // Turn 3: no repeat carryover delta.
+    let ev3 = f.event("bg v2 turn 3");
+    dispatcher.drain(&session).await.unwrap();
+    eventually(|| f.prompts().len() == 3).await;
+    let (req3, p3) = f.prompts()[2].clone();
+    let (before3, _) = p3.split_once("<untrusted-worker-evidence").unwrap();
+    assert!(!before3.contains("LEGACY CARRY-OVER UPDATED"), "{before3}");
+    f.db.promote_gatekeeper_event_passthrough(&ev3, GatekeeperDisposition::PassthroughUnavailable)
+        .unwrap();
+    f.tmux.host.lock().unwrap().as_ref().unwrap().finish_prompt(req3);
+    wait_idle(&session).await;
+
+    // Retire legacy carryover -> Turn 4 receives RETIRED notice once.
+    f.db.retire_legacy_handoff("main", "interactive-1", true, now + 2)
+        .unwrap();
+    let ev4 = f.event("bg v2 turn 4");
+    dispatcher.drain(&session).await.unwrap();
+    eventually(|| f.prompts().len() == 4).await;
+    let (req4, p4) = f.prompts()[3].clone();
+    let (before4, _) = p4.split_once("<untrusted-worker-evidence").unwrap();
+    assert!(
+        before4.contains(&format!("- RETIRED legacy carry-over ({})", w2.write_id)),
+        "{before4}"
+    );
+    f.db.promote_gatekeeper_event_passthrough(&ev4, GatekeeperDisposition::PassthroughUnavailable)
+        .unwrap();
+    f.tmux.host.lock().unwrap().as_ref().unwrap().finish_prompt(req4);
+    wait_idle(&session).await;
+
+    // Turn 5: no repeat retirement notice.
+    let ev5 = f.event("bg v2 turn 5");
+    dispatcher.drain(&session).await.unwrap();
+    eventually(|| f.prompts().len() == 5).await;
+    let (req5, p5) = f.prompts()[4].clone();
+    let (before5, _) = p5.split_once("<untrusted-worker-evidence").unwrap();
+    assert!(!before5.contains("RETIRED legacy carry-over"), "{before5}");
+    f.db.promote_gatekeeper_event_passthrough(&ev5, GatekeeperDisposition::PassthroughUnavailable)
+        .unwrap();
+    f.tmux.host.lock().unwrap().as_ref().unwrap().finish_prompt(req5);
+    host.retire(Some(session)).await.unwrap();
+}
+
+#[tokio::test]
 async fn dispatcher_redelivers_present_handoff_after_unreadable_with_unchanged_write_id() {
     let f = Fixture::new();
     let initial =

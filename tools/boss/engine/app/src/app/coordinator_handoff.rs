@@ -110,10 +110,44 @@ pub(super) async fn handle_get_coordinator_handoff(ctx: Dispatch, req: FrontendR
     };
     let replaced = record.as_ref().and_then(|r| r.previous_spawn_token.as_deref());
     let current = record.as_ref().map(|r| r.spawn_token.clone());
-    match work_db
-        .coordinator_successor_handoff(&caller_instance_id, replaced)
-        .state
+    let now = boss_engine_utils::epoch_time::now_epoch_secs();
+    let structured = if server_state
+        .feature_flags
+        .is_enabled(boss_feature_flags::COORDINATOR_STRUCTURED_HANDOFF_FLAG)
     {
+        match work_db.reconcile_v1_handoff_if_needed(now) {
+            Ok(outcome) => record_reconcile_audit(&caller_instance_id, &outcome),
+            Err(err) => {
+                tracing::error!(?err, "get_coordinator_handoff failed to reconcile v1 handoff");
+                return send_work_error(
+                    &sink,
+                    &request_id,
+                    format!("failed to reconcile coordinator handoff: {err:#}"),
+                );
+            }
+        }
+        match work_db.structured_handoff_snapshot(&caller_instance_id, now) {
+            Ok(snapshot) => Some(structured_handoff_view(&snapshot, current.as_deref(), now)),
+            Err(err) => {
+                tracing::error!(?err, "get_coordinator_handoff failed to read structured handoff");
+                return send_work_error(
+                    &sink,
+                    &request_id,
+                    format!("failed to read structured coordinator handoff: {err:#}"),
+                );
+            }
+        }
+    } else {
+        None
+    };
+    let handoff_state = if structured.is_some() {
+        work_db.coordinator_handoff_state()
+    } else {
+        work_db
+            .coordinator_successor_handoff(&caller_instance_id, replaced)
+            .state
+    };
+    match handoff_state {
         HandoffState::Missing => {
             send_response(
                 &sink,
@@ -121,17 +155,18 @@ pub(super) async fn handle_get_coordinator_handoff(ctx: Dispatch, req: FrontendR
                 FrontendEvent::CoordinatorHandoffResult {
                     handoff: None,
                     authorization_delivery,
+                    structured,
                 },
             );
         }
         HandoffState::Present(handoff) => {
-            let now = boss_engine_utils::epoch_time::now_epoch_secs();
             send_response(
                 &sink,
                 &request_id,
                 FrontendEvent::CoordinatorHandoffResult {
                     handoff: Some(handoff_view(&handoff, current.as_deref(), now)),
                     authorization_delivery,
+                    structured,
                 },
             );
         }
@@ -142,6 +177,86 @@ pub(super) async fn handle_get_coordinator_handoff(ctx: Dispatch, req: FrontendR
             send_work_error(&sink, &request_id, reason);
         }
     }
+}
+
+pub(super) fn record_reconcile_audit(instance_id: &str, outcome: &boss_work_db::V1ReconcileOutcome) {
+    if let boss_work_db::V1ReconcileOutcome::SupersededByV1Write {
+        superseded_count,
+        new_carryover_write_id,
+    } = outcome
+    {
+        boss_engine_runtime::audit::record_event(
+            "coordinator_facts_superseded_by_v1_write",
+            &serde_json::json!({
+                "instance_id": instance_id,
+                "superseded_count": superseded_count,
+                "new_carryover_write_id": new_carryover_write_id,
+            }),
+        );
+    }
+}
+
+fn structured_handoff_view(
+    snapshot: &boss_engine_storage_values::StructuredHandoffSnapshot,
+    current_spawn_token: Option<&str>,
+    now_epoch_secs: i64,
+) -> boss_protocol::StructuredHandoffView {
+    let facts = snapshot
+        .active_facts
+        .iter()
+        .map(|f| f.to_view(now_epoch_secs))
+        .collect();
+    let v1_carryover = (snapshot.v1_carryover_state == boss_engine_storage_values::V1CarryoverState::Active)
+        .then_some(snapshot.v1_carryover.as_ref())
+        .flatten()
+        .map(|h| handoff_view(h, current_spawn_token, now_epoch_secs));
+    let working_notes = match &snapshot.working_notes {
+        HandoffState::Present(notes) => Some(handoff_view(notes, current_spawn_token, now_epoch_secs)),
+        HandoffState::Missing | HandoffState::Unreadable(_) => None,
+    };
+    boss_protocol::StructuredHandoffView::builder()
+        .structured_enabled(true)
+        .facts(facts)
+        .active_count(snapshot.active_facts.len())
+        .active_body_bytes(snapshot.active_body_bytes())
+        .max_count(boss_engine_storage_values::MAX_ACTIVE_SHARED_FACTS)
+        .max_body_bytes(boss_engine_storage_values::MAX_SHARED_FACTS_BODY_BYTES)
+        .maybe_v1_carryover(v1_carryover)
+        .v1_carryover_state(snapshot.v1_carryover_state.as_str())
+        .maybe_working_notes(working_notes)
+        .build()
+}
+
+fn placeholder_handoff_view(
+    writer_spawn_token: &str,
+    writer_instance_id: &str,
+    now_epoch_secs: i64,
+) -> boss_protocol::CoordinatorHandoffView {
+    boss_protocol::CoordinatorHandoffView::builder()
+        .age_secs(0)
+        .body("")
+        .write_id("")
+        .writer_instance_id(writer_instance_id)
+        .writer_spawn_token(writer_spawn_token)
+        .written_at(now_epoch_secs)
+        .written_at_iso8601(boss_engine_utils::iso8601::format_epoch_iso8601(now_epoch_secs))
+        .written_by_current_session(!writer_spawn_token.is_empty())
+        .build()
+}
+
+fn resolve_fact_product_id(work_db: &WorkDb, selector: &str) -> Result<String, String> {
+    let trimmed = selector.trim();
+    if trimmed.is_empty() {
+        return Err("product selector is empty".to_owned());
+    }
+    let products = work_db
+        .list_products()
+        .map_err(|err| format!("failed to list products for shared fact: {err:#}"))?;
+    products
+        .into_iter()
+        .find(|p| p.id == trimmed || p.slug == trimmed)
+        .map(|p| p.id)
+        .ok_or_else(|| format!("unknown product {trimmed:?}"))
 }
 
 /// The `[Boss handoff authorization id=<id>]` inbox message. Test sources
@@ -619,6 +734,7 @@ pub(super) async fn handle_set_coordinator_handoff(ctx: Dispatch, req: FrontendR
         body,
         authorization,
         expected_write_id,
+        mutation,
     } = req
     else {
         unreachable!()
@@ -670,13 +786,6 @@ pub(super) async fn handle_set_coordinator_handoff(ctx: Dispatch, req: FrontendR
             format!("handoff write rejected: {reason}; inherited BOSS_SPAWN_TOKEN grants no access"),
         );
     }
-    let body = match validate_handoff_body(&body) {
-        Ok(body) => body,
-        Err(message) => {
-            tracing::warn!(%message, "set_coordinator_handoff rejected");
-            return send_work_error(&sink, &request_id, message);
-        }
-    };
     let current = match current_spawn_token_for_instance(&work_db, &instance_id) {
         Ok(current) => current,
         Err(message) => {
@@ -686,6 +795,94 @@ pub(super) async fn handle_set_coordinator_handoff(ctx: Dispatch, req: FrontendR
     };
     let now = boss_engine_utils::epoch_time::now_epoch_secs();
     let writer = current.as_deref().unwrap_or_default();
+    let structured_enabled = server_state
+        .feature_flags
+        .is_enabled(boss_feature_flags::COORDINATOR_STRUCTURED_HANDOFF_FLAG);
+
+    if let Some(mutation) = mutation {
+        if !structured_enabled {
+            return send_work_error(
+                &sink,
+                &request_id,
+                "structured handoff mutations are unavailable while coordinator_structured_handoff is off; use `boss handoff write`".to_owned(),
+            );
+        }
+        handle_structured_mutation(
+            &work_db,
+            &sink,
+            &request_id,
+            peer_pid,
+            &instance_id,
+            writer,
+            current.as_deref(),
+            now,
+            mutation,
+        );
+        return;
+    }
+
+    let body = match validate_handoff_body(&body) {
+        Ok(body) => body,
+        Err(message) => {
+            tracing::warn!(%message, "set_coordinator_handoff rejected");
+            return send_work_error(&sink, &request_id, message);
+        }
+    };
+
+    if structured_enabled {
+        let previous_notes = work_db.coordinator_reset_notes_state(&instance_id);
+        if let HandoffState::Present(previous) = previous_notes
+            && body.len().saturating_mul(5) < previous.body.len()
+        {
+            boss_engine_runtime::audit::record_event(
+                "coordinator_handoff_shrink_warning",
+                &serde_json::json!({
+                    "previous_bytes": previous.body.len(),
+                    "bytes": body.len(),
+                    "pid": peer_pid,
+                    "writer_spawn_token": writer,
+                    "writer_instance_id": instance_id,
+                    "scope": "reset_notes",
+                }),
+            );
+        }
+        match work_db.set_coordinator_reset_notes(&body, writer, &instance_id, now) {
+            Ok((note, reconcile, _mirror)) => {
+                record_reconcile_audit(&instance_id, &reconcile);
+                server_state.coordinator.handoff_written.notify_waiters();
+                boss_engine_runtime::audit::record_event(
+                    "coordinator_handoff_written",
+                    &serde_json::json!({
+                        "bytes": note.body.len(),
+                        "pid": peer_pid,
+                        "writer_spawn_token": note.writer_spawn_token,
+                        "writer_instance_id": note.writer_instance_id,
+                        "write_id": note.write_id,
+                        "written_at": note.written_at,
+                        "scope": "reset_notes",
+                    }),
+                );
+                send_response(
+                    &sink,
+                    &request_id,
+                    FrontendEvent::CoordinatorHandoffSet {
+                        handoff: handoff_view(&note, current.as_deref(), now),
+                        mutation_result: None,
+                    },
+                );
+            }
+            Err(err) => {
+                tracing::error!(?err, "set_coordinator_handoff reset notes failed to persist");
+                send_work_error(
+                    &sink,
+                    &request_id,
+                    format!("failed to persist coordinator reset notes: {err:#}"),
+                );
+            }
+        }
+        return;
+    }
+
     let idle_reap = boss_engine_runtime::coordinator_tmux::reset_handoff::is_idle_reap_pending_for(writer);
     let cas_enabled = server_state
         .feature_flags
@@ -775,6 +972,7 @@ pub(super) async fn handle_set_coordinator_handoff(ctx: Dispatch, req: FrontendR
                 FrontendEvent::CoordinatorHandoffConflict {
                     current_write_id,
                     current_body,
+                    detail: None,
                 },
             );
         }
@@ -810,6 +1008,7 @@ pub(super) async fn handle_set_coordinator_handoff(ctx: Dispatch, req: FrontendR
                 &request_id,
                 FrontendEvent::CoordinatorHandoffSet {
                     handoff: handoff_view(&handoff, current.as_deref(), now),
+                    mutation_result: None,
                 },
             );
         }
@@ -820,6 +1019,326 @@ pub(super) async fn handle_set_coordinator_handoff(ctx: Dispatch, req: FrontendR
                 &request_id,
                 format!("failed to persist coordinator handoff: {err:#}"),
             );
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn handle_structured_mutation(
+    work_db: &WorkDb,
+    sink: &Arc<SessionSink>,
+    request_id: &str,
+    peer_pid: Option<libc::pid_t>,
+    instance_id: &str,
+    writer: &str,
+    current_spawn_token: Option<&str>,
+    now: i64,
+    mutation: boss_protocol::CoordinatorHandoffMutation,
+) {
+    use boss_protocol::{
+        CoordinatorHandoffConflictDetail, CoordinatorHandoffMutation, CoordinatorHandoffMutationResult,
+    };
+    use boss_work_db::{
+        AddSharedFactInput, RemoveSharedFactInput, RetireLegacyOutcome, SharedFactRemoveOutcome,
+        SharedFactWriteOutcome, UpdateSharedFactInput,
+    };
+
+    let mirror_view = |mirror: Option<boss_engine_storage_values::CoordinatorHandoff>| match mirror {
+        Some(h) => handoff_view(&h, current_spawn_token, now),
+        None => placeholder_handoff_view(writer, instance_id, now),
+    };
+    let send_write_outcome = |audit_event: &'static str, outcome: SharedFactWriteOutcome| match outcome {
+        SharedFactWriteOutcome::Written {
+            fact,
+            soft_warning_oldest,
+            mirror,
+            reconcile,
+        } => {
+            record_reconcile_audit(instance_id, &reconcile);
+            boss_engine_runtime::audit::record_event(
+                audit_event,
+                &serde_json::json!({
+                    "id": fact.id,
+                    "kind": fact.kind.as_str(),
+                    "revision": fact.revision,
+                    "updated_seq": fact.updated_seq,
+                    "bytes": fact.body.len(),
+                    "pid": peer_pid,
+                    "writer_spawn_token": writer,
+                    "writer_instance_id": instance_id,
+                }),
+            );
+            send_response(
+                sink,
+                request_id,
+                FrontendEvent::CoordinatorHandoffSet {
+                    handoff: mirror_view(mirror),
+                    mutation_result: Some(CoordinatorHandoffMutationResult::FactWritten {
+                        fact: fact.to_view(now),
+                        soft_warning_oldest: soft_warning_oldest.into_iter().map(|f| f.to_view(now)).collect(),
+                    }),
+                },
+            );
+        }
+        SharedFactWriteOutcome::Conflict {
+            fact,
+            reason,
+            reconcile,
+        } => {
+            record_reconcile_audit(instance_id, &reconcile);
+            boss_engine_runtime::audit::record_event(
+                "coordinator_handoff_conflict",
+                &serde_json::json!({
+                    "pid": peer_pid,
+                    "writer_spawn_token": writer,
+                    "writer_instance_id": instance_id,
+                    "reason": reason,
+                    "fact_id": fact.as_ref().map(|f| f.id.as_str()),
+                }),
+            );
+            let current_body = fact.as_ref().map(|f| f.body.clone()).unwrap_or_default();
+            send_response(
+                sink,
+                request_id,
+                FrontendEvent::CoordinatorHandoffConflict {
+                    current_write_id: fact.as_ref().map(|f| format!("rev:{}", f.revision)).unwrap_or_default(),
+                    current_body,
+                    detail: Some(
+                        CoordinatorHandoffConflictDetail::builder()
+                            .maybe_fact(fact.map(|f| f.to_view(now)))
+                            .reason(reason)
+                            .build(),
+                    ),
+                },
+            );
+        }
+        SharedFactWriteOutcome::CapExceeded {
+            active_count,
+            active_body_bytes,
+            max_count,
+            max_body_bytes,
+            oldest_entries,
+            reconcile,
+        } => {
+            record_reconcile_audit(instance_id, &reconcile);
+            let reason = format!(
+                "shared facts cap reached ({active_count}/{max_count} entries, {active_body_bytes}/{max_body_bytes} body bytes); remove or shorten an obsolete entry first"
+            );
+            boss_engine_runtime::audit::record_event(
+                "coordinator_handoff_conflict",
+                &serde_json::json!({
+                    "pid": peer_pid,
+                    "writer_spawn_token": writer,
+                    "writer_instance_id": instance_id,
+                    "reason": reason,
+                }),
+            );
+            send_response(
+                sink,
+                request_id,
+                FrontendEvent::CoordinatorHandoffConflict {
+                    current_write_id: String::new(),
+                    current_body: String::new(),
+                    detail: Some(
+                        CoordinatorHandoffConflictDetail::builder()
+                            .reason(reason)
+                            .oldest_entries(oldest_entries.into_iter().map(|f| f.to_view(now)).collect())
+                            .build(),
+                    ),
+                },
+            );
+        }
+    };
+
+    match mutation {
+        CoordinatorHandoffMutation::FactAdd {
+            kind,
+            product,
+            expires_at,
+            body,
+        } => {
+            let product_id = match product {
+                Some(selector) => match resolve_fact_product_id(work_db, &selector) {
+                    Ok(id) => Some(id),
+                    Err(message) => return send_work_error(sink, request_id, message),
+                },
+                None => None,
+            };
+            match work_db.add_shared_fact(AddSharedFactInput {
+                kind,
+                product_id: product_id.as_deref(),
+                body: &body,
+                writer_instance_id: instance_id,
+                writer_spawn_token: writer,
+                expires_at,
+                now_epoch_secs: now,
+            }) {
+                Ok(outcome) => send_write_outcome("coordinator_fact_added", outcome),
+                Err(err) => send_work_error(sink, request_id, format!("failed to add shared fact: {err:#}")),
+            }
+        }
+        CoordinatorHandoffMutation::FactUpdate {
+            id,
+            expected_revision,
+            body,
+            expires_at,
+            clear_expiry,
+        } => match work_db.update_shared_fact(UpdateSharedFactInput {
+            id: &id,
+            expected_revision,
+            body: body.as_deref(),
+            expires_at,
+            clear_expiry,
+            writer_instance_id: instance_id,
+            writer_spawn_token: writer,
+            now_epoch_secs: now,
+        }) {
+            Ok(outcome) => send_write_outcome("coordinator_fact_updated", outcome),
+            Err(err) => send_work_error(sink, request_id, format!("failed to update shared fact: {err:#}")),
+        },
+        CoordinatorHandoffMutation::FactRemove {
+            id,
+            expected_revision,
+            reason,
+        } => match work_db.remove_shared_fact(RemoveSharedFactInput {
+            id: &id,
+            expected_revision,
+            reason: reason.as_deref(),
+            writer_instance_id: instance_id,
+            writer_spawn_token: writer,
+            now_epoch_secs: now,
+        }) {
+            Ok(SharedFactRemoveOutcome::Removed {
+                fact,
+                prior_body,
+                mirror,
+                reconcile,
+            }) => {
+                record_reconcile_audit(instance_id, &reconcile);
+                boss_engine_runtime::audit::record_event(
+                    "coordinator_fact_removed",
+                    &serde_json::json!({
+                        "id": fact.id,
+                        "kind": fact.kind.as_str(),
+                        "revision": fact.revision,
+                        "updated_seq": fact.updated_seq,
+                        "prior_body": prior_body,
+                        "removal_reason": fact.removal_reason,
+                        "pid": peer_pid,
+                        "writer_spawn_token": writer,
+                        "writer_instance_id": instance_id,
+                    }),
+                );
+                send_response(
+                    sink,
+                    request_id,
+                    FrontendEvent::CoordinatorHandoffSet {
+                        handoff: mirror_view(mirror),
+                        mutation_result: Some(CoordinatorHandoffMutationResult::FactRemoved {
+                            id: fact.id,
+                            revision: fact.revision,
+                        }),
+                    },
+                );
+            }
+            Ok(SharedFactRemoveOutcome::NotFound { id, reconcile }) => {
+                record_reconcile_audit(instance_id, &reconcile);
+                send_work_error(sink, request_id, format!("shared fact {id} not found"));
+            }
+            Ok(SharedFactRemoveOutcome::Conflict {
+                fact,
+                reason,
+                reconcile,
+            }) => {
+                record_reconcile_audit(instance_id, &reconcile);
+                boss_engine_runtime::audit::record_event(
+                    "coordinator_handoff_conflict",
+                    &serde_json::json!({
+                        "pid": peer_pid,
+                        "writer_spawn_token": writer,
+                        "writer_instance_id": instance_id,
+                        "reason": reason,
+                        "fact_id": fact.id,
+                    }),
+                );
+                send_response(
+                    sink,
+                    request_id,
+                    FrontendEvent::CoordinatorHandoffConflict {
+                        current_write_id: format!("rev:{}", fact.revision),
+                        current_body: fact.body.clone(),
+                        detail: Some(
+                            CoordinatorHandoffConflictDetail::builder()
+                                .fact(fact.to_view(now))
+                                .reason(reason)
+                                .build(),
+                        ),
+                    },
+                );
+            }
+            Err(err) => send_work_error(sink, request_id, format!("failed to remove shared fact: {err:#}")),
+        },
+        CoordinatorHandoffMutation::RetireLegacy { confirm_empty } => {
+            match work_db.retire_legacy_handoff(instance_id, writer, confirm_empty, now) {
+                Ok(RetireLegacyOutcome::Retired {
+                    retired_write_id,
+                    active_fact_count,
+                    mirror,
+                    reconcile,
+                }) => {
+                    record_reconcile_audit(instance_id, &reconcile);
+                    boss_engine_runtime::audit::record_event(
+                        "coordinator_legacy_retired",
+                        &serde_json::json!({
+                            "retired_write_id": retired_write_id,
+                            "active_fact_count": active_fact_count,
+                            "pid": peer_pid,
+                            "writer_spawn_token": writer,
+                            "writer_instance_id": instance_id,
+                        }),
+                    );
+                    send_response(
+                        sink,
+                        request_id,
+                        FrontendEvent::CoordinatorHandoffSet {
+                            handoff: mirror_view(mirror),
+                            mutation_result: Some(CoordinatorHandoffMutationResult::LegacyRetired {
+                                retired_write_id,
+                                active_fact_count,
+                                already_retired: false,
+                            }),
+                        },
+                    );
+                }
+                Ok(RetireLegacyOutcome::AlreadyRetired {
+                    active_fact_count,
+                    mirror,
+                    reconcile,
+                }) => {
+                    record_reconcile_audit(instance_id, &reconcile);
+                    send_response(
+                        sink,
+                        request_id,
+                        FrontendEvent::CoordinatorHandoffSet {
+                            handoff: mirror_view(mirror),
+                            mutation_result: Some(CoordinatorHandoffMutationResult::LegacyRetired {
+                                retired_write_id: String::new(),
+                                active_fact_count,
+                                already_retired: true,
+                            }),
+                        },
+                    );
+                }
+                Ok(RetireLegacyOutcome::RefusedEmpty { reconcile }) => {
+                    record_reconcile_audit(instance_id, &reconcile);
+                    send_work_error(
+                        sink,
+                        request_id,
+                        "cannot retire legacy carry-over while zero shared facts are active; migrate facts with `boss handoff fact add` first or pass --confirm-empty".to_owned(),
+                    );
+                }
+                Err(err) => send_work_error(sink, request_id, format!("failed to retire legacy handoff: {err:#}")),
+            }
         }
     }
 }
@@ -892,6 +1411,131 @@ pub fn redact_inline_handoff_text(arguments: &[String]) -> String {
         Some(start) => format!("{} --text [handoff text redacted]", arguments[..start].join(" ")),
         None => arguments.join(" "),
     }
+}
+
+/// Build the passive next-turn delta source consulted immediately before
+/// dispatching a real operator prompt on the wire.
+pub(super) fn handoff_delta_source_for_instance(
+    work_db: &Arc<WorkDb>,
+    feature_flags: &Arc<boss_feature_flags::FeatureFlagsStore>,
+    instance_id: &str,
+) -> boss_engine_coordinator_chat::HandoffDeltaSource {
+    let prepare_db = work_db.clone();
+    let prepare_flags = feature_flags.clone();
+    let prepare_instance_id = instance_id.to_owned();
+    let mark_db = work_db.clone();
+    let mark_instance_id = instance_id.to_owned();
+    boss_engine_coordinator_chat::HandoffDeltaSource::new(
+        move |generation_id| {
+            let record = prepare_db
+                .coordinator_tmux_record_for_instance(&prepare_instance_id)
+                .ok()
+                .flatten()?;
+            if record.chat_generation_id.as_deref() != Some(generation_id) {
+                return None;
+            }
+            let now = boss_engine_utils::epoch_time::now_epoch_secs();
+            if prepare_flags.is_enabled(boss_feature_flags::COORDINATOR_STRUCTURED_HANDOFF_FLAG) {
+                if let Ok(outcome) = prepare_db.reconcile_v1_handoff_if_needed(now) {
+                    record_reconcile_audit(&prepare_instance_id, &outcome);
+                }
+                let delta = prepare_db
+                    .pending_structured_handoff_delta(&prepare_instance_id, &record.spawn_token, now)
+                    .ok()
+                    .flatten()?;
+                let text =
+                    boss_engine_runtime::coordinator_handoff::compose_structured_handoff_delta(&delta, now, false);
+                return Some(
+                    boss_engine_coordinator_chat::PendingHandoffDelta::builder()
+                        .write_id(format!("seq:{}", delta.new_seq))
+                        .notified_body(String::new())
+                        .text(text)
+                        .structured(boss_engine_coordinator_chat::PendingStructuredDelta {
+                            spawn_token: delta.spawn_token,
+                            baseline_seq: delta.baseline_seq,
+                            new_seq: delta.new_seq,
+                            baseline_carryover_write_id: delta.baseline_carryover_write_id,
+                            new_carryover_write_id: delta.new_carryover_write_id,
+                            delivered_at: delta.delivered_at,
+                        })
+                        .build(),
+                );
+            }
+            if !prepare_flags.is_enabled(boss_feature_flags::COORDINATOR_HANDOFF_CAS_FLAG) {
+                return None;
+            }
+            let HandoffState::Present(current) = prepare_db.coordinator_handoff_state() else {
+                return None;
+            };
+            let last = prepare_db
+                .coordinator_last_delivered_handoff(&prepare_instance_id, &record.spawn_token)
+                .ok()
+                .flatten();
+            if last.as_ref().is_some_and(|delivered| {
+                delivered.write_id == current.write_id
+                    || delivered.notified_write_id.as_deref() == Some(current.write_id.as_str())
+            }) {
+                return None;
+            }
+            let (text, carries_changes) =
+                boss_engine_runtime::coordinator_handoff::compose_sibling_handoff_delta(last.as_ref(), &current, now);
+            let (baseline_write_id, baseline_notified_write_id) = match last.as_ref() {
+                Some(last) => (Some(last.write_id.clone()), last.notified_write_id.clone()),
+                None => (None, None),
+            };
+            Some(
+                boss_engine_coordinator_chat::PendingHandoffDelta::builder()
+                    .write_id(current.write_id)
+                    .maybe_baseline_write_id(baseline_write_id)
+                    .maybe_baseline_notified_write_id(baseline_notified_write_id)
+                    .maybe_body(carries_changes.then(|| current.body.clone()))
+                    .notified_body(current.body)
+                    .text(text)
+                    .build(),
+            )
+        },
+        move |generation_id, pending| {
+            let Ok(Some(record)) = mark_db.coordinator_tmux_record_for_instance(&mark_instance_id) else {
+                return;
+            };
+            if record.chat_generation_id.as_deref() != Some(generation_id) {
+                return;
+            }
+            if let Some(structured) = &pending.structured {
+                if let Err(err) = mark_db.confirm_structured_handoff_delta(
+                    &mark_instance_id,
+                    &structured.spawn_token,
+                    structured.baseline_seq,
+                    structured.new_seq,
+                    &structured.baseline_carryover_write_id,
+                    &structured.new_carryover_write_id,
+                    structured.delivered_at,
+                ) {
+                    tracing::warn!(
+                        instance_id = %mark_instance_id,
+                        error = %format!("{err:#}"),
+                        "failed to advance delivered structured handoff cursor after wire echo"
+                    );
+                }
+                return;
+            }
+            if let Err(err) = mark_db.confirm_coordinator_handoff_notice(
+                &mark_instance_id,
+                &record.spawn_token,
+                pending.baseline_write_id.as_deref(),
+                pending.baseline_notified_write_id.as_deref(),
+                &pending.write_id,
+                pending.body.as_deref(),
+                &pending.notified_body,
+            ) {
+                tracing::warn!(
+                    instance_id = %mark_instance_id,
+                    error = %format!("{err:#}"),
+                    "failed to advance delivered handoff baseline after wire echo"
+                );
+            }
+        },
+    )
 }
 
 pub fn redact_rejected_caller_argv(argv: &str, expected: &str, presented: &str) -> String {

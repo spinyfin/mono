@@ -12,6 +12,10 @@ use boss_work_db::HANDOFF_METADATA_KEY;
 fn server_state() -> (TestServer, tempfile::TempDir) {
     let (cfg, temp) = boss_engine_test_support::frontend::handoff_config();
     let state = TestServer::from_runtime_config(cfg, None, None, ServerStateOverrides::default()).unwrap();
+    state
+        .feature_flags
+        .set(boss_feature_flags::COORDINATOR_STRUCTURED_HANDOFF_FLAG, false)
+        .unwrap();
     state.set_boss_pid(std::process::id() as libc::pid_t);
     boss_engine_test_support::frontend::seed_handoff(&state.work_db);
     (state, temp)
@@ -115,6 +119,7 @@ async fn set(state: &TestServer, body: &str) -> FrontendEvent {
             body: body.to_owned(),
             authorization: state.work_db.coordinator_handoff_authorization().unwrap().unwrap(),
             expected_write_id: None,
+            mutation: None,
         },
     )
     .await;
@@ -123,7 +128,7 @@ async fn set(state: &TestServer, body: &str) -> FrontendEvent {
 
 fn set_view(event: FrontendEvent) -> CoordinatorHandoffView {
     match event {
-        FrontendEvent::CoordinatorHandoffSet { handoff } => handoff,
+        FrontendEvent::CoordinatorHandoffSet { handoff, .. } => handoff,
         other => panic!("expected CoordinatorHandoffSet, got {other:?}"),
     }
 }
@@ -178,6 +183,7 @@ async fn write_as(state: &TestServer, peer: Option<libc::pid_t>, authorization: 
             body: "unauthorized replacement".to_owned(),
             authorization: authorization.to_owned(),
             expected_write_id: None,
+            mutation: None,
         },
     )
     .await;
