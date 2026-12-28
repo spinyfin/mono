@@ -180,3 +180,174 @@ fn has_activity_is_true_for_each_degraded_counter_alone_without_a_reap() {
         "an empty pass must not look like activity"
     );
 }
+
+#[test]
+fn opencode_long_build_tool_call_stays_healthy_until_terminal_update() {
+    use crate::driver::{AgentDriver, OpencodeBedrockDriver, ProgressSessionConfig};
+    use crate::semantic_progress::next_tool_condition;
+    use boss_protocol::WorkerEvent;
+    use serde_json::{Value, json};
+
+    fn acp_record(seq: u64, dir: &str, line: Value) -> Value {
+        json!({
+            "seq": seq,
+            "ts_ms": seq * 1_000,
+            "dir": dir,
+            "line": line.to_string(),
+            "invalid": null,
+        })
+    }
+
+    let driver = OpencodeBedrockDriver::default();
+    let mut session = driver
+        .progress_session(&ProgressSessionConfig::default())
+        .expect("opencode provides a progress session normalizer");
+
+    let mut condition = SemanticToolCondition::Unknown;
+    let started_at = iso8601_utc(0);
+    let now = 10_000;
+    let stale_threshold_secs = 1_800;
+
+    // Start the ACP root session.
+    assert!(
+        session
+            .normalize_progress_events(&acp_record(
+                1,
+                "to_agent",
+                json!({"id": 1, "method": "session/new", "params": {"cwd": "/workspace"}}),
+            ))
+            .unwrap()
+            .is_empty()
+    );
+    let start_events = session
+        .normalize_progress_events(&acp_record(
+            2,
+            "from_agent",
+            json!({"id": 1, "result": {"sessionId": "root"}}),
+        ))
+        .unwrap();
+    assert!(matches!(start_events.as_slice(), [WorkerEvent::SessionStart { .. }]));
+    for event in &start_events {
+        condition = next_tool_condition(event, condition);
+    }
+    assert_eq!(condition, SemanticToolCondition::Unknown);
+
+    // A long-running Bazel shell call begins -> PreToolUse -> InFlight -> Healthy.
+    for (seq, call_id, terminal_status) in [(3, "build-ok", "completed"), (10, "build-fail", "failed")] {
+        let pre_events = session
+            .normalize_progress_events(&acp_record(
+                seq,
+                "from_agent",
+                json!({
+                    "method": "session/update",
+                    "params": {
+                        "sessionId": "root",
+                        "update": {
+                            "sessionUpdate": "tool_call",
+                            "toolCallId": call_id,
+                            "title": "bash",
+                            "status": "in_progress",
+                            "rawInput": {"command": "bazel build //...", "timeout": 7200000}
+                        }
+                    }
+                }),
+            ))
+            .unwrap();
+        assert!(
+            matches!(pre_events.as_slice(), [WorkerEvent::PreToolUse { tool_name, .. }] if tool_name == "Bash"),
+            "expected PreToolUse for {call_id}, got {pre_events:?}"
+        );
+        for event in &pre_events {
+            condition = next_tool_condition(event, condition);
+        }
+        assert_eq!(condition, SemanticToolCondition::InFlight);
+        assert_eq!(
+            classify_semantic_staleness(
+                condition,
+                Some(&started_at),
+                &started_at,
+                ProgressFidelity::Rich,
+                now,
+                stale_threshold_secs,
+            ),
+            SemanticStaleness::Healthy,
+        );
+
+        // An intermediate in_progress update without rawInput emits no event
+        // and leaves the tool in flight.
+        let update_events = session
+            .normalize_progress_events(&acp_record(
+                seq + 1,
+                "from_agent",
+                json!({
+                    "method": "session/update",
+                    "params": {
+                        "sessionId": "root",
+                        "update": {
+                            "sessionUpdate": "tool_call_update",
+                            "toolCallId": call_id,
+                            "status": "in_progress"
+                        }
+                    }
+                }),
+            ))
+            .unwrap();
+        assert!(
+            update_events.is_empty(),
+            "expected intermediate update for {call_id} to stay silent, got {update_events:?}"
+        );
+        assert_eq!(condition, SemanticToolCondition::InFlight);
+        assert_eq!(
+            classify_semantic_staleness(
+                condition,
+                Some(&started_at),
+                &started_at,
+                ProgressFidelity::Rich,
+                now,
+                stale_threshold_secs,
+            ),
+            SemanticStaleness::Healthy,
+        );
+
+        // Terminal update (completed or failed) -> PostToolUse -> Idle.
+        let post_events = session
+            .normalize_progress_events(&acp_record(
+                seq + 2,
+                "from_agent",
+                json!({
+                    "method": "session/update",
+                    "params": {
+                        "sessionId": "root",
+                        "update": {
+                            "sessionUpdate": "tool_call_update",
+                            "toolCallId": call_id,
+                            "status": terminal_status,
+                            "rawOutput": {"output": "done", "metadata": {"exit": if terminal_status == "failed" { 1 } else { 0 }}}
+                        }
+                    }
+                }),
+            ))
+            .unwrap();
+        assert!(
+            matches!(post_events.as_slice(), [WorkerEvent::PostToolUse { tool_name, .. }] if tool_name == "Bash"),
+            "expected PostToolUse for {call_id} ({terminal_status}), got {post_events:?}"
+        );
+        for event in &post_events {
+            condition = next_tool_condition(event, condition);
+        }
+        assert_eq!(condition, SemanticToolCondition::Idle);
+        assert_eq!(
+            classify_semantic_staleness(
+                condition,
+                Some(&started_at),
+                &started_at,
+                ProgressFidelity::Rich,
+                now,
+                stale_threshold_secs,
+            ),
+            SemanticStaleness::Stale {
+                progress_at: started_at.clone(),
+            },
+        );
+    }
+}

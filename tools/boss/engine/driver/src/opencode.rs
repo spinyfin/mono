@@ -289,7 +289,7 @@ impl AgentDriver for OpencodeBedrockDriver {
         agent_rules_preamble!(
             "via an engine-owned ACP journal and guarded opencode tools.",
             "\nWrite short progress updates in one or two sentences when starting, when changing direction, \
-             and at the end. Keep them brief, and do not write a message with every tool call."
+             and at the end. Keep them brief, and do not write a message with every tool call.\n\nFor Bazel builds, tests and CI waits, set the shell tool's `timeout` parameter (not the `timeout` command) to at least 7200000 ms; a command that exceeds its limit is killed. Let a running Bazel command finish rather than killing and restarting it."
         )
         .replace(
             "{checkleft}",
