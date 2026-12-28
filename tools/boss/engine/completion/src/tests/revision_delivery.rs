@@ -728,3 +728,208 @@ async fn trivial_review_fix_completion_advances_held_intent_and_wakes_reconcilia
         assert_eq!(*publisher.pr_reconcile_requests.lock().await, [pr.to_owned()]);
     }
 }
+
+struct FlipEligibleProbe {
+    eligible: Arc<std::sync::atomic::AtomicBool>,
+    flip: bool,
+    head: &'static str,
+}
+
+#[async_trait]
+impl MergeProbe for FlipEligibleProbe {
+    async fn probe(&self, url: &str) -> anyhow::Result<PrLifecycleProbe> {
+        if self.flip {
+            self.eligible.store(false, std::sync::atomic::Ordering::SeqCst);
+        }
+        let mut probe = FixedMergeabilityProbe {
+            mergeability: OpenPrMergeability::Clean,
+        }
+        .probe(url)
+        .await?;
+        probe.head_ref_oid = Some(self.head.to_owned());
+        Ok(probe)
+    }
+}
+
+fn recovery_flags_with_skip_gate(
+    dir: &std::path::Path,
+    skip_gate: bool,
+) -> Arc<crate::feature_flags::FeatureFlagsStore> {
+    let store = crate::feature_flags::FeatureFlagsStore::new(dir.join("flags.toml"));
+    store.load().unwrap();
+    store.set("pr_inference_recovery_only", true).unwrap();
+    store
+        .set(
+            boss_feature_flags::ORDINARY_REVISION_SKIP_MERGEABILITY_GATE_FLAG,
+            skip_gate,
+        )
+        .unwrap();
+    Arc::new(store)
+}
+
+#[tokio::test]
+async fn ordinary_revision_recovery_rechecks_authority_before_recording_head() {
+    for (lose_authority, expect_recorded) in [(true, false), (false, true)] {
+        let workspace = tempdir().unwrap();
+        let pr = "https://github.com/spinyfin/mono/pull/2070";
+        let (_dir, db, _, _, execution_id) = revision_fixture(workspace.path(), pr, "old-head");
+        let eligible_flag = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let eligible = {
+            let eligible_flag = eligible_flag.clone();
+            move || eligible_flag.load(std::sync::atomic::Ordering::SeqCst)
+        };
+        let verifier = StubBranchVerifier::ok("my-feature");
+        verifier.set_head_oid(Ok("rebased-head".into())).await;
+        let handler = TestHarness::new(db.clone(), StubPrDetector::ok(None))
+            .handler
+            .with_feature_flags(recovery_flags_with_skip_gate(workspace.path(), true))
+            .with_branch_verifier(verifier)
+            .with_merge_probe(Arc::new(FlipEligibleProbe {
+                eligible: eligible_flag,
+                flip: lose_authority,
+                head: "rebased-head",
+            }));
+        let execution = db.get_execution(&execution_id).unwrap();
+        let decision = handler
+            .conflict_delivery_decision_after_contribution(
+                &execution,
+                Some(pr),
+                super::super::conflict_delivery_gate::ConflictDeliveryMode {
+                    is_no_op: false,
+                    contribution: None,
+                    source: crate::recovery::RecoverySource::UndeclaredBackstop,
+                    eligible: Some(&eligible),
+                    at_stop: true,
+                    recheck_authority: true,
+                },
+            )
+            .await;
+        if expect_recorded {
+            assert!(
+                matches!(
+                    decision,
+                    ConflictDeliveryDecision::Proceed {
+                        verified_head: Some(ref head)
+                    } if head == "rebased-head"
+                ),
+                "lose_authority={lose_authority}: {decision:?}"
+            );
+            assert_eq!(
+                db.get_execution(&execution_id).unwrap().pr_head_after.as_deref(),
+                Some("rebased-head")
+            );
+        } else {
+            assert!(
+                matches!(
+                    decision,
+                    ConflictDeliveryDecision::Unsettled(StopOutcome::AwaitingRunDoneDeclaration { .. })
+                ),
+                "lose_authority={lose_authority}: {decision:?}"
+            );
+            assert_eq!(
+                db.get_execution(&execution_id).unwrap().pr_head_after,
+                None,
+                "must not record pr_head_after after authority is lost during probe"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn ordinary_revision_declared_delivery_records_head_without_authority_recheck() {
+    let workspace = tempdir().unwrap();
+    let pr = "https://github.com/spinyfin/mono/pull/2070";
+    let (_dir, db, _, _, execution_id) = revision_fixture(workspace.path(), pr, "old-head");
+    let verifier = StubBranchVerifier::ok("my-feature");
+    verifier.set_head_oid(Ok("rebased-head".into())).await;
+    let handler = TestHarness::new(db.clone(), StubPrDetector::ok(None))
+        .handler
+        .with_feature_flags(recovery_flags_with_skip_gate(workspace.path(), true))
+        .with_branch_verifier(verifier)
+        .with_merge_probe(conflict_delivery::published_probe(
+            Arc::new(FixedMergeabilityProbe {
+                mergeability: OpenPrMergeability::Clean,
+            }),
+            "rebased-head",
+        ));
+    let execution = db.get_execution(&execution_id).unwrap();
+    // No run_done declaration stamped: completion_authority would defer if called.
+    let decision = handler.conflict_delivery_decision(&execution, Some(pr)).await;
+    assert!(
+        matches!(
+            decision,
+            ConflictDeliveryDecision::Proceed {
+                verified_head: Some(ref head)
+            } if head == "rebased-head"
+        ),
+        "{decision:?}"
+    );
+    assert_eq!(
+        db.get_execution(&execution_id).unwrap().pr_head_after.as_deref(),
+        Some("rebased-head")
+    );
+}
+
+#[tokio::test]
+async fn conflict_revision_and_flag_off_recheck_authority_before_recording_head() {
+    for (is_conflict, skip_gate) in [(true, true), (false, false)] {
+        let workspace = tempdir().unwrap();
+        let pr = "https://github.com/spinyfin/mono/pull/2070";
+        let (_dir, db, execution_id) = if is_conflict {
+            let (dir, db, _, _, _, execution_id, _) = conflict_revision_fixture(workspace.path(), pr, "old-head");
+            (dir, db, execution_id)
+        } else {
+            let (dir, db, _, _, execution_id) = revision_fixture(workspace.path(), pr, "old-head");
+            (dir, db, execution_id)
+        };
+        let eligible_flag = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let eligible = {
+            let eligible_flag = eligible_flag.clone();
+            move || eligible_flag.load(std::sync::atomic::Ordering::SeqCst)
+        };
+        let verifier = StubBranchVerifier::ok("my-feature");
+        verifier.set_head_oid(Ok("rebased-head".into())).await;
+        let verifier: Arc<dyn BranchVerifier> = if is_conflict {
+            conflict_delivery::published_verifier(verifier, Ok("rebased-head"))
+        } else {
+            verifier
+        };
+        let handler = TestHarness::new(db.clone(), StubPrDetector::ok(None))
+            .handler
+            .with_feature_flags(recovery_flags_with_skip_gate(workspace.path(), skip_gate))
+            .with_branch_verifier(verifier)
+            .with_merge_probe(Arc::new(FlipEligibleProbe {
+                eligible: eligible_flag,
+                flip: true,
+                head: "rebased-head",
+            }))
+            .with_conflict_unknown_backoff(std::time::Duration::ZERO);
+        let execution = db.get_execution(&execution_id).unwrap();
+        let decision = handler
+            .conflict_delivery_decision_after_contribution(
+                &execution,
+                Some(pr),
+                super::super::conflict_delivery_gate::ConflictDeliveryMode {
+                    is_no_op: false,
+                    contribution: None,
+                    source: crate::recovery::RecoverySource::UndeclaredBackstop,
+                    eligible: Some(&eligible),
+                    at_stop: true,
+                    recheck_authority: true,
+                },
+            )
+            .await;
+        assert!(
+            matches!(
+                decision,
+                ConflictDeliveryDecision::Unsettled(StopOutcome::AwaitingRunDoneDeclaration { .. })
+            ),
+            "is_conflict={is_conflict} skip_gate={skip_gate}: {decision:?}"
+        );
+        assert_eq!(
+            db.get_execution(&execution_id).unwrap().pr_head_after,
+            None,
+            "is_conflict={is_conflict} skip_gate={skip_gate}: must not record pr_head_after"
+        );
+    }
+}
