@@ -127,6 +127,7 @@ pub(crate) fn queue_revision(
     checker: &dyn PrStateChecker,
     actor: &str,
     stopped_execution: &str,
+    trigger: boss_protocol::CreationTrigger,
 ) -> Result<String> {
     if !parking::upkeep_eligible(conn, &task.id)? {
         return Err(ContinuationHold("Work is parked or otherwise ineligible for continuation.".into()).into());
@@ -158,6 +159,7 @@ pub(crate) fn queue_revision(
         checker,
         actor,
         Some("stopped_work_continuation"),
+        trigger,
     )?;
     require_queued(conn, &revision.id, "")?;
     crate::task_status_audit::execute(
@@ -257,7 +259,18 @@ pub(crate) fn resume_owner_revision(
 ) -> Result<()> {
     tx.execute_batch("SAVEPOINT owner_continuation")?;
     let mut staged = PendingEvents::new();
-    match queue_revision(tx, &mut staged, task, checker, actor, &question.execution_id) {
+    match queue_revision(
+        tx,
+        &mut staged,
+        task,
+        checker,
+        actor,
+        &question.execution_id,
+        boss_protocol::CreationTrigger::DirectRequest {
+            actor: actor.to_owned(),
+            created_via: "stopped_work_continuation".to_owned(),
+        },
+    ) {
         Ok(_) => {
             tx.execute_batch("RELEASE owner_continuation")?;
             pending.append(staged);

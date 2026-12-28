@@ -2011,6 +2011,9 @@ impl WorkDb {
                 self.pr_state_checker.as_ref(),
                 ACTOR,
                 &event.execution_id,
+                boss_protocol::CreationTrigger::GatekeeperAction {
+                    gatekeeper_event_id: event.id.clone(),
+                },
             )?;
             return Ok(());
         }

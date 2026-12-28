@@ -1004,6 +1004,10 @@ pub(super) fn apply_item_answer_in_tx(
                             ctx.pr_checker,
                             ctx.actor,
                             &question.question.execution_id,
+                            boss_protocol::CreationTrigger::DirectRequest {
+                                actor: ctx.actor.to_owned(),
+                                created_via: "stopped_work_continuation".to_owned(),
+                            },
                         )?;
                         effect.minted_execution = query_latest_execution_for_work_item(tx, &revision)?
                             .is_some_and(|e| e.status == ExecutionStatus::Ready);
