@@ -1375,7 +1375,7 @@ def structural_command_reason(command, policy, worker_kind, cwd):
         base = os.path.basename(rest[0])
         if base == "sudo":
             return "sudo is structurally denied for Antigravity workers"
-        if base == "bossctl":
+        if base in ("bossctl", "bossctl-offline"):
             return "bossctl is coordinator-only and is structurally denied for workers"
         if is_recursive_rm(rest):
             return "destructive recursive removal is structurally denied"

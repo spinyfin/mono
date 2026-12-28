@@ -22,6 +22,31 @@ fn offline_database_access_is_read_only_and_never_creates_missing_state() {
     );
 }
 
+#[test]
+fn offline_reads_wait_out_a_lock_held_longer_than_the_inspection_timeout() {
+    let root = tempfile::tempdir().unwrap();
+    let db = WorkDb::open(root.path().join("state.db")).unwrap();
+    let product = db
+        .create_product(CreateProductInput::builder().name("existing").build())
+        .unwrap();
+    let writer = db.connect().unwrap();
+    writer
+        .execute_batch("PRAGMA locking_mode=EXCLUSIVE; BEGIN EXCLUSIVE; COMMIT;")
+        .unwrap();
+
+    let state_root = root.path().to_path_buf();
+    let reader = std::thread::spawn(move || {
+        let offline = open_state_db(Some(state_root))?;
+        offline.get_product(&product.id)
+    });
+    std::thread::sleep(std::time::Duration::from_secs(1));
+    writer
+        .execute_batch("PRAGMA locking_mode=NORMAL; SELECT count(*) FROM sqlite_master;")
+        .unwrap();
+
+    assert_eq!(reader.join().unwrap().unwrap().unwrap().name, "existing");
+}
+
 fn ev(ts: u128, stage: &str, outcome: &str, exec: &str) -> DispatchEvent {
     DispatchEvent {
         ts_epoch_ms: ts,

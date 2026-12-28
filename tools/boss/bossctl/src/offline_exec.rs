@@ -1,5 +1,6 @@
 //! Replace the CLI with the installed offline diagnostic helper.
 
+use std::io::ErrorKind;
 use std::os::unix::process::CommandExt;
 use std::path::PathBuf;
 use std::process::{Command, ExitCode};
@@ -23,22 +24,48 @@ pub(crate) fn is_offline(command: &ControlCommand) -> bool {
 }
 
 pub(crate) fn replace() -> ExitCode {
-    let helper = match std::env::var_os("BOSSCTL_OFFLINE_BIN") {
-        Some(path) => PathBuf::from(path),
+    let candidates = match std::env::var_os("BOSSCTL_OFFLINE_BIN") {
+        Some(path) => vec![PathBuf::from(path)],
         None => match std::env::current_exe() {
-            Ok(exe) => exe.with_file_name("bossctl-offline"),
+            Ok(exe) => helper_candidates(exe),
             Err(error) => {
                 eprintln!("bossctl: cannot locate bossctl-offline beside this executable: {error}");
                 return ExitCode::FAILURE;
             }
         },
     };
-    let error = Command::new(&helper).args(std::env::args_os().skip(1)).exec();
+    let mut attempts = Vec::new();
+    for helper in candidates {
+        // `exec` only returns on failure; try the next location only when
+        // nothing is there.
+        let error = Command::new(&helper).args(std::env::args_os().skip(1)).exec();
+        let absent = error.kind() == ErrorKind::NotFound;
+        attempts.push(format!("{}: {error}", helper.display()));
+        if !absent {
+            break;
+        }
+    }
     eprintln!(
-        "bossctl: could not execute offline helper at {}: {error}; install bossctl-offline beside bossctl or set BOSSCTL_OFFLINE_BIN",
-        helper.display(),
+        "bossctl: could not execute offline helper ({}); install bossctl-offline beside bossctl or set BOSSCTL_OFFLINE_BIN",
+        attempts.join("; "),
     );
     ExitCode::FAILURE
+}
+
+/// Installed layouts put the helper beside `bossctl`, possibly reached through
+/// a symlink. Bazel outputs and repobin's cache instead carry it as runfiles.
+fn helper_candidates(exe: PathBuf) -> Vec<PathBuf> {
+    let resolved = std::fs::canonicalize(&exe).unwrap_or_else(|_| exe.clone());
+    let mut candidates = vec![resolved.with_file_name("bossctl-offline")];
+    for exe in [&exe, &resolved] {
+        let mut runfiles = exe.clone().into_os_string();
+        runfiles.push(".runfiles");
+        let helper = PathBuf::from(runfiles).join("_main/tools/boss/bossctl-offline/bossctl-offline");
+        if !candidates.contains(&helper) {
+            candidates.push(helper);
+        }
+    }
+    candidates
 }
 
 #[cfg(test)]

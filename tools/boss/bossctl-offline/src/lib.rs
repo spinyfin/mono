@@ -353,7 +353,12 @@ pub(crate) fn resolve_db_path(state_root: Option<PathBuf>) -> Result<PathBuf> {
 
 /// Inspect existing state without migrations or writes.
 fn open_state_db(state_root: Option<PathBuf>) -> Result<WorkDb> {
-    WorkDb::open_read_only(resolve_db_path(state_root)?).context("opening state.db")
+    // `reader()` keeps the connection read-only but swaps the short inspection
+    // busy timeout for the shared one, so checkpoints and WAL recovery are
+    // waited out.
+    WorkDb::open_read_only(resolve_db_path(state_root)?)
+        .and_then(|db| db.reader())
+        .context("opening state.db")
 }
 
 #[cfg(test)]

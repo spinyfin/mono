@@ -903,7 +903,7 @@ def inspect_shell_command(command, policy, worker_kind, cwd):
                 prog = os.path.basename(rest[0])
                 if prog == "sudo":
                     return "sudo is structurally denied for Boss workers"
-                if prog == "bossctl":
+                if prog in ("bossctl", "bossctl-offline"):
                     return "bossctl is coordinator-only and is structurally denied for workers"
                 if is_recursive_rm(rest):
                     return "destructive recursive removal is structurally denied"

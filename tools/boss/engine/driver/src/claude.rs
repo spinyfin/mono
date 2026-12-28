@@ -447,7 +447,7 @@ pub const BOSS_LAUNCH_GUARD_COMMAND: &str = python_command_guard!(
     "    prog=rest[0]\n",
     "    base=os.path.basename(prog)\n",
     "    guard_handoff(rest)\n",
-    "    if base in ('Boss','engine','boss-engine','bossctl'):\n",
+    "    if base in ('Boss','engine','boss-engine','bossctl','bossctl-offline'):\n",
     "        matched=prog\n",
     "        break\n",
     "    if 'Boss.app' in prog and not is_bundle_cli(prog):\n",

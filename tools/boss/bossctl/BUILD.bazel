@@ -64,11 +64,14 @@ rust_binary(
     name = "bossctl",
     srcs = ["src/main.rs"],
     crate_root = "src/main.rs",
-    edition = "2024",
     # Version comes from the boss_build_info leaf crate, not from this
     # crate's own compile. stamp = 0 so --config=release does not feed
     # stable-status.txt into this rustc action; a new tag recompiles the
     # leaf and relinks this binary over the cached bossctl_lib.
+    # `bossctl` execs this helper for offline commands. Carrying it as runfiles
+    # covers bazel-bin and repobin, where no sibling binary exists.
+    data = ["//tools/boss/bossctl-offline"],
+    edition = "2024",
     stamp = 0,
     visibility = ["//visibility:public"],
     deps = [

@@ -63,6 +63,8 @@ fn settings_json_denies_bossctl_and_engine_lifecycle_verbs() {
     for rule in [
         "Bash(bossctl)",
         "Bash(bossctl:*)",
+        "Bash(bossctl-offline)",
+        "Bash(bossctl-offline:*)",
         "Bash(boss engine start)",
         "Bash(boss engine start:*)",
         "Bash(boss engine stop)",

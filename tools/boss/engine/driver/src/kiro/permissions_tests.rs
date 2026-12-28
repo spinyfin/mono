@@ -872,6 +872,7 @@ mod standard_worker {
         for bad_cmd in [
             "sudo id",
             "bossctl status",
+            "bossctl-offline enrollment revoke h",
             "rm -rf /tmp/kiro-bad",
             "jj git push",
             "git push origin main",

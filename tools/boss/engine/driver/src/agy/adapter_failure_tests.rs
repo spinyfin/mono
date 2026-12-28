@@ -164,6 +164,7 @@ fn shared_tokenizer_and_reviewer_reads_and_mutations() {
             ("echo `sudo id`", "deny"),
             ("bash -lc 'sudo id'", "deny"),
             ("echo ok;bossctl status", "deny"),
+            ("echo ok;bossctl-offline logs", "deny"),
             ("env sudo id", "deny"),
             ("env -i sudo id", "deny"),
             ("env -u SECRET sudo id", "deny"),

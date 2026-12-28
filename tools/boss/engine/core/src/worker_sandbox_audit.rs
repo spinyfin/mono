@@ -133,12 +133,18 @@ fn classify_bash(boss_state_dir: &Path, command: &str) -> Option<Reason> {
     // `/Users/x/Library/Application Support/Boss/bin/bossctl …`).
     // A literal `/bossctl` followed by an argument boundary covers
     // the practical shapes.
-    if command.contains("/bossctl ")
-        || command.ends_with("/bossctl")
-        || command.contains("/bossctl\t")
-        || command.contains("/bossctl'")
-        || command.contains("/bossctl\"")
-    {
+    // `bossctl-offline` is the same surface under a second name.
+    const BOSSCTL_NAMES: [&str; 2] = ["bossctl", "bossctl-offline"];
+    let by_path = BOSSCTL_NAMES.iter().any(|name| {
+        let needle = format!("/{name}");
+        command.match_indices(&needle).any(|(at, _)| {
+            matches!(
+                command[at + needle.len()..].chars().next(),
+                None | Some(' ' | '\t' | '\'' | '"')
+            )
+        })
+    });
+    if by_path {
         return Some(Reason::BossctlCommand(command.to_owned()));
     }
 
@@ -148,7 +154,7 @@ fn classify_bash(boss_state_dir: &Path, command: &str) -> Option<Reason> {
             .and_then(|s| s.to_str())
             .unwrap_or(first.as_str());
 
-        if basename == "bossctl" {
+        if BOSSCTL_NAMES.contains(&basename) {
             return Some(Reason::BossctlCommand(command.to_owned()));
         }
 
@@ -259,6 +265,20 @@ mod tests {
         match reason {
             Some(Reason::BossctlCommand(cmd)) => assert_eq!(cmd, "bossctl agents list"),
             other => panic!("expected BossctlCommand, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn bash_bossctl_offline_is_classified_bare_and_by_path() {
+        for command in [
+            "bossctl-offline enrollment revoke h",
+            "/Applications/Boss.app/Contents/Resources/bin/bossctl-offline logs",
+        ] {
+            let reason = classify(&boss_dir(), "Bash", &serde_json::json!({ "command": command }));
+            assert!(
+                matches!(reason, Some(Reason::BossctlCommand(_))),
+                "{command}: {reason:?}"
+            );
         }
     }
 

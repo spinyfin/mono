@@ -115,6 +115,58 @@ fn sibling_discovery_and_missing_helper_name_the_actual_location() {
 }
 
 #[test]
+fn falls_back_to_the_helper_in_runfiles_and_names_every_attempt() {
+    let root = tempfile::tempdir().unwrap();
+    let base = std::fs::canonicalize(root.path()).unwrap();
+    let cli = base.join("bossctl");
+    std::fs::copy(binary("BOSSCTL_TEST_BINARY"), &cli).unwrap();
+    let in_runfiles = base.join("bossctl.runfiles/_main/tools/boss/bossctl-offline/bossctl-offline");
+    let run = || {
+        command(&cli, &base)
+            .env_remove("BOSSCTL_OFFLINE_BIN")
+            .arg("logs")
+            .output()
+            .unwrap()
+    };
+
+    let output = run();
+    assert_eq!(output.status.code(), Some(1));
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    for path in [base.join("bossctl-offline"), in_runfiles.clone()] {
+        assert!(stderr.contains(path.to_str().unwrap()), "{stderr}");
+    }
+
+    std::fs::create_dir_all(in_runfiles.parent().unwrap()).unwrap();
+    symlink(script(&base, "printf 'runfiles\\n'; exit 3"), &in_runfiles).unwrap();
+    let output = run();
+    assert_eq!(output.status.code(), Some(3), "{output:?}");
+    assert_eq!(output.stdout, b"runfiles\n");
+}
+
+#[test]
+fn a_symlinked_bossctl_finds_the_helper_beside_its_target() {
+    let root = tempfile::tempdir().unwrap();
+    let installed = root.path().join("installed");
+    let links = root.path().join("links");
+    std::fs::create_dir_all(&installed).unwrap();
+    std::fs::create_dir_all(&links).unwrap();
+    std::fs::copy(binary("BOSSCTL_TEST_BINARY"), installed.join("bossctl")).unwrap();
+    symlink(
+        script(root.path(), "printf 'beside target\\n'; exit 3"),
+        installed.join("bossctl-offline"),
+    )
+    .unwrap();
+    symlink(installed.join("bossctl"), links.join("bossctl")).unwrap();
+    let output = command(&links.join("bossctl"), root.path())
+        .env_remove("BOSSCTL_OFFLINE_BIN")
+        .arg("logs")
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(3), "{output:?}");
+    assert_eq!(output.stdout, b"beside target\n");
+}
+
+#[test]
 fn real_helper_preserves_text_json_errors_and_damaged_stream_status() {
     let root = tempfile::tempdir().unwrap();
     let state = root.path().join("state");
