@@ -701,12 +701,16 @@ async fn cancelling_bookmark_creation_kills_the_child_before_it_can_mutate() {
     jj.binary = script.into_os_string();
     let args = ["bookmark", "set", &jj.tip, "-r", "@"];
     let mut creation = Box::pin(jj.run(&args));
+    // Spawning a script that was just written can transiently fail with
+    // ETXTBSY while a concurrent test forks. The script cannot finish before
+    // it is released, so an early completion is a failed spawn: retry it.
+    let mut spawn_attempts = 0;
     while !started.exists() {
-        assert!(
-            tokio::time::timeout(Duration::from_millis(10), &mut creation)
-                .await
-                .is_err()
-        );
+        if let Ok(result) = tokio::time::timeout(Duration::from_millis(10), &mut creation).await {
+            spawn_attempts += 1;
+            assert!(spawn_attempts < 50, "delayed jj never started: {result:?}");
+            creation = Box::pin(jj.run(&args));
+        }
     }
     let pid = std::fs::read_to_string(&started).unwrap();
     drop(creation);

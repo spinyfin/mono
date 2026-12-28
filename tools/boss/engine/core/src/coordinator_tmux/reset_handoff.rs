@@ -81,8 +81,9 @@ pub fn is_request_pending_for(request_id: &str, spawn_token: &str) -> bool {
 
 /// True while this spawn has an idle-reap handoff request in flight, or one
 /// that expired within [`LATE_IDLE_REAP_WRITE_WINDOW`] while its turn was still
-/// running. The write handler uses this to skip sibling broadcasts and to store
-/// a secondary's body on its own metadata key instead of overwriting main.
+/// running. The write handler uses this to store a secondary's body on its own
+/// metadata key instead of overwriting main and to compare the shrink warning
+/// against that instance's own prior state.
 pub fn is_idle_reap_pending_for(spawn_token: &str) -> bool {
     let now = tokio::time::Instant::now();
     !spawn_token.is_empty()

@@ -534,21 +534,27 @@ pub fn compose_sibling_handoff_delta(
     let footer = boss_engine_coordinator_chat::SIBLING_HANDOFF_DELTA_FOOTER;
     let write_id = &handoff.write_id;
     let instance_id = &handoff.writer_instance_id;
-    let prev_label = match previous {
-        None => "none received yet".to_owned(),
-        Some(prev) if prev.write_id.is_empty() => "empty handoff".to_owned(),
-        Some(prev) => format!("write_id={}", prev.write_id),
+    let cas_current = previous.is_none_or(crate::work::DeliveredHandoff::cas_cursor_is_current);
+    let (prev_label, baseline_body) = match previous {
+        None => ("none received yet".to_owned(), Some("")),
+        Some(prev) if !cas_current => {
+            let notified_id = prev.notified_write_id.as_deref().unwrap_or(prev.write_id.as_str());
+            (format!("write_id={notified_id}"), prev.notified_body.as_deref())
+        }
+        Some(prev) if prev.write_id.is_empty() => {
+            ("empty handoff".to_owned(), Some(prev.body.as_deref().unwrap_or("")))
+        }
+        Some(prev) => (format!("write_id={}", prev.write_id), prev.body.as_deref()),
     };
-    let tail = format!(
-        "Read the full handoff with `boss handoff show`. If you write the handoff later, \
-         pass `--expected-write-id {write_id}` (or merge on conflict). {footer}"
-    );
     let summary_tail =
         format!("Before writing, read the full handoff with `boss handoff show` and merge its changes. {footer}");
-    let baseline_body = match previous {
-        None => Some(""),
-        Some(prev) if prev.write_id.is_empty() => Some(prev.body.as_deref().unwrap_or("")),
-        Some(prev) => prev.body.as_deref(),
+    let tail = if cas_current {
+        format!(
+            "Read the full handoff with `boss handoff show`. If you write the handoff later, \
+             pass `--expected-write-id {write_id}` (or merge on conflict). {footer}"
+        )
+    } else {
+        summary_tail.clone()
     };
     let Some(prev_body) = baseline_body else {
         return (
@@ -570,7 +576,7 @@ pub fn compose_sibling_handoff_delta(
              changes since the version you last received ({prev_label}).\n\
              {tail}"
             ),
-            true,
+            cas_current,
         ),
         LineDiff::Inline(lines) => (
             format!(
@@ -581,7 +587,7 @@ pub fn compose_sibling_handoff_delta(
              {tail}",
                 lines.join("\n"),
             ),
-            true,
+            cas_current,
         ),
         LineDiff::Summary {
             added,
@@ -1718,6 +1724,7 @@ mod tests {
             write_id: "w-1".to_owned(),
             body: Some(format!("{unchanged}\n- old bullet")),
             notified_write_id: None,
+            notified_body: None,
         };
         let next = CoordinatorHandoff {
             write_id: "w-2".to_owned(),
@@ -1786,6 +1793,7 @@ mod tests {
             write_id: "w-legacy".to_owned(),
             body: None,
             notified_write_id: None,
+            notified_body: None,
         };
         let (legacy_notice, carries_changes) = compose_sibling_handoff_delta(Some(&legacy_prev), &next, NOW);
         assert!(!carries_changes);

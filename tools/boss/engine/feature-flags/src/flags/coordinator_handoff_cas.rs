@@ -11,10 +11,11 @@ pub const RANK: u32 = 479;
 pub const SPEC: FeatureFlagSpec = FeatureFlagSpec {
     name: COORDINATOR_HANDOFF_CAS_FLAG,
     description: "Enforce `expected_write_id` compare-and-swap on `SetCoordinatorHandoff` \
-         and inject `[Boss handoff update]` delta notices into sibling live coordinator \
-         instances when `write_id` advances. DEFAULT ON. Kill switch: set false with \
-         `bossctl flags set coordinator_handoff_cas false` to restore unconditional \
-         single-writer handoff writes immediately.",
+         and attach `[Boss handoff update]` delta notices to a chat sibling coordinator's \
+         next operator input when `write_id` advances (notices are not sent to terminal \
+         sessions). DEFAULT ON. Kill switch: set false with `bossctl flags set \
+         coordinator_handoff_cas false` to restore unconditional single-writer handoff \
+         writes immediately.",
     category: "coordinator",
     default_enabled: true,
     capability_id: None,

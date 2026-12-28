@@ -157,14 +157,19 @@ pub struct ServiceTuning {
 
 /// A pending sibling handoff delta prepared to ride along with the next real
 /// operator prompt on the wire.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, bon::Builder)]
+#[builder(on(String, into))]
 pub struct PendingHandoffDelta {
     /// The `coordinator.handoff` write id represented by this delta.
     pub write_id: String,
-    /// Baseline observed at preparation; confirmation must not overwrite a newer cursor.
+    /// Baseline CAS cursor observed at preparation; confirmation must not overwrite a newer cursor.
     pub baseline_write_id: Option<String>,
-    /// Full resulting body only when the notice carries all changes.
+    /// Baseline notified write id observed at preparation; confirmation must not overwrite a newer notice.
+    pub baseline_notified_write_id: Option<String>,
+    /// Full resulting body only when the notice carries all changes and the CAS cursor is current.
     pub body: Option<String>,
+    /// Full resulting body recorded as the next notification diff baseline even for summaries.
+    pub notified_body: String,
     /// Formatted notice text prepended to the outbound wire prompt only.
     pub text: String,
 }
