@@ -185,6 +185,57 @@ Notice that `serde_json` instantiates `Serialize::serialize` across **three** se
 ## Recommended next step
 
 1. **Measure the real worker-to-hub output upload path** on the next run that hits a slow upload (capturing `ExecutedActionMetadata.worker`, build-machine load, `processOutputsTime` / profile `upload` span, and worker-to-hub RTT).
-2. **Do not raise the hub's HTTP/2 per-stream receive window blindly.** `tools/remote-execution/nativelink/hub.json5` has **no** window config field; the **65,535-byte** per-stream receive window (paired with a **32 MiB** connection receive window and **200** max concurrent streams) is pinned by the hub's compressed-upload flow-control patch so that 4-slot per-partition zstd staging backpressure cannot deadlock connection-window credit, and adaptive windowing was rejected ([Azure hub connectivity investigation](azure-nativelink-hub-connectivity-readiness-2026-12-22.md)). Changing it risks reintroducing the upload deadlock seen in the 2026-12-11 rollout; any proposed change must pass the compressed-upload round-trip regression.
+2. **Do not raise the hub's HTTP/2 per-stream receive window blindly.** The **65,535-byte** per-stream receive window (paired with a **32 MiB** connection receive window and **200** max concurrent streams) is the fork's built-in default from the compressed-upload flow-control change, so that 4-slot per-partition zstd staging backpressure cannot deadlock connection-window credit, and adaptive windowing was rejected ([Azure hub connectivity investigation](azure-nativelink-hub-connectivity-readiness-2026-12-22.md)). `hub.json5` does not set these values today, but the fork reads them from the listener (see [HTTP/2 window assessment](#http2-window-assessment-2026-12-28)), so a change belongs in `hub.json5`. Changing it risks reintroducing the upload deadlock seen in the 2026-12-11 rollout; any proposed change must pass the compressed-upload round-trip regression.
 3. **Keep worker-to-hub links direct** (avoiding DERP relays) and re-measure `boss_lib` (ordinary and `--config=release`), a comparison crate of similar size, and optionally `-C codegen-units=1` rlib size once hub telemetry is available.
 4. Separately, if shrinking `boss_lib` itself is desired for artifact size or linker memory, the concrete lever shown by the symbol breakdown is reducing redundant `serde_json` formatter instantiations (`CompactFormatter` / `PrettyFormatter` / `value::ser::Serializer`) over `boss_protocol` types rather than splitting crates blindly.
+
+## HTTP/2 window assessment (2026-12-28)
+
+**Verdict: unproven, and no settings change is made.** The 65,535-byte stream window is a real per-stream ceiling, but nothing measured so far shows it caused the 49.8 s upload in `#5632`. The measurements that would show it (worker identity, worker-to-hub round trip and path, load, per upload) were not recorded for that run, and could not be collected for this assessment. This section records what is known, the values to test if the window is later shown to matter, and what is needed to test them.
+
+### What the window can and cannot explain
+
+A single upload stream moves at most `window / RTT`. For the 10.0 MB (9,995,156 B) compressed blob, the ceiling of the current 65,535-byte window is:
+
+| RTT to hub | Ceiling at 64 KiB | Best-case time for the 10.0 MB blob | Ceiling at 256 KiB | Best-case time at 256 KiB |
+| ---------: | ----------------: | ----------------------------------: | -----------------: | ------------------------: |
+|       1 ms |         65.5 MB/s |                              0.15 s |           262 MB/s |                    0.04 s |
+|    10.5 ms |         6.24 MB/s |                               1.6 s |          25.0 MB/s |                    0.40 s |
+|      16 ms |         4.10 MB/s |                               2.4 s |          16.4 MB/s |                    0.61 s |
+|      49 ms |         1.34 MB/s |                               7.5 s |          5.35 MB/s |                     1.9 s |
+
+- **`#5632`'s 49.8 s is not explained by the window on a near path.** If the 10.0 MB compressed blob was sent, the window alone needs a ~327 ms round trip. If the full 52 MB went uncompressed, it needs ~63 ms (`65,535 B / (52e6 B / 49.8 s)`). Neither is normal between machines on one network. Load on the hub or worker, a relayed Tailscale path, or slow storage remain open.
+- **The quiet runs are consistent with a LAN path.** Runs 2–5 moved the compressed blob in 0.225–0.296 s (median ~34 MB/s). A 64 KiB window allows that only at about 2 ms or less, so those workers were close to the hub. `processOutputsTime` also includes work other than the transfer, so this bounds the round trip from above rather than measuring it. This is a bound on the path those runs used, not on the one `#5632` used.
+- **A distant worker is a clear case.** Azure round trips of 34–49 ms ([Azure hub connectivity investigation](azure-nativelink-hub-connectivity-readiness-2026-12-22.md)) cap each upload at about 11–15 Mbps (1.3–1.9 MB/s). Azure workers currently run only tests with small outputs, so this does not slow any build today.
+
+### What was measured in this assessment
+
+Read-only `tailscale ping --until-direct=false -c 20` from the developer laptop to `headcrash` (the hub) on 2026-12-28 (about 11:45 CST), path **direct** (`45.31.76.41:1028`, no DERP relay): min 7 ms, median 10.5 ms, max 53 ms; samples 13, 8, 53, 10, 8, 9, 18, 11, 8, 7, 17, 11, 18, 13, 17, 15, 8, 9, 10, 7 ms. One sample (53 ms) is five times the median, so the round trip on a direct path still varies more than 7× within 20 s. This is the laptop-to-hub client path, not a worker-to-hub path, and a Tailscale disco ping is not a TCP round trip. At the median it caps one stream at about 6.2 MB/s. No upload was timed, and no worker or hub host was read.
+
+### Not collected, and why
+
+- **Per-upload worker, RTT, path, load and upload time on busy and quiet periods.** These need either read access to the worker and hub hosts or a build that hits a slow upload while instrumented. This run made no change to, and ran nothing on, the live hub or any worker.
+- **The measured peak number of concurrent streams.** The repo has no record of it, and the hub's own counters were not read. Without it the stream count cannot be lowered safely, and the memory bound below is a ceiling, not an observation.
+- **Before and after upload times, the regression test with new values, and the cross-host canary.** The canary runs on the live hub's machine and needs the repo owner's go-ahead, which has not been given.
+
+### Candidate values, if the window is later shown to matter
+
+The fork reads the three settings from the listener, so they go in `hub.json5` under `listener.http` and the fork's defaults stay as they are: `experimental_http2_initial_stream_window_size`, `experimental_http2_initial_connection_window_size`, and `experimental_http2_max_concurrent_streams`. The startup check requires `connection window > 2 × streams × stream window`, and it rejects `experimental_http2_adaptive_window: true`. That check, compression and the timeouts stay as they are. The three values must change together:
+
+| Stream window | Streams | Smallest connection window that passes | Connection window with the current 1.28× margin | Worst-case buffered data per connection (`streams × stream window`) |
+| ------------: | ------: | -------------------------------------: | ----------------------------------------------: | ------------------------------------------------------------------: |
+|  65,535 (now) |     200 |                               25.0 MiB |                                    32 MiB (now) |                                                            12.5 MiB |
+|       131,072 |     200 |                               50.0 MiB |                                          64 MiB |                                                            25.0 MiB |
+|   **262,144** |     200 |                              100.0 MiB |                                     **128 MiB** |                                                            50.0 MiB |
+|       524,288 |     200 |                              200.0 MiB |                                         256 MiB |                                                           100.0 MiB |
+|     1,048,576 |     200 |                              400.0 MiB |                                         512 MiB |                                                           200.0 MiB |
+
+The suggested first candidate is a **262,144-byte stream window, 200 streams and a 134,217,728-byte connection window**. It raises every ceiling 4×, keeps the same 1.28× margin over the check as the current values (134,217,728 against 104,857,600 required), and stays far below the `u32` limit. Each client connection has its own connection window, so the hub's worst case is that per-connection figure (50 MiB, up from 12.5 MiB) times the number of simultaneous connections. That connection count was not measured, and neither was the hub's free memory. Both are needed before this can be called safe. If the measured peak is well below 200 streams, lowering the stream count lets the stream window rise without raising the memory ceiling in proportion.
+
+To restore the current behaviour, remove the three settings from `hub.json5` (the fork's defaults are 65,535 / 32 MiB / 200) and redeploy the hub through the normal gated rollout.
+
+### Recommended next step
+
+1. Record worker, round trip, path (direct or relayed) and load with the next upload that takes more than a few seconds, and compare it against `64 KiB / RTT`. If it runs near that limit, test the candidate values above. If it does not, the cause is elsewhere and the settings stay.
+2. Read the hub's peak concurrent streams and connection count from its own counters, and its free memory, so the stream count and memory bound can be chosen rather than assumed.
+3. If a change is pursued, the repo owner needs to approve the side-by-side canary on the hub's machine, and then the hub rollout separately. The canary needs a client and worker on another host, `hub_compressed_bytestream_round_trip` passing with the new values, and at least five timed uploads of the same large output before and after, on the local network and on a path with a longer round trip.
