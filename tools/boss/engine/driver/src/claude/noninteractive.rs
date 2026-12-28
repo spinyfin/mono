@@ -21,9 +21,11 @@ const DISABLED_LSP_PLUGINS: &[&str] = &[
     "gopls-lsp@claude-plugins-official",
     "jdtls-lsp@claude-plugins-official",
     "kotlin-lsp@claude-plugins-official",
+    "liquid-lsp@claude-plugins-official",
     "lua-lsp@claude-plugins-official",
     "php-lsp@claude-plugins-official",
     "pyright-lsp@claude-plugins-official",
+    "ruby-lsp@claude-plugins-official",
     "typescript-lsp@claude-plugins-official",
 ];
 

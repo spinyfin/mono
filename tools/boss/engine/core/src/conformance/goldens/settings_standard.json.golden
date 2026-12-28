@@ -202,9 +202,11 @@
     "gopls-lsp@claude-plugins-official": false,
     "jdtls-lsp@claude-plugins-official": false,
     "kotlin-lsp@claude-plugins-official": false,
+    "liquid-lsp@claude-plugins-official": false,
     "lua-lsp@claude-plugins-official": false,
     "php-lsp@claude-plugins-official": false,
     "pyright-lsp@claude-plugins-official": false,
+    "ruby-lsp@claude-plugins-official": false,
     "typescript-lsp@claude-plugins-official": false
   },
   "env": {
