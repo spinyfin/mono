@@ -2,7 +2,7 @@
 //! coordinator session handoff.
 //!
 //! The outgoing coordinator session writes a short brief (untracked
-//! operator-stated facts, decisions, prohibitions, pending questions);
+//! facts about the world, decisions, prohibitions, pending questions);
 //! the engine stores it as coordinator-private state and hands it to the
 //! next fresh coordinator session as that session's first prompt. `show`
 //! reads it back at any time (after context compaction, say). Design:
@@ -28,7 +28,7 @@ pub(crate) enum HandoffCommand {
     /// how the next session judges staleness. Each write replaces the
     /// whole handoff: carry forward what is still true. Blank bodies and
     /// bodies over the engine's cap (16 KiB) are rejected — a handoff is
-    /// a brief of untracked operator-stated facts, decisions, prohibitions,
+    /// a brief of untracked facts about the world, decisions, prohibitions,
     /// and pending questions, not a work-item list or a transcript.
     Write(HandoffWriteArgs),
     /// Print the stored handoff with when it was written, how old it is,
