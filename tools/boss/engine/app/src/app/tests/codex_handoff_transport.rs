@@ -80,12 +80,23 @@ async fn qualified_codex_persists_handoff_and_rejects_invalid_credential() {
                 assert_eq!(shown["exit_code"], 0, "{shown}");
                 let from_codex: serde_json::Value =
                     serde_json::from_str(shown["aggregated_output"].as_str().unwrap()).unwrap();
-                assert_eq!(from_codex["handoff"]["body"], body.trim());
-                assert_eq!(after["handoff"]["body"], body.trim());
+                let expected_mirror = format!("## Session notes (main)\n{}", body.trim());
+                assert_eq!(from_codex["structured"]["working_notes"]["body"], body.trim());
+                assert_eq!(after["structured"]["working_notes"]["body"], body.trim());
+                assert_eq!(from_codex["handoff"]["body"], expected_mirror);
+                assert_eq!(after["handoff"]["body"], expected_mirror);
                 assert_eq!(after["handoff"]["writer_spawn_token"], "test-token");
                 assert_eq!(after["handoff"]["written_by_current_session"], true);
                 let reopened =
                     boss_work_db::test_support::open_with_cached_schema(dir.path().join("state.db")).unwrap();
+                let stored_notes: serde_json::Value = serde_json::from_str(
+                    &reopened
+                        .get_metadata(boss_work_db::MAIN_WORKING_NOTES_KEY)
+                        .unwrap()
+                        .unwrap(),
+                )
+                .unwrap();
+                assert_eq!(stored_notes["body"], body.trim());
                 let stored: serde_json::Value = serde_json::from_str(
                     &reopened
                         .get_metadata(boss_work_db::HANDOFF_METADATA_KEY)
@@ -93,7 +104,7 @@ async fn qualified_codex_persists_handoff_and_rejects_invalid_credential() {
                         .unwrap(),
                 )
                 .unwrap();
-                assert_eq!(stored["body"], body.trim());
+                assert_eq!(stored["body"], expected_mirror);
             } else {
                 assert_eq!(
                     state.work_db.get_metadata(boss_work_db::HANDOFF_METADATA_KEY).unwrap(),
