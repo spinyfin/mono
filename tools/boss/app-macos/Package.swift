@@ -10,6 +10,7 @@ let package = Package(
     dependencies: [
         .package(url: "https://github.com/gonzalezreal/textual", from: "0.3.1"),
         .package(path: "../../../lib/swift/chat-image"),
+        .package(path: "../../../lib/swift/chat-presentation"),
         .package(path: "../../../lib/swift/flow-layout"),
         .package(path: "../../../lib/swift/friendly-date"),
         .package(path: "../../../lib/swift/table-layout"),
@@ -38,6 +39,7 @@ let package = Package(
             dependencies: [
                 .product(name: "Textual", package: "textual"),
                 .product(name: "BossChatImage", package: "chat-image"),
+                .product(name: "BossChatPresentation", package: "chat-presentation"),
                 .product(name: "BossFlowLayout", package: "flow-layout"),
                 .product(name: "BossFriendlyDate", package: "friendly-date"),
                 .product(name: "BossTableLayout", package: "table-layout"),

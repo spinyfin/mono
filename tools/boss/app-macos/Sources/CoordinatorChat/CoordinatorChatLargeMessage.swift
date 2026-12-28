@@ -1,3 +1,4 @@
+import BossChatPresentation
 import Foundation
 
 /// Thresholds and title/preview extraction for collapsing large coordinator
@@ -9,28 +10,28 @@ import Foundation
 /// title, byte size, and open control — without building or laying out a
 /// Markdown preview. Operator messages and coordinator replies retain their
 /// higher `byteThreshold` / `lineThreshold` limits and inline preview.
+///
+/// Limits and title selection live in `BossChatPresentation` so Mac and iPhone
+/// share one definition.
 struct CoordinatorChatLargeMessagePresentation: Equatable, Sendable {
     /// Operator and coordinator messages strictly larger than 16 KB (UTF-8) start collapsed.
-    static let byteThreshold = 16 * 1024
+    static let byteThreshold = ChatMessageSize.conversationalByteThreshold
 
     /// Operator and coordinator messages with strictly more than 300 lines start collapsed.
-    static let lineThreshold = 300
+    static let lineThreshold = ChatMessageSize.conversationalLineThreshold
 
     /// Engine, peer, and unknown-role messages strictly larger than 1.5 KB (UTF-8)
     /// collapse to a single compact title row.
-    static let automaticByteThreshold = 1536
+    static let automaticByteThreshold = ChatMessageSize.automaticByteThreshold
 
     /// Engine, peer, and unknown-role messages with strictly more than 25 lines
     /// collapse to a single compact title row even when under `automaticByteThreshold`.
     /// The 25-line allowance intentionally keeps short structured notices inline;
     /// the 1.5 KB limit remains the cutoff for paragraph-length prose.
-    static let automaticLineThreshold = 25
-
-    /// Maximum character count for a plain heading title on a compact row.
-    static let maxTitleLength = 120
+    static let automaticLineThreshold = ChatMessageSize.automaticLineThreshold
 
     /// Fallback title when an automatic message carries no recognized header or Markdown heading.
-    static let fallbackTitle = "Full message"
+    static let fallbackTitle = ChatMessageSize.fallbackTitle
 
     /// Number of lines shown in the collapsed preview for operator/coordinator messages.
     static let previewLineLimit = 40
@@ -58,12 +59,12 @@ struct CoordinatorChatLargeMessagePresentation: Equatable, Sendable {
         self.lineCount = lines
 
         if Self.isAutomaticRole(role) {
-            let collapsible = bytes > Self.automaticByteThreshold || lines > Self.automaticLineThreshold
+            let collapsible = ChatMessageSize.isLarge(byteCount: bytes, lineCount: lines, kind: .automatic)
             self.isCollapsible = collapsible
             self.isCompactAutomatic = collapsible
             if collapsible {
                 let formattedSize = Self.formatSize(byteCount: bytes)
-                self.title = Self.extractTitle(from: text)
+                self.title = ChatMessageSize.extractTitle(from: text)
                 self.sizeLabel = formattedSize
                 self.previewText = ""
                 self.expandLabel = "Show full message (\(formattedSize))"
@@ -74,7 +75,7 @@ struct CoordinatorChatLargeMessagePresentation: Equatable, Sendable {
                 self.expandLabel = ""
             }
         } else {
-            let collapsible = bytes > Self.byteThreshold || lines > Self.lineThreshold
+            let collapsible = ChatMessageSize.isLarge(byteCount: bytes, lineCount: lines, kind: .conversational)
             self.isCollapsible = collapsible
             self.isCompactAutomatic = false
             if collapsible {
@@ -102,12 +103,7 @@ struct CoordinatorChatLargeMessagePresentation: Equatable, Sendable {
     }
 
     static func countLines(in text: String) -> Int {
-        guard !text.isEmpty else { return 0 }
-        var lines = 0
-        CoordinatorChatMarkdownSegments.forEachLine(in: text) { _, _, _ in
-            lines += 1
-        }
-        return lines
+        ChatMessageSize.countLines(in: text)
     }
 
     static func kilobyteCount(for byteCount: Int) -> Int {
@@ -133,83 +129,8 @@ struct CoordinatorChatLargeMessagePresentation: Equatable, Sendable {
         "Show full message (\(kilobyteCount(for: byteCount)) KB)"
     }
 
-    /// Extracts a bounded plain-text title from the beginning of an automatic
-    /// message without parsing the full Markdown document.
     static func extractTitle(from text: String) -> String {
-        var inFence = false
-        var checkedFirstNonEmptyLine = false
-
-        for rawLine in text.prefix(2048).split(whereSeparator: \.isNewline) {
-            let trimmed = rawLine.trimmingCharacters(in: .whitespaces)
-            guard !trimmed.isEmpty else { continue }
-
-            if trimmed.hasPrefix("```") || trimmed.hasPrefix("~~~") {
-                inFence.toggle()
-                checkedFirstNonEmptyLine = true
-                continue
-            }
-            guard !inFence else { continue }
-
-            if !checkedFirstNonEmptyLine {
-                checkedFirstNonEmptyLine = true
-                if let known = recognizedEngineHeaderTitle(for: trimmed) {
-                    return known
-                }
-            }
-
-            // Do not reach inside an embedded fenced handoff payload when the
-            // outer automatic wrapper had no heading of its own.
-            if trimmed == "--- handoff begins ---" {
-                break
-            }
-
-            let hashes = trimmed.prefix(while: { $0 == "#" }).count
-            guard (1...6).contains(hashes) else { continue }
-            let afterHashes = trimmed.dropFirst(hashes)
-            guard let first = afterHashes.first, first == " " || first == "\t" else { continue }
-            let rawHeading = String(afterHashes.prefix(240))
-                .trimmingCharacters(in: CharacterSet.whitespaces.union(CharacterSet(charactersIn: "#")))
-            guard !rawHeading.isEmpty else { continue }
-
-            let plain = plainInlineText(from: rawHeading)
-            guard !plain.isEmpty else { continue }
-            return clampTitle(plain)
-        }
-        return fallbackTitle
-    }
-
-    private static func recognizedEngineHeaderTitle(for firstLine: String) -> String? {
-        let lower = firstLine.lowercased()
-        if lower.hasPrefix("[boss coordinator session start")
-            || lower.hasPrefix("[boss background coordinator session start")
-            || lower.hasPrefix("**session-start brief")
-            || lower.hasPrefix("session-start brief:")
-        {
-            return "Session brief"
-        }
-        if lower.hasPrefix("[boss handoff update")
-            || lower.hasPrefix("[updated interactive coordinator handoff")
-            || lower.hasPrefix("[interactive coordinator handoff")
-        {
-            return "Handoff updated"
-        }
-        return nil
-    }
-
-    private static func plainInlineText(from markdownHeading: String) -> String {
-        if let attributed = try? AttributedString(
-            markdown: markdownHeading,
-            options: .init(interpretedSyntax: .inlineOnlyPreservingWhitespace)
-        ) {
-            return String(attributed.characters).trimmingCharacters(in: .whitespacesAndNewlines)
-        }
-        return markdownHeading
-    }
-
-    private static func clampTitle(_ text: String) -> String {
-        guard text.count > maxTitleLength else { return text }
-        let prefix = text.prefix(maxTitleLength)
-        return String(prefix).trimmingCharacters(in: .whitespaces)
+        ChatMessageSize.extractTitle(from: text)
     }
 
     static func extractPreview(from text: String) -> String {
