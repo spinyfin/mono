@@ -19,6 +19,10 @@ pub mod home;
 #[cfg(test)]
 mod ingress_tests;
 pub mod launch_scope;
+pub mod openrouter;
+pub mod openrouter_models;
+#[cfg(test)]
+mod openrouter_tests;
 pub mod profile;
 mod progress;
 #[cfg(test)]
@@ -27,7 +31,7 @@ mod transcript;
 
 pub use home::{OpencodeProvisionOptions, OpencodeRuntimeState};
 pub use launch_scope::check_launch_scope;
-pub use profile::{BEDROCK_PROFILE, OpencodeModelSpec, OpencodeProviderProfile};
+pub use profile::{BEDROCK_PROFILE, OPENROUTER_PROFILE, OpencodeModelSpec, OpencodeProviderProfile};
 
 static DURABLE_PROGRESS_ROOT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
 static SKIP_LOW_REASONING_EFFORT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
@@ -63,9 +67,12 @@ pub fn set_bedrock_opencode_skip_low_reasoning_effort_enabled(enabled: bool) {
 }
 
 /// Mirror the OpenCode runtime kill switches from the engine flag store.
-pub fn set_runtime_flags(durable_progress_root: bool, skip_low_reasoning_effort: bool) {
-    set_durable_progress_root_enabled(durable_progress_root);
-    set_bedrock_opencode_skip_low_reasoning_effort_enabled(skip_low_reasoning_effort);
+pub fn set_runtime_flags(flags: &boss_feature_flags::FeatureFlagsStore) {
+    set_durable_progress_root_enabled(flags.is_enabled(boss_feature_flags::OPENCODE_DURABLE_PROGRESS_ROOT_FLAG));
+    set_bedrock_opencode_skip_low_reasoning_effort_enabled(
+        flags.is_enabled(boss_feature_flags::BEDROCK_OPENCODE_SKIP_LOW_REASONING_EFFORT_FLAG),
+    );
+    openrouter::set_enabled(flags.is_enabled(boss_feature_flags::OPENROUTER_OPENCODE_ACP_FLAG));
 }
 
 #[derive(Clone)]
@@ -108,6 +115,29 @@ impl OpencodeBedrockDriver {
             options: None,
             durable_progress_root: None,
         }
+    }
+
+    pub const fn for_profile(profile: &'static OpencodeProviderProfile) -> Self {
+        Self {
+            profile,
+            options: None,
+            durable_progress_root: None,
+        }
+    }
+
+    pub fn with_profile_options(profile: &'static OpencodeProviderProfile, options: OpencodeProvisionOptions) -> Self {
+        Self {
+            profile,
+            options: Some(options),
+            durable_progress_root: None,
+        }
+    }
+
+    fn check_enabled(&self) -> anyhow::Result<()> {
+        if self.profile.slug == boss_protocol::DRIVER_SLUG_OPENROUTER {
+            openrouter::check_enabled()?;
+        }
+        Ok(())
     }
 
     /// Construct a driver bound to explicit provisioning paths rather than
@@ -154,6 +184,7 @@ impl OpencodeBedrockDriver {
     }
 
     fn spawn(&self, request: SpawnRequest<'_>) -> anyhow::Result<SpawnPlan> {
+        self.check_enabled()?;
         ensure!(
             self.profile.descriptor.model_menu.accepts_model(request.model),
             "unsupported {} model",
@@ -227,9 +258,14 @@ impl AgentDriver for OpencodeBedrockDriver {
         ])
     }
     fn check_cli_admission(&self) -> anyhow::Result<()> {
+        self.check_enabled()
+            .map_err(|error| CliAdmissionRefusal(error.to_string()))?;
         binaries()
             .map(|_| ())
             .map_err(|error| CliAdmissionRefusal(error.to_string()).into())
+    }
+    fn remote_spawn_host_independent(&self) -> bool {
+        launch_scope::check_launch_scope(self.profile.display_name, WorkerKind::Standard, true).is_ok()
     }
     fn local_binary_lookup(&self) -> LocalBinaryLookup {
         LocalBinaryLookup::Bundled {
@@ -252,6 +288,7 @@ impl AgentDriver for OpencodeBedrockDriver {
         _: &str,
         run_id: &str,
     ) -> anyhow::Result<Option<DriverRuntimeState>> {
+        self.check_enabled()?;
         let state = match &self.options {
             Some(opts) => home::provision_with_for(self.profile, workspace, run_id, opts)?,
             None => home::provision_for(self.profile, workspace, run_id)?,

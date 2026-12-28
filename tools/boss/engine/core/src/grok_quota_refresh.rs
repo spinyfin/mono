@@ -135,6 +135,30 @@ impl DriverCredentialProbe for BedrockCredentialProbe {
     }
 }
 
+#[derive(Default)]
+struct OpenRouterCredentialProbe {
+    key_file: Option<std::path::PathBuf>,
+}
+
+#[async_trait]
+impl DriverCredentialProbe for OpenRouterCredentialProbe {
+    fn driver(&self) -> &'static str {
+        boss_protocol::DRIVER_SLUG_OPENROUTER
+    }
+
+    async fn probe_credentials(&self) -> bool {
+        let key_file = self.key_file.clone();
+        matches!(
+            tokio::task::spawn_blocking(move || match key_file {
+                Some(path) => boss_engine_driver::openrouter_credentials::probe_credentials_at(&path),
+                None => boss_engine_driver::openrouter_credentials::probe_credentials(),
+            })
+            .await,
+            Ok(Ok(()))
+        )
+    }
+}
+
 /// Dedicated credential-recovery probes for drivers whose launch admission
 /// check is separate from the Preferences quota panel (`agy` models/provisioning
 /// check, `kiro` `whoami` check, and `bedrock` secret-store token check).
@@ -143,6 +167,7 @@ pub fn production_credential_probes() -> CredentialProbeSet {
         Arc::new(AgyCredentialProbe),
         Arc::new(KiroCredentialProbe),
         Arc::new(BedrockCredentialProbe::default()),
+        Arc::new(OpenRouterCredentialProbe::default()),
     ]
 }
 
@@ -259,6 +284,69 @@ mod tests {
                 .unwrap()
                 .contains_key(boss_protocol::DRIVER_SLUG_BEDROCK),
             "bedrock hold must be absent after recovery"
+        );
+    }
+    #[tokio::test]
+    async fn recorded_openrouter_credential_hold_clears_once_token_file_is_populated() {
+        let tmp = tempfile::tempdir().unwrap();
+        let token_file = tmp.path().join("openrouter-bearer-token");
+
+        let db = boss_work_db::test_support::open_with_cached_schema(tmp.path().join("work.db")).unwrap();
+        let product = crate::test_support::create_test_product(&db);
+        let task = crate::test_support::create_test_chore(&db, &product.id, "openrouter-hold");
+        let execution = crate::test_support::create_ready_chore_execution(&db, &task.id);
+        let err: anyhow::Error = boss_engine_driver::DriverCredentialsUnavailable::new(
+            boss_protocol::DRIVER_SLUG_OPENROUTER,
+            "OpenRouter bearer token is missing",
+        )
+        .into();
+        db.record_credential_launch_failure(&execution.id, &err).unwrap();
+
+        let failures = db.driver_credential_failures().unwrap();
+        let hold = failures
+            .get(boss_protocol::DRIVER_SLUG_OPENROUTER)
+            .expect("openrouter credential hold must be recorded");
+        let generation = hold.generation.clone();
+
+        let quota = boss_engine_driver_quota::QuotaCache::new(Vec::new()).with_credential_probes(vec![Arc::new(
+            OpenRouterCredentialProbe {
+                key_file: Some(token_file.clone()),
+            },
+        )]);
+        assert!(
+            !quota
+                .cached_snapshot()
+                .entries
+                .iter()
+                .any(|d| d.driver == boss_protocol::DRIVER_SLUG_OPENROUTER),
+            "dedicated OpenRouter credential probe must not appear in the quota list"
+        );
+
+        assert!(
+            !quota.probe_credentials(boss_protocol::DRIVER_SLUG_OPENROUTER).await,
+            "missing token file must not clear the hold"
+        );
+        std::fs::write(&token_file, "   \n\t  ").unwrap();
+        assert!(
+            !quota.probe_credentials(boss_protocol::DRIVER_SLUG_OPENROUTER).await,
+            "whitespace-only token file must not clear the hold"
+        );
+
+        std::fs::write(&token_file, "  test-openrouter-token\n").unwrap();
+        assert!(
+            quota.probe_credentials(boss_protocol::DRIVER_SLUG_OPENROUTER).await,
+            "populated token file must pass the OpenRouter credential probe"
+        );
+        assert!(
+            db.clear_driver_credential_failure(boss_protocol::DRIVER_SLUG_OPENROUTER, &generation)
+                .unwrap(),
+            "matching hold generation must clear"
+        );
+        assert!(
+            !db.driver_credential_failures()
+                .unwrap()
+                .contains_key(boss_protocol::DRIVER_SLUG_OPENROUTER),
+            "openrouter hold must be absent after recovery"
         );
     }
 }

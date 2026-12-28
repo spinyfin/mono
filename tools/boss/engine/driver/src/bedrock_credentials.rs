@@ -30,13 +30,18 @@ pub fn bedrock_token_store_path() -> Option<PathBuf> {
     {
         return Some(PathBuf::from(override_path));
     }
+    default_credential_store_path(BEDROCK_SECRET_STORE_FILENAME)
+}
+
+/// Default app-managed credential location, without any provider override.
+pub(crate) fn default_credential_store_path(filename: &str) -> Option<PathBuf> {
     let home = std::env::var_os("HOME").filter(|value| !value.is_empty())?;
     Some(
         PathBuf::from(home)
             .join("Library")
             .join("Application Support")
             .join("Boss")
-            .join(BEDROCK_SECRET_STORE_FILENAME),
+            .join(filename),
     )
 }
 

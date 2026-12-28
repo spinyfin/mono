@@ -96,6 +96,8 @@ pub const DISPATCH_WAIT_REASON_KIRO_CONCURRENCY: &str = "kiro_concurrency";
 /// [`DISPATCH_WAIT_REASON_DRIVER_QUOTA`]: Bedrock's share is unchanged and
 /// other Bedrock work still runs up to the cap.
 pub const DISPATCH_WAIT_REASON_BEDROCK_CONCURRENCY: &str = "bedrock_concurrency";
+/// The hand-pinned OpenRouter trial already has one live worker.
+pub const DISPATCH_WAIT_REASON_OPENROUTER_CONCURRENCY: &str = "openrouter_concurrency";
 /// Bedrock's monthly dollar limit has been reached (or spend cannot be
 /// established and the gate failed closed) and no other eligible driver can
 /// take this row (for example an explicit `--driver bedrock` pin).
@@ -222,6 +224,10 @@ pub const DISPATCH_WAIT_REASON_CODES: &[(&str, &str)] = &[
     (
         DISPATCH_WAIT_REASON_BEDROCK_CONCURRENCY,
         "Waiting for Bedrock concurrency headroom",
+    ),
+    (
+        DISPATCH_WAIT_REASON_OPENROUTER_CONCURRENCY,
+        "Waiting for OpenRouter concurrency headroom",
     ),
     (
         DISPATCH_WAIT_REASON_BEDROCK_BUDGET,
@@ -409,6 +415,7 @@ pub fn actor_for_wait_reason(reason: &str) -> &'static str {
         | DISPATCH_WAIT_REASON_PROVIDER_RATE_LIMIT
         | DISPATCH_WAIT_REASON_KIRO_CONCURRENCY
         | DISPATCH_WAIT_REASON_BEDROCK_CONCURRENCY
+        | DISPATCH_WAIT_REASON_OPENROUTER_CONCURRENCY
         | DISPATCH_WAIT_REASON_BEDROCK_BUDGET => NEXT_ACTOR_EXTERNAL,
         _ => NEXT_ACTOR_BOSS,
     }

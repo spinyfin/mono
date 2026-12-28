@@ -84,7 +84,8 @@ impl WorkDb {
     /// declares that it cannot launch remotely.
     pub fn driver_requires_local_host(&self, driver: &str) -> Result<bool> {
         let conn = self.connect()?;
-        Ok(local_only_driver_host_placement_enabled(&conn)? && declares_local_spawn_only(driver))
+        Ok(driver == boss_protocol::DRIVER_SLUG_OPENROUTER
+            || (local_only_driver_host_placement_enabled(&conn)? && declares_local_spawn_only(driver)))
     }
 }
 
@@ -124,7 +125,9 @@ pub(crate) fn hosted_drivers_on_enabled_hosts(conn: &Connection) -> Result<Optio
     for row in rows {
         let (cap, remote) = row?;
         if let Some(slug) = cap.strip_prefix("driver=")
-            && !(remote && local_only_placement && declares_local_spawn_only(slug))
+            && !(remote
+                && (slug == boss_protocol::DRIVER_SLUG_OPENROUTER
+                    || (local_only_placement && declares_local_spawn_only(slug))))
         {
             hosted.insert(slug.to_owned());
         }

@@ -137,6 +137,12 @@ impl Default for DriverRegistry {
         let mut drivers: HashMap<&'static str, Arc<dyn AgentDriver>> = HashMap::new();
         drivers.insert("claude", Arc::new(ClaudeDriver));
         drivers.insert("codex", Arc::new(CodexDriver::default()));
+        drivers.insert(
+            "openrouter",
+            Arc::new(crate::OpencodeBedrockDriver::for_profile(
+                &crate::opencode::OPENROUTER_PROFILE,
+            )),
+        );
         drivers.insert("bedrock", Arc::new(crate::OpencodeBedrockDriver::default()));
         drivers.insert("grok", Arc::new(GrokDriver::default()));
         drivers.insert("agy", Arc::new(AgyDriver::default()));
@@ -1232,7 +1238,7 @@ mod tests {
             let expected_harness = match slug {
                 "claude" => crate::HARNESS_CLAUDE,
                 "codex" => crate::HARNESS_CODEX,
-                "bedrock" => crate::HARNESS_OPENCODE,
+                "bedrock" | "openrouter" => crate::HARNESS_OPENCODE,
                 "grok" => crate::HARNESS_GROK,
                 "agy" | "agy-3p" => crate::HARNESS_AGY,
                 "kiro" => crate::HARNESS_KIRO,

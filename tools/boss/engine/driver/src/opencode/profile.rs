@@ -1,8 +1,7 @@
 //! Static provider profiles for the opencode ACP driver.
 //!
-//! Bedrock is currently the only profile. Keeping provider-specific metadata
-//! here lets future opencode providers reuse the driver, provisioning, config
-//! rendering, and launch-scope checks without changing Bedrock.
+//! Bedrock and OpenRouter share provisioning, transport and guards while
+//! retaining separate credentials, policy, telemetry and error handling.
 
 use std::path::Path;
 
@@ -61,8 +60,18 @@ impl OpencodeProviderProfile {
     /// inputs take precedence when present; otherwise this reads
     /// [`Self::endpoint_env_var`].
     pub fn default_endpoint_override(&self) -> Option<String> {
-        if let Some(inputs) = crate::test_support::bedrock::inputs() {
-            return inputs.endpoint;
+        match self.slug {
+            boss_protocol::DRIVER_SLUG_BEDROCK => {
+                if let Some(inputs) = crate::test_support::bedrock::inputs() {
+                    return inputs.endpoint;
+                }
+            }
+            boss_protocol::DRIVER_SLUG_OPENROUTER => {
+                if let Some(inputs) = crate::test_support::openrouter::inputs() {
+                    return inputs.endpoint;
+                }
+            }
+            _ => {}
         }
         std::env::var(self.endpoint_env_var).ok()
     }
@@ -134,4 +143,59 @@ pub static BEDROCK_PROFILE: OpencodeProviderProfile = OpencodeProviderProfile {
     read_credential: crate::read_bedrock_bearer_token,
     read_credential_from: crate::read_bedrock_bearer_token_from,
     descriptor: &BEDROCK_DESCRIPTOR,
+};
+
+static OPENROUTER_DESCRIPTOR: DriverDescriptor = DriverDescriptor {
+    name: boss_protocol::DRIVER_SLUG_OPENROUTER,
+    harness: HARNESS_OPENCODE,
+    label: boss_protocol::DRIVER_LABEL_OPENROUTER,
+    binary: "opencode",
+    config_dir: ".opencode",
+    agent_rules_filename: "AGENTS.md",
+    initial_prompt_filename: "initial-prompt.txt",
+    model_menu: ModelMenu {
+        work_type_policy: None,
+        resolve_model_effort: None,
+        engine_default: super::openrouter_models::MODEL,
+        effort_value_for_level: |_| None,
+        default_model_for_level: |_| super::openrouter_models::MODEL,
+        model_for_reasoning: |_| super::openrouter_models::MODEL,
+        review_model_for_tier: |_| super::openrouter_models::MODEL,
+        design_investigation_model: None,
+        investigation_routing: None,
+        prompt_addendum_for_level: |level| match level {
+            boss_protocol::EffortLevel::Large | boss_protocol::EffortLevel::Max => {
+                Some(crate::LARGE_EFFORT_PROMPT_ADDENDUM)
+            }
+            _ => None,
+        },
+        model_requires_auto_permissions: |_| false,
+        model_belongs_to_driver: super::openrouter_models::accepts_model,
+    },
+};
+
+pub static OPENROUTER_PROFILE: OpencodeProviderProfile = OpencodeProviderProfile {
+    slug: boss_protocol::DRIVER_SLUG_OPENROUTER,
+    label: boss_protocol::DRIVER_LABEL_OPENROUTER,
+    display_name: "opencode OpenRouter",
+    transcript_namespace: "openrouter",
+    opencode_provider_id: "openrouter",
+    sdk_package: Some("@openrouter/ai-sdk-provider"),
+    model: super::openrouter_models::DEEPSEEK_FLASH.spec,
+    plugin_filename: "boss-openrouter-plugin.mjs",
+    plugin_bytes: include_bytes!("../../../../opencode-acp/boss-openrouter-plugin.mjs"),
+    shared_plugin_filename: "boss-opencode-shared.mjs",
+    shared_plugin_bytes: include_bytes!("../../../../opencode-acp/boss-opencode-shared.mjs"),
+    credential_filename: "openrouter-key",
+    credential_env_var: crate::openrouter_credentials::BOSS_OPENROUTER_API_KEY_ENV,
+    endpoint_env_var: super::openrouter_models::ENDPOINT_ENV,
+    default_api_base_url: Some(super::openrouter_models::API_BASE_URL),
+    aws_region: None,
+    env_unset_prefixes: &["AWS_", "OPENCODE_", "OPENROUTER_", "BOSS_OPENROUTER_"],
+    throttle_sidecar_file: None,
+    error_classifier: super::openrouter::classify_error,
+    provider_limit_extractor: super::openrouter::extract_provider_limit,
+    read_credential: crate::openrouter_credentials::read_key,
+    read_credential_from: crate::openrouter_credentials::read_key_from,
+    descriptor: &OPENROUTER_DESCRIPTOR,
 };

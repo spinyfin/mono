@@ -1641,6 +1641,7 @@ fn enforce_concurrency_limit(
         return Ok(routing);
     };
     let capped_driver = match driver {
+        boss_protocol::DRIVER_SLUG_OPENROUTER => boss_protocol::DRIVER_SLUG_OPENROUTER,
         DRIVER_SLUG_KIRO => DRIVER_SLUG_KIRO,
         DRIVER_SLUG_BEDROCK => DRIVER_SLUG_BEDROCK,
         _ => return Ok(routing),
@@ -2432,6 +2433,8 @@ mod levels_tests;
 #[cfg(test)]
 mod launch_tests;
 
+#[cfg(test)]
+mod openrouter_limit_tests;
 #[cfg(test)]
 mod trial_tests;
 

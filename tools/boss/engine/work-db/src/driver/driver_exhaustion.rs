@@ -8,7 +8,8 @@ use std::collections::BTreeMap;
 use boss_engine_storage_values::dispatch_wait::{
     DISPATCH_WAIT_REASON_BEDROCK_BUDGET, DISPATCH_WAIT_REASON_BEDROCK_CONCURRENCY,
     DISPATCH_WAIT_REASON_DRIVER_CLI_ADMISSION, DISPATCH_WAIT_REASON_DRIVER_QUOTA,
-    DISPATCH_WAIT_REASON_KIRO_CONCURRENCY, DISPATCH_WAIT_REASON_PROVIDER_RATE_LIMIT,
+    DISPATCH_WAIT_REASON_KIRO_CONCURRENCY, DISPATCH_WAIT_REASON_OPENROUTER_CONCURRENCY,
+    DISPATCH_WAIT_REASON_PROVIDER_RATE_LIMIT,
 };
 
 /// Unknown resets are retried after fifteen minutes, never disabled indefinitely.
@@ -177,6 +178,9 @@ pub struct DriverAllocationWait {
     /// hold: Bedrock's share is unchanged.
     #[builder(default)]
     pub bedrock_concurrency: bool,
+    /// OpenRouter permits exactly one live trial worker.
+    #[builder(default)]
+    pub openrouter_concurrency: bool,
     /// Reason Bedrock is held by its monthly dollar limit (or fail-closed when
     /// spend cannot be established). Never bypassed by a probe execution.
     pub bedrock_budget: Option<String>,
@@ -246,6 +250,8 @@ impl DriverAllocationWait {
             DISPATCH_WAIT_REASON_KIRO_CONCURRENCY
         } else if self.bedrock_budget.is_some() {
             DISPATCH_WAIT_REASON_BEDROCK_BUDGET
+        } else if self.openrouter_concurrency {
+            DISPATCH_WAIT_REASON_OPENROUTER_CONCURRENCY
         } else if self.bedrock_concurrency {
             DISPATCH_WAIT_REASON_BEDROCK_CONCURRENCY
         } else if self.admission.is_some() {
@@ -260,6 +266,7 @@ impl DriverAllocationWait {
     pub fn deadline_rolls(&self) -> bool {
         self.kiro_concurrency
             || self.bedrock_concurrency
+            || self.openrouter_concurrency
             || self.bedrock_budget.is_some()
             || (self.admission.is_some() && self.quota_drivers().is_empty())
     }
@@ -272,8 +279,22 @@ impl std::fmt::Display for DriverAllocationWait {
         if let Some(reason) = self.bedrock_budget.as_deref() {
             return write!(f, "{reason}");
         }
+        if self.openrouter_concurrency {
+            return write!(f, "Waiting for OpenRouter concurrency headroom");
+        }
         if self.bedrock_concurrency {
             return write!(f, "Waiting for Bedrock concurrency headroom");
+        }
+        if self.credentials
+            && self
+                .drivers
+                .iter()
+                .any(|driver| driver == boss_protocol::DRIVER_SLUG_OPENROUTER)
+        {
+            return write!(
+                f,
+                "Waiting for the OpenRouter API key. Add it in Settings; availability is checked automatically."
+            );
         }
         if self.credentials {
             return write!(
@@ -287,6 +308,13 @@ impl std::fmt::Display for DriverAllocationWait {
         }
         let quota = self.quota_drivers();
         match &self.admission {
+            None if self
+                .drivers
+                .iter()
+                .all(|driver| driver == boss_protocol::DRIVER_SLUG_OPENROUTER) =>
+            {
+                write!(f, "Waiting for the OpenRouter provider hold to expire")
+            }
             None => write!(f, "Waiting for {} quota reset", self.drivers.join(", ")),
             Some(hold) if quota.is_empty() => {
                 write!(
@@ -976,7 +1004,10 @@ pub(crate) fn driver_availability(conn: &Connection) -> Result<DriverAvailabilit
     let mut blocked = Vec::new();
     let mut exclusions = configured.zero_share_exclusions();
     let mut available = Vec::new();
-    for driver in boss_protocol::DriverTrafficSplit::DRIVERS_IN_BUCKET_ORDER {
+    for driver in boss_protocol::DriverTrafficSplit::DRIVERS_IN_BUCKET_ORDER
+        .into_iter()
+        .chain([boss_protocol::DRIVER_SLUG_OPENROUTER])
+    {
         if let Some(entry) = active_hold(&entries, driver, None, now)
             && !crate::kiro_concurrency::is_kiro_credit_rate_entry(driver, entry)
         {
@@ -1004,20 +1035,32 @@ pub(crate) fn driver_availability(conn: &Connection) -> Result<DriverAvailabilit
             continue;
         }
         let until = boss_engine_utils::iso8601::format_epoch_iso8601(entry.until_epoch_s);
-        exclusions.push(if entry.probe_execution_id.is_some() {
+        exclusions.push(if driver == boss_protocol::DRIVER_SLUG_OPENROUTER {
+            format!(
+                "OpenRouter excluded: provider hold until {until}: {}",
+                entry.provider_message
+            )
+        } else if entry.probe_execution_id.is_some() {
             format!("{driver} excluded: quota probe until {until}")
         } else {
             format!("{driver} excluded: quota exhausted until {until}")
         });
     }
     let credentials = crate::driver_credentials::active(conn)?;
-    for driver in boss_protocol::DriverTrafficSplit::DRIVERS_IN_BUCKET_ORDER {
+    for driver in boss_protocol::DriverTrafficSplit::DRIVERS_IN_BUCKET_ORDER
+        .into_iter()
+        .chain([boss_protocol::DRIVER_SLUG_OPENROUTER])
+    {
         let Some(failure) = credentials.get(crate::driver_credentials::credential_owner(driver)) else {
             continue;
         };
         available.retain(|candidate| *candidate != driver);
         blocked.retain(|block| block.driver != driver);
-        exclusions.push(format!("{driver} excluded: credentials missing; sign in on the host"));
+        exclusions.push(if driver == boss_protocol::DRIVER_SLUG_OPENROUTER {
+            "OpenRouter excluded: API key missing; add it in Settings".to_owned()
+        } else {
+            format!("{driver} excluded: credentials missing; sign in on the host")
+        });
         blocked.push(
             ActiveDriverBlock::builder()
                 .driver(driver)
@@ -1622,7 +1665,7 @@ pub(crate) fn refresh_quota_waiters(conn: &Connection, pending: &mut PendingEven
         let mut stmt = conn.prepare(
             "SELECT id FROM work_executions
              WHERE status='ready'
-               AND dispatch_not_before_source IN (?1, ?2, ?3, ?4, ?5)
+               AND dispatch_not_before_source IN (?1, ?2, ?3, ?4, ?5, ?6)
                AND NOT EXISTS (
                    SELECT 1 FROM pr_review_batch_members m
                    JOIN pr_review_batches b ON b.id = m.batch_id
@@ -1636,6 +1679,7 @@ pub(crate) fn refresh_quota_waiters(conn: &Connection, pending: &mut PendingEven
                 DISPATCH_WAIT_REASON_DRIVER_CLI_ADMISSION,
                 DISPATCH_WAIT_REASON_KIRO_CONCURRENCY,
                 DISPATCH_WAIT_REASON_BEDROCK_CONCURRENCY,
+                DISPATCH_WAIT_REASON_OPENROUTER_CONCURRENCY,
                 DISPATCH_WAIT_REASON_BEDROCK_BUDGET,
             ],
             |r| r.get::<_, String>(0),

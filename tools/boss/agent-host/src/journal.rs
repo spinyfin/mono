@@ -35,7 +35,7 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
 /// Environment variables holding a credential the child is launched with.
-const CREDENTIAL_ENV: &[&str] = &["AWS_BEARER_TOKEN_BEDROCK"];
+const CREDENTIAL_ENV: &[&str] = &["AWS_BEARER_TOKEN_BEDROCK", "BOSS_OPENROUTER_API_KEY"];
 /// A shorter value is a placeholder, and replacing it would damage lines.
 const MIN_CREDENTIAL_BYTES: usize = 16;
 
@@ -106,7 +106,11 @@ impl Journal {
     /// same place is that host's generation and is not appended to: its
     /// sequence numbers would collide with this one's.
     pub fn create(path: &Path) -> io::Result<Self> {
-        let credentials = CREDENTIAL_ENV.iter().filter_map(|name| std::env::var(name).ok());
+        Self::create_with_env(path, |name| std::env::var(name).ok())
+    }
+
+    fn create_with_env(path: &Path, env: impl Fn(&str) -> Option<String>) -> io::Result<Self> {
+        let credentials = CREDENTIAL_ENV.iter().filter_map(|name| env(name));
         Ok(Self::over_file(path, create_private_file(path)?).redacting(credentials))
     }
 
@@ -332,6 +336,20 @@ mod tests {
         assert_eq!(appended.record.line, "echo [redacted] short");
         let on_disk = std::fs::read_to_string(journal.path()).unwrap();
         assert!(!on_disk.contains("launch-token"), "{on_disk}");
+    }
+
+    #[test]
+    fn openrouter_key_is_redacted_before_journaling_or_replay() {
+        let dir = tempfile::tempdir().unwrap();
+        let key = "openrouter-launch-key-canary";
+        let mut journal = Journal::create_with_env(&dir.path().join("wire.jsonl"), |name| {
+            (name == "BOSS_OPENROUTER_API_KEY").then(|| key.to_owned())
+        })
+        .unwrap();
+        let appended = journal.append(Direction::FromAgent, &format!("error: {key}")).unwrap();
+        assert_eq!(appended.record.line, "error: [redacted]");
+        assert!(!String::from_utf8_lossy(&appended.encoded).contains(key));
+        assert!(!std::fs::read_to_string(journal.path()).unwrap().contains(key));
     }
 
     #[test]
