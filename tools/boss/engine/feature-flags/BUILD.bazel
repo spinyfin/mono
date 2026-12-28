@@ -189,7 +189,7 @@ genrule(
         "src/retired/*.rs",
     ]),
     outs = ["fallback/generated_flags.rs"],
-    cmd = "CARGO_MANIFEST_DIR=$$PWD/$$(dirname $(location build.rs)) OUT_DIR=$$PWD/$(@D) $(location :fallback_generator)",
+    cmd = "CARGO_MANIFEST_DIR=$$PWD/$$(dirname $(location build.rs)) OUT_DIR=$$PWD/$(@D) $(location :fallback_generator) > /dev/null",
     tools = [":fallback_generator"],
 )
 
