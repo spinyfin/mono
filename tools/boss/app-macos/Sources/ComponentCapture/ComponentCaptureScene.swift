@@ -104,6 +104,8 @@ enum ComponentCaptureRegistry {
         DesignReaderComponentScene.scene,
         DesignPlanReviewComponentScene.scene,
         WorkHistoryComponentScene.scene,
+        ActivityFeedComponentScene.scene,
+        WindowMenuComponentScene.scene,
         DoneHistoryComponentScene.scene,
         CIContinuationComponentScene.scene,
         FriendlyDatesComponentScene.scene,

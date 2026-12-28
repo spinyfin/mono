@@ -33,6 +33,8 @@ struct WorkItemHistoryEvent: Decodable, Equatable, Sendable, Identifiable {
     var durationSecs: Int64?
     var occurredAtEpochS: Int64?
     var outcome: String?
+    /// Present on Activity-feed events, which span many items.
+    var workItemShortId: Int64?
 }
 
 struct WorkItemHistoryLink: Decodable, Equatable, Sendable, Hashable {

@@ -192,6 +192,7 @@ final class SecondaryWindowControlsTests: XCTestCase {
             ("review-terminal", AnyView(SecondaryWindowContent.reviewTerminal())),
             ("attentions", AnyView(SecondaryWindowContent.attentions())),
             ("activity", AnyView(SecondaryWindowContent.activity())),
+            ("diagnostics", AnyView(SecondaryWindowContent.diagnostics())),
             ("metrics", AnyView(SecondaryWindowContent.metrics())),
             ("token-usage", AnyView(SecondaryWindowContent.tokenUsage(chatModel: model))),
             ("gatekeeper-digest", AnyView(SecondaryWindowContent.gatekeeperDigest())),

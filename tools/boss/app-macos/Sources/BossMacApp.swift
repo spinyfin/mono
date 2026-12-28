@@ -93,12 +93,7 @@ struct BossMacApp: App {
             }
             CommandGroup(after: .windowList) {
                 Divider()
-                LogViewerCommand()
-                MetricsCommand()
-                TokenUsageCommand()
-                GatekeeperDigestCommand()
-                UIStallsCommand()
-                TerminalLoopCommand()
+                ForEach(SecondaryWindowMenu.entries) { SecondaryWindowCommand($0) }
             }
         }
 
@@ -194,8 +189,14 @@ struct BossMacApp: App {
         .environmentObject(chatModel)
         .defaultSize(width: 460, height: 560)
 
-        Window("Activity", id: "activity") {
+        Window(SecondaryWindowMenu.activity.title, id: SecondaryWindowMenu.activity.windowID) {
             SecondaryWindowContent.activity()
+        }
+        .environmentObject(chatModel)
+        .defaultSize(width: 760, height: 640)
+
+        Window(SecondaryWindowMenu.diagnostics.title, id: SecondaryWindowMenu.diagnostics.windowID) {
+            SecondaryWindowContent.diagnostics()
         }
         .environmentObject(chatModel)
         .defaultSize(width: 1100, height: 640)
@@ -265,135 +266,6 @@ private struct OpenMarkdownFileCommand: View {
         ]
         guard panel.runModal() == .OK, let url = panel.url else { return }
         chatModel.openLocalMarkdownFile(url: url)
-    }
-}
-
-private struct LogViewerCommand: View {
-    @Environment(\.openWindow) private var openWindow
-    @Environment(\.dismissWindow) private var dismissWindow
-    @AppStorage("boss.activity.visible", store: BossDefaults.store) private var isOpen = false
-
-    var body: some View {
-        Button("Show Activity") {
-            if isOpen {
-                isOpen = false
-                dismissWindow(id: "activity")
-            } else {
-                isOpen = true
-                openWindow(id: "activity")
-            }
-        }
-        .keyboardShortcut("l", modifiers: [.command, .shift])
-    }
-}
-
-struct ActivityView: View {
-    @AppStorage("boss.activity.visible", store: BossDefaults.store) private var isOpen = false
-
-    var body: some View {
-        TabView {
-            ActivityLogView()
-                .tabItem { Label("Activity", systemImage: "list.bullet") }
-            LogViewer()
-                .tabItem { Label("Logs", systemImage: "doc.text.magnifyingglass") }
-        }
-        .onAppear { isOpen = true }
-        .onDisappear { isOpen = false }
-    }
-}
-
-private struct MetricsCommand: View {
-    @Environment(\.openWindow) private var openWindow
-    @Environment(\.dismissWindow) private var dismissWindow
-    @AppStorage("boss.metricsViewer.visible", store: BossDefaults.store) private var isOpen = false
-
-    var body: some View {
-        Button("Metrics") {
-            if isOpen {
-                isOpen = false
-                dismissWindow(id: "metrics")
-            } else {
-                isOpen = true
-                openWindow(id: "metrics")
-            }
-        }
-        .keyboardShortcut("m", modifiers: [.command, .shift])
-    }
-}
-
-private struct TokenUsageCommand: View {
-    @Environment(\.openWindow) private var openWindow
-    @Environment(\.dismissWindow) private var dismissWindow
-    @AppStorage("boss.tokenUsage.visible", store: BossDefaults.store) private var isOpen = false
-
-    var body: some View {
-        Button("Token Usage") {
-            if isOpen {
-                isOpen = false
-                dismissWindow(id: "token-usage")
-            } else {
-                isOpen = true
-                openWindow(id: "token-usage")
-            }
-        }
-        .keyboardShortcut("o", modifiers: [.command, .shift])
-    }
-}
-
-private struct GatekeeperDigestCommand: View {
-    @Environment(\.openWindow) private var openWindow
-    @Environment(\.dismissWindow) private var dismissWindow
-    @AppStorage("boss.gatekeeperDigest.visible", store: BossDefaults.store) private var isOpen = false
-
-    var body: some View {
-        Button("Gatekeeper Digest") {
-            if isOpen {
-                isOpen = false
-                dismissWindow(id: "gatekeeper-digest")
-            } else {
-                isOpen = true
-                openWindow(id: "gatekeeper-digest")
-            }
-        }
-        .keyboardShortcut("d", modifiers: [.command, .shift])
-    }
-}
-
-private struct UIStallsCommand: View {
-    @Environment(\.openWindow) private var openWindow
-    @Environment(\.dismissWindow) private var dismissWindow
-    @AppStorage("boss.uiStalls.visible", store: BossDefaults.store) private var isOpen = false
-
-    var body: some View {
-        Button("UI Stalls") {
-            if isOpen {
-                isOpen = false
-                dismissWindow(id: "ui-stalls")
-            } else {
-                isOpen = true
-                openWindow(id: "ui-stalls")
-            }
-        }
-        .keyboardShortcut("u", modifiers: [.command, .shift])
-    }
-}
-
-private struct TerminalLoopCommand: View {
-    @Environment(\.openWindow) private var openWindow
-    @Environment(\.dismissWindow) private var dismissWindow
-    @AppStorage("boss.terminalLoopViewer.visible", store: BossDefaults.store) private var isOpen = false
-
-    var body: some View {
-        Button("Terminal Loop") {
-            if isOpen {
-                isOpen = false
-                dismissWindow(id: "terminal-loop")
-            } else {
-                isOpen = true
-                openWindow(id: "terminal-loop")
-            }
-        }
-        .keyboardShortcut("t", modifiers: [.command, .shift])
     }
 }
 

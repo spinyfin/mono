@@ -1,0 +1,184 @@
+import SwiftUI
+
+/// Engine-shaped Activity feed fixtures, shared by the capture scene and tests.
+enum ActivityFeedFixtures {
+    static let boss = ActivityFeedProduct(id: "prod_boss", name: "Boss", slug: "boss")
+    static let docs = ActivityFeedProduct(id: "prod_docs", name: "Docs site", slug: "docs-site")
+
+    static let pullRequestBase = "https://github.com/spinyfin/mono/pull/"
+
+    struct Item {
+        let id: String
+        let shortID: Int64
+        let name: String
+    }
+
+    static func event(
+        ledger: Int64, kind: String, title: String, item: Item, at epoch: Int64,
+        product: ActivityFeedProduct = boss, importance: String = "normal", pullRequest: Int? = nil
+    ) -> ActivityFeedEvent {
+        var links = [WorkItemHistoryLink(kind: "work_item", label: item.name, target: item.id)]
+        if let pullRequest {
+            links.append(WorkItemHistoryLink(
+                kind: "pull_request", label: item.name, target: pullRequestBase + String(pullRequest)))
+        }
+        var history = WorkItemHistoryEvent(id: "audit:\(ledger)", workItemId: item.id, kind: kind, title: title)
+        history.links = links
+        history.occurredAtEpochS = epoch
+        history.workItemShortId = item.shortID
+        return ActivityFeedEvent(event: history, ledgerId: ledger, importance: importance, product: product)
+    }
+
+    /// Midnight today in the local calendar plus `seconds`.
+    static func today(_ seconds: Int64, calendar: Calendar = .current) -> Int64 {
+        Int64(calendar.startOfDay(for: Date()).timeIntervalSince1970) + seconds
+    }
+
+    /// A busy day for one product, newest first.
+    static func busyDay(calendar: Calendar = .current) -> [ActivityFeedEvent] {
+        let cache = Item(id: "task_cache", shortID: 5601, name: "Cache the file list between checks")
+        let retry = Item(id: "task_retry", shortID: 5602, name: "Add a retry around artifact upload")
+        let flaky = Item(id: "task_flaky", shortID: 5603, name: "Stabilise the reconnect test")
+        let docs = Item(id: "task_docs", shortID: 5604, name: "Document the remote cache settings")
+        let shim = Item(id: "task_shim", shortID: 5605, name: "Remove the unused compatibility shim")
+        let hours: Int64 = 3600
+        func at(_ hour: Int64, _ minute: Int64) -> Int64 { today(hour * hours + minute * 60, calendar: calendar) }
+        return [
+            event(ledger: 140, kind: "pr_merged", title: "Pull request merged: PR #5612", item: cache,
+                  at: at(17, 42), importance: "key", pullRequest: 5612),
+            event(ledger: 139, kind: "merge_requested", title: "Set to merge", item: cache, at: at(17, 30), importance: "key"),
+            event(ledger: 138, kind: "work_item_deleted", title: "Deleted", item: shim, at: at(16, 58)),
+            event(ledger: 137, kind: "review_completed", title: "Review completed: 3 findings, revision created",
+                  item: cache, at: at(16, 20)),
+            event(ledger: 136, kind: "review_started", title: "Review started", item: cache, at: at(15, 55)),
+            event(ledger: 135, kind: "pr_opened", title: "Pull request opened: PR #5615", item: retry,
+                  at: at(15, 31), importance: "key", pullRequest: 5615),
+            event(ledger: 134, kind: "work_item_failed", title: "Work failed", item: flaky, at: at(14, 12), importance: "key"),
+            event(ledger: 133, kind: "merge_ended", title: "Merge intent cleared", item: docs, at: at(13, 40), importance: "key"),
+            event(ledger: 132, kind: "work_item_started", title: "Started work", item: retry, at: at(11, 5)),
+            event(ledger: 131, kind: "work_item_created", title: "Created", item: retry, at: at(10, 48)),
+            event(ledger: 130, kind: "pr_opened", title: "Pull request opened: PR #5612", item: cache,
+                  at: at(10, 2), importance: "key", pullRequest: 5612),
+            event(ledger: 129, kind: "work_item_started", title: "Started work", item: flaky, at: at(9, 36)),
+            event(ledger: 128, kind: "work_item_started", title: "Started work", item: cache, at: at(9, 10)),
+            event(ledger: 127, kind: "work_item_created", title: "Created", item: cache, at: at(9, 2)),
+        ]
+    }
+
+    /// Events from two products, newest first, for the all-products view.
+    static func allProducts(calendar: Calendar = .current) -> [ActivityFeedEvent] {
+        let site = Item(id: "task_theme", shortID: 312, name: "Refresh the landing page theme")
+        let links = Item(id: "task_links", shortID: 313, name: "Fix broken links in the install guide")
+        let busy = busyDay(calendar: calendar)
+        let extra = [
+            event(ledger: 141, kind: "pr_opened", title: "Pull request opened: PR #88", item: site,
+                  at: today(17 * 3600 + 50 * 60, calendar: calendar), product: docs, importance: "key", pullRequest: 88),
+            event(ledger: 126, kind: "work_item_started", title: "Started work", item: links,
+                  at: today(14 * 3600 + 30 * 60, calendar: calendar), product: docs),
+        ]
+        return (extra + Array(busy.prefix(6))).sorted { ($0.event.occurredAtEpochS ?? 0) > ($1.event.occurredAtEpochS ?? 0) }
+    }
+
+    /// `count` events, newest first, spread over many days.
+    static func many(_ count: Int, calendar: Calendar = .current) -> [ActivityFeedEvent] {
+        let kinds = [
+            ("work_item_started", "Started work"), ("pr_opened", "Pull request opened: PR #5000"),
+            ("review_completed", "Review completed: 2 findings"), ("pr_merged", "Pull request merged: PR #5000"),
+        ]
+        let start = today(0, calendar: calendar)
+        return (0..<count).map { index in
+            let kind = kinds[index % kinds.count]
+            let item = Item(id: "task_\(index % 400)", shortID: Int64(1000 + index % 400), name: "Generated item \(index % 400)")
+            return event(ledger: Int64(count - index), kind: kind.0, title: kind.1, item: item,
+                         at: start - Int64(index) * 900, importance: index % 4 == 3 ? "key" : "normal")
+        }
+    }
+
+    /// A state that has loaded `events` for `filters` through the real request path.
+    static func loaded(
+        _ events: [ActivityFeedEvent], filters: ActivityFeedFilters = ActivityFeedFilters(),
+        selectedProductID: String? = boss.id, more: Bool = false
+    ) -> ActivityFeedState {
+        var state = ActivityFeedState()
+        state.filters = filters
+        let key = filters.requestKey(selectedProductID: selectedProductID)
+        state.begin(requestID: "fixture", purpose: .reload, key: key)
+        let cursor = more ? ActivityFeedCursor(epochId: "task_status_audit_v1", seq: 1) : nil
+        state.receive(ActivityFeedPage(events: events, nextCursor: cursor), requestID: "fixture")
+        return state
+    }
+}
+
+/// The Activity window across its states, without launching `Boss.app`.
+@MainActor
+enum ActivityFeedComponentScene {
+    static let defaultSize = CGSize(width: 760, height: 640)
+
+    static let scene = ComponentCaptureScene(
+        name: "activity-feed",
+        summary: "Activity window: significant events by day, with filters",
+        defaultSize: defaultSize,
+        states: ["busy-day", "single", "empty", "error", "filtered", "all-products", "new-events", "disabled"],
+        makeView: { context in
+            AnyView(makeView(state: context.state ?? "busy-day", size: context.size))
+        }
+    )
+
+    static func makeView(state: String, size: CGSize) -> some View {
+        let model = ComponentCaptureContext.makeDisconnectedModel()
+        let now = "2026-12-01T00:00:00Z"
+        model.products = [
+            WorkProduct(id: ActivityFeedFixtures.boss.id, name: "Boss", slug: "boss", description: "",
+                        repoRemoteURL: nil, status: "active", createdAt: now, updatedAt: now),
+            WorkProduct(id: ActivityFeedFixtures.docs.id, name: "Docs site", slug: "docs-site", description: "",
+                        repoRemoteURL: nil, status: "active", createdAt: now, updatedAt: now),
+        ]
+        model.selectWorkProduct(ActivityFeedFixtures.boss.id)
+        model.isConnected = true
+        model.activityFeed = feedState(state)
+        return ActivityFeedWindow(loadsOnAppear: false)
+            .environmentObject(model)
+            .frame(width: size.width, height: size.height)
+            .background(Color(nsColor: .windowBackgroundColor))
+    }
+
+    static func feedState(_ state: String) -> ActivityFeedState {
+        let busy = ActivityFeedFixtures.busyDay()
+        switch state {
+        case "single":
+            return ActivityFeedFixtures.loaded([busy[0]])
+        case "empty":
+            return ActivityFeedFixtures.loaded([])
+        case "error":
+            var failed = ActivityFeedState()
+            let key = failed.filters.requestKey(selectedProductID: ActivityFeedFixtures.boss.id)
+            failed.begin(requestID: "fixture", purpose: .reload, key: key)
+            failed.fail(message: "The engine did not answer in time.", requestID: "fixture")
+            return failed
+        case "filtered":
+            var filters = ActivityFeedFilters()
+            filters.keyOnly = true
+            filters.types = [.merge, .pullRequest]
+            let keyMerge = busy.filter { $0.importance == "key" && ["pr_merged", "merge_requested", "merge_ended", "pr_opened"].contains($0.event.kind) }
+            return ActivityFeedFixtures.loaded(keyMerge, filters: filters)
+        case "all-products":
+            var filters = ActivityFeedFilters()
+            filters.scope = .allProducts
+            return ActivityFeedFixtures.loaded(ActivityFeedFixtures.allProducts(), filters: filters, selectedProductID: nil)
+        case "new-events":
+            var loaded = ActivityFeedFixtures.loaded(Array(busy.dropFirst(3)))
+            let key = loaded.key ?? loaded.filters.requestKey(selectedProductID: ActivityFeedFixtures.boss.id)
+            loaded.begin(requestID: "refresh", purpose: .refresh, key: key)
+            loaded.receive(ActivityFeedPage(events: busy, nextCursor: nil), requestID: "refresh")
+            return loaded
+        case "disabled":
+            var off = ActivityFeedState()
+            let key = off.filters.requestKey(selectedProductID: ActivityFeedFixtures.boss.id)
+            off.begin(requestID: "fixture", purpose: .reload, key: key)
+            off.fail(message: "activity feed is disabled (`activity_feed` is off)", requestID: "fixture")
+            return off
+        default:
+            return ActivityFeedFixtures.loaded(busy, more: true)
+        }
+    }
+}
