@@ -106,8 +106,7 @@ pub(crate) fn provision_for(
     workspace: &Path,
     run_id: &str,
 ) -> anyhow::Result<OpencodeRuntimeState> {
-    let token = (profile.read_credential)()
-        .ok_or_else(|| crate::DriverCredentialsUnavailable::new(profile.slug, "bearer token is missing or empty"))?;
+    let token = (profile.read_credential)().ok_or_else(|| missing_credential(profile))?;
     provision_home(
         profile,
         &homes_root(),
@@ -134,8 +133,7 @@ pub(crate) fn provision_with_for(
     run_id: &str,
     options: &OpencodeProvisionOptions,
 ) -> anyhow::Result<OpencodeRuntimeState> {
-    let token = (profile.read_credential_from)(&options.token_file)
-        .ok_or_else(|| crate::DriverCredentialsUnavailable::new(profile.slug, "bearer token is missing or empty"))?;
+    let token = (profile.read_credential_from)(&options.token_file).ok_or_else(|| missing_credential(profile))?;
     let context = ProvisionContext {
         host_tools: crate::scoped_home::HostToolPaths::from_isolated_home(&options.host_home),
         scoped_jj_repo_config_dir: Some(options.host_home.join(".config/jj/repos")),
@@ -144,6 +142,15 @@ pub(crate) fn provision_with_for(
         endpoint_override: options.bedrock_endpoint.clone(),
     };
     provision_home(profile, &options.homes_root, workspace, run_id, &token, &context)
+}
+
+fn missing_credential(profile: &OpencodeProviderProfile) -> crate::DriverCredentialsUnavailable {
+    let message = if profile.slug == boss_protocol::DRIVER_SLUG_OPENROUTER {
+        "OpenRouter API key is missing or empty; add it in Settings"
+    } else {
+        "bearer token is missing or empty"
+    };
+    crate::DriverCredentialsUnavailable::new(profile.slug, message)
 }
 
 fn provision_home(
@@ -391,6 +398,12 @@ fn provision_in_with(
     crate::initial_prompt::write_private(&home.join(profile.credential_filename), token.as_bytes())?;
     crate::initial_prompt::write_private(&home.join(profile.shared_plugin_filename), profile.shared_plugin_bytes)?;
     crate::initial_prompt::write_private(&home.join(profile.plugin_filename), profile.plugin_bytes)?;
+    if profile.slug == boss_protocol::DRIVER_SLUG_OPENROUTER {
+        crate::initial_prompt::write_private(
+            &home.join("openrouter-policy.json"),
+            &serde_json::to_vec_pretty(&super::openrouter_models::policy(context.endpoint_override.as_deref()))?,
+        )?;
+    }
     let config = home.join("xdg/config/opencode");
     crate::initial_prompt::write_private(
         &config.join("opencode.json"),

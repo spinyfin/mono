@@ -718,6 +718,27 @@ fn every_waiting_state_yields_a_named_reason() {
         covered.insert(DISPATCH_WAIT_REASON_BEDROCK_CONCURRENCY.to_owned());
     }
 
+    // OpenRouter's concurrency cap parks pins and overflow that has nowhere else
+    // to go. The wait is built directly: detection lives in the producer.
+    {
+        let openrouter_db = self::db();
+        let product = create_test_product(&openrouter_db);
+        let (task, execution) = ready_chore(&openrouter_db, &product.id, "openrouter concurrency hold");
+        let now = boss_engine_utils::epoch_time::now_epoch_secs();
+        let wait = crate::DriverAllocationWait::openrouter_concurrency(None, now);
+        openrouter_db.park_driver_allocation(&execution.id, &wait).unwrap();
+        let runtime = wait_of(&openrouter_db, &product.id, &task.id);
+        assert_eq!(
+            runtime.dispatch_wait_reason.as_deref(),
+            Some(DISPATCH_WAIT_REASON_OPENROUTER_CONCURRENCY)
+        );
+        assert_eq!(
+            runtime.dispatch_wait_label.as_deref(),
+            Some("Waiting for OpenRouter concurrency headroom")
+        );
+        covered.insert(DISPATCH_WAIT_REASON_OPENROUTER_CONCURRENCY.to_owned());
+    }
+
     // Bedrock's monthly dollar limit holds pinned work and fail-closed states.
     {
         let bedrock_db = self::db();

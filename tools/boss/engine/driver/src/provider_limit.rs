@@ -91,6 +91,9 @@ pub fn signal_from_text(kind: ProviderLimitKind, text: &str, now_epoch_s: i64) -
 /// Fatal-run error text naming the driver, the provider message, and the
 /// reset instant when the provider gave one.
 pub fn format_quota_terminal_detail(driver_name: &str, signal: &ProviderLimitSignal) -> String {
+    if driver_name == boss_protocol::DRIVER_SLUG_OPENROUTER {
+        return format!("{} Retry in 30 minutes.", signal.provider_message);
+    }
     let mut out = format!("{driver_name} quota exhausted: {}", signal.provider_message);
     if let Some(epoch) = signal.reset_epoch_s {
         out.push_str(" (resets at ");

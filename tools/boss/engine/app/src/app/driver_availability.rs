@@ -102,6 +102,18 @@ pub fn quota_health_issues(availability: &DriverAvailability, now_epoch_s: i64) 
         .blocked
         .iter()
         .map(|block| {
+            if block.driver == boss_protocol::DRIVER_SLUG_OPENROUTER {
+                return EngineHealthIssue {
+                    kind: if block.credentials { "driver_credentials_unavailable" } else { DRIVER_QUOTA_EXHAUSTED_ISSUE_KIND }.to_owned(),
+                    severity: "warning".to_owned(),
+                    title: if block.credentials { "OpenRouter API key missing" } else { "OpenRouter temporarily unavailable" }.to_owned(),
+                    body: if block.credentials {
+                        "Add the OpenRouter API key in Settings. The key file is checked every minute and pinned work resumes automatically. Task retry counts are unchanged.".to_owned()
+                    } else {
+                        format!("{}\n\nPinned OpenRouter work can retry {}. Other drivers are unaffected; task retry counts are unchanged.", block.provider_message, boss_engine_utils::epoch_time::due_phrase(block.until_epoch_s, now_epoch_s))
+                    },
+                };
+            }
             if block.credentials {
                 return EngineHealthIssue {
                     kind: "driver_credentials_unavailable".to_owned(),
@@ -566,6 +578,82 @@ mod credential_tests {
     use boss_engine_driver_quota::{DriverQuotaProbe, QuotaCache};
     use boss_protocol::{DriverQuotaFailureKind, DriverQuotaOutcome, DriverQuotaReading, DriverQuotaWindow};
     use std::sync::atomic::{AtomicBool, Ordering};
+
+    #[test]
+    fn openrouter_health_messages_and_capture_fixtures() {
+        use boss_engine_driver::AgentDriver;
+        let (_dir, db) = boss_work_db::test_support::open_db();
+        let now = boss_engine_utils::epoch_time::now_epoch_secs();
+        let mut availability = db.driver_availability().unwrap();
+        let capture = |state: &str, availability: &DriverAvailability| {
+            let issues = quota_health_issues(availability, now);
+            if let Ok(directory) = std::env::var("TEST_UNDECLARED_OUTPUTS_DIR") {
+                let payload = serde_json::json!({"report": {"issues": issues},
+                    "traffic": {"split": availability.configured, "routing": availability.routing()}});
+                std::fs::write(
+                    std::path::Path::new(&directory).join(format!("openrouter-{state}.json")),
+                    serde_json::to_vec_pretty(&payload).unwrap(),
+                )
+                .unwrap();
+            }
+            issues
+        };
+        assert!(capture("empty", &availability).is_empty());
+        boss_work_db::test_support::record_driver_credential_failure(
+            &db,
+            &boss_work_db::DriverCredentialsUnavailable::new("openrouter", "API key missing"),
+        )
+        .unwrap();
+        availability = db.driver_availability().unwrap();
+        let issues = capture("missing-key", &availability);
+        assert_eq!(issues[0].title, "OpenRouter API key missing");
+        assert!(issues[0].body.contains("Settings"));
+        assert!(!issues[0].body.contains("Sign in to its CLI"));
+        let driver =
+            boss_engine_driver::OpencodeBedrockDriver::for_profile(&boss_engine_driver::opencode::OPENROUTER_PROFILE);
+        for class in [
+            "authentication",
+            "credits_exhausted",
+            "rate_limited",
+            "no_compliant_provider",
+        ] {
+            let signal = driver
+                .extract_provider_limit(&format!("boss_openrouter_error={class}"), now)
+                .unwrap();
+            availability.blocked = vec![
+                boss_work_db::ActiveDriverBlock::builder()
+                    .driver("openrouter")
+                    .provider_message(signal.provider_message.clone())
+                    .until_epoch_s(now + 1800)
+                    .probing(false)
+                    .credentials(false)
+                    .reset_reported(false)
+                    .build(),
+            ];
+            let issues = capture(class, &availability);
+            assert_eq!(issues[0].title, "OpenRouter temporarily unavailable");
+            assert!(issues[0].body.contains(&signal.provider_message));
+            assert!(issues[0].body.contains("Other drivers are unaffected"));
+            assert!(!issues[0].body.contains("Quota resets"));
+        }
+        availability.blocked.push(
+            boss_work_db::ActiveDriverBlock::builder()
+                .driver("bedrock")
+                .provider_message("Bedrock test hold")
+                .until_epoch_s(now + 1800)
+                .probing(false)
+                .credentials(false)
+                .reset_reported(false)
+                .build(),
+        );
+        let issues = capture("multiple", &availability);
+        assert!(
+            issues
+                .iter()
+                .any(|issue| issue.title == "OpenRouter temporarily unavailable")
+        );
+        assert!(issues.iter().any(|issue| issue.title.contains("Bedrock")));
+    }
 
     struct Probe(AtomicBool);
 

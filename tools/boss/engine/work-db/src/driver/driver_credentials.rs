@@ -8,6 +8,14 @@ pub use boss_engine_storage_values::attention_kinds::DRIVER_CREDENTIAL_ATTENTION
 pub const DRIVER_CREDENTIAL_AVAILABILITY_FLAG: &str = "driver_credential_availability";
 const KEY: &str = "driver_credential_failures";
 
+fn missing_credential_title(driver: &str) -> String {
+    if driver == boss_protocol::DRIVER_SLUG_OPENROUTER {
+        "OpenRouter API key missing; add it in Settings".to_owned()
+    } else {
+        format!("{driver} credentials missing; sign in on the host")
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct DriverCredentialFailure {
     pub reason: String,
@@ -121,7 +129,7 @@ impl WorkDb {
                         &tx,
                         execution_id,
                         DRIVER_CREDENTIAL_ATTENTION_KIND,
-                        &format!("{driver} credentials missing; sign in on the host"),
+                        &missing_credential_title(&driver),
                         &format!(
                             "{}\n\nNew work avoids this driver until an authentication probe succeeds. Item retries are unchanged.",
                             failure.reason
@@ -171,7 +179,7 @@ impl WorkDb {
             &tx,
             execution_id,
             DRIVER_CREDENTIAL_ATTENTION_KIND,
-            &format!("{} credentials missing; sign in on the host", failure.driver),
+            &missing_credential_title(&failure.driver),
             &format!(
                 "{error:#}\n\nNew work avoids this driver until an authentication probe succeeds. Item retries are unchanged."
             ),

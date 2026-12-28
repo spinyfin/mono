@@ -16,6 +16,7 @@ pub mod codex;
 pub mod grok;
 pub mod kiro;
 pub mod opencode;
+pub mod openrouter;
 
 use boss_protocol::{
     DRIVER_SLUG_AGY, DRIVER_SLUG_AGY_3P, DRIVER_SLUG_BEDROCK, DRIVER_SLUG_CLAUDE, DRIVER_SLUG_CODEX, DRIVER_SLUG_GROK,
@@ -34,6 +35,7 @@ pub fn driver_accepts_model(driver_slug: &str, model: &str) -> Option<bool> {
         DRIVER_SLUG_CLAUDE => claude::accepts_model(model),
         DRIVER_SLUG_CODEX => codex::accepts_model(model),
         DRIVER_SLUG_BEDROCK => opencode::accepts_model(model),
+        boss_protocol::DRIVER_SLUG_OPENROUTER => openrouter::accepts_model(model),
         DRIVER_SLUG_GROK => grok::accepts_model(model),
         DRIVER_SLUG_AGY => agy::accepts_model(model),
         DRIVER_SLUG_AGY_3P => agy_third_party::accepts_model(model),
@@ -66,6 +68,10 @@ mod tests {
             ("bedrock", "global.amazon.ergo-1.0", true),
             ("bedrock", "amazon-bedrock/global.amazon.ergo-1.0", true),
             ("bedrock", "opus", false),
+            ("openrouter", super::openrouter::MODEL, true),
+            ("openrouter", super::openrouter::MODEL_OPTION, true),
+            ("openrouter", "deepseek/deepseek-v4.1-flash", false),
+            ("openrouter", "global.amazon.ergo-1.0", false),
             ("agy", "gemini-helium-xhigh", true),
             ("agy", "claude-opus-5-5-high", false),
             ("agy-3p", "claude-opus-5-5-high", true),

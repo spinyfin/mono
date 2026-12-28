@@ -64,7 +64,12 @@ pub fn render_with_endpoint_for(
         options.insert("region".to_owned(), json!(region));
     }
     if let Some(endpoint) = loopback_bedrock_endpoint(endpoint_override) {
-        options.insert("endpoint".to_owned(), json!(endpoint));
+        let key = if profile.slug == boss_protocol::DRIVER_SLUG_OPENROUTER {
+            "baseURL"
+        } else {
+            "endpoint"
+        };
+        options.insert(key.to_owned(), json!(endpoint));
     }
     let mut provider_entry = serde_json::Map::new();
     if let Some(sdk_package) = profile.sdk_package {
@@ -193,6 +198,9 @@ pub(crate) fn permissions_in_for(
     home: &Path,
     input: &PermissionInput,
 ) -> anyhow::Result<PermissionArtifacts> {
+    if profile.slug == boss_protocol::DRIVER_SLUG_OPENROUTER {
+        super::openrouter::check_enabled()?;
+    }
     launch_scope::check_permission_input(profile.display_name, input)?;
     let interception = ToolUseInterceptionConfig::from_permission_input(input);
     let path_guard = input

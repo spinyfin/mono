@@ -915,6 +915,7 @@ mod mappers;
 mod merge;
 mod metrics_db;
 mod navigator_projection;
+mod openrouter_concurrency;
 mod operator_answer_outcome;
 mod operator_disposition;
 pub mod origin_gaps;

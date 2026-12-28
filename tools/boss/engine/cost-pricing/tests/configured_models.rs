@@ -12,6 +12,10 @@ use boss_protocol::{EffortLevel, ReasoningMode, ReviewModelTier};
 
 /// Ids that deliberately have no price row.
 const UNPRICED: &[(&str, &str)] = &[
+    (
+        boss_engine_driver::opencode::openrouter_models::MODEL,
+        "OpenRouter reports actual cost per request; provider-dependent prices exclude the card-credit purchase fee",
+    ),
     (kiro::KIRO_ERGO_MODEL, "Kiro bills provider credits, not tokens"),
     (kiro::KIRO_SONNET_MODEL, "Kiro bills provider credits, not tokens"),
     (kiro::KIRO_OPUS_MODEL, "Kiro bills provider credits, not tokens"),

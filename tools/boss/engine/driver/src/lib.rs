@@ -781,6 +781,19 @@ impl<'a> CapabilityResolver<'a> {
             }
         }
 
+        if descriptor.name == boss_protocol::DRIVER_SLUG_OPENROUTER {
+            let worker = execution_kind
+                .map(worker_kind_for_execution)
+                .unwrap_or(WorkerKind::Standard);
+            if crate::opencode::check_launch_scope(descriptor.label, worker, false).is_err()
+                && !refused.contains(&Capability::RestrictedWorkerPostures)
+            {
+                refused.push(Capability::RestrictedWorkerPostures);
+            }
+            if !crate::opencode::openrouter::enabled() {
+                refused.push(Capability::Spawn);
+            }
+        }
         if refused.is_empty() {
             Ok(DispatchPlan {
                 driver_name: descriptor.name,
@@ -2827,6 +2840,7 @@ mod codex_waiting_rules;
 pub mod grok;
 pub mod kiro;
 pub mod opencode;
+pub mod openrouter_credentials;
 pub mod provider_limit;
 pub mod registry;
 

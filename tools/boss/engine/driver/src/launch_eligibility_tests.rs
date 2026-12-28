@@ -71,7 +71,7 @@ async fn launch(registry: &DriverRegistry, slug: &'static str, kind: &ExecutionK
             fs::create_dir_all(crate::codex::codex_home_for_run(&run_id)?)?;
             driver.write_permission_config(&input, tmp.path()).await?;
         }
-        "bedrock" if crate::bedrock_opencode_acp_enabled() => {
+        slug if slug == "openrouter" || (slug == "bedrock" && crate::bedrock_opencode_acp_enabled()) => {
             let homes = tmp.path().join("homes");
             let _homes = crate::test_support::opencode_homes_override(&homes);
             fs::create_dir_all(crate::opencode::home::home_for_run(&run_id)?)?;
@@ -171,4 +171,23 @@ fn disabling_the_gate_restores_the_previous_eligibility() {
         "bedrock",
         &ExecutionKind::Progression
     ));
+}
+
+#[tokio::test]
+async fn openrouter_eligibility_matches_launch_with_either_restricted_posture_gate_state() {
+    for enabled in [false, true] {
+        let _gate = crate::test_support::restricted_posture_gate_override(enabled);
+        let registry = DriverRegistry::default();
+        for kind in ExecutionKind::ALL {
+            let standard = worker_kind_for_execution(kind) == WorkerKind::Standard;
+            assert_eq!(is_eligible(&registry, "openrouter", kind), standard, "{kind}");
+            assert_eq!(launch(&registry, "openrouter", kind).await.is_ok(), standard, "{kind}");
+        }
+        let _off = crate::test_support::openrouter::enabled(false);
+        assert!(!is_eligible(
+            &registry,
+            "openrouter",
+            &ExecutionKind::ChoreImplementation
+        ));
+    }
 }

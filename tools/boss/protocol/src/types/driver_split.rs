@@ -32,6 +32,9 @@ use serde::{Deserialize, Serialize};
 /// The drivers traffic allocation distributes between, in the order
 /// they occupy the `[0, 100)` bucket line (see
 /// [`DriverTrafficSplit::driver_for_bucket`]).
+/// Hand-pinned OpenRouter trial; deliberately absent from automatic traffic shares.
+pub const DRIVER_SLUG_OPENROUTER: &str = "openrouter";
+pub const DRIVER_LABEL_OPENROUTER: &str = "OpenRouter";
 pub const DRIVER_SLUG_CODEX: &str = "codex";
 pub const DRIVER_SLUG_CLAUDE: &str = "claude";
 pub const DRIVER_SLUG_GROK: &str = "grok";

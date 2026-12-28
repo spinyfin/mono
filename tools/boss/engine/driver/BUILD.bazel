@@ -25,6 +25,7 @@ rust_library(
     ]) + [
         "//tools/boss/opencode-acp:plugin",
         "//tools/boss/opencode-acp:plugin_shared",
+        "//tools/boss/opencode-acp:openrouter_plugin",
         "//tools/boss/tmux:blocking_dialog_cases.json",
         "src/codex-tmux.conf",
         "src/initial_prompt.py",
@@ -114,6 +115,7 @@ rust_test(
     ]) + [
         "//tools/boss/opencode-acp:plugin",
         "//tools/boss/opencode-acp:plugin_shared",
+        "//tools/boss/opencode-acp:openrouter_plugin",
         "//tools/boss/tmux:blocking_dialog_cases.json",
         "src/codex-tmux.conf",
         "src/initial_prompt.py",
