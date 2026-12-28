@@ -2232,6 +2232,85 @@ fn delivery_refusals_state_real_reason_and_end_turn_instruction() {
 }
 
 #[test]
+fn engine_driven_escalations_do_not_claim_the_review_raised_a_question() {
+    let instruction = "Do not sleep or poll, and do not declare yourself blocked; end your turn now, and the decision will be sent to you.";
+    let owner_question = "question that needs the owner";
+
+    // Stalled-review retry cap: coordinator never returned Escalate.
+    let (_dir, db, design, execution) = fixture();
+    submit_with_bg(&db, &design, &execution, &plan("Stalled plan"), "stalled-1");
+    let event = db.get_active_gatekeeper_event_for_item(&design).unwrap().unwrap();
+    db.promote_gatekeeper_event_passthrough(&event.id, boss_protocol::GatekeeperDisposition::PassthroughTimeout)
+        .unwrap();
+    db.connect()
+        .unwrap()
+        .execute(
+            "UPDATE project_plan_proposals SET review_attempts = ?2 WHERE design_task_id = ?1",
+            params![design, MAX_REVIEW_ATTEMPTS],
+        )
+        .unwrap();
+    assert!(db.enqueue_project_plan_reviews().unwrap().is_empty());
+    let stalled = db.project_plan_for_design_task(&design).unwrap().unwrap();
+    assert_eq!(stalled.review.status, ProjectPlanReviewStatus::Escalated);
+    assert!(
+        stalled
+            .review
+            .history
+            .last()
+            .is_some_and(|round| { round.verdict == ProjectPlanReviewVerdict::Escalate && round.event_id.is_none() }),
+        "stalled-review history round must lack a coordinator event_id: {:?}",
+        stalled.review.history
+    );
+    let stalled_refusal = submit_run_done_delivered(&db, &execution, "done-stalled");
+    assert_eq!(stalled_refusal.state, ProposalState::Rejected);
+    let reason = stalled_refusal.decision_reason.as_deref().unwrap();
+    assert!(
+        !reason.contains(owner_question),
+        "stalled-review escalation must not claim the review raised a question: {reason}"
+    );
+    assert!(
+        reason.contains("Background coordinator editorial review failed"),
+        "stalled-review refusal must use the stored summary: {reason}"
+    );
+    assert!(reason.contains(instruction), "{reason}");
+    assert!(!reason.contains(".;"), "{reason}");
+
+    // Merged design with a still-unapproved plan.
+    let (_dir2, db2, design2, execution2) = fixture();
+    submit_with_bg(&db2, &design2, &execution2, &plan("Merged pending"), "merged-1");
+    db2.connect()
+        .unwrap()
+        .execute("UPDATE tasks SET status = 'in_review' WHERE id = ?1", [&design2])
+        .unwrap();
+    db2.observe_chore_pr_merged_with_plan_gate(&design2, "https://github.com/o/r/pull/7", true)
+        .unwrap();
+    let merged = db2.project_plan_for_design_task(&design2).unwrap().unwrap();
+    assert_eq!(merged.review.status, ProjectPlanReviewStatus::Escalated);
+    assert!(
+        merged
+            .review
+            .history
+            .last()
+            .is_some_and(|round| { round.verdict == ProjectPlanReviewVerdict::Escalate && round.event_id.is_none() }),
+        "merged-design history round must lack a coordinator event_id: {:?}",
+        merged.review.history
+    );
+    let merged_reason = db2
+        .unapproved_project_plan_blocker_for_execution(&execution2, true)
+        .unwrap()
+        .expect("merged unapproved plan must refuse delivery");
+    assert!(
+        !merged_reason.contains(owner_question),
+        "merged-design escalation must not claim the review raised a question: {merged_reason}"
+    );
+    assert!(
+        merged_reason.contains("Design PR merged while the stored plan was still awaiting editorial approval"),
+        "merged-design refusal must use the stored summary: {merged_reason}"
+    );
+    assert!(merged_reason.contains(instruction), "{merged_reason}");
+}
+
+#[test]
 fn design_revision_that_did_not_submit_pending_plan_is_not_held_and_is_not_promised_delivery() {
     let instruction = "Do not sleep or poll, and do not declare yourself blocked; end your turn now, and the decision will be sent to you.";
     let not_routed = "This run did not submit that plan and will not receive the decision";

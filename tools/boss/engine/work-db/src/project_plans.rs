@@ -1305,31 +1305,7 @@ impl WorkDb {
     /// work item id, if one exists.
     pub fn open_project_plan_escalation_for_target(&self, id: &str) -> Result<Option<OpenProjectPlanEscalation>> {
         let conn = self.connect()?;
-        let row: Option<(String, String, String, String, Option<String>)> = conn
-            .query_row(
-                "SELECT p.design_task_id, q.work_item_id, p.submitted_execution_id,
-                        p.review_findings_json, p.review_summary
-                 FROM project_plan_proposals p
-                 JOIN operator_questions q ON q.id = p.escalation_question_id
-                 WHERE (q.id = ?1 OR q.work_item_id = ?1)
-                   AND q.status = 'open'
-                   AND p.review_status = 'escalated'
-                 LIMIT 1",
-                [id],
-                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?)),
-            )
-            .optional()?;
-        let Some((design_task_id, work_item_id, submitted_execution_id, findings_json, summary)) = row else {
-            return Ok(None);
-        };
-        let findings: Vec<String> = serde_json::from_str(&findings_json).unwrap_or_default();
-        Ok(Some(OpenProjectPlanEscalation {
-            design_task_id,
-            work_item_id,
-            submitted_execution_id,
-            findings,
-            summary,
-        }))
+        open_project_plan_escalation_for_target_in_tx(&conn, id)
     }
 
     /// When editorial review returns findings and no live worker can take
@@ -2095,6 +2071,17 @@ fn load_design_plan_requiring_review_in_tx(
     Ok(Some(stored))
 }
 
+/// True when the latest history round is a coordinator `Escalate` verdict
+/// (those rounds carry a gatekeeper `event_id`). Engine-driven escalations
+/// from [`mark_plan_escalated_in_tx`] write `review_verdict = escalate` too,
+/// but their history rounds have no `event_id`.
+fn last_history_round_is_coordinator_escalate(review: &ProjectPlanEditorialReview) -> bool {
+    review
+        .history
+        .last()
+        .is_some_and(|round| round.verdict == ProjectPlanReviewVerdict::Escalate && round.event_id.is_some())
+}
+
 fn format_plan_wait_reason(tx: &Connection, stored: &ProjectPlanRecord, execution_id: &str) -> Result<Option<String>> {
     let round = stored.review.round.max(1);
     let max_rounds = DEFAULT_MAX_PROJECT_PLAN_REVIEW_ROUNDS;
@@ -2119,9 +2106,19 @@ fn format_plan_wait_reason(tx: &Connection, stored: &ProjectPlanRecord, executio
                 format!(
                     "Submitted project plan reached the editorial review cap (round {round} of {max_rounds}) and was escalated for an owner decision"
                 )
-            } else if stored.review.verdict == Some(ProjectPlanReviewVerdict::Escalate) {
+            } else if last_history_round_is_coordinator_escalate(&stored.review) {
                 format!(
                     "Submitted project plan was escalated for an owner decision (round {round} of {max_rounds}) because the review raised a question that needs the owner"
+                )
+            } else if let Some(summary) = stored
+                .review
+                .summary
+                .as_deref()
+                .map(|summary| summary.trim().trim_end_matches('.'))
+                .filter(|s| !s.is_empty())
+            {
+                format!(
+                    "Submitted project plan is awaiting an owner decision (round {round} of {max_rounds}): {summary}"
                 )
             } else {
                 format!("Submitted project plan is awaiting an owner decision (round {round} of {max_rounds})")
@@ -2859,3 +2856,35 @@ pub(crate) fn dismiss_escalation_in_tx(
 
 #[cfg(test)]
 mod tests;
+
+/// Resolve the currently open escalation using the same connection as the dismissal.
+pub(crate) fn open_project_plan_escalation_for_target_in_tx(
+    conn: &Connection,
+    id: &str,
+) -> Result<Option<OpenProjectPlanEscalation>> {
+    let row: Option<(String, String, String, String, Option<String>)> = conn
+        .query_row(
+            "SELECT p.design_task_id, q.work_item_id, p.submitted_execution_id,
+                        p.review_findings_json, p.review_summary
+                 FROM project_plan_proposals p
+                 JOIN operator_questions q ON q.id = p.escalation_question_id
+                 WHERE (q.id = ?1 OR q.work_item_id = ?1)
+                   AND q.status = 'open'
+                   AND p.review_status = 'escalated'
+                 LIMIT 1",
+            [id],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?)),
+        )
+        .optional()?;
+    let Some((design_task_id, work_item_id, submitted_execution_id, findings_json, summary)) = row else {
+        return Ok(None);
+    };
+    let findings: Vec<String> = serde_json::from_str(&findings_json).unwrap_or_default();
+    Ok(Some(OpenProjectPlanEscalation {
+        design_task_id,
+        work_item_id,
+        submitted_execution_id,
+        findings,
+        summary,
+    }))
+}

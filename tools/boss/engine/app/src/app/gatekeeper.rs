@@ -810,6 +810,57 @@ pub(super) fn deliver_project_plan_escalation_answer_feedback(
     }
 }
 
+/// Notify a still-live design (or design-revision) worker that the owner
+/// dismissed the escalated project-plan card. The plan is already
+/// `changes_requested`; the probe tells the waiting run to respect the owner's
+/// dismissal hold rather than resubmitting.
+pub(super) fn deliver_project_plan_escalation_dismissal_feedback(
+    server_state: &Arc<ServerState>,
+    work_db: &boss_work_db::WorkDb,
+    escalation: &boss_work_db::project_plans::OpenProjectPlanEscalation,
+    note: Option<&str>,
+) {
+    let delivery_fix_enabled = server_state
+        .feature_flags
+        .is_enabled(boss_feature_flags::PROJECT_PLAN_REVIEW_DELIVERY_FLAG);
+    if !delivery_fix_enabled {
+        return;
+    }
+    release_project_plan_review_wait(
+        server_state,
+        Some(&escalation.submitted_execution_id),
+        &escalation.work_item_id,
+    );
+    let dismissed = match note.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(note) => {
+            format!("The repo owner dismissed the escalation card ({note}) without approving the project plan.")
+        }
+        None => "The repo owner dismissed the escalation card without approving the project plan.".to_owned(),
+    };
+    let message = format!(
+        "[project-plan-review] {dismissed} The stored plan is back in changes-requested. \
+         The owner has set the plan aside; do not resubmit it or raise another owner question. \
+         The task remains on hold until the owner explicitly starts it. End your turn now."
+    );
+    let probed = queue_and_dispatch_project_plan_probe(
+        server_state,
+        Some(&escalation.submitted_execution_id),
+        &escalation.work_item_id,
+        message,
+        "escalation_owner_dismissed",
+        delivery_fix_enabled,
+    );
+    if !probed && delivery_fix_enabled {
+        let _ = surface_unroutable_project_plan_review_if_needed(
+            server_state,
+            work_db,
+            Some(&escalation.submitted_execution_id),
+            &escalation.work_item_id,
+            "escalation_owner_dismissed",
+        );
+    }
+}
+
 /// Deliver background-coordinator project-plan editorial review feedback (or
 /// approval / escalation notice) to the running design worker through the
 /// engine's existing probe queue (`queue_probe` + `dispatch_probe_now`),

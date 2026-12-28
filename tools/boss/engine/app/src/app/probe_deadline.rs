@@ -70,11 +70,15 @@ impl ServerState {
             .unwrap_or(ProbeDeliveryState::Undeliverable)
     }
 
-    /// Restart the idle delivery budget for still-queued project-plan review
+    /// Extend the idle delivery budget for still-queued project-plan review
     /// probes on `run_id`. Called at a turn boundary so a decision that sat
     /// through a long Working turn is not expired the moment the worker goes
     /// idle, while a genuine failure to deliver to an idle worker still hits
     /// [`NON_INTERRUPTING_QUEUE_TIMEOUT`].
+    ///
+    /// Only the stored deadlines are updated. The watcher spawned at queue
+    /// time follows the new deadline through [`ExpireStep::WaitUntil`]; this
+    /// must not spawn another watcher.
     pub(super) fn restart_queued_project_plan_review_probe_deadlines(&self, run_id: &str) {
         if !self
             .feature_flags
@@ -86,36 +90,29 @@ impl ServerState {
         let budget = NON_INTERRUPTING_QUEUE_TIMEOUT;
         let deadline = now + budget;
         let max_deadline = now + PROBE_MAX_DELIVERY_LIFETIME;
-        let mut ids = Vec::new();
-        {
-            let mut pending = self.pane.pending_probes.lock().expect("pending_probes mutex poisoned");
-            let mut records = self
-                .pane
-                .probe_lifecycle
-                .lock()
-                .expect("probe_lifecycle mutex poisoned");
-            let Some(queue) = pending.get_mut(run_id) else {
-                return;
-            };
-            for probe in queue.iter_mut() {
-                if !matches!(probe.origin, super::probes::ProbeOrigin::ProjectPlanReview) {
-                    continue;
-                }
-                let Some(record) = records.get_mut(&probe.probe_id) else {
-                    continue;
-                };
-                if record.state != ProbeDeliveryState::Queued {
-                    continue;
-                }
-                probe.deadline = deadline;
-                record.deadline = Some(deadline);
-                record.max_deadline = Some(max_deadline);
-                record.deadline_budget = Some(budget);
-                ids.push(probe.probe_id.clone());
+        let mut pending = self.pane.pending_probes.lock().expect("pending_probes mutex poisoned");
+        let mut records = self
+            .pane
+            .probe_lifecycle
+            .lock()
+            .expect("probe_lifecycle mutex poisoned");
+        let Some(queue) = pending.get_mut(run_id) else {
+            return;
+        };
+        for probe in queue.iter_mut() {
+            if !matches!(probe.origin, super::probes::ProbeOrigin::ProjectPlanReview) {
+                continue;
             }
-        }
-        for id in ids {
-            self.watch_probe_deadline(run_id, &id, deadline);
+            let Some(record) = records.get_mut(&probe.probe_id) else {
+                continue;
+            };
+            if record.state != ProbeDeliveryState::Queued {
+                continue;
+            }
+            probe.deadline = deadline;
+            record.deadline = Some(deadline);
+            record.max_deadline = Some(max_deadline);
+            record.deadline_budget = Some(budget);
         }
     }
 

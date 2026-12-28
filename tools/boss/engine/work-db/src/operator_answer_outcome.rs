@@ -7,6 +7,8 @@ use super::*;
 pub struct OperatorAnswerOutcome {
     /// The answered task as it stands after the answer.
     pub item: WorkItem,
+    /// Escalation closed by this dismissal; absent for an idempotent retry.
+    pub dismissed_plan_escalation: Option<crate::project_plans::OpenProjectPlanEscalation>,
     /// See [`WorkDb::answer_operator_question`].
     #[builder(default)]
     pub minted_execution: bool,

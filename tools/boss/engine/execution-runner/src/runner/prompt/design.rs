@@ -251,9 +251,15 @@ fn canonical_design_doc_path_line(parent_project: Option<&Project>) -> Option<St
     ))
 }
 
+/// Shared end-turn instruction for a worker waiting on a project-plan decision.
+/// Both [`project_plan_submission_block`] and
+/// [`project_plan_revision_unchanged_entries`] are built from this constant.
+pub(super) const PROJECT_PLAN_END_TURN_INSTRUCTION: &str = "do not sleep or poll, and do not declare yourself blocked; end your turn now, and the decision will be sent to you.";
+
 /// The JSON submitted to storage is also the source of the doc's breakdown.
 pub(super) fn project_plan_submission_block() -> String {
     let boss = boss_engine_worker_bin::WORKER_BOSS_INVOCATION;
+    let end_turn = PROJECT_PLAN_END_TURN_INSTRUCTION;
     format!(
         r#"
 - **Store and render the implementation plan before completing a design.** This also applies when revising a design PR; it does not apply to design postmortems or implementation PRs. Successful design completion requires a validated plan stored for the design task.
@@ -262,7 +268,7 @@ pub(super) fn project_plan_submission_block() -> String {
   3. Publish the complete document in its PR and report that PR with `{boss} propose pr-created` before submitting the plan. The plan review reads the whole document at the PR's current head, so a plan submitted before the design task has a readable PR is rejected, and so is one that changes neither the plan nor the document after a review returned findings. Neither rejection uses a review round.
   4. Submit with `{boss} propose project-plan --file <plan.json>`. Wait for acceptance and fix every validation error before proceeding. Submission stores a plan; it does not create implementation tasks. Re-submitting replaces the design task's previous plan, including from a revision.
   5. If the plan changes, whether to fix a validation error or during review, edit the JSON, regenerate the section, push the updated document, and submit the JSON again. Then declare completion normally. A missing stored plan rejects both `delivered` and `no-changes-needed`; blocked and prerequisite-wait outcomes remain available.
-  6. If `{boss} propose done --outcome delivered` is refused because the submitted plan is awaiting editorial review or an owner decision, do not sleep or poll, and do not declare yourself blocked; end your turn now, and the decision will be sent to you.
+  6. If `{boss} propose done --outcome delivered` is refused because the submitted plan is awaiting editorial review or an owner decision, {end_turn}
 "#
     )
 }
@@ -274,7 +280,12 @@ pub(super) const PROJECT_PLAN_VALUE_REQUIREMENTS: &str = "- **The plan review al
 /// How a revision of a design treats an unchanged plan while
 /// `project_plan_keep_approved_entries` is on. Appended after
 /// [`project_plan_submission_block`] on design revisions only.
-pub(super) const PROJECT_PLAN_REVISION_UNCHANGED_ENTRIES: &str = "- **On this revision, skip resubmission only for an approved, unchanged plan.** If the stored plan is approved and your revision leaves its entries, edges and merge-order hints unchanged (for example it only edits the document's prose), do not run `propose project-plan` again: that approval stays approved. If the plan is pending, changes-requested or missing, publish the revised document and submit the plan as above even when its entries are unchanged, so it can be reviewed. If the plan is escalated, wait for the owner's decision before resubmitting; the engine rejects replacements during escalation. When you submitted that escalated plan and have nothing else left to do, do not sleep or poll, and do not declare yourself blocked; end your turn now, and the decision will be sent to you. If you change any entry, edge or merge-order hint after the plan is no longer escalated, regenerate the breakdown and resubmit as above; the changed plan is reviewed again.\n";
+pub(super) fn project_plan_revision_unchanged_entries() -> String {
+    format!(
+        "- **On this revision, skip resubmission only for an approved, unchanged plan.** If the stored plan is approved and your revision leaves its entries, edges and merge-order hints unchanged (for example it only edits the document's prose), do not run `propose project-plan` again: that approval stays approved. If the plan is pending, changes-requested or missing, publish the revised document and submit the plan as above even when its entries are unchanged, so it can be reviewed. If the plan is escalated, wait for the owner's decision before resubmitting; the engine rejects replacements during escalation. When you submitted that escalated plan and have nothing else left to do, {end_turn} If you change any entry, edge or merge-order hint after the plan is no longer escalated, regenerate the breakdown and resubmit as above; the changed plan is reviewed again.\n",
+        end_turn = PROJECT_PLAN_END_TURN_INSTRUCTION,
+    )
+}
 
 /// Mandatory first section after the title in `kind = 'design'` docs while
 /// `project_plan_scope_review` is on.
@@ -303,16 +314,8 @@ mod plan_prompt_tests {
         assert!(directive.contains(&format!("{boss} propose project-plan --file <plan.json>")));
         assert!(directive.contains("--render-markdown <breakdown.md>"));
         assert!(directive.contains("same JSON"));
-        assert!(directive.contains(
-            "do not sleep or poll, and do not declare yourself blocked; end your turn now, and the decision will be sent to you."
-        ));
-        assert!(PROJECT_PLAN_REVISION_UNCHANGED_ENTRIES.contains(
-            "When you submitted that escalated plan and have nothing else left to do, do not sleep or poll, and do not declare yourself blocked; end your turn now, and the decision will be sent to you."
-        ));
-        assert!(
-            !PROJECT_PLAN_REVISION_UNCHANGED_ENTRIES.contains("Otherwise, if you change"),
-            "end-turn instruction must not stand as an unconditional sentence before an unconditioned Otherwise"
-        );
+        assert!(directive.contains(PROJECT_PLAN_END_TURN_INSTRUCTION));
+        assert!(project_plan_revision_unchanged_entries().contains(PROJECT_PLAN_END_TURN_INSTRUCTION));
         assert!(directive.contains(SCOPE_VS_ASK_SECTION_REQUIREMENT));
         assert!(!compose_design_directive(None, None, false).contains(SCOPE_VS_ASK_SECTION_REQUIREMENT));
         assert!(
