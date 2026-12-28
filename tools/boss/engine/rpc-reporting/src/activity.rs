@@ -30,7 +30,7 @@ pub async fn handle_get_activity_feed(ctx: Dispatch, req: FrontendRequest) {
     }
 
     let product_id = match product {
-        Some(selector) => match resolve_product(&work_db, &selector) {
+        Some(selector) => match work_db.resolve_product_selector(&selector) {
             Ok(id) => Some(id),
             Err(err) => return send_work_error(&sink, &request_id, &err),
         },
@@ -65,32 +65,6 @@ pub async fn handle_get_activity_feed(ctx: Dispatch, req: FrontendRequest) {
     };
     let feed = boss_work_item_history::build_activity_feed(&snapshot, &query);
     send_response(&sink, &request_id, FrontendEvent::ActivityFeed { feed: Box::new(feed) });
-}
-
-fn resolve_product(work_db: &boss_work_db::WorkDb, selector: &str) -> anyhow::Result<String> {
-    let selector = selector.trim();
-    if selector.is_empty() {
-        anyhow::bail!("product selector must not be empty");
-    }
-    let products = work_db.list_products()?;
-    if let Some(product) = products.iter().find(|product| product.id == selector) {
-        return Ok(product.id.clone());
-    }
-    let lowered = selector.to_ascii_lowercase();
-    if let Some(product) = products
-        .iter()
-        .find(|product| product.slug.to_ascii_lowercase() == lowered)
-    {
-        return Ok(product.id.clone());
-    }
-    anyhow::bail!(
-        "unknown product `{selector}`; use a product id or slug ({})",
-        products
-            .iter()
-            .map(|product| product.slug.as_str())
-            .collect::<Vec<_>>()
-            .join(", ")
-    )
 }
 
 #[cfg(test)]
@@ -154,6 +128,47 @@ mod tests {
         assert_eq!(opened.product.slug, "mono");
         assert_eq!(opened.importance, boss_protocol::ActivityImportance::Key);
         assert_eq!(opened.event.title, "Pull request opened: PR #1");
+    }
+
+    #[tokio::test]
+    async fn resolves_the_product_by_name() {
+        let (state, _dir) = test_services();
+        state
+            .work_db
+            .connect()
+            .unwrap()
+            .execute_batch(
+                "INSERT INTO products (id, name, slug, status, created_at, updated_at)
+                   VALUES ('p1', 'Mono', 'mono', 'active', '1790000000', '1790000000');
+                 INSERT INTO tasks (id, product_id, kind, name, status, created_at, updated_at)
+                   VALUES ('root', 'p1', 'chore', 'Activity target', 'todo',
+                           '1790000000', '1790000000');
+                 INSERT INTO task_status_audit
+                   (id, work_item_id, property, old_value, new_value, actor, changed_at, basis)
+                   VALUES (100, 'root', 'pr_url', NULL,
+                           'https://github.com/example/repo/pull/1', 'engine',
+                           '1790000100', 'test');",
+            )
+            .unwrap();
+        let reply = run_activity_request(
+            &state,
+            FrontendRequest::GetActivityFeed {
+                product: Some("Mono".to_owned()),
+                kinds: Vec::new(),
+                importance: None,
+                limit: None,
+                cursor: None,
+            },
+        )
+        .await;
+        let FrontendEvent::ActivityFeed { feed } = reply else {
+            panic!("expected ActivityFeed, got {reply:?}");
+        };
+        assert!(
+            feed.events
+                .iter()
+                .any(|event| event.event.kind == boss_protocol::WorkItemHistoryEventKind::PrOpened)
+        );
     }
 
     #[tokio::test]

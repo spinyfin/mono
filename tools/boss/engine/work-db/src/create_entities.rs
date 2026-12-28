@@ -219,6 +219,31 @@ impl WorkDb {
         collect_rows(rows)
     }
 
+    /// Resolve a product id, slug, or name to the product's id.
+    ///
+    /// Matching on slug and name is case-insensitive. More than one match is
+    /// an error rather than picking the first.
+    pub fn resolve_product_selector(&self, selector: &str) -> Result<String> {
+        let selector = selector.trim();
+        if selector.is_empty() {
+            bail!("product selector must not be empty");
+        }
+        let products = self.list_products()?;
+        let matches: Vec<_> = products
+            .iter()
+            .filter(|product| {
+                product.id == selector
+                    || product.slug.eq_ignore_ascii_case(selector)
+                    || product.name.eq_ignore_ascii_case(selector)
+            })
+            .collect();
+        match matches.len() {
+            0 => bail!("unknown product: {selector}"),
+            1 => Ok(matches[0].id.clone()),
+            _ => bail!("ambiguous product selector: {selector}"),
+        }
+    }
+
     pub fn create_product(&self, input: CreateProductInput) -> Result<Product> {
         let mut conn = self.connect()?;
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;

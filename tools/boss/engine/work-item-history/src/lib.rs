@@ -1122,19 +1122,20 @@ fn build_audit_event(
             if let Some(question_id) = payload.get("question_id").and_then(Value::as_str) {
                 metadata.insert("question_id".into(), json!(question_id));
             }
-            let answered = row.new_value.as_deref() == Some("answered");
-            let (kind, title, outcome) = if answered {
-                (
-                    WorkItemHistoryEventKind::DecisionRecorded,
-                    "Owner answered".to_owned(),
-                    "answered",
-                )
-            } else {
-                (
+            let (kind, title, outcome) = match row.new_value.as_deref() {
+                Some("needed") => (
                     WorkItemHistoryEventKind::AttentionRaised,
                     "Needs your answer".to_owned(),
                     "needed",
-                )
+                ),
+                Some("answered") => (
+                    WorkItemHistoryEventKind::DecisionRecorded,
+                    "Owner answered".to_owned(),
+                    "answered",
+                ),
+                // Withdrawn, superseded, or answered in the background. Do not
+                // treat these as a new request for the owner.
+                _ => return None,
             };
             (kind, title, None, Some(outcome.to_owned()), Vec::new())
         }

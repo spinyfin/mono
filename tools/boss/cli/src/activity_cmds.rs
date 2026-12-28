@@ -19,7 +19,7 @@ impl From<ActivityImportanceArg> for boss_protocol::ActivityImportance {
 
 #[derive(Debug, Args)]
 pub(crate) struct ActivityArgs {
-    /// Product id or slug. Defaults to every product.
+    /// Product id, slug, or name. Defaults to every product.
     #[arg(long)]
     product: Option<String>,
     /// Event kind to include (for example work_item_started, pr_opened).

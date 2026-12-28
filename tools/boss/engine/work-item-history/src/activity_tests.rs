@@ -263,6 +263,37 @@ fn review_and_question_events_are_one_per_batch_with_revision_link() {
 }
 
 #[test]
+fn closed_owner_question_does_not_emit_a_second_needs_your_answer() {
+    let root = task("root", "chore", None);
+    let rows = vec![
+        row(1, "root", "status", None, Some("todo")),
+        HistoryAuditRow {
+            property: "owner_question".into(),
+            detail: Some(json!({"question_id":"q"}).to_string()),
+            ..row(2, "root", "owner_question", None, Some("needed"))
+        },
+        HistoryAuditRow {
+            property: "owner_question".into(),
+            detail: Some(json!({"question_id":"q","status":"withdrawn"}).to_string()),
+            ..row(3, "root", "owner_question", None, Some("closed"))
+        },
+    ];
+    let feed = build(&snapshot(rows, vec![root]));
+    let questions: Vec<_> = feed
+        .events
+        .iter()
+        .filter(|event| event.event.title == "Needs your answer")
+        .collect();
+    assert_eq!(questions.len(), 1, "{:?}", kinds(&feed));
+    assert_eq!(questions[0].ledger_id, 2);
+    assert!(
+        feed.events
+            .iter()
+            .all(|event| event.event.kind != Kind::AttentionRaised || event.ledger_id == 2)
+    );
+}
+
+#[test]
 fn failed_review_batch_is_ranked_key() {
     let root = task("root", "chore", None);
     let rows = vec![
@@ -377,14 +408,14 @@ fn merge_rows_collapse_to_set_cancelled_and_one_merged() {
         .filter(|event| {
             matches!(
                 event.event.kind,
-                Kind::MergeRequested | Kind::MergeEnded | Kind::PrMerged
+                Kind::MergeRequested | Kind::MergeCancelled | Kind::PrMerged
             )
         })
         .collect();
     assert_eq!(merge.len(), 3, "{:?}", kinds(&feed));
     assert_eq!(merge[0].event.kind, Kind::PrMerged);
     assert_eq!(merge[0].ledger_id, 6);
-    assert_eq!(merge[1].event.kind, Kind::MergeEnded);
+    assert_eq!(merge[1].event.kind, Kind::MergeCancelled);
     assert!(
         merge[1].event.title.contains("the task was deleted"),
         "{}",
@@ -437,7 +468,7 @@ fn dequeue_rows_deduplicate_per_request_preferring_specific_reason() {
     // The oldest row keeps the event's identity; the later row sharpens the reason.
     assert_eq!(removals[1].ledger_id, 3);
     for removal in &removals {
-        assert_eq!(removal.event.kind, Kind::MergeDeferred);
+        assert_eq!(removal.event.kind, Kind::MergeDequeued);
         assert!(
             removal.event.title.contains("required checks failed"),
             "expected specific reason, got: {}",
@@ -704,7 +735,7 @@ fn merge_events_agree_with_plain_per_item_history() {
         .build();
     let history = build_work_item_history(&snapshot, false, 1_790_001_000);
     let activity = build(&snapshot_for_agreement(root, rows));
-    let merge_kinds = [Kind::MergeRequested, Kind::MergeEnded, Kind::MergeDeferred];
+    let merge_kinds = [Kind::MergeRequested, Kind::MergeCancelled, Kind::MergeDequeued];
     let feed_events: Vec<_> = activity
         .events
         .iter()
@@ -763,8 +794,8 @@ fn activity_only_event_kinds_always_carry_normalized_times() {
     ];
     let feed = build(&snapshot(rows, vec![root]));
     for kind in [
-        Kind::MergeEnded,
-        Kind::MergeDeferred,
+        Kind::MergeCancelled,
+        Kind::MergeDequeued,
         Kind::ReviewStarted,
         Kind::WorkItemDeleted,
         Kind::WorkItemFailed,
@@ -961,8 +992,46 @@ fn queue_first_request_stays_visible_after_removal_and_cancellation() {
             .count(),
         1
     );
-    assert!(feed.events.iter().any(|e| e.event.kind == Kind::MergeEnded));
-    assert!(feed.events.iter().any(|e| e.event.kind == Kind::MergeDeferred));
+    assert!(feed.events.iter().any(|e| e.event.kind == Kind::MergeCancelled));
+    assert!(feed.events.iter().any(|e| e.event.kind == Kind::MergeDequeued));
+}
+
+#[test]
+fn filtering_the_feed_by_merge_cancelled_and_merge_dequeued_returns_those_events() {
+    let rows = ["accepted", "dequeued", "cleared"]
+        .iter()
+        .enumerate()
+        .map(|(i, event)| {
+            row(
+                i as i64 + 10,
+                "root",
+                "merge_intent",
+                None,
+                Some(&json!({"event": event, "pr_url": PR}).to_string()),
+            )
+        })
+        .collect();
+    let snapshot = snapshot(rows, vec![task("root", "chore", None)]);
+    let cancelled = build_activity_feed(
+        &snapshot,
+        &ActivityFeedQuery {
+            kinds: vec![Kind::MergeCancelled],
+            limit: 100,
+            ..Default::default()
+        },
+    );
+    assert_eq!(cancelled.events.len(), 1, "{:?}", kinds(&cancelled));
+    assert_eq!(cancelled.events[0].event.kind, Kind::MergeCancelled);
+    let dequeued = build_activity_feed(
+        &snapshot,
+        &ActivityFeedQuery {
+            kinds: vec![Kind::MergeDequeued],
+            limit: 100,
+            ..Default::default()
+        },
+    );
+    assert_eq!(dequeued.events.len(), 1, "{:?}", kinds(&dequeued));
+    assert_eq!(dequeued.events[0].event.kind, Kind::MergeDequeued);
 }
 
 #[test]

@@ -62,7 +62,7 @@ pub fn execute_operation(
                 db.list_coordinator_threads(None, include_closed, search, 500)?
             } else {
                 let resolved_product = match product_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-                    Some(selector) => Some(resolve_product_selector(db, selector)?),
+                    Some(selector) => Some(db.resolve_product_selector(selector)?),
                     None => selected_product.map(str::to_owned),
                 };
                 match resolved_product {
@@ -175,7 +175,7 @@ pub fn execute_operation(
             }
 
             let explicit_product = match product_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-                Some(selector) => Some(resolve_product_selector(db, selector)?),
+                Some(selector) => Some(db.resolve_product_selector(selector)?),
                 None => None,
             };
 
@@ -334,19 +334,6 @@ pub fn execute_operation(
                 Some((vec![updated], Vec::new())),
             ))
         }
-    }
-}
-
-fn resolve_product_selector(db: &WorkDb, selector: &str) -> Result<String> {
-    let products = db.list_products()?;
-    let matches: Vec<_> = products
-        .into_iter()
-        .filter(|p| p.id == selector || p.slug.eq_ignore_ascii_case(selector) || p.name.eq_ignore_ascii_case(selector))
-        .collect();
-    match matches.len() {
-        0 => anyhow::bail!("unknown product: {selector}"),
-        1 => Ok(matches[0].id.clone()),
-        _ => anyhow::bail!("ambiguous product selector: {selector}"),
     }
 }
 

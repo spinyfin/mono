@@ -398,6 +398,13 @@ final class WorkItemHistoryTests: XCTestCase {
         XCTAssertEqual(WorkItemHistoryPresentation.icon(decoded.kind), "clock")
     }
 
+    func testMergeCancelledAndDequeuedUseTheSameIconsAsEndedAndDeferred() {
+        XCTAssertEqual(WorkItemHistoryPresentation.icon("merge_cancelled"), "xmark.circle")
+        XCTAssertEqual(WorkItemHistoryPresentation.icon("merge_dequeued"), "pause.circle")
+        XCTAssertEqual(WorkItemHistoryPresentation.icon("merge_ended"), "xmark.circle")
+        XCTAssertEqual(WorkItemHistoryPresentation.icon("merge_deferred"), "pause.circle")
+    }
+
     @MainActor func testHistoryErrorsStayScopedToTheirRequest() {
         let model = ChatViewModel(socketPath: "/tmp/history-test.sock")
         model.workItemHistories["root"] = WorkItemHistoryState()

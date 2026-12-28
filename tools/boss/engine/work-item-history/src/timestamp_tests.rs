@@ -80,13 +80,16 @@ fn scenario(kind: WorkItemHistoryEventKind) -> WorkItemHistorySnapshot {
         PrHeadUpdated => s.audit_rows.push(audit("pr_head_sha", "before", "after")),
         CiResult => s.audit_rows.push(audit("ci_required_state", "pending", "passed")),
         ExecutionAbandoned => s.audit_rows.push(audit("execution_abandoned", "running", "abandoned")),
-        MergeRequested | MergeQueued | MergeNote | MergeDeferred | MergeEnded | PrMerged => {
+        MergeRequested | MergeQueued | MergeNote | MergeCancelled | MergeDequeued | MergeDeferred | MergeEnded
+        | PrMerged => {
             let event = match kind {
                 MergeRequested => "accepted",
                 MergeQueued => "enqueued",
                 MergeNote => "an_unknown_name",
-                MergeDeferred => "dequeued",
-                MergeEnded => "cleared",
+                MergeCancelled => "cleared",
+                MergeDequeued => "dequeued",
+                MergeDeferred => "confirmation_required",
+                MergeEnded => "attempt_failed",
                 PrMerged => "merged",
                 _ => unreachable!(),
             };
@@ -156,9 +159,7 @@ fn every_event_kind_produced_from_current_records_has_an_occurrence_time() {
     for &kind in WorkItemHistoryEventKind::ALL {
         if matches!(
             kind,
-            WorkItemHistoryEventKind::MergeCancelled
-                | WorkItemHistoryEventKind::MergeDequeued
-                | WorkItemHistoryEventKind::ReviewStarted
+            WorkItemHistoryEventKind::ReviewStarted
                 | WorkItemHistoryEventKind::WorkItemDeleted
                 | WorkItemHistoryEventKind::WorkItemFailed
                 | WorkItemHistoryEventKind::WorkItemResumed

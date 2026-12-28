@@ -1,5 +1,6 @@
 //! Following the activity events recorded in the task status ledger, so clients
-//! can be told which products to refresh.
+//! can be told which products to refresh, and building bounded feed snapshots
+//! for `GetActivityFeed` / `boss activity`.
 
 use std::collections::{HashMap, HashSet};
 
@@ -18,8 +19,9 @@ pub const ACTIVITY_SCAN_LIMIT: usize = 2_000;
 /// families in it. The documented synthetic ledger fixture holds 120,000 rows
 /// for 7,305 tasks (~16.4 rows/item on average), so 32,800 rows is an
 /// average-based estimate for 2,000 distinct items, not a worst case. Each
-/// side of the window gets its own allowance; hitting it returns an error
-/// instead of silently truncating family history.
+/// side of the window gets its own allowance. Hitting it halves the scan
+/// window until the context fits; only a one-row window that still does not
+/// fit returns an error, rather than silently truncating family history.
 pub const ACTIVITY_CONTEXT_LIMIT: usize = 64_000;
 
 const ACTIVITY_PROPERTIES: [&str; 13] = [
@@ -203,6 +205,10 @@ fn load_scan_tasks(conn: &Connection, rows: &[HistoryAuditRow]) -> Result<HashMa
         .collect();
     // Walk up revision chains, then down to every revision of the roots the
     // scan touched, so a row from a revision resolves to its parent item.
+    // Track ids whose children have already been queried: newly found
+    // children are inserted into `tasks` immediately, and must still go
+    // onto `next` so nested revisions are loaded too.
+    let mut children_queried: HashSet<String> = HashSet::new();
     for _ in 0..crate::chain_helpers::MAX_CHAIN_DEPTH {
         let loaded = load_task_rows(conn, &frontier)?;
         let mut next = Vec::new();
@@ -215,7 +221,9 @@ fn load_scan_tasks(conn: &Connection, rows: &[HistoryAuditRow]) -> Result<HashMa
             {
                 next.push(parent.clone());
             }
-            children_parents.push(task.id.clone());
+            if children_queried.insert(task.id.clone()) {
+                children_parents.push(task.id.clone());
+            }
             tasks.insert(task.id.clone(), task);
         }
         if !children_parents.is_empty() {
@@ -232,13 +240,12 @@ fn load_scan_tasks(conn: &Connection, rows: &[HistoryAuditRow]) -> Result<HashMa
                 .query_map(params_from_iter(children_parents.iter()), map_activity_task)?
                 .collect::<rusqlite::Result<Vec<_>>>()?;
             for child in children {
-                if !tasks.contains_key(&child.id) {
+                if !children_queried.contains(&child.id) {
                     next.push(child.id.clone());
                 }
                 tasks.insert(child.id.clone(), child);
             }
         }
-        next.retain(|id| !tasks.contains_key(id));
         next.sort();
         next.dedup();
         if next.is_empty() {
@@ -305,7 +312,7 @@ fn context_rows(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_support::{create_test_chore, create_test_product, open_db};
+    use crate::test_support::{create_test_chore, create_test_product, create_test_product_named, open_db};
 
     fn insert_audit(conn: &Connection, id: i64, item: &str, property: &str, new_value: &str) {
         conn.execute(
@@ -377,6 +384,28 @@ mod tests {
     }
 
     #[test]
+    fn context_walks_down_nested_revision_chains() {
+        let (_dir, db) = open_db();
+        let product = create_test_product(&db);
+        let root = create_test_chore(&db, &product.id, "Root");
+        let conn = db.connect().unwrap();
+        conn.execute(
+            "INSERT INTO tasks (id, product_id, kind, name, status, parent_task_id, created_at, updated_at)
+             VALUES ('rev1', ?1, 'revision', 'First revision', 'todo', ?2, '1790000000', '1790000000'),
+                    ('rev2', ?1, 'revision', 'Nested revision', 'todo', 'rev1', '1790000000', '1790000000')",
+            params![product.id, root.id],
+        )
+        .unwrap();
+        insert_audit(&conn, 100, &root.id, "status", "active");
+        drop(conn);
+        let snapshot = db.activity_feed_snapshot(None, 10, 100).unwrap();
+        let ids: HashSet<_> = snapshot.tasks.iter().map(|task| task.id.as_str()).collect();
+        assert!(ids.contains(root.id.as_str()), "missing root: {ids:?}");
+        assert!(ids.contains("rev1"), "missing first-level revision: {ids:?}");
+        assert!(ids.contains("rev2"), "missing nested revision: {ids:?}");
+    }
+
+    #[test]
     fn context_cap_hit_returns_an_error_instead_of_truncating_silently() {
         let (_dir, db) = open_db();
         let product = create_test_product(&db);
@@ -410,5 +439,34 @@ mod tests {
         let snapshot = db.activity_feed_snapshot(None, 2, 5).unwrap();
         assert_eq!(snapshot.rows.iter().map(|row| row.id).collect::<Vec<_>>(), vec![6]);
         assert_eq!(snapshot.next_cursor, Some(6));
+    }
+
+    #[test]
+    fn resolve_product_selector_accepts_id_slug_and_name() {
+        let (_dir, db) = open_db();
+        let product = create_test_product_named(&db, "Mono");
+        assert_eq!(db.resolve_product_selector(&product.id).unwrap(), product.id);
+        assert_eq!(db.resolve_product_selector("mono").unwrap(), product.id);
+        assert_eq!(db.resolve_product_selector("MONO").unwrap(), product.id);
+        assert_eq!(db.resolve_product_selector("Mono").unwrap(), product.id);
+        assert!(
+            db.resolve_product_selector("")
+                .unwrap_err()
+                .to_string()
+                .contains("empty")
+        );
+        assert!(
+            db.resolve_product_selector("missing")
+                .unwrap_err()
+                .to_string()
+                .contains("unknown product")
+        );
+        let _other = create_test_product_named(&db, "Mono");
+        assert!(
+            db.resolve_product_selector("Mono")
+                .unwrap_err()
+                .to_string()
+                .contains("ambiguous")
+        );
     }
 }
