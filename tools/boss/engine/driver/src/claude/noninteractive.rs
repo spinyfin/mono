@@ -7,9 +7,30 @@
 
 use crate::EnvDirective;
 
-/// Disable built-in content panels without disabling Boss's lifecycle hooks,
-/// repository instructions, or the CLI's security mod. Settings supplied with
-/// `--settings` override personal/project plugin preferences for this launch.
+/// Known official language server plugins to disable so workers do not spawn
+/// local LSP processes (e.g. Xcode's `sourcekit-lsp`) outside Bazel remote
+/// execution. Claude Code exposes no standalone setting or flag that disables
+/// only language servers without also dropping other user plugins or hooks
+/// (`--bare` and `--safe-mode` are too broad), so new LSP plugins must be
+/// added here by name.
+const DISABLED_LSP_PLUGINS: &[&str] = &[
+    "swift-lsp@claude-plugins-official",
+    "rust-analyzer-lsp@claude-plugins-official",
+    "clangd-lsp@claude-plugins-official",
+    "csharp-lsp@claude-plugins-official",
+    "gopls-lsp@claude-plugins-official",
+    "jdtls-lsp@claude-plugins-official",
+    "kotlin-lsp@claude-plugins-official",
+    "lua-lsp@claude-plugins-official",
+    "php-lsp@claude-plugins-official",
+    "pyright-lsp@claude-plugins-official",
+    "typescript-lsp@claude-plugins-official",
+];
+
+/// Disable built-in content panels and language server plugins without
+/// disabling Boss's lifecycle hooks, repository instructions, other user
+/// plugins, or the CLI's security mod. Settings supplied with `--settings`
+/// override personal/project plugin preferences for this launch.
 pub fn apply_settings(value: &mut serde_json::Value) {
     for plugin in [
         "cc-plugin-plan@builtin",
@@ -17,7 +38,10 @@ pub fn apply_settings(value: &mut serde_json::Value) {
         "cc-plugin-easel@builtin",
         "cc-plugin-you-should-know@builtin",
         "cc-plugin-btw@builtin",
-    ] {
+    ]
+    .into_iter()
+    .chain(DISABLED_LSP_PLUGINS.iter().copied())
+    {
         value["enabledPlugins"][plugin] = false.into();
     }
     // Also suppress classic approval/question dialogs and MCP elicitation.
@@ -63,6 +87,24 @@ mod tests {
         assert_eq!(settings["hooks"], original["hooks"]);
         assert_eq!(settings["env"]["DISABLE_AUTOUPDATER"], "1");
         assert_eq!(settings["env"]["UNRELATED"], "kept");
+    }
+
+    #[test]
+    fn settings_disable_user_enabled_language_server_plugins_and_keep_others() {
+        let mut settings = serde_json::json!({
+            "enabledPlugins": {
+                "swift-lsp@claude-plugins-official": true,
+                "rust-analyzer-lsp@claude-plugins-official": true,
+                "other@team": true
+            }
+        });
+        apply_settings(&mut settings);
+        assert_eq!(settings["enabledPlugins"]["swift-lsp@claude-plugins-official"], false);
+        assert_eq!(
+            settings["enabledPlugins"]["rust-analyzer-lsp@claude-plugins-official"],
+            false
+        );
+        assert_eq!(settings["enabledPlugins"]["other@team"], true);
     }
 
     #[test]
