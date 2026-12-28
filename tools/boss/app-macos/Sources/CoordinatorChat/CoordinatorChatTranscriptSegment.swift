@@ -8,11 +8,15 @@ import Foundation
 /// their first entry (`anchorAtEnd = false`) so appending new live messages
 /// preserves `LazyVStack` identity.
 ///
-/// Compact automatic engine/peer reports over the mounting thresholds get
-/// their own always-mounted segment regardless of expansion, so an opened
-/// multi-screen report keeps a measured height. Neighbouring short runs stay
-/// lazy: opening or closing the report does not change neighbouring segment
-/// ids or containers, and collapsed compact cards do not force-mount neighbours.
+/// Compact automatic engine/peer reports stay in lazy runs unless they exceed
+/// the raw 4 KB / 40-newline mounting thresholds. Ordinary 3–4 KB wrapping
+/// reports therefore stay virtualized whether collapsed or opened — the wrapped
+/// visual-line heuristic that trips at about 2.9 KB would otherwise mount every
+/// compact card. Reports that do exceed those raw thresholds occupy their own
+/// always-mounted segment so an opened multi-screen body keeps a measured
+/// height. Neighbouring short runs stay lazy: opening or closing the report
+/// does not change neighbouring segment ids or containers, and collapsed
+/// compact cards do not force-mount neighbours.
 enum CoordinatorChatTimelineSegment: Identifiable {
     case mounted(CoordinatorChatTimelineEntry)
     case lazy([CoordinatorChatTimelineEntry], anchorAtEnd: Bool)
@@ -101,27 +105,43 @@ enum CoordinatorChatTimelineSegment: Identifiable {
     }
 
     static func oversizedPlacement(of message: CoordinatorChatMessageItem) -> OversizedPlacement {
-        guard exceedsMountingThresholds(message) else { return .none }
-        if CoordinatorChatLargeMessagePresentation.isAutomaticRole(message.role),
-           CoordinatorChatLargeMessagePresentation(text: message.text, role: message.role).isCompactAutomatic {
+        let compactAutomatic = CoordinatorChatLargeMessagePresentation.isAutomaticRole(message.role)
+            && CoordinatorChatLargeMessagePresentation(text: message.text, role: message.role).isCompactAutomatic
+        if compactAutomatic {
+            // Collapsed compact cards are one row, so wrapped visual lines must
+            // not isolate ordinary 3–4 KB reports. Isolate only when the raw
+            // byte or newline thresholds that mark multi-screen bodies trip;
+            // classification is independent of expansion so toggle does not
+            // re-segment neighbours.
+            guard exceedsRawMountingThresholds(message) else { return .none }
             return .isolated
         }
+        guard exceedsMountingThresholds(message) else { return .none }
         return .withShortNeighbours
     }
 
-    private static func exceedsMountingThresholds(_ message: CoordinatorChatMessageItem) -> Bool {
+    private static func exceedsRawMountingThresholds(_ message: CoordinatorChatMessageItem) -> Bool {
         if message.text.utf8.count > mountedMessageBytes {
             return true
         }
         var newlines = 0
+        for byte in message.text.utf8 where byte == UInt8(ascii: "\n") {
+            newlines += 1
+            if newlines > mountedMessageLines {
+                return true
+            }
+        }
+        return false
+    }
+
+    private static func exceedsMountingThresholds(_ message: CoordinatorChatMessageItem) -> Bool {
+        if exceedsRawMountingThresholds(message) {
+            return true
+        }
         var visualLines = 0
         var currentLineBytes = 0
         for byte in message.text.utf8 {
             if byte == UInt8(ascii: "\n") {
-                newlines += 1
-                if newlines > mountedMessageLines {
-                    return true
-                }
                 visualLines += max(1, (currentLineBytes + assumedBytesPerVisualLine - 1) / assumedBytesPerVisualLine)
                 if visualLines > mountedVisualLines {
                     return true

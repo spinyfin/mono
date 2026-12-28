@@ -42,11 +42,7 @@ final class CoordinatorChatHistoryScrollbackTests: XCTestCase {
 
     func testCollapsedAutomaticMessagesStayLazyAndTogglingPreservesSegments() {
         let model = CoordinatorChatModel()
-        // Compact automatic (over 25 lines) but under the 4 KB / 40-line / 48
-        // visual-line mounting thresholds, so collapsed cards stay virtualized.
-        let prose = (1...(CoordinatorChatLargeMessagePresentation.automaticLineThreshold + 5))
-            .map { "Report \($0)" }
-            .joined(separator: "\n")
+        let prose = wrappingCompactAutomaticProse()
         let sample = CoordinatorChatMessageItem(
             role: .engine, text: prose, clientMessageId: nil, messageId: nil, sender: nil
         )
@@ -57,44 +53,35 @@ final class CoordinatorChatHistoryScrollbackTests: XCTestCase {
                 role: index.isMultiple(of: 2) ? .engine : .peer, text: prose)
         }
         model.loadFixture(generation: "reports", items: items)
-        func mountedMessages() -> [String] {
-            model.timelineSegments.compactMap {
-                if case let .mounted(.item(entry)) = $0 { return entry.id }
-                return nil
-            }
-        }
-        func segmentSignatures() -> [String] {
-            model.timelineSegments.map { segment in
-                switch segment {
-                case let .mounted(entry):
-                    return "mounted:\(entry.id)"
-                case let .lazy(entries, anchorAtEnd):
-                    return "lazy:\(segment.id):\(anchorAtEnd):\(entries.count)"
-                }
-            }
-        }
-        let baselineSegments = segmentSignatures()
-        XCTAssertTrue(mountedMessages().isEmpty, "Single-row reports must remain virtualized")
-        for entryID in ["gen:reports:report-10", "gen:reports:report-100", "gen:reports:report-240"] {
-            model.setMessageExpanded(entryID, true)
-            XCTAssertEqual(segmentSignatures(), baselineSegments, "Opening \(entryID) must not re-segment neighbouring rows")
-            XCTAssertTrue(mountedMessages().isEmpty, "Opening \(entryID) must not force neighbour rows to mount")
-            model.setMessageExpanded(entryID, false)
-            XCTAssertEqual(segmentSignatures(), baselineSegments, "Closing \(entryID) must not re-segment neighbouring rows")
-        }
+        assertCollapsedAutomaticReportsStayLazy(
+            model: model,
+            total: items.count,
+            toggleIDs: ["gen:reports:report-10", "gen:reports:report-100", "gen:reports:report-240"],
+            logLabel: "COLLAPSED_REPORT_ROWS"
+        )
+    }
 
-        let probe = CoordinatorChatRenderProbe()
-        let host = NSHostingView(rootView: HostedCoordinatorChatPanel(model: model)
-            .environment(\.coordinatorChatRenderProbe, probe))
-        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 480, height: 680),
-            styleMask: [.titled], backing: .buffered, defer: false)
-        window.contentView = host
-        defer { window.contentView = nil }
-        settle(host)
-        let realized = probe.nativeRows.frames(in: host).count
-        print("COLLAPSED_REPORT_ROWS total=\(items.count) oversized=\(mountedMessages().count) realized=\(realized)")
-        XCTAssertGreaterThan(realized, 0)
-        XCTAssertLessThan(realized, items.count / 2, "A long collapsed transcript must virtualize most rows")
+    func testCollapsedAutomaticMessagesInterspersedWithShortRowsStayLazy() {
+        let model = CoordinatorChatModel()
+        let prose = wrappingCompactAutomaticProse()
+        var items: [CoordinatorChatItem] = []
+        for index in 1...120 {
+            items.append(makeMessage(
+                id: "short-\(index)", seq: UInt64(index * 2 - 1), tsMs: 1,
+                role: .coordinator, text: "Short ack \(index)."
+            ))
+            items.append(makeMessage(
+                id: "report-\(index)", seq: UInt64(index * 2), tsMs: 1,
+                role: index.isMultiple(of: 2) ? .engine : .peer, text: prose
+            ))
+        }
+        model.loadFixture(generation: "mixed", items: items)
+        assertCollapsedAutomaticReportsStayLazy(
+            model: model,
+            total: items.count,
+            toggleIDs: ["gen:mixed:report-10", "gen:mixed:report-60", "gen:mixed:report-120"],
+            logLabel: "COLLAPSED_MIXED_REPORT_ROWS"
+        )
     }
 
     func testTogglingLargeAutomaticMessageLeavesNeighbourSegmentsAndContainersUnchanged() {
@@ -236,6 +223,58 @@ final class CoordinatorChatHistoryScrollbackTests: XCTestCase {
             spawnToken: nil,
             startReason: startReason
         )
+    }
+
+    private func wrappingCompactAutomaticProse() -> String {
+        let prose = String(repeating: "Ordinary report text with wrapped prose. ", count: 90)
+        XCTAssertTrue((3000..<4096).contains(prose.utf8.count))
+        return prose
+    }
+
+    private func assertCollapsedAutomaticReportsStayLazy(
+        model: CoordinatorChatModel,
+        total: Int,
+        toggleIDs: [String],
+        logLabel: String
+    ) {
+        func mountedMessages() -> [String] {
+            model.timelineSegments.compactMap {
+                if case let .mounted(.item(entry)) = $0 { return entry.id }
+                return nil
+            }
+        }
+        func segmentSignatures() -> [String] {
+            model.timelineSegments.map { segment in
+                switch segment {
+                case let .mounted(entry):
+                    return "mounted:\(entry.id)"
+                case let .lazy(entries, anchorAtEnd):
+                    return "lazy:\(segment.id):\(anchorAtEnd):\(entries.count)"
+                }
+            }
+        }
+        let baselineSegments = segmentSignatures()
+        XCTAssertTrue(mountedMessages().isEmpty, "Single-row reports must remain virtualized")
+        for entryID in toggleIDs {
+            model.setMessageExpanded(entryID, true)
+            XCTAssertEqual(segmentSignatures(), baselineSegments, "Opening \(entryID) must not re-segment neighbouring rows")
+            XCTAssertTrue(mountedMessages().isEmpty, "Opening \(entryID) must not force neighbour rows to mount")
+            model.setMessageExpanded(entryID, false)
+            XCTAssertEqual(segmentSignatures(), baselineSegments, "Closing \(entryID) must not re-segment neighbouring rows")
+        }
+
+        let probe = CoordinatorChatRenderProbe()
+        let host = NSHostingView(rootView: HostedCoordinatorChatPanel(model: model)
+            .environment(\.coordinatorChatRenderProbe, probe))
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 480, height: 680),
+            styleMask: [.titled], backing: .buffered, defer: false)
+        window.contentView = host
+        defer { window.contentView = nil }
+        settle(host)
+        let realized = probe.nativeRows.frames(in: host).count
+        print("\(logLabel) total=\(total) oversized=\(mountedMessages().count) realized=\(realized)")
+        XCTAssertGreaterThan(realized, 0)
+        XCTAssertLessThan(realized, total / 2, "A long collapsed transcript must virtualize most rows")
     }
 
     private func settle(_ host: NSView) {

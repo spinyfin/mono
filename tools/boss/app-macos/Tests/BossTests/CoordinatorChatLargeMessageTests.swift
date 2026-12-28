@@ -689,9 +689,10 @@ final class CoordinatorChatLargeMessageTests: XCTestCase {
             let handoffText = "[Boss handoff update write_id=hw_scroll from=main]\n"
                 + (1...180).map { "HANDOFF_SCROLL_LINE_\($0): detailed session handoff entry for measured height." }
                     .joined(separator: "\n")
-            let surrounding = CoordinatorChatTimelineSegment.mountedRunLimit + 8
+            let preceding = CoordinatorChatTimelineSegment.mountedRunLimit + 8
+            let following = preceding + 32
             var items: [CoordinatorChatItem] = []
-            for idx in 1...surrounding {
+            for idx in 1...preceding {
                 items.append(makeMessageItem(
                     id: "before-\(idx)",
                     seq: UInt64(idx),
@@ -699,11 +700,11 @@ final class CoordinatorChatLargeMessageTests: XCTestCase {
                     text: "Earlier message \(idx) above the handoff.\n\nSecond paragraph for realistic row height."
                 ))
             }
-            items.append(makeMessageItem(id: "handoff-mid", seq: UInt64(surrounding + 1), role: .engine, text: handoffText))
-            for idx in 1...surrounding {
+            items.append(makeMessageItem(id: "handoff-mid", seq: UInt64(preceding + 1), role: .engine, text: handoffText))
+            for idx in 1...following {
                 items.append(makeMessageItem(
                     id: "after-\(idx)",
-                    seq: UInt64(surrounding + 1 + idx),
+                    seq: UInt64(preceding + 1 + idx),
                     role: .operator,
                     text: "Later message \(idx) below the handoff.\n\nSecond paragraph for realistic row height."
                 ))
@@ -781,12 +782,22 @@ final class CoordinatorChatLargeMessageTests: XCTestCase {
             let preHeight = try XCTUnwrap(scroll.documentView?.frame.height)
 
             let doc = try XCTUnwrap(scroll.documentView)
-            let maxOffset = max(0, doc.frame.height - scroll.contentView.bounds.height)
-            let farY = min(maxOffset, preOffset + 2_400)
-            XCTAssertGreaterThan(farY, preOffset + 800, "Must scroll well past the opened report")
+            let viewportHeight = scroll.contentView.bounds.height
+            let maxOffset = max(0, doc.frame.height - viewportHeight)
+            let farY = min(maxOffset, settledReading.maxY + viewportHeight)
+            XCTAssertGreaterThanOrEqual(
+                farY,
+                settledReading.maxY,
+                "Must scroll past the opened report's maxY"
+            )
             scroll.contentView.scroll(to: NSPoint(x: 0, y: farY))
             scroll.reflectScrolledClipView(scroll.contentView)
             settle(host)
+            let farReading = try XCTUnwrap(probe.rowFrames[readingID])
+            XCTAssertFalse(
+                farReading.intersects(scroll.documentVisibleRect),
+                "The opened report must leave the viewport after scrolling past it"
+            )
             XCTAssertEqual(
                 scroll.documentView?.frame.height ?? 0,
                 preHeight,
@@ -930,6 +941,17 @@ final class CoordinatorChatLargeMessageTests: XCTestCase {
                     "Closing an opened automatic message must return the row to its pre-open viewport offset"
                 )
 
+                // Move the clip view before growing the row above. A 60 pt
+                // programmatic shift does not clear a pending restore; a stuck
+                // restore would snap back to the pre-open offset on growth.
+                let shiftedOffset = scroll.documentVisibleRect.minY + 60
+                scroll.contentView.scroll(to: NSPoint(x: 0, y: shiftedOffset))
+                scroll.reflectScrolledClipView(scroll.contentView)
+                settle(host)
+                XCTAssertEqual(scroll.documentVisibleRect.minY, shiftedOffset, accuracy: 2)
+                let shiftedMidFrame = try XCTUnwrap(probe.rowFrames["gen:fixture-gen-1:handoff-mid"])
+                let shiftedViewportOffset = shiftedMidFrame.minY - scroll.documentVisibleRect.minY
+
                 // Grow a measured row above the restored message. This only
                 // keeps the viewport offset if collapse restore finished and
                 // reading-anchor correction is active again; pinToBottom would
@@ -956,12 +978,12 @@ final class CoordinatorChatLargeMessageTests: XCTestCase {
                 let afterGrowthFrame = try XCTUnwrap(probe.rowFrames["gen:fixture-gen-1:handoff-mid"])
                 XCTAssertGreaterThan(
                     afterGrowthFrame.minY,
-                    restoredMidFrame.minY + 40,
+                    shiftedMidFrame.minY + 40,
                     "Growing a preceding row must move the restored message down in the document"
                 )
                 XCTAssertEqual(
                     afterGrowthFrame.minY - scroll.documentVisibleRect.minY,
-                    preOpenRowViewportOffset,
+                    shiftedViewportOffset,
                     accuracy: 4,
                     "After collapse restore, growing a row above must keep the restored row's viewport offset"
                 )
