@@ -1305,31 +1305,7 @@ impl WorkDb {
     /// work item id, if one exists.
     pub fn open_project_plan_escalation_for_target(&self, id: &str) -> Result<Option<OpenProjectPlanEscalation>> {
         let conn = self.connect()?;
-        let row: Option<(String, String, String, String, Option<String>)> = conn
-            .query_row(
-                "SELECT p.design_task_id, q.work_item_id, p.submitted_execution_id,
-                        p.review_findings_json, p.review_summary
-                 FROM project_plan_proposals p
-                 JOIN operator_questions q ON q.id = p.escalation_question_id
-                 WHERE (q.id = ?1 OR q.work_item_id = ?1)
-                   AND q.status = 'open'
-                   AND p.review_status = 'escalated'
-                 LIMIT 1",
-                [id],
-                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?)),
-            )
-            .optional()?;
-        let Some((design_task_id, work_item_id, submitted_execution_id, findings_json, summary)) = row else {
-            return Ok(None);
-        };
-        let findings: Vec<String> = serde_json::from_str(&findings_json).unwrap_or_default();
-        Ok(Some(OpenProjectPlanEscalation {
-            design_task_id,
-            work_item_id,
-            submitted_execution_id,
-            findings,
-            summary,
-        }))
+        open_project_plan_escalation_for_target_in_tx(&conn, id)
     }
 
     /// When editorial review returns findings and no live worker can take
@@ -2138,7 +2114,7 @@ fn format_plan_wait_reason(tx: &Connection, stored: &ProjectPlanRecord, executio
                 .review
                 .summary
                 .as_deref()
-                .map(str::trim)
+                .map(|summary| summary.trim().trim_end_matches('.'))
                 .filter(|s| !s.is_empty())
             {
                 format!(
@@ -2880,3 +2856,35 @@ pub(crate) fn dismiss_escalation_in_tx(
 
 #[cfg(test)]
 mod tests;
+
+/// Resolve the currently open escalation using the same connection as the dismissal.
+pub(crate) fn open_project_plan_escalation_for_target_in_tx(
+    conn: &Connection,
+    id: &str,
+) -> Result<Option<OpenProjectPlanEscalation>> {
+    let row: Option<(String, String, String, String, Option<String>)> = conn
+        .query_row(
+            "SELECT p.design_task_id, q.work_item_id, p.submitted_execution_id,
+                        p.review_findings_json, p.review_summary
+                 FROM project_plan_proposals p
+                 JOIN operator_questions q ON q.id = p.escalation_question_id
+                 WHERE (q.id = ?1 OR q.work_item_id = ?1)
+                   AND q.status = 'open'
+                   AND p.review_status = 'escalated'
+                 LIMIT 1",
+            [id],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?)),
+        )
+        .optional()?;
+    let Some((design_task_id, work_item_id, submitted_execution_id, findings_json, summary)) = row else {
+        return Ok(None);
+    };
+    let findings: Vec<String> = serde_json::from_str(&findings_json).unwrap_or_default();
+    Ok(Some(OpenProjectPlanEscalation {
+        design_task_id,
+        work_item_id,
+        submitted_execution_id,
+        findings,
+        summary,
+    }))
+}

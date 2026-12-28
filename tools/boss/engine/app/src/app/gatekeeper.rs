@@ -812,8 +812,8 @@ pub(super) fn deliver_project_plan_escalation_answer_feedback(
 
 /// Notify a still-live design (or design-revision) worker that the owner
 /// dismissed the escalated project-plan card. The plan is already
-/// `changes_requested`; the probe tells the waiting run to revise instead of
-/// sitting idle for a decision that will never arrive.
+/// `changes_requested`; the probe tells the waiting run to respect the owner's
+/// dismissal hold rather than resubmitting.
 pub(super) fn deliver_project_plan_escalation_dismissal_feedback(
     server_state: &Arc<ServerState>,
     work_db: &boss_work_db::WorkDb,
@@ -823,13 +823,14 @@ pub(super) fn deliver_project_plan_escalation_dismissal_feedback(
     let delivery_fix_enabled = server_state
         .feature_flags
         .is_enabled(boss_feature_flags::PROJECT_PLAN_REVIEW_DELIVERY_FLAG);
-    if delivery_fix_enabled {
-        release_project_plan_review_wait(
-            server_state,
-            Some(&escalation.submitted_execution_id),
-            &escalation.work_item_id,
-        );
+    if !delivery_fix_enabled {
+        return;
     }
+    release_project_plan_review_wait(
+        server_state,
+        Some(&escalation.submitted_execution_id),
+        &escalation.work_item_id,
+    );
     let dismissed = match note.map(str::trim).filter(|s| !s.is_empty()) {
         Some(note) => {
             format!("The repo owner dismissed the escalation card ({note}) without approving the project plan.")
@@ -838,7 +839,8 @@ pub(super) fn deliver_project_plan_escalation_dismissal_feedback(
     };
     let message = format!(
         "[project-plan-review] {dismissed} The stored plan is back in changes-requested. \
-         Revise the plan JSON and rendered design-doc breakdown, and resubmit via `boss propose project-plan --file <path>` before declaring delivery."
+         The owner has set the plan aside; do not resubmit it or raise another owner question. \
+         The task remains on hold until the owner explicitly starts it. End your turn now."
     );
     let probed = queue_and_dispatch_project_plan_probe(
         server_state,

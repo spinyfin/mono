@@ -1755,7 +1755,7 @@ async fn trunk_resubmit_submits_only_the_approved_live_head() {
     }
 }
 
-fn design_hook(
+pub(super) fn design_hook(
     execution_id: &str,
     event: boss_protocol::WorkerEvent,
     seq: u64,
@@ -1764,7 +1764,7 @@ fn design_hook(
         .with_ingress_seq(seq)
 }
 
-async fn wait_for_pane_paste(
+pub(super) async fn wait_for_pane_paste(
     runner: &boss_engine_app::app::test_api::tmux_stub::RecordingPaneRunner,
     needle: &str,
 ) -> String {
@@ -2333,142 +2333,6 @@ async fn owner_approval_of_escalated_plan_while_busy_delivers_on_turn_end_and_al
 }
 
 #[tokio::test]
-async fn idle_design_worker_receives_escalation_dismissal() {
-    use boss_engine_app::app::test_api::{dispatch_worker_event_fanout, proposal_probes};
-    use boss_protocol::{
-        GatekeeperOutcome, GatekeeperResolution, OperatorAnswerType, OperatorQuestion, ProjectPlanReviewVerdict,
-        WorkerEvent,
-    };
-    use boss_work_db::gatekeeper_guard::GatekeeperBinding;
-
-    let fx = design_doc_read::published_design_fixture();
-    fx.server_state
-        .feature_flags
-        .set("background_coordinator", true)
-        .unwrap();
-    let slot = fx
-        .server_state
-        .worker_registry
-        .slot_for_run(&fx.execution_id)
-        .unwrap_or(1);
-    let runner =
-        proposal_probes::install_live_tmux_delivery(&fx.server_state, &fx.execution_id, slot, "boss-plan-dismiss");
-
-    submitted(submit(&fx, ProposalKind::ProjectPlan, project_plan_payload()).await);
-    let ev = fx
-        .server_state
-        .work_db
-        .get_active_gatekeeper_event_for_item(&fx.work_item_id)
-        .unwrap()
-        .unwrap();
-    fx.server_state
-        .work_db
-        .mark_gatekeeper_event_evaluating(&ev.id, Some("bg-tok"))
-        .unwrap();
-    let bg_pid: libc::pid_t = 99_975;
-    fx.server_state.set_bg_coordinator_pid(Some(bg_pid));
-    fx.server_state.bind_gatekeeper_event(Some(GatekeeperBinding {
-        event_id: ev.id.clone(),
-        spawn_token: "bg-tok".into(),
-    }));
-    call_plan_verb(
-        &fx.server_state,
-        Some(bg_pid),
-        FrontendRequest::ResolveGatekeeperEvent {
-            event_id: ev.id.clone(),
-            outcome: GatekeeperOutcome {
-                situation: "Needs owner.".into(),
-                decision: "Escalate.".into(),
-                reason: "Owner call.".into(),
-                actions: vec!["Raised owner card.".into()],
-            },
-            resolution: GatekeeperResolution::ProjectPlanReview {
-                verdict: ProjectPlanReviewVerdict::Escalate,
-                findings: vec![],
-                question: Some(Box::new(OperatorQuestion {
-                    text: "Approve bundled scope?".into(),
-                    explanation: "Context:\nNeeds owner call.\nYes:\nApprove.\nNo:\nRevise.\nRecommendation:\nNo."
-                        .into(),
-                    answer_type: OperatorAnswerType::YesNo,
-                })),
-            },
-        },
-    )
-    .await;
-
-    // End the turn first so the worker is idle. Stop also delivers the
-    // queued escalation notice; confirm that parked write so the delivery
-    // slot is free when the owner dismisses the card.
-    dispatch_worker_event_fanout(
-        &fx.server_state,
-        &design_hook(
-            &fx.execution_id,
-            WorkerEvent::Stop {
-                session_id: "sess-1".into(),
-                stop_reason: boss_protocol::StopReason::Completed,
-                stop_hook_active: false,
-            },
-            1,
-        ),
-    )
-    .await;
-    let escalated = wait_for_pane_paste(&runner, "escalated your submitted project plan").await;
-    dispatch_worker_event_fanout(
-        &fx.server_state,
-        &design_hook(
-            &fx.execution_id,
-            WorkerEvent::UserPromptSubmit {
-                session_id: "sess-1".into(),
-                prompt: escalated,
-            },
-            2,
-        ),
-    )
-    .await;
-    dispatch_worker_event_fanout(
-        &fx.server_state,
-        &design_hook(
-            &fx.execution_id,
-            WorkerEvent::Stop {
-                session_id: "sess-1".into(),
-                stop_reason: boss_protocol::StopReason::Completed,
-                stop_hook_active: false,
-            },
-            3,
-        ),
-    )
-    .await;
-
-    let qid = fx
-        .server_state
-        .work_db
-        .project_plan_for_design_task(&fx.work_item_id)
-        .unwrap()
-        .unwrap()
-        .review
-        .escalation_question_id
-        .unwrap();
-    let dismiss_reply = call_plan_verb(
-        &fx.server_state,
-        None,
-        FrontendRequest::DismissOperatorQuestion {
-            id: qid,
-            question_id: None,
-            note: Some("defer for now".into()),
-        },
-    )
-    .await;
-    assert!(
-        matches!(dismiss_reply, FrontendEvent::WorkItemUpdated { .. }),
-        "{dismiss_reply:?}"
-    );
-    let delivered = wait_for_pane_paste(&runner, "dismissed the escalation card").await;
-    assert!(delivered.contains("[project-plan-review]"), "{delivered}");
-    assert!(delivered.contains("defer for now"), "{delivered}");
-    assert!(delivered.contains("changes-requested"), "{delivered}");
-}
-
-#[tokio::test]
 async fn plan_review_decision_queued_while_working_survives_queue_timeout_and_delivers_on_stop() {
     use boss_engine_app::app::test_api::worker_routes::probe_deadline::NON_INTERRUPTING_QUEUE_TIMEOUT;
     use boss_engine_app::app::test_api::{dispatch_worker_event_fanout, proposal_probes};
@@ -2722,14 +2586,11 @@ async fn plan_review_probe_expires_at_queue_timeout_while_working_when_defer_fla
 
     tokio::time::pause();
     tokio::time::advance(NON_INTERRUPTING_QUEUE_TIMEOUT + Duration::from_secs(2)).await;
-    for _ in 0..100 {
+    for _ in 0..1000 {
+        if fx.server_state.probe_lifecycle_state(&probe_id) == Some(boss_protocol::ProbeDeliveryState::Undeliverable) {
+            break;
+        }
         tokio::task::yield_now().await;
-    }
-    if fx.server_state.probe_lifecycle_state(&probe_id) == Some(boss_protocol::ProbeDeliveryState::Queued) {
-        assert!(
-            fx.server_state.expire_probe_delivery(&fx.execution_id, &probe_id).await,
-            "with defer_project_plan_review_probe_expiry off, expiry while Working must mark the probe undeliverable"
-        );
     }
     assert_eq!(
         fx.server_state.probe_lifecycle_state(&probe_id),

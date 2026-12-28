@@ -2273,6 +2273,7 @@ fn engine_driven_escalations_do_not_claim_the_review_raised_a_question() {
         "stalled-review refusal must use the stored summary: {reason}"
     );
     assert!(reason.contains(instruction), "{reason}");
+    assert!(!reason.contains(".;"), "{reason}");
 
     // Merged design with a still-unapproved plan.
     let (_dir2, db2, design2, execution2) = fixture();

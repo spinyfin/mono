@@ -72,6 +72,8 @@ impl WorkDb {
             }
             .into());
         }
+        let dismissed_plan_escalation =
+            crate::project_plans::open_project_plan_escalation_for_target_in_tx(&tx, &question.question.id)?;
         let now = now_string();
         let dismissal = boss_protocol::OperatorQuestionDismissal {
             by: actor.into(),
@@ -142,6 +144,7 @@ impl WorkDb {
         commit_and_publish(tx, pending, &self.event_bus)?;
         let mut outcome = OperatorAnswerOutcome::unchanged(task_to_item(updated));
         outcome.touched_work_item_ids = touched_work_item_ids;
+        outcome.dismissed_plan_escalation = dismissed_plan_escalation;
         Ok(outcome)
     }
 }
