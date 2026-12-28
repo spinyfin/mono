@@ -488,6 +488,7 @@ pub async fn restart_if_dead_with_chat(
                         Some(&chat_service),
                     )
                     .await;
+                    crate::startup_timing::finish_engine_to_coordinator("engine_start_to_adopt");
                     return Ok(CoordinatorSupervisorOutcome::AdoptedChat { record, chat_service });
                 }
                 chat_backend::LiveChatCheck::NeedsRecreate {
@@ -523,6 +524,7 @@ pub async fn restart_if_dead_with_chat(
         if record.spawn_state == "intended" {
             confirm_existing_intent(spawn.work_db, spawn.tmux, spawn.instance_id, &record).await?;
         }
+        crate::startup_timing::finish_engine_to_coordinator("engine_start_to_adopt");
         return Ok(CoordinatorSupervisorOutcome::Healthy);
     }
     recreate_unhealthy_live_session(

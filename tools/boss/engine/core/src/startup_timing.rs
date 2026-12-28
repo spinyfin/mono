@@ -12,6 +12,7 @@
 //! unconditionally: the point is a complete ledger, not an alarm, and the
 //! phases are short lists of coarse steps.
 
+use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use boss_protocol::{StartupTimingLedger, StartupTimingStep};
@@ -128,6 +129,27 @@ impl StartupTimeline {
             steps: self.steps,
             total_ms,
         }
+    }
+}
+
+/// Engine start, held until the first coordinator of this process is reported.
+static ENGINE_TO_COORDINATOR: Mutex<Option<StartupTimeline>> = Mutex::new(None);
+
+/// Mark engine start, for [`finish_engine_to_coordinator`].
+pub fn begin_engine_to_coordinator() {
+    let mut pending = ENGINE_TO_COORDINATOR.lock().unwrap_or_else(PoisonError::into_inner);
+    *pending = Some(StartupTimeline::begin("coordinator_launch"));
+}
+
+/// Log how long after engine start the coordinator came up: `step` says
+/// whether it was launched or a surviving one adopted. Once per process.
+pub(crate) fn finish_engine_to_coordinator(step: &'static str) {
+    let pending = ENGINE_TO_COORDINATOR
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .take();
+    if let Some(mut timeline) = pending {
+        timeline.mark(step);
     }
 }
 

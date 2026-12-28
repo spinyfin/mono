@@ -24,4 +24,5 @@ mod coordinator_guidance;
 mod coordinator_handoff;
 mod coordinator_history;
 mod coordinator_reset;
+mod history_import_startup;
 mod history_retention;

@@ -927,6 +927,14 @@ async fn generation_identity_suppresses_matching_claude_transcript_after_pruning
         claude_projects_dir: Some(claude.clone()),
         codex_homes: Vec::new(),
     });
+    // The ordering this flag restores: creation waits for the whole import.
+    state
+        .feature_flags
+        .set(
+            boss_feature_flags::COORDINATOR_LAUNCH_AHEAD_OF_HISTORY_IMPORT_FLAG,
+            false,
+        )
+        .unwrap();
     let backfill = crate::app::coordinator_history::spawn_startup_history_import(state.clone(), true).await;
     // Adoption remains available, but retention cannot delete the unarchived
     // generation. Exercise the same barrier passed to chat launch.
@@ -940,6 +948,7 @@ async fn generation_identity_suppresses_matching_claude_transcript_after_pruning
         boss_engine_runtime::coordinator_tmux::chat_backend::create_generation_after_history_import(
             replacement_root,
             ctx.history_import_barrier.as_ref(),
+            ctx.launch_ahead_of_history_import,
         )
         .await
         .unwrap()

@@ -24,7 +24,7 @@ use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use crate::host_capability_probe::is_executable_file;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use anyhow::{Context, Result, anyhow, bail};
 use boss_engine_coordinator_chat::service::{ConnectError, HostConnection, HostFrame};
@@ -212,6 +212,10 @@ pub struct ChatLaunchContext {
     /// Startup archival must finish before retention can remove old journals.
     /// Adoption of an existing generation never acquires this barrier.
     pub history_import_barrier: Option<Arc<tokio::sync::Mutex<()>>>,
+    /// Runtime `coordinator_launch_ahead_of_history_import`: while the barrier
+    /// is held, create the generation now and run retention once it is free.
+    #[builder(default)]
+    pub launch_ahead_of_history_import: bool,
     /// Optional preflight probe override (tests).
     pub preflight_override: Option<Arc<dyn ChatPreflightProbe>>,
     /// Currently attached live [`ChatService`], if the engine already owns one.
@@ -1525,19 +1529,62 @@ pub fn create_generation(store_root: PathBuf) -> Result<Generation> {
 }
 
 /// Keep retention behind startup archival without serializing live adoption.
+/// With `launch_ahead`, only retention waits for the archival: the new
+/// generation is created at once and old ones are pruned when the barrier frees.
 pub async fn create_generation_after_history_import(
     store_root: PathBuf,
     barrier: Option<&Arc<tokio::sync::Mutex<()>>>,
+    launch_ahead: bool,
 ) -> Result<Generation> {
     let mut timing = crate::startup_timing::StartupTimeline::begin_runtime("coordinator_generation_creation");
     let _history = match barrier {
-        Some(barrier) => Some(barrier.lock().await),
+        Some(barrier) if launch_ahead => match barrier.clone().try_lock_owned() {
+            Ok(history) => Some(history),
+            Err(_) => {
+                let generation = GenerationStore::new(&store_root)
+                    .create()
+                    .context("creating coordinator chat generation directory")?;
+                timing.mark("create");
+                prune_generations_after(barrier.clone(), store_root, generation.id().to_owned());
+                return Ok(generation);
+            }
+        },
+        Some(barrier) => Some(barrier.clone().lock_owned().await),
         None => None,
     };
     timing.mark("history_import_wait");
     let generation = create_generation(store_root)?;
     timing.mark("create_and_prune");
     Ok(generation)
+}
+
+/// Apply the default retention policy once `barrier` is free, sparing `live_id`.
+fn prune_generations_after(barrier: Arc<tokio::sync::Mutex<()>>, store_root: PathBuf, live_id: String) {
+    boss_task_scope::spawn(async move {
+        let _history = barrier.lock_owned().await;
+        let pruned = tokio::task::spawn_blocking(move || {
+            GenerationStore::new(store_root).prune(&live_id, &RetentionPolicy::default(), SystemTime::now())
+        })
+        .await;
+        match pruned {
+            Ok(Ok(report)) => {
+                for (id, error) in &report.failed {
+                    tracing::warn!(%error, generation = %id, "could not remove an old coordinator chat generation");
+                }
+                if !report.removed.is_empty() {
+                    tracing::info!(
+                        removed = report.removed.len(),
+                        kept_bytes = report.kept_bytes,
+                        "pruned old coordinator chat generations"
+                    );
+                }
+            }
+            Ok(Err(error)) => {
+                tracing::warn!(%error, "could not prune old coordinator chat generations")
+            }
+            Err(error) => tracing::warn!(%error, "coordinator chat generation pruning task failed"),
+        }
+    });
 }
 
 /// Outcome of a coordinator lifecycle operation that may start, adopt, or
@@ -1630,6 +1677,7 @@ pub(super) async fn prepare_chat_launch(
     let generation = create_generation_after_history_import(
         store_root,
         chat_ctx.and_then(|ctx| ctx.history_import_barrier.as_ref()),
+        chat_ctx.is_some_and(|ctx| ctx.launch_ahead_of_history_import),
     )
     .await?;
     let runtime = match claude_preflight {

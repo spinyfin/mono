@@ -843,41 +843,6 @@ pub fn import_chat_generation(
     }))
 }
 
-/// Discover and import all surviving non-live ACP generations under `store`,
-/// sorted chronologically.
-pub fn discover_and_import_chat_generations<'a>(
-    store: &GenerationStore,
-    skip_generation_id: Option<&'a str>,
-    redactor: &'a dyn ConversationRedactor,
-    known_secrets: &'a CredentialRedactor,
-    enabled: &'a dyn Fn() -> bool,
-) -> Box<dyn Iterator<Item = Result<ImportedHistorySession, (String, HistoryImportError)>> + 'a> {
-    let generations = match store.list_generations() {
-        Ok(list) => list,
-        Err(err) => {
-            return Box::new(std::iter::once(Err((
-                store.root().display().to_string(),
-                HistoryImportError::Io(err),
-            ))));
-        }
-    };
-    Box::new(
-        generations
-            .into_iter()
-            .take_while(move |_| enabled())
-            .filter_map(move |generation| {
-                if skip_generation_id.is_some_and(|skip| skip == generation.id()) {
-                    return None;
-                }
-                match import_chat_generation(&generation, redactor, known_secrets) {
-                    Ok(Some(session)) => Some(Ok(session)),
-                    Ok(None) => None,
-                    Err(err) => Some(Err((generation.id().to_owned(), err))),
-                }
-            }),
-    )
-}
-
 /// Infer a [`CoordinatorChatToolKind`] from a Claude or Codex tool name.
 fn infer_tool_kind(name: &str) -> CoordinatorChatToolKind {
     let lower = name.to_ascii_lowercase();
@@ -1274,58 +1239,6 @@ pub fn import_claude_transcript(
     }))
 }
 
-/// Discover and import all root `*.jsonl` Claude Code transcripts in
-/// `projects_dir` (non-recursive so nested subagent transcripts are skipped).
-pub fn discover_and_import_claude_transcripts<'a>(
-    projects_dir: &Path,
-    redactor: &'a dyn ConversationRedactor,
-    known_secrets: &'a CredentialRedactor,
-    enabled: &'a dyn Fn() -> bool,
-) -> Box<dyn Iterator<Item = Result<ImportedHistorySession, (PathBuf, HistoryImportError)>> + 'a> {
-    let entries = match fs::read_dir(projects_dir) {
-        Ok(entries) => entries,
-        Err(err) if err.kind() == io::ErrorKind::NotFound => return Box::new(std::iter::empty()),
-        Err(err) => {
-            return Box::new(std::iter::once(Err((
-                projects_dir.to_path_buf(),
-                HistoryImportError::Io(err),
-            ))));
-        }
-    };
-    let mut paths = Vec::new();
-    for entry in entries {
-        if !enabled() {
-            break;
-        }
-        let Ok(entry) = entry else {
-            continue;
-        };
-        let path = entry.path();
-        if path.extension().and_then(|e| e.to_str()) != Some("jsonl") {
-            continue;
-        }
-        if let Ok(meta) = fs::symlink_metadata(&path)
-            && meta.is_file()
-        {
-            paths.push(path);
-        }
-    }
-    paths.sort();
-
-    Box::new(
-        paths
-            .into_iter()
-            .take_while(move |_| enabled())
-            .filter_map(
-                move |path| match import_claude_transcript(&path, redactor, known_secrets) {
-                    Ok(Some(session)) => Some(Ok(session)),
-                    Ok(None) => None,
-                    Err(err) => Some(Err((path, err))),
-                },
-            ),
-    )
-}
-
 use boss_engine_codex_rollout::{
     canonical_rollout_tool_call, canonical_rollout_tool_output, extract_text_blocks as extract_codex_text_content,
 };
@@ -1716,78 +1629,11 @@ pub fn import_codex_transcript(
     }))
 }
 
-/// Walk `<codex_home>/{sessions,archived_sessions}` (skipping symlinks) for
-/// `rollout-*.jsonl` transcripts and import each matching `filter_cwd`.
-pub fn discover_and_import_codex_transcripts<'a>(
-    codex_home: &Path,
-    filter_cwd: Option<&'a Path>,
-    redactor: &'a dyn ConversationRedactor,
-    known_secrets: &'a CredentialRedactor,
-    enabled: &'a dyn Fn() -> bool,
-) -> Box<dyn Iterator<Item = Result<ImportedHistorySession, (PathBuf, HistoryImportError)>> + 'a> {
-    match fs::symlink_metadata(codex_home) {
-        Ok(m) if m.is_dir() => {}
-        Ok(_) => return Box::new(std::iter::empty()),
-        Err(err) if err.kind() == io::ErrorKind::NotFound => return Box::new(std::iter::empty()),
-        Err(err) => {
-            return Box::new(std::iter::once(Err((
-                codex_home.to_path_buf(),
-                HistoryImportError::Io(err),
-            ))));
-        }
-    }
-    let mut dirs = vec![codex_home.join("sessions"), codex_home.join("archived_sessions")];
-    let mut files = Vec::new();
-    while let Some(dir) = dirs.pop() {
-        if !enabled() {
-            break;
-        }
-        let meta = match fs::symlink_metadata(&dir) {
-            Ok(m) => m,
-            Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
-            Err(_) => continue,
-        };
-        if !meta.is_dir() {
-            continue;
-        }
-        let Ok(entries) = fs::read_dir(&dir) else {
-            continue;
-        };
-        for entry in entries.flatten() {
-            let path = entry.path();
-            let Ok(emeta) = fs::symlink_metadata(&path) else {
-                continue;
-            };
-            if emeta.is_dir() {
-                dirs.push(path);
-            } else if emeta.is_file()
-                && entry.file_name().to_string_lossy().starts_with("rollout-")
-                && path.extension().and_then(|e| e.to_str()) == Some("jsonl")
-            {
-                files.push(path);
-            }
-        }
-    }
-    files.sort();
-
-    Box::new(
-        files
-            .into_iter()
-            .take_while(move |_| enabled())
-            .filter_map(
-                move |path| match import_codex_transcript(&path, filter_cwd, redactor, known_secrets) {
-                    Ok(Some(session)) => Some(Ok(session)),
-                    Ok(None) => None,
-                    Err(err) => Some(Err((path, err))),
-                },
-            ),
-    )
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::conversation::DefaultConversationRedactor;
+    use crate::history_inventory::list_codex_rollouts;
     use boss_protocol::CoordinatorChatMessageImage;
 
     #[test]
@@ -2054,16 +1900,15 @@ mod tests {
         fs::write(&other, other_lines.join("\n")).unwrap();
 
         let redactor = DefaultConversationRedactor::new();
-        let results = discover_and_import_codex_transcripts(
-            &dir.path().join("codex-home"),
-            Some(&coord_cwd),
-            &redactor,
-            &CredentialRedactor::none(),
-            &|| true,
-        )
-        .collect::<Vec<_>>();
+        let results = list_codex_rollouts(&dir.path().join("codex-home"))
+            .unwrap()
+            .iter()
+            .filter_map(|path| {
+                import_codex_transcript(path, Some(&coord_cwd), &redactor, &CredentialRedactor::none()).unwrap()
+            })
+            .collect::<Vec<_>>();
         assert_eq!(results.len(), 1);
-        let imported = results.into_iter().next().unwrap().unwrap();
+        let imported = results.into_iter().next().unwrap();
         assert_eq!(imported.source_kind, SOURCE_KIND_CODEX_TRANSCRIPT);
         assert_eq!(imported.driver, "codex");
         assert!(imported.source_key.ends_with(":codex-s1"));
