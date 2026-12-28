@@ -32,7 +32,7 @@ async fn app_done_completes_human_step_and_releases_waiting_cards() {
         let waiting: Vec<_> = (0..4)
             .map(|index| {
                 let waiting =
-                    create_test_chore_manual(&state.work_db, product.id.clone(), &format!("Continue work {index}"));
+                    create_test_chore_manual(&state.work_db, product.id.clone(), format!("Continue work {index}"));
                 state
                     .work_db
                     .add_dependency(AddDependencyInput {
