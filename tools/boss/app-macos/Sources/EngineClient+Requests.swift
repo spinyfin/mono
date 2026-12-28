@@ -1652,6 +1652,17 @@ extension EngineClient {
         ], queueIfDisconnected: false, reportIfDisconnected: false)
     }
 
+    /// Hide everything the chat shows now, or bring it back. The coordinator
+    /// session itself is not touched.
+    @discardableResult
+    func sendCoordinatorChatSetCleared(_ cleared: Bool) -> String? {
+        sendLine([
+            "type": "coordinator_chat",
+            "op": "set_cleared",
+            "cleared": cleared,
+        ], queueIfDisconnected: false, reportIfDisconnected: false)
+    }
+
     /// Fetch a cursor-paginated page of durable cross-session coordinator chat
     /// history strictly older than `beforeCursor`, optionally scoped to
     /// `productId`.

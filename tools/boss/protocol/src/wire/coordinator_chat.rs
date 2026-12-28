@@ -36,6 +36,11 @@ pub enum CoordinatorChatOperation {
     },
     /// Cancel the in-flight coordinator turn (`session/cancel`).
     Cancel,
+    /// Hide everything the chat shows now (`cleared: true`), or bring the
+    /// hidden history back. The session itself is not touched.
+    SetCleared {
+        cleared: bool,
+    },
     /// Withdraw only this generation's still-queued operator message. Safe to retry.
     WithdrawMessage {
         generation: String,
@@ -130,6 +135,9 @@ pub struct CoordinatorChatFetchOutcome {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     #[builder(default)]
     pub item_threads: Vec<CoordinatorChatItemThreadTags>,
+    /// Absent when the engine cannot clear the chat.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub clear: Option<crate::CoordinatorChatClearState>,
 }
 
 /// Authoritative queue reconciliation, including durable cancellation tombstones.
@@ -191,6 +199,8 @@ pub enum CoordinatorChatOutcome {
     Fetch(Box<CoordinatorChatFetchOutcome>),
     /// Cursor-paginated page of durable cross-session conversation history.
     History(Box<CoordinatorChatHistoryPage>),
+    /// What the chat shows after [`CoordinatorChatOperation::SetCleared`].
+    ClearState(crate::CoordinatorChatClearState),
     /// Thread list or the snapshots changed by a thread mutation.
     Threads {
         threads: Vec<CoordinatorThreadSummary>,
@@ -240,6 +250,10 @@ pub enum CoordinatorChatTopicUpdate {
     },
     State {
         state: CoordinatorChatConnectionState,
+    },
+    /// The chat was cleared or restored, possibly on another device.
+    ClearState {
+        clear: crate::CoordinatorChatClearState,
     },
     Threads {
         upserted: Vec<CoordinatorThreadSummary>,

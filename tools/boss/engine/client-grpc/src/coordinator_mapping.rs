@@ -34,6 +34,9 @@ pub fn conversation_state(state: &CoordinatorChatConnectionState) -> Conversatio
         cancel_requested: state.cancel_requested,
         model: state.model.clone().unwrap_or_default(),
         agent_name: state.agent_name.clone().unwrap_or_default(),
+        // Stamped by the service, which knows the instance's view.
+        cleared: false,
+        view_revision: 0,
     }
 }
 

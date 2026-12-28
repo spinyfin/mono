@@ -8,13 +8,15 @@ use boss_engine_coordinator_chat::{
     uploaded_image_belongs_to_device,
 };
 use boss_engine_coordinator_instances::{CoordinatorInstanceId, DEVICE_INSTANCE_PREFIX};
-use boss_protocol::{CoordinatorChatConnectionState, CoordinatorChatHistoryPage, CoordinatorChatTopicUpdate};
+use boss_protocol::{
+    CoordinatorChatConnectionState, CoordinatorChatHistoryPage, CoordinatorChatTopicUpdate, CoordinatorChatView,
+};
 use boss_protocol_client::v1::*;
 use boss_work_db::{CoordinatorHistoryCursor, MAIN_COORDINATOR_INSTANCE_ID};
 use futures::StreamExt;
 use futures::stream::BoxStream;
 use prost::Message;
-use tokio::sync::{broadcast, mpsc};
+use tokio::sync::{broadcast, mpsc, watch};
 use tonic::{Request, Response, Status};
 
 use crate::auth_interceptor::{CallerIdentity, ClientAuthInterceptor, LocalPeerClass};
@@ -64,6 +66,18 @@ pub trait CoordinatorRuntime: Send + Sync {
         page_size: u32,
         before: Option<&CoordinatorHistoryCursor>,
     ) -> Result<CoordinatorChatHistoryPage, Box<Status>>;
+    /// What `instance_id`'s chat shows after "Clear chat".
+    fn chat_view(&self, _instance_id: &str) -> CoordinatorChatView {
+        CoordinatorChatView::default()
+    }
+    /// Clear (`cleared`) or restore `instance_id`'s chat.
+    async fn set_chat_cleared(&self, _instance_id: &str, _cleared: bool) -> Result<CoordinatorChatView, Box<Status>> {
+        Err(Status::unimplemented("clearing the chat is not supported").into())
+    }
+    /// Ticks whenever any conversation's [`Self::chat_view`] changes.
+    fn chat_view_changes(&self) -> watch::Receiver<u64> {
+        watch::channel(0).1
+    }
 }
 
 #[derive(Clone)]
@@ -78,18 +92,24 @@ const IMAGE_CHUNK: usize = 64 * 1024;
 enum WatchEvent {
     Shutdown,
     Interrupt,
-    Status(Result<(), tokio::sync::watch::error::RecvError>),
+    Status(Result<(), watch::error::RecvError>),
+    View,
     Push(Result<Box<ChatPush>, broadcast::error::RecvError>),
 }
 
-/// Access gate, kill switches, and frame budget for one `WatchConversation`.
-/// The idle poll loop and the attached stream share it, so revocation and the
-/// client network switch apply to both.
-#[derive(Clone)]
+/// Access gate, kill switches, frame budget, and shown conversation for one
+/// `WatchConversation`. The idle poll loop and the attached stream share it, so
+/// revocation and the client network switch apply to both.
+#[derive(Clone, bon::Builder)]
+#[builder(on(String, into))]
 struct WatchContext {
     gate: RemoteStreamGate,
     flags: Arc<boss_feature_flags::FeatureFlagsStore>,
     max_frame_bytes: Option<usize>,
+    runtime: Arc<dyn CoordinatorRuntime>,
+    instance_id: String,
+    /// The view revision of what the client already holds.
+    client_view_revision: u64,
 }
 
 impl Coordinators {
@@ -140,7 +160,10 @@ impl Coordinators {
         let watcher = service.watch();
         let mut pushes = service.subscribe();
         let mut status = service.status();
-        let catch_up = catch_up_frames(&service, resume, ctx.max_frame_bytes)
+        // Subscribe before reading, so no clear falls between the two.
+        let mut views = ctx.runtime.chat_view_changes();
+        let mut view = ctx.runtime.chat_view(&ctx.instance_id);
+        let catch_up = catch_up_frames(&service, resume, &ctx, &view)
             .await
             .map_err(|error| *error)?;
         let mut shutdown = self.shutdown.clone();
@@ -165,6 +188,7 @@ impl Coordinators {
                     _ = shutdown.changed() => WatchEvent::Shutdown,
                     result = status.changed() => WatchEvent::Status(result),
                     _ = ctx.gate.interrupted() => WatchEvent::Interrupt,
+                    Ok(()) = views.changed() => WatchEvent::View,
                     push = pushes.recv() => WatchEvent::Push(push.map(Box::new)),
                 };
                 match event {
@@ -174,13 +198,24 @@ impl Coordinators {
                     WatchEvent::Status(Err(_)) => {
                         Err(Status::unavailable("the coordinator chat service terminated"))?;
                     }
+                    // An item cleared from the chat can still be updated.
+                    WatchEvent::Push(Ok(push)) if hidden(&push.update, &view) => {}
                     WatchEvent::Push(Ok(push)) => {
-                        if let Some(frame) = live_frame(service.generation_id(), *push, &mut dedupe) {
+                        if let Some(mut frame) = live_frame(service.generation_id(), *push, &mut dedupe) {
+                            if let Some(conversation_frame::Body::State(state)) = &mut frame.body {
+                                (state.cleared, state.view_revision) = (view.cleared(), view.revision);
+                            }
                             yield frame;
                         }
                     }
-                    WatchEvent::Push(Err(broadcast::error::RecvError::Lagged(_))) => {
-                        let frames = catch_up_snapshot(&service, ResetReason::CursorExpired, ctx.max_frame_bytes)
+                    resync @ (WatchEvent::View | WatchEvent::Push(Err(broadcast::error::RecvError::Lagged(_)))) => {
+                        let next = ctx.runtime.chat_view(&ctx.instance_id);
+                        // Ticks cover every conversation; only this one's matter.
+                        if matches!(resync, WatchEvent::View) && next.revision == view.revision {
+                            continue;
+                        }
+                        view = next;
+                        let frames = catch_up_snapshot(&service, ResetReason::CursorExpired, ctx.max_frame_bytes, &view)
                             .await
                             .map_err(|error| *error)?;
                         dedupe = LiveDedupe::default();
@@ -291,11 +326,14 @@ impl coordinator_service_server::CoordinatorService for Coordinators {
         let runtime = self.runtime().map_err(|error| *error)?.clone();
         let flags = self.auth.flags.clone();
         let max_frame_bytes = ClientApiLimits::for_flags(&flags).map(|limits| limits.max_frame_bytes);
-        let ctx = WatchContext {
-            gate,
-            flags,
-            max_frame_bytes,
-        };
+        let ctx = WatchContext::builder()
+            .gate(gate)
+            .flags(flags)
+            .maybe_max_frame_bytes(max_frame_bytes)
+            .runtime(runtime.clone())
+            .instance_id(instance_id.clone())
+            .client_view_revision(input.view_revision)
+            .build();
 
         if let Some(service) = runtime.live(&instance_id).await.map_err(|error| *error)? {
             return self
@@ -329,10 +367,8 @@ impl coordinator_service_server::CoordinatorService for Coordinators {
         let mut shutdown = self.shutdown.clone();
         let mut ctx = ctx;
         let stream = async_stream::try_stream! {
-            yield cursorless_frame(conversation_frame::Body::State(ConversationState {
-                phase: ConversationPhase::Idle as i32,
-                ..ConversationState::default()
-            }));
+            let mut view = runtime.chat_view(&instance_id);
+            yield idle_frame(&view);
             yield cursorless_frame(conversation_frame::Body::CaughtUp(CaughtUp {}));
             loop {
                 let service = loop {
@@ -350,6 +386,11 @@ impl coordinator_service_server::CoordinatorService for Coordinators {
                         _ = ctx.gate.interrupted() => {}
                         _ = tokio::time::sleep(std::time::Duration::from_millis(250)) => {}
                     }
+                    let next = runtime.chat_view(&instance_id);
+                    if next.revision != view.revision {
+                        view = next;
+                        yield idle_frame(&view);
+                    }
                 };
                 ctx.gate.check().map_err(|error| *error)?;
                 let mut live = coordinators
@@ -363,10 +404,8 @@ impl coordinator_service_server::CoordinatorService for Coordinators {
                     return;
                 }
                 ctx.gate.check().map_err(|error| *error)?;
-                yield cursorless_frame(conversation_frame::Body::State(ConversationState {
-                    phase: ConversationPhase::Idle as i32,
-                    ..ConversationState::default()
-                }));
+                view = runtime.chat_view(&instance_id);
+                yield idle_frame(&view);
                 yield cursorless_frame(conversation_frame::Body::CaughtUp(CaughtUp {}));
             }
         };
@@ -488,6 +527,27 @@ impl coordinator_service_server::CoordinatorService for Coordinators {
             .await
             .map_err(map::map_chat_error)?;
         Ok(Response::new(Empty {}))
+    }
+
+    async fn set_conversation_cleared(
+        &self,
+        mut request: Request<SetConversationClearedRequest>,
+    ) -> Result<Response<SetConversationClearedResponse>, Status> {
+        let caller = self.auth.authorize_operator(&mut request).map_err(|error| *error)?;
+        let input = request.into_inner();
+        let instance_id = self
+            .authorized_instance(&caller, &input.instance_id)
+            .map_err(|error| *error)?;
+        let view = self
+            .runtime()
+            .map_err(|error| *error)?
+            .set_chat_cleared(&instance_id, input.cleared)
+            .await
+            .map_err(|error| *error)?;
+        Ok(Response::new(SetConversationClearedResponse {
+            cleared: view.cleared(),
+            view_revision: view.revision,
+        }))
     }
 
     async fn cancel_turn(&self, mut request: Request<CancelTurnRequest>) -> Result<Response<Empty>, Status> {
@@ -673,13 +733,32 @@ fn image_sources(images: Vec<ChatImageInput>, device_id: &str) -> Result<Vec<Ima
 async fn catch_up_frames(
     service: &ChatService,
     resume: Option<Cursor>,
-    max_frame_bytes: Option<usize>,
+    ctx: &WatchContext,
+    view: &CoordinatorChatView,
 ) -> Result<Vec<ConversationFrame>, Box<Status>> {
-    match resume {
-        None => catch_up_snapshot(service, ResetReason::Unspecified, max_frame_bytes).await,
-        Some(cursor) if cursor.epoch_id == service.generation_id() => replay_frames(service, cursor.seq).await,
-        Some(_) => catch_up_snapshot(service, ResetReason::EpochChanged, max_frame_bytes).await,
-    }
+    let reason = match resume {
+        None => ResetReason::Unspecified,
+        Some(cursor) if cursor.epoch_id != service.generation_id() => ResetReason::EpochChanged,
+        // A replay cannot take items away, so a changed view needs a reset.
+        Some(_) if ctx.client_view_revision != view.revision => ResetReason::CursorExpired,
+        Some(cursor) => return replay_frames(service, cursor.seq, view).await,
+    };
+    catch_up_snapshot(service, reason, ctx.max_frame_bytes, view).await
+}
+
+fn stamp_view(mut state: ConversationState, view: &CoordinatorChatView) -> ConversationState {
+    state.cleared = view.cleared();
+    state.view_revision = view.revision;
+    state
+}
+
+/// State of a conversation with no live session.
+fn idle_frame(view: &CoordinatorChatView) -> ConversationFrame {
+    let state = ConversationState {
+        phase: ConversationPhase::Idle as i32,
+        ..ConversationState::default()
+    };
+    cursorless_frame(conversation_frame::Body::State(stamp_view(state, view)))
 }
 
 /// Keep `ConversationSnapshot` frames below tonic's finite encode limit. The
@@ -794,10 +873,13 @@ async fn catch_up_snapshot(
     service: &ChatService,
     reset_reason: ResetReason,
     max_frame_bytes: Option<usize>,
+    view: &CoordinatorChatView,
 ) -> Result<Vec<ConversationFrame>, Box<Status>> {
-    let fetch = service.fetch(0).await.map_err(map::map_chat_error)?;
+    let mut fetch = service.fetch(0).await.map_err(map::map_chat_error)?;
     let epoch = service.generation_id().to_owned();
+    view.retain(&mut fetch.items);
     let (mut snapshot, watermark) = map::snapshot(*fetch, reset_reason);
+    snapshot.state = snapshot.state.map(|state| stamp_view(state, view));
     if let Some(max_frame_bytes) = max_frame_bytes {
         snapshot = trim_snapshot_to_budget(snapshot, max_frame_bytes);
     }
@@ -807,7 +889,11 @@ async fn catch_up_snapshot(
     ])
 }
 
-async fn replay_frames(service: &ChatService, after_seq: u64) -> Result<Vec<ConversationFrame>, Box<Status>> {
+async fn replay_frames(
+    service: &ChatService,
+    after_seq: u64,
+    view: &CoordinatorChatView,
+) -> Result<Vec<ConversationFrame>, Box<Status>> {
     // Resume from seq N must still emit sibling frames that share N, so fetch
     // includes items at N (`updated_seq > N-1`). Clients upsert by item id.
     let fetch = service
@@ -819,7 +905,8 @@ async fn replay_frames(service: &ChatService, after_seq: u64) -> Result<Vec<Conv
     let mut frames = Vec::new();
     let state = fetch.state.clone();
     let in_progress = fetch.in_progress.clone();
-    let items = order_items_for_replay(fetch.items);
+    let mut items = order_items_for_replay(fetch.items);
+    view.retain(&mut items);
     for item in items {
         watermark = watermark.max(item.updated_seq);
         if let Some(chat_item) = map::chat_item(item) {
@@ -833,7 +920,7 @@ async fn replay_frames(service: &ChatService, after_seq: u64) -> Result<Vec<Conv
     frames.push(frame(
         &epoch,
         watermark,
-        conversation_frame::Body::State(map::conversation_state(&state)),
+        conversation_frame::Body::State(stamp_view(map::conversation_state(&state), view)),
     ));
     if let Some(in_progress) = in_progress {
         watermark = watermark.max(in_progress.updated_seq);
@@ -897,6 +984,10 @@ impl LiveDedupe {
     }
 }
 
+fn hidden(update: &CoordinatorChatTopicUpdate, view: &CoordinatorChatView) -> bool {
+    matches!(update, CoordinatorChatTopicUpdate::Item { item } if !view.shows(&item.id, item.ts_ms))
+}
+
 fn live_frame(epoch: &str, push: ChatPush, dedupe: &mut LiveDedupe) -> Option<ConversationFrame> {
     if push.generation != epoch {
         return None;
@@ -943,7 +1034,7 @@ fn live_frame(epoch: &str, push: ChatPush, dedupe: &mut LiveDedupe) -> Option<Co
             dedupe.last_seq,
             conversation_frame::Body::State(map::conversation_state(&state)),
         )),
-        CoordinatorChatTopicUpdate::Threads { .. } => None,
+        CoordinatorChatTopicUpdate::Threads { .. } | CoordinatorChatTopicUpdate::ClearState { .. } => None,
     }
 }
 

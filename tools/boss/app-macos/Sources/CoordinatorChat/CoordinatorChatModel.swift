@@ -160,6 +160,7 @@ final class CoordinatorChatModel: ObservableObject {
     @Published private(set) var historyLoadError: String?
     /// Optional product scope for `FetchHistory` (`nil` = full cross-session timeline).
     @Published private(set) var historyProductId: String?
+    @Published var clearState: CoordinatorChatClearState?
     /// Incremented whenever older history entries are prepended above existing
     /// rendered rows so the scroll container preserves viewport anchor offset.
     @Published private(set) var historyPrependVersion: UInt64 = 0
@@ -481,6 +482,7 @@ final class CoordinatorChatModel: ObservableObject {
     var subscribe: ([String]) -> Void = { _ in }
     var unsubscribe: ([String]) -> Void = { _ in }
     var fetch: (UInt64) -> String? = { _ in nil }
+    var setCleared: (Bool) -> String? = { _ in nil }
     /// Fetches a cursor-paginated cross-session history page `(beforeCursor, productId, limit)`.
     var fetchHistory: (String?, String?, UInt32) -> String? = { _, _, _ in nil }
     /// Page size passed to `fetchHistory` requests (overridable in tests).
@@ -548,8 +550,8 @@ final class CoordinatorChatModel: ObservableObject {
     /// snapshot for the current generation. Resync and gap recovery always
     /// fetch after this watermark (or `0` before the first fetch completes) so
     /// a `State` push or skipped item can never advance past unfetched history.
-    private var lastFetchedSeq: UInt64 = 0
-    private var hasCompletedInitialFetch = false
+    var lastFetchedSeq: UInt64 = 0
+    private(set) var hasCompletedInitialFetch = false
 
     /// Queued messages that were awaiting a Stop response when the socket
     /// dropped, so a post-reconnect fetch can return withdrawn messages to the
@@ -868,6 +870,10 @@ final class CoordinatorChatModel: ObservableObject {
         guard historyProductId != normalized else { return }
         deferredHistoryRefreshGeneration = nil
         historyProductId = normalized
+        discardLoadedHistory()
+    }
+
+    func discardLoadedHistory() {
         supersedePendingHistoryFetch()
         abandonFullChatSeek()
         unfilteredHistory = CoordinatorChatHistoryStore()
@@ -1586,6 +1592,7 @@ final class CoordinatorChatModel: ObservableObject {
     // MARK: - Applying Engine Events
 
     func apply(_ event: CoordinatorChatTopicEvent) {
+        if case let .clearState(next) = event.update { return applyPushedClearState(next) }
         // Thread pushes describe the overlay, not the live generation, so they
         // never take part in generation rollover or gap handling.
         if case let .threads(upserted, removedIds, mergedIds, itemThreads, threadsEnabled) = event.update {
@@ -1609,7 +1616,7 @@ final class CoordinatorChatModel: ObservableObject {
             case let .item(item): CoordinatorChatFollowState.emitTrace("CHAT_MODEL item id=\(item.id) seq=\(item.updatedSeq) scrollVersion=\(scrollVersion)")
             case let .delta(delta): CoordinatorChatFollowState.emitTrace("CHAT_MODEL delta id=\(delta.itemId) seq=\(delta.seq) scrollVersion=\(scrollVersion)")
             case .state: CoordinatorChatFollowState.emitTrace("CHAT_MODEL state scrollVersion=\(scrollVersion)")
-            case .threads: break
+            case .threads, .clearState: break
             }
         }
         if !event.generation.isEmpty,
@@ -1646,7 +1653,7 @@ final class CoordinatorChatModel: ObservableObject {
             applyDelta(delta)
         case let .state(state):
             applyState(state, generation: event.generation)
-        case .threads:
+        case .threads, .clearState:
             break // handled before generation bookkeeping above
         }
     }
@@ -1686,6 +1693,8 @@ final class CoordinatorChatModel: ObservableObject {
             }
             applyHistoryPage(page, requestId: requestId)
             return
+        case let .clearState(next):
+            return applyPushedClearState(next)
         case let .threads(listed, threadsEnabled):
             let filtered = activeThreadFilter?.id
             threads.applyList(threads: listed, threadsEnabled: threadsEnabled, requestId: requestId)
@@ -1735,6 +1744,8 @@ final class CoordinatorChatModel: ObservableObject {
         switch outcome {
         case let .fetch(snapshot):
             isLoadingBacklog = false
+            // A partial answer cannot take back what the chat no longer shows.
+            if noteClearState(snapshot.clear), requestedAfterSeq > 0 { return requestFetch(afterSeq: 0) }
             threads.applyFetch(threads: snapshot.threads, itemThreads: snapshot.itemThreads)
             if !snapshot.itemThreads.isEmpty {
                 retireOptimisticFilterTags(for: snapshot.itemThreads)
@@ -1746,7 +1757,7 @@ final class CoordinatorChatModel: ObservableObject {
             needsFollowUpFetch = false
             awaitingPostReconnectFetch = false
             noteBackendNotRunning(reason: reason)
-        case .messageWithdrawal, .sent, .attachmentsRejected, .cancelled, .permissionAnswered, .history, .threads:
+        case .messageWithdrawal, .sent, .attachmentsRejected, .cancelled, .permissionAnswered, .history, .threads, .clearState:
             break
         }
     }
@@ -1928,7 +1939,7 @@ final class CoordinatorChatModel: ObservableObject {
         reportDraftState(current)
     }
 
-    private func supersedePendingFetch() {
+    func supersedePendingFetch() {
         sendsAcceptedSinceFetchRequest.removeAll()
         if let pending = pendingFetchRequestId {
             supersededFetchRequestIds.insert(pending)
@@ -2290,7 +2301,7 @@ final class CoordinatorChatModel: ObservableObject {
         subscribe([Self.topic])
     }
 
-    private func requestFetch(afterSeq: UInt64) {
+    func requestFetch(afterSeq: UInt64) {
         guard isConnected, isAppRegistered else { return }
         if pendingFetchRequestId != nil {
             needsFollowUpFetch = true

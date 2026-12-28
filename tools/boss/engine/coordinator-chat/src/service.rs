@@ -892,6 +892,12 @@ impl ChatService {
         self.ask(|reply| Command::Fetch { after_seq, reply }).await
     }
 
+    /// Where the chat would start showing from if it were cleared at `now_ms`,
+    /// keeping what is still live. Changes nothing in the session.
+    pub async fn clear_point(&self, now_ms: u64) -> Result<boss_protocol::CoordinatorChatClearPoint, ChatError> {
+        self.ask(|reply| Command::ClearPoint { now_ms, reply }).await
+    }
+
     /// Thread filters recovered from the intent log and journal.
     pub async fn thread_bindings(&self) -> Result<ThreadBindings, ChatError> {
         self.ask(|reply| Command::ThreadBindings { reply }).await
@@ -1095,6 +1101,7 @@ impl ChatBackend for ChatService {
             | CoordinatorChatOperation::ListThreads { .. }
             | CoordinatorChatOperation::CloseThread { .. }
             | CoordinatorChatOperation::ReopenThread { .. }
+            | CoordinatorChatOperation::SetCleared { .. }
             | CoordinatorChatOperation::MarkThreadSeen { .. } => Err(ChatError::Rejected(
                 "this operation is served by the engine's WorkDb stores, not a live generation".to_owned(),
             )),

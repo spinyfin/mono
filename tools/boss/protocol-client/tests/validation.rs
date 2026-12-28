@@ -56,6 +56,7 @@ fn cold_start_and_zero_sequence_are_valid_but_missing_epoch_is_not() {
     let mut watch = v1::WatchConversationRequest {
         instance_id: "main".into(),
         resume_cursor: None,
+        view_revision: 0,
     };
     watch.validate().unwrap();
     watch.resume_cursor = Some(v1::Cursor {

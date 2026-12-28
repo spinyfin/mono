@@ -13,12 +13,22 @@ struct IOSCoordinatorChatView: View {
             HStack {
                 InstancePickerMenu(chat: chat)
                 Spacer(minLength: 8)
+                if chat.canClearChat {
+                    ChatActionsMenu(chat: chat)
+                }
                 if !products.isEmpty {
                     HistoryProductMenu(chat: chat, products: products)
                 }
             }
             .padding(.horizontal)
             .padding(.vertical, 6)
+            if let error = chat.clearError {
+                Text(error)
+                    .font(.caption)
+                    .foregroundStyle(.red)
+                    .padding(.horizontal)
+                    .padding(.bottom, 6)
+            }
             Divider()
             ChatTimelineView(chat: chat) { preview = ChatImagePreview(data: $0) }
                 // A different conversation starts at its own end.
@@ -31,6 +41,24 @@ struct IOSCoordinatorChatView: View {
     }
 }
 
+/// Actions on the conversation as a whole.
+private struct ChatActionsMenu: View {
+    let chat: CoordinatorChatViewModel
+
+    var body: some View {
+        Menu {
+            // Hides messages only; the coordinator keeps its memory and work.
+            Button("Clear chat", systemImage: "eraser") { chat.clearChat() }
+        } label: {
+            Image(systemName: "ellipsis.circle")
+                .font(.body)
+                .padding(4)
+        }
+        .accessibilityLabel("Chat actions")
+        .accessibilityIdentifier("chat-actions")
+    }
+}
+
 private struct ChatTimelineView: View {
     let chat: CoordinatorChatViewModel
     let openImage: (Data) -> Void
@@ -40,6 +68,16 @@ private struct ChatTimelineView: View {
     @State private var imageViewport = ChatImageViewport()
 
     var body: some View {
+        scroller
+            .onChange(of: chat.needsHistoryProbe, initial: true) { _, needed in
+                if needed { chat.loadOlder() }
+            }
+            .onChange(of: chat.store.status == .live) { _, live in
+                if live { Task { await chat.refreshClearSupport() } }
+            }
+    }
+
+    @ViewBuilder private var scroller: some View {
         #if os(iOS)
         ZStack(alignment: .bottomTrailing) {
             ChatStableScrollView(
@@ -106,12 +144,22 @@ private struct ChatTimelineView: View {
                     .foregroundStyle(.red)
                 Button("Try again") { chat.loadOlder() }
             } else if chat.history.isExhausted {
-                Text("Start of history")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
+                if !chat.canShowEarlierMessages {
+                    Text("Start of history")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
             } else if chat.store.status == .live {
                 Button("Load earlier messages") { chat.loadOlder() }
                     .font(.footnote)
+            }
+            if chat.canShowEarlierMessages {
+                Button("Show earlier messages", systemImage: "arrow.uturn.backward") {
+                    chat.showEarlierMessages()
+                }
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .accessibilityIdentifier("chat-show-earlier")
             }
         }
         .frame(maxWidth: .infinity)

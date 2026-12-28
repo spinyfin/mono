@@ -544,6 +544,11 @@ pub(super) fn all() -> Vec<Migration> {
             apply: conflict_stop::migrate,
         },
         Migration {
+            id: coordinator_chat_clear::MIGRATION_ID.into(),
+            legacy_version: None,
+            apply: coordinator_chat_clear::migrate,
+        },
+        Migration {
             id: schema_coordinator_history::MIGRATION_ID.into(),
             legacy_version: None,
             apply: schema_coordinator_history::migrate,

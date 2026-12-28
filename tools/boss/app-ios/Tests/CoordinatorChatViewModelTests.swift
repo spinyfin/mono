@@ -36,6 +36,10 @@ private final class FakeChatTransport: CoordinatorChatTransport, Sendable {
         var answers: [Boss_Client_V1_AnswerPermissionRequest] = []
         var stops: [Boss_Client_V1_StopTurnRequest] = []
         var historyRequests: [Boss_Client_V1_ListHistoryRequest] = []
+        var supportsClearing = true
+        var clearError: RPCError?
+        var clears: [(instanceID: String, cleared: Bool)] = []
+        var historyGate: AsyncStream<Void>?
     }
 
     let script = Mutex(Script())
@@ -113,10 +117,23 @@ private final class FakeChatTransport: CoordinatorChatTransport, Sendable {
     }
 
     func history(_ request: Boss_Client_V1_ListHistoryRequest) async throws -> Boss_Client_V1_ListHistoryResponse {
-        script.withLock { script in
+        if let gate = script.withLock({ $0.historyGate }) {
+            for await _ in gate {}
+        }
+        return script.withLock { script in
             script.historyRequests.append(request)
             return script.pages.isEmpty ? Boss_Client_V1_ListHistoryResponse() : script.pages.removeFirst()
         }
+    }
+
+    func supportsClearing() async -> Bool { script.withLock { $0.supportsClearing } }
+
+    func setCleared(_ cleared: Bool, instanceID: String) async throws {
+        let error = script.withLock { script -> RPCError? in
+            script.clears.append((instanceID: instanceID, cleared: cleared))
+            return script.clearError
+        }
+        if let error { throw error }
     }
 }
 
@@ -159,7 +176,9 @@ final class CoordinatorChatViewModelTests: XCTestCase {
         to subscription: FakeChatTransport.Subscription,
         phase: Boss_Client_V1_ConversationPhase = .idle,
         epochID: String = "generation-live",
-        cancelRequested: Bool = false
+        cancelRequested: Bool = false,
+        cleared: Bool = false,
+        viewRevision: UInt64 = 0
     ) {
         var cursor = Boss_Client_V1_Cursor()
         cursor.epochID = epochID
@@ -168,6 +187,8 @@ final class CoordinatorChatViewModelTests: XCTestCase {
         snapshot.items = items
         snapshot.state.phase = phase
         snapshot.state.cancelRequested = cancelRequested
+        snapshot.state.cleared = cleared
+        snapshot.state.viewRevision = viewRevision
         for body: Boss_Client_V1_ConversationFrame.OneOf_Body in [
             .snapshot(snapshot), .caughtUp(Boss_Client_V1_CaughtUp()),
         ] {
@@ -681,6 +702,120 @@ final class CoordinatorChatViewModelTests: XCTestCase {
         let last = transport.script.withLock { $0.historyRequests.last }
         XCTAssertEqual(last?.productID, "product-1")
         XCTAssertEqual(last?.pageToken, "")
+    }
+
+    // MARK: - Clearing
+
+    /// A live chat with one message on screen and one older one read back.
+    private func chatWithHistory() async -> CoordinatorChatViewModel {
+        transport.script.withLock {
+            $0.pages = [
+                ChatItems.page(session: "s", startedAtMs: 1, [ChatItems.message("m1", seq: 1)], next: "")
+            ]
+        }
+        let chat = model()
+        await chat.refreshClearSupport()
+        await goLive(chat, [ChatItems.message("m2", seq: 2)])
+        await chat.loadOlder()?.value
+        XCTAssertEqual(chat.rows.map(\.id), ["session/s", "s/m1", "m2"])
+        return chat
+    }
+
+    func testClearingDropsWhatWasShownAndShowingEarlierAsksForItBack() async {
+        let chat = await chatWithHistory()
+        chat.draft = "half typed"
+        XCTAssertFalse(chat.canShowEarlierMessages)
+
+        await chat.clearChat()?.value
+        push(snapshot: [], to: subscriptions[0], cleared: true, viewRevision: 1)
+        await wait { chat.canShowEarlierMessages }
+
+        XCTAssertTrue(chat.rows.isEmpty)
+        XCTAssertEqual(chat.draft, "half typed")
+        XCTAssertTrue(chat.needsHistoryProbe)
+        await chat.loadOlder()?.value
+        XCTAssertTrue(chat.history.isExhausted)
+        XCTAssertFalse(chat.needsHistoryProbe)
+        XCTAssertEqual(transport.script.withLock { $0.historyRequests.last?.pageToken }, "")
+
+        await chat.showEarlierMessages()?.value
+        push(snapshot: [ChatItems.message("m2", seq: 2)], to: subscriptions[0], viewRevision: 2)
+        await wait { !chat.canShowEarlierMessages }
+
+        XCTAssertEqual(chat.rows.map(\.id), ["m2"])
+        XCTAssertFalse(chat.history.isExhausted, "older sessions can be read again")
+        let clears = transport.script.withLock { $0.clears }
+        XCTAssertEqual(clears.map(\.cleared), [true, false])
+        XCTAssertEqual(clears.map(\.instanceID), ["device:device-1", "device:device-1"])
+    }
+
+    func testAPageReadAcrossAClearIsDropped() async {
+        let (gate, release) = AsyncStream.makeStream(of: Void.self)
+        transport.script.withLock {
+            $0.historyGate = gate
+            $0.pages = [
+                ChatItems.page(session: "s", startedAtMs: 1, [ChatItems.message("m1", seq: 1)], next: "")
+            ]
+        }
+        let chat = model()
+        await goLive(chat, [])
+        let read = chat.loadOlder()
+
+        push(snapshot: [], to: subscriptions[0], cleared: true, viewRevision: 1)
+        await wait { chat.store.projection.state.cleared }
+        release.finish()
+        await read?.value
+
+        XCTAssertTrue(chat.rows.isEmpty)
+        XCTAssertFalse(chat.historyLoading)
+    }
+
+    func testAClearWhileNothingRunsDropsTheHeldMessages() async {
+        let chat = model()
+        await goLive(chat, [ChatItems.message("m1", seq: 1)])
+
+        var frame = Boss_Client_V1_ConversationFrame()
+        frame.state.cleared = true
+        frame.state.viewRevision = 1
+        subscriptions[0].frames.yield(frame)
+        await wait { chat.store.projection.state.cleared }
+
+        XCTAssertTrue(chat.rows.isEmpty)
+        let request = chat.store.projection.watchRequest(instanceID: "main")
+        XCTAssertFalse(request.hasResumeCursor, "the next session must send a snapshot")
+        XCTAssertEqual(request.viewRevision, 1)
+    }
+
+    func testResubscribingNamesTheViewRevisionHeld() async {
+        let chat = model()
+        await goLive(chat, [])
+        push(snapshot: [], to: subscriptions[0], cleared: true, viewRevision: 3)
+        await wait { chat.store.projection.state.viewRevision == 3 }
+
+        let request = chat.store.projection.watchRequest(instanceID: "main")
+        XCTAssertEqual(request.viewRevision, 3)
+        XCTAssertEqual(request.resumeCursor.epochID, "generation-live")
+    }
+
+    func testAnEngineWithoutClearingOffersNeitherAction() async {
+        transport.script.withLock { $0.supportsClearing = false }
+        let chat = model()
+        await chat.refreshClearSupport()
+        await goLive(chat, [])
+
+        XCTAssertFalse(chat.canClearChat)
+        XCTAssertFalse(chat.canShowEarlierMessages)
+        XCTAssertNil(chat.clearChat())
+    }
+
+    func testARefusedClearIsReportedInTheChat() async {
+        transport.script.withLock { $0.clearError = RPCError(code: .unavailable, message: "down") }
+        let chat = await chatWithHistory()
+
+        await chat.clearChat()?.value
+
+        XCTAssertEqual(chat.clearError, "Could not clear the chat. Could not reach the engine.")
+        XCTAssertEqual(chat.rows.map(\.id), ["session/s", "s/m1", "m2"])
     }
 
     /// The `scenePhase` path: `AppModel` drops the connection and the chat

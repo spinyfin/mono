@@ -188,6 +188,8 @@ struct CoordinatorChatStatusRow: View {
 
                 Spacer(minLength: 8)
 
+                CoordinatorChatClearButton(model: model)
+
                 if let context = summary.contextLabel {
                     Text(context)
                         .font(.caption2)

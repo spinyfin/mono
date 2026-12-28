@@ -281,6 +281,7 @@ impl boss_engine_coordinator_chat::ChatBackend for StubChatBackend {
                     last_seq: self.items.last().map_or(0, |i| i.seq),
                     items: self.items.clone(),
                     in_progress: None,
+                    clear: None,
                 }),
             )),
             _ => Err(boss_engine_coordinator_chat::ChatError::Rejected(

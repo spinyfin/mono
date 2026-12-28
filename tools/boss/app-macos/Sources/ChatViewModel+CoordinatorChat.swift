@@ -21,6 +21,9 @@ extension ChatViewModel {
                 limit: limit
             )
         }
+        coordinatorChat.setCleared = { [weak self] cleared in
+            self?.engine.sendCoordinatorChatSetCleared(cleared)
+        }
         bindCoordinatorThreads()
         coordinatorChat.sendMessage = { [weak self] text, clientMessageId, attachments, activeThreadId in
             self?.engine.sendCoordinatorChatSend(

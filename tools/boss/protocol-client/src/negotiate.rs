@@ -8,6 +8,7 @@ pub const WIRE_EPOCH_METADATA: &str = "x-boss-wire-epoch";
 /// Handshake capability for `BoardService.GetReviewGuide` and
 /// `WorkItem.review_guide`. Older engines omit it; older clients ignore it.
 pub const REVIEW_GUIDE_CAPABILITY: &str = "review-guide/1";
+pub const CHAT_CLEAR_CAPABILITY: &str = "chat-clear/1";
 
 /// Negotiate this release's epoch. Capabilities come from the implemented server,
 /// never from a static promise that every schema RPC is already implemented.

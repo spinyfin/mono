@@ -229,6 +229,7 @@ async fn watch_on_a_reaped_secondary_serves_idle_without_spawning_until_ensured(
             WatchConversationRequest {
                 instance_id: instance_id.into(),
                 resume_cursor: None,
+                view_revision: 0,
             },
             None,
         ))
@@ -275,6 +276,7 @@ async fn idle_watch_resume_with_returned_cursor_is_accepted() {
             WatchConversationRequest {
                 instance_id: instance_id.into(),
                 resume_cursor: None,
+                view_revision: 0,
             },
             None,
         ))
@@ -291,6 +293,7 @@ async fn idle_watch_resume_with_returned_cursor_is_accepted() {
             WatchConversationRequest {
                 instance_id: instance_id.into(),
                 resume_cursor: first.cursor,
+                view_revision: 0,
             },
             None,
         ))
@@ -314,6 +317,7 @@ async fn idle_watch_flag_off_spawns_the_secondary() {
             WatchConversationRequest {
                 instance_id: instance_id.into(),
                 resume_cursor: None,
+                view_revision: 0,
             },
             None,
         ))
@@ -340,6 +344,7 @@ async fn idle_watch_ends_when_the_device_is_revoked() {
             WatchConversationRequest {
                 instance_id: instance_id.clone(),
                 resume_cursor: None,
+                view_revision: 0,
             },
             Some(&paired.bearer_token),
         ))
@@ -374,6 +379,7 @@ async fn idle_watch_ends_when_client_network_api_is_disabled() {
             WatchConversationRequest {
                 instance_id,
                 resume_cursor: None,
+                view_revision: 0,
             },
             Some(&paired.bearer_token),
         ))
@@ -397,6 +403,7 @@ async fn watch_send_and_concurrent_subscribers() {
             WatchConversationRequest {
                 instance_id: "main".into(),
                 resume_cursor: None,
+                view_revision: 0,
             },
             None,
         ))
@@ -414,6 +421,7 @@ async fn watch_send_and_concurrent_subscribers() {
             WatchConversationRequest {
                 instance_id: "main".into(),
                 resume_cursor: None,
+                view_revision: 0,
             },
             None,
         ))
@@ -498,6 +506,7 @@ async fn watch_send_and_concurrent_subscribers() {
                     epoch_id: sent.generation_id.clone(),
                     seq: 0,
                 }),
+                view_revision: 0,
             },
             None,
         ))
@@ -554,6 +563,7 @@ async fn recreate_emits_epoch_changed_snapshot() {
                     epoch_id: generation,
                     seq: 1,
                 }),
+                view_revision: 0,
             },
             None,
         ))
@@ -648,6 +658,7 @@ async fn permission_first_responder_cancel_and_stop() {
             WatchConversationRequest {
                 instance_id: "main".into(),
                 resume_cursor: None,
+                view_revision: 0,
             },
             None,
         ))
@@ -856,6 +867,7 @@ async fn watch_emits_message_and_tool_call_that_share_a_seq() {
             WatchConversationRequest {
                 instance_id: "main".into(),
                 resume_cursor: None,
+                view_revision: 0,
             },
             None,
         ))
@@ -944,6 +956,7 @@ async fn watch_ends_unavailable_when_the_instance_is_recreated() {
             WatchConversationRequest {
                 instance_id: "main".into(),
                 resume_cursor: None,
+                view_revision: 0,
             },
             None,
         ))
@@ -1401,6 +1414,7 @@ async fn replay_resume_after_any_item_frame_is_lossless() {
                     WatchConversationRequest {
                         instance_id: "main".into(),
                         resume_cursor: Some(cursor),
+                        view_revision: 0,
                     },
                     None,
                 ))
@@ -1483,5 +1497,168 @@ async fn send_rejects_another_device_upload_id() {
         .await
         .unwrap_err();
     assert_eq!(denied.code(), Code::PermissionDenied);
+    fixture.server.shutdown().await;
+}
+
+async fn open_watch(
+    fixture: &mut Fixture,
+    resume_cursor: Option<Cursor>,
+    view_revision: u64,
+) -> tonic::Streaming<ConversationFrame> {
+    let watch = WatchConversationRequest {
+        instance_id: "main".into(),
+        resume_cursor,
+        view_revision,
+    };
+    fixture
+        .coordinator
+        .watch_conversation(request(watch, None))
+        .await
+        .unwrap()
+        .into_inner()
+}
+
+async fn next_snapshot(stream: &mut tonic::Streaming<ConversationFrame>) -> ConversationSnapshot {
+    loop {
+        if let Some(conversation_frame::Body::Snapshot(snapshot)) = next_frame(stream).await.body {
+            return snapshot;
+        }
+    }
+}
+
+async fn set_cleared(fixture: &mut Fixture, cleared: bool) -> SetConversationClearedResponse {
+    let input = SetConversationClearedRequest {
+        instance_id: "main".into(),
+        cleared,
+    };
+    fixture
+        .coordinator
+        .set_conversation_cleared(request(input, None))
+        .await
+        .unwrap()
+        .into_inner()
+}
+
+async fn send(fixture: &mut Fixture, client_message_id: &str, text: &str) -> SendMessageResponse {
+    let input = SendMessageRequest {
+        instance_id: "main".into(),
+        client_message_id: client_message_id.into(),
+        text: text.into(),
+        images: vec![],
+    };
+    fixture
+        .coordinator
+        .send_message(request(input, None))
+        .await
+        .unwrap()
+        .into_inner()
+}
+
+async fn history_entries(fixture: &mut Fixture) -> usize {
+    let input = ListHistoryRequest {
+        instance_id: "main".into(),
+        page_size: 10,
+        page_token: String::new(),
+        product_id: None,
+    };
+    fixture
+        .coordinator
+        .list_history(request(input, None))
+        .await
+        .unwrap()
+        .into_inner()
+        .entries
+        .len()
+}
+
+#[tokio::test]
+async fn clearing_keeps_watchers_in_step_across_reconnect_and_undo_restores_history() {
+    let mut fixture = Fixture::start().await;
+    persist_history(&fixture.runtime.work_db, "main", "gen:old", 1_000, "older");
+    fixture.runtime.host("main").await.set_auto_reply(false);
+    let mut first = open_watch(&mut fixture, None, 0).await;
+    let mut second = open_watch(&mut fixture, None, 0).await;
+    let sent = send(&mut fixture, "cm-before", "before the clear").await;
+    wait_item(&mut first).await;
+    wait_item(&mut second).await;
+    assert_eq!(history_entries(&mut fixture).await, 1);
+
+    let cleared = set_cleared(&mut fixture, true).await;
+    assert!(cleared.cleared);
+    for watch in [&mut first, &mut second] {
+        let snapshot = next_snapshot(watch).await;
+        assert!(snapshot.items.is_empty());
+        let state = snapshot.state.unwrap();
+        assert!(state.cleared);
+        assert_eq!(state.view_revision, cleared.view_revision);
+    }
+    assert_eq!(history_entries(&mut fixture).await, 0);
+
+    // A client that last saw the uncleared view is reset rather than replayed.
+    let cursor = Some(Cursor {
+        epoch_id: sent.generation_id.clone(),
+        seq: 0,
+    });
+    let mut stale = open_watch(&mut fixture, cursor.clone(), 0).await;
+    let reset = next_snapshot(&mut stale).await;
+    assert_eq!(reset.reset_reason, ResetReason::CursorExpired as i32);
+    assert!(reset.items.is_empty());
+    let mut current = open_watch(&mut fixture, cursor, cleared.view_revision).await;
+    loop {
+        match next_frame(&mut current).await.body {
+            Some(conversation_frame::Body::CaughtUp(_)) => break,
+            Some(conversation_frame::Body::Item(item)) => panic!("cleared item replayed: {}", item.id),
+            _ => {}
+        }
+    }
+
+    let restored = set_cleared(&mut fixture, false).await;
+    assert!(!restored.cleared);
+    assert!(restored.view_revision > cleared.view_revision);
+    for watch in [&mut first, &mut second] {
+        let snapshot = next_snapshot(watch).await;
+        assert!(snapshot.items.iter().any(|item| item.id == sent.message_id));
+    }
+    assert_eq!(history_entries(&mut fixture).await, 1);
+    fixture.server.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_pending_permission_request_survives_a_clear() {
+    let mut fixture = Fixture::start().await;
+    let host = fixture.runtime.host("main").await;
+    host.set_auto_reply(false);
+    let mut watch = open_watch(&mut fixture, None, 0).await;
+    send(&mut fixture, "cm-perm", "need permission").await;
+    host.wait_for_prompt_count(1).await;
+    host.emit_from_agent(json!({
+        "jsonrpc": "2.0",
+        "id": 0,
+        "method": "session/request_permission",
+        "params": {
+            "sessionId": "sess-1",
+            "toolCall": {
+                "toolCallId": "toolu_1",
+                "title": "touch x",
+                "kind": "execute",
+                "status": "pending",
+                "rawInput": {"command": "touch x"}
+            },
+            "options": [{"optionId": "allow-once", "name": "Yes", "kind": "allow_once"}]
+        }
+    }));
+    let permission = wait_permission(&mut watch).await;
+
+    set_cleared(&mut fixture, true).await;
+    let snapshot = next_snapshot(&mut watch).await;
+    let shown = snapshot
+        .items
+        .into_iter()
+        .filter_map(|item| match item.body {
+            Some(chat_item::Body::Permission(permission)) => Some(permission.request_id),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(shown, vec![permission.request_id]);
     fixture.server.shutdown().await;
 }

@@ -163,6 +163,7 @@ fn fetch_outcome() -> CoordinatorChatOutcome {
         last_seq: 7,
         state: Default::default(),
         in_progress: None,
+        clear: Some(Default::default()),
     }))
 }
 
@@ -207,7 +208,8 @@ async fn an_installed_chat_service_answers_each_operation() {
             | CoordinatorChatOperation::ListThreads { .. }
             | CoordinatorChatOperation::CloseThread { .. }
             | CoordinatorChatOperation::ReopenThread { .. }
-            | CoordinatorChatOperation::MarkThreadSeen { .. } => {
+            | CoordinatorChatOperation::MarkThreadSeen { .. }
+            | CoordinatorChatOperation::SetCleared { .. } => {
                 unreachable!("fetch_history is served directly from WorkDb")
             }
         })
@@ -238,7 +240,8 @@ async fn an_installed_chat_service_answers_each_operation() {
             | CoordinatorChatOperation::ListThreads { .. }
             | CoordinatorChatOperation::CloseThread { .. }
             | CoordinatorChatOperation::ReopenThread { .. }
-            | CoordinatorChatOperation::MarkThreadSeen { .. } => {
+            | CoordinatorChatOperation::MarkThreadSeen { .. }
+            | CoordinatorChatOperation::SetCleared { .. } => {
                 unreachable!("fetch_history is served directly from WorkDb")
             }
         };

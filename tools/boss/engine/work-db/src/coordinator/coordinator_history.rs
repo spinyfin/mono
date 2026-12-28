@@ -10,11 +10,13 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 
 use anyhow::{Context, Result};
 use boss_protocol::{
-    CoordinatorChatHistoricalItem, CoordinatorChatHistoryPage, CoordinatorChatItem, CoordinatorChatSessionDivider,
+    CoordinatorChatClearPoint, CoordinatorChatHistoricalItem, CoordinatorChatHistoryPage, CoordinatorChatItem,
+    CoordinatorChatSessionDivider,
 };
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params, types::Value as SqlValue};
 
 use crate::WorkDb;
+use crate::coordinator::coordinator_chat_clear::push_clear_filter;
 
 /// Default number of historical items returned per `FetchHistory` page when
 /// the caller passes `limit == 0`.
@@ -571,6 +573,20 @@ impl WorkDb {
         instance_ids: Option<&[String]>,
         limit: u32,
     ) -> Result<CoordinatorChatHistoryPage> {
+        self.fetch_coordinator_history_page_since(before, product_id, thread_id, instance_ids, None, limit)
+    }
+
+    /// The same page without the rows `clear` hides. Filtering happens before
+    /// pagination, so paging back ends at the clear point.
+    pub fn fetch_coordinator_history_page_since(
+        &self,
+        before: Option<&CoordinatorHistoryCursor>,
+        product_id: Option<&str>,
+        thread_id: Option<&str>,
+        instance_ids: Option<&[String]>,
+        clear: Option<&CoordinatorChatClearPoint>,
+        limit: u32,
+    ) -> Result<CoordinatorChatHistoryPage> {
         let effective_limit = if limit == 0 {
             DEFAULT_COORDINATOR_HISTORY_LIMIT
         } else {
@@ -641,6 +657,10 @@ impl WorkDb {
                     bound.push(SqlValue::Text(id.clone()));
                 }
             }
+        }
+
+        if let Some(clear) = clear {
+            push_clear_filter(&mut sql, &mut bound, clear);
         }
 
         let limit_param = bound.len() + 1;
