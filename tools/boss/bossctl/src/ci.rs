@@ -167,7 +167,7 @@ mod tests {
             "--json",
         ])
         .unwrap();
-        assert!(log_job_cli.json);
+        assert!(log_job_cli.global.json);
         match log_job_cli.command {
             crate::Command::Ci {
                 action: CiAction::Log { pr, job },

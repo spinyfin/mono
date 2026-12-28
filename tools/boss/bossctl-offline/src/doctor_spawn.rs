@@ -36,7 +36,7 @@
 
 use std::collections::BTreeSet;
 
-use boss_engine::dispatch_events::DispatchEvent;
+use boss_dispatch_events::DispatchEvent;
 
 use crate::doctor::{Finding, Severity, evidence_line, in_scope, work_item_of};
 
@@ -155,7 +155,7 @@ pub(crate) fn match_sig_i_spawn_precondition(events: &[DispatchEvent], scope: &B
 #[cfg(test)]
 mod tests {
     use super::*;
-    use boss_engine::dispatch_events::{Outcome, Stage};
+    use boss_dispatch_events::{Outcome, Stage};
 
     fn scope_all() -> BTreeSet<String> {
         BTreeSet::new()

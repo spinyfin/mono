@@ -478,6 +478,8 @@ fn private_provisioning_guards_and_teardown_preserve_the_durable_journal() {
         ("sh -c 'gh pr create'".into(), true),
         ("env rm -rf /tmp/example".into(), true),
         ("bossctl state".into(), true),
+        ("bossctl-offline enrollment token h".into(), true),
+        ("/opt/boss/bin/bossctl-offline logs".into(), true),
         ("bash -lc 'sudo true'".into(), true),
         (
             format!(

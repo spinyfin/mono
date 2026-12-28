@@ -29,40 +29,35 @@ mod command_types;
 mod comments;
 mod devices;
 mod dispatch_concurrency;
-mod dispatch_stats;
-mod doctor;
-mod doctor_spawn;
 mod duration_fmt;
-mod enrollment;
 mod flags;
 mod focus;
 mod homes;
 mod host_load;
 mod hosts;
 mod live_status_display;
-mod logs;
 mod merge_clicks;
 mod pause;
 mod probe;
-mod progression;
 mod proposals;
 mod review;
 mod selected_product;
-mod stream_integrity;
 mod stuck_report;
 mod traffic_split;
 mod work_executions;
 mod work_wait;
 mod workspace;
-use boss_engine::dispatch_events::DispatchEvent;
-use boss_engine::dispatch_reader;
 use boss_protocol::{
     DispatchAdmissionEntryPoint, FrontendEvent, FrontendRequest, HostedPaneState, HostedPaneStatus, LiveWorkerState,
     MetricLiveEntry, ROSTER, RequestExecutionInput, TmuxAdoptionState, TmuxWorkerStatus, WorkExecution, WorkItem,
     WorkRun,
 };
+use bossctl_offline_args::{
+    DiagnoseArgs, DoctorAction, EnrollmentAction, GhostActiveArgs, GlobalArgs, LogsArgs, StateArgs, StatsArgs, TailArgs,
+};
 use clap::{Parser, Subcommand};
-use command_types::{LogSource, TranscriptFormat};
+use command_types::TranscriptFormat;
+mod offline_exec;
 
 #[derive(Parser, Debug)]
 #[command(
@@ -74,26 +69,8 @@ use command_types::{LogSource, TranscriptFormat};
                   is part of how the engine distinguishes Boss-tier requests from worker traffic."
 )]
 struct Cli {
-    /// Override the engine socket path (defaults to `BOSS_SOCKET_PATH`
-    /// or the engine's standard path).
-    #[arg(long, global = true)]
-    socket_path: Option<String>,
-
-    /// Emit machine-readable JSON output where supported.
-    #[arg(long, global = true)]
-    json: bool,
-
-    /// Fail immediately when the engine is unreachable instead of retrying
-    /// with exponential backoff (default: retry for up to 10 minutes,
-    /// printing progress to stderr). Equivalent to
-    /// `BOSS_ENGINE_MAX_WAIT_SECS=0`.
-    #[arg(long, global = true, conflicts_with = "engine_max_wait")]
-    no_retry: bool,
-
-    /// Maximum seconds to keep retrying an unreachable engine before
-    /// failing (default 600). Overrides `BOSS_ENGINE_MAX_WAIT_SECS`.
-    #[arg(long, global = true, value_name = "SECONDS")]
-    engine_max_wait: Option<u64>,
+    #[command(flatten)]
+    global: GlobalArgs,
 
     #[command(subcommand)]
     command: Command,
@@ -302,7 +279,7 @@ enum Command {
     /// the engine is stopped. See the manual host enrollment runbook.
     Enrollment {
         #[command(subcommand)]
-        action: enrollment::EnrollmentAction,
+        action: EnrollmentAction,
     },
     /// Cancel never-started executions, or prune terminal ones (retention).
     ///
@@ -463,59 +440,7 @@ enum Command {
     /// - `spawn` — `diagnostics/spawn-YYYY-MM-DD.jsonl`
     /// - `population-timing` — `diagnostics/population-timing-*.jsonl` (app)
     ///   and `diagnostics/engine-population-timing-*.jsonl` (engine)
-    Logs {
-        /// Which log / diagnostic stream to read.
-        #[arg(value_enum, default_value_t = LogSource::Engine)]
-        source: LogSource,
-        /// Print the last N matching lines (default 50). `0` means unlimited.
-        #[arg(short = 'n', long = "tail", default_value_t = 50)]
-        tail: usize,
-        /// Stream appended lines live, like `tail -f`. Polls every 250 ms;
-        /// press Ctrl-C to stop. Initial output still honours `--tail` and
-        /// filters; the live stream keeps field/grep filters but ignores
-        /// `--since`/`--until`.
-        #[arg(short = 'f', long)]
-        follow: bool,
-        /// Raw case-sensitive substring match on the whole line. Prefer
-        /// `--target` / `--level` / `--field` / `--execution-id` for
-        /// structured JSONL — substring grep false-positives on message
-        /// bodies (e.g. a module name appearing in an unrelated event).
-        #[arg(long)]
-        grep: Option<String>,
-        /// Only records at or after this time. Accepts relative offsets
-        /// (`30m`, `6h`, `2d`, `90s`), RFC3339 (`2026-07-26T06:20:00Z`),
-        /// a date (`2026-07-26` = start of that UTC day), or an epoch integer
-        /// (seconds or ms).
-        #[arg(long)]
-        since: Option<String>,
-        /// Only records at or before this time. Same formats as `--since`.
-        /// A bare date (`2026-07-26`) is end-of-day UTC so that whole calendar
-        /// day is included (exclusive next midnight).
-        #[arg(long)]
-        until: Option<String>,
-        /// Match the JSON `target` field (tracing module path). Exact match
-        /// or module-prefix (`boss_engine_app::app` matches
-        /// `boss_engine_app::app::server`). Does **not** search message bodies.
-        #[arg(long)]
-        target: Option<String>,
-        /// Match the JSON `level` field case-insensitively (`info`, `ERROR`).
-        #[arg(long)]
-        level: Option<String>,
-        /// Match a structured field `key=value` (repeatable). Checks the
-        /// top-level key, then a nested `fields` object. All `--field`
-        /// constraints are ANDed.
-        #[arg(long = "field", value_name = "KEY=VALUE")]
-        fields: Vec<String>,
-        /// Match `execution_id` or `run_id` (top-level or under `fields`).
-        /// Convenience for the common "what happened to this execution?"
-        /// query across trace / dispatch / spawn sources.
-        #[arg(long)]
-        execution_id: Option<String>,
-        /// Override the Boss state root (defaults to
-        /// `$HOME/Library/Application Support/Boss`).
-        #[arg(long)]
-        state_root: Option<PathBuf>,
-    },
+    Logs(LogsArgs),
 }
 
 #[derive(Subcommand, Debug)]
@@ -583,23 +508,7 @@ enum DispatchAction {
     },
     /// Print recent dispatch events from `current.jsonl`. Filterable
     /// by stage / outcome. Defaults to the last 50 events.
-    Tail {
-        /// Override the Boss state root (defaults to
-        /// `$HOME/Library/Application Support/Boss`).
-        #[arg(long)]
-        state_root: Option<PathBuf>,
-        /// Maximum number of events to print (most recent first).
-        #[arg(short = 'n', long = "n", default_value_t = 50)]
-        n: usize,
-        /// Restrict to events matching this `stage` value (e.g.
-        /// `pane_spawned`).
-        #[arg(long)]
-        stage: Option<String>,
-        /// Restrict to events matching this `outcome` value (`ok`,
-        /// `error`, `skipped`).
-        #[arg(long)]
-        outcome: Option<String>,
-    },
+    Tail(TailArgs),
     /// Print the dispatch timeline for one execution or work item and
     /// match known failure signatures (stall, zombie redundant_spawn,
     /// spawn_ack_timeout, lease timeout, untracked-lease storm, SlotBusy,
@@ -613,17 +522,7 @@ enum DispatchAction {
     /// engine is wedged (state.db still required for short-id resolve).
     /// Signature catalog:
     /// `tools/boss/docs/investigations/bossctl-doctor-failure-signatures-*.md`.
-    Diagnose {
-        /// Execution id (`exec_…`) or work-item id (primary or short).
-        #[arg(value_name = boss_protocol::WORK_ITEM_ID_VALUE_NAME)]
-        id: String,
-        /// Override the Boss state root.
-        #[arg(long)]
-        state_root: Option<PathBuf>,
-        /// Skip the raw per-event timeline; print signature findings only.
-        #[arg(long)]
-        signatures_only: bool,
-    },
+    Diagnose(DiagnoseArgs),
     /// List executions whose dispatch timeline started but never
     /// reached a terminal stage (`pane_spawned ok`, any error, or a
     /// post-dispatch observation such as `tmux_adopt` / `execution_finalized`),
@@ -631,21 +530,7 @@ enum DispatchAction {
     /// `archived`, or a closed comment). Useful when the engine logs
     /// a successful dispatch but no worker pane ever appeared in the
     /// Doing column.
-    GhostActive {
-        /// Override the Boss state root.
-        #[arg(long)]
-        state_root: Option<PathBuf>,
-        /// Only include entries whose last event is older than this
-        /// many seconds (matches the writer-side `stage_stalled`
-        /// threshold). 0 means "list every non-terminal timeline".
-        #[arg(long, default_value_t = 60)]
-        stalled_after_secs: u64,
-        /// When set, restrict the output to entries the reader
-        /// considers `stalled` (last event older than
-        /// `--stalled-after-secs`).
-        #[arg(long)]
-        include_stalled: bool,
-    },
+    GhostActive(GhostActiveArgs),
     /// Pause global dispatch. The engine stops dispatching new executions
     /// from all sources (auto-dispatch, reconciliation, dependency-gate-clear,
     /// manual start). Already-running executions are not interrupted. The
@@ -689,39 +574,14 @@ enum DispatchAction {
     Resume,
     /// Show the current dispatch-pause state (paused/running and, if paused,
     /// when it was paused).
-    State {
-        /// Instead of the live engine RPC state, print recent pause/resume
-        /// episodes (operator- and breaker-originated) with their full audit
-        /// evidence — file-scan only over `dispatch-events/current.jsonl`,
-        /// so it works even when the engine is wedged.
-        #[arg(long)]
-        history: bool,
-        /// Maximum number of episodes to print (most recent first). Only
-        /// meaningful with `--history`.
-        #[arg(short = 'n', long = "n", default_value_t = 10)]
-        n: usize,
-        /// Override the Boss state root. Only meaningful with `--history`.
-        #[arg(long)]
-        state_root: Option<PathBuf>,
-    },
+    State(StateArgs),
     /// Aggregate how long ready work items wait for a worker slot,
     /// broken down by the defer reason that finally cleared
     /// (`chain_serialized`, `pool_exhausted`, ...), plus the current
     /// top blocked items with their reason and wait so far. Read-only
     /// over `dispatch-events/current.jsonl` — no engine RPC, no
     /// change to dispatch behavior.
-    Stats {
-        /// Override the Boss state root.
-        #[arg(long)]
-        state_root: Option<PathBuf>,
-        /// Only consider events at or after this relative duration ago
-        /// (e.g. `30m`, `6h`, `2d`). Defaults to all recorded events.
-        #[arg(long)]
-        since: Option<String>,
-        /// Maximum number of currently-blocked items to print.
-        #[arg(long, default_value_t = 10)]
-        top: usize,
-    },
+    Stats(StatsArgs),
     /// Restrict automatic dispatch to chosen projects and products ("focus
     /// mode"). While the focus set is non-empty, only rows in a focused
     /// project or product — plus the revisions and followups the engine
@@ -1075,13 +935,6 @@ enum AgentsAction {
 }
 
 #[derive(Subcommand, Debug)]
-enum DoctorAction {
-    /// Verify that the tmux required for durable worker sessions is installed,
-    /// executable, and supports session environment variables.
-    Tmux,
-}
-
-#[derive(Subcommand, Debug)]
 enum WorkAction {
     /// Preserve an orphaned predecessor and clear its stuck recovery wait.
     ClearPredecessor {
@@ -1379,7 +1232,10 @@ enum AttachmentsAction {
 
 pub fn run() -> ExitCode {
     let cli = Cli::parse();
-    let _ = RETRY_OVERRIDES.set((cli.no_retry, cli.engine_max_wait));
+    if offline_exec::is_offline(&cli.command) {
+        return offline_exec::replace();
+    }
+    let _ = RETRY_OVERRIDES.set((cli.global.no_retry, cli.global.engine_max_wait));
     let runtime = match tokio::runtime::Runtime::new() {
         Ok(rt) => rt,
         Err(err) => {
@@ -1388,11 +1244,7 @@ pub fn run() -> ExitCode {
         }
     };
     match runtime.block_on(dispatch(cli)) {
-        // Not unconditionally SUCCESS: a verb that read a dispatch stream from
-        // which records were lost produced a usable report over incomplete
-        // evidence, and an automated caller that only checks the exit status
-        // must be able to tell. See `stream_integrity::EXIT_UNRECOVERED_RECORDS`.
-        Ok(()) => stream_integrity::exit_code(),
+        Ok(()) => ExitCode::SUCCESS,
         Err(err) => {
             eprintln!("bossctl: {err:#}");
             ExitCode::from(1)
@@ -1401,7 +1253,8 @@ pub fn run() -> ExitCode {
 }
 
 async fn dispatch(cli: Cli) -> Result<()> {
-    match cli.command {
+    let Cli { global: cli, command } = cli;
+    match command {
         Command::Probe {
             agent,
             text,
@@ -1597,37 +1450,10 @@ async fn dispatch(cli: Cli) -> Result<()> {
         Command::LiveStatus {
             action: LiveStatusAction::Debug,
         } => live_status_debug(&cli.socket_path, cli.json).await,
-        Command::Doctor {
-            action: DoctorAction::Tmux,
-        } => doctor::run_tmux_preflight(cli.json).await,
+
         Command::Dispatch {
             action: DispatchAction::Stuck { since, min_age },
         } => stuck_report::run(&cli.socket_path, cli.json, since.as_deref(), min_age.as_deref()).await,
-        Command::Dispatch {
-            action:
-                DispatchAction::Tail {
-                    state_root,
-                    n,
-                    stage,
-                    outcome,
-                },
-        } => dispatch_tail(cli.json, state_root, n, stage, outcome),
-        Command::Dispatch {
-            action:
-                DispatchAction::Diagnose {
-                    id,
-                    state_root,
-                    signatures_only,
-                },
-        } => dispatch_diagnose(cli.json, state_root, &id, signatures_only),
-        Command::Dispatch {
-            action:
-                DispatchAction::GhostActive {
-                    state_root,
-                    stalled_after_secs,
-                    include_stalled,
-                },
-        } => dispatch_ghost_active(cli.json, state_root, stalled_after_secs, include_stalled),
         Command::Pause {
             systems,
             reason,
@@ -1673,17 +1499,8 @@ async fn dispatch(cli: Cli) -> Result<()> {
             action: DispatchAction::Resume,
         } => pause::dispatch_set_paused(&cli.socket_path, cli.json, None, Default::default()).await,
         Command::Dispatch {
-            action: DispatchAction::State { history, n, state_root },
-        } => {
-            if history {
-                pause::dispatch_pause_history(cli.json, state_root, n)
-            } else {
-                pause::dispatch_state(&cli.socket_path, cli.json).await
-            }
-        }
-        Command::Dispatch {
-            action: DispatchAction::Stats { state_root, since, top },
-        } => dispatch_stats::dispatch_stats(cli.json, state_root, since.as_deref(), top),
+            action: DispatchAction::State(StateArgs { history: false, .. }),
+        } => pause::dispatch_state(&cli.socket_path, cli.json).await,
         Command::Dispatch {
             action: DispatchAction::Focus { action },
         } => focus::run(&cli.socket_path, cli.json, action).await,
@@ -1777,7 +1594,6 @@ async fn dispatch(cli: Cli) -> Result<()> {
                     state_root,
                 },
         } => hosts::hosts_add(cli.json, state_root, id, ssh_target, pool_size, tags, skip_wrapper_push).await,
-        Command::Enrollment { action } => enrollment::run(cli.json, action),
         Command::Hosts {
             action: hosts::HostsAction::List { enabled, state_root },
         } => hosts::hosts_list(cli.json, state_root, enabled),
@@ -1903,45 +1719,20 @@ async fn dispatch(cli: Cli) -> Result<()> {
         Command::Reveal { id } => agents::reveal_work_item(&cli.socket_path, cli.json, id).await,
         Command::MergeClicks { args } => merge_clicks::run(&cli.socket_path, cli.json, &args).await,
         Command::Open { path } => agents::open_document(&cli.socket_path, cli.json, path).await,
-        Command::Logs {
-            source,
-            tail,
-            follow,
-            grep,
-            since,
-            until,
-            target,
-            level,
-            fields,
-            execution_id,
-            state_root,
+        Command::Logs(_)
+        | Command::Doctor { .. }
+        | Command::Enrollment { .. }
+        | Command::Dispatch {
+            action:
+                DispatchAction::Tail(_)
+                | DispatchAction::Diagnose(_)
+                | DispatchAction::GhostActive(_)
+                | DispatchAction::Stats(_)
+                | DispatchAction::State(_),
         } => {
-            let query = logs::LogsQuery {
-                tail,
-                grep,
-                since,
-                until,
-                target,
-                level,
-                fields,
-                execution_id,
-            };
-            if follow {
-                logs::logs_follow(source, state_root, query).await
-            } else {
-                logs::logs_tail(cli.json, source, state_root, query)
-            }
+            unreachable!("offline commands execute before the runtime starts")
         }
     }
-}
-
-pub(crate) fn resolve_state_root(explicit: Option<PathBuf>) -> Result<PathBuf> {
-    if let Some(path) = explicit {
-        return Ok(path);
-    }
-    dispatch_reader::default_state_root().ok_or_else(|| {
-        anyhow::anyhow!("cannot resolve Boss state root: HOME is unset and no --state-root was provided")
-    })
 }
 
 fn now_epoch_ms() -> u128 {
@@ -1949,225 +1740,6 @@ fn now_epoch_ms() -> u128 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis())
         .unwrap_or(0)
-}
-
-fn dispatch_tail(
-    json: bool,
-    state_root: Option<PathBuf>,
-    n: usize,
-    stage_filter: Option<String>,
-    outcome_filter: Option<String>,
-) -> Result<()> {
-    let root = resolve_state_root(state_root)?;
-    let read = dispatch_reader::read_current(&root)?;
-    let integrity = stream_integrity::IntegrityReport::new(read.damage);
-    let events = read.events;
-    let slice = filter_and_tail(&events, n, stage_filter.as_deref(), outcome_filter.as_deref());
-
-    if json {
-        println!(
-            "{}",
-            serde_json::json!({
-                "events": build_tail_json(slice),
-                "stream_integrity": integrity.to_json(),
-            })
-        );
-    } else {
-        integrity.print_notice();
-        if slice.is_empty() {
-            println!("no dispatch events");
-        } else {
-            for event in slice {
-                print_dispatch_event_short(event);
-            }
-        }
-    }
-    Ok(())
-}
-
-fn dispatch_diagnose(json: bool, state_root: Option<PathBuf>, id: &str, signatures_only: bool) -> Result<()> {
-    let root = resolve_state_root(state_root.clone())?;
-    // Optional state.db: resolve work-item ↔ executions and SIG-2 facts.
-    // Missing/unreadable db is non-fatal for the file-scan path — but a
-    // friendly short-id selector *must* resolve via the shared WorkDb
-    // choke point. Passing a short id through as a literal yields a
-    // confident empty "no dispatch events" answer that misdiagnoses a
-    // live work item as never dispatched.
-    let db = open_state_db(state_root).ok();
-    let id = resolve_diagnose_id(db.as_ref(), id)?;
-    doctor::run_diagnose(&root, &id, json, signatures_only, now_epoch_ms(), db.as_ref())
-}
-
-/// Shared id-resolution choke point for `dispatch diagnose`.
-///
-/// Friendly short-id forms (`T-form`, `#n`, bare `n`, `slug/n`) go
-/// through [`WorkDb::resolve_work_item_ref`]. Unresolvable / ambiguous
-/// short ids are hard errors (non-zero exit, explicit message) — never
-/// an empty diagnose result. Opaque forms (execution ids, primary ids)
-/// pass through for the existing file-scan / db execution lookup.
-fn resolve_diagnose_id(db: Option<&boss_engine::work::WorkDb>, id: &str) -> Result<String> {
-    if !boss_protocol::is_friendly_work_item_selector(id) {
-        return Ok(id.to_owned());
-    }
-    let Some(work_db) = db else {
-        anyhow::bail!(
-            "could not resolve id {id}: state.db unavailable \
-             (pass --state-root, or use a primary task_… / exec_… id)"
-        );
-    };
-    work_db
-        .resolve_work_item_ref(id)
-        .map_err(|err| anyhow::anyhow!("{err}"))
-}
-
-fn dispatch_ghost_active(
-    json: bool,
-    state_root: Option<PathBuf>,
-    stalled_after_secs: u64,
-    include_stalled: bool,
-) -> Result<()> {
-    let root = resolve_state_root(state_root.clone())?;
-    let now = now_epoch_ms();
-    let threshold_ms = (stalled_after_secs as u128).saturating_mul(1000);
-    let report = dispatch_reader::ghost_active(&root, now, threshold_ms)?;
-    // Every entry here is an absence claim ("never reached a terminal stage"),
-    // so the integrity of the mirrors it was derived from is part of the answer.
-    let integrity = stream_integrity::IntegrityReport::new(report.damage);
-    // The reader crate is file-scan-only. A completed work item (or a
-    // closed comment) can still have a non-terminal dispatch timeline
-    // — comment executions often never reach `pane_spawned ok` — so
-    // those rows are not ghost-active regardless of the last event.
-    // Missing / unreadable `state.db` is non-fatal: keep the
-    // event-shape list rather than failing the command, but surface
-    // that the closed-work-item filter did not run (help text promises
-    // it, so a silent skip would be an unannounced weaker answer).
-    let db_result = open_state_db(state_root);
-    let work_item_filter = work_item_filter_status(&db_result);
-    let mut entries = drop_closed_work_items(report.entries, db_result.as_ref().ok());
-    if include_stalled {
-        entries.retain(|e| e.stalled);
-    }
-
-    if json {
-        println!("{}", ghost_active_json_payload(&entries, &integrity, work_item_filter));
-        return Ok(());
-    }
-    integrity.print_notice();
-    if let Err(err) = &db_result {
-        eprintln!("{}", work_item_filter_unavailable_notice(err));
-    }
-    if entries.is_empty() {
-        println!("no ghost-active executions");
-    } else {
-        for entry in &entries {
-            let elapsed_s = entry.elapsed_since_last_ms / 1000;
-            let stalled_tag = if entry.stalled { "  [stalled]" } else { "" };
-            let work_item = entry.work_item_id.as_deref().unwrap_or("-");
-            println!(
-                "{}  last={}/{}  elapsed={}s  work_item={}{}",
-                entry.execution_id, entry.last_stage, entry.last_outcome, elapsed_s, work_item, stalled_tag,
-            );
-        }
-    }
-    Ok(())
-}
-
-/// `"applied"` when `state.db` opened and the closed-work-item filter
-/// ran; `"skipped: state.db unavailable"` when it did not, so a
-/// `--json` consumer can tell a filtered list from an unfiltered one.
-fn work_item_filter_status<T, E>(db: &Result<T, E>) -> &'static str {
-    match db {
-        Ok(_) => "applied",
-        Err(_) => "skipped: state.db unavailable",
-    }
-}
-
-fn work_item_filter_unavailable_notice(err: &impl std::fmt::Display) -> String {
-    format!("note: state.db unavailable ({err:#}); closed work items were not filtered out")
-}
-
-fn ghost_active_json_payload(
-    entries: &[dispatch_reader::GhostActiveEntry],
-    integrity: &stream_integrity::IntegrityReport,
-    work_item_filter: &str,
-) -> serde_json::Value {
-    serde_json::json!({
-        "ghost_active": entries,
-        "stream_integrity": integrity.to_json(),
-        "work_item_filter": work_item_filter,
-    })
-}
-
-/// Drop ghost-active entries whose bound work item (or comment) is already
-/// closed. The reader crate stays file-scan-only; this is the CLI-layer
-/// counterpart of "a terminal work-item status is not ghost-active
-/// regardless of the last event".
-///
-/// Entries with no `work_item_id`, an unknown/unreadable id, or a row
-/// that cannot be loaded are kept: those are still event-shape ghost
-/// timelines, and dropping them would hide the rows this listing exists
-/// to surface. When `db` is `None` (state.db missing), every entry is
-/// kept — callers must surface that skip (human notice / `--json`
-/// `work_item_filter`) rather than emitting an unannounced weaker list.
-fn drop_closed_work_items(
-    entries: Vec<dispatch_reader::GhostActiveEntry>,
-    db: Option<&WorkDb>,
-) -> Vec<dispatch_reader::GhostActiveEntry> {
-    let Some(db) = db else {
-        return entries;
-    };
-    entries
-        .into_iter()
-        .filter(|entry| {
-            let Some(id) = entry.work_item_id.as_deref() else {
-                return true;
-            };
-            match db.is_bound_work_item_closed(id) {
-                Ok(closed) => !closed,
-                Err(_) => true,
-            }
-        })
-        .collect()
-}
-
-fn filter_and_tail<'a>(
-    events: &'a [DispatchEvent],
-    n: usize,
-    stage: Option<&str>,
-    outcome: Option<&str>,
-) -> Vec<&'a DispatchEvent> {
-    let mut filtered: Vec<&DispatchEvent> = events
-        .iter()
-        .filter(|e| stage.is_none_or(|s| e.stage == s))
-        .filter(|e| outcome.is_none_or(|o| e.outcome == o))
-        .collect();
-    let total = filtered.len();
-    let start = total.saturating_sub(n);
-    filtered.drain(..start);
-    filtered
-}
-
-fn build_tail_json(slice: Vec<&DispatchEvent>) -> serde_json::Value {
-    let events: Vec<&DispatchEvent> = slice;
-    serde_json::json!({
-        "events": events,
-    })
-}
-
-fn print_dispatch_event_short(event: &DispatchEvent) {
-    let worker = event.worker_id.as_deref().unwrap_or("-");
-    let err = event.error_message.as_deref().unwrap_or("");
-    if err.is_empty() {
-        println!(
-            "{}  {}/{}  exec={}  worker={}",
-            event.ts_epoch_ms, event.stage, event.outcome, event.execution_id, worker,
-        );
-    } else {
-        println!(
-            "{}  {}/{}  exec={}  worker={}  error={}",
-            event.ts_epoch_ms, event.stage, event.outcome, event.execution_id, worker, err,
-        );
-    }
 }
 
 /// `--no-retry` / `--engine-max-wait`, recorded once at startup so the many

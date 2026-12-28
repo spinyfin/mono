@@ -208,7 +208,7 @@ fn grok_initial_input_stays_under_the_limit_with_long_workspace_path_and_full_de
 
     let deny_count = artifacts.extra_args.iter().filter(|a| a.as_str() == "--deny").count();
     assert_eq!(
-        deny_count, 10,
+        deny_count, 12,
         "expected the full structural deny-rule set (design T-17): {:?}",
         artifacts.extra_args,
     );

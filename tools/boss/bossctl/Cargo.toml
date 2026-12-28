@@ -8,6 +8,8 @@ name = "bossctl"
 path = "src/main.rs"
 
 [dependencies]
+bossctl-offline-args = { path = "../bossctl-offline-args" }
+bossctl-render = { path = "../bossctl-render" }
 anyhow = { workspace = true }
 async-trait = { workspace = true }
 bon = { workspace = true }
@@ -18,7 +20,6 @@ boss-execution-contracts = { path = "../engine/execution-contracts" }
 boss-engine = { path = "../engine/core" }
 boss-engine-utils = { path = "../engine/utils" }
 boss-github = { path = "../github" }
-boss-host-enrollment = { path = "../engine/host-enrollment" }
 boss-log-files = { path = "../log-files" }
 boss-protocol = { path = "../protocol" }
 boss-protocol-client = { path = "../protocol-client" }
@@ -33,8 +34,6 @@ tower = { workspace = true, features = ["util"] }
 
 [dev-dependencies]
 boss-work-db-fixtures = { path = "../engine/work-db-fixtures" }
-rcgen = { workspace = true }
-rustls = { workspace = true }
 tempfile = { workspace = true }
 tokio-stream = { workspace = true, features = ["net"] }
 tokio = { workspace = true, features = ["test-util"] }

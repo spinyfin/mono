@@ -7,7 +7,7 @@
 //! views the sweep and the stuck report read, so it cannot disagree with them.
 
 use anyhow::Result;
-use boss_engine::work::{ProgressionClauses, WorkDb};
+use boss_work_db::{ProgressionClauses, WorkDb};
 
 pub(crate) struct ProgressionDiagnosis {
     work_item_id: String,

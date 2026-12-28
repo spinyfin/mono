@@ -49,8 +49,8 @@ impl TmuxPreflight {
             Self::Unavailable { .. } => return None,
         };
         match Tmux::from_path_with_socket(program, "/unused-version-probe.sock") {
-            Ok(tmux) => crate::tmux_health::installed_warning(&tmux).await,
-            Err(error) => Some(crate::tmux_health::check_failed_issue(
+            Ok(tmux) => crate::health::installed_warning(&tmux).await,
+            Err(error) => Some(crate::health::check_failed_issue(
                 "Installed tmux",
                 &format!("version probe failed: {error}"),
             )),
@@ -197,3 +197,5 @@ mod tests {
         assert!(reason.contains("within 3s"));
     }
 }
+
+pub mod health;

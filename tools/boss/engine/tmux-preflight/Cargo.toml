@@ -1,0 +1,14 @@
+[package]
+name = "boss-tmux-preflight"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+anyhow = { workspace = true }
+boss-log-files = { path = "../../log-files" }
+boss-protocol = { path = "../../protocol" }
+boss-tmux = { path = "../../tmux" }
+tokio = { workspace = true, features = ["time", "sync"] }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["macros", "rt"] }

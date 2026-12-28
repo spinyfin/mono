@@ -36,7 +36,7 @@ use std::fmt::Write;
 use std::process::ExitCode;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use boss_engine::dispatch_reader::{DamageShape, DamagedLine};
+use boss_dispatch_reader::{DamageShape, DamagedLine};
 use serde_json::{Value, json};
 
 /// Exit code when a command read an evidence stream from which records were

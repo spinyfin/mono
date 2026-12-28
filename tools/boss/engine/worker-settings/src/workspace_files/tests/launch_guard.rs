@@ -364,6 +364,18 @@ fn launch_guard_still_blocks_bundled_bossctl() {
     }
 }
 
+/// `bossctl-offline` ships beside `bossctl` and can mint and revoke host
+/// credentials, so it is blocked the same way.
+#[test]
+fn launch_guard_blocks_bossctl_offline() {
+    for command in [
+        "bossctl-offline enrollment token h",
+        "/Applications/Boss.app/Contents/Resources/bin/bossctl-offline logs",
+    ] {
+        assert_eq!(launch_decision(command), "block", "must block: {command}");
+    }
+}
+
 /// `boss engine start` / `boss engine stop` bounce the engine out from
 /// under the worker. The static bare-name deny rules in
 /// `worker_setup::deny_rules` only match the literal PATH-invocation

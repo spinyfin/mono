@@ -63,7 +63,7 @@ mod tests {
             "--json",
         ])
         .unwrap();
-        assert!(cli.json);
+        assert!(cli.global.json);
         let Command::MergeClicks { args } = cli.command else {
             panic!("expected merge-clicks");
         };

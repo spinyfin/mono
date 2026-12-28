@@ -12,6 +12,7 @@ rust_library(
     visibility = [
         "//tools/boss/acp_client:__pkg__",
         "//tools/boss/bossctl:__pkg__",
+        "//tools/boss/bossctl-offline:__pkg__",
         "//tools/boss/client:__pkg__",
         "//tools/boss/engine-handoff:__pkg__",
         "//tools/boss/engine/app:__pkg__",
@@ -22,6 +23,7 @@ rust_library(
         "//tools/boss/engine/execution-runner:__pkg__",
         "//tools/boss/engine/log-rotation:__pkg__",
         "//tools/boss/engine/recovery:__pkg__",
+        "//tools/boss/engine/tmux-preflight:__pkg__",
         "//tools/boss/tmux:__pkg__",
     ],
     deps = ["//tools/boss/engine/utils"] + all_crate_deps(

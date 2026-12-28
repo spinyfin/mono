@@ -219,6 +219,8 @@ pub fn structural_deny_rules(
     rules.push("Bash(sudo:*)".to_owned());
     rules.push("Bash(bossctl)".to_owned());
     rules.push("Bash(bossctl:*)".to_owned());
+    rules.push("Bash(bossctl-offline)".to_owned());
+    rules.push("Bash(bossctl-offline:*)".to_owned());
 
     rules
 }
@@ -571,6 +573,8 @@ mod tests {
             "Bash(sudo:*)".to_owned(),
             "Bash(bossctl)".to_owned(),
             "Bash(bossctl:*)".to_owned(),
+            "Bash(bossctl-offline)".to_owned(),
+            "Bash(bossctl-offline:*)".to_owned(),
         ] {
             assert!(rules.contains(&expected), "missing {expected:?} in {rules:?}");
         }

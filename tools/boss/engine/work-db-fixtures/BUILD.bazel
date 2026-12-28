@@ -12,6 +12,7 @@ rust_library(
     edition = "2024",
     visibility = [
         "//tools/boss/bossctl:__pkg__",
+        "//tools/boss/bossctl-offline:__pkg__",
         "//tools/boss/cli:__pkg__",
         "//tools/boss/engine/coordinator-thread-lifecycle:__pkg__",
         "//tools/boss/engine/coordinator-thread-reconciler:__pkg__",

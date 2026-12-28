@@ -21,6 +21,7 @@ test-support = [
 ]
 
 [dependencies]
+boss-tmux-preflight = { path = "../../tmux-preflight" }
 boss-worker-settings = { path = "../../worker-settings" }
 bazel-support = { path = "../../../../../lib/rust/bazel_support" }
 tempfile = { workspace = true, optional = true }

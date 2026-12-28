@@ -20,7 +20,7 @@ use tonic::transport::Identity;
 pub const LISTEN_ENV: &str = "BOSS_HUB_LISTEN";
 /// Environment override for the host-credential directory (`dir/ca` and
 /// `dir/credentials.db`).
-pub const CREDENTIALS_DIR_ENV: &str = "BOSS_HUB_CREDENTIALS_DIR";
+pub use boss_host_enrollment::CREDENTIALS_DIR_ENV;
 /// Environment override for the hub server TLS certificate PEM.
 pub const TLS_CERT_ENV: &str = "BOSS_HUB_TLS_CERT";
 /// Environment override for the hub server TLS private key PEM.

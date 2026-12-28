@@ -289,7 +289,7 @@ try:
                 continue
             if any(os.path.basename(t) == 'sudo' for t in group):
                 fail_closed('sudo is structurally denied for Boss workers')
-            if os.path.basename(rest[0]) == 'bossctl':
+            if os.path.basename(rest[0]) in ('bossctl', 'bossctl-offline'):
                 fail_closed('bossctl is coordinator-only')
             if is_recursive_rm(rest):
                 fail_closed('destructive recursive removal is structurally denied')

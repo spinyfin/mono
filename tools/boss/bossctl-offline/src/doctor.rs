@@ -15,8 +15,8 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::Path;
 
 use anyhow::{Context, Result};
-use boss_engine::dispatch_events::DispatchEvent;
-use boss_engine::dispatch_reader::{self, DamagedLine, is_terminal_event};
+use boss_dispatch_events::DispatchEvent;
+use boss_dispatch_reader::{self as dispatch_reader, DamagedLine, is_terminal_event};
 use serde::Serialize;
 use serde_json::Value;
 
@@ -25,7 +25,7 @@ use serde_json::Value;
 /// process probe only — no engine RPC — so this still answers when the
 /// engine is wedged or not running.
 pub async fn run_tmux_preflight(json: bool) -> Result<()> {
-    let preflight = boss_engine::tmux_preflight::TmuxPreflight::probe().await;
+    let preflight = boss_tmux_preflight::TmuxPreflight::probe().await;
     // Reported alongside the version because a usable tmux binary is only
     // half of "tmux works": without a UTF-8 locale, tmux sanitizes the
     // non-printable bytes out of everything it prints, including the TAB
@@ -36,13 +36,13 @@ pub async fn run_tmux_preflight(json: bool) -> Result<()> {
     let locale = boss_command_runner::LocaleDiagnostics::probe();
     let warning = preflight.crash_warning().await.map(|issue| issue.body);
     match preflight {
-        ready @ (boss_engine::tmux_preflight::TmuxPreflight::Ready { .. }
-        | boss_engine::tmux_preflight::TmuxPreflight::ReadyUnknown { .. }) => {
+        ready @ (boss_tmux_preflight::TmuxPreflight::Ready { .. }
+        | boss_tmux_preflight::TmuxPreflight::ReadyUnknown { .. }) => {
             let (program, version) = match ready {
-                boss_engine::tmux_preflight::TmuxPreflight::Ready { program, version } => {
+                boss_tmux_preflight::TmuxPreflight::Ready { program, version } => {
                     (program, Some(format!("{}.{}", version.major, version.minor)))
                 }
-                boss_engine::tmux_preflight::TmuxPreflight::ReadyUnknown { program } => (program, None),
+                boss_tmux_preflight::TmuxPreflight::ReadyUnknown { program } => (program, None),
                 _ => unreachable!(),
             };
             if json {
@@ -73,7 +73,7 @@ pub async fn run_tmux_preflight(json: bool) -> Result<()> {
             }
             Ok(())
         }
-        boss_engine::tmux_preflight::TmuxPreflight::Unavailable { reason } => {
+        boss_tmux_preflight::TmuxPreflight::Unavailable { reason } => {
             if json {
                 println!("{}", serde_json::json!({ "ready": false, "reason": reason }));
             } else {
@@ -1939,7 +1939,7 @@ pub fn run_diagnose(
     json: bool,
     signatures_only: bool,
     now_ms: u128,
-    db: Option<&boss_engine::work::WorkDb>,
+    db: Option<&boss_work_db::WorkDb>,
 ) -> Result<()> {
     if let Some(payload) = diagnose_report(root, id, json, signatures_only, now_ms, db)? {
         if let Some(output) = payload.as_str() {
@@ -1957,7 +1957,7 @@ fn diagnose_report(
     json: bool,
     signatures_only: bool,
     now_ms: u128,
-    db: Option<&boss_engine::work::WorkDb>,
+    db: Option<&boss_work_db::WorkDb>,
 ) -> Result<Option<Value>> {
     let db_resolution = db.and_then(|work_db| {
         if let Ok(exec) = work_db.get_execution(id) {
@@ -2054,7 +2054,7 @@ fn diagnose_report(
     // saying so (the hold is a wait reason, not a stream stage), so diagnose
     // reads it from state.db and says it outright.
     let focus_diagnosis = db.and_then(|work_db| {
-        crate::focus::FocusDiagnosis::load(work_db, &scope.execution_ids)
+        crate::focus_diagnosis::FocusDiagnosis::load(work_db, &scope.execution_ids)
             .map_err(|err| eprintln!("warning: dispatch focus lookup skipped: {err:#}"))
             .ok()
     });
@@ -2268,7 +2268,7 @@ fn diagnose_report(
 }
 
 /// Snapshot the requested execution, never the item's newer execution.
-fn render_execution_state(db: &boss_engine::work::WorkDb, id: &str) -> String {
+fn render_execution_state(db: &boss_work_db::WorkDb, id: &str) -> String {
     let state = (|| -> Result<String> {
         let exec = db.get_execution(id)?;
         let wait = db.dispatch_wait_snapshot(id)?;

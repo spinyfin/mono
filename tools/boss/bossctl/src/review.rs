@@ -521,7 +521,7 @@ fn parse_window_bound(flag: &str, raw: &str, now_secs: i64) -> Result<i64> {
     if let Ok(epoch) = trimmed.parse::<i64>() {
         return Ok(epoch);
     }
-    let duration_ms = crate::dispatch_stats::parse_duration_ms(flag, trimmed)?;
+    let duration_ms = bossctl_offline_args::parse_duration_ms(flag, trimmed)?;
     let duration_secs = i64::try_from(duration_ms / 1_000).context("duration out of range")?;
     Ok(now_secs.saturating_sub(duration_secs))
 }
