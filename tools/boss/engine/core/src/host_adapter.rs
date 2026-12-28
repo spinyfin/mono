@@ -475,7 +475,22 @@ pub struct SshHostAdapter {
     feature_flags: Arc<boss_feature_flags::FeatureFlagsStore>,
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Lets a test drive `spawn_worker` past the wrapper check, which would
+    /// otherwise run ssh against a real host.
+    static SKIP_WRAPPER_CHECK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 impl SshHostAdapter {
+    async fn check_wrapper(&self) -> Result<WrapperPushOutcome> {
+        #[cfg(test)]
+        if SKIP_WRAPPER_CHECK.with(std::cell::Cell::get) {
+            return Ok(WrapperPushOutcome::Ok);
+        }
+        ensure_wrapper_current(&self.transport, &self.push_locks).await
+    }
+
     fn deferred_review_outcome(&self, execution: &WorkExecution, reason: String) -> RunOutcome {
         if let Err(err) = self
             .work_db
@@ -1138,7 +1153,7 @@ impl HostAdapter for SshHostAdapter {
         // 1. Verify the wrapper before any other work — drifted versions
         //    turn into `host_wrapper_push_failed` early so we don't try
         //    to invoke a stale wrapper contract.
-        match ensure_wrapper_current(&self.transport, &self.push_locks).await? {
+        match self.check_wrapper().await? {
             WrapperPushOutcome::Ok => {}
             WrapperPushOutcome::Failed(_kind, detail) => {
                 bail!("host_wrapper_push_failed on host {host}: {detail}");

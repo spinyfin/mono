@@ -261,3 +261,101 @@ async fn paused_review_defers_to_ready_and_resumes_after_sweeps() {
     assert_eq!(resumed.status, ExecutionStatus::Running, "{resumed:?}");
     assert_eq!(runner.calls.load(Ordering::SeqCst), 2);
 }
+
+/// A deferred remote review never launches a provider, so it must be recorded
+/// as never having reached it and count as $0 against the Bedrock budget.
+#[tokio::test]
+async fn ssh_deferred_review_marks_the_run_never_reached_and_counts_as_zero() {
+    use boss_protocol::{CreateProjectInput, CreateTaskInput, SetProjectDesignDocInput, WorkItemPatch};
+
+    struct RestoreThreadTraffic;
+    impl Drop for RestoreThreadTraffic {
+        fn drop(&mut self) {
+            boss_github::set_github_traffic_enabled_for_thread_for_test(None);
+            SKIP_WRAPPER_CHECK.with(|skip| skip.set(false));
+        }
+    }
+    let _restore = RestoreThreadTraffic;
+    boss_github::set_github_traffic_enabled_for_thread_for_test(Some(false));
+    SKIP_WRAPPER_CHECK.with(|skip| skip.set(true));
+
+    const PR_URL: &str = "https://github.com/org/repo/pull/42";
+    let (_dir, db) = crate::test_support::open_db();
+    let mut adapter = ssh_adapter("spoke", "unused");
+    adapter.work_db = Arc::new(db);
+    let db = adapter.work_db.clone();
+    let product = crate::test_support::create_test_product_with_repo(&db, "Boss", Some("git@github.com:org/repo.git"));
+    let project = db
+        .create_project(
+            CreateProjectInput::builder()
+                .product_id(product.id.clone())
+                .name("review-guides")
+                .no_design_task(true)
+                .build(),
+        )
+        .unwrap();
+    db.set_project_design_doc(SetProjectDesignDocInput {
+        project_id: project.id.clone(),
+        unset: false,
+        design_doc_path: Some("docs/design.md".into()),
+        design_doc_branch: Some("main".into()),
+        design_doc_repo_remote_url: None,
+    })
+    .unwrap();
+    let task = db
+        .create_task(
+            CreateTaskInput::builder()
+                .product_id(product.id.clone())
+                .project_id(project.id.clone())
+                .name("Review the PR")
+                .description("Review the implementation.")
+                .autostart(false)
+                .build(),
+        )
+        .unwrap();
+    db.update_work_item(
+        &task.id,
+        WorkItemPatch {
+            status: Some("in_review".into()),
+            pr_url: Some(PR_URL.into()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let ready = db
+        .create_execution(
+            crate::work::CreateExecutionInput::builder()
+                .work_item_id(task.id.clone())
+                .kind(boss_protocol::ExecutionKind::PrReview)
+                .status(boss_protocol::ExecutionStatus::Ready)
+                .pr_url(PR_URL)
+                .build(),
+        )
+        .unwrap();
+    db.connect()
+        .unwrap()
+        .execute(
+            "UPDATE work_executions SET driver = ?2 WHERE id = ?1",
+            rusqlite::params![ready.id, boss_protocol::DRIVER_SLUG_BEDROCK],
+        )
+        .unwrap();
+    let (execution, run) = db
+        .start_execution_run(&ready.id, "review-1", "foo", "lease-1", "foo-agent-001", "/tmp/ws")
+        .unwrap();
+    let item = db.get_work_item(&task.id).unwrap();
+
+    let outcome = adapter
+        .spawn_worker("review-1", &execution, &item, Path::new("/tmp/ws"), Some("change-1"))
+        .await
+        .unwrap();
+    assert!(matches!(outcome.wait_state, RunWaitState::Deferred), "{outcome:?}");
+    drop(outcome);
+
+    assert!(
+        db.run_provider_never_reached(&run.id).unwrap(),
+        "a deferred remote review never reached its provider"
+    );
+    let status = db.bedrock_monthly_budget_status().unwrap();
+    assert!(!status.held, "{status:?}");
+    assert_eq!(status.spent_microusd, Some(0), "{status:?}");
+}
