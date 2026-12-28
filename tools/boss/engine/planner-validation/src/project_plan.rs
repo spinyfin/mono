@@ -387,6 +387,7 @@ mod tests {
 
     fn entry(title: &str) -> ProjectPlanEntry {
         ProjectPlanEntry {
+            target_repo_remote_url: None,
             handle: None,
             title: title.to_owned(),
             kind: TaskKind::ProjectTask,

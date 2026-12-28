@@ -232,6 +232,17 @@ impl Materializer {
             merge_order_edges_created += 1;
         }
 
+        // Apply after edges so a dependency hold cannot replace the more
+        // specific repository mismatch. Include deduplicated tasks on retries.
+        for task in &output.tasks {
+            boss_work_db::apply_plan_repository_in_tx(
+                &tx,
+                &mut pending,
+                &handle_to_id[&task.handle],
+                task.target_repo_remote_url.as_deref(),
+            )?;
+        }
+
         commit_and_publish(tx, pending, db.event_bus())?;
         Ok(ApplyResult {
             created,
@@ -414,6 +425,7 @@ mod tests {
 
     fn ptask(handle: &str, name: &str, kind: TaskKind) -> ProposedTask {
         ProposedTask {
+            target_repo_remote_url: None,
             handle: handle.to_owned(),
             name: name.to_owned(),
             description: format!(

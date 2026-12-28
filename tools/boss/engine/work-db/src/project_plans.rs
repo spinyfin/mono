@@ -15,6 +15,7 @@ mod cards;
 mod keep_approved;
 pub(crate) mod merge_signoff;
 mod owner_decision;
+pub(crate) mod repositories;
 mod submission_gate;
 
 use self::cards::{

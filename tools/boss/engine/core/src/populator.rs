@@ -1025,6 +1025,7 @@ mod tests {
 
     mod approved_plan_tests;
     mod recovery_tests;
+    mod repository_tests;
     mod stored_plan_tests;
 
     struct StoredPlanSteps {
@@ -1056,6 +1057,7 @@ mod tests {
         let plan = boss_protocol::ProjectPlan {
             entries: vec![
                 boss_protocol::ProjectPlanEntry {
+                    target_repo_remote_url: None,
                     handle: Some("storage".into()),
                     title: title_a.into(),
                     kind: TaskKind::ProjectTask,
@@ -1071,6 +1073,7 @@ mod tests {
                     deferred: false,
                 },
                 boss_protocol::ProjectPlanEntry {
+                    target_repo_remote_url: None,
                     handle: Some("cli".into()),
                     title: title_b.into(),
                     kind: TaskKind::ProjectTask,
@@ -1336,6 +1339,7 @@ mod tests {
         let plan = boss_protocol::ProjectPlan {
             entries: vec![
                 boss_protocol::ProjectPlanEntry {
+                    target_repo_remote_url: None,
                     handle: Some("a".into()),
                     title: "Entry A".into(),
                     kind: TaskKind::ProjectTask,
@@ -1351,6 +1355,7 @@ mod tests {
                     deferred: false,
                 },
                 boss_protocol::ProjectPlanEntry {
+                    target_repo_remote_url: None,
                     handle: Some("b".into()),
                     title: "Entry B".into(),
                     kind: TaskKind::ProjectTask,

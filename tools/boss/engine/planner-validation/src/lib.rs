@@ -282,6 +282,7 @@ mod tests {
 
     fn task(handle: &str) -> ProposedTask {
         ProposedTask {
+            target_repo_remote_url: None,
             handle: handle.to_owned(),
             name: format!("Task {handle}"),
             description: "desc".to_owned(),

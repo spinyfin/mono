@@ -7,6 +7,7 @@ use boss_protocol::{
 fn plan(title: &str) -> ProjectPlan {
     ProjectPlan {
         entries: vec![ProjectPlanEntry {
+            target_repo_remote_url: None,
             handle: None,
             title: title.to_owned(),
             kind: TaskKind::ProjectTask,

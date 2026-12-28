@@ -142,6 +142,28 @@ fn active_products(conn: &Connection) -> Result<Vec<(TargetProduct, bool)>> {
     collect_rows(rows)
 }
 
+/// Resolve a repository declaration without choosing between duplicate owners.
+pub(crate) fn require_unique_repo_owner(conn: &Connection, repo: &str) -> Result<TargetProduct> {
+    let key = repo_key(repo);
+    anyhow::ensure!(!key.is_empty(), "Target repository must not be blank");
+    let owners: Vec<TargetProduct> = active_products(conn)?
+        .into_iter()
+        .filter(|(product, active)| {
+            *active && product.repo_remote_url.as_deref().map(repo_key).as_deref() == Some(key.as_str())
+        })
+        .map(|(product, _)| product)
+        .collect();
+    match owners.as_slice() {
+        [] => Err(TargetError::NoProductForRepo(repo.to_owned()).into_error()),
+        [only] => Ok(only.clone()),
+        many => Err(TargetError::AmbiguousRepo {
+            repo: repo.to_owned(),
+            products: many.iter().map(|product| product.slug.clone()).collect(),
+        }
+        .into_error()),
+    }
+}
+
 /// Resolve the destination a creation request names.
 ///
 /// `named_product` is the product the request carries (the asking product when
@@ -418,7 +440,19 @@ pub(crate) fn hold_for_repo_mismatch(
 /// `None` when the flag is off (stored declarations stay so re-enabling
 /// works), nothing was declared, or the two agree.
 pub(crate) fn repo_mismatch(conn: &Connection, work_item_id: &str) -> Result<Option<RepoMismatch>> {
-    if !creation_allowed(conn)? {
+    let declared_by: Option<String> = conn
+        .query_row(
+            "SELECT declared_by FROM work_item_target_repo WHERE work_item_id = ?1",
+            [work_item_id],
+            |row| row.get(0),
+        )
+        .optional()?;
+    let enabled = if declared_by.as_deref() == Some("project_plan") {
+        crate::project_plans::repositories::enabled(conn)?
+    } else {
+        creation_allowed(conn)?
+    };
+    if !enabled {
         return Ok(None);
     }
     let row: Option<(String, Option<String>, Option<String>, String)> = conn
