@@ -67,7 +67,6 @@ fn main() {
             )
             .unwrap();
         }
-        println!("cargo:rerun-if-changed={}", file.display());
     }
     write!(
         generated,
@@ -99,7 +98,6 @@ fn main() {
                     .ok()
             })
             .expect("retirement order");
-        println!("cargo:rerun-if-changed={}", file.display());
         retired.push((order, module, body));
     }
     retired.sort_by(|a, b| (a.0, &a.1).cmp(&(b.0, &b.1)));
