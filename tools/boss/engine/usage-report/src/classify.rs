@@ -9,9 +9,10 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use boss_protocol::{
     ActiveSleepOverlap, DRIVER_SLUG_AGY, DRIVER_SLUG_AGY_3P, DRIVER_SLUG_BEDROCK, DRIVER_SLUG_CLAUDE,
-    DRIVER_SLUG_CODEX, DRIVER_SLUG_GROK, DRIVER_SLUG_KIRO, DriverSource, EFFORT_SOURCE_NO_KNOB, ExecutionKind,
-    InputConvention, MIXED_MODEL_SENTINEL, REPORTED_EFFORT_NONE, RunActiveTiming, RunCoverage, RunToolCalls,
-    SpendClass, TokenClasses, UsageCaveat, UsageDimension, coordinator_usage_kind_label, is_coordinator_usage_kind,
+    DRIVER_SLUG_CODEX, DRIVER_SLUG_GROK, DRIVER_SLUG_KIRO, DRIVER_SLUG_OPENROUTER, DriverSource, EFFORT_SOURCE_NO_KNOB,
+    ExecutionKind, InputConvention, MIXED_MODEL_SENTINEL, REPORTED_EFFORT_NONE, RunActiveTiming, RunCoverage,
+    RunToolCalls, SpendClass, TokenClasses, UsageCaveat, UsageDimension, coordinator_usage_kind_label,
+    is_coordinator_usage_kind,
 };
 
 use crate::end_reason::{EndReason, EndReasonInput, classify_end_reason};
@@ -465,8 +466,13 @@ pub fn spend_class(kind: &str) -> SpendClass {
 pub fn input_convention(driver: Option<&str>) -> InputConvention {
     match driver {
         Some(
-            DRIVER_SLUG_CLAUDE | DRIVER_SLUG_GROK | DRIVER_SLUG_AGY | DRIVER_SLUG_AGY_3P | DRIVER_SLUG_CODEX
-            | DRIVER_SLUG_BEDROCK,
+            DRIVER_SLUG_CLAUDE
+            | DRIVER_SLUG_GROK
+            | DRIVER_SLUG_AGY
+            | DRIVER_SLUG_AGY_3P
+            | DRIVER_SLUG_CODEX
+            | DRIVER_SLUG_BEDROCK
+            | DRIVER_SLUG_OPENROUTER,
         ) => InputConvention::Net,
         _ => InputConvention::Unknown,
     }
@@ -476,8 +482,12 @@ pub fn input_convention(driver: Option<&str>) -> InputConvention {
 /// reads. Codex's provider input is gross. Bedrock preserves that storage
 /// convention across both its legacy Codex and opencode harnesses; the latter
 /// adds cache reads at persistence and this function removes them for reports.
+/// OpenRouter shares the opencode harness and is stored the same way.
 fn stores_gross_input(driver: Option<&str>) -> bool {
-    driver == Some(DRIVER_SLUG_CODEX) || driver == Some(DRIVER_SLUG_BEDROCK)
+    matches!(
+        driver,
+        Some(DRIVER_SLUG_CODEX | DRIVER_SLUG_BEDROCK | DRIVER_SLUG_OPENROUTER)
+    )
 }
 
 /// The run's stored token classes on the net convention, so summing the four

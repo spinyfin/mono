@@ -336,6 +336,7 @@ print(json.dumps({"decision": "approve"}))
         assert usage[0]["cache_read_tokens"] == 60, usage[0]
         assert usage[0]["cache_write_tokens"] == 0, usage[0]
         assert usage[0]["output_tokens"] == 10, usage[0]
+        assert usage[0]["reasoning_tokens"] == 10, usage[0]
         assert (root / "usage.jsonl").stat().st_mode & 0o777 == 0o600
 
         assert any(r.get("result", {}).get("stopReason") == "cancelled" for r in wire)

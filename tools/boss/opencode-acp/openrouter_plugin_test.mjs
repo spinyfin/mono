@@ -803,13 +803,14 @@ const event = {
       id: "part-1",
       messageID: "msg-1",
       sessionID: "root",
-      tokens: { input: 11, output: 7, cache: { read: 13, write: 0 } },
+      tokens: { input: 11, output: 7, reasoning: 3, cache: { read: 13, write: 0 } },
     },
   },
 };
 await Promise.all([hooks.event({ event }), hooks.event({ event })]);
 const usage = readJsonl(join(home, "usage.jsonl"));
 assert.equal(usage.length, 1);
+assert.equal(usage[0].reasoning_tokens, 3);
 assert.equal(statSync(join(home, "usage.jsonl")).mode & 0o777, 0o600);
 assert.equal(statSync(join(home, "openrouter-requests.jsonl")).mode & 0o777, 0o600);
 assert.equal(existsSync(join(home, "throttle-events.jsonl")), false);

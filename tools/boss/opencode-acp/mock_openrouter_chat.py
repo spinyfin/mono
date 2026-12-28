@@ -227,6 +227,7 @@ class MockOpenRouter(ThreadingHTTPServer):
         self.paths = []
         self.headers_seen = []
         self.errors = []
+        self.responded = False
         self.release = threading.Event()
         self.cancel_started = threading.Event()
         self.in_stream_429_count = 0
@@ -246,6 +247,7 @@ class MockOpenRouter(ThreadingHTTPServer):
                 "requests": self.requests,
                 "paths": self.paths,
                 "errors": self.errors,
+                "responded": self.responded,
             }
             tmp = self.state_file.with_suffix(".tmp")
             tmp.write_text(json.dumps(state))
@@ -285,6 +287,9 @@ class Handler(BaseHTTPRequestHandler):
             pass
 
     def _sse_ok(self, wire):
+        with self.server.state_lock:
+            self.server.responded = True
+            self.server.save_state()
         self.send_response(200)
         self.send_header("Content-Type", "text/event-stream; charset=utf-8")
         self.send_header("Cache-Control", "no-cache")
@@ -355,6 +360,27 @@ class Handler(BaseHTTPRequestHandler):
             if msg.get("role") == "user":
                 last_user_text = json.dumps(msg.get("content", ""))
                 break
+
+        if scenario == "brief":
+            # One rate limit first, so a dispatched run also has a throttled
+            # request to record.
+            if number == 1:
+                self._json_error(
+                    429,
+                    "Provider rate limited",
+                    error_type="rate_limit_exceeded",
+                    extra_headers={"retry-after-ms": "1"},
+                )
+                return
+            self._sse_ok(
+                sse_stream(
+                    text="contract complete",
+                    provider="Morph",
+                    generation_id=f"gen-ok-{number}",
+                    usage=default_usage(),
+                )
+            )
+            return
 
         if scenario == "auth-error":
             self._json_error(401, "Invalid API key", error_type="authentication")
@@ -570,6 +596,7 @@ if __name__ == "__main__":
     parser.add_argument(
         "--scenario",
         choices=[
+            "brief",
             "contract",
             "auth-error",
             "credits-error",

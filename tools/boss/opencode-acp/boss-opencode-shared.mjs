@@ -453,6 +453,7 @@ export async function createOpencodePlugin({ client, directory }, provider) {
           cache_write_tokens: t.cache.write,
           cache_read_tokens: t.cache.read,
           output_tokens: t.output,
+          ...provider.extraUsageFields?.(t),
           ts_ms: p.time,
           started_at_ms: message.time.created,
         });

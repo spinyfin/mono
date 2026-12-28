@@ -168,6 +168,8 @@ private struct EngineConfigPane: View {
                 onClear: clearBedrockToken
             )
 
+            OpenRouterSettingsSection()
+
             Section {
                 if chatModel.isDriverTrafficLevelsEnabled {
                     DriverTrafficLevelsControl()
@@ -325,9 +327,9 @@ private struct EngineConfigPane: View {
     }
 }
 
-/// Presence line for the Amazon Bedrock Settings section. The value is
-/// read from the app's own secret store, so it stays accurate without
-/// asking the engine (which does not receive the token at all).
+/// Presence line for the Amazon Bedrock and OpenRouter Settings sections. The
+/// value is read from the app's own secret store, so it stays accurate without
+/// asking the engine (which does not receive either secret).
 enum BedrockTokenPresence {
     static func statusLabel(stored: Bool) -> String {
         stored ? "Stored" : "Not set"

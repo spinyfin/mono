@@ -1162,8 +1162,10 @@ pub const GROK_POST_HOOK_RECAPTURE_DELAY: Duration = Duration::from_millis(750);
 /// Persistence and host-policy boundary implemented by the runtime adapter above
 /// transcript parsing and incremental tail capture.
 pub trait RunCostPersistence: Send + Sync {
-    /// Whether Bedrock OpenCode journal capture is enabled.
-    fn bedrock_usage_capture_enabled(&self) -> Result<bool, CaptureError>;
+    /// Whether the OpenCode journal of `execution_id` is captured. Each provider
+    /// behind that harness has its own switch, so turning one off does not drop
+    /// another's runs.
+    fn opencode_usage_capture_enabled(&self, execution_id: &str) -> Result<bool, CaptureError>;
 
     /// Optional custody read ceiling for a hub-projected transcript path.
     /// `Ok(None)` preserves ordinary local filesystem semantics.
@@ -1190,6 +1192,13 @@ pub trait RunCostPersistence: Send + Sync {
         records: &[boss_engine_storage_values::turn_timing::RunTurnTimingRecord],
         subagents_incomplete: bool,
         full_replacement: bool,
+    ) -> Result<bool, CaptureError>;
+
+    /// Replace the run's per-serving-provider request totals for `execution_id`.
+    fn sync_provider_requests(
+        &self,
+        execution_id: &str,
+        records: &[boss_engine_storage_values::provider_requests::ProviderRequestRecord],
     ) -> Result<bool, CaptureError>;
 }
 
@@ -1235,7 +1244,7 @@ impl RunCostCaptureCore {
         subagent_source: SubagentSource,
         insert_missing: bool,
     ) -> Result<CapturePersistOutcome, CaptureError> {
-        if is_opencode_journal(transcript_path) && !persistence.bedrock_usage_capture_enabled()? {
+        if is_opencode_journal(transcript_path) && !persistence.opencode_usage_capture_enabled(execution_id)? {
             return Ok(CapturePersistOutcome::default());
         }
         let custody_limit = persistence.transcript_read_limit(transcript_path)?;
@@ -1304,9 +1313,10 @@ impl RunCostCaptureCore {
             snapshot.full_replacement |= full_replacement;
             if is_opencode_journal(transcript_path) {
                 // Keep Bedrock's established on-disk gross-input convention for
-                // historical Codex runs and rollback. NativeUsage retains the
-                // exact ConverseStream net counts; all report consumers subtract
-                // cache reads once via normalise_run_tokens, yielding net input.
+                // historical Codex runs and rollback; OpenRouter shares this
+                // journal and stores input the same way. NativeUsage retains the
+                // provider's net counts; all report consumers subtract cache
+                // reads once via normalise_run_tokens, yielding net input.
                 snapshot.input_tokens = snapshot
                     .input_tokens
                     .zip(snapshot.cache_read_tokens)
@@ -1328,6 +1338,15 @@ impl RunCostCaptureCore {
                 turn_timing_full_replacement,
             )?;
             state.pending_turn_timing_replacement = false;
+        }
+        // Outside the snapshot above: a run whose every request was refused has
+        // no usage to snapshot but still has requests to count.
+        if is_opencode_journal(transcript_path)
+            && subagent_source == SubagentSource::Local
+            && let Some(records) = crate::openrouter_requests::read_beside(transcript_path, containment_root).await
+            && !records.is_empty()
+        {
+            wrote |= persistence.sync_provider_requests(execution_id, &records)?;
         }
         Ok(CapturePersistOutcome {
             persisted: wrote,
@@ -1976,7 +1995,7 @@ mod tests {
             last_snapshot: StdMutex<Option<RunCostSnapshot>>,
         }
         impl RunCostPersistence for RecordingPersistence {
-            fn bedrock_usage_capture_enabled(&self) -> Result<bool, CaptureError> {
+            fn opencode_usage_capture_enabled(&self, _execution_id: &str) -> Result<bool, CaptureError> {
                 Ok(true)
             }
             fn transcript_read_limit(&self, _transcript_path: &Path) -> Result<Option<u64>, CaptureError> {
@@ -2007,6 +2026,13 @@ mod tests {
                 _records: &[boss_engine_storage_values::turn_timing::RunTurnTimingRecord],
                 _subagents_incomplete: bool,
                 _full_replacement: bool,
+            ) -> Result<bool, CaptureError> {
+                Ok(false)
+            }
+            fn sync_provider_requests(
+                &self,
+                _execution_id: &str,
+                _records: &[boss_engine_storage_values::provider_requests::ProviderRequestRecord],
             ) -> Result<bool, CaptureError> {
                 Ok(false)
             }

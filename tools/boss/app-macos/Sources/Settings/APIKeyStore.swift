@@ -1,16 +1,29 @@
 import Foundation
 import Security
 
+/// Which stored secret an [[APIKeyStore]] operation is about. The raw value is
+/// the keychain account name. Every per-account choice (override variable,
+/// file, human-facing name) is an exhaustive `switch` over this enum, so a new
+/// account cannot fall through to another account's file.
+enum APIKeyStoreAccount: String, CaseIterable {
+    case anthropicApiKey = "ANTHROPIC_API_KEY"
+    /// Kept as the historical `BOSS_BEDROCK_BEARER_TOKEN` identifier so the
+    /// app and the engine's per-worker reader agree on one account.
+    case bedrockBearerToken = "BOSS_BEDROCK_BEARER_TOKEN"
+    case openRouterApiKey = "BOSS_OPENROUTER_API_KEY"
+}
+
 /// Storage for user-supplied secrets: the Anthropic API key the app injects
 /// into the engine subprocess environment, and the Amazon Bedrock bearer
-/// token the engine reads for itself at each Bedrock worker launch.
+/// token and OpenRouter API key the engine reads for itself at each Bedrock or
+/// OpenRouter worker launch.
 ///
 /// Persists each secret so it is not readable from a plain `defaults read`
 /// dump and benefits from OS-level protections. Before this store existed
 /// the only way to feed a key to the engine was a shell `export`, which
 /// doesn't survive launching Boss from Finder/Spotlight.
 ///
-/// The two accounts deliberately have different delivery contracts:
+/// The accounts deliberately have different delivery contracts:
 ///
 ///   - `ANTHROPIC_API_KEY` is still injected into the engine environment by
 ///     `EngineProcessController`, overriding any inherited value; saving or
@@ -21,6 +34,9 @@ import Security
 ///     so the change applies to the next worker. The on-disk contract for
 ///     that reader is documented in
 ///     `tools/boss/docs/driver-traffic-and-api-key-settings.md`.
+///   - The OpenRouter API key follows the Bedrock contract: the engine reads
+///     this store when it launches an OpenRouter worker, and the key is never
+///     part of the engine environment.
 ///
 /// ## Storage backend (issue #784)
 ///
@@ -69,15 +85,16 @@ enum APIKeyStore {
     /// the (service, account) primary key.
     static let service = "dev.spinyfin.bossmacapp.secrets"
 
-    /// Account name for the `ANTHROPIC_API_KEY` entry. Matches the env
+    /// Account for the `ANTHROPIC_API_KEY` entry. Its name matches the env
     /// var the engine reads so the indirection has only one canonical
     /// name to keep in sync.
-    static let anthropicApiKeyAccount = "ANTHROPIC_API_KEY"
+    static let anthropicApiKeyAccount = APIKeyStoreAccount.anthropicApiKey
 
-    /// Account name for the Bedrock bearer token. Kept as the historical
-    /// `BOSS_BEDROCK_BEARER_TOKEN` identifier so the app and the engine's
-    /// per-worker reader agree on one account.
-    static let bedrockBearerTokenAccount = "BOSS_BEDROCK_BEARER_TOKEN"
+    /// Account for the Bedrock bearer token.
+    static let bedrockBearerTokenAccount = APIKeyStoreAccount.bedrockBearerToken
+
+    /// Account for the OpenRouter API key.
+    static let openRouterApiKeyAccount = APIKeyStoreAccount.openRouterApiKey
 
     /// Stable on-disk location of the Bedrock token, relative to the user's
     /// home directory. This is part of the engine-readable store contract:
@@ -86,6 +103,12 @@ enum APIKeyStore {
     /// `tools/boss/docs/driver-traffic-and-api-key-settings.md`.
     static let bedrockBearerTokenFileRelativePath =
         "Library/Application Support/Boss/bedrock-bearer-token"
+
+    /// Stable on-disk location of the OpenRouter key, relative to the user's
+    /// home directory. The engine mirrors this path when it launches an
+    /// OpenRouter worker.
+    static let openRouterApiKeyFileRelativePath =
+        "Library/Application Support/Boss/openrouter-api-key"
 
     /// Env var that forces the Anthropic file backend at an explicit path.
     /// Set by tests so they never read or clobber the real user's stored key
@@ -96,6 +119,11 @@ enum APIKeyStore {
     /// Env var that forces the Bedrock file backend at an explicit path.
     /// Same isolation contract as `fileOverrideEnvVar`.
     static let bedrockFileOverrideEnvVar = "BOSS_BEDROCK_TOKEN_FILE"
+
+    /// Env var that forces the OpenRouter file backend at an explicit path.
+    /// Same isolation contract as `fileOverrideEnvVar`; the engine honours
+    /// the same variable.
+    static let openRouterFileOverrideEnvVar = "BOSS_OPENROUTER_KEY_FILE"
 
     // MARK: - Public API
 
@@ -141,7 +169,25 @@ enum APIKeyStore {
         try clear(account: bedrockBearerTokenAccount)
     }
 
-    private static func read(account: String) -> String? {
+    /// Read the stored OpenRouter API key, or `nil` if no entry exists.
+    /// Same error-to-nil contract as `readAnthropicApiKey()`.
+    static func readOpenRouterApiKey() -> String? {
+        read(account: openRouterApiKeyAccount)
+    }
+
+    /// Persist a non-empty OpenRouter API key, replacing any existing entry.
+    /// Empty values are rejected; callers wanting "clear" must call
+    /// `clearOpenRouterApiKey()`.
+    static func saveOpenRouterApiKey(_ value: String) throws {
+        try save(value, account: openRouterApiKeyAccount)
+    }
+
+    /// Remove any stored OpenRouter API key. Idempotent.
+    static func clearOpenRouterApiKey() throws {
+        try clear(account: openRouterApiKeyAccount)
+    }
+
+    private static func read(account: APIKeyStoreAccount) -> String? {
         switch backend(for: account) {
         case .keychain:
             return keychainRead(account: account)
@@ -150,7 +196,7 @@ enum APIKeyStore {
         }
     }
 
-    private static func save(_ value: String, account: String) throws {
+    private static func save(_ value: String, account: APIKeyStoreAccount) throws {
         let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else {
             throw APIKeyStoreError.empty(account: account)
@@ -166,7 +212,7 @@ enum APIKeyStore {
         }
     }
 
-    private static func clear(account: String) throws {
+    private static func clear(account: APIKeyStoreAccount) throws {
         switch backend(for: account) {
         case .keychain:
             try keychainClear(account: account)
@@ -187,7 +233,7 @@ enum APIKeyStore {
     /// operations are infrequent) so a test can point the per-account
     /// file-override env var at a temp path per-test without process-wide
     /// caching getting in the way.
-    private static func backend(for account: String) -> Backend {
+    private static func backend(for account: APIKeyStoreAccount) -> Backend {
         let overrideEnv = fileOverrideEnvVar(for: account)
         if let override = ProcessInfo.processInfo.environment[overrideEnv],
            !override.isEmpty {
@@ -198,8 +244,12 @@ enum APIKeyStore {
             : .file(path: defaultFilePath(for: account))
     }
 
-    private static func fileOverrideEnvVar(for account: String) -> String {
-        account == bedrockBearerTokenAccount ? bedrockFileOverrideEnvVar : fileOverrideEnvVar
+    private static func fileOverrideEnvVar(for account: APIKeyStoreAccount) -> String {
+        switch account {
+        case .anthropicApiKey: return fileOverrideEnvVar
+        case .bedrockBearerToken: return bedrockFileOverrideEnvVar
+        case .openRouterApiKey: return openRouterFileOverrideEnvVar
+        }
     }
 
     /// `true` when the data-protection keychain is usable by this
@@ -227,23 +277,28 @@ enum APIKeyStore {
     /// control token lives in — see `BossEnginePaths`). Each account
     /// owns its own filename so two secrets never share a file.
     ///
-    /// The Bedrock filename is the stable engine-readable contract
-    /// (`bedrockBearerTokenFileRelativePath`).
-    private static func defaultFilePath(for account: String) -> String {
+    /// The Bedrock and OpenRouter filenames are stable engine-readable
+    /// contracts (`bedrockBearerTokenFileRelativePath`,
+    /// `openRouterApiKeyFileRelativePath`).
+    private static func defaultFilePath(for account: APIKeyStoreAccount) -> String {
         let home = ProcessInfo.processInfo.environment["HOME"] ?? NSHomeDirectory()
-        if account == bedrockBearerTokenAccount {
+        switch account {
+        case .anthropicApiKey:
+            return "\(home)/Library/Application Support/Boss/anthropic-api-key"
+        case .bedrockBearerToken:
             return "\(home)/\(bedrockBearerTokenFileRelativePath)"
+        case .openRouterApiKey:
+            return "\(home)/\(openRouterApiKeyFileRelativePath)"
         }
-        return "\(home)/Library/Application Support/Boss/anthropic-api-key"
     }
 
     // MARK: - Keychain backend (Developer ID release)
 
-    private static func keychainRead(account: String) -> String? {
+    private static func keychainRead(account: APIKeyStoreAccount) -> String? {
         let query: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: service,
-            kSecAttrAccount as String: account,
+            kSecAttrAccount as String: account.rawValue,
             kSecReturnData as String: true,
             kSecMatchLimit as String: kSecMatchLimitOne,
             kSecUseDataProtectionKeychain as String: true,
@@ -260,11 +315,11 @@ enum APIKeyStore {
         return value
     }
 
-    private static func keychainSave(_ data: Data, account: String) throws {
+    private static func keychainSave(_ data: Data, account: APIKeyStoreAccount) throws {
         let query: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: service,
-            kSecAttrAccount as String: account,
+            kSecAttrAccount as String: account.rawValue,
             kSecUseDataProtectionKeychain as String: true,
         ]
         let attributesToUpdate: [String: Any] = [
@@ -291,11 +346,11 @@ enum APIKeyStore {
         }
     }
 
-    private static func keychainClear(account: String) throws {
+    private static func keychainClear(account: APIKeyStoreAccount) throws {
         let query: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: service,
-            kSecAttrAccount as String: account,
+            kSecAttrAccount as String: account.rawValue,
             kSecUseDataProtectionKeychain as String: true,
         ]
         let status = SecItemDelete(query as CFDictionary)
@@ -317,7 +372,7 @@ enum APIKeyStore {
         return value
     }
 
-    private static func fileSave(_ data: Data, at path: String, account: String) throws {
+    private static func fileSave(_ data: Data, at path: String, account: APIKeyStoreAccount) throws {
         let url = URL(fileURLWithPath: path)
         let fileManager = FileManager.default
         // Create the parent dir 0700 so even the brief atomic-write temp
@@ -339,7 +394,7 @@ enum APIKeyStore {
         }
     }
 
-    private static func fileClear(_ path: String, account: String) throws {
+    private static func fileClear(_ path: String, account: APIKeyStoreAccount) throws {
         let fileManager = FileManager.default
         guard fileManager.fileExists(atPath: path) else {
             return
@@ -353,10 +408,10 @@ enum APIKeyStore {
 }
 
 enum APIKeyStoreError: Error, LocalizedError {
-    case empty(account: String)
-    case encodingFailed(account: String)
+    case empty(account: APIKeyStoreAccount)
+    case encodingFailed(account: APIKeyStoreAccount)
     case keychainStatus(OSStatus)
-    case fileError(account: String, Error)
+    case fileError(account: APIKeyStoreAccount, Error)
 
     var errorDescription: String? {
         switch self {
@@ -374,7 +429,11 @@ enum APIKeyStoreError: Error, LocalizedError {
 
     /// Human-facing name of the stored secret. Kept in one place so a
     /// Bedrock failure can never say "API key" (review finding C3).
-    private static func subject(for account: String) -> String {
-        account == APIKeyStore.bedrockBearerTokenAccount ? "Bedrock token" : "API key"
+    private static func subject(for account: APIKeyStoreAccount) -> String {
+        switch account {
+        case .anthropicApiKey: return "API key"
+        case .bedrockBearerToken: return "Bedrock token"
+        case .openRouterApiKey: return "OpenRouter API key"
+        }
     }
 }

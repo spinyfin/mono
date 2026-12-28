@@ -40,6 +40,18 @@ fn bedrock_step_identity_covers_root_recursive_children_and_compaction() {
 }
 
 #[test]
+fn a_step_with_separate_reasoning_tokens_counts_them_as_output() {
+    let mut usage = native::NativeUsage::default();
+    let mut row = bedrock_step("root", "first");
+    row["reasoning_tokens"] = json!(5);
+    usage.ingest(Path::new("/retained/usage.jsonl"), &row);
+
+    let snapshot = usage.snapshot().unwrap();
+    assert_eq!(snapshot.input_tokens, Some(11));
+    assert_eq!(snapshot.output_tokens, Some(12));
+}
+
+#[test]
 fn bedrock_malformed_classes_are_unknown_and_missing_identity_is_ignored() {
     let path = Path::new("/retained/usage.jsonl");
     for bad in [Value::Null, json!(-1), json!(1.5), json!("17")] {

@@ -1545,6 +1545,11 @@ pub(super) fn all() -> Vec<Migration> {
             apply: execution_launch_config::migrate_run_experiment_matches,
         },
         Migration {
+            id: crate::schema_provider_requests::MIGRATION_ID.into(),
+            legacy_version: None,
+            apply: crate::schema_provider_requests::migrate,
+        },
+        Migration {
             id: run_rows::RUN_READABLE_TEXT_ARRIVED_MIGRATION_ID.into(),
             legacy_version: None,
             apply: run_rows::migrate_run_readable_text_arrived,

@@ -518,6 +518,8 @@ export default async function BossOpenRouterPlugin(context) {
     providerId: OPENROUTER_PROVIDER_ID,
     secretKeys: [OPENROUTER_SECRET_ENV],
     redactSecrets: () => secrets,
+    // opencode counts reasoning apart from output for this provider.
+    extraUsageFields: (tokens) => ({ reasoning_tokens: tokens.reasoning }),
     assertReady() {
       if (policyError) throw policyError;
       if (!policy) throw new Error("OpenRouter policy failed to load");
