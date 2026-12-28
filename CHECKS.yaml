@@ -433,6 +433,7 @@ checks:
   # check runs on push, in pull-request CI, and in the merge queue.
   - id: bazel-forbidden-deps
     check: bazel-forbidden-deps
+    scope: files-including-removed
     include:
       - "BUILD"
       - "BUILD.bazel"
@@ -547,7 +548,6 @@ checks:
             - "//tools/boss/keychain:*"
             - "//tools/boss/engine/core:bootstrap.rs"
             - external_pattern: "keyring"
-              allow_unmatched: true
           require:
             - "//tools/boss/credential-store:credential-store"
             - "//tools/boss/credential-store:src/lib.rs"

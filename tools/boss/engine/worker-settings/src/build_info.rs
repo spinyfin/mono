@@ -23,7 +23,10 @@
 //! binary and every consumer (`boss`, `bossctl`) on every commit or
 //! every `boss-v*` tag, and re-execute their tests even for docs-only
 //! changes. `//tools/boss/engine/core:stamped_provenance_isolation_test`
-//! guards the edge; the investigation is in
+//! (full `deps()`, including `data` runfiles) and the `bazel-forbidden-deps`
+//! checkleft rules (`stamped-leaves-not-in-libraries-or-tests` and
+//! `engine-binary-links-stamped-leaves`, compile inputs) guard the edge;
+//! the investigation is in
 //! `tools/boss/docs/investigations/docs-only-pr-reexecutes-engine-tests-2026-10-21.md`.
 //!
 //! Two more runtime signals round out "am I running the binary I think I

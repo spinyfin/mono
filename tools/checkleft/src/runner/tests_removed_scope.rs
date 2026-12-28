@@ -205,3 +205,92 @@ fn rename_into_destination_override_preserves_old_contract_removal() {
         );
     }
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn bazel_forbidden_deps_removal_scope_runs_on_deleted_and_renamed_build_file() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let temp = tempdir().unwrap();
+    let fake_bazel = temp.path().join("fake-bazel");
+    fs::write(
+        &fake_bazel,
+        "#!/bin/sh\necho 'ERROR: no such target //pkg/a:a: target '\''a'\'' not declared in package '\''pkg/a'\''' >&2\nexit 7\n",
+    )
+    .unwrap();
+    let mut perms = fs::metadata(&fake_bazel).unwrap().permissions();
+    perms.set_mode(0o755);
+    fs::set_permissions(&fake_bazel, perms).unwrap();
+
+    fs::write(
+        temp.path().join("CHECKS.yaml"),
+        r#"checks:
+  - id: bazel-forbidden-deps
+    check: bazel-forbidden-deps
+    scope: files-including-removed
+    include:
+      - "BUILD.bazel"
+      - "**/BUILD.bazel"
+    config:
+      rules:
+        - name: a-no-b
+          reason: "Package a must not depend on package b."
+          from: ["//pkg/a:a"]
+          forbid: ["//pkg/b:b"]
+"#,
+    )
+    .unwrap();
+
+    let mut registry = CheckRegistry::new();
+    registry
+        .register(crate::checks::BazelForbiddenDepsCheck::with_bazel_binary(fake_bazel))
+        .unwrap();
+    let runner = Runner::new(
+        Arc::new(registry),
+        Arc::new(ConfigResolver::new(temp.path()).unwrap()),
+        Arc::new(LocalSourceTree::new(temp.path()).unwrap()),
+    );
+
+    for file in [
+        ChangedFile {
+            path: "pkg/a/BUILD.bazel".into(),
+            kind: ChangeKind::Deleted,
+            old_path: None,
+        },
+        ChangedFile {
+            path: "docs/notes.txt".into(),
+            kind: ChangeKind::Renamed,
+            old_path: Some("pkg/a/BUILD.bazel".into()),
+        },
+    ] {
+        let changeset = ChangeSet::new(vec![file.clone()]);
+        assert_eq!(
+            runner.list_configured_checks(&changeset).unwrap(),
+            vec!["bazel-forbidden-deps"],
+            "expected check to be scheduled for {file:?}"
+        );
+        let scheduled = runner.schedule_runs(&changeset).unwrap();
+        let filtered: Vec<_> = scheduled
+            .runs
+            .iter()
+            .flat_map(|run| run.path_scope.filter_changeset(&run.changeset).changed_files)
+            .collect();
+        assert_eq!(
+            filtered.len(),
+            1,
+            "expected deleted BUILD file in scope for {file:?}: {filtered:?}"
+        );
+        assert_eq!(filtered[0].path, Path::new("pkg/a/BUILD.bazel"));
+        assert_eq!(filtered[0].kind, ChangeKind::Deleted);
+
+        let results = runner.run_changeset(&changeset).await.unwrap();
+        let findings: Vec<_> = results.iter().flat_map(|r| &r.findings).collect();
+        assert_eq!(findings.len(), 1, "{file:?}: {findings:?}");
+        assert_eq!(findings[0].severity, Severity::Error);
+        assert!(findings[0].message.contains("exit 7"), "{file:?}: {findings:?}");
+        assert!(
+            findings[0].message.contains("no such target //pkg/a:a"),
+            "{file:?}: {findings:?}"
+        );
+    }
+}

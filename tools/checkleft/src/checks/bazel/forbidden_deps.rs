@@ -30,7 +30,19 @@ const CONFIG_CONTEXT: &str = "bazel-forbidden-deps check config";
 const DEFAULT_QUERY_TIMEOUT_MS: u64 = 300_000;
 
 #[derive(Debug, Default)]
-pub(crate) struct BazelForbiddenDepsCheck;
+pub(crate) struct BazelForbiddenDepsCheck {
+    #[cfg(test)]
+    bazel_override: Option<std::path::PathBuf>,
+}
+
+#[cfg(test)]
+impl BazelForbiddenDepsCheck {
+    pub(crate) fn with_bazel_binary(path: std::path::PathBuf) -> Self {
+        Self {
+            bazel_override: Some(path),
+        }
+    }
+}
 
 #[async_trait]
 impl Check for BazelForbiddenDepsCheck {
@@ -43,7 +55,15 @@ impl Check for BazelForbiddenDepsCheck {
     }
 
     fn configure(&self, config: &toml::Value) -> Result<Arc<dyn ConfiguredCheck>> {
-        Ok(Arc::new(parse_config(config)?))
+        #[cfg(test)]
+        let mut parsed = parse_config(config)?;
+        #[cfg(not(test))]
+        let parsed = parse_config(config)?;
+        #[cfg(test)]
+        {
+            parsed.bazel_override = self.bazel_override.clone();
+        }
+        Ok(Arc::new(parsed))
     }
 }
 
@@ -73,7 +93,11 @@ impl ConfiguredCheck for CompiledForbiddenDepsConfig {
         };
 
         let query_expr = build_query_expression(&self.rules);
-        let stdout = run_bazel_query(repo_root, Path::new("bazel"), &query_expr, DEFAULT_QUERY_TIMEOUT_MS)?;
+        #[cfg(test)]
+        let bazel_bin = self.bazel_override.as_deref().unwrap_or_else(|| Path::new("bazel"));
+        #[cfg(not(test))]
+        let bazel_bin = Path::new("bazel");
+        let stdout = run_bazel_query(repo_root, bazel_bin, &query_expr, DEFAULT_QUERY_TIMEOUT_MS)?;
         let graph = CompileGraph::parse_streamed_jsonproto(&stdout)?;
         let findings = evaluate_rules(&self.rules, &graph, self.default_severity)?;
 
@@ -127,6 +151,8 @@ struct ExternalPatternConfig {
 pub(crate) struct CompiledForbiddenDepsConfig {
     rules: Vec<CompiledRule>,
     default_severity: Severity,
+    #[cfg(test)]
+    bazel_override: Option<std::path::PathBuf>,
 }
 
 #[derive(Debug, Clone)]
@@ -246,6 +272,8 @@ fn parse_config(config: &toml::Value) -> Result<CompiledForbiddenDepsConfig> {
     Ok(CompiledForbiddenDepsConfig {
         rules,
         default_severity,
+        #[cfg(test)]
+        bazel_override: None,
     })
 }
 

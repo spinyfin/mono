@@ -1579,17 +1579,54 @@ sh_test(
     ],
 )
 
-# ── Stamp = 0 on bundled binaries and no `--stamp` outside release ──────────
+# ── Stamped leaf isolation guard ────────────────────────────────────────────
 #
-# Compile-input isolation of the stamped leaf crates (`build-provenance`,
-# `build-info`) is enforced by the bazel-forbidden-deps checkleft rules
-# `stamped-leaves-not-in-libraries-or-tests` and
-# `engine-binary-links-stamped-leaves`. This test covers the remaining
-# stamp-attribute and bazelrc half: bundled production binaries must keep
-# stamp = 0 so --config=release does not feed stable-status.txt into their
-# build actions, and `--stamp` must stay scoped to `build:release`.
-# Expression and scope for the genquery below are built from
-# BUNDLED_APP_ADDITIONAL_CONTENTS (Resources/bin).
+# `//tools/boss/build-provenance` changes on every commit (stamped sha).
+# `//tools/boss/build-info` changes on every `boss-v*` tag (stamped
+# version). Both must stay leaves that only the `engine` rust_binary
+# targets (and, for build-info, `boss` / `bossctl`) link. The moment
+# either is a dependency of `engine_lib`, every commit or every release
+# tag recompiles `engine_lib`, every `rust_test(crate = ":runtime")`
+# binary, and re-executes their tests. See
+# docs/investigations/docs-only-pr-reexecutes-engine-tests-2026-10-21.md.
+#
+# Compile-input isolation is also checked by the `bazel-forbidden-deps`
+# checkleft rules (`stamped-leaves-not-in-libraries-or-tests` and
+# `engine-binary-links-stamped-leaves`). That general check ignores `data`
+# runfiles, which are still test inputs that re-execute tests on every
+# commit or tag, so these full-`deps()` genqueries stay here.
+#
+# `genquery` evaluates against the real dependency graph at build time
+# (hermetic, cached, no `bazel query` subprocess), so the test fails on the
+# PR that reintroduces the edge rather than showing up later as CI slowness.
+# Roots are `engine_lib` / `engine_lib_test` (build-info and provenance)
+# plus `app_test` (provenance only: `app_test` data-deps `bossctl`, which
+# legitimately links build-info).
+genquery(
+    name = "engine_lib_test_stamped_deps",
+    expression = 'filter("//tools/boss/(build-provenance:|build-info:|installer:build_provenance_rs|installer:build_info_rs)", deps(set(//tools/boss/engine/core:engine_lib_test //tools/boss/engine/core:engine_lib //tools/boss/cli:boss_lib //tools/boss/cli:boss_test //tools/boss/bossctl:bossctl_lib //tools/boss/bossctl:bossctl_test))) + filter("//tools/boss/(build-provenance:|installer:build_provenance_rs)", deps(//tools/boss/engine/app:app_test))',
+    scope = [
+        ":engine_lib_test",
+        ":engine_lib",
+        "//tools/boss/cli:boss_lib",
+        "//tools/boss/cli:boss_test",
+        "//tools/boss/bossctl:bossctl_lib",
+        "//tools/boss/bossctl:bossctl_test",
+        "//tools/boss/engine/app:app_test",
+    ],
+)
+
+# Positive control: the production binary must link both leaves, so an
+# empty result above means "not linked", not "filter rotted".
+genquery(
+    name = "engine_binary_stamped_deps",
+    expression = 'filter("//tools/boss/(build-provenance:build-provenance|build-info:build-info)$", deps(//tools/boss/engine/core:engine))',
+    scope = [":engine"],
+)
+
+# Guard: bundled production binaries must keep stamp = 0 so --config=release
+# does not feed stable-status.txt directly into their build actions. Expression
+# and scope are built from BUNDLED_APP_ADDITIONAL_CONTENTS (Resources/bin).
 genquery(
     name = "bundled_binaries_default_stamp",
     expression = bundled_binaries_default_stamp_query(),
@@ -1611,6 +1648,8 @@ sh_test(
     size = "small",
     srcs = ["tests/stamped_provenance_isolation_test.sh"],
     args = [
+        "$(location :engine_lib_test_stamped_deps)",
+        "$(location :engine_binary_stamped_deps)",
         "$(location :bundled_binaries_default_stamp)",
         "$(location :default_stamp_positive_control)",
         "$(location //:.bazelrc)",
@@ -1619,6 +1658,8 @@ sh_test(
     data = [
         ":bundled_binaries_default_stamp",
         ":default_stamp_positive_control",
+        ":engine_binary_stamped_deps",
+        ":engine_lib_test_stamped_deps",
         "//:.bazelrc",
         "//:.ci.bazelrc",
     ],

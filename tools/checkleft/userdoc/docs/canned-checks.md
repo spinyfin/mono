@@ -79,6 +79,7 @@ Example:
 checks:
   - id: bazel-forbidden-deps
     check: bazel-forbidden-deps
+    scope: files-including-removed
     include:
       - "BUILD"
       - "BUILD.bazel"
