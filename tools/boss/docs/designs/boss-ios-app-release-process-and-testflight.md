@@ -1,23 +1,32 @@
 # Boss iOS app: automated release process and TestFlight delivery
 
-- Date: 2026-12-26
+- Date: 2026-12-26, revised 2026-12-28
 - Status: Proposed
-- Source baseline: `30d05c4b` on `spinyfin/mono` `main`; prior art inspected at `32ba8338` on `brianduff/flunge` `main`
+- Source baseline: `30d05c4b` on `spinyfin/mono` `main` (the release tool, changelog, repobin and installer directories are unchanged at `a8b1af5e`); prior art read at `32ba8338` on `brianduff/flunge` `main`
 - Related docs: [Boss.app code signing and notarization](../boss-app-signing.md), [Buildkite: Boss release setup](../buildkite-release-setup.md), [iOS Tailscale setup and device install](../runbooks/ios-tailscale-setup-and-device-install.md), [Boss client protocol](../../protocol-client/README.md)
 
-Installing the Boss iOS app today requires plugging an iPhone into a Mac over USB, holding local development signing credentials on that machine, and running `install-on-iphone.sh`, which leaves the installed app reporting version `0.0.0`. This design proposes a Bazel-only Buildkite release pipeline (`mono-boss-ios-release`), host-agnostic ephemeral-keychain App Store signing, and a focused `//tools/ios-testflight` Rust CLI that stamps, validates, uploads, and attaches release notes to TestFlight builds. When implemented, merged iOS changes reach internal TestFlight testers automatically with real marketing and build versions, zero per-host keychain state, and no manual cable installs.
+Today the Boss iOS app is installed by plugging an iPhone into a Mac, using development signing credentials on that Mac, and running `install-on-iphone.sh`. The installed app reports version `0.0.0`. This design adds a Buildkite pipeline that builds the app with Bazel, signs it in a temporary keychain, uploads it to TestFlight, and waits until Apple accepts it.
 
-**Summary verdict:** Keep `brianduff/flunge`'s working `release_orchestrator` pipeline untouched while continuing to share `//tools/changelog` for release notes; add a product-agnostic `//tools/ios-testflight` CLI crate in `mono` for App Store Connect validation, upload, build-processing verification, and TestFlight release notes; re-sign the Bazel-built `BossIOS.ipa` inside a per-job temporary keychain from Buildkite `.p12` and `.mobileprovision` secrets paired with checked-in Apple WWDR intermediates; and ship through a dedicated `mono-boss-ios-release` Buildkite pipeline gated by a no-code `BOSS_IOS_TESTFLIGHT_ENABLED` switch.
+**Summary verdict:** Release code is written once and shared. A new tool in mono, `//tools/testflight`, holds the App Store Connect calls, upload, validation and release notes, with nothing specific to Boss in it. The Boss iOS app uses it first. `brianduff/flunge` then moves onto it and deletes about 1,000 lines of its own copy. The Mac and iOS signers share one keychain library. The tool reaches flunge as one more file on the GitHub releases that mono's existing `mono-release` pipeline already publishes, so no new release pipeline is needed. The first version of the Boss pipeline is one Buildkite step with one skip check and an off switch that needs no code change.
+
+| Repository         | Lines added or edited | Lines moved, unchanged | Lines deleted | Net        |
+| ------------------ | --------------------- | ---------------------- | ------------- | ---------- |
+| `spinyfin/mono`    | ~2,180                | ~760                   | 0             | +2,180     |
+| `brianduff/flunge` | ~130                  | 0                      | ~1,000        | −870       |
+| **Total**          | **~2,310**            | **~760**               | **~1,000**    | **+1,310** |
+| Previous draft     | ~4,050                | 0                      | 0             | +4,050     |
+
+These are estimates. The flunge deletions are counted from its current files; section 1 lists them.
 
 ## Scope vs. the ask
 
-1. **What was asked** — Project goal: _"Boss iOS builds reach TestFlight through a repeatable, automated release process, sharing implementation with flunge's iOS releases where that is worthwhile."_ Owner brief (2026-12-26, verbatim): _"Also as a separate project, we need to kick off a proper release process for the boss iOS app and TestFlight. There's a bunch of prior art in flunge. We should look at possibly sharing impl between the two repos either in the release tool or in a new tool in mono."_
-2. **What this design solves** — Defines the end-to-end automated pipeline from a merged `spinyfin/mono` commit to a `VALID`, release-noted internal TestFlight build of `//tools/boss/app-ios:BossIOS`, and resolves the `mono`/`flunge` sharing boundary with function-by-function cost and risk accounting. Success is measured when a merged `tools/boss/app-ios/` change (or `boss release --ios`) produces an installable TestFlight build reporting a non-`0.0.0` version and `en-US` release notes from an unseeded `macos-arm64` CI host.
+1. **What was asked** — Project goal: _"Boss iOS builds reach TestFlight through a repeatable, automated release process, sharing implementation with flunge's iOS releases where that is worthwhile."_ Owner brief (2026-12-26, verbatim): _"Also as a separate project, we need to kick off a proper release process for the boss iOS app and TestFlight. There's a bunch of prior art in flunge. We should look at possibly sharing impl between the two repos either in the release tool or in a new tool in mono."_ Owner decision on the first draft (2026-12-28, verbatim): _"I want to share release code as much as possible"_ and _"I want to avoid replicating stuff."_
+2. **What this design solves** — The path from a merged `spinyfin/mono` commit to a TestFlight build that Apple marks `VALID`, with release notes and a real version; one shared TestFlight tool used by both repositories; and one shared keychain library used by both of mono's Apple signers. Success is measured by the three criteria under [Goals](#goals).
 3. **Scope changes** —
-   - **Decision S1 (Include TestFlight-mandatory bundle metadata and deterministic v1 monogram icon on `BossIOS`):** Include a required `AppIcon.appiconset` asset catalog (`tools/boss/app-ios/Resources/Assets.xcassets/AppIcon.appiconset/BossIOSIcon-1024.png`) and `ITSAppUsesNonExemptEncryption = false` in `tools/boss/app-ios/` alongside version stamping, while keeping all app UI and functional changes out of scope. App Store Connect rejects `.ipa` uploads without compiled app icons (`ITMS-90022` / `ITMS-90704`) and holds internal TestFlight builds behind a manual export-compliance prompt unless `ITSAppUsesNonExemptEncryption` is declared. Because `tools/boss/app-macos` ships no app icon today (there is no `.icns` or `CFBundleIconFile` in `app-macos` to reuse), v1 checks in a deterministically rendered opaque 24-bit sRGB `1024x1024` monogram icon (`#141923` dark-slate tile with a centered white bold rounded `B`, zero alpha channel per Apple `ITMS-90717`) produced by `tools/boss/app-ios/scripts/render_app_icon.swift`; custom brand art can replace `BossIOSIcon-1024.png` later in place without changing build rules.
-   - **Decision S2 (Share `//tools/changelog` and write `//tools/ios-testflight` product-agnostically in `mono`, without migrating `flunge`):** Continue sharing `//tools/changelog` (`--format plain`) across both repositories and build the new App Store Connect CLI (`//tools/ios-testflight`) cleanly parameterized by `testflight.toml` with zero Boss-specific constants, but do not stand up a fourth prebuilt-binary release pipeline in `mono` or rewrite `brianduff/flunge`'s `cli/release_orchestrator` in this project. Operating a cross-repo prebuilt release pipeline plus SHA-256 pin bumps (~450+ lines of release/pinning glue and live regression exposure on `flunge`) costs more work and risk than keeping `flunge`'s existing ~320-line App Store Connect module in place.
-   - **Decision S3 (Internal TestFlight testers only):** Scope distribution to internal App Store Connect team testers (`<= 100` users, automatic build distribution, zero Apple Beta App Review) and exclude external TestFlight beta review and public App Store release.
-4. **Not delivered** — Cross-repo migration of `brianduff/flunge` onto `//tools/ios-testflight` (excluded per Decision S2 because cross-repo prebuilt publishing costs more than the 320 lines of stable App Store Connect REST v1 wrapper it would deduplicate), external TestFlight beta groups, public App Store submission, and features of the Boss iOS app itself.
+   - **Decision S1 (add the app metadata TestFlight requires):** Add an app icon and `ITSAppUsesNonExemptEncryption = false` to `tools/boss/app-ios`. No other app or UI change is in scope. App Store Connect rejects an upload without a compiled icon (`ITMS-90022`, `ITMS-90704`), and holds each internal build behind a manual export-compliance question unless the encryption key is declared. `tools/boss/app-macos` has no icon to reuse, so v1 checks in one opaque `1024x1024` PNG: a white bold rounded `B` on dark slate (`#141923`), with no alpha channel because Apple rejects one (`ITMS-90717`). Better artwork can replace the file later without a build change.
+   - **Decision S2 (share the release code and move flunge onto it in this project):** The first draft kept flunge's implementation and wrote a second one in mono. The repo owner reversed that on 2026-12-28. Moving flunge is now a planned entry in the breakdown, after the first working Boss build, and it deletes flunge's copy. flunge keeps only what is specific to flunge.
+   - **Decision S3 (internal TestFlight testers only):** Builds go to internal App Store Connect team testers (up to 100 people, automatic distribution, no Apple review). External testers and a public App Store release are out of scope.
+4. **Not delivered** — External TestFlight groups, public App Store submission, features of the Boss iOS app itself, and any change to how flunge builds, signs, tags or numbers its app.
 
 ## Account-owner setup in Apple's portals
 
@@ -28,7 +37,7 @@ Only the Apple Developer **Account Holder** (or **Admin** where noted) for team 
 2. **Confirm Explicit Bundle ID and capabilities (`developer.apple.com` → Certificates, Identifiers & Profiles → Identifiers)** — Verify that Explicit App ID `dev.spinyfin.bossios` exists under team `6ZYE3S7J62` (create it under **App IDs → App → Explicit** if local device installs have not already registered it). Leave all optional portal capabilities at Apple's defaults: [BossIOS.entitlements](../../app-ios/entitlements/BossIOS.entitlements) is intentionally empty (`<dict/>`), camera access for QR pairing uses `NSCameraUsageDescription` in [Info.plist](../../app-ios/Info.plist) rather than an entitlement, pairing secrets use the default per-app Keychain access group (`6ZYE3S7J62.dev.spinyfin.bossios`), and Tailscale connectivity uses ordinary POSIX TLS sockets with no Network Extension, Push Notifications, iCloud, or Associated Domains capability.
    - _Produces:_ Registered Explicit App ID `6ZYE3S7J62.dev.spinyfin.bossios`.
 3. **Export the `Apple Distribution` identity (`.p12`) and create the App Store provisioning profile** —
-   - _Certificate:_ Reuse the team's existing `Apple Distribution: <Name> (6ZYE3S7J62)` identity from the maintainer's login keychain (avoiding burning an extra account distribution-certificate slot and leaving `flunge` undisturbed), or create a new **Apple Distribution** certificate in `developer.apple.com` → **Certificates → + → Apple Distribution**. Export the certificate and private key from Keychain Access as a password-protected `.p12` with a fresh random password, base64-encode it, and delete the `.p12` file after storing the secret.
+   - _Certificate:_ Reuse the team's existing `Apple Distribution: <Name> (6ZYE3S7J62)` identity from the maintainer's login keychain (avoiding burning an extra account distribution-certificate slot and changing nothing about how flunge signs), or create a new **Apple Distribution** certificate in `developer.apple.com` → **Certificates → + → Apple Distribution**. Export the certificate and private key from Keychain Access as a password-protected `.p12` with a fresh random password, base64-encode it, and delete the `.p12` file after storing the secret.
    - _Provisioning profile:_ In `developer.apple.com` → **Profiles → + → Distribution → App Store Connect**, choose App ID `dev.spinyfin.bossios`, select that `Apple Distribution` certificate, name the profile `Boss iOS App Store`, and download `Boss_iOS_App_Store.mobileprovision` (valid for 1 year; contains no device UDIDs).
    - _Produces and destination:_ Four new Buildkite cluster secrets readable by `mono-boss-ios-release` (reusing existing `BOSS_DEVELOPER_TEAM_ID`):
      - `BOSS_IOS_DISTRIBUTION_IDENTITY` → full certificate Common Name (`Apple Distribution: <Name> (6ZYE3S7J62)`)
@@ -39,62 +48,68 @@ Only the Apple Developer **Account Holder** (or **Admin** where noted) for team 
    - _Produces and destination:_ App Store Connect app record resolvable dynamically via `GET /v1/apps?filter[bundleId]=dev.spinyfin.bossios` (no numeric app ID needs to be hardcoded in repo config).
 5. **Confirm App Store Connect API key and role (`appstoreconnect.apple.com` → Users and Access → Integrations → App Store Connect API)** — Verify that the team API key already stored in Buildkite secrets (`APP_STORE_CONNECT_KEY_ID`, `APP_STORE_CONNECT_ISSUER_ID`, `APP_STORE_CONNECT_PRIVATE_KEY`, shared with macOS notarization in [boss-app-signing.md](../boss-app-signing.md)) carries **App Manager** or **Admin** role (or **Developer** with All-Apps access; this team key already uploads builds and writes `betaBuildLocalizations` in `flunge`). If minting a dedicated key instead, assign **App Manager**.
    - _Produces and destination:_ Existing `APP_STORE_CONNECT_KEY_ID`, `APP_STORE_CONNECT_ISSUER_ID`, and `APP_STORE_CONNECT_PRIVATE_KEY` Buildkite cluster secrets exposed to `mono-boss-ios-release`.
-6. **Create the Internal Tester Group and enable automatic distribution (`appstoreconnect.apple.com` → Apps → Boss → TestFlight → Internal Testing → +)** — Create group `Boss Internal`, leave **Enable automatic distribution** checked, and add team users (Account Holder, Admin, App Manager, Developer, or Marketing roles). Then run the non-releasing pool check (`bk build create -p mono-boss-ios-release -b main -e BOSS_IOS_SIGNING_PREFLIGHT=1`) and, once green, set `BOSS_IOS_TESTFLIGHT_ENABLED=1` in the `mono-boss-ios-release` pipeline environment variables.
+6. **Create the Internal Tester Group and enable automatic distribution (`appstoreconnect.apple.com` → Apps → Boss → TestFlight → Internal Testing → +)** — Create group `Boss Internal`, leave **Enable automatic distribution** checked, and add team users (Account Holder, Admin, App Manager, Developer, or Marketing roles). Then set `BOSS_IOS_TESTFLIGHT_ENABLED=1` in the environment variables of the `mono-boss-ios-release` pipeline and start the first build with `bk build create -p mono-boss-ios-release -b main`. If signing is set up wrongly, that build fails before it uploads anything.
    - _Produces and destination:_ Automatic TestFlight delivery to internal testers as soon as each uploaded build finishes processing (`processingState == VALID`), with zero group-ID secret or CI group-assignment API call.
 
 > **Verification against current Apple documentation:**
 >
-> - _Verified directly against local Xcode 27.2 (`xcrun altool` 27.10.4), macOS `SystemRootCertificates.keychain`, repo entitlements, and `flunge`'s live App Store Connect v1 client:_ `altool` flags (`--validate-app`, `--upload-package`, `--build-status`, `--list-apps`, `--generate-jwt` stderr output contract, `--p8-file-path`), App Store Connect REST v1 endpoints (`/v1/apps`, `/v1/builds`, `/v1/betaBuildLocalizations`), empty `BossIOS.entitlements`, and the absence of Apple's Worldwide Developer Relations (WWDR) intermediate CA from `/System/Library/Keychains/SystemRootCertificates.keychain`.
-> - _Not verifiable live against `developer.apple.com` web pages from this sandboxed worker session (web search is disabled in the worker harness):_ (a) exact late-2026 portal menu labels if Apple renamed a navigation tab; (b) the exact per-team cap on active `Apple Distribution` certificates (historically 3 for standard Apple Developer Program teams, mitigated by exporting the existing certificate in step 3); (c) whether a **Developer**-role team key can `POST /v1/betaBuildLocalizations` on an app configured with Limited User Access (step 4 specifies Full Access / **App Manager** to avoid ambiguity); and (d) whether newly issued late-2026 `Apple Distribution` certificates chain to **Apple WWDR G3** (`OU=G3`) or **Apple WWDR G6** (`OU=G6`) — the signer checks in both published Apple WWDR G3 and G6 `.cer` files with pinned SHA-256 digests and names any unrecognized issuer DN at preflight time.
+> - _Verified directly against local Xcode 27.2 (`xcrun altool` 27.10.4), macOS `SystemRootCertificates.keychain`, repo entitlements, and `flunge`'s live App Store Connect v1 client:_ `altool` flags (`--validate-app`, `--upload-app`, `--upload-package`, `--build-status`, `--list-apps`, `--generate-jwt` stderr output contract, `--p8-file-path`), App Store Connect REST v1 endpoints (`/v1/apps`, `/v1/builds`, `/v1/betaBuildLocalizations`), empty `BossIOS.entitlements`, and the absence of Apple's Worldwide Developer Relations (WWDR) intermediate CA from `/System/Library/Keychains/SystemRootCertificates.keychain`.
+> - _Not verifiable live against `developer.apple.com` web pages from this sandboxed worker session (web search is disabled in the worker harness):_ (a) exact late-2026 portal menu labels if Apple renamed a navigation tab; (b) the exact per-team cap on active `Apple Distribution` certificates (historically 3 for standard Apple Developer Program teams, mitigated by exporting the existing certificate in step 3); (c) whether a **Developer**-role team key can `POST /v1/betaBuildLocalizations` on an app configured with Limited User Access (step 4 specifies Full Access / **App Manager** to avoid ambiguity); and (d) whether newly issued late-2026 `Apple Distribution` certificates chain to **Apple WWDR G3** (`OU=G3`) or **Apple WWDR G6** (`OU=G6`) — the signer checks in both published Apple WWDR G3 and G6 `.cer` files with pinned SHA-256 digests and names any unrecognized issuer when it signs.
 
 ## Goals
 
-- Deliver `//tools/boss/app-ios:BossIOS` to internal TestFlight testers automatically when iOS-affecting changes land on `main`, and on demand via `boss release --ios` or Buildkite UI/API.
-- Stamp every TestFlight build (and local `install-on-iphone.sh` build) with a real marketing version (`CFBundleShortVersionString`) and a strictly increasing integer build number (`CFBundleVersion`), eliminating `0.0.0` in the Session sheet and `bossctl devices list` without busting unstamped PR CI caches.
-- Run on **any** Mac in the `macos-arm64` Buildkite pool with zero pre-installed certificates, provisioning profiles, or login-keychain ACL setup, avoiding both the missing-identity outage (`flunge` builds `#220`–`#224`) and the headless `codesign` keychain-ACL hang (`flunge` build `#315`).
-- Keep Bazel as the sole build path — no `.xcodeproj`, no `xcodebuild archive`, and no Ruby/Fastlane runtime.
-- Provide an immediate, no-code kill switch (`BOSS_IOS_TESTFLIGHT_ENABLED=0` and Buildkite schedule toggle) that halts automatic uploads and 90-day refresh builds without a PR.
-- Keep `brianduff/flunge`'s TestFlight releases working without interruption while sharing implementation where total effort and risk are lower than maintaining separate code.
-- **Measurable success criterion (not met today):** A commit touching `tools/boss/app-ios/` merged to `main` (or a manual `boss release --ios` trigger) produces a `VALID` build in App Store Connect TestFlight reporting `CFBundleShortVersionString >= 1.0.0`, integer `CFBundleVersion >= 1`, `BossFullVersion = "<version> (<build>)"`, and populated `en-US` TestFlight release notes from an unseeded `macos-arm64` agent, while an engine-only scheduled tick skips in under 10 seconds via the pure-shell `.buildkite/steps/boss-ios-release-skip.sh` pre-filter without invoking Bazel or `repobin`.
+- Deliver `//tools/boss/app-ios:BossIOS` to internal TestFlight testers automatically when iOS code lands on `main`, and on demand from Buildkite.
+- Keep one copy of each piece of release code: TestFlight calls in `//tools/testflight`, release notes in `//tools/changelog`, keychain signing in one shell library, and one skip check.
+- Give every TestFlight build a real version and an increasing build number.
+- Run on any Mac in the `macos-arm64` pool with no certificate, profile or keychain setup on the machine. This avoids flunge's two signing outages: builds `#220`–`#224`, where new Macs had no identity, and build `#315`, which hung on a keychain prompt.
+- Keep Bazel as the only build path for Boss: no `.xcodeproj`, no `xcodebuild archive`, no Fastlane.
+- Stop releases at once without a code change, with `BOSS_IOS_TESTFLIGHT_ENABLED`.
+- Keep `brianduff/flunge` releasing throughout. Its pipeline changes in one PR, and reverting that PR restores today's behaviour.
+
+**How success is measured.** None of these is true today.
+
+1. A merged change under the iOS paths produces a build that App Store Connect marks `VALID`, that reports version `1.0.0` or later with an integer build number, and that has `en-US` release notes. The Mac that built it had no signing setup.
+2. flunge's next iOS release reaches TestFlight through `bin/testflight`, and a search of `brianduff/flunge` finds no App Store Connect API code.
+3. A scheduled run with nothing to release ends in under 30 seconds.
 
 ## Non-goals
 
-- Public App Store submission, App Store metadata/screenshots, or external TestFlight Beta App Review.
-- Functional or UI changes to the Boss iOS app beyond the icon catalog and `ITSAppUsesNonExemptEncryption` plist key required by App Store Connect.
-- Migrating `brianduff/flunge` off `xcodebuild archive` or off `cli/release_orchestrator`.
-- Distributing `.ipa` files on GitHub Releases or Cloudflare R2 (App Store-signed `.ipa` archives cannot be sideloaded onto iPhones outside TestFlight/App Store).
-- Running physical-device tests in CI.
+- Public App Store submission, store metadata or screenshots, and external Beta App Review.
+- Functional or UI changes to the Boss iOS app beyond the icon and the encryption key.
+- Replacing flunge's `xcodebuild archive` and export, its release orchestrator, its keychain setup on each Mac, or its own rule for when to release. Those are specific to flunge, and mono has no second copy of them.
+- Distributing `.ipa` files on GitHub Releases or Cloudflare R2. An App Store-signed `.ipa` cannot be installed outside TestFlight.
+- Running tests on a physical phone in CI.
 
 ## Alternatives considered
 
-### Alternative A: Extend `//tools/release` (`tools/release`) with TestFlight subcommands
+### Alternative A: Put the TestFlight commands in `//tools/release`
 
-[//tools/release](../../../release/BUILD.bazel) owns version arithmetic, draft recovery, R2 shipping, and GitHub Release mirroring for `Boss.app`, `checkleft`, `repobin`, `changelog`, and `boss-spoke`. Extending it to drive TestFlight was rejected for three checkable reasons:
+[`//tools/release`](../../../release/BUILD.bazel) handles versions, drafts, R2 and GitHub Releases for `Boss.app`, `checkleft`, `repobin` and others. Adding TestFlight to it was rejected for two reasons:
 
-1. **Disjoint state machine:** `ReleaseConfig` (`tools/release/src/config.rs`) models products whose ship point is a **GitHub Release** (with draft claim HTML comments and `.sha256` asset sidecars) or an **R2 manifest** (`boss/latest.json`). TestFlight publishes neither a GitHub Release `.ipa` nor an R2 object; its durable state is App Store Connect's `/v1/builds` catalog plus git tags. Forcing TestFlight into `ReleaseConfig` either manufactures empty GitHub Releases with zero downloadable assets or forks every subcommand (`prepare`, `upload`, `publish`, `ship`) on target type.
-2. **Platform and crate-size boundary:** `//tools/release` is already ~380 KB of Rust compiled and tested on Linux and macOS, whereas TestFlight packaging wraps macOS-only `xcrun altool` and `codesign`. Repository conventions (`AGENTS.md`, _"Design new functionality as focused crates, not additions to large ones"_) favor a small, focused crate over growing `tools/release`.
-3. **Unusable by `flunge` as-is:** `flunge` uses `cli/release_orchestrator` with `release_rules.yaml` rather than `release.toml`, so coupling App Store Connect logic to `ReleaseConfig` prevents clean CLI reuse even if `flunge` later opts in.
+1. **It models a different thing.** Its configuration (`tools/release/src/config.rs`) describes products that ship as a GitHub Release or an R2 manifest. TestFlight has neither, so each subcommand would need a second path.
+2. **It would grow a large crate.** The repository's rule is _"Design new functionality as focused crates, not additions to large ones"_.
 
-### Alternative B: Publish `//tools/ios-testflight` prebuilts now and migrate `brianduff/flunge` in v1
+What we do reuse is its release pipeline: the new tool is published as a second file on the same GitHub releases (section 1). A `release testflight …` subcommand would have saved no lines compared with that, because both need about the same wiring.
 
-Building a shared tool in `mono` and migrating `flunge` onto it immediately was evaluated against `mono`'s actual cross-repo distribution precedent ([tools/checkleft/docs/buildkite-release-setup.md](../../../checkleft/docs/buildkite-release-setup.md), `.buildkite/pipeline-changelog-release.yml`, and `flunge/.buildkite/scripts/ensure_repobin.sh`) and rejected for v1:
+### Alternative B: Keep two copies
 
-1. **Plumbing exceeds the shared code:** As itemized in Decision 1 below, only ~320 non-test lines of Rust (`altool` upload + App Store Connect REST v1 `/v1/apps`, `/v1/builds`, `/v1/betaBuildLocalizations`) are genuinely generic and not already shared via `//tools/changelog`. Consuming a `mono` binary in `flunge` without a cold `mono` Bazel build requires adding a fourth prebuilt-binary release pipeline in `mono` (`mono-ios-testflight-release`), registering it in Buildkite, adding an `ensure_ios_testflight.sh` SHA-256 downloader in `flunge`, and rewriting `flunge`'s `cli/release_orchestrator/src/ios.rs` and `FakeRuntime` test mocks (~450+ lines across two repos).
-2. **Delays Boss's first build and risks `flunge` regressions:** Sequencing Boss behind a cross-repo binary-release pipeline violates the goal of reaching a working Boss TestFlight build in minimal steps and touches `flunge`'s live TestFlight pipeline without fixing `flunge`'s actual pain point (its host-keychain `xcodebuild` signing). Precedents like `checkleft` (~25k+ LoC) and `repobin` (~6k+ LoC) clear that amortisation bar; a stable 320-line REST/CLI wrapper does not. Writing `//tools/ios-testflight` cleanly config-driven inside `mono` preserves future optionality at zero extra cost today.
+This was the first draft's choice: leave flunge's code in place and write a second implementation in mono. It is rejected by the owner's decision of 2026-12-28, and its cost argument does not hold up either. The draft said sharing needed about 450 lines of plumbing to save about 320. Checked item by item in section 1, the plumbing is about 32 lines, because both ends already exist, and moving flunge deletes about 1,000 lines.
 
-### Alternative C: Use `xcodebuild archive` + `-exportArchive -allowProvisioningUpdates` (`flunge` precedent)
+### Alternative C: Use `xcodebuild archive` as flunge does
 
-`brianduff/flunge` builds its PR checks with Bazel (`bazel build //mobile/ios/...`) alongside a checked-in `Flunge.xcodeproj` that CI archives and exports with `xcodebuild ... -allowProvisioningUpdates`. Adopting that model for Boss iOS was rejected:
+flunge's CI archives a checked-in `Flunge.xcodeproj` and exports it with `xcodebuild … -allowProvisioningUpdates`. This was rejected for Boss:
 
-1. **Violates the single-build-system rule:** `tools/boss/app-ios` has no `.xcodeproj`, and Bazel is a hard requirement here. Maintaining a parallel `.xcodeproj` for `BossIOS`, `BossClientKit`, generated `client_v1_swift_proto` protobuf stubs, and `lib/swift/*` would create permanent dual-build drift.
-2. **Repeats `flunge`'s two production signing outages:** `-allowProvisioningUpdates` still requires a local `Apple Distribution` private key in the host keychain (`flunge` builds `#220`–`#224` failed with exit 70 on `skaffen` and `anaplian` when new Macs joined `macos-arm64`, and build `#315` hung indefinitely on a headless keychain prompt after an Xcode update invalidated `login.keychain-db`'s `codesign` ACL) while also adding a build-time network dependency on Apple's provisioning API that breaks whenever a Program License Agreement is pending. `flunge` tolerates this only because `Flunge.xcodeproj` already existed for developer workflows and its two current hosts were manually seeded; `mono`'s `Boss.app` release pipeline ([boss-app-signing.md](../boss-app-signing.md)) already proved ephemeral-keychain signing from Buildkite secrets eliminates both failure modes.
+1. **It adds a second build system.** `tools/boss/app-ios` has no `.xcodeproj`, and Bazel is a hard requirement. A parallel project for `BossIOS`, `BossClientKit`, the generated protobuf code and `lib/swift/*` would drift.
+2. **It repeats flunge's signing outages.** `-allowProvisioningUpdates` still needs an `Apple Distribution` key in each Mac's own keychain, and it contacts Apple during the build, which fails while a licence agreement is pending. The Mac app's pipeline ([boss-app-signing.md](../boss-app-signing.md)) already shows that a temporary keychain filled from Buildkite secrets avoids both.
 
-### Alternative D: Add `boss-ios-release` inside `mono`'s main `pipeline-verify.yml`
+flunge can keep this approach and still share the rest, because the shared tool starts from a finished `.ipa` and does not care how it was built.
 
-Mac `Boss.app` releases run as the `boss-release` step inside `.buildkite/pipeline-verify.yml`, uploaded by `boss-release-decide.sh` on `mono` `main` `schedule`/`ui`/`api` builds. Putting iOS TestFlight inside that same pipeline was rejected in favor of a dedicated `mono-boss-ios-release` pipeline (`.buildkite/pipeline-boss-ios-release.yml`), matching [pipeline-spoke-release.yml](../../../../.buildkite/pipeline-spoke-release.yml), `pipeline-checkleft-release.yml`, and `pipeline-changelog-release.yml`:
+### Alternative D: Add an iOS step to mono's main pipeline
 
-1. **Manual trigger collision:** Running `boss release` (or clicking **New Build** on `mono`) sets `BUILDKITE_SOURCE` to `api`/`ui`, which intentionally bypasses path-change detection for Mac hotfixes. Sharing `mono` would either upload duplicate iOS builds to TestFlight on every manual Mac release or require awkward environment-flag multiplexing.
-2. **Blast radius and wasted compute:** `Boss.app` predated the per-product `pipeline-*-release.yml` convention and carries the monorepo's required GitHub status contexts (`buildkite/mono/*`). Isolating `mono-boss-ios-release` ensures an App Store Connect outage or expired 1-year iOS profile never turns `mono`'s main release status red, avoids running 15+ minutes of unrelated Linux monorepo builds on an iOS-only manual release, scopes `BOSS_IOS_*` secrets strictly to the iOS pipeline, and lets the iOS schedule be paused independently in Buildkite UI.
+Mac releases run inside `.buildkite/pipeline-verify.yml`. Putting iOS there was rejected in favour of a separate `mono-boss-ios-release` pipeline, as for the spoke, checkleft and changelog releases:
+
+1. **Manual releases would collide.** `boss release` starts a `mono` build that deliberately ignores which files changed. Sharing the pipeline would upload an identical iOS build with every manual Mac release.
+2. **Failures would spread.** An App Store Connect outage or an expired iOS profile would turn mono's main status red. A separate pipeline also has its own schedule, its own switch and its own access to the iOS secrets.
 
 ## Chosen approach
 
@@ -102,42 +117,88 @@ Mac `Boss.app` releases run as the `boss-release` step inside `.buildkite/pipeli
 
 ```mermaid
 flowchart TD
-    A["Trigger on main: hourly cron or boss release --ios"] --> B["boss-ios-release-decide.sh (bazel-any, pure shell + git, no Bazel)"]
-    B -->|"BOSS_IOS_SIGNING_PREFLIGHT == 1"| P["Upload boss-ios-signing-preflight only"]
-    B -->|"BOSS_IOS_TESTFLIGHT_ENABLED != 1"| Z1["Exit 0: kill switch off (<5s)"]
-    B -->|"boss-ios-release-skip.sh: HEAD tagged or schedule with no iOS changes & tag < 75d"| Z2["Exit 0: fast git no-op (<5s, no Bazel)"]
-    B -->|"Release needed or manual UI/API"| C["Upload pipeline-boss-ios-release-builds.yml"]
-    C --> D["boss-ios-verify: checkleft + protocol-client + client-grpc + app-ios tests"]
-    D --> E["boss-ios-release.sh (macos-arm64, concurrency 1)"]
-    E --> F["sign-boss-ios.sh preflight + bin/ios-testflight preflight"]
-    F --> G["bin/ios-testflight prepare: authoritative skip + ASC Commit:<HEAD_sha> recovery check"]
-    G -->|"status=skipped or status=recovered (tags recovered build N)"| Z3["Exit 0: skip Bazel build, signing, and upload"]
-    G -->|"status=build: N = max(git tags, ASC builds) + 1; local tag"| H["bazel build --config=release -c opt //tools/boss/app-ios:BossIOS"]
-    H --> I["sign-boss-ios.sh sign-ipa (ephemeral keychain + WWDR CA + profile)"]
-    I --> J["Headless checks: Info.plist, opaque 1024 icon, arm64 IOS slice, codesign"]
-    J --> K["bin/ios-testflight ship: altool --validate-app + --upload-package"]
-    K --> L["Wait for ASC build.id -> upsert whatsNew + Commit:<HEAD_sha> -> poll VALID -> push tag"]
+    A["Hourly schedule, or New Build in Buildkite"] --> B{"Switch on?"}
+    B -->|no| Z1["Exit 0"]
+    B -->|yes| C{"Scheduled, and no iOS change since the last tag?"}
+    C -->|yes| Z2["Exit 0"]
+    C -->|no| D["testflight notes"]
+    D --> E["bazel test, then bazel build"]
+    E --> F["sign-boss-ios.sh: set version, sign with the shared keychain library"]
+    F --> G["testflight upload --validate"]
+    G --> H["testflight finish --wait-valid"]
+    H -->|VALID| I["Push tag boss-ios-v1.0.0-b42"]
+    H -->|"INVALID or timed out"| X["Fail, push no tag"]
 ```
 
-### 1. Sharing across `mono` and `flunge`
+Everything after the trigger is one Buildkite step, `boss-ios-release.sh`, on a `macos-arm64` agent. The step has concurrency 1, so two releases never overlap.
 
-**Recommendation:** Continue sharing `//tools/changelog` (`--format plain`) across both repos, build a focused, product-agnostic Rust CLI `//tools/ios-testflight` in `mono` (consumed from source via `REPOBIN.toml` as `bin/ios-testflight`), and leave `brianduff/flunge`'s `cli/release_orchestrator` untouched rather than publishing a fourth prebuilt binary pipeline to migrate `flunge`.
+### 1. Sharing with flunge
 
-#### Function-by-function comparison
+**Recommendation:** Put the generic TestFlight code in a new mono crate, `//tools/testflight`. The Boss iOS pipeline calls it first. flunge moves onto it once the first Boss build is `VALID`, and deletes its copy in the same PR. Publish the tool as one more file on mono's existing `release-v*` GitHub releases.
 
-| Function                                                                                | `flunge` implementation today (`cli/release_orchestrator/src/ios*`)                                                                                                                                                                                                                                                       | Generic vs. repo-specific                                                                                                                                                         | Decision for Boss iOS (`mono`)                                                                                                                                                                                                                                                                                                  |
-| --------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| **App Store Connect API** (`asc.rs`, ~235 non-test LoC)                                 | Mints JWT via `xcrun altool --generate-jwt` (parsing `stderr` without leaking token material), writes `0600` temp `curl` config, resolves `/v1/apps?filter[bundleId]=...`, polls `/v1/builds` (90 × 20s), upserts `en-US` `betaBuildLocalizations` (`whatsNew`). Only `IOS_BUNDLE_ID = "org.flunge.Flunge"` is hardcoded. | **Generic** once `bundle_id` is config-driven. `flunge` currently lacks `processingState` checks (`VALID` vs `INVALID`) and `preReleaseVersion.version` filtering.                | Re-implement cleanly in `//tools/ios-testflight` (`tools/ios-testflight/src/asc.rs`) parameterized by `testflight.toml`, adding `processingState == VALID` verification, commit-SHA recovery detection, and highest-build lookup.                                                                                               |
-| **Signing & IPA packaging** (`ios.rs:326-367`, `signing.rs`, ~75 non-test LoC)          | Generates `ExportOptions.TestFlight.plist` (`signingStyle = automatic`, `method = app-store-connect`) and shells out to `xcodebuild archive` + `xcodebuild -exportArchive -allowProvisioningUpdates`, relying on an `Apple Distribution` identity pre-installed in host `login.keychain-db`.                              | **Repo-specific.** `flunge` archives an `.xcodeproj`; `mono` builds `.ipa` via Bazel `ios_application` (`--features=disable_legacy_signing`) and forbids per-host keychain state. | Keep separate. Implement `tools/boss/app-ios/scripts/sign-boss-ios.sh` in `mono`, adapting [sign-boss-app.sh](../../installer/sign-boss-app.sh) (ephemeral `.p12` keychain + checked-in Apple intermediate CAs) and [install-on-iphone.sh](../../app-ios/scripts/install-on-iphone.sh) (`.ipa` profile/entitlement re-signing). |
-| **Build numbers & trigger/skip** (`ios.rs:38-115, 179-203, 396-460`, ~190 non-test LoC) | Triggered on every `main` push; diffs moving `refs/tags/ios-testflight` against `mobile/ios/**` and `clients/apple/**`; mutates tracked `Info.plist` via `PlistBuddy` with `BUILDKITE_BUILD_NUMBER`; writes `ios-testflight` and `ios-testflight-build-<ver>-<n>` tags.                                                   | **Repo-specific.** Coupled to `flunge`'s 5-pipeline `release_orchestrator` metadata handoff and a single Buildkite pipeline counter.                                              | Use `mono`'s immutable-tag + Bazel `--stamp` model: `boss-ios-v<M.m.p>-b<N>` tags on `schedule`/`ui`/`api`, where `N = max(git_tags, asc_builds) + 1` and `workspace-status.sh` stamps `BossIOSVersion.plist` without mutating tracked files.                                                                                   |
-| **Upload & validation** (`ios.rs:216-225, 286-312, 372-386`, ~55 non-test LoC)          | Normalizes `APP_STORE_CONNECT_PRIVATE_KEY`, writes `~/.appstoreconnect/private_keys/AuthKey_<id>.p8` (`0600`, leaving persistent key files in `$HOME` on CI Macs), runs `xcrun altool --upload-app`.                                                                                                                      | **Generic** (`--ipa`, `APP_STORE_CONNECT_*`).                                                                                                                                     | Implement in `//tools/ios-testflight` (`altool.rs`), upgrading to stage `.p8` inside a `0700` scratch dir passed via `--p8-file-path` (deleted on exit so `$HOME` stays clean) and running `altool --validate-app` before `--upload-package`.                                                                                   |
-| **Release notes** (`notes.rs`, ~65 non-test LoC)                                        | Unshallows git if shallow, invokes **`bin/changelog --format plain`** (`//tools/changelog` from `spinyfin/mono`), maps empty ranges to fallback prose, truncates UTF-8 to 3,500 chars.                                                                                                                                    | **Already shared** at the parser/renderer layer (`//tools/changelog`); only path globs and 35 lines of fallback/truncation wrap it.                                               | Link `//tools/changelog:git_changelog_lib` directly in `//tools/ios-testflight` (the same in-process dependency `//tools/release` uses), configured via `tools/boss/app-ios/PROJECT.yaml`, and append `\n\nCommit: <HEAD_full_sha>` inside the 3,500-char cap.                                                                  |
+#### What the tool does
 
-#### How `flunge` would consume a `mono` tool and what migration costs
+The tool has three commands. They share no state, so a caller can do its own work between them. Everything specific to a product is a flag, and credentials come from the three `APP_STORE_CONNECT_*` variables that both repositories already use.
 
-`spinyfin/mono` and `brianduff/flunge` are separate git repositories and separate Bazel workspaces with no cross-workspace `git_repository` edge. As established by `flunge/.buildkite/scripts/ensure_repobin.sh` and `.buildkite/pipeline-changelog-release.yml`, `flunge` CI consumes `mono` tools as **version-tagged, SHA-256-pinned prebuilt binaries published on `spinyfin/mono` GitHub Releases** (source-built `REPOBIN.toml` pins require cloning and cold-compiling `mono`'s Rust graph on `flunge` runners, which `.buildkite/pipeline-changelog-release.yml` explicitly rules out for CI).
+| Command             | What it does                                                                                                                                                                                                                      | Main flags                                                               |
+| ------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------ |
+| `testflight notes`  | Prints release notes for a commit range, limited to 3,500 characters. It uses the `//tools/changelog` library, and fetches full history first if the checkout is shallow.                                                         | `--from`, `--to`, `--path` (repeatable), `--github-repo`, `--empty-text` |
+| `testflight upload` | Uploads a finished `.ipa` with `xcrun altool --upload-app`. With `--validate` it runs Apple's `--validate-app` first.                                                                                                             | `--ipa`, `--validate`                                                    |
+| `testflight finish` | Waits for the build to appear in App Store Connect and writes its `en-US` "What to Test" text. With `--wait-valid` it also waits for `processingState` and fails unless it is `VALID`. It is safe to run again on the same build. | `--bundle-id`, `--build-number`, `--notes-file`, `--wait-valid`          |
 
-Sharing `//tools/ios-testflight` with `flunge` would therefore require: (1) `tools/ios-testflight/release.toml` plus `.buildkite/pipeline-ios-testflight-release*.yml` and `.buildkite/steps/ios-testflight-release.sh` in `mono`; (2) manual Buildkite pipeline registration (`mono-ios-testflight-release`); (3) `.buildkite/scripts/ensure_ios_testflight.sh` with pinned SHA-256 digests in `flunge`; (4) refactoring `cli/release_orchestrator/src/ios.rs` and rewriting `FakeRuntime` mocks in `cli/release_orchestrator/src/testutil.rs` and `ios/tests.rs`; and (5) a 3-step release-then-bump cycle across two repos whenever a flag changes. Because that ~450-line cross-repo tax outweighs ~320 lines of stable App Store Connect v1 glue and introduces regression risk to `flunge`'s working TestFlight pipeline, keeping `flunge`'s orchestrator untouched while making `//tools/ios-testflight` cleanly config-driven inside `mono` is the lower-work, lower-risk choice.
+The tool never decides whether to release, builds an app, signs, tags or picks a build number. That is what lets flunge call it without adopting anything of Boss's.
+
+The code is ported from flunge's `asc.rs` and `notes.rs`, including what flunge learned in production: `altool --generate-jwt` prints the token on stderr, which must never be logged; the token goes to `curl` through a `0600` file; and a second write must update the existing `en-US` text instead of adding another. One thing is added. Apple limits these tokens to 20 minutes, and flunge requests one and can then wait 30 minutes, so `finish` requests a fresh token during a long wait.
+
+#### What flunge deletes and what it keeps
+
+Counted in `cli/release_orchestrator/src` at `32ba8338`.
+
+| Code in flunge                                                                                                                                                                                                                                               | Decision   | Replaced by, or why it stays                                                               |
+| ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | ---------- | ------------------------------------------------------------------------------------------ |
+| `ios/asc.rs`, all 579 lines: `write_curl_config`, `extract_jwt_from_altool_stderr`, `validate_jwt`, `asc_get`, `asc_mutate`, `resolve_app_id`, `wait_for_build_id`, `upsert_en_us_localization`, `publish_beta_build_release_notes` and their tests          | **Delete** | `testflight finish`. The one constant, `org.flunge.Flunge`, becomes `--bundle-id`.         |
+| `ios/notes.rs`, all 208 lines: `ensure_full_history`, `generate_ios_release_notes`, `truncate_whats_new` and their tests                                                                                                                                     | **Delete** | `testflight notes`. flunge's path globs and its "no changes" text become flags.            |
+| `ios.rs`: the `xcrun altool --upload-app` call in `run_ios_archive_export_upload`, and the fields of `IosArchiveUpload` used only by `asc.rs`                                                                                                                | **Delete** | `testflight upload`                                                                        |
+| `main.rs`: `capture_command_stderr` and its implementation, fake and test                                                                                                                                                                                    | **Delete** | Its only production caller is `asc.rs`.                                                    |
+| `testutil.rs` and `ios/tests.rs`: the App Store Connect fakes and the tests that use them                                                                                                                                                                    | **Delete** | Tests in `//tools/testflight`. Two orchestration tests are rewritten to fake the new tool. |
+| `ios.rs`: the archive and export part of `run_ios_archive_export_upload`, `find_exported_ipa`, `ios_release_root`, `plist_set_or_add_cf_bundle_version`, `plist_read_key`; `ios/signing.rs`: `write_export_options_plist`, `xml_escape`                      | Keep       | Specific to flunge's Xcode project and automatic signing.                                  |
+| `ios.rs`: `format_app_store_connect_private_key` and the key file it writes                                                                                                                                                                                  | Keep       | `xcodebuild` reads that file through `-authenticationKeyPath`.                             |
+| `ios.rs`: `ios_testflight_preflight`, `ios_testflight_mutate`, `resolve_ios_target_sha`, `resolve_ios_testflight_tag_sha`, `report_ios_base_tag_drift`, `validate_ios_mutate_target_sha`, `validate_ios_build_number`, `should_skip_ios_mutation_for_branch` | Keep       | flunge's release rule, order of steps and `ios-release-*` pipeline metadata.               |
+| `ios.rs`: `ios_testflight_durable_tag`, `ios_testflight_comment_body`, `post_ios_testflight_comment_best_effort`                                                                                                                                             | Keep       | flunge's tag names and PR comment.                                                         |
+
+The deletions add up to about 1,000 lines: 579 and 208 for the two files, about 88 in `testutil.rs`, 60 in `ios/tests.rs`, 40 for `capture_command_stderr` and 25 in `ios.rs`. About 130 lines are added or edited.
+
+#### How the tool reaches flunge
+
+Both ends of this already exist. flunge's `bin/changelog` is a 5-line script that runs a 124-line downloader, which reads a version and a SHA-256 checksum for each platform from a 27-line lock file, and refuses to run anything that does not match. Its only caller is `ios/notes.rs`, which this change deletes, so the downloader can be renamed and pointed at the new tool. On mono's side, `mono-release` already builds the `release` tool for `aarch64-apple-darwin` and publishes it with a checksum.
+
+| Option                                                           | New lines in mono | Lines in flunge            | Upkeep and risk                                                                                                                                               |
+| ---------------------------------------------------------------- | ----------------- | -------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| **(a) Extra file on the `mono-release` pipeline (chosen)**       | ~12               | ~20 edited                 | No new pipeline, registration or downloader. flunge moves to a newer version by changing two values in the lock file. A change to either tool publishes both. |
+| (b) Source pin: flunge's `repobin` builds mono at a fixed commit | 0                 | ~8, and 156 can be deleted | Fewest lines. But after every version change, each release Mac clones mono (about 110 MB) and builds the tool with Bazel during a live flunge release.        |
+| (c) Extra file on the changelog release pipeline                 | More than (a)     | ~20 edited                 | Its script is 890 lines written for one fixed target, and would first have to be made general.                                                                |
+| (d) New release pipeline for this tool                           | ~170–200          | ~20 edited                 | Two pipeline files (~63), a step script (~78), a release config (~21), setup docs (~20–40), and registering the pipeline by hand.                             |
+
+**Option (a) is recommended.** Option (b) is shorter, and we should be plain about that. It loses on upkeep. mono's own [pipeline-changelog-release.yml](../../../../.buildkite/pipeline-changelog-release.yml) calls source builds _"unworkable for a consumer that wants a pinned, checksum-verified binary with no cold Bazel/mono checkout"_, and flunge's `.buildkite/scripts/lib.sh` already carries a workaround because its Bazel settings leak into the build of the pinned mono checkout. We did not measure how long a cold build takes on a release Mac.
+
+The 12 lines in mono are one `required_assets` entry and one `change_paths` entry in `tools/release/release.toml`, one path in `tools/release/PROJECT.yaml`, a second build target and `--asset` in `release-release.sh`, one visibility line in `tools/changelog/BUILD.bazel`, and two lines in `REPOBIN.toml`.
+
+**The first draft's estimate of about 450 lines does not hold.** Item by item:
+
+| Part of the estimate               | First draft assumed      | What is needed                                                                                             |
+| ---------------------------------- | ------------------------ | ---------------------------------------------------------------------------------------------------------- |
+| Publishing the tool from mono      | A new pipeline, ~170–200 | ~12, on the existing pipeline                                                                              |
+| Downloading it in flunge           | A new downloader         | ~20 edited, in the existing downloader                                                                     |
+| Calling it from flunge, with tests | ~100–150                 | ~110. This is needed however the tool is delivered, and it is what allows about 1,000 lines to be deleted. |
+
+#### Switching flunge without breaking its releases
+
+1. **Nothing in flunge changes until its own PR merges.** The Boss work adds a tool to mono and edits nothing that flunge uses. flunge keeps releasing with its current code.
+2. **The version is pinned.** flunge runs one exact version, checked by SHA-256. A later mono release cannot change a flunge release.
+3. **Behaviour stays the same.** The order of steps stays: check out, notes, archive and export, upload, push tags, publish notes, comment on the PR. flunge passes neither `--validate` nor `--wait-valid` at first. Each is one flag to add later, and `--wait-valid` would give flunge a check it does not have today, since it only waits for the build to appear.
+4. **It is tried on the real account before the merge.** Run `testflight finish` by hand against flunge's newest TestFlight build with that build's existing notes. This rewrites the same text, and proves the credentials, the app lookup and the notes.
+5. **The first release after the merge is watched** until the build appears in TestFlight with its notes.
+6. **To go back, revert the PR.** The old code and the old `changelog-v0.1.1` pin return together. Tags, secrets, build numbers and pipelines are not changed, and that older download stays published.
 
 ### 2. Signing in CI
 
@@ -156,80 +217,112 @@ Sharing `//tools/ios-testflight` with `flunge` would therefore require: (1) `too
 | `BOSS_IOS_DISTRIBUTION_P12_PASSWORD`   | **New**                          | Export password for `BOSS_IOS_DISTRIBUTION_P12_BASE64`.                                                                                                                                        |
 | `BOSS_IOS_PROVISIONING_PROFILE_BASE64` | **New**                          | Base64-encoded `iOS App Store` `.mobileprovision` for `6ZYE3S7J62.dev.spinyfin.bossios`.                                                                                                       |
 
-`.buildkite/steps/boss-ios-signing-env.sh` loads these secrets into a non-exported shell array and passes them only to `sign-boss-ios.sh` / `ios-testflight` inside subshells — never into `bazel build`, preserving remote-execution action cache keys. Single-host overrides (`BOSS_IOS_CODESIGN_KEYCHAIN`, `BOSS_IOS_PROVISIONING_PROFILE_PATH`) remain available for local hand runs and are **refused in CI** so a job can never pass on one manually seeded Mac and fail on the next.
+`boss-ios-release.sh` loads these with the same loader that the Mac release uses, [boss-signing-env.sh](../../../../.buildkite/steps/boss-signing-env.sh), which today has a fixed list of names and will take the list as an argument. The values stay in a shell array that is not exported, and reach only `sign-boss-ios.sh` and `bin/testflight`. They never reach `bazel build`, so they cannot affect its cache.
 
-#### Ephemeral keychain, WWDR intermediates, and search-list locking
+#### One keychain library for Mac and iOS
 
-Any Mac on `${BUILDKITE_MACOS_QUEUE:-macos-arm64}` can pick up `boss-ios-release`. Direct inspection of macOS's `/System/Library/Keychains/SystemRootCertificates.keychain` confirms that while `Apple Root CA` is built in, **Apple Worldwide Developer Relations Certification Authority (G3 / G6)** is **not** present in system roots, and `SecTrust` disables AIA network fetching for code signing. `tools/boss/app-ios/scripts/sign-boss-ios.sh` therefore mirrors [sign-boss-app.sh](../../installer/sign-boss-app.sh):
+The hard part of signing on a shared Mac is the same for both apps: create a temporary keychain, import the certificate, let `codesign` use it without a prompt, add it to the user's search list, and remove all of it on exit. That code exists once today, in [sign-boss-app.sh](../../installer/sign-boss-app.sh). It moves to `tools/boss/installer/signing-keychain.sh`, and both signers source it. [sign-standalone-tool.sh](../../installer/sign-standalone-tool.sh) already works this way, for the same reason.
 
-1. Create a `0700` scratch directory (`mktemp -d`) with `EXIT`/`HUP`/`INT`/`TERM` cleanup traps, generate a 192-bit random password in memory, create and unlock `boss-ios-signing.keychain-db` with sleep/timeout auto-lock disabled, decode and import the `.p12` with `-T /usr/bin/codesign`, delete the decoded `.p12`, and run `security set-key-partition-list -S apple-tool:,apple:,codesign:` so headless LaunchDaemon/LaunchAgent runners never hang on GUI authorization prompts.
-2. Inspect the imported leaf certificate's issuer (`CN=Apple Worldwide Developer Relations Certification Authority`, `OU=G3` or `OU=G6`), verify the matching checked-in `tools/boss/installer/certs/AppleWWDRCAG3.cer` or `AppleWWDRCAG6.cer` against its pinned SHA-256 digest from `apple.com/certificateauthority`, and add it to the temporary keychain so chain building succeeds on a clean Mac.
-3. Acquire a short host-local file lock (`${TMPDIR:-/tmp}/boss-keychain-search-list.lock`) shared with `sign-boss-app.sh` around `security list-keychains -d user` read-modify-write updates so concurrent Mac `Boss.app` and iOS `BossIOS` signing jobs landing on the same physical host cannot drop each other's temporary keychain from the user search list.
-4. Decode the `.mobileprovision` with `security cms -D -i` and assert: `TeamIdentifier.0 == BOSS_DEVELOPER_TEAM_ID`, `Entitlements.application-identifier == "<TEAM>.dev.spinyfin.bossios"`, `Entitlements.get-task-allow == false` (rejecting Development profiles), `Entitlements.beta-reports-active == true` and absence of `ProvisionedDevices` (rejecting Ad Hoc profiles, which TestFlight refuses), that the signing certificate's DER bytes appear in `DeveloperCertificates`, and `ExpirationDate > now`.
-5. Copy `embedded.mobileprovision` into `Payload/Boss.app/`, synthesize concrete signing entitlements from `BossIOS.entitlements` (`application-identifier`, `com.apple.developer.team-identifier`, `get-task-allow = false`, `beta-reports-active = true`, `keychain-access-groups = ["<TEAM>.dev.spinyfin.bossios"]`), sign any nested code deepest-first and then `Payload/Boss.app` by certificate SHA-1 hash, verify with `codesign --verify --deep --strict`, and archive `Payload/` into `<out.ipa>` via `ditto -c -k --norsrc --noextattr --noqtn --keepParent` so macOS provenance xattrs never create stray `._*` AppleDouble entries inside the bundle.
+| Shared, in `signing-keychain.sh` (~760 lines moved)                                        | Only in `sign-boss-app.sh`                            | Only in `sign-boss-ios.sh`                                       |
+| ------------------------------------------------------------------------------------------ | ----------------------------------------------------- | ---------------------------------------------------------------- |
+| Scratch directory, cleanup on exit and on signals                                          | Notarization and stapling                             | Setting the version keys                                         |
+| Creating and unlocking the temporary keychain, importing the `.p12`, access for `codesign` | Finding and signing nested Mac code, Gatekeeper check | Decoding and checking the provisioning profile, and embedding it |
+| Adding to and removing from the keychain search list                                       | Developer ID settings and subcommands                 | iOS entitlements                                                 |
+| Finding the right Apple intermediate certificate and checking its digest                   |                                                       | Unpacking and packing the `.ipa`                                 |
+| Finding the identity, explaining a failure, and test-signing a small file                  |                                                       |                                                                  |
+
+Each signer sets a few variables before sourcing the library: its log prefix, the names of its settings, the expected certificate name prefix, the names of its scratch directory and keychain, and its table of Apple intermediate certificates.
+
+The iOS table has two certificates, Apple's Worldwide Developer Relations (WWDR) G3 and G6. Neither is built into macOS, so a clean Mac cannot check the certificate chain without them. We cannot see from here which one issued the owner's certificate, so both `.cer` files are checked in under `tools/boss/installer/certs/` with pinned SHA-256 digests.
+
+The steps to unpack an `.ipa`, decode a profile and fill in entitlements already exist in [install-on-iphone.sh](../../app-ios/scripts/install-on-iphone.sh). They move to `tools/boss/app-ios/scripts/ipa-signing.sh`, and both iOS scripts use them.
+
+`sign-boss-ios.sh` then works in this order:
+
+1. Unpack the `.ipa` that Bazel built, and set the version keys (section 4).
+2. Decode the profile and stop unless all of these hold: the team is `BOSS_DEVELOPER_TEAM_ID`; the app ID is `<TEAM>.dev.spinyfin.bossios`; `get-task-allow` is false; it lists no devices; it has not expired; and it contains the signing certificate. This catches a development, ad hoc or outdated profile before anything is uploaded.
+3. Embed the profile, sign nested code first and the app last, and check the result with `codesign --verify --deep --strict`.
+4. Pack the signed `.ipa` with `ditto`, without extended attributes, so that no stray `._*` files end up in the bundle.
+
+#### Protecting the Mac app's releases during the move
+
+The Mac app releases many times a day, so this move gets its own PR, before any iOS code uses the library.
+
+- **It only moves code.** `sign_boss_app_test` runs the signer about 90 times against fake Apple tools. It must pass with no edited assertion, as must `sign_boss_app_plan_test`, `boss_release_signing_flow_test` and `macos_worker_signing_test`.
+- **It is tried with real credentials before the merge.** `bk build create -p mono -b <branch> -e BOSS_SIGNING_PREFLIGHT=1` starts the existing check, which signs and contacts Apple without releasing. If the secrets turn out not to be readable from a branch, run it on `main` straight after the merge.
+- **A mistake stops before anything ships.** `boss-release.sh` already runs `sign-boss-app.sh preflight --notary` before it creates a release. A broken library fails there, and users keep the version they have.
+- **Every place that lists the signer's files gets the new one.** The signer is also shipped to the NativeLink worker Macs: `tools/remote-execution/nativelink/release/bundle.py` copies it by name, and `.buildkite/steps/nativelink-release.sh` watches it for changes. Missing either would break those Macs, not the app. Merging this PR also starts a NativeLink worker release, which should be checked.
+- **To go back, revert that one PR.** Once the iOS signer uses the library, prefer a fix, because a revert would then need the iOS PR reverted too.
 
 #### Expiry and rotation
 
-`Apple Distribution` certificates and `iOS App Store` provisioning profiles both expire after **1 year** (App Store Connect API `.p8` keys do not expire unless revoked). On every run, `sign-boss-ios.sh` parses both the leaf X.509 `notAfter` timestamp and the profile `ExpirationDate`:
+The `Apple Distribution` certificate and the provisioning profile each last one year. App Store Connect API keys do not expire unless revoked. An expired certificate or profile fails the build with a message naming it, before any upload. Apple also emails the account owner before a certificate expires.
 
-- **<= 0 days remaining:** Fails immediately in `preflight` before building or tagging, naming the expired secret.
-- **<= 30 days remaining:** Proceeds, and emits a Buildkite **warning annotation** naming the exact UTC expiry date and rotation steps.
-- **Rotation procedure:** Export a new 1-year `Apple Distribution` `.p12` from the same team `6ZYE3S7J62`, edit/regenerate the `Boss iOS App Store` provisioning profile in `developer.apple.com` to select the new certificate, update `BOSS_IOS_DISTRIBUTION_P12_BASE64`, `BOSS_IOS_DISTRIBUTION_P12_PASSWORD`, and `BOSS_IOS_PROVISIONING_PROFILE_BASE64` in Buildkite secrets (`BOSS_IOS_DISTRIBUTION_IDENTITY` stays unchanged when the Common Name matches), and verify across the pool with `bk build create -p mono-boss-ios-release -b main -e BOSS_IOS_SIGNING_PREFLIGHT=1`. Do not revoke the old certificate unless its private key leaked.
+To rotate: export a new `Apple Distribution` `.p12` from team `6ZYE3S7J62`, edit the `Boss iOS App Store` profile to select the new certificate, and update `BOSS_IOS_DISTRIBUTION_P12_BASE64`, `BOSS_IOS_DISTRIBUTION_P12_PASSWORD` and `BOSS_IOS_PROVISIONING_PROFILE_BASE64`. `BOSS_IOS_DISTRIBUTION_IDENTITY` stays the same if the certificate name does. Then start a build to check it. Do not revoke the old certificate unless its private key leaked, because flunge uses it too.
 
-### 3. Trigger, cadence, and no-code kill switch
+### 3. Trigger, skip check and off switch
 
-**Recommendation:** Register a dedicated `mono-boss-ios-release` Buildkite pipeline (`.buildkite/pipeline-boss-ios-release.yml`) triggered on an hourly `main` cron schedule (`0 * * * *`, decoupled from Mac `boss-release`) and manually via `boss release --ios` or Buildkite UI/API, using a pure-shell pre-filter (`.buildkite/steps/boss-ios-release-decide.sh` + `.buildkite/steps/boss-ios-release-skip.sh`) for `< 5s` no-Bazel hourly skips, authoritative re-evaluation in `bin/ios-testflight prepare`, a 75-day TestFlight refresh rule, and a no-code `BOSS_IOS_TESTFLIGHT_ENABLED` kill switch.
+**Recommendation:** A separate Buildkite pipeline, `mono-boss-ios-release`, with one step on `macos-arm64`. It runs every hour on `main`, and on demand from Buildkite's **New Build** button or `bk build create -p mono-boss-ios-release -b main`. Pushes and pull requests do not start it. The pipeline and its hourly schedule are registered once, by hand, in Buildkite; the runbook gives the steps.
 
-- **Decoupled from Mac `Boss.app` releases:** Mac `Boss.app` bundles the Rust engine and ships 10–20 `boss-v1.0.N` releases per day as engine PRs merge. `BossIOS` links zero Rust code ([tools/boss/app-ios/BUILD.bazel](../../app-ios/BUILD.bazel)); tying iOS uploads to Mac releases would push dozens of identical builds to TestFlight daily.
-- **Why the early skip is shell while `bin/ios-testflight prepare` is authoritative:** In `mono`, `REPOBIN.toml` tools (`bin/ios-testflight`) are built from source with Bazel on first invocation (`ci-env.sh` → `repobin install`). As `.buildkite/steps/boss-release-skip.sh` documents for `bin/release`, building the Rust CLI dominates a no-op step and would defeat a `< 10s` no-Bazel skip. Therefore:
-  1. **Fast shell pre-filter (`.buildkite/steps/boss-ios-release-decide.sh` sourcing `boss-ios-release-skip.sh` on `bazel-any`, no `ci-env.sh` or Bazel):** First checks `BOSS_IOS_SIGNING_PREFLIGHT=1` (uploading only the non-releasing `boss-ios-signing-preflight` step even while automatic uploads are off) and `BOSS_IOS_TESTFLIGHT_ENABLED=1` (exiting 0 in `< 1s` when unset/`0`). Next fetches `refs/tags/boss-ios-v*` from `origin` (failing closed if `git fetch` fails so stale tags are never trusted), reads `tools/boss/app-ios/testflight.toml` via Python 3.11+ stdlib `tomllib`, and exits 0 in `< 5s` when `HEAD` already matches the highest `boss-ios-v*-b<N>` tag (unless `BOSS_IOS_FORCE_REBUILD=1`) or when `BUILDKITE_SOURCE=schedule`, no `change_paths` entry changed in `<latest_tag_sha>..HEAD`, and the latest tag's commit/tagger timestamp is `< 75` days old. Any config parse error or non-skip condition falls through by uploading `.buildkite/pipeline-boss-ios-release-builds.yml`.
-  2. **Authoritative decision (`bin/ios-testflight prepare` inside `boss-ios-release.sh` under `concurrency: 1`):** Another build can finish and push a `boss-ios-v*` tag while `boss-ios-verify` is running. `boss-ios-release.sh` re-runs `boss-ios-release-skip.sh` upon acquiring the `mono-boss-ios-release` concurrency lock and then delegates to **`bin/ios-testflight prepare` (`tools/ios-testflight/src/decision.rs`), which is the authoritative owner of skip and recovery semantics**. Both `boss-ios-release-skip.sh` and `ios_testflight::decision::should_skip` are tested against a single shared fixture (`tools/ios-testflight/src/testdata/skip-decision-cases.json`, exported to `//.buildkite/steps/tests:__pkg__`, mirroring `tools/release/src/testdata/boss-version-family-cases.txt`) so the fast pre-filter and authoritative Rust logic cannot drift.
-- **Trigger behavior (`BUILDKITE_SOURCE`):** Push and pull-request webhooks are disabled on `mono-boss-ios-release` and rejected by `bin/ios-testflight` as defense in depth.
-  - `schedule` (hourly cron on `main` `HEAD`): Fast-skipped by `boss-ios-release-skip.sh` in `< 5s` when `HEAD` is tagged or when no `change_paths` changed and the latest tag is `< 75` days old.
-  - `ui` / `api` (`boss release --ios` or Buildkite **New Build** on `main`): Bypasses path-change detection and always cuts a TestFlight build unless `HEAD` is already tagged with the latest `boss-ios-v*` release (`BOSS_IOS_FORCE_REBUILD=1` overrides even that with a new build number `N+1`).
-  - `BOSS_IOS_SIGNING_PREFLIGHT=1`: Uploads only `:lock: boss-ios-signing-preflight` on `macos-arm64` (testing `.p12`, WWDR chain, `.mobileprovision`, trial `codesign`, and App Store Connect API auth via `altool --list-apps`) and never builds, tags, or uploads.
-- **Configured `change_paths` (`tools/boss/app-ios/testflight.toml`):** Derived from the transitive Bazel inputs of `//tools/boss/app-ios:BossIOS` and its release plumbing:
-  - `tools/boss/app-ios/`
-  - `tools/boss/protocol-client/`
-  - `lib/swift/chat-image/`, `lib/swift/flow-layout/`, `lib/swift/friendly-date/`
-  - `tools/boss/installer/pkg.bzl`, `tools/boss/installer/stamp.bzl`, `tools/boss/installer/workspace-status.sh`, `tools/boss/installer/certs/`
-  - `third_party/swift_grpc/`, `tools/boss/app-macos/Package.resolved`, `MODULE.bazel`, `MODULE.bazel.lock`
-  - `tools/ios-testflight/`, `.buildkite/pipeline-boss-ios-release*.yml`, `.buildkite/steps/boss-ios-*`
-- **No-code kill switch:** Both `boss-ios-release-decide.sh` and `boss-ios-release.sh` check `BOSS_IOS_TESTFLIGHT_ENABLED` before doing any work. The pipeline ships with `BOSS_IOS_TESTFLIGHT_ENABLED` defaulting to `0` (inert on merge until portal setup and `BOSS_IOS_SIGNING_PREFLIGHT=1` succeed). Once live (`BOSS_IOS_TESTFLIGHT_ENABLED=1` in Buildkite Pipeline Settings → Environment Variables), setting `BOSS_IOS_TESTFLIGHT_ENABLED=0` in Buildkite Pipeline Settings (or toggling off the Buildkite cron schedule) immediately halts all scheduled uploads, 75-day refresh uploads, and manual triggers without a code change or commit.
+`.buildkite/steps/boss-ios-release.sh` does everything in this order:
 
-### 4. Versioning and engine compatibility
+1. **Off switch.** Exit 0 unless `BOSS_IOS_TESTFLIGHT_ENABLED` is `1`. It is unset when this merges, so nothing is released until the account owner turns it on. After that, setting it to `0` in the pipeline's settings stops scheduled and manual releases without a code change. Turning off the schedule in Buildkite stops only the hourly runs.
+2. **Branch check.** Stop with an error on any branch other than `main`.
+3. **Skip check, for scheduled runs only.** Fetch the `boss-ios-v*` tags, take the one with the highest build number, and exit 0 if `git diff --quiet <tag> HEAD -- <paths>` finds no change. If the fetch fails, the step fails instead of trusting old tags. A manual build always releases.
+4. **Release.** Run `bin/testflight notes`, `bazel test` and `bazel build`, then `sign-boss-ios.sh`, `bin/testflight upload --validate` and `bin/testflight finish --wait-valid`, and push the tag.
 
-**Recommendation:** Keep a human-controlled `marketing_version = "1.0.0"` in `tools/boss/app-ios/testflight.toml` (`CFBundleShortVersionString`), allocate a globally monotonic integer `CFBundleVersion = "<N>"` (`1, 2, 3, ...`) computed as `max(highest_git_tag_build, highest_asc_build) + 1`, stamp both via `workspace-status.sh` and a dedicated `boss_ios_version_plist` rule under `--config=release` (`--stamp`), and push durable git tags `boss-ios-v<M.m.p>-b<N>` only after App Store Connect marks the build `VALID`.
+The paths are the app's own sources and the first-party code it links, plus the release script itself:
 
-#### Why `0.0.0` happens today and how stamping fixes it without cache churn
+- `tools/boss/app-ios`
+- `tools/boss/protocol-client`
+- `lib/swift/chat-image`, `lib/swift/flow-layout`, `lib/swift/friendly-date`
+- `.buildkite/steps/boss-ios-release.sh`
 
-Today `//tools/boss/app-ios:BossIOS` uses `boss_short_version_plist` ([pkg.bzl](../../installer/pkg.bzl)), which writes `0.0.0` / `0.0.0-dev-unstamped` when `--stamp` is off (`install-on-iphone.sh` passes no `--stamp`), and when `--stamp` is on reads `STABLE_BOSS_BASE_VERSION` from `boss-v*` Mac tags (`1.0.1665`), writing a three-part version into both `CFBundleShortVersionString` and `CFBundleVersion`. Incrementing `CFBundleShortVersionString` on every CI build would also fracture TestFlight into a separate version train per commit.
+The iOS app is not released together with the Mac app. The Mac app ships 10–20 times a day as engine changes merge, and the iOS app links no engine code, so most of those iOS builds would be identical.
 
-Instead, we extend [workspace-status.sh](../../installer/workspace-status.sh) and `pkg.bzl` with a dedicated `boss_ios_version_plist` rule:
+#### Why the skip check is a few lines of shell, and what that costs
 
-| Build mode                                                      | `CFBundleShortVersionString`                       | `CFBundleVersion`            | `BossFullVersion` (shown in Session sheet & sent in `Handshake`) | Bazel cache behavior                                                                                                                                                      |
-| --------------------------------------------------------------- | -------------------------------------------------- | ---------------------------- | ---------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Unstamped (`--nostamp`: PR CI, `mac-app-build`)                 | `"0.0.0"`                                          | `"0"`                        | `"0.0.0-dev-unstamped"`                                          | Does **not** read `stable-status.txt`; new `boss-v*` or `boss-ios-v*` tags cause zero Swift/app rebuilds.                                                                 |
-| Release (`--config=release` on local tag `boss-ios-v1.0.0-b42`) | `"1.0.0"`                                          | `"42"`                       | `"1.0.0 (42)"`                                                   | `BuildConfiguration` hash stays identical across build numbers; only `BossIOSVersion.plist` and bundle packaging re-run while `-c opt` `swift_library` actions hit cache. |
-| Local device install (`install-on-iphone.sh`, passes `--stamp`) | Nearest tag `<M.m.p>` (or `"0.1.0"` pre-bootstrap) | Nearest tag `<N>` (or `"1"`) | `"<M.m.p>-dev-<short_sha>"`                                      | Gives plugged-in developer phones a real commit-identifying version in Session & `bossctl devices list`.                                                                  |
+The first draft made this decision twice: in shell, to be fast, and again in Rust after waiting for the release lock, with a shared test file to keep the two in step. The second decision existed because the first ran in a separate step, before the lock. With one step, the check already runs while holding the lock (`concurrency: 1`), so one check is enough.
 
-To prevent both duplicate-build rejections and unnecessary rebuilds after a partial failure, **`bin/ios-testflight prepare` checks App Store Connect for an existing uploaded build of `HEAD` _before_ allocating a build number or running Bazel**:
+It is shell because mono builds its Rust tools from source on first use, which is slow for a run that then does nothing. Times from recent Buildkite runs:
 
-1. `prepare` fetches recent builds (`GET /v1/builds?filter[app]=<app_id>&sort=-uploadedDate&limit=20&include=betaBuildLocalizations,preReleaseVersion`). Unless `BOSS_IOS_FORCE_REBUILD=1` is set, if a build `<N>` (under pre-release version `<V>`) already carries `Commit: <HEAD_full_sha>` in its `en-US` `whatsNew` text, `prepare` **recovers `<N>` before any number allocation**: on `VALID` (or after polling an in-flight `PROCESSING` `<N>` to `VALID`) it pushes `refs/tags/boss-ios-v<V>-b<N>` directly to `origin` and prints `status=recovered tag=boss-ios-v<V>-b<N>`, causing `boss-ios-release.sh` to exit 0 immediately without running `bazel build`, `sign-boss-ios.sh sign-ipa`, or `ios-testflight ship` (if `<N>` is `FAILED`/`INVALID`, `prepare` fails fast with an error annotation instead of re-uploading an identical broken commit under `N+1`).
-2. Only when no `Commit: <HEAD_full_sha>` build exists in App Store Connect does `prepare` compute `N = max(max_git_build, max_asc_build) + 1`, create the **local-only** tag `boss-ios-v<M.m.p>-b<N>` on `HEAD` so `bazel build --config=release` stamps `M.m.p` and `N`, and return `status=build tag=boss-ios-v<M.m.p>-b<N>`. `bin/ios-testflight ship` then pushes `refs/tags/boss-ios-v<M.m.p>-b<N>` to `origin` **only after** App Store Connect marks the build `VALID`.
+| Existing step                                                     | Runs | Time for a run that does nothing useful |
+| ----------------------------------------------------------------- | ---- | --------------------------------------- |
+| flunge's iOS release, skipped in shell on `macos-arm64`           | 10   | 2–9 s, median 3 s                       |
+| `mono-release` prepare, which builds a Rust tool and then decides | 40   | 20–36 s, median 22 s                    |
+| mono's Mac release decision, in shell with GitHub and R2 lookups  | 57   | 21–30 s, median 25 s                    |
 
-#### Required `AppIcon` artwork source and `ITSAppUsesNonExemptEncryption`
+**Cost of this choice.** We expect an unchanged scheduled run to take 5–10 seconds. That is an estimate from the first row, to be checked on the first runs; the target is under 30 seconds. It uses one Mac agent for that time, once an hour. The other cost is that the path list is written by hand. If the app starts to link a new first-party library and nobody adds its path, a change there waits for the next iOS change or a manual build. The same is true, on purpose, of dependency and toolchain updates. A shell test runs the check against a throwaway Git repository.
 
-Repository inspection shows `tools/boss/app-macos` currently ships **no** app icon (`tools/boss/app-macos/BUILD.bazel` defines no `app_icons` and `tools/boss/app-macos/Info.plist` sets no `CFBundleIconFile`), so there is no existing Mac icon to convert. To avoid blocking implementation on external graphic design or leaving the implementer to invent ad-hoc visuals, `tools/boss/app-ios/scripts/render_app_icon.swift` renders a deterministic `1024x1024` sRGB PNG via CoreGraphics/ImageIO (`kCGImageAlphaNoneSkipLast` — opaque 24-bit RGB with **no alpha channel**, because Apple `ITMS-90717` rejects transparent 1024x1024 App Store icons and iOS masks the rounded squircle corners automatically): a solid `#141923` dark-slate background with a centered white bold system-rounded `"B"` monogram (`640pt` cap height). The output PNG is checked in at `tools/boss/app-ios/Resources/Assets.xcassets/AppIcon.appiconset/BossIOSIcon-1024.png` under Xcode's single-size universal iOS `Contents.json` (`"idiom": "universal", "platform": "ios", "size": "1024x1024"`, declared as a runtime asset root in `CHECKS.yaml` `boss-ism/committed-screenshots`), and verified by unit test to be `1024x1024` with no alpha channel. Custom brand artwork can replace `BossIOSIcon-1024.png` later in place with no build-file edits.
+A Rust check inside `//tools/testflight` was the alternative. It would take about 20 seconds longer each hour and would put a product's release rule into the shared tool. flunge has its own rule, in its `release_rules.yaml`, and keeps it.
 
-#### Independent phone/engine release compatibility
+### 4. Version, build number and engine compatibility
 
-Because TestFlight updates on a phone asynchronously from `Boss.app` updates on the laptop, an older iOS build will meet a newer engine and a newer iOS build will meet an older engine. Inspection of `tools/boss/protocol-client`, `tools/boss/engine/client-grpc/src/session_service.rs`, and `tools/boss/app-ios/ClientKit/Sources/BossClientKit/BossChannelManager.swift` establishes three layers of coverage and one gap the release process must enforce:
+**Recommendation:** People choose the marketing version, Buildkite supplies the build number, and the signer writes both into the app just before it signs.
+
+| Key                          | Value        | Where it comes from                                                                                                                   |
+| ---------------------------- | ------------ | ------------------------------------------------------------------------------------------------------------------------------------- |
+| `CFBundleShortVersionString` | `1.0.0`      | `MARKETING_VERSION` in `boss-ios-release.sh`. Raise it by hand when a release deserves a new number.                                  |
+| `CFBundleVersion`            | `42`         | `BUILDKITE_BUILD_NUMBER`. It rises with every build of the pipeline, so Apple never sees the same number twice. flunge does the same. |
+| `BossFullVersion`            | `1.0.0 (42)` | Both together. The app shows this in its session sheet and sends it to the engine.                                                    |
+
+- **Why not stamp in Bazel?** The app reports `0.0.0` today because `boss_short_version_plist` ([pkg.bzl](../../installer/pkg.bzl)) writes that value in an unstamped build. In a stamped build it uses the Mac app's version. Teaching it about iOS would mean a new rule and changes to `workspace-status.sh`, which every stamped build runs. Signing already unpacks the `.ipa`, so three `plutil -replace` calls there do the same job. The app reads these keys when it runs, so nothing is compiled again.
+- **Build numbers have gaps**, because skipped and failed runs use numbers too. Apple only needs them to rise.
+- **Job retry is turned off on the step.** A retried Buildkite job keeps its build number, which Apple would reject as a duplicate. Start a new build instead.
+- **Tag:** `boss-ios-v1.0.0-b42` is pushed only after Apple marks the build `VALID`. The tag therefore means "Apple accepted this commit", and the next build's notes start from the right place.
+- **Installing by cable** with `install-on-iphone.sh` is unchanged and still reports `0.0.0-dev-unstamped`. That makes it easy to tell from a TestFlight build.
+
+#### App icon and encryption key
+
+`tools/boss/app-macos` has no icon to reuse. The icon is one PNG, checked in at `tools/boss/app-ios/Resources/Assets.xcassets/AppIcon.appiconset/BossIOSIcon-1024.png`: `1024x1024`, opaque, a white bold rounded `B` centered on `#141923`. iOS rounds the corners itself. The asset folder is declared in `CHECKS.yaml` under `boss-ism/committed-screenshots`, which otherwise rejects committed images. That is the setting the check provides for files an app ships, not a bypass. `Info.plist` gains `ITSAppUsesNonExemptEncryption = false`.
+
+#### Independent phone and engine releases
+
+TestFlight updates the phone and `Boss.app` updates the laptop at different times, so an older app will meet a newer engine, and the reverse. The code already covers most of this:
 
 1. **Breaking wire-epoch skew (`SessionService.Handshake`):** Every newly dialed connection calls `SessionService.Handshake` (`min_wire_epoch = 1, max_wire_epoch = 1`, `client_version = BossFullVersion`) before any other RPC and sends `x-boss-wire-epoch: 1` metadata on every call (`BossChannelManager.swift:120-156, 218-235`). If a future engine or app drops Epoch 1, `negotiate::handshake` (`tools/boss/protocol-client/src/negotiate.rs:11-36`) returns `HandshakeReject` with a human-readable `upgrade_message`, which `BossIOS` renders cleanly as `"Update required"` (`DeviceSessionSheet.swift:66`).
 2. **Old iOS app → New engine (within Epoch 1):** Root `CHECKS.yaml` gates `tools/boss/protocol-client/proto/**/*.proto` with `proto/breaking` (forbidding tag reuse, type changes, or unreserved removals), bootstrap tags 1–15 are frozen across epochs, and Swift decoders treat unknown protobuf fields, `.UNRECOGNIZED(_)` enum values, and unknown timeline `oneof` variants as non-fatal. Additive engine releases remain compatible with already-installed TestFlight phones.
 3. **New iOS app → Old engine (current-state finding on `server_capabilities`):** `HandshakeAccepted` carries `server_capabilities: [String]`, exposed on `BossChannelManager.serverInfo`. Today `Sessions::handshake` (`tools/boss/engine/client-grpc/src/session_service.rs:119`) passes an empty `&[]` slice and `BossIOS` gates no UI affordances on capabilities because all initial `SessionService`, `CoordinatorService`, and `BoardService` RPCs shipped together in Epoch 1. **Load-bearing invariant for future additive RPCs:** any new iOS feature that invokes an RPC or field semantics added after the first TestFlight tag must require an explicit capability token in `HandshakeAccepted.server_capabilities` and hide or disable that affordance when connected to an older engine that omits it, rather than failing mid-gesture with gRPC `UNIMPLEMENTED`.
-4. **What the release process checks:** Beyond `checkleft` (`proto/breaking`), `//tools/boss/protocol-client/...`, and `live_engine_grpc_integration_tests`, `bin/ios-testflight prepare` reads `WIRE_EPOCH` from `tools/boss/protocol-client/src/negotiate.rs` at `HEAD` and at the previous `boss-ios-v*` tag: if `WIRE_EPOCH` changed without a major bump in `marketing_version` (`1.x.y` → `2.0.0`), `prepare` fails before building so a breaking wire epoch never ships as a routine minor/build update.
 
 ### 5. Testers
 
@@ -238,194 +331,251 @@ Because TestFlight updates on a phone asynchronously from `Boss.app` updates on 
 - **Internal testing mechanics:** Up to 100 team members in App Store Connect (Account Holder, Admin, App Manager, Developer, or Marketing roles) receive builds immediately after Apple's automated binary processing reaches `VALID` (typically 2–10 minutes), with **no human Beta App Review**. Because `BossIOS` uses only standard TLS/HTTPS and OS crypto for paired gRPC connections (no proprietary or non-exempt encryption algorithms), `ITSAppUsesNonExemptEncryption = false` satisfies Apple's export-compliance check automatically so internal builds never stall in App Store Connect awaiting a manual compliance click.
 - **What external testing would add (out of scope):** External TestFlight groups support up to 10,000 email or public-link testers outside the App Store Connect team, at the cost of Apple's **Beta App Review** (24–48 hours on the first build of each `CFBundleShortVersionString` train), explicit API submission (`betaAppReviewSubmissions` and `betaGroups` build linkage), and a review-access solution — because `BossIOS` pairs exclusively over a private Tailscale tailnet to the user's own laptop engine, an Apple human reviewer would stay on the pairing screen unless a demo/sandbox mode or review bypass fixture were added to the app.
 
-### 6. Failure modes, observability, and recovery
+### 6. Failures and recovery
 
-**Recommendation:** Push remote `boss-ios-v*` tags only after App Store Connect confirms `processingState == VALID`, run commit-footer build recovery inside `bin/ios-testflight prepare` **before** number allocation so retries tag the already-uploaded build `<N>` and skip building/signing/uploading, emit Buildkite annotations on every error or 30-day credential-expiry threshold, run a weekly `BOSS_IOS_SIGNING_PREFLIGHT=1` schedule to catch silent expiry during quiet periods, and auto-refresh TestFlight builds at 75 days before Apple's 90-day cliff.
+**Recommendation:** Push the tag only after Apple marks the build `VALID`, and make a new build the recovery for almost everything. A failed run leaves no tag, so the next hourly run tries again with a new build number.
 
-| Failure scenario                                                                                                                                            | What the pipeline does                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                          | How someone notices                                                                                                                                                                                                                | Recovery path                                                                                                                                                                                                                                                                                                                                                                                                                    |
-| ----------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| **Upload rejected** (`altool --validate-app` or `--upload-package` non-zero: bad plist/icon/entitlement, duplicate build, or pending PLA)                   | Fails the `boss-ios-release` step, deletes the unpushed local `boss-ios-v*` tag (`origin` stays untagged), and writes a Buildkite **error annotation** with the redacted `altool` diagnostic.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                   | `mono-boss-ios-release` turns **red** in Buildkite with a top-of-build error annotation; because `origin` was not tagged, the next hourly run does not silently skip `HEAD` as released.                                           | Fix code defect on `main` (or accept pending PLA in `developer.apple.com/account`); next hourly tick or `boss release --ios` ships automatically.                                                                                                                                                                                                                                                                                |
-| **Processing stuck, `INVALID`, or job crash after upload** (`/v1/builds` stays `PROCESSING` > 30 min, turns `FAILED`/`INVALID`, or job dies before tagging) | `ios-testflight ship` writes `en-US` `whatsNew` (ending in `Commit: <HEAD_full_sha>`) as soon as `build.id` appears in `PROCESSING`, then polls `processingState` every 20s up to 30 min; on `FAILED`/`INVALID` or 30-min timeout it exits non-zero **without** pushing the git tag. On the next hourly retry, **`ios-testflight prepare` runs recovery _before_ allocating a build number or running Bazel**: (a) if ASC build `<N>` carries `Commit: <HEAD_full_sha>` and is `VALID`, `prepare` pushes `boss-ios-v<V>-b<N>` (using `<N>`, never `N+1`) and returns `status=recovered`, so `boss-ios-release.sh` skips `bazel build`, signing, and upload; (b) if `<N>` is still `PROCESSING`, `prepare` polls `<N>` up to 30 min and tags `<N>` on `VALID` without rebuilding or re-uploading; (c) if `<N>` is `FAILED`/`INVALID`, `prepare` fails fast without rebuilding `HEAD`; (d) if the prior job died in the ~1–2 min gap _after_ `altool --upload-package` and _before_ `build.id` appeared (so no `Commit:` footer could be written), the orphaned build `<N>` cannot be attributed to `HEAD` via ASC API, and a second upload under `N+1 = max(git_tags, asc_builds) + 1` is accepted without colliding with `<N>`. | Red `mono-boss-ios-release` build + Buildkite error annotation (or Buildkite info annotation when `prepare` recovers `<N>` on the next tick); Apple also emails the Account Holder / App Manager on `ITMS-9xxxx` `INVALID` builds. | Transient Apple processing backlogs and post-ingestion crashes self-heal in `prepare` on the next hourly tick with zero rebuild or duplicate upload; pre-`build.id` crashes self-heal via build `N+1`; genuine `ITMS-9xxxx` rejections wait for a fix commit on `main`.                                                                                                                                                          |
-| **Expired or revoked credentials** (1-year `Apple Distribution` cert, 1-year `.mobileprovision`, or revoked ASC `.p8` key)                                  | Within **30 days** of cert or profile expiry, `sign-boss-ios.sh` posts a Buildkite **warning annotation** with the exact UTC expiry date. A weekly Buildkite schedule (`0 9 * * 1`, `BOSS_IOS_SIGNING_PREFLIGHT=1`) runs `preflight` even during weeks with zero iOS commits. Once expired/revoked, `preflight` aborts in <10s before Bazel or tagging.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                         | 30-day Buildkite warning annotations on releases and Monday preflight runs; immediate red build + error annotation once expired.                                                                                                   | Rotate `.p12` + `.mobileprovision` (or `APP_STORE_CONNECT_*`) in Buildkite secrets per Section 2 and verify with `BOSS_IOS_SIGNING_PREFLIGHT=1`.                                                                                                                                                                                                                                                                                 |
-| **TestFlight 90-day build expiry** (Apple disables launching a TestFlight build 90 days after upload)                                                       | `boss-ios-release-skip.sh` (and authoritative `ios-testflight prepare`) checks the commit/tag timestamp of the latest `boss-ios-v*` tag on every hourly schedule tick. Once the latest tag reaches **>= 75 days** old (15-day buffer), `boss-ios-release-decide.sh` admits a refresh build of `main` `HEAD` (`whatsNew`: `"Periodic TestFlight refresh build to renew Apple's 90-day expiry window."`), unless `BOSS_IOS_TESTFLIGHT_ENABLED=0`.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                 | Buildkite info annotation when the 75-day refresh build ships; if the kill switch was left at `0`, Apple sends standard 30-day / imminent TestFlight expiry emails to testers and App Managers.                                    | Automatic under normal operation; if disabled via kill switch, re-enable `BOSS_IOS_TESTFLIGHT_ENABLED=1` or run `boss release --ios`.                                                                                                                                                                                                                                                                                            |
-| **Bad build already installed on phones** (crash on launch, broken stream reducer, or accidental regression)                                                | iOS forbids in-place downgrade to a lower `CFBundleVersion` without deleting the app (and deleting the app wipes its Keychain pairing).                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                         | Crash logs and screenshots in App Store Connect → TestFlight → Crashes/Feedback (`beta-reports-active = true`), tester observation, or `bossctl devices list` / engine logs on the laptop.                                         | **1. Stop spread (~30s):** App Store Connect → TestFlight → Builds → `<N>` → **Expire Build** (halts further auto-updates; phones can also cut engine access immediately via `bossctl flags set client_network_api off` or `bossctl devices revoke`). **2. Roll forward (~10–15m):** Revert the bad commit on `main` and run `boss release --ios` to ship build `<N+1>`, upgrading phones in place with Keychain pairing intact. |
+| What went wrong                                                                              | What the pipeline does                                                                                            | What to do                                                                                                                                                                                                                                    |
+| -------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| **Signing fails**: missing secret, expired or wrong certificate or profile                   | Fails before anything is uploaded, naming the setting.                                                            | Rotate it as described in section 2, then start a build.                                                                                                                                                                                      |
+| **Apple rejects the upload**: bad plist, icon or entitlement, or a pending licence agreement | `--validate` or the upload fails with Apple's message.                                                            | Fix the code, or accept the agreement at `developer.apple.com/account`. The next hourly run releases it.                                                                                                                                      |
+| **Apple marks the build `INVALID`**                                                          | `finish --wait-valid` fails. No tag.                                                                              | Read Apple's email or the build page, and fix it on `main`.                                                                                                                                                                                   |
+| **Processing is slow, or the job dies after the upload**                                     | `finish` gives up after 30 minutes. No tag. The next hourly run uploads the same commit again under a new number. | Usually nothing. Testers may get two identical builds.                                                                                                                                                                                        |
+| **A fault lasts for hours**                                                                  | Every hourly run fails. If the fault comes after the upload, each run uploads another build.                      | Set `BOSS_IOS_TESTFLIGHT_ENABLED=0` until it is fixed.                                                                                                                                                                                        |
+| **A TestFlight build reaches 90 days old** with no newer one, and stops opening              | Nothing. Apple warns testers by email first.                                                                      | Start a build by hand.                                                                                                                                                                                                                        |
+| **A bad build is already on phones**                                                         | iOS cannot go back to a lower build number without deleting the app, which also deletes its pairing.              | In App Store Connect, open the build under TestFlight and choose **Expire Build**. `bossctl flags set client_network_api off` or `bossctl devices revoke` cuts off engine access at once. Then revert the commit on `main` and start a build. |
 
-### 7. Pre-upload verification without a phone attached
+A failure shows as a red build in `mono-boss-ios-release`, with the reason on the last line of the log.
 
-**Recommendation:** Gate every release on the full Swift, client-protocol, and live-engine gRPC test suites in `boss-ios-verify`, then run four deterministic headless inspections on the Release `.ipa` (stamped `Info.plist`/icon/`arm64` `IOS` Mach-O check, cryptographic `codesign` & entitlement check, zip cleanliness check, and Apple's `xcrun altool --validate-app`) before uploading.
+### 7. Checks before and after the upload
 
-1. **Existing repo tests that gate `boss-ios-release` (`boss-ios-verify` step):**
-   - `bin/checkleft run` — enforces `proto/breaking` on `tools/boss/protocol-client/proto/**/*.proto` and `bazel/swift-warnings-as-errors`.
-   - `bazel test //tools/boss/app-ios/... //lib/swift/...` (on `macos-arm64`) — runs `//tools/boss/app-ios:app_pairing_model_tests` (`AppPairingModelTests`, `CoordinatorChatTimelineTests`, `CoordinatorChatViewModelTests`, `SimulatorCaptureTests`, `WorkViewPresentationTests`), `//tools/boss/app-ios/ClientKit:boss_client_kit_tests` (`ChannelTLSTests`, `KeychainCredentialsStoreTests`, `NetworkPathReconnectTests`, `PairingAndReducerTests`, `RetryAndStreamTests`), `//tools/boss/app-ios/ClientKit:live_engine_grpc_integration_tests` (boots the real Rust `engine` fixture and `bossctl`, exercises pinned-TLS pairing, `SessionService.Handshake`, `WatchEngineStatus`, `CoordinatorService`, and `BoardService` over HTTP/2 with no phone attached), `install_on_iphone_test`, and `sign_boss_ios_test`.
-   - `bazel test` + `rust_clippy_aspect` on `//tools/boss/protocol-client/... //tools/boss/engine/client-grpc/... //tools/ios-testflight/...` — verifies wire compatibility, epoch skew rejection, and the TestFlight CLI itself.
-2. **Headless release-bundle verification before `altool --upload-package` (`boss-ios-release.sh` & `ios-testflight ship`):**
-   - **Stamped plist, icon, and Mach-O architecture check** (run on both the unsigned Bazel `.ipa` from `--build_event_json_file` and the signed `.ipa`): asserts `CFBundleIdentifier == "dev.spinyfin.bossios"`, `CFBundleShortVersionString == <M.m.p>` (not `0.0.0`), `CFBundleVersion == <N>` (`>= 1`), `BossFullVersion == "<M.m.p> (<N>)"` (no `-dev-` or `unstamped`), `ITSAppUsesNonExemptEncryption == false`, compiled `Assets.car` + `CFBundleIcons` present in `Payload/Boss.app`, and `Payload/Boss.app/Boss` is a 64-bit `arm64` Mach-O built for platform `IOS` (`LC_BUILD_VERSION`, confirming no simulator slice leaked in).
-   - **Signature, profile, and archive-hygiene check (`sign-boss-ios.sh`):** asserts `codesign --verify --deep --strict`, non-ad-hoc `Authority=Apple Distribution: ...`, `TeamIdentifier=6ZYE3S7J62`, concrete signed entitlements including `beta-reports-active == true` and `get-task-allow == false` with zero unexpanded `$(...)` placeholders, and zero `._*` AppleDouble entries in the `.ipa` zip directory.
-   - **Apple pre-upload validator (`xcrun altool --validate-app`):** invokes `xcrun altool --validate-app <signed.ipa> --type ios --api-key ... --api-issuer ... --p8-file-path ... --output-format json`, running Apple's full ITMS bundle, SDK, icon, and entitlement checks before `--upload-package` submits the build to TestFlight.
-   - _Why not launch the signed `.ipa` in iOS Simulator?_ The TestFlight artifact is an `ios-arm64` device binary (`LC_BUILD_VERSION` platform `IOS`), which iOS Simulator (`IOSSIMULATOR` platform ABI) refuses to execute even on Apple Silicon, and headless Buildkite runners lack a stable GUI WindowServer session for `simctl` boot cycles. `app_pairing_model_tests` + `live_engine_grpc_integration_tests` + `altool --validate-app` exercise the app logic, real gRPC wire stack, and Apple packaging rules deterministically without `CoreSimulator` flake.
+**Recommendation:** Use the tests that already run, Apple's own validator before the upload, and Apple's processing result after it.
+
+1. **Tests.** Mono's CI already builds and tests `//tools/boss/app-ios/...` and `//lib/swift/...` on every pull request and on `main`, including the tests that pair with a real engine and talk to it over gRPC. The release step runs `bazel test //tools/boss/app-ios/... //lib/swift/...` again on the exact commit; cached results make that short.
+2. **After signing.** `sign-boss-ios.sh` reads back the bundle ID, the three version keys and the signed entitlements, and runs `codesign --verify --deep --strict`.
+3. **Before the upload.** `testflight upload --validate` runs Apple's `altool --validate-app`, which checks the icon, SDK, entitlements and bundle layout.
+4. **After the upload.** `testflight finish --wait-valid` requires `processingState == VALID`.
+
+The signed app cannot be started in the iOS Simulator, because it is built for a device. The first real launch is on a tester's phone.
+
+### 8. What the first draft had, and what happens to it
+
+Each extra was tested with one question: does the first working TestFlight build need it?
+
+| Part of the first draft                                             | Decision     | Reason                                                                                                                                                                                        |
+| ------------------------------------------------------------------- | ------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Off switch without a code change                                    | **Keep**     | Required. One variable, checked first.                                                                                                                                                        |
+| Waiting for Apple to mark the build `VALID`, and tagging only then  | **Keep**     | Required. An upload can succeed and still be rejected later.                                                                                                                                  |
+| Real version and rising build number                                | **Keep**     | Required.                                                                                                                                                                                     |
+| Apple's `--validate-app` before the upload                          | **Keep**     | One extra command. It finds mistakes before a build number is used at Apple.                                                                                                                  |
+| Hourly schedule                                                     | **Keep**     | A Buildkite setting, with no code.                                                                                                                                                            |
+| Profile and certificate checks, WWDR G3 and G6                      | **Keep**     | A few lines each. Without them the first failure comes from Apple and is hard to read.                                                                                                        |
+| Skip decision in shell and in Rust                                  | **Simplify** | Written once, in shell (section 3).                                                                                                                                                           |
+| Separate decision, verification and release steps                   | **Simplify** | One step. This is what makes one skip check enough.                                                                                                                                           |
+| Build number computed from tags and App Store Connect               | **Simplify** | Buildkite's build number, as in flunge.                                                                                                                                                       |
+| Bazel rule that stamps the iOS version                              | **Simplify** | Three `plutil` calls while signing.                                                                                                                                                           |
+| Script that draws the icon                                          | **Simplify** | The PNG is checked in.                                                                                                                                                                        |
+| Checks on the binary's architecture, asset catalog and zip entries  | **Simplify** | Apple checks the package itself before accepting it.                                                                                                                                          |
+| Error annotations in Buildkite                                      | **Simplify** | A red build with a clear last line.                                                                                                                                                           |
+| Warnings 30 days before a certificate or profile expires            | **Defer**    | An expired one fails before the upload with a clear message, and Apple emails the owner first.                                                                                                |
+| `boss release --ios` command                                        | **Defer**    | **New Build** in Buildkite does the same.                                                                                                                                                     |
+| Lock around the keychain search list                                | **Defer**    | The existing code reads the list back and fails loudly if another job changed it. If that ever happens, there is now one place to add a lock.                                                 |
+| Finding an uploaded build again by its commit (four recovery cases) | **Drop**     | A new build is the recovery. The cost is an occasional duplicate in TestFlight.                                                                                                               |
+| `BOSS_IOS_FORCE_REBUILD`                                            | **Drop**     | A manual build always releases.                                                                                                                                                               |
+| iOS signing check across the pool, and its weekly schedule          | **Drop**     | It was modelled on outages caused by certificates installed on each Mac. The temporary keychain removes that cause. The first real build is the check, and a signing failure uploads nothing. |
+| Automatic refresh of a build after 75 days                          | **Drop**     | Apple emails before the 90-day limit, and one manual build fixes it.                                                                                                                          |
+| Check that a wire-protocol change comes with a new major version    | **Drop**     | `proto/breaking` and the handshake's "Update required" screen already cover it.                                                                                                               |
+| Version stamping for cable installs, and local signing overrides    | **Drop**     | Not part of TestFlight.                                                                                                                                                                       |
+| `testflight.toml`                                                   | **Drop**     | Its values are flags or lines in one script.                                                                                                                                                  |
 
 ## Risks / open questions
 
 - **First transition from USB development install to TestFlight on the owner's iPhone:** Switching an existing phone from an `Apple Development`-signed `install-on-iphone.sh` build to an App Store/TestFlight-signed build of `dev.spinyfin.bossios` may prompt iOS to overwrite or require deleting the development-signed copy first. Deleting the app clears its iPhone Keychain item, requiring one fresh `bossctl devices pair` QR scan (and `bossctl devices revoke` of the old device entry on the Mac). From the first TestFlight build onward, all TestFlight updates preserve Keychain pairing in place.
 - **App Store Connect global app-name uniqueness:** Even for an internal-only TestFlight app that never submits to the public App Store, App Store Connect requires the portal App Name (Step 4 of the portal checklist) to be globally unique across the App Store. If `"Boss"` is already claimed, pick any distinct portal record name (such as `"Spinyfin Boss"`); the label under the icon on testers' iPhones still comes from `CFBundleDisplayName` (`"Boss"`) in `Info.plist`.
-- **Shared `Apple Distribution` certificate lifecycle with `flunge`:** Exporting the existing `Apple Distribution: <Name> (6ZYE3S7J62)` certificate for Buildkite secrets avoids Apple's per-team distribution certificate cap and leaves `flunge` untouched, which means both repos' iOS pipelines will share that 1-year certificate's expiry date. When rotating it next year, avoid revoking the previous certificate until `flunge`'s hosts (or a future `flunge` secret-backed keychain) also hold the replacement.
+- **Shared `Apple Distribution` certificate lifecycle with `flunge`:** Exporting the existing `Apple Distribution: <Name> (6ZYE3S7J62)` certificate for Buildkite secrets avoids Apple's limit on distribution certificates per team, and it means both repositories' iOS pipelines share that 1-year certificate's expiry date. When rotating it next year, avoid revoking the previous certificate until the Macs that sign flunge also hold the replacement.
 - **Future additive engine RPCs must populate `server_capabilities`:** As noted in Section 4, `Sessions::handshake` currently sends `server_capabilities: &[]`. That is safe for v1 because every current iOS screen uses baseline Epoch 1 RPCs, and becomes a bug the first time an iOS PR calls a newly added engine RPC against an older laptop engine unless that PR also advertises and checks a capability string in `HandshakeAccepted.server_capabilities`.
+- **Moving the keychain code could break Mac signing:** The Mac app, and the tools signed for remote worker Macs, run the moved code. Section 2 describes the protection: a PR that only moves code, unchanged signer tests, a check with real credentials, a preflight that stops the release first, and a one-PR revert.
+- **flunge's switch could break a live release:** It is one PR with a pinned version, tried against the real account first. The first release is watched, and reverting the PR restores today's code (section 1).
+- **Repeated uploads while Apple is failing:** With no recovery of earlier uploads, a fault after the upload adds one build to TestFlight each hour until someone fixes it or turns the switch off. We accept this for the first version. If it turns out to be common, `finish` can be run by hand on the uploaded build and the tag pushed for it.
+- **Two signing jobs on one Mac:** A Mac app release and an iOS release can run on the same host and both edit the keychain search list. The shared code detects a lost entry and fails instead of signing wrongly. A new build fixes it.
 
 ## Proposed implementation task breakdown
 
-Breakdown size: 4 entries (4 in-scope, 0 deferred) — The release process splits cleanly across three independent foundation seams that can run in parallel with zero file overlap — (1) `BossIOS` bundle metadata (including a deterministically rendered opaque `1024x1024` monogram `AppIcon`) and Bazel version stamping, (2) host-agnostic ephemeral-keychain IPA signing with WWDR intermediates, and (3) the focused `//tools/ios-testflight` App Store Connect CLI crate (`preflight`, `prepare`, `ship`) — followed by (4) one Buildkite pipeline (`boss-ios-release-decide.sh` pure-shell `<5s` no-op skip + `boss-ios-release.sh`), kill-switch, CLI trigger, and runbook integration PR; `flunge` requires zero PRs because continuing to share `//tools/changelog` while keeping `flunge`'s `release_orchestrator` untouched avoids a fourth prebuilt-binary release pipeline and regression risk. Success is measured when a merged change under `tools/boss/app-ios/` (or `boss release --ios`) produces a `VALID` build in App Store Connect TestFlight with a non-`0.0.0` marketing version, strictly increasing integer `CFBundleVersion`, and `en-US` release notes from an unseeded `macos-arm64` CI agent, while an engine-only scheduled tick skips in `<10s` via `boss-ios-release-skip.sh` with no Bazel startup (today 0 automated TestFlight builds exist and local USB installs report `0.0.0`).
+Breakdown size: 4 entries (4 in-scope, 0 deferred) — Four PRs: three in mono and one in brianduff/flunge. Fewer would mix the Mac app's release signing with new iOS code, or put about 2,000 lines in one review. Line counts: 2,310 lines added or edited (130 + 1,200 + 850 in mono, 130 in flunge), about 760 lines moved unchanged inside mono, and about 1,000 lines deleted from flunge, so the two repositories grow by about 1,310 lines. The previous draft added about 4,050 lines to mono and deleted none. Success is measured by three things that are not true today: a merged change under the iOS paths produces a VALID TestFlight build that reports version 1.0.0 or later with release notes; flunge's next release reaches TestFlight through the same tool and its repository no longer contains App Store Connect code; and a scheduled run with nothing to release ends in under 30 seconds. Boss waits only for entries 1 and 2, never for flunge.
 
-### Stamp Boss iOS versions and add TestFlight-required bundle metadata
+### Extract the temporary-keychain signing code into one shared shell library
 
-Give `//tools/boss/app-ios:BossIOS` its own `boss-ios-v<M.m.p>-b<N>` Bazel stamp path, a deterministically generated opaque `1024x1024` universal `AppIcon` asset catalog (`#141923` tile with white `B` monogram, since Mac `Boss.app` carries no icon), and `ITSAppUsesNonExemptEncryption=false` so both TestFlight builds and local USB installs report real marketing and build versions without invalidating unstamped PR CI caches, advancing "Boss iOS builds reach TestFlight through a repeatable, automated release process".
+Repository: `spinyfin/mono`. Goal delivered: "a repeatable, automated release process, sharing implementation". Move about 760 lines of `tools/boss/installer/sign-boss-app.sh` (the block from the logging and cleanup helpers to `probe_private_key`, excluding `usage` and the notary functions) into a sourced library, and write or edit about 130 more. The diff shows the moved lines twice. Values that are fixed today become variables the caller sets before sourcing: log prefix, setting names, expected certificate-name prefix, scratch and keychain names, and the table of Apple intermediate certificates with their SHA-256 digests. No behaviour change for the Mac app or for `sign-tool`. Keep bash 3.2 compatibility. Follow `sign-standalone-tool.sh`, which is already sourced by the signer for the same reason. Do not change an assertion in `//tools/boss/installer:sign_boss_app_test`, `:sign_boss_app_plan_test`, `//.buildkite/steps/tests:boss_release_signing_flow_test` or `//tools/remote-execution:macos_worker_signing_test`; only their `data` lists may change. The merge also starts a NativeLink worker release, because that pipeline watches the signer; check that it finishes. See section 2 of the design for the Mac release protection and how to go back.
 
 Task kind: project_task
 
 Major deliverables:
 
-1. Extend `workspace-status.sh` and `pkg.bzl` with stamp-gated `boss_ios_version_plist` reading `boss-ios-v<M.m.p>-b<N>` tags (emitting numeric `CFBundleShortVersionString`, integer `CFBundleVersion`, and `BossFullVersion` while keeping unstamped builds at `0.0.0` / `0` with no `stable-status.txt` input), covered by stamp and tag-sorting tests.
-2. Add `tools/boss/app-ios/scripts/render_app_icon.swift` and check in the deterministic opaque 24-bit sRGB `1024x1024` monogram icon (`#141923` background, white bold rounded `B`, no alpha channel per `ITMS-90717` since `tools/boss/app-macos` has no app icon to reuse) under universal `tools/boss/app-ios/Resources/Assets.xcassets/AppIcon.appiconset` (wired to `app_icons` on `//tools/boss/app-ios:BossIOS`, declared in `CHECKS.yaml`, and verified opaque `1024x1024` by test), plus `ITSAppUsesNonExemptEncryption=false` in `tools/boss/app-ios/Info.plist`.
-3. Update `tools/boss/app-ios/scripts/install-on-iphone.sh` and `install_on_iphone_test.py` to pass `--stamp` by default so local physical-iPhone installs also report a real version instead of `0.0.0`.
+1. `tools/boss/installer/signing-keychain.sh`: scratch directory and cleanup traps, temporary keychain, `.p12` import, key partition list, search-list add/remove, Apple intermediate lookup, identity resolution and the private-key probe, moved out of `sign-boss-app.sh`
+2. `sign-boss-app.sh` sources the library and keeps only what is specific to the Mac app: notarization, app-bundle signing, its subcommands and its settings
+3. `boss-signing-env.sh` gains one generic loader that takes a list of secret names, which its Mac loader calls
+4. Every place that copies or lists the signer also carries the new file: Bazel test data, the NativeLink worker bundle and the NativeLink change filter
+5. Existing signer tests pass with no edited assertion, and a `BOSS_SIGNING_PREFLIGHT=1` build of the PR branch is green before the merge
 
 Likely changed files:
 
-- `CHECKS.yaml`
+- `tools/boss/installer/signing-keychain.sh`
+- `tools/boss/installer/sign-boss-app.sh`
+- `tools/boss/installer/BUILD.bazel`
+- `.buildkite/steps/boss-signing-env.sh`
+- `.buildkite/steps/nativelink-release.sh`
+- `.buildkite/steps/tests/BUILD.bazel`
+- `tools/remote-execution/BUILD.bazel`
+- `tools/remote-execution/nativelink/release/bundle.py`
+- `tools/remote-execution/tests/release_test.py`
+- `tools/boss/docs/boss-app-signing.md`
+
+Estimated size: ~10 files / ~890 changed lines
+
+Reasoning: Delivers "sharing implementation" for signing: the Mac app and the iOS app use one copy of the keychain code. It is its own PR so that reverting it restores the Mac signer and touches nothing else. It comes before the iOS signer, which uses it.
+
+Scope: in-scope
+
+Effort: medium
+
+Dependencies: none
+
+### Add `//tools/testflight` and publish it with the existing release-tool binaries
+
+Repository: `spinyfin/mono`. Goal delivered: "sharing implementation with flunge's iOS releases where that is worthwhile". New crate `tools/testflight`, modelled on `tools/release/BUILD.bazel` (`//lib/rust/process_runner`, `//lib/rust/git_utils`, `//tools/changelog:git_changelog_lib`). Port the behaviour of `cli/release_orchestrator/src/ios/asc.rs` and `notes.rs` in `brianduff/flunge`, including what they learned: the token is on `altool`'s stderr and is never printed, curl settings go in a 0600 file, notes are capped at 3,500 characters, and a second write updates the existing `en-US` text. `notes` prints bounded text for a commit range. `upload` runs Apple's upload for an IPA and, with `--validate`, Apple's validation first. `finish` waits for the build to appear, writes the notes and, with `--wait-valid`, exits non-zero unless Apple marks the build `VALID`. The commands share no state, so a caller can do its own work between them. Credentials come from the three `APP_STORE_CONNECT_*` variables both repositories already use. No skip rule, tagging, build numbering, signing or Boss name belongs in this crate. Publishing needs one `required_assets` entry, `tools/testflight/` in `change_paths` and in `tools/release/PROJECT.yaml`, and a second `--asset` in `phase_darwin`; about 12 lines and no new pipeline. Done when unit tests cover each command against a fake process runner and a `release-v*` release carries the new asset.
+
+Task kind: project_task
+
+Major deliverables:
+
+1. `//tools/testflight:testflight` with three separate commands, `notes`, `upload` and `finish`, and no product constants: bundle ID, repository, path globs, refs and build number are flags
+2. App Store Connect code moved from flunge's `asc.rs` and `notes.rs` with their tests, plus the check that Apple's `processingState` is `VALID`
+3. Release notes come from `//tools/changelog:git_changelog_lib`, linked in process
+4. `bin/testflight` in mono through `REPOBIN.toml`
+5. `testflight-aarch64-apple-darwin` and its checksum attached to each `release-v*` GitHub release by the existing `mono-release` pipeline
+
+Likely changed files:
+
+- `tools/testflight/BUILD.bazel`
+- `tools/testflight/Cargo.toml`
+- `tools/testflight/README.md`
+- `tools/testflight/src/main.rs`
+- `tools/testflight/src/lib.rs`
+- `tools/testflight/src/altool.rs`
+- `tools/testflight/src/asc.rs`
+- `tools/testflight/src/asc_tests.rs`
+- `tools/testflight/src/notes.rs`
+- `tools/testflight/src/notes_tests.rs`
+- `tools/changelog/BUILD.bazel`
+- `tools/release/release.toml`
+- `tools/release/PROJECT.yaml`
+- `.buildkite/steps/release-release.sh`
+- `REPOBIN.toml`
+- `Cargo.toml`
+- `Cargo.lock`
+
+Estimated size: ~17 files / ~1200 changed lines
+
+Reasoning: Delivers "sharing implementation with flunge's iOS releases": this is the one copy of the App Store Connect, upload and release-notes code that both repositories will run.
+
+Scope: in-scope
+
+Effort: large
+
+Dependencies: none
+
+### Release the Boss iOS app to TestFlight from a one-step Buildkite pipeline
+
+Repository: `spinyfin/mono`. Goal delivered: "Boss iOS builds reach TestFlight through a repeatable, automated release process". One Buildkite step on `macos-arm64` with concurrency 1, on `main` only, with job retry turned off. The script exits 0 when `BOSS_IOS_TESTFLIGHT_ENABLED` is not `1`; exits 0 on a scheduled run when `git diff --quiet` finds no change under the iOS paths since the last `boss-ios-v*` tag; then runs `bin/testflight notes`, `bazel test`, `bazel build`, `sign-boss-ios.sh`, `bin/testflight upload --validate`, `bin/testflight finish --wait-valid`, and pushes `boss-ios-v<version>-b<build>`. The marketing version is a constant in the script and the build number is `BUILDKITE_BUILD_NUMBER`. `sign-boss-ios.sh` sets `CFBundleShortVersionString`, `CFBundleVersion` and `BossFullVersion` with `plutil` before signing, so no Bazel stamping rule changes. It ships off: the account owner completes the portal steps, registers the pipeline and its hourly schedule, and sets the switch to `1`. The task is finished only when the first build is `VALID` and installed. Sections 2 to 7 of the design give the exact order, checks and failure behaviour.
+
+Task kind: project_task
+
+Major deliverables:
+
+1. `sign-boss-ios.sh`: sets the version keys, embeds the profile, signs with the shared library and packs the IPA
+2. `ipa-signing.sh`: IPA unpack, profile decoding and entitlement code moved out of `install-on-iphone.sh` and used by both scripts
+3. `boss-ios-release.sh` and `pipeline-boss-ios-release.yml`: off switch, one skip check, build, sign, upload, wait for `VALID`, tag
+4. App icon PNG and asset catalog, and `ITSAppUsesNonExemptEncryption = false`
+5. Apple WWDR G3 and G6 intermediate certificates with pinned digests
+6. Shell tests for the signer and the release script, and a one-page runbook
+7. After the account owner's portal steps: a first `VALID` build installed from TestFlight that reports `1.0.0 (<build number>)`
+
+Likely changed files:
+
+- `tools/boss/app-ios/scripts/sign-boss-ios.sh`
+- `tools/boss/app-ios/scripts/ipa-signing.sh`
+- `tools/boss/app-ios/scripts/install-on-iphone.sh`
+- `tools/boss/app-ios/scripts/tests/sign_boss_ios_test.sh`
 - `tools/boss/app-ios/BUILD.bazel`
 - `tools/boss/app-ios/Info.plist`
 - `tools/boss/app-ios/Resources/Assets.xcassets/Contents.json`
 - `tools/boss/app-ios/Resources/Assets.xcassets/AppIcon.appiconset/Contents.json`
 - `tools/boss/app-ios/Resources/Assets.xcassets/AppIcon.appiconset/BossIOSIcon-1024.png`
-- `tools/boss/app-ios/scripts/render_app_icon.swift`
-- `tools/boss/app-ios/scripts/install-on-iphone.sh`
-- `tools/boss/app-ios/scripts/install_on_iphone_test.py`
-- `tools/boss/installer/pkg.bzl`
-- `tools/boss/installer/workspace-status.sh`
-- `tools/boss/installer/build_info_stamp_test.sh`
-- `tools/boss/installer/workspace_status_tags_test.sh`
-
-Estimated size: ~13 files / ~500 changed lines
-
-Reasoning: Delivers the app-bundle prerequisite for "Boss iOS builds reach TestFlight through a repeatable, automated release process": App Store Connect rejects IPA uploads without an opaque `1024x1024` app icon, holds internal builds on manual export compliance without `ITSAppUsesNonExemptEncryption`, and requires monotonic numeric `CFBundleVersion` decoupled from Mac `boss-v*` tags.
-
-Scope: in-scope
-
-Effort: small
-
-Dependencies: none
-
-### Add host-agnostic iOS App Store distribution signer and WWDR intermediates
-
-Add a Bazel-output IPA distribution signer that imports the Apple Distribution `.p12` and App Store `.mobileprovision` from Buildkite secrets into a throwaway keychain with checked-in WWDR intermediate CAs, stamps `beta-reports-active` entitlements, verifies signatures and 30-day expiry thresholds, and cleans up unconditionally.
-
-Task kind: project_task
-
-Major deliverables:
-
-1. Check in Apple Worldwide Developer Relations G3 and G6 intermediate CA certificates under `tools/boss/installer/certs/` with pinned SHA-256 verification and add a host-local keychain-search-list lock shared with `sign-boss-app.sh` so concurrent signing jobs on one Mac cannot clobber `security list-keychains`.
-2. Implement `tools/boss/app-ios/scripts/sign-boss-ios.sh` (`preflight` and `sign-ipa`) and `.buildkite/steps/boss-ios-signing-env.sh` to import `BOSS_IOS_DISTRIBUTION_P12_BASE64` into a per-job temporary keychain with partition list `apple-tool:,apple:,codesign:`, validate `BOSS_IOS_PROVISIONING_PROFILE_BASE64` (team, bundle id, App Store `beta-reports-active`, non-expiry, and 30-day expiry warnings), sign `Payload/Boss.app` with merged entitlements, and repackage a clean `.ipa`.
-3. Add hermetic stand-in CLI tests (`//tools/boss/app-ios/scripts:sign_boss_ios_test`) covering temporary keychain cleanup on exit/signals, wrong-team/ad-hoc/development-profile/expired refusals, 30-day expiry warning emission, and extended-attribute-free IPA output.
-
-Likely changed files:
-
-- `.buildkite/steps/BUILD.bazel`
-- `.buildkite/steps/boss-ios-signing-env.sh`
-- `tools/boss/app-ios/scripts/BUILD.bazel`
-- `tools/boss/app-ios/scripts/sign-boss-ios.sh`
-- `tools/boss/app-ios/scripts/sign_boss_ios_test.py`
-- `tools/boss/installer/BUILD.bazel`
 - `tools/boss/installer/certs/AppleWWDRCAG3.cer`
 - `tools/boss/installer/certs/AppleWWDRCAG6.cer`
-- `tools/boss/installer/sign-boss-app.sh`
-- `tools/boss/installer/sign_boss_app_test.sh`
-
-Estimated size: ~10 files / ~950 changed lines
-
-Reasoning: Delivers host-agnostic CI code signing for "Boss iOS builds reach TestFlight through a repeatable, automated release process" on any Mac in `macos-arm64` without pre-installed login-keychain state, preventing the missing-identity and keychain-ACL-hang failures seen on `flunge` macOS hosts.
-
-Scope: in-scope
-
-Effort: medium
-
-Dependencies: none
-
-### Create focused tools/ios-testflight CLI crate for TestFlight prepare, upload, and release notes
-
-Implement `//tools/ios-testflight` (`preflight`, `prepare`, `ship`) as a focused, product-agnostic Rust CLI in `mono` (reusing `//lib/rust/process_runner` and `//tools/changelog:git_changelog_lib`) that recovers already-uploaded builds by commit footer in `prepare` before allocating a new build number, validates and uploads signed IPAs via `xcrun altool` with ephemeral `.p8` files, attaches `en-US` TestFlight release notes immediately on ingestion, polls `processingState` to `VALID`, and pushes `boss-ios-v*` tags only after Apple accepts the build.
-
-Task kind: project_task
-
-Major deliverables:
-
-1. Create the standalone product-agnostic Rust crate `tools/ios-testflight` (wired into root `Cargo.toml`, `Cargo.lock`, and `REPOBIN.toml` as `bin/ios-testflight`) with `testflight.toml` config validation and an exported `src/testdata/skip-decision-cases.json` corpus shared with `.buildkite/steps/tests/` so the shell pre-filter and authoritative Rust `decision::should_skip` cannot drift.
-2. Implement `preflight` (`0700` scratch-dir `.p8` staging via `--p8-file-path` with zero `$HOME` residue, plus `altool --list-apps`) and authoritative `prepare`, which runs `should_skip`, checks recent App Store Connect `/v1/builds` for `Commit: <HEAD_full_sha>` before number allocation (tagging recovered build `<N>` directly on `VALID` or after polling an in-flight `PROCESSING` `<N>`, failing fast without rebuilding if `<N>` is `FAILED`/`INVALID`, and allocating `max(git_tags, asc_builds) + 1` when no attributed build exists, including after a pre-`build.id` crash), checks the wire-epoch major-version guard, and emits structured `skipped` / `recovered` / `build` output.
-3. Implement `ship` (`xcrun altool --validate-app` and `--upload-package`, App Store Connect JWT stderr extraction without token leakage, `/v1/builds` ingestion wait, immediate `en-US` `git_changelog_lib` `whatsNew` + `Commit: <HEAD_full_sha>` upsert on `betaBuildLocalizations`, `processingState == VALID` polling, and post-`VALID` remote git tag push) with hermetic unit tests covering all four recovery cases.
-
-Likely changed files:
-
-- `Cargo.toml`
-- `Cargo.lock`
-- `REPOBIN.toml`
-- `tools/ios-testflight/BUILD.bazel`
-- `tools/ios-testflight/Cargo.toml`
-- `tools/ios-testflight/src/lib.rs`
-- `tools/ios-testflight/src/main.rs`
-- `tools/ios-testflight/src/config.rs`
-- `tools/ios-testflight/src/decision.rs`
-- `tools/ios-testflight/src/altool.rs`
-- `tools/ios-testflight/src/asc.rs`
-- `tools/ios-testflight/src/notes.rs`
-- `tools/ios-testflight/src/ship.rs`
-- `tools/ios-testflight/src/testdata/skip-decision-cases.json`
-
-Estimated size: ~14 files / ~1350 changed lines
-
-Reasoning: Delivers the authoritative preparation/recovery state machine, App Store Connect upload, processing verification, and changelog-backed release-notes engine for "Boss iOS builds reach TestFlight through a repeatable, automated release process, sharing implementation with flunge's iOS releases where that is worthwhile" as a focused modular crate linking `//tools/changelog:git_changelog_lib`.
-
-Scope: in-scope
-
-Effort: medium
-
-Dependencies: none
-
-### Wire Boss iOS TestFlight Buildkite pipeline, kill switch, and operator runbook
-
-Assemble the dedicated `mono-boss-ios-release` Buildkite pipeline (pure-git/shell `boss-ios-release-decide.sh` + `boss-ios-release-skip.sh` pre-filter finishing in `<5s` with no Bazel startup, targeted Swift/protocol verification gates, `prepare` recovery short-circuit before building, stamped `-c opt` Bazel IPA build, ephemeral-keychain signing, headless bundle/`altool` verification, TestFlight upload, `BOSS_IOS_TESTFLIGHT_ENABLED` kill switch, and `BOSS_IOS_SIGNING_PREFLIGHT=1` pool check), add `boss release --ios`, and document setup and recovery.
-
-Task kind: project_task
-
-Major deliverables:
-
-1. Add `tools/boss/app-ios/testflight.toml` and `tools/boss/app-ios/PROJECT.yaml` plus `.buildkite/pipeline-boss-ios-release.yml`, `.buildkite/pipeline-boss-ios-release-builds.yml`, `.buildkite/steps/boss-ios-release-decide.sh`, `.buildkite/steps/boss-ios-release-skip.sh` (pure shell/git/`tomllib` `<5s` pre-filter with no Bazel startup, checking `BOSS_IOS_TESTFLIGHT_ENABLED` and `BOSS_IOS_SIGNING_PREFLIGHT`), `.buildkite/steps/boss-ios-release.sh` (skipping Bazel build, signing, and upload when `bin/ios-testflight prepare` returns `skipped` or `recovered`), and `.buildkite/steps/boss-ios-signing-preflight.sh`.
-2. Extend `boss release` CLI (`tools/boss/cli`) with `--ios` to trigger `mono-boss-ios-release` on demand via `BK_API_TOKEN` alongside existing Mac triggers, with `wiremock` unit tests.
-3. Write `tools/boss/docs/boss-ios-testflight-release.md`, update `tools/boss/docs/operational-docs.md` and `.buildkite/README.md`, and add `.buildkite/steps/tests/boss_ios_release_flow_test.sh` verifying `boss-ios-release-skip.sh` against `skip-decision-cases.json`, kill-switch gating, pre-build `prepare` recovery short-circuiting, and pre-upload bundle verification.
-
-Likely changed files:
-
-- `.buildkite/README.md`
+- `tools/boss/installer/BUILD.bazel`
+- `tools/boss/installer/testdata/fake_apple_tools.sh`
+- `CHECKS.yaml`
 - `.buildkite/pipeline-boss-ios-release.yml`
-- `.buildkite/pipeline-boss-ios-release-builds.yml`
-- `.buildkite/steps/BUILD.bazel`
-- `.buildkite/steps/boss-ios-release-decide.sh`
-- `.buildkite/steps/boss-ios-release-skip.sh`
 - `.buildkite/steps/boss-ios-release.sh`
-- `.buildkite/steps/boss-ios-signing-preflight.sh`
+- `.buildkite/steps/tests/boss_ios_release_test.sh`
 - `.buildkite/steps/tests/BUILD.bazel`
-- `.buildkite/steps/tests/boss_ios_release_flow_test.sh`
-- `tools/boss/app-ios/PROJECT.yaml`
-- `tools/boss/app-ios/testflight.toml`
-- `tools/boss/cli/README.md`
-- `tools/boss/cli/src/buildkite_release.rs`
-- `tools/boss/cli/src/commands.rs`
-- `tools/boss/cli/src/output.rs`
-- `tools/boss/docs/boss-ios-testflight-release.md`
+- `tools/boss/docs/runbooks/boss-ios-testflight-release.md`
 - `tools/boss/docs/operational-docs.md`
 
-Estimated size: ~18 files / ~1250 changed lines
+Estimated size: ~20 files / ~850 changed lines
 
-Reasoning: Completes end-to-end orchestration, fast shell no-op skipping, manual CLI triggering, no-code kill switch, and operator runbooks for "Boss iOS builds reach TestFlight through a repeatable, automated release process", connecting the stamped bundle, IPA signer, and `//tools/ios-testflight` CLI into a verifiable Buildkite pipeline.
+Reasoning: Delivers "Boss iOS builds reach TestFlight through a repeatable, automated release process". It is the first user of the shared tool and does not wait for flunge.
+
+Scope: in-scope
+
+Effort: large
+
+Dependencies: Add `//tools/testflight` and publish it with the existing release-tool binaries, Extract the temporary-keychain signing code into one shared shell library
+
+### brianduff/flunge: call the shared TestFlight tool and delete flunge's copy
+
+Repository: `brianduff/flunge`, not `spinyfin/mono`. Goal delivered: "sharing implementation with flunge's iOS releases where that is worthwhile". About 130 lines added or edited and about 1,000 deleted. In `ios_testflight_mutate`, keep today's order: check out the commit, `notes`, archive and export, `upload`, push both tags, `finish`, PR comment. Pass neither `--validate` nor `--wait-valid`, so the release behaves as it does today; each can be turned on later by adding the flag. Keep the private-key formatting and key file, because `xcodebuild` reads them. Before merging, run `bin/testflight finish` once by hand against the newest flunge build already in TestFlight, passing its existing notes; it rewrites the same text and proves credentials, app lookup and notes on the real account. To go back, revert the PR: tags, secrets, metadata and pipelines are unchanged, and the old `changelog-v0.1.1` download stays published. Section 1 of the design lists each function that goes and each that stays.
+
+Task kind: project_task
+
+Major deliverables:
+
+1. PR in `brianduff/flunge` that runs `bin/testflight notes`, `upload` and `finish` in place of its own App Store Connect, upload and release-notes code
+2. Deleted: `src/ios/asc.rs`, `src/ios/notes.rs`, the `altool` upload call, `capture_command_stderr`, and the fakes and tests that exist only for them, about 1,000 lines
+3. `bin/changelog`, its bootstrap script and its lock renamed to `bin/testflight`, pinned to a published `release-v*` version and checksum
+4. Archive and export, version bump, tags, build number, skip rule, pipeline metadata and PR comment unchanged
+5. First flunge release after the merge reaches TestFlight with its notes
+
+Likely changed files:
+
+- `cli/release_orchestrator/src/ios.rs`
+- `cli/release_orchestrator/src/ios/asc.rs`
+- `cli/release_orchestrator/src/ios/notes.rs`
+- `cli/release_orchestrator/src/ios/tests.rs`
+- `cli/release_orchestrator/src/main.rs`
+- `cli/release_orchestrator/src/testutil.rs`
+- `cli/release_orchestrator/src/tests/unit.rs`
+- `cli/release_orchestrator/BUILD.bazel`
+- `bin/changelog`
+- `bin/changelog-bootstrap.sh`
+- `bin/changelog.lock`
+- `bin/testflight`
+- `bin/testflight-bootstrap.sh`
+- `bin/testflight.lock`
+- `bin/README.md`
+- `docs/design-docs/buildkite-ios-testflight-release.md`
+
+Estimated size: ~16 files / ~1130 changed lines
+
+Reasoning: Delivers "sharing implementation with flunge's iOS releases": after this PR only one copy of the TestFlight code exists. It waits for the first working Boss build so that flunge adopts a tool that has already released an app.
 
 Scope: in-scope
 
 Effort: medium
 
-Dependencies: Add host-agnostic iOS App Store distribution signer and WWDR intermediates, Create focused tools/ios-testflight CLI crate for TestFlight prepare, upload, and release notes, Stamp Boss iOS versions and add TestFlight-required bundle metadata
+Dependencies: Release the Boss iOS app to TestFlight from a one-step Buildkite pipeline
+
+Non-blocking merge-order hints:
+
+- Extract the temporary-keychain signing code into one shared shell library / Add `//tools/testflight` and publish it with the existing release-tool binaries: They touch different files and can be built and merged in either order.
