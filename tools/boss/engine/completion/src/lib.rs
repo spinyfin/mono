@@ -1901,10 +1901,8 @@ pub struct WorkerCompletionHandler {
     /// the backstop is silence-and-liveness based rather than a slower copy
     /// of the inference it replaces.
     run_done_silence_tracker: Arc<BuildWaitTracker>,
-    /// How long each run held for a worker signal has been quiet. See
+    /// How long a quiet run is held for an unresolved worker signal. See
     /// [`signal_hold`].
-    #[builder(skip)]
-    signal_hold_tracker: BuildWaitTracker,
     #[builder(skip = signal_hold::DEFAULT_WORKER_SIGNAL_HOLD_LIMIT_SECS)]
     worker_signal_hold_limit_secs: i64,
     /// The completion question asked without a turn boundary, per run, so a

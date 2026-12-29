@@ -1051,6 +1051,10 @@ impl WorkDb {
             }
         }
         drop(stmt);
+        if held_by_signal && let Some(note) = crate::blocked_handling::unanswered_escalation_note(&tx, execution_id)? {
+            diagnostic.push_str("\n\n");
+            diagnostic.push_str(&note);
+        }
         if let Some(question) = question {
             diagnostic.push_str(&format!("\n\n{}\n\n{}", question.text, question.explanation));
         }
@@ -1240,6 +1244,10 @@ impl WorkDb {
         }
 
         attentions.extend(preserved_attentions);
+        // Last, so everything above still saw the signals as open.
+        if held_by_signal {
+            crate::blocked_handling::close_worker_signals(&tx, execution_id, &now)?;
+        }
 
         // Close out any open runs and preserve the attributable failure on the latest run row.
         let run_terminal_status = if edge_answer.is_some() { "completed" } else { "failed" };

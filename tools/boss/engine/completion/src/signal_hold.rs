@@ -6,7 +6,6 @@
 //! slot longer, for its acknowledgement, and then ends the same way.
 
 use super::*;
-use crate::build_wait_tracker::BuildWaitDecision;
 
 /// How long a quiet run may be held for an unresolved worker signal.
 pub(crate) const DEFAULT_WORKER_SIGNAL_HOLD_LIMIT_SECS: i64 = 30 * 60;
@@ -44,7 +43,6 @@ impl WorkerCompletionHandler {
         {
             return Some(StopOutcome::DbError);
         }
-        self.signal_hold_tracker.forget(&execution.id);
         self.spawn_blocked_queue_ci_audit(execution);
         Some(StopOutcome::RunDoneDeclaredWithoutDelivery { detail })
     }
@@ -74,14 +72,27 @@ impl WorkerCompletionHandler {
         };
         let open = |kind: &str| items.iter().any(|item| item.kind == kind && item.status != "resolved");
         let blocker = open(worker_escalation::WORKER_BLOCKED_ATTENTION_KIND);
+        // The hold starts when the oldest open signal was raised: a durable
+        // stamp, so an engine restart does not restart the limit.
+        let raised_at = items
+            .iter()
+            .filter(|item| {
+                (item.kind == worker_escalation::WORKER_BLOCKED_ATTENTION_KIND
+                    || item.kind == worker_escalation::WORKER_ESCALATION_ATTENTION_KIND)
+                    && item.status != "resolved"
+            })
+            .filter_map(|item| item.created_at.parse::<i64>().ok())
+            .min()?;
+        let now = boss_engine_utils::epoch_time::now_epoch_secs();
         // Anything else that owns the run's next step also restarts the clock.
-        if (!blocker && !open(worker_escalation::WORKER_ESCALATION_ATTENTION_KIND))
-            || self.hold_registry.get(&execution.id).is_some()
+        if self.hold_registry.get(&execution.id).is_some()
             || !matches!(self.work_db.execution_run_done_outcome(&execution.id), Ok(None))
             || !matches!(self.active_completion_wait(&execution.id), Ok(None))
             || self.awaiting_project_plan_decision_reason(execution).is_some()
         {
-            self.signal_hold_tracker.forget(&execution.id);
+            if let Err(err) = self.work_db.note_signal_hold_interrupted(&execution.id, now) {
+                tracing::warn!(execution_id = %execution.id, ?err, "signal hold: could not restart the limit");
+            }
             return None;
         }
 
@@ -89,7 +100,15 @@ impl WorkerCompletionHandler {
             .live_worker_states
             .as_ref()
             .and_then(|states| states.declaration_activity_for_run(&execution.id));
-        if activity.as_ref().is_some_and(|activity| activity.tool_in_flight) {
+        let last_activity_epoch = activity
+            .as_ref()
+            .and_then(|activity| activity.last_activity_at.as_deref())
+            .and_then(boss_engine_utils::iso8601::parse_iso8601_to_epoch);
+        // A tool in flight protects the run only while its driver is not stuck
+        // silent; an unbalanced tool record must not hold the slot for ever.
+        if activity.as_ref().is_some_and(|activity| activity.tool_in_flight)
+            && crate::run_done_backstop::stuck_silence_secs(last_activity_epoch, now).is_none()
+        {
             return None;
         }
         let at_turn_boundary = activity.as_ref().map_or(at_stop, |activity| activity.at_turn_boundary);
@@ -108,33 +127,24 @@ impl WorkerCompletionHandler {
         }
         // The limit ignores live background processes and a missing turn
         // boundary: neither may hold the slot for ever.
-        let last_activity_epoch = activity
-            .as_ref()
-            .and_then(|activity| activity.last_activity_at.as_deref())
-            .and_then(boss_engine_utils::iso8601::parse_iso8601_to_epoch);
-        let limit = self.worker_signal_hold_limit_secs;
-        match self.signal_hold_tracker.record_since(
-            &execution.id,
-            boss_engine_utils::epoch_time::now_epoch_secs(),
-            limit,
-            last_activity_epoch,
-        ) {
-            BuildWaitDecision::Expired { waited_secs } => Some(format!(
+        let interrupted_at = match self.work_db.signal_hold_interrupted_at(&execution.id) {
+            Ok(at) => at,
+            Err(err) => {
+                tracing::warn!(execution_id = %execution.id, ?err, "signal hold: restart stamp lookup failed");
+                return None;
+            }
+        };
+        let since = [interrupted_at, last_activity_epoch]
+            .into_iter()
+            .flatten()
+            .fold(raised_at, i64::max);
+        let waited_secs = (now - since).max(0);
+        (waited_secs >= self.worker_signal_hold_limit_secs).then(|| {
+            format!(
                 "a worker {} went unanswered while the run sat quiet for {} minutes",
                 if blocker { "blocker" } else { "escalation" },
                 waited_secs / 60
-            )),
-            BuildWaitDecision::Suppress { waited_secs } => {
-                if waited_secs == 0 {
-                    tracing::info!(
-                        execution_id = %execution.id,
-                        limit_secs = limit,
-                        "signal hold: holding an idle run for an unresolved worker signal; it is recorded \
-                         as blocked if still quiet and unanswered at the limit",
-                    );
-                }
-                None
-            }
-        }
+            )
+        })
     }
 }

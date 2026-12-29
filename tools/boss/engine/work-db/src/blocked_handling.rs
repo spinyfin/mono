@@ -105,7 +105,63 @@ pub(crate) fn holds_worker_signal(conn: &Connection, execution_id: &str) -> Resu
     )?)
 }
 
+fn interrupted_key(execution_id: &str) -> String {
+    format!("signal_hold_interrupted_at:{execution_id}")
+}
+
+/// What an unanswered effort escalation asked for, for the failure diagnostic.
+pub(crate) fn unanswered_escalation_note(conn: &Connection, execution_id: &str) -> Result<Option<String>> {
+    let payload: Option<String> = conn
+        .query_row(
+            "SELECT payload_json FROM worker_proposals
+             WHERE execution_id = ?1 AND kind = 'effort_escalation' AND state = 'applied'
+               AND EXISTS (SELECT 1 FROM work_attention_items
+                           WHERE execution_id = ?1 AND status = 'open' AND kind = ?2)
+             ORDER BY created_at DESC, id DESC LIMIT 1",
+            params![execution_id, WORKER_ESCALATION_ATTENTION_KIND],
+            |row| row.get(0),
+        )
+        .optional()?;
+    let Some(payload) = payload else {
+        return Ok(None);
+    };
+    let payload: boss_protocol::EffortEscalationProposalPayload = serde_json::from_str(&payload)?;
+    Ok(Some(format!(
+        "Unanswered effort escalation to `{}`: {}",
+        payload.requested_level, payload.reason
+    )))
+}
+
+/// Close the signals of a run that has been recorded as blocked: nobody can
+/// acknowledge them to a run that has ended.
+pub(crate) fn close_worker_signals(conn: &Connection, execution_id: &str, now: &str) -> Result<()> {
+    conn.execute(
+        "UPDATE work_attention_items SET status = 'resolved', resolved_at = ?2
+         WHERE execution_id = ?1 AND status = 'open' AND kind IN (?3, ?4)",
+        params![
+            execution_id,
+            now,
+            WORKER_ESCALATION_ATTENTION_KIND,
+            WORKER_BLOCKED_ATTENTION_KIND
+        ],
+    )?;
+    conn.execute("DELETE FROM metadata WHERE key = ?1", [interrupted_key(execution_id)])?;
+    Ok(())
+}
+
 impl WorkDb {
+    /// Restart the signal-hold limit for `execution_id` from `now_epoch_secs`.
+    pub fn note_signal_hold_interrupted(&self, execution_id: &str, now_epoch_secs: i64) -> Result<()> {
+        self.set_metadata(&interrupted_key(execution_id), &now_epoch_secs.to_string())
+    }
+
+    /// When something else last owned the run's next step, if it ever did.
+    pub fn signal_hold_interrupted_at(&self, execution_id: &str) -> Result<Option<i64>> {
+        Ok(self
+            .get_metadata(&interrupted_key(execution_id))?
+            .and_then(|value| value.parse().ok()))
+    }
+
     /// Live executions with an open blocker or escalation.
     pub fn executions_held_by_worker_signal(&self) -> Result<Vec<String>> {
         let conn = self.connect()?;

@@ -227,7 +227,133 @@ async fn an_unanswered_signal_is_escalated_at_the_limit_even_after_a_restart() {
         assert_eq!(chore(&db, &chore_id).status, TaskStatus::Blocked, "{kind:?}");
         assert_eq!(cube.release_calls.lock().await.len(), 1);
         assert!(!handler.pending_background_nudge_execution_ids().contains(&execution_id));
+        assert!(open_signals(&db, &execution_id).is_empty(), "{kind:?}");
     }
+}
+
+fn open_signals(db: &WorkDb, execution_id: &str) -> Vec<String> {
+    db.list_attention_items(execution_id)
+        .unwrap()
+        .into_iter()
+        .filter(|item| {
+            item.status != "resolved"
+                && (item.kind == worker_escalation::WORKER_BLOCKED_ATTENTION_KIND
+                    || item.kind == worker_escalation::WORKER_ESCALATION_ATTENTION_KIND)
+        })
+        .map(|item| item.kind)
+        .collect()
+}
+
+/// Backdate every attention item, as if the signal had been waiting that long.
+fn age_signals(db: &WorkDb, execution_id: &str, secs: i64) {
+    let raised_at = boss_engine_utils::epoch_time::now_epoch_secs() - secs;
+    db.connect()
+        .unwrap()
+        .execute(
+            "UPDATE work_attention_items SET created_at = ?2 WHERE execution_id = ?1",
+            rusqlite::params![execution_id, raised_at.to_string()],
+        )
+        .unwrap();
+}
+
+#[tokio::test]
+async fn time_waited_before_an_engine_restart_counts_toward_the_limit() {
+    let workspace = tempdir().unwrap();
+    let (_dir, db, _, chore_id, execution_id) = fixture(workspace.path());
+    propose(
+        &db,
+        &execution_id,
+        &chore_id,
+        ProposalKind::Blocked,
+        r#"{"reason":"cannot continue"}"#,
+        "blocked",
+    );
+    age_signals(
+        &db,
+        &execution_id,
+        crate::signal_hold::DEFAULT_WORKER_SIGNAL_HOLD_LIMIT_SECS,
+    );
+
+    // A newly built handler with the shipped limit.
+    let TestHarness { handler, .. } = shipped_harness(&db, workspace.path());
+    let outcome = handler.recheck_background_nudge(&execution_id).await;
+
+    assert!(
+        matches!(outcome, Some(StopOutcome::RunDoneDeclaredWithoutDelivery { .. })),
+        "got {outcome:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_tool_in_flight_protects_a_signalled_run_only_until_its_driver_goes_silent() {
+    use boss_engine_live_worker_state::LiveWorkerStateRegistry;
+
+    let workspace = tempdir().unwrap();
+    let (_dir, db, _, chore_id, execution_id) = fixture(workspace.path());
+    propose(
+        &db,
+        &execution_id,
+        &chore_id,
+        ProposalKind::Blocked,
+        r#"{"reason":"cannot continue"}"#,
+        "blocked",
+    );
+    age_signals(&db, &execution_id, 2 * crate::run_done_backstop::STUCK_RUN_HORIZON_SECS);
+    let live = Arc::new(LiveWorkerStateRegistry::new());
+    live.register_spawn(1, &execution_id, "agy", 0, None);
+    live.apply_event(
+        1,
+        &boss_protocol::WorkerEvent::PreToolUse {
+            session_id: "s".into(),
+            tool_name: "Bash".into(),
+            tool_input: serde_json::json!({}),
+        },
+    );
+    let TestHarness { handler, .. } = shipped_harness(&db, workspace.path());
+    let handler = handler.with_live_worker_states(live.clone());
+
+    assert_eq!(handler.recheck_background_nudge(&execution_id).await, None);
+    assert!(db.get_execution(&execution_id).unwrap().status.is_live());
+
+    let silent_since =
+        boss_engine_utils::epoch_time::now_epoch_secs() - crate::run_done_backstop::STUCK_RUN_HORIZON_SECS;
+    live.set_declaration_activity_at_for_test(1, boss_engine_utils::iso8601::format_epoch_iso8601(silent_since));
+    let outcome = handler.recheck_background_nudge(&execution_id).await;
+
+    assert!(
+        matches!(outcome, Some(StopOutcome::RunDoneDeclaredWithoutDelivery { .. })),
+        "got {outcome:?}"
+    );
+    assert!(!db.get_execution(&execution_id).unwrap().status.is_live());
+}
+
+#[tokio::test]
+async fn a_timed_out_escalation_says_what_was_asked_for() {
+    let workspace = tempdir().unwrap();
+    let (_dir, db, _, chore_id, execution_id) = fixture(workspace.path());
+    propose(
+        &db,
+        &execution_id,
+        &chore_id,
+        ProposalKind::EffortEscalation,
+        r#"{"requested_level":"large","reason":"multi-subsystem race"}"#,
+        "escalation",
+    );
+    let TestHarness { handler, .. } = shipped_harness(&db, workspace.path());
+    let handler = handler.with_worker_signal_hold_limit_secs(0);
+    handler.feature_flags.set("background_coordinator", true).unwrap();
+
+    handler.recheck_background_nudge(&execution_id).await;
+
+    let expected = "effort escalation to `large`: multi-subsystem race";
+    let detail = chore(&db, &chore_id).blocked_detail.unwrap_or_default();
+    assert!(detail.contains(expected), "{detail}");
+    let events = db.list_gatekeeper_events_for_item(&chore_id).unwrap();
+    let handoff = events
+        .iter()
+        .find(|event| event.trigger_kind == boss_protocol::GatekeeperTriggerKind::DeclaredBlocked)
+        .expect("the coordinator is handed the blocker");
+    assert!(handoff.original_payload_json.contains(expected), "{handoff:?}");
 }
 
 #[tokio::test]
