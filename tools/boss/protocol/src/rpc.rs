@@ -17,6 +17,9 @@ pub fn background_read(request: &FrontendRequest) -> Option<bool> {
 
 boss_protocol_macros::define_rpcs! {
 {
+// Structural taxonomy changes have no direct worker route. This also covers
+// priority confirmation and product defaults: a worker cannot approve its own
+// escalation or change policy for sibling work.
 #[rpc(reply = DependencyAdded, contract = ordered_replayable(WorkerAccess::Taxonomy, ProgressionAccess::Deny), background = false)]
 /// Declare a `blocks` edge from `dependent` to `prerequisite`.
 /// Idempotent: re-adding an existing edge is a no-op. Cycles are
@@ -26,11 +29,13 @@ AddDependency {
     input: AddDependencyInput,
 },
 
+// Capture status and watch are job-scoped reads.
 #[rpc(reply = CaptureJob, contract = bulk_read(WorkerAccess::Allow, ProgressionAccess::Deny), background = false)]
 /// Worker → engine: read the durable state of a capture job this
 /// execution owns. Host identity is omitted from the reply.
 CaptureStatus { run_id: String, request_id: String },
 
+// Comment reads include the thread a revision/answer worker must read.
 #[rpc(reply = CommentsBannerState, contract = bulk_read(WorkerAccess::Allow, ProgressionAccess::Allow), background = true)]
 /// Read-only summary of the `[Revise]` banner's state for an
 /// artifact: `{ revisable, unresolved_count, in_revision_count,
@@ -40,6 +45,7 @@ CaptureStatus { run_id: String, request_id: String },
 /// §"2d. Banner state on the comment read path".
 CommentsBannerState { artifact_kind: String, artifact_id: String },
 
+// Comment reads include the thread a revision/answer worker must read.
 #[rpc(reply = CommentsGetResult, contract = bulk_read(WorkerAccess::Allow, ProgressionAccess::Allow), background = true)]
 /// Read-only: fetch one comment by id together with its thread entries
 /// and full answer-agent-run history. Backs `boss comment show` so the
@@ -48,6 +54,7 @@ CommentsBannerState { artifact_kind: String, artifact_id: String },
 /// [`FrontendEvent::WorkError`] when the id is unknown.
 CommentsGet { comment_id: String },
 
+// Comment reads include the thread a revision/answer worker must read.
 #[rpc(reply = CommentsList, contract = bulk_read(WorkerAccess::Allow, ProgressionAccess::Allow), background = true)]
 /// List comments for an artifact. Excludes `resolved` / `dismissed`
 /// (and `orphaned` unless `include_resolved`) by default.
@@ -78,6 +85,7 @@ CreateProject {
     input: CreateProjectInput,
 },
 
+// Runtime reads stay isolated (design §"Non-goals").
 #[rpc(reply = LiveStatusDebugReportEvent, contract = bulk_read(WorkerAccess::Runtime, ProgressionAccess::Deny), background = true)]
 /// One-shot diagnostic snapshot of the live-status pipeline.
 /// Returns the engine build SHA, ANTHROPIC_API_KEY presence, and
@@ -90,6 +98,7 @@ DebugLiveStatusPipeline,
 /// Permanently delete an idea. Replies with [`FrontendEvent::IdeaDeleted`].
 DeleteIdea { id: String },
 
+// A job-scoped read of a capture result, open to workers like capture status.
 #[rpc(reply = CaptureResultChunk, contract = bulk_read(WorkerAccess::Allow, ProgressionAccess::Deny), background = false)]
 /// Worker → engine: read one bounded result artifact chunk. Decoded size
 /// is at most [`crate::MAX_CAPTURE_CHUNK_BYTES`]. Retryable.
@@ -102,6 +111,8 @@ DownloadCaptureResultChunk {
     max_bytes: u64,
 },
 
+// Editorial evaluation is an operator diagnostic that drives coordinator
+// workflows, rather than exposing work-model reads.
 #[rpc(reply = EditorialRulesEvaluated, contract = bulk_unreplayable(WorkerAccess::Coordinator, ProgressionAccess::Deny), background = false)]
 /// Evaluate a product's editorial rules against a candidate PR body
 /// (and optional title) without touching GitHub. Returns
@@ -116,6 +127,8 @@ EvaluateEditorialRules {
     title: Option<String>,
 },
 
+// Runtime reads stay isolated (design §"Non-goals"). Transcripts are especially
+// sensitive: they could expose another worker's session.
 #[rpc(reply = [ExecutionTranscriptResult, ExecutionTranscriptUnavailable], contract = bulk_read(WorkerAccess::Runtime, ProgressionAccess::Deny), background = true)]
 /// Resolve and render the full transcript for a completed or
 /// in-progress execution, keyed on the durable execution id.
@@ -175,14 +188,20 @@ GetActivityFeed {
     cursor: Option<crate::ActivityCursor>,
 },
 
+// Model reads expose sibling work, dependencies and prior attentions so workers
+// can understand context and avoid duplicate proposals.
 #[rpc(reply = AttentionGroupResult, contract = bulk_read(WorkerAccess::Allow, ProgressionAccess::Allow), background = true)]
 /// Fetch one attention group by id (`atg_…` or `A<n>` short id).
 /// Replies with [`FrontendEvent::AttentionGroupResult`].
 GetAttentionGroup { id: String },
 
+// Model reads expose sibling work, dependencies and prior attentions so workers
+// can understand context and avoid duplicate proposals.
 #[rpc(reply = AttentionItemResult, contract = bulk_read(WorkerAccess::Allow, ProgressionAccess::Allow), background = true)]
 GetAttentionItem { id: String },
 
+// Attention health report is an operator/coordinator diagnostic read, matching
+// GetStuckReport and GetGatekeeperDigest.
 #[rpc(reply = AttentionReport, contract = bulk_read(WorkerAccess::Coordinator, ProgressionAccess::Deny), background = true)]
 /// Read-only attention health report across card questions, attention
 /// groups, engine signals, automation-created tasks, and the background
@@ -195,12 +214,16 @@ GetAttentionReport {
     since_epoch_s: Option<i64>,
 },
 
+// Coordinator diagnostics/control reads are outside the exposed model: planner,
+// editorial, CI/conflict operator state, auth and merge state.
 #[rpc(reply = AutomationResult, contract = bulk_read(WorkerAccess::Coordinator, ProgressionAccess::Deny), background = true)]
 /// Fetch a single automation by its canonical `auto_…` id.
 /// Replies with [`FrontendEvent::AutomationResult`] or
 /// [`FrontendEvent::WorkError`] when not found.
 GetAutomation { id: String },
 
+// Automation state is coordinator configuration. Triage gets its id in its
+// brief; CreateAutomationTask rechecks caps and dedup engine-side.
 #[rpc(reply = AutomationOpenTaskCount, contract = bulk_read(WorkerAccess::Coordinator, ProgressionAccess::Deny), background = true)]
 /// Return the count of open tasks produced by an automation.
 /// "Open" = any non-terminal status: `todo`, `ready`, `active` (doing),
@@ -209,6 +232,7 @@ GetAutomation { id: String },
 /// Replies with [`FrontendEvent::AutomationOpenTaskCount`].
 GetAutomationOpenTaskCount { automation_id: String },
 
+// Automation state is coordinator configuration.
 #[rpc(reply = AutomationStateResult, contract = bulk_read(WorkerAccess::Coordinator, ProgressionAccess::Deny), background = true)]
 /// Query the current automation-pause state without changing it.
 /// Independent of [`FrontendRequest::GetDispatchState`] — see
@@ -269,6 +293,7 @@ GetConflictRules {
 #[rpc(reply = CoordinatorConversationResult, contract = bulk_read(WorkerAccess::Coordinator, ProgressionAccess::Deny), background = true)]
 GetCoordinatorConversation(crate::CoordinatorConversationRequest),
 
+// Cost and usage reports are operator/coordinator diagnostics, not work context.
 #[rpc(reply = CostWindowReport, contract = bulk_read(WorkerAccess::Coordinator, ProgressionAccess::Deny), background = true)]
 /// Cost recorded in `[since_epoch_s, until_epoch_s)`, broken down
 /// by execution kind, model, reasoning mode, and effort level.
@@ -336,9 +361,14 @@ GetDriverQuotaUsage {
 /// [`FrontendEvent::DriverTrafficSplitResult`].
 GetDriverTrafficSplit,
 
+// GetExecution/ListExecutions intentionally expose sibling model rows: status,
+// PR bindings and timestamps, while the outbound sanitizer strips transcript
+// paths and other runtime fields.
 #[rpc(reply = ExecutionResult, contract = bulk_read(WorkerAccess::Allow, ProgressionAccess::Allow), background = true)]
 GetExecution { id: String },
 
+// A launch prompt is the full text a worker was given, which is runtime state
+// like the transcript.
 #[rpc(reply = ExecutionLaunchPrompt, contract = bulk_read(WorkerAccess::Runtime, ProgressionAccess::Deny), background = true)]
 /// The exact launch prompt a worker execution was handed, as persisted at
 /// launch, with the launch's recorded experiment outcomes. Read-only;
@@ -373,6 +403,9 @@ GetExperimentOutcomes {
     reached_stage: bool,
 },
 
+// Work-item-scoped finding dispositions are part of `boss task show` (same read
+// boundary as `ListOperatorQuestions` / `ListTaskFieldAudit`); aggregate
+// reports without a `work_item_id` stay Coordinator-only.
 #[rpc(reply = FindingDispositionReport, contract = {
             if filter.work_item_id.is_some() {
                 bulk_read(WorkerAccess::Allow, ProgressionAccess::Allow)
@@ -419,12 +452,16 @@ GetGatekeeperPrFile {
 /// [`FrontendEvent::Error`] when the id is unknown.
 GetHost { id: String },
 
+// Ideas are human/coordinator drafts, deliberately not work items; a worker's
+// task does not depend on reading or editing those drafts.
 #[rpc(reply = IdeaResult, contract = bulk_read(WorkerAccess::Coordinator, ProgressionAccess::Deny), background = true)]
 /// Fetch a single idea by its canonical `idea_…` id. Replies with
 /// [`FrontendEvent::IdeaResult`] or [`FrontendEvent::WorkError`] when
 /// not found.
 GetIdea { id: String },
 
+// Merge click history is a read of app-recorded clicks and engine merge
+// receipts; the restricted `boss` session may read it.
 #[rpc(reply = MergeClickHistory, contract = bulk_read(WorkerAccess::Allow, ProgressionAccess::Allow), background = true)]
 /// Every recorded press of a Merge control in the app's click journal,
 /// joined with the engine's `requested` merge receipts, narrowed by the
@@ -462,6 +499,8 @@ GetOffsiteBackup,
 /// [`FrontendEvent::ProposalRejected`] when attribution fails.
 GetPrBody { run_id: String },
 
+// Product design docs read the product's own repo, already accessible through
+// the worker's shell; this adds no authority over other repos.
 #[rpc(reply = ProductDesignDocContent, contract = bulk_read(WorkerAccess::Allow, ProgressionAccess::Allow), background = true)]
 /// Read-only: fetch one markdown document's body from GitHub.
 ///
@@ -477,6 +516,7 @@ GetPrBody { run_id: String },
 /// once (immediate cache, then a revalidation update).
 GetProductDesignDoc { repo_remote_url: String, path: String, git_ref: String },
 
+// Quota weights are a cost diagnostic, like the cost and usage reports.
 #[rpc(reply = QuotaCalibrationResult, contract = bulk_read(WorkerAccess::Coordinator, ProgressionAccess::Deny), background = true)]
 /// Read the estimated quota weights the engine fits per driver and quota
 /// window from its recorded quota readings and token counts, with the
@@ -528,6 +568,7 @@ GetReviewGuideSummary {
 /// Read-only; replies with [`FrontendEvent::ReviewYieldReport`].
 GetReviewYieldReport(crate::ReviewYieldRequest),
 
+// GetRun/ListRuns require own-execution scoping at the connection gate.
 #[rpc(reply = RunResult, contract = bulk_read(WorkerAccess::Allow, ProgressionAccess::Allow), background = true)]
 GetRun { id: String },
 
@@ -763,6 +804,7 @@ GraduateIdea {
 /// [`FrontendEvent::WorkError`] when the comment id is unknown.
 ListAnswerAgentRuns { comment_id: String },
 
+// Peer-attributed evidence listing resolves the caller's own execution.
 #[rpc(reply = AttachmentsList, contract = bulk_read(WorkerAccess::Allow, ProgressionAccess::Allow), background = true)]
 /// Worker → engine, read-only: every `work_attachments` row filed
 /// against the caller's own work item, **across executions**, newest
@@ -782,6 +824,8 @@ ListAnswerAgentRuns { comment_id: String },
 /// [`FrontendEvent::ProposalRejected`] when attribution fails.
 ListAttachments { run_id: String },
 
+// Unscoped app listing names any work item; workers already have the
+// peer-attributed ListAttachments surface for their own evidence.
 #[rpc(reply = AttachmentsList, contract = bulk_read(WorkerAccess::Runtime, ProgressionAccess::Deny), background = true)]
 /// App-facing, read-only counterpart of [`FrontendRequest::ListAttachments`]: every
 /// `work_attachments` row for `work_item_id`, newest first, including
@@ -907,6 +951,8 @@ ListConflictResolutions {
     limit: Option<u32>,
 },
 
+// BOSS_COORDINATOR.md is coordinator-facing by construction, keeping
+// coordinator instructions out of worker context.
 #[rpc(reply = CoordinatorGuidanceList, contract = bulk_read(WorkerAccess::Coordinator, ProgressionAccess::Deny), background = true)]
 /// Read-only, coordinator-only: each product's `BOSS_COORDINATOR.md`
 /// (see [`CoordinatorGuidanceView`]) read from GitHub at the default
@@ -1096,6 +1142,7 @@ ListProjects {
     dep_filter: Option<DependencyFilter>,
 },
 
+// Proposal reads independently re-derive the execution from the peer.
 #[rpc(reply = ProposalsList, contract = bulk_read(WorkerAccess::Allow, ProgressionAccess::Allow), background = true)]
 /// Worker → engine, read-only: every `worker_proposals` row filed
 /// against the caller's own work item, **across executions**, with its
@@ -1147,6 +1194,7 @@ ListRevisions {
     include_deleted: bool,
 },
 
+// GetRun/ListRuns require own-execution scoping at the connection gate.
 #[rpc(reply = RunsList, contract = bulk_read(WorkerAccess::Allow, ProgressionAccess::Allow), background = true)]
 ListRuns { execution_id: String },
 
@@ -1219,6 +1267,8 @@ ReorderProjectTasks {
     moved_task_id: Option<String>,
 },
 
+// Resolving a project's own design document has the same read-only authority as
+// GetProductDesignDoc/ListProductDesignDocs.
 #[rpc(reply = ProjectDesignDocResolved, contract = bulk_unreplayable(WorkerAccess::Allow, ProgressionAccess::Allow), background = false)]
 /// Read-only: resolve a project's design-doc pointer into the
 /// structured [`ResolveProjectDesignDocOutput`] the UI consumes.
@@ -1280,6 +1330,8 @@ SetProductMergeMechanism {
     mechanism: Option<String>,
 },
 
+// Design workers record where they wrote the project deliverable, explicitly
+// permitted by the design's worker-tier verb policy.
 #[rpc(reply = WorkItemUpdated, contract = ordered_replayable(WorkerAccess::Allow, ProgressionAccess::Deny), background = false)]
 /// Set (or clear) a project's design-doc pointer. Persists the
 /// three `projects.design_doc_*` columns per
@@ -1294,6 +1346,8 @@ SetProjectDesignDoc {
     input: SetProjectDesignDocInput,
 },
 
+// Runtime reads stay isolated (design §"Non-goals"). Transcripts are especially
+// sensitive: they could expose another worker's session.
 #[rpc(reply = RunTranscriptTail, contract = bulk_read(WorkerAccess::Runtime, ProgressionAccess::Deny), background = true)]
 /// Tail the most recent transcript chunk for `run_id` (`exec_*` or `run_*` id; `bossctl agents transcript`
 /// passes the execution id, programmatic callers may pass the `work_runs` id). Resolves the transcript path via

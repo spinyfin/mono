@@ -161,6 +161,28 @@ fn payload(variant: &Variant, wire: TokenStream) -> TokenStream {
     }
 }
 
+/// Whether every branch of a contract expression is `bulk_read` or `live_read`,
+/// the only contracts that are both replay-safe and reads.
+fn is_replay_safe_read(contract: &Expr) -> bool {
+    let tail =
+        |block: &syn::Block| matches!(block.stmts.as_slice(), [syn::Stmt::Expr(e, None)] if is_replay_safe_read(e));
+    match contract {
+        Expr::Call(call) => {
+            matches!(&*call.func, Expr::Path(f) if f.path.is_ident("bulk_read") || f.path.is_ident("live_read"))
+        }
+        Expr::Block(block) => tail(&block.block),
+        Expr::If(branch) => {
+            tail(&branch.then_branch)
+                && branch
+                    .else_branch
+                    .as_ref()
+                    .is_some_and(|(_, other)| is_replay_safe_read(other))
+        }
+        Expr::Match(choice) => !choice.arms.is_empty() && choice.arms.iter().all(|arm| is_replay_safe_read(&arm.body)),
+        _ => false,
+    }
+}
+
 pub fn expand(definitions: Definitions) -> syn::Result<TokenStream> {
     let mut request_payloads = Vec::new();
     let mut contracts = Vec::new();
@@ -179,6 +201,12 @@ pub fn expand(definitions: Definitions) -> syn::Result<TokenStream> {
             bind,
         } = request;
         let name = &variant.ident;
+        if *allowed && !is_replay_safe_read(contract) {
+            return Err(syn::Error::new_spanned(
+                contract,
+                "background = true requires a bulk_read or live_read contract on every branch",
+            ));
+        }
         if !names.insert(name.to_string()) {
             return Err(syn::Error::new_spanned(name, "duplicate RPC request"));
         }
@@ -340,5 +368,34 @@ mod tests {
                 .to_string()
                 .contains("reply is not declared")
         );
+    }
+
+    #[test]
+    fn only_replay_safe_reads_can_be_opened_to_the_background() {
+        let expanded = |contract: &str| {
+            let source = format!(
+                "{{ #[rpc(reply = Reply, contract = {contract}, background = true)] Request, }} \
+                 {{ #[worker(passthrough)] Reply, }}"
+            );
+            expand(syn::parse_str(&source).unwrap())
+        };
+        for contract in [
+            "bulk_read(a)",
+            "live_read(a)",
+            "if x { bulk_read(a) } else { live_read(b) }",
+            "match x { A => bulk_read(a), B => { live_read(b) } }",
+        ] {
+            assert!(expanded(contract).is_ok(), "{contract}");
+        }
+        for contract in [
+            "ordered_replayable(a)",
+            "bulk_unreplayable(a)",
+            "if x { bulk_read(a) } else { ordered_replayable(b) }",
+            "if x { bulk_read(a) }",
+            "match x { A => bulk_read(a), B => bulk_unreplayable(b) }",
+        ] {
+            let error = expanded(contract).unwrap_err().to_string();
+            assert!(error.contains("background = true requires"), "{contract}: {error}");
+        }
     }
 }
