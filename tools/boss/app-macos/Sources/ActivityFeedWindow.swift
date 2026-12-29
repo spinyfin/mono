@@ -166,12 +166,23 @@ struct ActivityFeedWindow: View {
         .scrollPosition(id: $topRowID, anchor: .top)
         .id(state.headRevision)
         .accessibilityIdentifier("activity-feed-list")
-        .onAppear { updatePin(state) }
+        .onScrollGeometryChange(for: CGFloat.self) { geo in
+            geo.contentOffset.y
+        } action: { _, offset in
+            updatePin(atTop: offset <= 8)
+        }
         .onChange(of: state.headRevision) { _, _ in
             topRowID = nil
-            updatePin(state)
         }
-        .onChange(of: topRowID) { _, _ in updatePin(state) }
+        .onChange(of: state.followHeadGeneration) { _, _ in
+            topRowID = state.events.first?.id
+        }
+        .onChange(of: topRowID) { _, id in
+            if let id { model.activityFeed.anchorRowID = id }
+            if let id, id != state.events.first?.id {
+                updatePin(atTop: false)
+            }
+        }
         .onDisappear { topRowID = nil }
     }
 
@@ -226,13 +237,9 @@ struct ActivityFeedWindow: View {
         .help("Jump to the newest events. They are already in the list.")
     }
 
-    /// Follow the head while the newest row is on screen; pin it once the
-    /// person has scrolled so a later insert cannot move the row they are
-    /// reading. `topRowID` is unset until the list reports a row, so an
-    /// unset value does not override a pin already taken from a refresh.
-    private func updatePin(_ state: ActivityFeedState) {
-        guard let topRowID, let first = state.events.first?.id else { return }
-        let atTop = topRowID == first
+    /// Follow the head while the list is at offset zero; pin once the person
+    /// has scrolled so a later insert cannot move the row they are reading.
+    private func updatePin(atTop: Bool) {
         if model.activityFeed.pinVisibleRow == atTop {
             model.activityFeed.pinVisibleRow = !atTop
         }

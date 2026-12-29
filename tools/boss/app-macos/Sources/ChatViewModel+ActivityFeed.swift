@@ -30,6 +30,8 @@ extension ChatViewModel {
         activityFeedVisible = false
         activityFeedRefreshTask?.cancel()
         activityFeedRefreshTask = nil
+        activityFeedCatchUpPending = false
+        activityFeed.resetVisibleFollow()
         refreshWorkSubscriptions(refreshRemediation: false)
     }
 
@@ -68,7 +70,11 @@ extension ChatViewModel {
 
     /// Re-read the newest page and insert anything new.
     func refreshActivityFeedNow() {
-        guard isConnected, !activityFeed.loading, activityFeed.hasLoaded, let key = activityFeed.key else { return }
+        guard isConnected, activityFeed.hasLoaded, let key = activityFeed.key else { return }
+        if activityFeed.loading {
+            activityFeedCatchUpPending = true
+            return
+        }
         requestActivityFeed(purpose: .refresh, key: key, cursor: nil)
     }
 
@@ -102,23 +108,51 @@ extension ChatViewModel {
         guard let generation = activityFeed.begin(requestID: requestID, purpose: purpose, key: key) else { return }
         Task { @MainActor [weak self] in
             try? await Task.sleep(for: .seconds(45))
-            _ = self?.activityFeed.failOnTimeout(generation: generation)
+            guard let self, self.activityFeed.failOnTimeout(generation: generation) else { return }
+            self.continueActivityFeedAfterReply()
         }
     }
 
     func receiveActivityFeed(_ page: ActivityFeedPage, requestId: String?) {
         guard activityFeed.receive(page, requestID: requestId) else { return }
-        if activityFeedVisible, activityFeed.needsOlderPageToFill {
-            loadOlderActivity()
-        }
+        continueActivityFeedAfterReply()
     }
 
     func receiveActivityFeedError(message: String, requestId: String?) -> Bool {
-        activityFeed.fail(message: message, requestID: requestId)
+        let accepted = activityFeed.fail(message: message, requestID: requestId)
+        if accepted { continueActivityFeedAfterReply() }
+        return accepted
     }
 
     func disconnectActivityFeed() {
-        _ = activityFeed.failOnDisconnect()
+        if activityFeed.failOnDisconnect() {
+            continueActivityFeedAfterReply()
+        }
+    }
+
+    private func loadBridgeActivity() {
+        guard isConnected, activityFeed.needsBridgePage, let key = activityFeed.key,
+              let cursor = activityFeed.bridgingPageCursor else { return }
+        requestActivityFeed(purpose: .bridge, key: key, cursor: cursor)
+    }
+
+    private func continueActivityFeedAfterReply() {
+        if activityFeedVisible, activityFeed.needsOlderPageToFill {
+            loadOlderActivity()
+            return
+        }
+        if activityFeedVisible, activityFeed.needsBridgePage {
+            loadBridgeActivity()
+            return
+        }
+        finishPendingActivityCatchUp()
+    }
+
+    private func finishPendingActivityCatchUp() {
+        guard activityFeedCatchUpPending else { return }
+        activityFeedCatchUpPending = false
+        guard activityFeedVisible, isConnected, !activityFeed.loading else { return }
+        refreshActivityFeedNow()
     }
 
     /// Bound the per-product update signal to one automatic refresh per ten

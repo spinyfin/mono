@@ -797,6 +797,8 @@ final class ChatViewModel: ObservableObject {
     @Published var activityFeed = ActivityFeedState()
     var activityFeedVisible = false
     var activityFeedRefreshTask: Task<Void, Never>?
+    /// Reopen/wake asked for a head refresh while another page was in flight.
+    var activityFeedCatchUpPending = false
     /// Quiet time after a product update signal before the feed re-reads.
     /// Tests set this to zero so they do not wait the production ten seconds.
     var activityFeedRefreshDelay: Duration = .seconds(10)

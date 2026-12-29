@@ -163,6 +163,8 @@ enum ActivityFeedPurpose: Equatable, Sendable {
     case refresh
     /// The next older page; appends below what is on screen.
     case older
+    /// Older pages from a newer head down until they overlap the shown rows.
+    case bridge
 }
 
 struct ActivityFeedPendingRequest: Equatable, Sendable {
@@ -193,15 +195,24 @@ struct ActivityFeedState {
     /// True while the person has scrolled away from the newest row, so a
     /// refresh inserts above without moving the row they are reading.
     var pinVisibleRow = false
+    /// The row at the top of the viewport, used so a pinned trim cannot
+    /// drop the range being read.
+    var anchorRowID: String?
     /// How many newly inserted events sit above the pinned row. Zero when
     /// the list is following the head.
     private(set) var newAboveCount = 0
     /// The ledger position of the newest event this feed has shown. Kept apart
     /// from `events`, whose newest rows the sliding window may drop.
     private var newestSeenLedgerID: Int64 = 0
-    /// Counts the times the list jumped to the newest events, so the view
-    /// starts again at the top instead of holding its place.
+    /// Counts the times the list was replaced with a different page, so the
+    /// view starts again at the top instead of holding its place.
     private(set) var headRevision = 0
+    /// Counts contiguous prepends while following the head, so the view can
+    /// scroll to the new first row without recreating the list.
+    private(set) var followHeadGeneration = 0
+    /// Newer-head pages waiting to meet the shown rows while the list is pinned.
+    private var bridging: [ActivityFeedEvent] = []
+    private var bridgingCursor: ActivityFeedCursor?
     var error: String?
     var olderError: String?
     private(set) var disabled = false
@@ -212,16 +223,19 @@ struct ActivityFeedState {
     var loadingOlder: Bool { pending?.purpose == .older }
     var isEmpty: Bool { events.isEmpty }
     var hasDroppedNewer: Bool { droppedNewerCount > 0 }
-
-    /// How many newly inserted events sit above the row being read.
-    var waitingCount: Int { newAboveCount }
+    var bridgingPageCursor: ActivityFeedCursor? { bridgingCursor }
+    /// True when a pinned refresh must page older from the new head until
+    /// the shown rows overlap, so the list has no silent hole.
+    var needsBridgePage: Bool {
+        hasLoaded && !loading && bridgingCursor != nil && !bridging.isEmpty
+    }
 
     private func unseenCount(in page: ActivityFeedPage) -> Int {
         page.events.count { $0.ledgerId > newestSeenLedgerID }
     }
 
     var canLoadOlder: Bool {
-        hasLoaded && nextCursor != nil && !loading && olderError == nil
+        hasLoaded && nextCursor != nil && !loading && olderError == nil && bridging.isEmpty
     }
 
     /// True when the feed has no visible rows yet but the engine still has
@@ -246,6 +260,10 @@ struct ActivityFeedState {
             droppedNewerCount = 0
             newestSeenLedgerID = 0
             newAboveCount = 0
+            pinVisibleRow = false
+            anchorRowID = nil
+            bridging = []
+            bridgingCursor = nil
             olderError = nil
             disabled = false
         }
@@ -274,6 +292,8 @@ struct ActivityFeedState {
             appendOlder(page)
         case .refresh:
             refreshed(page)
+        case .bridge:
+            applyBridge(page)
         }
         return true
     }
@@ -282,6 +302,7 @@ struct ActivityFeedState {
     mutating func fail(message: String, requestID: String?) -> Bool {
         guard let request = pending, request.id == requestID else { return false }
         pending = nil
+        abandonBridge(purpose: request.purpose)
         if message.hasPrefix(Self.disabledErrorPrefix) {
             disabled = true
             error = nil
@@ -295,6 +316,7 @@ struct ActivityFeedState {
     mutating func failOnTimeout(generation expected: UInt64) -> Bool {
         guard let request = pending, request.generation == expected else { return false }
         pending = nil
+        abandonBridge(purpose: request.purpose)
         report("The engine did not answer in time.", purpose: request.purpose)
         return true
     }
@@ -303,6 +325,7 @@ struct ActivityFeedState {
     mutating func failOnDisconnect() -> Bool {
         guard let request = pending else { return false }
         pending = nil
+        abandonBridge(purpose: request.purpose)
         report("Connection lost while loading activity.", purpose: request.purpose)
         return true
     }
@@ -320,8 +343,22 @@ struct ActivityFeedState {
         newAboveCount = 0
     }
 
+    /// The window closed or the list is about to start again at the top.
+    mutating func resetVisibleFollow() {
+        pinVisibleRow = false
+        newAboveCount = 0
+        anchorRowID = nil
+    }
+
     private mutating func report(_ message: String, purpose: ActivityFeedPurpose) {
         if purpose == .older { olderError = message } else { error = message }
+    }
+
+    private mutating func abandonBridge(purpose: ActivityFeedPurpose) {
+        guard purpose == .bridge else { return }
+        bridging = []
+        bridgingCursor = nil
+        if droppedNewerCount == 0 { droppedNewerCount = 1 }
     }
 
     private mutating func refreshed(_ page: ActivityFeedPage) {
@@ -338,30 +375,84 @@ struct ActivityFeedState {
         }
         let unseen = unseenCount(in: page)
         guard unseen > 0 else { return }
-        applyNewHead(page, unseen: unseen)
+        applyNewHead(page)
     }
 
-    /// Insert a newer first page. Contiguous pages prepend; a gap of more
-    /// than one page replaces so the list has no silent hole.
-    private mutating func applyNewHead(_ page: ActivityFeedPage, unseen: Int) {
+    /// Insert a newer first page. Contiguous pages prepend without recreating
+    /// the list. A gap of more than one page pages older from the new head
+    /// while pinned, or replaces when following the head so there is no hole.
+    private mutating func applyNewHead(_ page: ActivityFeedPage) {
         let shown = Set(events.map(\.id))
         if !hasDroppedNewer, page.events.contains(where: { shown.contains($0.id) }) {
             let incoming = Set(page.events.map(\.id))
             let floor = page.events.last?.ledgerId ?? Int64.max
             let older = events.filter { !incoming.contains($0.id) && $0.ledgerId < floor }
-            if pinVisibleRow {
-                newAboveCount += unseen
-            } else {
-                newAboveCount = 0
-                headRevision += 1
-            }
-            setEvents(page.events + older, cursor: nextCursor ?? page.nextCursor)
+            prependKeepingPin(page.events + older, cursor: nextCursor ?? page.nextCursor)
+        } else if pinVisibleRow, hasDroppedNewer {
+            rememberUnseenHead(page)
+        } else if pinVisibleRow, page.nextCursor != nil, !page.events.isEmpty {
+            bridging = page.events
+            bridgingCursor = page.nextCursor
+            rememberUnseenHead(page)
+        } else if pinVisibleRow {
+            rememberUnseenHead(page)
+            if droppedNewerCount == 0 { droppedNewerCount = 1 }
         } else {
             droppedNewerCount = 0
             newAboveCount = 0
+            pinVisibleRow = false
+            anchorRowID = nil
+            bridging = []
+            bridgingCursor = nil
             headRevision += 1
-            if pending?.purpose == .older { pending = nil }
             setEvents(page.events, cursor: page.nextCursor)
+        }
+    }
+
+    private mutating func rememberUnseenHead(_ page: ActivityFeedPage) {
+        newestSeenLedgerID = max(newestSeenLedgerID, page.events.first?.ledgerId ?? 0)
+    }
+
+    private mutating func applyBridge(_ page: ActivityFeedPage) {
+        var seen = Set(bridging.map(\.id))
+        bridging.append(contentsOf: page.events.filter { seen.insert($0.id).inserted })
+        let shown = Set(events.map(\.id))
+        if bridging.contains(where: { shown.contains($0.id) }) {
+            finishBridge()
+            return
+        }
+        if let next = page.nextCursor {
+            bridgingCursor = next
+            return
+        }
+        bridging = []
+        bridgingCursor = nil
+        rememberUnseenHead(page)
+        if droppedNewerCount == 0 { droppedNewerCount = 1 }
+    }
+
+    private mutating func finishBridge() {
+        let run = bridging
+        bridging = []
+        bridgingCursor = nil
+        let incoming = Set(run.map(\.id))
+        let floor = run.last?.ledgerId ?? Int64.max
+        let older = events.filter { !incoming.contains($0.id) && $0.ledgerId < floor }
+        prependKeepingPin(run + older, cursor: nextCursor)
+    }
+
+    /// Prepend `incoming` (newest first). When pinned, spare the anchored
+    /// row rather than trimming it off the tail of a full window.
+    private mutating func prependKeepingPin(_ incoming: [ActivityFeedEvent], cursor: ActivityFeedCursor?) {
+        let previousFirst = events.first?.id
+        setEvents(incoming, cursor: cursor)
+        if pinVisibleRow {
+            if let previousFirst, let idx = events.firstIndex(where: { $0.id == previousFirst }) {
+                newAboveCount += idx
+            }
+        } else {
+            newAboveCount = 0
+            followHeadGeneration += 1
         }
     }
 
@@ -385,14 +476,32 @@ struct ActivityFeedState {
     private mutating func setEvents(_ incoming: [ActivityFeedEvent], cursor: ActivityFeedCursor?) {
         var seen = Set<String>()
         var kept = incoming.filter { seen.insert($0.id).inserted }
+        newestSeenLedgerID = max(newestSeenLedgerID, kept.first?.ledgerId ?? 0)
         var next = cursor
         if kept.count > Self.displayLimit {
-            kept.removeLast(kept.count - Self.displayLimit)
-            if let cursor, let last = kept.last {
-                next = ActivityFeedCursor(epochId: cursor.epochId, seq: last.ledgerId)
+            let overflow = kept.count - Self.displayLimit
+            if pinVisibleRow, let anchor = anchorRowID,
+               let anchorIndex = kept.firstIndex(where: { $0.id == anchor }) {
+                let trimmableFromEnd = max(0, kept.count - 1 - anchorIndex)
+                let dropEnd = min(overflow, trimmableFromEnd)
+                let dropFront = overflow - dropEnd
+                if dropEnd > 0 {
+                    kept.removeLast(dropEnd)
+                    if let cursor, let last = kept.last {
+                        next = ActivityFeedCursor(epochId: cursor.epochId, seq: last.ledgerId)
+                    }
+                }
+                if dropFront > 0 {
+                    kept.removeFirst(dropFront)
+                    droppedNewerCount += dropFront
+                }
+            } else {
+                kept.removeLast(overflow)
+                if let cursor, let last = kept.last {
+                    next = ActivityFeedCursor(epochId: cursor.epochId, seq: last.ledgerId)
+                }
             }
         }
-        newestSeenLedgerID = max(newestSeenLedgerID, kept.first?.ledgerId ?? 0)
         events = kept
         sections = Self.sections(kept)
         nextCursor = next
