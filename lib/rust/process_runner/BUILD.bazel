@@ -8,14 +8,13 @@ rust_library(
     srcs = ["src/lib.rs"],
     edition = "2024",
     visibility = [
+        "//lib/rust/release_process:__pkg__",
         "//tools/boss/command-runner:__pkg__",
         "//tools/boss/engine/codex-hook-trust:__pkg__",
         "//tools/boss/spoke-package:__pkg__",
         "//tools/capture-service/runner:__pkg__",
         "//tools/changelog:__pkg__",
         "//tools/cube:__pkg__",
-        "//tools/release:__pkg__",
-        "//tools/testflight:__pkg__",
     ],
     deps = all_crate_deps(
         cargo_only = True,

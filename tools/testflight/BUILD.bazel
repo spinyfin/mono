@@ -17,7 +17,7 @@ rust_library(
     visibility = ["//tools/testflight:__pkg__"],
     deps = [
         "//lib/rust/git_utils",
-        "//lib/rust/process_runner",
+        "//lib/rust/release_process",
         "//tools/changelog:git_changelog_lib",
     ] + all_crate_deps(
         cargo_only = True,

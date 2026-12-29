@@ -186,6 +186,12 @@ fn fails(stderr: &str) -> std::result::Result<CommandOutput, RunnerError> {
 }
 
 impl CommandRunner for R2Forge {
+    fn fetch_public_bytes(&self, url: &str) -> std::result::Result<Option<Vec<u8>>, RunnerError> {
+        self.github.fetch_public_bytes(url)
+    }
+}
+
+impl release_process::CommandRunner for R2Forge {
     fn run(&self, command: &Command) -> std::result::Result<CommandOutput, RunnerError> {
         let line = std::iter::once(command.program.as_str())
             .chain(command.args.iter().map(String::as_str))
@@ -262,10 +268,6 @@ impl CommandRunner for R2Forge {
             ("gh", _) | ("buildkite-agent", _) => self.github.run(command),
             _ => panic!("unexpected command in R2Forge: {line}"),
         }
-    }
-
-    fn fetch_public_bytes(&self, url: &str) -> std::result::Result<Option<Vec<u8>>, RunnerError> {
-        self.github.fetch_public_bytes(url)
     }
 
     fn sleep(&self, _duration: Duration) {}

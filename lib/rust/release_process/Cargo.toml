@@ -1,0 +1,11 @@
+[package]
+name = "release-process"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+process-runner = { path = "../process_runner" }
+
+[dev-dependencies]
+tempfile.workspace = true

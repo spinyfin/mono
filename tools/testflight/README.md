@@ -42,8 +42,11 @@ Waits for the build to appear in App Store Connect and writes its `en-US`
 and exits non-zero unless Apple marks the build `VALID`. A second run on the
 same build updates the existing `en-US` localization instead of adding
 another. Apple's JWTs last 20 minutes; `finish` mints a replacement during a
-long wait. While waiting, a timeout, network failure, HTTP 408, 429 or 5xx
-uses up one attempt and is retried; other errors end the command at once.
+long wait. A timeout, network failure, HTTP 408, 429 or 5xx is retried.
+Polling uses its remaining attempts; app lookup and localization updates
+get three attempts with 5- and 10-second backoff. Each localization retry
+reads the current entry before writing, including after an uncertain POST
+result. Other errors end the command at once.
 
 ```
 testflight finish --bundle-id org.example.App --build-number 42 \

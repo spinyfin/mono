@@ -7178,8 +7178,8 @@ dependencies = [
  "git-utils",
  "git_changelog",
  "http-upload",
- "process-runner",
  "r2-client",
+ "release-process",
  "reqwest",
  "rustls",
  "serde",
@@ -7189,6 +7189,15 @@ dependencies = [
  "thiserror 1.0.69",
  "tokio",
  "toml",
+]
+
+[[package]]
+name = "release-process"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "process-runner",
+ "tempfile",
 ]
 
 [[package]]
@@ -8083,7 +8092,7 @@ dependencies = [
  "clap",
  "git-utils",
  "git_changelog",
- "process-runner",
+ "release-process",
  "serde",
  "serde_json",
  "tempfile",

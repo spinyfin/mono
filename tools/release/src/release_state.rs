@@ -455,7 +455,9 @@ mod tests {
         }
     }
 
-    impl CommandRunner for FixtureRunner {
+    impl CommandRunner for FixtureRunner {}
+
+    impl release_process::CommandRunner for FixtureRunner {
         fn run(&self, command: &Command) -> std::result::Result<CommandOutput, RunnerError> {
             self.calls.borrow_mut().push(command.clone());
             self.responses

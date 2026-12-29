@@ -1,10 +1,8 @@
 use std::time::Duration;
 
-use crate::altool::extract_jwt_from_altool_stderr;
 use crate::asc::{FinishRequest, en_us_localization_id, finish, parse_resource_list_for_test, write_curl_config};
 use crate::credentials::AppStoreConnectCredentials;
 use crate::fake_runner::{FAKE_ALTOOL_JWT, FakeRunner, GetFailure};
-use crate::runner::CommandRunner;
 
 fn credentials() -> AppStoreConnectCredentials {
     AppStoreConnectCredentials {
@@ -241,11 +239,6 @@ fn finish_requests_a_fresh_token_during_a_long_wait() {
 }
 
 #[test]
-fn generate_jwt_stdout_cannot_yield_a_token() {
-    assert!(extract_jwt_from_altool_stderr("").is_err());
-}
-
-#[test]
 fn missing_app_is_an_error() {
     let runner = FakeRunner::default().no_app();
     let err = finish(&runner, &credentials(), request("notes", false)).expect_err("no app");
@@ -270,12 +263,54 @@ fn build_that_never_appears_is_an_error() {
 }
 
 #[test]
-fn fake_now_advances_with_sleep() {
-    let runner = FakeRunner::default();
-    let start = runner.now();
-    runner.sleep(Duration::from_secs(20));
+fn app_and_localization_reads_retry_transient_errors() {
+    let runner = FakeRunner::default()
+        .fail_get("/apps", GetFailure::Status(429))
+        .fail_get("/betaBuildLocalizations", GetFailure::Timeout);
+    finish(&runner, &credentials(), request("Notes", false)).expect("recovered");
     assert_eq!(
-        runner.now().duration_since(start).expect("later"),
-        Duration::from_secs(20)
+        *runner.sleeps.borrow(),
+        [Duration::from_secs(5), Duration::from_secs(5)]
     );
+    assert_eq!(runner.mutations().len(), 1);
+}
+
+#[test]
+fn uncertain_post_is_reconciled_and_patched_instead_of_created_twice() {
+    let runner = FakeRunner::default().fail_mutation(503);
+    finish(&runner, &credentials(), request("Notes", false)).expect("recovered write");
+    let mutations = runner.mutations();
+    assert_eq!(mutations[0].0, "POST");
+    assert_eq!(mutations[1].0, "PATCH");
+    assert!(mutations[1].1.ends_with("/loc-new"));
+    assert_eq!(mutations.len(), 2);
+}
+
+#[test]
+fn localization_retries_stop_on_permanent_failure_or_exhaustion() {
+    for (status, expected) in [(403, 1), (503, 3)] {
+        let runner = FakeRunner::default()
+            .existing_en_us("loc-id")
+            .fail_mutation(status)
+            .fail_mutation(status)
+            .fail_mutation(status);
+        let error = finish(&runner, &credentials(), request("Notes", false)).expect_err("failed write");
+        assert!(error.to_string().contains(&status.to_string()), "{error}");
+        assert_eq!(runner.mutations().len(), expected);
+        assert_eq!(runner.sleeps.borrow().len(), expected - 1);
+    }
+}
+
+#[test]
+fn app_lookup_retries_stop_on_permanent_failure_or_exhaustion() {
+    for (status, expected) in [(403, 1), (503, 3)] {
+        let runner = FakeRunner::default()
+            .fail_get("/apps", GetFailure::Status(status))
+            .fail_get("/apps", GetFailure::Status(status))
+            .fail_get("/apps", GetFailure::Status(status));
+        let error = finish(&runner, &credentials(), request("Notes", false)).expect_err("failed lookup");
+        assert!(error.to_string().contains(&status.to_string()), "{error}");
+        assert!(runner.mutations().is_empty());
+        assert_eq!(runner.sleeps.borrow().len(), expected - 1);
+    }
 }

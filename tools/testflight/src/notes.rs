@@ -12,8 +12,6 @@ use crate::runner::{Command, CommandRunner};
 /// beta-build documentation confirms its limit.
 pub(crate) const WHATS_NEW_LIMIT: usize = 3_500;
 const TRUNCATION_SUFFIX: &str = "\n…";
-const EMPTY_CHANGELOG: &str = "No changes.";
-const GIT_UNSHALLOW_TIMEOUT: Duration = Duration::from_secs(5 * 60);
 
 /// Arguments for [`generate_notes`].
 pub struct NotesRequest<'a> {
@@ -47,18 +45,12 @@ pub fn generate_notes<R: CommandRunner>(runner: &R, request: NotesRequest<'_>) -
         repo_slug,
         enrich: false,
     })?;
-    let rendered = PlainTextRenderer.render(&range);
-    Ok(bound_notes(&rendered, request.empty_text))
-}
-
-pub(crate) fn bound_notes(rendered: &str, empty_text: &str) -> String {
-    let notes = rendered.trim();
-    let body = if notes.is_empty() || notes == EMPTY_CHANGELOG {
-        empty_text
+    let notes = if range.entries.is_empty() {
+        request.empty_text.to_owned()
     } else {
-        notes
+        PlainTextRenderer.render(&range).trim().to_owned()
     };
-    truncate_whats_new(body)
+    Ok(truncate_whats_new(&notes))
 }
 
 pub(crate) fn truncate_whats_new(notes: &str) -> String {
@@ -71,25 +63,7 @@ pub(crate) fn truncate_whats_new(notes: &str) -> String {
 }
 
 fn ensure_full_history<R: CommandRunner>(runner: &R, repo_path: &Path) -> Result<()> {
-    let is_shallow = git(
-        runner,
-        repo_path,
-        ["rev-parse", "--is-shallow-repository"],
-        Duration::from_secs(30),
-    )?;
-    match is_shallow.trim() {
-        "true" => {
-            git(
-                runner,
-                repo_path,
-                ["fetch", "--unshallow", "origin"],
-                GIT_UNSHALLOW_TIMEOUT,
-            )?;
-            Ok(())
-        }
-        "false" => Ok(()),
-        value => bail!("git rev-parse --is-shallow-repository returned unexpected value `{value}`"),
-    }
+    release_process::history::ensure_full_history(runner, Some(repo_path))
 }
 
 fn repo_slug_from_origin<R: CommandRunner>(runner: &R, repo_path: &Path) -> Result<String> {

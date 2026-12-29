@@ -1,4 +1,3 @@
-use std::fs;
 use std::path::Path;
 use std::time::{Duration, SystemTime};
 
@@ -145,9 +144,9 @@ fn is_retryable_status(status: u16) -> bool {
 }
 
 pub(crate) fn write_curl_config(path: &Path, jwt: &str) -> Result<()> {
-    fs::write(
+    crate::secret_file::write(
         path,
-        format!("header = \"Authorization: Bearer {jwt}\"\nheader = \"Accept: application/vnd.api+json\"\n"),
+        &format!("header = \"Authorization: Bearer {jwt}\"\nheader = \"Accept: application/vnd.api+json\"\n"),
     )
     .with_context(|| {
         format!(
@@ -155,16 +154,6 @@ pub(crate) fn write_curl_config(path: &Path, jwt: &str) -> Result<()> {
             path.display()
         )
     })?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(path, fs::Permissions::from_mode(0o600)).with_context(|| {
-            format!(
-                "failed to set permissions on App Store Connect curl configuration `{}`",
-                path.display()
-            )
-        })?;
-    }
     Ok(())
 }
 
@@ -184,9 +173,7 @@ pub fn finish<R: CommandRunner>(
         bail!("TestFlight notes are empty");
     }
     let (_key_dir, key_file) = stage_private_key(credentials)?;
-    let curl_dir = tempfile::Builder::new()
-        .prefix("testflight-curl-")
-        .tempdir()
+    let curl_dir = crate::secret_file::tempdir("testflight-curl-")
         .context("failed to create a temporary directory for the App Store Connect curl configuration")?;
     let curl_config = curl_dir.path().join("curl.conf");
     let mut session = AscSession {
@@ -198,38 +185,27 @@ pub fn finish<R: CommandRunner>(
         jwt_refresh_after: request.jwt_refresh_after,
     };
     session.mint()?;
-    let publish_result = (|| -> Result<()> {
-        let app_id = session.resolve_app_id(request.bundle_id)?;
-        let build_id = session.wait_for_build_id(
-            &app_id,
+    let app_id = session.resolve_app_id(request.bundle_id)?;
+    let build_id = session.wait_for_build_id(
+        &app_id,
+        request.build_number,
+        request.poll_attempts,
+        request.poll_interval,
+    )?;
+    session.upsert_en_us_localization(&build_id, &whats_new)?;
+    println!(
+        "Published en-US TestFlight release notes for build {}.",
+        request.build_number
+    );
+    if request.wait_valid {
+        session.wait_until_valid(
+            &build_id,
             request.build_number,
             request.poll_attempts,
             request.poll_interval,
         )?;
-        session.upsert_en_us_localization(&build_id, &whats_new)?;
-        println!(
-            "Published en-US TestFlight release notes for build {}.",
-            request.build_number
-        );
-        if request.wait_valid {
-            session.wait_until_valid(
-                &build_id,
-                request.build_number,
-                request.poll_attempts,
-                request.poll_interval,
-            )?;
-        }
-        Ok(())
-    })();
-    let cleanup_result = fs::remove_file(&curl_config).map_err(|err| {
-        anyhow::anyhow!("failed to remove App Store Connect curl configuration after publishing release notes: {err}")
-    });
-    match (publish_result, cleanup_result) {
-        (Ok(()), Ok(())) => Ok(()),
-        (Err(publish_err), Ok(())) => Err(publish_err),
-        (Ok(()), Err(cleanup_err)) => Err(cleanup_err),
-        (Err(publish_err), Err(cleanup_err)) => Err(anyhow::anyhow!("{publish_err}; {cleanup_err}")),
     }
+    Ok(())
 }
 
 struct AscSession<'a, R: CommandRunner> {
@@ -260,12 +236,32 @@ impl<'a, R: CommandRunner> AscSession<'a, R> {
         Ok(())
     }
 
+    /// Retry the whole operation so uncertain writes are reconciled by a read.
+    fn retry<T>(&mut self, mut operation: impl FnMut(&mut Self) -> Result<T>) -> Result<T> {
+        const ATTEMPTS: usize = 3;
+        for attempt in 1..=ATTEMPTS {
+            match operation(self) {
+                Ok(value) => return Ok(value),
+                Err(error)
+                    if attempt < ATTEMPTS && error.downcast_ref::<CurlError>().is_some_and(|error| error.retryable) =>
+                {
+                    println!("App Store Connect request failed ({attempt}/{ATTEMPTS}), retrying: {error}");
+                    self.runner.sleep(Duration::from_secs(5 * attempt as u64));
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        unreachable!("the last attempt returns")
+    }
+
     fn resolve_app_id(&mut self, bundle_id: &str) -> Result<String> {
-        self.ensure_jwt()?;
         // The filter can also match longer bundle IDs, so compare exactly.
         let url = format!("{APP_STORE_CONNECT_API}/apps?filter[bundleId]={bundle_id}&limit=200");
-        let apps: AppList =
-            serde_json::from_str(&self.asc_get(&url)?).context("invalid App Store Connect apps response")?;
+        let apps: AppList = serde_json::from_str(&self.retry(|session| {
+            session.ensure_jwt()?;
+            Ok(session.asc_get(&url)?)
+        })?)
+        .context("invalid App Store Connect apps response")?;
         apps.data
             .into_iter()
             .find(|app| app.attributes.bundle_id == bundle_id)
@@ -308,6 +304,10 @@ impl<'a, R: CommandRunner> AscSession<'a, R> {
     }
 
     fn upsert_en_us_localization(&mut self, build_id: &str, whats_new: &str) -> Result<()> {
+        self.retry(|session| session.upsert_en_us_localization_once(build_id, whats_new))
+    }
+
+    fn upsert_en_us_localization_once(&mut self, build_id: &str, whats_new: &str) -> Result<()> {
         let attributes = serde_json::json!({ "whatsNew": whats_new });
         if let Some(localization_id) = self.existing_en_us_localization_id(build_id)? {
             let payload = serde_json::json!({

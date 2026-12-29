@@ -15,6 +15,28 @@ struct InterruptedUpload {
 }
 
 impl CommandRunner for InterruptedUpload {
+    fn upload_file(&self, request: &UploadRequest) -> Result<(), RunnerError> {
+        assert!(self.state.borrow().is_none(), "a leftover asset would cause HTTP 422");
+        assert_eq!(std::fs::read(&request.source).expect("body"), b"payload");
+        self.attempts.set(self.attempts.get() + 1);
+        if self.attempts.get() == 1
+            || (self.requires_progress_only
+                && !(request.config.overall_timeout.is_none()
+                    && request.config.average_rate_grace.is_some()
+                    && (1..UploadConfig::default().min_bytes_per_second)
+                        .contains(&request.config.min_bytes_per_second)))
+        {
+            *self.state.borrow_mut() = Some(self.leftover_state);
+            self.published.set(self.publish_after_failure);
+            Err(RunnerError::new("interrupted connection"))
+        } else {
+            *self.state.borrow_mut() = Some("uploaded");
+            Ok(())
+        }
+    }
+}
+
+impl release_process::CommandRunner for InterruptedUpload {
     fn run(&self, command: &Command) -> Result<CommandOutput, RunnerError> {
         let args: Vec<_> = command.args.iter().map(String::as_str).collect();
         let stdout = match args.as_slice() {
@@ -68,26 +90,6 @@ impl CommandRunner for InterruptedUpload {
             stdout,
             stderr: String::new(),
         })
-    }
-
-    fn upload_file(&self, request: &UploadRequest) -> Result<(), RunnerError> {
-        assert!(self.state.borrow().is_none(), "a leftover asset would cause HTTP 422");
-        assert_eq!(std::fs::read(&request.source).expect("body"), b"payload");
-        self.attempts.set(self.attempts.get() + 1);
-        if self.attempts.get() == 1
-            || (self.requires_progress_only
-                && !(request.config.overall_timeout.is_none()
-                    && request.config.average_rate_grace.is_some()
-                    && (1..UploadConfig::default().min_bytes_per_second)
-                        .contains(&request.config.min_bytes_per_second)))
-        {
-            *self.state.borrow_mut() = Some(self.leftover_state);
-            self.published.set(self.publish_after_failure);
-            Err(RunnerError::new("interrupted connection"))
-        } else {
-            *self.state.borrow_mut() = Some("uploaded");
-            Ok(())
-        }
     }
 
     fn sleep(&self, _duration: Duration) {}
