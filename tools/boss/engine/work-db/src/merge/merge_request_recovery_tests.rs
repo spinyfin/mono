@@ -312,6 +312,34 @@ fn trigger_ended_merge_request_clears_conflict_dequeue_without_new_head() {
 }
 
 #[test]
+fn request_ended_before_dequeue_is_observed_suppresses_conflict_replay() {
+    // The request ends before the poller sees the dequeue, so there is no
+    // watermark and only `ended_at` can recognize the replayed event.
+    let db = test_db();
+    let (product, id) = seed_review_chore(&db, "ended-before-dequeue");
+    db.record_merge_intent(&id, PR, Some("original")).unwrap();
+    db.connect()
+        .unwrap()
+        .execute("UPDATE tasks SET parked_at = '10' WHERE id = ?1", [&id])
+        .unwrap();
+
+    let (status, watermark, ended_at): (String, Option<i64>, i64) = db
+        .connect()
+        .unwrap()
+        .query_row(
+            "SELECT status, last_dequeue_at, CAST(ended_at AS INTEGER) FROM merge_intents WHERE work_item_id = ?1",
+            [&id],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .unwrap();
+    assert_eq!(status, boss_protocol::MERGE_INTENT_INVALIDATED);
+    assert_eq!(watermark, None);
+    assert!(ended_at >= 2, "the replayed event must not postdate the end");
+
+    assert_conflict_dequeue_stays_cleared_after_replay(&db, &product, &id, Some("original"));
+}
+
+#[test]
 fn reconcile_clears_orphan_intent_dequeue_reason() {
     // The intent still names a conflict that the task no longer records.
     let db = test_db();
