@@ -117,7 +117,8 @@ final class ActivityFeedTests: XCTestCase {
 
         state.jumpToNewHead()
         XCTAssertEqual(state.newAboveCount, 0)
-        XCTAssertEqual(state.headRevision, revision + 1)
+        XCTAssertFalse(state.pinVisibleRow)
+        XCTAssertEqual(state.headRevision, revision, "jumping only scrolls the existing list")
         XCTAssertEqual(state.events.map(\.id), busy.map(\.id))
     }
 
@@ -219,7 +220,7 @@ final class ActivityFeedTests: XCTestCase {
         let revision = state.headRevision
         let cursor = state.nextCursor
         state.pinVisibleRow = true
-        state.anchorRowID = reading
+        state.viewport.anchorRowID = reading
         let arrived = ActivityFeedFixtures.many(1_203)
         state.begin(requestID: "r", purpose: .refresh, key: state.key!)
         state.receive(
@@ -241,7 +242,7 @@ final class ActivityFeedTests: XCTestCase {
         let reading = shown.last!.id
         let revision = state.headRevision
         state.pinVisibleRow = true
-        state.anchorRowID = reading
+        state.viewport.anchorRowID = reading
         state.begin(requestID: "r", purpose: .refresh, key: state.key!)
         state.receive(
             ActivityFeedPage(
@@ -270,7 +271,7 @@ final class ActivityFeedTests: XCTestCase {
         let shown = Array(many.suffix(50))
         var state = ActivityFeedFixtures.loaded(shown)
         state.pinVisibleRow = true
-        state.anchorRowID = shown.last!.id
+        state.viewport.anchorRowID = shown.last!.id
         let headCursor = ActivityFeedCursor(epochId: "task_status_audit_v1", seq: many[49].ledgerId)
         state.begin(requestID: "r", purpose: .refresh, key: state.key!)
         state.receive(
@@ -305,7 +306,7 @@ final class ActivityFeedTests: XCTestCase {
         let reading = shown.last!.id
         let revision = state.headRevision
         state.pinVisibleRow = true
-        state.anchorRowID = reading
+        state.viewport.anchorRowID = reading
         state.begin(requestID: "r", purpose: .refresh, key: state.key!)
         state.receive(ActivityFeedPage(events: all), requestID: "r")
         XCTAssertEqual(state.events.last?.id, reading, "the tail row being read is not trimmed")
@@ -322,8 +323,8 @@ final class ActivityFeedTests: XCTestCase {
         let reading = visible.first!.id
         let revision = state.headRevision
         state.pinVisibleRow = true
-        state.anchorRowID = reading
-        state.visibleRowIDs = Set(visible.map(\.id))
+        state.viewport.anchorRowID = reading
+        state.viewport.visibleRowIDs = Set(visible.map(\.id))
         state.begin(requestID: "r", purpose: .refresh, key: state.key!)
         state.receive(ActivityFeedPage(events: all), requestID: "r")
         for event in visible {
@@ -551,7 +552,7 @@ final class ActivityFeedTests: XCTestCase {
         let busy = ActivityFeedFixtures.busyDay()
         reply(model, Array(busy.dropFirst(3)))
         model.activityFeed.pinVisibleRow = true
-        model.activityFeed.anchorRowID = busy[3].id
+        model.activityFeed.viewport.anchorRowID = busy[3].id
         model.refreshActivityFeedNow()
         reply(model, busy)
         XCTAssertEqual(model.activityFeed.newAboveCount, 3)
@@ -562,7 +563,7 @@ final class ActivityFeedTests: XCTestCase {
         model.setActivityFeedFilters(filters)
         XCTAssertFalse(model.activityFeed.pinVisibleRow)
         XCTAssertEqual(model.activityFeed.newAboveCount, 0)
-        XCTAssertNil(model.activityFeed.anchorRowID)
+        XCTAssertNil(model.activityFeed.viewport.anchorRowID)
         reply(model, [busy[0]])
         let revision = model.activityFeed.headRevision
         let follow = model.activityFeed.followHeadGeneration
@@ -576,7 +577,7 @@ final class ActivityFeedTests: XCTestCase {
         XCTAssertEqual(model.activityFeed.followHeadGeneration, follow + 1)
 
         model.activityFeed.pinVisibleRow = true
-        model.activityFeed.anchorRowID = busy[0].id
+        model.activityFeed.viewport.anchorRowID = busy[0].id
         model.activityFeedDisappeared()
         XCTAssertFalse(model.activityFeed.pinVisibleRow)
         XCTAssertEqual(model.activityFeed.newAboveCount, 0)
@@ -980,13 +981,77 @@ final class ActivityFeedTests: XCTestCase {
         }
     }
 
+    func testHostedScrollingPublishesNothingAndForgetsRowsLeftBehind() throws {
+        try AccessibilityTestHelpers.withAccessibilityTree {
+            let all = ActivityFeedFixtures.many(203)
+            let shown = Array(all.dropFirst(3))
+            let (model, _) = connectedModel()
+            model.activityFeedAppeared()
+            reply(model, shown)
+
+            let window = NSWindow(
+                contentRect: NSRect(x: 0, y: 0, width: 760, height: 640),
+                styleMask: [.titled], backing: .buffered, defer: false)
+            window.isReleasedWhenClosed = false
+            let host = NSHostingView(rootView: ActivityFeedWindow(loadsOnAppear: false)
+                .environmentObject(model).frame(width: 760, height: 640))
+            window.contentView = host
+            defer { window.close() }
+            settleHostedFeed(host)
+
+            let expandID = shown[0].id
+            let header = try XCTUnwrap(
+                AccessibilityTestHelpers.findIdentifier("history-disclosure-\(expandID)", in: host))
+            XCTAssertTrue(AccessibilityTestHelpers.performPress(header))
+            settleHostedFeed(host)
+
+            let scroll = try XCTUnwrap(Self.scrollView(in: host))
+            for _ in 0..<3 {
+                try sendScrollWheel(delta: -200, to: scroll)
+                settleHostedFeed(host)
+            }
+            XCTAssertTrue(model.activityFeed.pinVisibleRow)
+            let viewport = model.activityFeed.viewport
+            let before = viewport.visibleRowIDs
+            var publishes = 0
+            let observer = model.objectWillChange.sink { publishes += 1 }
+            defer { observer.cancel() }
+            for _ in 0..<5 {
+                try sendScrollWheel(delta: -400, to: scroll)
+                settleHostedFeed(host)
+            }
+            XCTAssertNotEqual(viewport.visibleRowIDs, before, "the scroll changed which rows show")
+            XCTAssertEqual(publishes, 0, "viewport bookkeeping must not invalidate observing views")
+            let leftBehind = viewport.visibleRowIDs
+            XCTAssertFalse(leftBehind.isEmpty)
+
+            model.refreshActivityFeedNow()
+            reply(model, all)
+            settleHostedFeed(host)
+            let jump = try XCTUnwrap(
+                AccessibilityTestHelpers.findButton(labeled: "3 new events", in: host))
+            XCTAssertTrue(AccessibilityTestHelpers.performPress(jump))
+            settleHostedFeed(host)
+
+            XCTAssertLessThanOrEqual(contentOffsetFromTop(scroll), 8, "the jump scrolls to the head")
+            XCTAssertTrue(viewport.visibleRowIDs.contains(all[0].id))
+            XCTAssertTrue(
+                viewport.visibleRowIDs.isDisjoint(with: leftBehind),
+                "rows left behind by the jump must not be trimmed around")
+            let headerAfter = try XCTUnwrap(
+                AccessibilityTestHelpers.findIdentifier("history-disclosure-\(expandID)", in: host))
+            XCTAssertEqual(AccessibilityTestHelpers.value(of: headerAfter) as? String, "expanded")
+            withExtendedLifetime(window) {}
+        }
+    }
+
     func testPinnedGapRefreshPagesUntilTheShownRowsOverlap() {
         let many = ActivityFeedFixtures.many(120)
         let (model, sent) = connectedModel()
         model.activityFeedAppeared()
         reply(model, Array(many.suffix(50)))
         model.activityFeed.pinVisibleRow = true
-        model.activityFeed.anchorRowID = many.last!.id
+        model.activityFeed.viewport.anchorRowID = many.last!.id
         let revision = model.activityFeed.headRevision
         let reading = many.last!.id
         model.refreshActivityFeedNow()
@@ -1010,7 +1075,7 @@ final class ActivityFeedTests: XCTestCase {
         model.activityFeedAppeared()
         reply(model, Array(many.suffix(50)))
         model.activityFeed.pinVisibleRow = true
-        model.activityFeed.anchorRowID = many.last!.id
+        model.activityFeed.viewport.anchorRowID = many.last!.id
         let reading = many.last!.id
         model.refreshActivityFeedNow()
         reply(

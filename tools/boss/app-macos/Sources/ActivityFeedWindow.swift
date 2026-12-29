@@ -15,7 +15,6 @@ struct ActivityFeedWindow: View {
     /// rows above it are dropped. Follow-head uses a top-edge target, not the
     /// first row, so the day header stays in view and the offset stays at 0.
     @State private var scrollPosition = ScrollPosition(idType: String.self)
-    @State private var viewportHeight: CGFloat = 640
     @AppStorage(SecondaryWindowMenu.activity.defaultsKey, store: BossDefaults.store) private var isOpen = false
 
     private static let topEdgePrefix = "activity-feed-top-"
@@ -160,18 +159,19 @@ struct ActivityFeedWindow: View {
                                 openLink: { link, _ in open(link, row: row) },
                                 reveal: { reveal(row.event.event.workItemId, row: row) }
                             )
-                            .onGeometryChange(for: CGRect.self) { proxy in
-                                proxy.frame(in: .scrollView)
-                            } action: { frame in
-                                rowPositionProbe?(row.id, frame.minY)
-                                let visible = frame.maxY > 0 && frame.minY < viewportHeight
-                                if visible {
-                                    if !model.activityFeed.visibleRowIDs.contains(row.id) {
-                                        model.activityFeed.visibleRowIDs.insert(row.id)
-                                    }
-                                } else if model.activityFeed.visibleRowIDs.contains(row.id) {
-                                    model.activityFeed.visibleRowIDs.remove(row.id)
-                                }
+                            .onGeometryChange(for: CGFloat.self) { proxy in
+                                proxy.frame(in: .scrollView).minY
+                            } action: { top in
+                                rowPositionProbe?(row.id, top)
+                            }
+                            // A small threshold, so a row taller than the
+                            // viewport still counts while it is being read.
+                            .onScrollVisibilityChange(threshold: 0.01) { isVisible in
+                                state.viewport.noteRowVisibility(row.id, isVisible: isVisible)
+                            }
+                            // A destroyed row reports no visibility change.
+                            .onDisappear {
+                                state.viewport.noteRowVisibility(row.id, isVisible: false)
                             }
                         }
                     } header: {
@@ -190,11 +190,10 @@ struct ActivityFeedWindow: View {
         .scrollPosition($scrollPosition)
         .id(state.headRevision)
         .accessibilityIdentifier("activity-feed-list")
-        .onScrollGeometryChange(for: ActivityFeedScrollMetrics.self) { geo in
-            ActivityFeedScrollMetrics(offset: geo.contentOffset.y, height: geo.containerSize.height)
-        } action: { _, metrics in
-            viewportHeight = metrics.height
-            updatePin(atTop: metrics.offset <= 8)
+        .onScrollGeometryChange(for: CGFloat.self) { geo in
+            geo.contentOffset.y
+        } action: { _, offset in
+            updatePin(atTop: offset <= 8)
         }
         .onChange(of: state.headRevision) { _, _ in
             scrollPosition.scrollTo(edge: .top)
@@ -207,7 +206,7 @@ struct ActivityFeedWindow: View {
         }
         .onChange(of: scrollPosition) { _, position in
             guard let id = position.viewID(type: String.self), isFeedRowID(id) else { return }
-            model.activityFeed.anchorRowID = id
+            state.viewport.anchorRowID = id
             if id != state.events.first?.id {
                 updatePin(atTop: false)
             }
@@ -383,11 +382,6 @@ private struct ActivityFeedFilterBar: View {
             set: { on in set { if on { $0.types.insert(type) } else { $0.types.remove(type) } } }
         )
     }
-}
-
-private struct ActivityFeedScrollMetrics: Equatable {
-    var offset: CGFloat
-    var height: CGFloat
 }
 
 /// One feed row: the history row (time, sentence, links) with the item it is

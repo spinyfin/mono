@@ -173,6 +173,32 @@ struct ActivityFeedPendingRequest: Equatable, Sendable {
     let generation: UInt64
 }
 
+/// Which rows are in the viewport. Scrolling rewrites this continuously and
+/// nothing draws from it, so it is a plain reference: writing through it does
+/// not publish the state that holds it. A pinned trim reads it.
+final class ActivityFeedViewport {
+    /// The row at the top of the viewport, used so a pinned trim cannot
+    /// drop the range being read.
+    var anchorRowID: String?
+    /// Rows currently intersecting the viewport. A pinned trim cannot drop
+    /// these, including rows below the topmost visible one.
+    var visibleRowIDs: Set<String> = []
+
+    func noteRowVisibility(_ id: String, isVisible: Bool) {
+        if isVisible {
+            visibleRowIDs.insert(id)
+        } else {
+            visibleRowIDs.remove(id)
+        }
+    }
+
+    /// The list is about to be replaced, so none of its rows are on screen.
+    func clear() {
+        anchorRowID = nil
+        visibleRowIDs = []
+    }
+}
+
 /// Everything the Activity window shows, with the rules that keep rendering
 /// bounded and keep the row being read where it is.
 struct ActivityFeedState {
@@ -195,12 +221,7 @@ struct ActivityFeedState {
     /// True while the person has scrolled away from the newest row, so a
     /// refresh inserts above without moving the row they are reading.
     var pinVisibleRow = false
-    /// The row at the top of the viewport, used so a pinned trim cannot
-    /// drop the range being read.
-    var anchorRowID: String?
-    /// Rows currently intersecting the viewport. A pinned trim cannot drop
-    /// these, including rows below the topmost visible one.
-    var visibleRowIDs: Set<String> = []
+    let viewport = ActivityFeedViewport()
     /// How many newly inserted events sit above the pinned row. Zero when
     /// the list is following the head.
     private(set) var newAboveCount = 0
@@ -264,8 +285,7 @@ struct ActivityFeedState {
             newestSeenLedgerID = 0
             newAboveCount = 0
             pinVisibleRow = false
-            anchorRowID = nil
-            visibleRowIDs = []
+            viewport.clear()
             bridging = []
             bridgingCursor = nil
             olderError = nil
@@ -339,7 +359,6 @@ struct ActivityFeedState {
         guard newAboveCount > 0 else { return }
         newAboveCount = 0
         pinVisibleRow = false
-        headRevision += 1
     }
 
     /// The list is back at the newest row, so the jump indicator can clear.
@@ -351,8 +370,7 @@ struct ActivityFeedState {
     mutating func resetVisibleFollow() {
         pinVisibleRow = false
         newAboveCount = 0
-        anchorRowID = nil
-        visibleRowIDs = []
+        viewport.clear()
     }
 
     private mutating func report(_ message: String, purpose: ActivityFeedPurpose) {
@@ -363,9 +381,8 @@ struct ActivityFeedState {
         guard purpose == .bridge else { return }
         bridging = []
         bridgingCursor = nil
-        // Leave newestSeenLedgerID and droppedNewerCount alone so the next
-        // refresh still sees the gap and restarts the fill. Marking the head
-        // seen or dropped here made Retry and catch-up return with nothing.
+        // The head stays unseen until its rows are inserted, so Retry and
+        // catch-up restart the fill.
     }
 
     private mutating func refreshed(_ page: ActivityFeedPage) {
@@ -407,8 +424,7 @@ struct ActivityFeedState {
             droppedNewerCount = 0
             newAboveCount = 0
             pinVisibleRow = false
-            anchorRowID = nil
-            visibleRowIDs = []
+            viewport.clear()
             bridging = []
             bridgingCursor = nil
             headRevision += 1
@@ -509,7 +525,7 @@ struct ActivityFeedState {
             }
         }
         events = kept
-        visibleRowIDs = visibleRowIDs.intersection(Set(kept.map(\.id)))
+        viewport.visibleRowIDs.formIntersection(kept.map(\.id))
         sections = Self.sections(kept)
         nextCursor = next
     }
@@ -517,8 +533,8 @@ struct ActivityFeedState {
     /// The lowest row that must stay: the last visible row, else the topmost
     /// visible (anchor). Rows above this in the newest-first list are newer.
     private func spareTrimIndex(in kept: [ActivityFeedEvent]) -> Int? {
-        let visible = visibleRowIDs.compactMap { id in kept.firstIndex { $0.id == id } }.max()
-        let anchor = anchorRowID.flatMap { id in kept.firstIndex { $0.id == id } }
+        let visible = viewport.visibleRowIDs.compactMap { id in kept.firstIndex { $0.id == id } }.max()
+        let anchor = viewport.anchorRowID.flatMap { id in kept.firstIndex { $0.id == id } }
         return [visible, anchor].compactMap { $0 }.max()
     }
 
