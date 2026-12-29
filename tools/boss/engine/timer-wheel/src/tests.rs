@@ -138,3 +138,63 @@ async fn dropping_the_wheel_stops_delivery() {
         "only the directly-published sentinel arrives; the aborted wheel never fired deadline_1",
     );
 }
+
+#[tokio::test(start_paused = true)]
+async fn active_queue_accepts_earlier_deadlines_and_reuses_expired_ids() {
+    let bus = Arc::new(EventBus::new());
+    let mut sub = bus.subscribe(TopicFilter::kind(EventKind::Timer));
+    let wheel = TimerWheel::spawn(Arc::clone(&bus));
+    wheel.schedule_after("later", Duration::from_secs(100));
+    tokio::task::yield_now().await;
+    wheel.schedule_after("earlier", Duration::from_secs(10));
+    assert_eq!(
+        sub.recv().await,
+        Some(Event::Timer {
+            deadline_id: "earlier".into()
+        })
+    );
+    wheel.cancel("later");
+    tokio::task::yield_now().await;
+    wheel.schedule_after("earlier", Duration::from_secs(5));
+    assert_eq!(
+        sub.recv().await,
+        Some(Event::Timer {
+            deadline_id: "earlier".into()
+        })
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn active_queue_resets_deadlines_in_both_directions() {
+    let bus = Arc::new(EventBus::new());
+    let mut sub = bus.subscribe(TopicFilter::kind(EventKind::Timer));
+    let wheel = TimerWheel::spawn(Arc::clone(&bus));
+    let start = tokio::time::Instant::now();
+    wheel.schedule_after("postponed", Duration::from_secs(10));
+    wheel.schedule_after("advanced", Duration::from_secs(100));
+    tokio::task::yield_now().await;
+    wheel.schedule_after("postponed", Duration::from_secs(200));
+    wheel.schedule_after("advanced", Duration::from_secs(5));
+    assert_eq!(
+        sub.recv().await,
+        Some(Event::Timer {
+            deadline_id: "advanced".into()
+        })
+    );
+    assert!(start.elapsed() < Duration::from_secs(10));
+    assert_eq!(
+        sub.recv().await,
+        Some(Event::Timer {
+            deadline_id: "postponed".into()
+        })
+    );
+    assert!(start.elapsed() >= Duration::from_secs(200));
+    wheel.cancel("postponed");
+    wheel.schedule_after("sentinel", Duration::from_secs(1));
+    assert_eq!(
+        sub.recv().await,
+        Some(Event::Timer {
+            deadline_id: "sentinel".into()
+        })
+    );
+}

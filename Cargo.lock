@@ -1463,6 +1463,7 @@ dependencies = [
  "boss-http-retry",
  "boss-protocol",
  "git-utils",
+ "hashlink",
  "serde",
  "serde_json",
  "sha2",
@@ -1846,6 +1847,7 @@ dependencies = [
  "boss-http-retry",
  "boss-protocol",
  "git-utils",
+ "hashlink",
  "serde_json",
  "thiserror 1.0.69",
  "tokio",
@@ -3278,6 +3280,7 @@ dependencies = [
  "boss-event-bus",
  "boss-task-scope",
  "tokio",
+ "tokio-util",
 ]
 
 [[package]]
@@ -8268,6 +8271,7 @@ dependencies = [
  "futures-core",
  "futures-sink",
  "pin-project-lite",
+ "slab",
  "tokio",
 ]
 

@@ -8,6 +8,7 @@ workspace = "../../../.."
 boss-task-scope = { path = "../task-scope" }
 boss-event-bus = { path = "../event-bus" }
 tokio = { workspace = true, features = ["sync", "time", "rt"] }
+tokio-util = { workspace = true, features = ["time"] }
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["macros", "rt", "rt-multi-thread", "test-util"] }
