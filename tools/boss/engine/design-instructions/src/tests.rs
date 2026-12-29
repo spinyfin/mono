@@ -30,6 +30,18 @@ fn user() -> InstructionAuthor {
 }
 
 #[test]
+fn migration_replay_preserves_existing_evidence() {
+    let db = database();
+    let record = snapshot("before_upgrade", user(), 1);
+    capture(&db, &record).unwrap();
+    migrate(&db).unwrap();
+    assert_eq!(
+        resolve(&db, "design", &record.reference).unwrap().unwrap().snapshot,
+        record
+    );
+}
+
+#[test]
 fn trusted_identity_is_positive_evidence_not_an_absence_of_agent_identity() {
     assert!(matches!(user(), InstructionAuthor::RegisteredApp { peer_pid: 10 }));
     assert_eq!(

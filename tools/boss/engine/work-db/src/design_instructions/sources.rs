@@ -34,7 +34,9 @@ pub(super) fn comment(conn: &Connection, id: &str, author: InstructionAuthor) ->
     };
     let owner = crate::products_design::resolve_doc_owner_on(conn, &comment.artifact_kind, &comment.artifact_id)?;
     let design_id = match owner {
-        Some(owner) => design_for_item(conn, &owner.task_id)?,
+        Some(owner) => query_task(conn, &owner.chain_root_id)?
+            .filter(|task| task.kind == TaskKind::Design)
+            .map(|task| task.id),
         None if comment.artifact_kind == "work_item" => design_for_item(conn, &comment.artifact_id)?,
         None => None,
     };

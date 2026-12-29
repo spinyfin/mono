@@ -37,6 +37,39 @@ fn reference(comment: &WorkComment) -> InstructionRef {
 }
 
 #[tokio::test]
+async fn investigation_document_in_the_same_project_is_not_the_design_document() {
+    let db = mem_db();
+    let (design, _) = seed_design_owned_artifact(&db);
+    let investigation = db
+        .create_investigation(
+            boss_protocol::CreateInvestigationInput::builder()
+                .product_id(&design.product_id)
+                .project_id(design.project_id.as_ref().unwrap())
+                .name("Investigate coordinator memory")
+                .build(),
+        )
+        .unwrap();
+    db.set_task_doc_pointer(
+        &investigation.id,
+        Some("git@github.com:o/r.git"),
+        Some("main"),
+        Some("docs/investigation.md"),
+    )
+    .unwrap();
+    let comment = comment(
+        &db,
+        "pr_doc:git@github.com:o/r.git:main:docs/investigation.md",
+        author(),
+    );
+    assert_eq!(
+        db.resolve_design_instruction(&design.id, &reference(&comment))
+            .await
+            .unwrap(),
+        Err(InstructionRefusal::AnotherDesign)
+    );
+}
+
+#[tokio::test]
 async fn genuine_comment_resolves_but_spoofed_legacy_missing_and_other_design_do_not() {
     let db = mem_db();
     let (design, artifact) = seed_design_owned_artifact(&db);
