@@ -80,14 +80,8 @@ pub fn extract_breakdown_entries(doc: &str) -> Vec<BreakdownEntry> {
     bullet_entries
 }
 
-/// True when `line`, trimmed, opens or closes a fenced code block (``` or
-/// ~~~, at least 3 chars). Callers toggle an `in_fence` flag on this so a
-/// `### `/numbered-looking line inside a fence is never mistaken for an
-/// entry marker — mirrors the fence handling in
-/// `boss_engine_editorial::split_markdown_segments`.
-fn is_fence_delimiter(line: &str) -> bool {
-    let trimmed = line.trim();
-    trimmed.starts_with("```") || trimmed.starts_with("~~~")
+fn in_fenced_line(start: usize, end: usize, ranges: &[std::ops::Range<usize>]) -> bool {
+    ranges.iter().any(|range| start < range.end && end > range.start)
 }
 
 /// Split a breakdown section on `###` headings into entries. Skips a leading
@@ -129,17 +123,14 @@ pub fn parse_numbered_entries(section: &str) -> Vec<BreakdownEntry> {
     let mut entries = Vec::new();
     let mut current_title: Option<String> = None;
     let mut body_lines: Vec<&str> = Vec::new();
-    let mut in_fence = false;
+    let fences = boss_pr_template::fenced_code_block_ranges(section);
+    let mut offset = 0usize;
 
-    for line in section.lines() {
-        if is_fence_delimiter(line) {
-            in_fence = !in_fence;
-            if current_title.is_some() {
-                body_lines.push(line);
-            }
-            continue;
-        }
-        if in_fence {
+    for segment in section.split_inclusive('\n') {
+        let start = offset;
+        offset += segment.len();
+        let line = segment.trim_end_matches('\n').trim_end_matches('\r');
+        if in_fenced_line(start, offset, &fences) {
             if current_title.is_some() {
                 body_lines.push(line);
             }
@@ -179,17 +170,14 @@ pub fn parse_bullet_entries(section: &str) -> Vec<BreakdownEntry> {
     let mut entries = Vec::new();
     let mut current_title: Option<String> = None;
     let mut body_lines: Vec<String> = Vec::new();
-    let mut in_fence = false;
+    let fences = boss_pr_template::fenced_code_block_ranges(section);
+    let mut offset = 0usize;
 
-    for line in section.lines() {
-        if is_fence_delimiter(line) {
-            in_fence = !in_fence;
-            if current_title.is_some() {
-                body_lines.push(line.to_owned());
-            }
-            continue;
-        }
-        if in_fence {
+    for segment in section.split_inclusive('\n') {
+        let start = offset;
+        offset += segment.len();
+        let line = segment.trim_end_matches('\n').trim_end_matches('\r');
+        if in_fenced_line(start, offset, &fences) {
             if current_title.is_some() {
                 body_lines.push(line.to_owned());
             }
@@ -271,4 +259,29 @@ pub fn strip_numbered_item(line: &str) -> Option<&str> {
         .unwrap_or(rest);
     let rest = rest.trim_end();
     if rest.is_empty() { None } else { Some(rest) }
+}
+
+#[cfg(test)]
+mod fence_tests {
+    use super::*;
+
+    #[test]
+    fn four_backtick_fence_hides_inner_numbered_item() {
+        let section = "1. Real first\n````md\n```\n2. Fake inner fence\n```\n````\n2. Real second\n";
+        let entries = parse_numbered_entries(section);
+        assert_eq!(
+            entries.iter().map(|e| e.title.as_str()).collect::<Vec<_>>(),
+            ["Real first", "Real second"]
+        );
+    }
+
+    #[test]
+    fn list_indented_fence_hides_numbered_item() {
+        let section = "1. Real first\n- example\n  ```\n  2. Fake in list fence\n  ```\n2. Real second\n";
+        let entries = parse_numbered_entries(section);
+        assert_eq!(
+            entries.iter().map(|e| e.title.as_str()).collect::<Vec<_>>(),
+            ["Real first", "Real second"]
+        );
+    }
 }

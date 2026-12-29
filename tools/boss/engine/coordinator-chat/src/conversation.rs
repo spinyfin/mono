@@ -229,53 +229,41 @@ fn compile_patterns() -> Result<CompiledRedactorPatterns, String> {
 /// ```` ```paste ````, `~~~pasted-text`). An unclosed pasted fence is redacted
 /// fail-closed through the end of the text.
 fn redact_fenced_pasted_blocks(input: &str) -> String {
-    let mut out = String::with_capacity(input.len());
-    let mut open_fence: Option<(char, usize)> = None;
+    use pulldown_cmark::{CodeBlockKind, Event, Parser, Tag, TagEnd};
 
-    for segment in input.split_inclusive('\n') {
-        let line = segment.strip_suffix('\n').unwrap_or(segment);
-        let line_no_cr = line.strip_suffix('\r').unwrap_or(line);
-        let trimmed = line_no_cr.trim_start();
-
-        if let Some((fence_char, fence_len)) = open_fence {
-            let count = trimmed.chars().take_while(|&c| c == fence_char).count();
-            if count >= fence_len && trimmed[count..].trim().is_empty() {
-                open_fence = None;
-                if segment.ends_with('\n') {
-                    out.push('\n');
+    let mut ranges = Vec::new();
+    let mut start = None;
+    for (event, range) in Parser::new(input).into_offset_iter() {
+        match event {
+            Event::Start(Tag::CodeBlock(CodeBlockKind::Fenced(info))) => {
+                let lang = info.split_whitespace().next().unwrap_or("").to_ascii_lowercase();
+                if PASTED_TAG_NAMES.iter().any(|tag| *tag == lang) {
+                    start = Some(range.start);
                 }
             }
-            continue;
+            Event::End(TagEnd::CodeBlock) => {
+                if let Some(start) = start.take() {
+                    ranges.push(start..range.end);
+                }
+            }
+            _ => {}
         }
-
-        if let Some((fence_char, fence_len)) = parse_pasted_fence_opener(trimmed) {
-            open_fence = Some((fence_char, fence_len));
-            out.push_str(PASTED_BLOCK_PLACEHOLDER);
-            continue;
-        }
-
-        out.push_str(segment);
     }
-
+    if ranges.is_empty() {
+        return input.to_owned();
+    }
+    let mut out = String::with_capacity(input.len());
+    let mut last = 0usize;
+    for range in ranges {
+        out.push_str(&input[last..range.start]);
+        out.push_str(PASTED_BLOCK_PLACEHOLDER);
+        if input[range.start..range.end].ends_with('\n') {
+            out.push('\n');
+        }
+        last = range.end;
+    }
+    out.push_str(&input[last..]);
     out
-}
-
-fn parse_pasted_fence_opener(trimmed: &str) -> Option<(char, usize)> {
-    let first = trimmed.chars().next()?;
-    if first != '`' && first != '~' {
-        return None;
-    }
-    let count = trimmed.chars().take_while(|&c| c == first).count();
-    if count < 3 {
-        return None;
-    }
-    let info = trimmed[count..].trim();
-    let lang = info.split_whitespace().next()?.to_ascii_lowercase();
-    if PASTED_TAG_NAMES.iter().any(|tag| *tag == lang) {
-        Some((first, count))
-    } else {
-        None
-    }
 }
 
 fn pasted_tag_prefix(input: &str) -> Option<&'static str> {

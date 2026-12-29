@@ -135,16 +135,19 @@ pub fn validate_task_footprint_with_options(
     let mut mechanical_refactor_bypass = None;
     let mut seen = std::collections::HashSet::new();
     let mut active = "";
-    let mut in_fence = false;
     let mut deliverable_indent = None;
-    for line in body.lines() {
-        let indent = line.len() - line.trim_start().len();
-        let line = line.trim();
-        if line.starts_with("```") || line.starts_with("~~~") {
-            in_fence = !in_fence;
+    let fences = boss_pr_template::fenced_code_block_ranges(body);
+    let mut offset = 0usize;
+    for segment in body.split_inclusive('\n') {
+        let start = offset;
+        offset += segment.len();
+        if fences.iter().any(|range| start < range.end && offset > range.start) {
             continue;
         }
-        if in_fence || line.is_empty() {
+        let line = segment.trim_end_matches('\n').trim_end_matches('\r');
+        let indent = line.len() - line.trim_start().len();
+        let line = line.trim();
+        if line.is_empty() {
             continue;
         }
         let directive = normalize_directive_line(line);
@@ -373,24 +376,16 @@ pub fn extract_mechanical_refactor_bypass(source: &str) -> Result<Option<String>
 }
 
 fn unfenced_lines(source: &str) -> Vec<&str> {
-    let lines: Vec<&str> = source.lines().collect();
-    let mut out = Vec::with_capacity(lines.len());
-    let mut index = 0;
-    while index < lines.len() {
-        let trimmed = lines[index].trim();
-        if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
-            if let Some(rel) = lines[index + 1..].iter().position(|candidate| {
-                let text = candidate.trim();
-                text.starts_with("```") || text.starts_with("~~~")
-            }) {
-                index += rel + 2;
-                continue;
-            }
-            index += 1;
+    let closed = boss_pr_template::closed_fenced_code_block_ranges(source);
+    let mut out = Vec::new();
+    let mut offset = 0usize;
+    for segment in source.split_inclusive('\n') {
+        let start = offset;
+        offset += segment.len();
+        if closed.iter().any(|range| start < range.end && offset > range.start) {
             continue;
         }
-        out.push(lines[index]);
-        index += 1;
+        out.push(segment.trim_end_matches('\n').trim_end_matches('\r'));
     }
     out
 }

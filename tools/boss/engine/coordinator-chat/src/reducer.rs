@@ -2174,6 +2174,17 @@ fn is_blank(text: &str) -> bool {
     text.trim().is_empty()
 }
 
+fn unclosed_fence_close(text: &str) -> Option<String> {
+    let range = boss_pr_template::fenced_code_block_ranges(text).pop()?;
+    if boss_pr_template::closed_fenced_code_block_ranges(text).contains(&range) {
+        return None;
+    }
+    let opener = text[range.start..].lines().next()?.trim_start();
+    let marker = opener.chars().next().filter(|c| *c == '`' || *c == '~')?;
+    let width = opener.chars().take_while(|&c| c == marker).count().max(3);
+    Some(std::iter::repeat_n(marker, width).collect())
+}
+
 pub(crate) fn bound_text(text: &str, limit: usize) -> String {
     match text.char_indices().nth(limit) {
         None => text.to_owned(),
@@ -2181,10 +2192,11 @@ pub(crate) fn bound_text(text: &str, limit: usize) -> String {
             let kept = &text[..cut];
             // Tool output arrives wrapped in a markdown fence; close it so the
             // notice does not land inside an unterminated code block.
-            let fence_open = kept.lines().filter(|line| line.trim_start().starts_with("```")).count() % 2 == 1;
+            let fence_close = unclosed_fence_close(kept)
+                .map(|close| format!("\n{close}"))
+                .unwrap_or_default();
             format!(
-                "{kept}{}\n… truncated: {limit} of {} characters shown",
-                if fence_open { "\n```" } else { "" },
+                "{kept}{fence_close}\n… truncated: {limit} of {} characters shown",
                 text.chars().count()
             )
         }

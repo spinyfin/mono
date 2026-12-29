@@ -20,14 +20,14 @@ pub(crate) const DEDICATED_MAX_IDLE_SECS: &str = "--max_idle_secs=1800";
 
 pub(crate) fn extra_bazel_startup_flags() -> Vec<String> {
     match std::env::var("CI_BAZEL_STARTUP_FLAGS") {
-        Ok(val) if !val.trim().is_empty() => shell_words::split(&val).unwrap_or_default(),
+        Ok(val) if !val.trim().is_empty() => shlex::split(&val).unwrap_or_default(),
         _ => vec![],
     }
 }
 
 pub(crate) fn extra_bazel_flags() -> Vec<String> {
     match std::env::var("REPOBIN_BAZEL_FLAGS") {
-        Ok(val) if !val.trim().is_empty() => shell_words::split(&val).unwrap_or_default(),
+        Ok(val) if !val.trim().is_empty() => shlex::split(&val).unwrap_or_default(),
         _ => vec![],
     }
 }
@@ -38,7 +38,7 @@ pub(crate) fn extra_bazel_flags() -> Vec<String> {
 /// every command including `query`.
 fn extra_bazel_build_flags() -> Vec<String> {
     match std::env::var("REPOBIN_BAZEL_BUILD_FLAGS") {
-        Ok(val) if !val.trim().is_empty() => shell_words::split(&val).unwrap_or_default(),
+        Ok(val) if !val.trim().is_empty() => shlex::split(&val).unwrap_or_default(),
         _ => vec![],
     }
 }

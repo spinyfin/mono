@@ -41,18 +41,27 @@ pub(crate) fn validate_verdict(
     else {
         return Ok(());
     };
-    let mut fenced = false;
+    let body = crate::section_body(raw, headings, evidence);
+    let fences = boss_pr_template::fenced_code_block_ranges(body);
     let mut first = true;
-    for line in crate::section_body(raw, headings, evidence).lines() {
+    let mut offset = 0usize;
+    for segment in body.split_inclusive('\n') {
+        let start = offset;
+        offset += segment.len();
+        if fences.iter().any(|range| start < range.end && offset > range.start) {
+            if !segment.trim().is_empty() {
+                first = false;
+            }
+            continue;
+        }
         // Models bold or bullet the label; neither changes what it says.
+        let line = segment.trim_end_matches('\n').trim_end_matches('\r');
         let plain = line.replace("**", "");
         let plain = plain.trim().trim_start_matches("- ");
         if plain.is_empty() {
             continue;
         }
-        if plain.starts_with("```") || plain.starts_with("~~~") {
-            fenced = !fenced;
-        } else if !fenced && let Some(verdict) = plain.strip_prefix("Verdict:") {
+        if let Some(verdict) = plain.strip_prefix("Verdict:") {
             if !first {
                 return Err("it must be the first line of the section");
             }
@@ -190,6 +199,11 @@ mod tests {
     fn a_guide_without_a_performance_claim_needs_no_verdict() {
         assert_eq!(validate("No behavioural evidence reported."), Ok(()));
         assert_eq!(validate("Output:\n```text\nVerdict: allow\n```"), Ok(()));
+        assert_eq!(validate("Output:\n````md\n```\nVerdict: allow\n```\n````"), Ok(()));
+        assert_eq!(
+            validate("Output:\n- example\n  ```text\n  Verdict: allow\n  ```"),
+            Ok(())
+        );
     }
 
     #[test]

@@ -18,6 +18,7 @@ const MEASURED_REWRITES: &[(&str, &str)] = &[
     ),
     ("probe b  \t  mixed\tend", "probe b     mixed end"),
     ("probe six \u{1b}[31mred\u{1b}[0m done", "probe six red done"),
+    ("probe bk \u{1b}_bk;t=1792517979290\u{07}next", "probe bk next"),
     ("probe f \u{1b}[2K\u{1b}[1;5H\u{1b}[?25l moved", "probe f  moved"),
     (
         "probe e osc \u{1b}]0;title\u{07} after \u{1b}]8;;http://x\u{1b}\\link\u{1b}]8;;\u{1b}\\ end",

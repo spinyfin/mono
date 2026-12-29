@@ -206,6 +206,26 @@ fn fenced_examples_do_not_supply_fields() {
 }
 
 #[test]
+fn four_backtick_fence_hides_inner_three_backtick_example() {
+    let hidden = format!("````md\n```\n{ENTRY}\n```\n````\n{ENTRY}");
+    let footprint = parse_task_footprint(&hidden).unwrap();
+    assert_eq!((footprint.files, footprint.changed_lines), (3, 400));
+}
+
+#[test]
+fn list_indented_fence_does_not_supply_fields() {
+    let indented = ENTRY
+        .lines()
+        .map(|line| format!("  {line}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let doc = format!("- example\n  ```\n{indented}\n  ```\n{ENTRY}");
+    let footprint = parse_task_footprint(&doc).unwrap();
+    assert_eq!((footprint.files, footprint.changed_lines), (3, 400));
+    assert!(parse_task_footprint(&format!("- example\n  ```\n{indented}\n  ```")).is_err());
+}
+
+#[test]
 fn preserves_recursive_inline_globs_and_counts_only_major_deliverables() {
     let doc = ENTRY
         .replace(

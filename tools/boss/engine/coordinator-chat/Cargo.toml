@@ -17,7 +17,9 @@ boss-engine-driver-home-retention = { path = "../driver-home-retention" }
 boss-engine-live-status-redact = { path = "../live-status-redact" }
 boss-engine-codex-rollout = { path = "../codex-rollout" }
 boss-engine-utils = { path = "../utils" }
+boss-pr-template = { path = "../pr-template" }
 boss-protocol = { path = "../../protocol" }
+pulldown-cmark = { workspace = true }
 libc = { workspace = true }
 regex = { workspace = true }
 serde = { workspace = true, features = ["derive"] }
