@@ -133,6 +133,7 @@ enum TokenUsageCapture {
                     } else if captureScene == .experimentsRegistry {
                         let expectedFirst = ExperimentComparisonBuilder.pickerOptions(
                             registered: model.experimentRegistry.entries,
+                            finished: model.experimentRegistry.finished,
                             observed: []
                         ).first?.target.experimentKey
                         ready = expectedFirst != nil

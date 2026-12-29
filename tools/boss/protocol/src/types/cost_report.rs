@@ -663,7 +663,8 @@ pub struct ExperimentListEntry {
     #[serde(default, skip_serializing_if = "String::is_empty")]
     #[builder(default)]
     pub description: String,
-    /// `off`, `waiting`, `held`, `split` or `all`.
+    /// `off`, `waiting`, `held`, `split` or `all`; `finished` for an entry in
+    /// [`ExperimentOutcomesReport::finished_experiments`].
     ///
     /// `waiting` means the experiment is switched on but a flag it requires is
     /// not, so it resolves to off ([`Self::waiting_on`] names them). `held`
@@ -1584,6 +1585,10 @@ pub struct ExperimentOutcomesReport {
     pub master_switch_on: bool,
     /// Every registered experiment, in registration order.
     pub experiments: Vec<ExperimentListEntry>,
+    /// Experiments that have closed, in retirement order, each with state
+    /// `finished`. Their recorded arms still read by key.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub finished_experiments: Vec<ExperimentListEntry>,
     /// The outcomes read: the named experiment's, or every family's.
     pub outcomes: ExperimentOutcomes,
 }

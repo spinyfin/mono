@@ -33,9 +33,10 @@ mod readout;
 mod review_rounds;
 mod slot_time;
 mod verdict;
+mod verdict_guards;
 
 use measurement::{FamilyTokenGap, MeasuredFamily, measure_family_or_gap};
-pub use readout::{attach_readout, experiment_list_entry, experiment_timing};
+pub use readout::{attach_readout, experiment_list_entry, experiment_timing, finished_experiment_entry};
 
 use boss_protocol::{
     AffectedStageRunDeltas, ArmOutcomes, DriverComparison, DriverOutcomes, ExperimentOutcomeDeltas, ExperimentOutcomes,
@@ -115,6 +116,10 @@ pub struct ExperimentOutcomesOptions<'a> {
     /// default excludes live token counters and launch-only coverage gaps.
     #[builder(default)]
     pub legacy_live_verdict: bool,
+    /// Judge verdicts by the earlier rules, where any missing data or class
+    /// difference reads "No clear difference".
+    #[builder(default)]
+    pub legacy_verdict_rules: bool,
     #[builder(required, default = None)]
     pub event_records: Option<&'a [boss_engine_storage_values::ExperimentEventRecord]>,
     #[builder(required, default = None)]
@@ -150,6 +155,7 @@ impl Default for ExperimentOutcomesOptions<'_> {
     fn default() -> Self {
         Self {
             legacy_live_verdict: false,
+            legacy_verdict_rules: false,
             event_records: None,
             guardrail: None,
             qualification_source: None,

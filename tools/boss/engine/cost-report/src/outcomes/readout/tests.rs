@@ -146,80 +146,124 @@ fn equal_arms_are_not_a_difference_and_separated_arms_are() {
     }
 }
 
-#[test]
-fn missing_token_and_cost_measurements_withhold_the_comparison() {
-    let mut families = arm(TREATMENT, 30, 30, 100);
-    families.extend(arm(CONTROL, 30, 30, 10_000));
-    families.push(family(TREATMENT, 99, true, None));
-    let (readout, _) = read(&families, &options());
+fn tokens_row(families: &[FamilyOutcomeRecord], options: &ExperimentOutcomesOptions<'_>) -> ExperimentMetricEstimate {
+    let (readout, _) = read(families, options);
+    metric(&readout, "tokens_per_merged_family").clone()
+}
 
-    let tokens = metric(&readout, "tokens_per_merged_family");
-    assert_eq!(tokens.verdict, Verdict::NoClearDifference);
-    assert!(tokens.reason.as_deref().unwrap().contains("unmeasured"));
+fn legacy() -> ExperimentOutcomesOptions<'static> {
+    ExperimentOutcomesOptions {
+        legacy_verdict_rules: true,
+        ..options()
+    }
 }
 
 #[test]
-fn partial_token_class_coverage_holds_back_the_tokens_verdict_while_keeping_estimates() {
+fn unmeasured_families_hold_the_tokens_row_only_above_five_percent() {
     let mut families = arm(TREATMENT, 30, 30, 100);
     families.extend(arm(CONTROL, 30, 30, 10_000));
-    families[0].runs[0].driver = Some("claude".to_owned());
-    families[0].runs[0].cache_read_tokens = None;
+    families.push(family(TREATMENT, 98, true, None));
 
-    let (readout, _) = read(&families, &options());
-    let tokens = metric(&readout, "tokens_per_merged_family");
-    assert_eq!(tokens.verdict, Verdict::NoClearDifference);
-    assert!(tokens.treatment.is_some());
-    assert!(tokens.control.is_some());
-    assert!(tokens.difference.is_some());
+    let tolerated = tokens_row(&families, &options());
+    assert_eq!(tolerated.verdict, Verdict::TreatmentBetter);
+    assert_eq!(
+        tolerated.reason.as_deref(),
+        Some("Left out for missing or partial token data: 1 of 31 treatment and 0 of 30 control families.")
+    );
+    let old = tokens_row(&families, &legacy());
+    assert_eq!(old.verdict, Verdict::NoClearDifference);
+    assert!(old.reason.as_deref().unwrap().contains("unmeasured"));
+
+    families.push(family(TREATMENT, 99, true, None));
+    let held = tokens_row(&families, &options());
+    assert_eq!(held.verdict, Verdict::CannotTell);
+    assert!(held.difference.is_some() && held.interval_low.is_some());
     assert!(
-        tokens
-            .reason
-            .as_deref()
-            .unwrap()
-            .contains("incomplete token-class coverage"),
+        held.reason.as_deref().unwrap().contains("for 2 of 32 treatment"),
         "reason={:?}",
-        tokens.reason
+        held.reason
     );
 }
 
 #[test]
-fn different_reported_token_classes_across_arms_hold_back_the_tokens_verdict() {
+fn partly_measured_families_hold_the_tokens_row_only_above_five_percent() {
     let mut families = arm(TREATMENT, 30, 30, 100);
-    for family in &mut families {
-        family.runs[0].driver = Some("codex".to_owned());
-        family.runs[0].cache_creation_tokens = None;
-    }
-    let mut control = arm(CONTROL, 30, 30, 10_000);
-    for family in &mut control {
+    families.extend(arm(CONTROL, 30, 30, 10_000));
+    for family in &mut families[..2] {
         family.runs[0].driver = Some("claude".to_owned());
     }
-    families.extend(control);
+    families[0].runs[0].cache_read_tokens = None;
 
-    let (readout, _) = read(&families, &options());
-    let tokens = metric(&readout, "tokens_per_merged_family");
-    assert_eq!(tokens.verdict, Verdict::NoClearDifference);
-    assert!(tokens.treatment.is_some());
-    assert!(tokens.control.is_some());
+    let tolerated = tokens_row(&families, &options());
+    assert_eq!(tolerated.verdict, Verdict::TreatmentBetter);
+    assert_eq!(tolerated.treatment_n, 29);
+    let old = tokens_row(&families, &legacy());
+    assert_eq!(old.verdict, Verdict::NoClearDifference);
     assert!(
-        tokens
-            .reason
+        old.reason
             .as_deref()
             .unwrap()
-            .contains("arms report different token classes"),
-        "reason={:?}",
-        tokens.reason
+            .contains("incomplete token-class coverage")
+    );
+    assert!(old.difference.is_some());
+
+    families[1].runs[0].cache_read_tokens = None;
+    // Keep both arms above the gate once two families are left out.
+    families.extend((30..32).map(|i| family(TREATMENT, i, true, Some(100))));
+    families.push(family(TREATMENT, 32, true, None));
+    let held = tokens_row(&families, &options());
+    assert_eq!(held.verdict, Verdict::CannotTell, "reason={:?}", held.reason);
+}
+
+/// 30 families an arm on the two drivers. Only Claude reports cache writes.
+fn driver_arms(treatment_driver: &str, control_driver: &str) -> Vec<FamilyOutcomeRecord> {
+    let mut families = arm(TREATMENT, 30, 30, 100);
+    families.extend(arm(CONTROL, 30, 30, 10_000));
+    for (index, family) in families.iter_mut().enumerate() {
+        let driver = if index < 30 { treatment_driver } else { control_driver };
+        family.runs[0].driver = Some(driver.to_owned());
+        family.runs[0].cache_creation_tokens = (driver == "claude").then_some(500);
+    }
+    families
+}
+
+#[test]
+fn differing_cache_write_reporting_compares_what_both_arms_count() {
+    // Codex counts its writes inside input, so every token is compared.
+    let inside_input = driver_arms("codex", "claude");
+    let row = tokens_row(&inside_input, &options());
+    assert_eq!(row.verdict, Verdict::TreatmentBetter);
+    assert!(row.reason.as_deref().unwrap().contains("already includes them"));
+    let old = tokens_row(&inside_input, &legacy());
+    assert_eq!(old.verdict, Verdict::NoClearDifference);
+    assert!(
+        old.reason
+            .as_deref()
+            .unwrap()
+            .contains("arms report different token classes")
     );
 
-    // When both arms use codex (cache_creation exempt and present sets match),
-    // the readout reports the clear separation.
-    for family in &mut families {
-        family.runs[0].driver = Some("codex".to_owned());
-        family.runs[0].cache_creation_tokens = None;
-    }
-    let (readout, _) = read(&families, &options());
-    let tokens = metric(&readout, "tokens_per_merged_family");
-    assert_eq!(tokens.verdict, Verdict::TreatmentBetter);
-    assert_eq!(tokens.reason, None);
+    // Writes recorded nowhere for one arm come out of the other too.
+    let nowhere = driver_arms("claude", boss_protocol::DRIVER_SLUG_AGY_3P);
+    let row = tokens_row(&nowhere, &options());
+    assert_eq!(row.verdict, Verdict::TreatmentBetter);
+    assert_eq!(row.treatment, Some(114.5));
+    assert!(
+        row.reason
+            .as_deref()
+            .unwrap()
+            .starts_with("Cache writes are left out of both arms")
+    );
+
+    let neither = driver_arms("codex", boss_protocol::DRIVER_SLUG_AGY_3P);
+    let row = tokens_row(&neither, &options());
+    assert_eq!(row.verdict, Verdict::CannotTell);
+    assert!(row.reason.as_deref().unwrap().contains("cannot be taken out of both"));
+
+    // Alike on both sides: nothing to say.
+    let row = tokens_row(&driver_arms("codex", "codex"), &options());
+    assert_eq!(row.verdict, Verdict::TreatmentBetter);
+    assert_eq!(row.reason, None);
 }
 
 /// A merged family on a priced model, with all four token classes.

@@ -643,6 +643,34 @@ The retired key remains reserved. Historical recorded arms and outcome compariso
 
 `boss cost experiment <key>` and Token Usage → Experiments show sample health overall and by driver. The JSON `health` object contains `overall` and `by_driver` cohorts. `sample_ratio` tests enrolled treatment/control family counts against the current configured split with an exact, probability-ordering, two-sided binomial test; `warning` is true below 0.01. All-treatment allocation has no split to test: its p-value is absent and its warning is false. Historical allocation changes within a split window can explain a warning. Excluded families are listed beside the test, attributed to their unique recorded arm when possible; conflicting or absent assignments stay `unassigned`.
 
+### The headline verdict
+
+The headline reads one token mean in the experiment's primary stage, with an approximate 95% family-clustered interval on the treatment-minus-control difference. It needs 15 comparison and 15 measured families per arm.
+
+| Headline                | Meaning                                              |
+| ----------------------- | ---------------------------------------------------- |
+| Too early               | The sample is under the minimum.                     |
+| Promising               | No guard stopped it and the interval is below zero.  |
+| Not promising           | No guard stopped it and the interval is above zero.  |
+| No clear difference yet | No guard stopped it and the interval includes zero.  |
+| Cannot tell: _reason_   | A guard decided. The effect and interval still show. |
+
+The per-metric readout rows follow the same rules.
+
+**Guards.**
+
+- **Arm sizes** that do not match the configured split (p below 0.01).
+- **Too much missing data:** more than 5% of either arm's families (or runs) have missing or partial token data. 5% is the share the estimated-cost delta already tolerates. Anything left out is counted in a caveat.
+- **Uneven missing data:** the arms' left-out shares differ by at least the size of the measured relative effect, when the interval excludes zero. This assumes a left-out family is worth, in either arm alike, between nothing and twice the mean of the families kept, so a gap in the shares can move the relative effect by about that gap. It does not cover missing data whose size differs more than that, for example if only one arm loses its very largest runs.
+- **Cache writes that cannot be compared:** see below.
+- **No variation** in the samples, so there is no interval.
+
+**Arms that report different token classes.** Only cache writes can differ: every token-billed driver records input, output and cached reads. Claude reports cache writes as their own class. Grok, agy and most Codex rollouts do not, and count them inside input; agy's third-party models record them nowhere. Writes counted inside input are already in the total, so they compare with writes reported separately, and the verdict says so in a caveat. If one arm has over 5% more runs whose writes are recorded nowhere, cache writes are taken out of both arms; if that is impossible because some writes sit inside input, the headline is "Cannot tell".
+
+The default-on `experiment_verdict_tolerant_guards` flag controls these rules. Turning it off restores the earlier ones: any unmeasured run or any difference in reported classes stops a verdict, which then reads "No clear difference yet", and finished experiments are not listed.
+
+**Range.** Token Usage → Experiments reads each experiment over its whole life unless its Period control is set to Window range. Finished experiments stay in the picker.
+
 ### Standing balance checks
 
 Every experiment also reports `health.balance.by_first_driver` and `health.balance.by_product`, visible without opening sample-health details in Token Usage → Experiments and printed by `boss cost experiment`. Each group shows treatment/control family counts, the expected treatment share, and the same exact two-sided binomial p-value as the overall sample-ratio check. **A p-value strictly below 0.01 warns about imbalance; it does not withhold deltas or change an experiment's verdict.** Empty populations have no groups. Missing metadata appears as `unknown`; products are grouped by stable id, with their current name for display, so identical names do not combine products. Product membership is the family root's current product, not a launch-time snapshot.

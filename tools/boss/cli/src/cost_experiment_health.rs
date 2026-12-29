@@ -57,6 +57,37 @@ pub(super) fn lines(health: &ExperimentHealth, tz: &DisplayTz) -> Vec<String> {
     lines
 }
 
+/// The headline verdict of each cohort: the same title, numbers and limits the
+/// app's Experiments view shows. An older engine sends none.
+pub(super) fn verdict_lines(health: &ExperimentHealth) -> Vec<String> {
+    let mut lines = Vec::new();
+    for cohort in std::iter::once(&health.overall).chain(&health.by_driver) {
+        let Some(verdict) = &cohort.verdict else {
+            continue;
+        };
+        let label = cohort.driver.as_deref().unwrap_or("overall");
+        lines.push(format!("  Token signal ({label}): {}", verdict.title()));
+        if let Some(explanation) = &verdict.explanation {
+            lines.push(format!("    {explanation}"));
+        }
+        let number = |value: Option<f64>| value.map_or_else(|| "unknown".to_owned(), |v| format!("{v:.0}"));
+        let effect = match (verdict.delta, verdict.interval_low, verdict.interval_high) {
+            (Some(delta), Some(low), Some(high)) => {
+                format!("; delta {delta:.0}, approximate 95% interval {low:.0} to {high:.0}")
+            }
+            _ => String::new(),
+        };
+        lines.push(format!(
+            "    {}: treatment {} vs control {}{effect}",
+            verdict.metric,
+            number(verdict.treatment),
+            number(verdict.control),
+        ));
+        lines.extend(verdict.caveats.iter().map(|caveat| format!("    {caveat}")));
+    }
+    lines
+}
+
 fn balance_lines(balance: &boss_protocol::ExperimentBalance) -> Vec<String> {
     let mut lines =
         vec!["  Balance checks: enrolled families before PR/stage exclusions; warnings do not withhold deltas.".into()];

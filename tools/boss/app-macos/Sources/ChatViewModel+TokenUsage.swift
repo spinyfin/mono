@@ -153,6 +153,7 @@ extension ChatViewModel {
     func experimentPickerOptions(observed: [UsageObservedExperiment]) -> [ExperimentPickerOption] {
         ExperimentComparisonBuilder.pickerOptions(
             registered: experimentRegistry.entries,
+            finished: experimentRegistry.finished,
             observed: observed
         )
     }

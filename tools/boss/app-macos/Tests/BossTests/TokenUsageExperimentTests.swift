@@ -56,6 +56,7 @@ final class TokenUsageExperimentTests: XCTestCase {
             ("no_clear_difference", "No clear difference yet"),
             ("promising", "Promising"),
             ("not_promising", "Not promising"),
+            ("cannot_tell", "Cannot tell"),
             ("future_state", "No clear difference yet"),
         ]
         let decoder = JSONDecoder()
@@ -71,6 +72,19 @@ final class TokenUsageExperimentTests: XCTestCase {
             XCTAssertEqual(verdict.state, state)
             XCTAssertEqual(verdict.title, expectedTitle)
         }
+    }
+
+    func testCannotTellTitleNamesTheGuardThatDecided() throws {
+        let json = """
+        {"state":"cannot_tell","cannot_tell_reason":"too much token data is missing","metric":"tokens",
+         "caveats":["Left out 12 of 134."],"treatment_measured_families":122,"control_measured_families":108,
+         "detail":"Token signal only"}
+        """
+        let decoder = JSONDecoder()
+        decoder.keyDecodingStrategy = .convertFromSnakeCase
+        let verdict = try decoder.decode(ExperimentVerdict.self, from: Data(json.utf8))
+        XCTAssertEqual(verdict.title, "Cannot tell: too much token data is missing")
+        XCTAssertEqual(verdict.caveats, ["Left out 12 of 134."])
     }
 
     @MainActor

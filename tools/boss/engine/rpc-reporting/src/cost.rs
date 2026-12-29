@@ -344,10 +344,14 @@ pub async fn handle_get_experiment_outcomes(ctx: Dispatch, req: FrontendRequest)
             }
         });
     let observed_at = boss_engine_utils::epoch_time::now_epoch_secs();
+    let tolerant_verdict_guards = services
+        .feature_flags()
+        .is_enabled("experiment_verdict_tolerant_guards");
     let quota_calibration = services.quota_calibration();
     let kiro = services.kiro_allowance();
     let options = boss_cost_report::outcomes::ExperimentOutcomesOptions {
         legacy_live_verdict: !services.feature_flags().is_enabled("experiment_completed_run_verdict"),
+        legacy_verdict_rules: !tolerant_verdict_guards,
         event_records: Some(&event_records),
         guardrail: focus.and_then(|s| s.guardrail),
         qualification_source: focus.map(|s| s.qualification_source),
@@ -520,6 +524,11 @@ pub async fn handle_get_experiment_outcomes(ctx: Dispatch, req: FrontendRequest)
         experiments: listing
             .into_iter()
             .map(boss_cost_report::outcomes::experiment_list_entry)
+            .collect(),
+        finished_experiments: boss_feature_flags::RETIRED_EXPERIMENTS
+            .iter()
+            .filter(|_| tolerant_verdict_guards)
+            .map(boss_cost_report::outcomes::finished_experiment_entry)
             .collect(),
         outcomes,
     };

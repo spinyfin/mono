@@ -123,6 +123,7 @@ enum ComponentCaptureRegistry {
         TokenUsageOverTimeComponentScene.scene,
         TokenUsageTopRunsComponentScene.scene,
         ExperimentReadoutComponentScene.scene,
+        ExperimentVerdictComponentScene.scene,
         CoordinatorChatComposerComponentScene.scene,
         CoordinatorChatWithdrawalComponentScene.scene,
         CoordinatorChatSteeringComponentScene.scene,

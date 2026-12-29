@@ -286,6 +286,7 @@ fn experiment_report(experiment: Option<&str>, master: bool) -> boss_protocol::E
                 .build(),
             entry("min_review_changed_lines", "off").build(),
         ],
+        finished_experiments: Vec::new(),
         outcomes: boss_protocol::ExperimentOutcomes::builder()
             .maybe_experiment(experiment.map(str::to_owned))
             .arms(vec![boss_protocol::ArmOutcomes {
@@ -762,6 +763,7 @@ fn terse_worker_engine_report() -> boss_protocol::ExperimentOutcomesReport {
     boss_protocol::ExperimentOutcomesReport {
         master_switch_on: true,
         experiments: vec![],
+        finished_experiments: Vec::new(),
         outcomes,
     }
 }
@@ -1152,6 +1154,7 @@ fn quota_share_lines_print_each_allowance_and_never_a_total() {
     let report = boss_protocol::ExperimentOutcomesReport {
         master_switch_on: true,
         experiments: vec![],
+        finished_experiments: Vec::new(),
         outcomes: boss_protocol::ExperimentOutcomes::builder()
             .experiment("quota_readout")
             .arms(vec![
@@ -1221,6 +1224,7 @@ fn quota_share_lines_name_model_groups_and_disambiguate_colliding_labels() {
     let report = boss_protocol::ExperimentOutcomesReport {
         master_switch_on: true,
         experiments: vec![],
+        finished_experiments: Vec::new(),
         outcomes: boss_protocol::ExperimentOutcomes::builder()
             .experiment("quota_labels")
             .arms(vec![
@@ -1292,6 +1296,7 @@ fn quota_share_lines_print_not_calibrated_and_kiro_states() {
     let report = boss_protocol::ExperimentOutcomesReport {
         master_switch_on: true,
         experiments: vec![],
+        finished_experiments: Vec::new(),
         outcomes: boss_protocol::ExperimentOutcomes::builder()
             .experiment("quota_gaps")
             .arms(vec![
@@ -1422,6 +1427,7 @@ fn family_token_line_reports_token_side_credit_billed_families() {
     let report = boss_protocol::ExperimentOutcomesReport {
         master_switch_on: true,
         experiments: Vec::new(),
+        finished_experiments: Vec::new(),
         outcomes: boss_protocol::ExperimentOutcomes::builder()
             .comparable(false)
             .min_comparable_families(15)

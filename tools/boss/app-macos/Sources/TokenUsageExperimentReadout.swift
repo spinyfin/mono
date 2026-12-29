@@ -35,6 +35,7 @@ struct ExperimentMetricEstimate: Codable, Equatable, Hashable, Sendable {
         case "treatment_better": return "treatment better"
         case "treatment_worse": return "treatment worse"
         case "no_clear_difference": return "no detectable difference"
+        case "cannot_tell": return "cannot tell"
         default: return "not enough data"
         }
     }
