@@ -113,7 +113,7 @@ final class CoordinatorChatHistoryScrollbackTests: XCTestCase {
             let before = model.timelineSegments.map { segment -> String in
                 switch segment {
                 case let .mounted(entry): return "mounted:\(entry.id)"
-                case let .lazy(entries, anchorAtEnd): return "lazy:\(segment.id):\(anchorAtEnd):\(entries.map(\.id).joined(separator: ","))"
+                case let .lazy(entries, anchorAtEnd, _): return "lazy:\(segment.id):\(anchorAtEnd):\(entries.map(\.id).joined(separator: ","))"
                 }
             }
             let entryID = "gen:run-\(runLength):auto-mid"
@@ -121,14 +121,14 @@ final class CoordinatorChatHistoryScrollbackTests: XCTestCase {
             let during = model.timelineSegments.map { segment -> String in
                 switch segment {
                 case let .mounted(entry): return "mounted:\(entry.id)"
-                case let .lazy(entries, anchorAtEnd): return "lazy:\(segment.id):\(anchorAtEnd):\(entries.map(\.id).joined(separator: ","))"
+                case let .lazy(entries, anchorAtEnd, _): return "lazy:\(segment.id):\(anchorAtEnd):\(entries.map(\.id).joined(separator: ","))"
                 }
             }
             model.setMessageExpanded(entryID, false)
             let after = model.timelineSegments.map { segment -> String in
                 switch segment {
                 case let .mounted(entry): return "mounted:\(entry.id)"
-                case let .lazy(entries, anchorAtEnd): return "lazy:\(segment.id):\(anchorAtEnd):\(entries.map(\.id).joined(separator: ","))"
+                case let .lazy(entries, anchorAtEnd, _): return "lazy:\(segment.id):\(anchorAtEnd):\(entries.map(\.id).joined(separator: ","))"
                 }
             }
             XCTAssertEqual(during, before, "Expanding must not change neighbouring segment ids or containers (runLength=\(runLength))")
@@ -248,7 +248,7 @@ final class CoordinatorChatHistoryScrollbackTests: XCTestCase {
                 switch segment {
                 case let .mounted(entry):
                     return "mounted:\(entry.id)"
-                case let .lazy(entries, anchorAtEnd):
+                case let .lazy(entries, anchorAtEnd, _):
                     return "lazy:\(segment.id):\(anchorAtEnd):\(entries.count)"
                 }
             }

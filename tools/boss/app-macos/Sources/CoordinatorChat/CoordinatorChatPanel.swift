@@ -137,13 +137,14 @@ struct CoordinatorChatPanel: View {
                                     onSetMessageExpanded: actions.onSetMessageExpanded
                                 )
                                 .equatable()
-                            case let .lazy(entries, anchorAtEnd):
+                            case let .lazy(entries, anchorAtEnd, measuresTrailingRows):
                                 CoordinatorChatLazySegmentView(
                                     segmentID: segment.id,
                                     anchorAtEnd: anchorAtEnd,
                                     rowSpacing: Self.rowSpacing,
                                     rows: entries.map { renderedRow(for: $0, waitingAgentIds: waitingAgentIds) },
                                     liveTail: segment.id == lazyTailID ? tailState : nil,
+                                    measuresTrailingRows: measuresTrailingRows,
                                     actions: actions
                                 )
                                 .equatable()
@@ -169,10 +170,9 @@ struct CoordinatorChatPanel: View {
                     historyPrependVersion: model.historyPrependVersion,
                     contentVersion: model.scrollVersion,
                     tailTargetID: currentTailRowTargetID,
-                    hasPendingEntryJump: {
-                        if case .entry = model.pendingScrollJump { return true }
-                        return false
-                    }()
+                    pendingEntryJump: model.pendingScrollJump,
+                    canJumpToEntry: model.canJumpToTimelineEntry,
+                    isSeekingEntry: model.seekingFullChatEntryID != nil
                 ))
                 .background(CoordinatorChatSelectionQuoteCapture())
             }
