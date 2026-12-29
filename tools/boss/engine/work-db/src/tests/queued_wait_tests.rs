@@ -763,6 +763,29 @@ fn every_waiting_state_yields_a_named_reason() {
         covered.insert(DISPATCH_WAIT_REASON_BEDROCK_BUDGET.to_owned());
     }
 
+    {
+        let openrouter_db = self::db();
+        let product = create_test_product(&openrouter_db);
+        let (task, execution) = ready_chore(&openrouter_db, &product.id, "openrouter budget hold");
+        let now = boss_engine_utils::epoch_time::now_epoch_secs();
+        let wait = crate::DriverAllocationWait::builder()
+            .drivers(vec![boss_protocol::DRIVER_SLUG_OPENROUTER.to_owned()])
+            .until_epoch_s(now + 60)
+            .openrouter_budget("OpenRouter weekly dollar limit reached ($10.00 / $10.00)".to_string())
+            .build();
+        openrouter_db.park_driver_allocation(&execution.id, &wait).unwrap();
+        let runtime = wait_of(&openrouter_db, &product.id, &task.id);
+        assert_eq!(
+            runtime.dispatch_wait_reason.as_deref(),
+            Some(DISPATCH_WAIT_REASON_OPENROUTER_BUDGET)
+        );
+        assert_eq!(
+            runtime.dispatch_wait_label.as_deref(),
+            Some("OpenRouter weekly dollar limit reached ($10.00 / $10.00)")
+        );
+        covered.insert(DISPATCH_WAIT_REASON_OPENROUTER_BUDGET.to_owned());
+    }
+
     // Every reason in the vocabulary is reachable from a state above, so a
     // reason cannot be added without a state that produces it.
     covered.extend(review_states_use_admission_and_current_head_evidence_on_every_surface());

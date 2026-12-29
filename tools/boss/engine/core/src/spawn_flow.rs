@@ -601,6 +601,11 @@ impl StartWorkerError {
         )
     }
 
+    pub fn provider_never_reached_for(&self, driver: &str) -> bool {
+        self.provider_never_reached()
+            || (driver == boss_protocol::DRIVER_SLUG_OPENROUTER && matches!(self, Self::AcpWorker(_)))
+    }
+
     /// The specific thing this step rejected, with the generic wrapper
     /// stripped.
     ///
@@ -792,9 +797,10 @@ pub async fn start_worker<S: WorkerSpawner + ?Sized>(
         guard.disarm();
         guard
     });
+    let driver_slug = input.driver.descriptor().name;
     let result = start_worker_armed(spawner, input, spawn_timeout).await;
     if let Err(err) = &result
-        && err.provider_never_reached()
+        && err.provider_never_reached_for(driver_slug)
         && let Some(guard) = never_reached.as_mut()
     {
         guard.arm();

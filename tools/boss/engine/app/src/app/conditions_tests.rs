@@ -1241,3 +1241,96 @@ fn bedrock_budget_emits_near_limit_and_held_conditions_and_clears_when_ok() {
     assert_eq!(unavailable[0].kind, ConditionKind::BedrockBudgetHeld);
     assert!(unavailable[0].recommended_handling.contains("fail closed"));
 }
+
+#[test]
+fn openrouter_budget_emits_near_limit_and_held_conditions_and_clears_when_ok() {
+    let now = 1_798_000_000;
+    let empty_quota = DriverQuotaSnapshot::default();
+    let tracker = ConditionSinceTracker::default();
+    let collect = |budget: boss_protocol::OpenRouterWeeklyBudgetStatus| {
+        let availability = boss_work_db::DriverAvailability::builder()
+            .configured(DriverTrafficSplit::default())
+            .openrouter_budget(budget)
+            .build();
+        aggregate_conditions(
+            ConditionInputs {
+                claude_credit_aware: false,
+                codex_credit_aware: false,
+                agy_credit_aware: false,
+                cli_refusals: &BTreeMap::new(),
+                availability: Some(&availability),
+                exhaustion_entries: &BTreeMap::new(),
+                quota_snapshot: &empty_quota,
+                spawn_streaks: &[],
+                active_ci_infra: &[],
+                ci_stall: None,
+                bedrock_throttle: None,
+            },
+            &tracker,
+            now,
+        )
+    };
+
+    let ok = collect(
+        boss_protocol::OpenRouterWeeklyBudgetStatus::builder()
+            .week_key("2026-12-28")
+            .limit_usd(10)
+            .spent_microusd(1_000_000)
+            .reported_microusd(1_000_000)
+            .estimated_microusd(0)
+            .state(boss_protocol::OpenRouterBudgetState::Ok)
+            .held(false)
+            .resets_at_epoch_s(now + 86_400)
+            .build(),
+    );
+    assert!(ok.is_empty(), "{ok:?}");
+
+    let near = collect(
+        boss_protocol::OpenRouterWeeklyBudgetStatus::builder()
+            .week_key("2026-12-28")
+            .limit_usd(10)
+            .spent_microusd(9_500_000)
+            .reported_microusd(9_500_000)
+            .estimated_microusd(0)
+            .state(boss_protocol::OpenRouterBudgetState::NearLimit)
+            .held(false)
+            .reason("OpenRouter spend is at 95% of the weekly dollar limit.")
+            .resets_at_epoch_s(now + 86_400)
+            .build(),
+    );
+    assert_eq!(near.len(), 1);
+    assert_eq!(near[0].kind, ConditionKind::OpenRouterBudgetNearLimit);
+    assert!(near[0].recommended_handling.contains("openrouter-budget --set"));
+
+    let held = collect(
+        boss_protocol::OpenRouterWeeklyBudgetStatus::builder()
+            .week_key("2026-12-28")
+            .limit_usd(10)
+            .spent_microusd(10_000_000)
+            .reported_microusd(10_000_000)
+            .estimated_microusd(0)
+            .state(boss_protocol::OpenRouterBudgetState::LimitReached)
+            .held(true)
+            .reason("OpenRouter weekly dollar limit reached.")
+            .resets_at_epoch_s(now + 86_400)
+            .build(),
+    );
+    assert_eq!(held.len(), 1);
+    assert_eq!(held[0].kind, ConditionKind::OpenRouterBudgetHeld);
+    assert!(held[0].recommended_handling.contains("Monday 00:00"));
+
+    let unavailable = collect(
+        boss_protocol::OpenRouterWeeklyBudgetStatus::builder()
+            .week_key("2026-12-28")
+            .limit_usd(10)
+            .spend_incomplete(true)
+            .state(boss_protocol::OpenRouterBudgetState::Unavailable)
+            .held(true)
+            .reason("Cannot establish OpenRouter weekly spend.")
+            .resets_at_epoch_s(now + 86_400)
+            .build(),
+    );
+    assert_eq!(unavailable.len(), 1);
+    assert_eq!(unavailable[0].kind, ConditionKind::OpenRouterBudgetHeld);
+    assert!(unavailable[0].recommended_handling.contains("fail closed"));
+}

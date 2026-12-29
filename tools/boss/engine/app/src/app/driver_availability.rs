@@ -60,7 +60,9 @@ impl AvailabilityFingerprint {
                         | boss_protocol::ConditionKind::CiStalled
                         | boss_protocol::ConditionKind::DriverCreditState
                         | boss_protocol::ConditionKind::BedrockBudgetNearLimit
-                        | boss_protocol::ConditionKind::BedrockBudgetHeld => {}
+                        | boss_protocol::ConditionKind::BedrockBudgetHeld
+                        | boss_protocol::ConditionKind::OpenRouterBudgetNearLimit
+                        | boss_protocol::ConditionKind::OpenRouterBudgetHeld => {}
                         boss_protocol::ConditionKind::DriverQuotaNearLimit => {
                             condition.evidence = stabilize_near_limit_evidence(&condition.evidence);
                         }
@@ -478,7 +480,20 @@ impl ServerState {
             .filter(|b| b.held && b.state == boss_protocol::BedrockBudgetState::LimitReached && b.limit_usd != Some(0))
             .map(|b| b.resets_at_epoch_s)
             .filter(|until| *until > now);
-        match blocked_until.chain(pacing_until).chain(budget_until).min() {
+        let openrouter_budget_until = availability
+            .openrouter_budget
+            .iter()
+            .filter(|b| {
+                b.held && b.state == boss_protocol::OpenRouterBudgetState::LimitReached && b.limit_usd != Some(0)
+            })
+            .map(|b| b.resets_at_epoch_s)
+            .filter(|until| *until > now);
+        match blocked_until
+            .chain(pacing_until)
+            .chain(budget_until)
+            .chain(openrouter_budget_until)
+            .min()
+        {
             Some(until) => {
                 let delay = Duration::from_secs(u64::try_from(until.saturating_sub(now).max(0)).unwrap_or(0));
                 wheel.schedule_after(RESET_DEADLINE_ID, delay);

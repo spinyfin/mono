@@ -124,13 +124,16 @@ pub fn format_local_exact(epoch_s: i64) -> String {
         .unwrap_or_else(|| "unknown time".to_owned())
 }
 
-fn local_month_start_epoch(year: i32, month: u32) -> Option<i64> {
-    let first = NaiveDate::from_ymd_opt(year, month, 1)?;
+fn local_day_start_epoch(date: NaiveDate) -> Option<i64> {
     // A midnight skipped by DST resolves to the first valid hour after it.
     (0..6).find_map(|hour| {
-        let wall = first.and_hms_opt(hour, 0, 0)?;
+        let wall = date.and_hms_opt(hour, 0, 0)?;
         earliest_local_epoch(wall)
     })
+}
+
+fn local_month_start_epoch(year: i32, month: u32) -> Option<i64> {
+    local_day_start_epoch(NaiveDate::from_ymd_opt(year, month, 1)?)
 }
 
 /// Calendar month key (`YYYY-MM`) for `epoch_s` in the process's local timezone.
@@ -149,6 +152,17 @@ pub fn local_month_window(epoch_s: i64) -> Option<(String, i64, i64)> {
         format!("{year:04}-{month:02}"),
         local_month_start_epoch(year, month)?,
         local_month_start_epoch(next_year, next_month)?,
+    ))
+}
+
+pub fn local_week_window(epoch_s: i64) -> Option<(String, i64, i64)> {
+    let dt = local_dt(epoch_s)?;
+    let monday = dt.date_naive() - Duration::days(i64::from(dt.weekday().num_days_from_monday()));
+    let next_monday = monday + Duration::days(7);
+    Some((
+        monday.format("%Y-%m-%d").to_string(),
+        local_day_start_epoch(monday)?,
+        local_day_start_epoch(next_monday)?,
     ))
 }
 

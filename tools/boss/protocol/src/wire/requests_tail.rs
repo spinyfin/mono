@@ -697,6 +697,10 @@ macro_rules! remaining_requests {
             /// engine resolves `NULL` to `"claude"`). The engine does NOT
             /// validate the slug — driver registration is engine-side.
             /// Returns the updated product wrapped in `WorkItemUpdated`.
+            SetOpenRouterWeeklyBudget {
+                limit_usd: u32,
+            },
+
             SetProductDefaultDriver {
                 product_id: String,
                 #[serde(default, skip_serializing_if = "Option::is_none")]

@@ -102,6 +102,7 @@ pub const DISPATCH_WAIT_REASON_OPENROUTER_CONCURRENCY: &str = "openrouter_concur
 /// established and the gate failed closed) and no other eligible driver can
 /// take this row (for example an explicit `--driver bedrock` pin).
 pub const DISPATCH_WAIT_REASON_BEDROCK_BUDGET: &str = "bedrock_budget";
+pub const DISPATCH_WAIT_REASON_OPENROUTER_BUDGET: &str = "openrouter_budget";
 /// The row is `ready` behind a `dispatch_not_before` stamped after a
 /// pre-start or transient failure. Distinct from [`DISPATCH_WAIT_REASON_NOT_BEFORE`]
 /// (a scheduled delay that is not a failure).
@@ -232,6 +233,10 @@ pub const DISPATCH_WAIT_REASON_CODES: &[(&str, &str)] = &[
     (
         DISPATCH_WAIT_REASON_BEDROCK_BUDGET,
         "Waiting for Bedrock monthly dollar limit reset",
+    ),
+    (
+        DISPATCH_WAIT_REASON_OPENROUTER_BUDGET,
+        "Waiting for OpenRouter weekly dollar limit reset",
     ),
     (
         DISPATCH_WAIT_REASON_DISPATCHING,
@@ -416,7 +421,8 @@ pub fn actor_for_wait_reason(reason: &str) -> &'static str {
         | DISPATCH_WAIT_REASON_KIRO_CONCURRENCY
         | DISPATCH_WAIT_REASON_BEDROCK_CONCURRENCY
         | DISPATCH_WAIT_REASON_OPENROUTER_CONCURRENCY
-        | DISPATCH_WAIT_REASON_BEDROCK_BUDGET => NEXT_ACTOR_EXTERNAL,
+        | DISPATCH_WAIT_REASON_BEDROCK_BUDGET
+        | DISPATCH_WAIT_REASON_OPENROUTER_BUDGET => NEXT_ACTOR_EXTERNAL,
         _ => NEXT_ACTOR_BOSS,
     }
 }

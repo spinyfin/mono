@@ -677,6 +677,42 @@ Nothing is sent to OpenRouter until a key is stored and a task is pinned to
 `openrouter`. Before the first pin, set the OpenRouter account to "ZDR only" and
 run the [live check](designs/openrouter-trial-deepseek-v4-1-flash-workers-on-the-opencode-driver.md#live-check-opt-in-run-by-the-repo-owner).
 
+### Weekly dollar limit
+
+OpenRouter has its own weekly dollar limit, separate from Bedrock's monthly
+limit and from the one-worker trial concurrency cap:
+
+- **Kill switch.** The `openrouter_weekly_budget` engine flag (default **on**)
+  gates enforcement. `bossctl flags set openrouter_weekly_budget false`
+  releases budget-owned waits immediately while spend stays visible.
+- **Setting and default.** Whole US dollars stored in
+  `metadata['openrouter_weekly_budget_usd']`, defaulting to **$10**. Read it
+  with `bossctl dispatch openrouter-budget`; set it with
+  `bossctl dispatch openrouter-budget --set <USD>` (human-only RPC, audit-logged
+  as `openrouter_weekly_budget_changed`). The command prints spend, limit,
+  reset time, and how much is estimated. **`0` stops all new OpenRouter
+  launches; there is no unlimited value.**
+- **Week and spend.** The window is Monday 00:00 through the next Monday 00:00
+  in host local time, including across daylight-saving changes. Spend sums
+  OpenRouter's reported cost in `run_provider_requests` for every run active
+  in the week. Rows have no timestamp and are replaced whole, so a run that
+  crosses Monday counts in both weeks. In-flight runs count. The figure is
+  OpenRouter-reported usage and excludes its 5.5% card-purchase fee.
+- **Missing cost.** Successful responses without a reported cost, and tokens
+  with no request rows, are priced at the dearest approved endpoint and
+  marked estimated. A finished run with neither request rows nor tokens is
+  charged a fixed `$0.50` reservation unless it is known to have failed before
+  reaching a provider, in which case it is `$0`. Missing cost alone does not
+  hold OpenRouter. The reservation is based on only two measured trial runs,
+  so it is one named constant.
+- **Enforcement across every launch path.** At the limit, pinned, retried and
+  resumed OpenRouter work waits with reason `openrouter_budget`; running work
+  finishes and can overshoot. Raising the limit, turning the flag off, or the
+  Monday reset releases waiting work. An unreadable limit or a database error
+  fails closed.
+- **Live conditions.** `openrouter_budget_near_limit` fires at **90%** and
+  `openrouter_budget_held` at the limit or while failing closed.
+
 ## Kiro setup and zero-allocation rollout
 
 Kiro is registered but ships with **zero allocated traffic**. Existing saved settings decode a missing `kiro` share as zero; existing percentages and selection buckets remain unchanged. Production allocation remains off until end-to-end acceptance and explicit enablement by the repo owner. An explicit pin can select Kiro at 0%; remote hosts remain ineligible even with a pin or a positive share. The live gate, isolated-engine observations, and failed live items are recorded in the [Kiro acceptance ledger](designs/kiro-driver-acceptance-ledger.md).

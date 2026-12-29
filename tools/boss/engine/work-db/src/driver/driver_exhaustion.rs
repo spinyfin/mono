@@ -8,8 +8,8 @@ use std::collections::BTreeMap;
 use boss_engine_storage_values::dispatch_wait::{
     DISPATCH_WAIT_REASON_BEDROCK_BUDGET, DISPATCH_WAIT_REASON_BEDROCK_CONCURRENCY,
     DISPATCH_WAIT_REASON_DRIVER_CLI_ADMISSION, DISPATCH_WAIT_REASON_DRIVER_QUOTA,
-    DISPATCH_WAIT_REASON_KIRO_CONCURRENCY, DISPATCH_WAIT_REASON_OPENROUTER_CONCURRENCY,
-    DISPATCH_WAIT_REASON_PROVIDER_RATE_LIMIT,
+    DISPATCH_WAIT_REASON_KIRO_CONCURRENCY, DISPATCH_WAIT_REASON_OPENROUTER_BUDGET,
+    DISPATCH_WAIT_REASON_OPENROUTER_CONCURRENCY, DISPATCH_WAIT_REASON_PROVIDER_RATE_LIMIT,
 };
 
 /// Unknown resets are retried after fifteen minutes, never disabled indefinitely.
@@ -139,6 +139,7 @@ pub struct DriverAvailability {
     /// maximum is broadcast either way.
     pub bedrock_max_workers: Option<boss_protocol::BedrockMaxWorkersSetting>,
     pub bedrock_budget: Option<boss_protocol::BedrockMonthlyBudgetStatus>,
+    pub openrouter_budget: Option<boss_protocol::OpenRouterWeeklyBudgetStatus>,
     #[builder(default)]
     pub pacing: Vec<boss_protocol::DriverPacingStatus>,
 }
@@ -153,6 +154,7 @@ impl DriverAvailability {
             bedrock_concurrency: self.bedrock_concurrency.clone(),
             bedrock_max_workers: self.bedrock_max_workers,
             bedrock_budget: self.bedrock_budget.clone(),
+            openrouter_budget: self.openrouter_budget.clone(),
             pacing: self.pacing.clone(),
         }
     }
@@ -184,6 +186,7 @@ pub struct DriverAllocationWait {
     /// Reason Bedrock is held by its monthly dollar limit (or fail-closed when
     /// spend cannot be established). Never bypassed by a probe execution.
     pub bedrock_budget: Option<String>,
+    pub openrouter_budget: Option<String>,
 }
 
 /// Drivers held because their CLI refused admission, and why.
@@ -250,6 +253,8 @@ impl DriverAllocationWait {
             DISPATCH_WAIT_REASON_KIRO_CONCURRENCY
         } else if self.bedrock_budget.is_some() {
             DISPATCH_WAIT_REASON_BEDROCK_BUDGET
+        } else if self.openrouter_budget.is_some() {
+            DISPATCH_WAIT_REASON_OPENROUTER_BUDGET
         } else if self.openrouter_concurrency {
             DISPATCH_WAIT_REASON_OPENROUTER_CONCURRENCY
         } else if self.bedrock_concurrency {
@@ -268,6 +273,7 @@ impl DriverAllocationWait {
             || self.bedrock_concurrency
             || self.openrouter_concurrency
             || self.bedrock_budget.is_some()
+            || self.openrouter_budget.is_some()
             || (self.admission.is_some() && self.quota_drivers().is_empty())
     }
 }
@@ -277,6 +283,9 @@ impl std::fmt::Display for DriverAllocationWait {
             return write!(f, "Waiting for Kiro concurrency headroom");
         }
         if let Some(reason) = self.bedrock_budget.as_deref() {
+            return write!(f, "{reason}");
+        }
+        if let Some(reason) = self.openrouter_budget.as_deref() {
             return write!(f, "{reason}");
         }
         if self.openrouter_concurrency {
@@ -639,8 +648,13 @@ pub(crate) fn available_drivers<'a>(
         .contains(&boss_protocol::DRIVER_SLUG_BEDROCK)
         .then(|| crate::bedrock_budget::active_wait(conn, now, None, probe))
         .flatten();
+    let openrouter_budget_wait = drivers
+        .contains(&boss_protocol::DRIVER_SLUG_OPENROUTER)
+        .then(|| crate::openrouter_budget::active_wait(conn, now, None))
+        .flatten();
     let (available, exhausted): (Vec<_>, Vec<_>) = drivers.iter().copied().partition(|driver| {
         !(*driver == boss_protocol::DRIVER_SLUG_BEDROCK && bedrock_budget_wait.is_some())
+            && !(*driver == boss_protocol::DRIVER_SLUG_OPENROUTER && openrouter_budget_wait.is_some())
             && !credentials.contains_key(crate::driver_credentials::credential_owner(driver))
             && !refusals.contains_key(*driver)
             && driver_blocking_until(&entries, driver, probe, now).is_none()
@@ -649,6 +663,10 @@ pub(crate) fn available_drivers<'a>(
     if available.is_empty() && !drivers.is_empty() {
         let budget_reason = bedrock_budget_wait.as_ref().and_then(|w| w.bedrock_budget.clone());
         let budget_until = bedrock_budget_wait.as_ref().map(|w| w.until_epoch_s);
+        let openrouter_budget_reason = openrouter_budget_wait
+            .as_ref()
+            .and_then(|w| w.openrouter_budget.clone());
+        let openrouter_budget_until = openrouter_budget_wait.as_ref().map(|w| w.until_epoch_s);
         return Err(DriverAllocationWait::builder()
             .drivers(drivers.iter().map(|s| (*s).to_owned()).collect())
             .credentials(
@@ -658,11 +676,16 @@ pub(crate) fn available_drivers<'a>(
             )
             .maybe_admission(admission_hold(drivers, &refusals))
             .maybe_bedrock_budget(budget_reason)
+            .maybe_openrouter_budget(openrouter_budget_reason)
             .until_epoch_s(
                 drivers
                     .iter()
                     .filter_map(|d| {
-                        if *d == boss_protocol::DRIVER_SLUG_BEDROCK
+                        if *d == boss_protocol::DRIVER_SLUG_OPENROUTER
+                            && let Some(until) = openrouter_budget_until
+                        {
+                            Some(until)
+                        } else if *d == boss_protocol::DRIVER_SLUG_BEDROCK
                             && let Some(until) = budget_until
                         {
                             Some(until)
@@ -741,8 +764,13 @@ pub(crate) fn available_drivers_for_review_pool<'a>(
         .contains(&boss_protocol::DRIVER_SLUG_BEDROCK)
         .then(|| crate::bedrock_budget::active_wait(conn, now, None, probe))
         .flatten();
+    let openrouter_budget_wait = drivers
+        .contains(&boss_protocol::DRIVER_SLUG_OPENROUTER)
+        .then(|| crate::openrouter_budget::active_wait(conn, now, None))
+        .flatten();
     let (available, exhausted): (Vec<_>, Vec<_>) = drivers.iter().copied().partition(|driver| {
         !(*driver == boss_protocol::DRIVER_SLUG_BEDROCK && bedrock_budget_wait.is_some())
+            && !(*driver == boss_protocol::DRIVER_SLUG_OPENROUTER && openrouter_budget_wait.is_some())
             && !credentials.contains_key(crate::driver_credentials::credential_owner(driver))
             && !refusals.contains_key(*driver)
             && driver_refusal_blocking_until(&entries, driver, probe, now).is_none()
@@ -751,6 +779,10 @@ pub(crate) fn available_drivers_for_review_pool<'a>(
     if available.is_empty() && !drivers.is_empty() {
         let budget_reason = bedrock_budget_wait.as_ref().and_then(|w| w.bedrock_budget.clone());
         let budget_until = bedrock_budget_wait.as_ref().map(|w| w.until_epoch_s);
+        let openrouter_budget_reason = openrouter_budget_wait
+            .as_ref()
+            .and_then(|w| w.openrouter_budget.clone());
+        let openrouter_budget_until = openrouter_budget_wait.as_ref().map(|w| w.until_epoch_s);
         return Err(DriverAllocationWait::builder()
             .drivers(drivers.iter().map(|s| (*s).to_owned()).collect())
             .credentials(
@@ -760,11 +792,16 @@ pub(crate) fn available_drivers_for_review_pool<'a>(
             )
             .maybe_admission(admission_hold(drivers, &refusals))
             .maybe_bedrock_budget(budget_reason)
+            .maybe_openrouter_budget(openrouter_budget_reason)
             .until_epoch_s(
                 drivers
                     .iter()
                     .filter_map(|d| {
-                        if *d == boss_protocol::DRIVER_SLUG_BEDROCK
+                        if *d == boss_protocol::DRIVER_SLUG_OPENROUTER
+                            && let Some(until) = openrouter_budget_until
+                        {
+                            Some(until)
+                        } else if *d == boss_protocol::DRIVER_SLUG_BEDROCK
                             && let Some(until) = budget_until
                         {
                             Some(until)
@@ -1088,6 +1125,17 @@ pub(crate) fn driver_availability(conn: &Connection) -> Result<DriverAvailabilit
                 .unwrap_or("monthly dollar limit reached")
         ));
     }
+    let openrouter_budget = crate::openrouter_budget::evaluate(conn, now, crate::openrouter_budget::WeekZone::Local);
+    if openrouter_budget.held {
+        available.retain(|driver| *driver != boss_protocol::DRIVER_SLUG_OPENROUTER);
+        exclusions.push(format!(
+            "openrouter excluded: {}",
+            openrouter_budget
+                .reason
+                .as_deref()
+                .unwrap_or("weekly dollar limit reached")
+        ));
+    }
     if crate::driver_allocation::traffic_split_host_capability_enabled(conn)?
         && let Some(hosted) = crate::host_storage::hosted_drivers_on_enabled_hosts(conn)?
     {
@@ -1142,6 +1190,7 @@ pub(crate) fn driver_availability(conn: &Connection) -> Result<DriverAvailabilit
         .maybe_bedrock_concurrency(bedrock_concurrency)
         .bedrock_max_workers(bedrock_max_workers)
         .bedrock_budget(bedrock_budget)
+        .openrouter_budget(openrouter_budget)
         .pacing(pacing)
         .build())
 }
@@ -1665,7 +1714,7 @@ pub(crate) fn refresh_quota_waiters(conn: &Connection, pending: &mut PendingEven
         let mut stmt = conn.prepare(
             "SELECT id FROM work_executions
              WHERE status='ready'
-               AND dispatch_not_before_source IN (?1, ?2, ?3, ?4, ?5, ?6)
+               AND dispatch_not_before_source IN (?1, ?2, ?3, ?4, ?5, ?6, ?7)
                AND NOT EXISTS (
                    SELECT 1 FROM pr_review_batch_members m
                    JOIN pr_review_batches b ON b.id = m.batch_id
@@ -1681,6 +1730,7 @@ pub(crate) fn refresh_quota_waiters(conn: &Connection, pending: &mut PendingEven
                 DISPATCH_WAIT_REASON_BEDROCK_CONCURRENCY,
                 DISPATCH_WAIT_REASON_OPENROUTER_CONCURRENCY,
                 DISPATCH_WAIT_REASON_BEDROCK_BUDGET,
+                DISPATCH_WAIT_REASON_OPENROUTER_BUDGET,
             ],
             |r| r.get::<_, String>(0),
         )?

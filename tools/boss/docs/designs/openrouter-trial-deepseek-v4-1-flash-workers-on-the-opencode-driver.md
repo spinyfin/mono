@@ -197,6 +197,25 @@ Untyped 503 errs toward refusal because the exact "no compliant provider" body c
 - **Parser and wiring:** `engine/run-cost-capture/src/openrouter_requests.rs` parses `openrouter-requests.jsonl` (types in `engine/storage-values/src/provider_requests.rs`), wired in `run_cost_adapter.rs` alongside `sync_provider_credits` before home teardown. Re-ingestion recomputes and replaces the run's rows idempotently.
 - **Fee & verification:** reported `cost` excludes OpenRouter's 5.5% card-purchase fee ($0.80 minimum). When evaluating the trial, report `reported_cost_nanos * 0.055` separately and check the sum against `GET /api/v1/key`.
 
+### Weekly dollar limit
+
+Approved by the repo owner on 2026-12-29 as the first step toward making OpenRouter a full worker provider. It ships with the default-on `openrouter_weekly_budget` flag and must be active before OpenRouter receives a share of automatic work.
+
+- **Spend.** The engine sums `reported_cost_nanos` in `run_provider_requests` for every OpenRouter run active during the current local week. The week is Monday 00:00 to the next Monday 00:00, resolved with the offset in force at each boundary so daylight-saving weeks are 167 or 169 hours. Rows have no timestamp and are replaced whole, so a run crossing a boundary counts in both weeks; that errs on the safe side and needs no migration. In-flight runs count because their rows are refreshed while they run. The figure is labelled OpenRouter-reported usage and excludes the 5.5% card-purchase fee.
+- **Limit.** Whole US dollars in `metadata['openrouter_weekly_budget_usd']`, default **$10**; `0` blocks every new OpenRouter launch, including an explicit pin. An unreadable setting or a database error fails closed with a clear reason. The flag is an emergency off switch: off releases budget-owned waits immediately but keeps spend visible.
+- **Missing cost.** An OpenRouter run recorded as never reaching its provider counts as `$0`; OpenRouter ACP start failures join that set without changing Bedrock accounting. Successful responses marked `uncosted`, or runs with tokens but no request rows, are priced at the dearest approved endpoint (`cohere/fp8`: $0.10/M input, $0.0025/M cache read, $0.375/M output) and reported as estimated. A finished run with neither request rows nor tokens, and not known to have failed before reaching a provider, is charged a fixed **$0.50** reservation in one named constant. Missing cost alone never fails the budget closed.
+- **Why $0.50.** The only two measured trial runs, both on 2026-12-29, were:
+
+  | Run                        | Input   | Cache read | Output  | Charged |
+  | -------------------------- | ------- | ---------- | ------- | ------- |
+  | Small task                 | 66,249  | 635,392    | 7,980   | $0.007  |
+  | Medium task, about 2 hours | 644,115 | 95,131,264 | 151,815 | $0.36   |
+
+  $0.50 is about 1.4 times the dearer run, so normal small-task use should not reach $10 while about 27 runs as expensive as the dearer one would. Two runs is a thin sample; the reservation stays isolated for recalibration.
+
+- **Gate and release.** The `openrouter_budget` wait applies to every launch path, pins included, independently of Bedrock and of the one-worker OpenRouter concurrency limit. Waiting work wakes when the week resets, the limit is raised, or the flag is turned off. Running work is never stopped, so spend can pass the limit by whatever in-flight workers use.
+- **Surfaces.** `bossctl dispatch openrouter-budget [--set <USD>]` shows spend, limit, reset time and the estimated portion; changes are audit-logged as `openrouter_weekly_budget_changed`. Live conditions emit `openrouter_budget_near_limit` at 90% and `openrouter_budget_held` at the limit or while failing closed.
+
 ### Testing without the key
 
 - **Mock & plugin tests (PR 2):** `mock_openrouter_chat.py` serves loopback chat-completions streams, rejects any request lacking the pinned model or exact policy, and simulates every failure row (pre-stream and in-stream) plus missing `usage`. Bun tests verify policy refusals, key deletion/scrubbing, error markers and sidecar rows.

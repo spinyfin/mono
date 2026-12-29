@@ -36,6 +36,7 @@ fn driver_traffic_split_result_pins_nested_share_field_names() {
     assert!(v.get("kiro_concurrency").is_none(), "{v}");
     assert!(v.get("bedrock_concurrency").is_none(), "{v}");
     assert!(v.get("bedrock_budget").is_none(), "{v}");
+    assert!(v.get("openrouter_budget").is_none(), "{v}");
     assert!(v.get("custom").is_none(), "{v}");
     assert!(v.get("last_on").is_none(), "{v}");
     assert!(v.get("levels").is_none(), "{v}");
@@ -135,6 +136,19 @@ fn driver_traffic_split_result_round_trips_effective_routing() {
                     .resets_at_epoch_s(1_798_761_600)
                     .build(),
             ),
+            openrouter_budget: Some(
+                crate::OpenRouterWeeklyBudgetStatus::builder()
+                    .week_key("2026-12-28")
+                    .limit_usd(10)
+                    .spent_microusd(9_500_000)
+                    .reported_microusd(9_000_000)
+                    .estimated_microusd(500_000)
+                    .state(crate::OpenRouterBudgetState::NearLimit)
+                    .held(false)
+                    .reason("Approaching weekly limit")
+                    .resets_at_epoch_s(1_798_761_600)
+                    .build(),
+            ),
             pacing: Vec::new(),
         },
     };
@@ -178,6 +192,12 @@ fn driver_traffic_split_result_round_trips_effective_routing() {
             assert_eq!(
                 routing.bedrock_budget.as_ref().map(|b| b.summary()).as_deref(),
                 Some("$185.50 / $200.00 in 2026-12 (estimate at list price, not the AWS bill) — near limit")
+            );
+            assert_eq!(
+                routing.openrouter_budget.as_ref().map(|b| b.summary()).as_deref(),
+                Some(
+                    "$9.50 / $10.00 in week of 2026-12-28 (OpenRouter-reported usage; $0.50 estimated at the dearest approved endpoint; excludes the 5.5% card fee) — near limit"
+                )
             );
         }
         other => panic!("{other:?}"),
