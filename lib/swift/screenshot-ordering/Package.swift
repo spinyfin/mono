@@ -9,7 +9,7 @@ let package = Package(
     ],
     targets: [
         .target(name: "BossScreenshotOrdering", path: "Sources"),
-.testTarget(
+        .testTarget(
             name: "BossScreenshotOrderingTests",
             dependencies: ["BossScreenshotOrdering"],
             path: "Tests"

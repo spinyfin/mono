@@ -59,10 +59,31 @@ impl AppBoardRuntime {
         }
     }
 
+    fn current_revision_seq_for(&self, root_id: &str) -> u64 {
+        let Ok(boss_protocol::WorkItem::Task(root) | boss_protocol::WorkItem::Chore(root)) =
+            self.state.work_db.get_work_item(root_id)
+        else {
+            return 0;
+        };
+        let Ok(revisions) = self
+            .state
+            .work_db
+            .list_revisions(&root.product_id, None, false, Some(root_id))
+        else {
+            return 0;
+        };
+        revisions
+            .iter()
+            .filter(|rev| rev.status != "todo" && rev.status != "archived")
+            .filter_map(|rev| self.revision_seq_for(&rev.id))
+            .max()
+            .unwrap_or(0)
+    }
+
     pub(super) async fn list_screenshots(
         &self,
         work_item_id: &str,
-    ) -> Result<(String, Vec<board_service::ScreenshotMetadata>), Box<boss_client_grpc::Status>> {
+    ) -> Result<board_service::WorkItemScreenshotsList, Box<boss_client_grpc::Status>> {
         if !self.state.feature_flags.is_enabled(CLIENT_WORK_ITEM_SCREENSHOTS_FLAG) {
             return Err(Box::new(boss_client_grpc::Status::unimplemented(
                 "work-item-screenshots/1 is not available",
@@ -72,6 +93,7 @@ impl AppBoardRuntime {
         let work_item_id = work_item_id.to_owned();
         tokio::task::spawn_blocking(move || {
             let root_id = runtime.screenshot_family_root(&work_item_id)?;
+            let current_revision_seq = runtime.current_revision_seq_for(&root_id);
             let attachments = runtime
                 .state
                 .work_db
@@ -94,7 +116,11 @@ impl AppBoardRuntime {
                     runtime.screenshot_metadata(attachment, seq)
                 })
                 .collect();
-            Ok((root_id, screenshots))
+            Ok(board_service::WorkItemScreenshotsList {
+                root_id,
+                current_revision_seq: Some(current_revision_seq),
+                screenshots,
+            })
         })
         .await
         .map_err(|error| Box::new(boss_client_grpc::Status::internal(error.to_string())))?

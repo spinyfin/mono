@@ -75,6 +75,8 @@ final class SimulatorCapture {
         case workDetailScreenshotViewer = "work-detail-screenshot-viewer"
         case workDetailScreenshotLoading = "work-detail-screenshot-loading"
         case workDetailScreenshotFailed = "work-detail-screenshot-failed"
+        case workDetailScreenshotImageLoading = "work-detail-screenshot-image-loading"
+        case workDetailScreenshotImageFailed = "work-detail-screenshot-image-failed"
         case workDetailScreenshotRemoved = "work-detail-screenshot-removed"
         case workDetailFullSizeScroll = "work-detail-full-size-scroll"
     }
@@ -96,7 +98,8 @@ final class SimulatorCapture {
             .workDetailNoScreenshots, .workDetailOneScreenshot,
             .workDetailManyScreenshots, .workDetailScreenshotPair,
             .workDetailScreenshotViewer, .workDetailScreenshotLoading,
-            .workDetailScreenshotFailed, .workDetailScreenshotRemoved,
+            .workDetailScreenshotFailed, .workDetailScreenshotImageLoading,
+            .workDetailScreenshotImageFailed, .workDetailScreenshotRemoved,
             .workDetailFullSizeScroll:
             tab = .ready
         default: tab = .chat
@@ -110,7 +113,8 @@ final class SimulatorCapture {
             .workDetailNoScreenshots, .workDetailOneScreenshot,
             .workDetailManyScreenshots, .workDetailScreenshotPair,
             .workDetailScreenshotViewer, .workDetailScreenshotLoading,
-            .workDetailScreenshotFailed, .workDetailScreenshotRemoved,
+            .workDetailScreenshotFailed, .workDetailScreenshotImageLoading,
+            .workDetailScreenshotImageFailed, .workDetailScreenshotRemoved,
             .workDetailFullSizeScroll:
             presentedRoot = FixtureBoardTransport.readyGuideRootID
         case .workDetailOutdatedGuide: presentedRoot = FixtureBoardTransport.outdatedRootID
@@ -198,6 +202,8 @@ final class SimulatorCapture {
         case .workDetailScreenshotPair: screenshotMode = .pair
         case .workDetailScreenshotLoading: screenshotMode = .loading
         case .workDetailScreenshotFailed: screenshotMode = .failed
+        case .workDetailScreenshotImageLoading: screenshotMode = .imageLoading
+        case .workDetailScreenshotImageFailed: screenshotMode = .imageFailed
         case .workDetailScreenshotRemoved: screenshotMode = .removed
         case .workDetailFullSizeScroll: screenshotMode = .scrolling
         default: screenshotMode = .none
@@ -321,7 +327,8 @@ final class SimulatorCapture {
             .workDetailNoScreenshots, .workDetailOneScreenshot,
             .workDetailManyScreenshots, .workDetailScreenshotPair,
             .workDetailScreenshotViewer, .workDetailScreenshotLoading,
-            .workDetailScreenshotFailed, .workDetailScreenshotRemoved,
+            .workDetailScreenshotFailed, .workDetailScreenshotImageLoading,
+            .workDetailScreenshotImageFailed, .workDetailScreenshotRemoved,
             .workDetailFullSizeScroll:
             true
         default:
@@ -344,7 +351,8 @@ final class SimulatorCapture {
             .workDetailNoScreenshots, .workDetailOneScreenshot,
             .workDetailManyScreenshots, .workDetailScreenshotPair,
             .workDetailScreenshotViewer, .workDetailScreenshotLoading,
-            .workDetailScreenshotFailed, .workDetailScreenshotRemoved,
+            .workDetailScreenshotFailed, .workDetailScreenshotImageLoading,
+            .workDetailScreenshotImageFailed, .workDetailScreenshotRemoved,
             .workDetailFullSizeScroll:
             true
         case .pairingFresh, .pairingExpired, .qrScanner:
@@ -367,7 +375,8 @@ final class SimulatorCapture {
             .workDetailNoScreenshots, .workDetailOneScreenshot,
             .workDetailManyScreenshots, .workDetailScreenshotPair,
             .workDetailScreenshotViewer, .workDetailScreenshotLoading,
-            .workDetailScreenshotFailed, .workDetailScreenshotRemoved,
+            .workDetailScreenshotFailed, .workDetailScreenshotImageLoading,
+            .workDetailScreenshotImageFailed, .workDetailScreenshotRemoved,
             .workDetailFullSizeScroll:
             true
         case .pairingFresh, .pairingExpired, .pairingLoadFailed, .qrScanner:
@@ -428,7 +437,8 @@ final class SimulatorCapture {
             .workDetailNoScreenshots, .workDetailOneScreenshot,
             .workDetailManyScreenshots, .workDetailScreenshotPair,
             .workDetailScreenshotViewer, .workDetailScreenshotLoading,
-            .workDetailScreenshotFailed, .workDetailScreenshotRemoved,
+            .workDetailScreenshotFailed, .workDetailScreenshotImageLoading,
+            .workDetailScreenshotImageFailed, .workDetailScreenshotRemoved,
             .workDetailFullSizeScroll:
             model.connectionStatus == .live
         default:

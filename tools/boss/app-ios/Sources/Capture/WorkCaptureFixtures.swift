@@ -16,6 +16,8 @@ enum FixtureScreenshotMode: Equatable {
     case scrolling
     case loading
     case failed
+    case imageLoading
+    case imageFailed
     case removed
 }
 
@@ -187,6 +189,7 @@ struct FixtureBoardTransport: BoardTransport {
     func listWorkItemScreenshots(workItemID: String) async throws -> Boss_Client_V1_ListWorkItemScreenshotsResponse {
         var response = Boss_Client_V1_ListWorkItemScreenshotsResponse()
         response.rootID = workItemID
+        response.currentRevisionSeq = 0
         switch screenshotMode {
         case .none:
             response.screenshots = []
@@ -200,17 +203,19 @@ struct FixtureBoardTransport: BoardTransport {
                 Self.screenshot("pair-before", caption: "Settings, before the fix", seed: 0.12),
             ]
         case .many:
+            response.currentRevisionSeq = 2
             response.screenshots = [
-                Self.screenshot("many-wide-after", caption: "Wide layout, after the fix", seed: 0.65),
-                Self.screenshot("many-empty", caption: "Empty state", seed: 0.3),
-                Self.screenshot("many-wide-before", caption: "Wide layout, before the fix", workItemID: "fixture-revision-1", revisionSeq: 1, seed: 0.15),
-                Self.screenshot("many-narrow-after", caption: "Narrow layout, after the fix", seed: 0.75),
-                Self.screenshot("many-narrow-before", caption: "Narrow layout, before the fix", workItemID: "fixture-revision-2", revisionSeq: 2, seed: 0.2),
-                Self.screenshot("many-dark", caption: "Dark appearance", seed: 0.45),
-                Self.screenshot("many-large-text", caption: "Large text", workItemID: "fixture-revision-2", revisionSeq: 2, seed: 0.55),
-                Self.screenshot("many-detail", caption: "Detail row", seed: 0.85),
+                Self.screenshot("many-wide-after", caption: "Wide layout, after the fix", workItemID: "fixture-revision-2", revisionSeq: 2, seed: 0.65),
+                Self.screenshot("many-empty", caption: "Empty state", workItemID: "fixture-revision-2", revisionSeq: 2, seed: 0.3),
+                Self.screenshot("many-wide-before", caption: "Wide layout, before the fix", seed: 0.15),
+                Self.screenshot("many-narrow-after", caption: "Narrow layout, after the fix", workItemID: "fixture-revision-2", revisionSeq: 2, seed: 0.75),
+                Self.screenshot("many-narrow-before", caption: "Narrow layout, before the fix", seed: 0.2),
+                Self.screenshot("many-dark", caption: "Dark appearance", workItemID: "fixture-revision-2", revisionSeq: 2, seed: 0.45),
+                Self.screenshot("many-large-text", caption: "Large text", workItemID: "fixture-revision-1", revisionSeq: 1, seed: 0.55),
+                Self.screenshot("many-detail", caption: "Detail row", workItemID: "fixture-revision-2", revisionSeq: 2, seed: 0.85),
             ]
         case .scrolling:
+            response.currentRevisionSeq = 1
             response.screenshots = (0..<96).map { index in
                 let fromRevision = index % 4 == 0
                 return Self.screenshot(
@@ -226,6 +231,16 @@ struct FixtureBoardTransport: BoardTransport {
             response.screenshots = []
         case .failed:
             throw RPCError(code: .unavailable, message: "Screenshot fixture is offline.")
+        case .imageLoading:
+            response.screenshots = [
+                Self.screenshot("img-loading-1", caption: "Settings preview", seed: 0.2),
+                Self.screenshot("img-loading-2", caption: "Detail row", seed: 0.6),
+            ]
+        case .imageFailed:
+            response.screenshots = [
+                Self.screenshot("img-failed-1", caption: "Settings preview", seed: 0.2),
+                Self.screenshot("img-failed-2", caption: "Detail row", seed: 0.6),
+            ]
         case .removed:
             response.screenshots = [
                 Self.screenshot(
@@ -268,11 +283,13 @@ struct FixtureBoardTransport: BoardTransport {
                 data.append(Data(repeating: 0, count: fullSize - data.count))
             }
             return data
-        case .loading:
+        case .loading, .imageLoading:
             try await Task.sleep(for: .seconds(3600))
             return Data()
         case .failed:
             throw RPCError(code: .unavailable, message: "Screenshot fixture is offline.")
+        case .imageFailed:
+            throw RPCError(code: .internalError, message: "Could not read screenshot bytes.")
         case .removed:
             throw RPCError(code: .failedPrecondition, message: "This screenshot was removed by retention.")
         }

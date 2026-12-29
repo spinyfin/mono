@@ -8,7 +8,7 @@ struct ScreenshotViewerPresentation: Identifiable, Equatable {
 
 /// Full-screen paged viewer for a task's screenshot evidence.
 struct ScreenshotViewerView: View {
-    let rootID: String
+    let currentRevisionSeq: Int?
     let screenshots: [WorkScreenshot]
     let board: WorkBoardViewModel
 
@@ -19,12 +19,12 @@ struct ScreenshotViewerView: View {
     @State private var shareError: String?
 
     init(
-        rootID: String,
+        currentRevisionSeq: Int?,
         screenshots: [WorkScreenshot],
         startIndex: Int,
         board: WorkBoardViewModel
     ) {
-        self.rootID = rootID
+        self.currentRevisionSeq = currentRevisionSeq
         self.screenshots = screenshots
         self.board = board
         _selection = State(initialValue: min(max(startIndex, 0), max(screenshots.count - 1, 0)))
@@ -81,7 +81,7 @@ struct ScreenshotViewerView: View {
     private var captionBar: some View {
         VStack(alignment: .leading, spacing: 4) {
             if let screenshot = selectedScreenshot {
-                if let revision = screenshot.revisionLabel(rootID: rootID) {
+                if let revision = screenshot.revisionLabel(currentRevisionSeq: currentRevisionSeq) {
                     Label(revision, systemImage: "clock")
                         .font(.caption)
                         .foregroundStyle(.secondary)
@@ -110,7 +110,9 @@ struct ScreenshotViewerView: View {
             }
             .accessibilityLabel("Share or save screenshot")
             .disabled(isPreparingShare)
-            .sheet(item: $shareItem) { payload in
+            .sheet(item: $shareItem, onDismiss: {
+                shareItem?.cleanup()
+            }) { payload in
                 ScreenshotActivityView(url: payload.url)
             }
 #else
@@ -144,8 +146,6 @@ struct ScreenshotViewerView: View {
 private struct ScreenshotViewerPage: View {
     let screenshot: WorkScreenshot
     @State private var model: WorkScreenshotImageModel
-    @State private var scale: CGFloat = 1
-    @GestureState private var pinch: CGFloat = 1
 
     init(
         screenshot: WorkScreenshot,
@@ -156,52 +156,36 @@ private struct ScreenshotViewerPage: View {
     }
 
     var body: some View {
-        GeometryReader { geometry in
-            ScrollView([.horizontal, .vertical]) {
-                content
-                    .frame(
-                        width: geometry.size.width * clamped(scale * pinch),
-                        height: geometry.size.height * clamped(scale * pinch)
-                    )
+        Group {
+            switch model.state {
+            case .loaded(let data):
+                ZoomableImageView(data: data)
+            case .removed(let reclaimedAt):
+                stateMessage(
+                    systemImage: "trash",
+                    text: Self.removedDescription(reclaimedAt)
+                )
+            case .failed(let message):
+                VStack(spacing: 12) {
+                    stateMessage(systemImage: "photo.badge.exclamationmark", text: message)
+                    Button("Retry", action: model.retry)
+                        .buttonStyle(.bordered)
+                }
+            case .offline:
+                VStack(spacing: 12) {
+                    stateMessage(systemImage: "wifi.slash", text: "Offline")
+                    Button("Retry", action: model.retry)
+                        .buttonStyle(.bordered)
+                }
+            case .idle, .loading:
+                ProgressView()
+                    .controlSize(.large)
+                    .tint(.white)
             }
-            .scrollDisabled(scale * pinch <= 1)
-            .gesture(
-                MagnifyGesture()
-                    .updating($pinch) { value, state, _ in state = value.magnification }
-                    .onEnded { value in scale = clamped(scale * value.magnification) }
-            )
         }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
         .onAppear { model.start() }
         .onDisappear { model.cancel() }
-    }
-
-    @ViewBuilder private var content: some View {
-        switch model.state {
-        case .loaded(let data):
-            DecodedImage(data: data, maxPixelSize: 4096)
-                .onTapGesture(count: 2) {
-                    withAnimation(.easeInOut(duration: 0.2)) {
-                        scale = scale > 1 ? 1 : 2.5
-                    }
-                }
-        case .removed(let reclaimedAt):
-            stateMessage(
-                systemImage: "trash",
-                text: Self.removedDescription(reclaimedAt)
-            )
-        case .failed(let message):
-            VStack(spacing: 12) {
-                stateMessage(systemImage: "photo.badge.exclamationmark", text: message)
-                Button("Retry", action: model.retry)
-                    .buttonStyle(.bordered)
-            }
-        case .offline:
-            stateMessage(systemImage: "wifi.slash", text: "Offline")
-        case .idle, .loading:
-            ProgressView()
-                .controlSize(.large)
-                .tint(.white)
-        }
     }
 
     private func stateMessage(systemImage: String, text: String) -> some View {
@@ -216,10 +200,6 @@ private struct ScreenshotViewerPage: View {
         .foregroundStyle(.white)
     }
 
-    private func clamped(_ value: CGFloat) -> CGFloat {
-        min(max(value, 1), 5)
-    }
-
     private static func removedDescription(_ raw: String) -> String {
         if let date = FriendlyDate.format(raw) {
             return "This screenshot was removed by retention on \(date)."
@@ -228,21 +208,34 @@ private struct ScreenshotViewerPage: View {
     }
 }
 
-private struct ShareableScreenshot: Identifiable {
+struct ShareableScreenshot: Identifiable {
+    static let temporaryDirectoryURL: URL = FileManager.default.temporaryDirectory
+        .appendingPathComponent("BossScreenshotsShare", isDirectory: true)
+
     let id = UUID()
     let url: URL
 
     init?(data: Data, mediaType: String) {
         let fileExtension = mediaType == "jpeg" ? "jpg" : "png"
-        let url = FileManager.default.temporaryDirectory
+        let directory = Self.temporaryDirectoryURL
+        let url = directory
             .appendingPathComponent("BossScreenshot-\(id.uuidString)")
             .appendingPathExtension(fileExtension)
         do {
+            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
             try data.write(to: url, options: .atomic)
         } catch {
             return nil
         }
         self.url = url
+    }
+
+    func cleanup() {
+        try? FileManager.default.removeItem(at: url)
+    }
+
+    static func clearTemporaryDirectory() {
+        try? FileManager.default.removeItem(at: temporaryDirectoryURL)
     }
 }
 
@@ -261,14 +254,14 @@ extension View {
     @ViewBuilder
     func screenshotViewer(
         item: Binding<ScreenshotViewerPresentation?>,
-        rootID: String,
+        currentRevisionSeq: Int?,
         screenshots: [WorkScreenshot],
         board: WorkBoardViewModel
     ) -> some View {
 #if os(iOS)
         fullScreenCover(item: item) { presentation in
             ScreenshotViewerView(
-                rootID: rootID,
+                currentRevisionSeq: currentRevisionSeq,
                 screenshots: screenshots,
                 startIndex: presentation.startIndex,
                 board: board
@@ -277,7 +270,7 @@ extension View {
 #else
         sheet(item: item) { presentation in
             ScreenshotViewerView(
-                rootID: rootID,
+                currentRevisionSeq: currentRevisionSeq,
                 screenshots: screenshots,
                 startIndex: presentation.startIndex,
                 board: board

@@ -42,15 +42,23 @@ struct WorkScreenshot: Identifiable, Hashable, Sendable {
 
     var cacheKey: String { "\(workItemID)/\(id)" }
 
-    func isFromEarlierRevision(than rootID: String) -> Bool {
-        !rootID.isEmpty && workItemID != rootID
+    func isFromEarlierRevision(currentRevisionSeq: Int?) -> Bool {
+        guard let currentRevisionSeq else { return false }
+        return (revisionSeq ?? 0) < currentRevisionSeq
     }
 
-    func revisionLabel(rootID: String) -> String? {
-        guard isFromEarlierRevision(than: rootID) else { return nil }
-        if let revisionSeq {
+    func revisionLabel(currentRevisionSeq: Int?) -> String? {
+        guard isFromEarlierRevision(currentRevisionSeq: currentRevisionSeq) else { return nil }
+        if let revisionSeq, revisionSeq > 0 {
             return "Earlier revision R\(revisionSeq)"
         }
-        return "Earlier revision"
+        return "Earlier revision (original)"
     }
+}
+
+/// Metadata list returned by `BoardService.ListWorkItemScreenshots`.
+struct WorkScreenshotList: Sendable {
+    let rootID: String
+    let currentRevisionSeq: Int?
+    let screenshots: [WorkScreenshot]
 }

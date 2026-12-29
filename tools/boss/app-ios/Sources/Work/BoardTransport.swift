@@ -17,20 +17,27 @@ struct IncompleteWorkItemScreenshot: Error {}
 
 /// Joins a `GetWorkItemScreenshot` stream, refusing anything but the whole image.
 struct WorkItemScreenshotAssembly {
-    private var data = Data()
-    private var byteLength: UInt64?
-    private var reachedEnd = false
+    private var assembly = ImageStreamAssembly()
 
     mutating func append(_ chunk: Boss_Client_V1_WorkItemScreenshotChunk) throws {
-        guard chunk.offset == UInt64(data.count) else { throw IncompleteWorkItemScreenshot() }
-        if byteLength == nil, chunk.hasScreenshot { byteLength = chunk.screenshot.byteLen }
-        data.append(chunk.data)
-        reachedEnd = chunk.eof
+        do {
+            try assembly.append(
+                offset: chunk.offset,
+                data: chunk.data,
+                declaredLength: chunk.hasScreenshot ? chunk.screenshot.byteLen : nil,
+                eof: chunk.eof
+            )
+        } catch is IncompleteImageStream {
+            throw IncompleteWorkItemScreenshot()
+        }
     }
 
     func image() throws -> Data {
-        guard reachedEnd, byteLength == UInt64(data.count) else { throw IncompleteWorkItemScreenshot() }
-        return data
+        do {
+            return try assembly.image()
+        } catch is IncompleteImageStream {
+            throw IncompleteWorkItemScreenshot()
+        }
     }
 }
 

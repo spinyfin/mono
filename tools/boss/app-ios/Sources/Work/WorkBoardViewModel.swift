@@ -162,26 +162,35 @@ final class WorkBoardViewModel {
     }
 
     /// Lists screenshot metadata for a task's whole revision family.
-    func loadWorkItemScreenshots(workItemID: String) async throws -> [WorkScreenshot] {
+    func loadWorkItemScreenshots(workItemID: String) async throws -> WorkScreenshotList {
         let response = try await transport.listWorkItemScreenshots(workItemID: workItemID)
-        return response.screenshots.map(WorkScreenshot.init)
+        return WorkScreenshotList(
+            rootID: response.rootID,
+            currentRevisionSeq: response.hasCurrentRevisionSeq ? Int(response.currentRevisionSeq) : nil,
+            screenshots: response.screenshots.map(WorkScreenshot.init)
+        )
     }
 
     /// Fetches one image, reusing the bounded session cache.
+    /// Rejects results if the cache was invalidated (e.g. unpair) while in flight.
     func loadScreenshotData(for screenshot: WorkScreenshot) async throws -> Data {
         if let cached = screenshotCache.data(for: screenshot.cacheKey) {
             return cached
         }
+        let generation = screenshotCache.generation
         let data = try await transport.workItemScreenshotData(
             workItemID: screenshot.workItemID,
             screenshotID: screenshot.id
         )
-        screenshotCache.insert(data, for: screenshot.cacheKey)
+        guard screenshotCache.insert(data, for: screenshot.cacheKey, ifGeneration: generation) || data.isEmpty else {
+            throw CancellationError()
+        }
         return data
     }
 
     func clearScreenshotCache() {
         screenshotCache.removeAll()
+        ShareableScreenshot.clearTemporaryDirectory()
     }
 
     /// Whether the current engine advertised `merge-when-ready/1` in Handshake.

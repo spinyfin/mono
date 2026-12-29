@@ -260,7 +260,7 @@ impl BoardRuntime for AppBoardRuntime {
     async fn list_work_item_screenshots(
         &self,
         work_item_id: &str,
-    ) -> Result<(String, Vec<board_service::ScreenshotMetadata>), Box<boss_client_grpc::Status>> {
+    ) -> Result<board_service::WorkItemScreenshotsList, Box<boss_client_grpc::Status>> {
         self.list_screenshots(work_item_id).await
     }
 
@@ -1389,9 +1389,10 @@ mod board_runtime_tests {
         let other = boss_work_db::test_support::create_active_chore(&state.work_db, &product_id, "other");
         let empty = boss_work_db::test_support::create_active_chore(&state.work_db, &product_id, "empty");
 
-        let (empty_root, empty_screenshots) = runtime.list_work_item_screenshots(&empty).await.unwrap();
-        assert_eq!(empty_root, empty);
-        assert!(empty_screenshots.is_empty());
+        let empty_list = runtime.list_work_item_screenshots(&empty).await.unwrap();
+        assert_eq!(empty_list.root_id, empty);
+        assert_eq!(empty_list.current_revision_seq, Some(0));
+        assert!(empty_list.screenshots.is_empty());
         assert!(!runtime.get_work_item(&empty).await.unwrap().screenshots_available);
 
         let root_bytes = b"root screenshot bytes";
@@ -1401,8 +1402,11 @@ mod board_runtime_tests {
         let other_attachment = store_screenshot(&state, &other, "Other task", b"other", true);
         let missing_attachment = store_screenshot(&state, &root, "Missing", b"missing", false);
 
-        let (root_id, screenshots) = runtime.list_work_item_screenshots(&root).await.unwrap();
-        assert_eq!(root_id, root);
+        let list = runtime.list_work_item_screenshots(&root).await.unwrap();
+        assert_eq!(list.root_id, root);
+        // Revision has not run yet (todo), so current revision is still the root (0).
+        assert_eq!(list.current_revision_seq, Some(0));
+        let screenshots = list.screenshots;
         let listed: std::collections::HashMap<_, _> = screenshots
             .iter()
             .map(|shot| (shot.screenshot_id.as_str(), shot))
@@ -1413,8 +1417,10 @@ mod board_runtime_tests {
         assert_eq!(listed[revision_attachment.id.as_str()].revision_seq, Some(1));
 
         // A revision id resolves the same family and order.
-        let (revision_root, from_revision) = runtime.list_work_item_screenshots(&revision.id).await.unwrap();
-        assert_eq!(revision_root, root);
+        let from_revision_list = runtime.list_work_item_screenshots(&revision.id).await.unwrap();
+        assert_eq!(from_revision_list.root_id, root);
+        assert_eq!(from_revision_list.current_revision_seq, Some(0));
+        let from_revision = from_revision_list.screenshots;
         assert_eq!(
             from_revision
                 .iter()
@@ -1457,7 +1463,7 @@ mod board_runtime_tests {
             .work_db
             .mark_attachments_reclaimed(std::slice::from_ref(&revision_attachment.id))
             .unwrap();
-        let (_, after_reclaim) = runtime.list_work_item_screenshots(&root).await.unwrap();
+        let after_reclaim = runtime.list_work_item_screenshots(&root).await.unwrap().screenshots;
         let reclaimed = after_reclaim
             .iter()
             .find(|shot| shot.screenshot_id == revision_attachment.id)

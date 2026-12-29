@@ -290,8 +290,10 @@ message ListWorkItemScreenshotsRequest {
 message WorkItemScreenshot {
   string screenshot_id = 1;
   string execution_id = 2;
-  // The task/chore that owned the run. A revision id means the image came
-  // from an earlier revision of the family.
+  // The task/chore that owned the run. A revision row carries `revision_seq`;
+  // compare it (root counts as 0) against
+  // `ListWorkItemScreenshotsResponse.current_revision_seq` to tell whether the
+  // image is from an earlier revision.
   string work_item_id = 3;
   string caption = 4;
   string media_type = 5; // "png" or "jpeg"
@@ -308,6 +310,9 @@ message WorkItemScreenshot {
 message ListWorkItemScreenshotsResponse {
   string root_id = 1;
   repeated WorkItemScreenshot screenshots = 2;
+  // The family's current revision number (root counts as 0). Revisions that
+  // have not run or were cancelled are excluded.
+  optional uint64 current_revision_seq = 3;
 }
 message GetWorkItemScreenshotRequest {
   string work_item_id = 1;

@@ -25,21 +25,27 @@ struct IncompleteChatImage: Error {}
 
 /// Joins a `GetChatImage` stream, refusing anything but the whole image.
 struct ChatImageAssembly {
-    private var data = Data()
-    private var byteLength: UInt64?
-    private var reachedEnd = false
+    private var assembly = ImageStreamAssembly()
 
     mutating func append(_ chunk: Boss_Client_V1_ChatImageChunk) throws {
-        guard chunk.offset == UInt64(data.count) else { throw IncompleteChatImage() }
-        // The metadata comes on the first chunk.
-        if byteLength == nil, chunk.hasImage { byteLength = chunk.image.byteLen }
-        data.append(chunk.data)
-        reachedEnd = chunk.eof
+        do {
+            try assembly.append(
+                offset: chunk.offset,
+                data: chunk.data,
+                declaredLength: chunk.hasImage ? chunk.image.byteLen : nil,
+                eof: chunk.eof
+            )
+        } catch is IncompleteImageStream {
+            throw IncompleteChatImage()
+        }
     }
 
     func image() throws -> Data {
-        guard reachedEnd, byteLength == UInt64(data.count) else { throw IncompleteChatImage() }
-        return data
+        do {
+            return try assembly.image()
+        } catch is IncompleteImageStream {
+            throw IncompleteChatImage()
+        }
     }
 }
 

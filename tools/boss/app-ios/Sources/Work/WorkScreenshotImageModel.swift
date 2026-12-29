@@ -35,6 +35,7 @@ final class WorkScreenshotImageModel {
         state = .loading
         task = Task { [weak self] in
             guard let self else { return }
+            defer { self.task = nil }
             do {
                 let data = try await board.loadScreenshotData(for: screenshot)
                 try Task.checkCancellation()
@@ -53,6 +54,9 @@ final class WorkScreenshotImageModel {
     func cancel() {
         task?.cancel()
         task = nil
+        if case .loaded = state {
+            state = .idle
+        }
     }
 
     func retry() {

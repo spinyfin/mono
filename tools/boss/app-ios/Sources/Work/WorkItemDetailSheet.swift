@@ -17,6 +17,7 @@ struct WorkItemDetailSheet: View {
     @State private var hasCapability = false
     @State private var screenshotCapability = false
     @State private var screenshots: [WorkScreenshot]?
+    @State private var currentRevisionSeq: Int?
     @State private var screenshotsError: String?
     @State private var screenshotViewer: ScreenshotViewerPresentation?
     @State private var guideLoader: ReviewGuideLoader
@@ -156,7 +157,7 @@ struct WorkItemDetailSheet: View {
         }
         .screenshotViewer(
             item: $screenshotViewer,
-            rootID: workItem?.rootID ?? card.rootID,
+            currentRevisionSeq: currentRevisionSeq,
             screenshots: screenshots ?? [],
             board: board
         )
@@ -348,7 +349,7 @@ struct WorkItemDetailSheet: View {
             if let screenshots {
                 if !screenshots.isEmpty {
                     WorkScreenshotsSection(
-                        rootID: workItem?.rootID ?? card.rootID,
+                        currentRevisionSeq: currentRevisionSeq,
                         screenshots: screenshots,
                         board: board
                     ) { index in
@@ -546,14 +547,16 @@ struct WorkItemDetailSheet: View {
     private func loadScreenshots() async {
         screenshotsError = nil
         do {
-            let loaded = try await board.loadWorkItemScreenshots(workItemID: card.rootID)
-            let ordered = WorkScreenshotOrdering.arrange(loaded)
+            let list = try await board.loadWorkItemScreenshots(workItemID: card.rootID)
+            let ordered = WorkScreenshotOrdering.arrange(list.screenshots)
+            currentRevisionSeq = list.currentRevisionSeq
             screenshots = ordered
             if captureFlags.presentScreenshotViewer, !ordered.isEmpty {
                 screenshotViewer = ScreenshotViewerPresentation(startIndex: 0)
             }
         } catch {
             screenshots = nil
+            currentRevisionSeq = nil
             screenshotsError = WorkPresentation.describe(error)
         }
     }
@@ -570,18 +573,25 @@ struct WorkItemDetailSheet: View {
             hasCapability = await board.hasReviewGuideCapability()
             screenshotCapability = await board.hasWorkItemScreenshotsCapability()
             mergeController.applyLoaded(workItem: fetched, hasCapability: mergeCapable)
-            if fetched.screenshotsAvailable && screenshotCapability {
-                await loadScreenshots()
-            } else {
-                screenshots = []
-            }
-            if WorkPresentation.guideFetchMoment(
+            let shouldLoadScreenshots = fetched.screenshotsAvailable && screenshotCapability
+            let shouldLoadGuide = WorkPresentation.guideFetchMoment(
                 section: displayCard.section,
                 hasCapability: hasCapability,
                 summary: summary
-            ) == .onAppear {
-                await guideLoader.load()
+            ) == .onAppear
+            if !shouldLoadScreenshots {
+                screenshots = []
+                currentRevisionSeq = nil
             }
+            // Fetch the optional screenshot strip and the review guide concurrently
+            // so a slow screenshot list never delays the main guide content.
+            async let screenshotsTask: Void = {
+                if shouldLoadScreenshots { await loadScreenshots() }
+            }()
+            async let guideTask: Void = {
+                if shouldLoadGuide { await guideLoader.load() }
+            }()
+            _ = await (screenshotsTask, guideTask)
         } catch {
             errorMessage = WorkPresentation.describe(error)
         }

@@ -65,6 +65,14 @@ pub struct ScreenshotMetadata {
     pub revision_seq: Option<u64>,
 }
 
+/// Result of listing a task family's screenshot evidence.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorkItemScreenshotsList {
+    pub root_id: String,
+    pub current_revision_seq: Option<u64>,
+    pub screenshots: Vec<ScreenshotMetadata>,
+}
+
 /// Metadata plus a reader over the stored bytes. The reader is consumed by
 /// the gRPC handler one chunk at a time so a slow phone never pins a whole
 /// image in memory.
@@ -141,11 +149,9 @@ pub trait BoardRuntime: Send + Sync {
     }
 
     /// List every screenshot for `work_item_id`'s revision family, newest
-    /// first, returning the family root and rows in engine order.
-    async fn list_work_item_screenshots(
-        &self,
-        work_item_id: &str,
-    ) -> Result<(String, Vec<ScreenshotMetadata>), Box<Status>> {
+    /// first, returning the family root, current revision seq, and rows in
+    /// engine order.
+    async fn list_work_item_screenshots(&self, work_item_id: &str) -> Result<WorkItemScreenshotsList, Box<Status>> {
         let _ = work_item_id;
         Err(Status::unimplemented("work-item-screenshots/1 is not available").into())
     }
@@ -835,7 +841,7 @@ impl board_service_server::BoardService for Boards {
             .validate()
             .map_err(|error| Status::invalid_argument(error.to_string()))?;
         let work_item_id = request.into_inner().work_item_id;
-        let (root_id, screenshots) = self
+        let list = self
             .hub()
             .map_err(|error| *error)?
             .runtime()
@@ -843,8 +849,9 @@ impl board_service_server::BoardService for Boards {
             .await
             .map_err(|error| *error)?;
         Ok(Response::new(ListWorkItemScreenshotsResponse {
-            root_id,
-            screenshots: screenshots.iter().map(screenshot_to_proto).collect(),
+            root_id: list.root_id,
+            screenshots: list.screenshots.iter().map(screenshot_to_proto).collect(),
+            current_revision_seq: list.current_revision_seq,
         }))
     }
 

@@ -9,8 +9,30 @@ import XCTest
 
 final class ScreenshotTrackingTransport: BoardTransport, @unchecked Sendable {
     private let requestedIDsState = Mutex<[String]>([])
+    private let fetchStarted = Mutex<CheckedContinuation<Void, Never>?>(nil)
+    private let fetchGate = Mutex<CheckedContinuation<Void, Never>?>(nil)
+    private var holdNextFetch = false
     var dataByID: [String: Data] = [:]
     var delay: Duration?
+
+    func holdNextDataFetch() {
+        holdNextFetch = true
+    }
+
+    func waitForHeldFetch() async {
+        await withCheckedContinuation { continuation in
+            fetchStarted.withLock { $0 = continuation }
+        }
+    }
+
+    func releaseHeldFetch() {
+        let continuation = fetchGate.withLock { value in
+            let current = value
+            value = nil
+            return current
+        }
+        continuation?.resume()
+    }
 
     @MainActor func navigator(
         productID: String,
@@ -35,6 +57,18 @@ final class ScreenshotTrackingTransport: BoardTransport, @unchecked Sendable {
 
     func workItemScreenshotData(workItemID: String, screenshotID: String) async throws -> Data {
         requestedIDsState.withLock { $0.append(screenshotID) }
+        if holdNextFetch {
+            holdNextFetch = false
+            await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+                fetchGate.withLock { $0 = continuation }
+                let started = fetchStarted.withLock { value in
+                    let current = value
+                    value = nil
+                    return current
+                }
+                started?.resume()
+            }
+        }
         if let delay { try await Task.sleep(for: delay) }
         guard let data = dataByID[screenshotID] else {
             throw RPCError(code: .notFound, message: "missing")
@@ -109,6 +143,34 @@ final class WorkScreenshotTests: XCTestCase {
         )
     }
 
+    func testEarlierRevisionLabelsCompareAgainstCurrentRevision() {
+        let rootShot = screenshot("root-shot", caption: "Original", workItemID: "root", revisionSeq: nil)
+        let r1Shot = screenshot("r1-shot", caption: "R1", workItemID: "rev-1", revisionSeq: 1)
+        let r2Shot = screenshot("r2-shot", caption: "R2", workItemID: "rev-2", revisionSeq: 2)
+
+        // Original only (current revision = 0).
+        XCTAssertFalse(rootShot.isFromEarlierRevision(currentRevisionSeq: 0))
+        XCTAssertNil(rootShot.revisionLabel(currentRevisionSeq: 0))
+
+        // Root plus current R1.
+        XCTAssertTrue(rootShot.isFromEarlierRevision(currentRevisionSeq: 1))
+        XCTAssertEqual(rootShot.revisionLabel(currentRevisionSeq: 1), "Earlier revision (original)")
+        XCTAssertFalse(r1Shot.isFromEarlierRevision(currentRevisionSeq: 1))
+        XCTAssertNil(r1Shot.revisionLabel(currentRevisionSeq: 1))
+
+        // R1 plus current R2.
+        XCTAssertTrue(r1Shot.isFromEarlierRevision(currentRevisionSeq: 2))
+        XCTAssertEqual(r1Shot.revisionLabel(currentRevisionSeq: 2), "Earlier revision R1")
+        XCTAssertFalse(r2Shot.isFromEarlierRevision(currentRevisionSeq: 2))
+        XCTAssertNil(r2Shot.revisionLabel(currentRevisionSeq: 2))
+
+        // Current revision (R2) has no screenshot: both root and R1 are earlier.
+        XCTAssertTrue(rootShot.isFromEarlierRevision(currentRevisionSeq: 2))
+        XCTAssertEqual(rootShot.revisionLabel(currentRevisionSeq: 2), "Earlier revision (original)")
+        XCTAssertTrue(r1Shot.isFromEarlierRevision(currentRevisionSeq: 2))
+        XCTAssertEqual(r1Shot.revisionLabel(currentRevisionSeq: 2), "Earlier revision R1")
+    }
+
     func testOnlyStartedPreviewsFetchAndCancelStopsLoading() async throws {
         let transport = ScreenshotTrackingTransport()
         transport.dataByID["visible"] = Data(repeating: 1, count: 64 * 1024)
@@ -133,19 +195,25 @@ final class WorkScreenshotTests: XCTestCase {
         try await waitUntil { if case .loaded = offscreen.state { true } else { false } }
         XCTAssertEqual(transport.requestedIDs, ["visible", "offscreen"])
 
-        transport.delay = .seconds(5)
         let freshCache = ScreenshotImageCache(totalCostLimit: 1024, countLimit: 2)
         let freshBoard = WorkBoardViewModel(selectionStore: MemoryProductSelectionStore(), transport: transport, screenshotCache: freshCache)
+        let cancelledShot = screenshot("cancelled", caption: "Cancelled")
         let cancelled = WorkScreenshotImageModel(
-            screenshot: screenshot("cancelled", caption: "Cancelled"),
+            screenshot: cancelledShot,
             board: freshBoard
         )
         transport.dataByID["cancelled"] = Data(repeating: 3, count: 32)
+        transport.holdNextDataFetch()
         cancelled.start()
-        try await Task.sleep(for: .milliseconds(50))
+        await transport.waitForHeldFetch()
         cancelled.cancel()
-        try await Task.sleep(for: .milliseconds(100))
-        XCTAssertNil(freshCache.data(for: "cancelled"))
+        transport.releaseHeldFetch()
+        await Task.yield()
+        try await waitUntil { cancelled.state == .loading || cancelled.state == .idle }
+        if case .loaded = cancelled.state {
+            XCTFail("Cancelled screenshot model must never reach .loaded")
+        }
+        XCTAssertNil(freshCache.data(for: cancelledShot.cacheKey))
     }
 
     func testNinetySixFullSizeImagesStayBoundedWhileScrolling() async throws {
@@ -157,11 +225,13 @@ final class WorkScreenshotTests: XCTestCase {
         let cache = ScreenshotImageCache(totalCostLimit: 64 * 1024 * 1024, countLimit: 96)
         let board = WorkBoardViewModel(selectionStore: MemoryProductSelectionStore(), transport: transport, screenshotCache: cache)
 
+        var models: [WorkScreenshotImageModel] = []
         for index in 0..<96 {
             let model = WorkScreenshotImageModel(
                 screenshot: screenshot("large-\(index)", caption: "Large evidence"),
                 board: board
             )
+            models.append(model)
             model.start()
             try await waitUntil {
                 if case .loaded = model.state { true } else { false }
@@ -169,9 +239,53 @@ final class WorkScreenshotTests: XCTestCase {
             model.cancel()
         }
 
+        // Keep all models alive and verify inactive ones retain no full image bytes.
+        for model in models {
+            if case .loaded = model.state {
+                XCTFail("Inactive screenshot model must release loaded bytes on cancel")
+            }
+        }
         XCTAssertEqual(transport.requestedIDs.count, 96)
         XCTAssertLessThan(cache.storedCount, 96)
         XCTAssertLessThanOrEqual(cache.storedCount, 32)
+    }
+
+    func testInFlightFetchAfterCacheClearDoesNotRefillCache() async throws {
+        let transport = ScreenshotTrackingTransport()
+        let shot = screenshot("in-flight", caption: "In flight")
+        transport.dataByID["in-flight"] = Data(repeating: 5, count: 64)
+        let cache = ScreenshotImageCache(totalCostLimit: 1024 * 1024, countLimit: 8)
+        let board = WorkBoardViewModel(selectionStore: MemoryProductSelectionStore(), transport: transport, screenshotCache: cache)
+
+        transport.holdNextDataFetch()
+        let fetchTask = Task {
+            try await board.loadScreenshotData(for: shot)
+        }
+        await transport.waitForHeldFetch()
+        board.clearScreenshotCache()
+        transport.releaseHeldFetch()
+
+        do {
+            _ = try await fetchTask.value
+            XCTFail("Expected in-flight fetch invalidated by clearScreenshotCache to throw")
+        } catch is CancellationError {
+            // Expected.
+        }
+        XCTAssertNil(cache.data(for: shot.cacheKey))
+    }
+
+    func testImageStreamAssemblyRejectsIncompleteAndReassemblesChunks() throws {
+        var short = ImageStreamAssembly()
+        try short.append(offset: 0, data: Data("abc".utf8), declaredLength: 6, eof: true)
+        XCTAssertThrowsError(try short.image())
+
+        var gap = ImageStreamAssembly()
+        XCTAssertThrowsError(try gap.append(offset: 2, data: Data("abc".utf8), declaredLength: 5, eof: false))
+
+        var whole = ImageStreamAssembly()
+        try whole.append(offset: 0, data: Data("abc".utf8), declaredLength: 6, eof: false)
+        try whole.append(offset: 3, data: Data("def".utf8), declaredLength: nil, eof: true)
+        XCTAssertEqual(try whole.image(), Data("abcdef".utf8))
     }
 
     func testOlderEngineWithoutScreenshotCapabilityDisablesTheFeature() async {
@@ -202,11 +316,31 @@ final class WorkScreenshotTests: XCTestCase {
         let key = "unpair-test-\(UUID().uuidString)"
         ScreenshotImageCache.shared.insert(Data(repeating: 4, count: 128), for: key)
         XCTAssertNotNil(ScreenshotImageCache.shared.data(for: key))
+        let shared = ShareableScreenshot(data: Data(repeating: 8, count: 64), mediaType: "png")
+        XCTAssertNotNil(shared)
+        if let shared {
+            XCTAssertTrue(FileManager.default.fileExists(atPath: shared.url.path))
+        }
 
         let model = SimulatorCapture(scene: .tabsReady).makeModel()
         model.start()
         model.unpair()
         XCTAssertNil(ScreenshotImageCache.shared.data(for: key))
+        if let shared {
+            XCTAssertFalse(FileManager.default.fileExists(atPath: shared.url.path))
+        }
+    }
+
+    func testShareableScreenshotCleanupRemovesSingleFile() {
+        let first = ShareableScreenshot(data: Data(repeating: 1, count: 32), mediaType: "png")!
+        let second = ShareableScreenshot(data: Data(repeating: 2, count: 32), mediaType: "jpeg")!
+        XCTAssertTrue(FileManager.default.fileExists(atPath: first.url.path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: second.url.path))
+        first.cleanup()
+        XCTAssertFalse(FileManager.default.fileExists(atPath: first.url.path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: second.url.path))
+        ShareableScreenshot.clearTemporaryDirectory()
+        XCTAssertFalse(FileManager.default.fileExists(atPath: second.url.path))
     }
 
     private func waitUntil(
