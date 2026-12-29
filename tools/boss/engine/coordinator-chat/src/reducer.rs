@@ -2179,6 +2179,9 @@ fn unclosed_fence_close(text: &str) -> Option<String> {
     if boss_pr_template::closed_fenced_code_block_ranges(text).contains(&range) {
         return None;
     }
+    if !is_blank(&text[range.end..]) {
+        return None;
+    }
     let line_start = text[..range.start].rfind('\n').map_or(0, |i| i + 1);
     let prefix: String = text[line_start..range.start]
         .chars()

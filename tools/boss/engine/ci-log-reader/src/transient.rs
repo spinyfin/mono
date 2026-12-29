@@ -884,26 +884,10 @@ pub fn clean_buildkite_log(raw: &str) -> String {
         out: String::with_capacity(raw.len()),
     };
     let mut parser = anstyle_parse::Parser::<anstyle_parse::DefaultCharAccumulator>::new();
-    for byte in ansi_bytes_with_apc_as_osc(raw) {
+    for byte in boss_engine_utils::ansi::ansi_bytes_with_apc_as_osc(raw) {
         parser.advance(&mut strip, byte);
     }
     strip.out
-}
-
-/// Buildkite timestamps are APC (`ESC _ … BEL`). `anstyle-parse` treats APC as
-/// ST-terminated, so map the introducer to OSC (`ESC ]`) which BEL closes.
-fn ansi_bytes_with_apc_as_osc(raw: &str) -> Vec<u8> {
-    let mut bytes = raw.as_bytes().to_vec();
-    let mut i = 0;
-    while i + 1 < bytes.len() {
-        if bytes[i] == 0x1b && bytes[i + 1] == b'_' {
-            bytes[i + 1] = b']';
-            i += 2;
-        } else {
-            i += 1;
-        }
-    }
-    bytes
 }
 
 /// Whether one more retry fits the per-head budget.
