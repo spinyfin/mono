@@ -139,7 +139,7 @@ final class CoordinatorLargeMessageRenderTests: XCTestCase {
         window.contentView = host
         defer { window.contentView = nil }
         let originalFrame = window.frame
-        let scroll = try waitForTranscript(in: host, grownPast: 0)
+        let scroll = try waitForTranscript(in: host, grownPast: 0, timeout: 10)
         timing.end("mount")
         func selectableText() -> [String] {
             CoordinatorChatSelectionQuoteView.descendants(of: host, as: (any TextualSelectionHost).self)

@@ -31,6 +31,8 @@ struct ParsedWorkTreeDeltaCache {
         private var indexByID: [String: Int] = [:]
         private(set) var values: [T] = []
         private(set) var parsedCount: Int = 0
+        /// Ids the last patch upserted, added or removed.
+        private(set) var lastChangedIDs: Set<String> = []
 
         mutating func replace(rawRows: [[String: Any]], key: String, parse: ([String: Any]) -> T?) -> Bool {
             byID.removeAll(keepingCapacity: true)
@@ -57,6 +59,7 @@ struct ParsedWorkTreeDeltaCache {
         mutating func applyPatch(_ patch: [String: Any], key: String, parse: ([String: Any]) -> T?) -> Bool {
             guard let upserts = patch["upserts"] as? [[String: Any]] else { return false }
             parsedCount = 0
+            lastChangedIDs = []
             let nextOrder = patch["order"] as? [String]
             var changedIDs: [String] = []
             var needsRebuild = false
@@ -65,6 +68,7 @@ struct ParsedWorkTreeDeltaCache {
                 let previous = byID[id]
                 // Membership only changes through `order`.
                 if previous == nil && nextOrder == nil { continue }
+                lastChangedIDs.insert(id)
                 if let parsed = parse(row) {
                     byID[id] = .value(parsed)
                     parsedCount += 1
@@ -85,6 +89,7 @@ struct ParsedWorkTreeDeltaCache {
             if let nextOrder {
                 guard Set(nextOrder).count == nextOrder.count else { return false }
                 for id in nextOrder where byID[id] == nil { return false }
+                lastChangedIDs.formUnion(Set(order).symmetricDifference(nextOrder))
                 order = nextOrder
                 // Ids left out of the order are tombstones.
                 let live = Set(nextOrder)
@@ -112,6 +117,7 @@ struct ParsedWorkTreeDeltaCache {
         }
 
         mutating func reset() {
+            lastChangedIDs = []
             byID.removeAll()
             order.removeAll()
             indexByID.removeAll()
@@ -136,6 +142,9 @@ struct ParsedWorkTreeDeltaCache {
         var doneReferences: [WorkTask]
         var parsedTaskCount: Int
         var parsedChoreCount: Int
+        /// Work items a delta changed, including prerequisites it rewired and
+        /// runtimes it replaced; `nil` for a full snapshot.
+        var changedItemIDs: Set<String>? = nil
     }
 
     private var sequence: UInt64?
@@ -224,6 +233,7 @@ struct ParsedWorkTreeDeltaCache {
         let refParser: ([String: Any]) -> WorkTask? = { row in
             taskParser(Self.enrichReference(row, productID: nextProductID))
         }
+        var changedItemIDs: Set<String>?
 
         if let base = update["base_sequence"] as? UInt64 {
             guard sequence == base,
@@ -233,6 +243,7 @@ struct ParsedWorkTreeDeltaCache {
             // A malformed patch resets the cache so that the caller fetches a
             // clean full snapshot.
             var dependenciesDirty = false
+            var changed = Set<String>()
             for (field, rawPatch) in changes {
                 guard let patch = rawPatch as? [String: Any] else {
                     resetBase()
@@ -281,10 +292,23 @@ struct ParsedWorkTreeDeltaCache {
                     resetBase()
                     return nil
                 }
+                switch field {
+                case "tasks": changed.formUnion(tasks.lastChangedIDs)
+                case "chores": changed.formUnion(chores.lastChangedIDs)
+                case "task_runtimes": changed.formUnion(taskRuntimes.lastChangedIDs)
+                case "dependency_refs": changed.formUnion(doneReferences.lastChangedIDs)
+                default: break
+                }
             }
             if dependenciesDirty {
+                let priorDependencies = Set(resolvedDependencies)
                 rebuildDependencies(parseDependency: parsers.dependency)
+                for edge in priorDependencies.symmetricDifference(Set(resolvedDependencies)) {
+                    changed.insert(edge.dependentID)
+                    changed.insert(edge.prerequisiteID)
+                }
             }
+            changedItemIDs = changed
             product = nextProduct
         } else {
             guard let productPayload = changes["product"] as? [String: Any],
@@ -330,7 +354,8 @@ struct ParsedWorkTreeDeltaCache {
             doneSummaries: doneSummaries.values,
             doneReferences: doneReferences.values,
             parsedTaskCount: tasks.parsedCount,
-            parsedChoreCount: chores.parsedCount
+            parsedChoreCount: chores.parsedCount,
+            changedItemIDs: changedItemIDs
         )
     }
 }

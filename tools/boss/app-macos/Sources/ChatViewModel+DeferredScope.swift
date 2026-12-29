@@ -145,6 +145,10 @@ final class DeferredWorkIndex {
     private(set) var followupIDsByRootID: [String: [String]] = [:]
     private(set) var originByFollowupID: [String: String] = [:]
 
+    static func isDeferredScopeFollowup(_ row: WorkTask) -> Bool {
+        row.createdVia.hasPrefix("deferred-scope:") || (row.kind == "followup" && row.name.hasPrefix("Deferred:"))
+    }
+
     init(tasks: [String: WorkTask], dependencies: [String: [WorkItemDependency]]) {
         // Memoize ancestry so shared revision chains are walked only once.
         for task in tasks.values {
@@ -175,8 +179,7 @@ final class DeferredWorkIndex {
             let edges = Dictionary(grouping: dependencies[productID] ?? [], by: \.dependentID)
             for row in rows.sorted(by: { $0.id < $1.id }) {
                 let prefix = "deferred-scope:"
-                guard row.createdVia.hasPrefix(prefix)
-                    || (row.kind == "followup" && row.name.hasPrefix("Deferred:")) else { continue }
+                guard Self.isDeferredScopeFollowup(row) else { continue }
                 var origin: String?
                 if row.createdVia.hasPrefix(prefix) {
                     let rest = row.createdVia.dropFirst(prefix.count)

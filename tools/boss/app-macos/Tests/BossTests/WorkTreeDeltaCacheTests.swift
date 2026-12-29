@@ -96,6 +96,62 @@ final class WorkTreeDeltaCacheTests: XCTestCase {
         XCTAssertNil(cache.apply(update(3, base: 2, ["tasks": ["upserts": [], "order": ["a", "b"]]]), parsers: parsers))
     }
 
+    // MARK: - Changed ids
+
+    private func edgeRow(_ dependent: String, _ prerequisite: String) -> [String: Any] {
+        ["dependent_id": dependent, "prerequisite_id": prerequisite]
+    }
+
+    func testAFullSnapshotLeavesChangedItemIDsNil() throws {
+        var cache = ParsedWorkTreeDeltaCache()
+        let snapshot = try XCTUnwrap(cache.apply(update(1, [
+            "product": productRow(), "tasks": [taskRow("a")], "chores": [taskRow("b")],
+        ]), parsers: parsers))
+        XCTAssertNil(snapshot.changedItemIDs)
+    }
+
+    func testDeltaChangedIDsCoverTasksChoresRuntimesAndDoneReferences() throws {
+        var cache = ParsedWorkTreeDeltaCache()
+        _ = try XCTUnwrap(cache.apply(update(1, [
+            "product": productRow(),
+            "tasks": [taskRow("t1"), taskRow("t2")],
+            "chores": [taskRow("c1"), taskRow("c2")],
+            "task_runtimes": [["work_item_id": "t1", "run_status": "running"]],
+            "dependency_refs": [taskRow("r1"), taskRow("r2")],
+        ]), parsers: parsers))
+        func changed(_ field: String, _ patch: [String: Any], sequence: UInt64, base: UInt64) throws -> Set<String>? {
+            try XCTUnwrap(cache.apply(update(sequence, base: base, [field: patch]), parsers: parsers)).changedItemIDs
+        }
+        XCTAssertEqual(try changed("tasks", ["upserts": [taskRow("t2", name: "renamed")]], sequence: 2, base: 1), ["t2"])
+        XCTAssertEqual(try changed("chores", ["upserts": [taskRow("c1", name: "renamed")]], sequence: 3, base: 2), ["c1"])
+        XCTAssertEqual(try changed("task_runtimes",
+                                   ["upserts": [["work_item_id": "t1", "run_status": "done"]]], sequence: 4, base: 3), ["t1"])
+        XCTAssertEqual(try changed("dependency_refs", ["upserts": [taskRow("r2", name: "renamed")]], sequence: 5, base: 4), ["r2"])
+        // Membership changes through `order` count as changes, for additions and removals.
+        XCTAssertEqual(try changed("tasks", ["upserts": [taskRow("t3")], "order": ["t1", "t3"]], sequence: 6, base: 5),
+                       ["t2", "t3"])
+        XCTAssertEqual(try changed("chores", ["upserts": [], "order": ["c1"]], sequence: 7, base: 6), ["c2"])
+    }
+
+    func testDeltaChangedIDsNameBothEndsOfAddedAndRemovedDependencyEdges() throws {
+        var cache = ParsedWorkTreeDeltaCache()
+        _ = try XCTUnwrap(cache.apply(update(1, [
+            "product": productRow(), "dependencies": [edgeRow("a", "b"), edgeRow("x", "y")],
+        ]), parsers: parsers))
+        let added = try XCTUnwrap(cache.apply(update(2, base: 1, [
+            "dependencies": ["replace": [edgeRow("a", "b"), edgeRow("x", "y"), edgeRow("p", "q")]],
+        ]), parsers: parsers))
+        XCTAssertEqual(added.changedItemIDs, ["p", "q"])
+        let rewired = try XCTUnwrap(cache.apply(update(3, base: 2, [
+            "dependencies": ["replace": [edgeRow("a", "c"), edgeRow("x", "y"), edgeRow("p", "q")]],
+        ]), parsers: parsers))
+        XCTAssertEqual(rewired.changedItemIDs, ["a", "b", "c"])
+        let removed = try XCTUnwrap(cache.apply(update(4, base: 3, [
+            "dependencies": ["replace": [edgeRow("a", "c"), edgeRow("p", "q")]],
+        ]), parsers: parsers))
+        XCTAssertEqual(removed.changedItemIDs, ["x", "y"])
+    }
+
     func testSkippedRowsKeepTheirPlaceUntilTheyParse() throws {
         var cache = ParsedWorkTreeDeltaCache()
         let initial = try XCTUnwrap(cache.apply(update(1, [

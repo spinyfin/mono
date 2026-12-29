@@ -1063,6 +1063,9 @@ struct WorkDoneMetadata {
     var deltaSequence: UInt64?
     var deltaBaseSequence: UInt64?
     var repositoryURLs: [String]?
+    /// Ids of the work items a `work_tree_update` delta changed; `nil` for a
+    /// full snapshot, which carries no such information.
+    var changedItemIDs: Set<String>?
 }
 
 /// Requests can originate on the decode queue during delta recovery.

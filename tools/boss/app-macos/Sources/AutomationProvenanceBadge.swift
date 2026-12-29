@@ -62,7 +62,11 @@ extension ChatViewModel {
     func refreshAutomationProvenance(for tasks: [WorkTask], productID: String) {
         guard isConnected, tasks.contains(where: { $0.sourceAutomationId != nil }) else { return }
         if case .loading = automationsFetchStateByProductID[productID] { return }
-        automationsFetchStateByProductID[productID] = .loading
+        guard automationsProvenanceFetchInFlight.insert(productID).inserted else { return }
+        // The published state is left alone: a product with no state already
+        // reads as loading, a loaded one keeps its names while it refetches, and
+        // a failed one keeps its failure until the reply. Publishing a change
+        // here would refresh every card on every work-tree update.
         engine.sendListAutomations(productId: productID)
     }
 
