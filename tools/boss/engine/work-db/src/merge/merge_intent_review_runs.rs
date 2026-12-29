@@ -95,9 +95,9 @@ impl WorkDb {
     /// Claim the right to run this review. Returns true exactly when the
     /// caller should enqueue the background task.
     ///
-    /// A completed row is reusable for the same request digest. A different
-    /// digest, a dead process, or a stale run replaces it, guarded by the
-    /// caller's new `run_token`.
+    /// An existing row is replaced, guarded by the caller's new `run_token`,
+    /// when it is complete (its result is read before this is called), was made
+    /// for a different request digest, belongs to a dead process, or is stale.
     pub fn start_merge_intent_review_run(
         &self,
         run: &MergeIntentReviewRun,
@@ -175,9 +175,7 @@ impl WorkDb {
         result_json: &str,
         completed_at: i64,
     ) -> Result<()> {
-        let mut conn = self.connect()?;
-        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        let updated = tx.execute(
+        self.connect()?.execute(
             "UPDATE merge_intent_review_runs
              SET state = 'complete', result_json = ?5, completed_at = ?6
              WHERE pr_url = ?1 AND approved_head = ?2 AND repaired_head = ?3 AND kind = ?4
@@ -192,20 +190,6 @@ impl WorkDb {
                 run_token,
             ],
         )?;
-        if updated > 0 {
-            // The result is ready now; let the next reconcile claim it
-            // immediately instead of waiting out the ordinary retry backoff.
-            tx.execute(
-                "UPDATE merge_intent_review_attempts
-                 SET last_attempt = 0
-                 WHERE head_sha = ?1
-                   AND intent_id IN (
-                       SELECT id FROM merge_intents WHERE pr_url = ?2 AND status = 'active'
-                   )",
-                params![key.repaired_head, key.pr_url],
-            )?;
-        }
-        tx.commit()?;
         Ok(())
     }
 

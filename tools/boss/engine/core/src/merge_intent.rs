@@ -1739,6 +1739,10 @@ fn first_line(message: &str) -> String {
 mod continuation;
 
 #[cfg(test)]
+#[path = "merge_intent_background_test_support.rs"]
+mod background_test_support;
+
+#[cfg(test)]
 #[path = "merge_intent_tests.rs"]
 mod tests;
 

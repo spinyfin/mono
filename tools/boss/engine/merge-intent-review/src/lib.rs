@@ -135,6 +135,17 @@ pub enum Decision {
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct TransientFailure(pub String);
 
+/// What [`RepairReview::review_state`] reports.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReviewRunState {
+    /// Nothing is recorded; calling the reviewer starts a new execution.
+    Idle,
+    /// An execution is queued or running.
+    Pending,
+    /// An execution finished and its result has not been read yet.
+    Ready,
+}
+
 /// Which assessment a [`RepairReview`] is being asked for. Used by background
 /// reviewers to deduplicate and key the result they record.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -187,12 +198,11 @@ pub trait RepairReview: Send + Sync {
         false
     }
 
-    /// Whether an asynchronous review for this exact request is already
-    /// running. A background reviewer returns `true` so the caller can leave
-    /// the merge intent untouched without consuming a review attempt; a later
-    /// pass applies the recorded result.
-    fn review_pending(&self, _pr_url: &str, _approved: &str, _repaired: &str, _kind: AssessmentKind) -> bool {
-        false
+    /// Where a background execution of this comparison stands. A caller must
+    /// not count an attempt for a `Ready` result: the execution that produced
+    /// it was already counted.
+    fn review_state(&self, _pr_url: &str, _approved: &str, _repaired: &str, _kind: AssessmentKind) -> ReviewRunState {
+        ReviewRunState::Idle
     }
 
     /// Stricter repair policy while returning unsafe repairs to Ready is enabled.

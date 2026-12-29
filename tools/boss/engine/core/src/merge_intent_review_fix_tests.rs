@@ -1094,11 +1094,12 @@ async fn trivial_diff_noop_skip_after_conflict_repair_and_recovered_review_batch
     }
 }
 
-#[tokio::test]
-async fn full_review_fix_after_reviewed_conflict_repair_compares_against_post_repair_baseline() {
-    const CONFLICT_HEAD: &str = "46e2235046e2235046e2235046e2235046e22350";
-    const REVIEW_FIXED: &str = "b48df3e20ca73b380bb60b0fc718e42865354b51";
+const CONFLICT_HEAD: &str = "46e2235046e2235046e2235046e2235046e22350";
+const REVIEW_FIXED: &str = "b48df3e20ca73b380bb60b0fc718e42865354b51";
 
+/// A review fix on top of a conflict repair that was itself AI-reviewed, so the
+/// review fix is judged from `CONFLICT_HEAD` rather than the approved head.
+fn post_conflict_review_fix_scene() -> ReviewFixScene {
     let scene = ReviewFixScene::new();
     let root_id = scene.candidate.work_item_id.clone();
 
@@ -1189,6 +1190,13 @@ async fn full_review_fix_after_reviewed_conflict_repair_compares_against_post_re
             }),
         )
         .unwrap();
+
+    scene
+}
+
+#[tokio::test]
+async fn full_review_fix_after_reviewed_conflict_repair_compares_against_post_repair_baseline() {
+    let scene = post_conflict_review_fix_scene();
 
     let reviewer =
         RecordingReviewFixReviewer::returning(Ok(Decision::Equivalent("Adjusted `src/a.rs` per the finding.".into())));
@@ -1428,4 +1436,42 @@ async fn a_parked_submission_that_changed_is_not_shown_as_queued() {
         panic!("expected a chore");
     };
     assert_ne!(task.merge_queue_state.as_deref(), Some("queued"));
+}
+
+#[tokio::test]
+async fn a_background_review_fix_is_found_again_under_its_distinct_baseline() {
+    use super::background_test_support::{background, finished};
+
+    let scene = post_conflict_review_fix_scene();
+    let inner = std::sync::Arc::new(RecordingReviewFixReviewer::returning(Ok(Decision::Equivalent(
+        "Adjusted `src/a.rs` per the finding.".into(),
+    ))));
+    let reviewer = background(&scene.db, inner.clone());
+    let pass = || settle_with_options(&scene.db, &scene.candidate, &scene.executor, &reviewer, true);
+    let attempts = || -> i64 {
+        scene
+            .db
+            .connect()
+            .unwrap()
+            .query_row(
+                "SELECT attempts FROM merge_intent_review_attempts WHERE head_sha = ?1",
+                [REVIEW_FIXED],
+                |row| row.get(0),
+            )
+            .unwrap()
+    };
+
+    assert!(pass().await.unwrap().is_none());
+    // A second pass while it runs starts nothing and claims nothing.
+    assert!(pass().await.unwrap().is_none());
+    assert_eq!(attempts(), 1);
+    finished(&reviewer, PR, CONFLICT_HEAD, REVIEW_FIXED).await;
+    assert!(matches!(
+        pass().await.unwrap(),
+        Some(Settled::Remerged { ref head, .. }) if head == REVIEW_FIXED
+    ));
+
+    assert_eq!(attempts(), 1);
+    assert_eq!(inner.calls().len(), 1);
+    assert_eq!(inner.calls()[0].0, CONFLICT_HEAD);
 }

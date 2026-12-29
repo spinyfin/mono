@@ -6,28 +6,44 @@
 //! review on bounded background tasks instead. A task records its result in
 //! `merge_intent_review_runs` and requests a keyed reconcile; the next pass
 //! applies the recorded result without waiting for a model.
+//!
+//! Each recorded result is handed out once and then deleted, so one review
+//! execution is one attempt and a retryable answer is never replayed.
+//!
+//! What this does not move off the loop: the reviewer's `classify_head_change`
+//! and `ending_comparison` GitHub reads, which the caller awaits inline.
 
+use std::future::Future;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use async_trait::async_trait;
 use boss_engine_merge_intent_review::{
-    AssessmentKind, Decision, RepairReview, RepairReviewContext, ReviewFixContext, TransientFailure,
+    AssessmentKind, Decision, RepairReview, RepairReviewContext, ReviewFixContext, ReviewRunState, TransientFailure,
 };
 use boss_engine_utils::epoch_time::now_epoch_secs;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tokio::sync::Semaphore;
 
-use crate::work::{MergeIntentReviewRun, MergeIntentReviewRunKey, WorkDb};
+use boss_work_db::{MergeIntentReviewRun, MergeIntentReviewRunKey, WorkDb};
 
 /// A review is one short agent run (90 s) or one structured model call. Four
 /// in flight keeps a burst from serialising behind one slow PR while still
 /// bounding concurrent model calls.
 const MAX_CONCURRENT_REVIEWS: usize = 4;
-/// A running task that has not completed in this long is presumed lost. The
-/// review's own deadline is 90 s; this leaves room for queueing and teardown.
+/// The most one background review may take, from acquiring a permit to having
+/// an answer. It covers the source fetches, lockfile verification (up to 120 s)
+/// and the 90-second agent run. Past it the review is recorded as a transient
+/// failure and its permit is released.
+pub const RUN_DEADLINE: Duration = Duration::from_secs(5 * 60);
+/// The most a review may take when background execution is switched off. It is
+/// then awaited on a poller pass, so it has to end inside the 60-second
+/// targeted reconcile budget.
+pub const INLINE_DEADLINE: Duration = Duration::from_secs(50);
+/// A running task that has not completed in this long is presumed lost. It is
+/// past [`RUN_DEADLINE`], so only a task that died without recording is stale.
 const RUNNING_STALE_AFTER: Duration = Duration::from_secs(10 * 60);
 /// A queued task that never started (the process died before acquiring a
 /// permit) is retryable after this long.
@@ -35,22 +51,30 @@ const QUEUED_STALE_AFTER: Duration = Duration::from_secs(30 * 60);
 
 static NEXT_RUN_ID: AtomicU64 = AtomicU64::new(1);
 
+/// Told when a background review has recorded its result, so the engine can
+/// apply it without waiting for the next sweep. A trait of this crate so the
+/// runner does not depend on the engine's publisher contract.
+#[async_trait]
+pub trait ReviewFinished: Send + Sync {
+    async fn review_finished(&self, pr_url: &str);
+}
+
 /// The runtime is cloned into each job. The underlying reviewer is supplied
 /// by the wrapper that started the job, so a startup rebuild cannot replace
 /// the queue or change a review that is already running.
 #[derive(Clone)]
-pub(crate) struct BackgroundReviewRuntimeHandle {
+pub struct BackgroundReviewRuntimeHandle {
     inner: Arc<BackgroundReviewRuntimeInner>,
 }
 
 struct BackgroundReviewRuntimeInner {
     work_db: Arc<WorkDb>,
-    publisher: Arc<dyn boss_execution_contracts::ExecutionPublisher>,
+    publisher: Arc<dyn ReviewFinished>,
     permits: Arc<Semaphore>,
 }
 
 impl BackgroundReviewRuntimeHandle {
-    pub(crate) fn new(work_db: Arc<WorkDb>, publisher: Arc<dyn boss_execution_contracts::ExecutionPublisher>) -> Self {
+    pub fn new(work_db: Arc<WorkDb>, publisher: Arc<dyn ReviewFinished>) -> Self {
         Self {
             inner: Arc::new(BackgroundReviewRuntimeInner {
                 work_db,
@@ -103,7 +127,7 @@ impl BackgroundReviewRuntimeHandle {
                 .inner
                 .work_db
                 .mark_merge_intent_review_run_started(&key, &run_token, started);
-            let outcome = runtime.run(inner, request).await;
+            let outcome = within(RUN_DEADLINE, execute(inner, request)).await;
             let result_json = match serde_json::to_string(&StoredReviewOutcome::from(outcome)) {
                 Ok(json) => json,
                 Err(err) => {
@@ -121,64 +145,102 @@ impl BackgroundReviewRuntimeHandle {
                     .inner
                     .work_db
                     .finish_merge_intent_review_run(&key, &run_token, &result_json, now_epoch_secs());
-            runtime.inner.publisher.request_pr_reconcile(&key.pr_url).await;
+            runtime.inner.publisher.review_finished(&key.pr_url).await;
         });
-    }
-
-    async fn run(&self, inner: Arc<dyn RepairReview>, request: ReviewRequest) -> Result<Decision, TransientFailure> {
-        let started = std::time::Instant::now();
-        let (kind, pr_url) = (request.kind(), request.pr_url().to_owned());
-        let result = match request {
-            ReviewRequest::Repair {
-                pr_url,
-                approved_head,
-                repaired_head,
-                context,
-            } => {
-                inner
-                    .assess_for_merge_intent(&pr_url, &approved_head, &repaired_head, &context)
-                    .await
-            }
-            ReviewRequest::Ready {
-                pr_url,
-                approved_head,
-                repaired_head,
-                context,
-            } => {
-                inner
-                    .assess_for_ready(&pr_url, &approved_head, &repaired_head, &context)
-                    .await
-            }
-            ReviewRequest::ReviewFix {
-                pr_url,
-                approved_head,
-                repaired_head,
-                context,
-            } => {
-                inner
-                    .assess_review_fix(&pr_url, &approved_head, &repaired_head, &context)
-                    .await
-            }
-        };
-        tracing::info!(
-            %pr_url,
-            kind = kind.as_str(),
-            elapsed_ms = started.elapsed().as_millis() as u64,
-            accepted = result.is_ok(),
-            "merge-intent background review finished"
-        );
-        result
     }
 }
 
-pub(crate) struct BackgroundRepairReview {
+async fn within(
+    deadline: Duration,
+    review: impl Future<Output = Result<Decision, TransientFailure>>,
+) -> Result<Decision, TransientFailure> {
+    tokio::time::timeout(deadline, review).await.unwrap_or_else(|_| {
+        Err(TransientFailure(format!(
+            "the review did not finish within {} seconds",
+            deadline.as_secs()
+        )))
+    })
+}
+
+async fn execute(inner: Arc<dyn RepairReview>, request: ReviewRequest) -> Result<Decision, TransientFailure> {
+    let started = std::time::Instant::now();
+    let (kind, pr_url) = (request.kind(), request.pr_url().to_owned());
+    let result = match request {
+        ReviewRequest::Assess {
+            pr_url,
+            approved_head,
+            repaired_head,
+        } => inner.assess(&pr_url, &approved_head, &repaired_head).await,
+        ReviewRequest::Repair {
+            pr_url,
+            approved_head,
+            repaired_head,
+            context,
+        } => {
+            inner
+                .assess_for_merge_intent(&pr_url, &approved_head, &repaired_head, &context)
+                .await
+        }
+        ReviewRequest::Ready {
+            pr_url,
+            approved_head,
+            repaired_head,
+            context,
+        } => {
+            inner
+                .assess_for_ready(&pr_url, &approved_head, &repaired_head, &context)
+                .await
+        }
+        ReviewRequest::ReviewFix {
+            pr_url,
+            approved_head,
+            repaired_head,
+            context,
+        } => {
+            inner
+                .assess_review_fix(&pr_url, &approved_head, &repaired_head, &context)
+                .await
+        }
+    };
+    tracing::info!(
+        %pr_url,
+        kind = kind.as_str(),
+        elapsed_ms = started.elapsed().as_millis() as u64,
+        accepted = result.is_ok(),
+        "merge-intent background review finished"
+    );
+    result
+}
+
+/// A [`RepairReview`] that runs `inner`'s assessments on background tasks.
+pub struct BackgroundRepairReview {
     inner: Arc<dyn RepairReview>,
     runtime: BackgroundReviewRuntimeHandle,
+    enabled: Box<dyn Fn() -> bool + Send + Sync>,
 }
 
 impl BackgroundRepairReview {
-    pub(crate) fn new(inner: Arc<dyn RepairReview>, runtime: BackgroundReviewRuntimeHandle) -> Self {
-        Self { inner, runtime }
+    pub fn new(inner: Arc<dyn RepairReview>, runtime: BackgroundReviewRuntimeHandle) -> Self {
+        Self {
+            inner,
+            runtime,
+            enabled: Box::new(|| true),
+        }
+    }
+
+    /// Gate background execution on `enabled`, read on every call. While it is
+    /// false, reviews are awaited inline and recorded runs are ignored.
+    pub fn with_enabled(mut self, enabled: impl Fn() -> bool + Send + Sync + 'static) -> Self {
+        self.enabled = Box::new(enabled);
+        self
+    }
+
+    async fn dispatch(&self, request: ReviewRequest) -> Result<Decision, TransientFailure> {
+        if (self.enabled)() {
+            self.run_or_pending(request).await
+        } else {
+            within(INLINE_DEADLINE, execute(self.inner.clone(), request)).await
+        }
     }
 
     async fn run_or_pending(&self, request: ReviewRequest) -> Result<Decision, TransientFailure> {
@@ -196,43 +258,33 @@ impl BackgroundRepairReview {
         if let Some(run) = existing.as_ref()
             && run.request_digest == request_digest
         {
-            match run.state.as_str() {
-                "complete" => match run
+            if run.state == "complete" {
+                // Handed out once: the next call for this request is a new
+                // review. A failed delete only means this answer is read again.
+                if let Err(err) = self
+                    .runtime
+                    .inner
+                    .work_db
+                    .delete_merge_intent_review_run(&key, &run.run_token)
+                {
+                    tracing::warn!(pr_url = %key.pr_url, ?err, "merge-intent review: could not consume a recorded result");
+                }
+                match run
                     .result_json
                     .as_deref()
                     .map(serde_json::from_str::<StoredReviewOutcome>)
                 {
-                    Some(Ok(StoredReviewOutcome::Decision(Decision::ReviewPending))) | None => {
-                        let _ = self
-                            .runtime
-                            .inner
-                            .work_db
-                            .delete_merge_intent_review_run(&key, &run.run_token);
-                    }
+                    Some(Ok(StoredReviewOutcome::Decision(Decision::ReviewPending))) | None => {}
                     Some(Ok(StoredReviewOutcome::Decision(decision))) => return Ok(decision),
-                    Some(Ok(StoredReviewOutcome::Transient(detail))) => {
-                        let _ = self
-                            .runtime
-                            .inner
-                            .work_db
-                            .delete_merge_intent_review_run(&key, &run.run_token);
-                        return Err(TransientFailure(detail));
-                    }
+                    Some(Ok(StoredReviewOutcome::Transient(detail))) => return Err(TransientFailure(detail)),
                     Some(Err(err)) => {
-                        let _ = self
-                            .runtime
-                            .inner
-                            .work_db
-                            .delete_merge_intent_review_run(&key, &run.run_token);
                         return Err(TransientFailure(format!(
                             "could not decode the recorded review result: {err}"
                         )));
                     }
-                },
-                _ if self.runtime.run_is_live(run, now) => {
-                    return Ok(Decision::ReviewPending);
                 }
-                _ => {}
+            } else if self.runtime.run_is_live(run, now) {
+                return Ok(Decision::ReviewPending);
             }
         }
         let run = MergeIntentReviewRun {
@@ -272,20 +324,21 @@ impl RepairReview for BackgroundRepairReview {
         self.inner.workspace_snapshots_enabled()
     }
 
-    fn review_pending(&self, pr_url: &str, approved: &str, repaired: &str, kind: AssessmentKind) -> bool {
+    fn review_state(&self, pr_url: &str, approved: &str, repaired: &str, kind: AssessmentKind) -> ReviewRunState {
+        if !(self.enabled)() {
+            return ReviewRunState::Idle;
+        }
         let key = MergeIntentReviewRunKey {
             pr_url: pr_url.to_owned(),
             approved_head: approved.to_owned(),
             repaired_head: repaired.to_owned(),
             kind: kind.as_str().to_owned(),
         };
-        self.runtime
-            .inner
-            .work_db
-            .merge_intent_review_run(&key)
-            .ok()
-            .flatten()
-            .is_some_and(|run| self.runtime.run_is_live(&run, now_epoch_secs()))
+        match self.runtime.inner.work_db.merge_intent_review_run(&key) {
+            Ok(Some(run)) if run.state == "complete" => ReviewRunState::Ready,
+            Ok(Some(run)) if self.runtime.run_is_live(&run, now_epoch_secs()) => ReviewRunState::Pending,
+            _ => ReviewRunState::Idle,
+        }
     }
 
     async fn classify_head_change(
@@ -307,11 +360,10 @@ impl RepairReview for BackgroundRepairReview {
     }
 
     async fn assess(&self, pr_url: &str, approved: &str, repaired: &str) -> Result<Decision, TransientFailure> {
-        self.run_or_pending(ReviewRequest::Repair {
+        self.dispatch(ReviewRequest::Assess {
             pr_url: pr_url.to_owned(),
             approved_head: approved.to_owned(),
             repaired_head: repaired.to_owned(),
-            context: RepairReviewContext::default(),
         })
         .await
     }
@@ -323,7 +375,7 @@ impl RepairReview for BackgroundRepairReview {
         repaired: &str,
         context: &RepairReviewContext,
     ) -> Result<Decision, TransientFailure> {
-        self.run_or_pending(ReviewRequest::Ready {
+        self.dispatch(ReviewRequest::Ready {
             pr_url: pr_url.to_owned(),
             approved_head: approved.to_owned(),
             repaired_head: repaired.to_owned(),
@@ -339,7 +391,7 @@ impl RepairReview for BackgroundRepairReview {
         repaired: &str,
         context: &RepairReviewContext,
     ) -> Result<Decision, TransientFailure> {
-        self.run_or_pending(ReviewRequest::Repair {
+        self.dispatch(ReviewRequest::Repair {
             pr_url: pr_url.to_owned(),
             approved_head: approved.to_owned(),
             repaired_head: repaired.to_owned(),
@@ -355,7 +407,7 @@ impl RepairReview for BackgroundRepairReview {
         repaired: &str,
         context: &ReviewFixContext,
     ) -> Result<Decision, TransientFailure> {
-        self.run_or_pending(ReviewRequest::ReviewFix {
+        self.dispatch(ReviewRequest::ReviewFix {
             pr_url: pr_url.to_owned(),
             approved_head: approved.to_owned(),
             repaired_head: repaired.to_owned(),
@@ -368,6 +420,12 @@ impl RepairReview for BackgroundRepairReview {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 enum ReviewRequest {
+    /// The plain comparison, with none of the merge-intent follow-on work.
+    Assess {
+        pr_url: String,
+        approved_head: String,
+        repaired_head: String,
+    },
     Repair {
         pr_url: String,
         approved_head: String,
@@ -391,7 +449,7 @@ enum ReviewRequest {
 impl ReviewRequest {
     fn kind(&self) -> AssessmentKind {
         match self {
-            ReviewRequest::Repair { .. } => AssessmentKind::Repair,
+            ReviewRequest::Assess { .. } | ReviewRequest::Repair { .. } => AssessmentKind::Repair,
             ReviewRequest::Ready { .. } => AssessmentKind::Ready,
             ReviewRequest::ReviewFix { .. } => AssessmentKind::ReviewFix,
         }
@@ -399,7 +457,8 @@ impl ReviewRequest {
 
     fn pr_url(&self) -> &str {
         match self {
-            ReviewRequest::Repair { pr_url, .. }
+            ReviewRequest::Assess { pr_url, .. }
+            | ReviewRequest::Repair { pr_url, .. }
             | ReviewRequest::Ready { pr_url, .. }
             | ReviewRequest::ReviewFix { pr_url, .. } => pr_url,
         }
@@ -407,7 +466,12 @@ impl ReviewRequest {
 
     fn key(&self) -> MergeIntentReviewRunKey {
         match self {
-            ReviewRequest::Repair {
+            ReviewRequest::Assess {
+                pr_url,
+                approved_head,
+                repaired_head,
+            }
+            | ReviewRequest::Repair {
                 pr_url,
                 approved_head,
                 repaired_head,
@@ -454,84 +518,6 @@ impl From<Result<Decision, TransientFailure>> for StoredReviewOutcome {
         }
     }
 }
+
 #[cfg(test)]
-mod tests {
-    use std::sync::atomic::{AtomicUsize, Ordering};
-
-    use boss_execution_contracts::NoopExecutionPublisher;
-
-    use super::*;
-
-    struct CountingReview {
-        calls: Arc<AtomicUsize>,
-    }
-
-    #[async_trait]
-    impl RepairReview for CountingReview {
-        async fn assess(&self, _pr_url: &str, _approved: &str, _repaired: &str) -> Result<Decision, TransientFailure> {
-            self.calls.fetch_add(1, Ordering::SeqCst);
-            tokio::time::sleep(Duration::from_millis(500)).await;
-            Ok(Decision::Equivalent("the repair is equivalent".into()))
-        }
-    }
-
-    fn db() -> Arc<WorkDb> {
-        Arc::new(WorkDb::open(std::path::PathBuf::from(":memory:")).unwrap())
-    }
-
-    #[tokio::test]
-    async fn a_review_started_off_the_loop_is_applied_from_its_recorded_result() {
-        let calls = Arc::new(AtomicUsize::new(0));
-        let review = BackgroundRepairReview::new(
-            Arc::new(CountingReview { calls: calls.clone() }),
-            BackgroundReviewRuntimeHandle::new(db(), Arc::new(NoopExecutionPublisher)),
-        );
-        let context = RepairReviewContext::default();
-
-        let first = tokio::time::timeout(
-            Duration::from_millis(200),
-            review.assess_for_merge_intent("https://github.com/acme/widget/pull/1", "a", "b", &context),
-        )
-        .await
-        .expect("starting a background review must not wait for the model");
-        assert!(matches!(first, Ok(Decision::ReviewPending)), "got {first:?}");
-        assert!(
-            review.review_pending(
-                "https://github.com/acme/widget/pull/1",
-                "a",
-                "b",
-                AssessmentKind::Repair
-            ),
-            "the in-flight run is visible to the next reconcile"
-        );
-        let duplicate = review
-            .assess_for_merge_intent("https://github.com/acme/widget/pull/1", "a", "b", &context)
-            .await
-            .unwrap();
-        assert!(matches!(duplicate, Decision::ReviewPending), "got {duplicate:?}");
-
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
-        loop {
-            if !review.review_pending(
-                "https://github.com/acme/widget/pull/1",
-                "a",
-                "b",
-                AssessmentKind::Repair,
-            ) {
-                break;
-            }
-            assert!(
-                tokio::time::Instant::now() < deadline,
-                "background review did not finish"
-            );
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-
-        let second = review
-            .assess_for_merge_intent("https://github.com/acme/widget/pull/1", "a", "b", &context)
-            .await
-            .unwrap();
-        assert_eq!(second, Decision::Equivalent("the repair is equivalent".into()));
-        assert_eq!(calls.load(Ordering::SeqCst), 1, "the recorded result is reused");
-    }
-}
+mod tests;

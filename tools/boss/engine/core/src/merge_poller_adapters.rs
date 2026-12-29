@@ -14,6 +14,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
+use boss_engine_merge_intent_review_runner::{BackgroundRepairReview, BackgroundReviewRuntimeHandle, ReviewFinished};
 use boss_engine_merge_poller::{
     ConflictCleared, ConflictHandling, ConflictResponse, LoopPasses, PopulationRequest, PopulationRequests,
     QueueConflictHandoff, SweepPasses,
@@ -29,7 +30,6 @@ use crate::conflict_deferral;
 use crate::conflict_remediation::{ConflictRemediationQueue, LadderRemediationJob};
 use crate::conflict_watch::{self, ConflictRemediationMode, ConflictSignal};
 use crate::merge_conflict_handoff::ConflictSource;
-use crate::merge_intent_review_runner::{BackgroundRepairReview, BackgroundReviewRuntimeHandle};
 use crate::metrics::Registry;
 use crate::populator;
 use crate::speculative_conflict::{self, SpeculativeCheckSchedule};
@@ -117,15 +117,39 @@ impl MergeServices {
         }
         let live = Arc::new(live);
         self.live = Some(live.clone());
-        self.review = match self.background_review.as_ref() {
-            Some(runtime) => Arc::new(BackgroundRepairReview::new(live, runtime.clone())),
-            None => live,
+        self.review = self.in_background(live, feature_flags);
+    }
+
+    fn in_background(
+        &self,
+        review: Arc<dyn boss_engine_merge_intent_review::RepairReview>,
+        feature_flags: Option<&Arc<FeatureFlagsStore>>,
+    ) -> Arc<dyn boss_engine_merge_intent_review::RepairReview> {
+        let Some(runtime) = self.background_review.clone() else {
+            return review;
         };
+        let background = BackgroundRepairReview::new(review, runtime);
+        Arc::new(match feature_flags.cloned() {
+            Some(flags) => background
+                .with_enabled(move || flags.is_enabled(boss_feature_flags::MERGE_INTENT_BACKGROUND_REVIEW_FLAG)),
+            None => background,
+        })
+    }
+}
+
+/// Asks the poller to reconcile a PR once its background review has a result.
+struct ReconcileOnReview(Arc<dyn ExecutionPublisher>);
+
+#[async_trait]
+impl ReviewFinished for ReconcileOnReview {
+    async fn review_finished(&self, pr_url: &str) {
+        self.0.request_pr_reconcile(pr_url).await;
     }
 }
 
 /// How long positioning plus lockfile regeneration may run inside a merge
-/// detection pass. The poller drops detection futures after 180s; this budget
+/// review. The review runs on a background task with its own overall deadline
+/// (or, with that switched off, inline under a shorter one); this budget
 /// maps a still-running regeneration to [`LockfileVerification::Transient`]
 /// so cleanup can run instead of stranding the lease.
 const LOCKFILE_VERIFY_TIMEOUT: Duration = Duration::from_secs(120);
@@ -410,7 +434,10 @@ impl CoreSweepHost {
         let mut host = Self::with_remediation(Some(ConflictRemediationQueue::new(Arc::new(job))));
         host.host_adapters = Some(slot);
         host.remediation_feature_flags = Some(flags_slot);
-        host.merge.background_review = Some(BackgroundReviewRuntimeHandle::new(work_db, publisher));
+        host.merge.background_review = Some(BackgroundReviewRuntimeHandle::new(
+            work_db,
+            Arc::new(ReconcileOnReview(publisher)),
+        ));
         let verifier = Arc::new(CubeLockfileVerifier::new(verifier_cube));
         host.merge.lockfile_verifier = Some(verifier.clone());
         host.merge.main_snapshot_source = Some(verifier);
@@ -483,6 +510,19 @@ impl CoreSweepHost {
         self.merge.live = None;
         self.merge.custom_review = true;
         self.merge.background_review = None;
+        self
+    }
+
+    /// [`Self::with_merge_review`], keeping the background execution and kill
+    /// switch a host from [`Self::new`] puts around the live reviewer.
+    #[cfg(test)]
+    pub(crate) fn with_background_merge_review(
+        mut self,
+        review: Arc<dyn boss_engine_merge_intent_review::RepairReview>,
+    ) -> Self {
+        self.merge.review = self.merge.in_background(review, self.feature_flags.as_ref());
+        self.merge.live = None;
+        self.merge.custom_review = true;
         self
     }
 
@@ -1379,5 +1419,66 @@ mod tests {
             .unset(boss_feature_flags::MERGE_INTENT_LOCKFILE_VERIFICATION_FLAG)
             .unwrap();
         assert!(store.is_enabled(boss_feature_flags::MERGE_INTENT_LOCKFILE_VERIFICATION_FLAG));
+    }
+
+    struct HangsThenAnswers(std::sync::atomic::AtomicUsize);
+
+    #[async_trait]
+    impl boss_engine_merge_intent_review::RepairReview for HangsThenAnswers {
+        async fn assess(
+            &self,
+            _: &str,
+            _: &str,
+            _: &str,
+        ) -> Result<boss_engine_merge_intent_review::Decision, boss_engine_merge_intent_review::TransientFailure>
+        {
+            if self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
+                std::future::pending::<()>().await;
+            }
+            Ok(boss_engine_merge_intent_review::Decision::Equivalent("answered".into()))
+        }
+    }
+
+    #[tokio::test]
+    async fn background_merge_review_switch_is_read_after_the_host_is_built() {
+        use boss_engine_merge_intent_review::{AssessmentKind, Decision, ReviewRunState};
+
+        let dir = tempfile::tempdir().unwrap();
+        let cube = Arc::new(RecordingLockfileCube {
+            workspace_path: dir.path().to_path_buf(),
+            fail_first_lease: Mutex::new(false),
+            fail_first_rev_goto: Mutex::new(false),
+            ensured_repos: Mutex::new(Vec::new()),
+            leased_tasks: Mutex::new(Vec::new()),
+            positioned_revs: Mutex::new(Vec::new()),
+            goto_prs: Mutex::new(Vec::new()),
+            released: Mutex::new(Vec::new()),
+            active_during_run: Mutex::new(false),
+        });
+        let flags = Arc::new(FeatureFlagsStore::new(dir.path().join("flags.toml")));
+        flags.load().unwrap();
+        let db = Arc::new(WorkDb::open(PathBuf::from(":memory:")).unwrap());
+        let host = CoreSweepHost::new(db, Arc::new(boss_execution_contracts::NoopExecutionPublisher), cube)
+            .with_feature_flags(flags.clone())
+            .with_background_merge_review(Arc::new(HangsThenAnswers(Default::default())));
+        let review = &host.merge.review;
+        let state = || review.review_state("pr", "approved", "repaired", AssessmentKind::Repair);
+        let assess = || review.assess("pr", "approved", "repaired");
+
+        assert_eq!(assess().await.unwrap(), Decision::ReviewPending);
+        // Let the background execution reach the reviewer and hang there.
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(state(), ReviewRunState::Pending);
+
+        flags
+            .set(boss_feature_flags::MERGE_INTENT_BACKGROUND_REVIEW_FLAG, false)
+            .unwrap();
+        assert_eq!(state(), ReviewRunState::Idle);
+        assert_eq!(assess().await.unwrap(), Decision::Equivalent("answered".into()));
+
+        flags
+            .set(boss_feature_flags::MERGE_INTENT_BACKGROUND_REVIEW_FLAG, true)
+            .unwrap();
+        assert_eq!(state(), ReviewRunState::Pending);
     }
 }

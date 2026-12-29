@@ -416,10 +416,13 @@ pub(crate) const MIN_PASS_TIMEOUT: Duration = Duration::from_secs(120);
 /// Budget for a targeted [`reconcile_one`] — one PR. Much tighter than a
 /// full pass.
 ///
-/// A merge-intent review never runs on this budget: the reconcile starts it
-/// on a bounded background task and a later pass applies the recorded result.
-/// That task has its own 90-second deadline, where the remaining 20 seconds
-/// cover the source fetch and everything else before the review.
+/// The poller loop awaits a targeted reconcile, so until it ends the loop
+/// services no other kick, trunk observation or adaptive timer, and that PR's
+/// apply lock stays held. A merge-intent review is not normally part of it: the
+/// reconcile starts the review on a background task and a later pass applies
+/// the result. The review's head-change classification and ending-comparison
+/// GitHub reads do run here. With the `merge_intent_background_review` flag off
+/// the review itself runs here too, cut off after 50 seconds.
 pub const RECONCILE_ONE_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// Extra budget a batched reconcile gets per PR beyond the first.
@@ -433,13 +436,13 @@ pub(crate) const RECONCILE_BATCH_TIMEOUT_PER_PR: Duration = Duration::from_secs(
 /// Ceiling for one batched adaptive reconcile. It matches the ordinary
 /// full-pass floor at the normal 60-second cadence, so a large due set cannot
 /// hold the wait loop longer than a full detection pass may. Merge-intent
-/// reviews run on their own bounded background tasks and do not consume this
-/// budget.
+/// reviews normally run on their own background tasks and do not consume this
+/// budget; see [`RECONCILE_ONE_TIMEOUT`].
 pub(crate) const MAX_RECONCILE_BATCH_TIMEOUT: Duration = Duration::from_secs(120);
 
 /// Time budget for one batched adaptive reconcile of `pr_count` PRs, capped
 /// at [`MAX_RECONCILE_BATCH_TIMEOUT`]. Each PR gets the ordinary targeted
-/// allowance; slow merge-intent reviews do not run on this path.
+/// allowance; merge-intent reviews normally run off this path.
 pub(crate) fn reconcile_batch_budget(pr_count: usize) -> Duration {
     let extra = RECONCILE_BATCH_TIMEOUT_PER_PR * (pr_count.saturating_sub(1)).min(u32::MAX as usize) as u32;
     (RECONCILE_ONE_TIMEOUT + extra).min(MAX_RECONCILE_BATCH_TIMEOUT)

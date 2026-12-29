@@ -23,11 +23,12 @@ use super::*;
 /// (708 KB) input. A run that passes this deadline is unavailable, never a
 /// pass.
 ///
-/// The review runs on a bounded background task, not on the merge poller
-/// loop: reconcile starts it and a later pass applies the recorded result.
-/// Its outer bound is the 90-second deadline, the 5-second subprocess
-/// teardown margin, and 20 seconds for the source fetch and everything else
-/// before the review.
+/// The review normally runs on a bounded background task, which gives the
+/// whole review, source fetches included,
+/// `boss_engine_merge_intent_review_runner::RUN_DEADLINE`; this deadline covers
+/// the agent run inside it. With the `merge_intent_background_review` flag off
+/// the review is awaited on a poller pass and cut off at that crate's
+/// `INLINE_DEADLINE`.
 pub(crate) const DEADLINE: Duration = Duration::from_secs(90);
 
 /// The [`RepairReviewAgent`] of a running engine. It is handed to the merge
@@ -131,17 +132,4 @@ impl RepairReviewAgent for EngineRepairReviewAgent {
 
 fn not_accepted(message: String) -> ProposalSubmissionError {
     ProposalSubmissionError::new(ProposalErrorCode::NotAccepted, message)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn the_review_deadline_leaves_room_for_teardown_and_the_source_fetch() {
-        assert!(
-            DEADLINE >= boss_engine_propose_agent::SUBPROCESS_TEARDOWN_MARGIN + Duration::from_secs(20),
-            "the background review deadline must include teardown and the source fetch"
-        );
-    }
 }
