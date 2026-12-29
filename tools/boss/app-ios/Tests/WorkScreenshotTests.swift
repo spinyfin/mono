@@ -331,9 +331,9 @@ final class WorkScreenshotTests: XCTestCase {
         }
     }
 
-    func testShareableScreenshotCleanupRemovesSingleFile() {
-        let first = ShareableScreenshot(data: Data(repeating: 1, count: 32), mediaType: "png")!
-        let second = ShareableScreenshot(data: Data(repeating: 2, count: 32), mediaType: "jpeg")!
+    func testShareableScreenshotCleanupRemovesSingleFile() throws {
+        let first = try XCTUnwrap(ShareableScreenshot(data: Data(repeating: 1, count: 32), mediaType: "png"))
+        let second = try XCTUnwrap(ShareableScreenshot(data: Data(repeating: 2, count: 32), mediaType: "jpeg"))
         XCTAssertTrue(FileManager.default.fileExists(atPath: first.url.path))
         XCTAssertTrue(FileManager.default.fileExists(atPath: second.url.path))
         first.cleanup()

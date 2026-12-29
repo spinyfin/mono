@@ -209,15 +209,21 @@ private struct ScreenshotViewerPage: View {
 }
 
 struct ShareableScreenshot: Identifiable {
-    static let temporaryDirectoryURL: URL = FileManager.default.temporaryDirectory
-        .appendingPathComponent("BossScreenshotsShare", isDirectory: true)
+    static var temporaryDirectoryURL: URL {
+        let base: URL
+        if let env = ProcessInfo.processInfo.environment["TMPDIR"], !env.isEmpty {
+            base = URL(fileURLWithPath: env, isDirectory: true)
+        } else {
+            base = FileManager.default.temporaryDirectory
+        }
+        return base.appendingPathComponent("BossScreenshotsShare", isDirectory: true)
+    }
 
     let id = UUID()
     let url: URL
 
-    init?(data: Data, mediaType: String) {
+    init?(data: Data, mediaType: String, directory: URL = ShareableScreenshot.temporaryDirectoryURL) {
         let fileExtension = mediaType == "jpeg" ? "jpg" : "png"
-        let directory = Self.temporaryDirectoryURL
         let url = directory
             .appendingPathComponent("BossScreenshot-\(id.uuidString)")
             .appendingPathExtension(fileExtension)

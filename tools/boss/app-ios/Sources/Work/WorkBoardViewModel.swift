@@ -182,6 +182,7 @@ final class WorkBoardViewModel {
             workItemID: screenshot.workItemID,
             screenshotID: screenshot.id
         )
+        try Task.checkCancellation()
         guard screenshotCache.insert(data, for: screenshot.cacheKey, ifGeneration: generation) || data.isEmpty else {
             throw CancellationError()
         }
