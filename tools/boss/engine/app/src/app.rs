@@ -199,6 +199,7 @@ mod run_writes;
 mod selected_product;
 mod server;
 mod server_post_bind;
+mod server_state_auto_traits;
 #[path = "app/session_peer.rs"]
 mod session_end;
 use boss_rpc_session_queue::session_queue;

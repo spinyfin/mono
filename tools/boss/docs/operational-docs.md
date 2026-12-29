@@ -164,5 +164,10 @@
   driver decision, how to turn it off, where the rows are, and what a router
   fault logs):
   [`tools/boss/docs/router.md`](router.md)
+- Profiling a slow Rust compile (taking the compiler's self-profile through
+  Bazel, reading it by phase, query and function, and measuring a fix; the
+  engine `app` crate is the worked example):
+  [`tools/rustc-profile/README.md`](../../rustc-profile/README.md) and
+  [`tools/boss/docs/investigations/engine-app-compile-cost-2026-12-28.md`](investigations/engine-app-compile-cost-2026-12-28.md)
 - Operator runbooks:
   [`tools/boss/docs/runbooks/`](runbooks/)
