@@ -1205,6 +1205,8 @@ extension ChatViewModel {
         case .listHostedPanes:
             let panes = paneListHostedHandler?() ?? []
             engine.sendListHostedPanesResponse(requestId: requestId, panes: panes)
+        case .appUpdate(let op):
+            OperatorAppUpdateDriver.shared.handle(op: op, requestId: requestId, engine: engine)
         }
     }
 

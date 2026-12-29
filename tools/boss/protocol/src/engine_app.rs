@@ -244,6 +244,75 @@ pub struct OpenDocumentInput {
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct OpenDocumentResult {}
 
+/// Engine asks the app to check, start, or report an in-app update.
+/// Powers `bossctl update`. One kind covers check, start, and status so
+/// the app stays a single driver over `UpdateModel` / `UpdateLifecycle`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AppUpdateInput {
+    pub op: AppUpdateOp,
+}
+
+/// Distinguishes a version check (no download), an idempotent start
+/// (joins an update already running), and a read-only status snapshot.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum AppUpdateOp {
+    Check,
+    Start,
+    Status,
+}
+
+/// Progress of an operator-driven app update. `available` is terminal for
+/// `--check` and in-progress for a full start (download follows).
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum AppUpdatePhase {
+    Idle,
+    Checking,
+    Available,
+    Downloading,
+    Installing,
+    Restarting,
+    UpToDate,
+    Failed,
+    RolledBack,
+    Refused,
+}
+
+impl AppUpdatePhase {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Idle => "idle",
+            Self::Checking => "checking",
+            Self::Available => "available",
+            Self::Downloading => "downloading",
+            Self::Installing => "installing",
+            Self::Restarting => "restarting",
+            Self::UpToDate => "up_to_date",
+            Self::Failed => "failed",
+            Self::RolledBack => "rolled_back",
+            Self::Refused => "refused",
+        }
+    }
+}
+
+/// App's reply to [`EngineToAppRequest::AppUpdate`]. The engine fills
+/// `engine_version` on the gRPC response; the app reports `app_version`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, bon::Builder)]
+#[builder(on(String, into))]
+pub struct AppUpdateResult {
+    pub status: AppUpdatePhase,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub to: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attempt: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    pub app_version: String,
+}
+
 /// What the engine is asking the app to do.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -255,6 +324,7 @@ pub enum EngineToAppRequest {
     RevealWorkItem(RevealWorkItemInput),
     OpenDocument(OpenDocumentInput),
     ListHostedPanes(ListHostedPanesInput),
+    AppUpdate(AppUpdateInput),
 }
 
 /// App's reply, paired with the `request_id` from the originating
@@ -287,6 +357,9 @@ pub enum EngineToAppResponse {
     },
     ListHostedPanes {
         result: Result<ListHostedPanesResult, EngineToAppError>,
+    },
+    AppUpdate {
+        result: Result<AppUpdateResult, EngineToAppError>,
     },
 }
 
@@ -680,6 +753,35 @@ mod tests {
             }),
         };
         let json = serde_json::to_string(&original).unwrap();
+        let parsed: EngineToAppResponse = serde_json::from_str(&json).unwrap();
+        assert_eq!(parsed, original);
+    }
+
+    #[test]
+    fn app_update_request_round_trips() {
+        let original = EngineToAppRequest::AppUpdate(AppUpdateInput { op: AppUpdateOp::Start });
+        let json = serde_json::to_string(&original).unwrap();
+        assert!(json.contains("app_update"));
+        assert!(json.contains("start"));
+        let parsed: EngineToAppRequest = serde_json::from_str(&json).unwrap();
+        assert_eq!(parsed, original);
+    }
+
+    #[test]
+    fn app_update_response_ok_round_trips() {
+        let original = EngineToAppResponse::AppUpdate {
+            result: Ok(AppUpdateResult {
+                status: AppUpdatePhase::Checking,
+                from: Some("1.0.1690".into()),
+                to: Some("1.0.1711".into()),
+                attempt: Some("att_1".into()),
+                reason: None,
+                app_version: "1.0.1690".into(),
+            }),
+        };
+        let json = serde_json::to_string(&original).unwrap();
+        assert!(json.contains("checking"));
+        assert!(!json.contains("reason"));
         let parsed: EngineToAppResponse = serde_json::from_str(&json).unwrap();
         assert_eq!(parsed, original);
     }

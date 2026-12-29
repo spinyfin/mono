@@ -46,6 +46,7 @@ mod review;
 mod selected_product;
 mod stuck_report;
 mod traffic_split;
+mod update;
 mod work_executions;
 mod work_wait;
 mod workspace;
@@ -412,6 +413,17 @@ enum Command {
         /// Path to the markdown file to open. May be relative to the
         /// current directory or absolute.
         path: String,
+    },
+    /// Check, download, verify, install, and restart Boss to the latest
+    /// release. Works unattended even when a sheet is open or the screen
+    /// is locked. Exit 0 only after the new app has registered with the
+    /// replacement engine at the target version. `--check` reports the
+    /// current and available versions without downloading.
+    Update {
+        /// Report current and available versions without downloading or
+        /// installing.
+        #[arg(long)]
+        check: bool,
     },
     /// Merge click history: every press of a Merge control in the macOS app
     /// (including presses on disabled controls and keyboard/accessibility
@@ -1766,6 +1778,7 @@ async fn dispatch(cli: Cli) -> Result<()> {
         Command::Reveal { id } => agents::reveal_work_item(&cli.socket_path, cli.json, id).await,
         Command::MergeClicks { args } => merge_clicks::run(&cli.socket_path, cli.json, &args).await,
         Command::Open { path } => agents::open_document(&cli.socket_path, cli.json, path).await,
+        Command::Update { check } => update::run(&cli.socket_path, cli.json, check).await,
         Command::Logs(_)
         | Command::Doctor { .. }
         | Command::Enrollment { .. }

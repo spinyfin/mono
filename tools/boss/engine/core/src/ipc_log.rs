@@ -124,6 +124,7 @@ fn request_kind(req: &EngineToAppRequest) -> &'static str {
         EngineToAppRequest::RevealWorkItem(_) => "reveal_work_item",
         EngineToAppRequest::OpenDocument(_) => "open_document",
         EngineToAppRequest::ListHostedPanes(_) => "list_hosted_panes",
+        EngineToAppRequest::AppUpdate(_) => "app_update",
     }
 }
 
@@ -136,6 +137,7 @@ fn response_kind(resp: &EngineToAppResponse) -> &'static str {
         EngineToAppResponse::RevealWorkItem { .. } => "reveal_work_item",
         EngineToAppResponse::OpenDocument { .. } => "open_document",
         EngineToAppResponse::ListHostedPanes { .. } => "list_hosted_panes",
+        EngineToAppResponse::AppUpdate { .. } => "app_update",
     }
 }
 
@@ -143,10 +145,10 @@ fn response_kind(resp: &EngineToAppResponse) -> &'static str {
 mod tests {
     use super::*;
     use crate::protocol::{
-        AttachCoordinatorPaneInput, AttachCoordinatorPaneResult, AttachWorkerPaneInput, AttachWorkerPaneResult,
-        DetachWorkerPaneInput, DetachWorkerPaneResult, EngineToAppResponse, FocusWorkerPaneInput,
-        FocusWorkerPaneResult, ListHostedPanesInput, ListHostedPanesResult, OpenDocumentInput, OpenDocumentResult,
-        RevealWorkItemInput, RevealWorkItemResult,
+        AppUpdateInput, AppUpdateOp, AppUpdatePhase, AppUpdateResult, AttachCoordinatorPaneInput,
+        AttachCoordinatorPaneResult, AttachWorkerPaneInput, AttachWorkerPaneResult, DetachWorkerPaneInput,
+        DetachWorkerPaneResult, EngineToAppResponse, FocusWorkerPaneInput, FocusWorkerPaneResult, ListHostedPanesInput,
+        ListHostedPanesResult, OpenDocumentInput, OpenDocumentResult, RevealWorkItemInput, RevealWorkItemResult,
     };
 
     /// Every `EngineToAppRequest` variant must emit its documented
@@ -212,6 +214,10 @@ mod tests {
                 EngineToAppRequest::ListHostedPanes(ListHostedPanesInput {}),
                 "list_hosted_panes",
             ),
+            (
+                EngineToAppRequest::AppUpdate(AppUpdateInput { op: AppUpdateOp::Start }),
+                "app_update",
+            ),
         ];
 
         for (req, expected_kind) in cases {
@@ -265,6 +271,19 @@ mod tests {
                     result: Ok(ListHostedPanesResult { panes: vec![] }),
                 },
                 "list_hosted_panes",
+            ),
+            (
+                EngineToAppResponse::AppUpdate {
+                    result: Ok(AppUpdateResult {
+                        status: AppUpdatePhase::Checking,
+                        from: None,
+                        to: None,
+                        attempt: None,
+                        reason: None,
+                        app_version: "1.0.0".into(),
+                    }),
+                },
+                "app_update",
             ),
         ];
 

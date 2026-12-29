@@ -279,4 +279,41 @@ enum EngineRequestKind: Sendable {
     /// diffs the reply against its own live-worker registry to surface
     /// "husk" panes.
     case listHostedPanes
+    /// Engine asks the app to check, start, or report an in-app update.
+    /// Powers `bossctl update`. One kind covers check, start, and status.
+    case appUpdate(EngineAppUpdateOp)
+}
+
+enum EngineAppUpdateOp: String, Sendable {
+    case check
+    case start
+    case status
+}
+
+enum EngineAppUpdatePhase: String, Sendable {
+    case idle
+    case checking
+    case available
+    case downloading
+    case installing
+    case restarting
+    case upToDate = "up_to_date"
+    case failed
+    case rolledBack = "rolled_back"
+    case refused
+}
+
+struct EngineAppUpdateSnapshot: Sendable {
+    var status: EngineAppUpdatePhase
+    var from: String?
+    var to: String?
+    var attempt: String?
+    var reason: String?
+    var appVersion: String
+
+    static func idle(_ appVersion: String) -> EngineAppUpdateSnapshot {
+        EngineAppUpdateSnapshot(
+            status: .idle, from: nil, to: nil, attempt: nil, reason: nil, appVersion: appVersion
+        )
+    }
 }

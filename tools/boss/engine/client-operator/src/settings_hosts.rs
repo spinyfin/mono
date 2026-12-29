@@ -88,7 +88,7 @@ pub const POLICIES: &[MethodPolicy] = &[
 
 #[derive(Clone)]
 pub struct SettingsServiceImpl {
-    runtime: Arc<dyn OperatorRuntime>,
+    pub(crate) runtime: Arc<dyn OperatorRuntime>,
 }
 
 impl SettingsServiceImpl {
@@ -298,5 +298,23 @@ impl SettingsService for SettingsServiceImpl {
         Ok(Response::new(proto::UpdateHostTagsResponse {
             host: Some(host_to_proto(&host)),
         }))
+    }
+
+    async fn start_app_update(
+        &self,
+        request: Request<proto::StartAppUpdateRequest>,
+    ) -> Result<Response<proto::AppUpdateResponse>, Status> {
+        crate::settings_app_update::start(self.runtime.as_ref(), request)
+            .await
+            .map_err(|error| *error)
+    }
+
+    async fn get_app_update_status(
+        &self,
+        request: Request<proto::GetAppUpdateStatusRequest>,
+    ) -> Result<Response<proto::AppUpdateResponse>, Status> {
+        crate::settings_app_update::status(self.runtime.as_ref(), request)
+            .await
+            .map_err(|error| *error)
     }
 }

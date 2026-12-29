@@ -421,10 +421,16 @@ public final class UpdateModel: ObservableObject {
         }
     }
 
+    /// The running app version the checker compares releases against.
+    public var runningVersion: VersionTuple { checker.currentVersion }
+
     /// Performs an immediate update check regardless of mode, updates `lastCheckDate`,
     /// and returns the result. Safe to call from a "Check for Updates…" menu action.
+    ///
+    /// `autoStage` is `true` for the menu and the poller. Operator `--check`
+    /// passes `false` so automatic mode does not start a download.
     @discardableResult
-    public func checkNow() async -> UpdateCheckResult {
+    public func checkNow(autoStage: Bool = true) async -> UpdateCheckResult {
         isChecking = true
         defer { isChecking = false }
         var result = await checker.checkForUpdates()
@@ -476,7 +482,9 @@ public final class UpdateModel: ObservableObject {
         // so the next quit/startup boundary can swap it in. Without this step the
         // installer's `newestReadyUpdate` never finds anything and the app stays on
         // the running version forever even with "Automatic" selected.
-        maybeAutoStage(result)
+        if autoStage {
+            maybeAutoStage(result)
+        }
 
         return result
     }
@@ -751,10 +759,26 @@ public final class UpdateModel: ObservableObject {
         return trimmed.isEmpty ? "Download or verification failed" : trimmed
     }
 
+    /// Await the in-flight staging task, if any. Operator update uses this
+    /// after kicking off a user-initiated stage; tests use it to wait for
+    /// the background download to settle before asserting on ``downloadState``.
+    public func awaitStaging() async {
+        await stagingTask?.value
+    }
+
     /// Test hook: await the in-flight staging task, if any, so tests can wait for the
     /// background download to settle before asserting on ``downloadState``.
     func awaitStagingForTesting() async {
-        await stagingTask?.value
+        await awaitStaging()
+    }
+
+    /// User-initiated stage of the currently-available update, then wait until
+    /// the download/verify task settles. Used by `bossctl update` so automatic
+    /// mode is not required and the mode setting is left unchanged.
+    public func stageAvailableUpdateAndWait() async {
+        guard case .available(let update) = lastCheckResult else { return }
+        beginStaging(update)
+        await awaitStaging()
     }
 
     // MARK: - Scheduler

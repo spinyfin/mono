@@ -3,13 +3,15 @@
 //! without recompiling transport, TLS, or mobile stream code.
 
 pub mod host_lifecycle;
+pub mod settings_app_update;
 pub mod settings_hosts;
 pub mod work_catalog_service;
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use boss_client_grpc::{ExtraServices, MethodPolicy};
-use boss_protocol::{FrontendRequest, WrapperPushOutcome};
+use boss_protocol::{EngineToAppRequest, EngineToAppResponse, FrontendRequest, WrapperPushOutcome};
 use boss_protocol_client_operator::v1::settings_service_server::SettingsServiceServer;
 use boss_protocol_client_operator::v1::work_catalog_service_server::WorkCatalogServiceServer;
 use boss_work_db::WorkDb;
@@ -34,6 +36,21 @@ pub trait OperatorRuntime: Send + Sync {
     fn host_db(&self) -> WorkDb;
     fn host_provisioning_enabled(&self) -> bool;
     async fn provision_host(&self, id: &str, ssh_target: &str) -> WrapperPushOutcome;
+
+    /// Relay one engine→app request and wait up to `wait` for the reply.
+    /// Transport failures are already mapped to gRPC statuses by the
+    /// `engine/app` adapter (`FAILED_PRECONDITION` when no app is
+    /// registered, `DEADLINE_EXCEEDED` when the app is too old to answer).
+    async fn send_to_app(
+        &self,
+        request: EngineToAppRequest,
+        wait: Duration,
+    ) -> Result<EngineToAppResponse, Box<Status>>;
+
+    /// Stamped engine version (`1.0.N` or `1.0.N-dev-<sha>`). Filled onto
+    /// app-update status replies so `bossctl update` can confirm the new
+    /// engine came up, not only that the app relaunched.
+    fn engine_version(&self) -> String;
 }
 
 /// Operator services and their composed caller policies.
@@ -51,6 +68,7 @@ impl OperatorServices {
         let mut policies = Vec::new();
         policies.extend_from_slice(work_catalog_service::POLICIES);
         policies.extend_from_slice(settings_hosts::POLICIES);
+        policies.extend_from_slice(settings_app_update::POLICIES);
         policies
     }
 }

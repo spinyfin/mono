@@ -32,6 +32,7 @@ rust_test(
     name = "work_catalog_test",
     size = "small",
     srcs = [
+        "tests/app_update.rs",
         "tests/hosts.rs",
         "tests/work_catalog_test.rs",
     ],

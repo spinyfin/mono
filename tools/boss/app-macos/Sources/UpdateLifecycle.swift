@@ -293,6 +293,39 @@ enum UpdateLifecycle {
         }
     }
 
+    /// Outcome of an operator-driven install (`bossctl update`). Unlike
+    /// ``installStagedAndRelaunch``, this arms the relaunch helper immediately
+    /// and never calls `NSApplication.terminate` — so an attached sheet cannot
+    /// veto the exit.
+    enum OperatorSwapOutcome: Equatable {
+        /// Live bundle unchanged (nothing staged, not writable, dev build, or swap rolled back).
+        case notApplied
+        /// Swap applied and the relaunch helper is running.
+        case armed
+        /// Swap applied but the helper could not be spawned. Do not exit.
+        case helperNotArmed
+    }
+
+    /// Swap the staged update into the live bundle and arm the relaunch helper
+    /// in-process, the same sequence startup uses. `armHelper` is injectable
+    /// so tests can refuse arming without spawning a process.
+    static func applyOperatorSwap(armHelper: (() -> Bool)? = nil) -> OperatorSwapOutcome {
+        switch performSwap(relaunch: true, userInitiated: true) {
+        case .notApplied:
+            return .notApplied
+        case .applied(let plan):
+            let armed = armHelper?() ?? armRelaunchHelper(for: plan)
+            if armed {
+                log?.record(stage: "relaunch", event: "operator-helper-armed", attempt: plan.attemptID,
+                            from: plan.fromVersion, to: plan.version, detail: ["pid": String(getpid())])
+                return .armed
+            }
+            log?.record(stage: "relaunch", event: "operator-helper-not-armed", level: "error",
+                        attempt: plan.attemptID, from: plan.fromVersion, to: plan.version)
+            return .helperNotArmed
+        }
+    }
+
     // MARK: - Implementation
 
     /// Outcome of the shared swap core: whether the live bundle was actually replaced.
