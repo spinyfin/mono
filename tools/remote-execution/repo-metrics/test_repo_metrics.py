@@ -248,6 +248,37 @@ class CountFixtureTest(unittest.TestCase):
         self.assertEqual(with_old.get("Python"), 1)
         self.assertEqual(with_today.get("Python", 0), 0)
 
+    def test_nested_gitattributes_changes_counting_policy(self):
+        root = Path(self.tmp.name) / "nested-attrs"
+        root.mkdir()
+        git(root, "init")
+        git(root, "symbolic-ref", "HEAD", "refs/heads/main")
+        write(root / "sub" / "mod.py", "value = 1\n")
+        git(root, "add", "-A")
+        git(root, "commit", "-m", "base")
+        sha1 = subprocess.run(
+            ["git", "rev-parse", "HEAD"], cwd=root, check=True, stdout=subprocess.PIPE, text=True,
+        ).stdout.strip()
+        write(root / "sub" / ".gitattributes", "mod.py linguist-generated\n")
+        git(root, "add", "-A")
+        git(root, "commit", "-m", "add nested gitattributes")
+        sha2 = subprocess.run(
+            ["git", "rev-parse", "HEAD"], cwd=root, check=True, stdout=subprocess.PIPE, text=True,
+        ).stdout.strip()
+        write(root / "sub" / ".gitattributes", "mod.py linguist-vendored\n")
+        git(root, "add", "-A")
+        git(root, "commit", "-m", "edit nested gitattributes")
+        sha3 = subprocess.run(
+            ["git", "rev-parse", "HEAD"], cwd=root, check=True, stdout=subprocess.PIPE, text=True,
+        ).stdout.strip()
+        git_dir = root / ".git"
+        p1 = count_lib.counting_policy(git_dir, sha1, (), SCC)
+        p2 = count_lib.counting_policy(git_dir, sha2, (), SCC)
+        p3 = count_lib.counting_policy(git_dir, sha3, (), SCC)
+        self.assertNotEqual(p1, p2)
+        self.assertNotEqual(p2, p3)
+        self.assertNotEqual(p1, p3)
+
 
 class MetricsTextTest(unittest.TestCase):
     def test_keeps_last_values_and_shows_failure(self):
@@ -537,7 +568,7 @@ class BackfillTest(unittest.TestCase):
         config = repo_metrics.load_config(self.home / "drop.json")
         captured = {}
 
-        def capture(cfg, samples, imported=None, imported_days=None):
+        def capture(cfg, samples, imported=None, imported_days=None, import_meta=None):
             captured["samples"] = samples
 
         with patch.object(repo_metrics, "load_openmetrics", side_effect=capture):
@@ -547,6 +578,121 @@ class BackfillTest(unittest.TestCase):
         values = [int(line.rsplit(" ", 2)[1]) for line in rust]
         self.assertIn(0, values)
         self.assertTrue(any(value > 0 for value in values))
+
+    def test_first_backfill_loads_with_existing_wal_and_multiple_repos(self):
+        other = self.home / "other"
+        other.mkdir()
+        init_repo(other, {"src/lib.rs": "fn main() {}\n"}, when=utc_iso(4))
+        prom_data = self.state_dir / "prometheus-data"
+        (prom_data / "wal").mkdir(parents=True)
+        (prom_data / "chunks_head").mkdir(parents=True)
+        write(self.home / "multi.json", json.dumps({
+            "listen": "127.0.0.1:0",
+            "state_dir": str(self.state_dir),
+            "scc": SCC,
+            "promtool": PROMTOOL,
+            "prometheus_data": str(prom_data),
+            "repositories": [
+                {"name": "alpha", "url": str(self.src), "branch": "main"},
+                {"name": "beta", "url": str(other), "branch": "main"},
+            ],
+        }))
+        config = repo_metrics.load_config(self.home / "multi.json")
+        repo_metrics.backfill(config, load_blocks=True)
+        imported = repo_metrics.load_imported(config)
+        self.assertTrue(imported["repos"]["alpha"])
+        self.assertTrue(imported["repos"]["beta"])
+        self.assertTrue(imported["meta"]["alpha"]["policy"])
+        self.assertTrue(imported["meta"]["beta"]["policy"])
+        self.assertIn("cutoff", imported["meta"]["alpha"])
+        self.assertIn("cutoff", imported["meta"]["beta"])
+        blocks = [
+            p for p in prom_data.iterdir()
+            if p.is_dir() and p.name not in {"wal", "chunks_head"}
+        ]
+        self.assertTrue(blocks)
+
+    def test_rule_change_refuses_on_every_run_until_wiped(self):
+        repo_metrics.backfill(self.config, load_blocks=True)
+        original_imported = repo_metrics.load_imported(self.config)
+        original_counts = repo_metrics.load_counts(self.config)
+        self.assertTrue(original_imported["repos"]["alpha"])
+        self.config["repositories"][0]["exclude"] = ["src/app.py"]
+        for _ in range(2):
+            with patch.object(repo_metrics, "load_openmetrics", side_effect=AssertionError("loaded")):
+                repo_metrics.backfill(self.config, load_blocks=True)
+            self.assertEqual(repo_metrics.load_imported(self.config), original_imported)
+            self.assertEqual(repo_metrics.load_counts(self.config), original_counts)
+
+    def test_cutoff_is_frozen_at_first_load_across_later_collects(self):
+        cutoff_dt = datetime.now(timezone.utc).replace(
+            hour=12, minute=0, second=0, microsecond=0,
+        ) - timedelta(days=3)
+        cutoff_ts = int(cutoff_dt.timestamp())
+        repo_metrics.save_state(self.config, {
+            "repos": {
+                "alpha": {
+                    "ok": True,
+                    "commit": "initial",
+                    "counted_at": cutoff_ts,
+                    "languages": {"Python": 2},
+                }
+            }
+        })
+        repo_metrics.backfill(self.config, load_blocks=True)
+        first_imported = repo_metrics.load_imported(self.config)
+        self.assertEqual(first_imported["meta"]["alpha"]["cutoff"], cutoff_ts)
+        first_days = set(first_imported["repos"]["alpha"].keys())
+        self.assertTrue(all(day < cutoff_dt.date().isoformat() for day in first_days))
+        # Add a commit after the original cutoff and run collect at a later timestamp.
+        write(self.src / "src" / "app.py", "x = 1\ny = 2\nz = 3\n")
+        git(self.src, "add", "-A")
+        git(self.src, "commit", "-m", "after cutoff", dates=utc_iso(1))
+        later_ts = int((datetime.now(timezone.utc)).timestamp())
+        with patch.object(repo_metrics.time, "time", return_value=later_ts):
+            repo_metrics.collect(self.config)
+        self.assertEqual(
+            repo_metrics.load_state(self.config)["repos"]["alpha"]["counted_at"],
+            later_ts,
+        )
+        repo_metrics.backfill(self.config, load_blocks=True)
+        second_imported = repo_metrics.load_imported(self.config)
+        self.assertEqual(second_imported["meta"]["alpha"]["cutoff"], cutoff_ts)
+        self.assertEqual(set(second_imported["repos"]["alpha"].keys()), first_days)
+
+    def test_concurrent_backfills_import_once(self):
+        import_calls = []
+        real_load = repo_metrics.load_openmetrics
+        started = threading.Event()
+        release = threading.Event()
+
+        def tracking_load(*args, **kwargs):
+            import_calls.append(1)
+            if len(import_calls) == 1:
+                started.set()
+                release.wait(timeout=10)
+            return real_load(*args, **kwargs)
+
+        errors = []
+
+        def run_one():
+            try:
+                repo_metrics.backfill(self.config, load_blocks=True)
+            except BaseException as exc:  # pragma: no cover - surfaced by assertion below
+                errors.append(exc)
+
+        with patch.object(repo_metrics, "load_openmetrics", side_effect=tracking_load):
+            first = threading.Thread(target=run_one)
+            second = threading.Thread(target=run_one)
+            first.start()
+            self.assertTrue(started.wait(timeout=30))
+            second.start()
+            time.sleep(0.3)
+            release.set()
+            first.join(timeout=60)
+            second.join(timeout=60)
+        self.assertEqual(errors, [])
+        self.assertEqual(len(import_calls), 1)
 
     def test_interrupted_block_import_retries_once(self):
         orig = shutil.move

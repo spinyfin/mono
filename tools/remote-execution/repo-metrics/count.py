@@ -253,17 +253,24 @@ def run_scc(scc_bin, tree):
     return parse_scc(result.stdout.decode())
 
 
-def gitattributes_bytes(git_dir, commit):
-    result = subprocess.run(
-        ["git", "--git-dir", str(git_dir), "show", f"{commit}:.gitattributes"],
-        check=False,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        timeout=GIT_TIMEOUT_SEC,
+def gitattributes_digest(git_dir, commit):
+    """SHA-256 of the path and blob id of every .gitattributes file in commit."""
+    listed = _run(
+        ["git", "--git-dir", str(git_dir), "ls-tree", "-r", "-z", commit],
     )
-    if result.returncode:
-        return b""
-    return result.stdout
+    entries = []
+    for raw in listed.stdout.split(b"\0"):
+        if not raw:
+            continue
+        meta, _, path_bytes = raw.partition(b"\t")
+        path = path_bytes.decode()
+        if path == ".gitattributes" or path.endswith("/.gitattributes"):
+            parts = meta.decode().split()
+            oid = parts[2] if len(parts) >= 3 else ""
+            entries.append((path, oid))
+    entries.sort()
+    payload = json.dumps(entries, separators=(",", ":")).encode()
+    return hashlib.sha256(payload).hexdigest()
 
 
 def scc_version(scc_bin):
@@ -276,7 +283,7 @@ def counting_policy(git_dir, policy_commit, extra_excludes, scc_bin):
     payload = {
         "excluded_languages": sorted(EXCLUDED_LANGUAGES),
         "exclude": list(extra_excludes or ()),
-        "gitattributes_sha256": hashlib.sha256(gitattributes_bytes(git_dir, policy_commit)).hexdigest(),
+        "gitattributes_sha256": gitattributes_digest(git_dir, policy_commit),
         "path_excludes": list(DEFAULT_PATH_EXCLUDES),
         "scc_version": scc_version(scc_bin),
     }

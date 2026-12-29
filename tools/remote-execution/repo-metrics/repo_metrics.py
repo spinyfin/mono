@@ -387,15 +387,6 @@ def noon_utc(day):
     return int(datetime(day.year, day.month, day.day, 12, 0, 0, tzinfo=timezone.utc).timestamp())
 
 
-def last_commit_each_utc_day(commits):
-    """The last first-parent commit on each UTC day, oldest day first."""
-    by_day = {}
-    for sha, ts in commits:
-        day = utc_day(ts).isoformat()
-        by_day[day] = (sha, ts)
-    return [(day, *by_day[day]) for day in sorted(by_day)]
-
-
 def daily_series(commits, until_ts):
     """One (day, sha, sample_ts, carried) per UTC day from the first commit through until_ts.
 
@@ -429,8 +420,17 @@ def daily_series(commits, until_ts):
     return rows
 
 
-def live_cutoff(repo, state):
-    """Unix time of the first live sample; backfill must stay strictly before it."""
+def live_cutoff(repo, state, imported=None):
+    """Unix time bounding backfill strictly before live collection.
+
+    Reuses the cutoff persisted in backfill-imported.json at the repository's
+    first successful load. Before that load, uses the live snapshot's
+    counted_at if present, or the current time.
+    """
+    if imported is not None:
+        persisted = ((imported.get("meta") or {}).get(repo["name"]) or {}).get("cutoff")
+        if persisted is not None:
+            return int(persisted)
     entry = (state.get("repos") or {}).get(repo["name"]) or {}
     counted = entry.get("counted_at")
     return int(counted) if counted else int(time.time())
@@ -479,22 +479,44 @@ def repo_count_meta(counts, name):
     return raw
 
 
-def prometheus_has_blocks(config):
-    data = config["prometheus_data"]
-    if not data.is_dir():
-        return False
-    return any(path.is_dir() and not path.name.startswith(".") for path in data.iterdir())
+_HELD_LOCKS = threading.local()
 
 
 @contextmanager
 def exclusive_lock(path):
-    path.parent.mkdir(parents=True, exist_ok=True)
-    with path.open("a+") as handle:
-        fcntl.flock(handle, fcntl.LOCK_EX)
+    """Hold an exclusive flock on path; re-entrant within the same thread."""
+    resolved = str(Path(path).resolve())
+    held = getattr(_HELD_LOCKS, "counts", None)
+    if held is None:
+        held = {}
+        _HELD_LOCKS.counts = held
+    if held.get(resolved, 0) > 0:
+        held[resolved] += 1
         try:
             yield
         finally:
+            held[resolved] -= 1
+        return
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("a+") as handle:
+        fcntl.flock(handle, fcntl.LOCK_EX)
+        held[resolved] = 1
+        try:
+            yield
+        finally:
+            held.pop(resolved, None)
             fcntl.flock(handle, fcntl.LOCK_UN)
+
+
+def apply_import_meta(imported, pending_meta):
+    """Record imported policy and first-load cutoff per repository."""
+    meta_root = imported.setdefault("meta", {})
+    for repo_name, entry in (pending_meta or {}).items():
+        target = meta_root.setdefault(repo_name, {})
+        if "policy" in entry and entry["policy"] is not None:
+            target["policy"] = entry["policy"]
+        if "cutoff" in entry and entry["cutoff"] is not None and "cutoff" not in target:
+            target["cutoff"] = int(entry["cutoff"])
 
 
 def pending_path(config):
@@ -519,6 +541,7 @@ def reconcile_pending_import(config, imported):
     if not missing:
         for repo_name, days in (pending.get("imported") or {}).items():
             imported["repos"].setdefault(repo_name, {}).update(days)
+        apply_import_meta(imported, pending.get("meta"))
         save_imported(config, imported)
         path.unlink()
         return "complete"
@@ -535,16 +558,24 @@ def backfill_repo(repo, config, counts, imported, times, load_blocks):
     policy = count_lib.counting_policy(git_dir, policy_commit, repo["exclude"], config["scc"])
     meta = repo_count_meta(counts, repo["name"])
     already = imported["repos"].setdefault(repo["name"], {})
+    import_meta = imported.setdefault("meta", {}).setdefault(repo["name"], {})
+    blocks_stale = bool(already) and import_meta.get("policy") != policy
+    if load_blocks and blocks_stale:
+        eprint(
+            f"{repo['name']}: counting policy changed while imported blocks exist. "
+            "Stop repo-metrics-prometheus.service, delete prometheus-data, "
+            "backfill-counts.json, backfill-imported.json and backfill-import-pending.json, "
+            "restart Prometheus, then re-run backfill. See README.md (rebuild after a rule change)."
+        )
+        return 0, True
     policy_changed = meta.get("policy") != policy
     if policy_changed:
-        eprint(f"{repo['name']}: counting policy changed; discarding cached and imported days")
+        eprint(f"{repo['name']}: counting policy changed; discarding cached days")
         meta["days"] = {}
-        already.clear()
         meta["policy"] = policy
         save_counts(config, counts)
-        save_imported(config, imported)
     cached = meta["days"]
-    cutoff = live_cutoff(repo, load_state(config))
+    cutoff = live_cutoff(repo, load_state(config), imported)
     series = daily_series(first_parent_commits(git_dir, repo["branch"]), cutoff)
     sha_languages = {}
     for record in cached.values():
@@ -619,18 +650,23 @@ def backfill_repo(repo, config, counts, imported, times, load_blocks):
         eprint(f"{repo['name']}: backfill already complete ({len(series)} days)")
         return counted, policy_changed
     if load_blocks:
-        if policy_changed and prometheus_has_blocks(config):
-            eprint(
-                f"{repo['name']}: counting policy changed while prometheus-data still has blocks. "
-                "Delete prometheus-data, backfill-counts.json and backfill-imported.json, "
-                "then re-run backfill. See README.md (rebuild after a rule change)."
-            )
-            return counted, policy_changed
-        load_openmetrics(config, samples, imported, {repo["name"]: pending_days})
+        pending_meta = {
+            repo["name"]: {
+                "policy": policy,
+                "cutoff": import_meta.get("cutoff", cutoff),
+            }
+        }
+        load_openmetrics(
+            config,
+            samples,
+            imported,
+            {repo["name"]: pending_days},
+            import_meta=pending_meta,
+        )
     return counted, policy_changed
 
 
-def load_openmetrics(config, samples, imported=None, imported_days=None):
+def load_openmetrics(config, samples, imported=None, imported_days=None, import_meta=None):
     """Create TSDB blocks from OpenMetrics samples and move them into prometheus_data.
 
     An exclusive lock plus a pending manifest make retry after an interrupted
@@ -680,7 +716,7 @@ def load_openmetrics(config, samples, imported=None, imported_days=None):
             ]
             write_json_atomic(
                 pending_path(config),
-                {"blocks": blocks, "imported": imported_days or {}},
+                {"blocks": blocks, "imported": imported_days or {}, "meta": import_meta or {}},
             )
             for block in staging.iterdir():
                 if block.name.startswith(".") or not block.is_dir():
@@ -692,6 +728,7 @@ def load_openmetrics(config, samples, imported=None, imported_days=None):
             if imported is not None and imported_days:
                 for repo_name, days in imported_days.items():
                     imported["repos"].setdefault(repo_name, {}).update(days)
+                apply_import_meta(imported, import_meta)
                 save_imported(config, imported)
             pending = pending_path(config)
             if pending.exists():
@@ -703,17 +740,20 @@ def backfill(config, load_blocks=True):
         os.nice(19)
     except OSError:
         pass
-    counts = load_counts(config)
-    imported = load_imported(config)
-    times = []
-    for repo in config["repositories"]:
-        try:
-            backfill_repo(repo, config, counts, imported, times, load_blocks)
-        except REPO_ERRORS as error:
-            eprint(f"{repo['name']}: backfill stopped: {redact(str(error), repo)}")
-            save_counts(config, counts)
-    if times:
-        eprint(f"measured time per commit: {sum(times) / len(times):.2f}s (mean of per-repo averages)")
+    with exclusive_lock(config["state_dir"] / LOCK_NAME):
+        counts = load_counts(config)
+        imported = load_imported(config)
+        if load_blocks:
+            reconcile_pending_import(config, imported)
+        times = []
+        for repo in config["repositories"]:
+            try:
+                backfill_repo(repo, config, counts, imported, times, load_blocks)
+            except REPO_ERRORS as error:
+                eprint(f"{repo['name']}: backfill stopped: {redact(str(error), repo)}")
+                save_counts(config, counts)
+        if times:
+            eprint(f"measured time per commit: {sum(times) / len(times):.2f}s (mean of per-repo averages)")
 
 
 def parse_args(argv):

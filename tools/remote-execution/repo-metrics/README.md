@@ -142,7 +142,7 @@ curl --fail http://127.0.0.1:9091/-/ready
 
 ## Backfill
 
-One sample per UTC day: the last first-parent commit on `main` that day, counted with **today's** exclusion rules (current tip `.gitattributes`, language filter, path excludes, pinned scc). Days without a commit reuse the previous day's counts, stamped at 12:00 UTC, so the graph is an unbroken daily line. Backfill samples carry the same `job` and `instance` labels as the live scrape (`repo-metrics`, `127.0.0.1:9113`). Days at or after the first live `counted_at` for that repository are omitted so a later backfill does not overlap scrapes.
+One sample per UTC day: the last first-parent commit on `main` that day, counted with **today's** exclusion rules (current tip `.gitattributes`, language filter, path excludes, pinned scc). Days without a commit reuse the previous day's counts, stamped at 12:00 UTC, so the graph is an unbroken daily line. Backfill samples carry the same `job` and `instance` labels as the live scrape (`repo-metrics`, `127.0.0.1:9113`). Backfill persists each repository's cutoff timestamp in `backfill-imported.json` at its first successful load (the live `counted_at` if already collected, otherwise the backfill time) and omits days at or after that cutoff on later runs so backfills do not overlap scrapes.
 
 Samples are written as OpenMetrics and loaded with `promtool tsdb create-blocks-from openmetrics --max-block-duration=8760h`. An exclusive lock and a pending-import manifest make an interrupted block move safe to retry.
 
