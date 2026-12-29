@@ -210,7 +210,6 @@ pub const AUTOMATION_OUTCOME_SUPPRESSED_AT_LIMIT: &str = "suppressed_at_limit";
 pub const AUTOMATION_OUTCOME_SUPPRESSED_DUPLICATE: &str = "suppressed_duplicate";
 pub const AUTOMATION_OUTCOME_FAILED_WILL_RETRY: &str = "failed_will_retry";
 pub const AUTOMATION_OUTCOME_FAILED_GAVE_UP: &str = "failed_gave_up";
-pub const AUTOMATION_OUTCOME_POOL_THROTTLED: &str = "pool_throttled";
 pub const AUTOMATION_OUTCOME_TRIAGE_RUNNING: &str = "triage_running";
 
 /// Trigger specification for an automation. The `schedule` variant is

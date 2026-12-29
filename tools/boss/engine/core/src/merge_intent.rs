@@ -224,7 +224,8 @@ impl Drop for ParkedRequestClaimGuard {
 }
 
 /// Register `intent_id` as actively being settled by an in-process task.
-pub fn track_parked_request_claim(intent_id: impl Into<String>) -> ParkedRequestClaimGuard {
+#[cfg(test)]
+pub(crate) fn track_parked_request_claim(intent_id: impl Into<String>) -> ParkedRequestClaimGuard {
     let intent_id = intent_id.into();
     IN_FLIGHT_PARKED_CLAIMS
         .lock()
@@ -582,35 +583,6 @@ pub async fn settle_after_clean_probe(
         review,
         None,
         SettleOptions::default(),
-    )
-    .await;
-}
-
-/// Like [`settle_after_clean_probe`], passing the live `merge_intent_keep_minor_review_fix`
-/// kill-switch state so held human merge requests can run review-fix significance
-/// review when enabled and fall back immediately to ending the request when disabled.
-pub async fn settle_after_clean_probe_with_review_fix(
-    db: &WorkDb,
-    publisher: &dyn ExecutionPublisher,
-    candidate: &PendingMergeCheck,
-    executor: &dyn DirectMergeExecutor,
-    review: &dyn boss_engine_merge_intent_review::RepairReview,
-    keep_minor_review_fix: bool,
-) {
-    settle_after_clean_probe_with_options(
-        db,
-        publisher,
-        candidate,
-        executor,
-        review,
-        None,
-        SettleOptions {
-            auto_review_bounce: false,
-            repair_return_to_ready: false,
-            keep_minor_review_fix,
-            delta_ai_review: false,
-            review_wakeup: false,
-        },
     )
     .await;
 }

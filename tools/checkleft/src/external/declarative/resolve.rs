@@ -66,18 +66,6 @@ impl ResolvedBinary {
     }
 }
 
-/// Resolve every declared binary to a concrete command, honoring CHECKS-config
-/// overrides. Returns a map keyed by the declared name.
-pub fn resolve_all(
-    repo_root: &Path,
-    needs: &BTreeMap<String, BinaryRequirement>,
-    config: &toml::Value,
-    check_id: &str,
-    timeout_ms: u64,
-) -> Result<BTreeMap<String, ResolvedBinary>> {
-    resolve_all_with_deadline(repo_root, needs, config, check_id, CheckDeadline::new(timeout_ms))
-}
-
 enum NpmRuntime {
     Provision,
     #[cfg(test)]
@@ -267,25 +255,6 @@ fn resolve_path_binding(repo_root: &Path, path: &str) -> PathBuf {
     } else {
         repo_root.join(candidate)
     }
-}
-
-/// Returns the trimmed first line of `binary --version`, or an empty string
-/// when the probe cannot run or emits non-UTF-8 output.
-///
-/// This preserves the original best-effort public API. Runtime resolution uses
-/// [`binary_version_string_with_timeout`] so it can distinguish timeouts.
-pub fn binary_version_string(binary: &Path) -> String {
-    binary_version_string_with_timeout(
-        binary,
-        "binary version probe",
-        &format!("version probe for binary `{}`", binary.display()),
-        crate::external::timeout::resolve_timeout_ms(
-            None,
-            0,
-            crate::external::timeout::DECLARATIVE_HOST_CEILING_TIMEOUT_MS,
-        ),
-    )
-    .unwrap_or_default()
 }
 
 /// Returns the trimmed first line of `binary --version` under the supplied

@@ -1324,12 +1324,6 @@ pub async fn start_and_wait_for_service(
     }
 }
 
-/// Build the credential redactor for the `main` coordinator generation from
-/// `WorkDb`.
-pub fn redactor_for_work_db(work_db: &WorkDb) -> Result<CredentialRedactor> {
-    redactor_for_instance(work_db, crate::work::MAIN_COORDINATOR_INSTANCE_ID)
-}
-
 /// Build the credential redactor for `instance_id` from `WorkDb`.
 pub fn redactor_for_instance(work_db: &WorkDb, instance_id: &str) -> Result<CredentialRedactor> {
     let auth = work_db.coordinator_handoff_authorization_for_instance(instance_id)?;

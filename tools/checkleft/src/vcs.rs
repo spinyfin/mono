@@ -157,25 +157,6 @@ impl Vcs {
         &self.root
     }
 
-    pub fn current_changeset(&self) -> Result<ChangeSet> {
-        match self.kind {
-            VcsKind::Jujutsu => {
-                let summary = run_command(&self.root, "jj", &["diff", "--summary"])?;
-                let mut changeset = parse_jj_diff_summary(&summary)?;
-                let patch = run_command_lossy(&self.root, "jj", &["diff", "--git"])?;
-                attach_line_deltas(&mut changeset, &patch);
-                Ok(changeset)
-            }
-            VcsKind::Git => {
-                let summary = run_command(&self.root, "git", &["diff", "--name-status", "HEAD"])?;
-                let mut changeset = parse_git_name_status(&summary)?;
-                let patch = run_command_lossy(&self.root, "git", &["diff", "--patch", "HEAD"])?;
-                attach_line_deltas(&mut changeset, &patch);
-                Ok(changeset)
-            }
-        }
-    }
-
     pub fn changeset_since(&self, base_ref: &str) -> Result<ChangeSet> {
         match self.kind {
             VcsKind::Jujutsu => {

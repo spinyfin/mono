@@ -15,17 +15,17 @@ use crate::work::WorkDb;
 pub use crate::work::{HOST_HEALTH_FAILURE_THRESHOLD, Host, HostCapability, HostHealthOutcome};
 
 /// What one [`refresh_local_host_auto_capabilities`] run found.
+#[cfg(test)]
 #[derive(Debug, Clone)]
-pub struct LocalCapabilityRefresh {
+struct LocalCapabilityRefresh {
     /// Every `auto` capability now stored for the `local` host.
-    pub capabilities: Vec<String>,
-    /// How long the probes themselves took (no database time included).
-    pub probe_elapsed: std::time::Duration,
+    capabilities: Vec<String>,
 }
 
+#[cfg(test)]
 impl LocalCapabilityRefresh {
     /// Number of `driver=` tags discovered.
-    pub fn driver_count(&self) -> usize {
+    fn driver_count(&self) -> usize {
         self.capabilities
             .iter()
             .filter(|cap| cap.starts_with("driver="))
@@ -43,15 +43,11 @@ impl LocalCapabilityRefresh {
 /// the shared connection is borrowed — never hold `WorkDb::conn` across
 /// a subprocess. This is also why it is not part of schema init any
 /// more: see the capability-probe note in `work/schema_init.rs`.
-pub fn refresh_local_host_auto_capabilities(db: &WorkDb) -> Result<LocalCapabilityRefresh> {
-    let started = Instant::now();
+#[cfg(test)]
+fn refresh_local_host_auto_capabilities(db: &WorkDb) -> Result<LocalCapabilityRefresh> {
     let capabilities = discover_local_capabilities();
-    let probe_elapsed = started.elapsed();
     db.replace_auto_host_capabilities("local", &capabilities)?;
-    let refresh = LocalCapabilityRefresh {
-        capabilities,
-        probe_elapsed,
-    };
+    let refresh = LocalCapabilityRefresh { capabilities };
     if refresh.driver_count() == 0 {
         tracing::warn!(
             "host_registry: local host refresh found no installed drivers; driver-constrained dispatch will hold",

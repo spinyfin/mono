@@ -169,7 +169,8 @@ pub fn relay_launch_command_with_effort(
 }
 
 /// Launch with an auto-compact window override.
-pub fn relay_launch_command_with_autocompact(
+#[cfg(test)]
+pub(crate) fn relay_launch_command_with_autocompact(
     input_dir: &Path,
     executable: &str,
     model: &str,

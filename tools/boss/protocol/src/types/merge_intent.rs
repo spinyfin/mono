@@ -193,7 +193,8 @@ impl MergeRepairReview {
         }
     }
 
-    pub fn missing_detail_with_conflict_files(files: &[String]) -> Self {
+    #[cfg(test)]
+    fn missing_detail_with_conflict_files(files: &[String]) -> Self {
         Self::missing_detail_with_conflict_files_and_concern(files, None)
     }
 

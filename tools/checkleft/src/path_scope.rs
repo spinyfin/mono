@@ -71,7 +71,8 @@ impl PathScope {
     /// (universal include, or empty exclude) instead of discarding a valid
     /// pattern on the other side. Returns the scope plus one warning message
     /// per side that failed to compile, for the caller to log.
-    pub fn new_lenient(include_patterns: &[String], exclude_patterns: &[String]) -> (Self, Vec<String>) {
+    #[cfg(test)]
+    fn new_lenient(include_patterns: &[String], exclude_patterns: &[String]) -> (Self, Vec<String>) {
         let mut warnings = Vec::new();
         let include = build_globset(include_patterns, "applies_to").unwrap_or_else(|err| {
             warnings.push(err.to_string());
@@ -109,7 +110,8 @@ impl PathScope {
 
     /// Filter `paths` to those that are in scope. Returns a `Vec` of references
     /// into the original slice.
-    pub fn filter_paths<'a>(&self, paths: &'a [std::path::PathBuf]) -> Vec<&'a std::path::PathBuf> {
+    #[cfg(test)]
+    fn filter_paths<'a>(&self, paths: &'a [std::path::PathBuf]) -> Vec<&'a std::path::PathBuf> {
         paths.iter().filter(|p| self.is_in_scope(p.as_path())).collect()
     }
 

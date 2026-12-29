@@ -36,7 +36,8 @@ pub const LANDING_TIMEOUT: Duration = Duration::from_secs(180);
 /// How long the relay waits after a matching settings-initialization line
 /// before the first paste, so a later grant-store warning can arrive.
 /// Mirrors `SETTINGS_SETTLE` in `initial_prompt.py`.
-pub const SETTINGS_SETTLE: Duration = Duration::from_secs(2);
+#[cfg(test)]
+const SETTINGS_SETTLE: Duration = Duration::from_secs(2);
 
 /// The longest a launcher that is still working can take to send Return:
 /// three bounded stages plus the landing wait. A launcher that has reported

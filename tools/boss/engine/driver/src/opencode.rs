@@ -125,7 +125,11 @@ impl OpencodeBedrockDriver {
         }
     }
 
-    pub fn with_profile_options(profile: &'static OpencodeProviderProfile, options: OpencodeProvisionOptions) -> Self {
+    #[cfg(test)]
+    pub(crate) fn with_profile_options(
+        profile: &'static OpencodeProviderProfile,
+        options: OpencodeProvisionOptions,
+    ) -> Self {
         Self {
             profile,
             options: Some(options),

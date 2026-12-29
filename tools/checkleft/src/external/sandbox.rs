@@ -208,7 +208,8 @@ pub struct SandboxResult {
 ///
 /// **Invariant:** `ceiling.path` must equal the root of `source_tree`; see
 /// [`HostCeiling`] for details.
-pub fn create_sandbox(
+#[cfg(test)]
+pub(crate) fn create_sandbox(
     changeset: &ChangeSet,
     scope: AccessScope,
     source_tree: &dyn SourceTree,

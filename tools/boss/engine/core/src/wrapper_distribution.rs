@@ -294,7 +294,8 @@ fn chmod_mv_script() -> String {
 /// Run-failure-reason string for the design's `host_wrapper_push_failed`.
 /// Stored verbatim on the `work_runs.error_text` and surfaced as an
 /// attention item; the sub-classification goes into `last_error_text`.
-pub const RUN_FAILURE_REASON_WRAPPER_PUSH_FAILED: &str = "host_wrapper_push_failed";
+#[cfg(test)]
+const RUN_FAILURE_REASON_WRAPPER_PUSH_FAILED: &str = "host_wrapper_push_failed";
 
 /// Human-readable subcategory shorthand used on `hosts.last_error_text`
 /// when a push fails. Matches the design's verbatim labels so docs and
