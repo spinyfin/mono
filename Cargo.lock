@@ -1210,6 +1210,7 @@ dependencies = [
  "boss-engine-app-test-support",
  "boss-engine-completion",
  "boss-github",
+ "boss-metrics",
  "boss-protocol",
  "boss-rpc-session-queue",
  "boss-work-db",
