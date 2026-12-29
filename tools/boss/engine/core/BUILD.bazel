@@ -1188,8 +1188,14 @@ rust_test(
     ],
     crate_root = "tests/coordinator_inbox_live.rs",
     edition = "2024",
-    # The host-only execution wrapper below supplies the runtime tools.
-    tags = ["manual"],
+    # Compile host only: this binary lacks the host claude/tmux runfiles, so
+    # running it directly fails. `requires-credentials` keeps it out of worker
+    # pre-push affected-test selections; the wrapper below supplies the runtime
+    # tools and stays selectable. Clippy still covers it via manual-target lint.
+    tags = [
+        "manual",
+        "requires-credentials",
+    ],
     visibility = ["//visibility:private"],
     deps = [
         ":engine_lib",
