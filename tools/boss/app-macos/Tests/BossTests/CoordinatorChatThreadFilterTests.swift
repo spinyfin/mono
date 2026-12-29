@@ -486,6 +486,30 @@ final class CoordinatorChatThreadFilterTests: XCTestCase {
     /// Drives the hosted transcript: real row visibility has to produce the
     /// anchor, and clearing the filter has to put that row back at the top.
     func testClearingAFilterRestoresTheRowTheReaderScrolledTo() throws {
+        try checkFilterRestore()
+    }
+
+    func testFilterRestoreWithRowReflowBeforeClear() throws {
+        try checkFilterRestore(reflowPhase: .beforeClear)
+    }
+
+    func testFilterRestoreWithRowReflowDuringClear() throws {
+        try checkFilterRestore(reflowPhase: .duringClear)
+    }
+
+    func testFilterRestoreWithRowReflowAfterJumpConsumption() throws {
+        try checkFilterRestore(reflowPhase: .afterConsumption)
+    }
+
+    func testFilterRestoreWithRowReflowAfterJumpSettleWindow() throws {
+        try checkFilterRestore(reflowPhase: .afterSettleWindow)
+    }
+
+    private enum ReflowPhase: String {
+        case beforeClear, duringClear, afterConsumption, afterSettleWindow
+    }
+
+    private func checkFilterRestore(reflowPhase: ReflowPhase? = nil) throws {
         let (model, _) = connectedModel()
         loadLongTaggedChat(model)
         let probe = CoordinatorChatRenderProbe()
@@ -509,6 +533,7 @@ final class CoordinatorChatThreadFilterTests: XCTestCase {
         }
         XCTAssertLessThan(scroll.documentVisibleRect.minY, tail - 500)
         let anchor = try XCTUnwrap(topRow(probe, in: scroll))
+        let savedRowFrames = probe.rowFrames
         let savedAnchorFrame = probe.rowFrames[anchor]
         let savedDocHeight = scroll.documentView?.frame.height ?? -1
         let savedOffsetY = scroll.documentVisibleRect.minY
@@ -524,14 +549,34 @@ final class CoordinatorChatThreadFilterTests: XCTestCase {
         let snapshotAnchor = model.unfilteredScrollSnapshot?.anchorEntryID
         let scrollCommandsBeforeClear = probe.scrollCommands
 
+        // Narrowing the real transcript forces wrapping/measurement changes
+        // above the reader's row without injecting synthetic probe geometry.
+        let reflow = { window.setContentSize(NSSize(width: 300, height: 620)) }
+        if reflowPhase == .beforeClear {
+            reflow()
+            settle(host)
+        }
         model.clearThreadFilter()
-        let waitReason = waitForRestoreToSettle(
-            host,
-            scroll: scroll,
-            probe: probe,
-            model: model,
-            anchor: anchor
-        )
+        if let reflowPhase, reflowPhase != .beforeClear {
+            if reflowPhase != .duringClear {
+                // Schedule the stimulus from consumption, rather than assuming
+                // SwiftUI will consume the jump on a particular layout pass.
+                for _ in 0..<20 {
+                    if model.pendingScrollJump == nil { break }
+                    RunLoop.current.run(until: Date().addingTimeInterval(0.02))
+                    host.layoutSubtreeIfNeeded()
+                }
+                XCTAssertNil(model.pendingScrollJump, "reflow must happen after jump consumption")
+                if reflowPhase == .afterSettleWindow {
+                    // The app starts its 0.12s window when consumption is observed.
+                    RunLoop.current.run(until: Date().addingTimeInterval(0.16))
+                    host.layoutSubtreeIfNeeded()
+                }
+            }
+            reflow()
+        }
+        settle(host)
+        let waitReason = "fixed(passes=20,tickMs=20,reflow=\(reflowPhase?.rawValue ?? "none"))"
         let checkedDocHeight = scroll.documentView?.frame.height ?? -1
         let checkedOffsetY = scroll.documentVisibleRect.minY
         let restorePending = model.pendingScrollJump != nil
@@ -570,61 +615,16 @@ final class CoordinatorChatThreadFilterTests: XCTestCase {
             emitDiag(restored.minY, "offset-mismatch")
         }
         XCTAssertEqual(restored.minY, checkedOffsetY, accuracy: 4)
-    }
-
-    private struct RestoreLayoutSample: Equatable {
-        let offsetY: CGFloat
-        let docHeight: CGFloat
-        let anchorFrame: CGRect
-    }
-
-    /// Waits until the explicit jump is consumed, the anchor row is mounted,
-    /// and scroll geometry stops changing across consecutive layout passes.
-    /// Does not assert `offsetY == anchorFrame.minY`, so a real restore bug
-    /// still settles at the wrong offset and fails the test.
-    private func waitForRestoreToSettle(
-        _ host: NSView,
-        scroll: NSScrollView,
-        probe: CoordinatorChatRenderProbe,
-        model: CoordinatorChatModel,
-        anchor: String,
-        requiredStablePasses: Int = 3,
-        timeout: TimeInterval = 5.0
-    ) -> String {
-        let start = Date()
-        let deadline = start.addingTimeInterval(timeout)
-        var previous: RestoreLayoutSample?
-        var stablePasses = 0
-        var pass = 0
-        while Date() < deadline {
-            pass += 1
-            RunLoop.current.run(until: Date().addingTimeInterval(0.02))
-            host.layoutSubtreeIfNeeded()
-            guard model.pendingScrollJump == nil, let anchorFrame = probe.rowFrames[anchor] else {
-                previous = nil
-                stablePasses = 0
-                continue
+        if let reflowPhase {
+            let changedAboveAnchor = savedRowFrames.contains { id, frame in
+                guard frame.minY < (savedAnchorFrame?.minY ?? 0),
+                      let current = probe.rowFrames[id] else { return false }
+                return abs(current.height - frame.height) > 4
             }
-            let current = RestoreLayoutSample(
-                offsetY: scroll.documentVisibleRect.minY,
-                docHeight: scroll.documentView?.frame.height ?? -1,
-                anchorFrame: anchorFrame
-            )
-            if current == previous {
-                stablePasses += 1
-                if stablePasses >= requiredStablePasses {
-                    let elapsedMs = Int(Date().timeIntervalSince(start) * 1000)
-                    return "settled(stable=\(stablePasses),passes=\(pass),elapsedMs=\(elapsedMs))"
-                }
-            } else {
-                previous = current
-                stablePasses = 1
-            }
+            XCTAssertTrue(changedAboveAnchor, "attempt must change a measured row height above the anchor")
+            print("CHAT_FILTER_REFLOW_ATTEMPT phase=\(reflowPhase.rawValue) changedAboveAnchor=\(changedAboveAnchor) "
+                + "offset=\(checkedOffsetY) anchorY=\(restored.minY)")
         }
-        let elapsedMs = Int(Date().timeIntervalSince(start) * 1000)
-        let pending = model.pendingScrollJump != nil
-        let mounted = probe.rowFrames[anchor] != nil
-        return "timeout(passes=\(pass),elapsedMs=\(elapsedMs),pending=\(pending),mounted=\(mounted),stable=\(stablePasses))"
     }
 
     private static func formatRect(_ rect: CGRect?) -> String {
