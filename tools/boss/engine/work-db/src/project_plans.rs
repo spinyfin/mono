@@ -17,6 +17,7 @@ mod keep_approved;
 pub(crate) mod merge_signoff;
 mod owner_decision;
 pub(crate) mod repositories;
+mod review_rounds;
 mod submission_gate;
 
 use self::cards::{
@@ -40,6 +41,8 @@ use boss_protocol::{
 };
 
 pub(crate) const PROJECT_PLAN_REVIEW_DELIVERY_METADATA_KEY: &str = "project_plan_review_delivery";
+pub(crate) const PROJECT_PLAN_HUMAN_REVISION_REVIEW_ROUNDS_METADATA_KEY: &str =
+    review_rounds::PROJECT_PLAN_HUMAN_REVISION_REVIEW_ROUNDS_METADATA_KEY;
 
 pub(crate) use self::owner_decision::{
     PlanCardAnswer, bound_pr_owes_a_run, enabled as design_plan_answer_restart_enabled, has_live_revision_writer,
@@ -480,6 +483,9 @@ struct ReviewEventInput<'a> {
     review_round: u32,
     max_rounds: u32,
     history: &'a [ProjectPlanReviewRound],
+    #[builder(default)]
+    review_series: u32,
+    series_note: Option<&'a str>,
 }
 
 fn build_review_event_payload(conn: &Connection, input: &ReviewEventInput<'_>) -> Result<String> {
@@ -504,7 +510,7 @@ fn build_review_event_payload(conn: &Connection, input: &ReviewEventInput<'_>) -
         )
         .optional()?
         .flatten();
-    Ok(serde_json::json!({
+    let mut payload = serde_json::json!({
         "design_task_id": input.design_task_id,
         "project_id": task.project_id,
         "project_name": project.as_ref().map(|p| &p.name),
@@ -518,6 +524,7 @@ fn build_review_event_payload(conn: &Connection, input: &ReviewEventInput<'_>) -
         "pr_head_sha": pr_head_sha,
         "review_round": input.review_round,
         "max_rounds": input.max_rounds,
+        "review_series": input.review_series.max(1),
         "plan": input.plan,
         "rendered_markdown": input.plan.render_markdown(),
         "prior_rounds": if convergence::enabled(conn)? {
@@ -526,8 +533,11 @@ fn build_review_event_payload(conn: &Connection, input: &ReviewEventInput<'_>) -
             input.history.to_vec()
         },
         "current_plan_size": boss_plan_review::plan_size(input.plan),
-    })
-    .to_string())
+    });
+    if let Some(note) = input.series_note {
+        payload["review_series_note"] = serde_json::Value::String(note.to_owned());
+    }
+    Ok(payload.to_string())
 }
 
 fn enqueue_review_event_in_tx(tx: &Transaction<'_>, input: &ReviewEventInput<'_>, now: &str) -> Result<Option<String>> {
@@ -1408,6 +1418,7 @@ impl WorkDb {
                     params![design_task_id, i64::from(round)],
                 )?;
             }
+            let series = review_rounds::review_series_for_round(&history, round);
             let input = ReviewEventInput::builder()
                 .design_task_id(&design_task_id)
                 .proposal_id(&proposal_id)
@@ -1416,6 +1427,8 @@ impl WorkDb {
                 .review_round(round)
                 .max_rounds(DEFAULT_MAX_PROJECT_PLAN_REVIEW_ROUNDS)
                 .history(&history)
+                .review_series(series)
+                .maybe_series_note(review_rounds::review_series_note(series, false))
                 .build();
             if let Some(event_id) = enqueue_review_event_in_tx(&tx, &input, &now)? {
                 sync_project_plan_proposal_decision_reason_in_tx(&tx, &design_task_id)?;
@@ -1443,6 +1456,21 @@ impl WorkDb {
     pub fn project_plan_review_delivery_enabled(&self) -> Result<bool> {
         let conn = self.connect()?;
         project_plan_review_delivery_enabled(&conn)
+    }
+
+    /// Mirror `project_plan_human_revision_review_rounds` into metadata.
+    pub fn set_project_plan_human_revision_review_rounds(&self, enabled: bool) -> Result<()> {
+        self.set_metadata(
+            PROJECT_PLAN_HUMAN_REVISION_REVIEW_ROUNDS_METADATA_KEY,
+            &enabled.to_string(),
+        )
+    }
+
+    /// Read the mirrored `project_plan_human_revision_review_rounds` kill switch
+    /// (defaults to `true` when absent).
+    pub fn project_plan_human_revision_review_rounds_enabled(&self) -> Result<bool> {
+        let conn = self.connect()?;
+        review_rounds::human_revision_review_rounds_enabled(&conn)
     }
 
     /// Mirror the `project_plan_keep_approved_entries` kill switch into metadata.
@@ -1772,24 +1800,27 @@ pub(super) fn apply_project_plan(
         return Ok(decision);
     }
 
-    let (next_round, history) = match previous {
-        None => (u32::from(flags.background_coordinator), Vec::new()),
+    let (next_round, history, person_requested_reset) = match previous {
+        None => (u32::from(flags.background_coordinator), Vec::new(), false),
         Some(prev) => {
+            let person_requested_reset = flags.background_coordinator
+                && delivery_fix_enabled
+                && review_rounds::human_revision_review_rounds_enabled(tx)?
+                && review_rounds::person_requested_revision_starts_new_series(
+                    tx,
+                    execution_id,
+                    &prev.submitted_execution_id,
+                )?;
             let round = if !flags.background_coordinator {
                 0
+            } else if person_requested_reset {
+                1
             } else if delivery_fix_enabled {
-                match prev.review.status {
-                    ProjectPlanReviewStatus::Pending if prev.review.round > 0 => prev.review.round,
-                    ProjectPlanReviewStatus::Approved
-                    | ProjectPlanReviewStatus::AwaitingMergeApproval
-                    | ProjectPlanReviewStatus::Pending
-                    | ProjectPlanReviewStatus::ChangesRequested
-                    | ProjectPlanReviewStatus::Escalated => prev
-                        .review
-                        .round
-                        .saturating_add(1)
-                        .min(DEFAULT_MAX_PROJECT_PLAN_REVIEW_ROUNDS),
-                }
+                review_rounds::next_round_preserving_cap(
+                    prev.review.status,
+                    prev.review.round,
+                    DEFAULT_MAX_PROJECT_PLAN_REVIEW_ROUNDS,
+                )
             } else {
                 match prev.review.status {
                     ProjectPlanReviewStatus::Approved | ProjectPlanReviewStatus::AwaitingMergeApproval => 1,
@@ -1799,7 +1830,7 @@ pub(super) fn apply_project_plan(
                     | ProjectPlanReviewStatus::Escalated => prev.review.round.saturating_add(1),
                 }
             };
-            (round, prev.review.history)
+            (round, prev.review.history, person_requested_reset)
         }
     };
 
@@ -1876,6 +1907,8 @@ pub(super) fn apply_project_plan(
     )?;
 
     let review_note = if flags.background_coordinator {
+        let review_series = review_rounds::review_series_for_round(&history, next_round);
+        let series_note = review_rounds::review_series_note(review_series, person_requested_reset);
         let input = ReviewEventInput::builder()
             .design_task_id(&context.design_task_id)
             .proposal_id(proposal_id)
@@ -1884,6 +1917,8 @@ pub(super) fn apply_project_plan(
             .review_round(next_round)
             .max_rounds(DEFAULT_MAX_PROJECT_PLAN_REVIEW_ROUNDS)
             .history(&history)
+            .review_series(review_series)
+            .maybe_series_note(series_note)
             .build();
         match enqueue_review_event_in_tx(tx, &input, now)? {
             Some(event_id) => format!(

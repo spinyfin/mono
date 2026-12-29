@@ -1052,6 +1052,8 @@ fn design_revision_escalation_holds_revision_not_parent_and_keeps_live_worker_ac
 
 mod review_lifecycle_tests;
 
+mod human_revision_rounds_tests;
+
 mod completion_tests;
 
 mod keep_approved_tests;
