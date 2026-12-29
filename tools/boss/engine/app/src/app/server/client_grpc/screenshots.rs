@@ -74,7 +74,12 @@ impl AppBoardRuntime {
         };
         revisions
             .iter()
-            .filter(|rev| rev.status != "todo" && rev.status != "archived")
+            .filter(|rev| {
+                !matches!(
+                    rev.status,
+                    boss_protocol::TaskStatus::Todo | boss_protocol::TaskStatus::Archived
+                )
+            })
             .filter_map(|rev| self.revision_seq_for(&rev.id))
             .max()
             .unwrap_or(0)
