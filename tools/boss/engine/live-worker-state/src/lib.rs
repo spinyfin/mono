@@ -279,6 +279,9 @@ struct SlotMeta {
     /// live declared wait — see [`declared_wait`].
     #[builder(default = false)]
     blocking_prompt_pending: bool,
+    /// Provider call id of the newest open main-session call when a blocking
+    /// prompt notification arrived, if known.
+    blocking_prompt_call_id: Option<String>,
     /// Epoch-seconds timestamp recorded when `register_spawn` creates the
     /// entry. Used by `mark_stalled_spawns` to detect workers that have
     /// been stuck in `Spawning` without any hook event (the initial
@@ -939,15 +942,17 @@ impl LiveWorkerStateRegistry {
             .clone()
     }
 
-    /// Re-read every parked slot's declared wait and move it accordingly: a
-    /// wait declared (or renewed) after the worker parked makes it
-    /// `WaitingOnWork`; a wait that expired without a re-wake makes it
-    /// `WaitOverdue`. Hook events only fire while the worker is active, so
-    /// this periodic pass is what notices a deadline passing on a silent one.
+    /// Re-read every parked slot's declared wait and native background-task
+    /// evidence and move it accordingly: a live wait or running native
+    /// background command makes it `WaitingOnWork`; a wait that expired without
+    /// a re-wake makes it `WaitOverdue`; no remaining work with native evidence
+    /// returns it to `Idle`. Hook events only fire while the worker is active,
+    /// so this periodic pass is what notices a deadline passing or a background
+    /// task finishing on a silent worker.
     ///
     /// Returns `(slot, prior, new)` for every slot that changed, so callers
-    /// can broadcast and mirror a departure from `WaitingForInput` onto the
-    /// durable row (this pass is off the hook-dispatch path).
+    /// can broadcast and mirror `WaitingForInput` transitions onto the durable
+    /// row (this pass is off the hook-dispatch path).
     pub fn reconcile_declared_waits(&self, now_epoch_secs: i64) -> Vec<(u8, WorkerActivity, WorkerActivity)> {
         let Some(source) = self.wait_source() else {
             return Vec::new();
@@ -982,7 +987,7 @@ impl LiveWorkerStateRegistry {
             if let Some(next) = next.filter(|next| *next != entry.state.activity) {
                 changed.push((*slot_id, entry.state.activity, next));
                 entry.state.activity = next;
-                note_wait_park(&mut entry.meta, next, snapshot.identity);
+                note_wait_park(&mut entry.meta, wait, snapshot.identity);
             }
         }
         changed
@@ -1225,9 +1230,12 @@ impl LiveWorkerStateRegistry {
     /// to make, not whether it may claim anything at all:
     ///
     /// - A driver that declares `Capability::AwaitingInputSignal` (Claude)
-    ///   gets the directory-trust-prompt promotion above: silence alone
-    ///   (`last_event_at == None`) is read as "blocked on the initial
-    ///   prompt" and promoted to `WaitingForInput`.
+    ///   gets the directory-trust-prompt promotion above when native
+    ///   background-activity evidence is disabled (legacy mode): silence alone
+    ///   (`last_event_at == None`) is read as "blocked on the initial prompt"
+    ///   and promoted to `WaitingForInput`. With native evidence enabled, a
+    ///   silent start without a driver signal stays `Spawning` until a real
+    ///   signal arrives.
     /// - A driver that omits it (Codex, Grok) never gets that promotion —
     ///   guessing "awaits a human" from silence is exactly the kind of
     ///   "no events for N seconds ⇒ assume blocked" leap `apply_event`

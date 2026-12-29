@@ -190,15 +190,17 @@ impl ServerState {
     /// periodic [`Self::refresh_hung_workers`] tick last computed off the async
     /// runtime, so the hook-driven broadcasts stay lightweight.
     pub fn live_worker_states_snapshot(&self) -> Vec<boss_protocol::LiveWorkerState> {
-        let live_background = self.background_tasks.live_runs();
-        self.build_live_worker_states(|run_id| live_background.contains(run_id))
+        let agy_live_background = self.background_tasks.agy_live_runs();
+        self.build_live_worker_states(|run_id| agy_live_background.contains(run_id))
     }
 
-    /// Build the snapshot, asking `has_live_background_task(run_id)`
-    /// whether each run is covered by a still-running native background task.
+    /// Build the snapshot, asking `has_agy_background_task(run_id)` whether
+    /// each run is an Antigravity run covered by a still-running native
+    /// background task (only Antigravity suppresses hang detection on working
+    /// runs via `has_blocking_tool_poll`).
     fn build_live_worker_states(
         &self,
-        mut has_live_background_task: impl FnMut(&str) -> bool,
+        mut has_agy_background_task: impl FnMut(&str) -> bool,
     ) -> Vec<boss_protocol::LiveWorkerState> {
         let now = boss_engine_utils::epoch_time::now_epoch_secs();
         let mut states = self.live_worker_states.snapshot();
@@ -243,7 +245,7 @@ impl ServerState {
             }
         }
         for state in &mut states {
-            state.hung_since = self.worker_hung_since(state, has_live_background_task(&state.run_id), now);
+            state.hung_since = self.worker_hung_since(state, has_agy_background_task(&state.run_id), now);
         }
         super::worker_conversation::apply_feed_switch(self, &mut states);
         states
@@ -281,15 +283,20 @@ impl ServerState {
     fn refresh_background_task_verdicts(&self) -> Vec<boss_protocol::LiveWorkerState> {
         let now = boss_engine_utils::epoch_time::now_epoch_secs();
         let mut live = std::collections::HashSet::new();
+        let mut agy_live = std::collections::HashSet::new();
         let states = self.build_live_worker_states(|run_id| {
-            let verdict = self.has_live_background_task(run_id, now);
+            let verdict = self.live_background_task_is_agy(run_id, now);
             self.record_backgrounded_tools(run_id);
-            if verdict {
+            if let Some(is_agy) = verdict {
                 live.insert(run_id.to_owned());
+                if is_agy {
+                    agy_live.insert(run_id.to_owned());
+                }
             }
-            verdict
+            verdict == Some(true)
         });
         self.background_tasks.replace_live_runs(live);
+        self.background_tasks.replace_agy_live_runs(agy_live);
         states
     }
 
@@ -320,17 +327,23 @@ impl ServerState {
     }
 
     pub(super) fn has_live_background_task(&self, execution_id: &str, now: i64) -> bool {
+        self.live_background_task_is_agy(execution_id, now).is_some()
+    }
+
+    /// Returns `Some(true)` for a live Antigravity background task,
+    /// `Some(false)` for a live Claude/Codex background task, and `None`
+    /// when no live task is found.
+    fn live_background_task_is_agy(&self, execution_id: &str, now: i64) -> Option<bool> {
         use boss_engine_completion::background_task::BackgroundTaskLiveness;
 
-        let Some(driver) =
-            boss_engine_completion::driver_transcript::driver_for_spawned_execution(&self.work_db, execution_id)
-        else {
-            return false;
-        };
+        let driver =
+            boss_engine_completion::driver_transcript::driver_for_spawned_execution(&self.work_db, execution_id)?;
         let native = self
             .feature_flags
             .is_enabled(boss_engine_completion::parked_activity::FLAG);
-        background_task_for_driver(driver.as_ref(), native, |harness| {
+        let mut is_agy = false;
+        let live = background_task_for_driver(driver.as_ref(), native, |harness| {
+            is_agy = harness == boss_engine_driver::background_tasks::BackgroundTaskHarness::Antigravity;
             let transcript_path = self
                 .transcript_path_cache
                 .get(execution_id)
@@ -374,7 +387,8 @@ impl ServerState {
                     },
                 },
             )
-        })
+        });
+        live.then_some(is_agy)
     }
 
     /// Push the current GitHub OAuth auth state on the `github.auth` topic.
@@ -790,5 +804,43 @@ mod tests {
             );
             assert_eq!(scanned, expected, "{slug} scan gate");
         }
+    }
+
+    #[test]
+    fn working_claude_run_with_background_command_is_still_flagged_hung() {
+        let (state, _tmp) = super::super::tests::test_server_state();
+        let now = boss_engine_utils::epoch_time::now_epoch_secs();
+        let stale = boss_engine_utils::iso8601::epoch_secs_to_iso8601(now - 3600);
+        state
+            .live_worker_states
+            .register_spawn(1, "claude-run", "opus", 4242, None);
+        state.live_worker_states.apply_event(
+            1,
+            &boss_protocol::WorkerEvent::PreToolUse {
+                session_id: "s".into(),
+                tool_name: "Bash".into(),
+                tool_input: serde_json::json!({"command": "sleep 9999"}),
+            },
+        );
+        state.live_worker_states.seed_semantic_progress(
+            1,
+            &boss_engine_live_worker_state::SemanticProgress {
+                progress_at: stale,
+                tool_condition: boss_engine_live_worker_state::SemanticToolCondition::InFlight,
+                turn_condition: boss_engine_live_worker_state::SemanticTurnCondition::InTurn,
+                backgrounded_call: false,
+            },
+        );
+        // Simulate a live Claude background command: present in `live_runs`,
+        // absent from `agy_live_runs`.
+        state
+            .background_tasks
+            .replace_live_runs(std::iter::once("claude-run".to_owned()).collect());
+        let snapshot = state.live_worker_states_snapshot();
+        let worker = snapshot.iter().find(|s| s.run_id == "claude-run").unwrap();
+        assert!(
+            worker.hung_since.is_some(),
+            "working Claude run with a live background command and hung foreground call must still be flagged"
+        );
     }
 }

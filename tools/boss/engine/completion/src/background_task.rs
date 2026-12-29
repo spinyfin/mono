@@ -63,6 +63,7 @@ pub struct BackgroundTaskScanCache {
 #[derive(Debug, Default)]
 struct Verdicts {
     live: HashSet<String>,
+    agy_live: HashSet<String>,
     warned: HashSet<String>,
     observed: HashMap<String, (i64, bool)>,
 }
@@ -115,12 +116,21 @@ impl BackgroundTaskScanCache {
     /// Fresh native evidence only: a stopped or failed scanner cannot hide a
     /// parked worker forever. The ordinary poll interval is ten seconds.
     pub fn has_live_run(&self, execution_id: &str, now: i64) -> bool {
+        self.fresh_live_run(execution_id, now).unwrap_or(false)
+    }
+
+    /// Fresh native background-task verdict when a recent observation exists.
+    /// Returns `None` when the run has never been scanned or the last
+    /// observation is stale, so completion recovery treats missing evidence
+    /// as indeterminate rather than zero descendants.
+    pub fn fresh_live_run(&self, execution_id: &str, now: i64) -> Option<bool> {
         self.verdicts
             .lock()
             .expect("background verdicts poisoned")
             .observed
             .get(execution_id)
-            .is_some_and(|(observed, live)| *live && now.saturating_sub(*observed) < 60)
+            .filter(|(observed, _)| now.saturating_sub(*observed) < 60)
+            .map(|(_, live)| *live)
     }
 
     pub fn has_scanned_run(&self, execution_id: &str) -> bool {
@@ -154,8 +164,23 @@ impl BackgroundTaskScanCache {
         self.verdicts.lock().expect("background verdicts poisoned").live.clone()
     }
 
+    /// Antigravity executions the last sweep found covered by a live
+    /// background task. Only Antigravity uses this for `has_blocking_tool_poll`
+    /// hang suppression on working runs.
+    pub fn agy_live_runs(&self) -> HashSet<String> {
+        self.verdicts
+            .lock()
+            .expect("background verdicts poisoned")
+            .agy_live
+            .clone()
+    }
+
     pub fn replace_live_runs(&self, live: HashSet<String>) {
         self.verdicts.lock().expect("background verdicts poisoned").live = live;
+    }
+
+    pub fn replace_agy_live_runs(&self, agy_live: HashSet<String>) {
+        self.verdicts.lock().expect("background verdicts poisoned").agy_live = agy_live;
     }
 
     /// True the first time `execution_id` is reported, so a persistent
@@ -175,6 +200,7 @@ impl BackgroundTaskScanCache {
             .remove(execution_id);
         let mut verdicts = self.verdicts.lock().expect("background verdicts poisoned");
         verdicts.live.remove(execution_id);
+        verdicts.agy_live.remove(execution_id);
         verdicts.observed.remove(execution_id);
         verdicts.warned.remove(execution_id);
     }

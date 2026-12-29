@@ -43,7 +43,7 @@ pub(super) fn settle_slot(
     let wait = effective_wait(snapshot.wait, lapsed_wait_consumed(meta, snapshot.identity.as_ref()));
     state.activity = super::parked_activity::classify(meta, wait)
         .unwrap_or_else(|| settle_parked(raw, meta.blocking_prompt_pending, wait));
-    note_wait_park(meta, state.activity, snapshot.identity);
+    note_wait_park(meta, wait, snapshot.identity);
 }
 
 pub(super) fn observe_wait_declaration(meta: &mut SlotMeta, snapshot: WaitSnapshot) {
@@ -89,8 +89,8 @@ pub(super) fn lapsed_wait_consumed(meta: &SlotMeta, identity: Option<&DeclaredWa
     }
 }
 
-pub(super) fn note_wait_park(meta: &mut SlotMeta, activity: WorkerActivity, identity: Option<DeclaredWaitIdentity>) {
-    if matches!(activity, WorkerActivity::WaitingOnWork | WorkerActivity::WaitOverdue) {
+pub(super) fn note_wait_park(meta: &mut SlotMeta, wait: DeclaredWait, identity: Option<DeclaredWaitIdentity>) {
+    if matches!(wait, DeclaredWait::Live | DeclaredWait::Lapsed) {
         let same_park = parked_on_this_wait(meta, identity.as_ref());
         meta.parked_on_declared_wait = true;
         meta.resumed_after_wait_park = false;

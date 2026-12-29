@@ -99,6 +99,18 @@ impl BackgroundTaskCorrelation {
             {
                 self.claude.remove(id);
             }
+            // A successful TaskStop result carries `{message, task_id, task_type}`
+            // at the top level of toolUseResult with no `task` object and no
+            // follow-up notification.
+            if raw.pointer("/toolUseResult/task").is_none()
+                && raw
+                    .pointer("/toolUseResult/task_type")
+                    .and_then(Value::as_str)
+                    .is_some()
+                && let Some(id) = raw.pointer("/toolUseResult/task_id").and_then(Value::as_str)
+            {
+                self.claude.remove(id);
+            }
         }
         // Queue records are written when the task exits, before its wake-up is
         // delivered. Reading only a subsequent assistant turn would strand a
@@ -199,6 +211,44 @@ mod tests {
         tasks.apply_line(
             &json!({"type":"user","toolUseResult":{"task":{"task_id":"check","status":"failed"}}}).to_string(),
             201,
+        );
+        assert!(!tasks.has_blocking_task_since(0));
+    }
+
+    #[test]
+    fn claude_task_stop_result_clears_without_task_object_or_notification() {
+        let mut tasks = BackgroundTaskCorrelation::new(BackgroundTaskHarness::Claude);
+        tasks.apply_line(
+            &json!({"type":"user", "toolUseResult":{"backgroundTaskId":"bg-1"}}).to_string(),
+            100,
+        );
+        assert!(tasks.has_blocking_task_since(0));
+        // Unrelated stop result leaves the launched task running.
+        tasks.apply_line(
+            &json!({
+                "type": "user",
+                "toolUseResult": {
+                    "message": "Successfully stopped task: other",
+                    "task_id": "other",
+                    "task_type": "local_bash"
+                }
+            })
+            .to_string(),
+            150,
+        );
+        assert!(tasks.has_blocking_task_since(0));
+        // Matching TaskStop clears it with no `task` object and no notification.
+        tasks.apply_line(
+            &json!({
+                "type": "user",
+                "toolUseResult": {
+                    "message": "Successfully stopped task: bg-1",
+                    "task_id": "bg-1",
+                    "task_type": "local_bash"
+                }
+            })
+            .to_string(),
+            200,
         );
         assert!(!tasks.has_blocking_task_since(0));
     }

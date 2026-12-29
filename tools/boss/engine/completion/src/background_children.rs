@@ -110,16 +110,40 @@ mod registry_tests {
     use super::*;
 
     #[test]
-    fn registry_probe_always_fails_open() {
-        // The pgid discriminator was removed (see module doc): a live shell
-        // pid is not sufficient to tell driver helpers from delegated work,
-        // so the production probe must always report indeterminate, never a
-        // count — that is what keeps `BackgroundChildrenPending` from firing
-        // on a driver helper and wrongly suppressing a real nudge.
+    fn registry_probe_is_indeterminate_without_fresh_native_evidence() {
+        // Without a fresh native background-task observation (or when the
+        // runtime switch is off / driver has no task scanner), the probe must
+        // report indeterminate rather than zero descendants, keeping completion
+        // recovery deferred until positive evidence exists.
         let registry = std::sync::Arc::new(boss_engine_live_worker_state::LiveWorkerStateRegistry::new());
         registry.register_spawn(1, "exec_a", "opus", 4242, None);
         let probe = RegistryBackgroundActivityProbe::new(registry);
         assert!(probe.live_delegated_descendant_count("exec_a").is_err());
+    }
+
+    #[test]
+    fn registry_probe_stays_indeterminate_with_flag_on_and_no_observation() {
+        use boss_engine_live_worker_state::{ParkedActivityEvidence, ParkedActivitySource};
+        struct UnobservedSource;
+        impl ParkedActivitySource for UnobservedSource {
+            fn evidence(&self, _: &str, _: i64) -> Option<ParkedActivityEvidence> {
+                Some(ParkedActivityEvidence {
+                    background_running: false,
+                    open_question: false,
+                })
+            }
+            fn native_background_task_running(&self, _: &str, _: i64) -> Option<bool> {
+                None
+            }
+        }
+        let registry = std::sync::Arc::new(boss_engine_live_worker_state::LiveWorkerStateRegistry::new());
+        registry.register_spawn(1, "exec_a", "opus", 4242, None);
+        registry.set_parked_activity_source(std::sync::Arc::new(UnobservedSource));
+        let probe = RegistryBackgroundActivityProbe::new(registry);
+        assert!(
+            probe.live_delegated_descendant_count("exec_a").is_err(),
+            "missing native observation must stay indeterminate so recovery defers"
+        );
     }
 
     #[test]

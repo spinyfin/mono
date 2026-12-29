@@ -921,7 +921,7 @@ async fn dispatch_live_worker_state_outcome(
     let prior_wait_idle = server_state.live_worker_states.wait_resume_token(run_id);
     let prior_activity = prior_state.as_ref().map(|s| s.activity);
     let now = boss_engine_utils::epoch_time::now_epoch_secs();
-    let has_background_task = server_state.background_tasks.live_runs().contains(run_id);
+    let has_background_task = server_state.background_tasks.agy_live_runs().contains(run_id);
     let was_hung = prior_state
         .as_ref()
         .and_then(|state| server_state.worker_hung_since(state, has_background_task, now));

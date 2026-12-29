@@ -280,10 +280,11 @@ pub async fn sweep_declared_waits(
 /// Mirror the periodic declared-wait pass's reclassifications onto the rows.
 ///
 /// A worker parked as `WaitingForInput` (and mirrored to `waiting_human`)
-/// that then declares a wait is reclassified off the hook-dispatch path, so
-/// `mirror_awaiting_input` never sees the departure. Each `(slot, prior, new)`
-/// goes through the same [`awaiting_input_transition`] policy, so the row can
-/// only ever be cleared, never newly parked, by this pass.
+/// that then declares a wait or starts native background work is reclassified
+/// off the hook-dispatch path, and a parked worker with a newly observed open
+/// question can enter `WaitingForInput` here too, so `mirror_awaiting_input`
+/// never sees either crossing. Each `(slot, prior, new)` goes through the same
+/// [`awaiting_input_transition`] policy to mirror both entries and departures.
 pub async fn mirror_declared_wait_reclassifications(
     registry: &LiveWorkerStateRegistry,
     work_db: &Arc<WorkDb>,

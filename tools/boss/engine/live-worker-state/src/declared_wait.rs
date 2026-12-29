@@ -18,7 +18,7 @@
 //! | idle prompt / `Stop`, wait lapsed with no re-wake         | `WaitOverdue`    |
 //! | idle prompt / `Stop` after a re-wake; earlier wait lapsed | `WaitingForInput` |
 //! | idle prompt, no wait                                      | `WaitingForInput` |
-//! | `Stop`, no wait                                           | `WaitingForInput`           |
+//! | `Stop`, no wait                                           | `Idle` (native evidence) / `WaitingForInput` (legacy) |
 //!
 //! A blocking prompt always wins: a worker with a live wait that hits a
 //! permission prompt really does need a person.

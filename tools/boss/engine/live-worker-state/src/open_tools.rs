@@ -51,6 +51,18 @@ impl OpenTools {
         self.restored_yielded = true;
     }
 
+    pub(super) fn latest_main_call_id(&self) -> Option<String> {
+        self.calls
+            .iter()
+            .rev()
+            .find(|call| !call.yielded && call.agent_id.is_none())
+            .and_then(|call| call.id.clone())
+    }
+
+    pub(super) fn has_open_main_call(&self) -> bool {
+        self.calls.iter().any(|call| !call.yielded && call.agent_id.is_none())
+    }
+
     pub(super) fn has_backgrounded_call(&self) -> bool {
         self.restored_yielded || self.calls.iter().any(|call| call.backgrounded)
     }

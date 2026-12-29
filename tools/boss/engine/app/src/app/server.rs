@@ -2725,7 +2725,9 @@ async fn serve_scoped(
     //
     // 1. `mark_stalled_spawns` — Spawning with *no* hook ever
     //    (`last_event_at == None`) past STALLED_SPAWN_THRESHOLD_SECS →
-    //    WaitingForInput (directory-trust prompt before SessionStart).
+    //    `WaitingForInput` in legacy mode (directory-trust prompt before
+    //    SessionStart), or kept in `Spawning` when native evidence is enabled
+    //    and no driver signal has arrived.
     // 2. `downgrade_stale_activity` — Spawning with a *stale*
     //    `last_event_at` (an event arrived, then silence) past
     //    STALE_ACTIVITY_DOWNGRADE_SECS → Idle. Covers SessionStart(Resume)

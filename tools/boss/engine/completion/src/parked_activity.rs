@@ -30,12 +30,19 @@ impl ParkedActivitySource for NativeParkedActivity {
             Ok(open) => open,
             Err(error) => {
                 tracing::warn!(run_id, %error, "could not read parked worker question evidence");
-                return None;
+                false
             }
         };
         Some(ParkedActivityEvidence {
             background_running: self.tasks.has_live_run(run_id, now),
             open_question,
         })
+    }
+
+    fn native_background_task_running(&self, run_id: &str, now: i64) -> Option<bool> {
+        if !self.flags.is_enabled(FLAG) {
+            return None;
+        }
+        self.tasks.fresh_live_run(run_id, now)
     }
 }

@@ -5,14 +5,18 @@ use super::*;
 
 #[work_db_boundary::instrument]
 impl WorkDb {
-    /// Human-actionable questions on the run's item, including a link to a
-    /// canonical question. Gatekeeper-pending questions are still engine work.
+    /// Human-actionable questions for this execution (matching `execution_id`
+    /// when set, and falling back to the work item when `execution_id` is
+    /// null), including a link to a canonical question. Gatekeeper-pending
+    /// questions are still engine work.
     pub fn execution_has_open_operator_question(&self, execution_id: &str) -> Result<bool> {
         let conn = self.connect()?;
         let direct: bool = conn.query_row(
             "SELECT EXISTS(SELECT 1 FROM operator_questions q
              JOIN work_executions e ON e.work_item_id = q.work_item_id
-             WHERE e.id = ?1 AND q.status = 'open')",
+             WHERE e.id = ?1
+               AND q.status = 'open'
+               AND (q.execution_id = e.id OR q.execution_id IS NULL))",
             [execution_id],
             |row| row.get(0),
         )?;
