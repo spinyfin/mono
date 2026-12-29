@@ -1541,8 +1541,7 @@ pub(super) struct AfterRebaseRecord {
 #[derive(bon::Builder)]
 #[builder(on(String, into))]
 pub(super) struct TrunkQueueMergeRequest {
-    /// The phone confirmation head; Mac requests leave this unset.
-    #[builder(default)]
+    /// The phone confirmation head; Mac requests leave this unset (bon defaults Option to None).
     pub caller_expected_head_sha: Option<String>,
     pub product_id: String,
     pub work_item_id: String,
