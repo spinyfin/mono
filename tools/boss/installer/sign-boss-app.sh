@@ -84,6 +84,7 @@ set +x
 readonly BUNDLE_ID="dev.spinyfin.bossmacapp"
 readonly SIGNING_DOC="tools/boss/docs/boss-app-signing.md"
 readonly LOG_PREFIX="sign-boss-app"
+readonly SIGNING_PRODUCT="Boss.app"
 readonly IDENTITY_SETTING="BOSS_DEVELOPER_ID_APPLICATION"
 readonly TEAM_SETTING="BOSS_DEVELOPER_TEAM_ID"
 readonly KEYCHAIN_SETTING="BOSS_CODESIGN_KEYCHAIN"

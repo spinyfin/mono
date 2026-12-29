@@ -5,6 +5,7 @@
 #
 # The signer sets these before sourcing this file:
 #   LOG_PREFIX                 prefix of log and error lines, without brackets
+#   SIGNING_PRODUCT            product name used in missing-tool errors
 #   SIGNING_DOC                the document error messages point to
 #   IDENTITY_SETTING           name of the setting holding the identity
 #   TEAM_SETTING               ... the 10-character Apple team id
@@ -96,7 +97,7 @@ require_tools() {
   local tool
   for tool in "$@"; do
     command -v "${tool}" >/dev/null 2>&1 ||
-      die "required tool '${tool}' is not on PATH; signing Boss.app needs the macOS command line tools"
+      die "required tool '${tool}' is not on PATH; signing ${SIGNING_PRODUCT} needs the macOS command line tools"
   done
 }
 

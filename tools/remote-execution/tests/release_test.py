@@ -162,6 +162,17 @@ class ReleaseTests(LogReleaseMixin, unittest.TestCase):
         bundle.unpack(archive, bundle.digest(archive), release)
         return archive, release
 
+    def test_packed_signer_starts_without_source_tree(self):
+        _, release = self.package()
+        result = subprocess.run(
+            ["bash", str(release / "signer/sign-boss-app.sh")],
+            cwd=self.root,
+            text=True,
+            capture_output=True,
+        )
+        self.assertEqual(result.returncode, 2, result.stderr)
+        self.assertIn("usage: sign-boss-app.sh preflight [--notary]", result.stderr)
+
     def test_linux_bundle_keeps_hub_artifact_separate_from_worker(self):
         _, release = self.package(platform="linux-x86_64")
         manifest = bundle.verify(release)
