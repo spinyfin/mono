@@ -148,13 +148,8 @@ impl WorkDb {
             .map(str::to_owned)
             .collect();
         for trial in boss_feature_flags::ROUTE_TRIAL_REGISTRY.iter() {
-            let enabled: Option<String> = conn
-                .query_row("SELECT value FROM metadata WHERE key=?1", [trial.key], |row| row.get(0))
-                .optional()?;
-            if enabled.as_deref() == Some("true") {
-                let (boss_feature_flags::TrialCandidate::Driver(driver)
-                | boss_feature_flags::TrialCandidate::Model { driver, .. }) = trial.candidate;
-                relevant.insert(driver.to_owned());
+            if crate::driver_allocation::metadata_flag_on(&conn, trial.key)? {
+                relevant.insert(crate::driver_allocation::trial_candidate_slug(*trial).to_owned());
                 // The first enabled trial owns the routing lane.
                 break;
             }

@@ -166,7 +166,7 @@ fn metadata_flag_enabled(conn: &Connection, key: &str) -> Result<bool> {
 }
 
 /// Default-off flags: only an explicit `"true"` mirror is on. Absent is off.
-fn metadata_flag_on(conn: &Connection, key: &str) -> Result<bool> {
+pub(crate) fn metadata_flag_on(conn: &Connection, key: &str) -> Result<bool> {
     let value: Option<String> = conn
         .query_row("SELECT value FROM metadata WHERE key=?1", [key], |row| row.get(0))
         .optional()?;
@@ -1409,7 +1409,7 @@ fn task_reasoning(conn: &Connection, task_id: &str) -> Result<Option<String>> {
     }
 }
 
-fn trial_candidate_slug(spec: boss_feature_flags::RouteTrialSpec) -> &'static str {
+pub(crate) fn trial_candidate_slug(spec: boss_feature_flags::RouteTrialSpec) -> &'static str {
     match spec.candidate {
         TrialCandidate::Driver(slug) | TrialCandidate::Model { driver: slug, .. } => slug,
     }
