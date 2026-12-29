@@ -78,16 +78,23 @@ struct WorkItemDetailSheet: View {
 #if os(iOS)
                 .listStyle(.insetGrouped)
 #endif
-                .safeAreaInset(edge: .bottom, spacing: 0) {
-                    if case let .visible(viewState) = mergeController.presentation {
-                        MergeWhenReadyBottomBarView(viewState: viewState) {
-                            mergeController.requestConfirmation()
-                        }
-                    }
-                }
                 .onChange(of: captureScrollTarget) { _, target in
                     guard let target else { return }
                     proxy.scrollTo(target, anchor: target == "work-detail-actions" ? .bottom : .center)
+                }
+                .onScrollGeometryChange(for: CGSize.self) { geometry in
+                    geometry.contentSize
+                } action: { _, _ in
+                    // Expanded markdown can finish layout after the first scroll.
+                    guard let target = captureScrollTarget else { return }
+                    proxy.scrollTo(target, anchor: target == "work-detail-actions" ? .bottom : .center)
+                }
+            }
+            .safeAreaInset(edge: .bottom, spacing: 0) {
+                if case let .visible(viewState) = mergeController.presentation {
+                    MergeWhenReadyBottomBarView(viewState: viewState) {
+                        mergeController.requestConfirmation()
+                    }
                 }
             }
             .navigationTitle(navigationTitle)
@@ -128,7 +135,10 @@ struct WorkItemDetailSheet: View {
             else { return }
 #if os(iOS)
             UINotificationFeedbackGenerator().notificationOccurred(.success)
-            UIAccessibility.post(notification: .announcement, argument: request.announcement)
+            UIAccessibility.post(notification: .announcement, argument: NSAttributedString(
+                string: request.announcement,
+                attributes: [.accessibilitySpeechQueueAnnouncement: true]
+            ))
 #endif
             dismiss()
         }
@@ -436,6 +446,7 @@ struct WorkItemDetailSheet: View {
                 text: displayedGuideMarkdown(guide, findings: guideLoader.findings),
                 replaceUnservedImages: true)
                 .padding(.vertical, 4)
+                .id("work-detail-guide-text")
         }
     }
 
@@ -515,10 +526,14 @@ struct WorkItemDetailSheet: View {
                 Task { await mergeController.confirmMerge(pending) }
             }
         }
+        if captureFlags.initialScrollPosition != nil, offersSecondaryGuide {
+            secondaryGuideExpanded = true
+            await guideLoader.load()
+        }
         switch captureFlags.initialScrollPosition {
         case .middle:
             try? await Task.sleep(for: .milliseconds(150))
-            captureScrollTarget = "work-detail-brief"
+            captureScrollTarget = "work-detail-guide-text"
         case .end:
             try? await Task.sleep(for: .milliseconds(150))
             captureScrollTarget = "work-detail-actions"

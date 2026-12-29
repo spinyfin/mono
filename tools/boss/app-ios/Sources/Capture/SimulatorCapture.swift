@@ -56,6 +56,7 @@ final class SimulatorCapture {
         case sessionUnavailable = "session-unavailable"
         case workDetailReadyGuide = "work-detail-ready-guide"
         case workDetailReadyGuideMiddle = "work-detail-ready-guide-middle"
+        case workDetailDetailsGuideEnd = "work-detail-details-guide-end"
         case workDetailReadyGuideEnd = "work-detail-ready-guide-end"
         case workDetailReadyNoMergeCapability = "work-detail-ready-no-merge-capability"
         case workDetailOutdatedGuide = "work-detail-outdated-guide"
@@ -76,7 +77,7 @@ final class SimulatorCapture {
         self.scene = scene
         let tab: ShellTab
         switch scene {
-        case .tabsInProgress: tab = .inProgress
+        case .tabsInProgress, .workDetailDetailsGuideEnd: tab = .inProgress
         case .tabsMerging, .mergingSingle, .mergingEmpty, .mergingUnavailable: tab = .merging
         case .tabsReady, .workDetailReadyGuide, .workDetailReadyGuideMiddle, .workDetailReadyGuideEnd,
             .workDetailReadyNoMergeCapability, .workDetailOutdatedGuide, .workDetailNoGuide,
@@ -88,6 +89,7 @@ final class SimulatorCapture {
         }
         let presentedRoot: String?
         switch scene {
+        case .workDetailDetailsGuideEnd: presentedRoot = FixtureBoardTransport.detailsGuideRootID
         case .workDetailReadyGuide, .workDetailReadyGuideMiddle, .workDetailReadyGuideEnd,
             .workDetailReadyNoMergeCapability, .workDetailMergeConfirmation,
             .workDetailMergeSending, .workDetailMergeRefused, .workDetailMergeConnectionLost:
@@ -102,7 +104,7 @@ final class SimulatorCapture {
         let scrollPosition: CaptureScrollPosition?
         switch scene {
         case .workDetailReadyGuideMiddle: scrollPosition = .middle
-        case .workDetailReadyGuideEnd: scrollPosition = .end
+        case .workDetailReadyGuideEnd, .workDetailDetailsGuideEnd: scrollPosition = .end
         default: scrollPosition = nil
         }
         self.flags = SimulatorCaptureFlags(
@@ -271,7 +273,7 @@ final class SimulatorCapture {
 
     private static func isWorkDetailScene(_ scene: Scene) -> Bool {
         switch scene {
-        case .workDetailReadyGuide, .workDetailReadyGuideMiddle, .workDetailReadyGuideEnd,
+        case .workDetailReadyGuide, .workDetailReadyGuideMiddle, .workDetailReadyGuideEnd, .workDetailDetailsGuideEnd,
             .workDetailReadyNoMergeCapability, .workDetailOutdatedGuide, .workDetailNoGuide,
             .workDetailMergeConfirmation, .workDetailMergeSending, .workDetailMergeRefused,
             .workDetailMergeConnectionLost, .workDetailMergeInProgress,
@@ -289,7 +291,7 @@ final class SimulatorCapture {
             .chatAgentsSeveral, .chatAgentsExpanded, .chatAgentsList,
             .chatAgentsOutsideWindow, .chatAgentsPartialWindow, .chatAgentsLimitedRoster, .chatLargeMessages, .chatLargeMessageOpen,
             .chatKeyboardSend, .chatScrollStress, .bannerConnecting, .bannerLive, .bannerUnavailable, .sessionSheet, .sessionUnpair,
-            .sessionUnavailable, .workDetailReadyGuide, .workDetailReadyGuideMiddle, .workDetailReadyGuideEnd,
+            .sessionUnavailable, .workDetailReadyGuide, .workDetailReadyGuideMiddle, .workDetailReadyGuideEnd, .workDetailDetailsGuideEnd,
             .workDetailReadyNoMergeCapability, .workDetailOutdatedGuide, .workDetailNoGuide,
             .workDetailMergeConfirmation, .workDetailMergeSending, .workDetailMergeRefused,
             .workDetailMergeConnectionLost, .workDetailMergeInProgress,
@@ -307,7 +309,7 @@ final class SimulatorCapture {
             .chatAgentsSeveral, .chatAgentsExpanded, .chatAgentsList,
             .chatAgentsOutsideWindow, .chatAgentsPartialWindow, .chatAgentsLimitedRoster, .chatLargeMessages, .chatLargeMessageOpen,
             .chatKeyboardSend, .chatScrollStress, .bannerConnecting, .bannerLive, .bannerUnavailable, .sessionSheet, .sessionUnpair,
-            .sessionUnavailable, .workDetailReadyGuide, .workDetailReadyGuideMiddle, .workDetailReadyGuideEnd,
+            .sessionUnavailable, .workDetailReadyGuide, .workDetailReadyGuideMiddle, .workDetailReadyGuideEnd, .workDetailDetailsGuideEnd,
             .workDetailReadyNoMergeCapability, .workDetailOutdatedGuide, .workDetailNoGuide,
             .workDetailMergeConfirmation, .workDetailMergeSending, .workDetailMergeRefused,
             .workDetailMergeConnectionLost, .workDetailMergeInProgress,
@@ -363,7 +365,7 @@ final class SimulatorCapture {
             .chatAgentsSeveral, .chatAgentsExpanded, .chatAgentsList,
             .chatAgentsOutsideWindow, .chatAgentsPartialWindow, .chatAgentsLimitedRoster, .chatLargeMessages, .chatLargeMessageOpen,
             .chatKeyboardSend, .chatScrollStress, .bannerLive, .sessionSheet, .sessionUnpair,
-            .workDetailReadyGuide, .workDetailReadyGuideMiddle, .workDetailReadyGuideEnd,
+            .workDetailReadyGuide, .workDetailReadyGuideMiddle, .workDetailReadyGuideEnd, .workDetailDetailsGuideEnd,
             .workDetailReadyNoMergeCapability, .workDetailOutdatedGuide, .workDetailNoGuide,
             .workDetailMergeConfirmation, .workDetailMergeSending, .workDetailMergeRefused,
             .workDetailMergeConnectionLost, .workDetailMergeInProgress,

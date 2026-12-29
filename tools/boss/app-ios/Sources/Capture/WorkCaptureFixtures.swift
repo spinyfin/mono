@@ -502,9 +502,15 @@ struct FixtureBoardTransport: BoardTransport {
             ),
         ]
 
-        return working + ready
+        var detailsGuide = ready.first { $0.rootID == Self.readyGuideRootID }!
+        detailsGuide.rootID = Self.detailsGuideRootID
+        detailsGuide.section = .working
+        detailsGuide.merge.state = .droppedOut
+        detailsGuide.merge.detail = "The previous merge request ended; ready to retry."
+        return working + ready + [detailsGuide]
     }
 
+    static let detailsGuideRootID = "task-details-guide"
     static let readyGuideRootID = "task-nav-stream"
     static let outdatedRootID = "task-outdated-guide"
     static let noGuideRootID = "task-no-guide"
@@ -514,7 +520,7 @@ struct FixtureBoardTransport: BoardTransport {
 
     static func summary(for workItemID: String) -> Boss_Client_V1_ReviewGuideSummary? {
         switch workItemID {
-        case readyGuideRootID, mergeInProgressRootID, mergeBlockedRootID, mergeDroppedOutRootID:
+        case detailsGuideRootID, readyGuideRootID, mergeInProgressRootID, mergeBlockedRootID, mergeDroppedOutRootID:
             var summary = Boss_Client_V1_ReviewGuideSummary()
             summary.state = .ready
             summary.readableVersionID = "ver-ready"
@@ -533,7 +539,7 @@ struct FixtureBoardTransport: BoardTransport {
 
     static func guide(for workItemID: String) -> Boss_Client_V1_ReviewGuide? {
         switch workItemID {
-        case readyGuideRootID, mergeInProgressRootID, mergeBlockedRootID, mergeDroppedOutRootID:
+        case detailsGuideRootID, readyGuideRootID, mergeInProgressRootID, mergeBlockedRootID, mergeDroppedOutRootID:
             var guide = Boss_Client_V1_ReviewGuide()
             guide.versionID = "ver-ready"
             guide.markdown = longGuideMarkdown

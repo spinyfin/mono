@@ -28,6 +28,11 @@ final class MergeWhenReadyController {
         let isEnabled: Bool
         let isSubmitting: Bool
         let disabledReason: String?
+
+        var disabledSummary: String? {
+            guard let disabledReason, !disabledReason.isEmpty else { return nil }
+            return "Merge unavailable. See details above."
+        }
     }
 
     enum FeedbackBanner: Equatable, Sendable {
@@ -60,6 +65,8 @@ final class MergeWhenReadyController {
     let presentationID: UUID
     private let initialCard: Boss_Client_V1_NavigatorCard
     private let board: WorkBoardViewModel
+    private let now: () -> Date
+    private var submittedIdentity: (prURL: String, head: String, expiresAt: Date)?
 
     private(set) var hasCapability = false
     private(set) var loadedWorkItem: Boss_Client_V1_WorkItem?
@@ -92,11 +99,12 @@ final class MergeWhenReadyController {
     private var sawLiveCardOnStream = false
     private var refreshingDisappearedCard = false
 
-    init(card: Boss_Client_V1_NavigatorCard, board: WorkBoardViewModel, presentationID: UUID = UUID()) {
+    init(card: Boss_Client_V1_NavigatorCard, board: WorkBoardViewModel, presentationID: UUID = UUID(), now: @escaping () -> Date = Date.init) {
         self.rootID = card.rootID
         self.presentationID = presentationID
         self.initialCard = card
         self.board = board
+        self.now = now
     }
 
     /// Marks this sheet presentation inactive so a late reply cannot close a
@@ -206,6 +214,7 @@ final class MergeWhenReadyController {
         if pendingConfirmation?.id == confirmation.id {
             pendingConfirmation = nil
         }
+        submittedIdentity = (effectiveCard.prURL, confirmation.expectedHeadSHA, now().addingTimeInterval(120))
         preSubmissionMerge = effectiveMerge
         observedSubmittedActive = false
         isSubmitting = true
@@ -498,6 +507,12 @@ final class MergeWhenReadyController {
         )
     }
 
+    private func retireCloseOwnership() {
+        submittedIdentity = nil
+        awaitingOwnMergePresentationID = nil
+        awaitingUnknownOutcomeConfirmation = false
+    }
+
     private func requestCloseIfOwned(announcement: String) {
         guard isPresentationActive,
             awaitingOwnMergePresentationID == presentationID
@@ -514,6 +529,15 @@ final class MergeWhenReadyController {
 
     private func reconcileLocalStateWithEngine() {
         guard let merge = effectiveMerge else { return }
+        if let submitted = submittedIdentity,
+            now() >= submitted.expiresAt || effectiveCard.prURL != submitted.prURL || merge.prHeadSha != submitted.head
+        {
+            retireCloseOwnership()
+            retryToken = nil
+        }
+        let confirmsSubmittedAttempt = submittedIdentity != nil
+            && !merge.attemptID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            && merge.attemptID != preSubmissionMerge?.attemptID
         switch merge.state {
         case .requested, .waiting, .inQueue:
             retryToken = nil
@@ -522,7 +546,7 @@ final class MergeWhenReadyController {
             if case .unknownOutcome = feedbackBanner {
                 feedbackBanner = nil
             }
-            if awaitingUnknownOutcomeConfirmation && !isSubmitting {
+            if awaitingUnknownOutcomeConfirmation && !isSubmitting && confirmsSubmittedAttempt {
                 requestCloseIfOwned(announcement: "Merge requested")
             }
         case .merged:
@@ -530,7 +554,7 @@ final class MergeWhenReadyController {
             submittedPendingDetail = nil
             rpcConfirmedMergedDetail = nil
             feedbackBanner = nil
-            if awaitingUnknownOutcomeConfirmation && !isSubmitting {
+            if awaitingUnknownOutcomeConfirmation && !isSubmitting && confirmsSubmittedAttempt {
                 requestCloseIfOwned(announcement: "Already merged")
             }
         case .droppedOut:
@@ -541,6 +565,7 @@ final class MergeWhenReadyController {
                 || (!merge.attemptID.isEmpty && merge.attemptID != preSubmissionMerge?.attemptID)
                 || (preSubmissionMerge != nil && preSubmissionMerge?.state != .droppedOut)
             {
+                retireCloseOwnership()
                 submittedPendingDetail = nil
                 retryToken = nil
                 feedbackBanner = nil
@@ -594,12 +619,39 @@ struct MergeWhenReadyDetailSectionView: View {
     let viewState: MergeWhenReadyController.ViewState
 
     var body: some View {
-        if let banner = viewState.statusBanner, Self.hasDetailBeyondHeadline(banner) {
+        let explanations = Self.explanations(for: viewState)
+        if !explanations.isEmpty {
             Section {
-                MergeWhenReadyStatusRow(banner: banner, showsDetail: true)
-                    .padding(.vertical, 4)
+                ForEach(Array(explanations.enumerated()), id: \.offset) { _, text in
+                    Text(text)
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .padding(.vertical, 4)
+                }
             }
         }
+    }
+
+    static func explanations(for state: MergeWhenReadyController.ViewState) -> [String] {
+        guard state.button?.isSubmitting != true else { return [] }
+        var result: [String] = []
+        if let banner = state.statusBanner, hasDetailBeyondHeadline(banner) {
+            switch banner {
+            case let .inProgress(_, detail), let .merged(_, detail), let .droppedOut(_, detail):
+                result.append(detail)
+            }
+        }
+        if let feedback = state.feedbackBanner {
+            switch feedback {
+            case let .unknownOutcome(text), let .refused(text), let .error(text):
+                result.append(text)
+            }
+        }
+        if let reason = state.button?.disabledReason, !reason.isEmpty, !result.contains(reason) {
+            result.append(reason)
+        }
+        return result
     }
 
     static func hasDetailBeyondHeadline(_ banner: MergeWhenReadyController.StatusBanner) -> Bool {
@@ -624,7 +676,7 @@ struct MergeWhenReadyBottomBarView: View {
             Divider()
             VStack(alignment: .leading, spacing: 8) {
                 if let statusBanner = viewState.statusBanner, viewState.button?.isSubmitting != true {
-                    MergeWhenReadyStatusRow(banner: statusBanner, showsDetail: false)
+                    MergeWhenReadyStatusRow(banner: statusBanner)
                 }
                 if let feedback = viewState.feedbackBanner {
                     MergeWhenReadyFeedbackRow(feedback: feedback)
@@ -632,27 +684,29 @@ struct MergeWhenReadyBottomBarView: View {
                 if let button = viewState.button {
                     VStack(alignment: .leading, spacing: 4) {
                         Button(action: onTapMerge) {
-                            HStack(spacing: 8) {
+                            Group {
                                 if button.isSubmitting {
-                                    ProgressView()
-                                        .controlSize(.small)
+                                    HStack(spacing: 8) {
+                                        ProgressView().controlSize(.small)
+                                        Text(button.title)
+                                    }
                                 } else {
-                                    Image(systemName: "arrow.triangle.merge")
+                                    Label(button.title, systemImage: "arrow.triangle.merge")
+                                        .drawingGroup()
                                 }
-                                Text(button.title)
-                                    .font(.body.weight(.semibold))
                             }
+                            .font(.body.weight(.semibold))
                             .frame(maxWidth: .infinity)
                         }
                         .buttonStyle(.borderedProminent)
                         .controlSize(.large)
                         .disabled(!button.isEnabled)
 
-                        if let reason = button.disabledReason, !reason.isEmpty {
-                            Text(reason)
+                        if let summary = button.disabledSummary {
+                            Text(summary)
                                 .font(.footnote)
                                 .foregroundStyle(.secondary)
-                                .fixedSize(horizontal: false, vertical: true)
+                                .lineLimit(2)
                         }
                     }
                 }
@@ -667,87 +721,52 @@ struct MergeWhenReadyBottomBarView: View {
 
 private struct MergeWhenReadyStatusRow: View {
     let banner: MergeWhenReadyController.StatusBanner
-    let showsDetail: Bool
 
     var body: some View {
         switch banner {
-        case let .inProgress(headline, detail):
-            HStack(alignment: .top, spacing: 10) {
-                ProgressView()
-                    .controlSize(.small)
-                    .padding(.top, 2)
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(headline)
-                        .font(.subheadline.weight(.semibold))
-                    if showsDetail {
-                        Text(detail)
-                            .font(.footnote)
-                            .foregroundStyle(.secondary)
-                            .fixedSize(horizontal: false, vertical: true)
-                    }
-                }
+        case let .inProgress(headline, _):
+            Label {
+                Text(headline).lineLimit(2)
+            } icon: {
+                ProgressView().controlSize(.small)
             }
-        case let .merged(headline, detail):
-            HStack(alignment: .top, spacing: 10) {
-                Image(systemName: "checkmark.circle.fill")
-                    .foregroundStyle(.green)
-                    .padding(.top, 1)
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(headline)
-                        .font(.subheadline.weight(.semibold))
-                    if showsDetail {
-                        Text(detail)
-                            .font(.footnote)
-                            .foregroundStyle(.secondary)
-                            .fixedSize(horizontal: false, vertical: true)
-                    }
-                }
-            }
-        case let .droppedOut(headline, detail):
-            HStack(alignment: .top, spacing: 10) {
-                Image(systemName: "exclamationmark.triangle.fill")
-                    .foregroundStyle(.orange)
-                    .padding(.top, 1)
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(headline)
-                        .font(.subheadline.weight(.semibold))
-                    if showsDetail {
-                        Text(detail)
-                            .font(.footnote)
-                            .foregroundStyle(.secondary)
-                            .fixedSize(horizontal: false, vertical: true)
-                    }
-                }
-            }
+        case let .merged(headline, _):
+            Label(headline, systemImage: "checkmark.circle.fill")
+                .foregroundStyle(.green)
+                .lineLimit(2)
+        case let .droppedOut(headline, _):
+            Label(headline, systemImage: "exclamationmark.triangle.fill")
+                .foregroundStyle(.orange)
+                .lineLimit(2)
         }
     }
 }
 
-private struct MergeWhenReadyFeedbackRow: View {
+struct MergeWhenReadyFeedbackRow: View {
     let feedback: MergeWhenReadyController.FeedbackBanner
 
-    var body: some View {
+    static func summary(for feedback: MergeWhenReadyController.FeedbackBanner) -> String {
         switch feedback {
-        case let .unknownOutcome(message):
-            Label {
-                Text(message)
-                    .font(.footnote)
-                    .foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
-            } icon: {
-                Image(systemName: "wifi.exclamationmark")
-                    .foregroundStyle(.orange)
-            }
-        case let .refused(message), let .error(message):
-            Label {
-                Text(message)
-                    .font(.footnote)
-                    .foregroundStyle(.red)
-                    .fixedSize(horizontal: false, vertical: true)
-            } icon: {
-                Image(systemName: "exclamationmark.circle.fill")
-                    .foregroundStyle(.red)
-            }
+        case .unknownOutcome: "Merge outcome unknown. See details above."
+        case .refused: "Merge refused. See details above."
+        case .error: "Merge request failed. See details above."
         }
+    }
+
+    var body: some View {
+        Label(Self.summary(for: feedback), systemImage: icon)
+            .font(.footnote)
+            .foregroundStyle(color)
+            .lineLimit(2)
+    }
+
+    private var icon: String {
+        if case .unknownOutcome = feedback { return "wifi.exclamationmark" }
+        return "exclamationmark.circle.fill"
+    }
+
+    private var color: Color {
+        if case .unknownOutcome = feedback { return .orange }
+        return .red
     }
 }
