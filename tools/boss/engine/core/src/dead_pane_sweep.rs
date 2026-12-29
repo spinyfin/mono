@@ -187,7 +187,7 @@ pub async fn run_one_pass(
 
     // Interrupted teardown is durable and must be retried even without a pid
     // or a recent terminal row. The convergence owner serializes each retry.
-    match work_db.interrupted_worker_stops() {
+    match work_db.worker_stops_to_retry() {
         Ok(ids) => {
             for id in ids {
                 convergence.converge_live_worker(&id, "interrupted_worker_stop").await;

@@ -12,8 +12,11 @@ pub(crate) fn migrate(conn: &Connection) -> Result<()> {
             execution_id TEXT PRIMARY KEY REFERENCES work_executions(id) ON DELETE CASCADE,
             reason TEXT NOT NULL,
             owner TEXT NOT NULL,
-            completed INTEGER NOT NULL DEFAULT 0
-        );",
+            completed INTEGER NOT NULL DEFAULT 0,
+            retry_requested INTEGER NOT NULL DEFAULT 0
+        );
+        CREATE INDEX execution_worker_stops_pending ON execution_worker_stops(execution_id)
+            WHERE completed = 0;",
     )?;
     Ok(())
 }
@@ -43,7 +46,7 @@ impl WorkDb {
         Ok(recorded_reason(&conn, execution_id)?.is_some())
     }
 
-    /// Complete a confirmed teardown, or withdraw an unsuccessful attempt.
+    /// Complete a confirmed teardown, or withdraw an attempt for a positively live survivor.
     /// The original diagnostic remains on the execution and run on failure.
     pub fn finish_worker_stop(&self, execution_id: &str, stopped: bool) -> Result<()> {
         let conn = self.connect()?;
@@ -61,21 +64,32 @@ impl WorkDb {
         Ok(())
     }
 
-    /// Claim an unfinished stop left by a previous engine process. A nonce,
+    /// Preserve the reason when teardown is unconfirmed and no live survivor
+    /// has been observed. A later convergence pass can retry without a restart.
+    pub fn retry_worker_stop(&self, execution_id: &str) -> Result<()> {
+        self.connect()?.execute(
+            "UPDATE execution_worker_stops SET retry_requested = 1
+             WHERE execution_id = ?1 AND completed = 0",
+            [execution_id],
+        )?;
+        Ok(())
+    }
+
+    /// Claim an unfinished stop left by a previous engine process or explicitly queued for retry. A nonce,
     /// rather than a pid or timeout, separates engine incarnations.
-    pub fn claim_interrupted_worker_stop(&self, execution_id: &str) -> Result<bool> {
+    pub fn claim_worker_stop_retry(&self, execution_id: &str) -> Result<bool> {
         Ok(self.connect()?.execute(
-            "UPDATE execution_worker_stops SET owner = ?2
-             WHERE execution_id = ?1 AND completed = 0 AND owner != ?2",
+            "UPDATE execution_worker_stops SET owner = ?2, retry_requested = 0
+             WHERE execution_id = ?1 AND completed = 0 AND (owner != ?2 OR retry_requested = 1)",
             params![execution_id, owner()],
         )? > 0)
     }
 
-    /// Include every interrupted stop, even if no durable pid was captured.
-    pub fn interrupted_worker_stops(&self) -> Result<Vec<String>> {
+    /// Include every interrupted or unconfirmed stop, even without a durable pid.
+    pub fn worker_stops_to_retry(&self) -> Result<Vec<String>> {
         let conn = self.connect()?;
         let mut stmt =
-            conn.prepare("SELECT execution_id FROM execution_worker_stops WHERE completed = 0 AND owner != ?1")?;
+            conn.prepare("SELECT execution_id FROM execution_worker_stops WHERE completed = 0 AND (owner != ?1 OR retry_requested = 1)")?;
         Ok(stmt
             .query_map([owner()], |row| row.get(0))?
             .collect::<rusqlite::Result<_>>()?)

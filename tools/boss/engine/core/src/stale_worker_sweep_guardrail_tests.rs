@@ -366,6 +366,9 @@ async fn failed_pane_teardown_preserves_lease_and_allows_readoption() {
     db.start_execution_run(&execution_id, "worker-1", "repo-1", "lease-1", "ws-1", "/tmp/ws")
         .unwrap();
 
+    db.set_run_shell_pid_for_execution(&execution_id, i64::from(std::process::id()))
+        .unwrap();
+
     let live_states = Arc::new(LiveWorkerStateRegistry::new());
     register_slot(&live_states, 1, &execution_id, &work_item_id);
     drive_to_working_idle(&live_states, 1);

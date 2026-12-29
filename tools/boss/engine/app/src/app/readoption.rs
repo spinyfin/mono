@@ -89,7 +89,7 @@ impl ServerState {
         // tmux. Storage also checks the marker inside the readoption transaction.
         match self.work_db.worker_stop_recorded(&execution.id) {
             Ok(true) => {
-                match self.work_db.claim_interrupted_worker_stop(&execution.id) {
+                match self.work_db.claim_worker_stop_retry(&execution.id) {
                     Ok(true) => {
                         boss_engine_runtime::worker_stop::reap_recorded_worker(&self.work_db, self, &execution.id)
                             .await;
