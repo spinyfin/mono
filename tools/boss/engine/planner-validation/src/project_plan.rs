@@ -185,6 +185,14 @@ pub fn validate_project_plan_with_options(
                 "must not be empty",
             ));
         }
+        if let Some(repository) = entry.target_repo_remote_url.as_deref()
+            && repository.trim().is_empty()
+        {
+            errors.push(ProposalFieldError::new(
+                format!("entries[{index}].target_repo_remote_url"),
+                "must not be blank; omit it to inherit the design repository",
+            ));
+        }
 
         if let Some(handle) = entry.handle.as_deref()
             && handle.trim().is_empty()
@@ -544,6 +552,22 @@ mod tests {
         let errors = validate_project_plan(&plan, &context(&[("task_existing", "Existing task")]));
         assert!(message(&errors, "entries[1].title").contains("duplicate title"));
         assert!(message(&errors, "entries[2].title").contains("duplicates existing task"));
+    }
+
+    #[test]
+    fn blank_target_repository_is_rejected_on_its_entry() {
+        let mut blank = entry("Blank repository");
+        blank.target_repo_remote_url = Some("  ".to_owned());
+        let plan = ProjectPlan {
+            entries: vec![entry("Inherits"), blank],
+            edges: vec![],
+            merge_order_hints: vec![],
+            confidence: Default::default(),
+            notes: "One bounded unit per entry.".to_owned(),
+        };
+        let errors = validate_project_plan(&plan, &context(&[]));
+        assert!(message(&errors, "entries[1].target_repo_remote_url").contains("must not be blank"));
+        assert!(!fields(&errors).contains(&"entries[0].target_repo_remote_url"));
     }
 
     #[test]

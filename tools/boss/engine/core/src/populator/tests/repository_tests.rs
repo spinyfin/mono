@@ -146,14 +146,15 @@ async fn repository_without_an_active_owner_rejects_the_entire_graph() {
     for archived in [false, true] {
         let db = open();
         let (product, project, design) = seed(&db);
-        if archived {
-            let owner = create_test_product_with_repo(&db, "Archived", Some("brianduff/flunge"));
-            db.connect()
-                .unwrap()
-                .execute("UPDATE products SET status = 'archived' WHERE id = ?1", [&owner.id])
-                .unwrap();
-        }
+        // Submission requires an owner, so ownership is lost after review.
+        let owner = create_test_product_with_repo(&db, "Owner", Some("brianduff/flunge"));
         store_project_plan_with_review(&db, &design, plan(Some("brianduff/flunge")), false);
+        let lose_ownership = if archived {
+            "UPDATE products SET status = 'archived' WHERE id = ?1"
+        } else {
+            "UPDATE products SET repo_remote_url = 'someone/else' WHERE id = ?1"
+        };
+        db.connect().unwrap().execute(lose_ownership, [&owner.id]).unwrap();
         let outcome = Populator::run(
             &db,
             &Steps,
@@ -174,8 +175,8 @@ async fn repository_without_an_active_owner_rejects_the_entire_graph() {
 async fn multiple_owners_reject_even_when_the_design_product_is_one_owner() {
     let db = open();
     let (product, project, design) = seed(&db);
-    create_test_product_with_repo(&db, "Duplicate", Some("owner/repo"));
     store_project_plan_with_review(&db, &design, plan(None), false);
+    create_test_product_with_repo(&db, "Duplicate", Some("owner/repo"));
     let outcome = Populator::run(
         &db,
         &Steps,
@@ -230,4 +231,85 @@ async fn undeclared_repository_and_disabled_flag_preserve_inherited_repository()
         assert_ne!(consumer.blocked_reason.as_deref(), Some("repo_mismatch"));
         assert_eq!(consumer.product_id, product);
     }
+}
+
+#[tokio::test]
+async fn reapplying_a_cross_repository_entry_leaves_started_tasks_unchanged() {
+    let db = open();
+    let (product, project, design) = seed(&db);
+    create_test_product_with_repo(&db, "Flunge", Some("git@github.com:brianduff/flunge.git"));
+    store_project_plan_with_review(&db, &design, plan(None), false);
+    let outcome = Populator::run(
+        &db,
+        &Steps,
+        &ctx(&product, &project, &design),
+        DEFAULT_MAX_TASKS,
+        &RecordingPublisher::default(),
+    )
+    .await;
+    assert!(
+        matches!(outcome, PopulateOutcome::Staged { created: 2, .. }),
+        "{outcome:?}"
+    );
+    let created = tasks(&db, &product, &project);
+    let active = created
+        .iter()
+        .find(|task| task.name == "Build shared tool")
+        .unwrap()
+        .id
+        .clone();
+    let in_review = created
+        .iter()
+        .find(|task| task.name == "Adopt shared tool")
+        .unwrap()
+        .id
+        .clone();
+    let conn = db.connect().unwrap();
+    conn.execute(
+        "UPDATE tasks SET status = 'active', blocked_reason = NULL WHERE id = ?1",
+        [&active],
+    )
+    .unwrap();
+    conn.execute(
+        "UPDATE tasks SET status = 'in_review', blocked_reason = NULL, pr_url = 'https://github.com/o/r/pull/7' WHERE id = ?1",
+        [&in_review],
+    )
+    .unwrap();
+    // The operator's explicit declaration on the in-review task must survive.
+    conn.execute(
+        "INSERT INTO work_item_target_repo (work_item_id, repo_remote_url, declared_by, declared_at)
+         VALUES (?1, 'operator/chosen', 'operator', '2026-01-01T00:00:00Z')",
+        [&in_review],
+    )
+    .unwrap();
+    drop(conn);
+
+    // Both entries now declare a repository other than their product's.
+    let run = db.live_planner_run_for_project(&project).unwrap().unwrap();
+    let mut output: boss_protocol::PlannerOutput = serde_json::from_str(run.raw_output.as_deref().unwrap()).unwrap();
+    // Dependency gating is covered elsewhere; isolate the repository decision.
+    output.edges.clear();
+    for task in &mut output.tasks {
+        task.target_repo_remote_url = Some("brianduff/flunge".into());
+    }
+    let result = crate::materializer::Materializer::apply(&db, &project, &run.id, &output).unwrap();
+    assert!(result.created.is_empty());
+    assert_eq!(result.repository_disagreements.len(), 2, "{result:?}");
+    assert!(result.repository_held.is_empty());
+
+    let WorkItem::Task(active_after) = db.get_work_item(&active).unwrap() else {
+        panic!("expected task");
+    };
+    assert_eq!(active_after.status, TaskStatus::Active);
+    assert!(active_after.blocked_reason.is_none());
+    assert_eq!(
+        declared_repo(&db, &active).as_deref(),
+        Some("https://github.com/OWNER/repo.git")
+    );
+    let WorkItem::Task(review_after) = db.get_work_item(&in_review).unwrap() else {
+        panic!("expected task");
+    };
+    assert_eq!(review_after.status, TaskStatus::InReview);
+    assert!(review_after.blocked_reason.is_none());
+    assert_eq!(declared_repo(&db, &in_review).as_deref(), Some("operator/chosen"));
 }

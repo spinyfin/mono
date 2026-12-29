@@ -593,7 +593,7 @@ pub struct PlannerOutput {
 
 /// Result returned by `Materializer::apply` after a successful (or partially
 /// deduped) application of a [`PlannerOutput`] proposal.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, bon::Builder)]
 pub struct ApplyResult {
     /// IDs of tasks created in this run (already existed rows are in `skipped`).
     pub created: Vec<String>,
@@ -607,7 +607,19 @@ pub struct ApplyResult {
     /// `#[serde(default)]` so an [`ApplyResult`] serialized before this field
     /// existed still deserialises.
     #[serde(default)]
+    #[builder(default)]
     pub merge_order_edges_created: usize,
+    /// Names of tasks held with a visible repository mismatch because their
+    /// plan entry declares a repository their product does not work in.
+    #[serde(default)]
+    #[builder(default)]
+    pub repository_held: Vec<String>,
+    /// Names of existing tasks whose plan entry declares a different
+    /// repository but which were left untouched because they had already
+    /// started or carry their own repository declaration.
+    #[serde(default)]
+    #[builder(default)]
+    pub repository_disagreements: Vec<String>,
 }
 
 #[cfg(test)]
@@ -652,12 +664,12 @@ mod tests {
 
     #[test]
     fn apply_result_round_trips() {
-        let result = ApplyResult {
-            created: vec!["task_abc".into(), "task_def".into()],
-            skipped: vec!["Existing task".into()],
-            edges_created: 1,
-            merge_order_edges_created: 2,
-        };
+        let result = ApplyResult::builder()
+            .created(vec!["task_abc".into(), "task_def".into()])
+            .skipped(vec!["Existing task".into()])
+            .edges_created(1)
+            .merge_order_edges_created(2)
+            .build();
 
         let json = serde_json::to_string(&result).expect("serialises");
         let back: ApplyResult = serde_json::from_str(&json).expect("deserialises");

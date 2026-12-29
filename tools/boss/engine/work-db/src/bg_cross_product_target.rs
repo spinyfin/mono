@@ -142,25 +142,36 @@ fn active_products(conn: &Connection) -> Result<Vec<(TargetProduct, bool)>> {
     collect_rows(rows)
 }
 
-/// Resolve a repository declaration without choosing between duplicate owners.
+/// The active products whose repository is `key` (a [`repo_key`]), oldest first.
+fn active_owners(products: &[(TargetProduct, bool)], key: &str) -> Vec<TargetProduct> {
+    products
+        .iter()
+        .filter(|(product, active)| *active && product.repo_remote_url.as_deref().map(repo_key).as_deref() == Some(key))
+        .map(|(product, _)| product.clone())
+        .collect()
+}
+
+/// Resolve a plan entry's repository declaration without choosing between
+/// duplicate owners. Plan failures name the repository and the ownership
+/// rule instead of the coordinator-facing routing advice.
 pub(crate) fn require_unique_repo_owner(conn: &Connection, repo: &str) -> Result<TargetProduct> {
     let key = repo_key(repo);
     anyhow::ensure!(!key.is_empty(), "Target repository must not be blank");
-    let owners: Vec<TargetProduct> = active_products(conn)?
-        .into_iter()
-        .filter(|(product, active)| {
-            *active && product.repo_remote_url.as_deref().map(repo_key).as_deref() == Some(key.as_str())
-        })
-        .map(|(product, _)| product)
-        .collect();
+    let owners = active_owners(&active_products(conn)?, &key);
     match owners.as_slice() {
-        [] => Err(TargetError::NoProductForRepo(repo.to_owned()).into_error()),
+        [] => anyhow::bail!(
+            "No active product owns repository `{repo}`, so no tasks were created. \
+             Exactly one active product must own the repository of a plan entry."
+        ),
         [only] => Ok(only.clone()),
-        many => Err(TargetError::AmbiguousRepo {
-            repo: repo.to_owned(),
-            products: many.iter().map(|product| product.slug.clone()).collect(),
-        }
-        .into_error()),
+        many => anyhow::bail!(
+            "Repository `{repo}` is owned by more than one active product ({}), so no tasks were created. \
+             Exactly one active product must own the repository of a plan entry.",
+            many.iter()
+                .map(|product| product.slug.as_str())
+                .collect::<Vec<_>>()
+                .join(", ")
+        ),
     }
 }
 
@@ -214,22 +225,16 @@ pub(crate) fn resolve_creation_target(
     } else {
         let repo = named_repo.expect("a request that stays home names a repository here");
         let key = repo_key(repo);
-        let owners: Vec<&TargetProduct> = products
-            .iter()
-            .filter(|(product, active)| {
-                *active && product.repo_remote_url.as_deref().map(repo_key).as_deref() == Some(key.as_str())
-            })
-            .map(|(product, _)| product)
-            .collect();
+        let owners = active_owners(&products, &key);
         match owners.as_slice() {
             [] => return Err(TargetError::NoProductForRepo(repo.to_owned()).into_error()),
-            [only] => (*only).clone(),
+            [only] => only.clone(),
             many => {
                 // Naming a shared repository from a product that already owns
                 // it stays home. Only refuse when the asking product is not
                 // among the owners, so a coordinator must name the product.
                 if let Some(home) = many.iter().find(|product| product.id == asking_product_id) {
-                    (*home).clone()
+                    home.clone()
                 } else {
                     return Err(TargetError::AmbiguousRepo {
                         repo: repo.to_owned(),

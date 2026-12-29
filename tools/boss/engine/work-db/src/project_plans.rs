@@ -1745,6 +1745,11 @@ pub(super) fn apply_project_plan(
             .join("; ");
         return Ok(proposal_apply::ApplyDecision::Rejected(reason));
     }
+    // Check declared repositories while the design worker can still correct
+    // them; the materializer repeats the check as the backstop.
+    if let Some(reason) = repositories::unowned_repository_reason(tx, &payload.plan)? {
+        return Ok(proposal_apply::ApplyDecision::Rejected(reason));
+    }
 
     let previous = load_project_plan_in_tx(tx, &context.design_task_id)?;
     if flags.background_coordinator

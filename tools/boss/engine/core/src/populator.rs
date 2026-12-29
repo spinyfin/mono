@@ -748,6 +748,24 @@ impl Populator {
             }
         }
 
+        let mut repository_note = String::new();
+        if !result.repository_held.is_empty() {
+            repository_note.push_str(&format!(
+                " Held with a repository mismatch because their plan entry names a repository their product \
+                 does not work in: {}. To resolve a hold, file the work in the product that owns the \
+                 repository (a coordinator's misfiled-item repair creates the replacement there) and \
+                 archive the held task; moving it on the board does not change its product.",
+                result.repository_held.join(", ")
+            ));
+        }
+        if !result.repository_disagreements.is_empty() {
+            repository_note.push_str(&format!(
+                " Existing tasks left unchanged although their plan entry names a different repository \
+                 (already started or declared separately): {}.",
+                result.repository_disagreements.join(", ")
+            ));
+        }
+
         let (title, body) = if low_confidence {
             (
                 "Auto-populate: review staged tasks (low confidence)",
@@ -755,7 +773,7 @@ impl Populator {
                     "Auto-populated {created} staged task(s) and {edges} dependency edge(s) from the \
                      merged design doc, but the submitted plan is marked **low confidence**. \
                      Scrutinise the tasks on the kanban, then run `boss project release <project>` to \
-                     begin dispatch (or `boss project unpopulate <project>` to undo)."
+                     begin dispatch (or `boss project unpopulate <project>` to undo).{repository_note}"
                 ),
             )
         } else {
@@ -765,7 +783,7 @@ impl Populator {
                     "Auto-populated {created} staged task(s) and {edges} dependency edge(s) from the \
                      merged design doc. They are staged (not dispatching). Review them on the kanban, \
                      then run `boss project release <project>` to begin dispatch (or \
-                     `boss project unpopulate <project>` to undo)."
+                     `boss project unpopulate <project>` to undo).{repository_note}"
                 ),
             )
         };
