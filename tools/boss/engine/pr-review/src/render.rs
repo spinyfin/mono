@@ -114,16 +114,27 @@ pub fn render_post_merge_followup_provenance(origin_pr_url: &str) -> String {
 
 /// Title for findings discovered outside an automatic remediation's diff.
 pub fn render_out_of_remediation_followup_title(origin: ReviewOrigin, finding_count: usize) -> String {
-    format!(
-        "Out-of-remediation review findings: {}",
-        render_revision_title(origin, finding_count)
-    )
+    let source = match origin.pr_number {
+        Some(pr) => format!("PR #{pr}'s review"),
+        None => "the review".to_owned(),
+    };
+    let findings = match finding_count {
+        1 => "1 finding".to_owned(),
+        count => format!("{count} findings"),
+    };
+    format!("Follow-up from {source}: {findings} that didn't block the merge")
 }
 
 /// Preserve pre-merge provenance without claiming that the source PR already merged.
 pub fn render_out_of_remediation_followup_provenance(pr_url: &str) -> String {
     format!(
-        "**Provenance:** these findings were identified during pre-merge review of {pr_url}, outside the automatic remediation diff. They did not block the standing merge request.\n\nThe follow-up PR description MUST state this provenance and link to {pr_url}.\n\n"
+        "**Provenance:** these findings were identified during pre-merge review of {pr_url}, after the owner \
+         asked to merge and Boss automatically fixed a conflict or failing CI. The review of that fix found \
+         these problems in parts of the PR the fix had not changed. They did not hold up the merge, so they \
+         became this separate follow-up.\n\
+         \n\
+         The follow-up PR description MUST state where these findings came from and link to {pr_url}.\n\
+         \n"
     )
 }
 
@@ -2609,6 +2620,39 @@ mod tests {
         assert_eq!(
             render_post_merge_followup_title(ReviewOrigin { pr_number: None }, 1),
             "Post-merge review findings: Automated PR review: 1 finding(s)"
+        );
+    }
+
+    #[test]
+    fn out_of_remediation_titles_use_plain_language_and_pluralise() {
+        let origin = test_origin();
+        let pr = origin.pr_number.expect("test origin has a pr_number");
+        assert_eq!(
+            render_out_of_remediation_followup_title(origin, 1),
+            format!("Follow-up from PR #{pr}'s review: 1 finding that didn't block the merge")
+        );
+        assert_eq!(
+            render_out_of_remediation_followup_title(origin, 2),
+            format!("Follow-up from PR #{pr}'s review: 2 findings that didn't block the merge")
+        );
+        assert_eq!(
+            render_out_of_remediation_followup_title(ReviewOrigin { pr_number: None }, 1),
+            "Follow-up from the review: 1 finding that didn't block the merge"
+        );
+    }
+
+    #[test]
+    fn out_of_remediation_provenance_explains_the_automatic_fix_in_plain_language() {
+        let provenance = render_out_of_remediation_followup_provenance("https://github.com/org/repo/pull/5780");
+        assert!(provenance.contains("during pre-merge review of https://github.com/org/repo/pull/5780"));
+        assert!(provenance.contains("after the owner asked to merge"));
+        assert!(provenance.contains("Boss automatically fixed a conflict or failing CI"));
+        assert!(provenance.contains("parts of the PR the fix had not changed"));
+        assert!(provenance.contains("did not hold up the merge"));
+        assert!(
+            provenance.contains(
+                "MUST state where these findings came from and link to https://github.com/org/repo/pull/5780"
+            )
         );
     }
 
