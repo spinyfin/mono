@@ -40,6 +40,20 @@ struct TestOperatorRuntime {
 
 #[async_trait::async_trait]
 impl OperatorRuntime for TestOperatorRuntime {
+    fn host_db(&self) -> WorkDb {
+        self.db.clone()
+    }
+
+    fn host_provisioning_enabled(&self) -> bool {
+        false
+    }
+
+    async fn provision_host(&self, _id: &str, _ssh_target: &str) -> boss_protocol::WrapperPushOutcome {
+        boss_protocol::WrapperPushOutcome::Skipped {
+            reason: "not configured in runs_reads test".into(),
+        }
+    }
+
     fn read_db(&self) -> Result<WorkDb, Box<Status>> {
         self.db
             .query_connection()
