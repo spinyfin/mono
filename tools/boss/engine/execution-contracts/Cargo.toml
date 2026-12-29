@@ -5,9 +5,10 @@ edition.workspace = true
 workspace = "../../../.."
 
 [features]
-test-support = []
+test-support = ["dep:boss-execution-fixture-recipes"]
 
 [dependencies]
+boss-execution-fixture-recipes = { path = "../execution-fixture-recipes", optional = true }
 anyhow = { workspace = true }
 async-trait = { workspace = true }
 bon = { workspace = true }

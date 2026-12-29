@@ -1850,3 +1850,9 @@ twin_test(
     },
     target_compatible_with = ["@platforms//os:macos"],
 )
+
+filegroup(
+    name = "fixture_boundary_srcs",
+    srcs = glob(["src/**/*.rs"]),
+    visibility = ["//tools/boss/engine/service-fixture-adapters:__pkg__"],
+)

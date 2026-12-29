@@ -5,6 +5,7 @@ edition.workspace = true
 workspace = "../../../.."
 
 [dependencies]
+boss-work-db-test-support = { path = "../work-db-test-support" }
 anyhow = { workspace = true }
 async-trait = { workspace = true }
 boss-engine-app = { path = "../app", features = ["test-support"] }
@@ -13,6 +14,7 @@ boss-engine-app-test-support = { path = "../app-test-support" }
 boss-engine-completion = { path = "../completion", features = ["test-support"] }
 boss-engine-coordinator-chat = { path = "../coordinator-chat" }
 boss-engine-driver = { path = "../driver" }
+boss-engine-effort = { path = "../effort" }
 boss-engine-live-worker-state = { path = "../live-worker-state", features = ["test-support"] }
 boss-engine-runtime = { path = "../core/runtime", features = ["test-support"] }
 boss-engine-test-support = { path = "../engine-test-support" }

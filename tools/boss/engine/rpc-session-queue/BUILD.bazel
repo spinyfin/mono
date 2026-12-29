@@ -30,6 +30,7 @@ rust_library(
     edition = "2024",
     visibility = [
         "//tools/boss/engine/app:__pkg__",
+        "//tools/boss/engine/service-fixture-adapters:__pkg__",
     ],
     deps = DEPS,
 )

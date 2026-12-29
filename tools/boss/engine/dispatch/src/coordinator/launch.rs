@@ -252,14 +252,6 @@ impl ExecutionCoordinator {
         }
     }
 
-    /// Hold a dispatch at the handoff boundary in integration fixtures.
-    #[cfg(any(test, feature = "test-support"))]
-    pub fn reserve_board_dispatch_for_test(&self, execution: &WorkExecution) -> DispatchReservation {
-        self.inflight_dispatches
-            .try_reserve(execution, &self.work_db)
-            .expect("reserve fixture dispatch")
-    }
-
     /// Skip-the-queue dispatch for `bossctl agents launch` and the
     /// spawn-capability breaker's half-open recovery probe
     /// (`spawn_health::maybe_admit_recovery_probe`). Looks the execution up
@@ -493,7 +485,6 @@ impl ExecutionCoordinator {
     /// `claimed` (for example because the card was dragged back to Backlog
     /// while waiting). A database read failure is `Err`, not cancellation.
     fn execution_left_claimed_status(&self, execution_id: &str) -> Result<Option<ExecutionStatus>> {
-        #[cfg(any(test, feature = "test-support"))]
         if let Some(error) = self
             .forced_execution_lookup_error
             .lock()
@@ -652,7 +643,7 @@ impl ExecutionCoordinator {
     /// On error before spawn is detached, releases the worker slot (if taken)
     /// and leaves the durable claim owned by the caller's [`BoardClaimGuard`]
     /// so refusal cleanup or Drop rolls it back from `claimed`.
-    async fn force_dispatch_at_claim(
+    pub(super) async fn force_dispatch_at_claim(
         self: &Arc<Self>,
         execution_id: &str,
         mut input: RequestExecutionInput,
@@ -724,19 +715,6 @@ impl ExecutionCoordinator {
             .await;
         self.kick();
         Ok(queued)
-    }
-
-    /// Test-only entry point into [`Self::force_dispatch_at_claim`] so
-    /// integration tests can verify single-owner claim rollback under
-    /// concurrent drains.
-    #[cfg(any(test, feature = "test-support"))]
-    pub async fn force_dispatch_at_claim_for_test(
-        self: &Arc<Self>,
-        execution_id: &str,
-        input: RequestExecutionInput,
-        admission: DispatchAdmission,
-    ) -> Result<()> {
-        self.force_dispatch_at_claim(execution_id, input, admission).await
     }
 
     /// Start `input.work_item_id` now for a card the owner moved to Doing,

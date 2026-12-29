@@ -5,6 +5,7 @@ edition.workspace = true
 workspace = "../../../.."
 
 [dependencies]
+serde_json = { workspace = true }
 anyhow = { workspace = true }
 boss-pr-review-sources = { path = "../pr-review-sources" }
 boss-protocol = { path = "../../protocol" }

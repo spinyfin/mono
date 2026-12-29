@@ -18,6 +18,7 @@ rust_library(
         "//tools/boss/engine/engine-test-support:__pkg__",
         "//tools/boss/engine/execution-contracts:__pkg__",
         "//tools/boss/engine/execution-runner:__pkg__",
+        "//tools/boss/engine/service-fixture-adapters:__pkg__",
         "//tools/boss/engine/spoke:__pkg__",
         "//tools/boss/engine/spoke-adapter:__pkg__",
         "//tools/boss/engine/spoke-preflight:__pkg__",

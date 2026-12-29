@@ -14,6 +14,8 @@ rust_library(
     crate_root = "src/lib.rs",
     edition = "2024",
     visibility = [
+        "//tools/boss/engine/app-fixtures:__pkg__",
+        "//tools/boss/engine/completion:__pkg__",
         "//tools/boss/engine/dispatch:__pkg__",
         "//tools/boss/engine/execution-runner:__pkg__",
         "//tools/boss/engine/live-worker-state:__pkg__",
@@ -23,6 +25,7 @@ rust_library(
         "//tools/boss/engine/review-fix-brief:__pkg__",
         "//tools/boss/engine/rpc-reporting:__pkg__",
         "//tools/boss/engine/rpc-work-catalog:__pkg__",
+        "//tools/boss/engine/service-fixture-adapters:__pkg__",
     ],
     deps = [
         "//tools/boss/engine/pr-review-sources",

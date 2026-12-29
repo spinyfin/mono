@@ -7,7 +7,7 @@
 //! instead of ~250, and keeps the setup readable at each call site.
 
 pub use crate::lifecycle_adapter::CoreCoordinatorConstructors;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::Arc;
 
 use anyhow::Result;
@@ -17,10 +17,7 @@ use tempfile::TempDir;
 use crate::coordinator::ExecutionCoordinator;
 use crate::work::WorkDb;
 use boss_execution_contracts::WorkerPool;
-use boss_execution_contracts::{ExecutionRunner, RunOutcome, RunWaitState};
-use boss_host_execution::types::{
-    CubeChangeHandle, CubeRepoHandle, CubeRepoSummary, CubeWorkspaceLease, CubeWorkspaceStatus,
-};
+use boss_execution_contracts::{ExecutionRunner, RunOutcome};
 use boss_protocol::WorkExecution;
 
 pub use crate::work::test_support::{
@@ -92,105 +89,7 @@ impl ExecutionRunner for NoopRunner {
     }
 }
 
-/// A [`CubeClient`] test double that always succeeds with fixed canned
-/// values. Pairs with [`AlwaysSucceedsRunner`] so `ExecutionCoordinator::
-/// force_dispatch` / `schedule_execution` can complete end-to-end in a
-/// test — unlike [`NoopCube`], which panics on the first real call and is
-/// only safe for tests that never actually dispatch anything.
-///
-/// Added for the spawn-capability breaker's half-open recovery probe
-/// (`spawn_health::maybe_admit_recovery_probe`): a probe genuinely
-/// force-dispatches a real ready execution, so any sweep test whose setup
-/// happens to leave one behind (e.g. the steady-state active-work rescan
-/// that fires after a reap — see `ExecutionCoordinator::
-/// rescan_active_dispatch_after_release`) now needs a coordinator that can
-/// actually carry a dispatch through, not just claim a pool slot.
-pub struct AlwaysSucceedsCube;
-
-crate::stub_cube_client! { AlwaysSucceedsCube {
-    async fn ensure_repo(&self, _origin: &str) -> Result<CubeRepoHandle> {
-        Ok(CubeRepoHandle { repo_id: "test-repo".to_owned() })
-    }
-    async fn lease_workspace(
-        &self,
-        _repo_id: &str,
-        _task: &str,
-        prefer_workspace_id: Option<&str>,
-        _allow_dirty: bool,
-        _exclude_workspace_ids: &[&str],
-    ) -> Result<CubeWorkspaceLease> {
-        let workspace_id = prefer_workspace_id
-            .map(str::to_owned)
-            .unwrap_or_else(|| "test-workspace-001".to_owned());
-        Ok(CubeWorkspaceLease {
-            lease_id: "test-lease-1".to_owned(),
-            workspace_path: PathBuf::from(format!("/tmp/{workspace_id}")),
-            workspace_id,
-            dirty_verified: None,
-        })
-    }
-    async fn create_change(&self, _workspace_path: &Path, _title: &str) -> Result<CubeChangeHandle> {
-        Ok(CubeChangeHandle { change_id: "test-change-1".to_owned() })
-    }
-    async fn goto_workspace(&self, _workspace_path: &Path, _pr: u64) -> Result<()> {
-        Ok(())
-    }
-    async fn goto_workspace_revision(&self, _workspace_path: &Path, _sha: &str) -> Result<()> {
-        Ok(())
-    }
-    async fn release_workspace(&self, _lease_id: &str) -> Result<()> {
-        Ok(())
-    }
-    async fn workspace_status(&self, workspace_path: &Path) -> Result<CubeWorkspaceStatus> {
-        Ok(CubeWorkspaceStatus::builder()
-            .workspace_id("test-workspace-001")
-            .workspace_path(workspace_path.to_path_buf())
-            .state("leased")
-            .lease_id("test-lease-1")
-            .holder("boss/0")
-            .task("test task")
-            .leased_at_epoch_s(1_700_000_000)
-            .lease_expires_at_epoch_s(1_700_001_800)
-            .build())
-    }
-    async fn heartbeat_lease(&self, _lease_id: &str, _ttl_seconds: Option<u64>) -> Result<()> {
-        Ok(())
-    }
-    async fn force_release_lease(&self, _lease_id: &str, _reason: Option<&str>) -> Result<()> {
-        Ok(())
-    }
-    async fn list_workspaces(&self) -> Result<Vec<CubeWorkspaceStatus>> {
-        Ok(vec![])
-    }
-    async fn list_repos(&self) -> Result<Vec<CubeRepoSummary>> {
-        Ok(vec![])
-    }
-} }
-
-/// An [`ExecutionRunner`] test double that always reports a benign
-/// `WorkerPaneAlive` outcome instead of panicking. Pairs with
-/// [`AlwaysSucceedsCube`] — see its doc comment for why this pair exists.
-pub struct AlwaysSucceedsRunner;
-
-#[async_trait]
-impl ExecutionRunner for AlwaysSucceedsRunner {
-    async fn run_execution(
-        &self,
-        _worker_id: &str,
-        execution: &WorkExecution,
-        _work_item: &crate::work::WorkItem,
-        _workspace_path: &Path,
-        _cube_change_id: Option<&str>,
-    ) -> Result<RunOutcome> {
-        Ok(RunOutcome {
-            wait_state: RunWaitState::WorkerPaneAlive,
-            result_summary: Some(format!("test run finished for {}", execution.id)),
-            attention: None,
-            slot_id: None,
-            spawn_config: None,
-        })
-    }
-}
+boss_execution_fixture_recipes::successful_execution_doubles!(boss_execution_contracts, crate::stub_cube_client);
 
 /// Construct an [`ExecutionCoordinator`] wired to a `pool_size`-worker
 /// [`WorkerPool`] and the [`NoopCube`]/[`NoopRunner`] test doubles.

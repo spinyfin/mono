@@ -29,3 +29,27 @@ pub use review_guide::{
     seed_review_guide_series_for_pr,
 };
 pub use sqlite_vm_steps::SqliteVmSteps;
+
+use boss_protocol::{ProposalKind, ProposalState};
+use boss_work_db::{SubmitWorkerProposalInput, WorkDb};
+
+/// Submit and assert an applied `PrCreated` proposal against a production [`WorkDb`].
+pub fn report_pr_created(db: &WorkDb, execution_id: &str, pr_url: &str) {
+    let execution = db.get_execution(execution_id).unwrap();
+    let report = db
+        .submit_worker_proposal(SubmitWorkerProposalInput {
+            execution_id,
+            work_item_id: &execution.work_item_id,
+            kind: ProposalKind::PrCreated,
+            payload_json: &serde_json::json!({"pr_url": pr_url}).to_string(),
+            idempotency_key: "published-pr",
+        })
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        report.proposal.state,
+        ProposalState::Applied,
+        "{:?}",
+        report.proposal.decision_reason
+    );
+}

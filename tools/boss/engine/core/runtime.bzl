@@ -85,6 +85,7 @@ CORE_TEST_SWAPS = TEST_SWAPS + [
 ]
 
 CORE_TEST_DEPS = TEST_DEPS + [
+    "//tools/boss/engine/execution-fixture-recipes",
     "//tools/boss/engine/coordinator-thread-lifecycle:lifecycle_test_support",
     "//tools/boss/engine/coordinator-usage:coordinator_usage_test_support",
     "//tools/boss/engine/worker-settings:worker_settings_test_support",
@@ -329,7 +330,11 @@ def runtime_libraries():
             # driver's test binaries are fetched from.
             "CODEX_CLI_VERSION": CODEX_CLI_VERSION,
         },
-        visibility = ["//tools/boss/engine/app:__pkg__", "//tools/boss/engine/spoke-adapter:__pkg__"],
+        visibility = [
+            "//tools/boss/engine/app:__pkg__",
+            "//tools/boss/engine/service-fixture-adapters:__pkg__",
+            "//tools/boss/engine/spoke-adapter:__pkg__",
+        ],
         deps = [
             "//lib/rust/bazel_support",
             "//tools/boss/engine/execution-runner",

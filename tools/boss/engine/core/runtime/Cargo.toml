@@ -8,6 +8,7 @@ path = "../src/lib.rs"
 
 [features]
 test-support = [
+  "dep:boss-execution-fixture-recipes",
   "boss-worker-settings/test-support",
   "boss-deterministic-resolvers/test-support",
   "boss-engine-completion/test-support",
@@ -21,6 +22,7 @@ test-support = [
 ]
 
 [dependencies]
+boss-execution-fixture-recipes = { path = "../../execution-fixture-recipes", optional = true }
 boss-tmux-preflight = { path = "../../tmux-preflight" }
 boss-worker-settings = { path = "../../worker-settings" }
 bazel-support = { path = "../../../../../lib/rust/bazel_support" }

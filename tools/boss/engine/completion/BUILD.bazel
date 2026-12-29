@@ -73,6 +73,7 @@ TEST_SUPPORT_DEPS = [
 # Fixture-only crates the test-support library links as normal dependencies;
 # the crate's own test target already receives them as dev-dependencies.
 FIXTURE_LIBRARY_DEPS = [
+    "//tools/boss/engine/work-db-test-support",
     "@mono_crates_rs//rusqlite",
     "@mono_crates_rs//tempfile",
 ]
@@ -155,9 +156,15 @@ rust_test(
     },
     experimental_enable_sharding = True,
     shard_count = 6,
-    deps = [d for d in COMPLETION_DEPS if d not in TEST_SUPPORT_SWAPS] + TEST_SUPPORT_DEPS + all_crate_deps(
+    deps = [d for d in COMPLETION_DEPS if d not in TEST_SUPPORT_SWAPS] + TEST_SUPPORT_DEPS + ["//tools/boss/engine/work-db-test-support"] + all_crate_deps(
         cargo_only = True,
         normal = True,
         normal_dev = True,
     ),
+)
+
+filegroup(
+    name = "fixture_boundary_srcs",
+    srcs = glob(["src/**/*.rs"]),
+    visibility = ["//tools/boss/engine/service-fixture-adapters:__pkg__"],
 )

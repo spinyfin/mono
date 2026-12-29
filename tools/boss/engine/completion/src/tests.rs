@@ -977,25 +977,7 @@ pub fn harness_feature_flags(path: std::path::PathBuf) -> crate::feature_flags::
     )
 }
 
-pub fn report_pr_created(db: &WorkDb, execution_id: &str, pr_url: &str) {
-    let execution = db.get_execution(execution_id).unwrap();
-    let report = db
-        .submit_worker_proposal(crate::work::SubmitWorkerProposalInput {
-            execution_id,
-            work_item_id: &execution.work_item_id,
-            kind: ProposalKind::PrCreated,
-            payload_json: &serde_json::json!({"pr_url": pr_url}).to_string(),
-            idempotency_key: "published-pr",
-        })
-        .unwrap()
-        .unwrap();
-    assert_eq!(
-        report.proposal.state,
-        ProposalState::Applied,
-        "{:?}",
-        report.proposal.decision_reason
-    );
-}
+pub use boss_work_db_test_support::report_pr_created;
 
 pub fn fixture(workspace_path: &Path) -> (TempDir, Arc<WorkDb>, String, String, String) {
     let dir = tempdir().unwrap();

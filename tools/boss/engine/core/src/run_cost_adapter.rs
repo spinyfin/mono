@@ -8,7 +8,6 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-#[cfg(any(test, feature = "test-support"))]
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, OnceLock};
 
@@ -135,7 +134,6 @@ pub fn shared_run_cost_capture() -> Arc<RunCostCapture> {
 pub struct RunCostCapture {
     core: boss_run_cost_capture::RunCostCaptureCore,
     delayed: StdMutex<HashMap<String, Vec<tokio::task::JoinHandle<()>>>>,
-    #[cfg(any(test, feature = "test-support"))]
     persist_blocked: AtomicBool,
     #[cfg(any(test, feature = "test-support"))]
     credit_sync_blocked: AtomicBool,
@@ -146,11 +144,13 @@ impl RunCostCapture {
         Self::default()
     }
 
-    /// Hold [`Self::capture_and_persist`] in the transient-failure path so a
-    /// later drain can replay the same transcript chunk.
-    #[cfg(any(test, feature = "test-support"))]
-    pub fn set_persist_blocked_for_test(&self, blocked: bool) {
-        self.persist_blocked.store(blocked, Ordering::SeqCst);
+    /// Narrow, test-only control handle over this capture instance.
+    ///
+    /// Production callers must never call this; repository boundary checks
+    /// restrict access to `testonly` fixture adapters.
+    #[doc(hidden)]
+    pub fn __fixture_control(&self) -> RunCostFixtureControl<'_> {
+        RunCostFixtureControl { capture: self }
     }
 
     /// Hold [`Self::capture_and_persist`] in the transient-failure path *after*
@@ -254,7 +254,6 @@ impl RunCostCapture {
         subagent_source: SubagentSource,
         insert_missing: bool,
     ) -> Result<CapturePersistOutcome, CaptureError> {
-        #[cfg(any(test, feature = "test-support"))]
         if self.persist_blocked.load(Ordering::SeqCst) {
             return Err(CaptureError::Transient("run-cost persist blocked for test".to_owned()));
         }
@@ -322,6 +321,23 @@ impl RunCostCapture {
     /// Claude native `turn_duration` row or interrupt a live open turn.
     pub async fn turn_settlement(&self, execution_id: &str) -> TurnSettlement {
         self.core.turn_settlement(execution_id).await
+    }
+}
+
+/// Narrow, test-only control handle over a [`RunCostCapture`].
+///
+/// Production callers must never construct or use this handle; repository
+/// boundary checks restrict access to `testonly` fixture adapters.
+#[doc(hidden)]
+pub struct RunCostFixtureControl<'a> {
+    capture: &'a RunCostCapture,
+}
+
+impl RunCostFixtureControl<'_> {
+    /// Hold [`RunCostCapture::capture_and_persist`] in the transient-failure
+    /// path so a later drain can replay the same transcript chunk.
+    pub fn set_persist_blocked(&self, blocked: bool) {
+        self.capture.persist_blocked.store(blocked, Ordering::SeqCst);
     }
 }
 
