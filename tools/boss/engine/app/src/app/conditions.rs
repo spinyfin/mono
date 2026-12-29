@@ -645,6 +645,55 @@ pub(super) fn aggregate_conditions(
         }
     }
 
+    if let Some(availability) = inputs.availability
+        && let Some(budget) = &availability.openrouter_budget
+    {
+        match budget.state {
+            boss_protocol::OpenRouterBudgetState::Ok => {}
+            boss_protocol::OpenRouterBudgetState::NearLimit => {
+                conditions.push(
+                    EngineCondition::builder()
+                        .kind(ConditionKind::OpenRouterBudgetNearLimit)
+                        .scope(ConditionScope::Driver(boss_protocol::DRIVER_SLUG_OPENROUTER.to_owned()))
+                        .since_epoch_s(now_epoch_s)
+                        .last_seen_epoch_s(now_epoch_s)
+                        .evidence(budget.reason.clone().unwrap_or_else(|| budget.summary()))
+                        .recommended_handling(
+                            "OpenRouter is nearing its weekly dollar limit. Raise the limit with \
+                             `bossctl dispatch openrouter-budget --set <USD>` if you want more \
+                             OpenRouter runs this week; in-flight runs finish and can overshoot \
+                             the limit. The figure is OpenRouter-reported usage and excludes its \
+                             5.5% card-purchase fee.",
+                        )
+                        .build(),
+                );
+            }
+            boss_protocol::OpenRouterBudgetState::LimitReached | boss_protocol::OpenRouterBudgetState::Unavailable => {
+                let handling = if budget.state == boss_protocol::OpenRouterBudgetState::LimitReached {
+                    "New OpenRouter launches are stopped across pins, retries and resumes. \
+                     Pinned work waits until Monday 00:00 (host local time) or until the limit \
+                     is raised with `bossctl dispatch openrouter-budget --set <USD>`. \
+                     In-flight runs finish and can overshoot the limit."
+                } else {
+                    "New OpenRouter launches fail closed because weekly spend cannot be \
+                     established. Inspect the reason (an unreadable \
+                     `openrouter_weekly_budget_usd` setting or a database error) and fix it \
+                     before OpenRouter can resume."
+                };
+                conditions.push(
+                    EngineCondition::builder()
+                        .kind(ConditionKind::OpenRouterBudgetHeld)
+                        .scope(ConditionScope::Driver(boss_protocol::DRIVER_SLUG_OPENROUTER.to_owned()))
+                        .since_epoch_s(now_epoch_s)
+                        .last_seen_epoch_s(now_epoch_s)
+                        .evidence(budget.reason.clone().unwrap_or_else(|| budget.summary()))
+                        .recommended_handling(handling)
+                        .build(),
+                );
+            }
+        }
+    }
+
     // 2. Provider quota snapshot: credential failures (`NotAuthenticated`) and near-limit windows.
     let mut near_limit_by_driver: BTreeMap<String, (i64, String)> = BTreeMap::new();
     for entry in &inputs.quota_snapshot.entries {
@@ -976,11 +1025,13 @@ fn condition_priority(kind: ConditionKind) -> u8 {
         ConditionKind::DriverQuotaExhausted
         | ConditionKind::KiroConcurrencyLimited
         | ConditionKind::BedrockBudgetHeld
+        | ConditionKind::OpenRouterBudgetHeld
         | ConditionKind::DriverRateLimited
         | ConditionKind::DriverThrottlingStorm => 4,
         ConditionKind::DriverQuotaNearLimit
         | ConditionKind::DriverCreditState
-        | ConditionKind::BedrockBudgetNearLimit => 5,
+        | ConditionKind::BedrockBudgetNearLimit
+        | ConditionKind::OpenRouterBudgetNearLimit => 5,
         ConditionKind::DriverQuotaProbeFailure => 2,
     }
 }

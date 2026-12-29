@@ -493,6 +493,10 @@ enum DispatchAction {
         #[arg(long, value_name = "USD")]
         set: Option<u32>,
     },
+    OpenrouterBudget {
+        #[arg(long, value_name = "USD")]
+        set: Option<u32>,
+    },
     /// Items without live work, grouped by the reason they are waiting.
     Stuck {
         /// Only include items that entered their current stuck or parked state
@@ -1550,6 +1554,9 @@ async fn dispatch(cli: Cli) -> Result<()> {
         Command::Dispatch {
             action: DispatchAction::BedrockBudget { set },
         } => traffic_split::run_bedrock_budget(&cli.socket_path, cli.json, set).await,
+        Command::Dispatch {
+            action: DispatchAction::OpenrouterBudget { set },
+        } => traffic_split::run_openrouter_budget(&cli.socket_path, cli.json, set).await,
         Command::Flags { action } => flags::run(&cli.socket_path, cli.json, action).await,
         Command::Devices { action } => devices::run(&cli.socket_path, cli.json, action).await,
         Command::Ci { action } => ci::run(&cli.socket_path, cli.json, action).await,

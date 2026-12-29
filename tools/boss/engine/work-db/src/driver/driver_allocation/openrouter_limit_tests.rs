@@ -209,3 +209,50 @@ fn openrouter_local_only_and_launch_scope_survive_general_gate_rollback() {
         decide_execution_driver(&db.connect().unwrap(), &task.id, ExecutionKind::ChoreImplementation).unwrap();
     assert_ne!(disabled.driver.as_deref(), Some("openrouter"));
 }
+
+#[test]
+fn openrouter_budget_holds_pinned_runs_and_releases_on_raise_or_kill_switch() {
+    use boss_engine_storage_values::dispatch_wait::DISPATCH_WAIT_REASON_OPENROUTER_BUDGET;
+
+    let (_dir, db) = open_db();
+    let product = create_test_product(&db);
+    db.set_metadata(crate::METADATA_KEY_OPENROUTER_WEEKLY_BUDGET_USD, "0")
+        .unwrap();
+    let first = pinned(&db, &product.id, "budget held first");
+    assert!(!matches!(
+        db.claim_execution_for_dispatch(&first.id).unwrap(),
+        DispatchClaimOutcome::Won
+    ));
+    assert_eq!(
+        wait_source(&db, &first.id).as_deref(),
+        Some(DISPATCH_WAIT_REASON_OPENROUTER_BUDGET)
+    );
+
+    db.set_openrouter_weekly_budget_usd(10).unwrap();
+    assert!(matches!(
+        db.claim_execution_for_dispatch(&first.id).unwrap(),
+        DispatchClaimOutcome::Won
+    ));
+    db.connect()
+        .unwrap()
+        .execute("UPDATE work_executions SET status='completed' WHERE id=?1", [&first.id])
+        .unwrap();
+
+    let second = pinned(&db, &product.id, "budget held second");
+    db.set_metadata(crate::METADATA_KEY_OPENROUTER_WEEKLY_BUDGET_USD, "0")
+        .unwrap();
+    assert!(!matches!(
+        db.claim_execution_for_dispatch(&second.id).unwrap(),
+        DispatchClaimOutcome::Won
+    ));
+    assert_eq!(
+        wait_source(&db, &second.id).as_deref(),
+        Some(DISPATCH_WAIT_REASON_OPENROUTER_BUDGET)
+    );
+
+    db.set_openrouter_weekly_budget_enforcement(false).unwrap();
+    assert!(matches!(
+        db.claim_execution_for_dispatch(&second.id).unwrap(),
+        DispatchClaimOutcome::Won
+    ));
+}

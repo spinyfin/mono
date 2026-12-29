@@ -119,6 +119,8 @@ pub struct BedrockConcurrencyLimit {
 pub const DEFAULT_BEDROCK_MONTHLY_BUDGET_USD: u32 = 200;
 /// Percentage of the monthly dollar limit at which the near-limit condition fires.
 pub const BEDROCK_BUDGET_NEAR_LIMIT_PERCENT: u32 = 90;
+pub const DEFAULT_OPENROUTER_WEEKLY_BUDGET_USD: u32 = 10;
+pub const OPENROUTER_BUDGET_NEAR_LIMIT_PERCENT: u32 = 90;
 /// One US dollar expressed in integer microdollars (`1_000_000` microusd = `$1.00`).
 pub const MICROUSD_PER_USD: i64 = 1_000_000;
 
@@ -236,6 +238,98 @@ impl BedrockMonthlyBudgetStatus {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OpenRouterBudgetState {
+    Ok,
+    NearLimit,
+    LimitReached,
+    Unavailable,
+}
+
+impl OpenRouterBudgetState {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Ok => "ok",
+            Self::NearLimit => "near_limit",
+            Self::LimitReached => "limit_reached",
+            Self::Unavailable => "unavailable",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, bon::Builder)]
+#[builder(on(String, into))]
+pub struct OpenRouterWeeklyBudgetStatus {
+    pub week_key: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit_usd: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spent_microusd: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reported_microusd: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub estimated_microusd: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reserved_microusd: Option<i64>,
+    #[serde(default)]
+    #[builder(default)]
+    pub spend_incomplete: bool,
+    pub state: OpenRouterBudgetState,
+    pub held: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    pub resets_at_epoch_s: i64,
+    #[serde(default)]
+    #[builder(default)]
+    pub uncosted_runs: u32,
+    #[serde(default)]
+    #[builder(default)]
+    pub unmeasured_runs: u32,
+}
+
+impl OpenRouterWeeklyBudgetStatus {
+    pub fn format_microusd(microusd: i64) -> String {
+        BedrockMonthlyBudgetStatus::format_microusd(microusd)
+    }
+
+    pub fn spent_usd(&self) -> Option<f64> {
+        self.spent_microusd.map(|micro| micro as f64 / MICROUSD_PER_USD as f64)
+    }
+
+    pub fn estimated_usd(&self) -> Option<f64> {
+        self.estimated_microusd
+            .map(|micro| micro as f64 / MICROUSD_PER_USD as f64)
+    }
+
+    pub fn summary(&self) -> String {
+        let spend = match (self.spent_microusd, self.spend_incomplete) {
+            (Some(micro), true) => format!("at least {}", BedrockMonthlyBudgetStatus::format_microusd(micro)),
+            (Some(micro), false) => BedrockMonthlyBudgetStatus::format_microusd(micro),
+            (None, _) => "unavailable".to_owned(),
+        };
+        let limit = self
+            .limit_usd
+            .map_or_else(|| "unreadable".to_owned(), |usd| format!("${usd}.00"));
+        let estimated = self.estimated_microusd.map_or_else(String::new, |micro| {
+            format!(
+                "; {} estimated at the dearest approved endpoint",
+                BedrockMonthlyBudgetStatus::format_microusd(micro)
+            )
+        });
+        let state = match self.state {
+            OpenRouterBudgetState::Ok => "",
+            OpenRouterBudgetState::NearLimit => " — near limit",
+            OpenRouterBudgetState::LimitReached => " — held (limit reached)",
+            OpenRouterBudgetState::Unavailable => " — held (spend unavailable)",
+        };
+        format!(
+            "{spend} / {limit} in week of {} (OpenRouter-reported usage{estimated}; excludes the 5.5% card fee){state}",
+            self.week_key
+        )
+    }
+}
+
 impl BedrockConcurrencyLimit {
     /// No free slot: unpinned work that hashes to Bedrock overflows to other
     /// eligible drivers, and pinned work waits.
@@ -300,6 +394,8 @@ pub struct DriverEffectiveRouting {
     /// Monthly Bedrock dollar limit and list-price spend snapshot.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bedrock_budget: Option<BedrockMonthlyBudgetStatus>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub openrouter_budget: Option<OpenRouterWeeklyBudgetStatus>,
     /// Per-driver short-window concurrency pacing state and reason.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     #[builder(default)]

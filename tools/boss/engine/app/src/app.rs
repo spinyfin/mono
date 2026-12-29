@@ -1548,6 +1548,9 @@ impl ServerState {
         work_db.set_bedrock_monthly_budget_enforcement(
             feature_flags.is_enabled(boss_feature_flags::BEDROCK_MONTHLY_BUDGET_FLAG),
         )?;
+        work_db.set_openrouter_weekly_budget_enforcement(
+            feature_flags.is_enabled(boss_feature_flags::OPENROUTER_WEEKLY_BUDGET_FLAG),
+        )?;
         work_db.set_bedrock_adaptive_concurrency(
             feature_flags.is_enabled(boss_feature_flags::BEDROCK_ADAPTIVE_CONCURRENCY_FLAG),
         )?;

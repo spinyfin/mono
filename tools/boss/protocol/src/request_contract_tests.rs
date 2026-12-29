@@ -1195,6 +1195,9 @@ R::SetFeatureFlag { .. } => ordered_replayable(WorkerAccess::Runtime, Progressio
 R::SetHostEnabled { .. } => ordered_replayable(WorkerAccess::Runtime, ProgressionAccess::Deny),
 R::SetLiveStatusEnabled { .. } => ordered_replayable(WorkerAccess::Runtime, ProgressionAccess::Deny),
 R::SetOffsiteBackup { .. } => ordered_replayable(WorkerAccess::Runtime, ProgressionAccess::Deny),
+R::SetOpenRouterWeeklyBudget { .. } => {
+    ordered_replayable_human_only(WorkerAccess::Runtime, ProgressionAccess::Deny)
+}
 R::SetProductDefaultDriver { .. } => ordered_replayable(WorkerAccess::Taxonomy, ProgressionAccess::Deny),
 R::SetProductDefaultModel { .. } => ordered_replayable(WorkerAccess::Taxonomy, ProgressionAccess::Deny),
 R::SetProductEditorialRules { .. } => ordered_replayable(WorkerAccess::Taxonomy, ProgressionAccess::Deny),
@@ -1341,6 +1344,10 @@ fn coordinator_access_classifies_flag_and_allocation_rpcs() {
     );
     assert_eq!(
         request_contract(&FrontendRequest::SetBedrockMonthlyBudget { limit_usd: 200 }).coordinator,
+        CoordinatorAccess::HumanOnly
+    );
+    assert_eq!(
+        request_contract(&FrontendRequest::SetOpenRouterWeeklyBudget { limit_usd: 10 }).coordinator,
         CoordinatorAccess::HumanOnly
     );
 }

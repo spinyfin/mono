@@ -1,0 +1,973 @@
+use boss_engine_storage_values::provider_requests::OPENROUTER_GATEWAY;
+use boss_engine_utils::iso8601::{format_epoch_iso8601, parse_stored_timestamp};
+use boss_protocol::{
+    DEFAULT_OPENROUTER_WEEKLY_BUDGET_USD, DRIVER_SLUG_OPENROUTER, MICROUSD_PER_USD,
+    OPENROUTER_BUDGET_NEAR_LIMIT_PERCENT, OpenRouterBudgetState, OpenRouterWeeklyBudgetStatus,
+};
+#[cfg(test)]
+use chrono::{Datelike, FixedOffset, NaiveDate, TimeZone};
+use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
+
+use super::*;
+
+pub const METADATA_KEY_OPENROUTER_WEEKLY_BUDGET_USD: &str = "openrouter_weekly_budget_usd";
+pub const OPENROUTER_WEEKLY_BUDGET_UNAVAILABLE_RECHECK_SECS: i64 = 60;
+pub const OPENROUTER_UNMEASURED_RUN_RESERVATION_MICROUSD: i64 = 500_000;
+pub const OPENROUTER_ESTIMATE_INPUT_MICROUSD_PER_MILLION: i128 = 100_000;
+pub const OPENROUTER_ESTIMATE_CACHE_READ_MICROUSD_PER_MILLION: i128 = 2_500;
+pub const OPENROUTER_ESTIMATE_OUTPUT_MICROUSD_PER_MILLION: i128 = 375_000;
+const MICROS_PER_MILLION: i128 = 1_000_000;
+const NANOS_PER_MICROUSD: i128 = 1_000;
+
+fn div_ceil_positive(value: i128, divisor: i128) -> i128 {
+    debug_assert!(value >= 0 && divisor > 0);
+    value
+        .saturating_add(divisor.saturating_sub(1))
+        .checked_div(divisor)
+        .unwrap_or(i128::MAX)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct WeekWindow {
+    pub(crate) week_key: String,
+    pub(crate) start_epoch_s: i64,
+    pub(crate) resets_at_epoch_s: i64,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum WeekZone {
+    Local,
+    #[cfg(test)]
+    Fixed(FixedOffset),
+}
+
+#[cfg(test)]
+fn local_date_start_epoch<Tz: TimeZone>(date: NaiveDate, tz: &Tz) -> Result<i64> {
+    for hour in 0..6 {
+        let naive = date
+            .and_hms_opt(hour, 0, 0)
+            .context("invalid midnight naive datetime")?;
+        if let Some(dt) = tz.from_local_datetime(&naive).earliest() {
+            return Ok(dt.timestamp());
+        }
+        if let Some(dt) = tz.from_local_datetime(&naive).latest() {
+            return Ok(dt.timestamp());
+        }
+    }
+    anyhow::bail!("could not resolve local midnight for {date}")
+}
+
+pub(crate) fn week_window_in_tz(now_epoch_s: i64, tz: WeekZone) -> Result<WeekWindow> {
+    match tz {
+        WeekZone::Local => {
+            let (week_key, start_epoch_s, resets_at_epoch_s) =
+                boss_engine_utils::format_local::local_week_window(now_epoch_s)
+                    .with_context(|| format!("timestamp out of range for local time zone: {now_epoch_s}"))?;
+            Ok(WeekWindow {
+                week_key,
+                start_epoch_s,
+                resets_at_epoch_s,
+            })
+        }
+        #[cfg(test)]
+        WeekZone::Fixed(offset) => {
+            let dt = offset
+                .timestamp_opt(now_epoch_s, 0)
+                .single()
+                .with_context(|| format!("timestamp out of range for fixed offset: {now_epoch_s}"))?;
+            let monday = dt.date_naive() - chrono::Duration::days(i64::from(dt.weekday().num_days_from_monday()));
+            let next_monday = monday + chrono::Duration::days(7);
+            Ok(WeekWindow {
+                week_key: monday.format("%Y-%m-%d").to_string(),
+                start_epoch_s: local_date_start_epoch(monday, &offset)?,
+                resets_at_epoch_s: local_date_start_epoch(next_monday, &offset)?,
+            })
+        }
+    }
+}
+
+fn load_limit_usd(conn: &Connection) -> std::result::Result<u32, String> {
+    let raw: Option<String> = conn
+        .query_row(
+            "SELECT value FROM metadata WHERE key = ?1",
+            [METADATA_KEY_OPENROUTER_WEEKLY_BUDGET_USD],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(|err| format!("could not read {METADATA_KEY_OPENROUTER_WEEKLY_BUDGET_USD}: {err}"))?;
+    let Some(raw) = raw else {
+        return Ok(DEFAULT_OPENROUTER_WEEKLY_BUDGET_USD);
+    };
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || !trimmed.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(format!(
+            "unreadable {METADATA_KEY_OPENROUTER_WEEKLY_BUDGET_USD} setting '{raw}'; expected a non-negative whole dollar amount"
+        ));
+    }
+    trimmed.parse::<u32>().map_err(|_| {
+        format!("unreadable {METADATA_KEY_OPENROUTER_WEEKLY_BUDGET_USD} setting '{raw}'; value is out of range")
+    })
+}
+
+fn enforcement_enabled(conn: &Connection) -> bool {
+    conn.query_row(
+        "SELECT value FROM metadata WHERE key = ?1",
+        [boss_feature_flags::OPENROUTER_WEEKLY_BUDGET_FLAG],
+        |r| r.get::<_, String>(0),
+    )
+    .optional()
+    .ok()
+    .flatten()
+    .is_none_or(|value| value != "false")
+}
+
+fn unavailable_status(window: WeekWindow, limit_usd: Option<u32>, reason: String) -> OpenRouterWeeklyBudgetStatus {
+    OpenRouterWeeklyBudgetStatus::builder()
+        .week_key(window.week_key)
+        .maybe_limit_usd(limit_usd)
+        .spend_incomplete(true)
+        .state(OpenRouterBudgetState::Unavailable)
+        .held(true)
+        .reason(reason)
+        .resets_at_epoch_s(window.resets_at_epoch_s)
+        .build()
+}
+
+#[derive(Debug, Clone, bon::Builder)]
+#[builder(on(String, into))]
+struct RunRow {
+    id: String,
+    status: String,
+    provider_never_reached: bool,
+    created_at: String,
+    started_at: Option<String>,
+    finished_at: Option<String>,
+    input_tokens: Option<i64>,
+    output_tokens: Option<i64>,
+    cache_creation_tokens: Option<i64>,
+    cache_read_tokens: Option<i64>,
+    request_rows: i64,
+    requests: i64,
+    failed: i64,
+    uncosted: i64,
+    prompt_tokens: i64,
+    cached_tokens: i64,
+    cache_write_tokens: i64,
+    completion_tokens: i64,
+    reported_cost_nanos: i64,
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+struct PricedTokens {
+    net_input: i64,
+    cache_read: i64,
+    output: i64,
+}
+
+impl PricedTokens {
+    fn is_zero(self) -> bool {
+        self.net_input == 0 && self.cache_read == 0 && self.output == 0
+    }
+
+    fn scaled(self, numerator: i64, denominator: i64) -> Self {
+        if denominator <= 0 || numerator >= denominator {
+            return self;
+        }
+        let scale = |value: i64| {
+            let product = i128::from(value.max(0)).saturating_mul(i128::from(numerator.max(0)));
+            i64::try_from(div_ceil_positive(product, i128::from(denominator))).unwrap_or(i64::MAX)
+        };
+        Self {
+            net_input: scale(self.net_input),
+            cache_read: scale(self.cache_read),
+            output: scale(self.output),
+        }
+    }
+
+    fn estimate_microusd(self) -> i64 {
+        let micros = i128::from(self.net_input.max(0))
+            .saturating_mul(OPENROUTER_ESTIMATE_INPUT_MICROUSD_PER_MILLION)
+            .saturating_add(
+                i128::from(self.cache_read.max(0)).saturating_mul(OPENROUTER_ESTIMATE_CACHE_READ_MICROUSD_PER_MILLION),
+            )
+            .saturating_add(
+                i128::from(self.output.max(0)).saturating_mul(OPENROUTER_ESTIMATE_OUTPUT_MICROUSD_PER_MILLION),
+            );
+        i64::try_from(div_ceil_positive(micros, MICROS_PER_MILLION)).unwrap_or(i64::MAX)
+    }
+}
+
+fn run_tokens(run: &RunRow) -> PricedTokens {
+    let input = run.input_tokens.unwrap_or(0);
+    let cache_read = run.cache_read_tokens.unwrap_or(0);
+    PricedTokens {
+        net_input: input.saturating_sub(cache_read),
+        cache_read,
+        output: run.output_tokens.unwrap_or(0),
+    }
+}
+
+fn request_tokens(run: &RunRow) -> PricedTokens {
+    PricedTokens {
+        net_input: run
+            .prompt_tokens
+            .saturating_sub(run.cached_tokens)
+            .saturating_sub(run.cache_write_tokens),
+        cache_read: run.cached_tokens,
+        output: run.completion_tokens,
+    }
+}
+
+fn has_run_tokens(run: &RunRow) -> bool {
+    [
+        run.input_tokens,
+        run.output_tokens,
+        run.cache_creation_tokens,
+        run.cache_read_tokens,
+    ]
+    .into_iter()
+    .flatten()
+    .any(|tokens| tokens > 0)
+}
+
+fn parse_required_timestamp(field: &str, run_id: &str, raw: &str) -> std::result::Result<i64, String> {
+    parse_stored_timestamp(raw).ok_or_else(|| format!("unreadable {field} on run {run_id}: '{raw}'"))
+}
+
+fn parse_optional_run_timestamp(
+    field: &str,
+    run_id: &str,
+    raw: Option<&str>,
+) -> std::result::Result<Option<i64>, String> {
+    let Some(raw) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(None);
+    };
+    parse_stored_timestamp(raw)
+        .map(Some)
+        .ok_or_else(|| format!("unreadable {field} on run {run_id}: '{raw}'"))
+}
+
+fn touches_week(run: &RunRow, window: &WeekWindow) -> std::result::Result<bool, String> {
+    let created = parse_required_timestamp("created_at", &run.id, &run.created_at)?;
+    let started = parse_optional_run_timestamp("started_at", &run.id, run.started_at.as_deref())?;
+    let finished = parse_optional_run_timestamp("finished_at", &run.id, run.finished_at.as_deref())?;
+    let start = started.unwrap_or(created);
+    let ended_in_or_after_week = finished.is_none_or(|finished| finished >= window.start_epoch_s);
+    Ok(start < window.resets_at_epoch_s && ended_in_or_after_week)
+}
+
+fn query_runs(conn: &Connection) -> Result<Vec<RunRow>> {
+    let mut stmt = conn.prepare_cached(
+        "SELECT wr.id, wr.status, wr.provider_never_reached, wr.created_at, wr.started_at, wr.finished_at,
+                wr.input_tokens, wr.output_tokens, wr.cache_creation_tokens, wr.cache_read_tokens,
+                COALESCE(p.row_count, 0), COALESCE(p.requests, 0), COALESCE(p.failed, 0),
+                COALESCE(p.uncosted, 0), COALESCE(p.prompt_tokens, 0), COALESCE(p.cached_tokens, 0),
+                COALESCE(p.cache_write_tokens, 0), COALESCE(p.completion_tokens, 0),
+                COALESCE(p.reported_cost_nanos, 0)
+           FROM work_runs wr
+           JOIN work_executions we ON we.id = wr.execution_id
+           LEFT JOIN (
+               SELECT run_id, COUNT(*) AS row_count, SUM(requests) AS requests, SUM(failed) AS failed,
+                      SUM(uncosted) AS uncosted, SUM(prompt_tokens) AS prompt_tokens,
+                      SUM(cached_tokens) AS cached_tokens, SUM(cache_write_tokens) AS cache_write_tokens,
+                      SUM(completion_tokens) AS completion_tokens,
+                      SUM(reported_cost_nanos) AS reported_cost_nanos
+                 FROM run_provider_requests
+                WHERE gateway = ?1
+                GROUP BY run_id
+           ) p ON p.run_id = wr.id
+          WHERE we.driver = ?2
+             OR (we.driver IS NULL AND EXISTS (
+                 SELECT 1 FROM execution_driver_decisions d
+                  WHERE d.execution_id = we.id AND d.driver = ?2
+             ))
+             OR EXISTS (
+                 SELECT 1 FROM run_provider_requests gateway_rows
+                  WHERE gateway_rows.run_id = wr.id AND gateway_rows.gateway = ?1
+             )
+          ORDER BY wr.id",
+    )?;
+    let rows = stmt.query_map(params![OPENROUTER_GATEWAY, DRIVER_SLUG_OPENROUTER], |row| {
+        Ok(RunRow {
+            id: row.get(0)?,
+            status: row.get(1)?,
+            provider_never_reached: row.get::<_, i64>(2)? != 0,
+            created_at: row.get(3)?,
+            started_at: row.get(4)?,
+            finished_at: row.get(5)?,
+            input_tokens: row.get(6)?,
+            output_tokens: row.get(7)?,
+            cache_creation_tokens: row.get(8)?,
+            cache_read_tokens: row.get(9)?,
+            request_rows: row.get(10)?,
+            requests: row.get(11)?,
+            failed: row.get(12)?,
+            uncosted: row.get(13)?,
+            prompt_tokens: row.get(14)?,
+            cached_tokens: row.get(15)?,
+            cache_write_tokens: row.get(16)?,
+            completion_tokens: row.get(17)?,
+            reported_cost_nanos: row.get(18)?,
+        })
+    })?;
+    rows.collect::<rusqlite::Result<Vec<_>>>().map_err(Into::into)
+}
+
+fn evaluate_inner(conn: &Connection, now_epoch_s: i64, tz: WeekZone) -> Result<OpenRouterWeeklyBudgetStatus> {
+    let window = week_window_in_tz(now_epoch_s, tz)?;
+    let limit_usd = match load_limit_usd(conn) {
+        Ok(limit) => limit,
+        Err(reason) => return Ok(unavailable_status(window, None, reason)),
+    };
+
+    let mut reported_nanos: i128 = 0;
+    let mut estimated_microusd: i128 = 0;
+    let mut reserved_microusd: i128 = 0;
+    let mut uncosted_runs: u32 = 0;
+    let mut unmeasured_runs: u32 = 0;
+
+    for run in query_runs(conn)? {
+        if !touches_week(&run, &window).map_err(anyhow::Error::msg)? {
+            continue;
+        }
+        if run.provider_never_reached {
+            continue;
+        }
+        reported_nanos = reported_nanos.saturating_add(i128::from(run.reported_cost_nanos.max(0)));
+        let successful = run.requests.saturating_sub(run.failed).max(0);
+        let run_has_tokens = has_run_tokens(&run);
+        let row_tokens = request_tokens(&run);
+        let rows_have_tokens = !row_tokens.is_zero();
+        if run.request_rows > 0 {
+            if run.uncosted > 0 {
+                uncosted_runs = uncosted_runs.saturating_add(1);
+                let tokens = if run_has_tokens {
+                    run_tokens(&run)
+                } else if rows_have_tokens {
+                    row_tokens
+                } else {
+                    PricedTokens::default()
+                };
+                estimated_microusd = estimated_microusd.saturating_add(i128::from(
+                    tokens
+                        .scaled(run.uncosted.min(successful.max(1)), successful.max(1))
+                        .estimate_microusd(),
+                ));
+            }
+        } else if run_has_tokens {
+            estimated_microusd = estimated_microusd.saturating_add(i128::from(run_tokens(&run).estimate_microusd()));
+        } else {
+            let run_is_finished = run.finished_at.is_some()
+                || !matches!(
+                    run.status.as_str(),
+                    "starting" | "active" | "running" | "claimed" | "queued"
+                );
+            if run_is_finished {
+                unmeasured_runs = unmeasured_runs.saturating_add(1);
+                reserved_microusd =
+                    reserved_microusd.saturating_add(i128::from(OPENROUTER_UNMEASURED_RUN_RESERVATION_MICROUSD));
+            }
+        }
+    }
+
+    let reported_microusd = div_ceil_positive(reported_nanos, NANOS_PER_MICROUSD);
+    let spent_microusd = reported_microusd
+        .saturating_add(estimated_microusd)
+        .saturating_add(reserved_microusd);
+    let reserved_microusd = i64::try_from(reserved_microusd).unwrap_or(i64::MAX);
+    let estimated_microusd = i64::try_from(estimated_microusd).unwrap_or(i64::MAX);
+    let reported_microusd = i64::try_from(reported_microusd).unwrap_or(i64::MAX);
+    let spent_microusd = i64::try_from(spent_microusd).unwrap_or(i64::MAX);
+    let limit_microusd = i128::from(limit_usd).saturating_mul(i128::from(MICROUSD_PER_USD));
+    let spent_wide = i128::from(spent_microusd);
+    let spent_text = OpenRouterWeeklyBudgetStatus::format_microusd(spent_microusd);
+    let reset_text = format_epoch_iso8601(window.resets_at_epoch_s);
+    let estimated_text = if estimated_microusd > 0 {
+        format!(
+            " includes {} estimated for missing cost;",
+            OpenRouterWeeklyBudgetStatus::format_microusd(estimated_microusd)
+        )
+    } else {
+        String::new()
+    };
+    let reservation_text = if unmeasured_runs > 0 {
+        format!(
+            " includes {} reserved for {} finished run(s) with no reported data;",
+            OpenRouterWeeklyBudgetStatus::format_microusd(reserved_microusd),
+            unmeasured_runs
+        )
+    } else {
+        String::new()
+    };
+
+    let (state, held, reason) = if spent_wide >= limit_microusd {
+        let reason = if limit_usd == 0 {
+            format!(
+                "OpenRouter weekly dollar limit is $0.00 (no new OpenRouter launches allowed; {spent_text} in OpenRouter-reported usage this week;{estimated_text}{reservation_text} resets {reset_text})."
+            )
+        } else {
+            format!(
+                "OpenRouter weekly dollar limit reached ({spent_text} / ${limit_usd}.00 in OpenRouter-reported usage;{estimated_text}{reservation_text} resets {reset_text})."
+            )
+        };
+        (OpenRouterBudgetState::LimitReached, true, Some(reason))
+    } else if limit_usd > 0
+        && spent_wide.saturating_mul(100)
+            >= limit_microusd.saturating_mul(i128::from(OPENROUTER_BUDGET_NEAR_LIMIT_PERCENT))
+    {
+        let pct = spent_wide.saturating_mul(100) / limit_microusd;
+        (
+            OpenRouterBudgetState::NearLimit,
+            false,
+            Some(format!(
+                "OpenRouter spend is at {pct}% of the weekly dollar limit ({spent_text} / ${limit_usd}.00 in OpenRouter-reported usage;{estimated_text}{reservation_text} resets {reset_text})."
+            )),
+        )
+    } else {
+        (OpenRouterBudgetState::Ok, false, None)
+    };
+
+    Ok(OpenRouterWeeklyBudgetStatus::builder()
+        .week_key(window.week_key)
+        .limit_usd(limit_usd)
+        .spent_microusd(spent_microusd)
+        .reported_microusd(reported_microusd)
+        .estimated_microusd(estimated_microusd)
+        .reserved_microusd(reserved_microusd)
+        .state(state)
+        .held(held)
+        .maybe_reason(reason)
+        .resets_at_epoch_s(window.resets_at_epoch_s)
+        .uncosted_runs(uncosted_runs)
+        .unmeasured_runs(unmeasured_runs)
+        .build())
+}
+
+pub(crate) fn evaluate(conn: &Connection, now_epoch_s: i64, tz: WeekZone) -> OpenRouterWeeklyBudgetStatus {
+    let status = match evaluate_inner(conn, now_epoch_s, tz) {
+        Ok(status) => status,
+        Err(err) => {
+            let window = week_window_in_tz(now_epoch_s, tz).unwrap_or_else(|_| WeekWindow {
+                week_key: "unknown".to_owned(),
+                start_epoch_s: now_epoch_s,
+                resets_at_epoch_s: now_epoch_s.saturating_add(OPENROUTER_WEEKLY_BUDGET_UNAVAILABLE_RECHECK_SECS),
+            });
+            let limit_usd = load_limit_usd(conn).ok();
+            unavailable_status(
+                window,
+                limit_usd,
+                format!("Cannot establish OpenRouter weekly spend: {err:#}. Failing closed."),
+            )
+        }
+    };
+    if enforcement_enabled(conn) {
+        return status;
+    }
+    OpenRouterWeeklyBudgetStatus {
+        state: OpenRouterBudgetState::Ok,
+        held: false,
+        reason: None,
+        ..status
+    }
+}
+
+pub(crate) fn active_wait(
+    conn: &Connection,
+    now_epoch_s: i64,
+    split: Option<boss_protocol::DriverTrafficSplit>,
+) -> Option<DriverAllocationWait> {
+    let status = evaluate(conn, now_epoch_s, WeekZone::Local);
+    if !status.held {
+        return None;
+    }
+    let until_epoch_s = match status.state {
+        OpenRouterBudgetState::LimitReached if status.limit_usd != Some(0) => status.resets_at_epoch_s,
+        _ => now_epoch_s.saturating_add(OPENROUTER_WEEKLY_BUDGET_UNAVAILABLE_RECHECK_SECS),
+    };
+    let message = status
+        .reason
+        .unwrap_or_else(|| "OpenRouter weekly dollar limit is holding new launches.".to_owned());
+    Some(
+        DriverAllocationWait::builder()
+            .drivers(vec![DRIVER_SLUG_OPENROUTER.to_owned()])
+            .until_epoch_s(until_epoch_s)
+            .maybe_split(split)
+            .openrouter_budget(message)
+            .build(),
+    )
+}
+
+#[work_db_boundary::instrument]
+impl WorkDb {
+    pub fn openrouter_weekly_budget_status(&self) -> Result<OpenRouterWeeklyBudgetStatus> {
+        let conn = self.connect()?;
+        Ok(evaluate(
+            &conn,
+            boss_engine_utils::epoch_time::now_epoch_secs(),
+            WeekZone::Local,
+        ))
+    }
+
+    pub fn set_openrouter_weekly_budget_usd(&self, limit_usd: u32) -> Result<OpenRouterWeeklyBudgetStatus> {
+        let mut conn = self.connect()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        tx.execute(
+            "INSERT INTO metadata(key, value) VALUES (?1, ?2)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            params![METADATA_KEY_OPENROUTER_WEEKLY_BUDGET_USD, limit_usd.to_string()],
+        )?;
+        let mut pending = PendingEvents::new();
+        crate::driver_exhaustion::refresh_quota_waiters(&tx, &mut pending)?;
+        commit_and_publish(tx, pending, self.event_bus())?;
+        Ok(evaluate(
+            &conn,
+            boss_engine_utils::epoch_time::now_epoch_secs(),
+            WeekZone::Local,
+        ))
+    }
+
+    pub fn set_openrouter_weekly_budget_enforcement(&self, enabled: bool) -> Result<()> {
+        let mut conn = self.connect()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        tx.execute(
+            "INSERT INTO metadata(key, value) VALUES (?1, ?2)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            params![boss_feature_flags::OPENROUTER_WEEKLY_BUDGET_FLAG, enabled.to_string()],
+        )?;
+        let mut pending = PendingEvents::new();
+        crate::driver_exhaustion::refresh_quota_waiters(&tx, &mut pending)?;
+        commit_and_publish(tx, pending, self.event_bus())?;
+        Ok(())
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_support::open_db;
+    use boss_engine_storage_values::dispatch_wait::DISPATCH_WAIT_REASON_OPENROUTER_BUDGET;
+    use boss_protocol::DRIVER_SLUG_BEDROCK;
+    use chrono::{FixedOffset, TimeZone};
+
+    fn utc() -> FixedOffset {
+        FixedOffset::east_opt(0).unwrap()
+    }
+
+    fn at(year: i32, month: u32, day: u32, hour: u32) -> i64 {
+        utc()
+            .with_ymd_and_hms(year, month, day, hour, 0, 0)
+            .single()
+            .unwrap()
+            .timestamp()
+    }
+
+    fn now() -> i64 {
+        at(2026, 12, 30, 12)
+    }
+
+    fn insert_exec(conn: &Connection, id: &str, driver: Option<&str>) {
+        conn.execute(
+            "INSERT INTO work_executions(id, work_item_id, kind, status, repo_remote_url, created_at, driver)
+             VALUES (?1, ?2, 'chore_implementation', 'completed', 'repo', '100', ?3)",
+            params![id, format!("item-{id}"), driver],
+        )
+        .unwrap();
+    }
+
+    fn insert_run(
+        conn: &Connection,
+        id: &str,
+        exec_id: &str,
+        status: &str,
+        times: (i64, Option<i64>, Option<i64>),
+        tokens: Option<(i64, i64, i64, i64)>,
+        provider_never_reached: bool,
+    ) {
+        let (created, started, finished) = times;
+        conn.execute(
+            "INSERT INTO work_runs(
+                 id, execution_id, agent_id, status, created_at, started_at, finished_at,
+                 input_tokens, output_tokens, cache_creation_tokens, cache_read_tokens,
+                 provider_never_reached
+             ) VALUES (?1, ?2, 'agent', ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+            params![
+                id,
+                exec_id,
+                status,
+                created.to_string(),
+                started.map(|at| at.to_string()),
+                finished.map(|at| at.to_string()),
+                tokens.map(|t| t.0),
+                tokens.map(|t| t.1),
+                tokens.map(|t| t.2),
+                tokens.map(|t| t.3),
+                i64::from(provider_never_reached),
+            ],
+        )
+        .unwrap();
+    }
+
+    fn insert_provider(
+        conn: &Connection,
+        run_id: &str,
+        requests: i64,
+        failed: i64,
+        uncosted: i64,
+        tokens: (i64, i64, i64, i64),
+        reported_cost_nanos: i64,
+    ) {
+        let (prompt_tokens, cached_tokens, cache_write_tokens, completion_tokens) = tokens;
+        conn.execute(
+            "INSERT INTO run_provider_requests(
+                 run_id, gateway, serving_provider, requests, throttled, failed, uncosted,
+                 prompt_tokens, cached_tokens, cache_write_tokens, completion_tokens,
+                 reported_cost_nanos
+             ) VALUES (?1, 'openrouter', 'test/fp8', ?2, 0, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            params![
+                run_id,
+                requests,
+                failed,
+                uncosted,
+                prompt_tokens,
+                cached_tokens,
+                cache_write_tokens,
+                completion_tokens,
+                reported_cost_nanos,
+            ],
+        )
+        .unwrap();
+    }
+
+    fn status_at(db: &WorkDb, now: i64) -> OpenRouterWeeklyBudgetStatus {
+        let conn = db.connect().unwrap();
+        evaluate(&conn, now, WeekZone::Fixed(utc()))
+    }
+
+    fn set_limit(db: &WorkDb, limit: u32) {
+        db.set_metadata(METADATA_KEY_OPENROUTER_WEEKLY_BUDGET_USD, &limit.to_string())
+            .unwrap();
+    }
+
+    fn cost_nanos(usd: i64) -> i64 {
+        usd.saturating_mul(1_000_000_000)
+    }
+
+    #[test]
+    fn default_limit_is_ten_and_below_near_at_and_over_states_are_exact() {
+        let (_dir, db) = open_db();
+        insert_exec(&db.connect().unwrap(), "exec", Some(DRIVER_SLUG_OPENROUTER));
+        let window = week_window_in_tz(now(), WeekZone::Fixed(utc())).unwrap();
+        assert_eq!(window.week_key, "2026-12-28");
+        assert_eq!(window.start_epoch_s, at(2026, 12, 28, 0));
+        assert_eq!(window.resets_at_epoch_s, at(2027, 1, 4, 0));
+
+        let initial = status_at(&db, now());
+        assert_eq!(initial.limit_usd, Some(10));
+        assert_eq!(initial.state, OpenRouterBudgetState::Ok);
+        assert_eq!(initial.spent_microusd, Some(0));
+
+        for (cost_usd, limit, expected) in [
+            (8, 10, OpenRouterBudgetState::Ok),
+            (9, 10, OpenRouterBudgetState::NearLimit),
+            (10, 10, OpenRouterBudgetState::LimitReached),
+            (11, 10, OpenRouterBudgetState::LimitReached),
+            (0, 0, OpenRouterBudgetState::LimitReached),
+        ] {
+            let (_dir, db) = open_db();
+            let conn = db.connect().unwrap();
+            insert_exec(&conn, "exec", Some(DRIVER_SLUG_OPENROUTER));
+            insert_run(
+                &conn,
+                "run",
+                "exec",
+                "completed",
+                (now() - 100, Some(now() - 100), Some(now())),
+                None,
+                false,
+            );
+            insert_provider(&conn, "run", 1, 0, 0, (0, 0, 0, 0), cost_nanos(cost_usd));
+            drop(conn);
+            set_limit(&db, limit);
+            let status = status_at(&db, now());
+            assert_eq!(status.state, expected, "cost={cost_usd} limit={limit}: {status:?}");
+            assert_eq!(status.held, expected == OpenRouterBudgetState::LimitReached);
+            assert_eq!(status.spent_microusd, Some(cost_usd * 1_000_000));
+        }
+    }
+
+    #[test]
+    fn unreadable_limit_and_database_errors_fail_closed() {
+        let (_dir, db) = open_db();
+        db.set_metadata(METADATA_KEY_OPENROUTER_WEEKLY_BUDGET_USD, "ten")
+            .unwrap();
+        let status = status_at(&db, now());
+        assert_eq!(status.state, OpenRouterBudgetState::Unavailable);
+        assert!(status.held);
+        assert!(status.reason.as_deref().unwrap().contains("unreadable"));
+
+        let (_dir, db) = open_db();
+        db.connect()
+            .unwrap()
+            .execute("DROP TABLE run_provider_requests", [])
+            .unwrap();
+        let status = status_at(&db, now());
+        assert_eq!(status.state, OpenRouterBudgetState::Unavailable);
+        assert!(status.held);
+        assert!(status.reason.as_deref().unwrap().contains("Cannot establish"));
+    }
+
+    #[test]
+    fn two_failed_starts_do_not_hold_and_unmarked_finished_runs_reserve_fifty_cents() {
+        let (_dir, db) = open_db();
+        let conn = db.connect().unwrap();
+        insert_exec(&conn, "exec", Some(DRIVER_SLUG_OPENROUTER));
+        for run in ["failed-a", "failed-b"] {
+            insert_run(
+                &conn,
+                run,
+                "exec",
+                "failed",
+                (now() - 100, Some(now() - 100), Some(now())),
+                None,
+                true,
+            );
+        }
+        drop(conn);
+        let status = status_at(&db, now());
+        assert_eq!(status.spent_microusd, Some(0));
+        assert_eq!(status.unmeasured_runs, 0);
+        assert_eq!(status.state, OpenRouterBudgetState::Ok);
+
+        let conn = db.connect().unwrap();
+        for run in ["unknown-a", "unknown-b"] {
+            insert_run(
+                &conn,
+                run,
+                "exec",
+                "failed",
+                (now() - 100, Some(now() - 100), Some(now())),
+                None,
+                false,
+            );
+        }
+        drop(conn);
+        let status = status_at(&db, now());
+        assert_eq!(
+            status.spent_microusd,
+            Some(2 * OPENROUTER_UNMEASURED_RUN_RESERVATION_MICROUSD)
+        );
+        assert_eq!(status.unmeasured_runs, 2);
+        assert_eq!(
+            status.reserved_microusd,
+            Some(2 * OPENROUTER_UNMEASURED_RUN_RESERVATION_MICROUSD)
+        );
+        assert_eq!(status.state, OpenRouterBudgetState::Ok);
+    }
+
+    #[test]
+    fn uncosted_responses_are_priced_at_the_dearest_approved_endpoint() {
+        let (_dir, db) = open_db();
+        let conn = db.connect().unwrap();
+        insert_exec(&conn, "exec", Some(DRIVER_SLUG_OPENROUTER));
+        insert_run(
+            &conn,
+            "run",
+            "exec",
+            "completed",
+            (now() - 100, Some(now() - 100), Some(now())),
+            Some((2_000_000, 2_000_000, 0, 0)),
+            false,
+        );
+        insert_provider(&conn, "run", 2, 0, 1, (0, 0, 0, 0), 0);
+        drop(conn);
+        let status = status_at(&db, now());
+        assert_eq!(status.reported_microusd, Some(0));
+        assert_eq!(status.estimated_microusd, Some(475_000));
+        assert_eq!(status.spent_microusd, Some(475_000));
+        assert_eq!(status.uncosted_runs, 1);
+        assert_eq!(status.state, OpenRouterBudgetState::Ok);
+    }
+
+    #[test]
+    fn row_tokens_are_used_when_a_costed_run_has_no_work_run_tokens() {
+        let (_dir, db) = open_db();
+        let conn = db.connect().unwrap();
+        insert_exec(&conn, "exec", Some(DRIVER_SLUG_OPENROUTER));
+        insert_run(
+            &conn,
+            "run",
+            "exec",
+            "completed",
+            (now() - 100, Some(now() - 100), Some(now())),
+            None,
+            false,
+        );
+        insert_provider(&conn, "run", 1, 0, 1, (1_000_000, 900_000, 0, 100_000), 0);
+        drop(conn);
+        let status = status_at(&db, now());
+        assert_eq!(status.estimated_microusd, Some(49_750));
+        assert_eq!(status.spent_microusd, Some(49_750));
+    }
+
+    #[test]
+    fn tokens_without_request_rows_are_estimated_and_inflight_rows_count() {
+        let (_dir, db) = open_db();
+        let conn = db.connect().unwrap();
+        insert_exec(&conn, "exec", Some(DRIVER_SLUG_OPENROUTER));
+        insert_run(
+            &conn,
+            "run",
+            "exec",
+            "completed",
+            (now() - 100, Some(now() - 100), Some(now())),
+            Some((1_000_000, 1_000_000, 0, 0)),
+            false,
+        );
+        drop(conn);
+        let status = status_at(&db, now());
+        assert_eq!(status.estimated_microusd, Some(475_000));
+        assert_eq!(status.spent_microusd, Some(475_000));
+
+        let (_dir, db) = open_db();
+        let conn = db.connect().unwrap();
+        insert_exec(&conn, "exec", Some(DRIVER_SLUG_OPENROUTER));
+        insert_run(
+            &conn,
+            "run",
+            "exec",
+            "active",
+            (now() - 100, Some(now() - 100), None),
+            None,
+            false,
+        );
+        insert_provider(&conn, "run", 1, 0, 0, (0, 0, 0, 0), cost_nanos(2));
+        drop(conn);
+        assert_eq!(status_at(&db, now()).spent_microusd, Some(2_000_000));
+        let conn = db.connect().unwrap();
+        conn.execute(
+            "UPDATE run_provider_requests SET reported_cost_nanos = ?2 WHERE run_id = ?1",
+            params!["run", cost_nanos(3)],
+        )
+        .unwrap();
+        drop(conn);
+        assert_eq!(status_at(&db, now()).spent_microusd, Some(3_000_000));
+    }
+
+    #[test]
+    fn a_run_crossing_the_week_boundary_counts_in_both_weeks() {
+        let (_dir, db) = open_db();
+        let conn = db.connect().unwrap();
+        insert_exec(&conn, "exec", Some(DRIVER_SLUG_OPENROUTER));
+        let monday = at(2027, 1, 4, 0);
+        insert_run(
+            &conn,
+            "cross",
+            "exec",
+            "completed",
+            (monday - 1, Some(monday - 1), Some(monday + 1)),
+            None,
+            false,
+        );
+        insert_provider(&conn, "cross", 1, 0, 0, (0, 0, 0, 0), cost_nanos(3));
+        insert_run(
+            &conn,
+            "old",
+            "exec",
+            "completed",
+            (
+                at(2026, 12, 20, 0),
+                Some(at(2026, 12, 20, 0)),
+                Some(at(2026, 12, 21, 0)),
+            ),
+            None,
+            false,
+        );
+        insert_provider(&conn, "old", 1, 0, 0, (0, 0, 0, 0), cost_nanos(7));
+        drop(conn);
+
+        let current = status_at(&db, at(2027, 1, 6, 12));
+        assert_eq!(current.week_key, "2027-01-04");
+        assert_eq!(current.spent_microusd, Some(3_000_000));
+        let previous = status_at(&db, at(2027, 1, 3, 12));
+        assert_eq!(previous.week_key, "2026-12-28");
+        assert_eq!(previous.spent_microusd, Some(3_000_000));
+
+        set_limit(&db, 3);
+        let held = status_at(&db, at(2027, 1, 6, 12));
+        assert_eq!(held.state, OpenRouterBudgetState::LimitReached);
+        assert_eq!(held.resets_at_epoch_s, at(2027, 1, 11, 0));
+        let next_week = status_at(&db, at(2027, 1, 13, 12));
+        assert_eq!(next_week.week_key, "2027-01-11");
+        assert_eq!(next_week.spent_microusd, Some(0));
+        assert_eq!(next_week.state, OpenRouterBudgetState::Ok);
+        assert!(!next_week.held);
+    }
+
+    #[test]
+    fn limit_zero_unreadable_limit_and_kill_switch_drive_the_wait() {
+        let (_dir, db) = open_db();
+        set_limit(&db, 0);
+        {
+            let conn = db.connect().unwrap();
+            let wait = crate::openrouter_budget::active_wait(&conn, now(), None).unwrap();
+            assert_eq!(wait.wait_source(), DISPATCH_WAIT_REASON_OPENROUTER_BUDGET);
+            let err = crate::driver_exhaustion::available_drivers(&conn, &[DRIVER_SLUG_OPENROUTER], None).unwrap_err();
+            let wait = err.downcast_ref::<DriverAllocationWait>().unwrap();
+            assert_eq!(wait.wait_source(), DISPATCH_WAIT_REASON_OPENROUTER_BUDGET);
+            assert!(wait.to_string().contains("$0.00"));
+        }
+
+        set_limit(&db, 10);
+        {
+            let conn = db.connect().unwrap();
+            assert!(crate::openrouter_budget::active_wait(&conn, now(), None).is_none());
+        }
+        set_limit(&db, 0);
+        db.set_metadata(boss_feature_flags::OPENROUTER_WEEKLY_BUDGET_FLAG, "false")
+            .unwrap();
+        let status = status_at(&db, now());
+        assert_eq!(status.state, OpenRouterBudgetState::Ok);
+        assert!(!status.held);
+        {
+            let conn = db.connect().unwrap();
+            assert!(crate::openrouter_budget::active_wait(&conn, now(), None).is_none());
+            assert!(crate::driver_exhaustion::available_drivers(&conn, &[DRIVER_SLUG_OPENROUTER], None).is_ok());
+        }
+
+        db.set_metadata(boss_feature_flags::OPENROUTER_WEEKLY_BUDGET_FLAG, "true")
+            .unwrap();
+        let conn = db.connect().unwrap();
+        assert!(crate::openrouter_budget::active_wait(&conn, now(), None).is_some());
+    }
+
+    #[test]
+    fn openrouter_spend_is_independent_of_bedrock() {
+        let (_dir, db) = open_db();
+        let conn = db.connect().unwrap();
+        insert_exec(&conn, "openrouter-exec", Some(DRIVER_SLUG_OPENROUTER));
+        insert_run(
+            &conn,
+            "openrouter-run",
+            "openrouter-exec",
+            "completed",
+            (now() - 100, Some(now() - 100), Some(now())),
+            None,
+            false,
+        );
+        insert_provider(&conn, "openrouter-run", 1, 0, 0, (0, 0, 0, 0), cost_nanos(20));
+        insert_exec(&conn, "bedrock-exec", Some(DRIVER_SLUG_BEDROCK));
+        insert_run(
+            &conn,
+            "bedrock-run",
+            "bedrock-exec",
+            "completed",
+            (now() - 100, Some(now() - 100), Some(now())),
+            None,
+            true,
+        );
+        drop(conn);
+        let status = status_at(&db, now());
+        assert_eq!(status.spent_microusd, Some(20_000_000));
+        assert_eq!(status.state, OpenRouterBudgetState::LimitReached);
+        assert_eq!(db.bedrock_monthly_budget_status().unwrap().spent_microusd, Some(0));
+    }
+}

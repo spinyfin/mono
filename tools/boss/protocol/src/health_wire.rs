@@ -130,6 +130,8 @@ pub enum ConditionKind {
     /// New Bedrock launches are held because the monthly dollar limit was reached
     /// or spend cannot be established (fail closed).
     BedrockBudgetHeld,
+    OpenRouterBudgetNearLimit,
+    OpenRouterBudgetHeld,
 }
 
 impl ConditionKind {
@@ -153,6 +155,8 @@ impl ConditionKind {
             Self::DriverThrottlingStorm => "driver_throttling_storm",
             Self::BedrockBudgetNearLimit => "bedrock_budget_near_limit",
             Self::BedrockBudgetHeld => "bedrock_budget_held",
+            Self::OpenRouterBudgetNearLimit => "openrouter_budget_near_limit",
+            Self::OpenRouterBudgetHeld => "openrouter_budget_held",
         }
     }
 }

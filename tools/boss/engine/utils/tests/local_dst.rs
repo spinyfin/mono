@@ -32,3 +32,26 @@ fn the_end_of_a_repeat_happens_once() {
     // 25 October 2026: 03:00 is CET (UTC+1), not the repeated 02:00 CEST.
     assert_eq!(utc("2026-10-25 03:00"), "2026-10-25T02:00:00Z");
 }
+
+#[test]
+fn a_local_week_starts_monday_and_uses_each_boundary_offsets() {
+    use boss_engine_utils::format_local::local_week_window;
+
+    let (key, start, end) = local_week_window(parse_local_datetime("2026-12-16 12:00").unwrap()).unwrap();
+    assert_eq!(key, "2026-12-14");
+    assert_eq!(start, parse_local_datetime("2026-12-14 00:00").unwrap());
+    assert_eq!(end, parse_local_datetime("2026-12-21 00:00").unwrap());
+    assert_eq!(end - start, 168 * 3_600);
+
+    let (key, start, end) = local_week_window(parse_local_datetime("2026-10-21 12:00").unwrap()).unwrap();
+    assert_eq!(key, "2026-10-19");
+    assert_eq!(start, parse_local_datetime("2026-10-19 00:00").unwrap());
+    assert_eq!(end, parse_local_datetime("2026-10-26 00:00").unwrap());
+    assert_eq!(end - start, 169 * 3_600, "fall-back week has a repeated hour");
+
+    let (key, start, end) = local_week_window(parse_local_datetime("2027-03-24 12:00").unwrap()).unwrap();
+    assert_eq!(key, "2027-03-22");
+    assert_eq!(start, parse_local_datetime("2027-03-22 00:00").unwrap());
+    assert_eq!(end, parse_local_datetime("2027-03-29 00:00").unwrap());
+    assert_eq!(end - start, 167 * 3_600, "spring-forward week loses an hour");
+}

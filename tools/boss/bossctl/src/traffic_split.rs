@@ -5,7 +5,7 @@ use boss_protocol::{
     BedrockBudgetState, BedrockConcurrencyLimit, BedrockMonthlyBudgetStatus, DRIVER_LABEL_AGY_3P, DRIVER_QUOTA_ORDER,
     DRIVER_SLUG_AGY, DRIVER_SLUG_AGY_3P, DRIVER_SLUG_BEDROCK, DRIVER_SLUG_CLAUDE, DRIVER_SLUG_CODEX, DRIVER_SLUG_GROK,
     DRIVER_SLUG_KIRO, DriverEffectiveRouting, DriverPacingOverride, DriverPacingStatus, DriverTrafficLevel,
-    DriverTrafficLevelsStatus, DriverTrafficSplit, FrontendEvent, FrontendRequest,
+    DriverTrafficLevelsStatus, DriverTrafficSplit, FrontendEvent, FrontendRequest, OpenRouterWeeklyBudgetStatus,
 };
 
 #[derive(Debug, Default, PartialEq, Eq, bon::Builder)]
@@ -180,6 +180,83 @@ fn bedrock_concurrency_lines(cap: &BedrockConcurrencyLimit) -> Vec<String> {
     lines
 }
 
+fn openrouter_budget_lines(budget: &OpenRouterWeeklyBudgetStatus) -> Vec<String> {
+    let mut lines = vec![format!("OpenRouter weekly budget: {}", budget.summary())];
+    if let Some(reason) = &budget.reason {
+        lines.push(format!("  {reason}"));
+    }
+    lines.push(format!(
+        "  Week resets at: {}",
+        boss_engine_utils::iso8601::format_epoch_iso8601(budget.resets_at_epoch_s)
+    ));
+    if let Some(estimated) = budget.estimated_microusd {
+        lines.push(format!(
+            "  Estimated portion: {} (OpenRouter-reported usage; the 5.5% card fee is excluded).",
+            OpenRouterWeeklyBudgetStatus::format_microusd(estimated)
+        ));
+    }
+    if let Some(reserved) = budget.reserved_microusd.filter(|reserved| *reserved > 0) {
+        lines.push(format!(
+            "  Reserved portion: {} for finished run(s) with no reported data.",
+            OpenRouterWeeklyBudgetStatus::format_microusd(reserved)
+        ));
+    }
+    lines.push(
+        "  Zero blocks all new OpenRouter launches; there is no unlimited value. Runs already in progress finish and can overshoot the limit."
+            .to_owned(),
+    );
+    lines
+}
+
+fn openrouter_budget_json(budget: &OpenRouterWeeklyBudgetStatus) -> Result<serde_json::Value> {
+    let mut value = serde_json::to_value(budget)?;
+    value["spent_usd"] = match budget.spent_usd() {
+        Some(usd) => serde_json::json!(usd),
+        None => serde_json::Value::Null,
+    };
+    value["estimated_usd"] = match budget.estimated_usd() {
+        Some(usd) => serde_json::json!(usd),
+        None => serde_json::Value::Null,
+    };
+    value["estimate_label"] = serde_json::Value::String(
+        "OpenRouter-reported usage; missing costs priced at the dearest approved endpoint; excludes the 5.5% card fee"
+            .to_owned(),
+    );
+    Ok(value)
+}
+
+pub(crate) async fn run_openrouter_budget(socket_path: &Option<String>, json: bool, set: Option<u32>) -> Result<()> {
+    let (view, audited) = match set {
+        Some(limit_usd) => (
+            request(socket_path, FrontendRequest::SetOpenRouterWeeklyBudget { limit_usd }).await?,
+            true,
+        ),
+        None => (read(socket_path).await?, false),
+    };
+    let Some(budget) = &view.routing.openrouter_budget else {
+        bail!("engine did not report openrouter_budget status");
+    };
+    let output = render_openrouter_budget(budget, json, audited)?;
+    println!("{output}");
+    Ok(())
+}
+
+fn render_openrouter_budget(budget: &OpenRouterWeeklyBudgetStatus, json: bool, audited: bool) -> Result<String> {
+    if json {
+        let mut value = openrouter_budget_json(budget)?;
+        if audited {
+            value["audited"] = serde_json::Value::Bool(true);
+        }
+        Ok(serde_json::to_string(&value)?)
+    } else {
+        let mut lines = openrouter_budget_lines(budget);
+        if audited {
+            lines.push("recorded in engine audit log".to_owned());
+        }
+        Ok(lines.join("\n"))
+    }
+}
+
 fn bedrock_budget_lines(budget: &BedrockMonthlyBudgetStatus) -> Vec<String> {
     let mut lines = vec![format!("Bedrock monthly budget: {}", budget.summary())];
     if let Some(reason) = &budget.reason {
@@ -268,6 +345,9 @@ fn render_with_audit(view: &TrafficSplitView, json: bool, audited: bool) -> Resu
         }
         if let Some(budget) = &view.routing.bedrock_budget {
             result["bedrock_budget"] = bedrock_budget_json(budget)?;
+        }
+        if let Some(budget) = &view.routing.openrouter_budget {
+            result["openrouter_budget"] = openrouter_budget_json(budget)?;
         }
         if !view.routing.pacing.is_empty() {
             result["pacing"] = serde_json::to_value(&view.routing.pacing)?;
@@ -358,6 +438,9 @@ fn render_with_audit(view: &TrafficSplitView, json: bool, audited: bool) -> Resu
         }
         if let Some(budget) = &view.routing.bedrock_budget {
             lines.extend(bedrock_budget_lines(budget));
+        }
+        if let Some(budget) = &view.routing.openrouter_budget {
+            lines.extend(openrouter_budget_lines(budget));
         }
         if audited {
             lines.push("recorded in engine audit log".to_owned());
@@ -743,6 +826,7 @@ mod tests {
                 bedrock_concurrency: None,
                 bedrock_max_workers: None,
                 bedrock_budget: None,
+                openrouter_budget: None,
                 pacing: Vec::new(),
             },
             levels: DriverTrafficLevelsStatus::default(),
@@ -771,6 +855,7 @@ mod tests {
                 bedrock_concurrency: None,
                 bedrock_max_workers: None,
                 bedrock_budget: None,
+                openrouter_budget: None,
                 pacing: Vec::new(),
             },
             levels: DriverTrafficLevelsStatus::default(),
@@ -811,6 +896,7 @@ mod tests {
                 bedrock_concurrency: None,
                 bedrock_max_workers: None,
                 bedrock_budget: None,
+                openrouter_budget: None,
                 pacing: Vec::new(),
             },
             levels: DriverTrafficLevelsStatus::default(),
@@ -1261,6 +1347,7 @@ mod tests {
                 bedrock_concurrency: None,
                 bedrock_max_workers: None,
                 bedrock_budget: None,
+                openrouter_budget: None,
                 pacing: vec![status.clone()],
             },
             levels: DriverTrafficLevelsStatus::default(),
@@ -1318,6 +1405,7 @@ mod tests {
                         bedrock_concurrency: None,
                         bedrock_max_workers: None,
                         bedrock_budget: None,
+                        openrouter_budget: None,
                         pacing: vec![
                             DriverPacingStatus::builder()
                                 .driver("claude")
@@ -1387,6 +1475,35 @@ mod tests {
         .validate_and_split()
         .unwrap();
         assert_eq!(kiro.as_deref(), Some("kiro"));
+    }
+
+    #[test]
+    fn render_openrouter_budget_labels_reported_usage_and_estimated_part() {
+        let budget = OpenRouterWeeklyBudgetStatus::builder()
+            .week_key("2026-12-28")
+            .limit_usd(10)
+            .spent_microusd(9_500_000)
+            .reported_microusd(9_000_000)
+            .estimated_microusd(500_000)
+            .reserved_microusd(0)
+            .state(boss_protocol::OpenRouterBudgetState::NearLimit)
+            .held(false)
+            .reason("OpenRouter spend is at 95% of the weekly dollar limit.")
+            .resets_at_epoch_s(1_798_761_600)
+            .build();
+        let text = render_openrouter_budget(&budget, false, true).unwrap();
+        assert!(text.contains("OpenRouter-reported usage"), "{text}");
+        assert!(text.contains("estimated"), "{text}");
+        assert!(text.contains("5.5% card fee"), "{text}");
+        assert!(text.contains("Week resets at:"), "{text}");
+        assert!(text.contains("recorded in engine audit log"), "{text}");
+        let json: serde_json::Value =
+            serde_json::from_str(&render_openrouter_budget(&budget, true, false).unwrap()).unwrap();
+        assert_eq!(json["limit_usd"], 10);
+        assert_eq!(json["spent_usd"], 9.5);
+        assert_eq!(json["estimated_usd"], 0.5);
+        assert_eq!(json["state"], "near_limit");
+        assert!(json["estimate_label"].as_str().unwrap().contains("5.5%"));
     }
 
     #[test]

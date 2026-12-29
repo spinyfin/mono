@@ -2295,6 +2295,20 @@ async fn acp_worker_spawn_failure_aborts_tmux_process_without_leaking_slot() {
     );
 }
 
+#[test]
+fn openrouter_acp_start_failures_are_pre_provider_only_for_openrouter_accounting() {
+    let error = StartWorkerError::AcpWorker("handshake timed out".into());
+    assert!(!error.provider_never_reached());
+    assert!(error.provider_never_reached_for(boss_protocol::DRIVER_SLUG_OPENROUTER));
+    assert!(!error.provider_never_reached_for(boss_protocol::DRIVER_SLUG_BEDROCK));
+
+    let unconfirmed = StartWorkerError::AcpWorkerAbortFailed {
+        error: "handshake timed out".into(),
+        reason: "tmux teardown refused".into(),
+    };
+    assert!(!unconfirmed.provider_never_reached_for(boss_protocol::DRIVER_SLUG_OPENROUTER));
+}
+
 #[tokio::test]
 async fn acp_worker_spawn_failure_with_unconfirmed_abort_surfaces_abort_failed_error() {
     let workspace = TempDir::new().unwrap();

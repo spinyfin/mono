@@ -1363,6 +1363,11 @@ async fn apply_driver_flags(server_state: &Arc<ServerState>, name: &str, enabled
         server_state.execution_coordinator.kick();
         server_state.publish_driver_availability_if_changed().await;
     }
+    if name == boss_feature_flags::OPENROUTER_WEEKLY_BUDGET_FLAG {
+        server_state.work_db.set_openrouter_weekly_budget_enforcement(enabled)?;
+        server_state.execution_coordinator.kick();
+        server_state.publish_driver_availability_if_changed().await;
+    }
     Ok(())
 }
 
@@ -1912,6 +1917,44 @@ pub(super) async fn handle_set_bedrock_monthly_budget(ctx: Dispatch, req: Fronte
         }
         Err(err) => {
             tracing::warn!(limit_usd, %err, "bedrock_monthly_budget: rejected");
+            send_work_error(&sink, &request_id, err);
+        }
+    }
+}
+
+pub(super) async fn handle_set_openrouter_weekly_budget(ctx: Dispatch, req: FrontendRequest) {
+    let Dispatch {
+        server_state,
+        work_db,
+        sink,
+        request_id,
+        peer_pid,
+        ..
+    } = ctx;
+    let FrontendRequest::SetOpenRouterWeeklyBudget { limit_usd } = req else {
+        unreachable!()
+    };
+    let before = work_db.openrouter_weekly_budget_status().ok().and_then(|s| s.limit_usd);
+    match work_db.set_openrouter_weekly_budget_usd(limit_usd) {
+        Ok(status) => {
+            let caller_class = server_state.flag_change_caller_class(peer_pid, DEFAULT_FLAG_CHANGE_SOURCE);
+            boss_engine_runtime::audit::record_event(
+                "openrouter_weekly_budget_changed",
+                &serde_json::json!({
+                    "action": "set",
+                    "caller_class": caller_class,
+                    "setting": boss_work_db::METADATA_KEY_OPENROUTER_WEEKLY_BUDGET_USD,
+                    "old_value": before,
+                    "new_value": status.limit_usd,
+                    "request_id": request_id,
+                }),
+            );
+            server_state.execution_coordinator.kick();
+            let event = server_state.publish_and_traffic_split_event().await;
+            send_response(&sink, &request_id, event);
+        }
+        Err(err) => {
+            tracing::warn!(limit_usd, %err, "openrouter_weekly_budget: rejected");
             send_work_error(&sink, &request_id, err);
         }
     }

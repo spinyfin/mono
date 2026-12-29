@@ -897,6 +897,7 @@ mod mappers;
 mod merge;
 mod metrics_db;
 mod navigator_projection;
+mod openrouter_budget;
 mod openrouter_concurrency;
 mod operator_answer_outcome;
 mod operator_disposition;
@@ -1109,6 +1110,10 @@ pub use mappers::ProducerConflictInsertInput;
 pub use mappers::SpeculativeConflictInsertInput;
 pub use mappers::*;
 pub use merge::*;
+pub use openrouter_budget::{
+    METADATA_KEY_OPENROUTER_WEEKLY_BUDGET_USD, OPENROUTER_UNMEASURED_RUN_RESERVATION_MICROUSD,
+    OPENROUTER_WEEKLY_BUDGET_UNAVAILABLE_RECHECK_SECS,
+};
 pub use origin_gaps::{BlockerKind, OriginGap, OriginGapIntake, OriginGapIntakeOutcome, OriginGapKindCount};
 pub use output_types::AutomationDedupSuppression;
 pub use output_types::AutomationSiblingTask;
