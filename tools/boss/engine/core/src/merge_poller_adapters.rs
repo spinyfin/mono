@@ -793,9 +793,10 @@ impl boss_engine_merge_poller::SweepHost for CoreSweepHost {
         work_db: &WorkDb,
         publisher: &dyn ExecutionPublisher,
         probes: &HashMap<String, Result<PrLifecycleProbe, String>>,
+        expected_urls: Option<&std::collections::HashSet<String>>,
     ) -> Vec<crate::work::CiContinuation> {
         let report = DraftPrPublisher::new(work_db, self.merge.draft_github.as_ref())
-            .reconcile_ci_continuations(probes, boss_engine_utils::epoch_time::now_epoch_secs())
+            .reconcile_ci_continuations_for(probes, expected_urls, boss_engine_utils::epoch_time::now_epoch_secs())
             .await;
         for (product_id, work_item_id) in report.changed_items {
             publisher
@@ -811,6 +812,7 @@ impl boss_engine_merge_poller::SweepHost for CoreSweepHost {
         publisher: &dyn ExecutionPublisher,
         watches: &[DraftWatch],
         probes: &HashMap<String, Result<PrLifecycleProbe, String>>,
+        expected_urls: Option<&std::collections::HashSet<String>>,
     ) {
         // Without declared outcomes nothing records delivery, so the pass
         // infers it from a run that stopped successfully.
@@ -824,9 +826,10 @@ impl boss_engine_merge_poller::SweepHost for CoreSweepHost {
             .is_none_or(|flags| flags.is_enabled(boss_feature_flags::DRAFT_PR_ADOPTION_BRANCH_GATE_FLAG));
         let report = DraftPrPublisher::new(work_db, self.merge.draft_github.as_ref())
             .with_adopt_branch_gate(adopt_branch_gate)
-            .publish_ready(
+            .publish_ready_for(
                 watches,
                 probes,
+                expected_urls,
                 declarations_required,
                 boss_engine_utils::epoch_time::now_epoch_secs(),
             )

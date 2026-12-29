@@ -22,6 +22,7 @@ use boss_work_db::{DraftAttemptFailure, DraftBlocker, DraftClaim, WorkDb};
 
 mod checks;
 mod continuation;
+mod continuation_diagnostics;
 mod github;
 mod pass;
 

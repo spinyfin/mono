@@ -529,6 +529,9 @@ pub struct WorkDb {
     /// dispatch chain guard; see [`EngineRebaseHold`].
     #[builder(default)]
     engine_rebase_holds: Arc<Mutex<engine_rebase_hold::EngineRebaseHolds>>,
+    /// Per-head diagnostic keys shared by short-lived continuation publishers.
+    #[builder(default)]
+    ci_continuation_diagnostics: Arc<Mutex<ci_continuation::DiagnosticKeys>>,
     /// The engine event bus this `WorkDb` (and every clone of it) publishes
     /// state-transition events onto — see `crate::event_publish`. Defaults
     /// to a private bus with no subscribers when `WorkDb` is opened
@@ -565,6 +568,7 @@ impl Clone for WorkDb {
             conn: Arc::clone(&self.conn),
             ingress_writer: Arc::clone(&self.ingress_writer),
             engine_rebase_holds: Arc::clone(&self.engine_rebase_holds),
+            ci_continuation_diagnostics: Arc::clone(&self.ci_continuation_diagnostics),
             event_bus: Arc::clone(&self.event_bus),
             dispatch_events: Arc::clone(&self.dispatch_events),
             persona_metrics: Arc::clone(&self.persona_metrics),
@@ -1031,7 +1035,7 @@ pub use candidate_review::enqueue_candidate_review_in_transaction;
 pub use candidate_tasks::{CandidateIntake, CandidateIntakeOutcome, CandidateOrigin, CandidateTask};
 pub use chain_helpers::*;
 pub use ci::*;
-pub use ci_continuation::{CiAcceptance, CiContinuation, CiContinuationState};
+pub use ci_continuation::{CiAcceptance, CiContinuation, CiContinuationBlocker, CiContinuationState};
 pub use conflict::*;
 pub use coordinator::*;
 pub use cost_report_db::RunQueryFilter;

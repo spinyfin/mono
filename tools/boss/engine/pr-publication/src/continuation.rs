@@ -6,13 +6,15 @@
 //! failure stays with the CI watch, and admitting the owed review with the
 //! caller.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use anyhow::Result;
 use boss_engine_storage_values::attention_kinds::PR_CI_CONTINUATION_STALLED;
+use boss_observation_contracts::ci_observations::CiCompleteness;
 use boss_observation_contracts::{OpenPrMergeability, PrLifecycleProbe, PrLifecycleState};
 use boss_work_db::{CiContinuation, CiContinuationState};
 
+use crate::continuation_diagnostics::{self as diagnostics, HeadVerdict};
 use crate::github::publication_target;
 use crate::{DraftPrPublisher, RequiredChecks, RequiredContexts, TARGET_READ_TIMEOUT, required_checks};
 
@@ -43,6 +45,18 @@ impl DraftPrPublisher<'_> {
         probes: &HashMap<String, Result<PrLifecycleProbe, String>>,
         now: i64,
     ) -> ContinuationReport {
+        self.reconcile_ci_continuations_for(probes, None, now).await
+    }
+
+    /// Reconcile open CI continuations against `probes`. When `expected_urls`
+    /// is `Some`, only those URLs are treated as missing a probe if absent from
+    /// `probes`, avoiding false `probe_absent` diagnostics on targeted passes.
+    pub async fn reconcile_ci_continuations_for(
+        &self,
+        probes: &HashMap<String, Result<PrLifecycleProbe, String>>,
+        expected_urls: Option<&HashSet<String>>,
+        now: i64,
+    ) -> ContinuationReport {
         let mut report = ContinuationReport::default();
         match self.db.retire_finished_ci_continuations() {
             Ok(retired) => {
@@ -60,11 +74,19 @@ impl DraftPrPublisher<'_> {
                 return report;
             }
         };
+        self.db.retain_ci_continuation_diagnostics(&rows);
         for row in rows {
             // A parked card gets no reactions; the next pass after an un-park
             // judges whatever its head shows then.
             if self.db.is_parked_or_assume_not(&row.work_item_id, "ci continuation") {
+                diagnostics::held(self.db, &row, None, &row.head, "parked", &());
                 continue;
+            }
+            let expected_probe = expected_urls.is_none_or(|urls| urls.contains(&row.pr_url));
+            match probes.get(&row.pr_url) {
+                None if expected_probe => diagnostics::held(self.db, &row, None, &row.head, "probe_absent", &()),
+                Some(Err(error)) => diagnostics::held(self.db, &row, None, &row.head, "probe_failed", error),
+                _ => {}
             }
             let probe = probes.get(&row.pr_url).and_then(|probe| probe.as_ref().ok());
             if let Err(error) = self.advance_continuation(&row, probe, now, &mut report).await {
@@ -87,16 +109,29 @@ impl DraftPrPublisher<'_> {
             && let Some(head) = probe.head_ref_oid.as_deref().filter(|head| !head.is_empty())
         {
             let conflicted = open.mergeability == OpenPrMergeability::Conflict;
+            let mut evaluation = diagnostics::Evaluation {
+                db: self.db,
+                row,
+                probe,
+                head,
+                finished: false,
+            };
             let verdict = self.head_verdict(probe, head, conflicted).await;
-            let observed = match verdict {
+            evaluation.finished = true;
+            let observed = match verdict.verdict {
                 RequiredChecks::NoneRequired | RequiredChecks::Passed if !conflicted => {
-                    if let Some(released) = self.db.satisfy_ci_continuation(&row.pr_url, head)? {
-                        self.clear_stall(row, report);
-                        report.changed(row);
-                        if released.review_pending {
-                            report.review_due.push(released);
+                    match self.db.satisfy_ci_continuation_with_reason(&row.pr_url, head)? {
+                        Ok(released) => {
+                            self.clear_stall(row, report);
+                            report.changed(row);
+                            if released.review_pending {
+                                report.review_due.push(released);
+                            }
+                            return Ok(());
                         }
-                        return Ok(());
+                        Err(blocker) => {
+                            diagnostics::held(self.db, row, Some(probe), head, &format!("{blocker:?}"), &verdict)
+                        }
                     }
                     if head != row.accepted_head {
                         passed_undelivered = Some(head);
@@ -108,6 +143,20 @@ impl DraftPrPublisher<'_> {
                 // Nothing was learned about an unchanged head.
                 _ => (head != row.head).then_some(CiContinuationState::Waiting),
             };
+            if !matches!(verdict.verdict, RequiredChecks::NoneRequired | RequiredChecks::Passed) || conflicted {
+                diagnostics::held(
+                    self.db,
+                    row,
+                    Some(probe),
+                    head,
+                    &if conflicted {
+                        "merge_conflict".to_owned()
+                    } else {
+                        format!("{}:{:?}", verdict.reason, verdict.verdict)
+                    },
+                    &verdict,
+                );
+            }
             if let Some(state) = observed
                 && self.db.observe_ci_continuation(&row.pr_url, head, state)?
             {
@@ -115,6 +164,15 @@ impl DraftPrPublisher<'_> {
                 report.changed(row);
                 return Ok(());
             }
+        } else if let Some(probe) = probe {
+            diagnostics::held(
+                self.db,
+                row,
+                Some(probe),
+                &row.head,
+                "probe_not_open_or_missing_head",
+                &(),
+            );
         }
         if row.state != CiContinuationState::Satisfied
             && now.saturating_sub(row.state_changed_at) >= CI_STALL_SECS
@@ -129,22 +187,44 @@ impl DraftPrPublisher<'_> {
 
     /// What `head` shows. The base branch's rules are read only when the
     /// observation alone cannot settle it.
-    async fn head_verdict(&self, probe: &PrLifecycleProbe, head: &str, conflicted: bool) -> RequiredChecks {
+    async fn head_verdict(&self, probe: &PrLifecycleProbe, head: &str, conflicted: bool) -> HeadVerdict {
         let listed = required_checks(probe.ci_checks.as_ref(), &RequiredContexts::Unknown);
         if conflicted || listed != RequiredChecks::Unknown {
-            return listed;
+            return HeadVerdict::new(listed, "listed_required_checks_unsettled");
         }
         let Some(node_id) = probe.node_id.as_deref() else {
-            return RequiredChecks::Unknown;
+            return HeadVerdict::new(RequiredChecks::Unknown, "node_id_missing");
         };
         match tokio::time::timeout(TARGET_READ_TIMEOUT, publication_target(self.github, node_id)).await {
-            Ok(Ok(target)) if target.head == head => required_checks(probe.ci_checks.as_ref(), &target.required),
-            Ok(Ok(_)) => RequiredChecks::Unknown,
-            Ok(Err(error)) => {
-                tracing::warn!(pr_url = %probe.url, ?error, "could not read the required checks");
-                RequiredChecks::Unknown
+            Ok(Ok(target)) => {
+                let verdict = if target.head == head {
+                    required_checks(probe.ci_checks.as_ref(), &target.required)
+                } else {
+                    RequiredChecks::Unknown
+                };
+                let reason = if target.head != head {
+                    "target_head_changed"
+                } else {
+                    match probe.ci_checks.as_ref().map(|c| &c.completeness) {
+                        None => "checks_missing",
+                        Some(CiCompleteness::Incomplete { .. }) => "checks_incomplete",
+                        _ => "required_checks_verdict",
+                    }
+                };
+                HeadVerdict {
+                    verdict,
+                    reason,
+                    required: Some(target.required),
+                    target_head: Some(target.head),
+                    error: None,
+                }
             }
-            Err(_) => RequiredChecks::Unknown,
+            Ok(Err(error)) => {
+                let mut verdict = HeadVerdict::new(RequiredChecks::Unknown, "required_checks_read_failed");
+                verdict.error = Some(error.to_string());
+                verdict
+            }
+            Err(_) => HeadVerdict::new(RequiredChecks::Unknown, "required_checks_read_timed_out"),
         }
     }
 

@@ -20,6 +20,8 @@ use serde_json::{Value, json};
 use super::*;
 
 mod continuation;
+mod continuation_diagnostics;
+mod revision_continuation;
 
 const URL: &str = "https://github.com/test/repo/pull/7";
 const NOW: i64 = 1_000_000;

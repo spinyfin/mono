@@ -267,11 +267,16 @@ pub trait SweepHost: ConflictHandling + DesignDetection + PopulationRequests + L
 
     /// Judge the deliveries waiting on CI against this pass's observations.
     /// Returns those that passed and are still owed a review.
+    ///
+    /// When `expected_urls` is `Some`, only those URLs are treated as missing a
+    /// probe if absent from `probes`, avoiding false `probe_absent` diagnostics
+    /// on targeted passes.
     async fn reconcile_ci_continuations(
         &self,
         _work_db: &WorkDb,
         _publisher: &dyn ExecutionPublisher,
         _probes: &HashMap<String, Result<PrLifecycleProbe, String>>,
+        _expected_urls: Option<&std::collections::HashSet<String>>,
     ) -> Vec<CiContinuation> {
         Vec::new()
     }
@@ -279,12 +284,15 @@ pub trait SweepHost: ConflictHandling + DesignDetection + PopulationRequests + L
     /// Publish the draft PRs the engine owns against this pass's
     /// observations. `watches` is every draft being watched, read before the
     /// PRs were probed; a PR absent from `probes` was not observed this time.
+    /// When `expected_urls` is `Some`, only those URLs are treated as missing a
+    /// probe if absent from `probes`.
     async fn publish_ready_drafts(
         &self,
         _work_db: &WorkDb,
         _publisher: &dyn ExecutionPublisher,
         _watches: &[DraftWatch],
         _probes: &HashMap<String, Result<PrLifecycleProbe, String>>,
+        _expected_urls: Option<&std::collections::HashSet<String>>,
     ) {
     }
 }

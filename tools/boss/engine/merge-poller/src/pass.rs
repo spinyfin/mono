@@ -515,11 +515,13 @@ impl DraftWatches {
         publisher: &dyn ExecutionPublisher,
         probes: &HashMap<String, Result<PrLifecycleProbe, String>>,
         shallow_draft_states: &HashMap<String, bool>,
+        expected_urls: Option<&std::collections::HashSet<String>>,
     ) {
         // Before publishing, so no observation is older than a publication.
         record_draft_states(work_db, publisher, probes, shallow_draft_states);
         if let (Some(host), Some(watches)) = (host, &self.0) {
-            host.publish_ready_drafts(work_db, publisher, watches, probes).await;
+            host.publish_ready_drafts(work_db, publisher, watches, probes, expected_urls)
+                .await;
         }
     }
 }
@@ -837,7 +839,7 @@ pub async fn run_one_pass_tracked(
         && !super::deferred_review_admission::has_pending_review_admission(work_db, completion_handler)
     {
         drafts
-            .publish(host, work_db, publisher, &HashMap::new(), &HashMap::new())
+            .publish(host, work_db, publisher, &HashMap::new(), &HashMap::new(), None)
             .await;
         // No candidates at all: an empty observation set, which retires every
         // remaining adaptive slot rather than leaving orphans behind, and clears
@@ -1064,11 +1066,11 @@ pub async fn run_one_pass_tracked(
     // unpublished.
     trace.enter(PassPhase::DraftPublication, 0);
     drafts
-        .publish(host, work_db, publisher, &snapshot.results, &shallow_draft_states)
+        .publish(host, work_db, publisher, &snapshot.results, &shallow_draft_states, None)
         .await;
     if let Some(host) = host {
         let due = host
-            .reconcile_ci_continuations(work_db, publisher, &snapshot.results)
+            .reconcile_ci_continuations(work_db, publisher, &snapshot.results, None)
             .await;
         if let Some(handler) = completion_handler {
             for row in &due {
