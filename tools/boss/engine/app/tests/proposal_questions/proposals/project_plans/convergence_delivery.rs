@@ -125,7 +125,7 @@ async fn parked_design_worker_receives_simpler_approach_and_releases_wait() {
 }
 
 async fn parked_convergence_choice(choice: &str, needle: &str, must_contain: &[&str], must_not_contain: &[&str]) {
-    use boss_engine_app::app::test_api::{dispatch_worker_event_fanout, proposal_probes};
+    use boss_engine_app_fixtures::{dispatch_worker_event_fanout, proposal_probes};
     use boss_protocol::WorkerEvent;
 
     let fx = design_doc_read::published_design_fixture();
@@ -227,7 +227,7 @@ async fn parked_convergence_choice(choice: &str, needle: &str, must_contain: &[&
 
 #[tokio::test]
 async fn busy_design_worker_receives_simpler_approach_at_next_turn_boundary() {
-    use boss_engine_app::app::test_api::{dispatch_worker_event_fanout, proposal_probes};
+    use boss_engine_app_fixtures::{dispatch_worker_event_fanout, proposal_probes};
     use boss_protocol::WorkerEvent;
 
     let fx = design_doc_read::published_design_fixture();
