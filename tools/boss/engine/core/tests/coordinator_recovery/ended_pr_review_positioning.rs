@@ -1062,3 +1062,58 @@ async fn kill_switch_off_does_not_probe_stuck_blocked_cards_and_open_pr_refusals
     assert_eq!(blocked.status, TaskStatus::Blocked);
     assert_eq!(blocked.blocked_reason.as_deref(), Some("workspace_positioning_refused"));
 }
+
+#[tokio::test]
+async fn kill_switch_off_still_retires_ended_pr_with_unchanged_head_after_positioning() {
+    for (open_state, expected_reason) in [
+        (PrOpenState::Merged, "parent PR merged"),
+        (PrOpenState::ClosedUnmerged, "PR closed unmerged"),
+    ] {
+        let dir = tempdir().unwrap();
+        let checker = DynamicPrChecker::new(PrOpenState::Open, HEAD_SHA);
+        let db = open_db_with_checker(dir.path().join("boss.db"), checker.clone());
+        let (_product_id, _chore_id, batch_id, review_exec) =
+            seed_active_chore_with_pre_merge_review_batch(&db, ReviewProfile::Light);
+        let checker_for_hook = checker.clone();
+        let cube = Arc::new(FakeCubeClient {
+            on_goto: Some(Arc::new(move || checker_for_hook.set(open_state.clone()))),
+            ..Default::default()
+        });
+        let events = Arc::new(RecordingDispatchEventSink::new());
+        let publisher = Arc::new(RecordingPublisher::default());
+        let coordinator = make_test_coordinator(&db, cube.clone(), events.clone(), publisher);
+        let worker = coordinator
+            .pool_for_execution_for_test(&review_exec)
+            .claim_worker(&review_exec.id, None)
+            .await
+            .unwrap();
+
+        assert!(
+            coordinator
+                .schedule_execution_for_test(&review_exec, &worker, DispatchAdmission::Queued)
+                .await
+                .is_err()
+        );
+        assert_eq!(cube.goto_calls.lock().await.len(), 1);
+        assert_eq!(cube.release_calls.lock().await.len(), 1);
+
+        let retired_exec = db.get_execution(&review_exec.id).unwrap();
+        assert_eq!(retired_exec.status, ExecutionStatus::Abandoned);
+        assert_eq!(retired_exec.last_error.as_deref(), Some(expected_reason));
+        assert_eq!(
+            db.review_batch(&batch_id).unwrap().unwrap().status,
+            ReviewBatchStatus::Failed
+        );
+        let recorded_events = events.events_for(&review_exec.id).await;
+        assert!(
+            recorded_events
+                .iter()
+                .any(|e| e.stage == "execution_cancelled" && e.details["stage"] == "pre_start_head_check"),
+            "expected pre_start_head_check retirement event: {recorded_events:?}"
+        );
+        assert!(
+            recorded_events.iter().all(|e| e.stage != "pane_spawned"),
+            "reviewer pane must not be spawned on an ended PR: {recorded_events:?}"
+        );
+    }
+}

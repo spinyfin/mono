@@ -31,11 +31,7 @@ impl WorkDb {
     ///   unknown head, or concurrent observation-generation change during the
     ///   read). Callers route errors through pre-start retry/backoff rather
     ///   than terminally failing the reviewer.
-    pub async fn check_review_batch_head_before_start(
-        &self,
-        execution_id: &str,
-        retire_ended_pr: bool,
-    ) -> Result<ReviewHeadCheck> {
+    pub async fn check_review_batch_head_before_start(&self, execution_id: &str) -> Result<ReviewHeadCheck> {
         if self.get_metadata(FLAG)?.as_deref() == Some("false") {
             return Ok(ReviewHeadCheck::Proceed);
         }
@@ -60,7 +56,7 @@ impl WorkDb {
             crate::pr_state::PR_QUERY_TIMEOUT,
         )
         .await?;
-        if retire_ended_pr && observation.open_state != crate::PrOpenState::Open {
+        if observation.open_state != crate::PrOpenState::Open {
             let reason = ended_pr_review_reason(observation.open_state);
             self.fail_pre_merge_review_batches_for_ended_pr(&batch.cycle_root_id, &batch.pr_url, Some(reason))?;
             return Ok(ReviewHeadCheck::Retired { reason: reason.into() });

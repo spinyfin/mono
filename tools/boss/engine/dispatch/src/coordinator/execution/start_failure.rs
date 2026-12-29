@@ -8,7 +8,8 @@ impl ExecutionCoordinator {
     /// already merged or closed. Matches `ended_pr_review_recovery` in
     /// `boss-feature-flags`. Test publishers report false unless they enable it.
     pub(crate) fn ended_pr_review_recovery_enabled(&self) -> bool {
-        self.publisher.feature_flag_enabled("ended_pr_review_recovery")
+        self.publisher
+            .feature_flag_enabled(boss_feature_flags::ENDED_PR_REVIEW_RECOVERY_FLAG)
     }
 
     pub(super) async fn ended_pr_for_refused_review(

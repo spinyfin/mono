@@ -11,6 +11,7 @@ DISPATCH_DEPS = [
     "//tools/boss/engine/effort",
     "//tools/boss/engine/event-bus",
     "//tools/boss/engine/execution-contracts",
+    "//tools/boss/engine/feature-flags",
     "//tools/boss/engine/host-execution",
     "//tools/boss/engine/metrics",
     "//tools/boss/engine/recovery",
