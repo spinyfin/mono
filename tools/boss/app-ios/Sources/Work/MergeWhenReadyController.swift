@@ -29,9 +29,11 @@ final class MergeWhenReadyController {
         let isSubmitting: Bool
         let disabledReason: String?
 
+        /// The reason shown under the button in the bottom bar, which caps it
+        /// with a line limit. The full text also stays in the scrolling list.
         var disabledSummary: String? {
             guard let disabledReason, !disabledReason.isEmpty else { return nil }
-            return "Merge unavailable. See details above."
+            return disabledReason
         }
     }
 
@@ -507,9 +509,11 @@ final class MergeWhenReadyController {
         )
     }
 
-    private func retireCloseOwnership() {
+    /// Ends unknown-outcome recovery for the submitted attempt. The tap's
+    /// ownership of this presentation stays, so a direct reply to an RPC still
+    /// in flight can close the sheet.
+    private func retireUnknownOutcomeRecovery() {
         submittedIdentity = nil
-        awaitingOwnMergePresentationID = nil
         awaitingUnknownOutcomeConfirmation = false
     }
 
@@ -532,8 +536,12 @@ final class MergeWhenReadyController {
         if let submitted = submittedIdentity,
             now() >= submitted.expiresAt || effectiveCard.prURL != submitted.prURL || merge.prHeadSha != submitted.head
         {
-            retireCloseOwnership()
-            retryToken = nil
+            // `retryToken` is keyed by the expected head, so an expired window
+            // or a moved head keeps it; only another pull request drops it.
+            if effectiveCard.prURL != submitted.prURL {
+                retryToken = nil
+            }
+            retireUnknownOutcomeRecovery()
         }
         let confirmsSubmittedAttempt = submittedIdentity != nil
             && !merge.attemptID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
@@ -565,7 +573,7 @@ final class MergeWhenReadyController {
                 || (!merge.attemptID.isEmpty && merge.attemptID != preSubmissionMerge?.attemptID)
                 || (preSubmissionMerge != nil && preSubmissionMerge?.state != .droppedOut)
             {
-                retireCloseOwnership()
+                retireUnknownOutcomeRecovery()
                 submittedPendingDetail = nil
                 retryToken = nil
                 feedbackBanner = nil
@@ -671,6 +679,16 @@ struct MergeWhenReadyBottomBarView: View {
     let viewState: MergeWhenReadyController.ViewState
     let onTapMerge: () -> Void
 
+    /// The disabled reason to show under the button, unless the feedback row
+    /// above it already says the same thing.
+    static func disabledSummary(for state: MergeWhenReadyController.ViewState) -> String? {
+        guard let summary = state.button?.disabledSummary else { return nil }
+        if let feedback = state.feedbackBanner, MergeWhenReadyFeedbackRow.summary(for: feedback) == summary {
+            return nil
+        }
+        return summary
+    }
+
     var body: some View {
         VStack(spacing: 0) {
             Divider()
@@ -702,7 +720,7 @@ struct MergeWhenReadyBottomBarView: View {
                         .controlSize(.large)
                         .disabled(!button.isEnabled)
 
-                        if let summary = button.disabledSummary {
+                        if let summary = Self.disabledSummary(for: viewState) {
                             Text(summary)
                                 .font(.footnote)
                                 .foregroundStyle(.secondary)
@@ -748,8 +766,7 @@ struct MergeWhenReadyFeedbackRow: View {
     static func summary(for feedback: MergeWhenReadyController.FeedbackBanner) -> String {
         switch feedback {
         case .unknownOutcome: "Merge outcome unknown. See details above."
-        case .refused: "Merge refused. See details above."
-        case .error: "Merge request failed. See details above."
+        case let .refused(text), let .error(text): text
         }
     }
 

@@ -1801,8 +1801,8 @@ final class MergeWhenReadyControllerTests: XCTestCase {
             return XCTFail("Expected refusal")
         }
         XCTAssertTrue(MergeWhenReadyDetailSectionView.explanations(for: state).contains(longReason))
-        XCTAssertLessThan(MergeWhenReadyFeedbackRow.summary(for: feedback).count, 80)
-        XCTAssertFalse(MergeWhenReadyFeedbackRow.summary(for: feedback).contains(longReason))
+        // The bar is handed the reason itself; its line limit does the shortening.
+        XCTAssertEqual(MergeWhenReadyFeedbackRow.summary(for: feedback), longReason)
 
         var blocked = initial
         blocked.merge.canMerge = false
@@ -1811,8 +1811,18 @@ final class MergeWhenReadyControllerTests: XCTestCase {
         guard case let .visible(blockedState) = controller.presentation else { return XCTFail("Expected disabled button") }
         XCTAssertEqual(blockedState.button?.disabledReason, longReason)
         XCTAssertTrue(MergeWhenReadyDetailSectionView.explanations(for: blockedState).contains(longReason))
-        XCTAssertLessThan(blockedState.button?.disabledSummary?.count ?? Int.max, 80)
-        XCTAssertFalse(blockedState.button?.disabledSummary?.contains(longReason) ?? true)
+        XCTAssertEqual(blockedState.button?.disabledSummary, longReason)
+        XCTAssertNil(
+            MergeWhenReadyBottomBarView.disabledSummary(for: blockedState),
+            "The refusal row already says this"
+        )
+
+        let shortReason = "Unpark this item before merging."
+        blocked.merge.refusalDetail = shortReason
+        controller.applyLoaded(workItem: makeWorkItem(for: blocked), hasCapability: true)
+        guard case let .visible(parkedState) = controller.presentation else { return XCTFail("Expected disabled button") }
+        XCTAssertEqual(MergeWhenReadyBottomBarView.disabledSummary(for: parkedState), shortReason)
+        XCTAssertTrue(MergeWhenReadyDetailSectionView.explanations(for: parkedState).contains(shortReason))
     }
 
     func testDetailsFirstGuideCaptureOffersRetryAfterEndedMerge() async throws {
@@ -1918,6 +1928,79 @@ final class MergeWhenReadyControllerTests: XCTestCase {
         releaseRPC.withLock { $0?.resume(); $0 = nil }
         await task.value
         XCTAssertNil(controller.closeRequest)
+    }
+
+    func testAcceptedReplyClosesSheetAfterHeadChangeOrDropoutDuringRPC() async throws {
+        for change in ["head", "dropout"] {
+            let card = makeReadyCardWithMerge(merge: makeMerge(sha: "submitted-head"))
+            var update = card
+            if change == "head" {
+                update.merge.prHeadSha = "another-head"
+            } else {
+                update.merge.state = .droppedOut
+                update.merge.attemptID = "fresh-attempt"
+            }
+            let releaseRPC = Mutex<CheckedContinuation<Void, Never>?>(nil)
+            let transport = StubBoardTransport(
+                getWorkItem: { _ in makeWorkItem(for: card) },
+                hasCapability: { _ in true },
+                mergeWhenReady: { _ in
+                    await withCheckedContinuation { continuation in
+                        releaseRPC.withLock { $0 = continuation }
+                    }
+                    var r = Boss_Client_V1_MergeWhenReadyResponse()
+                    r.outcome = .accepted
+                    return r
+                }
+            )
+            let controller = MergeWhenReadyController(
+                card: card,
+                board: WorkBoardViewModel(selectionStore: MemoryProductSelectionStore(), transport: transport)
+            )
+            controller.applyLoaded(workItem: makeWorkItem(for: card), hasCapability: true)
+
+            controller.requestConfirmation()
+            let confirmation = try XCTUnwrap(controller.pendingConfirmation)
+            let task = Task { await controller.confirmMerge(confirmation) }
+            let deadline = ContinuousClock.now + .seconds(2)
+            while releaseRPC.withLock({ $0 == nil }), ContinuousClock.now < deadline {
+                try await Task.sleep(for: .milliseconds(5))
+            }
+            controller.applyLoaded(workItem: makeWorkItem(for: update), hasCapability: true)
+            XCTAssertNil(controller.closeRequest, change)
+
+            releaseRPC.withLock { $0?.resume(); $0 = nil }
+            await task.value
+            XCTAssertNotNil(controller.closeRequest, change)
+        }
+    }
+
+    func testRetryAfterExpiredRecoveryReusesClientRequestID() async {
+        let initial = makeReadyCardWithMerge(merge: makeMerge(sha: "submitted-head"))
+        let clock = Mutex(Date(timeIntervalSince1970: 1000))
+        let transport = StubBoardTransport(
+            getWorkItem: { _ in makeWorkItem(for: initial) },
+            hasCapability: { _ in true },
+            mergeWhenReady: { _ in throw RPCError(code: .unavailable, message: "lost reply") }
+        )
+        let controller = MergeWhenReadyController(
+            card: initial,
+            board: WorkBoardViewModel(selectionStore: MemoryProductSelectionStore(), transport: transport),
+            now: { clock.withLock { $0 } }
+        )
+        controller.applyLoaded(workItem: makeWorkItem(for: initial), hasCapability: true)
+        controller.requestConfirmation()
+        await controller.confirmMerge()
+        clock.withLock { $0 = $0.addingTimeInterval(121) }
+        controller.applyLoaded(workItem: makeWorkItem(for: initial), hasCapability: true)
+        controller.requestConfirmation()
+        await controller.confirmMerge()
+
+        XCTAssertEqual(transport.recordedMergeCalls.count, 2)
+        XCTAssertEqual(
+            transport.recordedMergeCalls.first?.clientRequestID,
+            transport.recordedMergeCalls.last?.clientRequestID
+        )
     }
 
     func testDetailSectionOnlyShowsLongerExplanationBeyondHeadline() {
