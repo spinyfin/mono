@@ -4,8 +4,9 @@ import Foundation
 public enum OwnerQuestionPresentation {
     public static func stoppedReason(questionID: String, forwardedRewrite: Bool, runSummary: String?) -> String? {
         guard questionID.hasPrefix("oq_incomplete_"), !forwardedRewrite else { return nil }
-        let reason = runSummary?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        return reason.isEmpty ? "The worker gave no reason" : reason
+        guard let runSummary, !runSummary.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        else { return "The worker gave no reason" }
+        return runSummary
     }
 
     public static func prLabel(number: Int?) -> String {

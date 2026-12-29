@@ -28,8 +28,8 @@ final class OwnerQuestionPresentationTests: XCTestCase {
             questionID: "oq_incomplete_example", forwardedRewrite: false, runSummary: " \n"
         ), "The worker gave no reason")
         XCTAssertEqual(OwnerQuestionPresentation.stoppedReason(
-            questionID: "oq_incomplete_example", forwardedRewrite: false, runSummary: "Needs a credential"
-        ), "Needs a credential")
+            questionID: "oq_incomplete_example", forwardedRewrite: false, runSummary: "Needs a credential\n  Preserve these words.\n"
+        ), "Needs a credential\n  Preserve these words.\n")
         XCTAssertNil(OwnerQuestionPresentation.stoppedReason(
             questionID: "oq_incomplete_example", forwardedRewrite: true, runSummary: "Old summary"
         ))
