@@ -16,6 +16,7 @@ use boss_protocol::{
 use boss_engine_utility_model::{UtilityAttribution, UtilityTask};
 
 pub(super) async fn handle_comments_create(ctx: Dispatch, req: FrontendRequest) {
+    let instruction_author = ctx.server_state.instruction_author(ctx.peer_pid);
     let Dispatch {
         server_state,
         work_db,
@@ -48,7 +49,7 @@ pub(super) async fn handle_comments_create(ctx: Dispatch, req: FrontendRequest) 
     {
         let artifact_kind = input.artifact_kind.clone();
         let artifact_id = input.artifact_id.clone();
-        match work_db.create_comment_with_guide_version(input, guide_version_id.as_deref()) {
+        match work_db.create_comment_with_instruction_author(input, guide_version_id.as_deref(), instruction_author) {
             Ok(comment) => {
                 let revision = publish_comment_invalidation(
                     &server_state,

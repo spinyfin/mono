@@ -84,6 +84,20 @@ impl PeerClass {
 }
 
 impl ServerState {
+    /// Stronger than the general write tier: Other does not imply human.
+    pub(super) fn instruction_author(
+        &self,
+        peer_pid: Option<libc::pid_t>,
+    ) -> boss_work_db::design_instructions::InstructionAuthor {
+        let class = self.classify_peer(peer_pid);
+        boss_work_db::design_instructions::InstructionAuthor::from_local_peer(
+            peer_pid,
+            self.verified_instruction_app_pid
+                .filter(|pid| process_signals::pid_is_alive(*pid)),
+            class.is_agent() || class.is_coordinator(),
+        )
+    }
+
     /// Gate each existing target of a progression mutation using verified
     /// peer identity. Callers cannot select another execution's neighbourhood.
     pub fn progression_scope_denial(

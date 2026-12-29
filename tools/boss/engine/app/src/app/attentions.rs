@@ -435,7 +435,14 @@ pub(super) async fn handle_answer_attention(ctx: Dispatch, req: FrontendRequest)
         "rpc:answer_attention",
     )
     .await;
-    match work_db.answer_attention_as_actor(&id, answer, skip, dismiss, actor) {
+    match work_db.answer_attention_with_instruction_author(
+        &id,
+        answer,
+        skip,
+        dismiss,
+        actor,
+        server_state.instruction_author(peer_pid),
+    ) {
         Ok(group) => {
             let members = work_db.list_attentions_for_group(&group.id).unwrap_or_default();
 

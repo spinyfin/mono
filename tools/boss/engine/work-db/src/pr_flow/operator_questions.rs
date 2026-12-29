@@ -16,8 +16,11 @@ pub(crate) mod question_restart;
 /// Runtime feature flags and options that shape how an operator answer is
 /// applied, grouped so the answer entry point stays under clippy's
 /// `too_many_arguments` threshold.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, bon::Builder)]
+#[builder(on(String, into))]
 pub struct AnswerFlags {
+    #[builder(default)]
+    pub instruction_author: crate::design_instructions::InstructionAuthor,
     pub suppress_start: bool,
     pub candidate_decisions: bool,
     pub classified_routing: bool,
@@ -520,13 +523,13 @@ impl WorkDb {
             pr_checker,
             actor,
             provenance,
-            AnswerFlags {
-                suppress_start,
-                candidate_decisions,
-                classified_routing,
-                owner_approved_ci_rerun: true,
-                post_merge_pr_metadata_followup_completion: true,
-            },
+            AnswerFlags::builder()
+                .suppress_start(suppress_start)
+                .candidate_decisions(candidate_decisions)
+                .classified_routing(classified_routing)
+                .owner_approved_ci_rerun(true)
+                .post_merge_pr_metadata_followup_completion(true)
+                .build(),
         )
     }
 
@@ -540,6 +543,7 @@ impl WorkDb {
         flags: AnswerFlags,
     ) -> Result<OperatorAnswerOutcome> {
         let AnswerFlags {
+            instruction_author,
             suppress_start,
             candidate_decisions,
             classified_routing,
@@ -618,6 +622,7 @@ impl WorkDb {
             params![question.question.id, serde_json::to_string(&answer)?, now, actor],
         )?;
         anyhow::ensure!(changed == 1, "question transition lost inside its transaction");
+        crate::design_instructions::capture_answer(&tx, &question.question.id, instruction_author)?;
         match &answer {
             OperatorAnswer::MultipleChoice { value } => {
                 crate::finding_confirmation::record_answer(&tx, &question.question.id, value, &now)?;

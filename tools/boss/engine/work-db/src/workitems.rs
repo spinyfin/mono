@@ -974,6 +974,17 @@ impl WorkDb {
         actor: &str,
         basis: &str,
     ) -> Result<WorkItem> {
+        self.update_work_item_with_instruction_author(id, patch, actor, basis, Default::default())
+    }
+
+    pub fn update_work_item_with_instruction_author(
+        &self,
+        id: &str,
+        patch: WorkItemPatch,
+        actor: &str,
+        basis: &str,
+        instruction_author: crate::design_instructions::InstructionAuthor,
+    ) -> Result<WorkItem> {
         // Park and un-park are the owner's decision with their own cascade, so
         // they never ride along with an unrelated edit: see `parking`.
         if patch.touches_park() {
@@ -982,7 +993,7 @@ impl WorkDb {
         match classify_id(id)? {
             ItemKind::Product => self.update_product(id, patch, actor),
             ItemKind::Project => self.update_project(id, patch, actor),
-            ItemKind::Task => self.update_task_with_basis(id, patch, actor, basis),
+            ItemKind::Task => self.update_task_with_instruction_author(id, patch, actor, basis, instruction_author),
             ItemKind::Comment => bail!("comment ids are not product/project/task work items: {id}"),
             ItemKind::Comparison => bail!("comparison ids are not product/project/task work items: {id}"),
         }

@@ -340,13 +340,13 @@ async fn owner_approved_ci_rerun_enforces_head_sha_bound_no_answer_and_human_onl
             fx.state.pr_state_checker.as_ref(),
             boss_protocol::LAST_STATUS_ACTOR_ENGINE,
             None,
-            boss_work_db::AnswerFlags {
-                suppress_start: false,
-                candidate_decisions: true,
-                classified_routing: true,
-                owner_approved_ci_rerun: true,
-                post_merge_pr_metadata_followup_completion: true,
-            },
+            boss_work_db::AnswerFlags::builder()
+                .suppress_start(false)
+                .candidate_decisions(true)
+                .classified_routing(true)
+                .owner_approved_ci_rerun(true)
+                .post_merge_pr_metadata_followup_completion(true)
+                .build(),
         )
         .unwrap_err();
     assert!(

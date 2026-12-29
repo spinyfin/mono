@@ -679,6 +679,18 @@ impl WorkDb {
         dismiss: bool,
         actor: &str,
     ) -> Result<AttentionGroup> {
+        self.answer_attention_with_instruction_author(id, answer, skip, dismiss, actor, Default::default())
+    }
+
+    pub fn answer_attention_with_instruction_author(
+        &self,
+        id: &str,
+        answer: Option<String>,
+        skip: bool,
+        dismiss: bool,
+        actor: &str,
+        instruction_author: crate::design_instructions::InstructionAuthor,
+    ) -> Result<AttentionGroup> {
         let new_state = if dismiss {
             "dismissed"
         } else if skip {
@@ -692,7 +704,7 @@ impl WorkDb {
         } else {
             None
         };
-        self.set_member_answer_state(id, new_state, answer, actor, None)
+        self.set_member_answer_state(id, new_state, answer, actor, None, instruction_author)
     }
 
     /// Mark one attention member (`atn_…`) as `withdrawn` and recompute its
@@ -705,6 +717,7 @@ impl WorkDb {
             None,
             boss_protocol::LAST_STATUS_ACTOR_ENGINE,
             reason.as_deref(),
+            Default::default(),
         )
     }
 
@@ -728,7 +741,7 @@ impl WorkDb {
     pub fn dismiss_attention_as_actor(&self, id: &str, reason: Option<String>, actor: &str) -> Result<AttentionGroup> {
         let normalized_reason = reason.as_deref().map(str::trim).filter(|s| !s.is_empty());
         if id.starts_with("atn_") {
-            return self.set_member_answer_state(id, "dismissed", None, actor, normalized_reason);
+            return self.set_member_answer_state(id, "dismissed", None, actor, normalized_reason, Default::default());
         }
 
         let mut conn = self.connect()?;
@@ -790,6 +803,7 @@ impl WorkDb {
         answer: Option<String>,
         actor: &str,
         reason: Option<&str>,
+        instruction_author: crate::design_instructions::InstructionAuthor,
     ) -> Result<AttentionGroup> {
         let mut conn = self.connect()?;
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
@@ -843,6 +857,9 @@ impl WorkDb {
               WHERE id = ?1",
             params![member_id, new_state, answer, answered_at, actor],
         )?;
+        if new_state == "answered" && group.kind == "question" {
+            crate::design_instructions::capture_answer(&tx, member_id, instruction_author)?;
+        }
         let after = query_attention(&tx, member_id)
             .require("attention", member_id)
             .with_context(|| format!("missing attention after update: {member_id}"))?;

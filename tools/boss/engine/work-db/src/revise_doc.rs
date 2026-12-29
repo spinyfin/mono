@@ -271,6 +271,9 @@ pub(super) fn claim_revisable_comments_in_tx(
     select_params.push(&task_id);
     let mut stmt = conn.prepare(&select_sql)?;
     let addressed: Vec<String> = collect_rows(stmt.query_map(select_params.as_slice(), |row| row.get(0))?)?;
+    for id in &addressed {
+        crate::design_instructions::retain_comment_reference(conn, task_id, id)?;
+    }
     Ok(ClaimOutcome::Claimed(addressed))
 }
 

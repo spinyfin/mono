@@ -410,6 +410,18 @@ impl WorkDb {
     /// A caller that can name the code path or the socket peer it is acting
     /// for passes that here; `update_task` is the unattributed default.
     pub fn update_task_with_basis(&self, id: &str, patch: WorkItemPatch, actor: &str, basis: &str) -> Result<WorkItem> {
+        self.update_task_with_instruction_author(id, patch, actor, basis, Default::default())
+    }
+
+    pub fn update_task_with_instruction_author(
+        &self,
+        id: &str,
+        patch: WorkItemPatch,
+        actor: &str,
+        basis: &str,
+        instruction_author: crate::design_instructions::InstructionAuthor,
+    ) -> Result<WorkItem> {
+        let submitted_description = patch.description.clone();
         let mut conn = self.connect()?;
         let was_deletion_signoff: bool = conn
             .query_row(
@@ -421,6 +433,21 @@ impl WorkDb {
             .optional()?
             .unwrap_or(false);
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let previous_description = query_task(&tx, id)?.map(|task| task.description);
+        let description_changed = submitted_description
+            .as_ref()
+            .is_some_and(|text| Some(text) != previous_description.as_ref());
+        // A whole-document patch supplies no evidence about which retained words
+        // the user wrote. Only an initially empty description has no inherited text.
+        let instruction_author = if matches!(
+            instruction_author,
+            crate::design_instructions::InstructionAuthor::RegisteredApp { .. }
+        ) && previous_description.as_ref().is_some_and(|text| !text.is_empty())
+        {
+            crate::design_instructions::InstructionAuthor::Unverifiable
+        } else {
+            instruction_author
+        };
         let mut pending = PendingEvents::new();
         let item = self.update_task_in_tx(
             &tx,
@@ -432,6 +459,9 @@ impl WorkDb {
                 provenance: Some(basis),
             },
         )?;
+        if description_changed {
+            crate::design_instructions::capture_work_item(&tx, id, instruction_author, &now_string())?;
+        }
         commit_and_publish(tx, pending, self.event_bus())?;
         drop(conn);
         // Moving a deletion-signoff card back to Review is the person's

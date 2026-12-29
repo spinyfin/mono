@@ -996,6 +996,11 @@ pub(super) fn all() -> Vec<Migration> {
             apply: host_timing::migrate,
         },
         Migration {
+            id: "20261228_2220_instruction_tracking_boundaries".into(),
+            legacy_version: None,
+            apply: boss_design_instructions::migrate,
+        },
+        Migration {
             id: "20261206_0620_launch_evidence_instruction_channels".into(),
             legacy_version: None,
             apply: launch_evidence::migrate_instruction_channels,
@@ -1673,6 +1678,11 @@ pub(super) fn all() -> Vec<Migration> {
             id: crate::utility_call_usage::MIGRATION_ID.into(),
             legacy_version: None,
             apply: crate::utility_call_usage::migrate,
+        },
+        Migration {
+            id: "20261229_0008_verified_design_instructions".into(),
+            legacy_version: None,
+            apply: boss_design_instructions::migrate,
         },
         Migration {
             id: "20261110_0730_wait_input_invalidation".into(),
