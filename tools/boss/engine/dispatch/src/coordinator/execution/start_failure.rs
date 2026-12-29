@@ -3,6 +3,19 @@
 
 use super::*;
 
+/// Cube's structured `pr_state` on a positioning refusal, mapped to the
+/// work-db open-state enum. `None` when the error is not a Cube refusal or
+/// the envelope omitted / did not name a non-open PR.
+pub(crate) fn ended_pr_state_from_error(error: &anyhow::Error) -> Option<boss_work_db::PrOpenState> {
+    error
+        .downcast_ref::<boss_host_execution::cube::CubeCliError>()
+        .and_then(|cube_err| cube_err.refused_non_open_pr_state())
+        .map(|state| match state {
+            boss_host_execution::cube::RefusedPrState::Merged => boss_work_db::PrOpenState::Merged,
+            boss_host_execution::cube::RefusedPrState::Closed => boss_work_db::PrOpenState::ClosedUnmerged,
+        })
+}
+
 impl ExecutionCoordinator {
     /// Kill switch for quiet retirement of pre-merge reviews whose PR has
     /// already merged or closed. Matches `ended_pr_review_recovery` in
@@ -29,11 +42,7 @@ impl ExecutionCoordinator {
             .work_db
             .pr_url_for_review(work_item)
             .or_else(|| execution.pr_url.clone().filter(|url| !url.trim().is_empty()))?;
-        if let Some(pr_state) = cube_error.refused_non_open_pr_state() {
-            let open_state = match pr_state {
-                boss_host_execution::cube::RefusedPrState::Merged => boss_work_db::PrOpenState::Merged,
-                boss_host_execution::cube::RefusedPrState::Closed => boss_work_db::PrOpenState::ClosedUnmerged,
-            };
+        if let Some(open_state) = ended_pr_state_from_error(error) {
             return Some((pr_url, open_state));
         }
         match self.work_db.inspect_review_pr_open_state(&pr_url).await {
@@ -341,5 +350,38 @@ impl ExecutionCoordinator {
                 );
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ended_pr_state_from_error;
+
+    fn cube_error(stderr: &str) -> anyhow::Error {
+        crate::cube_commands::CubeCliError {
+            host: "local".into(),
+            exit_code: Some(2),
+            stderr: stderr.into(),
+            stdout: String::new(),
+        }
+        .into()
+    }
+
+    #[test]
+    fn ended_pr_state_from_error_maps_merged_and_closed() {
+        let merged = r#"{"error":"PR 7 is MERGED","error_kind":"workspace_positioning_refused","retryable":false,"pr_state":"MERGED"}"#;
+        assert_eq!(
+            ended_pr_state_from_error(&cube_error(merged)),
+            Some(boss_work_db::PrOpenState::Merged)
+        );
+        let closed = r#"{"error":"PR 7 is CLOSED","error_kind":"workspace_positioning_refused","retryable":false,"pr_state":"CLOSED"}"#;
+        assert_eq!(
+            ended_pr_state_from_error(&cube_error(closed)),
+            Some(boss_work_db::PrOpenState::ClosedUnmerged)
+        );
+        let open_refusal =
+            r#"{"error":"unpublished content","error_kind":"workspace_positioning_refused","retryable":false}"#;
+        assert_eq!(ended_pr_state_from_error(&cube_error(open_refusal)), None);
+        assert_eq!(ended_pr_state_from_error(&anyhow::anyhow!("not a cube error")), None);
     }
 }

@@ -1688,7 +1688,11 @@ impl WorkerCompletionHandler {
             WorkItem::Task(task) | WorkItem::Chore(task)
                 if matches!(task.status, boss_protocol::TaskStatus::Done | boss_protocol::TaskStatus::Archived)
         );
-        if !deletion_signoff.is_empty() {
+        let deletion_signoff_action = crate::merge_parent_deletion::deletion_signoff_post_completion(
+            !deletion_signoff.is_empty(),
+            already_terminal_item,
+        );
+        if deletion_signoff_action.file_attention {
             let _ = self.work_db.create_attention_item(CreateAttentionItemInput {
                 work_item_id: Some(work_item_id.clone()),
                 kind: crate::merge_parent_deletion::SIGNOFF_ATTENTION_KIND.to_owned(),
@@ -1725,7 +1729,9 @@ impl WorkerCompletionHandler {
             self.publisher
                 .publish_work_item_changed(&product_id, &work_item_id, "pr_review_deletion_signoff")
                 .await;
-            return StopOutcome::ReviewPassCompleted { pr_url };
+            if deletion_signoff_action.stop_pass {
+                return StopOutcome::ReviewPassCompleted { pr_url };
+            }
         }
 
         // If the severity gate passed, create a revision on the

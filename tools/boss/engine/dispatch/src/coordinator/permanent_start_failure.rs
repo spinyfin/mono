@@ -138,13 +138,7 @@ impl ExecutionCoordinator {
 
         self.notify_review_guide_pre_start_failure(&execution);
 
-        let ended_pr_state = error
-            .downcast_ref::<boss_host_execution::cube::CubeCliError>()
-            .and_then(|cube_err| cube_err.refused_non_open_pr_state())
-            .map(|state| match state {
-                boss_host_execution::cube::RefusedPrState::Merged => boss_work_db::PrOpenState::Merged,
-                boss_host_execution::cube::RefusedPrState::Closed => boss_work_db::PrOpenState::ClosedUnmerged,
-            });
+        let ended_pr_state = super::execution::ended_pr_state_from_error(error);
         let skip_owner_stamp = if execution.kind == ExecutionKind::PrReview {
             match self.work_db.fail_review_batch_for_dispatch_failure_with_pr_state(
                 &execution.id,
