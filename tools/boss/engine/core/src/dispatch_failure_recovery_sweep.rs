@@ -534,8 +534,14 @@ mod tests {
 
         let now_epoch = boss_engine_utils::epoch_time::now_epoch_secs();
         for i in 0..DISPATCH_FAILURE_RECOVERY_CHURN_GUARD_THRESHOLD {
-            db.insert_terminal_execution_for_test(&work_item_id, "chore_implementation", "failed", now_epoch - i)
-                .unwrap();
+            boss_work_db::test_support::insert_terminal_execution_for_test(
+                &db,
+                &work_item_id,
+                "chore_implementation",
+                "failed",
+                now_epoch - i,
+            )
+            .unwrap();
         }
 
         let db = Arc::new(db);
@@ -580,8 +586,14 @@ mod tests {
 
         let now_epoch = boss_engine_utils::epoch_time::now_epoch_secs();
         for i in 0..crate::work::ORPHAN_REDISPATCH_CHURN_GUARD_THRESHOLD {
-            db.insert_terminal_execution_for_test(&work_item_id, "chore_implementation", "failed", now_epoch - i)
-                .unwrap();
+            boss_work_db::test_support::insert_terminal_execution_for_test(
+                &db,
+                &work_item_id,
+                "chore_implementation",
+                "failed",
+                now_epoch - i,
+            )
+            .unwrap();
         }
         db.bounce_churn_guard_parked_to_backlog(
             &work_item_id,
@@ -1687,8 +1699,14 @@ mod tests {
         make_failure_old(&db, &chore.id, DISPATCH_FAILURE_RECOVERY_MIN_AGE_SECS + 60);
         let now_epoch = boss_engine_utils::epoch_time::now_epoch_secs();
         for i in 0..DISPATCH_FAILURE_RECOVERY_CHURN_GUARD_THRESHOLD {
-            db.insert_terminal_execution_for_test(&chore.id, "chore_implementation", "failed", now_epoch - i)
-                .unwrap();
+            boss_work_db::test_support::insert_terminal_execution_for_test(
+                &db,
+                &chore.id,
+                "chore_implementation",
+                "failed",
+                now_epoch - i,
+            )
+            .unwrap();
         }
 
         let db = Arc::new(db);

@@ -11,7 +11,7 @@ use crate::worker_readoption::NoopLiveWorkerConvergence;
 /// Stamp tasks.updated_at to 10 minutes ago so the age guard passes.
 fn make_old(db: &WorkDb, work_item_id: &str) {
     let old_epoch = boss_engine_utils::epoch_time::now_epoch_secs() - 600;
-    db.force_updated_at_for_test(work_item_id, old_epoch).unwrap();
+    boss_work_db::test_support::force_updated_at_for_test(db, work_item_id, old_epoch).unwrap();
 }
 
 /// Like `make_coordinator` but also installs a review pool of `review_pool_size`.
@@ -868,8 +868,14 @@ async fn a_deliberately_parked_row_that_is_also_churning_names_both_conditions()
 
     let now_epoch = boss_engine_utils::epoch_time::now_epoch_secs();
     for i in 0..ORPHAN_REDISPATCH_CHURN_GUARD_THRESHOLD {
-        db.insert_terminal_execution_for_test(&work_item_id, "chore_implementation", "failed", now_epoch - i)
-            .unwrap();
+        boss_work_db::test_support::insert_terminal_execution_for_test(
+            &db,
+            &work_item_id,
+            "chore_implementation",
+            "failed",
+            now_epoch - i,
+        )
+        .unwrap();
     }
 
     let execution_id = create_spawned_execution(&db, &work_item_id, dead_pid());
@@ -1213,7 +1219,8 @@ async fn churn_guard_trips_on_a_slow_loop_the_window_cannot_catch() {
     let now_epoch = boss_engine_utils::epoch_time::now_epoch_secs();
     let cycle_secs = 45 * 60;
     for i in 0..ORPHAN_REDISPATCH_CHURN_GUARD_CONSECUTIVE_THRESHOLD {
-        db.insert_terminal_execution_for_test(
+        boss_work_db::test_support::insert_terminal_execution_for_test(
+            &db,
             &work_item_id,
             "chore_implementation",
             "abandoned",
@@ -1281,7 +1288,8 @@ async fn a_completed_run_resets_the_consecutive_churn_count() {
     // is 1, even though the row's lifetime failure count is over the
     // threshold.
     for i in 0..ORPHAN_REDISPATCH_CHURN_GUARD_CONSECUTIVE_THRESHOLD {
-        db.insert_terminal_execution_for_test(
+        boss_work_db::test_support::insert_terminal_execution_for_test(
+            &db,
             &work_item_id,
             "chore_implementation",
             "abandoned",
@@ -1289,15 +1297,22 @@ async fn a_completed_run_resets_the_consecutive_churn_count() {
         )
         .unwrap();
     }
-    db.insert_terminal_execution_for_test(
+    boss_work_db::test_support::insert_terminal_execution_for_test(
+        &db,
         &work_item_id,
         "chore_implementation",
         "completed",
         now_epoch - cycle_secs,
     )
     .unwrap();
-    db.insert_terminal_execution_for_test(&work_item_id, "chore_implementation", "abandoned", now_epoch)
-        .unwrap();
+    boss_work_db::test_support::insert_terminal_execution_for_test(
+        &db,
+        &work_item_id,
+        "chore_implementation",
+        "abandoned",
+        now_epoch,
+    )
+    .unwrap();
 
     let db = Arc::new(db);
     let coordinator = make_coordinator(db.clone(), 1);
@@ -1327,8 +1342,14 @@ async fn churn_guard_skips_repeatedly_failing_item() {
 
     let now_epoch = boss_engine_utils::epoch_time::now_epoch_secs();
     for i in 0..ORPHAN_REDISPATCH_CHURN_GUARD_THRESHOLD {
-        db.insert_terminal_execution_for_test(&work_item_id, "chore_implementation", "orphaned", now_epoch - i)
-            .unwrap();
+        boss_work_db::test_support::insert_terminal_execution_for_test(
+            &db,
+            &work_item_id,
+            "chore_implementation",
+            "orphaned",
+            now_epoch - i,
+        )
+        .unwrap();
     }
 
     let db = Arc::new(db);
@@ -1363,8 +1384,14 @@ async fn churn_only_row_bounces_while_dispatch_is_paused() {
 
     let now_epoch = boss_engine_utils::epoch_time::now_epoch_secs();
     for i in 0..ORPHAN_REDISPATCH_CHURN_GUARD_THRESHOLD {
-        db.insert_terminal_execution_for_test(&work_item_id, "chore_implementation", "orphaned", now_epoch - i)
-            .unwrap();
+        boss_work_db::test_support::insert_terminal_execution_for_test(
+            &db,
+            &work_item_id,
+            "chore_implementation",
+            "orphaned",
+            now_epoch - i,
+        )
+        .unwrap();
     }
 
     let db = Arc::new(db);
@@ -1414,8 +1441,14 @@ async fn churn_guard_trip_bounces_to_backlog_and_clears_on_retry() {
 
     let now_epoch = boss_engine_utils::epoch_time::now_epoch_secs();
     for i in 0..ORPHAN_REDISPATCH_CHURN_GUARD_THRESHOLD {
-        db.insert_terminal_execution_for_test(&work_item_id, "chore_implementation", "orphaned", now_epoch - i)
-            .unwrap();
+        boss_work_db::test_support::insert_terminal_execution_for_test(
+            &db,
+            &work_item_id,
+            "chore_implementation",
+            "orphaned",
+            now_epoch - i,
+        )
+        .unwrap();
     }
 
     let db = Arc::new(db);
@@ -1481,8 +1514,14 @@ async fn churn_trip_does_not_bounce_while_prior_process_is_alive() {
     // Enough terminal executions to trip the churn guard...
     let now_epoch = boss_engine_utils::epoch_time::now_epoch_secs();
     for i in 0..ORPHAN_REDISPATCH_CHURN_GUARD_THRESHOLD {
-        db.insert_terminal_execution_for_test(&work_item_id, "chore_implementation", "orphaned", now_epoch - i)
-            .unwrap();
+        boss_work_db::test_support::insert_terminal_execution_for_test(
+            &db,
+            &work_item_id,
+            "chore_implementation",
+            "orphaned",
+            now_epoch - i,
+        )
+        .unwrap();
     }
     // ...but the most recent run's shell_pid is still alive (our own
     // pid stands in for the still-running worker shell).
@@ -1573,7 +1612,7 @@ async fn skips_item_with_waiting_human_execution() {
                 .build(),
         )
         .unwrap();
-    db.force_execution_status_for_test(&work_item_id, ExecutionStatus::WaitingHuman)
+    boss_work_db::test_support::force_execution_status_for_test(&db, &work_item_id, ExecutionStatus::WaitingHuman)
         .unwrap();
 
     let db = Arc::new(db);
@@ -1632,8 +1671,7 @@ async fn skips_item_with_running_worker_execution() {
                 .build(),
         )
         .unwrap();
-    db.force_execution_status_for_test(&work_item_id, ExecutionStatus::Running)
-        .unwrap();
+    boss_work_db::test_support::force_execution_status_for_test(&db, &work_item_id, ExecutionStatus::Running).unwrap();
 
     let db = Arc::new(db);
     // An unclaimed running execution must still be treated as live.

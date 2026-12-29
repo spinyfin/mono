@@ -681,4 +681,34 @@ mod tests {
         // "null" in any case is treated as absent mergedAt.
         assert_eq!(classify_pr_merge_state("OPEN", "NULL"), PrMergeClass::Open);
     }
+
+    #[test]
+    fn fake_checker_returns_overrides_and_inspect_fields() {
+        let checker = FakePrStateChecker::always(PrOpenState::Open)
+            .with("https://github.com/o/r/pull/2", PrOpenState::Merged)
+            .with_base(PrBaseVerdict::DefaultBranch)
+            .with_head_sha("deadbeef")
+            .with_head_ref_name("feature/test");
+
+        assert_eq!(
+            checker.check("https://github.com/o/r/pull/1").unwrap(),
+            PrOpenState::Open
+        );
+        assert_eq!(
+            checker.check("https://github.com/o/r/pull/2").unwrap(),
+            PrOpenState::Merged
+        );
+        assert_eq!(
+            checker.base_verdict("https://github.com/o/r/pull/1").unwrap(),
+            PrBaseVerdict::DefaultBranch
+        );
+        assert_eq!(
+            checker.inspect("https://github.com/o/r/pull/2").unwrap(),
+            PrInspect {
+                open_state: PrOpenState::Merged,
+                head_sha: Some("deadbeef".to_owned()),
+                head_ref_name: Some("feature/test".to_owned()),
+            }
+        );
+    }
 }

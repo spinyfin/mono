@@ -3446,6 +3446,7 @@ dependencies = [
  "boss-task-scope",
  "boss-usage-report",
  "boss-work-db-fixtures",
+ "boss-work-db-test-support",
  "boss-work-navigator",
  "boss-write-batch",
  "chrono",

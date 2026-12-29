@@ -1,107 +1,21 @@
-//! Hidden fixtures for consumers of storage, sharing the production `WorkDb` type.
+//! Test fixtures for `work-db`'s own unit tests (`work_db_test`).
+//!
+//! Downstream tests use `//tools/boss/engine/work-db-test-support` (aliased as
+//! `boss_work_db` via `work_db_test_support`) against the production `WorkDb`
+//! type. Helpers that do not mention `WorkDb` are re-exported directly from
+//! `boss_work_db_test_support` so there is a single copy.
 use super::{CiRemediation, WorkDb};
 use boss_protocol::QueueCiEvidence;
 
-mod resources;
-pub use resources::{install_peak_memory_report, rusage_cpu_seconds, rusage_max_rss};
+pub use boss_work_db_test_support::{
+    SqliteVmSteps, TraceLog, install_peak_memory_report, log_capture, review_guide_source_packet, rusage_cpu_seconds,
+    rusage_max_rss,
+};
 
 mod db_template;
 pub use db_template::open_with_cached_schema;
 #[cfg(test)]
 pub(crate) use db_template::{open_seeded_wal_db, seed_existing_raw, seed_from_template};
-
-/// Counts SQLite VM work independently of host load. Install after seeding;
-/// this replaces the fixture connection's progress callback until it closes.
-pub struct SqliteVmSteps(std::sync::Arc<std::sync::atomic::AtomicUsize>);
-
-impl SqliteVmSteps {
-    pub fn install(conn: &rusqlite::Connection) -> Self {
-        let steps = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let counter = steps.clone();
-        conn.progress_handler(
-            1_000,
-            Some(move || {
-                counter.fetch_add(1_000, std::sync::atomic::Ordering::Relaxed);
-                false
-            }),
-        );
-        Self(steps)
-    }
-
-    /// Work since installation or the last read, rounded to progress callbacks
-    /// every 1,000 instructions. Shared across threads using this connection.
-    pub fn take(&self) -> usize {
-        self.0.swap(0, std::sync::atomic::Ordering::Relaxed)
-    }
-}
-
-/// Collects the log records made on the installing thread, for tests that
-/// assert the engine logged what it did and why. Each record is one line
-/// holding the message and every field as `name=value`.
-#[derive(Clone, Default)]
-pub struct TraceLog(std::sync::Arc<std::sync::Mutex<Vec<String>>>);
-
-impl TraceLog {
-    /// Capture this thread's records until the returned guard is dropped.
-    pub fn install(&self) -> tracing::subscriber::DefaultGuard {
-        // `tracing` caches, per callsite, whether any subscriber wants it.
-        // While exactly one dispatcher is registered it answers that from
-        // the calling thread's default. A callsite first reached on another
-        // test's thread, which has no subscriber, is then cached as wanted
-        // by nobody, and this thread's records of it are dropped. A second
-        // dispatcher that lives as long as the process keeps the answer
-        // computed across every live dispatcher instead.
-        static SECOND_DISPATCHER: std::sync::OnceLock<tracing::Dispatch> = std::sync::OnceLock::new();
-        SECOND_DISPATCHER.get_or_init(|| tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default()));
-        tracing::subscriber::set_default(self.clone())
-    }
-
-    /// How many records contain every one of `parts`.
-    pub fn count(&self, parts: &[&str]) -> usize {
-        self.0
-            .lock()
-            .unwrap()
-            .iter()
-            .filter(|line| parts.iter().all(|part| line.contains(part)))
-            .count()
-    }
-
-    /// Whether a record was made that contains every one of `parts`.
-    pub fn has(&self, parts: &[&str]) -> bool {
-        self.count(parts) > 0
-    }
-}
-
-impl tracing::Subscriber for TraceLog {
-    fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
-        true
-    }
-
-    fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
-        tracing::span::Id::from_u64(1)
-    }
-
-    fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
-
-    fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
-
-    fn event(&self, event: &tracing::Event<'_>) {
-        struct Line(String);
-        impl tracing::field::Visit for Line {
-            fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
-                use std::fmt::Write as _;
-                let _ = write!(self.0, "{}={:?} ", field.name(), value);
-            }
-        }
-        let mut line = Line(String::new());
-        event.record(&mut line);
-        self.0.lock().unwrap().push(line.0);
-    }
-
-    fn enter(&self, _: &tracing::span::Id) {}
-
-    fn exit(&self, _: &tracing::span::Id) {}
-}
 
 /// Record a host credential hold without an owning execution.
 pub fn record_driver_credential_failure(
@@ -208,9 +122,10 @@ pub fn tombstone_orphaned_remediation(db: &WorkDb, task: &str) {
 #[doc(hidden)]
 pub use db_helpers::*;
 
-/// Storage fixtures shared by this crate's tests and by downstream crates
-/// using the production library, so a new field on a
-/// create-input type is absorbed in one place.
+/// Storage fixtures for `work-db`'s own unit tests.
+///
+/// Downstream tests use `work-db-test-support` (aliased as `boss_work_db` via
+/// `work_db_test_support`) instead.
 #[doc(hidden)]
 mod db_helpers {
     use tempfile::TempDir;
@@ -424,25 +339,6 @@ mod db_helpers {
         .unwrap()
     }
 
-    pub fn review_guide_source_packet(base: &str, head: &str) -> boss_pr_review_sources::SourcePacket {
-        boss_pr_review_sources::SourcePacket {
-            schema_version: 2,
-            canonical_pr_url: "https://github.com/acme/widget/pull/9".to_owned(),
-            pr_number: 9,
-            title: "Fix retry".to_owned(),
-            body: None,
-            base_repository: "acme/widget".to_owned(),
-            head_repository: "acme/widget".to_owned(),
-            observed_base_sha: base.to_owned(),
-            probe_base_sha: None,
-            merge_base_sha: base.to_owned(),
-            head_sha: head.to_owned(),
-            files: Vec::new(),
-            omissions: Vec::new(),
-            commits: None,
-        }
-    }
-
     pub fn seed_review_guide_series_for_pr(
         db: &WorkDb,
         root: &str,
@@ -450,7 +346,7 @@ mod db_helpers {
         base: &str,
         head: &str,
     ) -> (String, String) {
-        let mut packet = review_guide_source_packet(base, head);
+        let mut packet = super::review_guide_source_packet(base, head);
         packet.canonical_pr_url = pr_url.to_owned();
         packet.pr_number = pr_url
             .rsplit('/')
@@ -522,65 +418,5 @@ mod db_helpers {
             Some(&version_id),
         )
         .unwrap()
-    }
-
-    /// Process-wide captured-log buffer. Exactly one module per test binary may
-    /// own the global tracing subscriber (`set_global_default` is once-only), so
-    /// every test that reads captured logs goes through this one.
-    pub mod log_capture {
-        use std::io;
-        use std::sync::{Arc, Mutex, OnceLock};
-
-        use tracing_subscriber::fmt::MakeWriter;
-
-        #[derive(Clone)]
-        pub struct SharedBuffer(Arc<Mutex<Vec<u8>>>);
-
-        impl SharedBuffer {
-            pub fn lock(&self) -> std::sync::MutexGuard<'_, Vec<u8>> {
-                self.0.lock().expect("shared log buffer poisoned")
-            }
-        }
-
-        struct SharedWriter(Arc<Mutex<Vec<u8>>>);
-
-        impl io::Write for SharedWriter {
-            fn write(&mut self, data: &[u8]) -> io::Result<usize> {
-                self.0
-                    .lock()
-                    .expect("shared log buffer poisoned")
-                    .extend_from_slice(data);
-                Ok(data.len())
-            }
-            fn flush(&mut self) -> io::Result<()> {
-                Ok(())
-            }
-        }
-
-        struct SharedMakeWriter(Arc<Mutex<Vec<u8>>>);
-
-        impl<'a> MakeWriter<'a> for SharedMakeWriter {
-            type Writer = SharedWriter;
-            fn make_writer(&'a self) -> Self::Writer {
-                SharedWriter(self.0.clone())
-            }
-        }
-
-        pub fn install() -> SharedBuffer {
-            static BUFFER: OnceLock<SharedBuffer> = OnceLock::new();
-            BUFFER
-                .get_or_init(|| {
-                    let buffer = SharedBuffer(Arc::new(Mutex::new(Vec::new())));
-                    let subscriber = tracing_subscriber::fmt()
-                        .with_writer(SharedMakeWriter(buffer.0.clone()))
-                        .with_ansi(false)
-                        .with_target(false)
-                        .with_max_level(tracing::Level::TRACE)
-                        .finish();
-                    let _ = tracing::subscriber::set_global_default(subscriber);
-                    buffer
-                })
-                .clone()
-        }
     }
 }

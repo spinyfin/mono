@@ -284,9 +284,12 @@ impl Scene {
                 },
             )
             .unwrap();
-        self.db
-            .force_execution_status_for_test(&self.revision_id, ExecutionStatus::Completed)
-            .unwrap();
+        boss_work_db::test_support::force_execution_status_for_test(
+            &self.db,
+            &self.revision_id,
+            ExecutionStatus::Completed,
+        )
+        .unwrap();
     }
 
     async fn run_post_effects(&self, head_read: &str, enqueuer: &dyn ReviewBatchEnqueuer) {

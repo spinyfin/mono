@@ -1235,10 +1235,7 @@ async fn dispatch_persists_transcript_path_from_cache_when_payload_omits_it() {
     // UPDATE was a no-op. We clear the column directly to model
     // that condition; the in-memory cache survives because the
     // dispatcher populated it BEFORE the persist attempt.
-    server_state
-        .work_db
-        .clear_run_transcript_path_for_test(&run.id)
-        .unwrap();
+    boss_work_db::test_support::clear_run_transcript_path_for_test(&server_state.work_db, &run.id).unwrap();
     assert!(
         server_state.work_db.get_run(&run.id).unwrap().transcript_path.is_none(),
         "precondition: row is back to NULL, mirroring the race the chore reproduces",

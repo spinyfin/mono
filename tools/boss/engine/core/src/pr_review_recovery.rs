@@ -781,8 +781,14 @@ mod tests {
 
         let now_epoch = boss_engine_utils::epoch_time::now_epoch_secs();
         for i in 0..ORPHAN_REDISPATCH_CHURN_GUARD_THRESHOLD {
-            db.insert_terminal_execution_for_test(&work_item_id, "pr_review", "orphaned", now_epoch - i)
-                .unwrap();
+            boss_work_db::test_support::insert_terminal_execution_for_test(
+                &db,
+                &work_item_id,
+                "pr_review",
+                "orphaned",
+                now_epoch - i,
+            )
+            .unwrap();
         }
 
         let db = Arc::new(db);
@@ -838,8 +844,14 @@ mod tests {
 
         let now_epoch = boss_engine_utils::epoch_time::now_epoch_secs();
         for i in 0..ORPHAN_REDISPATCH_CHURN_GUARD_THRESHOLD {
-            db.insert_terminal_execution_for_test(&work_item_id, "pr_review", "cancelled", now_epoch - i)
-                .unwrap();
+            boss_work_db::test_support::insert_terminal_execution_for_test(
+                &db,
+                &work_item_id,
+                "pr_review",
+                "cancelled",
+                now_epoch - i,
+            )
+            .unwrap();
         }
 
         let db = Arc::new(db);
@@ -877,8 +889,14 @@ mod tests {
 
         let now_epoch = boss_engine_utils::epoch_time::now_epoch_secs();
         for i in 0..ORPHAN_REDISPATCH_CHURN_GUARD_THRESHOLD {
-            db.insert_terminal_execution_for_test(&work_item_id, "pr_review", "orphaned", now_epoch - i)
-                .unwrap();
+            boss_work_db::test_support::insert_terminal_execution_for_test(
+                &db,
+                &work_item_id,
+                "pr_review",
+                "orphaned",
+                now_epoch - i,
+            )
+            .unwrap();
         }
 
         let db = Arc::new(db);
@@ -906,7 +924,8 @@ mod tests {
 
         // Simulate the trailing window draining: age the terminal
         // executions out of `ORPHAN_REDISPATCH_CHURN_GUARD_WINDOW_SECS`.
-        db.backdate_terminal_executions_for_test(
+        boss_work_db::test_support::backdate_terminal_executions_for_test(
+            &db,
             &work_item_id,
             now_epoch - ORPHAN_REDISPATCH_CHURN_GUARD_WINDOW_SECS - 1,
         )
@@ -957,8 +976,14 @@ mod tests {
         // tripped the old unscoped guard (threshold - 1 plus the one dead
         // pr_review from create_chore_with_dead_review == threshold).
         for i in 0..(ORPHAN_REDISPATCH_CHURN_GUARD_THRESHOLD - 1) {
-            db.insert_terminal_execution_for_test(&work_item_id, "chore_implementation", "failed", now_epoch - i)
-                .unwrap();
+            boss_work_db::test_support::insert_terminal_execution_for_test(
+                &db,
+                &work_item_id,
+                "chore_implementation",
+                "failed",
+                now_epoch - i,
+            )
+            .unwrap();
         }
 
         let db = Arc::new(db);

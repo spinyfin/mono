@@ -1,9 +1,10 @@
 //! Common entity and execution fixture builders over production [`WorkDb`].
 
+use anyhow::Context;
 use boss_protocol::{
-    Automation, AutomationTrigger, CreateAutomationInput, CreateChoreInput, CreateExecutionInput, CreateProductInput,
-    ExecutionKind, ExecutionStatus, FinishExecutionRunInput, Product, RequestExecutionInput, Task, WorkExecution,
-    WorkItemPatch,
+    Automation, AutomationTrigger, BranchNaming, CreateAutomationInput, CreateChoreInput, CreateExecutionInput,
+    CreateProductInput, ExecutionKind, ExecutionStatus, FinishExecutionRunInput, Product, RequestExecutionInput, Task,
+    WorkExecution, WorkItemPatch,
 };
 use boss_work_db::WorkDb;
 use boss_work_db_fixtures::WorkDbFixtures;
@@ -221,6 +222,90 @@ pub fn force_execution_status_for_test(db: &WorkDb, work_item_id: &str, status: 
     conn.execute(
         "UPDATE work_executions SET status = ?2 WHERE work_item_id = ?1",
         rusqlite::params![work_item_id, status.as_str()],
+    )?;
+    Ok(())
+}
+
+/// Set a task's `updated_at` to the supplied epoch seconds for deterministic
+/// test timing.
+pub fn force_updated_at_for_test(db: &WorkDb, work_item_id: &str, epoch_secs: i64) -> anyhow::Result<()> {
+    let conn = db.connect()?;
+    conn.execute(
+        "UPDATE tasks SET updated_at = ?2 WHERE id = ?1",
+        rusqlite::params![work_item_id, epoch_secs.to_string()],
+    )?;
+    Ok(())
+}
+
+/// Force `completed_at` to an exact epoch-seconds value on an existing row,
+/// bypassing the normal `COALESCE(completed_at, now)` write-once semantics.
+pub fn force_completed_at_for_test(db: &WorkDb, work_item_id: &str, epoch_secs: i64) -> anyhow::Result<()> {
+    let conn = db.connect()?;
+    conn.execute(
+        "UPDATE tasks SET completed_at = ?2 WHERE id = ?1",
+        rusqlite::params![work_item_id, epoch_secs.to_string()],
+    )?;
+    Ok(())
+}
+
+/// Insert a terminal `work_executions` row with the given `kind` and `status`
+/// to build churn-guard fixtures.
+pub fn insert_terminal_execution_for_test(
+    db: &WorkDb,
+    work_item_id: &str,
+    kind: &str,
+    status: &str,
+    created_at_epoch: i64,
+) -> anyhow::Result<()> {
+    let conn = db.connect()?;
+    let id = format!("exec-test-{}-{}-{}", kind, work_item_id, created_at_epoch);
+    conn.execute(
+        "INSERT INTO work_executions
+           (id, work_item_id, kind, status, repo_remote_url,
+            priority, created_at)
+         VALUES (?1, ?2, ?3, ?4,
+                 'https://github.com/test/repo', 0, ?5)",
+        rusqlite::params![id, work_item_id, kind, status, created_at_epoch.to_string()],
+    )?;
+    Ok(())
+}
+
+/// Rewrite `created_at` on every terminal execution for a work item to the
+/// given epoch to simulate the churn guard's trailing window draining.
+pub fn backdate_terminal_executions_for_test(
+    db: &WorkDb,
+    work_item_id: &str,
+    created_at_epoch: i64,
+) -> anyhow::Result<()> {
+    let conn = db.connect()?;
+    conn.execute(
+        "UPDATE work_executions
+            SET created_at = ?2
+          WHERE work_item_id = ?1
+            AND status IN ('orphaned', 'abandoned', 'failed')",
+        rusqlite::params![work_item_id, created_at_epoch.to_string()],
+    )?;
+    Ok(())
+}
+
+/// Overwrite `branch_naming` for an execution row.
+pub fn force_branch_naming_for_test(db: &WorkDb, execution_id: &str, naming: &BranchNaming) -> anyhow::Result<()> {
+    let json = serde_json::to_string(naming)
+        .with_context(|| format!("failed to serialise BranchNaming for {execution_id}"))?;
+    let conn = db.connect()?;
+    conn.execute(
+        "UPDATE work_executions SET branch_naming = ?2 WHERE id = ?1",
+        rusqlite::params![execution_id, json],
+    )?;
+    Ok(())
+}
+
+/// Clear `transcript_path` on a `work_runs` row.
+pub fn clear_run_transcript_path_for_test(db: &WorkDb, run_id: &str) -> anyhow::Result<()> {
+    let conn = db.connect()?;
+    conn.execute(
+        "UPDATE work_runs SET transcript_path = NULL WHERE id = ?1",
+        rusqlite::params![run_id],
     )?;
     Ok(())
 }

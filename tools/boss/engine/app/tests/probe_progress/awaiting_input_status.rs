@@ -238,10 +238,12 @@ async fn a_late_notification_never_drags_a_settled_row_back() {
     let (server_state, _dir) = test_server_state();
     let execution_id = spawned_worker(&server_state);
     let work_item_id = server_state.work_db.get_execution(&execution_id).unwrap().work_item_id;
-    server_state
-        .work_db
-        .force_execution_status_for_test(&work_item_id, ExecutionStatus::WaitingReview)
-        .unwrap();
+    boss_work_db::test_support::force_execution_status_for_test(
+        &server_state.work_db,
+        &work_item_id,
+        ExecutionStatus::WaitingReview,
+    )
+    .unwrap();
 
     dispatch_worker_event_fanout(&server_state, &notification(&execution_id)).await;
 

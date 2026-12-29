@@ -153,4 +153,129 @@ mod tests {
         first.init().unwrap();
         assert_eq!(first.get_metadata("fixture-only").unwrap().as_deref(), Some("first"));
     }
+
+    fn names_in(dir: &Path) -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .collect();
+        names.sort();
+        names
+    }
+
+    /// Every schema object's definition, then every applied migration id.
+    fn schema_and_ledger(connection: &Connection) -> Vec<String> {
+        connection
+            .prepare(
+                "SELECT type || ' ' || name || ' ' || COALESCE(sql, '') FROM sqlite_master
+                 UNION ALL
+                 SELECT 'migration ' || id FROM schema_migrations
+                 ORDER BY 1",
+            )
+            .unwrap()
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap()
+    }
+
+    #[test]
+    fn opening_a_new_file_starts_from_the_migrated_schema_and_reopening_runs_startup() {
+        let dir = TempDir::new().unwrap();
+        // A parent that does not exist yet is still created by `open`.
+        let path = dir.path().join("nested/state.db");
+        let first = open_with_cached_schema(path.clone()).unwrap();
+        let second = open_with_cached_schema(dir.path().join("other.db")).unwrap();
+        assert_eq!(first.path(), path);
+        first.set_metadata("fixture-only", "first").unwrap();
+        assert_eq!(second.get_metadata("fixture-only").unwrap(), None);
+        let connection = first.connect().unwrap();
+        let journal: String = connection
+            .query_row("PRAGMA journal_mode", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(journal, "wal");
+        let foreign_keys: bool = connection
+            .query_row("PRAGMA foreign_keys", [], |row| row.get(0))
+            .unwrap();
+        assert!(foreign_keys);
+        // The copy is what startup builds: the same schema objects and the
+        // same migration ledger as a database that was started cold.
+        let cold = WorkDb::open(":memory:".into()).unwrap();
+        assert!(!schema_and_ledger(&connection).is_empty());
+        assert_eq!(
+            schema_and_ledger(&connection),
+            schema_and_ledger(&cold.connect().unwrap())
+        );
+        drop(connection);
+        drop(first);
+        assert_eq!(
+            names_in(path.parent().unwrap()),
+            ["state.db"],
+            "no staging copy is left beside it"
+        );
+        // The file exists now, so this open is real startup over the same data.
+        let reopened = open_with_cached_schema(path).unwrap();
+        assert_eq!(reopened.get_metadata("fixture-only").unwrap().as_deref(), Some("first"));
+    }
+
+    #[test]
+    fn a_path_that_already_holds_something_is_left_for_real_startup() {
+        let dir = TempDir::new().unwrap();
+        // An empty file is an empty database, which startup has to build.
+        let empty = dir.path().join("empty.db");
+        std::fs::write(&empty, b"").unwrap();
+        assert!(!seed_new_file_db(&empty));
+        assert_eq!(std::fs::metadata(&empty).unwrap().len(), 0, "the file is not replaced");
+        let db = open_with_cached_schema(empty).unwrap();
+        assert!(!schema_and_ledger(&db.connect().unwrap()).is_empty());
+        // A journal without its database is startup's to interpret, too.
+        for suffix in ["-wal", "-shm", "-journal"] {
+            let orphan = dir.path().join(format!("orphan{suffix}.db"));
+            let journal = dir.path().join(format!("orphan{suffix}.db{suffix}"));
+            std::fs::write(&journal, b"").unwrap();
+            assert!(!seed_new_file_db(&orphan), "{suffix}");
+            assert!(!orphan.exists(), "{suffix}");
+        }
+        // Nowhere to write the copy: `open` falls through and reports it.
+        assert!(!seed_new_file_db(&dir.path().join("missing/state.db")));
+    }
+
+    #[test]
+    fn openers_racing_on_one_new_path_seed_it_once_and_all_see_a_whole_database() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("state.db");
+        let seeded: usize = std::thread::scope(|scope| {
+            let racers: Vec<_> = (0..16).map(|_| scope.spawn(|| seed_new_file_db(&path))).collect();
+            racers.into_iter().map(|racer| usize::from(racer.join().unwrap())).sum()
+        });
+        assert_eq!(seeded, 1);
+        assert_eq!(names_in(dir.path()), ["state.db"]);
+        assert_eq!(
+            std::fs::read(&path).unwrap(),
+            std::fs::read(TEMPLATE.path().join("schema.db")).unwrap()
+        );
+
+        let shared = dir.path().join("shared.db");
+        std::thread::scope(|scope| {
+            let openers: Vec<_> = (0..4)
+                .map(|n| {
+                    let shared = &shared;
+                    scope.spawn(move || {
+                        let db = open_with_cached_schema(shared.clone()).unwrap();
+                        db.set_metadata(&format!("opener-{n}"), "seen").unwrap();
+                    })
+                })
+                .collect();
+            for opener in openers {
+                opener.join().unwrap();
+            }
+        });
+        let db = open_with_cached_schema(shared).unwrap();
+        for n in 0..4 {
+            assert_eq!(
+                db.get_metadata(&format!("opener-{n}")).unwrap().as_deref(),
+                Some("seen")
+            );
+        }
+    }
 }

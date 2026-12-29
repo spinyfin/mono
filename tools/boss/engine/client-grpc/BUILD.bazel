@@ -15,8 +15,8 @@ DEPS = [
     "//tools/boss/protocol-client",
 ]
 
-# Tests call `boss_work_db::test_support`; the production library no longer
-# compiles those helpers. Alias the support crate as `boss_work_db` and keep
+# Tests call `boss_work_db::test_support`; the production library does not
+# compile those helpers. Alias the support crate as `boss_work_db` and keep
 # production work-db under a distinct name so rustc sees one `boss_work_db`.
 TEST_ALIASES = {
     "//tools/boss/engine/work-db:work-db": "boss_work_db_production",

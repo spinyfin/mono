@@ -166,7 +166,7 @@ mod tests {
         // Terminal DB row stops and fences.
         let terminal_item = create_active_chore(&db, &product_id, "terminal");
         let terminal_exec = create_spawned_execution(&db, &terminal_item, dead_pid());
-        db.force_execution_status_for_test(&terminal_item, ExecutionStatus::Completed)
+        boss_work_db::test_support::force_execution_status_for_test(&db, &terminal_item, ExecutionStatus::Completed)
             .unwrap();
         let states = LiveWorkerStateRegistry::new();
         register_working(&states, 1, &terminal_exec, &terminal_item, dead_pid() as i32);

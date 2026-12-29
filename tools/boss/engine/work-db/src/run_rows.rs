@@ -1967,79 +1967,6 @@ mod test_support {
         }
 
         #[doc(hidden)]
-        /// Set a task's `updated_at` to the supplied epoch seconds for
-        /// deterministic test timing.
-        pub fn force_updated_at_for_test(&self, work_item_id: &str, epoch_secs: i64) -> Result<()> {
-            let conn = self.connect()?;
-            conn.execute(
-                "UPDATE tasks SET updated_at = ?2 WHERE id = ?1",
-                params![work_item_id, epoch_secs.to_string()],
-            )?;
-            Ok(())
-        }
-
-        #[doc(hidden)]
-        /// Force `completed_at` to an exact epoch-seconds value on an existing
-        /// row, bypassing the normal `COALESCE(completed_at, now)` write-once
-        /// semantics. `completed_at`'s one-second resolution makes tests that
-        /// depend on strict before/after ordering between two rows racy against
-        /// real wall-clock time (two DB writes in the same in-process test can
-        /// easily land in the same second); this lets a test establish a
-        /// deterministic ordering directly instead.
-        pub fn force_completed_at_for_test(&self, work_item_id: &str, epoch_secs: i64) -> Result<()> {
-            let conn = self.connect()?;
-            conn.execute(
-                "UPDATE tasks SET completed_at = ?2 WHERE id = ?1",
-                params![work_item_id, epoch_secs.to_string()],
-            )?;
-            Ok(())
-        }
-
-        #[doc(hidden)]
-        /// Inserts a terminal `work_executions` row with the given `kind` and
-        /// `status` — used to build up churn-guard fixtures. Callers testing
-        /// the kind-scoped guard (e.g. `boss_engine::pr_review_recovery`) pass
-        /// `kind = "pr_review"`; callers testing the unscoped guard pass
-        /// whatever kind, typically `"chore_implementation"`.
-        pub fn insert_terminal_execution_for_test(
-            &self,
-            work_item_id: &str,
-            kind: &str,
-            status: &str,
-            created_at_epoch: i64,
-        ) -> Result<()> {
-            let conn = self.connect()?;
-            let id = format!("exec-test-{}-{}-{}", kind, work_item_id, created_at_epoch);
-            conn.execute(
-                "INSERT INTO work_executions
-                   (id, work_item_id, kind, status, repo_remote_url,
-                    priority, created_at)
-                 VALUES (?1, ?2, ?3, ?4,
-                         'https://github.com/test/repo', 0, ?5)",
-                params![id, work_item_id, kind, status, created_at_epoch.to_string()],
-            )?;
-            Ok(())
-        }
-
-        #[doc(hidden)]
-        /// Rewrite `created_at` on every terminal execution for a work item to
-        /// the given epoch. Lets a test simulate the churn guard's trailing
-        /// window draining (a real re-check would just wait for wall-clock time
-        /// to pass) by moving previously-recent terminal executions outside the
-        /// window deterministically.
-        pub fn backdate_terminal_executions_for_test(&self, work_item_id: &str, created_at_epoch: i64) -> Result<()> {
-            let conn = self.connect()?;
-            conn.execute(
-                "UPDATE work_executions
-                    SET created_at = ?2
-                  WHERE work_item_id = ?1
-                    AND status IN ('orphaned', 'abandoned', 'failed')",
-                params![work_item_id, created_at_epoch.to_string()],
-            )?;
-            Ok(())
-        }
-
-        #[doc(hidden)]
         /// Mark a task `done` without running `cascade_dependents_after_prereq_status_change`.
         /// Used in tests that need to simulate the engine being offline when a
         /// prereq transitions, so the sweeper can be exercised as the recovery path.
@@ -2064,16 +1991,6 @@ mod test_support {
             conn.execute(
                 "UPDATE tasks SET last_status_actor = ?2 WHERE id = ?1",
                 params![task_id, actor],
-            )?;
-            Ok(())
-        }
-
-        #[doc(hidden)]
-        pub fn force_execution_status_for_test(&self, work_item_id: &str, status: ExecutionStatus) -> Result<()> {
-            let conn = self.connect()?;
-            conn.execute(
-                "UPDATE work_executions SET status = ?2 WHERE work_item_id = ?1",
-                params![work_item_id, status.as_str()],
             )?;
             Ok(())
         }
@@ -2123,32 +2040,6 @@ mod test_support {
             conn.execute(
                 "UPDATE work_executions SET transient_failure_count = ?2 WHERE id = ?1",
                 params![execution_id, count],
-            )?;
-            Ok(())
-        }
-
-        #[doc(hidden)]
-        /// Overwrite `branch_naming` for an execution row. Used in tests to
-        /// verify that the detector reconstructs the correct branch name from
-        /// the snapshotted strategy without needing to re-create the full
-        /// product/editorial-rules fixture.
-        pub fn force_branch_naming_for_test(&self, execution_id: &str, naming: &BranchNaming) -> Result<()> {
-            let json = serde_json::to_string(naming)
-                .with_context(|| format!("failed to serialise BranchNaming for {execution_id}"))?;
-            let conn = self.connect()?;
-            conn.execute(
-                "UPDATE work_executions SET branch_naming = ?2 WHERE id = ?1",
-                params![execution_id, json],
-            )?;
-            Ok(())
-        }
-
-        #[doc(hidden)]
-        pub fn clear_run_transcript_path_for_test(&self, run_id: &str) -> Result<()> {
-            let conn = self.connect()?;
-            conn.execute(
-                "UPDATE work_runs SET transcript_path = NULL WHERE id = ?1",
-                params![run_id],
             )?;
             Ok(())
         }

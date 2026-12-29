@@ -580,7 +580,7 @@ mod tests {
 
         // dep should now be `todo` with a `ready` execution (post-fix normal path).
         // Simulate the pre-fix stuck state: dep is `todo`, execution is `waiting_dependency`.
-        db.force_execution_status_for_test(&dep_id, ExecutionStatus::WaitingDependency)
+        boss_work_db::test_support::force_execution_status_for_test(&db, &dep_id, ExecutionStatus::WaitingDependency)
             .unwrap();
 
         let executions_before = db.list_executions(Some(&dep_id)).unwrap();
