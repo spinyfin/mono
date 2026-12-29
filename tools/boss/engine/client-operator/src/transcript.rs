@@ -1,10 +1,11 @@
 //! Engine-side transcript parsing, driver normalization, and rendering for
 //! `RunsService.GetExecutionTranscript`.
 
-use boss_engine_driver::{AgentDriver, DriverRegistry};
+use boss_engine_driver::{DriverRegistry, normalized_transcript_values};
+use boss_protocol_client::DEFAULT_PAGE_BYTES;
 use boss_protocol_client_operator::v1 as proto;
 use boss_transcript_markdown::{RenderOpts, TranscriptEvent, TranscriptEventKind};
-use serde_json::Value;
+use prost::Message as _;
 use tonic::Status;
 
 /// Parse a transcript tail (`joined` JSONL lines) into normalized events.
@@ -25,7 +26,10 @@ pub fn parse_transcript_tail_events(
             let normalizer = driver_slug.and_then(|slug| DriverRegistry::default().require_for_transcript(slug).ok());
             match normalizer {
                 Some(driver) => {
-                    let events = parse_with_driver(driver.as_ref(), joined);
+                    let events = boss_transcript_markdown::parse_transcript_values(normalized_transcript_values(
+                        Some(driver.as_ref()),
+                        joined,
+                    ));
                     let has_content = joined.lines().any(|line| !line.trim().is_empty());
                     if events.is_empty() && has_content {
                         Err(format!("rendering transcript {transcript_path}: {err}"))
@@ -37,22 +41,6 @@ pub fn parse_transcript_tail_events(
             }
         }
     }
-}
-
-fn parse_with_driver(driver: &dyn AgentDriver, content: &str) -> Vec<TranscriptEvent> {
-    let mut session = driver.transcript_session();
-    let values = content.lines().filter_map(|line| {
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            return None;
-        }
-        let raw = serde_json::from_str::<Value>(trimmed).ok()?;
-        Some(match session.as_mut() {
-            Some(session) => session.normalize_transcript_entry(raw),
-            None => driver.normalize_transcript_entry(raw),
-        })
-    });
-    boss_transcript_markdown::parse_transcript_values(values)
 }
 
 /// Convert a parsed [`TranscriptEvent`] into its `boss.client.v1` protobuf form.
@@ -88,8 +76,43 @@ pub fn transcript_event_to_proto(event: &TranscriptEvent) -> proto::TranscriptEv
     }
 }
 
+fn effective_chunk_budget(max_response_bytes: u64) -> usize {
+    if max_response_bytes == 0 {
+        DEFAULT_PAGE_BYTES
+    } else {
+        usize::try_from(max_response_bytes)
+            .unwrap_or(DEFAULT_PAGE_BYTES)
+            .min(DEFAULT_PAGE_BYTES)
+    }
+}
+
+fn chunk_utf8_string(text: &str, start_byte: usize, budget_bytes: usize) -> Result<(String, Option<u64>), Box<Status>> {
+    if start_byte >= text.len() {
+        return Ok((String::new(), None));
+    }
+    if !text.is_char_boundary(start_byte) {
+        return Err(Box::new(Status::invalid_argument(
+            "chunk_offset is not on a UTF-8 character boundary",
+        )));
+    }
+    let mut end = start_byte.saturating_add(budget_bytes).min(text.len());
+    while end > start_byte && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    if end == start_byte {
+        // Ensure forward progress even when `budget_bytes` is smaller than one UTF-8 character.
+        end = text[start_byte..]
+            .chars()
+            .next()
+            .map_or(text.len(), |ch| start_byte + ch.len_utf8());
+    }
+    let next = (end < text.len()).then_some(end as u64);
+    Ok((text[start_byte..end].to_owned(), next))
+}
+
 /// Build the `GetExecutionTranscriptResponse` from raw tail lines returned by
-/// `handle_tail_run_transcript`.
+/// `handle_tail_run_transcript`, bounded to a unary chunk under `MAX_FRAME_BYTES`.
+#[allow(clippy::too_many_arguments)]
 pub fn build_transcript_response(
     run_id: String,
     transcript_path: String,
@@ -98,17 +121,39 @@ pub fn build_transcript_response(
     driver: Option<&str>,
     format: proto::TranscriptFormat,
     no_tools: bool,
+    chunk_offset: u64,
+    max_response_bytes: u64,
 ) -> Result<proto::GetExecutionTranscriptResponse, Box<Status>> {
     let line_count = tail.len() as u64;
+    let offset =
+        usize::try_from(chunk_offset).map_err(|_| Box::new(Status::invalid_argument("chunk_offset out of range")))?;
+    let budget = effective_chunk_budget(max_response_bytes);
     if format == proto::TranscriptFormat::Jsonl {
+        let mut lines = Vec::new();
+        let mut used = 0usize;
+        let total = tail.len();
+        let mut next_chunk_offset = None;
+        for line in tail.into_iter().skip(offset) {
+            let size = line.len().saturating_add(16);
+            if !lines.is_empty() && used.saturating_add(size) > budget {
+                next_chunk_offset = Some((offset + lines.len()) as u64);
+                break;
+            }
+            used = used.saturating_add(size);
+            lines.push(line);
+        }
+        if next_chunk_offset.is_none() && offset < total && offset + lines.len() < total {
+            next_chunk_offset = Some((offset + lines.len()) as u64);
+        }
         return Ok(proto::GetExecutionTranscriptResponse {
             run_id,
             transcript_path,
-            lines: tail,
+            lines,
             truncated,
             line_count,
             events: Vec::new(),
             rendered: None,
+            next_chunk_offset,
         });
     }
     let joined = tail.join("\n");
@@ -118,13 +163,38 @@ pub fn build_transcript_response(
         hide_tools: no_tools,
         ..Default::default()
     };
-    let rendered = match format {
-        proto::TranscriptFormat::Text => Some(boss_transcript_markdown::render_text(&events, &render_opts)),
+    let (rendered, proto_events, next_chunk_offset) = match format {
+        proto::TranscriptFormat::Text => {
+            let text = boss_transcript_markdown::render_text(&events, &render_opts);
+            let (chunk, next) = chunk_utf8_string(&text, offset, budget)?;
+            (Some(chunk), Vec::new(), next)
+        }
         proto::TranscriptFormat::Markdown => {
             let segments = boss_transcript_markdown::events_to_segments(&events, &render_opts);
-            Some(boss_transcript_markdown::segments_to_markdown(&segments))
+            let text = boss_transcript_markdown::segments_to_markdown(&segments);
+            let (chunk, next) = chunk_utf8_string(&text, offset, budget)?;
+            (Some(chunk), Vec::new(), next)
         }
-        proto::TranscriptFormat::Unspecified => None,
+        proto::TranscriptFormat::Unspecified => {
+            let total = events.len();
+            let mut page = Vec::new();
+            let mut used = 0usize;
+            let mut next = None;
+            for event in events.iter().skip(offset) {
+                let proto_event = transcript_event_to_proto(event);
+                let size = proto_event.encoded_len().saturating_add(16);
+                if !page.is_empty() && used.saturating_add(size) > budget {
+                    next = Some((offset + page.len()) as u64);
+                    break;
+                }
+                used = used.saturating_add(size);
+                page.push(proto_event);
+            }
+            if next.is_none() && offset < total && offset + page.len() < total {
+                next = Some((offset + page.len()) as u64);
+            }
+            (None, page, next)
+        }
         proto::TranscriptFormat::Jsonl => unreachable!(),
     };
     Ok(proto::GetExecutionTranscriptResponse {
@@ -133,7 +203,8 @@ pub fn build_transcript_response(
         lines: Vec::new(),
         truncated,
         line_count,
-        events: events.iter().map(transcript_event_to_proto).collect(),
+        events: proto_events,
         rendered,
+        next_chunk_offset,
     })
 }

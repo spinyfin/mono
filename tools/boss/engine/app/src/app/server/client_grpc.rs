@@ -416,14 +416,7 @@ impl BoardRuntime for AppBoardRuntime {
             })?;
             let attachments = match work_item_id {
                 Some(ref_id) => {
-                    let resolved_id = db.resolve_work_item_ref_strict(&ref_id).map_err(|error| {
-                        let message = error.to_string();
-                        if message.contains(boss_protocol::WORK_ITEM_ID_NOT_FOUND_MARKER) {
-                            Box::new(boss_client_grpc::Status::not_found(message))
-                        } else {
-                            Box::new(boss_client_grpc::Status::invalid_argument(message))
-                        }
-                    })?;
+                    let resolved_id = boss_client_operator::resolve_work_item_strict(&db, &ref_id)?;
                     db.list_work_attachments_for_work_item(&resolved_id).map_err(|error| {
                         tracing::error!(%error, work_item_id = %resolved_id, "failed to list attachments");
                         Box::new(boss_client_grpc::Status::internal("listing attachments failed"))
@@ -436,6 +429,7 @@ impl BoardRuntime for AppBoardRuntime {
             };
             Ok(boss_client_grpc::ClientAttachments {
                 attachments: attachments.iter().map(board_service::attachment_to_proto).collect(),
+                next_offset: None,
             })
         })
         .await
@@ -1069,6 +1063,81 @@ mod board_runtime_tests {
             let err = runtime.get_work_item(bad_id).await.unwrap_err();
             assert_eq!(err.code(), tonic::Code::NotFound, "expected NOT_FOUND for {bad_id}");
         }
+    }
+
+    #[tokio::test]
+    async fn list_attachments_returns_all_scoped_by_short_id_and_rejects_unknown_ref() {
+        let (state, _dir) = test_server_state();
+        let product_id = boss_work_db::test_support::create_product(&state.work_db);
+        let task_a = state
+            .work_db
+            .fixture_task(
+                boss_work_db::CreateTaskInput::builder()
+                    .product_id(product_id.clone())
+                    .name("Task A")
+                    .autostart(false)
+                    .build(),
+            )
+            .unwrap();
+        let task_b = state
+            .work_db
+            .fixture_task(
+                boss_work_db::CreateTaskInput::builder()
+                    .product_id(product_id)
+                    .name("Task B")
+                    .autostart(false)
+                    .build(),
+            )
+            .unwrap();
+        let exec_a = state
+            .work_db
+            .create_execution(
+                boss_work_db::CreateExecutionInput::builder()
+                    .work_item_id(task_a.id.clone())
+                    .kind(boss_protocol::ExecutionKind::TaskImplementation)
+                    .status(boss_protocol::ExecutionStatus::Running)
+                    .build(),
+            )
+            .unwrap();
+        let exec_b = state
+            .work_db
+            .create_execution(
+                boss_work_db::CreateExecutionInput::builder()
+                    .work_item_id(task_b.id.clone())
+                    .kind(boss_protocol::ExecutionKind::TaskImplementation)
+                    .status(boss_protocol::ExecutionStatus::Running)
+                    .build(),
+            )
+            .unwrap();
+        let conn = state.work_db.connect().unwrap();
+        for (id, exec_id, task_id, created_at) in [
+            ("atc_app_1", &exec_a.id, &task_a.id, "1700000001"),
+            ("atc_app_2", &exec_b.id, &task_b.id, "1700000002"),
+        ] {
+            conn.execute(
+                "INSERT INTO work_attachments (
+                     id, execution_id, work_item_id, caption, content_digest,
+                     media_type, pixel_width, pixel_height, size_bytes, source_name,
+                     created_at, reclaimed_at
+                 ) VALUES (?1, ?2, ?3, 'shot', 'digest', 'png', 640, 480, 1024, 'shot.png', ?4, NULL)",
+                rusqlite::params![id, exec_id, task_id, created_at],
+            )
+            .unwrap();
+        }
+        drop(conn);
+
+        let (runtime, _changes_tx, _watch_rx) = test_runtime(&state);
+        let all = runtime.list_attachments(None).await.unwrap();
+        assert_eq!(all.attachments.len(), 2);
+
+        let short_id = format!("T{}", task_a.short_id);
+        let scoped = runtime.list_attachments(Some(&short_id)).await.unwrap();
+        assert_eq!(scoped.attachments.len(), 1);
+        assert_eq!(scoped.attachments[0].id, "atc_app_1");
+        assert_eq!(scoped.attachments[0].work_item_id, task_a.id);
+
+        let err = runtime.list_attachments(Some("task_does_not_exist")).await.unwrap_err();
+        assert_eq!(err.code(), tonic::Code::NotFound);
     }
 
     #[tokio::test]

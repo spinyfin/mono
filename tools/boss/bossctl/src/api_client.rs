@@ -14,7 +14,11 @@ use std::time::Duration;
 use anyhow::{Context, Result, anyhow, bail};
 use boss_client::{BossClient, Discovery, RetryPolicy};
 use boss_protocol_client::DISABLED_FLAG_TRAILER;
+use boss_protocol_client::MAX_FRAME_BYTES;
 use boss_protocol_client::negotiate::{WIRE_EPOCH, WIRE_EPOCH_METADATA};
+use boss_protocol_client::v1::board_service_client::BoardServiceClient;
+use boss_protocol_client_operator::v1::runs_service_client::RunsServiceClient;
+use boss_protocol_client_operator::v1::work_catalog_service_client::WorkCatalogServiceClient;
 use hyper_util::rt::TokioIo;
 use prost::Message;
 use prost_types::FileDescriptorSet;
@@ -219,6 +223,18 @@ impl ApiClient {
             let path = path.clone();
             async move { tokio::net::UnixStream::connect(path).await.map(TokioIo::new) }
         }))
+    }
+
+    pub(crate) fn runs_client(&self) -> RunsServiceClient<Channel> {
+        RunsServiceClient::new(self.channel()).max_decoding_message_size(MAX_FRAME_BYTES)
+    }
+
+    pub(crate) fn board_client(&self) -> BoardServiceClient<Channel> {
+        BoardServiceClient::new(self.channel()).max_decoding_message_size(MAX_FRAME_BYTES)
+    }
+
+    pub(crate) fn work_catalog_client(&self) -> WorkCatalogServiceClient<Channel> {
+        WorkCatalogServiceClient::new(self.channel()).max_decoding_message_size(MAX_FRAME_BYTES)
     }
 
     /// Invoke `method_path`, deciding resend behaviour strictly from the

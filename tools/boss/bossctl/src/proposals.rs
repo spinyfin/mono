@@ -14,8 +14,6 @@ use boss_protocol::{ProjectPlanRecord, ProposalKind, ProposalState, WorkerPropos
 use boss_protocol_client_convert::{
     project_plan_record_from_proto, proposal_kind_to_proto, proposal_state_to_proto, worker_proposal_from_proto,
 };
-use boss_protocol_client_operator::v1::runs_service_client::RunsServiceClient;
-use boss_protocol_client_operator::v1::work_catalog_service_client::WorkCatalogServiceClient;
 use boss_protocol_client_operator::v1::{GetProjectPlanRequest, GetWorkerProposalRequest, ListWorkerProposalsRequest};
 use tonic::Code;
 
@@ -58,34 +56,56 @@ pub(crate) async fn work_proposals_list(
 
     let api =
         ApiClient::connect_for_state(socket_path, state_root.as_deref(), PermissionHint::CoordinatorAllowed).await?;
-    let client = RunsServiceClient::new(api.channel());
-    let outcome = api
-        .call_outcome(LIST_WORKER_PROPOSALS_PATH, || {
-            let mut client = client.clone();
-            let body = ListWorkerProposalsRequest {
-                execution_id: execution_id.clone(),
-                work_item_id: work_item_id.clone(),
-                kind: kind.map_or(0, |k| proposal_kind_to_proto(k) as i32),
-                state: state.map_or(0, |s| proposal_state_to_proto(s) as i32),
-                limit: limit.map(|n| n as u64),
-            };
-            async move { client.list_worker_proposals(request(body)).await }
-        })
-        .await?;
-    match outcome {
-        ApiCallOutcome::Ok(response) => {
-            let proposals: Vec<WorkerProposal> = response
-                .into_inner()
-                .proposals
-                .into_iter()
-                .map(worker_proposal_from_proto)
-                .collect::<std::result::Result<_, _>>()
-                .context("decoding worker proposals")?;
-            render_proposals_list(json, limit, &proposals);
-            Ok(())
-        }
-        ApiCallOutcome::DisabledByFlag { .. } => {
-            work_proposals_list_from_db(json, state_root, execution_id, work_item_id, kind, state, limit)
+    let client = api.runs_client();
+    let mut offset = 0u64;
+    let mut fetched_any = false;
+    let mut proposals: Vec<WorkerProposal> = Vec::new();
+    loop {
+        let outcome = api
+            .call_outcome(LIST_WORKER_PROPOSALS_PATH, || {
+                let mut client = client.clone();
+                let body = ListWorkerProposalsRequest {
+                    execution_id: execution_id.clone(),
+                    work_item_id: work_item_id.clone(),
+                    kind: kind.map_or(0, |k| proposal_kind_to_proto(k) as i32),
+                    state: state.map_or(0, |s| proposal_state_to_proto(s) as i32),
+                    limit: limit.map(|n| n as u64),
+                    offset,
+                };
+                async move { client.list_worker_proposals(request(body)).await }
+            })
+            .await?;
+        match outcome {
+            ApiCallOutcome::Ok(response) => {
+                fetched_any = true;
+                let response = response.into_inner();
+                let next_offset = response.next_offset;
+                let page: Vec<WorkerProposal> = response
+                    .proposals
+                    .into_iter()
+                    .map(worker_proposal_from_proto)
+                    .collect::<std::result::Result<_, _>>()
+                    .context("decoding worker proposals")?;
+                proposals.extend(page);
+                match next_offset {
+                    Some(next) if next > offset => offset = next,
+                    Some(_) => {
+                        anyhow::bail!("server returned non-advancing pagination offset for ListWorkerProposals")
+                    }
+                    None => {
+                        render_proposals_list(json, limit, &proposals);
+                        return Ok(());
+                    }
+                }
+            }
+            ApiCallOutcome::DisabledByFlag { flag, message } => {
+                if fetched_any {
+                    anyhow::bail!(
+                        "engine disabled `{LIST_WORKER_PROPOSALS_PATH}` mid-read: {message}; run `bossctl flags set {flag} on`"
+                    );
+                }
+                return work_proposals_list_from_db(json, state_root, execution_id, work_item_id, kind, state, limit);
+            }
         }
     }
 }
@@ -154,7 +174,7 @@ pub(crate) async fn work_proposals_show(
 ) -> Result<()> {
     let api =
         ApiClient::connect_for_state(socket_path, state_root.as_deref(), PermissionHint::CoordinatorAllowed).await?;
-    let client = RunsServiceClient::new(api.channel());
+    let client = api.runs_client();
     let outcome = api
         .call_outcome(GET_WORKER_PROPOSAL_PATH, || {
             let mut client = client.clone();
@@ -207,7 +227,7 @@ pub(crate) async fn work_project_plan(
 ) -> Result<()> {
     let api =
         ApiClient::connect_for_state(socket_path, state_root.as_deref(), PermissionHint::CoordinatorAllowed).await?;
-    let client = WorkCatalogServiceClient::new(api.channel());
+    let client = api.work_catalog_client();
     let outcome = api
         .call_outcome_with_status(GET_PROJECT_PLAN_PATH, || {
             let mut client = client.clone();

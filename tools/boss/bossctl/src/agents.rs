@@ -1806,7 +1806,6 @@ pub(crate) async fn agents_transcript(
         }
     };
 
-    use boss_protocol_client_operator::v1::runs_service_client::RunsServiceClient;
     use boss_protocol_client_operator::v1::{GetExecutionTranscriptRequest, TranscriptFormat as ProtoTranscriptFormat};
     let proto_format = match format {
         TranscriptFormat::Text => ProtoTranscriptFormat::Text,
@@ -1815,29 +1814,61 @@ pub(crate) async fn agents_transcript(
     };
     let api = crate::api_client::ApiClient::connect(socket_path, crate::api_client::PermissionHint::CoordinatorAllowed)
         .await?;
-    let runs_client = RunsServiceClient::new(api.channel());
-    let outcome = api
-        .call_outcome(GET_EXECUTION_TRANSCRIPT_PATH, || {
-            let mut runs_client = runs_client.clone();
-            let body = GetExecutionTranscriptRequest {
-                run_id: run_id.clone(),
-                lines: lines as u64,
-                format: proto_format as i32,
-                no_tools,
-            };
-            async move {
-                runs_client
-                    .get_execution_transcript(crate::api_client::request(body))
-                    .await
+    let runs_client = api.runs_client();
+    let mut chunk_offset = 0u64;
+    let mut assembled: Option<boss_protocol_client_operator::v1::GetExecutionTranscriptResponse> = None;
+    loop {
+        let outcome = api
+            .call_outcome(GET_EXECUTION_TRANSCRIPT_PATH, || {
+                let mut runs_client = runs_client.clone();
+                let body = GetExecutionTranscriptRequest {
+                    run_id: run_id.clone(),
+                    lines: lines as u64,
+                    format: proto_format as i32,
+                    no_tools,
+                    chunk_offset,
+                    max_response_bytes: 0,
+                };
+                async move {
+                    runs_client
+                        .get_execution_transcript(crate::api_client::request(body))
+                        .await
+                }
+            })
+            .await?;
+        match outcome {
+            crate::api_client::ApiCallOutcome::Ok(response) => {
+                let page = response.into_inner();
+                let next = page.next_chunk_offset;
+                match assembled.as_mut() {
+                    None => assembled = Some(page),
+                    Some(acc) => {
+                        acc.lines.extend(page.lines);
+                        acc.events.extend(page.events);
+                        if let Some(rendered_chunk) = page.rendered {
+                            acc.rendered.get_or_insert_with(String::new).push_str(&rendered_chunk);
+                        }
+                        acc.next_chunk_offset = None;
+                    }
+                }
+                match next {
+                    Some(next_offset) if next_offset > chunk_offset => chunk_offset = next_offset,
+                    Some(_) => {
+                        anyhow::bail!("server returned non-advancing next_chunk_offset for GetExecutionTranscript")
+                    }
+                    None => {
+                        return render_transcript_api_response(json, format, assembled.expect("assembled response"));
+                    }
+                }
             }
-        })
-        .await?;
-    match outcome {
-        crate::api_client::ApiCallOutcome::Ok(response) => {
-            render_transcript_api_response(json, format, response.into_inner())
-        }
-        crate::api_client::ApiCallOutcome::DisabledByFlag { .. } => {
-            agents_transcript_legacy(&mut client, json, run_id, lines, format, no_tools).await
+            crate::api_client::ApiCallOutcome::DisabledByFlag { flag, message } => {
+                if assembled.is_some() {
+                    anyhow::bail!(
+                        "engine disabled `{GET_EXECUTION_TRANSCRIPT_PATH}` mid-read: {message}; run `bossctl flags set {flag} on`"
+                    );
+                }
+                return agents_transcript_legacy(&mut client, json, run_id, lines, format, no_tools).await;
+            }
         }
     }
 }

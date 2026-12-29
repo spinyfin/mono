@@ -124,6 +124,7 @@ impl BoardRuntime for TestBoardRuntime {
         };
         Ok(ListAttachmentsResponse {
             attachments: attachments.iter().map(board_service::attachment_to_proto).collect(),
+            next_offset: None,
         })
     }
 
@@ -370,6 +371,8 @@ async fn runs_and_attachments_round_trip_and_respect_kill_switch_and_callers() {
         .list_executions(req(
             ListExecutionsRequest {
                 work_item_id: task_id.clone(),
+                offset: 0,
+                reconciliation_offset: 0,
             },
             None,
         ))
@@ -398,6 +401,7 @@ async fn runs_and_attachments_round_trip_and_respect_kill_switch_and_callers() {
                 kind: ProtoProposalKind::Blocked as i32,
                 state: ProtoProposalState::Unspecified as i32,
                 limit: Some(10),
+                offset: 0,
             },
             None,
         ))
@@ -444,6 +448,8 @@ async fn runs_and_attachments_round_trip_and_respect_kill_switch_and_callers() {
                 lines: 1,
                 format: TranscriptFormat::Text as i32,
                 no_tools: false,
+                chunk_offset: 0,
+                max_response_bytes: 0,
             },
             None,
         ))
@@ -452,13 +458,22 @@ async fn runs_and_attachments_round_trip_and_respect_kill_switch_and_callers() {
         .into_inner();
     assert_eq!(transcript.line_count, 1);
     assert!(transcript.truncated);
-    assert_eq!(transcript.events.len(), 1);
+    assert!(
+        transcript.events.is_empty(),
+        "TEXT must not duplicate events alongside rendered"
+    );
     assert!(transcript.rendered.unwrap().contains("done"));
 
     // BoardService.ListAttachments works locally across all items and scoped to one item.
     let all_att = clients
         .board
-        .list_attachments(req(ListAttachmentsRequest { work_item_id: None }, None))
+        .list_attachments(req(
+            ListAttachmentsRequest {
+                work_item_id: None,
+                offset: 0,
+            },
+            None,
+        ))
         .await
         .unwrap()
         .into_inner();
@@ -470,6 +485,7 @@ async fn runs_and_attachments_round_trip_and_respect_kill_switch_and_callers() {
         .list_attachments(req(
             ListAttachmentsRequest {
                 work_item_id: Some(task_id.clone()),
+                offset: 0,
             },
             None,
         ))
@@ -484,7 +500,9 @@ async fn runs_and_attachments_round_trip_and_respect_kill_switch_and_callers() {
             .remote_runs
             .list_executions(req(
                 ListExecutionsRequest {
-                    work_item_id: task_id.clone()
+                    work_item_id: task_id.clone(),
+                    offset: 0,
+                    reconciliation_offset: 0,
                 },
                 Some(&token)
             ))
@@ -496,7 +514,13 @@ async fn runs_and_attachments_round_trip_and_respect_kill_switch_and_callers() {
     assert_eq!(
         clients
             .remote_board
-            .list_attachments(req(ListAttachmentsRequest { work_item_id: None }, Some(&token)))
+            .list_attachments(req(
+                ListAttachmentsRequest {
+                    work_item_id: None,
+                    offset: 0,
+                },
+                Some(&token),
+            ))
             .await
             .unwrap_err()
             .code(),
@@ -510,6 +534,8 @@ async fn runs_and_attachments_round_trip_and_respect_kill_switch_and_callers() {
         .list_executions(req(
             ListExecutionsRequest {
                 work_item_id: task_id.clone(),
+                offset: 0,
+                reconciliation_offset: 0,
             },
             None,
         ))
@@ -525,7 +551,13 @@ async fn runs_and_attachments_round_trip_and_respect_kill_switch_and_callers() {
     );
     let disabled_board = clients
         .board
-        .list_attachments(req(ListAttachmentsRequest { work_item_id: None }, None))
+        .list_attachments(req(
+            ListAttachmentsRequest {
+                work_item_id: None,
+                offset: 0,
+            },
+            None,
+        ))
         .await
         .unwrap_err();
     assert_eq!(disabled_board.code(), Code::FailedPrecondition);
@@ -549,7 +581,9 @@ async fn workers_are_refused_and_coordinators_are_allowed_for_list_attachments_a
             .runs
             .list_executions(req(
                 ListExecutionsRequest {
-                    work_item_id: task_id.clone()
+                    work_item_id: task_id.clone(),
+                    offset: 0,
+                    reconciliation_offset: 0,
                 },
                 None
             ))
@@ -561,7 +595,13 @@ async fn workers_are_refused_and_coordinators_are_allowed_for_list_attachments_a
     assert_eq!(
         worker_clients
             .board
-            .list_attachments(req(ListAttachmentsRequest { work_item_id: None }, None))
+            .list_attachments(req(
+                ListAttachmentsRequest {
+                    work_item_id: None,
+                    offset: 0,
+                },
+                None,
+            ))
             .await
             .unwrap_err()
             .code(),
@@ -574,7 +614,14 @@ async fn workers_are_refused_and_coordinators_are_allowed_for_list_attachments_a
     assert_eq!(
         coord_clients
             .runs
-            .list_executions(req(ListExecutionsRequest { work_item_id: task_id }, None))
+            .list_executions(req(
+                ListExecutionsRequest {
+                    work_item_id: task_id,
+                    offset: 0,
+                    reconciliation_offset: 0,
+                },
+                None,
+            ))
             .await
             .unwrap()
             .into_inner()
@@ -585,7 +632,13 @@ async fn workers_are_refused_and_coordinators_are_allowed_for_list_attachments_a
     assert_eq!(
         coord_clients
             .board
-            .list_attachments(req(ListAttachmentsRequest { work_item_id: None }, None))
+            .list_attachments(req(
+                ListAttachmentsRequest {
+                    work_item_id: None,
+                    offset: 0,
+                },
+                None,
+            ))
             .await
             .unwrap()
             .into_inner()

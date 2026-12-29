@@ -78,17 +78,36 @@ fn falls_back_to_grok_driver_for_acp_records_and_joins_tool_calls() {
         Some("grok"),
         TranscriptFormat::Markdown,
         true,
+        0,
+        0,
     )
     .unwrap();
     assert_eq!(resp.line_count, 4);
     assert!(resp.lines.is_empty());
+    assert!(
+        resp.events.is_empty(),
+        "MARKDOWN must not duplicate events alongside rendered"
+    );
     let rendered = resp.rendered.unwrap();
     assert!(rendered.contains("hello from grok"), "{rendered}");
     assert!(
         !rendered.contains("echo hi"),
         "--no-tools must omit tool segment: {rendered}"
     );
-    assert!(resp.events.iter().any(|e| matches!(
+    let event_resp = build_transcript_response(
+        "exec_1".into(),
+        "/tmp/t.jsonl".into(),
+        jsonl.lines().map(str::to_owned).collect(),
+        false,
+        Some("grok"),
+        TranscriptFormat::Unspecified,
+        true,
+        0,
+        0,
+    )
+    .unwrap();
+    assert!(event_resp.rendered.is_none());
+    assert!(event_resp.events.iter().any(|e| matches!(
         &e.kind,
         Some(transcript_event::Kind::ToolUse(tu)) if tu.name == "Bash"
     )));
@@ -107,8 +126,14 @@ fn normalizes_kiro_and_withholds_uncorrelated_tool_output() {
             Some("kiro"),
             format,
             false,
+            0,
+            0,
         )
         .unwrap();
+        assert!(
+            resp.events.is_empty(),
+            "{format:?} must not duplicate events alongside rendered"
+        );
         let rendered = resp.rendered.unwrap();
         assert!(!rendered.contains("violet-rose-42"), "{rendered}");
         assert!(rendered.contains("output withheld"), "{rendered}");
@@ -142,6 +167,8 @@ fn jsonl_format_returns_raw_lines_without_parsing() {
         None,
         TranscriptFormat::Jsonl,
         false,
+        0,
+        0,
     )
     .unwrap();
     assert_eq!(resp.lines, raw);
@@ -149,4 +176,78 @@ fn jsonl_format_returns_raw_lines_without_parsing() {
     assert!(resp.truncated);
     assert!(resp.events.is_empty());
     assert!(resp.rendered.is_none());
+}
+
+#[test]
+fn chunks_text_and_jsonl_without_splitting_utf8_or_lines() {
+    let line = r#"{"type":"assistant","message":{"content":[{"type":"text","text":"héllo wörld 🚀"}]}}"#;
+    let tail = vec![line.to_owned(), line.to_owned(), line.to_owned()];
+    let full = build_transcript_response(
+        "exec_c".into(),
+        "/tmp/c.jsonl".into(),
+        tail.clone(),
+        false,
+        None,
+        TranscriptFormat::Text,
+        false,
+        0,
+        0,
+    )
+    .unwrap()
+    .rendered
+    .unwrap();
+
+    let mut offset = 0u64;
+    let mut assembled = String::new();
+    let mut chunks = 0usize;
+    loop {
+        let resp = build_transcript_response(
+            "exec_c".into(),
+            "/tmp/c.jsonl".into(),
+            tail.clone(),
+            false,
+            None,
+            TranscriptFormat::Text,
+            false,
+            offset,
+            7,
+        )
+        .unwrap();
+        assert!(resp.events.is_empty());
+        assembled.push_str(&resp.rendered.unwrap());
+        chunks += 1;
+        match resp.next_chunk_offset {
+            Some(next) => offset = next,
+            None => break,
+        }
+    }
+    assert!(chunks > 1);
+    assert_eq!(assembled, full);
+
+    let mut line_offset = 0u64;
+    let mut assembled_lines = Vec::new();
+    let mut line_chunks = 0usize;
+    loop {
+        let resp = build_transcript_response(
+            "exec_c".into(),
+            "/tmp/c.jsonl".into(),
+            tail.clone(),
+            false,
+            None,
+            TranscriptFormat::Jsonl,
+            false,
+            line_offset,
+            100,
+        )
+        .unwrap();
+        assert_eq!(resp.line_count, 3);
+        assembled_lines.extend(resp.lines);
+        line_chunks += 1;
+        match resp.next_chunk_offset {
+            Some(next) => line_offset = next,
+            None => break,
+        }
+    }
+    assert!(line_chunks > 1);
+    assert_eq!(assembled_lines, tail);
 }

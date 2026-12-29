@@ -36,6 +36,20 @@ pub use runs_service::RunsServiceImpl;
 pub use boss_engine_storage_values::retention_pass::{RetentionPassPolicy, RetentionPassReport, RetentionPassTarget};
 pub use work_catalog_service::WorkCatalogServiceImpl;
 
+/// Resolve a canonical or friendly work-item reference strictly, mapping
+/// missing items to `NOT_FOUND` and malformed/ambiguous references to
+/// `INVALID_ARGUMENT`.
+pub fn resolve_work_item_strict(db: &WorkDb, work_item_id: &str) -> Result<String, Box<Status>> {
+    db.resolve_work_item_ref_strict(work_item_id).map_err(|error| {
+        let message = error.to_string();
+        if message.contains(boss_protocol::WORK_ITEM_ID_NOT_FOUND_MARKER) {
+            Box::new(Status::not_found(message))
+        } else {
+            Box::new(Status::invalid_argument(message))
+        }
+    })
+}
+
 /// Process-local engine surface used by operator gRPC handlers (implemented by
 /// `engine/app` and by test doubles). `client-operator` never depends on
 /// `engine/app`.

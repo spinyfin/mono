@@ -784,7 +784,6 @@ async fn comments_runs_is_the_same_with_the_switch_on_and_off() {
     }
     engine.stop().await;
 }
-
 fn seed_stored_metrics(db: &WorkDb) {
     for (name, value) in [("demo.counter", 5_i64), ("demo.other", 2)] {
         db.connect()
@@ -1220,4 +1219,57 @@ async fn metrics_and_retention_commands_never_fall_back_when_the_api_is_missing(
         assert!(stderr.contains("missing or unavailable"), "{command:?}: {stderr}");
     }
     frontend_task.abort();
+}
+
+#[tokio::test]
+async fn large_transcript_over_4mib_and_over_frame_limit_matches_with_switch_on_and_off() {
+    let dir = tempfile::tempdir().unwrap();
+    let fx = seed_fixture(dir.path());
+    let engine = Engine::start(dir.path(), fx.db).await;
+    let socket = engine.frontend.to_str().unwrap();
+
+    for (run_id, min_bytes, min_grpc_calls) in [
+        ("run_large_5mb", 4 * 1024 * 1024, 1usize),
+        ("run_large_36mb", boss_protocol_client::MAX_FRAME_BYTES, 3usize),
+    ] {
+        let args = ["--socket-path", socket, "agents", "transcript", run_id, "--lines", "0"];
+
+        engine.set_switch(true);
+        let reads_before_on = engine.reads();
+        let legacy_before_on = engine.legacy_transcripts();
+        let on = bossctl(&args, &[]).await;
+        assert!(
+            on.status.success(),
+            "{run_id} on stderr: {}",
+            String::from_utf8_lossy(&on.stderr)
+        );
+        let grpc_calls = engine.reads() - reads_before_on;
+        assert!(
+            grpc_calls >= min_grpc_calls,
+            "{run_id} expected at least {min_grpc_calls} gRPC calls, got {grpc_calls}"
+        );
+        assert_eq!(engine.legacy_transcripts(), legacy_before_on);
+        assert!(
+            on.stdout.len() > min_bytes,
+            "{run_id} expected > {min_bytes} bytes, got {}",
+            on.stdout.len()
+        );
+
+        engine.set_switch(false);
+        let reads_before_off = engine.reads();
+        let legacy_before_off = engine.legacy_transcripts();
+        let off = bossctl(&args, &[]).await;
+        assert!(
+            off.status.success(),
+            "{run_id} off stderr: {}",
+            String::from_utf8_lossy(&off.stderr)
+        );
+        assert_eq!(engine.reads(), reads_before_off);
+        assert_eq!(engine.legacy_transcripts(), legacy_before_off + 1);
+
+        assert_eq!(on.stdout.len(), off.stdout.len(), "{run_id} length mismatch");
+        assert_eq!(on.stdout, off.stdout, "{run_id} content mismatch");
+    }
+
+    engine.stop().await;
 }

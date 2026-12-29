@@ -790,17 +790,10 @@ mod tests {
                 *decider
             );
         }
-        for status in [
-            FamilyEnrolmentStatus::Enrolled,
-            FamilyEnrolmentStatus::Mixed,
-            FamilyEnrolmentStatus::Stopped,
-            FamilyEnrolmentStatus::NotEnrolled,
-            FamilyEnrolmentStatus::NotApplicable,
-            FamilyEnrolmentStatus::NotRecorded,
-        ] {
+        for status in FamilyEnrolmentStatus::ALL {
             assert_eq!(
-                family_status_from_proto(family_status_to_proto(status) as i32).unwrap(),
-                status
+                family_status_from_proto(family_status_to_proto(*status) as i32).unwrap(),
+                *status
             );
         }
         for naming in [

@@ -174,5 +174,95 @@ impl OperatorRuntime for AppOperatorRuntime {
             .ok_or_else(|| Box::new(Status::internal("engine handler returned no response")))
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::app::tests::test_server_state;
+    use boss_work_db::WorkDbTestCreators;
+
+    #[tokio::test]
+    async fn dispatch_local_request_tails_stored_transcript_and_errors_on_unknown_run() {
+        let (state, dir) = test_server_state();
+        let product_id = boss_work_db::test_support::create_product(&state.work_db);
+        let task = state
+            .work_db
+            .fixture_task(
+                boss_work_db::CreateTaskInput::builder()
+                    .product_id(product_id)
+                    .name("Transcript test")
+                    .autostart(false)
+                    .build(),
+            )
+            .unwrap();
+        let execution = state
+            .work_db
+            .create_execution(
+                boss_work_db::CreateExecutionInput::builder()
+                    .work_item_id(task.id)
+                    .kind(boss_protocol::ExecutionKind::TaskImplementation)
+                    .status(boss_protocol::ExecutionStatus::Running)
+                    .build(),
+            )
+            .unwrap();
+        let run = state
+            .work_db
+            .create_run(
+                boss_work_db::CreateRunInput::builder()
+                    .execution_id(execution.id)
+                    .agent_id("worker-1")
+                    .status("running")
+                    .build(),
+            )
+            .unwrap();
+        let transcript_path = dir.path().join("stored-transcript.jsonl");
+        let line = r#"{"type":"assistant","message":{"content":[{"type":"text","text":"from stored transcript"}]}}"#;
+        std::fs::write(&transcript_path, format!("{line}\n")).unwrap();
+        state
+            .work_db
+            .set_run_transcript_path(&run.id, transcript_path.to_str().unwrap())
+            .unwrap();
+
+        let runtime = AppOperatorRuntime { state };
+        let event = runtime
+            .dispatch_local_request(
+                None,
+                FrontendRequest::TailRunTranscript {
+                    run_id: run.id.clone(),
+                    lines: 0,
+                },
+            )
+            .await
+            .unwrap();
+        match event {
+            FrontendEvent::RunTranscriptTail {
+                run_id,
+                transcript_path: got_path,
+                lines,
+                truncated,
+                ..
+            } => {
+                assert_eq!(run_id, run.id);
+                assert_eq!(got_path, transcript_path.to_str().unwrap());
+                assert_eq!(lines, vec![line.to_owned()]);
+                assert!(!truncated);
+            }
+            other => panic!("expected RunTranscriptTail, got {other:?}"),
+        }
+
+        let missing = runtime
+            .dispatch_local_request(
+                None,
+                FrontendRequest::TailRunTranscript {
+                    run_id: "run_does_not_exist".to_owned(),
+                    lines: 0,
+                },
+            )
+            .await
+            .unwrap();
+        assert!(
+            matches!(missing, FrontendEvent::WorkError { .. } | FrontendEvent::Error { .. }),
+            "expected error event for unknown run, got {missing:?}"
+        );
     }
 }

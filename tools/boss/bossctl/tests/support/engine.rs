@@ -29,7 +29,26 @@ pub const TRANSCRIPT_LINES: &[&str] = &[
 ];
 
 pub fn fixture_transcript_reply(run_id: String, lines: usize) -> FrontendEvent {
-    let all: Vec<String> = TRANSCRIPT_LINES.iter().map(|line| (*line).to_owned()).collect();
+    let (all, driver) = match run_id.as_str() {
+        "run_large_5mb" => {
+            let line = format!(
+                r#"{{"type":"assistant","message":{{"content":[{{"type":"text","text":"{}"}}]}}}}"#,
+                "a".repeat(5 * 1024 * 1024)
+            );
+            (vec![line], Some("claude".to_owned()))
+        }
+        "run_large_36mb" => {
+            let line = format!(
+                r#"{{"type":"assistant","message":{{"content":[{{"type":"text","text":"{}"}}]}}}}"#,
+                "b".repeat(9 * 1024 * 1024)
+            );
+            (vec![line; 4], Some("claude".to_owned()))
+        }
+        _ => (
+            TRANSCRIPT_LINES.iter().map(|line| (*line).to_owned()).collect(),
+            Some("grok".to_owned()),
+        ),
+    };
     let (tail, truncated) = if lines == 0 || lines >= all.len() {
         (all, false)
     } else {
@@ -40,7 +59,7 @@ pub fn fixture_transcript_reply(run_id: String, lines: usize) -> FrontendEvent {
         transcript_path: "/tmp/parity-transcript.jsonl".to_owned(),
         lines: tail,
         truncated,
-        driver: Some("grok".to_owned()),
+        driver,
     }
 }
 
@@ -157,6 +176,7 @@ impl BoardRuntime for TestBoardRuntime {
         };
         Ok(ListAttachmentsResponse {
             attachments: attachments.iter().map(board_service::attachment_to_proto).collect(),
+            next_offset: None,
         })
     }
 
@@ -401,7 +421,7 @@ pub async fn bossctl_with_home(args: &[&str], env: &[(&str, &Path)], unset_home:
     }
     cmd.envs(env.iter().copied());
     cmd.arg("--no-retry").args(args).kill_on_drop(true);
-    tokio::time::timeout(std::time::Duration::from_secs(30), cmd.output())
+    tokio::time::timeout(std::time::Duration::from_secs(120), cmd.output())
         .await
         .expect("bossctl timed out")
         .unwrap()

@@ -37,12 +37,16 @@ service RunsService {
 
 message ListExecutionsRequest {
   string work_item_id = 1;
+  uint64 offset = 2;
+  uint64 reconciliation_offset = 3;
 }
 
 message ListExecutionsResponse {
   string work_item_id = 1;
   repeated ExecutionWithRuns executions = 2;
   repeated TaskFieldAuditRow reconciliation = 3;
+  optional uint64 next_offset = 4;
+  optional uint64 next_reconciliation_offset = 5;
 }
 
 message ExecutionWithRuns {
@@ -282,10 +286,12 @@ message ListWorkerProposalsRequest {
   ProposalState state = 4;
   // Absent means unlimited.
   optional uint64 limit = 5;
+  uint64 offset = 6;
 }
 
 message ListWorkerProposalsResponse {
   repeated WorkerProposal proposals = 1;
+  optional uint64 next_offset = 2;
 }
 
 message GetWorkerProposalRequest {
@@ -339,6 +345,12 @@ message GetExecutionTranscriptRequest {
   uint64 lines = 2;
   TranscriptFormat format = 3;
   bool no_tools = 4;
+  // Starting offset for unary chunking: byte offset for TEXT/MARKDOWN, line
+  // index for JSONL, event index for UNSPECIFIED.
+  uint64 chunk_offset = 5;
+  // Optional per-chunk byte budget; 0 uses the server default (16 MiB) and
+  // larger values are clamped to the server default.
+  uint64 max_response_bytes = 6;
 }
 
 message GetExecutionTranscriptResponse {
@@ -349,4 +361,6 @@ message GetExecutionTranscriptResponse {
   uint64 line_count = 5;
   repeated TranscriptEvent events = 6;
   optional string rendered = 7;
+  // Present when more chunks remain; pass back as `chunk_offset`.
+  optional uint64 next_chunk_offset = 8;
 }

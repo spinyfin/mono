@@ -551,6 +551,7 @@ message AnswerOwnerQuestionResponse {
 message ListAttachmentsRequest {
   // Optional canonical or friendly work-item ref. Absent lists across all work items.
   optional string work_item_id = 1;
+  uint64 offset = 2;
 }
 enum AttachmentMediaType {
   ATTACHMENT_MEDIA_TYPE_UNSPECIFIED = 0;
@@ -573,4 +574,5 @@ message Attachment {
 }
 message ListAttachmentsResponse {
   repeated Attachment attachments = 1;
+  optional uint64 next_offset = 2;
 }

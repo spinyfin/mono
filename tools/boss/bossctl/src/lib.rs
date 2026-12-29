@@ -349,12 +349,12 @@ enum Command {
     },
     /// Inspect and reclaim stored screenshot evidence (`boss attach`).
     ///
-    /// `list` reads `state.db` directly, so it works even when the engine is
-    /// wedged and is the way to find what is stored when the evidence HTTP surface is not
-    /// running. `sweep` is on-demand retention: age window plus a
-    /// total-bytes backstop, mirroring `codex-homes`/`grok-homes`. A running
-    /// engine already sweeps on its own schedule; this verb runs it on
-    /// demand through the running engine's client API.
+    /// `list` reads stored evidence through the engine's client API (falling
+    /// back to `state.db` only when `client_operator_api` is disabled). `sweep`
+    /// is on-demand retention: age window plus a total-bytes backstop,
+    /// mirroring `codex-homes`/`grok-homes`. A running engine already sweeps on
+    /// its own schedule; this verb runs it on demand through the running
+    /// engine's client API.
     ///
     /// Reclaiming deletes the image bytes and leaves the row as a tombstone,
     /// so an evidence link in an already-merged PR body explains itself
@@ -1030,8 +1030,8 @@ enum WorkAction {
     Cancel { execution_id: String },
     /// Full execution history for a work item — every `work_executions`
     /// row regardless of status, oldest first, with the host each one
-    /// ran on. Reads `state.db` directly, so it works even when the engine is
-    /// wedged.
+    /// ran on. Reads through the engine's client API (falling back to
+    /// `state.db` only when `client_operator_api` is disabled).
     /// Exec ids are ready to paste into `bossctl dispatch diagnose`.
     /// Includes the item's durable reconciliation history, even for attempts
     /// whose execution rows have been removed by retention.
@@ -1064,7 +1064,8 @@ enum ProposalsAction {
     /// Shows the full ledger — including `rejected`/`expired` history —
     /// per the design's §"UI visibility and provenance": the ledger is
     /// CLI-inspectable even though it gets no app-side UI surface. Reads
-    /// `state.db` directly, so it works even when the engine is wedged.
+    /// through the engine's client API (falling back to `state.db` only when
+    /// `client_operator_api` is disabled).
     List {
         /// Restrict to proposals filed against this execution.
         #[arg(long)]
@@ -2050,27 +2051,49 @@ async fn attachments_list(
         api_client::PermissionHint::CoordinatorAllowed,
     )
     .await?;
-    let client = boss_protocol_client::v1::board_service_client::BoardServiceClient::new(api.channel());
-    let outcome = api
-        .call_outcome(LIST_ATTACHMENTS_PATH, || {
-            let mut client = client.clone();
-            let body = boss_protocol_client::v1::ListAttachmentsRequest {
-                work_item_id: work_item.clone(),
-            };
-            async move { client.list_attachments(api_client::request(body)).await }
-        })
-        .await?;
-    match outcome {
-        api_client::ApiCallOutcome::Ok(response) => {
-            let attachments: Vec<boss_protocol::WorkAttachment> = response
-                .into_inner()
-                .attachments
-                .into_iter()
-                .map(attachment_from_proto)
-                .collect::<Result<_>>()?;
-            render_attachments_list(json, &attachments)
+    let client = api.board_client();
+    let mut offset = 0u64;
+    let mut fetched_any = false;
+    let mut attachments: Vec<boss_protocol::WorkAttachment> = Vec::new();
+    loop {
+        let outcome = api
+            .call_outcome(LIST_ATTACHMENTS_PATH, || {
+                let mut client = client.clone();
+                let body = boss_protocol_client::v1::ListAttachmentsRequest {
+                    work_item_id: work_item.clone(),
+                    offset,
+                };
+                async move { client.list_attachments(api_client::request(body)).await }
+            })
+            .await?;
+        match outcome {
+            api_client::ApiCallOutcome::Ok(response) => {
+                fetched_any = true;
+                let response = response.into_inner();
+                let next_offset = response.next_offset;
+                let page: Vec<boss_protocol::WorkAttachment> = response
+                    .attachments
+                    .into_iter()
+                    .map(attachment_from_proto)
+                    .collect::<Result<_>>()?;
+                attachments.extend(page);
+                match next_offset {
+                    Some(next) if next > offset => offset = next,
+                    Some(_) => {
+                        bail!("server returned non-advancing pagination offset for ListAttachments")
+                    }
+                    None => return render_attachments_list(json, &attachments),
+                }
+            }
+            api_client::ApiCallOutcome::DisabledByFlag { flag, message } => {
+                if fetched_any {
+                    bail!(
+                        "engine disabled `{LIST_ATTACHMENTS_PATH}` mid-read: {message}; run `bossctl flags set {flag} on`"
+                    );
+                }
+                return attachments_list_from_db(json, state_root, work_item);
+            }
         }
-        api_client::ApiCallOutcome::DisabledByFlag { .. } => attachments_list_from_db(json, state_root, work_item),
     }
 }
 

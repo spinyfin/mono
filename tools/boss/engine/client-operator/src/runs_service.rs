@@ -6,6 +6,7 @@ use boss_client_grpc::auth_interceptor::CallerIdentity;
 use boss_client_grpc::{AuthMode, LocalAccess, MethodPolicy};
 use boss_feature_flags::CLIENT_OPERATOR_API_FLAG;
 use boss_protocol::{CoordinatorAccess, ExecutionStatus, FrontendEvent, FrontendRequest};
+use boss_protocol_client::DEFAULT_PAGE_BYTES;
 use boss_protocol_client_convert::{
     proposal_kind_from_proto, proposal_state_from_proto, task_field_audit_row_to_proto, work_execution_to_proto,
     work_run_to_proto, worker_proposal_to_proto,
@@ -16,11 +17,12 @@ use boss_protocol_client_operator::v1::{
     GetWorkerProposalResponse, ListExecutionsRequest, ListExecutionsResponse, ListWorkerProposalsRequest,
     ListWorkerProposalsResponse, ProposalKind, ProposalState, TranscriptFormat,
 };
-use boss_work_db::{RECONCILIATION_PROPERTY, WorkDb};
+use boss_work_db::RECONCILIATION_PROPERTY;
+use prost::Message as _;
 use tonic::{Request, Response, Status};
 
-use crate::OperatorRuntime;
 use crate::transcript::build_transcript_response;
+use crate::{OperatorRuntime, resolve_work_item_strict};
 
 const fn local_read_policy(path: &'static str) -> MethodPolicy {
     MethodPolicy {
@@ -61,15 +63,24 @@ fn validate_required_id(value: &str, field: &str) -> Result<(), Box<Status>> {
     Ok(())
 }
 
-fn resolve_work_item_strict(db: &WorkDb, work_item_id: &str) -> Result<String, Box<Status>> {
-    db.resolve_work_item_ref_strict(work_item_id).map_err(|error| {
-        let message = error.to_string();
-        if message.contains(boss_protocol::WORK_ITEM_ID_NOT_FOUND_MARKER) {
-            Box::new(Status::not_found(message))
-        } else {
-            Box::new(Status::invalid_argument(message))
+fn paginate_by_bytes<T: prost::Message>(items: Vec<T>, offset: usize, budget_bytes: usize) -> (Vec<T>, Option<u64>) {
+    if offset >= items.len() {
+        return (Vec::new(), None);
+    }
+    let total = items.len();
+    let mut page = Vec::new();
+    let mut used = 0usize;
+    for item in items.into_iter().skip(offset) {
+        let size = item.encoded_len().saturating_add(16);
+        if !page.is_empty() && used.saturating_add(size) > budget_bytes {
+            let next = (offset + page.len()) as u64;
+            return (page, Some(next));
         }
-    })
+        used = used.saturating_add(size);
+        page.push(item);
+    }
+    let next = (offset + page.len() < total).then_some((offset + page.len()) as u64);
+    (page, next)
 }
 
 fn caller_peer_pid<T>(request: &Request<T>) -> Option<i32> {
@@ -85,8 +96,12 @@ impl RunsService for RunsServiceImpl {
         &self,
         request: Request<ListExecutionsRequest>,
     ) -> Result<Response<ListExecutionsResponse>, Status> {
-        let work_item_id = request.into_inner().work_item_id;
+        let req = request.into_inner();
+        let work_item_id = req.work_item_id;
         validate_required_id(&work_item_id, "work_item_id").map_err(|err| *err)?;
+        let exec_offset = usize::try_from(req.offset).map_err(|_| Status::invalid_argument("offset out of range"))?;
+        let recon_offset = usize::try_from(req.reconciliation_offset)
+            .map_err(|_| Status::invalid_argument("reconciliation_offset out of range"))?;
         let runtime = self.runtime.clone();
         let response = tokio::task::spawn_blocking(move || {
             let db = runtime.read_db()?;
@@ -95,8 +110,11 @@ impl RunsService for RunsServiceImpl {
                 tracing::error!(%error, work_item_id = %resolved_id, "failed to list executions");
                 Box::new(Status::internal("listing executions failed"))
             })?;
-            let mut rows = Vec::with_capacity(executions.len());
-            for exec in executions {
+            let mut rows = Vec::new();
+            let mut used = 0usize;
+            let total_execs = executions.len();
+            let mut next_offset = None;
+            for exec in executions.into_iter().skip(exec_offset) {
                 let needs_runs = exec.status == ExecutionStatus::Failed
                     && exec.last_error.as_deref().is_none_or(|text| text.trim().is_empty());
                 let runs = if needs_runs {
@@ -111,25 +129,42 @@ impl RunsService for RunsServiceImpl {
                 } else {
                     Vec::new()
                 };
-                rows.push(ExecutionWithRuns {
+                let row = ExecutionWithRuns {
                     execution: Some(work_execution_to_proto(&exec)),
                     runs,
-                });
+                };
+                let size = row.encoded_len().saturating_add(16);
+                if !rows.is_empty() && used.saturating_add(size) > DEFAULT_PAGE_BYTES {
+                    next_offset = Some((exec_offset + rows.len()) as u64);
+                    break;
+                }
+                used = used.saturating_add(size);
+                rows.push(row);
             }
-            let reconciliation = db
-                .list_task_field_audit(&resolved_id)
-                .map_err(|error| {
-                    tracing::error!(%error, work_item_id = %resolved_id, "failed to list reconciliation history");
-                    Box::new(Status::internal("listing reconciliation history failed"))
-                })?
-                .into_iter()
-                .filter(|row| row.property == RECONCILIATION_PROPERTY)
-                .map(|row| task_field_audit_row_to_proto(&row))
-                .collect();
+            if next_offset.is_none() && exec_offset < total_execs && exec_offset + rows.len() < total_execs {
+                next_offset = Some((exec_offset + rows.len()) as u64);
+            }
+            let (reconciliation, next_reconciliation_offset) = if next_offset.is_some() {
+                (Vec::new(), Some(recon_offset as u64))
+            } else {
+                let all_recon: Vec<_> = db
+                    .list_task_field_audit(&resolved_id)
+                    .map_err(|error| {
+                        tracing::error!(%error, work_item_id = %resolved_id, "failed to list reconciliation history");
+                        Box::new(Status::internal("listing reconciliation history failed"))
+                    })?
+                    .into_iter()
+                    .filter(|row| row.property == RECONCILIATION_PROPERTY)
+                    .map(|row| task_field_audit_row_to_proto(&row))
+                    .collect();
+                paginate_by_bytes(all_recon, recon_offset, DEFAULT_PAGE_BYTES.saturating_sub(used))
+            };
             Ok::<_, Box<Status>>(ListExecutionsResponse {
                 work_item_id: resolved_id,
                 executions: rows,
                 reconciliation,
+                next_offset,
+                next_reconciliation_offset,
             })
         })
         .await
@@ -165,6 +200,7 @@ impl RunsService for RunsServiceImpl {
             .transpose()
             .map_err(|err| *err)?;
 
+        let offset = usize::try_from(req.offset).map_err(|_| Status::invalid_argument("offset out of range"))?;
         let runtime = self.runtime.clone();
         let response = tokio::task::spawn_blocking(move || {
             let db = runtime.read_db()?;
@@ -173,15 +209,17 @@ impl RunsService for RunsServiceImpl {
                 .as_deref()
                 .map(|id| resolve_work_item_strict(&db, id))
                 .transpose()?;
-            let proposals = db
+            let all_proposals: Vec<_> = db
                 .list_worker_proposals(req.execution_id.as_deref(), work_item_id.as_deref(), kind, state, limit)
                 .map_err(|error| {
                     tracing::error!(%error, "failed to list worker proposals");
                     Box::new(Status::internal("listing worker proposals failed"))
-                })?;
-            Ok::<_, Box<Status>>(ListWorkerProposalsResponse {
-                proposals: proposals.iter().map(worker_proposal_to_proto).collect(),
-            })
+                })?
+                .iter()
+                .map(worker_proposal_to_proto)
+                .collect();
+            let (proposals, next_offset) = paginate_by_bytes(all_proposals, offset, DEFAULT_PAGE_BYTES);
+            Ok::<_, Box<Status>>(ListWorkerProposalsResponse { proposals, next_offset })
         })
         .await
         .map_err(|error| Status::internal(error.to_string()))?
@@ -248,6 +286,8 @@ impl RunsService for RunsServiceImpl {
                 driver,
             } => {
                 let no_tools = req.no_tools;
+                let chunk_offset = req.chunk_offset;
+                let max_response_bytes = req.max_response_bytes;
                 let response = tokio::task::spawn_blocking(move || {
                     build_transcript_response(
                         run_id,
@@ -257,6 +297,8 @@ impl RunsService for RunsServiceImpl {
                         driver.as_deref(),
                         format,
                         no_tools,
+                        chunk_offset,
+                        max_response_bytes,
                     )
                 })
                 .await

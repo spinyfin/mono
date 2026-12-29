@@ -2,7 +2,6 @@
 
 use boss_protocol_client_convert::{task_field_audit_row_from_proto, work_execution_from_proto, work_run_from_proto};
 use boss_protocol_client_operator::v1::ListExecutionsRequest;
-use boss_protocol_client_operator::v1::runs_service_client::RunsServiceClient;
 
 use crate::api_client::{ApiCallOutcome, ApiClient, PermissionHint, request};
 
@@ -22,44 +21,71 @@ pub(crate) async fn work_executions(
 ) -> Result<()> {
     let api =
         ApiClient::connect_for_state(socket_path, state_root.as_deref(), PermissionHint::CoordinatorAllowed).await?;
-    let client = RunsServiceClient::new(api.channel());
-    let outcome = api
-        .call_outcome(LIST_EXECUTIONS_PATH, || {
-            let mut client = client.clone();
-            let body = ListExecutionsRequest {
-                work_item_id: work_item_id.to_owned(),
-            };
-            async move { client.list_executions(request(body)).await }
-        })
-        .await?;
-    match outcome {
-        ApiCallOutcome::Ok(response) => {
-            let response = response.into_inner();
-            let rows: Vec<ExecutionRow> = response
-                .executions
-                .into_iter()
-                .map(|row| {
+    let client = api.runs_client();
+    let mut offset = 0u64;
+    let mut reconciliation_offset = 0u64;
+    let mut resolved_work_item_id: Option<String> = None;
+    let mut rows: Vec<ExecutionRow> = Vec::new();
+    let mut reconciliation: Vec<boss_protocol::TaskFieldAuditRow> = Vec::new();
+    loop {
+        let outcome = api
+            .call_outcome(LIST_EXECUTIONS_PATH, || {
+                let mut client = client.clone();
+                let body = ListExecutionsRequest {
+                    work_item_id: work_item_id.to_owned(),
+                    offset,
+                    reconciliation_offset,
+                };
+                async move { client.list_executions(request(body)).await }
+            })
+            .await?;
+        match outcome {
+            ApiCallOutcome::Ok(response) => {
+                let response = response.into_inner();
+                let next_offset = response.next_offset;
+                let next_recon_offset = response.next_reconciliation_offset;
+                if resolved_work_item_id.is_none() {
+                    resolved_work_item_id = Some(response.work_item_id);
+                }
+                for row in response.executions {
                     let exec = work_execution_from_proto(
                         row.execution
                             .ok_or_else(|| anyhow::anyhow!("missing execution in ListExecutions response"))?,
                     )
                     .context("decoding execution")?;
                     let runs = row.runs.into_iter().map(work_run_from_proto).collect();
-                    Ok(ExecutionRow { exec, runs })
-                })
-                .collect::<Result<_>>()?;
-            let reconciliation: Vec<boss_protocol::TaskFieldAuditRow> = response
-                .reconciliation
-                .into_iter()
-                .map(task_field_audit_row_from_proto)
-                .collect();
-            print!(
-                "{}",
-                format_work_executions(json, &response.work_item_id, &rows, &reconciliation)
-            );
-            Ok(())
+                    rows.push(ExecutionRow { exec, runs });
+                }
+                reconciliation.extend(response.reconciliation.into_iter().map(task_field_audit_row_from_proto));
+                if next_offset.is_none() && next_recon_offset.is_none() {
+                    print!(
+                        "{}",
+                        format_work_executions(
+                            json,
+                            resolved_work_item_id.as_deref().unwrap_or(work_item_id),
+                            &rows,
+                            &reconciliation
+                        )
+                    );
+                    return Ok(());
+                }
+                let next_exec = next_offset.unwrap_or(offset);
+                let next_recon = next_recon_offset.unwrap_or(reconciliation_offset);
+                if next_exec <= offset && next_recon <= reconciliation_offset {
+                    anyhow::bail!("server returned non-advancing pagination offset for ListExecutions");
+                }
+                offset = next_exec;
+                reconciliation_offset = next_recon;
+            }
+            ApiCallOutcome::DisabledByFlag { flag, message } => {
+                if resolved_work_item_id.is_some() {
+                    anyhow::bail!(
+                        "engine disabled `{LIST_EXECUTIONS_PATH}` mid-read: {message}; run `bossctl flags set {flag} on`"
+                    );
+                }
+                return work_executions_from_db(json, state_root, work_item_id);
+            }
         }
-        ApiCallOutcome::DisabledByFlag { .. } => work_executions_from_db(json, state_root, work_item_id),
     }
 }
 

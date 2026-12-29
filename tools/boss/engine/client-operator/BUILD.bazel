@@ -11,6 +11,7 @@ DEPS = [
     "//tools/boss/engine/transcript-markdown:transcript_markdown",
     "//tools/boss/engine/work-db",
     "//tools/boss/protocol",
+    "//tools/boss/protocol-client",
     "//tools/boss/protocol-client:protocol-client-operator",
     "//tools/boss/protocol-client-convert",
 ]
@@ -73,7 +74,35 @@ rust_test(
         "//tools/boss/engine/client-auth",
         "//tools/boss/engine/host-load",
         "//tools/boss/engine/work-db:work_db_test_support",
-        "//tools/boss/protocol-client",
+    ] + DEPS + all_crate_deps(
+        cargo_only = True,
+        normal = True,
+        normal_dev = True,
+    ),
+)
+
+rust_test(
+    name = "runs_reads_test",
+    size = "small",
+    srcs = ["tests/runs_reads.rs"],
+    edition = "2024",
+    deps = [
+        ":client-operator",
+        "//tools/boss/engine/client-auth",
+    ] + DEPS + all_crate_deps(
+        cargo_only = True,
+        normal = True,
+        normal_dev = True,
+    ),
+)
+
+rust_test(
+    name = "transcript_test",
+    size = "small",
+    srcs = ["tests/transcript.rs"],
+    edition = "2024",
+    deps = [
+        ":client-operator",
     ] + DEPS + all_crate_deps(
         cargo_only = True,
         normal = True,
@@ -101,33 +130,3 @@ rust_test(
         "merge_review_reads",
     ]
 ]
-
-rust_test(
-    name = "runs_reads_test",
-    size = "small",
-    srcs = ["tests/runs_reads.rs"],
-    edition = "2024",
-    deps = [
-        ":client-operator",
-        "//tools/boss/engine/client-auth",
-        "//tools/boss/protocol-client",
-    ] + DEPS + all_crate_deps(
-        cargo_only = True,
-        normal = True,
-        normal_dev = True,
-    ),
-)
-
-rust_test(
-    name = "transcript_test",
-    size = "small",
-    srcs = ["tests/transcript.rs"],
-    edition = "2024",
-    deps = [
-        ":client-operator",
-    ] + DEPS + all_crate_deps(
-        cargo_only = True,
-        normal = True,
-        normal_dev = True,
-    ),
-)
