@@ -84,6 +84,15 @@ impl WorkerCompletionHandler {
             .filter_map(|item| item.created_at.parse::<i64>().ok())
             .min()?;
         let now = boss_engine_utils::epoch_time::now_epoch_secs();
+        // A `propose blocked` that the worker later got past must not beat the
+        // Stop finalizer to the punch. Recheck still enforces the hold limit.
+        if at_stop && self.stop_would_accept_primary_delivery(execution) {
+            tracing::info!(
+                execution_id = %execution.id,
+                "signal hold: Stop has delivery evidence the PR finalizer would accept; not settling as blocked"
+            );
+            return None;
+        }
         // Anything else that owns the run's next step also restarts the clock.
         if self.hold_registry.get(&execution.id).is_some()
             || !matches!(self.work_db.execution_run_done_outcome(&execution.id), Ok(None))
@@ -145,6 +154,35 @@ impl WorkerCompletionHandler {
                 if blocker { "blocker" } else { "escalation" },
                 waited_secs / 60
             )
+        })
+    }
+
+    /// Delivery the Stop PR finalizer would itself accept for a primary run:
+    /// an applied `pr_created` proposal, or a branch-verified PR this run
+    /// published. Revisions — including unverified merge-queue repairs — keep
+    /// their own contribution and queue-CI gates; a staged parent URL is not
+    /// this evidence.
+    fn stop_would_accept_primary_delivery(&self, execution: &crate::work::WorkExecution) -> bool {
+        if matches!(
+            execution.kind,
+            ExecutionKind::RevisionImplementation | ExecutionKind::ConflictResolution | ExecutionKind::CiRemediation
+        ) {
+            return false;
+        }
+        if self.feature_flags.worker_terminal_policy().pr_created
+            && self
+                .applied_pr_created_report(execution)
+                .ok()
+                .and_then(|(url, _)| url)
+                .is_some()
+        {
+            return true;
+        }
+        self.staged_pr_urls.get_entry(&execution.id).is_some_and(|entry| {
+            entry.branch_verified
+                && entry.finalization_armed
+                && (!self.feature_flags.worker_terminal_policy().proposal_only_pr_reports
+                    || entry.origin_for(&entry.pr_url) == crate::pr_url_capture::StagedPrUrlOrigin::Hook)
         })
     }
 }

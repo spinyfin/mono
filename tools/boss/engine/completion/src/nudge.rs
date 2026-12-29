@@ -123,9 +123,11 @@ impl WorkerCompletionHandler {
                 .await;
             return StopOutcome::Held { reason: record.reason };
         }
-        // Unresolved blocker or attention-only effort proposals hold the
-        // slot and the circuit breaker is not consulted. The hold is bounded
-        // by [`Self::settle_worker_signal`], which owns ending it.
+        // Unresolved blocker, attention-only effort, or baseline-missing
+        // signals hold the slot and the circuit breaker is not consulted.
+        // Worker-blocker and escalation holds are bounded by
+        // [`Self::settle_worker_signal`]; the baseline-missing hold lasts
+        // until a person resolves its attention item.
         if let Some(reason) = self.unresolved_worker_signal_reason(execution) {
             tracing::debug!(
                 execution_id = %execution.id,

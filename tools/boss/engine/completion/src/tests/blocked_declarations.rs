@@ -356,6 +356,53 @@ async fn a_timed_out_escalation_says_what_was_asked_for() {
     assert!(handoff.original_payload_json.contains(expected), "{handoff:?}");
 }
 
+/// A primary run that flagged a problem, then published a branch-verified PR
+/// and stopped without `propose done`, must still finalize that PR. Settling
+/// the stale blocker would forget the staged URL and park the task failed.
+#[tokio::test]
+async fn a_stale_blocker_does_not_override_a_branch_verified_pr() {
+    let workspace = tempdir().unwrap();
+    let (_dir, db, _, chore_id, execution_id) = fixture(workspace.path());
+    propose(
+        &db,
+        &execution_id,
+        &chore_id,
+        ProposalKind::Blocked,
+        r#"{"reason":"the fix this needs is in another open PR"}"#,
+        "blocked",
+    );
+    let staged = Arc::new(crate::pr_url_capture::StagedPrUrlCache::new());
+    staged.record_if_unset(&execution_id, PR);
+    staged.mark_branch_verified(&execution_id, PR);
+    // Inference (not the declaration-only protocol) is the Stop path this
+    // regression lives on: before settle ran first, a staged PR completed
+    // the run even though the blocker attention was still open.
+    let TestHarness { handler, cube, .. } = TestHarness::new(db.clone(), StubPrDetector::ok(None));
+    let handler = handler
+        .with_staged_pr_urls(staged)
+        .with_branch_verifier(StubBranchVerifier::ok(&expected_branch_name(
+            &execution_id,
+            &BranchNaming::BossExecPrefix,
+            None,
+        )));
+
+    let outcome = handler.on_stop(&execution_id).await;
+
+    assert!(
+        matches!(
+            outcome,
+            StopOutcome::ReviewerEnqueued { ref pr_url } | StopOutcome::PrDetected { ref pr_url } if pr_url == PR
+        ),
+        "Stop must finalize the published PR rather than settling the stale blocker; got {outcome:?}"
+    );
+    let execution = db.get_execution(&execution_id).unwrap();
+    assert_ne!(execution.status, ExecutionStatus::Failed);
+    let task = chore(&db, &chore_id);
+    assert_ne!(task.status, TaskStatus::Blocked);
+    assert_eq!(task.pr_url.as_deref(), Some(PR));
+    assert_eq!(cube.release_calls.lock().await.as_slice(), ["lease-1"]);
+}
+
 #[tokio::test]
 async fn an_open_blocker_never_completes_a_run_as_delivered() {
     let workspace = tempdir().unwrap();

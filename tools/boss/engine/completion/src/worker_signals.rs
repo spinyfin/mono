@@ -551,14 +551,16 @@ impl WorkerCompletionHandler {
     }
 
     /// `Some(reason)` when `execution` has at least one *unresolved*
-    /// (`status != "resolved"`) worker-escalation/blocker attention item —
-    /// the condition [`Self::nudge_or_park`] uses to suppress the
-    /// "produce a PR" auto-nudge loop. `None` when there is none (never
-    /// filed, or filed-and-resolved).
+    /// (`status != "resolved"`) worker-escalation, blocker, or
+    /// PR-metadata-baseline-missing attention item — the condition
+    /// [`Self::nudge_or_park`] uses to suppress the "produce a PR"
+    /// auto-nudge loop. `None` when there is none (never filed, or
+    /// filed-and-resolved).
     ///
     /// Kind and unresolved status are the only predicates: the nudge breaker
     /// is never allowed to close this hold. [`Self::settle_worker_signal`]
-    /// bounds it instead.
+    /// bounds only the worker-blocker and escalation holds. The
+    /// baseline-missing hold lasts until a person resolves its attention item.
     pub(super) fn unresolved_worker_signal_reason(&self, execution: &crate::work::WorkExecution) -> Option<String> {
         self.try_unresolved_worker_signal_reason(execution).ok().flatten()
     }
