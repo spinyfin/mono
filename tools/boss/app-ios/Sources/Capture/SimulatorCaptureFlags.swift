@@ -8,6 +8,8 @@ struct SimulatorCaptureFlags: Equatable, Sendable {
     var presentSessionSheet = false
     var presentUnpairConfirmation = false
     var presentMergeConfirmation = false
+    var presentBackgroundAgentsSheet = false
+    var expandedAgentSessionIDs: Set<String> = []
     var selectedTab: ShellTab = .chat
     var colorScheme: ColorScheme?
     var dynamicTypeSize: DynamicTypeSize?

@@ -54,6 +54,7 @@ fn synthetic_chat_item(seq: u64, text_len: usize, with_tool_output: bool) -> Cha
             status: "Completed".into(),
             parent_item_id: Some(format!("agent-{}", seq / 5)),
             tool_call_id: Some(format!("tool-{seq}")),
+            ..Default::default()
         })
     } else {
         chat_item::Body::Message(ChatMessage {
@@ -173,6 +174,7 @@ fn measure_protobuf_payload_sizes() {
                     agent_name: "claude-code".into(),
                     cleared: false,
                     view_revision: 0,
+                    ..Default::default()
                 }),
                 in_progress: Some(InProgressMessage {
                     item_id: format!("item-{}", turns + 1),

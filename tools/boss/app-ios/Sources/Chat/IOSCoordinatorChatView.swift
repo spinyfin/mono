@@ -7,6 +7,12 @@ struct IOSCoordinatorChatView: View {
     let chat: CoordinatorChatViewModel
     let products: [Boss_Client_V1_ProductSummary]
     @State private var preview: ChatImagePreview?
+    @State private var showsBackgroundAgents = false
+    @Environment(\.simulatorCaptureFlags) private var captureFlags
+
+    private var runningAgentsSummary: ChatRunningAgentsSummary {
+        ChatRunningAgentsSummary(state: chat.store.projection.state)
+    }
 
     var body: some View {
         VStack(spacing: 0) {
@@ -22,6 +28,14 @@ struct IOSCoordinatorChatView: View {
             }
             .padding(.horizontal)
             .padding(.vertical, 6)
+            if runningAgentsSummary.label != nil || showsBackgroundAgents {
+                ChatRunningAgentsButton(
+                    summary: runningAgentsSummary,
+                    isPresented: $showsBackgroundAgents)
+                    .padding(.horizontal)
+                    .padding(.bottom, 6)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
             if let error = chat.clearError {
                 Text(error)
                     .font(.caption)
@@ -37,7 +51,15 @@ struct IOSCoordinatorChatView: View {
             ChatComposerView(chat: chat)
         }
         .chatImagePreview($preview)
-        .task { chat.activate() }
+        .sheet(isPresented: $showsBackgroundAgents) {
+            ChatBackgroundAgentsSheet(items: chat.store.projection.items)
+        }
+        .task {
+            chat.activate()
+            if captureFlags.presentBackgroundAgentsSheet {
+                showsBackgroundAgents = true
+            }
+        }
     }
 }
 

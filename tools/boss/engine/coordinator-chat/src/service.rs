@@ -46,6 +46,17 @@ use tokio::sync::{broadcast, mpsc, oneshot, watch};
 
 use self::actor::{Actor, ActorInit, Command, OperatorSend};
 pub use self::push::{ChatPush, DELTA_PUBLISH_INTERVAL};
+
+/// Lightweight lifecycle snapshot of one native agent item, used to compute
+/// running-agent counts across the whole live conversation without cloning
+/// messages or tool outputs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AgentLifecycleEntry {
+    pub session_id: String,
+    pub updated_seq: u64,
+    pub launch_mode: boss_protocol::CoordinatorChatAgentLaunchMode,
+    pub status: boss_protocol::CoordinatorChatAgentStatus,
+}
 use crate::intent::{IntentRecordKind, WithdrawReason, read_intent_file_if_exists};
 use crate::queue::{PromptOrigin, QueuedPrompt};
 use crate::redact::CredentialRedactor;
@@ -917,6 +928,12 @@ impl ChatService {
     /// version.
     pub async fn activity_snapshot(&self) -> Result<ChatActivitySnapshot, ChatError> {
         self.ask(|reply| Command::ActivitySnapshot { reply }).await
+    }
+
+    /// Lightweight lifecycle snapshot of every native agent item in the live
+    /// conversation, respecting `codex_launch_mode_gate`.
+    pub async fn agent_lifecycle(&self) -> Result<Vec<AgentLifecycleEntry>, ChatError> {
+        self.ask(|reply| Command::AgentLifecycle { reply }).await
     }
 
     /// Atomically checks that the chat actor is quiescent and, if so, freezes

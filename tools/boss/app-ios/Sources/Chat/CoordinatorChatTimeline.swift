@@ -1,13 +1,14 @@
 import BossClientKit
 import BossClientProtocol
+import Foundation
 
 /// One row of the chat timeline.
 struct ChatRow: Identifiable, Equatable {
     enum Content: Equatable {
         case message(ChatMessageRow)
         case tool(ChatToolRow)
-        /// A background subagent.
-        case agent(Boss_Client_V1_ChatActivity)
+        /// A subagent or unloaded agent-work group.
+        case agent(ChatAgentRow)
         case notice(Boss_Client_V1_ChatActivity)
         case permission(Boss_Client_V1_PermissionRequest)
         case turnEnded(Boss_Client_V1_TurnBoundary)
@@ -60,8 +61,134 @@ struct ChatMessageRow: Equatable {
 struct ChatToolRow: Identifiable, Equatable {
     let id: String
     let activity: Boss_Client_V1_ChatActivity
+    var updatedSeq: UInt64 = 0
     /// Calls made on behalf of this one, such as a subagent's own tools.
     var children: [ChatToolRow] = []
+
+    var descendantCount: Int {
+        children.reduce(0) { $0 + 1 + $1.descendantCount }
+    }
+}
+
+enum ChatAgentLaunchMode: Equatable, Sendable {
+    case foreground, background, unknown, unspecified
+
+    init(_ activity: Boss_Client_V1_ChatActivity) {
+        guard activity.hasLaunchMode else {
+            self = .unspecified
+            return
+        }
+        switch activity.launchMode {
+        case .foreground: self = .foreground
+        case .background: self = .background
+        case .unknown: self = .unknown
+        case .unspecified, .UNRECOGNIZED: self = .unspecified
+        }
+    }
+}
+
+struct ChatAgentRow: Identifiable, Equatable {
+    enum Child: Identifiable, Equatable {
+        case tool(ChatToolRow)
+        case agent(ChatAgentRow)
+
+        var id: String {
+            switch self {
+            case .tool(let tool): "tool/\(tool.id)"
+            case .agent(let agent): "agent/\(agent.id)"
+            }
+        }
+    }
+
+    let id: String
+    let activity: Boss_Client_V1_ChatActivity
+    let sessionID: String?
+    let status: ChatActivityStatus
+    let launchMode: ChatAgentLaunchMode
+    let startedTsMs: UInt64
+    let endedTsMs: UInt64?
+    let durationMs: UInt64?
+    /// True when this row groups tool calls whose agent item is not loaded.
+    var isUnloadedPlaceholder = false
+    var children: [Child] = []
+
+    var displayName: String {
+        if isUnloadedPlaceholder { return "Agent work" }
+        return activity.title.isEmpty ? "Subagent" : activity.title
+    }
+
+    /// Mirrors Mac's `CoordinatorChatAgentItem.modeLabel`.
+    var modeLabel: String? {
+        if isUnloadedPlaceholder { return nil }
+        return switch launchMode {
+        case .foreground: "Foreground agent"
+        case .background: status == .running ? "Running in the background" : "Background agent"
+        case .unknown, .unspecified: nil
+        }
+    }
+
+    var toolCallCount: Int {
+        children.reduce(0) { count, child in
+            switch child {
+            case .tool(let tool): count + 1 + tool.descendantCount
+            case .agent(let nested): count + nested.toolCallCount
+            }
+        }
+    }
+
+    /// "<title> · <status>" for the most recently updated tool call in this
+    /// agent's descendants, mirroring Mac's `latestToolTitle`.
+    var latestToolActivity: String? {
+        var latest: (seq: UInt64, title: String, status: String)?
+        func walk(_ child: Child) {
+            switch child {
+            case .tool(let tool):
+                let name = tool.activity.title.isEmpty ? "Tool call" : tool.activity.title
+                let status = ChatActivityStatus(tool.activity.status).label
+                if latest == nil || tool.updatedSeq >= latest!.seq {
+                    latest = (tool.updatedSeq, name, status)
+                }
+                for grand in tool.children { walk(.tool(grand)) }
+            case .agent(let nested):
+                for grand in nested.children { walk(grand) }
+            }
+        }
+        for child in children { walk(child) }
+        guard let latest else { return nil }
+        return "\(latest.title) · \(latest.status)"
+    }
+
+    var latestActivity: String? {
+        if !activity.text.isEmpty { return activity.text }
+        return latestToolActivity
+    }
+
+    func elapsedSeconds(now: Date) -> UInt64? {
+        if let durationMs { return durationMs / 1_000 }
+        if let endedTsMs, startedTsMs > 0 {
+            return UInt64(max(0, Double(endedTsMs) / 1_000 - Double(startedTsMs) / 1_000))
+        }
+        if status == .running, startedTsMs > 0 {
+            return UInt64(max(0, now.timeIntervalSince1970 - Double(startedTsMs) / 1_000))
+        }
+        return nil
+    }
+
+    /// "running · 8m 4s · 3 tool calls" (Mac rule: omit count when zero).
+    func statusText(now: Date) -> String {
+        var parts: [String] = []
+        if !isUnloadedPlaceholder {
+            parts.append(status.rawLabel)
+            if let seconds = elapsedSeconds(now: now) {
+                parts.append(ChatBackgroundAgentEntry.formatDuration(seconds: seconds))
+            }
+        }
+        let count = toolCallCount
+        if count > 0 {
+            parts.append("\(count) tool call\(count == 1 ? "" : "s")")
+        }
+        return parts.joined(separator: " · ")
+    }
 }
 
 enum ChatActivityStatus: Equatable {
@@ -87,6 +214,17 @@ enum ChatActivityStatus: Equatable {
         case .failed: "Failed"
         case .stopped: "Stopped"
         case .unknown: "Unknown"
+        }
+    }
+
+    var rawLabel: String {
+        switch self {
+        case .pending: "pending"
+        case .running: "running"
+        case .completed: "completed"
+        case .failed: "failed"
+        case .stopped: "stopped"
+        case .unknown: "unknown"
         }
     }
 }
@@ -141,40 +279,239 @@ enum ChatTimeline {
         return rows
     }
 
-    /// Rows for one generation's items, which must be in `seq` order. A tool
-    /// call nests under the earlier call it names as its parent.
+    /// Rows for one generation's items, which must be in `seq` order.
+    ///
+    /// Ownership mirrors the Mac: a tool call belongs to `agentSessionID`,
+    /// falling back to `parentItemID` when it matches a loaded agent's
+    /// `sessionID`; an agent belongs to `parentSessionID`. Calls that arrive
+    /// before their agent row still nest under it, and calls whose agent row
+    /// is outside the loaded window group under one "Agent work" row.
+    /// Permission requests always stay in the main timeline.
     static func rows(
         items: [Boss_Client_V1_ChatItem],
         generationID: String,
         isLive: Bool,
         idPrefix: String = ""
     ) -> [ChatRow] {
-        var childrenByParent: [String: [Boss_Client_V1_ChatItem]] = [:]
-        var seenCalls: Set<String> = []
-        var nested: Set<String> = []
+        // Pass 1: collect all loaded agents and tool calls by id so calls
+        // arriving before their agent row still nest cleanly.
+        var agentBySession: [String: Boss_Client_V1_ChatItem] = [:]
+        var toolByCallID: [String: Boss_Client_V1_ChatItem] = [:]
         for item in items {
-            guard case .activity(let activity) = item.body, activity.kind == .toolCall else { continue }
-            if activity.hasParentItemID, seenCalls.contains(activity.parentItemID) {
-                childrenByParent[activity.parentItemID, default: []].append(item)
-                nested.insert(item.id)
+            guard case .activity(let activity) = item.body else { continue }
+            switch activity.kind {
+            case .agent:
+                if activity.hasSessionID, !activity.sessionID.isEmpty {
+                    agentBySession[activity.sessionID] = item
+                }
+            case .toolCall:
+                if activity.hasToolCallID, !activity.toolCallID.isEmpty {
+                    toolByCallID[activity.toolCallID] = item
+                }
+            default:
+                break
             }
-            if activity.hasToolCallID { seenCalls.insert(activity.toolCallID) }
         }
 
-        func tool(
+        // Helper: resolve owning agent session id for any item.
+        func explicitAgentSession(of activity: Boss_Client_V1_ChatActivity) -> String? {
+            if activity.hasAgentSessionID, !activity.agentSessionID.isEmpty {
+                return activity.agentSessionID
+            }
+            return nil
+        }
+
+        func parentToolCall(of activity: Boss_Client_V1_ChatActivity) -> String? {
+            if activity.hasParentItemID, !activity.parentItemID.isEmpty {
+                return activity.parentItemID
+            }
+            return nil
+        }
+
+        // Guard against cycles in parent_session_id so nothing vanishes.
+        func agentParentSession(of item: Boss_Client_V1_ChatItem, activity: Boss_Client_V1_ChatActivity) -> String? {
+            guard activity.hasParentSessionID, !activity.parentSessionID.isEmpty else { return nil }
+            let target = activity.parentSessionID
+            guard agentBySession[target] != nil else { return nil }
+            let selfSession = activity.hasSessionID && !activity.sessionID.isEmpty ? activity.sessionID : nil
+            if target == selfSession { return nil }
+            var current: String? = target
+            var visited: Set<String> = selfSession.map { [$0] } ?? []
+            while let session = current {
+                if !visited.insert(session).inserted { return nil }
+                guard let parentItem = agentBySession[session],
+                    case .activity(let parentActivity) = parentItem.body,
+                    parentActivity.hasParentSessionID, !parentActivity.parentSessionID.isEmpty
+                else { break }
+                current = parentActivity.parentSessionID
+            }
+            return target
+        }
+
+        // Pass 2: assign children to parent tool calls, loaded agents, or
+        // unloaded-agent placeholder groups.
+        var toolChildrenByParent: [String: [Boss_Client_V1_ChatItem]] = [:]
+        var agentChildrenBySession: [String: [Boss_Client_V1_ChatItem]] = [:]
+        var unloadedCallsBySession: [String: [Boss_Client_V1_ChatItem]] = [:]
+        var placeholderAnchorByItemID: [String: String] = [:]
+        var nested: Set<String> = []
+
+        func hasToolCycle(childCallID: String?, parentCallID: String) -> Bool {
+            guard let childCallID else { return false }
+            var current: String? = parentCallID
+            var visited: Set<String> = [childCallID]
+            while let callID = current {
+                if !visited.insert(callID).inserted { return true }
+                guard let parent = toolByCallID[callID],
+                    case .activity(let parentActivity) = parent.body
+                else { break }
+                current = parentToolCall(of: parentActivity)
+            }
+            return false
+        }
+
+        // Resolve the effective owning agent of a tool call (walking parent
+        // tool calls when `agent_session_id` is absent).
+        func effectiveToolAgent(for callItem: Boss_Client_V1_ChatItem) -> String? {
+            var current: Boss_Client_V1_ChatItem? = callItem
+            var visited: Set<String> = []
+            while let item = current, visited.insert(item.id).inserted {
+                guard case .activity(let activity) = item.body else { break }
+                if let explicit = explicitAgentSession(of: activity) { return explicit }
+                if let parent = parentToolCall(of: activity) {
+                    if agentBySession[parent] != nil { return parent }
+                    current = toolByCallID[parent]
+                    continue
+                }
+                break
+            }
+            return nil
+        }
+
+        for item in items {
+            guard case .activity(let activity) = item.body else { continue }
+            switch activity.kind {
+            case .agent:
+                if let parentSession = agentParentSession(of: item, activity: activity) {
+                    agentChildrenBySession[parentSession, default: []].append(item)
+                    nested.insert(item.id)
+                }
+            case .toolCall:
+                let explicitAgent = explicitAgentSession(of: activity)
+                let parentCall = parentToolCall(of: activity)
+                let childCallID = activity.hasToolCallID && !activity.toolCallID.isEmpty ? activity.toolCallID : nil
+
+                // Nest under a loaded parent tool call when it belongs to the
+                // same agent (or both are main-timeline calls).
+                if let parentCall,
+                    let parentItem = toolByCallID[parentCall],
+                    parentItem.id != item.id,
+                    !hasToolCycle(childCallID: childCallID, parentCallID: parentCall),
+                    (explicitAgent == nil || effectiveToolAgent(for: parentItem) == explicitAgent)
+                {
+                    toolChildrenByParent[parentCall, default: []].append(item)
+                    nested.insert(item.id)
+                    continue
+                }
+
+                // Otherwise assign to explicit agent session, or legacy
+                // parent_item_id fallback when it matches a loaded agent.
+                let ownerAgent: String? = if let explicitAgent {
+                    explicitAgent
+                } else if let parentCall, agentBySession[parentCall] != nil {
+                    parentCall
+                } else {
+                    nil
+                }
+
+                guard let ownerAgent else { continue }
+                if agentBySession[ownerAgent] != nil {
+                    agentChildrenBySession[ownerAgent, default: []].append(item)
+                    nested.insert(item.id)
+                } else {
+                    if unloadedCallsBySession[ownerAgent] == nil {
+                        placeholderAnchorByItemID[item.id] = ownerAgent
+                    }
+                    unloadedCallsBySession[ownerAgent, default: []].append(item)
+                    nested.insert(item.id)
+                }
+            default:
+                break
+            }
+        }
+
+        func buildTool(
             _ item: Boss_Client_V1_ChatItem, _ activity: Boss_Client_V1_ChatActivity, ancestors: Set<String>
         ) -> ChatToolRow {
-            var row = ChatToolRow(id: idPrefix + item.id, activity: activity)
+            var row = ChatToolRow(
+                id: idPrefix + item.id,
+                activity: activity,
+                updatedSeq: item.updatedSeq)
             guard activity.hasToolCallID, !ancestors.contains(activity.toolCallID) else { return row }
             let path = ancestors.union([activity.toolCallID])
-            row.children = (childrenByParent[activity.toolCallID] ?? []).compactMap { child in
-                guard case .activity(let activity) = child.body else { return nil }
-                return tool(child, activity, ancestors: path)
+            row.children = (toolChildrenByParent[activity.toolCallID] ?? []).compactMap { child in
+                guard case .activity(let childActivity) = child.body else { return nil }
+                return buildTool(child, childActivity, ancestors: path)
+            }
+            return row
+        }
+
+        func buildAgent(
+            _ item: Boss_Client_V1_ChatItem, _ activity: Boss_Client_V1_ChatActivity, ancestors: Set<String>
+        ) -> ChatAgentRow {
+            let sessionID = activity.hasSessionID && !activity.sessionID.isEmpty ? activity.sessionID : nil
+            var row = ChatAgentRow(
+                id: idPrefix + item.id,
+                activity: activity,
+                sessionID: sessionID,
+                status: ChatActivityStatus(activity.status),
+                launchMode: ChatAgentLaunchMode(activity),
+                startedTsMs: item.timestampMs,
+                endedTsMs: activity.hasEndedTsMs ? activity.endedTsMs : nil,
+                durationMs: activity.hasDurationMs ? activity.durationMs : nil
+            )
+            guard let sessionID, !ancestors.contains(sessionID) else { return row }
+            let path = ancestors.union([sessionID])
+            row.children = (agentChildrenBySession[sessionID] ?? []).compactMap { child in
+                guard case .activity(let childActivity) = child.body else { return nil }
+                switch childActivity.kind {
+                case .toolCall:
+                    return .tool(buildTool(child, childActivity, ancestors: []))
+                case .agent:
+                    return .agent(buildAgent(child, childActivity, ancestors: path))
+                default:
+                    return nil
+                }
             }
             return row
         }
 
         return items.compactMap { item in
+            if let unloadedSession = placeholderAnchorByItemID[item.id] {
+                let calls = unloadedCallsBySession[unloadedSession] ?? []
+                let children: [ChatAgentRow.Child] = calls.compactMap { child in
+                    guard case .activity(let childActivity) = child.body else { return nil }
+                    return .tool(buildTool(child, childActivity, ancestors: []))
+                }
+                let placeholder = ChatAgentRow(
+                    id: idPrefix + "unloaded-agent/\(unloadedSession)",
+                    activity: Boss_Client_V1_ChatActivity(),
+                    sessionID: unloadedSession,
+                    status: .unknown,
+                    launchMode: .unspecified,
+                    startedTsMs: item.timestampMs,
+                    endedTsMs: nil,
+                    durationMs: nil,
+                    isUnloadedPlaceholder: true,
+                    children: children
+                )
+                return ChatRow(
+                    id: placeholder.id,
+                    timestampMs: item.timestampMs,
+                    generationID: generationID,
+                    isLive: isLive,
+                    content: .agent(placeholder))
+            }
             guard !nested.contains(item.id) else { return nil }
             let content: ChatRow.Content
             switch item.body {
@@ -187,8 +524,8 @@ enum ChatTimeline {
                         images: message.images))
             case .activity(let activity):
                 switch activity.kind {
-                case .toolCall: content = .tool(tool(item, activity, ancestors: []))
-                case .agent: content = .agent(activity)
+                case .toolCall: content = .tool(buildTool(item, activity, ancestors: []))
+                case .agent: content = .agent(buildAgent(item, activity, ancestors: []))
                 case .notice: content = .notice(activity)
                 // Not shown on the phone.
                 case .thought, .usage: return nil

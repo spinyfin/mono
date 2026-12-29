@@ -190,4 +190,195 @@ final class CoordinatorChatTimelineTests: XCTestCase {
         XCTAssertTrue(CGImageDestinationFinalize(destination))
         return output as Data
     }
+
+    // MARK: - Subagent nesting and running counts
+
+    private func agentItem(
+        _ id: String,
+        seq: UInt64,
+        sessionID: String? = nil,
+        parentSessionID: String? = nil,
+        status: String = "running",
+        mode: Boss_Client_V1_AgentLaunchMode? = nil,
+        title: String? = nil,
+        text: String = "",
+        tsMs: UInt64? = nil,
+        endedTsMs: UInt64? = nil,
+        durationMs: UInt64? = nil
+    ) -> Boss_Client_V1_ChatItem {
+        var activity = Boss_Client_V1_ChatActivity()
+        activity.kind = .agent
+        activity.title = title ?? id
+        activity.text = text
+        activity.status = status
+        if let sessionID { activity.sessionID = sessionID }
+        if let parentSessionID { activity.parentSessionID = parentSessionID }
+        if let mode { activity.launchMode = mode }
+        if let endedTsMs { activity.endedTsMs = endedTsMs }
+        if let durationMs { activity.durationMs = durationMs }
+        var item = ChatItems.item(id, seq: seq, .activity(activity))
+        if let tsMs { item.timestampMs = tsMs }
+        return item
+    }
+
+    private func agentTool(
+        _ id: String,
+        seq: UInt64,
+        callID: String,
+        agentSessionID: String? = nil,
+        parentCallID: String? = nil,
+        status: String = "completed"
+    ) -> Boss_Client_V1_ChatItem {
+        var activity = Boss_Client_V1_ChatActivity()
+        activity.kind = .toolCall
+        activity.title = id
+        activity.status = status
+        activity.toolCallID = callID
+        if let agentSessionID { activity.agentSessionID = agentSessionID }
+        if let parentCallID { activity.parentItemID = parentCallID }
+        return ChatItems.item(id, seq: seq, .activity(activity))
+    }
+
+    func testOneAgentKeepsItsToolCallsOutOfTheMainTimeline() throws {
+        let rows = rows([
+            agentTool("main-1", seq: 1, callID: "m1"),
+            agentItem("ag-1", seq: 2, sessionID: "s1", mode: .background, text: "Polling"),
+            agentTool("ag-call-1", seq: 3, callID: "a1", agentSessionID: "s1"),
+            agentTool("ag-call-2", seq: 4, callID: "a2", agentSessionID: "s1", status: "in_progress"),
+            agentTool("main-2", seq: 5, callID: "m2"),
+        ])
+        XCTAssertEqual(rows.map(\.id), ["main-1", "ag-1", "main-2"])
+        guard case .agent(let agent) = rows[1].content else { return XCTFail("expected agent row") }
+        XCTAssertEqual(agent.toolCallCount, 2)
+        XCTAssertEqual(agent.modeLabel, "Running in the background")
+        XCTAssertEqual(agent.latestActivity, "Polling")
+        XCTAssertEqual(agent.children.compactMap {
+            if case .tool(let tool) = $0 { tool.id } else { nil }
+        }, ["ag-call-1", "ag-call-2"])
+    }
+
+    func testSeveralAgentsInterleavedWithMainCallsAndNestedAgents() throws {
+        let rows = rows([
+            agentItem("ag-1", seq: 1, sessionID: "s1", mode: .background),
+            agentTool("main-1", seq: 2, callID: "m1"),
+            agentItem("ag-2", seq: 3, sessionID: "s2", mode: .foreground),
+            agentTool("s1-t1", seq: 4, callID: "c1", agentSessionID: "s1"),
+            agentItem("ag-nested", seq: 5, sessionID: "s1-child", parentSessionID: "s1", mode: .foreground),
+            agentTool("s2-t1", seq: 6, callID: "c2", agentSessionID: "s2"),
+            agentTool("nested-t1", seq: 7, callID: "c3", agentSessionID: "s1-child"),
+            agentTool("s1-t2", seq: 8, callID: "c4", agentSessionID: "s1", parentCallID: "m1"),
+        ])
+        XCTAssertEqual(rows.map(\.id), ["ag-1", "main-1", "ag-2"])
+        guard case .agent(let ag1) = rows[0].content,
+            case .agent(let ag2) = rows[2].content
+        else { return XCTFail("expected agent rows") }
+
+        // Even though s1-t2 named main-1 as parent_item_id, its agent_session_id keeps it in ag-1.
+        XCTAssertEqual(ag1.toolCallCount, 3)
+        XCTAssertEqual(ag1.children.count, 3)
+        XCTAssertEqual(ag2.modeLabel, "Foreground agent")
+        XCTAssertEqual(ag2.toolCallCount, 1)
+
+        guard case .agent(let nested) = ag1.children[1] else { return XCTFail("expected nested agent") }
+        XCTAssertEqual(nested.id, "ag-nested")
+        XCTAssertEqual(nested.toolCallCount, 1)
+    }
+
+    func testToolCallBeforeAgentRowStillNestsUnderThatAgent() throws {
+        let rows = rows([
+            agentTool("early-call", seq: 1, callID: "c1", agentSessionID: "s-late"),
+            agentItem("ag-late", seq: 2, sessionID: "s-late", mode: .background),
+            agentTool("later-call", seq: 3, callID: "c2", agentSessionID: "s-late"),
+        ])
+        XCTAssertEqual(rows.map(\.id), ["ag-late"])
+        guard case .agent(let agent) = rows[0].content else { return XCTFail("expected agent row") }
+        XCTAssertEqual(agent.toolCallCount, 2)
+    }
+
+    func testCallsForUnloadedAgentGroupUnderOneAgentWorkRow() throws {
+        let rows = rows([
+            agentTool("main-1", seq: 1, callID: "m1"),
+            agentTool("u1", seq: 2, callID: "c1", agentSessionID: "missing-agent"),
+            agentTool("main-2", seq: 3, callID: "m2"),
+            agentTool("u2", seq: 4, callID: "c2", agentSessionID: "missing-agent", status: "in_progress"),
+        ])
+        XCTAssertEqual(rows.map(\.id), ["main-1", "unloaded-agent/missing-agent", "main-2"])
+        guard case .agent(let placeholder) = rows[1].content else { return XCTFail("expected placeholder agent") }
+        XCTAssertTrue(placeholder.isUnloadedPlaceholder)
+        XCTAssertEqual(placeholder.displayName, "Agent work")
+        XCTAssertEqual(placeholder.toolCallCount, 2)
+        XCTAssertEqual(placeholder.latestActivity, "u2 · Running")
+    }
+
+    func testAgentNestingWorksInEarlierHistory() throws {
+        var history = ChatHistory()
+        history.merge(
+            ChatItems.page(
+                session: "old", startedAtMs: 10,
+                [
+                    agentItem("ag", seq: 1, sessionID: "s1", mode: .background),
+                    agentTool("call", seq: 2, callID: "c1", agentSessionID: "s1"),
+                    agentTool("unloaded", seq: 3, callID: "c2", agentSessionID: "s-earlier"),
+                ]))
+        let rows = history.rows(excluding: [])
+        XCTAssertEqual(rows.map(\.id), ["session/old", "old/ag", "old/unloaded-agent/s-earlier"])
+        guard case .agent(let ag) = rows[1].content else { return XCTFail("expected agent row") }
+        XCTAssertEqual(ag.toolCallCount, 1)
+    }
+
+    func testPermissionRequestFromAgentStaysVisibleInMainChat() {
+        var permission = Boss_Client_V1_PermissionRequest()
+        permission.requestID = "perm-1"
+        permission.title = "Run rm?"
+        permission.toolCallID = "a1"
+        permission.resolution = .pending
+        let rows = rows([
+            agentItem("ag-1", seq: 1, sessionID: "s1", mode: .background),
+            agentTool("ag-call", seq: 2, callID: "a1", agentSessionID: "s1"),
+            ChatItems.item("perm", seq: 3, .permission(permission)),
+        ])
+        XCTAssertEqual(rows.map(\.id), ["ag-1", "perm"])
+    }
+
+    func testMissingFieldsFromOlderEnginePreserveLegacyBehavior() throws {
+        let rows = rows([
+            agentItem("old-agent", seq: 1, sessionID: nil, status: "running", mode: nil, text: "Working"),
+            ChatItems.activity("old-tool", seq: 2, kind: .toolCall, call: "t1"),
+            ChatItems.activity("old-child", seq: 3, kind: .toolCall, call: "t2", parent: "t1"),
+        ])
+        XCTAssertEqual(rows.map(\.id), ["old-agent", "old-tool"])
+        guard case .agent(let agent) = rows[0].content else { return XCTFail("expected agent row") }
+        XCTAssertNil(agent.sessionID)
+        XCTAssertNil(agent.modeLabel)
+        XCTAssertEqual(agent.toolCallCount, 0)
+        XCTAssertEqual(ChatRunningAgentsSummary(state: Boss_Client_V1_ConversationState()).label, nil)
+    }
+
+    func testBackgroundSnapshotSeparatesForegroundBackgroundAndUnknown() {
+        let nowMs: UInt64 = 1_800_000_000_000
+        let items = [
+            agentItem("bg-run", seq: 1, sessionID: "bg1", status: "running", mode: .background, tsMs: nowMs - 60_000),
+            agentItem("fg-run", seq: 2, sessionID: "fg1", status: "running", mode: .foreground, tsMs: nowMs - 30_000),
+            agentItem("unk-run", seq: 3, sessionID: "u1", status: "running", mode: .unknown, tsMs: nowMs - 10_000),
+            agentItem("unk-done", seq: 4, sessionID: "u2", status: "completed", mode: .unknown, tsMs: nowMs - 90_000, endedTsMs: nowMs - 5_000),
+            agentItem("bg-recent", seq: 5, sessionID: "bg2", status: "completed", mode: .background, tsMs: nowMs - 300_000, endedTsMs: nowMs - 60_000, durationMs: 240_000),
+            agentItem("bg-stale", seq: 6, sessionID: "bg3", status: "completed", mode: .background, tsMs: nowMs - 4_000_000, endedTsMs: nowMs - 1_801_000),
+            agentItem("bg-nodate", seq: 7, sessionID: "bg4", status: "completed", mode: .background, tsMs: nowMs - 50_000),
+        ]
+        let snapshot = ChatBackgroundAgentsSnapshot.make(items: items, nowMs: nowMs)
+        XCTAssertEqual(snapshot.running.map(\.id), ["bg1", "u1"])
+        XCTAssertEqual(snapshot.recent.map(\.id), ["bg2"])
+        XCTAssertEqual(snapshot.recent.first?.durationLabel(now: Date(timeIntervalSince1970: Double(nowMs) / 1_000)), "took 4m 0s")
+    }
+
+    func testRunningAgentsSummaryLabelsMatchMac() {
+        XCTAssertNil(ChatRunningAgentsSummary(backgroundCount: 0, unknownCount: 0).label)
+        XCTAssertEqual(ChatRunningAgentsSummary(backgroundCount: 1, unknownCount: 0).label, "1 background agent running")
+        XCTAssertEqual(ChatRunningAgentsSummary(backgroundCount: 2, unknownCount: 0).label, "2 background agents running")
+        XCTAssertEqual(ChatRunningAgentsSummary(backgroundCount: 0, unknownCount: 1).label, "1 agent running")
+        XCTAssertEqual(ChatRunningAgentsSummary(backgroundCount: 0, unknownCount: 2).label, "2 agents running")
+        XCTAssertEqual(
+            ChatRunningAgentsSummary(backgroundCount: 2, unknownCount: 1).label,
+            "2 background agents running · 1 other agent running")
+    }
 }

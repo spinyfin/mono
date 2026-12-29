@@ -35,6 +35,11 @@ final class SimulatorCapture {
         case chatWorking = "chat-working"
         case chatStopping = "chat-stopping"
         case chatStopFailed = "chat-stop-failed"
+        case chatAgentsNone = "chat-agents-none"
+        case chatAgentsOne = "chat-agents-one"
+        case chatAgentsSeveral = "chat-agents-several"
+        case chatAgentsExpanded = "chat-agents-expanded"
+        case chatAgentsList = "chat-agents-list"
         case bannerConnecting = "banner-connecting"
         case bannerLive = "banner-live"
         case bannerUnavailable = "banner-unavailable"
@@ -83,6 +88,8 @@ final class SimulatorCapture {
             presentSessionSheet: [.sessionSheet, .sessionUnpair, .sessionUnavailable].contains(scene),
             presentUnpairConfirmation: scene == .sessionUnpair,
             presentMergeConfirmation: scene == .workDetailMergeConfirmation,
+            presentBackgroundAgentsSheet: scene == .chatAgentsList,
+            expandedAgentSessionIDs: scene == .chatAgentsExpanded ? ["sess-ci", "sess-nested"] : [],
             selectedTab: tab,
             colorScheme: appearance,
             dynamicTypeSize: dynamicTypeSize,
@@ -156,6 +163,12 @@ final class SimulatorCapture {
             FixtureChatTransport(
                 phase: .working,
                 stopBehavior: .fail(RPCError(code: .unavailable, message: "Lost the connection to Studio.")))
+        case .chatAgentsNone:
+            FixtureChatTransport(phase: .idle, agentFixture: .noneRunning)
+        case .chatAgentsOne:
+            FixtureChatTransport(phase: .working, agentFixture: .single)
+        case .chatAgentsSeveral, .chatAgentsExpanded, .chatAgentsList:
+            FixtureChatTransport(phase: .working, agentFixture: .several)
         default:
             FixtureChatTransport()
         }
@@ -181,7 +194,10 @@ final class SimulatorCapture {
             await chat.addAttachment(FixtureChatTransport.png(width: 8001, height: 40))
             chat.draft = "Is this the right spacing?"
         }
-        if [.chatCleared, .chatWorking, .chatStopping, .chatStopFailed].contains(scene), let chat = model.chat {
+        if [
+            .chatCleared, .chatWorking, .chatStopping, .chatStopFailed,
+            .chatAgentsNone, .chatAgentsOne, .chatAgentsSeveral, .chatAgentsExpanded, .chatAgentsList,
+        ].contains(scene), let chat = model.chat {
             chat.activate()
             let chatDeadline = ContinuousClock.now + .seconds(2)
             while chat.store.status != .live, ContinuousClock.now < chatDeadline {
@@ -227,7 +243,8 @@ final class SimulatorCapture {
     private var needsSavedPairing: Bool {
         switch scene {
         case .pairingLoadFailed, .tabsChat, .tabsInProgress, .tabsReady, .chatAttachments, .chatCleared,
-            .chatWorking, .chatStopping, .chatStopFailed, .chatLargeMessages, .chatLargeMessageOpen,
+            .chatWorking, .chatStopping, .chatStopFailed, .chatAgentsNone, .chatAgentsOne,
+            .chatAgentsSeveral, .chatAgentsExpanded, .chatAgentsList, .chatLargeMessages, .chatLargeMessageOpen,
             .chatKeyboardSend, .chatScrollStress, .bannerConnecting, .bannerLive, .bannerUnavailable, .sessionSheet, .sessionUnpair,
             .sessionUnavailable, .workDetailReadyGuide, .workDetailReadyNoMergeCapability,
             .workDetailOutdatedGuide, .workDetailNoGuide,
@@ -242,7 +259,8 @@ final class SimulatorCapture {
     private var needsWatch: Bool {
         switch scene {
         case .tabsChat, .tabsInProgress, .tabsReady, .chatAttachments, .chatCleared,
-            .chatWorking, .chatStopping, .chatStopFailed, .chatLargeMessages, .chatLargeMessageOpen,
+            .chatWorking, .chatStopping, .chatStopFailed, .chatAgentsNone, .chatAgentsOne,
+            .chatAgentsSeveral, .chatAgentsExpanded, .chatAgentsList, .chatLargeMessages, .chatLargeMessageOpen,
             .chatKeyboardSend, .chatScrollStress, .bannerConnecting, .bannerLive, .bannerUnavailable, .sessionSheet, .sessionUnpair,
             .sessionUnavailable, .workDetailReadyGuide, .workDetailReadyNoMergeCapability,
             .workDetailOutdatedGuide, .workDetailNoGuide,
@@ -295,7 +313,8 @@ final class SimulatorCapture {
         case .bannerUnavailable, .sessionUnavailable:
             if case .failed = model.connectionStatus { true } else { false }
         case .tabsChat, .tabsInProgress, .tabsReady, .chatAttachments, .chatCleared,
-            .chatWorking, .chatStopping, .chatStopFailed, .chatLargeMessages, .chatLargeMessageOpen,
+            .chatWorking, .chatStopping, .chatStopFailed, .chatAgentsNone, .chatAgentsOne,
+            .chatAgentsSeveral, .chatAgentsExpanded, .chatAgentsList, .chatLargeMessages, .chatLargeMessageOpen,
             .chatKeyboardSend, .chatScrollStress, .bannerLive, .sessionSheet, .sessionUnpair,
             .workDetailReadyGuide, .workDetailReadyNoMergeCapability,
             .workDetailOutdatedGuide, .workDetailNoGuide,

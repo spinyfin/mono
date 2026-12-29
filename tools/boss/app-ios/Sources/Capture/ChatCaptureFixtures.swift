@@ -59,21 +59,35 @@ struct FixtureChatTransport: CoordinatorChatTransport {
         case fail(RPCError)
     }
 
+    enum AgentFixture: Sendable {
+        case none
+        case single
+        case several
+        case noneRunning
+    }
+
     var phase: Boss_Client_V1_ConversationPhase = .waitingForPermission
     var stopBehavior: StopBehavior = .offline
     var largeMessages = false
     var longReplies = false
     var respondsToSend = false
     var historyPages = 0
+    var agentFixture: AgentFixture = .none
     private let state = FixtureChatTransportState()
 
     @MainActor func conversation(instanceID: String) -> CoordinatorStreamStore {
         let phase = self.phase
         let largeMessages = self.largeMessages
         let longReplies = self.longReplies
+        let agentFixture = self.agentFixture
         let state = self.state
         return CoordinatorStreamStore(projection: ConversationProjection()) { _, deliver in
-            for frame in Self.frames(phase: phase, largeMessages: largeMessages, longReplies: longReplies) {
+            for frame in Self.frames(
+                phase: phase,
+                largeMessages: largeMessages,
+                longReplies: longReplies,
+                agentFixture: agentFixture)
+            {
                 guard await deliver(frame) else { return }
             }
             state.setDelivery(deliver)
@@ -265,14 +279,27 @@ struct FixtureChatTransport: CoordinatorChatTransport {
 
     // MARK: - The conversation
 
-    private static func frames(phase: Boss_Client_V1_ConversationPhase, largeMessages: Bool, longReplies: Bool) -> [Boss_Client_V1_ConversationFrame] {
+    private static func frames(
+        phase: Boss_Client_V1_ConversationPhase,
+        largeMessages: Bool,
+        longReplies: Bool,
+        agentFixture: AgentFixture = .none
+    ) -> [Boss_Client_V1_ConversationFrame] {
         var cursor = Boss_Client_V1_Cursor()
         cursor.epochID = "fixture-generation"
         cursor.seq = 20
 
         var snapshot = Boss_Client_V1_ConversationSnapshot()
-        snapshot.items = largeMessages ? largeMessageItems(longReplies: longReplies) : items(phase: phase)
-        snapshot.state.phase = phase
+        if agentFixture != .none {
+            let (agentItems, bgCount, unknownCount) = agentFixtureItems(agentFixture)
+            snapshot.items = agentItems
+            snapshot.state.phase = bgCount > 0 || unknownCount > 0 ? .working : .idle
+            snapshot.state.runningBackgroundAgentCount = UInt32(bgCount)
+            snapshot.state.runningUnknownAgentCount = UInt32(unknownCount)
+        } else {
+            snapshot.items = largeMessages ? largeMessageItems(longReplies: longReplies) : items(phase: phase)
+            snapshot.state.phase = phase
+        }
 
         var first = Boss_Client_V1_ConversationFrame()
         first.cursor = cursor
@@ -281,6 +308,118 @@ struct FixtureChatTransport: CoordinatorChatTransport {
         second.cursor = cursor
         second.body = .caughtUp(Boss_Client_V1_CaughtUp())
         return [first, second]
+    }
+
+    private static func agentFixtureItems(
+        _ fixture: AgentFixture
+    ) -> ([Boss_Client_V1_ChatItem], Int, Int) {
+        let nowMs = UInt64(max(0, Date.now.timeIntervalSince1970 * 1_000))
+        func ago(_ seconds: UInt64) -> UInt64 { nowMs > seconds * 1_000 ? nowMs - seconds * 1_000 : 1 }
+        func makeItem(_ id: String, seq: UInt64, tsMs: UInt64, _ body: Boss_Client_V1_ChatItem.OneOf_Body)
+            -> Boss_Client_V1_ChatItem
+        {
+            var item = Boss_Client_V1_ChatItem()
+            item.id = id
+            item.seq = seq
+            item.updatedSeq = seq
+            item.timestampMs = tsMs
+            item.body = body
+            return item
+        }
+        func toolItem(
+            _ id: String, seq: UInt64, tsMs: UInt64, title: String, text: String, status: String,
+            callID: String, agentSessionID: String? = nil
+        ) -> Boss_Client_V1_ChatItem {
+            var activity = Boss_Client_V1_ChatActivity()
+            activity.kind = .toolCall
+            activity.title = title
+            activity.text = text
+            activity.status = status
+            activity.toolCallID = callID
+            if let agentSessionID { activity.agentSessionID = agentSessionID }
+            return makeItem(id, seq: seq, tsMs: tsMs, .activity(activity))
+        }
+        func agentItem(
+            _ id: String, seq: UInt64, tsMs: UInt64, sessionID: String, name: String,
+            status: String, mode: Boss_Client_V1_AgentLaunchMode,
+            parentSessionID: String? = nil, latest: String = "",
+            endedTsMs: UInt64? = nil, durationMs: UInt64? = nil
+        ) -> Boss_Client_V1_ChatItem {
+            var activity = Boss_Client_V1_ChatActivity()
+            activity.kind = .agent
+            activity.title = name
+            activity.text = latest
+            activity.status = status
+            activity.sessionID = sessionID
+            activity.launchMode = mode
+            if let parentSessionID { activity.parentSessionID = parentSessionID }
+            if let endedTsMs { activity.endedTsMs = endedTsMs }
+            if let durationMs { activity.durationMs = durationMs }
+            return makeItem(id, seq: seq, tsMs: tsMs, .activity(activity))
+        }
+
+        switch fixture {
+        case .none:
+            return ([], 0, 0)
+        case .noneRunning:
+            let items = [
+                makeItem("u1", seq: 1, tsMs: ago(180), message(.user, "Check if main is green.")),
+                toolItem("t1", seq: 2, tsMs: ago(160), title: "gh pr list", text: "No blocking PRs.", status: "completed", callID: "c1"),
+                makeItem("a1", seq: 3, tsMs: ago(140), message(.coordinator, "Main is green and no background agents are running.")),
+            ]
+            return (items, 0, 0)
+        case .single:
+            let items = [
+                makeItem("u1", seq: 1, tsMs: ago(240), message(.user, "Review the retry backoff PR and check CI.")),
+                toolItem("t-main-1", seq: 2, tsMs: ago(220), title: "gh pr view 42", text: "State: OPEN", status: "completed", callID: "main-1"),
+                agentItem(
+                    "ag-ci", seq: 3, tsMs: ago(185), sessionID: "sess-ci", name: "CI watcher",
+                    status: "running", mode: .background, latest: "Polling Buildkite checks"),
+                toolItem(
+                    "t-ci-1", seq: 4, tsMs: ago(160), title: "bk build view 812", text: "4 of 6 jobs passed.",
+                    status: "completed", callID: "ci-1", agentSessionID: "sess-ci"),
+                toolItem(
+                    "t-ci-2", seq: 5, tsMs: ago(45), title: "bk job log bazel-test", text: "Running swift tests",
+                    status: "in_progress", callID: "ci-2", agentSessionID: "sess-ci"),
+                toolItem("t-main-2", seq: 6, tsMs: ago(30), title: "rg retry_backoff tools/boss", text: "3 matches", status: "completed", callID: "main-2"),
+                makeItem("m1", seq: 7, tsMs: ago(20), message(.coordinator, "I have a CI watcher running in the background while I inspect the diff.")),
+            ]
+            return (items, 1, 0)
+        case .several:
+            let items = [
+                makeItem("u1", seq: 1, tsMs: ago(600), message(.user, "Watch CI, run the audit, and summarize open PRs.")),
+                agentItem(
+                    "ag-done", seq: 2, tsMs: ago(580), sessionID: "sess-done", name: "Audit dependencies",
+                    status: "completed", mode: .background, latest: "No vulnerabilities found",
+                    endedTsMs: ago(120), durationMs: 460_000),
+                toolItem("t-main-1", seq: 3, tsMs: ago(520), title: "gh pr list", text: "3 open PRs", status: "completed", callID: "main-1"),
+                agentItem(
+                    "ag-ci", seq: 4, tsMs: ago(195), sessionID: "sess-ci", name: "CI watcher",
+                    status: "running", mode: .background, latest: "Waiting for macOS tests"),
+                toolItem(
+                    "t-ci-1", seq: 5, tsMs: ago(170), title: "gh pr checks 5739", text: "1 pending, 5 passed",
+                    status: "completed", callID: "ci-1", agentSessionID: "sess-ci"),
+                agentItem(
+                    "ag-nested", seq: 6, tsMs: ago(120), sessionID: "sess-nested", name: "Log parser",
+                    status: "running", mode: .foreground, parentSessionID: "sess-ci",
+                    latest: "Scanning test failure lines"),
+                toolItem(
+                    "t-nested-1", seq: 7, tsMs: ago(90), title: "rg FAIL test.log", text: "0 failures found",
+                    status: "completed", callID: "n-1", agentSessionID: "sess-nested"),
+                toolItem(
+                    "t-ci-2", seq: 8, tsMs: ago(40), title: "bk job log mac-tests", text: "Still running...",
+                    status: "in_progress", callID: "ci-2", agentSessionID: "sess-ci"),
+                agentItem(
+                    "ag-pr", seq: 9, tsMs: ago(85), sessionID: "sess-pr", name: "PR summary writer",
+                    status: "running", mode: .background),
+                toolItem(
+                    "t-pr-1", seq: 10, tsMs: ago(55), title: "jj diff --stat", text: "12 files changed",
+                    status: "completed", callID: "pr-1", agentSessionID: "sess-pr"),
+                toolItem("t-main-2", seq: 11, tsMs: ago(25), title: "jj status", text: "Clean", status: "completed", callID: "main-2"),
+                makeItem("m1", seq: 12, tsMs: ago(15), message(.coordinator, "Two background agents are running; the dependency audit finished.")),
+            ]
+            return (items, 2, 0)
+        }
     }
 
     static let largeBrief = "# Coordinator session started\n\n" + (1...640).map {
