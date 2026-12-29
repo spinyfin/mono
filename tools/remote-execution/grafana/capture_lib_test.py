@@ -60,9 +60,10 @@ class ArgumentTest(unittest.TestCase):
             capture_plan.parse_args(["--dashboard", "d", *argv])
 
     def test_range_must_be_a_duration_the_fixtures_cover(self):
-        for value in ("6x", "", "0h", "6h junk", "7d"):
+        for value in ("6x", "", "0h", "6h junk", "20y"):
             self.rejected("--range", value)
         self.assertEqual(capture_plan.parse_args(["--dashboard", "d", "--range", "72h"]).range, "72h")
+        self.assertEqual(capture_plan.parse_args(["--dashboard", "d", "--range", "1y"]).range, "1y")
 
     def test_caption_needs_attach(self):
         self.rejected("--caption", "After")

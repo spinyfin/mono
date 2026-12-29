@@ -47,6 +47,9 @@ LABEL_VALUES = {
     "kind": ["created", "modified"],
     "process": ["bazel", "jj"],
     "command": ["bazel", "jj"],
+    "repo": ["appoint", "flunge", "mono"],
+    "language": ["Python", "Rust", "Swift"],
+    "commit": ["abc1234"],
 }
 
 # Labels a metric has that queries count over without ever naming them.
@@ -76,7 +79,8 @@ TOKEN = re.compile(
 )
 
 SERIES_CAP = 600
-MAX_HISTORY = 72 * 3600
+# Year-scale dashboards (Repositories) need more than 72h of samples.
+MAX_HISTORY = 400 * 86400
 
 
 def parse_duration(text):
@@ -368,7 +372,13 @@ def history_seconds(dashboard):
 def sample_offsets(history, span):
     """Seconds relative to the anchor: dense near it, sparser further back."""
     dense = min(history, max(2 * 3600, min(span + 1800, 6 * 3600)))
-    return list(range(-history, -dense, 120)) + list(range(-dense, 1, 30))
+    if history <= 72 * 3600:
+        return list(range(-history, -dense, 120)) + list(range(-dense, 1, 30))
+    week = min(history, 7 * 86400)
+    offsets = list(range(-history, -week, 86400))
+    offsets += list(range(-week, -dense, 3600))
+    offsets += list(range(-dense, 1, 30))
+    return offsets
 
 
 class Wave:
@@ -443,6 +453,19 @@ def gauge_function(name, labels, index, count, anchor):
 
         return value
 
+    if name == "repo_code_lines":
+        # Made-up totals so captures never show private-repository counts.
+        bases = {"appoint": 18000, "flunge": 52000, "mono": 310000}
+        share = {"Python": 0.45, "Rust": 0.40, "Swift": 0.15}.get(labels.get("language"), 1.0)
+        base = bases.get(labels.get("repo"), 10000) * share
+
+        def value(offset):
+            year = 365 * 86400
+            progress = max(0.0, min(1.0, 1.0 + offset / year))
+            grown = base * (0.82 + 0.18 * progress)
+            return round(grown * (0.99 + 0.02 * (wave(offset) - 1)))
+
+        return value
     if re.search(r"start_time_seconds", name):
         return constant(anchor - 3 * 86400)
     if re.search(r"since_timestamp", name):

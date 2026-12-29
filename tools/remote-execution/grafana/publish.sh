@@ -15,8 +15,16 @@ here="$(dirname "${BASH_SOURCE[0]}")"
 git fetch origin main
 git diff --exit-code HEAD FETCH_HEAD -- tools/remote-execution/grafana tools/remote-execution/prometheus
 # pipefail propagates validation, sudo, write and service failures to Buildkite.
+# --bundle is the original four dashboards so an old host helper still publishes.
 python3 "${here}/validate.py" --bundle |
   sudo -n /usr/local/libexec/nativelink-grafana/install.py
+# Best-effort fifth dashboard. An old helper rejects this bundle without writing.
+if python3 "${here}/validate.py" --bundle-all |
+  sudo -n /usr/local/libexec/nativelink-grafana/install.py; then
+  :
+else
+  echo "Grafana helper rejected the full dashboard bundle; the four NativeLink dashboards remain published. Reinstall the helper per tools/remote-execution/grafana/README.md to publish Repositories." >&2
+fi
 # Tests override this so a host that already has the helper (headcrash) cannot
 # change the skip/publish branch. Production leaves the variable unset.
 prometheus_install="${NATIVELINK_PROMETHEUS_INSTALL:-/usr/local/libexec/nativelink-prometheus/install.py}"

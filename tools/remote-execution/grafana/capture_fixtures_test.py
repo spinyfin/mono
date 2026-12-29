@@ -134,6 +134,26 @@ class FixtureTest(unittest.TestCase):
         self.assertEqual({row["instance"] for row in rows}, {"box"})
         self.assertEqual({row["execution_worker_id"] for row in rows}, {"w1", "w2"})
 
+    def test_year_range_uses_sparse_offsets_and_made_up_repo_totals(self):
+        board = dashboard(("sum(repo_code_lines{repo=~\".*\"})", ""))
+        board["time"] = {"from": "now-1y", "to": "now"}
+        series = samples(board)
+        values = next(iter(series.values()))
+        self.assertLess(len(values), 2000)
+        self.assertGreater(len(values), 300)
+        first, last = values[0][0], values[-1][0]
+        self.assertLessEqual(first, ANCHOR - 360 * 86400)
+        self.assertEqual(last, ANCHOR)
+        by_repo = {
+            dict(labels)["repo"]: [v for _, v in points]
+            for (name, labels), points in series.items()
+            if name == "repo_code_lines"
+        }
+        self.assertEqual(set(by_repo), {"appoint", "flunge", "mono"})
+        self.assertLess(by_repo["appoint"][-1], by_repo["flunge"][-1])
+        self.assertLess(by_repo["flunge"][-1], by_repo["mono"][-1])
+        self.assertGreater(by_repo["mono"][-1], by_repo["mono"][0])
+
     def test_per_metric_machine_override_beats_the_global_one(self):
         board = dashboard(("sum by (host, os) (busy)", ""))
         overrides = {"labels": {"host": ["a"]}, "metrics": {"busy": {"labels": {"host": ["b"], "os": ["linux"]}}}}

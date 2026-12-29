@@ -1,0 +1,8 @@
+[Unit]
+Description=Daily repository code-line count
+[Timer]
+OnCalendar=*-*-* 06:15:00
+Persistent=true
+RandomizedDelaySec=15min
+[Install]
+WantedBy=timers.target

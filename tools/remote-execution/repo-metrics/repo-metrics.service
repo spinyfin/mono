@@ -1,0 +1,10 @@
+[Unit]
+Description=Repository code-line metrics for Prometheus
+After=network-online.target
+[Service]
+ExecStart=/usr/bin/python3 %h/repo-metrics/repo_metrics.py --config %h/repo-metrics/repos.json serve
+Restart=always
+RestartSec=10
+MemoryMax=200M
+[Install]
+WantedBy=default.target
