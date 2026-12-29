@@ -10,8 +10,8 @@ use boss_engine_router::{
 };
 use boss_protocol::{
     CREATED_VIA_PR_REVIEW_POST_MERGE_PREFIX, DRIVER_SLUG_AGY, DRIVER_SLUG_AGY_3P, DRIVER_SLUG_BEDROCK,
-    DRIVER_SLUG_KIRO, DriverQuotaEntry, DriverQuotaLimit, DriverQuotaOutcome, DriverQuotaWindow, DriverTrafficSplit,
-    ExecutionKind, MINUTES_PER_WEEK, TaskKind,
+    DRIVER_SLUG_KIRO, DRIVER_SLUG_OPENROUTER, DriverQuotaEntry, DriverQuotaLimit, DriverQuotaOutcome,
+    DriverQuotaWindow, DriverTrafficSplit, ExecutionKind, MINUTES_PER_WEEK, TaskKind,
 };
 use boss_work_db::{
     CLI_ADMISSION_RETRY_SECS, CONCURRENCY_RECHECK_SECS, RouterFleetFinished, RouterFleetInputs, RouterFleetLive,
@@ -64,10 +64,10 @@ fn driver_enabled(inputs: &RouterFleetInputs, driver: &str) -> bool {
     if share == 0 {
         return false;
     }
-    if driver == DRIVER_SLUG_BEDROCK {
-        inputs.bedrock_traffic_allocation
-    } else {
-        true
+    match driver {
+        DRIVER_SLUG_BEDROCK => inputs.bedrock_traffic_allocation,
+        DRIVER_SLUG_OPENROUTER => inputs.openrouter_traffic_allocation,
+        _ => true,
     }
 }
 
@@ -406,6 +406,15 @@ fn apply_concurrency(drivers: &mut BTreeMap<String, DriverState>, inputs: &Route
                 now,
             )
         });
+    }
+    if let Some(state) = drivers.get_mut(DRIVER_SLUG_OPENROUTER) {
+        state.concurrency = Some(concurrency_cap(
+            "OpenRouter",
+            inputs.openrouter_max_workers,
+            state.running,
+            None,
+            now,
+        ));
     }
 }
 

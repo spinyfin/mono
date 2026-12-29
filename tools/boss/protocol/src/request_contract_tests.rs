@@ -1195,6 +1195,8 @@ R::SetFeatureFlag { .. } => ordered_replayable(WorkerAccess::Runtime, Progressio
 R::SetHostEnabled { .. } => ordered_replayable(WorkerAccess::Runtime, ProgressionAccess::Deny),
 R::SetLiveStatusEnabled { .. } => ordered_replayable(WorkerAccess::Runtime, ProgressionAccess::Deny),
 R::SetOffsiteBackup { .. } => ordered_replayable(WorkerAccess::Runtime, ProgressionAccess::Deny),
+R::SetOpenRouterMaxWorkers { .. } => ordered_replayable(WorkerAccess::Runtime, ProgressionAccess::Deny)
+    .with_coordinator(CoordinatorAccess::InteractiveConditional),
 R::SetOpenRouterWeeklyBudget { .. } => {
     ordered_replayable_human_only(WorkerAccess::Runtime, ProgressionAccess::Deny)
 }
@@ -1265,6 +1267,7 @@ fn conditional_coordinator_policy_covers_flag_and_allocation_mutations() {
                 agy_3p: 0,
                 kiro: 0,
                 bedrock: 0,
+                openrouter: 0,
             },
         },
         FrontendRequest::SetDriverTrafficLevel {
@@ -1273,6 +1276,7 @@ fn conditional_coordinator_policy_covers_flag_and_allocation_mutations() {
         },
         FrontendRequest::SetCodexSolPercentage { percentage: 50 },
         FrontendRequest::SetBedrockMaxWorkers { max_workers: 2 },
+        FrontendRequest::SetOpenRouterMaxWorkers { max_workers: 2 },
     ] {
         let contract = request_contract(&request);
         assert_eq!(
@@ -1323,6 +1327,7 @@ fn coordinator_access_classifies_flag_and_allocation_rpcs() {
         },
         FrontendRequest::SetCodexSolPercentage { percentage: 50 },
         FrontendRequest::SetBedrockMaxWorkers { max_workers: 2 },
+        FrontendRequest::SetOpenRouterMaxWorkers { max_workers: 2 },
     ] {
         assert_eq!(
             request_contract(&request).coordinator,

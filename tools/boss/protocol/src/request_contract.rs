@@ -842,6 +842,8 @@ pub fn request_contract(request: &FrontendRequest) -> RequestContract {
         R::SetHostEnabled { .. } => ordered_replayable(WorkerAccess::Runtime, ProgressionAccess::Deny),
         R::SetLiveStatusEnabled { .. } => ordered_replayable(WorkerAccess::Runtime, ProgressionAccess::Deny),
         R::SetOffsiteBackup { .. } => ordered_replayable(WorkerAccess::Runtime, ProgressionAccess::Deny),
+        R::SetOpenRouterMaxWorkers { .. } => ordered_replayable(WorkerAccess::Runtime, ProgressionAccess::Deny)
+            .with_coordinator(CoordinatorAccess::InteractiveConditional),
         R::SetOpenRouterWeeklyBudget { .. } => {
             ordered_replayable_human_only(WorkerAccess::Runtime, ProgressionAccess::Deny)
         }

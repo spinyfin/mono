@@ -1914,6 +1914,7 @@ fn incident_split() -> boss_protocol::DriverTrafficSplit {
         agy_3p: 10,
         kiro: 30,
         bedrock: 0,
+        openrouter: 0,
     }
 }
 

@@ -182,6 +182,34 @@ async fn set_bedrock_max_workers_replies_publishes_and_refuses_values_out_of_bou
     assert_eq!(state.work_db.bedrock_concurrency_status().unwrap().max_limit, 4);
 }
 
+#[tokio::test]
+async fn set_openrouter_max_workers_replies_publishes_and_refuses_values_out_of_bounds() {
+    let (state, _dir) = test_server_state();
+    let caller = make_session_sink();
+    state.topic_broker.register_session("caller", caller.clone()).await;
+    let set = |request_id: &str, max_workers: u32| {
+        engine_meta::handle_set_openrouter_max_workers(
+            state.dispatch_ctx(&caller, "caller", request_id),
+            FrontendRequest::SetOpenRouterMaxWorkers { max_workers },
+        )
+    };
+
+    set("raise", 3).await;
+    match next_split_event(&caller, Some("raise")).await {
+        FrontendEvent::DriverTrafficSplitResult { routing, .. } => {
+            assert_eq!(routing.openrouter_max_workers.unwrap().max_workers, 3);
+        }
+        other => panic!("expected split result, got {other:?}"),
+    }
+
+    set("too-high", 9).await;
+    match next_split_event(&caller, Some("too-high")).await {
+        FrontendEvent::WorkError { message } => assert!(message.contains("between 1 and 8"), "{message}"),
+        other => panic!("expected refusal, got {other:?}"),
+    }
+    assert_eq!(state.work_db.openrouter_max_workers().unwrap().max_workers, 3);
+}
+
 fn quota_signal(reset: i64) -> boss_engine_driver::ProviderLimitSignal {
     boss_engine_driver::ProviderLimitSignal {
         kind: boss_engine_driver::ProviderLimitKind::QuotaExhausted,

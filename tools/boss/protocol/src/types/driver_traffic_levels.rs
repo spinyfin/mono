@@ -14,7 +14,7 @@
 
 use super::driver_split::{
     DRIVER_SLUG_AGY, DRIVER_SLUG_AGY_3P, DRIVER_SLUG_BEDROCK, DRIVER_SLUG_CLAUDE, DRIVER_SLUG_CODEX, DRIVER_SLUG_GROK,
-    DriverTrafficSplit,
+    DRIVER_SLUG_OPENROUTER, DriverTrafficSplit,
 };
 use crate::DRIVER_SLUG_KIRO;
 use serde::{Deserialize, Serialize};
@@ -108,6 +108,11 @@ pub struct DriverTrafficLevels {
     pub agy_3p: DriverTrafficLevel,
     pub kiro: DriverTrafficLevel,
     pub bedrock: DriverTrafficLevel,
+    /// Missing on levels stored before this driver joined the split, which
+    /// must still decode: they read as Off.
+    #[serde(default)]
+    #[builder(default)]
+    pub openrouter: DriverTrafficLevel,
 }
 
 /// Additive levels snapshot on [`crate::FrontendEvent::DriverTrafficSplitResult`].
@@ -131,7 +136,7 @@ pub struct DriverTrafficLevelsStatus {
 /// Why a level edit or conversion was refused.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum DriverTrafficLevelError {
-    #[error("unknown driver '{driver}'; expected one of grok, claude, codex, agy, agy-3p, kiro, bedrock")]
+    #[error("unknown driver '{driver}'; expected one of grok, claude, codex, agy, agy-3p, kiro, bedrock, openrouter")]
     UnknownDriver { driver: String },
     #[error("unknown level '{level}'; expected off, a_little, normal, or a_lot")]
     UnknownLevel { level: String },
@@ -151,6 +156,7 @@ impl DriverTrafficLevels {
             DRIVER_SLUG_AGY_3P => Some(self.agy_3p),
             DRIVER_SLUG_KIRO => Some(self.kiro),
             DRIVER_SLUG_BEDROCK => Some(self.bedrock),
+            DRIVER_SLUG_OPENROUTER => Some(self.openrouter),
             _ => None,
         }
     }
@@ -165,6 +171,7 @@ impl DriverTrafficLevels {
             DRIVER_SLUG_AGY_3P => next.agy_3p = level,
             DRIVER_SLUG_KIRO => next.kiro = level,
             DRIVER_SLUG_BEDROCK => next.bedrock = level,
+            DRIVER_SLUG_OPENROUTER => next.openrouter = level,
             _ => {
                 return Err(DriverTrafficLevelError::UnknownDriver {
                     driver: driver.to_owned(),
@@ -242,7 +249,9 @@ impl DriverTrafficLevelsStatus {
     }
 }
 
-fn weight_in_bucket_order(levels: DriverTrafficLevels) -> [u32; 7] {
+const DRIVER_COUNT: usize = DriverTrafficSplit::DRIVERS_IN_BUCKET_ORDER.len();
+
+fn weight_in_bucket_order(levels: DriverTrafficLevels) -> [u32; DRIVER_COUNT] {
     DriverTrafficSplit::DRIVERS_IN_BUCKET_ORDER.map(|driver| {
         levels
             .get(driver)
@@ -251,7 +260,7 @@ fn weight_in_bucket_order(levels: DriverTrafficLevels) -> [u32; 7] {
     })
 }
 
-fn split_from_bucket_shares(shares: [u8; 7]) -> DriverTrafficSplit {
+fn split_from_bucket_shares(shares: [u8; DRIVER_COUNT]) -> DriverTrafficSplit {
     DriverTrafficSplit {
         codex: shares[0],
         claude: shares[1],
@@ -260,10 +269,11 @@ fn split_from_bucket_shares(shares: [u8; 7]) -> DriverTrafficSplit {
         agy_3p: shares[4],
         kiro: shares[5],
         bedrock: shares[6],
+        openrouter: shares[7],
     }
 }
 
-fn shares_in_bucket_order(split: DriverTrafficSplit) -> [u8; 7] {
+fn shares_in_bucket_order(split: DriverTrafficSplit) -> [u8; DRIVER_COUNT] {
     DriverTrafficSplit::DRIVERS_IN_BUCKET_ORDER.map(|driver| {
         split
             .share_for(driver)
@@ -271,7 +281,7 @@ fn shares_in_bucket_order(split: DriverTrafficSplit) -> [u8; 7] {
     })
 }
 
-fn levels_from_ranks(ranks: [u8; 7]) -> DriverTrafficLevels {
+fn levels_from_ranks(ranks: [u8; DRIVER_COUNT]) -> DriverTrafficLevels {
     DriverTrafficLevels {
         codex: DriverTrafficLevel::from_rank(ranks[0]).expect("rank in 0..=3"),
         claude: DriverTrafficLevel::from_rank(ranks[1]).expect("rank in 0..=3"),
@@ -280,6 +290,7 @@ fn levels_from_ranks(ranks: [u8; 7]) -> DriverTrafficLevels {
         agy_3p: DriverTrafficLevel::from_rank(ranks[4]).expect("rank in 0..=3"),
         kiro: DriverTrafficLevel::from_rank(ranks[5]).expect("rank in 0..=3"),
         bedrock: DriverTrafficLevel::from_rank(ranks[6]).expect("rank in 0..=3"),
+        openrouter: DriverTrafficLevel::from_rank(ranks[7]).expect("rank in 0..=3"),
     }
 }
 
@@ -289,10 +300,10 @@ fn levels_to_split(levels: DriverTrafficLevels) -> Result<DriverTrafficSplit, Dr
     if total == 0 {
         return Err(DriverTrafficLevelError::AllOff);
     }
-    let mut shares = [0u8; 7];
-    let mut remainders = [0u32; 7];
+    let mut shares = [0u8; DRIVER_COUNT];
+    let mut remainders = [0u32; DRIVER_COUNT];
     let mut assigned = 0u16;
-    for i in 0..7 {
+    for i in 0..DRIVER_COUNT {
         if weights[i] == 0 {
             continue;
         }
@@ -302,14 +313,14 @@ fn levels_to_split(levels: DriverTrafficLevels) -> Result<DriverTrafficSplit, Dr
         assigned += u16::from(shares[i]);
     }
     let leftover = (100u16 - assigned) as usize;
-    let mut order: Vec<usize> = (0..7).filter(|&i| weights[i] > 0).collect();
+    let mut order: Vec<usize> = (0..DRIVER_COUNT).filter(|&i| weights[i] > 0).collect();
     order.sort_by(|&a, &b| remainders[b].cmp(&remainders[a]).then(a.cmp(&b)));
     for &i in order.iter().take(leftover) {
         shares[i] = shares[i].saturating_add(1);
     }
-    for i in 0..7 {
+    for i in 0..DRIVER_COUNT {
         if weights[i] > 0 && shares[i] == 0 {
-            let donor = (0..7).filter(|&j| shares[j] > 1).max_by_key(|&j| shares[j]);
+            let donor = (0..DRIVER_COUNT).filter(|&j| shares[j] > 1).max_by_key(|&j| shares[j]);
             if let Some(j) = donor {
                 shares[j] -= 1;
                 shares[i] = 1;
@@ -323,17 +334,17 @@ fn levels_to_split(levels: DriverTrafficLevels) -> Result<DriverTrafficSplit, Dr
 
 fn closest_levels(split: DriverTrafficSplit) -> DriverTrafficLevels {
     let target = shares_in_bucket_order(split);
-    let positive: Vec<usize> = (0..7).filter(|&i| target[i] > 0).collect();
+    let positive: Vec<usize> = (0..DRIVER_COUNT).filter(|&i| target[i] > 0).collect();
     debug_assert!(
         !positive.is_empty(),
         "a valid split always has at least one positive share"
     );
     let combinations = 3u32.pow(positive.len() as u32);
     let mut best_l1 = u16::MAX;
-    let mut best_ranks = [u8::MAX; 7];
+    let mut best_ranks = [u8::MAX; DRIVER_COUNT];
     let mut best = DriverTrafficLevels::default();
     for n in 0..combinations {
-        let mut ranks = [0u8; 7];
+        let mut ranks = [0u8; DRIVER_COUNT];
         let mut x = n;
         for &i in &positive {
             ranks[i] = ((x % 3) + 1) as u8;
@@ -342,7 +353,9 @@ fn closest_levels(split: DriverTrafficSplit) -> DriverTrafficLevels {
         let levels = levels_from_ranks(ranks);
         let produced = levels.to_split().expect("a positive-share driver is never all-Off");
         let produced_shares = shares_in_bucket_order(produced);
-        let l1: u16 = (0..7).map(|i| u16::from(target[i].abs_diff(produced_shares[i]))).sum();
+        let l1: u16 = (0..DRIVER_COUNT)
+            .map(|i| u16::from(target[i].abs_diff(produced_shares[i])))
+            .sum();
         if (l1, ranks) < (best_l1, best_ranks) {
             best_l1 = l1;
             best_ranks = ranks;
@@ -366,6 +379,7 @@ mod tests {
             bedrock: DriverTrafficLevel::ALittle,
             claude: DriverTrafficLevel::Off,
             kiro: DriverTrafficLevel::Off,
+            openrouter: DriverTrafficLevel::Off,
         }
     }
 
@@ -383,14 +397,15 @@ mod tests {
                 bedrock: 5,
                 claude: 0,
                 kiro: 0,
+                openrouter: 0,
             }
         );
     }
 
     #[test]
     fn every_non_all_off_combination_sums_to_one_hundred_and_never_zeroes_an_active_driver() {
-        for n in 0..16_384u32 {
-            let mut ranks = [0u8; 7];
+        for n in 0..4u32.pow(DRIVER_COUNT as u32) {
+            let mut ranks = [0u8; DRIVER_COUNT];
             let mut x = n;
             for rank in &mut ranks {
                 *rank = (x % 4) as u8;
@@ -487,6 +502,7 @@ mod tests {
             claude: 0,
             kiro: 0,
             bedrock: 0,
+            openrouter: 0,
         };
         let closest = DriverTrafficLevels::closest(split);
         assert_eq!(
@@ -499,6 +515,7 @@ mod tests {
                 claude: DriverTrafficLevel::Off,
                 kiro: DriverTrafficLevel::Off,
                 bedrock: DriverTrafficLevel::Off,
+                openrouter: DriverTrafficLevel::Off,
             }
         );
         assert_ne!(closest.to_split().unwrap(), split);
@@ -557,6 +574,7 @@ mod tests {
             serde_json::from_str(r#"{"claude":"off","codex":"a_little","grok":"a_lot","agy":"normal","agy-3p":"normal","kiro":"off","bedrock":"a_little"}"#)
                 .unwrap();
         assert_eq!(levels, example_levels());
+        assert_eq!(levels.openrouter, DriverTrafficLevel::Off);
     }
 
     #[test]

@@ -20,6 +20,8 @@ use crate::*;
 pub struct RouterFleetInputs {
     pub traffic_split: DriverTrafficSplit,
     pub bedrock_traffic_allocation: bool,
+    pub openrouter_traffic_allocation: bool,
+    pub openrouter_max_workers: u32,
     pub quota_samples: Vec<DriverQuotaEntry>,
     pub funded_credit_coverage: BTreeMap<String, bool>,
     pub exhaustion: BTreeMap<String, DriverExhaustion>,
@@ -75,6 +77,8 @@ pub(crate) fn load_router_fleet_inputs_conn(conn: &Connection, now_epoch_s: i64)
     let since = now_epoch_s.saturating_sub(DRIVER_QUOTA_RETENTION_DAYS.saturating_mul(86_400));
     let traffic_split = super::driver_allocation::load_driver_traffic_split_conn(conn)?;
     let bedrock_traffic_allocation = super::driver_allocation::bedrock_traffic_allocation_enabled(conn)?;
+    let openrouter_traffic_allocation = super::driver_allocation::openrouter_traffic_allocation_enabled(conn)?;
+    let openrouter_max_workers = crate::openrouter_concurrency::max_workers_setting(conn)?.max_workers;
     let quota_samples = super::driver_quota_history::load_quota_samples(conn, since, now_epoch_s)?
         .into_iter()
         .map(|row| row.entry)
@@ -109,6 +113,8 @@ pub(crate) fn load_router_fleet_inputs_conn(conn: &Connection, now_epoch_s: i64)
     Ok(RouterFleetInputs {
         traffic_split,
         bedrock_traffic_allocation,
+        openrouter_traffic_allocation,
+        openrouter_max_workers,
         quota_samples,
         funded_credit_coverage,
         exhaustion,

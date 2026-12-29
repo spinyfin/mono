@@ -1573,12 +1573,12 @@ impl ServerState {
                 .is_enabled(boss_feature_flags::FOLLOWUP_KEEP_ORIGIN_PROJECT_FLAG)
                 .to_string(),
         )?;
-        work_db.set_metadata(
+        for flag in [
             boss_feature_flags::BEDROCK_TRAFFIC_ALLOCATION_FLAG,
-            &feature_flags
-                .is_enabled(boss_feature_flags::BEDROCK_TRAFFIC_ALLOCATION_FLAG)
-                .to_string(),
-        )?;
+            boss_feature_flags::OPENROUTER_TRAFFIC_ALLOCATION_FLAG,
+        ] {
+            work_db.set_metadata(flag, &feature_flags.is_enabled(flag).to_string())?;
+        }
         work_db.set_metadata(
             boss_feature_flags::BEDROCK_OPENCODE_TRIAL_5PCT_FLAG,
             &feature_flags

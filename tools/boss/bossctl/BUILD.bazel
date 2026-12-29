@@ -27,6 +27,7 @@ rust_library(
         "src/live_status_display.rs",
         "src/merge_clicks.rs",
         "src/offline_exec.rs",
+        "src/openrouter_concurrency.rs",
         "src/pause.rs",
         "src/probe.rs",
         "src/proposals.rs",

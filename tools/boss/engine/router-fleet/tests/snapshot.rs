@@ -22,13 +22,14 @@ fn now() -> i64 {
 
 fn all_on_split() -> DriverTrafficSplit {
     DriverTrafficSplit {
-        claude: 20,
+        claude: 15,
         codex: 20,
         grok: 15,
         agy: 15,
         agy_3p: 10,
         kiro: 10,
         bedrock: 10,
+        openrouter: 5,
     }
 }
 

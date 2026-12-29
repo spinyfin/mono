@@ -140,6 +140,7 @@ pub struct DriverAvailability {
     pub bedrock_max_workers: Option<boss_protocol::BedrockMaxWorkersSetting>,
     pub bedrock_budget: Option<boss_protocol::BedrockMonthlyBudgetStatus>,
     pub openrouter_budget: Option<boss_protocol::OpenRouterWeeklyBudgetStatus>,
+    pub openrouter_max_workers: Option<boss_protocol::OpenRouterMaxWorkersSetting>,
     #[builder(default)]
     pub pacing: Vec<boss_protocol::DriverPacingStatus>,
 }
@@ -155,6 +156,7 @@ impl DriverAvailability {
             bedrock_max_workers: self.bedrock_max_workers,
             bedrock_budget: self.bedrock_budget.clone(),
             openrouter_budget: self.openrouter_budget.clone(),
+            openrouter_max_workers: self.openrouter_max_workers,
             pacing: self.pacing.clone(),
         }
     }
@@ -180,7 +182,8 @@ pub struct DriverAllocationWait {
     /// hold: Bedrock's share is unchanged.
     #[builder(default)]
     pub bedrock_concurrency: bool,
-    /// OpenRouter permits exactly one live trial worker.
+    /// OpenRouter is at its stored worker maximum. Unlike the other caps this
+    /// never overflows to another driver: the work waits.
     #[builder(default)]
     pub openrouter_concurrency: bool,
     /// Reason Bedrock is held by its monthly dollar limit (or fail-closed when
@@ -1041,10 +1044,7 @@ pub(crate) fn driver_availability(conn: &Connection) -> Result<DriverAvailabilit
     let mut blocked = Vec::new();
     let mut exclusions = configured.zero_share_exclusions();
     let mut available = Vec::new();
-    for driver in boss_protocol::DriverTrafficSplit::DRIVERS_IN_BUCKET_ORDER
-        .into_iter()
-        .chain([boss_protocol::DRIVER_SLUG_OPENROUTER])
-    {
+    for driver in boss_protocol::DriverTrafficSplit::DRIVERS_IN_BUCKET_ORDER {
         if let Some(entry) = active_hold(&entries, driver, None, now)
             && !crate::kiro_concurrency::is_kiro_credit_rate_entry(driver, entry)
         {
@@ -1084,10 +1084,7 @@ pub(crate) fn driver_availability(conn: &Connection) -> Result<DriverAvailabilit
         });
     }
     let credentials = crate::driver_credentials::active(conn)?;
-    for driver in boss_protocol::DriverTrafficSplit::DRIVERS_IN_BUCKET_ORDER
-        .into_iter()
-        .chain([boss_protocol::DRIVER_SLUG_OPENROUTER])
-    {
+    for driver in boss_protocol::DriverTrafficSplit::DRIVERS_IN_BUCKET_ORDER {
         let Some(failure) = credentials.get(crate::driver_credentials::credential_owner(driver)) else {
             continue;
         };
@@ -1113,6 +1110,10 @@ pub(crate) fn driver_availability(conn: &Connection) -> Result<DriverAvailabilit
     if !crate::driver_allocation::bedrock_traffic_allocation_enabled(conn)? {
         available.retain(|driver| *driver != boss_protocol::DRIVER_SLUG_BEDROCK);
         exclusions.push("bedrock excluded: traffic allocation disabled".to_owned());
+    }
+    if !crate::driver_allocation::openrouter_traffic_allocation_enabled(conn)? {
+        available.retain(|driver| *driver != boss_protocol::DRIVER_SLUG_OPENROUTER);
+        exclusions.push("openrouter excluded: traffic allocation disabled".to_owned());
     }
     let bedrock_budget = crate::bedrock_budget::evaluate(conn, now);
     if bedrock_budget.held {
@@ -1180,6 +1181,7 @@ pub(crate) fn driver_availability(conn: &Connection) -> Result<DriverAvailabilit
     let kiro_concurrency = crate::kiro_concurrency::status(conn, now)?;
     let bedrock_concurrency = crate::kiro_concurrency::bedrock_limit_status(conn)?;
     let bedrock_max_workers = crate::kiro_concurrency::bedrock_max_workers_setting(conn)?;
+    let openrouter_max_workers = crate::openrouter_concurrency::max_workers_setting(conn)?;
     Ok(DriverAvailability::builder()
         .configured(configured)
         .maybe_effective(effective)
@@ -1191,6 +1193,7 @@ pub(crate) fn driver_availability(conn: &Connection) -> Result<DriverAvailabilit
         .bedrock_max_workers(bedrock_max_workers)
         .bedrock_budget(bedrock_budget)
         .openrouter_budget(openrouter_budget)
+        .openrouter_max_workers(openrouter_max_workers)
         .pacing(pacing)
         .build())
 }

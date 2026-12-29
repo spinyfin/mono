@@ -692,6 +692,13 @@ macro_rules! remaining_requests {
                 keep_daily: u32,
             },
 
+            /// Set the largest number of concurrent OpenRouter workers
+            /// (default 1). Work over the maximum waits; lowering it stops no
+            /// running worker. The engine refuses values outside
+            /// `1..=upper_bound` of [`crate::OpenRouterMaxWorkersSetting`] and
+            /// replies with [`crate::FrontendEvent::DriverTrafficSplitResult`].
+            SetOpenRouterMaxWorkers { max_workers: u32 },
+
             /// Set (or clear) a product's `default_driver`. `driver` is a
             /// driver slug stored verbatim; `None` clears the column (the
             /// engine resolves `NULL` to `"claude"`). The engine does NOT

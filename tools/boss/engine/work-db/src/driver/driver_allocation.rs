@@ -1,9 +1,12 @@
-//! Seven-way driver traffic allocation (experiment, configured through Settings).
+//! Eight-way driver traffic allocation (experiment, configured through Settings).
 //!
-//! One persisted [`DriverTrafficSplit`] — seven shares summing to exactly
+//! One persisted [`DriverTrafficSplit`] — eight shares summing to exactly
 //! 100 — decides how work that dispatches on its own row's driver is divided
-//! among the `grok`, `claude`, `codex`, `agy`, `agy-3p`, `kiro`, and `bedrock` shares.
-//! Kiro and Bedrock default to zero allocated traffic. This generalises the earlier
+//! among the `grok`, `claude`, `codex`, `agy`, `agy-3p`, `kiro`, `bedrock`, and
+//! `openrouter` shares. Kiro, Bedrock and OpenRouter default to zero allocated
+//! traffic. OpenRouter's share is offered to small coding work only (see
+//! [`openrouter_eligibility`]), so it is a fraction of that work rather than of
+//! all of it. This generalises the earlier
 //! single Codex percentage; see [`boss_protocol::DriverTrafficSplit`]
 //! for why the split is modelled as explicit integers with a hard sum
 //! constraint rather than an implied remainder or normalised weights.
@@ -93,14 +96,15 @@
 
 use boss_feature_flags::{ExperimentArm, TrialCandidate};
 use boss_protocol::{
-    DRIVER_SLUG_BEDROCK, DRIVER_SLUG_KIRO, DriverTrafficLevel, DriverTrafficLevels, DriverTrafficLevelsStatus,
-    DriverTrafficSplit,
+    DRIVER_SLUG_BEDROCK, DRIVER_SLUG_KIRO, DRIVER_SLUG_OPENROUTER, DriverTrafficLevel, DriverTrafficLevels,
+    DriverTrafficLevelsStatus, DriverTrafficSplit,
 };
 use sha2::{Digest, Sha256};
 
 use crate::*;
 
 pub(crate) mod dispatch;
+mod openrouter_eligibility;
 pub(crate) mod traffic_split_migration;
 
 /// Metadata KV key for the persisted split, stored as the JSON encoding of
@@ -122,6 +126,12 @@ const METADATA_KEY_DRIVER_TRAFFIC_LEVELS: &str = "driver_traffic_levels";
 /// Live feature-flag mirror, read in the same transaction as allocation.
 pub(crate) fn bedrock_traffic_allocation_enabled(conn: &Connection) -> Result<bool> {
     metadata_flag_enabled(conn, "bedrock_traffic_allocation")
+}
+
+/// Mirror of the `openrouter_traffic_allocation` kill switch. Off removes
+/// OpenRouter from automatic routing only; pins still launch.
+pub(crate) fn openrouter_traffic_allocation_enabled(conn: &Connection) -> Result<bool> {
+    metadata_flag_enabled(conn, boss_feature_flags::OPENROUTER_TRAFFIC_ALLOCATION_FLAG)
 }
 
 /// Default-off 5% Bedrock OpenCode route trial. Absent is off: only an
@@ -934,17 +944,17 @@ fn capability_fallback_still_targets_driver_conn(
     split: DriverTrafficSplit,
     execution_id: &str,
 ) -> Result<bool> {
-    let row: Option<(String, Option<String>)> = conn
+    let row: Option<(String, Option<String>, String)> = conn
         .query_row(
-            "SELECT we.kind, t.kind
+            "SELECT we.kind, t.kind, we.work_item_id
                FROM work_executions we
                LEFT JOIN tasks t ON t.id = we.work_item_id
               WHERE we.id = ?1",
             params![execution_id],
-            |r| Ok((r.get(0)?, r.get(1)?)),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         )
         .optional()?;
-    let Some((exec_kind_raw, Some(task_kind_raw))) = row else {
+    let Some((exec_kind_raw, Some(task_kind_raw), work_item_id)) = row else {
         return Ok(false);
     };
     let (Ok(exec_kind), Ok(task_kind)) = (
@@ -955,7 +965,7 @@ fn capability_fallback_still_targets_driver_conn(
     };
     let mut eligible = eligible_drivers_for(&task_kind, &exec_kind, None, false);
     filter_by_enabled_hosts(conn, &mut eligible)?;
-    let capable = boss_engine_driver::DriverRegistry::shared().eligible_drivers_for_kind(
+    let mut capable = boss_engine_driver::DriverRegistry::shared().eligible_drivers_for_kind(
         &task_kind,
         Some(&exec_kind),
         &DriverTrafficSplit::DRIVERS_IN_BUCKET_ORDER,
@@ -964,6 +974,11 @@ fn capability_fallback_still_targets_driver_conn(
     if !bedrock_traffic_allocation_enabled(conn)? {
         eligible.retain(|slug| *slug != DRIVER_SLUG_BEDROCK);
         launchable_capable.retain(|slug| *slug != DRIVER_SLUG_BEDROCK);
+    }
+    if !openrouter_eligibility::allows(conn, &work_item_id, &exec_kind, &task_kind)? {
+        eligible.retain(|slug| *slug != DRIVER_SLUG_OPENROUTER);
+        launchable_capable.retain(|slug| *slug != DRIVER_SLUG_OPENROUTER);
+        capable.retain(|slug| *slug != DRIVER_SLUG_OPENROUTER);
     }
     let zero_share_capability_fallback = zero_share_capability_fallback_enabled(conn)?;
     let target =
@@ -1543,6 +1558,13 @@ fn allocate_from_task_kind(
     // Both arms and treatment overflow use the same host-capable pool. A
     // family cannot enter a trial whose candidate has no enabled host.
     let host_capability_dropped = filter_by_enabled_hosts(conn, &mut eligible)?;
+    // Applies to all three driver sets below. Were OpenRouter left in
+    // `capable`, its share would suppress the zero-share fallback that CI and
+    // conflict work depends on, and that work would be refused.
+    let openrouter_allowed = openrouter_eligibility::allows(conn, work_item_id, &kind, &task_kind)?;
+    if !openrouter_allowed {
+        eligible.retain(|driver| *driver != DRIVER_SLUG_OPENROUTER);
+    }
     let trial = trial_assignment(conn, work_item_id, &kind, &task_kind, &eligible)?;
     if let Some(assignment) = trial
         .as_ref()
@@ -1572,11 +1594,15 @@ fn allocate_from_task_kind(
     // Inspect the capability gate alone: a model override, tier restriction,
     // disabled launch, or quota exhaustion must not turn ordinary work into
     // a pin to a zero-share driver. Never substitute an incapable driver.
-    let capable = boss_engine_driver::DriverRegistry::shared().eligible_drivers_for_kind(
+    let mut capable = boss_engine_driver::DriverRegistry::shared().eligible_drivers_for_kind(
         &task_kind,
         Some(&kind),
         &DriverTrafficSplit::DRIVERS_IN_BUCKET_ORDER,
     );
+    if !openrouter_allowed {
+        launchable_capable.retain(|driver| *driver != DRIVER_SLUG_OPENROUTER);
+        capable.retain(|driver| *driver != DRIVER_SLUG_OPENROUTER);
+    }
     if let Some(driver) = sole_capable_driver(&capable, &launchable_capable, &eligible, zero_share_capability_fallback)
     {
         let exhausted = crate::driver_exhaustion::available_drivers(conn, &[driver], probe)?.exhausted;
@@ -1668,10 +1694,11 @@ fn allocate_from_task_kind(
     .map(|routing| stamp_trial(routing, trial))
 }
 
-/// When allocation (or a pin) chose a concurrency-capped driver (Kiro or
-/// Bedrock) and its cap is full, overflow unpinned launches onto remaining
-/// eligible uncapped drivers or hold. Explicit pins and sole-capability
-/// choices cannot overflow.
+/// When allocation (or a pin) chose a concurrency-capped driver (Kiro,
+/// Bedrock or OpenRouter) and its cap is full, overflow unpinned Kiro and
+/// Bedrock launches onto remaining eligible uncapped drivers, else hold.
+/// Explicit pins and sole-capability choices cannot overflow. OpenRouter work
+/// over its maximum always waits, so its configured share is what runs there.
 fn enforce_concurrency_limit(
     conn: &Connection,
     work_item_id: &str,
@@ -1684,7 +1711,7 @@ fn enforce_concurrency_limit(
         return Ok(routing);
     };
     let capped_driver = match driver {
-        boss_protocol::DRIVER_SLUG_OPENROUTER => boss_protocol::DRIVER_SLUG_OPENROUTER,
+        DRIVER_SLUG_OPENROUTER => DRIVER_SLUG_OPENROUTER,
         DRIVER_SLUG_KIRO => DRIVER_SLUG_KIRO,
         DRIVER_SLUG_BEDROCK => DRIVER_SLUG_BEDROCK,
         _ => return Ok(routing),
@@ -1693,7 +1720,9 @@ fn enforce_concurrency_limit(
     if !crate::kiro_concurrency::at_limit_for_driver(conn, capped_driver, probe, now)? {
         return Ok(routing);
     }
-    if routing.decision.reason == REASON_ALLOCATION || routing.decision.reason == REASON_TRIAL {
+    let may_overflow = capped_driver != DRIVER_SLUG_OPENROUTER
+        && (routing.decision.reason == REASON_ALLOCATION || routing.decision.reason == REASON_TRIAL);
+    if may_overflow {
         let mut remaining = Vec::with_capacity(overflow_eligible.len());
         for &candidate in overflow_eligible {
             if candidate == capped_driver {
@@ -2426,6 +2455,8 @@ mod launch_tests;
 
 #[cfg(test)]
 mod openrouter_limit_tests;
+#[cfg(test)]
+mod openrouter_share_tests;
 #[cfg(test)]
 mod trial_tests;
 
