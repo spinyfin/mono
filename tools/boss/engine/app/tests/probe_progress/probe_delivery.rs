@@ -159,18 +159,16 @@ async fn probe_injects_mid_turn_for_a_working_codex_worker() {
 }
 
 /// The safety half: the same mid-turn boundary on a driver that has not
-/// measured its mid-turn stdin behaviour must still write nothing. `grok` is
-/// that driver today — it deliberately leaves `mid_turn_pane_input` at the
-/// trait default (`Rejects`) rather than flipping it on a structural argument
-/// — so injected bytes could survive in the tty and be executed by the shell.
-/// The probe stays queued for the Stop boundary.
+/// measured its mid-turn stdin behaviour must still write nothing, because
+/// injected bytes could survive in the tty and be executed by the shell. The
+/// probe stays queued for the Stop boundary.
 ///
-/// This used to assert against `codex`, which has since *measured* that its
-/// TUI buffers mid-turn input and now declares `Buffers`. The property under
-/// test is unchanged; only the driver that still has it has moved.
+/// Every shipped pane driver has now measured that its TUI buffers mid-turn
+/// input, so the refusing driver here is Grok with its kill switch off.
 #[tokio::test]
 async fn probe_still_refused_mid_turn_for_a_driver_that_rejects_stdin() {
     let (server_state, _dir) = test_server_state();
+    refuse_mid_turn_input_on_grok(&server_state);
     let run_id = register_working_worker_with_driver(&server_state, 4, Some("grok"));
     let runner = install_live_tmux_delivery(&server_state, &run_id, 4, "boss-4");
 
@@ -414,6 +412,7 @@ async fn probe_run_refuses_when_the_run_has_no_live_pane() {
 #[tokio::test]
 async fn probe_run_accepts_urgent_for_a_driver_that_rejects_mid_turn_input() {
     let (server_state, _dir) = test_server_state();
+    refuse_mid_turn_input_on_grok(&server_state);
     let run_id = register_working_worker_with_driver(&server_state, 2, Some("grok"));
     let sink = make_session_sink();
     executions::handle_probe_run(
@@ -483,6 +482,7 @@ async fn probe_run_promises_the_tool_boundary_for_a_spawning_buffering_worker() 
 #[tokio::test]
 async fn probe_run_promises_the_turn_boundary_for_a_spawning_non_buffering_worker() {
     let (server_state, _dir) = test_server_state();
+    refuse_mid_turn_input_on_grok(&server_state);
     let run_id = register_spawning_worker_with_driver(&server_state, 4, Some("grok"));
     let sink = make_session_sink();
     executions::handle_probe_run(
@@ -1010,8 +1010,8 @@ async fn every_exit_from_the_stop_drain_path_names_itself() {
     );
 
     // Queued against a slot whose posture forbids a write (mid-turn on a
-    // driver whose mid-turn stdin behaviour is unmeasured, so it holds the
-    // `Rejects` default). Fail closed, probe stays queued.
+    // driver that refuses mid-turn input). Fail closed, probe stays queued.
+    refuse_mid_turn_input_on_grok(&server_state);
     let unmeasured_run = register_working_worker_with_driver(&server_state, 4, Some("grok"));
     let deferred_probe = server_state.queue_probe(unmeasured_run.clone(), "hi".into(), false);
     assert_eq!(
@@ -1334,9 +1334,9 @@ fn dispatch_outcome_labels_are_distinct() {
 #[tokio::test]
 async fn a_probe_queued_at_a_turn_boundary_is_delivered_before_teardown_can_abandon_it() {
     let (server_state, _dir) = test_server_state();
-    // `grok` holds the trait-default `MidTurnPaneInput::Rejects`, so a turn
-    // boundary is this worker's only delivery opportunity — the exact shape
-    // the field report hit.
+    refuse_mid_turn_input_on_grok(&server_state);
+    // This worker refuses mid-turn input, so a turn boundary is its only
+    // delivery opportunity — the exact shape the field report hit.
     let run_id = register_working_worker_with_driver(&server_state, 3, Some("grok"));
     let probe_id = server_state.queue_probe(run_id.clone(), "do not open the PR yet".into(), false);
     assert_eq!(
@@ -1516,6 +1516,7 @@ async fn an_abandoned_probe_is_surfaced_actively_not_only_on_query() {
 #[tokio::test]
 async fn the_same_probe_is_abandoned_when_teardown_reaches_the_boundary_first() {
     let (server_state, _dir) = test_server_state();
+    refuse_mid_turn_input_on_grok(&server_state);
     let run_id = register_working_worker_with_driver(&server_state, 7, Some("grok"));
     let probe_id = server_state.queue_probe(run_id.clone(), "do not open the PR yet".into(), false);
 

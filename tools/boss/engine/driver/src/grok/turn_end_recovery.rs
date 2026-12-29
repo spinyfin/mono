@@ -1,6 +1,6 @@
-//! Turn-end recovery for Esc-cancelled Grok turns (design T-12).
+//! Turn-end recovery for cancelled Grok turns (design T-12).
 //!
-//! Esc-cancelled Grok turns skip the `Stop` hook entirely — the cancellation
+//! Cancelled Grok turns skip the `Stop` hook entirely — the cancellation
 //! is only ever recorded in `$GROK_HOME/sessions/<pct-encoded-cwd>/<sid>/events.jsonl`
 //! as a `turn_ended` record with `outcome: "cancelled"`. Without a recovery
 //! path the engine's turn boundary for this driver (`GrokDriver::turn_boundary`,
@@ -34,7 +34,7 @@ use crate::transcript_store::persistable_transcript_path;
 
 /// How long the engine waits for a cancellation record to appear before
 /// falling back to a synthesized turn end. Generous relative to the
-/// sub-second latency observed between Esc and the `turn_ended` record
+/// sub-second latency observed between the key and the `turn_ended` record
 /// landing (`ghostty-grok-pane-viability-artifacts`), but bounded so a
 /// genuinely wedged interrupt doesn't pin the slot invisibly for long.
 pub const SETTLE_WINDOW: Duration = Duration::from_secs(8);

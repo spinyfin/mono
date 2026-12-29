@@ -1,7 +1,7 @@
 use super::*;
 use crate::EnvDirective;
 use crate::test_support::home_override;
-use crate::{AbsenceDisposition, Capability, MidTurnPaneInput};
+use crate::{AbsenceDisposition, Capability};
 use boss_protocol::{EffortLevel, ReasoningMode, ReviewModelTier};
 use serde_json::json;
 use std::fs;
@@ -506,12 +506,26 @@ fn grok_declares_design_capability_set() {
 }
 
 #[test]
-fn grok_mid_turn_pane_input_stays_at_safe_rejects_default() {
-    // Must not claim Buffers without empirical mid-turn evidence
-    // (design G-10). Trait default is Rejects; do not override yet.
+fn grok_queue_heading_is_read_as_undelivered_text() {
     let driver = GrokDriver::default();
-    assert_eq!(driver.mid_turn_pane_input(), MidTurnPaneInput::Rejects);
-    assert!(!driver.mid_turn_pane_input().buffers());
+    // Captured from grok 1.0.112 with text submitted mid-turn.
+    let queued =
+        "  ⠹ Build release files… 7.6s   4m1s ⇣139k [stop]\n  ▾ Queued 1\n    #1 hello   [Send now][edit][cancel]\n";
+    assert!(driver.pane_shows_queued_input(queued));
+    assert!(!driver.pane_shows_queued_input("  │ ❯ │\n  Shift+Tab:mode\n"));
+    assert!(
+        !driver.pane_shows_queued_input("  ◆ Queued 3 jobs for CI\n  ▾ Queued jobs\n"),
+        "the worker's own output is not the TUI's queue"
+    );
+}
+
+#[test]
+fn grok_worker_config_steers_mid_turn_text_into_the_running_turn() {
+    // Mid-turn delivery is only prompt because of this setting: Grok's
+    // default holds the text until the whole turn ends.
+    assert!(GrokDriver::default().mid_turn_pane_input().buffers());
+    let config: toml::Value = toml::from_str(&crate::grok::home::render_base_config_toml()).unwrap();
+    assert_eq!(config["ui"]["follow_up_behavior"].as_str(), Some("steer"));
 }
 
 #[test]
@@ -520,7 +534,7 @@ fn grok_pane_monitor_spec_matches_ghosttykit_investigation() {
         .pane_monitor_spec()
         .expect("GrokDriver supplies pane-monitor markers");
     assert_eq!(spec.agent_markers, vec!["Shift+Tab:mode", "always-approve", "Grok 4"]);
-    assert_eq!(spec.busy_markers, vec!["Esc:cancel", "[stop]"]);
+    assert_eq!(spec.busy_markers, vec!["Ctrl+c:cancel", "Esc:cancel", "[stop]"]);
     assert_eq!(spec.starting_markers, vec!["Starting session"]);
     // Boxed composer only — bare ❯ collides with history lines.
     assert_eq!(spec.prompt_prefixes, vec!["│ ❯"]);

@@ -410,12 +410,14 @@ impl ServerState {
             "Boss has observed no recent progress and flagged a suspected hang. If you are deliberately waiting, declare that wait so Boss can distinguish it from a stuck driver.{}",
             boss_engine_completion::WORKER_WAIT_NUDGE_DIRECTIVE,
         );
-        // Buffers drivers take a non-interrupting write at the next tool
-        // boundary. Rejects drivers (Grok) drop mid-turn pane input, so the
-        // only in-turn delivery path is the driver's interrupt plan.
+        // A write into a hung turn is useless on a driver that takes no
+        // mid-turn input, or that only hands it to the model once a tool call
+        // finishes (Grok). There the interrupt plan is the only way in.
         // An interrupt would kill an open call, which may be a real build.
         let interrupt = self.feature_flags.is_enabled("hung_wait_probe_interrupt")
-            && self.run_mid_turn_pane_input(run) == boss_engine_driver::MidTurnPaneInput::Rejects
+            && (!self.run_mid_turn_pane_input(run).buffers()
+                || boss_engine_completion::driver_transcript::driver_for_spawned_execution(&self.work_db, run)
+                    .is_some_and(|driver| driver.hung_turn_needs_interrupt()))
             && !self.has_open_tool_call(run);
         let probe_id = self.queue_probe_inner(
             run.to_owned(),
@@ -871,10 +873,6 @@ mod tests {
         let (state, _dir) = test_server_state();
         let run_id = crate::app::tests::register_working_worker_with_driver(&state, 1, Some("grok"));
         let runner = crate::app::tests::install_live_tmux_delivery(&state, &run_id, 1, "boss-hung-wait");
-        assert_eq!(
-            state.run_mid_turn_pane_input(&run_id),
-            boss_engine_driver::MidTurnPaneInput::Rejects
-        );
         let probe_id = state.queue_probe_inner(
             run_id.clone(),
             "declare that wait".into(),
@@ -891,7 +889,7 @@ mod tests {
         assert_eq!(
             outcome,
             ProbeDispatchOutcome::Dispatched(ProbeDeliveryState::Injected),
-            "a Rejects driver must take a hung-wait probe mid-turn via interrupt"
+            "a hung Grok turn has no tool boundary to wait for, so its probe interrupts"
         );
         assert_eq!(state.probe_record(&probe_id).unwrap().state, ProbeDeliveryState::Queued);
         assert!(state.probe_claimed_ahead_of_its_write(&run_id));

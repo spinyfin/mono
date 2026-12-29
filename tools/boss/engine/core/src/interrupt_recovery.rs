@@ -1,8 +1,8 @@
 //! Engine-owned executor for [`crate::driver::AgentDriver::prepare_interrupt_recovery`]
-//! (design T-12: turn-end recovery for Esc-cancelled Grok turns).
+//! (design T-12: turn-end recovery for cancelled Grok turns).
 //!
 //! A driver whose interrupt path does not produce a normal turn boundary
-//! (Grok: Esc-cancelled turns skip the `Stop` hook entirely) returns a
+//! (Grok: cancelled turns skip the `Stop` hook entirely) returns a
 //! [`crate::driver::InterruptRecoverySnapshot`] from `prepare_interrupt_recovery`,
 //! captured *before* the engine delivers the interrupt. [`run_interrupt_recovery`]
 //! is the bounded tail-with-fallback loop that consumes it: poll the named
@@ -21,6 +21,11 @@
 //! within the settle window, unstick the slot anyway" path — the latter is
 //! expected to fire occasionally (see the design's Esc-cancel hazard
 //! writeup) but must stay visible when it does.
+//!
+//! The fallback is asked for permission first
+//! ([`WorkerEventSink::admit_recovered_turn_end`]): the likeliest reason for
+//! a missing record is an interrupt the driver ignored, and parking the slot
+//! then would report a running turn as ended.
 
 use std::path::Path;
 use std::sync::Arc;
@@ -47,8 +52,13 @@ pub enum InterruptRecoveryOutcome {
     Observed,
     /// No matching record appeared before the settle window elapsed; a
     /// turn end was synthesized so the slot does not pin at `Working`
-    /// forever. Sanctioned and expected to happen occasionally.
+    /// forever. Sanctioned and expected to happen occasionally, but it is a
+    /// guess: nothing may read it back as proof that the interrupt worked.
     Fallback,
+    /// No matching record appeared, and the sink saw the turn still running
+    /// ([`WorkerEventSink::admit_recovered_turn_end`]). The interrupt did not
+    /// take, so no turn end was dispatched.
+    StillRunning,
 }
 
 /// Run the bounded interrupt-recovery observation for `run_id` and dispatch
@@ -77,7 +87,22 @@ where
     } else {
         InterruptRecoveryOutcome::Fallback
     };
+    let outcome = if sink.admit_recovered_turn_end(&run_id, outcome).await {
+        outcome
+    } else {
+        InterruptRecoveryOutcome::StillRunning
+    };
     match outcome {
+        InterruptRecoveryOutcome::StillRunning => {
+            tracing::warn!(
+                run_id,
+                events_path = %snapshot.events_path.display(),
+                settle_window_secs = snapshot.settle_window.as_secs_f64(),
+                "interrupt recovery: no cancellation record and the worker's pane still shows a running turn; \
+                 the interrupt did not take, leaving the slot at Working",
+            );
+            return outcome;
+        }
         InterruptRecoveryOutcome::Observed => {
             tracing::info!(
                 run_id,
@@ -381,6 +406,38 @@ mod tests {
             "the fallback must still unstick the slot with a Stop event"
         );
         assert!(events[0].is_turn_boundary());
+    }
+
+    /// The settle window running out proves nothing by itself, so a sink that
+    /// can see the worker still running gets no synthesized turn end.
+    #[tokio::test]
+    async fn a_worker_seen_still_running_gets_no_synthesized_turn_end() {
+        #[derive(Default, Clone)]
+        struct StillRunningSink(RecordingSink);
+
+        #[async_trait]
+        impl WorkerEventSink for StillRunningSink {
+            async fn admit_recovered_turn_end(&self, _run_id: &str, outcome: InterruptRecoveryOutcome) -> bool {
+                outcome != InterruptRecoveryOutcome::Fallback
+            }
+
+            async fn dispatch_worker_event(&self, incoming: IncomingHookEvent) {
+                self.0.dispatch_worker_event(incoming).await;
+            }
+        }
+
+        let tmp = TempDir::new().unwrap();
+        let sink = StillRunningSink::default();
+        let outcome = run_interrupt_recovery(
+            Arc::new(FakeRecoveryDriver),
+            "run-still-running".to_owned(),
+            snapshot(tmp.path().join("events.jsonl"), 0, Duration::from_millis(50)),
+            sink.clone(),
+        )
+        .await;
+
+        assert_eq!(outcome, InterruptRecoveryOutcome::StillRunning);
+        assert!(sink.0.events.lock().unwrap().is_empty());
     }
 
     #[tokio::test]

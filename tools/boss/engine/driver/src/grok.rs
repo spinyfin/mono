@@ -5,7 +5,7 @@
 //! `PreToolUse` guards behind a canonicalisation adapter — design T-09, see
 //! [`hooks`]), the four ControlVerbs and Grok/xAI error classification
 //! (design T-13, see [`classify_error`] and this file's `probe`/`interrupt`/
-//! `stop`/`reap` overrides), and turn-end recovery for Esc-cancelled turns
+//! `stop`/`reap` overrides), and turn-end recovery for cancelled turns
 //! (design T-12, see [`turn_end_recovery`]). `TranscriptAccess` (design T-11)
 //! is implemented via [`transcript`]: `transcript_path_for_session` reads
 //! Grok's stamped `transcriptPath` and rewrites it onto Boss's durable
@@ -81,12 +81,12 @@ use turn_end_recovery::{is_cancelled_turn_end, prepare_snapshot};
 
 use super::{
     AgentDriver, Capability, CapabilitySet, DriverDescriptor, DriverRuntimeState, HookWiringDestination,
-    InterruptDelivery, InterruptGesture, InterruptPlan, InterruptRecoverySnapshot, LaunchOptions, ModelMenu,
-    PermissionArtifacts, PermissionInput, PrUrlCaptureFeed, ProbeDelivery, ProgressFidelity, ProgressIngress,
-    ProgressObservationConfig, ProgressObservationWiring, ProgressSessionNormalizer, ReapDelivery, SpawnPlan,
-    SpawnRequest, StopDelivery, StructuredOutputArtifacts, StructuredOutputRequest, ToolUseInterceptionConfig,
-    ToolUseInterceptionWiring, TranscriptSessionNormalizer, TurnEnd, TurnEndEvidence, WorkerErrorClass,
-    default_structured_output_wiring,
+    InterruptDelivery, InterruptGesture, InterruptPlan, InterruptRecoverySnapshot, LaunchOptions, MidTurnPaneInput,
+    ModelMenu, PaneInputKillSwitch, PermissionArtifacts, PermissionInput, PrUrlCaptureFeed, ProbeDelivery,
+    ProgressFidelity, ProgressIngress, ProgressObservationConfig, ProgressObservationWiring, ProgressSessionNormalizer,
+    ReapDelivery, SpawnPlan, SpawnRequest, StopDelivery, StructuredOutputArtifacts, StructuredOutputRequest,
+    ToolUseInterceptionConfig, ToolUseInterceptionWiring, TranscriptSessionNormalizer, TurnEnd, TurnEndEvidence,
+    WorkerErrorClass, default_structured_output_wiring,
 };
 
 // ---------------------------------------------------------------------------
@@ -295,6 +295,20 @@ pub fn build_grok_pane_command(request: &SpawnRequest<'_>, workspace: &Path, ses
     super::initial_prompt::launcher_command(GROK_DESCRIPTOR.config_dir, &cmd)
 }
 
+/// One press of `key` per attempt; see [`GrokDriver::interrupt_plan`].
+fn grok_interrupt_plan(key: &'static str) -> InterruptPlan {
+    InterruptPlan {
+        gesture: Some(InterruptGesture {
+            key,
+            presses: 1,
+            press_interval: Duration::from_millis(120),
+        }),
+        confirm_window: turn_end_recovery::SETTLE_WINDOW,
+        max_attempts: 2,
+        turn_end_evidence: TurnEndEvidence::RecoveryObserver,
+    }
+}
+
 #[async_trait]
 impl AgentDriver for GrokDriver {
     fn check_cli_admission(&self) -> anyhow::Result<()> {
@@ -412,8 +426,10 @@ impl AgentDriver for GrokDriver {
             // deliberately generation-agnostic, so it keeps matching
             // across future SKU bumps too.
             agent_markers: vec!["Shift+Tab:mode".into(), "always-approve".into(), "Grok 4".into()],
-            // Footer affordance present on every busy poll, absent idle.
-            busy_markers: vec!["Esc:cancel".into(), "[stop]".into()],
+            // Present on every busy poll, absent idle. "Ctrl+c:cancel" is the
+            // footer hint on grok 1.0.112; "Esc:cancel" is what older
+            // versions showed there.
+            busy_markers: vec!["Ctrl+c:cancel".into(), "Esc:cancel".into(), "[stop]".into()],
             // Prefix matches "Starting session…" (unicode ellipsis) too.
             starting_markers: vec!["Starting session".into()],
             // Boxed composer only — bare "❯" collides with history
@@ -690,7 +706,7 @@ impl AgentDriver for GrokDriver {
         // `WorkerEvent::Stop`, structurally identical to Claude's —
         // `stopHookActive` canonicalises to `stop_hook_active`, i.e.
         // `TurnEnd::continuation`. Recovering a turn boundary for an
-        // Esc-interrupted turn (which skips the `Stop` hook entirely) is a
+        // interrupted turn (which skips the `Stop` hook entirely) is a
         // separate concern (design T-12), not this event mapping.
         match event {
             WorkerEvent::Stop {
@@ -819,55 +835,42 @@ impl AgentDriver for GrokDriver {
         ProbeDelivery::PaneText
     }
 
-    /// Interrupt is Esc delivered into the tmux pane with `send-keys Escape`
-    /// — verified by the Q8 spike to cancel the in-flight turn while the
-    /// process survives and accepts a subsequent turn. Esc-cancelled turns
-    /// skip the `Stop` hook entirely (design G-7);
-    /// [`Self::prepare_interrupt_recovery`] /
+    /// Interrupt is a keystroke delivered into the tmux pane — Ctrl+C, see
+    /// [`Self::interrupt_plan`]. A turn cancelled this way skips the `Stop`
+    /// hook entirely (design G-7); [`Self::prepare_interrupt_recovery`] /
     /// [`Self::is_interrupt_recovery_turn_end`] close that gap (design T-12).
     fn interrupt(&self) -> InterruptDelivery {
         InterruptDelivery::PaneEsc
     }
 
-    /// One Escape, confirmed through the interrupt-recovery observer rather
+    /// One Ctrl+C, confirmed through the interrupt-recovery observer rather
     /// than a `Stop` hook.
     ///
-    /// Measured in `docs/investigations/ghostty-grok-pane-viability.md` Q8
-    /// (`SPIKE_SCENARIO=esc_interrupt`, session telemetry committed under
-    /// `ghosttykit_host/evidence/esc_interrupt/`): a single Esc at ~6s into a
-    /// `sleep 45` tool call cancelled the turn with
-    /// `cancellation_context.trigger = "esc"`, the process survived, and the
-    /// immediately following probe landed (`redirect_kind:
-    /// cancel_then_send`). That is exactly the gesture this plan encodes.
+    /// Measured against the installed `grok 1.0.112` under tmux with the
+    /// flags Boss launches it with, mid-way through a foreground shell loop:
     ///
-    /// The evidence is [`TurnEndEvidence::RecoveryObserver`] because a
-    /// Grok turn cancelled this way **skips the `Stop` hook entirely** — the
-    /// only record is `turn_ended`/`cancelled` in `events.jsonl`, which is
-    /// what [`Self::prepare_interrupt_recovery`] /
+    /// * **Escape does nothing.** The TUI shows "Press Ctrl+c to cancel the
+    ///   turn", the turn and its command keep running, and neither a hook nor
+    ///   an `events.jsonl` record appears. Older versions did cancel on Esc.
+    /// * **One Ctrl+C cancels the turn** in under a second: the running
+    ///   command is killed, `events.jsonl` gains `turn_ended`/`cancelled`,
+    ///   and text submitted next becomes the next prompt at once.
+    /// * With a draft in the composer the first Ctrl+C only clears the draft;
+    ///   the second cancels. That is what the second attempt is for.
+    ///
+    /// Exactly one press per attempt: at an idle prompt two quick presses
+    /// quit Grok, while a single one only shows a hint.
+    ///
+    /// The evidence is [`TurnEndEvidence::RecoveryObserver`] because the
+    /// cancelled turn's only turn-end record is the one in `events.jsonl`,
+    /// which [`Self::prepare_interrupt_recovery`] /
     /// [`Self::is_interrupt_recovery_turn_end`] exist to read. The confirm
     /// window matches that observer's own
     /// [`crate::grok::turn_end_recovery::SETTLE_WINDOW`], so an attempt is
     /// never declared failed while the observer it depends on is still
     /// legitimately waiting.
-    ///
-    /// **Declared limitation:** Esc does not cancel when Grok's TUI is in
-    /// fullscreen vim mode (xAI's own docs; Ctrl+C is the gesture there).
-    /// Boss never enables vim mode for workers — [`crate::grok::home`] writes
-    /// the worker's config with `vim_mode` off precisely so this plan holds —
-    /// but if a worker ever ends up in that mode the interrupt will exhaust
-    /// its attempts and fail loudly rather than silently typing into a
-    /// running turn.
     fn interrupt_plan(&self) -> Option<InterruptPlan> {
-        Some(InterruptPlan {
-            gesture: Some(InterruptGesture {
-                key: "Escape",
-                presses: 1,
-                press_interval: Duration::from_millis(120),
-            }),
-            confirm_window: turn_end_recovery::SETTLE_WINDOW,
-            max_attempts: 2,
-            turn_end_evidence: TurnEndEvidence::RecoveryObserver,
-        })
+        Some(grok_interrupt_plan("C-c"))
     }
 
     /// Stop is `/quit` typed into the pane, then pane release — Grok has no
@@ -906,11 +909,45 @@ impl AgentDriver for GrokDriver {
         is_cancelled_turn_end(raw)
     }
 
-    // mid_turn_pane_input: intentionally NOT overridden. Trait default is
-    // Rejects — the safe answer until mid-turn stdin consumption is proven
-    // empirically for the interactive TUI (design G-10 / T-13). Structural
-    // arguments that Grok "should" Buffer are not enough to flip the
-    // default.
+    /// Text submitted mid-turn is taken by Grok's own composer.
+    ///
+    /// Measured against `grok 1.0.112`: with `follow_up_behavior = "steer"`,
+    /// which [`crate::grok::home`] writes into every worker's config, text
+    /// submitted while a tool runs waits in the TUI's "Queued" list, leaves
+    /// that tool alone, and is handed to the model in the same turn as soon
+    /// as the tool finishes. A tool's own reads of stdin and `/dev/tty` fail
+    /// immediately, so the text cannot leak into the running command.
+    ///
+    /// Like Codex, this folds the text into the running turn: no
+    /// `UserPromptSubmit` hook and no extra turn boundary.
+    fn mid_turn_pane_input(&self) -> MidTurnPaneInput {
+        MidTurnPaneInput::Buffers
+    }
+
+    /// Steered text is handed over when a tool call finishes, which a turn
+    /// hung with no tool call open never reaches.
+    fn hung_turn_needs_interrupt(&self) -> bool {
+        true
+    }
+
+    fn pane_input_kill_switch(&self) -> Option<PaneInputKillSwitch> {
+        Some(PaneInputKillSwitch {
+            flag: boss_feature_flags::GROK_MID_TURN_DELIVERY_FLAG,
+            mid_turn: MidTurnPaneInput::Rejects,
+            interrupt_plan: Some(grok_interrupt_plan("Escape")),
+        })
+    }
+
+    /// Submitted text that has not reached the model sits under a
+    /// `▾ Queued N` heading above the composer.
+    fn pane_shows_queued_input(&self, pane_text: &str) -> bool {
+        pane_text.lines().any(|line| {
+            line.trim_start()
+                .strip_prefix(['▾', '▸'])
+                .and_then(|rest| rest.trim_start().strip_prefix("Queued "))
+                .is_some_and(|count| count.trim_start().starts_with(|c: char| c.is_ascii_digit()))
+        })
+    }
 
     /// Design T-18. The driver-neutral `BOSS_STRUCTURED_OUTPUT` /
     /// `BOSS_PR_URL_OUTPUT` env-file contract already applies to every

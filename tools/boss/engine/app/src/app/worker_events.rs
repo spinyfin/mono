@@ -118,6 +118,14 @@ impl boss_engine_runtime::stdout_progress::WorkerEventSink for ServerEventSink {
         dispatch_worker_event_fanout(&self.0, &incoming).await;
     }
 
+    async fn admit_recovered_turn_end(
+        &self,
+        run_id: &str,
+        outcome: boss_engine_runtime::interrupt_recovery::InterruptRecoveryOutcome,
+    ) -> bool {
+        self.0.admit_recovered_turn_end(run_id, outcome).await
+    }
+
     /// Put the milestone on the run's dispatch timeline so `bossctl dispatch`
     /// can answer "did the engine ever attach to this worker's rollout, and
     /// how long did that take?" — the question the 2026-09-13 breaker
@@ -243,6 +251,9 @@ pub(super) async fn dispatch_staged_worker_event_fanout(
         && let Some(run_id) = incoming.run_id.as_deref()
     {
         server_state.restart_queued_project_plan_review_probe_deadlines(run_id);
+    }
+    if let Some(run_id) = incoming.run_id.as_deref() {
+        server_state.unproven_turn_ends.observe_event(run_id, &incoming.event);
     }
     let fanout_seq = server_state.next_fanout_seq();
     // Audit *before* the live-state fan-out

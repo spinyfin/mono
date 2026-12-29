@@ -661,13 +661,10 @@ async fn interrupting_probe_cuts_the_turn_short_before_writing() {
     assert!(written.contains("stop — you are building the wrong target"));
 }
 
-/// The driver that this change matters most for. Grok declares
-/// `MidTurnPaneInput::Rejects`, so a mid-turn probe to it used to be accepted
-/// with the `next_turn_boundary` expectation — the one the CLI has to warn is
-/// best-effort and "may never arrive while the worker is still alive".
-/// Interrupting makes the boundary happen, so the same probe now lands.
+/// Grok's cancelled turns fire no `Stop` hook, so its turn end arrives from
+/// the interrupt-recovery observer instead (simulated here by the parker).
 #[tokio::test]
-async fn interrupting_probe_lands_on_a_driver_that_refuses_mid_turn_input() {
+async fn interrupting_probe_lands_on_the_grok_driver() {
     let (server_state, _dir) = test_server_state();
     let run_id = register_working_worker_with_driver(&server_state, 4, Some("grok"));
     let runner = tmux_hosted(&server_state, &run_id, 4);
@@ -874,11 +871,10 @@ async fn an_interrupt_that_never_takes_fails_terminally_and_writes_nothing() {
 /// those are different causes, and `every_registered_driver_declares_a_runnable_interrupt_plan`
 /// means the latter cannot happen for any shipped driver, so this
 /// unresolvable-driver route is the one that actually fires in production.
-/// Either way the probe fails visibly rather than being silently downgraded
-/// to the boundary delivery the caller did not ask for and was not told
-/// about.
+/// Either way the result says the turn was not interrupted and the probe is
+/// waiting for the next turn boundary, and the probe really is still queued.
 #[tokio::test(start_paused = true)]
-async fn a_driver_with_no_interrupt_mechanism_is_reported_not_silently_downgraded() {
+async fn a_driver_with_no_interrupt_mechanism_leaves_the_probe_queued_and_says_so() {
     let (server_state, _dir) = test_server_state();
     // A registered, mid-turn slot with no execution row behind it: no driver
     // resolves, so no interrupt plan exists.
@@ -900,8 +896,9 @@ async fn a_driver_with_no_interrupt_mechanism_is_reported_not_silently_downgrade
             detail,
             ..
         } => {
-            assert_eq!(state, ProbeDeliveryState::InterruptFailed);
+            assert_eq!(state, ProbeDeliveryState::Queued);
             assert_eq!(interrupt, ProbeInterruptOutcome::DriverCannotInterrupt);
+            assert!(server_state.has_pending_probe("run-unresolvable-driver"));
             assert_eq!(
                 interrupt_attempts, 0,
                 "no gesture may be sent for a driver that has none"
@@ -1006,6 +1003,7 @@ async fn a_long_multi_line_probe_reaches_the_pane_intact() {
 #[tokio::test(start_paused = true)]
 async fn opting_out_keeps_boundary_delivery_and_reports_an_expectation() {
     let (server_state, _dir) = test_server_state();
+    refuse_mid_turn_input_on_grok(&server_state);
     let run_id = register_working_worker_with_driver(&server_state, 9, Some("grok"));
     let runner = tmux_hosted(&server_state, &run_id, 9);
 
@@ -1060,11 +1058,10 @@ async fn a_spawning_worker_falls_through_to_boundary_delivery() {
     assert_eq!(runner.escape_presses(), 0);
 }
 
-/// A spawning worker on a driver that REJECTS mid-turn input (grok, in the
-/// traffic split) must fall through to the queue exactly like the buffering
+/// A spawning worker on a driver that REJECTS mid-turn input must fall through to the queue exactly like the buffering
 /// case above, not be routed into the interrupt branch and settled
 /// `Abandoned`. Before the fix this was gated on `expected_delivery !=
-/// NextToolBoundary` — grok's `Spawning` worker answers `NextTurnBoundary`
+/// NextToolBoundary` — such a `Spawning` worker answers `NextTurnBoundary`
 /// (it does not buffer, so there is no earlier boundary to promise), which
 /// satisfied that gate and sent it into `interrupt_and_confirm`, where
 /// `Spawning` matches neither `Working` nor `accepts_typed_input()` and the
@@ -1073,6 +1070,7 @@ async fn a_spawning_worker_falls_through_to_boundary_delivery() {
 #[tokio::test]
 async fn a_spawning_worker_on_a_non_buffering_driver_still_falls_through_to_the_queue() {
     let (server_state, _dir) = test_server_state();
+    refuse_mid_turn_input_on_grok(&server_state);
     let run_id = register_spawning_worker_with_driver(&server_state, 14, Some("grok"));
     let runner = tmux_hosted(&server_state, &run_id, 14);
 
@@ -1133,8 +1131,7 @@ async fn an_interrupting_probe_to_a_dead_run_is_still_refused_up_front() {
 
 // ── Interrupting delivery claims the probe it was asked about ───────────────
 
-/// A `--no-interrupt` probe queued first (and left waiting, since a mid-turn
-/// grok worker's posture refuses the immediate-dispatch attempt) must not be
+/// A `--no-interrupt` probe queued first and still waiting must not be
 /// the one an interrupting probe issued afterwards delivers. Before the fix
 /// this claimed and wrote whatever sat at the queue's front — the earlier,
 /// unrelated probe — while reporting the caller's own (later) probe id as
@@ -1147,11 +1144,9 @@ async fn interrupting_delivery_claims_the_probe_it_was_asked_about_not_the_queue
 
     // A `--no-interrupt` probe, queued first — via `queue_probe` directly
     // rather than the `ProbeRun` RPC, so no detached immediate-dispatch
-    // attempt is racing against the interrupting call below (grok's posture
-    // would refuse it anyway, but only once its `Working` slot is re-checked
-    // — by which point the interrupt further down may already have parked
-    // it, and the point of this test is what the interrupting call itself
-    // claims, not a second dispatcher's timing).
+    // attempt is racing against the interrupting call below: the point of this
+    // test is what the interrupting call itself claims, not a second
+    // dispatcher's timing.
     let older_probe_id = server_state.queue_probe(
         run_id.clone(),
         "no rush — read this at your next boundary".into(),

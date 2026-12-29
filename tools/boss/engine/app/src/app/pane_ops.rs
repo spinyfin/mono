@@ -500,20 +500,20 @@ impl ServerState {
         .map(|slot| (slot, None))
     }
 
-    /// Resolve `run_id → slot_id` and deliver an Esc keystroke through tmux
-    /// — equivalent to the human
-    /// pressing Esc with the pane focused. The worker run stays
+    /// Resolve `run_id → slot_id` and deliver the driver's interrupt key
+    /// through tmux — equivalent to the human pressing it with the pane
+    /// focused. The worker run stays
     /// alive; only the in-flight turn is cancelled. Returns the
     /// resolved slot on success so callers (`bossctl agents
     /// interrupt`) can confirm in JSON output which slot received
     /// the interrupt.
     ///
     /// For a driver whose interrupt path skips its normal turn-boundary
-    /// channel (Grok's Esc-cancelled turn skips the `Stop` hook entirely —
+    /// channel (Grok's cancelled turn skips the `Stop` hook entirely —
     /// design T-12), this also snapshots and spawns the bounded
     /// interrupt-recovery observer (`boss_engine_runtime::interrupt_recovery`) so the run's
     /// slot does not pin at `Working` forever. The snapshot is taken
-    /// *before* the Esc is sent (see [`boss_engine_driver::InterruptRecoverySnapshot`]
+    /// *before* the key is sent (see [`boss_engine_driver::InterruptRecoverySnapshot`]
     /// for why), and the observer itself runs detached in the background —
     /// it does not delay this call's response. Claude and Codex are
     /// unaffected: their driver's `prepare_interrupt_recovery` default
@@ -522,9 +522,9 @@ impl ServerState {
     /// Deliberately does NOT go through `send_pane_text_checked`/
     /// `tmux_pane_confirmed_dead` (the shared, driver-verified boundary
     /// every text write uses). An interrupt sends a single control key
-    /// (`Escape`) rather than agent-directed text, so the tty-leak
+    /// (`Escape` or `Ctrl+C`) rather than agent-directed text, so the tty-leak
     /// safety concern that boundary exists for does not apply here: a
-    /// stray Escape reaching a bare shell (or nothing at all) is
+    /// stray one reaching a bare shell (or nothing at all) is
     /// harmless, unlike a stray prompt. Skipping the liveness probe also
     /// keeps interrupt cheap and side-effect-free on a slot that turns
     /// out to be gone, rather than adding a reap path to a call whose
@@ -1014,9 +1014,20 @@ impl ServerState {
         else {
             return InterruptPlanLookup::DriverUnresolved;
         };
-        match driver.interrupt_plan() {
+        match self.driver_interrupt_plan(driver.as_ref()) {
             Some(plan) => InterruptPlanLookup::Plan(plan),
             None => InterruptPlanLookup::NotInterruptible,
+        }
+    }
+
+    /// `driver`'s interrupt plan, or the one its kill switch substitutes.
+    pub(super) fn driver_interrupt_plan(
+        &self,
+        driver: &dyn boss_engine_driver::AgentDriver,
+    ) -> Option<boss_engine_driver::InterruptPlan> {
+        match driver.pane_input_kill_switch() {
+            Some(switch) if !self.feature_flags.is_enabled(switch.flag) => switch.interrupt_plan,
+            _ => driver.interrupt_plan(),
         }
     }
 

@@ -357,10 +357,10 @@ pub enum ProbeInterruptOutcome {
     /// the worker was idle all along.
     EndedNaturally,
     /// The run's driver declares no interrupt mechanism
-    /// (`AgentDriver::interrupt_plan() == None`). Nothing was attempted, and
-    /// the probe is *not* silently downgraded to boundary delivery — it
-    /// settles [`ProbeDeliveryState::InterruptFailed`] and the caller is told
-    /// which driver could not be interrupted.
+    /// (`AgentDriver::interrupt_plan() == None`), or no driver could be
+    /// resolved for it. Nothing was attempted; the probe stays
+    /// [`ProbeDeliveryState::Queued`] for the next turn boundary and the
+    /// caller is told so. A defect to fix, not a supported way to deliver.
     DriverCannotInterrupt,
     /// The gesture was delivered and the driver's whole attempt budget was
     /// spent without the turn ending. Nothing was typed into the pane.
@@ -423,7 +423,8 @@ impl ProbeInterruptOutcome {
                 "the worker reached a turn boundary on its own before the interrupt was sent, so none was"
             }
             Self::DriverCannotInterrupt => {
-                "this worker's driver declares no interrupt mechanism, so its turn could not be cut short"
+                "this worker's turn could not be interrupted (its driver has no usable interrupt), so the \
+                 probe is queued for the next turn boundary; that is a defect in the driver, please report it"
             }
             Self::Failed => {
                 "the interrupt was delivered but the turn never ended within the driver's declared \

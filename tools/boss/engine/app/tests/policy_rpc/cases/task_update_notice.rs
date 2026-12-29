@@ -373,6 +373,10 @@ async fn only_a_requested_probe_displaces_a_submitted_one() {
 #[tokio::test(start_paused = true)]
 async fn waiting_task_update_notices_are_coalesced() {
     let (server, _dir) = test_server_state();
+    server
+        .feature_flags
+        .set(boss_feature_flags::GROK_MID_TURN_DELIVERY_FLAG, false)
+        .unwrap();
     // Mid-turn on a driver that takes no pane input until its boundary, so
     // the notice has nowhere to go yet.
     let run_id = register_working_worker_with_driver(&server, SLOT, Some("grok"));
@@ -636,6 +640,10 @@ async fn an_engine_message_does_not_overtake_an_earlier_one() {
 #[tokio::test(start_paused = true)]
 async fn a_notice_that_could_not_be_written_mid_turn_is_delivered_at_the_next_boundary() {
     let (server, _dir) = test_server_state();
+    server
+        .feature_flags
+        .set(boss_feature_flags::GROK_MID_TURN_DELIVERY_FLAG, false)
+        .unwrap();
     let run_id = register_working_worker_with_driver(&server, SLOT, Some("grok"));
     let runner = install_live_tmux_delivery(&server, &run_id, SLOT, "boss-6");
 

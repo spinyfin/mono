@@ -485,11 +485,13 @@ async fn interrupt_and_confirm(
         // cost the worker a turn for no reason. On Claude Code it would cost
         // more than nothing — a second Escape at the prompt opens the rewind
         // picker, a modal that would swallow the text we are about to type.
-        Some(activity) if activity.accepts_typed_input() => {
+        Some(_) if server_state.slot_turn_ended(run_id, slot_id).await => {
             refuse_if_write_transport_not_ready(server_state, run_id)?;
             return Ok((ProbeInterruptOutcome::NotNeeded, 0));
         }
         Some(WorkerActivity::Working) => {}
+        // Parked by a timeout, not by evidence: the turn may well be running.
+        Some(activity) if activity.accepts_typed_input() => {}
         // Pre-session or terminal. There is no turn to interrupt and no pane
         // that will take a write; the caller routes these away before we get
         // here, so reaching this is a race with teardown.
@@ -510,15 +512,16 @@ async fn interrupt_and_confirm(
 
     let plan = match server_state.interrupt_plan_lookup(run_id) {
         super::pane_ops::InterruptPlanLookup::Plan(plan) => plan,
-        // A declared property of the driver, not a silent fallback: we do not
-        // quietly downgrade to boundary delivery and report success.
+        // The probe goes back on the queue for the next turn boundary, and
+        // the caller is told exactly that. It is a defect in the driver to
+        // fix, never reported as an interrupt.
         super::pane_ops::InterruptPlanLookup::NotInterruptible => {
             return Err(InterruptFailure {
                 outcome: ProbeInterruptOutcome::DriverCannotInterrupt,
                 attempts: 0,
                 detail: format!(
                     "the driver for run {run_id} declares no interrupt mechanism, so its in-flight turn \
-                     cannot be cut short; nothing was written into the pane"
+                     cannot be cut short"
                 ),
                 worker_gone: false,
                 deadline_exceeded: false,
@@ -536,7 +539,7 @@ async fn interrupt_and_confirm(
                 attempts: 0,
                 detail: format!(
                     "the engine could not resolve a driver for run {run_id}, so no interrupt gesture \
-                     could be chosen; nothing was written into the pane"
+                     could be chosen"
                 ),
                 worker_gone: false,
                 deadline_exceeded: false,
@@ -558,7 +561,7 @@ async fn interrupt_and_confirm(
         // is not harmless (see the rewind-picker note above), so this check
         // is a guard, not an optimisation.
         match server_state.pane_typed_input_activity(slot_id) {
-            Some(activity) if activity.accepts_typed_input() => {
+            Some(_) if server_state.slot_turn_ended(run_id, slot_id).await => {
                 let outcome = if attempts == 0 {
                     ProbeInterruptOutcome::EndedNaturally
                 } else {
@@ -569,6 +572,7 @@ async fn interrupt_and_confirm(
                 return Ok((outcome, attempts));
             }
             Some(WorkerActivity::Working) => {}
+            Some(activity) if activity.accepts_typed_input() => {}
             other => {
                 return Err(InterruptFailure {
                     outcome: ProbeInterruptOutcome::WorkerGone,
@@ -646,12 +650,10 @@ async fn interrupt_and_confirm(
             }
             TurnEndWait::StillWorking => {
                 // The next attempt re-arms this driver's recovery observer if
-                // it has one, so a driver in that class can have two in
-                // flight at once. Harmless by construction: each one either
-                // observes the same cancellation record or synthesizes a turn
-                // end, and a synthesized turn end for a slot that is already
-                // parked is a no-op. Not worth de-duplicating at the cost of
-                // threading observer identity through the interrupt path.
+                // it has one, so two can be in flight at once. That is fine:
+                // each either sees the same cancellation record or finds
+                // none, and one that finds none cannot confirm anything
+                // (see `turn_end_evidence`).
                 tracing::warn!(
                     run_id,
                     slot_id,
@@ -684,8 +686,8 @@ async fn interrupt_and_confirm(
 ///
 /// Two independent reads of the same fact:
 ///
-/// * the slot's live [`WorkerActivity`], which is the engine's ordinary
-///   turn-boundary signal — fed by Claude's `Stop` hook, Codex's rollout
+/// * the slot's live [`WorkerActivity`] when an observed event put it at its
+///   prompt ([`ServerState::slot_turn_ended`]) — fed by Claude's `Stop` hook, Codex's rollout
 ///   `turn_aborted`, and (for a driver whose cancelled turn skips its
 ///   boundary channel entirely) the interrupt-recovery observer armed by
 ///   [`ServerState::deliver_interrupt_gesture`]; and
@@ -701,7 +703,14 @@ async fn wait_for_turn_end(server_state: &ServerState, run_id: &str, slot_id: u8
     let mut next_pane_read = tokio::time::Instant::now() + PANE_TEXT_POLL_INTERVAL;
     loop {
         match server_state.pane_typed_input_activity(slot_id) {
-            Some(activity) if activity.accepts_typed_input() => return TurnEndWait::Ended,
+            // An idle slot is only proof when something observed the turn end.
+            // Interrupt recovery also parks the slot when it saw nothing, and
+            // accepting that would confirm an interrupt the worker ignored.
+            Some(activity) if activity.accepts_typed_input() => {
+                if server_state.slot_turn_ended(run_id, slot_id).await {
+                    return TurnEndWait::Ended;
+                }
+            }
             Some(WorkerActivity::Working) => {}
             // No live state, or the worker went terminal: nothing to type
             // into. `Spawning` cannot follow `Working` for a live run, so it
@@ -976,17 +985,25 @@ async fn inject_after_interrupt(
     server_state.update_in_flight_probe_snapshot(run_id, &probe.probe_id, transcript_path.clone(), offset_bytes);
 
     let mut posture = server_state.pane_input_posture_for_run(run_id, slot_id);
-    if !posture.permits_write() && server_state.pane_text_shows_turn_ended(run_id).await {
-        // The live activity signal has not caught up yet (still `Working`,
-        // so `pane_input_posture_for_run` resolves `Refused` on a driver that
-        // rejects mid-turn input), but the pane's own text positively shows
-        // the worker parked — a prompt prefix present and no busy marker,
-        // exactly the fact `pane_text_shows_turn_ended` exists to confirm.
-        // Without this, the secondary confirmation signal could never
-        // actually complete a delivery on the driver class it exists for
-        // (one whose cancelled turn skips its own turn-boundary channel): it
-        // would confirm the turn ended, then immediately have the write
-        // guard refuse anyway, discarding the interrupted work for nothing.
+    let activity_may_lag = match posture {
+        PaneInputPosture::Parked => false,
+        PaneInputPosture::Refused => true,
+        // Only a driver whose cancelled turn skips its own turn-boundary
+        // channel can sit at its prompt while the slot still says `Working`.
+        PaneInputPosture::MidTurnBuffered => {
+            boss_engine_completion::driver_transcript::driver_for_spawned_execution(&server_state.work_db, run_id)
+                .and_then(|driver| driver.interrupt_plan())
+                .is_some_and(|plan| plan.turn_end_evidence == boss_engine_driver::TurnEndEvidence::RecoveryObserver)
+        }
+    };
+    if activity_may_lag && server_state.pane_text_shows_turn_ended(run_id).await {
+        // The live activity signal has not caught up yet (still `Working`),
+        // but the pane's own text positively shows the worker parked — a
+        // prompt prefix present and no busy marker. Without this, a driver
+        // that rejects mid-turn input would have the write guard refuse right
+        // after the interrupt was confirmed, discarding the interrupted work
+        // for nothing, and one that accepts it would have a prompt submitted
+        // to an idle worker recorded as text waiting on a running turn.
         posture = PaneInputPosture::Parked;
     }
     if !posture.permits_write() {
@@ -1045,6 +1062,12 @@ async fn inject_after_interrupt(
         .is_some_and(|record| record.resumed == Some(ProbeResumeEvidence::Confirmed))
     {
         PaneInjectOutcome::Confirmed
+    } else if matches!(outcome, PaneInjectOutcome::PaneEcho | PaneInjectOutcome::Unconfirmed)
+        && server_state.pane_shows_queued_input(run_id).await
+    {
+        // The text is on screen, but in the TUI's own queue: some other turn
+        // is running and the model has not been given this yet.
+        PaneInjectOutcome::Buffered
     } else {
         outcome
     };
@@ -1087,10 +1110,10 @@ async fn inject_after_interrupt(
         }
         // A parked worker submitting nothing is not the mid-turn `Buffered`
         // shape — it is the same "wrote it, could not prove it" the parked
-        // path already records as `Unconfirmed`. `inject_pane_text_verified`
-        // only returns `Buffered` for a mid-turn posture, so reaching it here
-        // means the posture flipped under us mid-write; record it honestly
-        // rather than claiming consumption.
+        // path already records as `Unconfirmed`. Reaching this means the
+        // posture flipped under us mid-write, or the driver's own queue is
+        // holding the text; record it honestly rather than claiming
+        // consumption.
         PaneInjectOutcome::Buffered => {
             tracing::info!(
                 run_id,
@@ -1337,6 +1360,23 @@ async fn settle_interrupt_failure(
     failure: InterruptFailure,
 ) -> InterruptingDelivery {
     let probe_id = probe.probe_id.clone();
+    if failure.outcome == ProbeInterruptOutcome::DriverCannotInterrupt {
+        tracing::error!(
+            run_id,
+            probe_id = %probe_id,
+            detail = %failure.detail,
+            "driver could not be interrupted; the probe waits for the next turn boundary",
+        );
+        return requeue_after_write_declined(
+            server_state,
+            run_id,
+            probe,
+            failure.outcome,
+            failure.attempts,
+            &failure.detail,
+        )
+        .await;
+    }
     if super::pane_provider_limit::ProviderLimitDialogOnScreen::is_provider_limit_detail(&failure.detail) {
         if super::pane_provider_limit::ProviderLimitDialogOnScreen::is_requeue_failed_detail(&failure.detail) {
             return requeue_after_write_declined(
@@ -1485,72 +1525,5 @@ async fn wait_for_other_path_to_settle(server_state: &ServerState, probe_id: &st
             return state;
         }
         tokio::time::sleep(POLL.min(deadline.saturating_duration_since(now))).await;
-    }
-}
-
-impl ServerState {
-    /// Whether the worker pane for `run_id` currently shows **no** busy
-    /// marker from its driver's [`boss_protocol::PaneMonitorSpec`].
-    ///
-    /// The second, independent read of "did the turn end" — the same literals
-    /// the app's pane monitor screen-scrapes (`"esc to interrupt"` for Claude,
-    /// `"Esc:cancel"` / `"[stop]"` for Grok).
-    ///
-    /// A `true` here is a **positive** reading, never merely an absence of
-    /// evidence: the pane must show one of the driver's prompt prefixes *and*
-    /// none of its busy markers. Answering `true` on an empty or unreadable
-    /// capture is the same class of mistake as reporting a probe delivered
-    /// because a successful `send-keys` returned `Ok` — it would have the
-    /// engine typing into a turn that never stopped, which is exactly what
-    /// confirming exists to prevent. So every uncertainty answers `false`:
-    ///
-    /// * a pane with no tmux identity has no capture path here, so the
-    ///   live-activity signal decides alone;
-    /// * a driver that declares no pane-monitor spec, no busy markers, or no
-    ///   prompt prefixes — there is nothing to read positively;
-    /// * a capture that fails, or comes back blank.
-    ///
-    /// A `true` only ever *adds* a way to confirm the turn ended; it can never
-    /// be the reason an interrupt is declared failed.
-    pub(crate) async fn pane_text_shows_turn_ended(&self, run_id: &str) -> bool {
-        let Some(pane) = self.worker_registry.pane_for_run(run_id) else {
-            return false;
-        };
-        let Some(session_name) = pane.tmux_session_name else {
-            return false;
-        };
-        let Some(driver) =
-            boss_engine_completion::driver_transcript::driver_for_spawned_execution(&self.work_db, run_id)
-        else {
-            return false;
-        };
-        let Some(spec) = driver.pane_monitor_spec() else {
-            return false;
-        };
-        if spec.busy_markers.is_empty() || spec.prompt_prefixes.is_empty() {
-            return false;
-        }
-        let Ok(tmux) = self.tmux_for_pane_delivery(run_id) else {
-            return false;
-        };
-        let Ok(text) = tmux.capture_pane(&session_name).await else {
-            return false;
-        };
-        if text.trim().is_empty() {
-            return false;
-        }
-        let lowered = text.to_lowercase();
-        if spec
-            .busy_markers
-            .iter()
-            .any(|marker| lowered.contains(&marker.to_lowercase()))
-        {
-            return false;
-        }
-        text.lines().any(|line| {
-            spec.prompt_prefixes
-                .iter()
-                .any(|prefix| line.trim_start().starts_with(prefix))
-        })
     }
 }

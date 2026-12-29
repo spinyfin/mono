@@ -384,7 +384,7 @@ Classification per the house convention: **(a)** implementable against the curre
 | G-7  | `TurnBoundary`          | `Stop` hook with `reason` / `stopHookActive`         | **(c)** | **Shipped** — normal `Stop`; Esc recovery via `events.jsonl`                   |
 | G-8  | `StructuredOutput`      | file contract; `--json-schema` unusable for TUI      | **(a)** | **Shipped** — file contract only; empty transcript fallback                    |
 | G-9  | `TranscriptAccess`      | `transcriptPath` on every payload                    | **(a)** | **Shipped** — ACP dialect + bossctl path                                       |
-| G-10 | `ControlVerbs`          | Esc, typed input, `/quit`, SIGTERM                   | **(b)** | **Shipped** — trait + Grok verbs; `mid_turn` stays `Rejects`                   |
+| G-10 | `ControlVerbs`          | Ctrl+C, typed input, `/quit`, SIGTERM                | **(b)** | **Shipped** — trait + Grok verbs; `mid_turn` is `Buffers`                      |
 | G-11 | `ToolProvisioning`      | MCP, plugins, skills, subagents                      | **(a)** | Unused; `--no-subagents` load-bearing (session_end attribution)                |
 | G-12 | `PromptComposition`     | agent-rules file + preamble                          | **(a)** | **Shipped**                                                                    |
 | G-13 | `AwaitingInputSignal`   | `Notification` with `notificationType` / `level`     | **(a)** | **Characterised, undeclared** — blocked population empty under Boss flags      |
@@ -483,15 +483,21 @@ Boss uses interrupt. `bossctl` sends one; transient recovery sends one; a human 
 
 **Trait surface + call-site routing shipped (mono#2472 / T-04); Grok verbs + classify shipped (mono#2525 / T-13).** `AgentDriver` now carries `probe` / `interrupt` / `stop` / `reap` returning driver-neutral delivery plans. Claude and Codex implementations are the existing behaviour moved behind the seam. `transient_recovery` routes through the resolved driver's `classify_error` (unresolvable drivers fail closed to `Indeterminate`).
 
-| Verb               | Grok mechanism                             | As-built                                          | Qualification                                                |
-| ------------------ | ------------------------------------------ | ------------------------------------------------- | ------------------------------------------------------------ |
-| **probe**          | pane text + Return                         | pane-delivered                                    | Post-turn and post-Esc proven; mid-turn still unproven       |
-| **interrupt**      | Esc (`0x35`)                               | pane-delivered; pairs with T-12 recovery          | Skips the `Stop` hook; no-op in fullscreen vim mode          |
-| **stop**           | `/quit` via SendToPane                     | pane-delivered then process release               | Graceful path only                                           |
-| **reap**           | SIGTERM → SIGKILL on the process group     | process-group reap                                | Tool child shells need group reap; leader escapes if enabled |
-| **classify_error** | Grok/xAI shapes (`grok/classify_error.rs`) | grounded in Grok's bundled `StopFailure` taxonomy | Not routed through `classify_claude_error`                   |
+| Verb               | Grok mechanism                             | As-built                                          | Qualification                                                 |
+| ------------------ | ------------------------------------------ | ------------------------------------------------- | ------------------------------------------------------------- |
+| **probe**          | pane text + Return                         | pane-delivered                                    | Post-turn, post-interrupt and mid-turn proven on grok 1.0.112 |
+| **interrupt**      | Ctrl+C (Esc on older versions)             | pane-delivered; pairs with T-12 recovery          | Skips the `Stop` hook; kills the running command              |
+| **stop**           | `/quit` via SendToPane                     | pane-delivered then process release               | Graceful path only                                            |
+| **reap**           | SIGTERM → SIGKILL on the process group     | process-group reap                                | Tool child shells need group reap; leader escapes if enabled  |
+| **classify_error** | Grok/xAI shapes (`grok/classify_error.rs`) | grounded in Grok's bundled `StopFailure` taxonomy | Not routed through `classify_claude_error`                    |
 
-`mid_turn_pane_input` stays at the safe default **`Rejects`** — no empirical mid-turn stdin-consumption evidence was gathered, so the driver deliberately does not claim `Buffers`.
+**Mid-turn behaviour, measured on grok 1.0.112 (2026-12-29).**
+
+- Esc no longer cancels a turn. The TUI answers "Press Ctrl+c to cancel the turn" and the turn keeps running. One Ctrl+C on an empty composer cancels it, kills the running command, and writes `turn_ended outcome=cancelled` (`trigger: ctrl_c`) to `events.jsonl`. With a draft in the composer the first Ctrl+C only clears the draft, so the interrupt plan allows a second attempt.
+- Text submitted mid-turn goes to a "Queued" list. Under the upstream default (`follow_up_behavior = "queue"`) it stays there until the turn ends. Boss provisions `[ui] follow_up_behavior = "steer"`, which hands it to the model in the same turn as soon as the current tool call finishes, without killing that call.
+- A foreground command reading stdin or `/dev/tty` did not receive the typed text.
+
+`mid_turn_pane_input` is therefore **`Buffers`**. The `grok_mid_turn_delivery` kill switch restores the earlier behaviour (mid-turn input refused, Esc as the interrupt key).
 
 ### G-11 `ToolProvisioning`
 
