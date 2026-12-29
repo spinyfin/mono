@@ -332,8 +332,8 @@ async fn codex_applied_no_op_with_changed_description_releases_the_live_slot() {
         None,
         None,
         ServerStateOverrides::builder()
-            .cube_client(Arc::new(boss_engine_runtime::test_support::AlwaysSucceedsCube))
-            .execution_runner(Arc::new(boss_engine_runtime::test_support::AlwaysSucceedsRunner))
+            .cube_client(boss_engine_app_fixtures::always_succeeds_cube())
+            .execution_runner(boss_engine_app_fixtures::always_succeeds_runner())
             .branch_verifier(verifier)
             .merge_probe(Arc::new(FixedStateProbe(
                 boss_observation_contracts::PrLifecycleState::Open(
@@ -504,8 +504,8 @@ async fn stop_dispatch_reaches_github_within_its_stack_budget() {
         None,
         None,
         ServerStateOverrides::builder()
-            .cube_client(Arc::new(boss_engine_runtime::test_support::AlwaysSucceedsCube))
-            .execution_runner(Arc::new(boss_engine_runtime::test_support::AlwaysSucceedsRunner))
+            .cube_client(boss_engine_app_fixtures::always_succeeds_cube())
+            .execution_runner(boss_engine_app_fixtures::always_succeeds_runner())
             .branch_verifier(Arc::new(UnreachableBranchVerifier))
             .merge_probe(Arc::new(UnreachableMergeProbe(github_calls.clone())))
             .build(),

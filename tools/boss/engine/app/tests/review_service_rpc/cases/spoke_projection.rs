@@ -1118,8 +1118,8 @@ async fn turn_state_is_restored_on_a_fresh_server_and_a_persist_failure_holds_th
         ServerStateOverrides::builder()
             .work_db(db)
             .skip_hub_installation(true)
-            .cube_client(Arc::new(boss_engine_runtime::test_support::AlwaysSucceedsCube))
-            .execution_runner(Arc::new(boss_engine_runtime::test_support::AlwaysSucceedsRunner))
+            .cube_client(boss_engine_app_fixtures::always_succeeds_cube())
+            .execution_runner(boss_engine_app_fixtures::always_succeeds_runner())
             .build(),
     );
     fresh.restore_spoke_turns().unwrap();
@@ -1906,8 +1906,8 @@ async fn turn_restoration_is_retried_without_another_hook() {
         ServerStateOverrides::builder()
             .work_db(db.clone())
             .skip_hub_installation(true)
-            .cube_client(Arc::new(boss_engine_runtime::test_support::AlwaysSucceedsCube))
-            .execution_runner(Arc::new(boss_engine_runtime::test_support::AlwaysSucceedsRunner))
+            .cube_client(boss_engine_app_fixtures::always_succeeds_cube())
+            .execution_runner(boss_engine_app_fixtures::always_succeeds_runner())
             .build(),
     );
     db.connect()
@@ -2466,7 +2466,7 @@ async fn spoke_grok_final_chunk_usage_replays_after_transient_persist_failure() 
         eof: true,
     }));
 
-    fx.state.run_cost_capture.set_persist_blocked_for_test(true);
+    fx.state.set_run_cost_persist_blocked(true);
 
     let first = tokio::time::timeout(
         std::time::Duration::from_millis(600),
@@ -2505,7 +2505,7 @@ async fn spoke_grok_final_chunk_usage_replays_after_transient_persist_failure() 
         "first drain must not persist tokens while cost persist is failing"
     );
 
-    fx.state.run_cost_capture.set_persist_blocked_for_test(false);
+    fx.state.set_run_cost_persist_blocked(false);
 
     Projector::with_custody(
         fx.state.work_db.as_ref().clone(),

@@ -123,8 +123,8 @@ pub(super) fn fixture_with_pr_merge_executor_and_probe(
 ) -> WorkerFixture {
     let fx = WorkerFixture::with_state(test_server_state_with_overrides(
         ServerStateOverrides::builder()
-            .cube_client(Arc::new(boss_engine_runtime::test_support::AlwaysSucceedsCube))
-            .execution_runner(Arc::new(boss_engine_runtime::test_support::AlwaysSucceedsRunner))
+            .cube_client(boss_engine_app_fixtures::always_succeeds_cube())
+            .execution_runner(boss_engine_app_fixtures::always_succeeds_runner())
             .pr_state_checker(Arc::new(boss_work_db::FakePrStateChecker::always(
                 boss_work_db::PrOpenState::Open,
             )))

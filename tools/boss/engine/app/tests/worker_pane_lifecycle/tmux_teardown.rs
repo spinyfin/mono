@@ -1759,7 +1759,7 @@ async fn grok_failed_ingest_usage_unavailable_write_does_not_hold_back_kill() {
     state.set_grok_teardown_settle_window_for_test(Duration::from_millis(200));
     state.set_grok_teardown_lookup_budget_for_test(boss_engine_driver::grok::GROK_TEARDOWN_SETTLE_WINDOW);
     state.set_grok_teardown_first_poll_budget_for_test(boss_engine_driver::grok::GROK_TEARDOWN_SETTLE_WINDOW);
-    state.run_cost_capture.set_persist_blocked_for_test(true);
+    state.set_run_cost_persist_blocked(true);
     let execution_id = seed_completed_grok_run(&state, &dir, "boss-1-grok-fail-ingest", "tok-fail-ingest");
     let stall = arm_grok_ingest_db_stall(&state);
     let runner = ScriptedTmuxRunner::new("tok-fail-ingest", None);

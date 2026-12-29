@@ -521,7 +521,7 @@ async fn free_one_slot(state: &TestServer, index: usize) {
         pool.release_worker_if_execution(&claim.worker_id, &occupant, None)
             .await
     );
-    let _ = state.execution_coordinator.drain_ready_queue_for_test().await;
+    let _ = state.drain_ready_queue().await;
 }
 
 /// The execution a queued start left waiting, asserting it is the only one
@@ -589,7 +589,7 @@ async fn moving_a_task_to_doing_with_the_pool_at_its_hard_cap_queues_it_until_a_
     );
 
     // Nothing has freed yet: the start keeps waiting and is not dropped.
-    let _ = state.execution_coordinator.drain_ready_queue_for_test().await;
+    let _ = state.drain_ready_queue().await;
     assert_eq!(queued_by_the_move(&state, &seeded).await.id, queued.id);
 
     // One slot frees. Every other slot is still busy, far past the
@@ -627,7 +627,7 @@ async fn a_queued_start_still_honours_a_later_dispatch_pause() {
     );
 
     state.execution_coordinator.resume_dispatch();
-    let _ = state.execution_coordinator.drain_ready_queue_for_test().await;
+    let _ = state.drain_ready_queue().await;
     wait_until_started(&state, &queued.id).await;
 }
 
@@ -719,9 +719,7 @@ async fn a_progression_reservation_refuses_the_move_even_at_the_interactive_cap(
                     .build(),
             )
             .unwrap();
-        let reservation = state
-            .execution_coordinator
-            .reserve_board_dispatch_for_test(&progression);
+        let reservation = state.reserve_board_dispatch(&progression);
         assert_refused(drop_on_doing(&state, &seeded.task.id).await, &seeded.task.id);
         assert_eq!(current_task(&state, &seeded.task.id).status, TaskStatus::Blocked);
         assert!(!launch_recorded(&state, &seeded, &seeded.task.id));
@@ -870,7 +868,7 @@ async fn a_live_worker_keeps_the_card_in_doing_when_intent_cannot_be_written() {
             )
             .unwrap();
         // The reservation models a worker whose pane is still being created.
-        let _reservation = state.execution_coordinator.reserve_board_dispatch_for_test(&live);
+        let _reservation = state.reserve_board_dispatch(&live);
         state
             .work_db
             .connect()
@@ -909,7 +907,7 @@ async fn a_drain_winning_the_claim_keeps_the_move_and_can_reserve_the_item() {
         state.execution_coordinator.worker_pool().occupancy().await.working,
         before
     );
-    let _reservation = state.execution_coordinator.reserve_board_dispatch_for_test(&claimed);
+    let _reservation = state.reserve_board_dispatch(&claimed);
 }
 
 #[tokio::test]

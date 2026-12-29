@@ -286,8 +286,8 @@ async fn parked_question_task_with_dispatch_bus() -> (Arc<ServerState>, tempfile
         None,
         None,
         ServerStateOverrides::builder()
-            .cube_client(Arc::new(boss_engine_runtime::test_support::AlwaysSucceedsCube))
-            .execution_runner(Arc::new(boss_engine_runtime::test_support::AlwaysSucceedsRunner))
+            .cube_client(boss_engine_app_fixtures::always_succeeds_cube())
+            .execution_runner(boss_engine_app_fixtures::always_succeeds_runner())
             .build(),
     )
     .unwrap();

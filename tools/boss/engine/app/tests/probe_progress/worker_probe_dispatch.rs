@@ -270,7 +270,7 @@ async fn dispatch_probe_reply_emits_probe_replied_after_followup_stop() {
 
     // Fire the first Stop boundary. This dispatches the probe into
     // the worker's tmux pane and records the in-flight entry.
-    let first_stop = boss_engine_runtime::events_socket::IncomingHookEvent::for_test(
+    let first_stop = boss_engine_app_fixtures::hook_event(
         WorkerEvent::Stop {
             session_id: "claude-sess-1".into(),
             stop_hook_active: false,
@@ -281,7 +281,7 @@ async fn dispatch_probe_reply_emits_probe_replied_after_followup_stop() {
     );
     dispatch_probe_reply_on_stop(&server_state, &first_stop).await;
     dispatch_probe_on_stop(&server_state, &first_stop).await;
-    let submitted = boss_engine_runtime::events_socket::IncomingHookEvent::for_test(
+    let submitted = boss_engine_app_fixtures::hook_event(
         WorkerEvent::UserPromptSubmit {
             session_id: "claude-sess-1".into(),
             prompt: "what now?".into(),
@@ -302,7 +302,7 @@ async fn dispatch_probe_reply_emits_probe_replied_after_followup_stop() {
     // Second Stop: the engine should see the in-flight probe,
     // read the new transcript bytes, and publish ProbeReplied on
     // the per-run probe topic.
-    let second_stop = boss_engine_runtime::events_socket::IncomingHookEvent::for_test(
+    let second_stop = boss_engine_app_fixtures::hook_event(
         WorkerEvent::Stop {
             session_id: "claude-sess-1".into(),
             stop_hook_active: false,
@@ -373,7 +373,7 @@ async fn dispatch_probe_defers_when_worker_not_accepting_input() {
 
     let probe_id = server_state.queue_probe(run_id.clone(), "what now?".into(), true);
 
-    let post_tool_use = boss_engine_runtime::events_socket::IncomingHookEvent::for_test(
+    let post_tool_use = boss_engine_app_fixtures::hook_event(
         WorkerEvent::PostToolUse {
             session_id: "claude-sess-1".into(),
             tool_name: "Bash".into(),
@@ -432,7 +432,7 @@ async fn dispatch_probe_on_idle_records_unconfirmed_without_redelivery() {
 
     let probe_id = server_state.queue_probe(run_id.clone(), "what now?".into(), true);
 
-    let post_tool_use = boss_engine_runtime::events_socket::IncomingHookEvent::for_test(
+    let post_tool_use = boss_engine_app_fixtures::hook_event(
         WorkerEvent::PostToolUse {
             session_id: "claude-sess-1".into(),
             tool_name: "Bash".into(),
@@ -545,9 +545,7 @@ async fn probe_queued_for_idle_worker_dispatches_immediately() {
         .live_worker_states
         .register_spawn(1, execution.id.clone(), "claude-opus-4-7", 0, None);
     // Seed the legacy Idle state explicitly; Stop without a wait needs input.
-    server_state
-        .live_worker_states
-        .set_activity_for_test(1, WorkerActivity::Idle);
+    server_state.set_worker_activity(1, WorkerActivity::Idle);
     assert_eq!(
         server_state.live_worker_states.get(1).unwrap().activity,
         WorkerActivity::Idle,
@@ -701,7 +699,7 @@ async fn completion_probe_dispatched_on_same_stop_as_completion() {
 
     // Fire the Stop event. With the new ordering, dispatch_probe_on_stop
     // runs after dispatch_completion_on_stop and sees the queued probe.
-    let stop = boss_engine_runtime::events_socket::IncomingHookEvent::for_test(
+    let stop = boss_engine_app_fixtures::hook_event(
         WorkerEvent::Stop {
             session_id: "sess-1".into(),
             stop_hook_active: false,
@@ -741,7 +739,7 @@ async fn probe_on_stop_records_buffered_for_a_mid_turn_write() {
     let _tmux = install_live_tmux_delivery(&server_state, &run_id, 6, "boss-6");
     let probe_id = server_state.queue_probe(run_id.clone(), "status?".into(), false);
 
-    let stop = boss_engine_runtime::events_socket::IncomingHookEvent::for_test(
+    let stop = boss_engine_app_fixtures::hook_event(
         WorkerEvent::Stop {
             session_id: "sess-1".into(),
             stop_hook_active: false,
@@ -828,7 +826,7 @@ async fn probe_multi_tool_post_tool_use_does_not_escalate_spam() {
     let probe_id = server_state.queue_probe(run_id.to_owned(), "redirect now".into(), true);
 
     for tool in ["Bash", "Edit", "Read"] {
-        let post_tool_use = boss_engine_runtime::events_socket::IncomingHookEvent::for_test(
+        let post_tool_use = boss_engine_app_fixtures::hook_event(
             WorkerEvent::PostToolUse {
                 session_id: "claude-sess-1".into(),
                 tool_name: tool.into(),
@@ -879,7 +877,7 @@ async fn probe_defers_through_fanout_then_delivers_on_stop() {
     let probe_id = server_state.queue_probe(run_id.clone(), "please pivot".into(), true);
 
     // Mid-turn tool boundary via full fan-out (production shape).
-    let post_tool_use = boss_engine_runtime::events_socket::IncomingHookEvent::for_test(
+    let post_tool_use = boss_engine_app_fixtures::hook_event(
         WorkerEvent::PostToolUse {
             session_id: "claude-sess-1".into(),
             tool_name: "Bash".into(),
@@ -905,7 +903,7 @@ async fn probe_defers_through_fanout_then_delivers_on_stop() {
 
     // Turn ends: Stop flips activity to Idle, then probe dispatches.
 
-    let stop = boss_engine_runtime::events_socket::IncomingHookEvent::for_test(
+    let stop = boss_engine_app_fixtures::hook_event(
         WorkerEvent::Stop {
             session_id: "claude-sess-1".into(),
             stop_hook_active: false,
@@ -932,7 +930,7 @@ async fn probe_defers_through_fanout_then_delivers_on_stop() {
         Some(ProbeDeliveryState::Injected),
         "written on the boundary; delivered when the worker takes it as its prompt",
     );
-    let submitted = boss_engine_runtime::events_socket::IncomingHookEvent::for_test(
+    let submitted = boss_engine_app_fixtures::hook_event(
         WorkerEvent::UserPromptSubmit {
             session_id: "claude-sess-1".into(),
             prompt: "please pivot".to_owned(),
@@ -961,7 +959,7 @@ async fn dispatch_probe_on_stop_refuses_when_live_state_missing() {
 
     let probe_id = server_state.queue_probe(run_id.clone(), "hello?".into(), false);
 
-    let stop = boss_engine_runtime::events_socket::IncomingHookEvent::for_test(
+    let stop = boss_engine_app_fixtures::hook_event(
         WorkerEvent::Stop {
             session_id: "sess-1".into(),
             stop_hook_active: false,
@@ -1003,7 +1001,7 @@ async fn a_pane_write_raced_by_concurrent_teardown_settles_orphaned_not_consumed
         take_state.worker_registry.take_slot_for_run(&take_run);
     });
 
-    let stop = boss_engine_runtime::events_socket::IncomingHookEvent::for_test(
+    let stop = boss_engine_app_fixtures::hook_event(
         WorkerEvent::Stop {
             session_id: "sess-1".into(),
             stop_hook_active: false,
@@ -1053,7 +1051,7 @@ async fn dispatch_probe_on_stop_refuses_when_slot_mapping_is_already_gone() {
     let probe_id = server_state.queue_probe(run_id.clone(), "status?".into(), false);
     server_state.worker_registry.take_slot_for_run(&run_id);
 
-    let stop = boss_engine_runtime::events_socket::IncomingHookEvent::for_test(
+    let stop = boss_engine_app_fixtures::hook_event(
         WorkerEvent::Stop {
             session_id: "sess-1".into(),
             stop_hook_active: false,

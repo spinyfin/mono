@@ -39,8 +39,8 @@ use boss_protocol::WorkerEvent;
 
 /// A `PostToolUse` hook event for `run_id`, the boundary the mid-turn probe
 /// path fires on.
-fn post_tool_use(run_id: &str) -> boss_engine_runtime::events_socket::IncomingHookEvent {
-    boss_engine_runtime::events_socket::IncomingHookEvent::for_test(
+fn post_tool_use(run_id: &str) -> boss_engine_app_fixtures::IncomingHookEvent {
+    boss_engine_app_fixtures::hook_event(
         WorkerEvent::PostToolUse {
             session_id: "claude-sess-1".into(),
             tool_name: "Bash".into(),
@@ -54,8 +54,8 @@ fn post_tool_use(run_id: &str) -> boss_engine_runtime::events_socket::IncomingHo
 
 /// The driver taking the composer's contents as its next prompt: the
 /// evidence that a write into a parked pane was delivered.
-fn prompt_submitted(run_id: &str, prompt: &str) -> boss_engine_runtime::events_socket::IncomingHookEvent {
-    boss_engine_runtime::events_socket::IncomingHookEvent::for_test(
+fn prompt_submitted(run_id: &str, prompt: &str) -> boss_engine_app_fixtures::IncomingHookEvent {
+    boss_engine_app_fixtures::hook_event(
         WorkerEvent::UserPromptSubmit {
             session_id: "claude-sess-1".into(),
             prompt: prompt.to_owned(),
@@ -324,7 +324,7 @@ async fn a_second_probe_waits_for_the_first_probes_reply_cycle() {
     // cannot acknowledge a message still waiting in the input queue.
     dispatch_live_worker_state(&server_state, &prompt_submitted(&run_id, &text)).await;
     // The turn boundary takes the first probe's reply, freeing the slot.
-    let stop = boss_engine_runtime::events_socket::IncomingHookEvent::for_test(
+    let stop = boss_engine_app_fixtures::hook_event(
         WorkerEvent::Stop {
             session_id: "claude-sess-1".into(),
             stop_hook_active: false,
@@ -689,8 +689,8 @@ async fn lifecycle_transition_for_an_unqueued_id_creates_no_record() {
 // and every exit from the drain path is named.
 
 /// A `Stop`/turn-boundary hook event for `run_id`.
-fn stop_event(run_id: &str) -> boss_engine_runtime::events_socket::IncomingHookEvent {
-    boss_engine_runtime::events_socket::IncomingHookEvent::for_test(
+fn stop_event(run_id: &str) -> boss_engine_app_fixtures::IncomingHookEvent {
+    boss_engine_app_fixtures::hook_event(
         WorkerEvent::Stop {
             session_id: "claude-sess-1".into(),
             stop_hook_active: false,
@@ -967,7 +967,7 @@ async fn every_exit_from_the_stop_drain_path_names_itself() {
     );
 
     // A boundary with no run id: nothing to look a queue up by.
-    let anonymous = boss_engine_runtime::events_socket::IncomingHookEvent::for_test(
+    let anonymous = boss_engine_app_fixtures::hook_event(
         WorkerEvent::Stop {
             session_id: "sess".into(),
             stop_hook_active: false,

@@ -126,7 +126,7 @@ async fn held_count_counts_out_of_scope_rows_once_focus_mode_is_recorded() {
         "held_count ignores out-of-scope rows until drain records focus_mode"
     );
 
-    state.execution_coordinator.drain_ready_queue_for_test().await;
+    state.drain_ready_queue().await;
     assert_eq!(
         state
             .work_db

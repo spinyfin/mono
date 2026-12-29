@@ -1378,8 +1378,8 @@ fn test_server_state_with_no_pr() -> (Arc<ServerState>, tempfile::TempDir) {
         None,
         None,
         ServerStateOverrides::builder()
-            .cube_client(Arc::new(boss_engine_runtime::test_support::AlwaysSucceedsCube))
-            .execution_runner(Arc::new(boss_engine_runtime::test_support::AlwaysSucceedsRunner))
+            .cube_client(boss_engine_app_fixtures::always_succeeds_cube())
+            .execution_runner(boss_engine_app_fixtures::always_succeeds_runner())
             .pr_detector(Arc::new(NoPrDetector))
             .build(),
     )

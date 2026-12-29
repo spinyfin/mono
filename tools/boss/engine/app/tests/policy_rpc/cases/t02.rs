@@ -54,7 +54,7 @@ async fn dispatch_persists_transcript_path_even_without_slot_mapping() {
         "precondition: slot mapping must be absent for this regression",
     );
 
-    let event = boss_engine_runtime::events_socket::IncomingHookEvent::for_test(
+    let event = boss_engine_app_fixtures::hook_event(
         WorkerEvent::PostToolUse {
             session_id: "claude-sess-1".into(),
             tool_name: "Bash".into(),
@@ -118,7 +118,7 @@ async fn dispatch_persists_cost_for_never_finalized_run_and_dedupes_rounds() {
     )
     .unwrap();
 
-    let event = boss_engine_runtime::events_socket::IncomingHookEvent::for_test(
+    let event = boss_engine_app_fixtures::hook_event(
         WorkerEvent::PostToolUse {
             session_id: "cost-session".into(),
             tool_name: "Bash".into(),
@@ -223,7 +223,7 @@ async fn dispatch_leaves_agent_active_null_without_turn_duration() {
     )
     .unwrap();
 
-    let event = boss_engine_runtime::events_socket::IncomingHookEvent::for_test(
+    let event = boss_engine_app_fixtures::hook_event(
         WorkerEvent::Stop {
             session_id: "duration-session".into(),
             stop_hook_active: false,
@@ -280,7 +280,7 @@ async fn dispatch_clears_known_cache_ttl_split_when_later_usage_is_unsplit() {
         ),
     )
     .unwrap();
-    let event = boss_engine_runtime::events_socket::IncomingHookEvent::for_test(
+    let event = boss_engine_app_fixtures::hook_event(
         WorkerEvent::PostToolUse {
             session_id: "ttl-session".into(),
             tool_name: "Bash".into(),
@@ -388,7 +388,7 @@ async fn transcript_replacement_clears_cost_fields_missing_from_the_new_generati
         ),
     )
     .unwrap();
-    let event = boss_engine_runtime::events_socket::IncomingHookEvent::for_test(
+    let event = boss_engine_app_fixtures::hook_event(
         WorkerEvent::PostToolUse {
             session_id: "rewrite-session".into(),
             tool_name: "Bash".into(),
@@ -510,7 +510,7 @@ async fn stop_settle_captures_usage_and_duration_appended_after_boundary() {
         .await
         .unwrap();
     });
-    let event = boss_engine_runtime::events_socket::IncomingHookEvent::for_test(
+    let event = boss_engine_app_fixtures::hook_event(
         WorkerEvent::Stop {
             session_id: "settle-session".into(),
             stop_hook_active: false,
@@ -576,7 +576,7 @@ async fn dispatch_assigns_virtual_slot_to_remote_worker() {
         "precondition: a remote run never gets a slot from the spawn flow",
     );
 
-    let event = boss_engine_runtime::events_socket::IncomingHookEvent::for_test(
+    let event = boss_engine_app_fixtures::hook_event(
         WorkerEvent::PostToolUse {
             session_id: "claude-sess-1".into(),
             tool_name: "Bash".into(),
@@ -787,7 +787,7 @@ async fn retained_remote_worker_release(completed: bool) {
         .unwrap();
     boss_engine_runtime::test_support::record_remote_test_recovery(db, &execution.id, "zakalwe");
     db.set_run_remote_pid_for_execution(&execution.id, 4242).unwrap();
-    let event = boss_engine_runtime::events_socket::IncomingHookEvent::for_test(
+    let event = boss_engine_app_fixtures::hook_event(
         WorkerEvent::PostToolUse {
             session_id: "claude-sess-1".into(),
             tool_name: "Bash".into(),
@@ -917,7 +917,7 @@ async fn retained_remote_worker_release(completed: bool) {
         "zakalwe",
     )
     .unwrap();
-    let next_event = boss_engine_runtime::events_socket::IncomingHookEvent::for_test(
+    let next_event = boss_engine_app_fixtures::hook_event(
         WorkerEvent::PostToolUse {
             session_id: "claude-sess-2".into(),
             tool_name: "Bash".into(),
@@ -982,7 +982,7 @@ async fn dispatch_skips_virtual_slot_for_settled_remote_execution() {
         .mark_execution_orphaned(&execution.id, "test: settled before late hook")
         .unwrap();
 
-    let event = boss_engine_runtime::events_socket::IncomingHookEvent::for_test(
+    let event = boss_engine_app_fixtures::hook_event(
         WorkerEvent::Stop {
             session_id: "claude-sess-1".into(),
             stop_hook_active: false,
@@ -1068,7 +1068,7 @@ async fn dispatch_persists_transcript_path_when_payload_carries_execution_id() {
     // exactly — the entire point of the regression is that the
     // dispatcher must successfully persist when handed this
     // shape.
-    let event = boss_engine_runtime::events_socket::IncomingHookEvent::for_test(
+    let event = boss_engine_app_fixtures::hook_event(
         WorkerEvent::PostToolUse {
             session_id: "claude-sess-1".into(),
             tool_name: "Bash".into(),
@@ -1126,7 +1126,7 @@ async fn dispatch_records_row_missing_when_no_run_exists_for_execution() {
     // exists but has no `work_runs` row yet, mirroring the
     // race where a hook arrives before the run is inserted.
 
-    let event = boss_engine_runtime::events_socket::IncomingHookEvent::for_test(
+    let event = boss_engine_app_fixtures::hook_event(
         WorkerEvent::SessionStart {
             session_id: "claude-sess-1".into(),
             source: boss_protocol::SessionStartSource::Startup,
@@ -1209,7 +1209,7 @@ async fn dispatch_persists_transcript_path_from_cache_when_payload_omits_it() {
     server_state.worker_registry.register_run_slot(execution.id.clone(), 5);
 
     // Step 1: SessionStart populates the cache AND the row.
-    let session_start = boss_engine_runtime::events_socket::IncomingHookEvent::for_test(
+    let session_start = boss_engine_app_fixtures::hook_event(
         WorkerEvent::SessionStart {
             session_id: "claude-sess-1".into(),
             source: SessionStartSource::Startup,
@@ -1247,7 +1247,7 @@ async fn dispatch_persists_transcript_path_from_cache_when_payload_omits_it() {
     // Step 3: PostToolUse with NO transcript_path on the
     // payload. Pre-fix this was a silent drop; post-fix the
     // cached path is persisted.
-    let post_tool_use = boss_engine_runtime::events_socket::IncomingHookEvent::for_test(
+    let post_tool_use = boss_engine_app_fixtures::hook_event(
         WorkerEvent::PostToolUse {
             session_id: "claude-sess-1".into(),
             tool_name: "Bash".into(),
@@ -1369,7 +1369,7 @@ async fn dispatch_real_post_tool_use_updates_real_trigger_fields() {
         resolver,
     );
 
-    let event = boss_engine_runtime::events_socket::IncomingHookEvent::for_test(
+    let event = boss_engine_app_fixtures::hook_event(
         WorkerEvent::PostToolUse {
             session_id: "claude-sess-1".into(),
             tool_name: "Bash".into(),
@@ -1467,7 +1467,7 @@ async fn live_status_debug_slot_transcript_path_resolves_after_hook_event() {
         .register_spawn(slot_id, execution.id.clone(), "claude-opus-4-7", 0, None);
 
     let path = "/home/u/.claude/projects/foo/sess-1.jsonl";
-    let event = boss_engine_runtime::events_socket::IncomingHookEvent::for_test(
+    let event = boss_engine_app_fixtures::hook_event(
         WorkerEvent::PostToolUse {
             session_id: "claude-sess-1".into(),
             tool_name: "Bash".into(),
@@ -1550,7 +1550,7 @@ async fn transcript_path_resolver_resolves_execution_id_after_hook_persist() {
     );
 
     let path = "/home/u/.claude/projects/foo/sess-1.jsonl";
-    let event = boss_engine_runtime::events_socket::IncomingHookEvent::for_test(
+    let event = boss_engine_app_fixtures::hook_event(
         WorkerEvent::SessionStart {
             session_id: "claude-sess-1".into(),
             source: boss_protocol::SessionStartSource::Startup,
@@ -1674,7 +1674,7 @@ async fn tail_transcript_resolver_surfaces_path_via_both_namespaces() {
         .unwrap();
 
     let path = "/home/u/.claude/projects/foo/sess-1.jsonl";
-    let event = boss_engine_runtime::events_socket::IncomingHookEvent::for_test(
+    let event = boss_engine_app_fixtures::hook_event(
         WorkerEvent::SessionStart {
             session_id: "claude-sess-1".into(),
             source: boss_protocol::SessionStartSource::Startup,
@@ -2803,7 +2803,7 @@ async fn hook_for_terminal_execution_is_counted_not_silently_dropped() {
         .hook_events_for_terminal_execution;
 
     // The (supposedly-dead) worker is still emitting hooks.
-    let late_hook = boss_engine_runtime::events_socket::IncomingHookEvent::for_test(
+    let late_hook = boss_engine_app_fixtures::hook_event(
         WorkerEvent::PostToolUse {
             session_id: "sess-late".into(),
             tool_name: "Bash".into(),
@@ -2854,7 +2854,7 @@ async fn hook_for_live_execution_without_slot_is_not_counted_as_reconcile() {
         .snapshot()
         .hook_events_for_terminal_execution;
 
-    let early_hook = boss_engine_runtime::events_socket::IncomingHookEvent::for_test(
+    let early_hook = boss_engine_app_fixtures::hook_event(
         WorkerEvent::PostToolUse {
             session_id: "sess-early".into(),
             tool_name: "Bash".into(),

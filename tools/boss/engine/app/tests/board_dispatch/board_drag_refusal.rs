@@ -570,7 +570,7 @@ async fn bounced_review_at_a_full_pool_queues_and_lifts_the_churn_guard_stop() {
             pool.release_worker_if_execution(&claim.worker_id, "occupied-review-0", None)
                 .await
         );
-        let _ = state.execution_coordinator.drain_ready_queue_for_test().await;
+        let _ = state.drain_ready_queue().await;
         let mut status = state.work_db.get_execution(&executions[0].id).unwrap().status;
         for _ in 0..200 {
             if status != boss_protocol::ExecutionStatus::Ready {

@@ -240,7 +240,7 @@ async fn revision_delivery_automatically_regenerates_guide_and_preserves_feedbac
     while db.get_execution(guide_execution).unwrap().status != ExecutionStatus::Running {
         db.reconcile_pr_review_guide_attempts_with_live_runs(&Default::default(), &|_| false)
             .unwrap();
-        let _ = state.execution_coordinator.drain_ready_queue_for_test().await;
+        let _ = state.drain_ready_queue().await;
         let exec = db.get_execution(guide_execution).unwrap();
         if exec.status == ExecutionStatus::Running {
             break;

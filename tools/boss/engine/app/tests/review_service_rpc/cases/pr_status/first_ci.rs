@@ -158,12 +158,8 @@ async fn turning_the_watch_flag_off_stops_a_running_watcher() {
 
 /// The command a worker's `cube pr create` / `cube pr update` ran, as the hook
 /// reports it once it has finished.
-fn cube_pr_event(
-    execution_id: &str,
-    command: &str,
-    output: &str,
-) -> boss_engine_runtime::events_socket::IncomingHookEvent {
-    boss_engine_runtime::events_socket::IncomingHookEvent::for_test(
+fn cube_pr_event(execution_id: &str, command: &str, output: &str) -> boss_engine_app_fixtures::IncomingHookEvent {
+    boss_engine_app_fixtures::hook_event(
         boss_protocol::WorkerEvent::PostToolUse {
             session_id: "sess".into(),
             tool_name: "Bash".into(),

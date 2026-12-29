@@ -26,11 +26,11 @@ const NAME: &str = "Tidy the importer";
 
 type Runner = Arc<tmux_stub::RecordingPaneRunner>;
 
-fn hook(event: WorkerEvent, run_id: &str) -> boss_engine_runtime::events_socket::IncomingHookEvent {
-    boss_engine_runtime::events_socket::IncomingHookEvent::for_test(event, Some(run_id.to_owned()), None)
+fn hook(event: WorkerEvent, run_id: &str) -> boss_engine_app_fixtures::IncomingHookEvent {
+    boss_engine_app_fixtures::hook_event(event, Some(run_id.to_owned()), None)
 }
 
-fn stop(run_id: &str) -> boss_engine_runtime::events_socket::IncomingHookEvent {
+fn stop(run_id: &str) -> boss_engine_app_fixtures::IncomingHookEvent {
     hook(
         WorkerEvent::Stop {
             session_id: "test-sess".into(),
