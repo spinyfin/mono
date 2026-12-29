@@ -357,7 +357,7 @@ class DecisionTest(unittest.TestCase):
 
     def test_manual_rust_query_matches_integrity_helper(self):
         script = (BUILDKITE / 'steps' / 'clippy-manual-targets.sh').read_text()
-        # Shell source keeps extra backslashes inside the double-quoted cquery;
+        # Shell source keeps extra backslashes inside the double-quoted query;
         # after expansion it is the same expression MANUAL_RUST_QUERY passes to
         # `bazel query`.
         self.assertIn(
@@ -1261,7 +1261,7 @@ class AssemblySelectionTest(unittest.TestCase):
             stub.chmod(0o755)
             query_bazel = root / 'real-bazel'
             query_bazel.write_text('#!/bin/bash\n'
-                                   'if [[ " $* " == *" query "* ]]; then\n'
+                                   'if [[ " $* " == *" --output=streamed_jsonproto "* ]]; then\n'
                                    '  cat "$GRAPH"; exit "$QUERY_STATUS"\n'
                                    'fi\n')
             (root / 'graph.jsonl').write_text(graph_lines() if graph is None else graph)
