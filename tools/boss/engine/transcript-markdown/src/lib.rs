@@ -1939,6 +1939,12 @@ mod tests {
     }
 
     #[test]
+    fn strip_markdown_handles_blockquoted_and_unclosed_indented_fences() {
+        assert_eq!(strip_markdown("> ```\n> inside\n> ```\nafter\n"), "inside\nafter\n");
+        assert_eq!(strip_markdown("```\n    ```\ntail\n"), "```\ntail\n");
+    }
+
+    #[test]
     fn render_text_produces_plain_text() {
         let events = parse_transcript(concat!(
             "{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"hi\"}]}}\n",

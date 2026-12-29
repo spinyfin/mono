@@ -18,7 +18,6 @@ const MEASURED_REWRITES: &[(&str, &str)] = &[
     ),
     ("probe b  \t  mixed\tend", "probe b     mixed end"),
     ("probe six \u{1b}[31mred\u{1b}[0m done", "probe six red done"),
-    ("probe bk \u{1b}_bk;t=1792517979290\u{07}next", "probe bk next"),
     ("probe f \u{1b}[2K\u{1b}[1;5H\u{1b}[?25l moved", "probe f  moved"),
     (
         "probe e osc \u{1b}]0;title\u{07} after \u{1b}]8;;http://x\u{1b}\\link\u{1b}]8;;\u{1b}\\ end",
@@ -98,6 +97,20 @@ fn output_is_a_fixed_point_with_no_tabs_carriage_returns_or_escapes() {
             "composer would still rewrite {once:?}"
         );
     }
+}
+
+#[test]
+fn strips_bel_terminated_apc_sequences() {
+    let once = composer_stable("probe bk \u{1b}_bk;t=1792517979290\u{07}next");
+    assert_eq!(once, "probe bk next");
+    assert_eq!(composer_stable(&once), once);
+}
+
+#[test]
+fn escape_sequence_between_cr_and_lf_preserves_both_line_breaks() {
+    assert_eq!(composer_stable("a\r\u{1b}[K\nb"), "a\n\nb");
+    assert_eq!(composer_stable("a\r\u{1b}]0;title\u{07}\nb"), "a\n\nb");
+    assert_eq!(composer_stable("a\r\u{1b}M\nb"), "a\n\nb");
 }
 
 #[test]

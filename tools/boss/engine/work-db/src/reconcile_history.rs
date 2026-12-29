@@ -25,7 +25,26 @@ fn insert(conn: &Connection, id: &str, epoch: i64, detail: &str, basis: &str) ->
 }
 
 fn partition_legacy_records(description: &str) -> (String, Vec<(i64, &str)>) {
-    let closed = boss_pr_template::closed_fenced_code_block_ranges(description);
+    let mut protected = Vec::new();
+    let mut scan_from = 0usize;
+    while scan_from < description.len() {
+        let slice = &description[scan_from..];
+        let closed = boss_pr_template::closed_fenced_code_block_ranges(slice);
+        protected.extend(closed.iter().map(|r| (scan_from + r.start)..(scan_from + r.end)));
+        let all = boss_pr_template::fenced_code_block_ranges(slice);
+        let Some(unclosed) = all.into_iter().find(|r| !closed.contains(r)) else {
+            break;
+        };
+        // Resume after the unclosed opener line so later closed fences still
+        // protect their contents.
+        let next = slice[unclosed.start..]
+            .find('\n')
+            .map(|rel| scan_from + unclosed.start + rel + 1);
+        match next {
+            Some(pos) if pos > scan_from => scan_from = pos,
+            _ => break,
+        }
+    }
     let mut brief = String::new();
     let mut records = Vec::new();
     // Appenders owned the newline BEFORE their record. Preserve all
@@ -34,7 +53,7 @@ fn partition_legacy_records(description: &str) -> (String, Vec<(i64, &str)>) {
     for (index, line) in description.split('\n').enumerate() {
         let start = offset;
         offset += line.len() + 1;
-        let fenced = closed.iter().any(|range| start < range.end && offset > range.start);
+        let fenced = protected.iter().any(|range| start < range.end && offset > range.start);
         if !fenced && let Some(epoch) = legacy_epoch(line) {
             records.push((epoch, line));
             continue;

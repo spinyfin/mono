@@ -2179,10 +2179,16 @@ fn unclosed_fence_close(text: &str) -> Option<String> {
     if boss_pr_template::closed_fenced_code_block_ranges(text).contains(&range) {
         return None;
     }
-    let opener = text[range.start..].lines().next()?.trim_start();
+    let line_start = text[..range.start].rfind('\n').map_or(0, |i| i + 1);
+    let prefix: String = text[line_start..range.start]
+        .chars()
+        .map(|c| if c == '>' { '>' } else { ' ' })
+        .collect();
+    let opener = text[range.start..].lines().next()?;
     let marker = opener.chars().next().filter(|c| *c == '`' || *c == '~')?;
     let width = opener.chars().take_while(|&c| c == marker).count().max(3);
-    Some(std::iter::repeat_n(marker, width).collect())
+    let fence: String = std::iter::repeat_n(marker, width).collect();
+    Some(format!("{prefix}{fence}"))
 }
 
 pub(crate) fn bound_text(text: &str, limit: usize) -> String {

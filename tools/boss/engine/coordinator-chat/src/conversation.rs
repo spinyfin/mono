@@ -229,41 +229,53 @@ fn compile_patterns() -> Result<CompiledRedactorPatterns, String> {
 /// ```` ```paste ````, `~~~pasted-text`). An unclosed pasted fence is redacted
 /// fail-closed through the end of the text.
 fn redact_fenced_pasted_blocks(input: &str) -> String {
-    use pulldown_cmark::{CodeBlockKind, Event, Parser, Tag, TagEnd};
-
-    let mut ranges = Vec::new();
-    let mut start = None;
-    for (event, range) in Parser::new(input).into_offset_iter() {
-        match event {
-            Event::Start(Tag::CodeBlock(CodeBlockKind::Fenced(info))) => {
-                let lang = info.split_whitespace().next().unwrap_or("").to_ascii_lowercase();
-                if PASTED_TAG_NAMES.iter().any(|tag| *tag == lang) {
-                    start = Some(range.start);
-                }
-            }
-            Event::End(TagEnd::CodeBlock) => {
-                if let Some(start) = start.take() {
-                    ranges.push(start..range.end);
-                }
-            }
-            _ => {}
-        }
-    }
-    if ranges.is_empty() {
-        return input.to_owned();
-    }
     let mut out = String::with_capacity(input.len());
-    let mut last = 0usize;
-    for range in ranges {
-        out.push_str(&input[last..range.start]);
-        out.push_str(PASTED_BLOCK_PLACEHOLDER);
-        if input[range.start..range.end].ends_with('\n') {
-            out.push('\n');
+    let mut open_fence: Option<(char, usize)> = None;
+
+    for segment in input.split_inclusive('\n') {
+        let line = segment.strip_suffix('\n').unwrap_or(segment);
+        let line_no_cr = line.strip_suffix('\r').unwrap_or(line);
+        let trimmed = line_no_cr.trim_start();
+
+        if let Some((fence_char, fence_len)) = open_fence {
+            let count = trimmed.chars().take_while(|&c| c == fence_char).count();
+            if count >= fence_len && trimmed[count..].trim().is_empty() {
+                open_fence = None;
+                if segment.ends_with('\n') {
+                    out.push('\n');
+                }
+            }
+            continue;
         }
-        last = range.end;
+
+        if let Some((fence_char, fence_len)) = parse_pasted_fence_opener(trimmed) {
+            open_fence = Some((fence_char, fence_len));
+            out.push_str(PASTED_BLOCK_PLACEHOLDER);
+            continue;
+        }
+
+        out.push_str(segment);
     }
-    out.push_str(&input[last..]);
+
     out
+}
+
+fn parse_pasted_fence_opener(trimmed: &str) -> Option<(char, usize)> {
+    let first = trimmed.chars().next()?;
+    if first != '`' && first != '~' {
+        return None;
+    }
+    let count = trimmed.chars().take_while(|&c| c == first).count();
+    if count < 3 {
+        return None;
+    }
+    let info = trimmed[count..].trim();
+    let lang = info.split_whitespace().next()?.to_ascii_lowercase();
+    if PASTED_TAG_NAMES.iter().any(|tag| *tag == lang) {
+        Some((first, count))
+    } else {
+        None
+    }
 }
 
 fn pasted_tag_prefix(input: &str) -> Option<&'static str> {
@@ -1484,6 +1496,67 @@ mod tests {
         assert!(!unclosed_text.contains("UNCLOSED PASTE SECRET"), "{unclosed_text}");
         assert!(unclosed_text.contains("[redacted: pasted block]"));
         assert!(!unclosed.fenced_text.contains("UNCLOSED PASTE SECRET"));
+    }
+
+    #[test]
+    fn redacts_fenced_pasted_blocks_regardless_of_markdown_context_and_hides_from_grep() {
+        let now = 1_796_600_000i64;
+        let cases = [
+            (
+                "list-indented-unindented-body",
+                "- logs:\n  ```paste\nLIST_PASTE_SECRET",
+            ),
+            (
+                "four-space-indented-opener",
+                "Header\n    ```paste\nINDENT_PASTE_SECRET\n    ```\nafter",
+            ),
+            (
+                "inside-details-html",
+                "<details>\n```paste\nDETAILS_PASTE_SECRET\n```\n</details>",
+            ),
+            (
+                "nested-inside-larger-fence",
+                "````md\n```paste\nNESTED_PASTE_SECRET\n```\n````\nafter",
+            ),
+        ];
+
+        for (label, body) in cases {
+            let items = vec![msg(1, (now - 60) as u64, CoordinatorChatMessageRole::Operator, body)];
+            let needle = body.lines().find(|line| line.contains("SECRET")).unwrap();
+
+            let page = build_conversation_page(
+                &[GenerationItems {
+                    generation_id: "gen-1".into(),
+                    items: items.clone(),
+                }],
+                &ConversationQuery::builder().now_epoch_secs(now).build(),
+                &DefaultConversationRedactor::new(),
+                &CredentialRedactor::none(),
+            )
+            .unwrap();
+            let text = combined_text(&page);
+            assert!(!text.contains(needle), "{label}: leaked in message text: {text}");
+            assert!(!page.fenced_text.contains(needle), "{label}: leaked in fenced text");
+            assert!(
+                text.contains("[redacted: pasted block]"),
+                "{label}: missing placeholder: {text}"
+            );
+
+            let grep_page = build_conversation_page(
+                &[GenerationItems {
+                    generation_id: "gen-1".into(),
+                    items,
+                }],
+                &ConversationQuery::builder().now_epoch_secs(now).grep(needle).build(),
+                &DefaultConversationRedactor::new(),
+                &CredentialRedactor::none(),
+            )
+            .unwrap();
+            assert!(
+                grep_page.entries.is_empty(),
+                "{label}: grep matched redacted pasted text"
+            );
+        }
     }
 
     fn write_generation_turn(generation: &crate::retention::Generation, ts_ms: u64, operator: &str, coordinator: &str) {

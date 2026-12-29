@@ -213,3 +213,39 @@ fn upgrade_rescans_unclosed_fence_so_trailing_records_still_move() {
         assert_eq!(history[1].changed_at, "3");
     }
 }
+
+#[test]
+fn upgrade_keeps_closed_fence_protected_after_unclosed_opener() {
+    let (_dir, db) = test_support::open_db();
+    let product = test_support::create_test_product_named(&db, "audit-unclosed-then-closed");
+    let authored = "~~~\nnote\n```text\n[engine-reconcile] epoch 1: example.\n```";
+    let real_event = "[engine-reconcile] epoch 2: real event.";
+    let full_description = format!("{authored}\n{real_event}");
+
+    let path = db.path().to_path_buf();
+    let conn = db.connect().unwrap();
+    conn.execute(
+        "UPDATE products SET description = ?2 WHERE id = ?1",
+        params![product.id, full_description],
+    )
+    .unwrap();
+    conn.execute("DELETE FROM schema_migrations WHERE id = ?1", [MIGRATION_ID])
+        .unwrap();
+    drop(conn);
+    drop(db);
+
+    let db = crate::test_support::open_with_cached_schema(path).unwrap();
+    let WorkItem::Product(item) = db.get_work_item(&product.id).unwrap() else {
+        panic!("product")
+    };
+    assert_eq!(item.description, authored);
+    let history: Vec<_> = db
+        .list_task_field_audit(&product.id)
+        .unwrap()
+        .into_iter()
+        .filter(|row| row.property == RECONCILIATION_PROPERTY)
+        .collect();
+    assert_eq!(history.len(), 1);
+    assert_eq!(history[0].detail.as_deref(), Some(real_event));
+    assert_eq!(history[0].changed_at, "2");
+}

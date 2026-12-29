@@ -110,6 +110,15 @@ pub fn composer_stable(text: &str) -> String {
                 _ => self.skip_lf = false,
             }
         }
+        fn csi_dispatch(&mut self, _params: &anstyle_parse::Params, _intermediates: &[u8], _ignore: bool, _action: u8) {
+            self.skip_lf = false;
+        }
+        fn osc_dispatch(&mut self, _params: &[&[u8]], _bell_terminated: bool) {
+            self.skip_lf = false;
+        }
+        fn esc_dispatch(&mut self, _intermediates: &[u8], _ignore: bool, _byte: u8) {
+            self.skip_lf = false;
+        }
     }
     let mut stable = Stable {
         out: String::with_capacity(text.len()),
