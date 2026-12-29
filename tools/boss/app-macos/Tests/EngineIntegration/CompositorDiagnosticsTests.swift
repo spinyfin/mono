@@ -1,6 +1,7 @@
 import AppKit
 import QuartzCore
 import SwiftUI
+import UpdateCore
 import XCTest
 @testable import Boss
 
@@ -51,6 +52,21 @@ final class CompositorDiagnosticsTests: XCTestCase {
         XCTAssertTrue(fixed.unpathedShadows.isEmpty)
     }
 
+    func testInventoryFindsTransparentUnpathedShadow() throws {
+        let window = makeWindow()
+        defer { window.close() }
+        let view = NSView(frame: window.contentLayoutRect)
+        view.wantsLayer = true
+        window.contentView = view
+        let root = try XCTUnwrap(view.layer)
+        root.shadowOpacity = 0.5
+        root.shadowColor = NSColor.black.withAlphaComponent(0).cgColor
+        root.shadowRadius = 4
+        XCTAssertFalse(CompositorLayerInventory(window: window).unpathedShadows.isEmpty)
+        root.shadowRadius = 0
+        XCTAssertTrue(CompositorLayerInventory(window: window).unpathedShadows.isEmpty)
+    }
+
     func testExplicitShadowTracksResizeWithoutImplicitAnimation() throws {
         let view = CompositorShadowView()
         view.frame = CGRect(x: 0, y: 0, width: 100, height: 40)
@@ -58,7 +74,6 @@ final class CompositorDiagnosticsTests: XCTestCase {
         view.layoutSubtreeIfNeeded()
         XCTAssertEqual(view.layer?.shadowPath?.boundingBoxOfPath, view.bounds)
         view.setFrameSize(CGSize(width: 260, height: 80))
-        view.needsLayout = true
         view.layoutSubtreeIfNeeded()
         XCTAssertEqual(view.layer?.shadowPath?.boundingBoxOfPath, view.bounds)
         XCTAssertTrue(view.layer?.animationKeys()?.isEmpty ?? true)
@@ -142,6 +157,11 @@ final class CompositorDiagnosticsTests: XCTestCase {
                 let result = inventory(window)
                 XCTAssertEqual(result.unpathedShadows.isEmpty, shadows)
                 XCTAssertEqual(result.endlessAnimations.isEmpty, progress)
+                if shadows {
+                    assertExplicitShadows(window)
+                } else {
+                    XCTAssertTrue(result.namedExplicitShadows.isEmpty)
+                }
                 print("COMPOSITOR_MATRIX explicitShadows=\(shadows) staticProgress=\(progress): endless=\(result.endlessAnimations.count), unpathed=\(result.unpathedShadows.count)")
                 try saveInventory(result, name: "cards-shadows-\(shadows)-static-\(progress)")
             }
@@ -184,7 +204,73 @@ final class CompositorDiagnosticsTests: XCTestCase {
             await settle(scenario.window)
             XCTAssertTrue(scenario.window.contentView === root)
             XCTAssertEqual(inventory(scenario.window).unpathedShadows.isEmpty, enabled)
+            if enabled {
+                assertExplicitShadows(scenario.window)
+            } else {
+                XCTAssertTrue(inventory(scenario.window).namedExplicitShadows.isEmpty)
+            }
         }
+    }
+
+    func testCheckingToastFollowsWindowCompositorPolicyWithoutReplacingWindow() async throws {
+        let defaultsName = "BossCompositorToast.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: defaultsName)!
+        defer { UserDefaults.standard.removePersistentDomain(forName: defaultsName) }
+        let model = ChatViewModel(socketPath: "/tmp/boss-toast-\(UUID().uuidString).sock", defaults: defaults)
+        model.engine.simulateConnectedForTesting = true
+        model.isConnected = true
+        let updateModel = UpdateModel.placeholder()
+        let window = makeWindow()
+        defer { window.contentView = nil; window.close() }
+        window.contentView = NSHostingView(rootView: ContentView(model: model)
+            .environmentObject(model).environmentObject(updateModel))
+        let root = window.contentView
+        updateModel.setManualCheckFeedbackForTesting(.checking)
+        await settle(window)
+        XCTAssertTrue(inventory(window).endlessAnimations.isEmpty,
+                      "checking toast must not spin with static progress on")
+        assertExplicitShadows(window)
+
+        model.applyEventForTest(.featureFlagsList(flags: [
+            FeatureFlag(name: "macos_explicit_shadow_paths", description: "", category: "app",
+                defaultEnabled: true, enabled: false, capabilityPresent: nil)
+        ], experiments: []))
+        await settle(window)
+        XCTAssertTrue(window.contentView === root)
+        XCTAssertTrue(inventory(window).namedExplicitShadows.isEmpty)
+        XCTAssertFalse(inventory(window).unpathedShadows.isEmpty)
+
+        model.applyEventForTest(.featureFlagsList(flags: [
+            FeatureFlag(name: "macos_explicit_shadow_paths", description: "", category: "app",
+                defaultEnabled: true, enabled: true, capabilityPresent: nil)
+        ], experiments: []))
+        await settle(window)
+        XCTAssertTrue(window.contentView === root)
+        assertExplicitShadows(window)
+        XCTAssertTrue(inventory(window).unpathedShadows.isEmpty)
+        XCTAssertTrue(inventory(window).endlessAnimations.isEmpty)
+    }
+
+    func testDocumentWindowRootRestoresThinkingPulseFromLiveFlags() async throws {
+        let defaultsName = "BossCompositorDoc.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: defaultsName)!
+        defer { UserDefaults.standard.removePersistentDomain(forName: defaultsName) }
+        let model = ChatViewModel(socketPath: "/tmp/boss-doc-\(UUID().uuidString).sock", defaults: defaults)
+        let window = makeWindow()
+        defer { window.contentView = nil; window.close() }
+        window.contentView = NSHostingView(rootView: AnimationProbe().liveCompositorPolicy(model))
+        await settle(window)
+        XCTAssertTrue(inventory(window).endlessAnimations.isEmpty)
+        let symbol = try XCTUnwrap(inventory(window).entries.first { $0.owner.contains("ProgressSymbolView") }?.layer)
+        XCTAssertNil(symbol.animation(forKey: "progress"))
+        model.applyEventForTest(.featureFlagsList(flags: [
+            FeatureFlag(name: "macos_static_progress", description: "", category: "app",
+                defaultEnabled: true, enabled: false, capabilityPresent: nil)
+        ], experiments: []))
+        await settle(window)
+        XCTAssertNotNil(symbol.animation(forKey: "progress"),
+                        "document-window thinking pulse must follow macos_static_progress")
+        XCTAssertFalse(inventory(window).endlessAnimations.isEmpty)
     }
 
     private func probe(policy: CompositorPolicy, visible: Bool, reduceMotion: Bool = false) -> some View {
@@ -231,6 +317,16 @@ final class CompositorDiagnosticsTests: XCTestCase {
         XCTAssertTrue(result.unpathedShadows.isEmpty,
             "\(context): \(result.unpathedShadows)", file: file, line: line)
         print("COMPOSITOR_LAYERS \(context): layers=\(result.entries.count), endless=\(result.endlessAnimations.count), unpathed=\(result.unpathedShadows.count)")
+    }
+
+    private func assertExplicitShadows(_ window: NSWindow, file: StaticString = #filePath, line: UInt = #line) {
+        let named = inventory(window).namedExplicitShadows
+        XCTAssertFalse(named.isEmpty, "expected Boss explicit shadow layers", file: file, line: line)
+        for entry in named {
+            XCTAssertGreaterThan(entry.layer.shadowOpacity, 0, file: file, line: line)
+            XCTAssertNotNil(entry.layer.shadowPath, file: file, line: line)
+            XCTAssertEqual(entry.layer.shadowPath?.boundingBoxOfPath, entry.layer.bounds, file: file, line: line)
+        }
     }
 }
 

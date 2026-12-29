@@ -1331,7 +1331,10 @@ swift_library(
     testonly = True,
     srcs = ["Tests/EngineIntegration/CompositorDiagnosticsTests.swift"],
     module_name = "CompositorDiagnosticsTests",
-    deps = [":boss_mac_app_lib"],
+    deps = [
+        ":boss_mac_app_lib",
+        "//tools/boss/app-macos/Sources/UpdateCore",
+    ],
 )
 
 # Lets a test that hosts a window fail with the error its own body threw.

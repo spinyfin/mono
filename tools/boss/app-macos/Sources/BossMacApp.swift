@@ -118,6 +118,7 @@ struct BossMacApp: App {
         // content can be updated after it opens.
         Window("Boss", id: "async-markdown-viewer") {
             SecondaryWindowContent.asyncMarkdownViewer()
+                .liveCompositorPolicy(chatModel)
         }
         // Inject the viewer VM directly so the window observes its
         // `.loading -> .loaded` transition immediately, rather than waiting
@@ -137,6 +138,7 @@ struct BossMacApp: App {
         // handler — chore #12 of `project-design-doc-pointer.md`.
         WindowGroup("Design Doc", id: "design-renderer", for: DesignRendererContent.self) { $content in
             SecondaryWindowContent.designRenderer(content: content)
+                .liveCompositorPolicy(chatModel)
         }
         .environmentObject(chatModel)
         .environment(\.commentBackend, chatModel.commentBridge)

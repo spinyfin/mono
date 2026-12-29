@@ -731,7 +731,13 @@ struct WorkBoardCardView: View, @MainActor Equatable {
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(
             RoundedRectangle(cornerRadius: 12, style: .continuous)
-                .fill(cardBackground)
+                .fill(cardFillBase)
+                .overlay {
+                    if let tint = cardTint {
+                        RoundedRectangle(cornerRadius: 12, style: .continuous)
+                            .fill(tint)
+                    }
+                }
                 .brightness(isHovered && !snap.isSelected ? 0.04 : 0)
                 // Scoped to `isHovered` and to the background shape, and
                 // both halves of that matter — see `onHover` below.
@@ -770,7 +776,26 @@ struct WorkBoardCardView: View, @MainActor Equatable {
         }
     }
 
-    private var cardBackground: Color {
+    /// Opaque style fill. Translucent state tints sit on top of this so the
+    /// explicit shadow path cannot wash through selected, highlighted, blocked,
+    /// or deferred cards.
+    private var cardFillBase: Color {
+        switch snapshot.boardStyle {
+        case .classic, .airy:
+            return Color(nsColor: .windowBackgroundColor)
+        case .elevated:
+            // Distinct from the column's tinted panel (see `columnBackground`)
+            // so card boundaries stay legible without relying on the drop
+            // shadow alone — controlBackgroundColor renders as a visibly
+            // lighter "elevated" surface against windowBackgroundColor in
+            // dark mode, and a subtly different neutral in light mode.
+            return Color(nsColor: .controlBackgroundColor)
+        case .minimal:
+            return Color(nsColor: .controlBackgroundColor)
+        }
+    }
+
+    private var cardTint: Color? {
         if snapshot.isSelected {
             return Color.accentColor.opacity(0.08)
         }
@@ -788,19 +813,7 @@ struct WorkBoardCardView: View, @MainActor Equatable {
         if snapshot.deferred {
             return Color.secondary.opacity(0.10)
         }
-        switch snapshot.boardStyle {
-        case .classic, .airy:
-            return Color(nsColor: .windowBackgroundColor)
-        case .elevated:
-            // Distinct from the column's tinted panel (see `columnBackground`)
-            // so card boundaries stay legible without relying on the drop
-            // shadow alone — controlBackgroundColor renders as a visibly
-            // lighter "elevated" surface against windowBackgroundColor in
-            // dark mode, and a subtly different neutral in light mode.
-            return Color(nsColor: .controlBackgroundColor)
-        case .minimal:
-            return Color(nsColor: .controlBackgroundColor)
-        }
+        return nil
     }
 
     private var borderColor: Color {
@@ -811,7 +824,7 @@ struct WorkBoardCardView: View, @MainActor Equatable {
             return .orange
         }
         // Soft muted outline reinforces the parked/future-scope treatment
-        // established by `cardBackground` and the "Future" badge.
+        // established by the deferred fill and the "Future" badge.
         if snapshot.deferred {
             return Color.secondary.opacity(0.45)
         }

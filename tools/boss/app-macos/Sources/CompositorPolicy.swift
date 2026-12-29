@@ -40,10 +40,25 @@ extension EnvironmentValues {
     }
 }
 
+/// Document windows do not share the main window body, so they need their
+/// own observer of live engine flags.
+struct LiveCompositorPolicy<Content: View>: View {
+    @ObservedObject var model: ChatViewModel
+    var content: Content
+
+    var body: some View {
+        content.compositorPolicy(CompositorPolicy(flags: model.featureFlags))
+    }
+}
+
 extension View {
     func compositorPolicy(_ policy: CompositorPolicy) -> some View {
         progressViewStyle(CompositorProgressStyle())
             .environment(\.compositorPolicy, policy)
+    }
+
+    func liveCompositorPolicy(_ model: ChatViewModel) -> some View {
+        LiveCompositorPolicy(model: model, content: self)
     }
 
     /// A selected child must never reactivate animations in a hidden parent.

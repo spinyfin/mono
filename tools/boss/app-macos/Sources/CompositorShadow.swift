@@ -17,7 +17,11 @@ private struct CompositorShadowModifier: ViewModifier {
 
     func body(content: Content) -> some View {
         content
-            .shadow(color: .black.opacity(policy.explicitShadowPaths ? 0 : opacity), radius: radius, y: y)
+            .shadow(
+                color: .black.opacity(policy.explicitShadowPaths ? 0 : opacity),
+                radius: policy.explicitShadowPaths ? 0 : radius,
+                y: policy.explicitShadowPaths ? 0 : y
+            )
             .background {
                 if policy.explicitShadowPaths && opacity > 0 {
                     CompositorShadow(opacity: Float(opacity), radius: radius, y: y, cornerRadius: cornerRadius)
@@ -65,6 +69,15 @@ final class CompositorShadowView: NSView {
         layer?.shadowOpacity = opacity
         layer?.shadowRadius = radius
         layer?.shadowOffset = CGSize(width: 0, height: y)
+        applyFill()
+        updatePath()
+        CATransaction.commit()
+    }
+
+    override func setFrameSize(_ newSize: NSSize) {
+        super.setFrameSize(newSize)
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
         updatePath()
         CATransaction.commit()
     }
@@ -75,6 +88,26 @@ final class CompositorShadowView: NSView {
         CATransaction.setDisableActions(true)
         updatePath()
         CATransaction.commit()
+    }
+
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        applyFill()
+        CATransaction.commit()
+    }
+
+    private func applyFill() {
+        effectiveAppearance.performAsCurrentDrawingAppearance {
+            // Opaque fill covers the path's umbra so translucent content
+            // (tinted cards, material toasts) does not show a black wash.
+            // The penumbra still draws outside the bounds.
+            layer?.backgroundColor = NSColor.windowBackgroundColor.cgColor
+            layer?.cornerRadius = cornerRadius
+            layer?.cornerCurve = .continuous
+            layer?.masksToBounds = false
+        }
     }
 
     private func updatePath() {

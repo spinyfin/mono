@@ -34,13 +34,24 @@ struct CompositorLayerInventory {
         }
     }
 
+    /// A shadow that still draws from composited alpha: non-zero opacity, no
+    /// path, and either a visible colour or a leftover radius from a
+    /// transparent SwiftUI `.shadow`.
+    static func hasUnpathedShadow(_ layer: CALayer) -> Bool {
+        guard layer.shadowOpacity > 0, layer.shadowPath == nil else { return false }
+        return (layer.shadowColor?.alpha ?? 0) > 0 || layer.shadowRadius > 0
+    }
+
     var unpathedShadows: [String] {
         entries.compactMap { entry in
             let layer = entry.layer
-            guard layer.shadowOpacity > 0, (layer.shadowColor?.alpha ?? 0) > 0,
-                  layer.shadowPath == nil else { return nil }
+            guard Self.hasUnpathedShadow(layer) else { return nil }
             return "\(entry.path) \(entry.owner) frame=\(layer.frame) opacity=\(entry.opacity)"
         }
+    }
+
+    var namedExplicitShadows: [Entry] {
+        entries.filter { $0.layer.name == "Boss explicit shadow" }
     }
 
     init(window: NSWindow) {
@@ -70,8 +81,7 @@ struct CompositorLayerInventory {
             result.append(Entry(layer: layer, path: path, owner: owner, opacity: effective,
                 clipped: visible.isNull || visible.isEmpty, shadowAncestor: shadow))
             let childClip = layer.masksToBounds ? visible : clip
-            let ancestor = layer.shadowOpacity > 0 && (layer.shadowColor?.alpha ?? 0) > 0
-                && layer.shadowPath == nil ? path : shadow
+            let ancestor = Self.hasUnpathedShadow(layer) ? path : shadow
             for (index, child) in (layer.sublayers ?? []).enumerated() {
                 walk(child, path: "\(path)/\(index)", owner: owner, opacity: effective, shadow: ancestor, clip: childClip)
             }

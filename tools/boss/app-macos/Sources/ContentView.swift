@@ -452,7 +452,6 @@ private struct WindowContentView: View, @MainActor Equatable {
         let _ = windowUpdates.generation
         let _ = UIUpdateCounters.shared.recordWindowBodyEvaluation()
         configuredContent
-            .compositorPolicy(CompositorPolicy(flags: model.featureFlags))
         // `model.workErrorMessage` is deliberately NOT an `.alert` here: it
         // renders as the passive `WorkNoticeBanner` in `chromeBanners`
         // below. The two alerts that remain are decisions about an action
@@ -611,6 +610,10 @@ private struct WindowContentView: View, @MainActor Equatable {
             }
         }
         .animation(.easeInOut(duration: 0.2), value: updateModel.manualCheckFeedback)
+        // Sheets and the update toast attach after `configuredContent`, so the
+        // policy has to wrap them or they keep native spinners and unpathed
+        // shadows.
+        .compositorPolicy(CompositorPolicy(flags: model.featureFlags))
     }
 
     /// Whether any chrome banner has something to say right now. Drives
