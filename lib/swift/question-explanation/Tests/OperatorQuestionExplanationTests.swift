@@ -1,5 +1,5 @@
+import BossQuestionExplanation
 import XCTest
-@testable import Boss
 
 final class OperatorQuestionExplanationTests: XCTestCase {
     private let plain = """
@@ -72,10 +72,9 @@ final class OperatorQuestionExplanationTests: XCTestCase {
     Recommendation:
     I recommend Bypass limit because the change is one unit.
     """
-    private let labels = AnswerOptionLabels(yes: "Split", no: "Bypass limit")
 
     func testSectionsAreNamedForTheEnginesOptionLabels() throws {
-        let value = try XCTUnwrap(OperatorQuestionExplanation(named, optionLabels: labels))
+        let value = try XCTUnwrap(OperatorQuestionExplanation(named, yesLabel: "Split", noLabel: "Bypass limit"))
         XCTAssertEqual(value.yes, "Land the first PR, then finish the rest.")
         XCTAssertEqual(value.no, "Keep one PR with a one-time exception.")
         XCTAssertEqual(value.yesLabel, "Split")
@@ -83,15 +82,45 @@ final class OperatorQuestionExplanationTests: XCTestCase {
         XCTAssertEqual(value.recommendation, "I recommend Bypass limit because the change is one unit.")
         // Without the engine's names, the named sections are not Yes/No sections.
         XCTAssertNil(try XCTUnwrap(OperatorQuestionExplanation(named)).yes)
-        let withDetails = try XCTUnwrap(OperatorQuestionExplanation(named + "\nDetails:\nBypass limit:\nverbatim", optionLabels: labels))
+        let withDetails = try XCTUnwrap(OperatorQuestionExplanation(
+            named + "\nDetails:\nBypass limit:\nverbatim", yesLabel: "Split", noLabel: "Bypass limit"
+        ))
         XCTAssertEqual(withDetails.details, "Bypass limit:\nverbatim")
     }
 
     func testAnExplanationWrittenBeforeOptionsWereNamedStillReadsOnALabelledQuestion() throws {
-        let value = try XCTUnwrap(OperatorQuestionExplanation(plain, optionLabels: labels))
+        let value = try XCTUnwrap(OperatorQuestionExplanation(plain, yesLabel: "Split", noLabel: "Bypass limit"))
         XCTAssertEqual(value.yesLabel, "Yes")
         XCTAssertEqual(value.noLabel, "No")
         XCTAssertEqual(value.yes, "Resend only actions that never left. Smaller change.")
         XCTAssertEqual(try XCTUnwrap(OperatorQuestionExplanation(plain)).yesLabel, "Yes")
+    }
+
+    func testChoiceConsequencesParseInButtonOrder() throws {
+        let choices = ["Renew token", "Use another host"]
+        let text = "Context:\nBuilds are blocked.\nRenew token:\nResume builds on this host.\nUse another host:\nMove waiting builds to the spare.\nRecommendation:\nRenew the token.\nDetails:\nRenew token:\nVerbatim evidence."
+        let explanation = try XCTUnwrap(OperatorQuestionExplanation(text, choices: choices))
+        XCTAssertEqual(explanation.consequences.map(\.label), choices)
+        XCTAssertEqual(explanation.consequences.map(\.text), ["Resume builds on this host.", "Move waiting builds to the spare."])
+        XCTAssertEqual(explanation.details, "Renew token:\nVerbatim evidence.")
+        XCTAssertNil(OperatorQuestionExplanation(text, choices: choices.reversed()))
+        XCTAssertNil(OperatorQuestionExplanation(text.replacingOccurrences(of: "Move waiting builds to the spare.", with: ""), choices: choices))
+        XCTAssertNotNil(OperatorQuestionExplanation("Context:\nOld card.\nRecommendation:\nChoose a host.", choices: choices))
+    }
+
+    func testRecommendedOptionIsTheOneTheRecommendationNames() throws {
+        func explanation(_ recommendation: String) throws -> OperatorQuestionExplanation {
+            try XCTUnwrap(OperatorQuestionExplanation(
+                "Context:\nC.\nYes:\nA.\nNo:\nB.\nRecommendation:\n\(recommendation)"
+            ))
+        }
+        XCTAssertEqual(try explanation("I recommend Yes because it avoids duplicates.").recommendedOption(among: ["Yes", "No"]), "Yes")
+        XCTAssertEqual(try explanation("No, keep it blocked.").recommendedOption(among: ["Yes", "No"]), "No")
+        XCTAssertNil(try explanation("Nothing here names an option.").recommendedOption(among: ["Yes", "No"]))
+        XCTAssertNil(try explanation("Yesterday it worked.").recommendedOption(among: ["Yes", "No"]))
+        XCTAssertEqual(
+            try explanation("I recommend Bypass limit because it is one unit.").recommendedOption(among: ["Split", "Bypass limit"]),
+            "Bypass limit"
+        )
     }
 }

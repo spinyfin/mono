@@ -13,6 +13,7 @@ let package = Package(
         .package(path: "../../../lib/swift/chat-presentation"),
         .package(path: "../../../lib/swift/flow-layout"),
         .package(path: "../../../lib/swift/friendly-date"),
+        .package(path: "../../../lib/swift/question-explanation"),
         .package(path: "../../../lib/swift/table-layout"),
     ],
     targets: [
@@ -42,6 +43,7 @@ let package = Package(
                 .product(name: "BossChatPresentation", package: "chat-presentation"),
                 .product(name: "BossFlowLayout", package: "flow-layout"),
                 .product(name: "BossFriendlyDate", package: "friendly-date"),
+                .product(name: "BossQuestionExplanation", package: "question-explanation"),
                 .product(name: "BossTableLayout", package: "table-layout"),
                 "GhosttyKit",
                 "UpdateCore",

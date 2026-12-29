@@ -2,29 +2,29 @@ import Foundation
 
 /// Presentation convention within the existing explanation string, not a wire
 /// format. Old or incomplete explanations remain visible verbatim.
-struct OperatorQuestionExplanation: Equatable {
-    let context: String
+public struct OperatorQuestionExplanation: Equatable {
+    public let context: String
     /// Nil for a multiple-choice question, whose answers are option buttons
     /// rather than Yes/No.
-    let yes: String?
-    let no: String?
+    public let yes: String?
+    public let no: String?
     /// What the two sections are called: "Yes" / "No" unless the engine named
     /// the question's options (for example "Split" / "Bypass limit").
-    let yesLabel: String
-    let noLabel: String
-    let recommendation: String
-    let details: String?
+    public let yesLabel: String
+    public let noLabel: String
+    public let recommendation: String
+    public let details: String?
 
-    struct Consequence: Equatable {
-        let label: String
-        let text: String
+    public struct Consequence: Equatable {
+        public let label: String
+        public let text: String
     }
-    var consequences: [Consequence] = []
+    public var consequences: [Consequence] = []
 
     /// The option the recommendation names, when it opens with one of `labels`
     /// ("Yes, to avoid duplicates." / "I recommend Bypass limit because …").
     /// `nil` when it names none, so the card marks nothing rather than guessing.
-    func recommendedOption(among labels: [String]) -> String? {
+    public func recommendedOption(among labels: [String]) -> String? {
         var text = recommendation.trimmingCharacters(in: .whitespacesAndNewlines)
             .replacingOccurrences(of: "**", with: "")
         for lead in ["I recommend ", "Recommend: ", "Recommended: "] where text.lowercased().hasPrefix(lead.lowercased()) {
@@ -42,10 +42,11 @@ struct OperatorQuestionExplanation: Equatable {
 
     private static let choiceHeadings = ["Context:", "Recommendation:", "Details:"]
 
-    /// `optionLabels` are the names the engine sent for a two-path question.
-    /// An explanation written before the options were named still uses
-    /// "Yes:" / "No:" sections, so those remain readable on such a question.
-    init?(_ explanation: String, optionLabels: AnswerOptionLabels? = nil, choices: [String] = []) {
+    /// `yesLabel` / `noLabel` are the names the engine sent for a two-path
+    /// question. An explanation written before the options were named still
+    /// uses "Yes:" / "No:" sections, so those remain readable on such a
+    /// question.
+    public init?(_ explanation: String, yesLabel: String? = nil, noLabel: String? = nil, choices: [String] = []) {
         if !choices.isEmpty {
             // Older choice explanations have no per-button sections. Keep
             // their Context/Recommendation shape readable as before.
@@ -61,8 +62,8 @@ struct OperatorQuestionExplanation: Equatable {
                 return nil
             }
         }
-        if let labels = optionLabels,
-           let named = Self(parsing: explanation, yesLabel: labels.yes, noLabel: labels.no, allowsChoiceShape: false) {
+        if let yesLabel, let noLabel,
+           let named = Self(parsing: explanation, yesLabel: yesLabel, noLabel: noLabel, allowsChoiceShape: false) {
             self = named
             return
         }
