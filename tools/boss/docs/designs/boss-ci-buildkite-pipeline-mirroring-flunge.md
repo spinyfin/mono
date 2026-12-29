@@ -94,7 +94,7 @@ Two structural changes from the designed shape (`bootstrap → [static checks] �
 
 Step details:
 
-- **`bazel-build-test`** excludes `//tools/boss/app-macos/...` and `//tools/boss/installer/...` (Swift; no Linux toolchain) — those belong to `mac-app-build`. Runs with `--keep_going` so one broken target doesn't mask others.
+- **`bazel-build-test`** excludes `//tools/boss/app-macos/...` and `//tools/boss/installer/...` (Swift; no Linux toolchain) — those belong to `mac-app-build`. Runs with `--keep_going` so one broken target doesn't mask others, except that merge queue builds omit it from the build and Clippy invocations so they stop at the first error; PR and `main` builds keep it there, and the test phase keeps it in every build.
 - **`mac-app-build`** — not in the original design (macOS CI was scoped out wholesale). It became load-bearing because the repo's build surface is genuinely rust + Swift: the macOS app and the installer's `boss_pkg_payload` rule can only build on a macOS agent, and app regressions were otherwise invisible to CI. It bazel-builds and bazel-tests all `app-macos` and `installer` targets on the `macos-arm64` queue and is a required check.
 - **`checks`** — runs the `CHECKS.yaml` suite via `bin/checkleft run` (repobin), auto-scoped to changed paths on PR builds. Invoked via repobin rather than `bazel run` because `bazel run` sets cwd to the runfiles tree, which breaks checkleft's config discovery — resolving old open question R5.
 - **`boss-release`** (added later, outside this project's PRs) — main-branch-only, schedule/UI/API-triggered, depends on all three gating steps, so a release only cuts from a fully green commit.

@@ -51,7 +51,12 @@ The full design is at [`tools/boss/docs/designs/boss-ci-buildkite-pipeline-mirro
 
 Native GitHub queue builds are identified by `BUILDKITE_GITHUB_EVENT=merge_group`, not by a branch-name guess. Confirmed from the job environment of [mono build #32988](https://buildkite.com/flunge/mono/builds/32988) on `gh-readonly-queue/main/pr-4408-e7684b72e6db10c34312150b016ced2948f44d74`.
 
-These runs build, check, and test the combined commit using the same test commands as PR builds:
+These runs build, check, and test the combined commit using the same test commands as PR builds. One thing differs: the build and Clippy invocations stop at the first error.
+
+- In a merge queue build, the `bazel-build-test` build and Clippy invocation and the manual-target Clippy invocation (in both `bazel-build-test` and `mac-app-build`) run without `--keep_going`. The job then fails promptly, so GitHub can rebuild the groups queued behind it sooner. A failed queue build may show only its first error. `mac-app-build`'s main build command does not pass `--keep_going` in any build.
+- PR and `main` builds keep `--keep_going` on those invocations and list every error.
+- Test commands are the same in every build: a failing test does not stop the others.
+- A merge queue build is one `ci_remote_build_type` (`steps/remote-execution.sh`) calls `merge-queue`: the `merge_group` event, or a `gh-readonly-queue/*` or `trunk-merge/*` branch. A passing queue build covers the same targets and checks as before.
 
 - `bazel-build-test` runs its full build, Clippy and manual-target Clippy, followed by tests, failed-test log uploads and flaky-test reporting. Test failures fail the step.
 - `mac-app-build` builds and tests the artifact-independent app, Swift library, capture-service and installer targets, and tests the macOS-only tests elsewhere in the repository (see "macOS-only tests" below). It excludes `Boss`, the staged payload, the unsigned installer, the release driver, and the two tests that require the assembled payload, just as PR builds do. Native `merge_group` events use this selection regardless of branch metadata. Test failures fail the step. It also runs the same unscoped manual-target Clippy as `integrity-bazel` (`clippy-manual-targets.sh` with no exclusions): macOS-only `manual` Rust targets are compiled and linted, never executed, and a Linux no-op from `--skip_incompatible_explicit_targets` does not satisfy the check.
