@@ -125,6 +125,7 @@ pub(super) async fn handle_send_input_to_worker(ctx: Dispatch, req: FrontendRequ
             );
             return;
         }
+        server_state.restart_run_report_allowance(&run_id);
         match server_state.send_input_to_worker_with_receipt(&run_id, text).await {
             Ok((slot_id, probe_id)) => {
                 tracing::info!(

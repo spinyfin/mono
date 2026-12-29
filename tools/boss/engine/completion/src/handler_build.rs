@@ -45,6 +45,7 @@ impl WorkerCompletionHandler {
             feature_flags: Arc::new(crate::feature_flags::FeatureFlagsStore::new(std::path::PathBuf::new())),
             branch_verifier: Arc::new(CommandBranchVerifier::new()),
             merge_queue_timeline: None,
+            queue_ci_job_verifier: None,
             branch_verifier_overridden: false,
             metrics: local_metrics,
             review_guide_waits: Default::default(),
@@ -646,6 +647,16 @@ impl WorkerCompletionHandler {
     pub fn with_merge_queue_timeline(mut self, timeline: Arc<dyn MergeQueueTimeline>) -> Self {
         self.merge_queue_timeline = Some(timeline);
         self.apply_merge_queue_timeline_to_default_verifier();
+        self
+    }
+
+    /// Inject the CI provider lookup used to check queue-CI evidence in a
+    /// completion report the engine files for a run at its submission limit.
+    pub fn with_queue_ci_job_verifier(
+        mut self,
+        verifier: Arc<dyn boss_work_db::queue_ci_success::QueueCiJobVerifier>,
+    ) -> Self {
+        self.queue_ci_job_verifier = Some(verifier);
         self
     }
 

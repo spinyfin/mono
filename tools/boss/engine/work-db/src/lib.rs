@@ -960,6 +960,7 @@ pub mod revision_rebase_policy;
 pub mod revision_sequencing;
 mod route_decisions;
 mod run_provider_requests;
+mod run_report_limit;
 mod run_rows;
 mod schema_gatekeeper_guard;
 mod schema_init;
@@ -1192,6 +1193,7 @@ pub use route_decisions::{
     ROUTE_MODE_ENFORCE, ROUTE_MODE_SHADOW, RecordRouteDecisionInput, RecordRouteDecisionOutcome, RouteDecision,
     RouteDecisionFilter,
 };
+pub use run_report_limit::{RunReportLimit, RunReportLimitResolution};
 pub use run_rows::REDISPATCH_PID_TRUST_SECS;
 pub use schema_init::table_exists;
 pub use signal_retirement::{ClearResolvedSignal, SignalRetirement};

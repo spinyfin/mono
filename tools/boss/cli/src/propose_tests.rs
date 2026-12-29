@@ -23,6 +23,20 @@ fn refused_done_keeps_exit_six_and_names_the_next_proposal() {
 }
 
 #[test]
+fn a_refusal_at_the_limit_is_recognized_from_the_engine_and_from_the_hub() {
+    let refusal = |code| boss_protocol::ProposalSubmissionError::new(code, "refused");
+    let hub = |code| FrontendEvent::WorkerGatewayResult {
+        status: "hub_decision".to_owned(),
+        value: serde_json::json!({ "receipt": { "decision": { "code": 2, "result": refusal(code) } } }),
+    };
+    let local = |code| FrontendEvent::ProposalRejected { error: refusal(code) };
+    assert!(refused_at_limit(&local(ProposalErrorCode::RateLimited)));
+    assert!(refused_at_limit(&hub(ProposalErrorCode::RateLimited)));
+    assert!(!refused_at_limit(&local(ProposalErrorCode::NotAccepted)));
+    assert!(!refused_at_limit(&hub(ProposalErrorCode::NotAccepted)));
+}
+
+#[test]
 fn proposal_next_action_preserves_validation_and_transport_errors() {
     let error = proposal_next_action(ProposalKind::RunDone, CliError::usage("summary is required"));
     assert_eq!(error.exit_code(), std::process::ExitCode::from(2));

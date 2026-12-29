@@ -1972,6 +1972,7 @@ impl ServerState {
         .with_feature_flags(feature_flags_for_handler)
         .with_merge_probe(ci_probe)
         .with_merge_queue_timeline(Arc::new(MergePollerQueueTimeline))
+        .with_queue_ci_job_verifier(Arc::new(boss_engine_merge_poller::queue_ci_contract::ProviderFetcher))
         .with_pr_poll_state_writer(Arc::new(MergePollerPrPollStateWriter::new(publisher.clone())))
         .with_metrics(metrics_for_completion)
         .with_max_review_cycles(cfg.work.max_review_cycles)

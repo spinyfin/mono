@@ -580,6 +580,14 @@ pub(super) async fn handle_submit_proposal(ctx: Dispatch, req: FrontendRequest) 
     )
     .await
     {
+        Err(error) if kind == ProposalKind::RunDone && error.code == ProposalErrorCode::RateLimited => {
+            let delivery = super::handler_helpers::send_response_awaiting_delivery(
+                &sink,
+                &request_id,
+                FrontendEvent::ProposalRejected { error },
+            );
+            settle_after_limit_refusal(&server_state, &caller.execution_id, delivery).await;
+        }
         Err(error) => send_rejection(&sink, &request_id, error),
         Ok(Submission::Replayed(proposal)) => send_response(
             &sink,
@@ -601,6 +609,21 @@ pub(super) async fn handle_submit_proposal(ctx: Dispatch, req: FrontendRequest) 
             accepted.finish(delivery).await;
         }
     }
+}
+
+/// End a run whose completion report was just refused at the limit, once the
+/// worker has had a chance to read the refusal. The finalize sweep repeats this
+/// if it fails or the engine stops first.
+async fn settle_after_limit_refusal(
+    server_state: &Arc<ServerState>,
+    execution_id: &str,
+    delivery: tokio::sync::oneshot::Receiver<bool>,
+) {
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(10), delivery).await;
+    server_state
+        .completion_handler
+        .settle_run_at_report_limit(execution_id)
+        .await;
 }
 
 /// Validate a submission using the common per-kind schema, plus the
@@ -901,7 +924,18 @@ pub(super) async fn submit_for_caller(
             work_db.find_worker_proposal_by_idempotency_key(&caller.execution_id, idempotency_key),
             Ok(Some(_))
         );
+    // A report the limit refuses anyway must get that refusal, which hands the
+    // run to the engine. Refusing it here first would leave the run live with
+    // no report left to make.
+    let settled_at_limit = is_fresh_run_done
+        && server_state
+            .feature_flags
+            .is_enabled(boss_feature_flags::RUN_REPORT_LIMIT_RESOLUTION_FLAG)
+        && work_db
+            .proposal_limit_reached(&caller.execution_id, kind)
+            .unwrap_or(false);
     if is_fresh_run_done
+        && !settled_at_limit
         && let Ok(run_done_payload) = serde_json::from_str::<boss_protocol::RunDoneProposalPayload>(canonical_json)
         && let Some(reason) = server_state
             .completion_handler
@@ -914,7 +948,7 @@ pub(super) async fn submit_for_caller(
         return Err(ProposalSubmissionError::new(ProposalErrorCode::NotAccepted, reason));
     }
 
-    let ci_probe = if is_fresh_run_done {
+    let ci_probe = if is_fresh_run_done && !settled_at_limit {
         work_db
             .prepare_queue_ci_success(
                 &caller.execution_id,
@@ -934,17 +968,16 @@ pub(super) async fn submit_for_caller(
         Err(error) => (None, Some(format!("{error:#}"))),
     };
 
+    let background_coordinator_enabled = server_state.feature_flags.is_enabled("background_coordinator");
     let project_plan_submission_gate = server_state
         .feature_flags
         .is_enabled(boss_feature_flags::PROJECT_PLAN_SUBMISSION_GATE_FLAG);
-    let plan_at_live_head = if kind == ProposalKind::ProjectPlan
-        && project_plan_submission_gate
-        && server_state.feature_flags.is_enabled("background_coordinator")
-    {
-        Some(with_live_design_doc_head(server_state, work_db, caller, canonical_json, idempotency_key).await?)
-    } else {
-        None
-    };
+    let plan_at_live_head =
+        if kind == ProposalKind::ProjectPlan && project_plan_submission_gate && background_coordinator_enabled {
+            Some(with_live_design_doc_head(server_state, work_db, caller, canonical_json, idempotency_key).await?)
+        } else {
+            None
+        };
     let submission = SubmitWorkerProposalInput {
         execution_id: &caller.execution_id,
         work_item_id: &caller.work_item_id,
@@ -952,23 +985,6 @@ pub(super) async fn submit_for_caller(
         payload_json: plan_at_live_head.as_deref().unwrap_or(canonical_json),
         idempotency_key,
     };
-    // Only `apply_pr_created` reads this; every other kind ignores it.
-    // Composed the same way the prompt-composition call site does
-    // (the shared terminal policy, or the legacy master AND seam on rollback) — see
-    // `work::proposal_apply::apply_pr_created`'s doc for why gating this
-    // unconditionally-hardened behaviour on the flag matters.
-    let pr_created_proposals_seam_enabled = server_state.feature_flags.worker_terminal_policy().pr_created;
-    let background_coordinator_enabled = server_state.feature_flags.is_enabled("background_coordinator");
-    let bg_coordinator_followup_triage_enabled = server_state
-        .feature_flags
-        .is_enabled(boss_feature_flags::BG_COORDINATOR_FOLLOWUP_TRIAGE_FLAG);
-    let auto_apply_effort_escalation_enabled = server_state.feature_flags.is_enabled("auto_apply_effort_escalation");
-    let file_count_small_overage_allowance_enabled = server_state
-        .feature_flags
-        .is_enabled(boss_feature_flags::FILE_COUNT_SMALL_OVERAGE_ALLOWANCE_FLAG);
-    let major_deferred_scope_owner_gate_enabled = server_state
-        .feature_flags
-        .is_enabled(boss_feature_flags::MAJOR_DEFERRED_SCOPE_OWNER_GATE_FLAG);
     let check_policy = boss_review_guide::ConciseCheckPolicy::from_concise_enabled(
         server_state
             .feature_flags
@@ -984,29 +1000,7 @@ pub(super) async fn submit_for_caller(
         boss_engine_runtime::review_guide_validation::submit_worker_proposal_with_verified_ci(
             work_db,
             submission,
-            boss_work_db::ProposalApplyFlags {
-                candidate_tasks: server_state.feature_flags.is_enabled("candidate_tasks"),
-                pr_created_proposals_seam: pr_created_proposals_seam_enabled,
-                background_coordinator: background_coordinator_enabled,
-                bg_coordinator_followup_triage: bg_coordinator_followup_triage_enabled,
-                auto_apply_effort_escalation: auto_apply_effort_escalation_enabled,
-                file_count_small_overage_allowance: file_count_small_overage_allowance_enabled,
-                major_deferred_scope_owner_gate: major_deferred_scope_owner_gate_enabled,
-                design_plan_completion_gate: server_state.feature_flags.is_enabled("design_plan_completion_gate"),
-                project_plan_submission_gate,
-                deferred_scope_classified_routing: server_state
-                    .feature_flags
-                    .is_enabled(boss_feature_flags::DEFERRED_SCOPE_CLASSIFIED_ROUTING_FLAG),
-                planner_mechanical_refactor_file_count_bypass: server_state
-                    .feature_flags
-                    .is_enabled(boss_feature_flags::PLANNER_MECHANICAL_REFACTOR_FILE_COUNT_BYPASS_FLAG),
-                post_merge_pr_metadata_followup_completion: server_state
-                    .feature_flags
-                    .is_enabled(boss_feature_flags::POST_MERGE_PR_METADATA_FOLLOWUP_COMPLETION_FLAG),
-                review_required_change_accounting: server_state
-                    .feature_flags
-                    .is_enabled(boss_feature_flags::REVIEW_REQUIRED_CHANGE_ACCOUNTING_FLAG),
-            },
+            boss_engine_completion::proposal_flags::proposal_apply_flags(&server_state.feature_flags),
             check_policy,
             verified_ci.as_ref(),
             ci_probe_error.as_deref(),
@@ -1132,7 +1126,11 @@ pub(super) async fn submit_for_caller(
                         FrontendEvent::AttentionCreated { attention, group },
                     )
                     .await;
-                if background_coordinator_enabled && bg_coordinator_followup_triage_enabled {
+                if background_coordinator_enabled
+                    && server_state
+                        .feature_flags
+                        .is_enabled(boss_feature_flags::BG_COORDINATOR_FOLLOWUP_TRIAGE_FLAG)
+                {
                     server_state.wake_bg_coordinator();
                 }
             }

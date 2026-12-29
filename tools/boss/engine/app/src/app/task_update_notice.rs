@@ -109,6 +109,9 @@ impl ServerState {
             );
             return None;
         }
+        if !matches!(queued, TaskUpdateQueued::Cancelled(_)) {
+            self.restart_run_report_allowance(run_id);
+        }
         match queued {
             TaskUpdateQueued::Queued(probe_id) => {
                 tracing::info!(run_id, %probe_id, "task-update: notice queued for the worker");
@@ -132,6 +135,15 @@ impl ServerState {
                 );
                 None
             }
+        }
+    }
+
+    /// A message that asks a live run for more work starts its submission
+    /// allowance again. Automatic nudges and declaration questions do not: they
+    /// answer a worker that is not finishing, which is what the limit bounds.
+    pub(super) fn restart_run_report_allowance(&self, run_id: &str) {
+        if let Err(err) = self.work_db.restart_run_report_allowance(run_id) {
+            tracing::warn!(run_id, ?err, "could not restart the run's submission allowance");
         }
     }
 

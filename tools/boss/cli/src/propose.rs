@@ -2060,6 +2060,7 @@ async fn run_propose_submit(ctx: &RunContext, command: ProposeCommand) -> Result
             CliError::engine_unavailable(format!("boss propose lost the engine connection mid-request: {err}"))
         })?;
 
+    let limit_reached = refused_at_limit(&response);
     let result = match response {
         FrontendEvent::WorkerGatewayResult { status, value } => {
             crate::propose::print_gateway_result(ctx, &status, &value)
@@ -2105,7 +2106,25 @@ async fn run_propose_submit(ctx: &RunContext, command: ProposeCommand) -> Result
         }
         other => Err(unexpected_event("propose", &other)),
     };
+    if limit_reached {
+        // Every other way to finish shares the limit, so there is no next
+        // command to name. The refusal already says what happens now.
+        return result;
+    }
     result.map_err(|error| proposal_next_action(kind, error))
+}
+
+/// Whether a submission was refused because the run used up its allowance,
+/// locally or by the hub of a remote run.
+fn refused_at_limit(response: &FrontendEvent) -> bool {
+    match response {
+        FrontendEvent::ProposalRejected { error } => error.code == ProposalErrorCode::RateLimited,
+        FrontendEvent::WorkerGatewayResult { value, .. } => {
+            serde_json::from_value(value["receipt"]["decision"]["result"]["code"].clone())
+                .is_ok_and(|code: ProposalErrorCode| code == ProposalErrorCode::RateLimited)
+        }
+        _ => false,
+    }
 }
 
 /// Preserve the original failure and exit status while making a refused finish actionable.

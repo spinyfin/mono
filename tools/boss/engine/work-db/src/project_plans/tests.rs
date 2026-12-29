@@ -1008,3 +1008,71 @@ mod convergence_tests;
 mod owner_decision_tests;
 
 mod repository_tests;
+
+/// Plan review, not the worker, decides how many reports a design run makes.
+/// Three sets of rounds with two owner send-backs between them must still end
+/// in an accepted report, while a report repeated with no answer in between is
+/// refused at the limit.
+#[test]
+fn engine_requested_rounds_do_not_use_up_the_report_allowance() {
+    let (_dir, db, design, execution) = fixture();
+    let review = |n: usize, verdict| {
+        let binding = claim_review_event(&db, &design);
+        let findings = match verdict {
+            ProjectPlanReviewVerdict::RequestChanges => vec![format!("Finding {n}.")],
+            _ => vec![],
+        };
+        db.resolve_structured_gatekeeper_event(
+            &binding,
+            &review_outcome("Reviewed."),
+            GatekeeperResolution::ProjectPlanReview {
+                verdict,
+                findings,
+                question: None,
+            },
+        )
+        .unwrap();
+    };
+    let mut reports = 0;
+    let mut round = 0;
+    for _ in 0..2 {
+        for _ in 0..DEFAULT_MAX_PROJECT_PLAN_REVIEW_ROUNDS {
+            round += 1;
+            submit_with_bg(
+                &db,
+                &design,
+                &execution,
+                &plan(&format!("Try {round}")),
+                &format!("p-{round}"),
+            );
+            // The run reports twice a round: before the review and on its findings.
+            for step in ["waiting", "again"] {
+                submit_run_done_delivered(&db, &execution, &format!("done-{round}-{step}"));
+                reports += 1;
+            }
+            review(round, ProjectPlanReviewVerdict::RequestChanges);
+        }
+        let question = db
+            .project_plan_for_design_task(&design)
+            .unwrap()
+            .unwrap()
+            .review
+            .escalation_question_id
+            .unwrap();
+        db.answer_operator_question_from(
+            &question,
+            boss_protocol::OperatorAnswer::YesNo { value: false },
+            db.pr_state_checker.as_ref(),
+            "human",
+            None,
+            false,
+        )
+        .unwrap();
+    }
+    assert!(reports > boss_protocol::PROPOSAL_CAP_PER_KIND_PER_EXECUTION);
+
+    submit_with_bg(&db, &design, &execution, &plan("Final"), "p-final");
+    review(round + 1, ProjectPlanReviewVerdict::Approve);
+    let accepted = submit_run_done_delivered(&db, &execution, "done-final");
+    assert_eq!(accepted.state, ProposalState::Applied, "{accepted:?}");
+}
