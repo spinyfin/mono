@@ -97,6 +97,18 @@ message ConversationState {
   // Changes on every clear or restore. Discard any ListHistory pages held under
   // another revision.
   uint64 view_revision = 7;
+  // Running agents across the whole live conversation, even when their items
+  // are outside the loaded snapshot or cleared view. Unset from older engines.
+  optional uint32 running_background_agent_count = 8;
+  optional uint32 running_unknown_agent_count = 9;
+  // Independent of transcript loading/clearing. Absent on older engines.
+  AgentRoster agent_roster = 10;
+}
+message AgentRoster {
+  // Agent-only items, running first, then recently finished background agents.
+  repeated ChatItem items = 1;
+  uint32 omitted_running_count = 2;
+  uint32 omitted_recent_count = 3;
 }
 enum MessageRole {
   MESSAGE_ROLE_UNSPECIFIED = 0;
@@ -147,6 +159,12 @@ enum ActivityKind {
   ACTIVITY_KIND_NOTICE = 4;
   ACTIVITY_KIND_USAGE = 5;
 }
+enum AgentLaunchMode {
+  AGENT_LAUNCH_MODE_UNSPECIFIED = 0;
+  AGENT_LAUNCH_MODE_FOREGROUND = 1;
+  AGENT_LAUNCH_MODE_BACKGROUND = 2;
+  AGENT_LAUNCH_MODE_UNKNOWN = 3;
+}
 // Display projection for non-message activity; text is redacted by the engine.
 message ChatActivity {
   ActivityKind kind = 1;
@@ -155,6 +173,18 @@ message ChatActivity {
   string status = 4;
   optional string parent_item_id = 5;
   optional string tool_call_id = 6; // Set on tool calls; see PermissionRequest.
+  // Owning subagent session id on a tool call; matches an agent's session_id.
+  optional string agent_session_id = 7;
+  // Native child session id on an ACTIVITY_KIND_AGENT item.
+  optional string session_id = 8;
+  // Owning parent agent session id on a nested ACTIVITY_KIND_AGENT item.
+  optional string parent_session_id = 9;
+  // Launch mode reported on an ACTIVITY_KIND_AGENT item.
+  optional AgentLaunchMode launch_mode = 10;
+  // Completion timestamp (Unix ms) on a finished ACTIVITY_KIND_AGENT item.
+  optional uint64 ended_ts_ms = 11;
+  // Authoritative duration (ms) reported on an ACTIVITY_KIND_AGENT item.
+  optional uint64 duration_ms = 12;
 }
 message TurnBoundary {
   string turn_id = 1;

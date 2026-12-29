@@ -180,7 +180,7 @@ impl Coordinators {
         // Subscribe before reading, so no clear falls between the two.
         let mut views = ctx.runtime.chat_view_changes();
         let mut view = ctx.runtime.chat_view(&ctx.instance_id);
-        let catch_up = catch_up_frames(&service, resume, &ctx, &view)
+        let (catch_up, mut tracker, mut last_state) = catch_up_frames(&service, resume, &ctx, &view)
             .await
             .map_err(|error| *error)?;
         let mut shutdown = self.shutdown.clone();
@@ -215,14 +215,49 @@ impl Coordinators {
                     WatchEvent::Status(Err(_)) => {
                         Err(Status::unavailable("the coordinator chat service terminated"))?;
                     }
-                    // An item cleared from the chat can still be updated.
-                    WatchEvent::Push(Ok(push)) if hidden(&push.update, &view) => {}
                     WatchEvent::Push(Ok(push)) => {
-                        if let Some(mut frame) = live_frame(service.generation_id(), *push, &mut dedupe) {
-                            if let Some(conversation_frame::Body::State(state)) = &mut frame.body {
-                                (state.cleared, state.view_revision) = (view.cleared(), view.revision);
+                        let same_epoch = push.generation == service.generation_id();
+                        let agents_changed = if same_epoch {
+                            match &push.update {
+                                CoordinatorChatTopicUpdate::Item { item } => {
+                                    let before = tracker.counts();
+                                    let changed = tracker.observe_item(item);
+                                    if ctx.flags.is_enabled(boss_feature_flags::CLIENT_AGENT_ROSTER_FLAG) {
+                                        changed
+                                    } else {
+                                        tracker.counts() != before
+                                    }
+                                },
+                                CoordinatorChatTopicUpdate::State { state } => {
+                                    last_state = state.clone();
+                                    false
+                                }
+                                _ => false,
                             }
-                            yield frame;
+                        } else {
+                            false
+                        };
+                        let is_hidden = hidden(&push.update, &view);
+                        let mut emitted_state = false;
+                        if !is_hidden
+                            && let Some(mut f) = live_frame(service.generation_id(), *push, &mut dedupe)
+                        {
+                            if let Some(conversation_frame::Body::State(state)) = &mut f.body {
+                                tracker.stamp(state, ctx.flags.is_enabled(boss_feature_flags::CLIENT_AGENT_ROSTER_FLAG));
+                                (state.cleared, state.view_revision) = (view.cleared(), view.revision);
+                                emitted_state = true;
+                            }
+                            yield f;
+                        }
+                        if agents_changed && !emitted_state {
+                            let mut state = map::conversation_state(&last_state);
+                            tracker.stamp(&mut state, ctx.flags.is_enabled(boss_feature_flags::CLIENT_AGENT_ROSTER_FLAG));
+                            state = stamp_view(state, &view);
+                            yield frame(
+                                service.generation_id(),
+                                dedupe.last_seq,
+                                conversation_frame::Body::State(state),
+                            );
                         }
                     }
                     resync @ (WatchEvent::View | WatchEvent::Push(Err(broadcast::error::RecvError::Lagged(_)))) => {
@@ -232,9 +267,11 @@ impl Coordinators {
                             continue;
                         }
                         view = next;
-                        let frames = catch_up_snapshot(&service, ResetReason::CursorExpired, ctx.max_frame_bytes, &view)
+                        let (frames, next_tracker, next_state) = catch_up_snapshot(&service, ResetReason::CursorExpired, ctx.max_frame_bytes, &view, ctx.flags.is_enabled(boss_feature_flags::CLIENT_AGENT_ROSTER_FLAG))
                             .await
                             .map_err(|error| *error)?;
+                        tracker = next_tracker;
+                        last_state = next_state;
                         dedupe = LiveDedupe::default();
                         for frame in frames {
                             dedupe.observe_frame(&frame);
@@ -306,9 +343,12 @@ impl coordinator_service_server::CoordinatorService for Coordinators {
                 instances.retain(|instance| instance.instance_id == MAIN_COORDINATOR_INSTANCE_ID);
             }
         }
-        Ok(Response::new(ListInstancesResponse {
-            instances: instances.into_iter().map(proto_instance).collect(),
-        }))
+        let runtime = self.runtime().map_err(|error| *error)?;
+        let mut out = Vec::with_capacity(instances.len());
+        for instance in instances {
+            out.push(proto_instance_with_counts(runtime, instance).await);
+        }
+        Ok(Response::new(ListInstancesResponse { instances: out }))
     }
 
     async fn ensure_instance(
@@ -319,13 +359,9 @@ impl coordinator_service_server::CoordinatorService for Coordinators {
         let instance_id = self
             .authorized_instance(&caller, &request.into_inner().instance_id)
             .map_err(|error| *error)?;
-        let snapshot = self
-            .runtime()
-            .map_err(|error| *error)?
-            .ensure_instance(&instance_id)
-            .await
-            .map_err(|error| *error)?;
-        Ok(Response::new(proto_instance(snapshot)))
+        let runtime = self.runtime().map_err(|error| *error)?;
+        let snapshot = runtime.ensure_instance(&instance_id).await.map_err(|error| *error)?;
+        Ok(Response::new(proto_instance_with_counts(runtime, snapshot).await))
     }
 
     type WatchConversationStream = BoxStream<'static, Result<ConversationFrame, Status>>;
@@ -607,13 +643,12 @@ impl coordinator_service_server::CoordinatorService for Coordinators {
         let instance_id = self
             .authorized_instance(&caller, &input.instance_id)
             .map_err(|error| *error)?;
-        let snapshot = self
-            .runtime()
-            .map_err(|error| *error)?
+        let runtime = self.runtime().map_err(|error| *error)?;
+        let snapshot = runtime
             .recreate(&instance_id, &input.expected_generation_id)
             .await
             .map_err(|error| *error)?;
-        Ok(Response::new(proto_instance(snapshot)))
+        Ok(Response::new(proto_instance_with_counts(runtime, snapshot).await))
     }
 
     async fn list_history(
@@ -669,6 +704,20 @@ fn proto_instance(snapshot: InstanceSnapshot) -> CoordinatorInstance {
         display_name: snapshot.display_name,
         state: Some(map::conversation_state(&snapshot.state)),
     }
+}
+
+async fn proto_instance_with_counts(
+    runtime: &Arc<dyn CoordinatorRuntime>,
+    snapshot: InstanceSnapshot,
+) -> CoordinatorInstance {
+    let mut instance = proto_instance(snapshot);
+    if let Ok(Some(service)) = runtime.live(&instance.instance_id).await
+        && let Ok(entries) = service.agent_lifecycle().await
+        && let Some(state) = &mut instance.state
+    {
+        map::stamp_running_agent_counts(state, map::RunningAgentTracker::from_lifecycle(entries).counts());
+    }
+    instance
 }
 
 fn require_generation(service: &ChatService, generation_id: &str) -> Result<(), Box<Status>> {
@@ -752,15 +801,37 @@ async fn catch_up_frames(
     resume: Option<Cursor>,
     ctx: &WatchContext,
     view: &CoordinatorChatView,
-) -> Result<Vec<ConversationFrame>, Box<Status>> {
+) -> Result<
+    (
+        Vec<ConversationFrame>,
+        map::RunningAgentTracker,
+        CoordinatorChatConnectionState,
+    ),
+    Box<Status>,
+> {
     let reason = match resume {
         None => ResetReason::Unspecified,
         Some(cursor) if cursor.epoch_id != service.generation_id() => ResetReason::EpochChanged,
         // A replay cannot take items away, so a changed view needs a reset.
         Some(_) if ctx.client_view_revision != view.revision => ResetReason::CursorExpired,
-        Some(cursor) => return replay_frames(service, cursor.seq, view).await,
+        Some(cursor) => {
+            return replay_frames(
+                service,
+                cursor.seq,
+                view,
+                ctx.flags.is_enabled(boss_feature_flags::CLIENT_AGENT_ROSTER_FLAG),
+            )
+            .await;
+        }
     };
-    catch_up_snapshot(service, reason, ctx.max_frame_bytes, view).await
+    catch_up_snapshot(
+        service,
+        reason,
+        ctx.max_frame_bytes,
+        view,
+        ctx.flags.is_enabled(boss_feature_flags::CLIENT_AGENT_ROSTER_FLAG),
+    )
+    .await
 }
 
 fn stamp_view(mut state: ConversationState, view: &CoordinatorChatView) -> ConversationState {
@@ -771,10 +842,11 @@ fn stamp_view(mut state: ConversationState, view: &CoordinatorChatView) -> Conve
 
 /// State of a conversation with no live session.
 fn idle_frame(view: &CoordinatorChatView) -> ConversationFrame {
-    let state = ConversationState {
+    let mut state = ConversationState {
         phase: ConversationPhase::Idle as i32,
         ..ConversationState::default()
     };
+    map::stamp_running_agent_counts(&mut state, map::RunningAgentCounts::default());
     cursorless_frame(conversation_frame::Body::State(stamp_view(state, view)))
 }
 
@@ -891,36 +963,65 @@ async fn catch_up_snapshot(
     reset_reason: ResetReason,
     max_frame_bytes: Option<usize>,
     view: &CoordinatorChatView,
-) -> Result<Vec<ConversationFrame>, Box<Status>> {
+    roster_enabled: bool,
+) -> Result<
+    (
+        Vec<ConversationFrame>,
+        map::RunningAgentTracker,
+        CoordinatorChatConnectionState,
+    ),
+    Box<Status>,
+> {
     let mut fetch = service.fetch(0).await.map_err(map::map_chat_error)?;
     let epoch = service.generation_id().to_owned();
+    // Compute running-agent counts from the whole live conversation before
+    // applying the clear view or snapshot size trimming.
+    let tracker = map::RunningAgentTracker::from_items(&fetch.items);
+    let last_state = fetch.state.clone();
     view.retain(&mut fetch.items);
     let (mut snapshot, watermark) = map::snapshot(*fetch, reset_reason);
-    snapshot.state = snapshot.state.map(|state| stamp_view(state, view));
+    snapshot.state = snapshot.state.map(|mut state| {
+        tracker.stamp(&mut state, roster_enabled);
+        stamp_view(state, view)
+    });
     if let Some(max_frame_bytes) = max_frame_bytes {
         snapshot = trim_snapshot_to_budget(snapshot, max_frame_bytes);
     }
-    Ok(vec![
-        frame(&epoch, watermark, conversation_frame::Body::Snapshot(snapshot)),
-        frame(&epoch, watermark, conversation_frame::Body::CaughtUp(CaughtUp {})),
-    ])
+    Ok((
+        vec![
+            frame(&epoch, watermark, conversation_frame::Body::Snapshot(snapshot)),
+            frame(&epoch, watermark, conversation_frame::Body::CaughtUp(CaughtUp {})),
+        ],
+        tracker,
+        last_state,
+    ))
 }
 
 async fn replay_frames(
     service: &ChatService,
     after_seq: u64,
     view: &CoordinatorChatView,
-) -> Result<Vec<ConversationFrame>, Box<Status>> {
+    roster_enabled: bool,
+) -> Result<
+    (
+        Vec<ConversationFrame>,
+        map::RunningAgentTracker,
+        CoordinatorChatConnectionState,
+    ),
+    Box<Status>,
+> {
     // Resume from seq N must still emit sibling frames that share N, so fetch
     // includes items at N (`updated_seq > N-1`). Clients upsert by item id.
     let fetch = service
         .fetch(after_seq.saturating_sub(1))
         .await
         .map_err(map::map_chat_error)?;
+    let lifecycle = service.agent_lifecycle().await.map_err(map::map_chat_error)?;
+    let tracker = map::RunningAgentTracker::from_lifecycle(lifecycle);
     let epoch = service.generation_id().to_owned();
     let mut watermark = after_seq.max(fetch.last_seq);
     let mut frames = Vec::new();
-    let state = fetch.state.clone();
+    let last_state = fetch.state.clone();
     let in_progress = fetch.in_progress.clone();
     let mut items = order_items_for_replay(fetch.items);
     view.retain(&mut items);
@@ -934,10 +1035,12 @@ async fn replay_frames(
             ));
         }
     }
+    let mut state = map::conversation_state(&last_state);
+    tracker.stamp(&mut state, roster_enabled);
     frames.push(frame(
         &epoch,
         watermark,
-        conversation_frame::Body::State(stamp_view(map::conversation_state(&state), view)),
+        conversation_frame::Body::State(stamp_view(state, view)),
     ));
     if let Some(in_progress) = in_progress {
         watermark = watermark.max(in_progress.updated_seq);
@@ -952,7 +1055,7 @@ async fn replay_frames(
         watermark,
         conversation_frame::Body::CaughtUp(CaughtUp {}),
     ));
-    Ok(frames)
+    Ok((frames, tracker, last_state))
 }
 
 #[derive(Default)]
@@ -1442,6 +1545,96 @@ mod live_frame_tests {
             &mut dedupe,
         );
         assert!(duplicate.is_none());
+    }
+
+    #[test]
+    fn roster_survives_snapshot_trimming_and_clear_then_records_completion() {
+        use boss_protocol::{
+            CoordinatorChatAgentItem, CoordinatorChatAgentLaunchMode, CoordinatorChatAgentStatus, CoordinatorChatItem,
+            CoordinatorChatItemKind,
+        };
+        let mut item = CoordinatorChatItem {
+            id: "outside-window".into(),
+            seq: 1,
+            updated_seq: 1,
+            ts_ms: 10,
+            kind: CoordinatorChatItemKind::Agent(
+                CoordinatorChatAgentItem::builder()
+                    .session_id("child")
+                    .name("Check build")
+                    .launch_mode(CoordinatorChatAgentLaunchMode::Background)
+                    .status(CoordinatorChatAgentStatus::Running)
+                    .build(),
+            ),
+        };
+        let mut tracker = map::RunningAgentTracker::from_items(&[item.clone()]);
+        let mut state = ConversationState::default();
+        tracker.stamp(&mut state, true);
+        let newer = ChatItem {
+            id: "newer".into(),
+            seq: 2,
+            updated_seq: 2,
+            body: Some(chat_item::Body::Message(ChatMessage {
+                text: "x".repeat(80 * 1024),
+                ..Default::default()
+            })),
+            ..Default::default()
+        };
+        let snapshot = ConversationSnapshot {
+            items: vec![
+                map::chat_item(item.clone()).unwrap(),
+                newer.clone(),
+                ChatItem {
+                    id: "newest".into(),
+                    seq: 3,
+                    updated_seq: 3,
+                    ..newer
+                },
+            ],
+            state: Some(state),
+            ..Default::default()
+        };
+        let trimmed = trim_snapshot_to_budget(snapshot, 160 * 1024);
+        assert!(trimmed.items.iter().all(|item| item.id != "outside-window"));
+        let mut state = trimmed.state.unwrap();
+        assert_eq!(state.running_background_agent_count, Some(1));
+        assert_eq!(state.agent_roster.as_ref().unwrap().items[0].id, "outside-window");
+        // A cleared transcript has no items; the lifecycle source still lists the running agent.
+        let mut cleared_items = vec![item.clone()];
+        let view = CoordinatorChatView {
+            point: Some(boss_protocol::CoordinatorChatClearPoint {
+                cleared_before_ms: 20,
+                kept: vec![],
+            }),
+            ..Default::default()
+        };
+        view.retain(&mut cleared_items);
+        assert!(cleared_items.is_empty());
+        tracker.stamp(&mut state, true);
+        assert_eq!(state.running_background_agent_count, Some(1));
+        assert_eq!(state.agent_roster.as_ref().unwrap().items.len(), 1);
+        item.updated_seq = 3;
+        let CoordinatorChatItemKind::Agent(agent) = &mut item.kind else {
+            unreachable!()
+        };
+        agent.status = CoordinatorChatAgentStatus::Completed;
+        agent.ended_ts_ms = Some(
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_millis() as u64,
+        );
+        agent.latest_activity = Some("Build passed".into());
+        assert!(tracker.observe_item(&item));
+        tracker.stamp(&mut state, true);
+        assert_eq!(state.running_background_agent_count, Some(0));
+        let roster = state.agent_roster.unwrap();
+        let Some(chat_item::Body::Activity(activity)) = &roster.items[0].body else {
+            panic!("agent")
+        };
+        assert_eq!(activity.status, "completed");
+        assert_eq!(activity.text, "Build passed");
+        assert!(activity.ended_ts_ms.is_some());
     }
 
     #[test]

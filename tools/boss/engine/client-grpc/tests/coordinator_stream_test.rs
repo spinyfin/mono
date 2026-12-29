@@ -1662,3 +1662,226 @@ async fn a_pending_permission_request_survives_a_clear() {
     assert_eq!(shown, vec![permission.request_id]);
     fixture.server.shutdown().await;
 }
+
+async fn wait_state_counts(stream: &mut tonic::Streaming<ConversationFrame>) -> (Option<u32>, Option<u32>, Cursor) {
+    loop {
+        let frame = next_frame(stream).await;
+        if let Some(conversation_frame::Body::State(state)) = frame.body {
+            let roster = state.agent_roster.as_ref().expect("independent agent roster");
+            let listed_running = roster
+                .items
+                .iter()
+                .filter(|item| {
+                    matches!(&item.body,
+                Some(chat_item::Body::Activity(activity)) if activity.status == "running")
+                })
+                .count();
+            assert_eq!(
+                listed_running + roster.omitted_running_count as usize,
+                (state.running_background_agent_count.unwrap_or(0) + state.running_unknown_agent_count.unwrap_or(0))
+                    as usize
+            );
+            return (
+                state.running_background_agent_count,
+                state.running_unknown_agent_count,
+                frame.cursor.expect("cursor on live state frame"),
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn subagent_fields_and_running_counts_flow_across_live_resume_and_clear() {
+    let mut fixture = Fixture::start().await;
+    let host = fixture.runtime.host("main").await;
+    host.set_auto_reply(false);
+
+    let mut watch = open_watch(&mut fixture, None, 0).await;
+    let initial = next_snapshot(&mut watch).await;
+    let initial_state = initial.state.unwrap();
+    assert_eq!(initial_state.running_background_agent_count, Some(0));
+    assert_eq!(initial_state.running_unknown_agent_count, Some(0));
+
+    // Spawn an agent without nativeSubagentLaunchMode capability: counts as unknown.
+    host.emit_from_agent(json!({
+        "jsonrpc": "2.0",
+        "method": "session/update",
+        "params": {
+            "sessionId": "sess-1",
+            "update": {
+                "sessionUpdate": "subagent_spawned",
+                "subagentSessionId": "child-1",
+                "name": "CI watcher",
+                "task": "Watch checks",
+                "launchMode": "background",
+                "capabilities": {}
+            }
+        }
+    }));
+    let agent_item = wait_item(&mut watch).await;
+    let Some(chat_item::Body::Activity(agent_activity)) = agent_item.body else {
+        panic!("expected agent activity");
+    };
+    assert_eq!(agent_activity.kind, ActivityKind::Agent as i32);
+    assert_eq!(agent_activity.session_id.as_deref(), Some("child-1"));
+    assert_eq!(agent_activity.launch_mode, Some(AgentLaunchMode::Unknown as i32));
+    let (bg, unk, cursor_after_spawn) = wait_state_counts(&mut watch).await;
+    assert_eq!((bg, unk), (Some(0), Some(1)));
+
+    // Child tool call arrives with agent_session_id pointing to child-1.
+    host.emit_from_agent(json!({
+        "jsonrpc": "2.0",
+        "method": "session/update",
+        "params": {
+            "sessionId": "child-1",
+            "update": {
+                "sessionUpdate": "tool_call",
+                "toolCallId": "tool-child-1",
+                "name": "Bash",
+                "title": "bazel test",
+                "status": "in_progress",
+                "kind": "execute"
+            }
+        }
+    }));
+    let tool_item = wait_item(&mut watch).await;
+    let Some(chat_item::Body::Activity(tool_activity)) = tool_item.body else {
+        panic!("expected tool activity");
+    };
+    assert_eq!(tool_activity.agent_session_id.as_deref(), Some("child-1"));
+    assert_eq!(tool_activity.tool_call_id.as_deref(), Some("tool-child-1"));
+
+    // ListInstances reflects the live count.
+    let instances = fixture
+        .coordinator
+        .list_instances(request(ListInstancesRequest {}, None))
+        .await
+        .unwrap()
+        .into_inner()
+        .instances;
+    let main_state = instances
+        .iter()
+        .find(|i| i.instance_id == "main")
+        .unwrap()
+        .state
+        .as_ref()
+        .unwrap();
+    assert_eq!(main_state.running_background_agent_count, Some(0));
+    assert_eq!(main_state.running_unknown_agent_count, Some(1));
+
+    // Reconnect/resume after the agent started still receives the live count.
+    let mut resumed = open_watch(&mut fixture, Some(cursor_after_spawn.clone()), 0).await;
+    let (rbg, runk, _) = wait_state_counts(&mut resumed).await;
+    assert_eq!((rbg, runk), (Some(0), Some(1)));
+
+    // Clear while the agent is running; counts and roster survive reconnect.
+    let cleared = set_cleared(&mut fixture, true).await;
+    let cleared_snapshot = next_snapshot(&mut watch).await;
+    let cleared_state = cleared_snapshot.state.unwrap();
+    assert_eq!(cleared_state.running_unknown_agent_count, Some(1));
+    assert_eq!(cleared_state.agent_roster.unwrap().items[0].id, agent_item.id);
+    let mut cleared_resume = open_watch(&mut fixture, Some(cursor_after_spawn), cleared.view_revision).await;
+    let (bg, unk, _) = wait_state_counts(&mut cleared_resume).await;
+    assert_eq!((bg, unk), (Some(0), Some(1)));
+    // Restore to retain the remainder of this live lifecycle test's view assumptions.
+    set_cleared(&mut fixture, false).await;
+    next_snapshot(&mut watch).await;
+
+    // Completing the agent drops the count to 0 and sends ended_ts_ms.
+    host.emit_from_agent(json!({
+        "jsonrpc": "2.0",
+        "method": "session/update",
+        "params": {
+            "sessionId": "sess-1",
+            "update": {
+                "sessionUpdate": "subagent_state_update",
+                "subagentSessionId": "child-1",
+                "state": "completed"
+            }
+        }
+    }));
+    // The earlier tool call also re-emits the agent item with updated latest_activity.
+    let finished_activity = loop {
+        let item = wait_item(&mut watch).await;
+        if let Some(chat_item::Body::Activity(activity)) = item.body
+            && activity.kind == ActivityKind::Agent as i32
+            && activity.status == "completed"
+        {
+            break activity;
+        }
+    };
+    assert!(finished_activity.ended_ts_ms.is_some());
+    let (bg, unk, _) = wait_state_counts(&mut watch).await;
+    assert_eq!((bg, unk), (Some(0), Some(0)));
+
+    // Clearing hides old items, and a new running agent count still updates live.
+    let cleared = set_cleared(&mut fixture, true).await;
+    let cleared_snap = next_snapshot(&mut watch).await;
+    let cleared_state = cleared_snap.state.unwrap();
+    assert!(cleared_state.cleared);
+    assert_eq!(cleared_state.view_revision, cleared.view_revision);
+    assert_eq!(cleared_state.running_background_agent_count, Some(0));
+    assert_eq!(cleared_state.running_unknown_agent_count, Some(0));
+
+    // A previously finished agent can resume after Clear chat while its original
+    // item stays hidden. The independent roster must still explain the count.
+    host.emit_from_agent(json!({
+        "jsonrpc": "2.0", "method": "session/update",
+        "params": { "sessionId": "sess-1", "update": {
+            "sessionUpdate": "subagent_state_update", "subagentSessionId": "child-1", "state": "running"
+        }}
+    }));
+    loop {
+        match next_frame(&mut watch).await.body {
+            Some(conversation_frame::Body::Item(item)) => assert_ne!(item.id, agent_item.id),
+            Some(conversation_frame::Body::State(state)) => {
+                assert_eq!(state.running_unknown_agent_count, Some(1));
+                assert_eq!(state.agent_roster.unwrap().items[0].id, agent_item.id);
+                break;
+            }
+            _ => {}
+        }
+    }
+    host.emit_from_agent(json!({
+        "jsonrpc": "2.0", "method": "session/update",
+        "params": { "sessionId": "sess-1", "update": {
+            "sessionUpdate": "subagent_state_update", "subagentSessionId": "child-1", "state": "completed"
+        }}
+    }));
+    let (bg, unk, _) = wait_state_counts(&mut watch).await;
+    assert_eq!((bg, unk), (Some(0), Some(0)));
+
+    // Spawn a second agent and fail it; counts go 0 -> 1 -> 0 even after clear.
+    host.emit_from_agent(json!({
+        "jsonrpc": "2.0",
+        "method": "session/update",
+        "params": {
+            "sessionId": "sess-1",
+            "update": {
+                "sessionUpdate": "subagent_spawned",
+                "subagentSessionId": "child-2",
+                "name": "Audit",
+                "task": "Audit deps",
+                "capabilities": {}
+            }
+        }
+    }));
+    let (bg, unk, _) = wait_state_counts(&mut watch).await;
+    assert_eq!((bg, unk), (Some(0), Some(1)));
+    host.emit_from_agent(json!({
+        "jsonrpc": "2.0",
+        "method": "session/update",
+        "params": {
+            "sessionId": "sess-1",
+            "update": {
+                "sessionUpdate": "subagent_state_update",
+                "subagentSessionId": "child-2",
+                "state": "failed"
+            }
+        }
+    }));
+    let (bg, unk, _) = wait_state_counts(&mut watch).await;
+    assert_eq!((bg, unk), (Some(0), Some(0)));
+
+    fixture.server.shutdown().await;
+}

@@ -197,7 +197,7 @@ final class CoordinatorChatViewModel {
     // MARK: - Timeline
 
     var rows: [ChatRow] {
-        history.rows(excluding: store.projection.items) + ChatTimeline.liveRows(store.projection)
+        history.rows(including: store.projection)
     }
 
     /// Messages sent from here that the conversation does not show yet.

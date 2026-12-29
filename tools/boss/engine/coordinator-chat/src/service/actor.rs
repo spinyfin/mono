@@ -34,8 +34,8 @@ use super::cancellation::{self, Initiator, PendingCancel as WireCancel, Target};
 use super::lines::{self, PermissionAnswer};
 use super::push::{ChatPush, PushQueue};
 use super::{
-    CancelOutcome, ChatActivitySnapshot, ChatError, ConnectionStatus, EnginePromptDelivery, EnginePromptWaitReason,
-    EngineWithdrawal, PendingHandoffDelta, ReplacementPreparation, ServiceTuning,
+    AgentLifecycleEntry, CancelOutcome, ChatActivitySnapshot, ChatError, ConnectionStatus, EnginePromptDelivery,
+    EnginePromptWaitReason, EngineWithdrawal, PendingHandoffDelta, ReplacementPreparation, ServiceTuning,
 };
 use super::{ConnectError, HostConnection, HostEndpoint, HostFrame, LinkError};
 use crate::intent::{IntentLog, WithdrawReason};
@@ -128,6 +128,9 @@ pub(super) enum Command {
     },
     ActivitySnapshot {
         reply: oneshot::Sender<ChatActivitySnapshot>,
+    },
+    AgentLifecycle {
+        reply: oneshot::Sender<Vec<AgentLifecycleEntry>>,
     },
     FreezeIfQuiescent {
         reply: oneshot::Sender<Result<(), ChatActivitySnapshot>>,
@@ -557,6 +560,9 @@ impl Actor {
             }
             Command::ActivitySnapshot { reply } => {
                 let _ = reply.send(self.activity_snapshot());
+            }
+            Command::AgentLifecycle { reply } => {
+                let _ = reply.send(self.agent_lifecycle());
             }
             Command::FreezeIfQuiescent { reply } => {
                 let snap = self.activity_snapshot();
@@ -1207,6 +1213,35 @@ impl Actor {
             .last_intent_seq(self.convo.reducer.last_intent_seq())
             .last_operator_seq(self.convo.reducer.last_operator_seq())
             .build()
+    }
+
+    fn agent_lifecycle(&self) -> Vec<AgentLifecycleEntry> {
+        let suppress = self
+            .wiring
+            .tuning
+            .codex_launch_mode_gate
+            .suppress(self.convo.reducer.state().agent_name.as_deref());
+        self.convo
+            .reducer
+            .items()
+            .iter()
+            .filter_map(|item| match &item.kind {
+                CoordinatorChatItemKind::Agent(agent) => Some(AgentLifecycleEntry {
+                    item_id: item.id.clone(),
+                    seq: item.seq,
+                    updated_seq: item.updated_seq,
+                    ts_ms: item.ts_ms,
+                    agent: {
+                        let mut agent = agent.clone();
+                        if suppress {
+                            agent.launch_mode = boss_protocol::CoordinatorChatAgentLaunchMode::Unknown;
+                        }
+                        agent
+                    },
+                }),
+                _ => None,
+            })
+            .collect()
     }
 
     /// Freezes the retiring generation and captures the recovery snapshot

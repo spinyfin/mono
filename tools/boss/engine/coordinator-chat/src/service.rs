@@ -46,6 +46,7 @@ use tokio::sync::{broadcast, mpsc, oneshot, watch};
 
 use self::actor::{Actor, ActorInit, Command, OperatorSend};
 pub use self::push::{ChatPush, DELTA_PUBLISH_INTERVAL};
+
 use crate::intent::{IntentRecordKind, WithdrawReason, read_intent_file_if_exists};
 use crate::queue::{PromptOrigin, QueuedPrompt};
 use crate::redact::CredentialRedactor;
@@ -56,6 +57,18 @@ use crate::snapshot::{
 };
 use crate::turns::{ActiveThreadFilter, AttributionSnapshot, ThreadBindings, ThreadFilterGate};
 pub use boss_engine_agent_host_client::{ConnectError, HostConnection, HostEndpoint, HostFrame, LinkError, WriteHook};
+
+/// Lightweight lifecycle snapshot of one native agent item, used to compute
+/// running-agent counts across the whole live conversation without cloning
+/// messages or tool outputs.
+#[derive(Debug, Clone, PartialEq)]
+pub struct AgentLifecycleEntry {
+    pub item_id: String,
+    pub seq: u64,
+    pub updated_seq: u64,
+    pub ts_ms: u64,
+    pub agent: boss_protocol::CoordinatorChatAgentItem,
+}
 
 /// How many pushes a subscriber may fall behind by before it is told it missed
 /// some. At the publish interval and a busy stream this is minutes of slack;
@@ -917,6 +930,12 @@ impl ChatService {
     /// version.
     pub async fn activity_snapshot(&self) -> Result<ChatActivitySnapshot, ChatError> {
         self.ask(|reply| Command::ActivitySnapshot { reply }).await
+    }
+
+    /// Lightweight lifecycle snapshot of every native agent item in the live
+    /// conversation, respecting `codex_launch_mode_gate`.
+    pub async fn agent_lifecycle(&self) -> Result<Vec<AgentLifecycleEntry>, ChatError> {
+        self.ask(|reply| Command::AgentLifecycle { reply }).await
     }
 
     /// Atomically checks that the chat actor is quiescent and, if so, freezes

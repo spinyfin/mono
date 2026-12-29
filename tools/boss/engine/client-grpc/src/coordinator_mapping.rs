@@ -1,19 +1,161 @@
 //! Map engine chat types onto `boss.client.v1` coordinator messages.
 
-use boss_engine_coordinator_chat::{ChatError, PromptImageRef, opaque_image_id};
+use boss_engine_coordinator_chat::{AgentLifecycleEntry, ChatError, PromptImageRef, opaque_image_id};
 use boss_protocol::{
-    CoordinatorChatAgentStatus, CoordinatorChatAttachmentRejectionReason, CoordinatorChatConnectionPhase,
-    CoordinatorChatConnectionState, CoordinatorChatFetchOutcome, CoordinatorChatHistoricalItem,
-    CoordinatorChatHistoryPage, CoordinatorChatInProgressMessage, CoordinatorChatItem, CoordinatorChatItemKind,
-    CoordinatorChatMessageDelta, CoordinatorChatMessageImage, CoordinatorChatMessageRole, CoordinatorChatNoticeKind,
-    CoordinatorChatPermissionOptionKind, CoordinatorChatPermissionResolution, CoordinatorChatReturnedDraft,
-    CoordinatorChatSessionDivider, CoordinatorChatToolStatus,
+    CoordinatorChatAgentLaunchMode, CoordinatorChatAgentStatus, CoordinatorChatAttachmentRejectionReason,
+    CoordinatorChatConnectionPhase, CoordinatorChatConnectionState, CoordinatorChatFetchOutcome,
+    CoordinatorChatHistoricalItem, CoordinatorChatHistoryPage, CoordinatorChatInProgressMessage, CoordinatorChatItem,
+    CoordinatorChatItemKind, CoordinatorChatMessageDelta, CoordinatorChatMessageImage, CoordinatorChatMessageRole,
+    CoordinatorChatNoticeKind, CoordinatorChatPermissionOptionKind, CoordinatorChatPermissionResolution,
+    CoordinatorChatReturnedDraft, CoordinatorChatSessionDivider, CoordinatorChatToolStatus,
 };
 use boss_protocol_client::v1::{
-    ActivityKind, ChatActivity, ChatImage, ChatItem, ChatMessage, ConversationPhase, ConversationSnapshot,
-    ConversationState, HistoryEntry, InProgressMessage, MessageDelta, MessageRole, PermissionOption,
-    PermissionOptionKind, PermissionRequest, PermissionResolution, ResetReason, ReturnedDraft, TurnBoundary, chat_item,
+    ActivityKind, AgentLaunchMode, AgentRoster, ChatActivity, ChatImage, ChatItem, ChatMessage, ConversationPhase,
+    ConversationSnapshot, ConversationState, HistoryEntry, InProgressMessage, MessageDelta, MessageRole,
+    PermissionOption, PermissionOptionKind, PermissionRequest, PermissionResolution, ResetReason, ReturnedDraft,
+    TurnBoundary, chat_item,
 };
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct RunningAgentCounts {
+    pub background: u32,
+    pub unknown: u32,
+}
+
+#[derive(Debug, Default)]
+pub struct RunningAgentTracker {
+    items: std::collections::HashMap<String, CoordinatorChatItem>,
+}
+
+impl RunningAgentTracker {
+    pub fn from_items(items: &[CoordinatorChatItem]) -> Self {
+        let mut tracker = Self::default();
+        for item in items {
+            let _ = tracker.observe_item(item);
+        }
+        tracker
+    }
+
+    pub fn from_lifecycle(entries: Vec<AgentLifecycleEntry>) -> Self {
+        let mut tracker = Self::default();
+        for entry in entries {
+            let _ = tracker.observe_item(&CoordinatorChatItem {
+                id: entry.item_id,
+                seq: entry.seq,
+                updated_seq: entry.updated_seq,
+                ts_ms: entry.ts_ms,
+                kind: CoordinatorChatItemKind::Agent(entry.agent),
+            });
+        }
+        tracker
+    }
+
+    /// Returns `true` when roster metadata or derived counts changed.
+    pub fn observe_item(&mut self, item: &CoordinatorChatItem) -> bool {
+        let CoordinatorChatItemKind::Agent(agent) = &item.kind else {
+            return false;
+        };
+        if self
+            .items
+            .get(&agent.session_id)
+            .is_some_and(|seen| seen.updated_seq > item.updated_seq)
+        {
+            return false;
+        }
+        let changed = self.items.get(&agent.session_id) != Some(item);
+        self.items.insert(agent.session_id.clone(), item.clone());
+        changed
+    }
+
+    /// Keep roster frames small even for long conversations or oversized activity text.
+    /// Counts remain authoritative when entries exceed this metadata budget.
+    pub fn stamp(&self, state: &mut ConversationState, roster_enabled: bool) {
+        use prost::Message;
+        stamp_running_agent_counts(state, self.counts());
+        if !roster_enabled {
+            state.agent_roster = None;
+            return;
+        }
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis() as u64;
+        let mut candidates: Vec<_> = self
+            .items
+            .values()
+            .filter(|item| {
+                let CoordinatorChatItemKind::Agent(agent) = &item.kind else {
+                    return false;
+                };
+                (agent.status == CoordinatorChatAgentStatus::Running
+                    && agent.launch_mode != CoordinatorChatAgentLaunchMode::Foreground)
+                    || (agent.launch_mode == CoordinatorChatAgentLaunchMode::Background
+                        && agent
+                            .ended_ts_ms
+                            .is_some_and(|end| now_ms <= end.saturating_add(30 * 60 * 1000)))
+            })
+            .collect();
+        candidates.sort_by_key(|item| {
+            let CoordinatorChatItemKind::Agent(agent) = &item.kind else {
+                unreachable!()
+            };
+            (
+                agent.status != CoordinatorChatAgentStatus::Running,
+                std::cmp::Reverse(item.updated_seq),
+                &item.id,
+            )
+        });
+        let mut roster = AgentRoster::default();
+        for item in candidates {
+            let CoordinatorChatItemKind::Agent(agent) = &item.kind else {
+                continue;
+            };
+            let Some(mut mapped) = chat_item(item.clone()) else {
+                continue;
+            };
+            if let Some(chat_item::Body::Activity(activity)) = &mut mapped.body {
+                activity.title = activity.title.chars().take(256).collect();
+                activity.text = activity.text.chars().take(512).collect();
+            }
+            // Include protobuf tag/length overhead in the bound.
+            if roster.encoded_len() + mapped.encoded_len() + 16 <= 32 * 1024 {
+                roster.items.push(mapped);
+            } else if agent.status == CoordinatorChatAgentStatus::Running {
+                roster.omitted_running_count += 1;
+            } else {
+                roster.omitted_recent_count += 1;
+            }
+        }
+        state.agent_roster = Some(roster);
+    }
+
+    /// Matches the Mac's `isBackgroundListed` rule: running background agents
+    /// and running agents with unknown launch mode are counted separately;
+    /// foreground agents are excluded from both.
+    pub fn counts(&self) -> RunningAgentCounts {
+        let mut background = 0u32;
+        let mut unknown = 0u32;
+        for item in self.items.values() {
+            let CoordinatorChatItemKind::Agent(agent) = &item.kind else {
+                continue;
+            };
+            if agent.status != CoordinatorChatAgentStatus::Running {
+                continue;
+            }
+            match agent.launch_mode {
+                CoordinatorChatAgentLaunchMode::Background => background = background.saturating_add(1),
+                CoordinatorChatAgentLaunchMode::Unknown => unknown = unknown.saturating_add(1),
+                CoordinatorChatAgentLaunchMode::Foreground => {}
+            }
+        }
+        RunningAgentCounts { background, unknown }
+    }
+}
+
+pub fn stamp_running_agent_counts(state: &mut ConversationState, counts: RunningAgentCounts) {
+    state.running_background_agent_count = Some(counts.background);
+    state.running_unknown_agent_count = Some(counts.unknown);
+}
 
 pub fn conversation_state(state: &CoordinatorChatConnectionState) -> ConversationState {
     let (phase, failure_message) = match &state.phase {
@@ -33,9 +175,12 @@ pub fn conversation_state(state: &CoordinatorChatConnectionState) -> Conversatio
         cancel_requested: state.cancel_requested,
         model: state.model.clone().unwrap_or_default(),
         agent_name: state.agent_name.clone().unwrap_or_default(),
-        // Stamped by the service, which knows the instance's view.
+        // Stamped by the service, which knows the instance's view and live agents.
         cleared: false,
         view_revision: 0,
+        running_background_agent_count: None,
+        running_unknown_agent_count: None,
+        agent_roster: None,
     }
 }
 
@@ -102,12 +247,19 @@ pub fn chat_item(item: CoordinatorChatItem) -> Option<ChatItem> {
             status: tool_status(call.status).to_owned(),
             parent_item_id: call.parent_tool_call_id,
             tool_call_id: Some(call.tool_call_id),
+            agent_session_id: call.agent_session_id,
+            ..Default::default()
         }),
         CoordinatorChatItemKind::Agent(agent) => chat_item::Body::Activity(ChatActivity {
             kind: ActivityKind::Agent as i32,
             title: agent.name,
             text: agent.latest_activity.unwrap_or_default(),
             status: agent_status(agent.status).to_owned(),
+            session_id: Some(agent.session_id),
+            parent_session_id: agent.parent_session_id,
+            launch_mode: Some(agent_launch_mode(agent.launch_mode) as i32),
+            ended_ts_ms: agent.ended_ts_ms,
+            duration_ms: agent.duration_ms,
             ..Default::default()
         }),
         CoordinatorChatItemKind::Notice(notice) => chat_item::Body::Activity(ChatActivity {
@@ -268,6 +420,14 @@ fn agent_status(status: CoordinatorChatAgentStatus) -> &'static str {
         CoordinatorChatAgentStatus::Failed => "failed",
         CoordinatorChatAgentStatus::Stopped => "stopped",
         CoordinatorChatAgentStatus::Unknown => "unknown",
+    }
+}
+
+fn agent_launch_mode(mode: CoordinatorChatAgentLaunchMode) -> AgentLaunchMode {
+    match mode {
+        CoordinatorChatAgentLaunchMode::Foreground => AgentLaunchMode::Foreground,
+        CoordinatorChatAgentLaunchMode::Background => AgentLaunchMode::Background,
+        CoordinatorChatAgentLaunchMode::Unknown => AgentLaunchMode::Unknown,
     }
 }
 
@@ -441,7 +601,246 @@ mod status_mapping_tests {
                 status: String::new(),
                 parent_item_id: None,
                 tool_call_id: None,
+                ..Default::default()
             }))
+        );
+    }
+
+    #[test]
+    fn tool_call_and_agent_fields_map_to_proto() {
+        use boss_protocol::{CoordinatorChatAgentItem, CoordinatorChatAgentLaunchMode, CoordinatorChatAgentStatus};
+
+        let call = CoordinatorChatToolCallItem::builder()
+            .tool_call_id("call-9")
+            .title("rg foo")
+            .status(CoordinatorChatToolStatus::Completed)
+            .parent_tool_call_id("parent-call")
+            .agent_session_id("agent-1")
+            .output("ok")
+            .build();
+        let mapped_call = chat_item(CoordinatorChatItem {
+            id: "tool-9".into(),
+            seq: 5,
+            updated_seq: 6,
+            ts_ms: 100,
+            kind: CoordinatorChatItemKind::ToolCall(call),
+        })
+        .unwrap();
+        let Some(chat_item::Body::Activity(call_activity)) = mapped_call.body else {
+            panic!("expected tool activity");
+        };
+        assert_eq!(call_activity.tool_call_id.as_deref(), Some("call-9"));
+        assert_eq!(call_activity.parent_item_id.as_deref(), Some("parent-call"));
+        assert_eq!(call_activity.agent_session_id.as_deref(), Some("agent-1"));
+
+        for (mode, expected) in [
+            (CoordinatorChatAgentLaunchMode::Foreground, AgentLaunchMode::Foreground),
+            (CoordinatorChatAgentLaunchMode::Background, AgentLaunchMode::Background),
+            (CoordinatorChatAgentLaunchMode::Unknown, AgentLaunchMode::Unknown),
+        ] {
+            let agent = CoordinatorChatAgentItem::builder()
+                .session_id("agent-1")
+                .name("CI watcher")
+                .launch_mode(mode)
+                .status(CoordinatorChatAgentStatus::Completed)
+                .parent_session_id("root-agent")
+                .ended_ts_ms(5_000)
+                .duration_ms(4_200)
+                .latest_activity("All checks green")
+                .build();
+            let mapped = chat_item(CoordinatorChatItem {
+                id: "ag-1".into(),
+                seq: 1,
+                updated_seq: 2,
+                ts_ms: 800,
+                kind: CoordinatorChatItemKind::Agent(agent),
+            })
+            .unwrap();
+            let Some(chat_item::Body::Activity(activity)) = mapped.body else {
+                panic!("expected agent activity");
+            };
+            assert_eq!(activity.session_id.as_deref(), Some("agent-1"));
+            assert_eq!(activity.parent_session_id.as_deref(), Some("root-agent"));
+            assert_eq!(activity.launch_mode, Some(expected as i32));
+            assert_eq!(activity.ended_ts_ms, Some(5_000));
+            assert_eq!(activity.duration_ms, Some(4_200));
+            assert_eq!(activity.text, "All checks green");
+            assert_eq!(activity.status, "completed");
+        }
+    }
+
+    #[test]
+    fn roster_bounds_metadata_and_accounts_for_every_omitted_agent() {
+        use boss_protocol::CoordinatorChatAgentItem;
+        use prost::Message;
+        let items: Vec<_> = (0..100)
+            .map(|seq| CoordinatorChatItem {
+                id: format!("agent-{seq}"),
+                seq,
+                updated_seq: seq,
+                ts_ms: 100,
+                kind: CoordinatorChatItemKind::Agent(
+                    CoordinatorChatAgentItem::builder()
+                        .session_id(format!("child-{seq}"))
+                        .name("🦀".repeat(2000))
+                        .latest_activity("Working ".repeat(2000))
+                        .launch_mode(CoordinatorChatAgentLaunchMode::Background)
+                        .status(CoordinatorChatAgentStatus::Running)
+                        .build(),
+                ),
+            })
+            .collect();
+        let tracker = RunningAgentTracker::from_items(&items);
+        let mut state = ConversationState::default();
+        tracker.stamp(&mut state, true);
+        assert_eq!(state.running_background_agent_count, Some(100));
+        let roster = state.agent_roster.take().unwrap();
+        tracker.stamp(&mut state, false);
+        assert!(state.agent_roster.is_none());
+        assert_eq!(state.running_background_agent_count, Some(100));
+        tracker.stamp(&mut state, true);
+        assert_eq!(state.agent_roster.as_ref(), Some(&roster));
+        assert!(roster.encoded_len() <= 32 * 1024);
+        assert!(roster.omitted_running_count > 0);
+        assert_eq!(roster.items.len() + roster.omitted_running_count as usize, 100);
+        assert_eq!(roster.items[0].id, "agent-99");
+        let Some(chat_item::Body::Activity(activity)) = &roster.items[0].body else {
+            panic!("agent")
+        };
+        assert_eq!(activity.title, "🦀".repeat(256));
+        assert!(activity.text.len() <= 512);
+    }
+
+    #[test]
+    fn running_agent_tracker_counts_lifecycle_modes_and_ignores_stale_updates() {
+        use boss_protocol::{CoordinatorChatAgentItem, CoordinatorChatAgentLaunchMode, CoordinatorChatAgentStatus};
+
+        let make = |session_id: &str,
+                    updated_seq: u64,
+                    mode: CoordinatorChatAgentLaunchMode,
+                    status: CoordinatorChatAgentStatus| {
+            CoordinatorChatItem {
+                id: format!("item-{session_id}"),
+                seq: 1,
+                updated_seq,
+                ts_ms: 100,
+                kind: CoordinatorChatItemKind::Agent(
+                    CoordinatorChatAgentItem::builder()
+                        .session_id(session_id)
+                        .name(session_id)
+                        .launch_mode(mode)
+                        .status(status)
+                        .build(),
+                ),
+            }
+        };
+
+        let mut tracker = RunningAgentTracker::default();
+        assert_eq!(
+            tracker.counts(),
+            RunningAgentCounts {
+                background: 0,
+                unknown: 0
+            }
+        );
+
+        assert!(tracker.observe_item(&make(
+            "bg1",
+            1,
+            CoordinatorChatAgentLaunchMode::Background,
+            CoordinatorChatAgentStatus::Running
+        )));
+        assert_eq!(
+            tracker.counts(),
+            RunningAgentCounts {
+                background: 1,
+                unknown: 0
+            }
+        );
+
+        // Foreground agents never count as background or unknown.
+        assert!(tracker.observe_item(&make(
+            "fg1",
+            2,
+            CoordinatorChatAgentLaunchMode::Foreground,
+            CoordinatorChatAgentStatus::Running
+        )));
+        assert_eq!(
+            tracker.counts(),
+            RunningAgentCounts {
+                background: 1,
+                unknown: 0
+            }
+        );
+
+        // Unknown launch mode counts separately while running.
+        assert!(tracker.observe_item(&make(
+            "unk1",
+            3,
+            CoordinatorChatAgentLaunchMode::Unknown,
+            CoordinatorChatAgentStatus::Running
+        )));
+        assert_eq!(
+            tracker.counts(),
+            RunningAgentCounts {
+                background: 1,
+                unknown: 1
+            }
+        );
+
+        // Stale update cannot flip a running agent back to finished or vice versa.
+        assert!(tracker.observe_item(&make(
+            "bg1",
+            5,
+            CoordinatorChatAgentLaunchMode::Background,
+            CoordinatorChatAgentStatus::Completed
+        )));
+        assert_eq!(
+            tracker.counts(),
+            RunningAgentCounts {
+                background: 0,
+                unknown: 1
+            }
+        );
+        assert!(!tracker.observe_item(&make(
+            "bg1",
+            4,
+            CoordinatorChatAgentLaunchMode::Background,
+            CoordinatorChatAgentStatus::Running
+        )));
+        assert_eq!(
+            tracker.counts(),
+            RunningAgentCounts {
+                background: 0,
+                unknown: 1
+            }
+        );
+
+        // Failed and stopped also decrement running counts.
+        assert!(tracker.observe_item(&make(
+            "bg2",
+            6,
+            CoordinatorChatAgentLaunchMode::Background,
+            CoordinatorChatAgentStatus::Running
+        )));
+        assert!(tracker.observe_item(&make(
+            "bg2",
+            7,
+            CoordinatorChatAgentLaunchMode::Background,
+            CoordinatorChatAgentStatus::Failed
+        )));
+        assert!(tracker.observe_item(&make(
+            "unk1",
+            8,
+            CoordinatorChatAgentLaunchMode::Unknown,
+            CoordinatorChatAgentStatus::Stopped
+        )));
+        assert_eq!(
+            tracker.counts(),
+            RunningAgentCounts {
+                background: 0,
+                unknown: 0
+            }
         );
     }
 }

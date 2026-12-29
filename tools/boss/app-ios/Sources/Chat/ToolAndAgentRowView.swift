@@ -83,37 +83,97 @@ struct ChatToolRowView: View {
     }
 }
 
-/// A background subagent: its name and the latest thing it did.
+/// A subagent (or an unloaded agent-work group): collapsed by default,
+/// showing its latest activity and listing its tool calls and nested agents
+/// when opened.
 struct ChatAgentRowView: View {
-    let agent: Boss_Client_V1_ChatActivity
+    let agent: ChatAgentRow
+    @Environment(\.simulatorCaptureFlags) private var captureFlags
     @State private var expanded = false
 
+    private var hasDetails: Bool {
+        !agent.children.isEmpty || !agent.activity.text.isEmpty
+    }
+
     var body: some View {
-        let status = ChatActivityStatus(agent.status)
-        Button {
-            expanded.toggle()
-        } label: {
-            HStack(alignment: .firstTextBaseline, spacing: 6) {
-                ChatStatusIcon(status: status)
-                VStack(alignment: .leading, spacing: 2) {
-                    Label(agent.title.isEmpty ? "Subagent" : agent.title, systemImage: "person.2")
-                        .lineLimit(1)
-                    if !agent.text.isEmpty {
-                        Text(agent.text)
+        VStack(alignment: .leading, spacing: 6) {
+            Button {
+                expanded.toggle()
+            } label: {
+                HStack(alignment: .top, spacing: 8) {
+                    Image(systemName: agent.isUnloadedPlaceholder ? "person.crop.rectangle.stack" : agent.status.symbol)
+                        .foregroundStyle(agent.isUnloadedPlaceholder ? Color.secondary : agent.status.tint)
+                        .accessibilityLabel(agent.isUnloadedPlaceholder ? "Agent work" : agent.status.label)
+                    VStack(alignment: .leading, spacing: 3) {
+                        if let modeLabel = agent.modeLabel {
+                            Text(modeLabel)
+                                .font(.caption2.weight(.semibold))
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                        }
+                        Text(agent.displayName)
+                            .font(agent.modeLabel == nil ? .footnote.weight(.semibold) : .footnote)
+                            .lineLimit(expanded ? nil : 2)
+                        if agent.status == .running && !agent.isUnloadedPlaceholder {
+                            TimelineView(.periodic(from: .now, by: 1)) { context in
+                                statusLine(now: context.date)
+                            }
+                        } else {
+                            statusLine(now: .now)
+                        }
+                        if let activity = agent.latestActivity {
+                            Text(activity)
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                                .lineLimit(expanded ? nil : 1)
+                        }
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    if hasDetails {
+                        Image(systemName: expanded ? "chevron.down" : "chevron.right")
                             .font(.caption)
-                            .foregroundStyle(.secondary)
-                            .lineLimit(expanded ? nil : 1)
+                            .foregroundStyle(.tertiary)
                     }
                 }
-                Spacer(minLength: 0)
-                Text(status.label)
-                    .font(.caption2)
-                    .foregroundStyle(.secondary)
+                .contentShape(.rect)
             }
-            .font(.footnote)
-            .contentShape(.rect)
+            .buttonStyle(.plain)
+            .accessibilityIdentifier("chat-agent-\(agent.sessionID ?? agent.id)")
+
+            if expanded && !agent.children.isEmpty {
+                VStack(alignment: .leading, spacing: 6) {
+                    ForEach(agent.children) { child in
+                        switch child {
+                        case .tool(let tool):
+                            ChatToolRowView(tool: tool)
+                        case .agent(let nested):
+                            // Type erasure bounds recursive SwiftUI view inference.
+                            AnyView(ChatAgentRowView(agent: nested))
+                        }
+                    }
+                }
+                .padding(.leading, 18)
+            }
         }
-        .buttonStyle(.plain)
+        .padding(10)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(.quaternary.opacity(0.4), in: .rect(cornerRadius: 10))
+        .onAppear {
+            if let sessionID = agent.sessionID, captureFlags.expandedAgentSessionIDs.contains(sessionID) {
+                expanded = true
+            }
+        }
+    }
+
+    @ViewBuilder private func statusLine(now: Date) -> some View {
+        let text = agent.statusText(now: now)
+        if !text.isEmpty {
+            Text(text)
+                .font(.caption2)
+                .monospacedDigit()
+                .foregroundStyle(.secondary)
+                .lineLimit(2)
+        }
     }
 }
 
