@@ -364,7 +364,7 @@ mod tests {
         let tx = conn.transaction().unwrap();
         record_floor_ids(&tx).unwrap();
         let mut known = registry::all();
-        let after_views = format!("{}~probe", crate::progression_candidates::VIEWS_MIGRATION_ID);
+        let after_views = format!("{}~probe", "20261106_1210_progression_candidate_views");
         known.push(migrations::Migration {
             id: after_views,
             apply: record_view_count_probe,

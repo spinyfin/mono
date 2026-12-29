@@ -41,19 +41,6 @@ use crate::{
     PendingEvents, WorkDb, commit_and_publish, now_string, query_execution, query_task, stage_execution_status_changed,
 };
 
-pub(crate) const MIGRATION_ID: &str = "20261204_2230_review_batch_driver_park";
-
-/// Add driver-refusal park columns to `pr_review_batches`.
-pub(crate) fn migrate(conn: &Connection) -> Result<()> {
-    if !crate::schema_init::table_has_column(conn, "pr_review_batches", "quota_parked_reason")? {
-        conn.execute_batch("ALTER TABLE pr_review_batches ADD COLUMN quota_parked_reason TEXT")?;
-    }
-    if !crate::schema_init::table_has_column(conn, "pr_review_batches", "quota_parked_until")? {
-        conn.execute_batch("ALTER TABLE pr_review_batches ADD COLUMN quota_parked_until INTEGER")?;
-    }
-    Ok(())
-}
-
 /// Summary of one reconciliation sweep over live review batches and review
 /// executions.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]

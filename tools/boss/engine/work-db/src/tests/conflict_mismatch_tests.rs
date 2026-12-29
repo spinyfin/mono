@@ -796,39 +796,6 @@ fn a_relabelled_force_merge_choice_still_resolves_in_place() {
 }
 
 #[test]
-fn a_stored_mismatch_card_without_options_is_repaired_by_the_migration() {
-    let f = fixture();
-    raise_question(&f);
-    let legacy = serde_json::json!({
-        "text": open_questions(&f)[0].question.text,
-        "explanation": open_questions(&f)[0].question.explanation,
-        "answer_type": {
-            "kind": "multiple_choice",
-            "choices": [CONFLICT_MISMATCH_CHOICE_REWRITE, CONFLICT_MISMATCH_CHOICE_FORCE_MERGE],
-        },
-    });
-    {
-        let conn = f.db.connect().unwrap();
-        conn.execute(
-            "UPDATE operator_questions SET question_json = ?2 WHERE work_item_id = ?1",
-            params![f.revision_id, legacy.to_string()],
-        )
-        .unwrap();
-        crate::operator_disposition::migrate(&conn).unwrap();
-    }
-
-    let answer_type = open_questions(&f)[0].question.answer_type.clone();
-    assert_eq!(
-        answer_type.choice_disposition(CONFLICT_MISMATCH_CHOICE_REWRITE),
-        Some(boss_protocol::ChoiceDisposition::RewriteOntoBase)
-    );
-    assert_eq!(
-        answer_type.choice_disposition(CONFLICT_MISMATCH_CHOICE_FORCE_MERGE),
-        Some(boss_protocol::ChoiceDisposition::ForceMerge)
-    );
-}
-
-#[test]
 fn non_human_mismatch_answer_is_guarded_and_flag_off_preserves_author() {
     for choice in [CONFLICT_MISMATCH_CHOICE_FORCE_MERGE, CONFLICT_MISMATCH_CHOICE_REWRITE] {
         let f = fixture();

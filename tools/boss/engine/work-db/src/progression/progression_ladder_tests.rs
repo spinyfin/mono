@@ -1546,11 +1546,11 @@ fn a_relabelled_archive_and_keep_trying_keep_their_effects() {
 }
 
 #[test]
-fn a_stored_ladder_card_without_options_is_repaired_before_it_can_be_answered() {
+fn a_stored_ladder_card_without_options_cannot_be_answered() {
     let fx = fx();
-    let id = fx.conflicted("Pre-upgrade card");
+    let id = fx.conflicted("Card without options");
     let question = exhausted(&fx, &id, S5);
-    let legacy = serde_json::json!({
+    let without_options = serde_json::json!({
         "text": question.question.text,
         "explanation": question.question.explanation,
         "answer_type": {"kind": "multiple_choice", "choices": [PARK_IT, ARCHIVE_IT, KEEP_TRYING]},
@@ -1560,7 +1560,7 @@ fn a_stored_ladder_card_without_options_is_repaired_before_it_can_be_answered() 
         .unwrap()
         .execute(
             "UPDATE operator_questions SET question_json = ?2 WHERE id = ?1",
-            params![question.question.id, legacy.to_string()],
+            params![question.question.id, without_options.to_string()],
         )
         .unwrap();
     assert!(
@@ -1571,13 +1571,9 @@ fn a_stored_ladder_card_without_options_is_repaired_before_it_can_be_answered() 
                 &fx.checker,
             )
             .is_err(),
-        "an unrepaired card has no structured action to dispatch on"
+        "a card without options has no structured action to dispatch on"
     );
-
-    crate::operator_disposition::migrate(&fx.db.connect().unwrap()).unwrap();
-    fx.answer(&fx.open_question(&id).unwrap(), PARK_IT);
-
-    assert!(fx.db.is_parked(&id).unwrap());
+    assert!(!fx.db.is_parked(&id).unwrap());
 }
 
 #[test]

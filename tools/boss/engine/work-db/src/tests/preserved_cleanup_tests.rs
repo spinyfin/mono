@@ -406,34 +406,3 @@ fn superseded_listing_resumes_after_the_cursor() {
             .is_empty()
     );
 }
-
-#[test]
-fn archive_cleanup_migration_is_idempotent_and_flags_only_records_that_may_hold_references() {
-    let conn = rusqlite::Connection::open_in_memory().unwrap();
-    conn.execute_batch(
-        "CREATE TABLE execution_bookmarks (execution_id TEXT PRIMARY KEY);
-         CREATE TABLE work_executions (id TEXT PRIMARY KEY, preserved_commit_id TEXT);
-         CREATE TABLE work_attention_items (id TEXT PRIMARY KEY, execution_id TEXT, kind TEXT);
-         INSERT INTO execution_bookmarks VALUES ('tip'), ('archived'), ('inspect'), ('plain');
-         INSERT INTO work_executions VALUES ('tip', 'abc'), ('archived', NULL), ('inspect', NULL), ('plain', NULL);
-         INSERT INTO work_attention_items VALUES
-            ('a1', 'archived', 'preserved_work_archived'),
-            ('a2', 'inspect', 'preserved_work_needs_inspection'),
-            ('a3', 'plain', 'something_else');",
-    )
-    .unwrap();
-    for _ in 0..2 {
-        crate::preserved_cleanup::migrate_archive_cleanup(&conn).unwrap();
-    }
-    conn.execute("INSERT INTO execution_bookmarks (execution_id) VALUES ('new')", [])
-        .unwrap();
-    let mut stmt = conn
-        .prepare("SELECT execution_id FROM execution_bookmarks WHERE archive_cleanup_pending = 1 ORDER BY 1")
-        .unwrap();
-    let pending: Vec<String> = stmt
-        .query_map([], |row| row.get(0))
-        .unwrap()
-        .collect::<rusqlite::Result<_>>()
-        .unwrap();
-    assert_eq!(pending, ["archived", "inspect", "tip"]);
-}

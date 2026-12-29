@@ -100,12 +100,11 @@
 //! [`views_sql`] interpolates the same Rust helpers the stuck report uses
 //! (`stuck_kind_sql`, `human_held_sql`, the wait-reason constants, the
 //! infrastructure-failure cap, the cooldown multiplier, [`parked_task_sql`]).
-//! The named migration creates the views once; [`WorkDb::init`] then recreates
-//! them on every open after migrations so an existing `state.db` always
-//! evaluates the predicate this binary ships, not the text frozen at first
-//! migrate. A later edit to those helpers is therefore a behaviour change on
-//! existing databases without a new migration. Tests that drop the views to
-//! simulate an older schema get them back on reopen.
+//! [`WorkDb::init`] recreates them on every open after migrations so an
+//! existing `state.db` always evaluates the predicate this binary ships. A
+//! later edit to those helpers is therefore a behaviour change on existing
+//! databases without a new migration. Tests that drop the views to simulate an
+//! older schema get them back on reopen.
 //!
 //! ## Limits
 //!
@@ -130,30 +129,6 @@ use boss_engine_storage_values::progression::{
     METADATA_KEY_MAX_CREATES_PER_ITEM_WINDOW, METADATA_KEY_MAX_CREATES_WINDOW_SECS, METADATA_KEY_STUCK_AFTER_SECS,
     NO_ACTION_COOLDOWN_CAP_SECS, NO_ACTION_COOLDOWN_MULTIPLIER,
 };
-
-pub(crate) const GRACE_COLUMN_MIGRATION_ID: &str = "20261106_1200_progression_grace_waived_at";
-pub(crate) const EXECUTION_PROVENANCE_MIGRATION_ID: &str = "20261106_1205_execution_created_via";
-pub(crate) const VIEWS_MIGRATION_ID: &str = "20261106_1210_progression_candidate_views";
-
-/// Add `work_executions.created_via`: which producer minted the execution. Only
-/// the `progression_sweep` sets it today; a NULL value means an execution minted
-/// by the ordinary reconcile and request paths.
-pub(crate) fn migrate_execution_provenance(conn: &Connection) -> Result<()> {
-    if !crate::schema_init::table_has_column(conn, "work_executions", "created_via")? {
-        conn.execute_batch("ALTER TABLE work_executions ADD COLUMN created_via TEXT")?;
-    }
-    Ok(())
-}
-
-/// Apply function of the shipped `20261106_1210` registry entry. The id stays so
-/// databases that recorded it keep a consistent history, but the entry creates
-/// nothing: the views are not schema owned by the migration sequence. If it
-/// created them, they would exist while every later migration runs, and a
-/// migration that rebuilds a table they read would fail with "error in view
-/// progression_...". [`WorkDb::init`] creates them after the runner instead.
-pub(crate) fn migrate_views_noop(_conn: &Connection) -> Result<()> {
-    Ok(())
-}
 
 /// (Re)create the candidate views. Idempotent drop-then-create.
 /// [`WorkDb::init`] calls this after migrations on every open so a database

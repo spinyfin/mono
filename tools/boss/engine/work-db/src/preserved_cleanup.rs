@@ -332,29 +332,6 @@ fn legacy_cleanup_unfinished(conn: &Connection, execution_id: &str) -> Result<bo
     )?)
 }
 
-/// `archive_cleanup_pending` means preserved-archive references may exist for
-/// the execution, whether or not its restageable tip is still recorded. It is
-/// set when archives or an inspection item are filed (see
-/// `upsert_execution_attention`) and cleared when closed-chain cleanup has
-/// forgotten them. Existing rows are backfilled where a tip or archive or
-/// inspection attention history shows references may exist.
-pub(crate) fn migrate_archive_cleanup(conn: &rusqlite::Connection) -> Result<()> {
-    if !crate::schema_init::table_has_column(conn, "execution_bookmarks", "archive_cleanup_pending")? {
-        conn.execute_batch(
-            "ALTER TABLE execution_bookmarks ADD COLUMN archive_cleanup_pending INTEGER NOT NULL DEFAULT 0;
-             UPDATE execution_bookmarks SET archive_cleanup_pending = 1
-             WHERE execution_id IN (
-                 SELECT id FROM work_executions WHERE preserved_commit_id IS NOT NULL
-                 UNION
-                 SELECT execution_id FROM work_attention_items
-                 WHERE execution_id IS NOT NULL
-                   AND kind IN ('preserved_work_archived', 'preserved_work_needs_inspection')
-             );",
-        )?;
-    }
-    Ok(())
-}
-
 /// An open inspection item protects an execution's archives. So does an
 /// unfinished legacy cleanup of its store: that cleanup creates archives of
 /// unpublished work and files their inspection items only when it completes,

@@ -404,28 +404,6 @@ fn resolved_positioning_pr_url(conn: &Connection, execution: &WorkExecution) -> 
     ))
 }
 
-/// Install durable retry attempts and the source of each dispatch deadline.
-/// A failure already in backoff at upgrade has no recorded time, so its
-/// `happened_at` is the empty string ("time not recorded"), never the upgrade time.
-pub(super) fn migrate_dispatch_failure_history(conn: &Connection) -> Result<()> {
-    conn.execute_batch("ALTER TABLE work_executions ADD COLUMN dispatch_not_before_source TEXT;
-                    UPDATE work_executions SET dispatch_not_before_source = CASE
-                        WHEN last_error LIKE 'spoke lease unresolved; parked%' THEN 'host_lease_park'
-                        WHEN pre_start_failure_count > 0 OR transient_failure_count > 0 THEN 'failure_backoff'
-                        WHEN last_error IS NOT NULL THEN 'host_lease_park' ELSE 'not_before' END
-                    WHERE dispatch_not_before IS NOT NULL;
-                    CREATE TABLE dispatch_start_failures (
-                        id TEXT PRIMARY KEY, execution_id TEXT NOT NULL REFERENCES work_executions(id) ON DELETE CASCADE,
-                        happened_at TEXT NOT NULL, error_text TEXT NOT NULL);
-                    CREATE INDEX dispatch_start_failures_execution ON dispatch_start_failures(execution_id);
-                    INSERT INTO dispatch_start_failures(id, execution_id, happened_at, error_text)
-                        SELECT 'legacy_start_' || id, id, '', TRIM(last_error)
-                        FROM work_executions WHERE status IN ('ready', 'claimed')
-                          AND dispatch_not_before_source = 'failure_backoff'
-                          AND pre_start_failure_count > 0 AND TRIM(COALESCE(last_error, '')) != '';")?;
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     use crate::test_support::*;

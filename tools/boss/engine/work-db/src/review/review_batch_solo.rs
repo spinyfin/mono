@@ -15,7 +15,7 @@
 use anyhow::{Result, anyhow};
 use boss_engine_effort::{ReviewSpawnRole, review_role_defaults};
 use boss_protocol::{ReviewBatch, ReviewBatchMember, ReviewBatchMemberRole, ReviewBatchMemberStatus, ReviewBatchPhase};
-use rusqlite::{Connection, Transaction, params};
+use rusqlite::{Transaction, params};
 
 use crate::PendingEvents;
 use crate::review_batches::{
@@ -26,20 +26,6 @@ use crate::review_batches::{
 /// Reservation weight of one non-terminal single-reviewer pre-merge batch: one
 /// reviewer slot, with no second leaf or supervisor.
 pub const SOLO_PRE_MERGE_BATCH_RESERVATION_UNITS: i64 = 1;
-
-pub(crate) const REVIEW_BATCH_SINGLE_REVIEWER_MIGRATION_ID: &str = "20261127_2200_review_batch_single_reviewer";
-
-/// Add `pr_review_batches.single_reviewer` (default 0 for multi-leaf batches)
-/// and `pr_review_batches.delta_rereview_arm` (NULL when not enrolled).
-pub(crate) fn migrate_review_batch_single_reviewer(conn: &Connection) -> Result<()> {
-    if !crate::schema_init::table_has_column(conn, "pr_review_batches", "single_reviewer")? {
-        conn.execute_batch("ALTER TABLE pr_review_batches ADD COLUMN single_reviewer INTEGER NOT NULL DEFAULT 0")?;
-    }
-    if !crate::schema_init::table_has_column(conn, "pr_review_batches", "delta_rereview_arm")? {
-        conn.execute_batch("ALTER TABLE pr_review_batches ADD COLUMN delta_rereview_arm TEXT")?;
-    }
-    Ok(())
-}
 
 /// Count non-terminal (reservation-holding) batches of `phase` whose cycle
 /// root is still a live work item. `completed` and `failed` are the only

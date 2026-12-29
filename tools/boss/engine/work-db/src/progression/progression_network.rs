@@ -47,8 +47,6 @@
 use crate::*;
 use boss_protocol::ProposalKind;
 
-pub(crate) const MIGRATION_ID: &str = "20261130_2100_progression_network_verification";
-
 /// `created_via` of work the engine starts to retry a failure it verified as
 /// transient. It carries the progression prefix so the churn guard's window,
 /// the create budget and the usage report all count it as progression's.
@@ -74,41 +72,6 @@ const GATED_STUCK_KINDS: &[&str] = &[
 /// Heading of the note a retry leaves in the item's description, so the next
 /// worker knows the earlier failure was checked and has passed.
 const RETRY_NOTE_HEADING: &str = "## Progression note (network verification)";
-
-/// Create `network_probe_results` and `progression_network_items`.
-pub(crate) fn migrate(conn: &Connection) -> Result<()> {
-    conn.execute_batch(
-        "CREATE TABLE IF NOT EXISTS network_probe_results (
-            host_id TEXT NOT NULL,
-            endpoint TEXT NOT NULL,
-            probed_at INTEGER NOT NULL,
-            reachable INTEGER NOT NULL,
-            consecutive_failures INTEGER NOT NULL DEFAULT 0,
-            evidence_json TEXT NOT NULL,
-            PRIMARY KEY (host_id, endpoint)
-         );
-         CREATE TABLE IF NOT EXISTS progression_network_items (
-            work_item_id TEXT PRIMARY KEY,
-            execution_id TEXT NOT NULL,
-            host_id TEXT NOT NULL,
-            endpoint TEXT NOT NULL DEFAULT '',
-            failure_class TEXT NOT NULL,
-            failure_excerpt TEXT NOT NULL,
-            verdict TEXT NOT NULL,
-            active INTEGER NOT NULL DEFAULT 1,
-            evidence TEXT NOT NULL DEFAULT '',
-            retries_used INTEGER NOT NULL DEFAULT 0,
-            last_retry_at INTEGER,
-            next_retry_at INTEGER,
-            held_since INTEGER NOT NULL,
-            first_seen_at INTEGER NOT NULL,
-            updated_at INTEGER NOT NULL
-         );
-         CREATE INDEX IF NOT EXISTS progression_network_items_active
-            ON progression_network_items(active, verdict, host_id, endpoint);",
-    )?;
-    Ok(())
-}
 
 /// What the engine concluded about one item's network failure.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]

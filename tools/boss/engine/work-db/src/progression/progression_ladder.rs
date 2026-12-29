@@ -93,8 +93,6 @@ use sha2::{Digest, Sha256};
 #[path = "progression_ladder_evidence.rs"]
 mod evidence;
 
-pub(crate) const MIGRATION_ID: &str = "20261110_1800_progression_ladder";
-
 /// The choices of the question the engine files, in the order the card shows them.
 pub const PARK_IT: &str = boss_protocol::LADDER_PARK_IT;
 pub const ARCHIVE_IT: &str = boss_protocol::LADDER_ARCHIVE_IT;
@@ -116,22 +114,6 @@ const WORKER_FAILED_KIND: &str = "S7_worker_failed";
 
 /// Runs listed in the question's details, newest last.
 const DETAIL_RUNS: usize = 6;
-
-/// Create `progression_ladder`.
-pub(crate) fn migrate(conn: &Connection) -> Result<()> {
-    conn.execute_batch(
-        "CREATE TABLE IF NOT EXISTS progression_ladder (
-            work_item_id TEXT PRIMARY KEY,
-            reset_at INTEGER NOT NULL DEFAULT 0,
-            reset_rowid INTEGER NOT NULL DEFAULT 0,
-            question_id TEXT,
-            question_reason TEXT,
-            question_filed_at INTEGER,
-            prior_state_json TEXT
-         );",
-    )?;
-    Ok(())
-}
 
 /// Which rung of the ladder ran out.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -1129,7 +1111,7 @@ pub(crate) struct LadderAnswerEffect {
 
 /// Apply the owner's answer to the engine's question, in the answer's
 /// transaction, dispatching on structured [`boss_protocol::ChoiceDisposition`]
-/// only (stored cards without `options` are repaired by a migration). See the
+/// only (stored cards without `options` were repaired below the schema floor). See the
 /// module documentation for each choice.
 pub(crate) fn answer_in_tx(
     pending: &mut PendingEvents,

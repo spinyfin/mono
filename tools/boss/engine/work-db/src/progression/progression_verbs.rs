@@ -52,44 +52,10 @@ pub(crate) use effects::{redispatch_bound, refuse_restart_holds, restart_item};
 #[path = "progression_verbs_tests.rs"]
 mod tests;
 
-pub(crate) const ACTIONS_MIGRATION_ID: &str = "20261110_1600_progression_actions";
-
 /// Execution statuses that mean someone or something is working an item, or is
 /// about to (the candidate predicate's clause 2).
 pub(crate) const LIVE_OR_PENDING_SQL: &str =
     "('queued','ready','waiting_dependency','claimed','running','waiting_human')";
-
-/// Create `progression_actions` and `work_executions.progression_disposition`.
-///
-/// `progression_actions` holds one row per applied mutating verb. Its unique
-/// index is the fingerprint rule: the same verb on the same item at the same
-/// fingerprint cannot be recorded twice. It deliberately has no foreign key to
-/// `work_executions`: the record outlives a pruned execution, and a refusal
-/// still names the prior run.
-pub(crate) fn migrate_actions(conn: &Connection) -> Result<()> {
-    conn.execute_batch(
-        "CREATE TABLE IF NOT EXISTS progression_actions (
-            id TEXT PRIMARY KEY,
-            work_item_id TEXT NOT NULL,
-            execution_id TEXT NOT NULL,
-            proposal_id TEXT NOT NULL,
-            fingerprint TEXT NOT NULL,
-            stuck_kind TEXT NOT NULL,
-            verb TEXT NOT NULL,
-            subject TEXT NOT NULL DEFAULT '',
-            result_ref TEXT,
-            created_at TEXT NOT NULL
-         );
-         CREATE UNIQUE INDEX IF NOT EXISTS progression_actions_one_per_fingerprint
-            ON progression_actions(work_item_id, fingerprint, verb);
-         CREATE INDEX IF NOT EXISTS progression_actions_by_item
-            ON progression_actions(work_item_id, verb, stuck_kind);",
-    )?;
-    if !crate::schema_init::table_has_column(conn, "work_executions", "progression_disposition")? {
-        conn.execute_batch("ALTER TABLE work_executions ADD COLUMN progression_disposition TEXT")?;
-    }
-    Ok(())
-}
 
 /// Why a progression verb was refused. Carried in the typed error the agent
 /// reads, so every variant names what it must do differently.

@@ -2,16 +2,6 @@
 use super::*;
 use boss_protocol::{OwnerAction, ProgressionQuestionCriterion};
 
-pub(crate) fn migrate(conn: &Connection) -> Result<()> {
-    conn.execute_batch(
-        "CREATE TABLE IF NOT EXISTS progression_question_prior_state (
-        execution_id TEXT PRIMARY KEY REFERENCES work_executions(id) ON DELETE CASCADE,
-        state_json TEXT NOT NULL
-    )",
-    )?;
-    Ok(())
-}
-
 pub(crate) fn capture_prior(conn: &Connection, execution: &WorkExecution) -> Result<()> {
     let prior = crate::progression_ladder::capture_prior(conn, &execution.work_item_id)?;
     conn.execute(

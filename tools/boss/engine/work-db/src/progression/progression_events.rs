@@ -18,31 +18,6 @@
 //! Events are read from existing rows. Terminal actions filed by any run on
 //! the item release cooldowns evaluated before that event.
 use crate::*;
-use boss_engine_storage_values::progression::METADATA_KEY_COOLDOWN_SECS;
-
-pub(crate) const RESET_CALIBRATED_COOLDOWN_MIGRATION_ID: &str = "20261120_2240_progression_cooldown_reset";
-pub(crate) const COOLDOWN_EVENT_INDEXES_MIGRATION_ID: &str = "20261214_1200_progression_cooldown_event_indexes";
-
-/// Indexes [`run_ended_early_sql`] seeks for every progression run still
-/// inside its cooldown, on every sweep pass: the tasks a run filed (by
-/// `created_via`) and the question links a run asked through. Without them
-/// each such run walks the whole `tasks` table. The `created_via` index
-/// covers only tasks a progression run filed, under the condition the
-/// cooldown check repeats, so no other `tasks` statement can pick it up.
-pub(crate) const COOLDOWN_EVENT_INDEXES_SQL: &str = "
-    CREATE INDEX IF NOT EXISTS tasks_progression_created_via_idx
-        ON tasks(created_via)
-        WHERE created_via LIKE 'progression:%';
-    CREATE INDEX IF NOT EXISTS operator_question_links_execution_idx
-        ON operator_question_links(execution_id);";
-
-pub(crate) fn migrate_cooldown_event_indexes(conn: &Connection) -> Result<()> {
-    crate::recurring_read_indexes::apply_with_stat1_guard(
-        conn,
-        COOLDOWN_EVENT_INDEXES_SQL,
-        "ANALYZE tasks_progression_created_via_idx; ANALYZE operator_question_links_execution_idx;",
-    )
-}
 
 /// SQL for "progression run `run` of item `item` has an event that ends its
 /// cooldown early". `run` and `item` are aliases of the caller's execution and
@@ -103,18 +78,5 @@ pub(crate) fn waive_grace_after_answer(
             params![item_id],
         )?;
     }
-    Ok(())
-}
-
-/// Drop the cooldown the daily calibration published before the cooldown stopped
-/// being calibrated (three times the longest revision-to-review time, about 52
-/// hours), and the cached report that recorded it. Without the row the views
-/// use the 6-hour default; startup configuration republishes settings when the
-/// report is missing, including an explicitly configured cooldown.
-pub(crate) fn migrate_reset_calibrated_cooldown(conn: &Connection) -> Result<()> {
-    conn.execute(
-        "DELETE FROM metadata WHERE key IN (?1, ?2)",
-        params![METADATA_KEY_COOLDOWN_SECS, crate::progression_calibration::REPORT_KEY],
-    )?;
     Ok(())
 }

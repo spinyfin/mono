@@ -14,42 +14,6 @@ const KEY: &str = "review_driver_recovery";
 /// (31m). Unknown provider resets are not confused with retry deadlines.
 pub(crate) const HOLD_THRESHOLD_SECS: i64 = 4 * 60 * 60;
 
-pub(crate) fn migrate(conn: &Connection) -> Result<()> {
-    conn.execute_batch(
-        "CREATE TABLE IF NOT EXISTS review_driver_events (
-           id INTEGER PRIMARY KEY, batch_id TEXT NOT NULL REFERENCES pr_review_batches(id) ON DELETE CASCADE,
-           member_id TEXT NOT NULL REFERENCES pr_review_batch_members(id) ON DELETE CASCADE,
-           execution_id TEXT, kind TEXT NOT NULL, summary TEXT NOT NULL, diagnostics TEXT NOT NULL,
-           created_at TEXT NOT NULL);
-         CREATE INDEX IF NOT EXISTS review_driver_events_batch ON review_driver_events(batch_id, id);
-         CREATE INDEX IF NOT EXISTS review_driver_events_member ON review_driver_events(member_id, id);
-         CREATE INDEX IF NOT EXISTS review_driver_batch_head
-           ON pr_review_batches(cycle_root_id, phase, target_sha, generation DESC);
-         CREATE TRIGGER IF NOT EXISTS review_driver_event_epoch AFTER INSERT ON review_driver_events
-         BEGIN
-           INSERT INTO board_review_epoch(work_item_id, epoch)
-             SELECT cycle_root_id, 1 FROM pr_review_batches WHERE id=NEW.batch_id
-             ON CONFLICT(work_item_id) DO UPDATE SET epoch=epoch+1;
-         END;
-         CREATE TRIGGER IF NOT EXISTS review_driver_batch_wait_epoch
-         AFTER UPDATE OF quota_parked_reason ON pr_review_batches
-         WHEN OLD.quota_parked_reason IS NOT NEW.quota_parked_reason
-         BEGIN
-           INSERT INTO board_review_epoch(work_item_id, epoch) VALUES(NEW.cycle_root_id, 1)
-             ON CONFLICT(work_item_id) DO UPDATE SET epoch=epoch+1;
-         END;
-         CREATE TRIGGER IF NOT EXISTS review_driver_execution_wait_epoch
-         AFTER UPDATE OF dispatch_wait_reason, dispatch_not_before_source ON work_executions
-         WHEN NEW.kind='pr_review' AND (OLD.dispatch_wait_reason IS NOT NEW.dispatch_wait_reason
-           OR OLD.dispatch_not_before_source IS NOT NEW.dispatch_not_before_source)
-         BEGIN
-           INSERT INTO board_review_epoch(work_item_id, epoch) VALUES(NEW.work_item_id, 1)
-             ON CONFLICT(work_item_id) DO UPDATE SET epoch=epoch+1;
-         END;",
-    )?;
-    Ok(())
-}
-
 pub(crate) fn enabled(conn: &Connection) -> Result<bool> {
     let value: Option<String> = conn
         .query_row("SELECT value FROM metadata WHERE key=?1", [KEY], |r| r.get(0))

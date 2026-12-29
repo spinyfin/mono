@@ -1,5 +1,5 @@
-//! Operator-question storage: the `operator_questions` table migrations,
-//! question insertion/withdrawal, and the `WorkDb` read/answer APIs.
+//! Operator-question storage: question insertion/withdrawal and the `WorkDb`
+//! read/answer APIs.
 
 use super::*;
 use crate::prerequisite_question::RestartOptions;
@@ -25,92 +25,13 @@ pub struct AnswerFlags {
     pub post_merge_pr_metadata_followup_completion: bool,
 }
 
-pub(crate) const OPERATOR_QUESTION_STUCK_CLASSIFICATION_MIGRATION_ID: &str =
-    "20261029_1807_operator_question_stuck_classification";
-
-/// Records which stuck state a question was filed in, so the stuck report can
-/// count questions by kind long after the item has moved on. Rows filed before
-/// this column existed read as `unknown_legacy`.
-pub(crate) fn migrate_operator_question_stuck_classification(conn: &Connection) -> Result<()> {
-    if !crate::schema_init::table_has_column(conn, "operator_questions", "stuck_classification")? {
-        conn.execute_batch(
-            "ALTER TABLE operator_questions ADD COLUMN stuck_classification TEXT NOT NULL DEFAULT 'unknown_legacy'",
-        )?;
-    }
-    Ok(())
-}
-
 // Durable questions attached to blocked completion declarations.
-pub(crate) fn migrate_operator_questions(conn: &Connection) -> Result<()> {
-    conn.execute_batch(
-        "CREATE TABLE IF NOT EXISTS operator_questions (
-            id TEXT PRIMARY KEY,
-            work_item_id TEXT NOT NULL,
-            execution_id TEXT NOT NULL,
-            proposal_id TEXT NOT NULL,
-            question_json TEXT NOT NULL,
-            status TEXT NOT NULL CHECK (status IN ('open', 'answered', 'withdrawn')),
-            answer_json TEXT,
-            answered_by TEXT,
-            answered_at TEXT,
-            withdrawn_reason TEXT,
-            created_at TEXT NOT NULL
-        );
-        CREATE UNIQUE INDEX IF NOT EXISTS operator_questions_one_open_per_item
-            ON operator_questions(work_item_id) WHERE status = 'open';
-        CREATE INDEX IF NOT EXISTS operator_questions_by_item
-            ON operator_questions(work_item_id, created_at);
-        DROP VIEW IF EXISTS open_operator_questions;
-        CREATE VIEW open_operator_questions AS
-            SELECT work_item_id, json_patch(question_json,
-                json_object('id', id, 'asked_at', created_at, 'execution_id', execution_id,
-                    'run_summary', (SELECT json_extract(payload_json, '$.summary') FROM worker_proposals
-                        WHERE worker_proposals.id = operator_questions.proposal_id))) AS view_json
-            FROM operator_questions WHERE status = 'open';
-        CREATE TRIGGER IF NOT EXISTS operator_questions_task_override
-        AFTER UPDATE OF status, blocked_reason, deleted_at ON tasks
-        WHEN NEW.deleted_at IS NOT OLD.deleted_at
-          OR NEW.status IS NOT OLD.status
-          OR NEW.blocked_reason IS NOT OLD.blocked_reason
-        BEGIN
-            UPDATE operator_questions
-            SET status = 'withdrawn', withdrawn_reason = CASE
-                WHEN NEW.deleted_at IS NOT NULL THEN 'task_deleted'
-                WHEN NEW.status != 'blocked' THEN 'status_edited'
-                ELSE 'reason_edited' END
-            WHERE work_item_id = NEW.id AND status = 'open'
-              AND (NEW.deleted_at IS NOT NULL
-                OR (NEW.status IS NOT OLD.status AND NEW.status != 'blocked')
-                OR (NEW.blocked_reason IS NOT OLD.blocked_reason
-                    AND NEW.blocked_reason IS NOT 'awaiting_operator_answer'));
-        END;",
-    )?;
-    Ok(())
-}
 
 /// Priority order for open operator questions on one work item: worker cards
-/// first, then candidate Raise cards, then origin-gap decisions. Shared
-/// between `open_operator_questions` (as indexed point lookups, avoiding a
-/// temp B-tree sort on board reads) and task-id lookups
-/// (`select_open_question_by_item_order_sql`).
+/// first, then candidate Raise cards, then origin-gap decisions. Used by
+/// task-id lookups (`select_open_question_by_item_order_sql`); the
+/// `open_operator_questions` view in the schema baseline encodes the same order.
 pub(crate) const OPEN_QUESTION_KIND_PRIORITY: &[&str] = &["worker", "candidate_review", "origin_gap"];
-
-/// `WHERE` predicate for `open_operator_questions` derived from
-/// [`OPEN_QUESTION_KIND_PRIORITY`] using indexed `COALESCE` point lookups so
-/// board lane reads never sort in SQLite.
-pub(crate) fn open_operator_questions_priority_filter_sql() -> String {
-    let lookups: Vec<String> = OPEN_QUESTION_KIND_PRIORITY
-        .iter()
-        .map(|kind| {
-            format!(
-                "(SELECT id FROM operator_questions \
-                  WHERE work_item_id = oq.work_item_id AND status = 'open' \
-                    AND question_kind = '{kind}')"
-            )
-        })
-        .collect();
-    format!("oq.id = COALESCE({})", lookups.join(", "))
-}
 
 /// Newest open question ordered by [`OPEN_QUESTION_KIND_PRIORITY`] (worker,
 /// then candidate Raise, then origin gap), then history.

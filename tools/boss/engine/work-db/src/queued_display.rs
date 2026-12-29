@@ -228,21 +228,6 @@ fn expire_elapsed(expires_at: &mut Option<i64>, epoch: i64, now: i64) {
     expire_at(expires_at, next);
 }
 
-/// Add the new runtime input to epoch invalidation for existing databases.
-pub(super) fn migrate(conn: &Connection) -> Result<()> {
-    conn.execute_batch(
-        "CREATE TRIGGER IF NOT EXISTS board_runtime_epoch_run_finished
-         AFTER UPDATE OF finished_at ON work_runs
-         WHEN OLD.finished_at IS NOT NEW.finished_at
-         BEGIN
-             INSERT INTO board_runtime_epoch(work_item_id, epoch)
-             SELECT work_item_id, 1 FROM work_executions WHERE id = NEW.execution_id
-             ON CONFLICT(work_item_id) DO UPDATE SET epoch = epoch + 1;
-         END",
-    )?;
-    Ok(())
-}
-
 impl WorkDb {
     /// Heartbeat projection, including future deadlines that the dispatchable
     /// queue deliberately excludes. Callers publish only changed displays.
