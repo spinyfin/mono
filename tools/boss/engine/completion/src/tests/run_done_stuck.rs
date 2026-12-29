@@ -340,11 +340,13 @@ async fn an_escalation_forgets_the_old_stuck_ask() {
     let run = stuck_agy_run(true);
     run.silent_for(STUCK_RUN_HORIZON_SECS + 1);
     run.sweep().await;
+    // An effort-escalation hold still suppresses the stuck ask. A leftover
+    // worker blocker on a run that already published its PR does not.
     run.db()
         .create_attention_item(boss_protocol::CreateAttentionItemInput {
             execution_id: Some(run.execution_id.clone()),
             work_item_id: None,
-            kind: crate::worker_escalation::WORKER_BLOCKED_ATTENTION_KIND.into(),
+            kind: crate::worker_escalation::WORKER_ESCALATION_ATTENTION_KIND.into(),
             status: None,
             title: "External decision".into(),
             body_markdown: "Needs attention".into(),
