@@ -1,8 +1,12 @@
 //! Work catalog RPC owner. Mutations commit before the app publishes revisions.
 
+use boss_protocol::rpc::replies;
+use boss_rpc_handler_context::RpcResult;
 use std::sync::Arc;
 
-use boss_protocol::{FrontendEvent, FrontendRequest, TOPIC_WORK_PRODUCTS, work_product_topic};
+#[cfg(test)]
+use boss_protocol::FrontendRequest;
+use boss_protocol::{FrontendEvent, TOPIC_WORK_PRODUCTS, rpc, work_product_topic};
 use boss_rpc_handler_context::{
     RequestContext, ResponseSink, WorkInvalidation, WorkItemResolver, WorkPublisher, send_push, send_response,
     send_response_with_revision, send_work_error, work_item_id,
@@ -154,9 +158,11 @@ mod tests {
         let sink = boss_rpc_handler_context::test_support::make_session_sink();
         products::handle_create_product(
             context(&services, &sink),
-            FrontendRequest::CreateProduct {
+            (FrontendRequest::CreateProduct {
                 input: boss_protocol::CreateProductInput::builder().name("Catalog").build(),
-            },
+            })
+            .try_into()
+            .unwrap(),
         )
         .await;
         let response = sink.next().await.unwrap();
@@ -180,7 +186,11 @@ mod tests {
             assert_eq!(publication.session_id, "session");
             assert_eq!(publication.request_id, "request");
         }
-        products::handle_list_products(context(&services, &sink), FrontendRequest::ListProducts).await;
+        products::handle_list_products(
+            context(&services, &sink),
+            (FrontendRequest::ListProducts).try_into().unwrap(),
+        )
+        .await;
         let listed = sink.next().await.unwrap();
         assert_eq!(listed.revision, Some(41));
         let FrontendEvent::ProductsList { products } = listed.payload else {
@@ -190,10 +200,12 @@ mod tests {
 
         products::handle_set_product_default_model(
             context(&services, &sink),
-            FrontendRequest::SetProductDefaultModel {
+            (FrontendRequest::SetProductDefaultModel {
                 product_id: "missing".to_owned(),
                 model: None,
-            },
+            })
+            .try_into()
+            .unwrap(),
         )
         .await;
         let error = sink.next().await.unwrap();

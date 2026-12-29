@@ -99,7 +99,15 @@ pub(crate) fn format_decision_overlap_warning(decision: &Decision) -> String {
 /// `product_id`, warn on stderr for each name overlap, never fail the
 /// create and never write to stdout (so `--json` pipes stay valid).
 pub(crate) async fn warn_if_overlapping_decision(client: &mut BossClient, product_id: &str, new_name: &str) {
-    let Ok(decisions) = list_decisions(client, product_id, false).await else {
+    let Ok(decisions) = client
+        .call(rpc::ListDecisions {
+            product_id: product_id.to_owned(),
+            include_inactive: false,
+        })
+        .await
+        .map_err(|err| CliError::rpc("decision list", err))
+        .map(|reply| reply.decisions)
+    else {
         return;
     };
     for decision in matching_decisions(new_name, &decisions) {
@@ -159,12 +167,23 @@ pub(crate) async fn resolve_decision(
     product: Option<&Product>,
 ) -> Result<Decision, CliError> {
     match parse_decision_selector(selector)? {
-        DecisionSelector::PrimaryId(id) => get_decision(client, &id).await,
+        DecisionSelector::PrimaryId(id) => client
+            .call(rpc::GetDecision { id: id.to_owned() })
+            .await
+            .map_err(|err| CliError::rpc("decision show", err))
+            .map(|reply| reply.decision),
         DecisionSelector::ShortId(n) => {
             let product = product.ok_or_else(|| {
                 CliError::usage("D<n> selectors require --product to identify the decision namespace")
             })?;
-            let decisions = list_decisions(client, &product.id, true).await?;
+            let decisions = client
+                .call(rpc::ListDecisions {
+                    product_id: product.id.to_owned(),
+                    include_inactive: true,
+                })
+                .await
+                .map_err(|err| CliError::rpc("decision list", err))?
+                .decisions;
             decisions
                 .into_iter()
                 .find(|d| d.short_id == Some(n))
@@ -183,31 +202,6 @@ pub(crate) async fn create_decision(client: &mut BossClient, input: CreateDecisi
         FrontendRequest::CreateDecision { input },
         "decision create",
         FrontendEvent::DecisionCreated { decision } => decision,
-    )
-}
-
-pub(crate) async fn list_decisions(
-    client: &mut BossClient,
-    product_id: &str,
-    include_inactive: bool,
-) -> Result<Vec<Decision>, CliError> {
-    rpc_call!(
-        client,
-        FrontendRequest::ListDecisions {
-            product_id: product_id.to_owned(),
-            include_inactive,
-        },
-        "decision list",
-        FrontendEvent::DecisionsList { decisions, .. } => decisions,
-    )
-}
-
-pub(crate) async fn get_decision(client: &mut BossClient, id: &str) -> Result<Decision, CliError> {
-    rpc_call!(
-        client,
-        FrontendRequest::GetDecision { id: id.to_owned() },
-        "decision show",
-        FrontendEvent::DecisionResult { decision } => decision,
     )
 }
 
@@ -318,7 +312,14 @@ pub(crate) async fn run_decision_command(command: DecisionCommand, ctx: &RunCont
 
         DecisionCommand::List(args) => {
             let product = resolve_product(&mut client, args.product, ctx).await?;
-            let decisions = list_decisions(&mut client, &product.id, args.include_inactive).await?;
+            let decisions = client
+                .call(rpc::ListDecisions {
+                    product_id: product.id.to_owned(),
+                    include_inactive: args.include_inactive,
+                })
+                .await
+                .map_err(|err| CliError::rpc("decision list", err))?
+                .decisions;
             print_entity(ctx, &serde_json::json!({ "decisions": decisions }), || {
                 if decisions.is_empty() {
                     println!("No decisions for product '{}'.", product.slug);

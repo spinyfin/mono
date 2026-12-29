@@ -85,9 +85,8 @@ pub(crate) async fn run_activity_command(args: ActivityArgs, ctx: &RunContext) -
         .map(|kind| parse_kind(kind))
         .collect::<Result<Vec<_>, _>>()?;
     let mut client = connect_for_work(ctx).await?;
-    let feed = rpc_call!(
-        client,
-        FrontendRequest::GetActivityFeed {
+    let feed = client
+        .call(rpc::GetActivityFeed {
             product: args.product,
             kinds,
             importance: args.importance.map(Into::into),
@@ -96,10 +95,10 @@ pub(crate) async fn run_activity_command(args: ActivityArgs, ctx: &RunContext) -
                 epoch_id: boss_protocol::ACTIVITY_CURSOR_EPOCH.to_owned(),
                 seq,
             }),
-        },
-        "activity",
-        FrontendEvent::ActivityFeed { feed } => feed
-    )?;
+        })
+        .await
+        .map_err(|err| CliError::rpc("activity", err))?
+        .feed;
     print_entity(ctx, &feed, || {
         if feed.events.is_empty() {
             println!("No activity.");

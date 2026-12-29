@@ -28,6 +28,7 @@ pub(super) use crate::types::CiRemediation;
 pub(super) use crate::types::CommentAnchor;
 pub(super) use crate::types::CommentThreadEntry;
 pub(super) use crate::types::CommentWithThread;
+#[cfg(test)]
 pub(super) use crate::types::CommentsBannerState;
 pub(super) use crate::types::ConflictHotspotReport;
 pub(super) use crate::types::ConflictResolution;
@@ -96,6 +97,7 @@ pub(super) use crate::types::ResolvedComment;
 pub(super) use crate::types::ReviewDrivers;
 pub(super) use crate::types::ReviewGuideAttempt;
 pub(super) use crate::types::ReviewGuideIneligibleReason;
+#[cfg(test)]
 pub(super) use crate::types::ReviewGuideSummary;
 pub(super) use crate::types::ReviewGuideVersion;
 pub(super) use crate::types::ReviseDocInput;

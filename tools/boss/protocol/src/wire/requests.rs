@@ -64,14 +64,6 @@ remaining_requests! {
         member_overrides: HashMap<String, FollowupMemberOverride>,
     },
 
-    /// Declare a `blocks` edge from `dependent` to `prerequisite`.
-    /// Idempotent: re-adding an existing edge is a no-op. Cycles are
-    /// rejected at the engine before insert.
-    AddDependency {
-        #[serde(flatten)]
-        input: AddDependencyInput,
-    },
-
     /// Background coordinator only: add a human-driven gate (a new work
     /// item only a person completes, named `name` with brief `brief`) as a
     /// `blocks` prerequisite of `work_item_id`, in the same project, while
@@ -189,13 +181,6 @@ remaining_requests! {
         queued_only: bool,
     },
 
-    /// Worker → engine: read the durable state of a capture job this
-    /// execution owns. Host identity is omitted from the reply.
-    CaptureStatus {
-        run_id: String,
-        request_id: String,
-    },
-
     /// Worker → engine: submit a remote capture job, or authorize a local
     /// fallback after a matching remote-unavailable result.
     ///
@@ -287,17 +272,6 @@ remaining_requests! {
         instruction: Option<String>,
     },
 
-    /// Read-only summary of the `[Revise]` banner's state for an
-    /// artifact: `{ revisable, unresolved_count, in_revision_count,
-    /// doc_kind }`. A small companion read to `CommentsList` that lets a
-    /// client render the banner without loading every comment. Design:
-    /// `tools/boss/docs/designs/comment-triggered-document-revisions.md`
-    /// §"2d. Banner state on the comment read path".
-    CommentsBannerState {
-        artifact_kind: String,
-        artifact_id: String,
-    },
-
     /// Create an `active` comment on an artifact. Returns the row.
     CommentsCreate {
         /// Required for pr_review_guide artifacts; absent for existing documents.
@@ -317,24 +291,6 @@ remaining_requests! {
     /// App/Boss only: retain the proposal history without actionable controls.
     CommentsDismissEdit {
         entry_id: String,
-    },
-
-    /// Read-only: fetch one comment by id together with its thread entries
-    /// and full answer-agent-run history. Backs `boss comment show` so the
-    /// coordinator never needs raw `sqlite3` against `state.db` for a stuck
-    /// thread. Replies with [`FrontendEvent::CommentsGetResult`], or
-    /// [`FrontendEvent::WorkError`] when the id is unknown.
-    CommentsGet {
-        comment_id: String,
-    },
-
-    /// List comments for an artifact. Excludes `resolved` / `dismissed`
-    /// (and `orphaned` unless `include_resolved`) by default.
-    CommentsList {
-        artifact_kind: String,
-        artifact_id: String,
-        #[serde(default)]
-        include_resolved: bool,
     },
 
     /// Post the read-only answer agent's reply and optional structured edit.
@@ -526,13 +482,6 @@ remaining_requests! {
         input: CreateExecutionInput,
     },
 
-    /// Create a new idea (markdown draft) for a product. Replies with
-    /// [`FrontendEvent::IdeaCreated`] on success.
-    CreateIdea {
-        #[serde(flatten)]
-        input: CreateIdeaInput,
-    },
-
     /// Create a `kind = 'investigation'` task. Parallel to
     /// `CreateChore` but uses `investigation` kind and supports an
     /// optional `project_id`. Workers dispatched against investigation
@@ -557,16 +506,6 @@ remaining_requests! {
     CreateManyTasks {
         #[serde(flatten)]
         input: CreateManyTasksInput,
-    },
-
-    CreateProduct {
-        #[serde(flatten)]
-        input: CreateProductInput,
-    },
-
-    CreateProject {
-        #[serde(flatten)]
-        input: CreateProjectInput,
     },
 
     /// Create a `kind = 'revision'` task bound to an existing parent task
@@ -594,21 +533,9 @@ remaining_requests! {
         attention_id: String,
     },
 
-    /// One-shot diagnostic snapshot of the live-status pipeline.
-    /// Returns the engine build SHA, ANTHROPIC_API_KEY presence, and
-    /// per-slot detail covering trigger / outcome / transcript path —
-    /// see [`crate::LiveStatusDebugReport`]. Wired through to
-    /// `bossctl live-status debug`. Read-only; no side effects.
-    DebugLiveStatusPipeline,
-
     /// Permanently delete an automation and its run history.
     /// Replies with [`FrontendEvent::AutomationDeleted`].
     DeleteAutomation {
-        id: String,
-    },
-
-    /// Permanently delete an idea. Replies with [`FrontendEvent::IdeaDeleted`].
-    DeleteIdea {
         id: String,
     },
 
@@ -643,17 +570,6 @@ remaining_requests! {
         note: Option<String>,
     },
 
-    /// Worker → engine: read one bounded result artifact chunk. Decoded size
-    /// is at most [`crate::MAX_CAPTURE_CHUNK_BYTES`]. Retryable.
-    DownloadCaptureResultChunk {
-        run_id: String,
-        request_id: String,
-        artifact: String,
-        #[serde(default)]
-        offset: u64,
-        max_bytes: u64,
-    },
-
     /// Set `enabled = true` on an automation. Idempotent.
     /// Replies with [`FrontendEvent::AutomationUpdated`].
     EnableAutomation {
@@ -684,36 +600,6 @@ remaining_requests! {
         work_item_id: String,
     },
 
-    /// Evaluate a product's editorial rules against a candidate PR body
-    /// (and optional title) without touching GitHub. Returns
-    /// [`FrontendEvent::EditorialRulesEvaluated`] with the decision,
-    /// per-finding descriptions, and the rewritten body when applicable.
-    /// Mirrors `boss editorial test --body-file` but over the IPC socket
-    /// so the macOS app can present the result inline.
-    EvaluateEditorialRules {
-        product_id: String,
-        body: String,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        title: Option<String>,
-    },
-
-    /// Resolve and render the full transcript for a completed or
-    /// in-progress execution, keyed on the durable execution id.
-    ///
-    /// The engine reads from `work_runs.transcript_path` (via the
-    /// durable `work_executions` row) rather than the live supervisor
-    /// — this sidesteps the "unknown run" divergence and makes
-    /// historical executions, retries, and remediations all reachable.
-    ///
-    /// Returns [`FrontendEvent::ExecutionTranscriptResult`] on success
-    /// or [`FrontendEvent::ExecutionTranscriptUnavailable`] when the
-    /// transcript file is absent or the execution never recorded one.
-    ExecutionTranscript {
-        execution_id: String,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        run_id: Option<String>,
-    },
-
     /// Preview a flag cleanup, or file it with an explicit permanent value.
     /// App-local flags report their observed value; engine flags never trust it.
     FeatureFlagCleanup {
@@ -722,26 +608,6 @@ remaining_requests! {
         keep_enabled: Option<bool>,
         #[serde(default)]
         app_local_enabled: Option<bool>,
-    },
-
-    /// Look up the work item(s) bound to a GitHub PR number, spanning
-    /// the *entire* `tasks` table — every kind (`project_task`,
-    /// `chore`, `design`, `investigation`, `revision`) across every
-    /// product. Unlike `ListTasks` / `ListChores` there is no kind or
-    /// product partition, so a chore- or revision-backed PR is just as
-    /// findable as a project task. The PR number is parsed from each
-    /// row's stored `pr_url`.
-    ///
-    /// Replies with [`FrontendEvent::WorkItemsByPrResult`] carrying one
-    /// [`PrWorkItemMatch`] per owning row (a row whose `pr_url` resolves
-    /// to `pr_number`), each bundling the revisions in that PR's chain.
-    /// More than one match means the same PR number exists in more than
-    /// one repo — the caller disambiguates by repo. An empty list means
-    /// no work item is bound to the PR. Repo filtering and ambiguity
-    /// messaging are left to the caller, which has the repo-selector
-    /// vocabulary.
-    FindWorkItemsByPr {
-        pr_number: i64,
     },
 
     /// Owner-facing RPC: route all or selected non-blocking automated PR review
@@ -806,120 +672,6 @@ remaining_requests! {
         on_open: bool,
     },
 
-    /// Cross-item Activity feed, newest first. The engine selects and groups
-    /// significant events from `task_status_audit`; clients only display the
-    /// resulting page. Replies with [`FrontendEvent::ActivityFeed`].
-    GetActivityFeed {
-        /// Product id, slug, or name; all products when omitted.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        product: Option<String>,
-        /// Keep only these event kinds. Empty means every kind.
-        #[serde(default)]
-        kinds: Vec<crate::WorkItemHistoryEventKind>,
-        /// Keep only `key` or `normal` events.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        importance: Option<crate::ActivityImportance>,
-        /// Maximum events in the page. The engine's bounded ledger scan is
-        /// independent, so a sparse page can still carry a cursor.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        limit: Option<u32>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        cursor: Option<crate::ActivityCursor>,
-    },
-
-    /// Fetch one attention group by id (`atg_…` or `A<n>` short id).
-    /// Replies with [`FrontendEvent::AttentionGroupResult`].
-    GetAttentionGroup {
-        id: String,
-    },
-
-    GetAttentionItem {
-        id: String,
-    },
-
-    /// Read-only attention health report across card questions, attention
-    /// groups, engine signals, automation-created tasks, and the background
-    /// reviewer filter. When `since_epoch_s` is set, flow and outcome counts
-    /// are scoped to events at or after that Unix timestamp (seconds), while
-    /// open-backlog measurements reflect current state. Replies with
-    /// [`FrontendEvent::AttentionReport`].
-    GetAttentionReport {
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        since_epoch_s: Option<i64>,
-    },
-
-    /// Fetch a single automation by its canonical `auto_…` id.
-    /// Replies with [`FrontendEvent::AutomationResult`] or
-    /// [`FrontendEvent::WorkError`] when not found.
-    GetAutomation {
-        id: String,
-    },
-
-    /// Return the count of open tasks produced by an automation.
-    /// "Open" = any non-terminal status: `todo`, `ready`, `active` (doing),
-    /// `in_review`, `blocked`. Note: the kanban label "doing" maps to the DB
-    /// value `active`; the query uses the stored value.
-    /// Replies with [`FrontendEvent::AutomationOpenTaskCount`].
-    GetAutomationOpenTaskCount {
-        automation_id: String,
-    },
-
-    /// Query the current automation-pause state without changing it.
-    /// Independent of [`FrontendRequest::GetDispatchState`] — see
-    /// [`FrontendRequest::SetAutomationPaused`] for the scope of what
-    /// this flag holds. Replies with [`FrontendEvent::AutomationStateResult`].
-    GetAutomationState,
-
-    /// Read-only: snapshot a work item's CI attempt budget — the
-    /// `tasks.ci_attempt_budget` override, the product's default, the
-    /// effective value the engine uses, and the live
-    /// `tasks.ci_attempts_used` counter. Backs the
-    /// `boss engine ci budget show <work-item-id>` verb.
-    GetCiBudget {
-        work_item_id: String,
-    },
-
-    /// Read-only: fetch a single `ci_remediations` row by id. Returns
-    /// [`FrontendEvent::CiRemediation`] on success and
-    /// [`FrontendEvent::WorkError`] when the id is unknown.
-    GetCiRemediation {
-        attempt_id: String,
-    },
-
-    /// Current share of eligible Codex executions assigned to Sol (default 100; lower values send the remainder to Astra).
-    GetCodexSolPercentage,
-
-    /// Read live engine-known operational conditions; replies with [`FrontendEvent::ConditionsResult`].
-    GetConditions,
-
-    /// Read-only: aggregate `conflict_diagnosis` for one product into a
-    /// hotspot report (`boss engine conflicts hotspots`):
-    /// per-file frequency, per-file-pair co-conflict frequency, per-class
-    /// counts. `top` caps each ranked list. Replies with
-    /// [`FrontendEvent::ConflictHotspots`].
-    GetConflictHotspots {
-        product_id: String,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        top: Option<u32>,
-    },
-
-    /// Read-only: fetch a single attempt row by id. Returns
-    /// [`FrontendEvent::ConflictResolution`] on success and
-    /// [`FrontendEvent::WorkError`] when the id is unknown.
-    GetConflictResolution {
-        attempt_id: String,
-    },
-
-    /// Worker → engine, read-only: configured conflict recipes and keep-both rules.
-    /// Attribution matches [`Self::GetPrBody`]. Replies with [`FrontendEvent::ConflictRulesResult`].
-    GetConflictRules {
-        run_id: String,
-        /// Bypass spoke caches; required before acting on deletion permission.
-        #[serde(default)]
-        refresh: bool,
-    },
-
-    GetCoordinatorConversation(crate::CoordinatorConversationRequest),
     /// Read the stored coordinator session handoff (see
     /// [`CoordinatorHandoffView`]), or `None` when no coordinator session
     /// has ever written one. Backs `boss handoff show`. Replies with
@@ -933,68 +685,6 @@ remaining_requests! {
         redeliver: bool,
     },
 
-    /// Cost recorded in `[since_epoch_s, until_epoch_s)`, broken down
-    /// by execution kind, model, reasoning mode, and effort level.
-    /// Read-only; backs `boss cost window`. `estimate_usd` requests
-    /// the optional pricing-table USD estimate alongside the token
-    /// totals. Replies with [`FrontendEvent::CostWindowReport`].
-    GetCostWindowReport {
-        since_epoch_s: i64,
-        until_epoch_s: i64,
-        #[serde(default)]
-        estimate_usd: bool,
-    },
-
-    /// Fetch a product decision by canonical id. Replies with
-    /// [`FrontendEvent::DecisionResult`] or [`FrontendEvent::WorkError`].
-    GetDecision {
-        id: String,
-    },
-
-    /// Query the current interactive-pool concurrency cap without changing
-    /// it. Replies with [`FrontendEvent::DispatchConcurrencyResult`].
-    GetDispatchConcurrency,
-
-    /// Query the dispatch focus set and how many ready executions it is
-    /// holding, without changing anything. Replies with
-    /// [`FrontendEvent::DispatchFocusResult`].
-    GetDispatchFocus,
-
-    /// Query the current dispatch-pause state without changing it.
-    /// Replies with [`FrontendEvent::DispatchStateResult`].
-    GetDispatchState,
-
-    /// Bounded completed families; never changes the live board delta baseline.
-    GetDoneHistory {
-        query: crate::DoneHistoryQuery,
-    },
-
-    /// Read cached provider quota and optionally retained history with token totals.
-    /// Replies with [`FrontendEvent::DriverQuotaUsageResult`], then pushes probe results
-    /// if the 15-minute cache TTL expired. Engine startup never waits on probes.
-    /// A separate token-free background cycle starts 15 minutes after startup.
-    /// `refresh` bypasses the TTL but keeps the anti-hammer floor; refusals set
-    /// `refresh_throttled`. The handler replies immediately from cache so the
-    /// request loop never waits for probes.
-    GetDriverQuotaUsage {
-        /// Restrict an explicit retry to this driver (shared provider probes stay shared).
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        driver: Option<String>,
-        #[serde(default)]
-        refresh: bool,
-        /// Inclusive history start (epoch s); adds [`crate::DriverQuotaHistory`].
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        since_epoch_s: Option<i64>,
-        /// Inclusive history end (epoch s); defaults to now.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        until_epoch_s: Option<i64>,
-    },
-
-    /// Query the current driver traffic split (the six-way `grok` /
-    /// `claude` / `codex` / `agy` / `agy-3p` / `kiro` allocation of eligible
-    /// implementation work) without changing it. Replies with
-    /// [`FrontendEvent::DriverTrafficSplitResult`].
-    GetDriverTrafficSplit,
     /// Snapshot of the engine's user-visible configuration health and active
     /// operational conditions; replies with [`FrontendEvent::EngineHealthResult`].
     GetEngineHealth,
@@ -1017,127 +707,6 @@ remaining_requests! {
     /// user always gets the version that shipped with the app they
     /// launched.
     GetEngineVersion,
-
-    GetExecution {
-        id: String,
-    },
-
-    /// The exact launch prompt a worker execution was handed, as persisted at
-    /// launch, with the launch's recorded experiment outcomes. Read-only;
-    /// backs `bossctl agents prompt`. `launch_id` omitted selects the newest
-    /// launch. Replies with [`FrontendEvent::ExecutionLaunchPrompt`].
-    GetExecutionLaunchPrompt {
-        execution_id: String,
-        #[serde(default)]
-        launch_id: Option<i64>,
-    },
-
-    /// PR-family outcomes per arm of one token experiment, or for every
-    /// family when `experiment` is omitted, plus the list of registered
-    /// experiments and where each stands. Read-only; backs
-    /// `boss cost experiment [<key>]`. Replies with
-    /// [`FrontendEvent::ExperimentOutcomesReport`].
-    GetExperimentOutcomes {
-        /// The experiment key to read. Omitted: every family, as one arm.
-        #[serde(default)]
-        experiment: Option<String>,
-        /// Optional inclusive lower bound on family first launch (`opened_at`),
-        /// in Unix epoch seconds. Omitted: no lower bound (all-time).
-        #[serde(default)]
-        since_epoch_s: Option<i64>,
-        /// Optional exclusive upper bound on family first launch (`opened_at`),
-        /// in Unix epoch seconds. Omitted: no upper bound (all-time).
-        #[serde(default)]
-        until_epoch_s: Option<i64>,
-        /// Restrict both arms to families that reached the experiment's affected stage/predicate.
-        #[serde(default)]
-        reached_stage: bool,
-    },
-
-    /// Recorded review-finding dispositions and the rejection statistics over
-    /// them, narrowed by the filter. Read-only. Replies with
-    /// [`FrontendEvent::FindingDispositionReport`].
-    GetFindingDispositionReport {
-        filter: crate::FindingDispositionFilter,
-    },
-
-    GetGatekeeperDigest {
-        product_id: Option<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        work_item_id: Option<String>,
-        #[serde(default)]
-        limit: Option<u32>,
-    },
-
-    GetGatekeeperEvent {
-        event_id: String,
-    },
-
-    /// Read one page of the pull request the background coordinator's active
-    /// event belongs to, at the pull request's current head. The engine
-    /// resolves the pull request from the event, so no URL is accepted.
-    /// Without `path` the pages list the changed files; with `path` they hold
-    /// that file's full text. Replies with
-    /// [`FrontendEvent::GatekeeperPrFilePage`]. Read-only.
-    GetGatekeeperPrFile {
-        event_id: String,
-        /// 1-based page number; defaults to the first page.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        page: Option<u32>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        path: Option<String>,
-    },
-
-    /// Full details for one registered host, including all capabilities.
-    /// Replies with [`FrontendEvent::HostResult`] or
-    /// [`FrontendEvent::Error`] when the id is unknown.
-    GetHost {
-        id: String,
-    },
-
-    /// Fetch a single idea by its canonical `idea_…` id. Replies with
-    /// [`FrontendEvent::IdeaResult`] or [`FrontendEvent::WorkError`] when
-    /// not found.
-    GetIdea {
-        id: String,
-    },
-
-    /// Every recorded press of a Merge control in the app's click journal,
-    /// joined with the engine's `requested` merge receipts, narrowed by the
-    /// filter. Read-only. Replies with [`FrontendEvent::MergeClickHistory`].
-    GetMergeClickHistory {
-        filter: crate::MergeClickHistoryFilter,
-    },
-
-    /// Read-only: fetch structured selectable non-blocking review findings and
-    /// their current routing state for a PR family, plus live routing
-    /// capability (`routing_enabled`). When `verdict_id` is omitted, resolves
-    /// the current-head completed non-blocking verdict for the work item's PR
-    /// family. Replies with [`FrontendEvent::NonBlockingReviewFindingsResult`]
-    /// or [`FrontendEvent::NonBlockingReviewFindingsRoutingRejected`].
-    GetNonBlockingReviewFindings {
-        work_item_id: String,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        verdict_id: Option<String>,
-    },
-
-    /// Read the `[backup.offsite]` off-machine backup configuration.
-    /// Replies with [`FrontendEvent::OffsiteBackupSettings`]. Read-only.
-    GetOffsiteBackup,
-
-    /// Worker → engine, read-only: the caller's own PR's body as Boss
-    /// snapshotted it at the start of this execution's run (see
-    /// `WorkDb::get_execution_pr_body_before`) — never a live GitHub read.
-    ///
-    /// Attribution matches [`Self::GetWorkerContext`] exactly (same
-    /// `run_id` cross-check, same peer-pid resolution, same
-    /// `ProposalRejected` failure shape).
-    ///
-    /// Replies with [`FrontendEvent::PrBodyResult`], or
-    /// [`FrontendEvent::ProposalRejected`] when attribution fails.
-    GetPrBody {
-        run_id: String,
-    },
 
     /// Worker → engine: the caller's own PR's CI checks from the shared
     /// merge-poller observation, never a per-worker GitHub fetch.
@@ -1192,24 +761,6 @@ remaining_requests! {
         query: crate::PrFileContentsQuery,
     },
 
-    /// Read-only: fetch one markdown document's body from GitHub.
-    ///
-    /// Identified by the `(repo, path, ref)` triple
-    /// [`Self::ListProductDesignDocs`] handed out — `git_ref` is the
-    /// commit SHA that listing was read at, so the body returned is the
-    /// version returned by the listing even if the branch has moved since.
-    /// The engine serves a cached copy immediately when it has one,
-    /// then revalidates against GitHub (HTTP conditional request; an
-    /// immutable commit SHA skips the network). GitHub remains the
-    /// source of truth; the cache is not a mirror. Replies with
-    /// [`FrontendEvent::ProductDesignDocContent`], possibly more than
-    /// once (immediate cache, then a revalidation update).
-    GetProductDesignDoc {
-        repo_remote_url: String,
-        path: String,
-        git_ref: String,
-    },
-
     /// Worker → engine, read-only: the caller's own PR's mergeability as
     /// Boss last observed it — `mergeable`, `merge_state_status`,
     /// `head_sha`, and `observed_at`, sourced from the merge poller's
@@ -1233,244 +784,6 @@ remaining_requests! {
         refresh: bool,
     },
 
-    /// Read the estimated quota weights the engine fits per driver and quota
-    /// window from its recorded quota readings and token counts, with the
-    /// sample counts and fit quality behind them, plus Kiro's credit pool.
-    /// Read-only; backs `boss cost quota-weights`. Replies with
-    /// [`FrontendEvent::QuotaCalibrationResult`].
-    GetQuotaCalibration {
-        /// Fit the engine's current recorded history for this reply instead
-        /// of returning the fit it stored on its schedule. Stores nothing.
-        #[serde(default)]
-        recompute: bool,
-    },
-
-    /// Read the pre-merge reviewer pair. Replies with [`FrontendEvent::ReviewDriversResult`].
-    GetReviewDrivers,
-
-    /// One immutable review-guide version's full Markdown content, by id.
-    /// Fetched only when a viewer actually opens the guide — board/task
-    /// detail replies use [`Self::GetReviewGuideSummary`] alone. Replies with [`FrontendEvent::ReviewGuideContent`] (`content: None` when the version id is unknown).
-    GetReviewGuideContent {
-        version_id: String,
-        /// True when this fetch is from opening the guide, not a refresh.
-        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-        on_open: bool,
-    },
-
-    /// Series identity and current lifecycle for a PR's review guide, keyed
-    /// by the PR's revision-chain root task id. Includes the live findings
-    /// supplement; fetch the immutable guide with [`Self::GetReviewGuideContent`]. Replies with
-    /// [`FrontendEvent::ReviewGuideSummary`] (`summary: None` when no
-    /// comparison has been captured for this root task yet).
-    ///
-    /// `series_id`, when set, scopes the lookup to that specific PR series
-    /// rather than whichever series on the root observed most recently. A
-    /// caller polling an already-open guide must pass the series id it is
-    /// displaying, so a replacement PR opened on the same root task cannot
-    /// silently swap the findings shown for the guide still on screen.
-    GetReviewGuideSummary {
-        root_task_id: String,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        series_id: Option<String>,
-    },
-
-    /// What automated reviews found in a time window and what became of it.
-    /// Read-only; replies with [`FrontendEvent::ReviewYieldReport`].
-    GetReviewYieldReport(crate::ReviewYieldRequest),
-
-    GetRun {
-        id: String,
-    },
-    /// Read-only run history for `boss runs list`; replies with [`FrontendEvent::RunHistory`].
-    GetRunHistory(crate::GetRunHistoryRequest),
-    /// Which product the Boss UI's product chooser is currently set to,
-    /// as last reported by the registered app session
-    /// ([`FrontendRequest::ReportSelectedProduct`]). Replies with
-    /// [`FrontendEvent::SelectedProductResult`] carrying a
-    /// [`SelectedProductState`].
-    ///
-    /// Read-only in both directions: it neither changes the selection
-    /// nor asks the app anything, so it cannot be used to drive the UI.
-    /// It also never guesses — when the app is not connected, has not
-    /// reported, or reported a product that no longer exists, the reply
-    /// says exactly which of those happened rather than falling back to
-    /// a default or first product. That distinction is the whole point:
-    /// short ids are per-product, so a wrong-product answer resolves
-    /// *successfully* to the wrong work item.
-    GetSelectedProduct,
-
-    /// Snapshot of every registered per-installation setting and its
-    /// current value. Used by the macOS Settings window to render the
-    /// current state on open. Replies with
-    /// [`FrontendEvent::SettingsList`]. Read-only; no side effects.
-    GetSettings,
-
-    /// Compare eligible PR families by their original Sol/Astra arm.
-    GetSolComparisonReport {
-        #[serde(default)]
-        since_epoch_s: Option<i64>,
-        #[serde(default)]
-        until_epoch_s: Option<i64>,
-    },
-
-    /// Read-only age and provenance report for inactive work items.
-    GetStuckReport {
-        #[serde(default)]
-        minimum_age_secs: i64,
-        /// When set, include only items that entered their current
-        /// stuck/parked state at or after this Unix epoch second, and scope
-        /// the questions-filed counts to `[entered_since_epoch_s, now]`.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        entered_since_epoch_s: Option<i64>,
-    },
-
-    /// Per-work-item runtime snapshot — single-item flavour of the
-    /// `task_runtimes` block carried in `WorkTree`. Used by
-    /// `boss chore show` / `boss task show` to enrich the rendered work
-    /// item with the active execution and run ids without re-fetching
-    /// the entire product tree. Replies with
-    /// [`FrontendEvent::TaskRuntimeResult`]. Returns the same
-    /// `TaskRuntime` shape `WorkTree` uses; every `Option` is `None`
-    /// when the work item has no executions yet.
-    GetTaskRuntime {
-        work_item_id: String,
-    },
-
-    /// Run-grain token usage for a time window as a task → execution → run tree
-    /// with every figure computed by the engine. Read-only; backs `boss cost
-    /// rows` and the Token Usage window. The fields sit flat beside `type`; see
-    /// [`crate::TokenUsageRowsRequest`]. Replies with [`FrontendEvent::TokenUsageRows`].
-    GetTokenUsageRows(crate::TokenUsageRowsRequest),
-
-    /// Bucketed token usage over time with engine-computed normalizer ratios
-    /// (tokens per run, per completed execution, per active hour, per
-    /// completed task, per distinct PR) and honest range coverage. Read-only;
-    /// backs `boss cost series` and the Token Usage window's Over-time tab.
-    ///
-    /// The fields sit flat beside `type`; see [`crate::TokenUsageSeriesRequest`].
-    /// Replies with [`FrontendEvent::TokenUsageSeries`].
-    /// Retain until the Over-time view consumes the catalog; see token-usage-window.md §4.
-    GetTokenUsageSeries(crate::TokenUsageSeriesRequest),
-
-    /// Token spend by pipeline stage, each stage split by driver, over a
-    /// window. Read-only; backs the Token Usage window's By stage tab. It
-    /// folds the same facts as [`Self::GetTokenUsageRows`] but applies no
-    /// run cap.
-    ///
-    /// The fields sit flat beside `type`; see
-    /// [`crate::TokenUsageStageBreakdownRequest`]. Replies with
-    /// [`FrontendEvent::TokenUsageStageBreakdown`].
-    GetTokenUsageStageBreakdown(crate::TokenUsageStageBreakdownRequest),
-
-    /// The highest-token-cost runs recorded in `[since_epoch_s,
-    /// until_epoch_s)`, ranked descending by total tokens. Read-only;
-    /// backs `boss cost top`. Replies with
-    /// [`FrontendEvent::TopCostConsumers`].
-    GetTopCostConsumers {
-        since_epoch_s: i64,
-        until_epoch_s: i64,
-        limit: u32,
-        #[serde(default)]
-        estimate_usd: bool,
-    },
-
-    /// Worker → engine, read-only: the sanitized one-call context bundle —
-    /// own task + project + product, sibling tasks in the project (each
-    /// with dependency edges), edges touching the caller's own task, open
-    /// attention groups on its work item, and its work item's proposals
-    /// across executions with dispositions.
-    ///
-    /// No work-item argument, deliberately — exactly like
-    /// [`Self::ListProposals`], scope is derived from the socket peer's
-    /// attributed execution, never from a caller-supplied id. `run_id` is
-    /// the caller's own `BOSS_RUN_ID`, a cross-check rather than a
-    /// credential.
-    ///
-    /// Replies with [`FrontendEvent::WorkerContextResult`], or
-    /// [`FrontendEvent::ProposalRejected`] when attribution fails — reused
-    /// from the proposal API, which faces the identical attribution
-    /// failure modes (see `engine/app/src/app/context.rs`).
-    GetWorkerContext {
-        run_id: String,
-    },
-
-    GetWorkItem {
-        id: String,
-    },
-
-    /// Look up a work item by its per-product short_id (the friendly
-    /// numeric id, e.g. 42 for `#42`). Searches both `tasks` and
-    /// `projects` tables. Replies with `WorkItemResult` on success or
-    /// `WorkError` when no match exists.
-    GetWorkItemByShortId {
-        product_id: String,
-        short_id: i64,
-    },
-
-    /// Cost for one work item, aggregated across every execution and
-    /// run it has ever had. Read-only; backs `boss cost task`.
-    /// `estimate_usd` requests the optional pricing-table USD estimate
-    /// alongside the token totals. `include_revisions` widens the report to
-    /// every revision task in the item's chain, so the figure answers "what
-    /// did this item cost, all in"; the default keeps the item's own
-    /// executions only. Replies with [`FrontendEvent::WorkItemCostReport`].
-    GetWorkItemCostReport {
-        work_item_id: String,
-        #[serde(default)]
-        estimate_usd: bool,
-        #[serde(default)]
-        include_revisions: bool,
-    },
-
-    /// Unified chronological history for a work item, its revision family, and
-    /// its bound PR, plus summary metrics (current state, elapsed duration,
-    /// run count, and token/USD cost breakdown). Replies with
-    /// [`FrontendEvent::WorkItemHistory`].
-    GetWorkItemHistory {
-        work_item_id: String,
-        #[serde(default = "crate::types::default_true")]
-        estimate_usd: bool,
-    },
-
-    /// Repository choices without fetching historical cards.
-    GetWorkRepositoryUrls {
-        product_id: String,
-    },
-
-    /// Re-read a few cards of one product without assembling its board. The
-    /// reply ([`FrontendEvent::WorkRuntimePatch`]) carries each named card
-    /// and the other members of its revision chain (their derived flags
-    /// depend on each other), each projected as `GetWorkTree` projects it,
-    /// plus its `TaskRuntime`, all from one database snapshot. Ids that are
-    /// not live cards of the product (deleted, archived, moved to another
-    /// product) come back in `absent` rather than as an error. Backs the
-    /// app's handling of a runtime-class [`InvalidationClass`] push.
-    GetWorkRuntimePatch {
-        product_id: String,
-        item_ids: Vec<String>,
-    },
-
-    GetWorkTree {
-        product_id: String,
-        /// Opt in to session-local snapshot/delta replies.
-        #[serde(default)]
-        delta: bool,
-        /// App-side per-product population-fetch sequence number. Purely a correlation id: the macOS app mints a 1-based
-        /// per-product `fetch_seq` for every `GetWorkTree` it issues and
-        /// stamps it on its `population-timing-*.jsonl` lines. Propagating
-        /// it here lets the engine stamp the same value on its
-        /// `engine-population-timing-*.jsonl` segment events, so the two
-        /// sides can be joined on `(product_id, fetch_seq)` for one fetch.
-        /// Optional for backward compatibility: older app builds omit it
-        /// and the engine falls back to its own envelope `request_id`.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        fetch_seq: Option<i64>,
-        /// Optional selective Done-section loading contract; when omitted, returns the full board tree.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        done_sections: Option<crate::DoneSectionSelection>,
-    },
-
     /// Abort an in-progress device-flow authorization. The engine
     /// stops the poll loop and transitions to `Disconnected`. No-op
     /// if no flow is in progress.
@@ -1486,33 +799,6 @@ remaining_requests! {
     /// If a flow is already in progress this is a no-op.
     GitHubAuthStart,
 
-    /// Request the current GitHub auth state. The engine replies
-    /// immediately with a [`FrontendEvent::GitHubAuthState`] push
-    /// reflecting the latest known state.
-    GitHubAuthStatus,
-
-    /// Graduate a `draft` idea into a chore or project: a thin,
-    /// deterministic wrapper — not a general promote/convert mechanism —
-    /// that inserts the target row and flips the idea to `graduated` with
-    /// `graduated_to_id` set, in one transaction. Graduating to a project
-    /// puts the idea's markdown into the auto-minted design seed task's
-    /// description, born `autostart = false` so the gesture never silently
-    /// dispatches a design worker. `effort_level` / `reasoning` apply only
-    /// to `target = chore` (a project's design task has no such knobs) —
-    /// supplying either with `target = project` is a `WorkError`. `name`
-    /// overrides the idea's own name as the produced row's title; `None`
-    /// reuses the idea's name. Refuses (`WorkError`) unless the idea is
-    /// currently `draft`. Replies with [`FrontendEvent::IdeaGraduated`].
-    GraduateIdea {
-        id: String,
-        target: IdeaGraduationKind,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        name: Option<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        effort_level: Option<crate::EffortLevel>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        reasoning: Option<crate::ReasoningMode>,
-    },
     /// Grant one extra CI-fix attempt after automatic repair is exhausted.
     GrantCiFixAttempt(crate::GrantCiFixAttempt),
     /// Boss-tier RPC: place an explicit hold on the live run
@@ -1563,274 +849,8 @@ remaining_requests! {
         input: LinkExternalRefInput,
     },
 
-    /// Read-only: every `answer_agent_runs` row for a comment, oldest
-    /// first. Backs `boss comment runs` (and is the answer-agent half of
-    /// `boss comment show`). Replies with
-    /// [`FrontendEvent::AnswerAgentRunsList`], or
-    /// [`FrontendEvent::WorkError`] when the comment id is unknown.
-    ListAnswerAgentRuns {
-        comment_id: String,
-    },
-
-    /// Worker → engine, read-only: every `work_attachments` row filed
-    /// against the caller's own work item, **across executions**, newest
-    /// first.
-    ///
-    /// Scope is the work item, not the execution, for the same reason
-    /// [`Self::ListProposals`] is: a revision chain produces several runs
-    /// against one work item, and the local-inspection question is "what
-    /// evidence exists for this work item", not "what did this one run
-    /// render". The caller
-    /// cannot widen the scope — the work item is derived from the socket
-    /// peer's attributed execution, never from a field on this request.
-    ///
-    /// `run_id` is the caller's own `BOSS_RUN_ID` and is a **cross-check,
-    /// not a credential** — see [`Self::SubmitProposal`]. Replies with
-    /// [`FrontendEvent::AttachmentsList`], or
-    /// [`FrontendEvent::ProposalRejected`] when attribution fails.
-    ListAttachments {
-        run_id: String,
-    },
-
-    /// App-facing, read-only counterpart of [`Self::ListAttachments`]: every
-    /// `work_attachments` row for `work_item_id`, newest first, including
-    /// reclaimed tombstones.
-    ///
-    /// `ListAttachments` resolves its caller from the socket peer, which
-    /// only works for a worker's own run — the app is not a registered
-    /// worker run, so it needs a verb that names the work item explicitly,
-    /// exactly as [`Self::ListExecutions`] does for execution history.
-    ///
-    /// When `include_revision_chain` is `true` and `work_item_id` names a
-    /// chain root, the response also includes every revision task's own
-    /// attachments — the screenshot viewer's grouped "Original" / "R1" /
-    /// "R2" display needs the whole chain in one call. Replies with
-    /// [`FrontendEvent::AttachmentsList`].
-    ListAttachmentsForWorkItem {
-        work_item_id: String,
-        #[serde(default)]
-        include_revision_chain: bool,
-    },
-
-    /// List attention groups for a product, with optional filters.
-    /// Replies with [`FrontendEvent::AttentionGroupsList`].
-    ListAttentionGroups {
-        product_id: String,
-        /// Filter to groups associated with this project.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        project_id: Option<String>,
-        /// Filter to groups associated with this task.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        task_id: Option<String>,
-        /// Filter by kind (`"question"` | `"followup"`).
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        kind: Option<String>,
-        /// Filter by state. Defaults to open + partially_answered when
-        /// `None`.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        state: Option<String>,
-    },
-
-    ListAttentionItems {
-        execution_id: String,
-    },
-
-    ListAttentionItemsForWorkItem {
-        work_item_id: String,
-    },
-
-    /// List the `attention_merges` provenance rows recorded against one
-    /// canonical `Attention` id — every fold that was reconciled into it.
-    /// Feeds the Notifications UI's merge-provenance affordance ("edited by
-    /// merge" marker + "folded N duplicate reports" detail). Replies with
-    /// [`FrontendEvent::AttentionMergesList`].
-    ListAttentionMerges {
-        attention_id: String,
-    },
-
-    /// List the `automation_dedup_suppressions` trace for an automation,
-    /// newest first — every candidate task the dedup gate refused because
-    /// an open sibling already tracked the finding. Replies with
-    /// [`FrontendEvent::AutomationDedupSuppressionsList`].
-    ListAutomationDedupSuppressions {
-        automation_id: String,
-    },
-
-    /// List the `automation_runs` history for an automation, newest first.
-    /// Replies with [`FrontendEvent::AutomationRunsList`].
-    ListAutomationRuns {
-        automation_id: String,
-    },
-
-    /// List all automations for a product, ordered `created_at ASC`.
-    /// Replies with [`FrontendEvent::AutomationsList`].
-    ListAutomations {
-        product_id: String,
-    },
-
-    /// List tasks that were produced by a specific automation
-    /// (`tasks.source_automation_id = automation_id`), ordered by
-    /// `created_at DESC`. Replies with [`FrontendEvent::AutomationTasksList`].
-    ListAutomationTasks {
-        automation_id: String,
-    },
-
-    /// List all candidates, including closed candidates that the owner can restore.
-    ListCandidates { product_id: String },
-
-    ListChores {
-        product_id: String,
-        /// Dependency filter. See [`Self::ListProjects`].
-        #[serde(default)]
-        dep_filter: Option<DependencyFilter>,
-        /// See [`Self::ListTasks::include_deleted`].
-        #[serde(default)]
-        include_deleted: bool,
-    },
-
-    /// Read-only: list `ci_remediations` rows. The CLI surface is
-    /// `boss engine ci list`. Filters are AND-ed;
-    /// an empty `status` list matches every status. Ordering is
-    /// `created_at DESC, id DESC` so the freshest attempt is first.
-    ListCiRemediations {
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        product_id: Option<String>,
-        #[serde(default, skip_serializing_if = "Vec::is_empty")]
-        status: Vec<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        work_item_id: Option<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        limit: Option<u32>,
-    },
-
-    /// Read-only: list `conflict_resolutions` rows. The CLI surface is
-    /// `boss engine conflicts list`. Filters are
-    /// AND-ed; an empty `status` list matches every status. Ordering is
-    /// `created_at DESC, id DESC` so the freshest attempt is first.
-    ListConflictResolutions {
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        product_id: Option<String>,
-        #[serde(default, skip_serializing_if = "Vec::is_empty")]
-        status: Vec<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        work_item_id: Option<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        limit: Option<u32>,
-    },
-
-    /// Read-only, coordinator-only: each product's `BOSS_COORDINATOR.md`
-    /// (see [`CoordinatorGuidanceView`]) read from GitHub at the default
-    /// branch's current HEAD. Backs `boss guidance show`. `product_id`
-    /// narrows to one product; `None` covers every non-archived product.
-    /// Every outcome — loaded, missing, over the size cap, fetch failed,
-    /// no repo — is reported per product; a GitHub failure is a
-    /// [`crate::CoordinatorGuidanceState::Failed`] entry, never an omission.
-    /// Replies with [`FrontendEvent::CoordinatorGuidanceList`]; an unknown
-    /// `product_id` is a [`FrontendEvent::WorkError`].
-    ListCoordinatorGuidance {
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        product_id: Option<String>,
-    },
-
     /// Pending critical-priority confirmations, visible only to the app.
     ListCriticalPriorityRequests,
-
-    /// List product-scoped decision records, newest first. By default
-    /// only `active` rows are returned; set `include_inactive` to also
-    /// include `superseded` / `revoked`. Replies with
-    /// [`FrontendEvent::DecisionsList`].
-    ListDecisions {
-        product_id: String,
-        #[serde(default)]
-        include_inactive: bool,
-    },
-
-    /// List every open `deferred_scope` item across a product, paired with
-    /// the id of the work item whose execution recorded it.
-    ListDeferredScopeAttentions {
-        product_id: String,
-    },
-
-    /// Return the prerequisite and/or dependent edges for one work
-    /// item. `direction` defaults to `both`.
-    ListDependencies {
-        #[serde(flatten)]
-        input: ListDependenciesInput,
-    },
-
-    /// Resolved counterpart of [`Self::ListDependencies`]: returns
-    /// the same incoming / outgoing split, but each entry carries the
-    /// peer's status and name already joined in. Used by `boss
-    /// <kind> show` so the human / JSON renderer needs one round-trip
-    /// instead of N+1.
-    ListDependenciesDetailed {
-        #[serde(flatten)]
-        input: ListDependenciesInput,
-    },
-
-    /// List recorded editorial-action audit rows for a product, ordered
-    /// `created_at DESC` (freshest first). `limit` caps the result set;
-    /// defaults to 50 when absent. Returns
-    /// [`FrontendEvent::EditorialActionsList`].
-    ListEditorialActions {
-        product_id: String,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        limit: Option<u32>,
-    },
-
-    /// Read-only: list rows from any of the three attempt subsystems
-    /// (`conflict_resolutions`, `rebase_attempts`, `ci_remediations`),
-    /// projected through the [`EngineAttemptListEntry`] shape with a
-    /// `kind` discriminator.
-    ///
-    /// `kinds` is the set of `kind` values to include; an empty vec
-    /// matches all three. `status` is AND-ed across all included
-    /// kinds (each row is filtered by its own table's `status`
-    /// column). Ordering: `created_at DESC` across the merged set.
-    ///
-    /// `include_background_work` (default `false`) additionally
-    /// populates [`FrontendEvent::EngineAttemptsList`]'s
-    /// `background_work` snapshot — the "Background task visibility"
-    /// toolbar badge (design
-    /// `background-task-visibility-toolbar-affordance-for-engine-background-work.md`).
-    /// It is independent of `kinds`/`status`/`work_item_id`, which
-    /// filter only the `attempts` list. `limit: Some(0)` is the
-    /// background-only polling form: `attempts` comes back empty
-    /// while `background_work` is still populated when requested, so
-    /// a five-second poller does not re-fetch attempt history it
-    /// already has.
-    ListEngineAttempts {
-        /// Recover card state for current PRs, without reading history or blobs.
-        #[serde(default)]
-        open_prs_only: bool,
-        #[serde(default, skip_serializing_if = "Vec::is_empty")]
-        kinds: Vec<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        product_id: Option<String>,
-        #[serde(default, skip_serializing_if = "Vec::is_empty")]
-        status: Vec<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        work_item_id: Option<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        limit: Option<u32>,
-        #[serde(default)]
-        include_background_work: bool,
-    },
-
-    ListExecutions {
-        work_item_id: Option<String>,
-        /// When `true` and `work_item_id` names a chain root, the
-        /// response includes executions from every revision task in
-        /// the chain as well as the root's own executions.
-        #[serde(default)]
-        include_revision_chain: bool,
-    },
-
-    /// Snapshot of every registered engine feature flag and its current
-    /// value. Backs the macOS app's Feature Flags debug pane (incident
-    /// 001 AI #5) and `bossctl flags list`. Replies with
-    /// [`FrontendEvent::FeatureFlagsList`]. Read-only; no side effects.
-    ListFeatureFlags,
 
     /// Read-only query: every slot the app currently hosts a session in,
     /// classified against the engine's live registry AND its durable
@@ -1849,150 +869,6 @@ remaining_requests! {
     /// error) when no app session is registered or the app hosts
     /// nothing.
     ListHostedPaneStatuses,
-
-    /// All registered hosts with their enabled state and capabilities.
-    /// Includes the built-in `local` host. Replies with
-    /// [`FrontendEvent::HostsList`].
-    ListHosts,
-
-    /// List ideas for a product, newest first. `status` filters to one
-    /// lifecycle state (draft / graduated / archived); `None` returns
-    /// every idea regardless of status. Replies with
-    /// [`FrontendEvent::IdeasList`].
-    ListIdeas {
-        product_id: String,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        status: Option<crate::IdeaStatus>,
-    },
-
-    /// Snapshot of which slots currently have the live-status
-    /// summarizer disabled. The UI uses this to render the toggle
-    /// state on the Agents-tab worker row.
-    ListLiveStatusDisabledSlots,
-
-    /// Open and historical questions requiring a decision for a task.
-    ListOperatorQuestions {
-        id: String,
-    },
-
-    /// All `planner_runs` audit rows for a project, newest first. Backs
-    /// `boss project plan-runs <project>`, an audit view of auto-populate
-    /// invocations. See
-    /// `tools/boss/docs/designs/auto-populate-project-tasks-on-design-pr-merge.md`
-    /// §"Durable audit trail". Replies with [`FrontendEvent::PlannerRunsList`].
-    ListPlannerRuns {
-        project_id: String,
-    },
-
-    /// Read-only: list the markdown files at HEAD of the repo
-    /// configured on `product_id`, for the Designs tab.
-    ///
-    /// The engine resolves the repo from the product's
-    /// `repo_remote_url` (never from its name), reads the tree from
-    /// GitHub, and classifies the outcome into
-    /// [`DesignDocTreeState`] so the UI never has to interpret a raw
-    /// GitHub error. No local checkout is consulted at any point.
-    ///
-    /// The engine keeps a per-repo listing cache validated against the
-    /// repo's current HEAD sha on every call, so a normal request is
-    /// cheap but never stale. `refresh` additionally evicts the cached
-    /// entry (including the memoised default branch) before resolving —
-    /// it is the "reload" affordance, not a staleness workaround.
-    /// Replies with [`FrontendEvent::ProductDesignDocsList`].
-    ListProductDesignDocs {
-        product_id: String,
-        #[serde(default)]
-        refresh: bool,
-    },
-
-    ListProducts,
-
-    ListProjects {
-        product_id: String,
-        /// Restricts the returned list to
-        /// rows that match a dependency-graph predicate before any
-        /// CLI-side filters (status / match / id). Omit to leave the list
-        /// unrestricted by dependencies.
-        #[serde(default)]
-        dep_filter: Option<DependencyFilter>,
-    },
-
-    /// Worker → engine, read-only: every `worker_proposals` row filed
-    /// against the caller's own work item, **across executions**, with its
-    /// current disposition (`state`, `decision_reason`, `applied_ref`).
-    ///
-    /// Scope is the work item, not the execution, deliberately: a resumed or
-    /// successor run must be able to see "rejected: duplicate of an existing
-    /// task" from a prior execution and adjust, rather than re-proposing
-    /// into the same wall (dispositions must be visible across executions,
-    /// not just in-run — see
-    /// `tools/boss/docs/designs/worker-proposal-api-replace-fragile-worker-to-engine-seams.md`).
-    /// The caller cannot widen the scope — the work item is derived from
-    /// the socket peer's attributed execution, never from a field on this
-    /// request.
-    ///
-    /// `run_id` is the caller's own `BOSS_RUN_ID` (i.e. `work_executions.id`)
-    /// and is a **cross-check, not a credential** — see [`Self::SubmitProposal`].
-    /// Replies with [`FrontendEvent::ProposalsList`], or
-    /// [`FrontendEvent::ProposalRejected`] when attribution fails.
-    ListProposals {
-        run_id: String,
-        /// Restrict to one kind. `None` returns every kind.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        kind: Option<ProposalKind>,
-        /// Restrict to one disposition. `None` returns every state,
-        /// including `rejected` / `expired` history — which is the point of
-        /// the verb.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        state: Option<ProposalState>,
-    },
-
-    /// Read-only: enumerate `kind = 'revision'` rows for a product.
-    /// Revisions are also returned by [`Self::ListTasks`]; this request
-    /// remains the dedicated bulk path that can scope to a single parent
-    /// via `parent_id`. Replies with [`FrontendEvent::RevisionsList`].
-    ListRevisions {
-        product_id: String,
-        /// Dependency filter. See [`Self::ListProjects`].
-        #[serde(default)]
-        dep_filter: Option<DependencyFilter>,
-        /// Restrict results to revisions whose `parent_task_id` matches this
-        /// canonical task id. When absent, all revisions in the product are
-        /// returned.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        parent_id: Option<String>,
-        /// See [`Self::ListTasks::include_deleted`].
-        #[serde(default)]
-        include_deleted: bool,
-    },
-
-    ListRuns {
-        execution_id: String,
-    },
-
-    /// Every recorded change to a task's `deferred` and `autostart` flags,
-    /// oldest first, each with its actor and basis. Backs the
-    /// `field_audit` key of `boss task show --json`. Replies with
-    /// [`FrontendEvent::TaskFieldAuditList`].
-    ListTaskFieldAudit {
-        id: String,
-    },
-
-    ListTasks {
-        #[serde(default)]
-        query: TaskListQuery,
-        product_id: String,
-        project_id: Option<String>,
-        /// Dependency filter. See [`Self::ListProjects`].
-        #[serde(default)]
-        dep_filter: Option<DependencyFilter>,
-        /// When `true`, soft-deleted rows (`deleted_at IS NOT NULL`) are
-        /// included so a tombstoned task can be found and restored.
-        /// Defaults to `false` — pre-existing callers omit the field and
-        /// keep the historical live-only view.
-        #[serde(default)]
-        include_deleted: bool,
-    },
 
     /// Read tmux's current session evidence for every live worker. This is
     /// intentionally on-demand rather than part of the hook-driven live-state
@@ -2282,16 +1158,6 @@ remaining_requests! {
         cap: Option<usize>,
     },
 
-    /// Preview one driver's traffic level without persisting. Replies with
-    /// [`FrontendEvent::DriverTrafficSplitResult`] whose flattened levels
-    /// status has `preview = true`. Does not publish on
-    /// `TOPIC_DRIVER_TRAFFIC_SPLIT`. The last driver that is on cannot be
-    /// previewed as Off.
-    PreviewDriverTrafficLevel {
-        driver: String,
-        level: DriverTrafficLevel,
-    },
-
     /// Boss-tier RPC: queue a probe prompt for `run_id` and deliver it at the
     /// earliest opportunity the worker's pane actually offers.
     ///
@@ -2375,11 +1241,5 @@ remaining_requests! {
     ProbeStatus {
         probe_id: String,
     },
-
-    /// Read-only cross-item execution filtering and count cross-tabs.
-    QueryExecutions {
-        query: crate::ExecutionQuery,
-    },
-
 
 }

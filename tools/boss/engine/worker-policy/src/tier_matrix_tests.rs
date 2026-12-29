@@ -370,7 +370,10 @@ fn synthesize(variant: &str) -> Result<FrontendRequest, String> {
 /// variant fails to compile until classified, and then shows up here.
 fn classified_verbs() -> BTreeSet<String> {
     let source = include_str!(env!("BOSS_REQUEST_CONTRACT_RS"));
-    let mut names = BTreeSet::new();
+    let mut names: BTreeSet<_> = boss_protocol::rpc::REQUEST_NAMES
+        .iter()
+        .map(|name| (*name).to_owned())
+        .collect();
     for rest in source.split("R::").skip(1) {
         if let Some(name) = rest
             .split(|c: char| !c.is_alphanumeric())

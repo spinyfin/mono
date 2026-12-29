@@ -246,122 +246,20 @@ fn targets_coordinator_permission_switch(request: &FrontendRequest) -> bool {
 /// Deliberate read allowlist, independent of replay safety or queue selection.
 /// In particular, a setter being idempotent never makes it a background read.
 fn background_read(request: &FrontendRequest) -> bool {
+    if let Some(allowed) = boss_protocol::rpc::background_read(request) {
+        return allowed;
+    }
     use FrontendRequest as R;
     matches!(
         request,
-        R::ListCandidates { .. }
-            | R::GetGatekeeperDigest { .. }
-            | R::GetGatekeeperEvent { .. }
-            | R::GetGatekeeperPrFile { .. }
-            | R::CommentsBannerState { .. }
-            | R::CommentsGet { .. }
-            | R::CommentsList { .. }
-            | R::FindWorkItemsByPr { .. }
-            | R::GetAttentionGroup { .. }
-            | R::GetAttentionItem { .. }
-            | R::GetAttentionReport { .. }
-            | R::GetDecision { .. }
-            | R::GetExecution { .. }
-            | R::GetConflictRules { .. }
-            | R::GetPrBody { .. }
-            | R::GetPrChecks {
-                wait: false,
-                timeout_secs: None,
-                ..
-            }
-            | R::GetPrDiff { .. }
+        R::GetPrChecks {
+            wait: false,
+            timeout_secs: None,
+            ..
+        } | R::GetPrDiff { .. }
             | R::GetPrFileContents { .. }
-            | R::GetProductDesignDoc { .. }
-            | R::GetRun { .. }
-            | R::GetWorkItem { .. }
-            | R::GetWorkItemByShortId { .. }
-            | R::GetWorkRuntimePatch { .. }
-            | R::GetWorkTree { .. }
-            | R::GetWorkerContext { .. }
-            | R::ListAnswerAgentRuns { .. }
-            | R::ListAttachments { .. }
-            | R::ListAttentionGroups { .. }
-            | R::ListAttentionItems { .. }
-            | R::ListAttentionItemsForWorkItem { .. }
-            | R::ListChores { .. }
-            | R::ListDecisions { .. }
-            | R::ListDeferredScopeAttentions { .. }
-            | R::ListDependencies { .. }
-            | R::ListDependenciesDetailed { .. }
-            | R::ListExecutions { .. }
-            | R::ListOperatorQuestions { .. }
-            | R::ListProductDesignDocs { .. }
-            | R::ListProducts
-            | R::ListProjects { .. }
-            | R::ListProposals { .. }
-            | R::ListRevisions { .. }
-            | R::ListRuns { .. }
-            | R::ListTaskFieldAudit { .. }
-            | R::ListTasks { .. }
-            | R::GetFindingDispositionReport { .. }
-            | R::GetMergeClickHistory { .. }
-            | R::GetAutomation { .. }
-            | R::GetAutomationOpenTaskCount { .. }
-            | R::GetAutomationState
-            | R::GetCiBudget { .. }
-            | R::GetCiRemediation { .. }
-            | R::GetConflictHotspots { .. }
-            | R::GetConflictResolution { .. }
-            | R::GetCostWindowReport { .. }
-            | R::GetExperimentOutcomes { .. }
-            | R::GetQuotaCalibration { .. }
-            | R::GetIdea { .. }
-            | R::GetSolComparisonReport { .. }
-            | R::GetStuckReport { .. }
-            | R::GetTokenUsageRows(_)
-            | R::GetTokenUsageSeries(_)
-            | R::GetTokenUsageStageBreakdown(_)
-            | R::GetTopCostConsumers { .. }
-            | R::GetWorkItemCostReport { .. }
-            | R::GetActivityFeed { .. }
-            | R::GetWorkItemHistory { .. }
-            | R::GetDoneHistory { .. }
-            | R::GetWorkRepositoryUrls { .. }
-            | R::GitHubAuthStatus
-            | R::ListAttentionMerges { .. }
-            | R::ListAutomationDedupSuppressions { .. }
-            | R::ListAutomationRuns { .. }
-            | R::ListAutomationTasks { .. }
-            | R::ListAutomations { .. }
-            | R::ListCiRemediations { .. }
-            | R::ListConflictResolutions { .. }
-            | R::ListCoordinatorGuidance { .. }
-            | R::ListEditorialActions { .. }
-            | R::ListIdeas { .. }
-            | R::ListPlannerRuns { .. }
-            | R::ReadCiJobLog { .. }
-            | R::TrunkStatus
-            | R::DebugLiveStatusPipeline
-            | R::ExecutionTranscript { .. }
-            | R::GetCodexSolPercentage
-            | R::GetDispatchConcurrency
-            | R::GetDispatchFocus
-            | R::GetDispatchState
-            | R::GetDriverQuotaUsage { .. }
-            | R::GetDriverTrafficSplit
-            | R::PreviewDriverTrafficLevel { .. }
-            | R::GetHost { .. }
-            | R::GetOffsiteBackup
-            | R::GetReviewGuideContent { .. }
-            | R::GetReviewGuideSummary { .. }
-            | R::GetSelectedProduct
-            | R::GetSettings
-            | R::GetTaskRuntime { .. }
-            | R::ListAttachmentsForWorkItem { .. }
-            | R::ListEngineAttempts { .. }
-            | R::ListFeatureFlags
-            | R::ListHosts
-            | R::ListLiveStatusDisabledSlots
-            | R::TailRunTranscript { .. }
-            | R::GetExecutionLaunchPrompt { .. }
             | R::GetEngineVersion
             | R::GetEngineHealth
-            | R::GetConditions
             | R::GetEnginePoolConfig
             | R::ListHostedPaneStatuses
             | R::ListTmuxWorkerStatuses
@@ -371,7 +269,6 @@ fn background_read(request: &FrontendRequest) -> bool {
             | R::ProbeStatus { .. }
             | R::WorkerPoolSummary
             | R::WorkspacePoolSummary
-            | R::GetCoordinatorConversation(_)
             | R::GetCoordinatorHandoff { redeliver: false }
             | R::GetPrStatus { refresh: false, .. }
     )

@@ -59,7 +59,8 @@ async fn dispatch_attributed(mut ctx: Dispatch, request: FrontendRequest, bulk_r
     // polling. Box::pin(handler(..)) still reserves a stack temporary for
     // every arm in this unoptimised poll function, adding over a megabyte
     // of stack before the selected handler runs.
-    let dispatch_fut: Pin<Box<dyn Future<Output = ()> + Send>> = match request {
+    let dispatch_fut: Pin<Box<dyn Future<Output = ()> + Send>> = boss_protocol::dispatch_rpcs! { request;
+    before {
         // This guard must precede every variant: background coordinator event
         // mutations are intercepted even when the variant has another handler.
         r if gatekeeper::is_event_mutation(&r)
@@ -67,6 +68,48 @@ async fn dispatch_attributed(mut ctx: Dispatch, request: FrontendRequest, bulk_r
         {
             on_heap(|| gatekeeper::handle(ctx, r))
         }
+    }
+    typed {
+        AddDependency => |r| on_heap(|| dependencies::handle_add_dependency(ctx.into_catalog(), r)),
+        CreateIdea => |r| on_heap(|| ideas::handle_create_idea(ctx.into_catalog(), r)),
+        CreateProduct => |r| on_heap(|| products::handle_create_product(ctx.into_catalog(), r)),
+        CreateProject => |r| on_heap(|| projects::handle_create_project(ctx.into_catalog(), r)),
+        DeleteIdea => |r| on_heap(|| ideas::handle_delete_idea(ctx.into_catalog(), r)),
+        EvaluateEditorialRules => |r| on_heap(|| products::handle_evaluate_editorial_rules(ctx.into_catalog(), r)),
+        GetActivityFeed => |r| on_heap(|| boss_rpc_handler_context::respond(ctx.into_reporting(), r, activity::handle_get_activity_feed)),
+        GetAttentionReport => |r| on_heap(|| boss_rpc_handler_context::respond(ctx.into_reporting(), r, attention_report::handle_get_attention_report)),
+        GetCostWindowReport => |r| on_heap(|| boss_rpc_handler_context::respond(ctx.into_reporting(), r, cost::handle_get_cost_window_report)),
+        GetExperimentOutcomes => |r| on_heap(|| boss_rpc_handler_context::respond(ctx.into_reporting(), r, cost::handle_get_experiment_outcomes)),
+        GetFindingDispositionReport => |r| on_heap(|| boss_rpc_handler_context::respond(ctx.into_reporting(), r, cost::handle_finding_disposition_report)),
+        GetIdea => |r| on_heap(|| boss_rpc_handler_context::respond(ctx.into_catalog(), r, ideas::handle_get_idea)),
+        GetProductDesignDoc => |r| on_heap(|| design_docs::handle_get_product_design_doc(ctx.into_catalog(), r)),
+        GetReviewYieldReport => |r| on_heap(|| boss_rpc_handler_context::respond(ctx.into_reporting(), r, cost::handle_get_review_yield_report)),
+        GetRunHistory => |r| on_heap(|| boss_rpc_handler_context::respond(ctx.into_reporting(), r, cost::handle_get_run_history)),
+        GetStuckReport => |r| on_heap(|| boss_rpc_handler_context::respond(ctx.into_reporting(), r, cost::handle_stuck_report)),
+        GetTokenUsageRows => |r| on_heap(|| boss_rpc_handler_context::respond(ctx.into_reporting(), r, cost::handle_get_token_usage_rows)),
+        GetTokenUsageSeries => |r| on_heap(|| boss_rpc_handler_context::respond(ctx.into_reporting(), r, cost::handle_get_token_usage_series)),
+        GetTokenUsageStageBreakdown => |r| on_heap(|| boss_rpc_handler_context::respond(ctx.into_reporting(), r, cost::handle_get_token_usage_stage_breakdown)),
+        GetTopCostConsumers => |r| on_heap(|| boss_rpc_handler_context::respond(ctx.into_reporting(), r, cost::handle_get_top_cost_consumers)),
+        GetWorkItemCostReport => |r| on_heap(|| boss_rpc_handler_context::respond(ctx.into_reporting(), r, cost::handle_get_work_item_cost_report)),
+        GetWorkItemHistory => |r| on_heap(|| boss_rpc_handler_context::respond(ctx.into_reporting(), r, history::handle_get_work_item_history)),
+        GraduateIdea => |r| on_heap(|| ideas::handle_graduate_idea(ctx.into_catalog(), r)),
+        ListDependencies => |r| on_heap(|| boss_rpc_handler_context::respond(ctx.into_catalog(), r, dependencies::handle_list_dependencies)),
+        ListDependenciesDetailed => |r| on_heap(|| boss_rpc_handler_context::respond(ctx.into_catalog(), r, dependencies::handle_list_dependencies_detailed)),
+        ListIdeas => |r| on_heap(|| boss_rpc_handler_context::respond(ctx.into_catalog(), r, ideas::handle_list_ideas)),
+        ListProductDesignDocs => |r| on_heap(|| boss_rpc_handler_context::respond(ctx.into_catalog(), r, design_docs::handle_list_product_design_docs)),
+        ListProducts => |r| on_heap(|| products::handle_list_products(ctx.into_catalog(), r)),
+        ListProjects => |r| on_heap(|| projects::handle_list_projects(ctx.into_catalog(), r)),
+        RemoveDependency => |r| on_heap(|| dependencies::handle_remove_dependency(ctx.into_catalog(), r)),
+        ReorderProjectTasks => |r| on_heap(|| projects::handle_reorder_project_tasks(ctx.into_catalog(), r)),
+        ResolveProjectDesignDoc => |r| on_heap(|| boss_rpc_handler_context::respond(ctx.into_catalog(), r, projects::handle_resolve_project_design_doc)),
+        SetProductDefaultDriver => |r| on_heap(|| products::handle_set_product_default_driver(ctx.into_catalog(), r)),
+        SetProductDefaultModel => |r| on_heap(|| products::handle_set_product_default_model(ctx.into_catalog(), r)),
+        SetProductEditorialRules => |r| on_heap(|| products::handle_set_product_editorial_rules(ctx.into_catalog(), r)),
+        SetProductMergeMechanism => |r| on_heap(|| products::handle_set_product_merge_mechanism(ctx.into_catalog(), r)),
+        SetProjectDesignDoc => |r| on_heap(|| projects::handle_set_project_design_doc(ctx.into_catalog(), r)),
+        UpdateIdea => |r| on_heap(|| ideas::handle_update_idea(ctx.into_catalog(), r)),
+    }
+    legacy {
         r @ FrontendRequest::AbandonCiRemediation { .. } => {
             on_heap(|| ci_remediation::handle_abandon_ci_remediation(ctx, r))
         }
@@ -79,9 +122,6 @@ async fn dispatch_attributed(mut ctx: Dispatch, request: FrontendRequest, bulk_r
         }
         r @ FrontendRequest::ActionAttentionGroup { .. } => {
             on_heap(|| attentions::handle_action_attention_group(ctx, r))
-        }
-        r @ FrontendRequest::AddDependency { .. } => {
-            on_heap(|| dependencies::handle_add_dependency(ctx.into_catalog(), r))
         }
         r @ FrontendRequest::AddGatekeeperHumanGate { .. } => on_heap(|| gatekeeper::handle(ctx, r)),
         r @ FrontendRequest::AddHost { .. } => on_heap(|| hosts::handle_add_host(ctx, r)),
@@ -131,12 +171,9 @@ async fn dispatch_attributed(mut ctx: Dispatch, request: FrontendRequest, bulk_r
         r @ FrontendRequest::CreateChore { .. } => on_heap(|| work_items::handle_create_chore(ctx, r)),
         r @ FrontendRequest::CreateDecision { .. } => on_heap(|| decisions::handle_create_decision(ctx, r)),
         r @ FrontendRequest::CreateExecution { .. } => on_heap(|| executions::handle_create_execution(ctx, r)),
-        r @ FrontendRequest::CreateIdea { .. } => on_heap(|| ideas::handle_create_idea(ctx.into_catalog(), r)),
         r @ FrontendRequest::CreateInvestigation { .. } => on_heap(|| work_items::handle_create_investigation(ctx, r)),
         r @ FrontendRequest::CreateManyChores { .. } => on_heap(|| work_items::handle_create_many_chores(ctx, r)),
         r @ FrontendRequest::CreateManyTasks { .. } => on_heap(|| work_items::handle_create_many_tasks(ctx, r)),
-        r @ FrontendRequest::CreateProduct { .. } => on_heap(|| products::handle_create_product(ctx.into_catalog(), r)),
-        r @ FrontendRequest::CreateProject { .. } => on_heap(|| projects::handle_create_project(ctx.into_catalog(), r)),
         r @ FrontendRequest::CreateRevision { .. } => on_heap(|| work_items::handle_create_revision(ctx, r)),
         r @ FrontendRequest::CreateRun { .. } => on_heap(|| executions::handle_create_run(ctx, r)),
         r @ FrontendRequest::CreateTask { .. } => on_heap(|| work_items::handle_create_task(ctx, r)),
@@ -147,7 +184,6 @@ async fn dispatch_attributed(mut ctx: Dispatch, request: FrontendRequest, bulk_r
             on_heap(|| live_status::handle_debug_live_status_pipeline(ctx, r))
         }
         r @ FrontendRequest::DeleteAutomation { .. } => on_heap(|| automations::handle_delete_automation(ctx, r)),
-        r @ FrontendRequest::DeleteIdea { .. } => on_heap(|| ideas::handle_delete_idea(ctx.into_catalog(), r)),
         r @ FrontendRequest::DeleteWorkItem { .. } => on_heap(|| work_items::handle_delete_work_item(ctx, r)),
         r @ FrontendRequest::DisableAutomation { .. } => on_heap(|| automations::handle_disable_automation(ctx, r)),
         r @ FrontendRequest::DismissAttention { .. } => on_heap(|| attentions::handle_dismiss_attention(ctx, r)),
@@ -159,9 +195,6 @@ async fn dispatch_attributed(mut ctx: Dispatch, request: FrontendRequest, bulk_r
         r @ FrontendRequest::EngineResponse { .. } => on_heap(|| sessions::handle_engine_response(ctx, r)),
         r @ FrontendRequest::EvaluateDispatchAdmission { .. } => {
             on_heap(|| executions::handle_evaluate_dispatch_admission(ctx, r))
-        }
-        r @ FrontendRequest::EvaluateEditorialRules { .. } => {
-            on_heap(|| products::handle_evaluate_editorial_rules(ctx.into_catalog(), r))
         }
         r @ FrontendRequest::ExecutionTranscript { .. } => on_heap(|| executions::handle_execution_transcript(ctx, r)),
         r @ FrontendRequest::FeatureFlagCleanup { .. } => on_heap(|| engine_meta::flag_cleanup::handle(ctx, r)),
@@ -177,14 +210,8 @@ async fn dispatch_attributed(mut ctx: Dispatch, request: FrontendRequest, bulk_r
         r @ FrontendRequest::GenerateReviewGuide { .. } => {
             on_heap(|| review_guide::handle_generate_review_guide(ctx, r))
         }
-        r @ FrontendRequest::GetActivityFeed { .. } => {
-            on_heap(|| activity::handle_get_activity_feed(ctx.into_reporting(), r))
-        }
         r @ FrontendRequest::GetAttentionGroup { .. } => on_heap(|| attentions::handle_get_attention_group(ctx, r)),
         r @ FrontendRequest::GetAttentionItem { .. } => on_heap(|| attentions::handle_get_attention_item(ctx, r)),
-        r @ FrontendRequest::GetAttentionReport { .. } => {
-            on_heap(|| attention_report::handle_get_attention_report(ctx.into_reporting(), r))
-        }
         r @ FrontendRequest::GetAutomation { .. } => on_heap(|| automations::handle_get_automation(ctx, r)),
         r @ FrontendRequest::GetAutomationOpenTaskCount { .. } => {
             on_heap(|| automations::handle_get_automation_open_task_count(ctx, r))
@@ -207,9 +234,6 @@ async fn dispatch_attributed(mut ctx: Dispatch, request: FrontendRequest, bulk_r
         r @ FrontendRequest::GetCoordinatorHandoff { .. } => {
             on_heap(|| coordinator_handoff::handle_get_coordinator_handoff(ctx, r))
         }
-        r @ FrontendRequest::GetCostWindowReport { .. } => {
-            on_heap(|| cost::handle_get_cost_window_report(ctx.into_reporting(), r))
-        }
         r @ FrontendRequest::GetDecision { .. } => on_heap(|| decisions::handle_get_decision(ctx, r)),
         r @ FrontendRequest::GetDispatchConcurrency => on_heap(|| engine_meta::handle_get_dispatch_concurrency(ctx, r)),
         r @ FrontendRequest::GetDispatchFocus => on_heap(|| dispatch_focus::handle_get_dispatch_focus(ctx, r)),
@@ -226,17 +250,10 @@ async fn dispatch_attributed(mut ctx: Dispatch, request: FrontendRequest, bulk_r
         r @ FrontendRequest::GetExecutionLaunchPrompt { .. } => {
             on_heap(|| executions::handle_get_execution_launch_prompt(ctx, r))
         }
-        r @ FrontendRequest::GetExperimentOutcomes { .. } => {
-            on_heap(|| cost::handle_get_experiment_outcomes(ctx.into_reporting(), r))
-        }
-        r @ FrontendRequest::GetFindingDispositionReport { .. } => {
-            on_heap(|| cost::handle_finding_disposition_report(ctx.into_reporting(), r))
-        }
         r @ FrontendRequest::GetGatekeeperDigest { .. } => on_heap(|| gatekeeper::handle(ctx, r)),
         r @ FrontendRequest::GetGatekeeperEvent { .. } => on_heap(|| gatekeeper::handle(ctx, r)),
         r @ FrontendRequest::GetGatekeeperPrFile { .. } => on_heap(|| gatekeeper::handle(ctx, r)),
         r @ FrontendRequest::GetHost { .. } => on_heap(|| hosts::handle_get_host(ctx, r)),
-        r @ FrontendRequest::GetIdea { .. } => on_heap(|| ideas::handle_get_idea(ctx.into_catalog(), r)),
         r @ FrontendRequest::GetMergeClickHistory { .. } => {
             on_heap(|| merge_click_history::handle_get_merge_click_history(ctx, r))
         }
@@ -249,9 +266,6 @@ async fn dispatch_attributed(mut ctx: Dispatch, request: FrontendRequest, bulk_r
         r @ FrontendRequest::GetPrDiff { .. } => on_heap(|| pr_diff::handle_get_pr_diff(ctx, r)),
         r @ FrontendRequest::GetPrFileContents { .. } => on_heap(|| pr_file_contents::handle(ctx, r)),
         r @ FrontendRequest::GetPrStatus { .. } => on_heap(|| pr_status::handle_get_pr_status(ctx, r)),
-        r @ FrontendRequest::GetProductDesignDoc { .. } => {
-            on_heap(|| design_docs::handle_get_product_design_doc(ctx.into_catalog(), r))
-        }
         r @ FrontendRequest::GetQuotaCalibration { .. } => {
             on_heap(|| quota_calibration::handle_get_quota_calibration(ctx, r))
         }
@@ -262,39 +276,16 @@ async fn dispatch_attributed(mut ctx: Dispatch, request: FrontendRequest, bulk_r
         r @ FrontendRequest::GetReviewGuideSummary { .. } => {
             on_heap(|| review_guide::handle_get_review_guide_summary(ctx, r))
         }
-        r @ FrontendRequest::GetReviewYieldReport(_) => {
-            on_heap(|| cost::handle_get_review_yield_report(ctx.into_reporting(), r))
-        }
         r @ FrontendRequest::GetRun { .. } => on_heap(|| executions::handle_get_run(ctx, r)),
-        r @ FrontendRequest::GetRunHistory(_) => on_heap(|| cost::handle_get_run_history(ctx.into_reporting(), r)),
         r @ FrontendRequest::GetSelectedProduct => on_heap(|| selected_product::handle_get_selected_product(ctx, r)),
         r @ FrontendRequest::GetSettings => on_heap(|| engine_meta::handle_get_settings(ctx, r)),
         r @ FrontendRequest::GetSolComparisonReport { .. } => {
             on_heap(|| engine_meta::handle_sol_comparison_report(ctx, r))
         }
-        r @ FrontendRequest::GetStuckReport { .. } => on_heap(|| cost::handle_stuck_report(ctx.into_reporting(), r)),
         r @ FrontendRequest::GetTaskRuntime { .. } => on_heap(|| executions::handle_get_task_runtime(ctx, r)),
-        r @ FrontendRequest::GetTokenUsageRows(_) => {
-            on_heap(|| cost::handle_get_token_usage_rows(ctx.into_reporting(), r))
-        }
-        r @ FrontendRequest::GetTokenUsageSeries(_) => {
-            on_heap(|| cost::handle_get_token_usage_series(ctx.into_reporting(), r))
-        }
-        r @ FrontendRequest::GetTokenUsageStageBreakdown(_) => {
-            on_heap(|| cost::handle_get_token_usage_stage_breakdown(ctx.into_reporting(), r))
-        }
-        r @ FrontendRequest::GetTopCostConsumers { .. } => {
-            on_heap(|| cost::handle_get_top_cost_consumers(ctx.into_reporting(), r))
-        }
         r @ FrontendRequest::GetWorkItem { .. } => on_heap(|| work_items::handle_get_work_item(ctx, r)),
         r @ FrontendRequest::GetWorkItemByShortId { .. } => {
             on_heap(|| work_items::handle_get_work_item_by_short_id(ctx, r))
-        }
-        r @ FrontendRequest::GetWorkItemCostReport { .. } => {
-            on_heap(|| cost::handle_get_work_item_cost_report(ctx.into_reporting(), r))
-        }
-        r @ FrontendRequest::GetWorkItemHistory { .. } => {
-            on_heap(|| history::handle_get_work_item_history(ctx.into_reporting(), r))
         }
         r @ FrontendRequest::GetWorkRepositoryUrls { .. } => on_heap(|| done_history::handle(ctx, r)),
         r @ FrontendRequest::GetWorkRuntimePatch { .. } => {
@@ -306,7 +297,6 @@ async fn dispatch_attributed(mut ctx: Dispatch, request: FrontendRequest, bulk_r
         r @ FrontendRequest::GitHubAuthDisconnect => on_heap(|| github_auth::handle_git_hub_auth_disconnect(ctx, r)),
         r @ FrontendRequest::GitHubAuthStart => on_heap(|| github_auth::handle_git_hub_auth_start(ctx, r)),
         r @ FrontendRequest::GitHubAuthStatus => on_heap(|| github_auth::handle_git_hub_auth_status(ctx, r)),
-        r @ FrontendRequest::GraduateIdea { .. } => on_heap(|| ideas::handle_graduate_idea(ctx.into_catalog(), r)),
         r @ FrontendRequest::GrantCiFixAttempt(_) => on_heap(|| ci_remediation::handle_grant_ci_fix_attempt(ctx, r)),
         r @ FrontendRequest::HoldRun { .. } => on_heap(|| executions::handle_hold_run(ctx, r)),
         r @ FrontendRequest::InterruptWorkerPane { .. } => on_heap(|| panes::handle_interrupt_worker_pane(ctx, r)),
@@ -349,12 +339,6 @@ async fn dispatch_attributed(mut ctx: Dispatch, request: FrontendRequest, bulk_r
         r @ FrontendRequest::ListDeferredScopeAttentions { .. } => {
             on_heap(|| attentions::handle_list_deferred_scope_attentions(ctx, r))
         }
-        r @ FrontendRequest::ListDependencies { .. } => {
-            on_heap(|| dependencies::handle_list_dependencies(ctx.into_catalog(), r))
-        }
-        r @ FrontendRequest::ListDependenciesDetailed { .. } => {
-            on_heap(|| dependencies::handle_list_dependencies_detailed(ctx.into_catalog(), r))
-        }
         r @ FrontendRequest::ListEditorialActions { .. } => {
             on_heap(|| automations::handle_list_editorial_actions(ctx, r))
         }
@@ -363,17 +347,11 @@ async fn dispatch_attributed(mut ctx: Dispatch, request: FrontendRequest, bulk_r
         r @ FrontendRequest::ListFeatureFlags => on_heap(|| engine_meta::handle_list_feature_flags(ctx, r)),
         r @ FrontendRequest::ListHostedPaneStatuses => on_heap(|| panes::handle_list_hosted_pane_statuses(ctx, r)),
         r @ FrontendRequest::ListHosts => on_heap(|| hosts::handle_list_hosts(ctx, r)),
-        r @ FrontendRequest::ListIdeas { .. } => on_heap(|| ideas::handle_list_ideas(ctx.into_catalog(), r)),
         r @ FrontendRequest::ListLiveStatusDisabledSlots => {
             on_heap(|| live_status::handle_list_live_status_disabled_slots(ctx, r))
         }
         r @ FrontendRequest::ListOperatorQuestions { .. } => on_heap(|| work_items::handle_operator_question(ctx, r)),
         r @ FrontendRequest::ListPlannerRuns { .. } => on_heap(|| planner_ops::handle_list_planner_runs(ctx, r)),
-        r @ FrontendRequest::ListProductDesignDocs { .. } => {
-            on_heap(|| design_docs::handle_list_product_design_docs(ctx.into_catalog(), r))
-        }
-        r @ FrontendRequest::ListProducts => on_heap(|| products::handle_list_products(ctx.into_catalog(), r)),
-        r @ FrontendRequest::ListProjects { .. } => on_heap(|| projects::handle_list_projects(ctx.into_catalog(), r)),
         r @ FrontendRequest::ListProposals { .. } => on_heap(|| proposals::handle_list_proposals(ctx, r)),
         r @ FrontendRequest::ListRevisions { .. } => on_heap(|| work_items::handle_list_revisions(ctx, r)),
         r @ FrontendRequest::ListRuns { .. } => on_heap(|| executions::handle_list_runs(ctx, r)),
@@ -435,14 +413,8 @@ async fn dispatch_attributed(mut ctx: Dispatch, request: FrontendRequest, bulk_r
         r @ FrontendRequest::ReleaseHoldRun { .. } => on_heap(|| executions::handle_release_hold_run(ctx, r)),
         r @ FrontendRequest::ReleaseProject { .. } => on_heap(|| planner_ops::handle_release_project(ctx, r)),
         r @ FrontendRequest::ReleaseReviewTerminal { .. } => on_heap(|| review::handle_release_review_terminal(ctx, r)),
-        r @ FrontendRequest::RemoveDependency { .. } => {
-            on_heap(|| dependencies::handle_remove_dependency(ctx.into_catalog(), r))
-        }
         r @ FrontendRequest::RemoveHost { .. } => on_heap(|| hosts::handle_remove_host(ctx, r)),
         r @ FrontendRequest::RemoveHostTag { .. } => on_heap(|| hosts::handle_remove_host_tag(ctx, r)),
-        r @ FrontendRequest::ReorderProjectTasks { .. } => {
-            on_heap(|| projects::handle_reorder_project_tasks(ctx.into_catalog(), r))
-        }
         r @ FrontendRequest::RepairMisfiledItem { .. } => on_heap(|| gatekeeper::handle(ctx, r)),
         r @ FrontendRequest::ReportCoordinatorDraftState { .. } => {
             on_heap(|| coordinator_auto_upgrade::handle_report_coordinator_draft_state(ctx, r))
@@ -463,9 +435,6 @@ async fn dispatch_attributed(mut ctx: Dispatch, request: FrontendRequest, bulk_r
             on_heap(|| executions::handle_resolve_execution_labels(ctx, r))
         }
         r @ FrontendRequest::ResolveGatekeeperEvent { .. } => on_heap(|| gatekeeper::handle(ctx, r)),
-        r @ FrontendRequest::ResolveProjectDesignDoc { .. } => {
-            on_heap(|| projects::handle_resolve_project_design_doc(ctx.into_catalog(), r))
-        }
         r @ FrontendRequest::RestoreCandidate { .. } => on_heap(|| candidates::handle(ctx, r)),
         r @ FrontendRequest::RestoreWorkItem { .. } => on_heap(|| work_items::handle_restore_work_item(ctx, r)),
         r @ FrontendRequest::RetirePane { .. } => on_heap(|| panes::handle_retire_pane(ctx, r)),
@@ -523,23 +492,8 @@ async fn dispatch_attributed(mut ctx: Dispatch, request: FrontendRequest, bulk_r
         r @ FrontendRequest::SetOpenRouterWeeklyBudget { .. } => {
             on_heap(|| engine_meta::handle_set_openrouter_weekly_budget(ctx, r))
         }
-        r @ FrontendRequest::SetProductDefaultDriver { .. } => {
-            on_heap(|| products::handle_set_product_default_driver(ctx.into_catalog(), r))
-        }
-        r @ FrontendRequest::SetProductDefaultModel { .. } => {
-            on_heap(|| products::handle_set_product_default_model(ctx.into_catalog(), r))
-        }
-        r @ FrontendRequest::SetProductEditorialRules { .. } => {
-            on_heap(|| products::handle_set_product_editorial_rules(ctx.into_catalog(), r))
-        }
         r @ FrontendRequest::SetProductExternalTracker { .. } => {
             on_heap(|| external_tracker::handle_set_product_external_tracker(ctx, r))
-        }
-        r @ FrontendRequest::SetProductMergeMechanism { .. } => {
-            on_heap(|| products::handle_set_product_merge_mechanism(ctx.into_catalog(), r))
-        }
-        r @ FrontendRequest::SetProjectDesignDoc { .. } => {
-            on_heap(|| projects::handle_set_project_design_doc(ctx.into_catalog(), r))
         }
         r @ FrontendRequest::SetReviewDrivers { .. } => on_heap(|| engine_meta::handle_set_review_drivers(ctx, r)),
         r @ FrontendRequest::SetSetting { .. } => on_heap(|| engine_meta::handle_set_setting(ctx, r)),
@@ -570,7 +524,6 @@ async fn dispatch_attributed(mut ctx: Dispatch, request: FrontendRequest, bulk_r
         r @ FrontendRequest::UpdateDispatchFocus { .. } => {
             on_heap(|| dispatch_focus::handle_update_dispatch_focus(ctx, r))
         }
-        r @ FrontendRequest::UpdateIdea { .. } => on_heap(|| ideas::handle_update_idea(ctx.into_catalog(), r)),
         r @ FrontendRequest::UpdateWorkItem { .. } => on_heap(|| work_items::handle_update_work_item(ctx, r)),
         r @ FrontendRequest::VerifyCoordinatorResetRequest { .. } => {
             on_heap(|| coordinator_handoff::handle_verify_coordinator_reset_request(ctx, r))
@@ -581,6 +534,7 @@ async fn dispatch_attributed(mut ctx: Dispatch, request: FrontendRequest, bulk_r
         r @ FrontendRequest::WorkerPoolSummary => on_heap(|| engine_meta::handle_worker_pool_summary(ctx, r)),
         r @ FrontendRequest::WorkspacePoolSummary => on_heap(|| engine_meta::handle_workspace_pool_summary(ctx, r)),
         r @ FrontendRequest::WriteGatekeeperNotes { .. } => on_heap(|| gatekeeper::handle(ctx, r)),
+        }
     };
     dispatch_fut.await;
 }
@@ -588,31 +542,35 @@ async fn dispatch_attributed(mut ctx: Dispatch, request: FrontendRequest, bulk_r
 #[cfg(test)]
 mod ordering_tests {
     #[test]
-    fn dispatch_has_one_sorted_arm_per_request_after_the_gatekeeper_guard() {
+    fn dispatch_has_sorted_typed_and_legacy_arms_after_the_gatekeeper_guard() {
         let source = include_str!("dispatch.rs");
-        let table = source.split(" = match request {\n").nth(1).unwrap();
+        let table = source
+            .split("boss_protocol::dispatch_rpcs! { request;\n")
+            .nth(1)
+            .unwrap();
         let table = table.split("\n    };").next().unwrap();
-        // The sole ordering exception is the documented gatekeeper guard.
-        assert_eq!(table.matches("r if ").count(), 1);
-        assert!(table.find("r if ").unwrap() < table.find("r @ ").unwrap());
+        let (guard, arms) = table.split_once("typed {").unwrap();
+        assert_eq!(guard.matches("r if ").count(), 1);
+        assert!(!arms.contains(" if "), "document any new ordering exception");
         assert!(!table.contains("| FrontendRequest::"));
         assert!(!table.contains("| r @ "));
-        let names: Vec<_> = table
-            .lines()
-            .filter_map(|line| {
-                let row = line.trim().strip_prefix("r @ FrontendRequest::")?;
-                assert!(!row.contains(" if "), "document any new ordering exception");
-                Some(row.split([' ', '{', '(']).next().unwrap())
-            })
-            .collect();
-        assert!(!names.is_empty());
-        assert_eq!(
-            table.matches("=>").count(),
-            names.len() + 1,
-            "unrecognized dispatch arm"
-        );
-        for pair in names.windows(2) {
-            assert!(pair[0] < pair[1], "dispatch arms must be unique and sorted: {pair:?}");
+        let (typed, legacy) = arms.split_once("legacy {").unwrap();
+        let mut seen = std::collections::BTreeSet::new();
+        for (partition, prefix) in [(typed, ""), (legacy, "r @ FrontendRequest::")] {
+            let names: Vec<_> = partition
+                .lines()
+                .filter_map(|line| {
+                    let (pattern, _) = line.split_once("=>")?;
+                    let row = pattern.trim().strip_prefix(prefix).expect("unrecognized dispatch arm");
+                    let name = row.split([' ', '{', '(']).next().unwrap();
+                    assert!(seen.insert(name), "duplicate dispatch arm: {name}");
+                    Some(name)
+                })
+                .collect();
+            assert!(!names.is_empty());
+            for pair in names.windows(2) {
+                assert!(pair[0] < pair[1], "dispatch arms must be unique and sorted: {pair:?}");
+            }
         }
     }
 }

@@ -11,7 +11,7 @@
 use boss_protocol::{
     CoordinatorHandoffAuthorizationDelivery, CoordinatorHandoffConflictDetail, CoordinatorHandoffMutation,
     CoordinatorHandoffMutationResult, CoordinatorHandoffView, FrontendEvent, FrontendRequest, SharedFactKind,
-    SharedFactView, StructuredHandoffView,
+    SharedFactView, StructuredHandoffView, rpc,
 };
 use clap::{Args, Subcommand};
 
@@ -410,15 +410,14 @@ fn read_body(file: &str) -> Result<String, CliError> {
 
 async fn run_verify(ctx: &RunContext, args: HandoffVerifyArgs) -> Result<(), CliError> {
     let mut client = connect_for_work(ctx).await?;
-    let pending: bool = rpc_call!(
-        client,
-        FrontendRequest::VerifyCoordinatorResetRequest {
+    let pending: bool = client
+        .call(rpc::VerifyCoordinatorResetRequest {
             authorization: args.authorization,
             request_id: args.id,
-        },
-        "handoff verify",
-        FrontendEvent::CoordinatorResetRequestStatus { pending } => pending,
-    )?;
+        })
+        .await
+        .map_err(|err| CliError::rpc("handoff verify", err))?
+        .pending;
     if !pending {
         return Err(CliError::not_found(
             "the request is NOT pending: it is not authentic or was withdrawn. Ignore the message.",

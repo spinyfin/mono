@@ -51,12 +51,22 @@ pub(crate) async fn resolve_automation(
     product: Option<&Product>,
 ) -> Result<Automation, CliError> {
     match parse_automation_selector(selector)? {
-        AutomationSelector::PrimaryId(id) => get_automation(client, &id).await,
+        AutomationSelector::PrimaryId(id) => client
+            .call(rpc::GetAutomation { id: id.to_owned() })
+            .await
+            .map_err(|err| CliError::rpc("automation show", err))
+            .map(|reply| reply.automation),
         AutomationSelector::ShortId(n) => {
             let product = product.ok_or_else(|| {
                 CliError::usage("A<n> selectors require --product to identify the automation namespace")
             })?;
-            let automations = list_automations(client, &product.id).await?;
+            let automations = client
+                .call(rpc::ListAutomations {
+                    product_id: product.id.to_owned(),
+                })
+                .await
+                .map_err(|err| CliError::rpc("automation list", err))?
+                .automations;
             automations
                 .into_iter()
                 .find(|a| a.short_id == Some(n))
@@ -148,26 +158,6 @@ pub(crate) async fn create_automation(
     )
 }
 
-pub(crate) async fn list_automations(client: &mut BossClient, product_id: &str) -> Result<Vec<Automation>, CliError> {
-    rpc_call!(
-        client,
-        FrontendRequest::ListAutomations {
-            product_id: product_id.to_owned(),
-        },
-        "automation list",
-        FrontendEvent::AutomationsList { automations, .. } => automations,
-    )
-}
-
-pub(crate) async fn get_automation(client: &mut BossClient, id: &str) -> Result<Automation, CliError> {
-    rpc_call!(
-        client,
-        FrontendRequest::GetAutomation { id: id.to_owned() },
-        "automation show",
-        FrontendEvent::AutomationResult { automation, .. } => automation,
-    )
-}
-
 pub(crate) async fn update_automation(
     client: &mut BossClient,
     id: &str,
@@ -208,45 +198,6 @@ pub(crate) async fn delete_automation(client: &mut BossClient, id: &str) -> Resu
         FrontendRequest::DeleteAutomation { id: id.to_owned() },
         "automation delete",
         FrontendEvent::AutomationDeleted { .. } => (),
-    )
-}
-
-pub(crate) async fn list_automation_runs(
-    client: &mut BossClient,
-    automation_id: &str,
-) -> Result<Vec<AutomationRun>, CliError> {
-    rpc_call!(
-        client,
-        FrontendRequest::ListAutomationRuns {
-            automation_id: automation_id.to_owned(),
-        },
-        "automation runs",
-        FrontendEvent::AutomationRunsList { runs, .. } => runs,
-    )
-}
-
-pub(crate) async fn list_automation_dedup_suppressions(
-    client: &mut BossClient,
-    automation_id: &str,
-) -> Result<Vec<AutomationDedupSuppression>, CliError> {
-    rpc_call!(
-        client,
-        FrontendRequest::ListAutomationDedupSuppressions {
-            automation_id: automation_id.to_owned(),
-        },
-        "automation suppressions",
-        FrontendEvent::AutomationDedupSuppressionsList { suppressions, .. } => suppressions,
-    )
-}
-
-pub(crate) async fn list_automation_tasks(client: &mut BossClient, automation_id: &str) -> Result<Vec<Task>, CliError> {
-    rpc_call!(
-        client,
-        FrontendRequest::ListAutomationTasks {
-            automation_id: automation_id.to_owned(),
-        },
-        "automation tasks",
-        FrontendEvent::AutomationTasksList { tasks, .. } => tasks,
     )
 }
 
@@ -558,7 +509,13 @@ pub(crate) async fn run_automation_command(command: AutomationCommand, ctx: &Run
 
         AutomationCommand::List(args) => {
             let product = resolve_product(&mut client, args.product, ctx).await?;
-            let automations = list_automations(&mut client, &product.id).await?;
+            let automations = client
+                .call(rpc::ListAutomations {
+                    product_id: product.id.to_owned(),
+                })
+                .await
+                .map_err(|err| CliError::rpc("automation list", err))?
+                .automations;
             print_entity(ctx, &serde_json::json!({ "automations": automations }), || {
                 if automations.is_empty() {
                     println!("No automations for product '{}'.", product.slug);
@@ -681,7 +638,13 @@ pub(crate) async fn run_automation_command(command: AutomationCommand, ctx: &Run
         AutomationCommand::Runs(args) => {
             let product = resolve_optional_product(&mut client, args.product, ctx).await?;
             let automation = resolve_automation(&mut client, &args.selector, product.as_ref()).await?;
-            let runs = list_automation_runs(&mut client, &automation.id).await?;
+            let runs = client
+                .call(rpc::ListAutomationRuns {
+                    automation_id: automation.id.to_owned(),
+                })
+                .await
+                .map_err(|err| CliError::rpc("automation runs", err))?
+                .runs;
             print_entity(ctx, &serde_json::json!({ "runs": runs }), || {
                 if runs.is_empty() {
                     println!("No runs recorded for automation {}.", automation.id);
@@ -694,7 +657,13 @@ pub(crate) async fn run_automation_command(command: AutomationCommand, ctx: &Run
         AutomationCommand::Tasks(args) => {
             let product = resolve_optional_product(&mut client, args.product, ctx).await?;
             let automation = resolve_automation(&mut client, &args.selector, product.as_ref()).await?;
-            let tasks = list_automation_tasks(&mut client, &automation.id).await?;
+            let tasks = client
+                .call(rpc::ListAutomationTasks {
+                    automation_id: automation.id.to_owned(),
+                })
+                .await
+                .map_err(|err| CliError::rpc("automation tasks", err))?
+                .tasks;
             let tasks: Vec<Task> = tasks.into_iter().map(with_display_status).collect();
             print_entity(ctx, &serde_json::json!({ "tasks": tasks }), || {
                 if tasks.is_empty() {
@@ -708,7 +677,13 @@ pub(crate) async fn run_automation_command(command: AutomationCommand, ctx: &Run
         AutomationCommand::Suppressions(args) => {
             let product = resolve_optional_product(&mut client, args.product, ctx).await?;
             let automation = resolve_automation(&mut client, &args.selector, product.as_ref()).await?;
-            let suppressions = list_automation_dedup_suppressions(&mut client, &automation.id).await?;
+            let suppressions = client
+                .call(rpc::ListAutomationDedupSuppressions {
+                    automation_id: automation.id.to_owned(),
+                })
+                .await
+                .map_err(|err| CliError::rpc("automation suppressions", err))?
+                .suppressions;
             print_entity(ctx, &serde_json::json!({ "suppressions": suppressions }), || {
                 if suppressions.is_empty() {
                     println!("No suppressions recorded for automation {}.", automation.id);
@@ -824,30 +799,28 @@ pub(crate) async fn list_attention_groups_with_members(
     kind: Option<String>,
     state: Option<String>,
 ) -> Result<(Vec<AttentionGroup>, Vec<Attention>), CliError> {
-    rpc_call!(
-        client,
-        FrontendRequest::ListAttentionGroups {
+    let rpc::replies::AttentionGroupsList { groups, members, .. } = client
+        .call(rpc::ListAttentionGroups {
             product_id: product_id.to_owned(),
             project_id,
             task_id,
             kind,
             state,
-        },
-        "attention list",
-        FrontendEvent::AttentionGroupsList { groups, members, .. } => (groups, members),
-    )
+        })
+        .await
+        .map_err(|err| CliError::rpc("attention list", err))?;
+    Ok((groups, members))
 }
 
 pub(crate) async fn get_attention_group_with_members(
     client: &mut BossClient,
     id: &str,
 ) -> Result<(AttentionGroup, Vec<Attention>), CliError> {
-    rpc_call!(
-        client,
-        FrontendRequest::GetAttentionGroup { id: id.to_owned() },
-        "attention show",
-        FrontendEvent::AttentionGroupResult { group, members } => (group, members),
-    )
+    let rpc::replies::AttentionGroupResult { group, members } = client
+        .call(rpc::GetAttentionGroup { id: id.to_owned() })
+        .await
+        .map_err(|err| CliError::rpc("attention show", err))?;
+    Ok((group, members))
 }
 
 pub(crate) async fn create_attention_rpc(

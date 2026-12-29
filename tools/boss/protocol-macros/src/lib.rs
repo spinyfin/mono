@@ -7,6 +7,16 @@ use quote::{format_ident, quote};
 use std::collections::HashSet;
 use syn::{Data, DeriveInput, Fields, Ident, Variant, parse_macro_input};
 
+mod rpcs;
+
+/// Declare RPC payloads, their permissions and their legacy wire representations.
+#[proc_macro]
+pub fn define_rpcs(input: TokenStream) -> TokenStream {
+    rpcs::expand(parse_macro_input!(input as rpcs::Definitions))
+        .unwrap_or_else(syn::Error::into_compile_error)
+        .into()
+}
+
 /// Generate `variant_label`, `map_for_worker`, and an enum-specific
 /// `WorkerVisitor` trait. Every variant must select `#[worker(passthrough)]`
 /// or `#[worker(transform = hook_name)]`. Hooks receive and return a tuple

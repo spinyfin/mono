@@ -2,21 +2,8 @@
 
 macro_rules! remaining_requests {
     ($($first:tt)*) => {
-        #[derive(Debug, Clone, Serialize, Deserialize)]
-        #[serde(tag = "type", rename_all = "snake_case")]
-        pub enum FrontendRequest {
+        crate::rpc::rpc_requests! {
             $($first)*
-            /// `bossctl ci log`. Replies with [`crate::CiJobLogExcerpt`].
-            ReadCiJobLog {
-                /// The calling worker's run id (`boss ci log`), confining the
-                /// read to that run's own PR. `None` from non-worker callers.
-                #[serde(default, skip_serializing_if = "Option::is_none")]
-                run_id: Option<String>,
-                /// A PR reference; workers may also pass a bare number.
-                pr: String,
-                #[serde(default, skip_serializing_if = "Option::is_none")]
-                job: Option<String>,
-            },
 
             /// Boss-only RPC: mark the execution backing `run_id` as the
             /// terminal `orphaned` status and preserve its cube workspace
@@ -144,14 +131,6 @@ macro_rules! remaining_requests {
                 lease_id: String,
             },
 
-            /// Drop the `(dependent, prerequisite, relation)` edge. No-op if
-            /// the edge does not exist (mirrors `boss <kind> delete` on an
-            /// already-archived row).
-            RemoveDependency {
-                #[serde(flatten)]
-                input: RemoveDependencyInput,
-            },
-
             /// Deregister a remote host. Fails for the built-in `local` host
             /// (matching the `bossctl hosts remove` invariant). Replies with
             /// [`FrontendEvent::HostRemoved`] on success or
@@ -166,16 +145,6 @@ macro_rules! remaining_requests {
             RemoveHostTag {
                 host_id: String,
                 tag: String,
-            },
-
-            ReorderProjectTasks {
-                project_id: String,
-                task_ids: Vec<String>,
-                /// The card the user moved, set by the board's Move Up/Down. When
-                /// present a refusal comes back as [`FrontendEvent::WorkItemRefused`]
-                /// naming this card; when absent (the CLI) it is a plain `WorkError`.
-                #[serde(default, skip_serializing_if = "Option::is_none")]
-                moved_task_id: Option<String>,
             },
 
             /// Background coordinator only: replace an item filed in the wrong product with one in the product that owns
@@ -283,17 +252,6 @@ macro_rules! remaining_requests {
                 event_id: String,
                 outcome: crate::GatekeeperOutcome,
                 resolution: crate::GatekeeperResolution,
-            },
-
-            /// Read-only: resolve a project's design-doc pointer into the
-            /// structured [`ResolveProjectDesignDocOutput`] the UI consumes.
-            /// Engine-side this is `WorkDb::resolve_project_design_doc`
-            /// composed with a cheap check against the engine's in-flight
-            /// execution list to populate
-            /// [`ProjectDesignDocState::Resolved::workspace_path`].
-            /// No DB writes; no topic events.
-            ResolveProjectDesignDoc {
-                project_id: String,
             },
 
             /// Reopen a rejected or lapsed candidate for review.
@@ -699,43 +657,10 @@ macro_rules! remaining_requests {
             /// replies with [`crate::FrontendEvent::DriverTrafficSplitResult`].
             SetOpenRouterMaxWorkers { max_workers: u32 },
 
-            /// Set (or clear) a product's `default_driver`. `driver` is a
-            /// driver slug stored verbatim; `None` clears the column (the
-            /// engine resolves `NULL` to `"claude"`). The engine does NOT
-            /// validate the slug — driver registration is engine-side.
-            /// Returns the updated product wrapped in `WorkItemUpdated`.
             SetOpenRouterWeeklyBudget {
                 limit_usd: u32,
             },
 
-            SetProductDefaultDriver {
-                product_id: String,
-                #[serde(default, skip_serializing_if = "Option::is_none")]
-                driver: Option<String>,
-            },
-
-            /// Set (or clear) a product's `default_model` per the
-            /// effort-and-model-estimation design (PR #370). `model` is a
-            /// claude model slug stored verbatim; `None` clears the column.
-            /// The engine does NOT validate the slug — claude is the source
-            /// of truth on what `--model` accepts (design §Q3). Returns the
-            /// updated product wrapped in `WorkItemUpdated`.
-            SetProductDefaultModel {
-                product_id: String,
-                #[serde(default, skip_serializing_if = "Option::is_none")]
-                model: Option<String>,
-            },
-
-            /// Set (or clear) a product's editorial rules. `rules = None` in
-            /// the input clears the stored blob; the product reverts to the
-            /// engine defaults (strip known Boss identifiers, no template
-            /// enforcement). Returns [`FrontendEvent::WorkItemUpdated`] carrying
-            /// the updated product row, or [`FrontendEvent::WorkError`] if the
-            /// product is not found.
-            SetProductEditorialRules {
-                #[serde(flatten)]
-                input: SetProductEditorialRulesInput,
-            },
 
             /// Bind (or unbind) an external tracker on a product. When `unset`
             /// is `true`, both `external_tracker_kind` and
@@ -747,32 +672,6 @@ macro_rules! remaining_requests {
             SetProductExternalTracker {
                 #[serde(flatten)]
                 input: SetProductExternalTrackerInput,
-            },
-
-            /// Set (or clear) a product's `merge_mechanism` (per the Trunk
-            /// merge-queue integration design's "Per-product merge mechanism"
-            /// setting). `mechanism` is the raw setting string (`"direct"` /
-            /// `"trunk_queue"`); `None` clears the column, which resolves to
-            /// `direct`. The engine validates the value against
-            /// `MergeMechanism::parse` and rejects unknown values. Returns the
-            /// updated product wrapped in `WorkItemUpdated`.
-            SetProductMergeMechanism {
-                product_id: String,
-                #[serde(default, skip_serializing_if = "Option::is_none")]
-                mechanism: Option<String>,
-            },
-
-            /// Set (or clear) a project's design-doc pointer. Persists the
-            /// three `projects.design_doc_*` columns per
-            /// [`SetProjectDesignDocInput`]'s semantics and replies with the
-            /// updated `Project` row wrapped in a `WorkItemUpdated` event —
-            /// same shape `UpdateWorkItem` returns for any other property
-            /// edit, so existing kanban subscribers refresh without special
-            /// casing. Publishes a `work_invalidated` topic event on the
-            /// project's product so other connected clients see the change.
-            SetProjectDesignDoc {
-                #[serde(flatten)]
-                input: SetProjectDesignDocInput,
             },
 
             /// Persist two distinct registered review-capable drivers for newly dispatched pre-merge batches. Batches
@@ -959,20 +858,6 @@ macro_rules! remaining_requests {
                 product_id: String,
             },
 
-            /// Tail the most recent transcript chunk for `run_id` (`exec_*` or `run_*` id; `bossctl agents transcript`
-            /// passes the execution id, programmatic callers may pass the `work_runs` id). Resolves the transcript path via
-            /// the dispatcher's in-memory cache, falling back to either DB namespace, and returns trailing `lines` raw JSONL.
-            ///
-            /// Error shapes (all `WorkError`, distinguishable by message prefix so callers can branch):
-            /// - `transcript not yet available for run <id>: …` — known and live, but no hook has carried a `transcript_path`
-            ///   yet; transient, retry in a few seconds (distinguishes a buffering live worker from an unknown id).
-            /// - `run <id> has no transcript path recorded` — known and terminal, never persisted a transcript path.
-            /// - `unknown run: <id>` — no live entry and no DB row matches.
-            TailRunTranscript {
-                run_id: String,
-                lines: usize,
-            },
-
             /// Background coordinator only: accept (optionally with edits), reject with a recorded reason, or forward as a
             /// human card one pending member (`atn_…` or `prp_…`) of an evaluating `followup_proposals` gatekeeper event.
             /// Replies with [`FrontendEvent::GatekeeperEvent`].
@@ -999,11 +884,6 @@ macro_rules! remaining_requests {
             TrunkSetToken {
                 token: String,
             },
-
-            /// Report whether a Trunk org API token is configured (env override or keychain). Once a `trunk_queue`-mechanism
-            /// product exists, also carries a live `getQueue` smoke-check result in `queue_check`. Replies with
-            /// [`FrontendEvent::TrunkStatus`].
-            TrunkStatus,
 
             /// Remove the external-tracker binding from a work item. Clears the
             /// `external_ref_*` columns without touching other fields. Replies with
@@ -1061,39 +941,11 @@ macro_rules! remaining_requests {
                 targets: Vec<String>,
             },
 
-            /// Apply an `IdeaPatch` to an idea. `None` fields are left unchanged. Replies with [`FrontendEvent::IdeaUpdated`].
-            UpdateIdea {
-                id: String,
-                patch: IdeaPatch,
-            },
-
             UpdateWorkItem {
                 id: String,
                 /// Boxed so `FrontendRequest` stays within clippy's
                 /// `large_enum_variant` budget; serde output is identical.
                 patch: Box<WorkItemPatch>,
-            },
-
-            /// Verify a pending inbox message for its expected purpose and current
-            /// coordinator generation. Reset ids expire when the reset ends; authorization
-            /// ids expire at turn end, after the coalesce bound, on delivery failure, confirmation timeout, or session replacement.
-            /// Replies with [`FrontendEvent::CoordinatorResetRequestStatus`].
-            VerifyCoordinatorResetRequest {
-                request_id: String,
-                /// False for reset requests, true for credential deliveries.
-                #[serde(default)]
-                authorization: bool,
-            },
-
-            /// A page of a worker run's conversation, newest first page when `before_seq` is absent. For live
-            /// updates, subscribe to [`worker_conversation_topic`](crate::worker_conversation_topic) first. App only.
-            /// Replies with [`FrontendEvent::WorkerConversation`].
-            WorkerConversation {
-                run_id: String,
-                #[serde(default, skip_serializing_if = "Option::is_none")]
-                before_seq: Option<u64>,
-                #[serde(default, skip_serializing_if = "Option::is_none")]
-                limit: Option<u32>,
             },
 
             /// Read-only worker-pool claim snapshot. See [`FrontendEvent::WorkerPoolSummaryResult`].

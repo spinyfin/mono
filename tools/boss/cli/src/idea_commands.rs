@@ -55,11 +55,22 @@ pub(crate) async fn resolve_idea(
     product: Option<&Product>,
 ) -> Result<Idea, CliError> {
     match parse_idea_selector(selector)? {
-        IdeaSelector::PrimaryId(id) => get_idea(client, &id).await,
+        IdeaSelector::PrimaryId(id) => client
+            .call(rpc::GetIdea { id: id.to_owned() })
+            .await
+            .map_err(|err| CliError::rpc("idea show", err))
+            .map(|reply| reply.idea),
         IdeaSelector::ShortId(n) => {
             let product = product
                 .ok_or_else(|| CliError::usage("I<n> selectors require --product to identify the idea namespace"))?;
-            let ideas = list_ideas(client, &product.id, None).await?;
+            let ideas = client
+                .call(rpc::ListIdeas {
+                    product_id: product.id.to_owned(),
+                    status: None,
+                })
+                .await
+                .map_err(|err| CliError::rpc("idea list", err))?
+                .ideas;
             ideas
                 .into_iter()
                 .find(|i| i.short_id == Some(n))
@@ -79,90 +90,6 @@ fn resolve_optional_body(text: Option<String>, file: Option<PathBuf>) -> Result<
         (None, None) => Ok(None),
         (Some(_), Some(_)) => unreachable!("clap conflicts_with rules out --body and --body-file together"),
     }
-}
-
-// ---------------------------------------------------------------------------
-// RPC helpers
-// ---------------------------------------------------------------------------
-
-pub(crate) async fn create_idea(client: &mut BossClient, input: CreateIdeaInput) -> Result<Idea, CliError> {
-    rpc_call!(
-        client,
-        FrontendRequest::CreateIdea { input },
-        "idea create",
-        FrontendEvent::IdeaCreated { idea } => idea,
-    )
-}
-
-pub(crate) async fn list_ideas(
-    client: &mut BossClient,
-    product_id: &str,
-    status: Option<boss_protocol::IdeaStatus>,
-) -> Result<Vec<Idea>, CliError> {
-    rpc_call!(
-        client,
-        FrontendRequest::ListIdeas {
-            product_id: product_id.to_owned(),
-            status,
-        },
-        "idea list",
-        FrontendEvent::IdeasList { ideas, .. } => ideas,
-    )
-}
-
-pub(crate) async fn get_idea(client: &mut BossClient, id: &str) -> Result<Idea, CliError> {
-    rpc_call!(
-        client,
-        FrontendRequest::GetIdea { id: id.to_owned() },
-        "idea show",
-        FrontendEvent::IdeaResult { idea } => idea,
-    )
-}
-
-pub(crate) async fn update_idea(client: &mut BossClient, id: &str, patch: IdeaPatch) -> Result<Idea, CliError> {
-    rpc_call!(
-        client,
-        FrontendRequest::UpdateIdea { id: id.to_owned(), patch },
-        "idea update",
-        FrontendEvent::IdeaUpdated { idea } => idea,
-    )
-}
-
-pub(crate) async fn delete_idea(client: &mut BossClient, id: &str) -> Result<(), CliError> {
-    rpc_call!(
-        client,
-        FrontendRequest::DeleteIdea { id: id.to_owned() },
-        "idea delete",
-        FrontendEvent::IdeaDeleted { .. } => (),
-    )
-}
-
-pub(crate) struct IdeaGraduationOutcome {
-    pub(crate) idea: Idea,
-    pub(crate) chore: Option<Box<Task>>,
-    pub(crate) project: Option<Box<Project>>,
-}
-
-pub(crate) async fn graduate_idea(
-    client: &mut BossClient,
-    id: &str,
-    target: boss_protocol::IdeaGraduationKind,
-    name: Option<String>,
-    effort_level: Option<boss_protocol::EffortLevel>,
-    reasoning: Option<boss_protocol::ReasoningMode>,
-) -> Result<IdeaGraduationOutcome, CliError> {
-    rpc_call!(
-        client,
-        FrontendRequest::GraduateIdea {
-            id: id.to_owned(),
-            target,
-            name,
-            effort_level,
-            reasoning,
-        },
-        "idea graduate",
-        FrontendEvent::IdeaGraduated { idea, chore, project } => IdeaGraduationOutcome { idea, chore, project },
-    )
 }
 
 // ---------------------------------------------------------------------------
@@ -208,16 +135,18 @@ pub(crate) async fn run_idea_command(command: IdeaCommand, ctx: &RunContext) -> 
             let product = resolve_product(&mut client, args.product, ctx).await?;
             let name = required_text(args.name, "Idea name", ctx)?;
             let body = resolve_optional_body(args.body, args.body_file)?;
-            let idea = create_idea(
-                &mut client,
-                CreateIdeaInput::builder()
-                    .product_id(product.id)
-                    .name(name)
-                    .maybe_body(body)
-                    .created_via(CREATED_VIA_CLI)
-                    .build(),
-            )
-            .await?;
+            let idea = client
+                .call(rpc::CreateIdea {
+                    input: CreateIdeaInput::builder()
+                        .product_id(product.id)
+                        .name(name)
+                        .maybe_body(body)
+                        .created_via(CREATED_VIA_CLI)
+                        .build(),
+                })
+                .await
+                .map_err(|err| CliError::rpc("idea create", err))?
+                .idea;
             print_entity(ctx, &serde_json::json!({ "idea": idea }), || {
                 print_idea_details("Created idea", &idea);
             })
@@ -226,7 +155,14 @@ pub(crate) async fn run_idea_command(command: IdeaCommand, ctx: &RunContext) -> 
         IdeaCommand::List(args) => {
             let product = resolve_product(&mut client, args.product, ctx).await?;
             let status = args.status.map(IdeaStatusArg::as_protocol);
-            let ideas = list_ideas(&mut client, &product.id, status).await?;
+            let ideas = client
+                .call(rpc::ListIdeas {
+                    product_id: product.id.to_owned(),
+                    status,
+                })
+                .await
+                .map_err(|err| CliError::rpc("idea list", err))?
+                .ideas;
             print_entity(ctx, &serde_json::json!({ "ideas": ideas }), || {
                 if ideas.is_empty() {
                     println!("No ideas for product '{}'.", product.slug);
@@ -249,15 +185,17 @@ pub(crate) async fn run_idea_command(command: IdeaCommand, ctx: &RunContext) -> 
             let product = resolve_optional_product(&mut client, args.product, ctx).await?;
             let idea = resolve_idea(&mut client, &args.selector, product.as_ref()).await?;
             let body = resolve_optional_body(args.body, args.body_file)?;
-            let updated = update_idea(
-                &mut client,
-                &idea.id,
-                IdeaPatch::builder()
-                    .maybe_name(normalize_non_empty(args.name))
-                    .maybe_body(body)
-                    .build(),
-            )
-            .await?;
+            let updated = client
+                .call(rpc::UpdateIdea {
+                    id: idea.id.to_owned(),
+                    patch: IdeaPatch::builder()
+                        .maybe_name(normalize_non_empty(args.name))
+                        .maybe_body(body)
+                        .build(),
+                })
+                .await
+                .map_err(|err| CliError::rpc("idea update", err))?
+                .idea;
             print_entity(ctx, &serde_json::json!({ "idea": updated }), || {
                 print_idea_details("Updated idea", &updated);
             })
@@ -266,7 +204,10 @@ pub(crate) async fn run_idea_command(command: IdeaCommand, ctx: &RunContext) -> 
         IdeaCommand::Delete(args) => {
             let product = resolve_optional_product(&mut client, args.product, ctx).await?;
             let idea = resolve_idea(&mut client, &args.selector, product.as_ref()).await?;
-            delete_idea(&mut client, &idea.id).await?;
+            client
+                .call(rpc::DeleteIdea { id: idea.id.clone() })
+                .await
+                .map_err(|err| CliError::rpc("idea delete", err))?;
             print_entity(ctx, &serde_json::json!({ "deleted_idea_id": idea.id }), || {
                 if !ctx.quiet {
                     println!("Deleted idea {}", idea.id);
@@ -285,15 +226,16 @@ pub(crate) async fn run_idea_command(command: IdeaCommand, ctx: &RunContext) -> 
                     "--effort / --reasoning only apply with --as chore, not --as project",
                 ));
             }
-            let outcome = graduate_idea(
-                &mut client,
-                &idea.id,
-                target,
-                normalize_non_empty(args.name),
-                args.effort.map(EffortLevelArg::into),
-                args.reasoning.map(ReasoningArg::into),
-            )
-            .await?;
+            let outcome = client
+                .call(rpc::GraduateIdea {
+                    id: idea.id,
+                    target,
+                    name: normalize_non_empty(args.name),
+                    effort_level: args.effort.map(EffortLevelArg::into),
+                    reasoning: args.reasoning.map(ReasoningArg::into),
+                })
+                .await
+                .map_err(|err| CliError::rpc("idea graduate", err))?;
             print_entity(
                 ctx,
                 &serde_json::json!({

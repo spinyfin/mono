@@ -208,11 +208,14 @@ impl Fixture {
     }
 
     async fn resolve_output(&self) -> boss_protocol::ResolveProjectDesignDocOutput {
-        handle_resolve_project_design_doc(
+        boss_rpc_handler_context::respond(
             self.context(),
-            FrontendRequest::ResolveProjectDesignDoc {
+            (FrontendRequest::ResolveProjectDesignDoc {
                 project_id: self.project.clone(),
-            },
+            })
+            .try_into()
+            .unwrap(),
+            handle_resolve_project_design_doc,
         )
         .await;
         match self.sink.next().await.unwrap().payload {
@@ -257,11 +260,13 @@ impl Fixture {
         let git_ref = resolved.content_ref().to_owned();
         design_docs::handle_get_product_design_doc(
             self.context(),
-            FrontendRequest::GetProductDesignDoc {
+            (FrontendRequest::GetProductDesignDoc {
                 repo_remote_url: resolved.repo_remote_url,
                 path: resolved.path,
                 git_ref,
-            },
+            })
+            .try_into()
+            .unwrap(),
         )
         .await;
         match self.sink.next().await.unwrap().payload {
@@ -495,11 +500,14 @@ async fn missing_review_revision_is_reported_instead_of_fetching_main() {
             [&f.design],
         )
         .unwrap();
-    handle_resolve_project_design_doc(
+    boss_rpc_handler_context::respond(
         f.context(),
-        FrontendRequest::ResolveProjectDesignDoc {
+        (FrontendRequest::ResolveProjectDesignDoc {
             project_id: f.project.clone(),
-        },
+        })
+        .try_into()
+        .unwrap(),
+        handle_resolve_project_design_doc,
     )
     .await;
     assert!(

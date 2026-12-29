@@ -34,6 +34,24 @@ pub struct RequestContext<S: ?Sized> {
     pub peer_pid: Option<i32>,
 }
 
+/// A typed handler returns its payload; ordinary failures retain the WorkError wire shape.
+pub type RpcResult<T> = anyhow::Result<T>;
+
+/// Route a typed single-reply handler through the connection's existing response sink.
+pub async fn respond<S: ?Sized, R, F, Fut>(ctx: RequestContext<S>, request: R, handler: F)
+where
+    R: boss_protocol::rpc::RpcRequest,
+    F: FnOnce(RequestContext<S>, R) -> Fut,
+    Fut: std::future::Future<Output = RpcResult<R::Reply>>,
+{
+    let sink = ctx.sink.clone();
+    let request_id = ctx.request_id.clone();
+    match handler(ctx, request).await {
+        Ok(reply) => send_response(&sink, &request_id, reply.into()),
+        Err(error) => send_work_error(&sink, &request_id, error),
+    }
+}
+
 #[async_trait]
 pub trait WorkItemResolver: Send + Sync {
     async fn resolve_work_item_id(&self, id: &str) -> anyhow::Result<String>;

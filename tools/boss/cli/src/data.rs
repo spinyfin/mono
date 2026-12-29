@@ -28,6 +28,14 @@ impl std::ops::DerefMut for WorkerClient {
 }
 
 impl WorkerClient {
+    pub(crate) async fn call<R: rpc::RpcRequest>(&mut self, request: R) -> Result<R::Reply, boss_client::RpcCallError> {
+        let reply = self
+            .send_request(&request.into())
+            .await
+            .map_err(boss_client::RpcCallError::Transport)?;
+        R::Reply::try_from(reply).map_err(boss_client::RpcCallError::Reply)
+    }
+
     pub(crate) async fn send_request(&mut self, request: &FrontendRequest) -> anyhow::Result<FrontendEvent> {
         match self.0.send_request(request).await? {
             FrontendEvent::WorkerGatewayResult { status, value } if matches!(status.as_str(), "cached" | "hub") => {
@@ -52,12 +60,11 @@ pub(crate) async fn connect_for_work(ctx: &RunContext) -> Result<WorkerClient, C
 }
 
 pub(crate) async fn list_products(client: &mut BossClient) -> Result<Vec<Product>, CliError> {
-    rpc_call!(
-        client,
-        FrontendRequest::ListProducts,
-        "products list",
-        FrontendEvent::ProductsList { products } => products,
-    )
+    Ok(client
+        .call(rpc::ListProducts)
+        .await
+        .map_err(|err| CliError::rpc("products list", err))?
+        .products)
 }
 
 pub(crate) async fn list_projects(
@@ -65,15 +72,14 @@ pub(crate) async fn list_projects(
     product_id: &str,
     dep_filter: Option<DependencyFilter>,
 ) -> Result<Vec<Project>, CliError> {
-    rpc_call!(
-        client,
-        FrontendRequest::ListProjects {
+    Ok(client
+        .call(rpc::ListProjects {
             product_id: product_id.to_owned(),
             dep_filter,
-        },
-        "projects list",
-        FrontendEvent::ProjectsList { projects, .. } => projects,
-    )
+        })
+        .await
+        .map_err(|err| CliError::rpc("projects list", err))?
+        .projects)
 }
 
 pub(crate) async fn list_tasks(
@@ -102,11 +108,17 @@ pub(crate) async fn list_tasks_query(
     include_deleted: bool,
     query: boss_protocol::TaskListQuery,
 ) -> Result<Vec<Task>, CliError> {
-    rpc_call!(client, FrontendRequest::ListTasks {
-        product_id: product_id.to_owned(),
-        project_id: project_id.map(str::to_owned),
-        dep_filter, include_deleted, query,
-    }, "tasks list", FrontendEvent::TasksList { tasks, .. } => tasks)
+    Ok(client
+        .call(rpc::ListTasks {
+            product_id: product_id.to_owned(),
+            project_id: project_id.map(str::to_owned),
+            dep_filter,
+            include_deleted,
+            query,
+        })
+        .await
+        .map_err(|err| CliError::rpc("tasks list", err))?
+        .tasks)
 }
 
 pub(crate) async fn list_chores(
@@ -115,57 +127,23 @@ pub(crate) async fn list_chores(
     dep_filter: Option<DependencyFilter>,
     include_deleted: bool,
 ) -> Result<Vec<Task>, CliError> {
-    rpc_call!(
-        client,
-        FrontendRequest::ListChores {
+    Ok(client
+        .call(rpc::ListChores {
             product_id: product_id.to_owned(),
             dep_filter,
             include_deleted,
-        },
-        "chores list",
-        FrontendEvent::ChoresList { chores, .. } => chores,
-    )
-}
-
-pub(crate) async fn list_revisions(
-    client: &mut BossClient,
-    product_id: &str,
-    dep_filter: Option<DependencyFilter>,
-    include_deleted: bool,
-    parent_id: Option<String>,
-) -> Result<Vec<Task>, CliError> {
-    rpc_call!(
-        client,
-        FrontendRequest::ListRevisions {
-            product_id: product_id.to_owned(),
-            dep_filter,
-            include_deleted,
-            parent_id,
-        },
-        "revisions list",
-        FrontendEvent::RevisionsList { revisions, .. } => revisions,
-    )
-}
-
-pub(crate) async fn find_work_items_by_pr(
-    client: &mut BossClient,
-    pr_number: i64,
-) -> Result<Vec<PrWorkItemMatch>, CliError> {
-    rpc_call!(
-        client,
-        FrontendRequest::FindWorkItemsByPr { pr_number },
-        "work items by pr",
-        FrontendEvent::WorkItemsByPrResult { matches, .. } => matches,
-    )
+        })
+        .await
+        .map_err(|err| CliError::rpc("chores list", err))?
+        .chores)
 }
 
 pub(crate) async fn create_product(client: &mut BossClient, input: CreateProductInput) -> Result<Product, CliError> {
-    rpc_call!(
-        try client,
-        FrontendRequest::CreateProduct { input },
-        "product create",
-        FrontendEvent::WorkItemCreated { item } => expect_product(item),
-    )
+    let rpc::replies::WorkItemCreated { item } = client
+        .call(rpc::CreateProduct { input })
+        .await
+        .map_err(|err| CliError::rpc("product create", err))?;
+    expect_product(item)
 }
 
 pub(crate) async fn set_product_default_model(
@@ -173,15 +151,14 @@ pub(crate) async fn set_product_default_model(
     product_id: &str,
     model: Option<String>,
 ) -> Result<Product, CliError> {
-    rpc_call!(
-        try client,
-        FrontendRequest::SetProductDefaultModel {
+    let rpc::replies::WorkItemUpdated { item } = client
+        .call(rpc::SetProductDefaultModel {
             product_id: product_id.to_owned(),
             model,
-        },
-        "set-default-model",
-        FrontendEvent::WorkItemUpdated { item } => expect_product(item),
-    )
+        })
+        .await
+        .map_err(|err| CliError::rpc("set-default-model", err))?;
+    expect_product(item)
 }
 
 pub(crate) async fn set_product_default_driver(
@@ -189,15 +166,14 @@ pub(crate) async fn set_product_default_driver(
     product_id: &str,
     driver: Option<String>,
 ) -> Result<Product, CliError> {
-    rpc_call!(
-        try client,
-        FrontendRequest::SetProductDefaultDriver {
+    let rpc::replies::WorkItemUpdated { item } = client
+        .call(rpc::SetProductDefaultDriver {
             product_id: product_id.to_owned(),
             driver,
-        },
-        "set-default-driver",
-        FrontendEvent::WorkItemUpdated { item } => expect_product(item),
-    )
+        })
+        .await
+        .map_err(|err| CliError::rpc("set-default-driver", err))?;
+    expect_product(item)
 }
 
 pub(crate) async fn set_product_merge_mechanism(
@@ -205,15 +181,14 @@ pub(crate) async fn set_product_merge_mechanism(
     product_id: &str,
     mechanism: Option<String>,
 ) -> Result<Product, CliError> {
-    rpc_call!(
-        try client,
-        FrontendRequest::SetProductMergeMechanism {
+    let rpc::replies::WorkItemUpdated { item } = client
+        .call(rpc::SetProductMergeMechanism {
             product_id: product_id.to_owned(),
             mechanism,
-        },
-        "set-merge-mechanism",
-        FrontendEvent::WorkItemUpdated { item } => expect_product(item),
-    )
+        })
+        .await
+        .map_err(|err| CliError::rpc("set-merge-mechanism", err))?;
+    expect_product(item)
 }
 
 /// Build the kind-specific JSON config for `set-external-tracker` from CLI args.
@@ -250,24 +225,22 @@ pub(crate) fn build_external_tracker_config(
 }
 
 pub(crate) async fn create_project(client: &mut BossClient, input: CreateProjectInput) -> Result<Project, CliError> {
-    rpc_call!(
-        try client,
-        FrontendRequest::CreateProject { input },
-        "project create",
-        FrontendEvent::WorkItemCreated { item } => expect_project(item),
-    )
+    let rpc::replies::WorkItemCreated { item } = client
+        .call(rpc::CreateProject { input })
+        .await
+        .map_err(|err| CliError::rpc("project create", err))?;
+    expect_project(item)
 }
 
 pub(crate) async fn set_project_design_doc(
     client: &mut BossClient,
     input: SetProjectDesignDocInput,
 ) -> Result<Project, CliError> {
-    rpc_call!(
-        try client,
-        FrontendRequest::SetProjectDesignDoc { input },
-        "set project design doc",
-        FrontendEvent::WorkItemUpdated { item } => expect_project(item),
-    )
+    let rpc::replies::WorkItemUpdated { item } = client
+        .call(rpc::SetProjectDesignDoc { input })
+        .await
+        .map_err(|err| CliError::rpc("set project design doc", err))?;
+    expect_project(item)
 }
 
 pub(crate) async fn set_task_doc_pointer(
@@ -286,14 +259,13 @@ pub(crate) async fn resolve_project_design_doc(
     client: &mut BossClient,
     project_id: &str,
 ) -> Result<ResolveProjectDesignDocOutput, CliError> {
-    rpc_call!(
-        client,
-        FrontendRequest::ResolveProjectDesignDoc {
+    Ok(client
+        .call(rpc::ResolveProjectDesignDoc {
             project_id: project_id.to_owned(),
-        },
-        "resolve project design doc",
-        FrontendEvent::ProjectDesignDocResolved { output } => output,
-    )
+        })
+        .await
+        .map_err(|err| CliError::rpc("resolve project design doc", err))?
+        .output)
 }
 
 /// Response shape for `boss project plan` (both the real run and the
@@ -395,14 +367,13 @@ pub(crate) async fn list_planner_runs_with_plan(
     client: &mut BossClient,
     project_id: &str,
 ) -> Result<(Vec<PlannerRun>, Option<boss_protocol::ProjectPlanRecord>), CliError> {
-    rpc_call!(
-        client,
-        FrontendRequest::ListPlannerRuns {
+    let rpc::replies::PlannerRunsList { runs, project_plan, .. } = client
+        .call(rpc::ListPlannerRuns {
             project_id: project_id.to_owned(),
-        },
-        "list planner runs",
-        FrontendEvent::PlannerRunsList { runs, project_plan, .. } => (runs, project_plan),
-    )
+        })
+        .await
+        .map_err(|err| CliError::rpc("list planner runs", err))?;
+    Ok((runs, project_plan))
 }
 
 pub(crate) async fn create_task(client: &mut BossClient, input: CreateTaskInput) -> Result<Task, CliError> {
@@ -593,7 +564,18 @@ pub(crate) async fn run_list_revisions(
     let mut listed = Vec::new();
     for product in &products {
         let filter = dep_filter.clone();
-        listed.push(list_revisions(client, &product.id, filter, args.include_deleted, parent_id.clone()).await?);
+        listed.push(
+            client
+                .call(rpc::ListRevisions {
+                    product_id: product.id.to_owned(),
+                    dep_filter: filter,
+                    include_deleted: args.include_deleted,
+                    parent_id: parent_id.clone(),
+                })
+                .await
+                .map_err(|err| CliError::rpc("revisions list", err))?
+                .revisions,
+        );
     }
     let resolved_ids = if args.ids.is_empty() {
         Vec::new()
@@ -608,7 +590,18 @@ pub(crate) async fn run_list_revisions(
         // narrows to an empty result instead of erroring as unknown.
         let mut unfiltered = Vec::new();
         for product in &products {
-            unfiltered.extend(list_revisions(client, &product.id, None, true, None).await?);
+            unfiltered.extend(
+                client
+                    .call(rpc::ListRevisions {
+                        product_id: product.id.to_owned(),
+                        dep_filter: None,
+                        include_deleted: true,
+                        parent_id: None,
+                    })
+                    .await
+                    .map_err(|err| CliError::rpc("revisions list", err))?
+                    .revisions,
+            );
         }
         resolve_ids_for_listing(client, ctx, &args.ids, &product.id, &unfiltered, |t| {
             (t.id.as_str(), t.short_id)
@@ -898,7 +891,13 @@ pub(crate) async fn run_by_pr(client: &mut BossClient, ctx: &RunContext, args: B
         return Err(CliError::usage("PR number must be a positive integer"));
     }
     let repo_selector = args.repo.as_deref().map(RepoSelector::parse).transpose()?;
-    let matches = find_work_items_by_pr(client, args.pr_number).await?;
+    let matches = client
+        .call(rpc::FindWorkItemsByPr {
+            pr_number: args.pr_number,
+        })
+        .await
+        .map_err(|err| CliError::rpc("work items by pr", err))?
+        .matches;
 
     // Repo filter (when given) matches against the repo parsed from the
     // owner's PR URL — the PR URL, not the work item's repo override, is
@@ -951,15 +950,6 @@ pub(crate) async fn run_by_pr(client: &mut BossClient, ctx: &RunContext, args: B
     }
 }
 
-pub(crate) async fn get_execution(client: &mut BossClient, id: &str) -> Result<WorkExecution, CliError> {
-    rpc_call!(
-        client,
-        FrontendRequest::GetExecution { id: id.to_owned() },
-        "execution fetch",
-        FrontendEvent::ExecutionResult { execution } => execution,
-    )
-}
-
 /// Handler for `boss task by-exec <execution-id>`. Resolves an execution
 /// id back to the task/chore that owns it — the inverse of the
 /// execution → PR → work-item chain `by-pr` walks, useful when all you
@@ -974,7 +964,13 @@ pub(crate) async fn get_execution(client: &mut BossClient, id: &str) -> Result<W
 /// against `GetWorkItem`, which would only produce a confusing "unknown
 /// work item" error.
 pub(crate) async fn run_by_exec(client: &mut BossClient, ctx: &RunContext, args: ByExecArgs) -> Result<(), CliError> {
-    let execution = get_execution(client, &args.execution_id).await?;
+    let execution = client
+        .call(rpc::GetExecution {
+            id: args.execution_id.to_owned(),
+        })
+        .await
+        .map_err(|err| CliError::rpc("execution fetch", err))?
+        .execution;
     match execution.kind {
         ExecutionKind::AnswerAgent => {
             return Err(CliError::application(format!(
@@ -1597,15 +1593,17 @@ pub(crate) async fn run_depend_command(
             let dependent = resolve_selector_to_primary_id(client, ctx, &args.dependent, args.product.clone()).await?;
             let prerequisite = dependency_prerequisite_selector(&args.prerequisite, args.product.as_deref());
             let prerequisite = crate::selector_scope::scope_environment_selector(client, &prerequisite).await?;
-            let edge = add_dependency(
-                client,
-                AddDependencyInput {
-                    dependent,
-                    prerequisite: prerequisite.clone(),
-                    relation: Some(args.relation),
-                },
-            )
-            .await?;
+            let edge = client
+                .call(rpc::AddDependency {
+                    input: AddDependencyInput {
+                        dependent,
+                        prerequisite: prerequisite.clone(),
+                        relation: Some(args.relation),
+                    },
+                })
+                .await
+                .map_err(|err| CliError::rpc("dependency add", err))?
+                .edge;
             crate::selector_scope::report_implicit_resolution(client, &prerequisite, None).await;
             print_entity(ctx, &serde_json::json!({ "edge": edge }), || {
                 if !ctx.quiet {
@@ -1654,14 +1652,16 @@ pub(crate) async fn run_depend_command(
         }
         DependCommand::List(args) => {
             let selector = resolve_selector_to_primary_id(client, ctx, &args.selector, args.product).await?;
-            let view = list_dependencies(
-                client,
-                ListDependenciesInput {
-                    work_item: selector,
-                    direction: Some(args.direction.into()),
-                },
-            )
-            .await?;
+            let view = client
+                .call(rpc::ListDependencies {
+                    input: ListDependenciesInput {
+                        work_item: selector,
+                        direction: Some(args.direction.into()),
+                    },
+                })
+                .await
+                .map_err(|err| CliError::rpc("dependency list", err))?
+                .view;
             // Raw edges carry only ids; `peers` names each far end, whichever
             // product it lives in.
             let input = ListDependenciesInput {
@@ -1681,18 +1681,6 @@ pub(crate) async fn run_depend_command(
     }
 }
 
-pub(crate) async fn add_dependency(
-    client: &mut BossClient,
-    input: AddDependencyInput,
-) -> Result<WorkItemDependency, CliError> {
-    rpc_call!(
-        client,
-        FrontendRequest::AddDependency { input },
-        "dependency add",
-        FrontendEvent::DependencyAdded { edge } => edge,
-    )
-}
-
 /// Returns `(dependent_id, prerequisite_id, removed)` as the engine
 /// resolved them — not necessarily what the caller sent, since the
 /// prerequisite may have been an unresolved selector (see
@@ -1702,36 +1690,27 @@ pub(crate) async fn remove_dependency(
     client: &mut BossClient,
     input: RemoveDependencyInput,
 ) -> Result<(String, String, bool), CliError> {
-    rpc_call!(
-        client,
-        FrontendRequest::RemoveDependency { input },
-        "dependency remove",
-        FrontendEvent::DependencyRemoved { dependent_id, prerequisite_id, removed, .. } => (dependent_id, prerequisite_id, removed),
-    )
-}
-
-pub(crate) async fn list_dependencies(
-    client: &mut BossClient,
-    input: ListDependenciesInput,
-) -> Result<WorkItemDependencyView, CliError> {
-    rpc_call!(
-        client,
-        FrontendRequest::ListDependencies { input },
-        "dependency list",
-        FrontendEvent::DependencyList { view } => view,
-    )
+    let rpc::replies::DependencyRemoved {
+        dependent_id,
+        prerequisite_id,
+        removed,
+        ..
+    } = client
+        .call(rpc::RemoveDependency { input })
+        .await
+        .map_err(|err| CliError::rpc("dependency remove", err))?;
+    Ok((dependent_id, prerequisite_id, removed))
 }
 
 pub(crate) async fn list_dependencies_detailed(
     client: &mut BossClient,
     input: ListDependenciesInput,
 ) -> Result<WorkItemDependencyDetail, CliError> {
-    rpc_call!(
-        client,
-        FrontendRequest::ListDependenciesDetailed { input },
-        "dependency detail",
-        FrontendEvent::DependencyDetail { detail } => detail,
-    )
+    Ok(client
+        .call(rpc::ListDependenciesDetailed { input })
+        .await
+        .map_err(|err| CliError::rpc("dependency detail", err))?
+        .detail)
 }
 
 /// How many executions `boss task show` prints before pointing at
@@ -1758,52 +1737,45 @@ pub(crate) async fn run_task_executions(
     args: TaskExecutionsArgs,
 ) -> Result<(), CliError> {
     let work_item_id = resolve_selector_to_primary_id(client, ctx, &args.id, args.product).await?;
-    match client
-        .send_request(&FrontendRequest::ListExecutions {
+    let rpc::replies::ExecutionsList { mut executions, .. } = client
+        .call(rpc::ListExecutions {
             work_item_id: Some(work_item_id.clone()),
             include_revision_chain: false,
         })
         .await
-        .map_err(CliError::internal)?
-    {
-        FrontendEvent::ExecutionsList { mut executions, .. } => {
-            // Oldest first — matches bossctl work executions and is what
-            // "history" means for a coordinator scrolling for a prior run.
-            executions.sort_by(|a, b| a.created_at.cmp(&b.created_at).then(a.id.cmp(&b.id)));
-            let execution_runs = list_execution_runs(client, &executions).await?;
-            // The engine's abandonment and flag history outlives the execution
-            // rows themselves (retention prunes never-started ones), so it is
-            // shown beside them rather than derived from them.
-            let field_audit = crate::work_cmds::field_audit_from_reply(
-                client
-                    .send_request(&FrontendRequest::ListTaskFieldAudit {
-                        id: work_item_id.clone(),
-                    })
-                    .await,
-            );
-            print_entity(
-                ctx,
-                &serde_json::json!({
-                    "work_item_id": work_item_id,
-                    "executions": execution_runs,
-                    "field_audit": field_audit.iter().filter(|row| row.property != "merge_intent").collect::<Vec<_>>(),
-                }),
-                || {
-                    if execution_runs.is_empty() {
-                        println!("no executions for {work_item_id}");
-                    }
-                    for detail in &execution_runs {
-                        print_execution_history_row(detail);
-                    }
-                    crate::work_cmds::print_field_audit_section(&field_audit);
-                },
-            )
-        }
-        FrontendEvent::WorkError { message } | FrontendEvent::Error { message, .. } => {
-            Err(CliError::application(message))
-        }
-        other => Err(unexpected_event("task executions", &other)),
-    }
+        .map_err(|err| CliError::rpc("task executions", err))?;
+
+    // Oldest first — matches bossctl work executions and is what
+    // "history" means for a coordinator scrolling for a prior run.
+    executions.sort_by(|a, b| a.created_at.cmp(&b.created_at).then(a.id.cmp(&b.id)));
+    let execution_runs = list_execution_runs(client, &executions).await?;
+    // The engine's abandonment and flag history outlives the execution
+    // rows themselves (retention prunes never-started ones), so it is
+    // shown beside them rather than derived from them.
+    let field_audit = crate::work_cmds::field_audit_from_reply(
+        client
+            .send_request(&FrontendRequest::ListTaskFieldAudit {
+                id: work_item_id.clone(),
+            })
+            .await,
+    );
+    print_entity(
+        ctx,
+        &serde_json::json!({
+            "work_item_id": work_item_id,
+            "executions": execution_runs,
+            "field_audit": field_audit.iter().filter(|row| row.property != "merge_intent").collect::<Vec<_>>(),
+        }),
+        || {
+            if execution_runs.is_empty() {
+                println!("no executions for {work_item_id}");
+            }
+            for detail in &execution_runs {
+                print_execution_history_row(detail);
+            }
+            crate::work_cmds::print_field_audit_section(&field_audit);
+        },
+    )
 }
 
 fn print_execution_history_row(detail: &ExecutionRuns) {
@@ -1828,25 +1800,18 @@ async fn list_executions_for_item_impl(
     work_item_id: &str,
     include_revision_chain: bool,
 ) -> Result<(Vec<WorkExecution>, usize), CliError> {
-    match client
-        .send_request(&FrontendRequest::ListExecutions {
+    let rpc::replies::ExecutionsList { mut executions, .. } = client
+        .call(rpc::ListExecutions {
             work_item_id: Some(work_item_id.to_owned()),
             include_revision_chain,
         })
         .await
-        .map_err(CliError::internal)?
-    {
-        FrontendEvent::ExecutionsList { mut executions, .. } => {
-            executions.sort_by(|a, b| b.created_at.cmp(&a.created_at).then(b.id.cmp(&a.id)));
-            let total = executions.len();
-            executions.truncate(SHOW_EXECUTIONS_LIMIT);
-            Ok((executions, total))
-        }
-        FrontendEvent::WorkError { message } | FrontendEvent::Error { message, .. } => {
-            Err(CliError::application(message))
-        }
-        other => Err(unexpected_event("executions list", &other)),
-    }
+        .map_err(|err| CliError::rpc("executions list", err))?;
+
+    executions.sort_by(|a, b| b.created_at.cmp(&a.created_at).then(b.id.cmp(&a.id)));
+    let total = executions.len();
+    executions.truncate(SHOW_EXECUTIONS_LIMIT);
+    Ok((executions, total))
 }
 
 /// Fetch the open + resolved operational attention items filed against a
@@ -1859,19 +1824,13 @@ pub(crate) async fn list_attention_items_for_work_item(
     client: &mut BossClient,
     work_item_id: &str,
 ) -> Result<Vec<WorkAttentionItem>, CliError> {
-    match client
-        .send_request(&FrontendRequest::ListAttentionItemsForWorkItem {
+    let rpc::replies::AttentionItemsForWorkItemList { items, .. } = client
+        .call(rpc::ListAttentionItemsForWorkItem {
             work_item_id: work_item_id.to_owned(),
         })
         .await
-        .map_err(CliError::internal)?
-    {
-        FrontendEvent::AttentionItemsForWorkItemList { items, .. } => Ok(items),
-        FrontendEvent::WorkError { message } | FrontendEvent::Error { message, .. } => {
-            Err(CliError::application(message))
-        }
-        other => Err(unexpected_event("attention items for work item", &other)),
-    }
+        .map_err(|err| CliError::rpc("attention items for work item", err))?;
+    Ok(items)
 }
 
 /// Print the Attention section appended by `boss <kind> show` — the
@@ -2176,16 +2135,15 @@ pub(crate) async fn reorder_project_tasks(
     project_id: &str,
     task_ids: &[String],
 ) -> Result<(), CliError> {
-    rpc_call!(
-        client,
-        FrontendRequest::ReorderProjectTasks {
+    let rpc::replies::ProjectTasksReordered { .. } = client
+        .call(rpc::ReorderProjectTasks {
             project_id: project_id.to_owned(),
             task_ids: task_ids.to_vec(),
             moved_task_id: None,
-        },
-        "task reorder",
-        FrontendEvent::ProjectTasksReordered { .. } => (),
-    )
+        })
+        .await
+        .map_err(|err| CliError::rpc("task reorder", err))?;
+    Ok(())
 }
 
 pub(crate) async fn resolve_product(
@@ -2243,23 +2201,6 @@ pub(crate) async fn resolve_optional_product(
     }
 }
 
-/// Call the engine's `GetWorkItemByShortId` RPC and return the result.
-pub(crate) async fn get_work_item_by_short_id_rpc(
-    client: &mut BossClient,
-    product_id: &str,
-    short_id: i64,
-) -> Result<WorkItem, CliError> {
-    rpc_call!(
-        client,
-        FrontendRequest::GetWorkItemByShortId {
-            product_id: product_id.to_owned(),
-            short_id,
-        },
-        "work item fetch by short id",
-        FrontendEvent::WorkItemResult { item } => item,
-    )
-}
-
 /// Resolve a short-id selector to its work item.
 ///
 /// Shared choke point for every CLI surface that accepts a friendly
@@ -2283,7 +2224,14 @@ pub(crate) async fn resolve_short_id_item(
     match product {
         Some(selector) => {
             let product = resolve_product(client, Some(selector), ctx).await?;
-            get_work_item_by_short_id_rpc(client, &product.id, short_id).await
+            client
+                .call(rpc::GetWorkItemByShortId {
+                    product_id: product.id.to_owned(),
+                    short_id,
+                })
+                .await
+                .map_err(|err| CliError::rpc("work item fetch by short id", err))
+                .map(|reply| reply.item)
         }
         None => {
             // Engine shared choke point: global short-id resolve with
@@ -2932,6 +2880,53 @@ pub(crate) fn unexpected_event(context: &str, event: &FrontendEvent) -> CliError
 mod execution_run_tests {
     use super::*;
     use boss_protocol::{WorkerTierDenial, WorkerTierDenialReason};
+
+    #[tokio::test]
+    async fn typed_worker_calls_unwrap_cached_and_hub_replies() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("rpc.sock");
+        let listener = tokio::net::UnixListener::bind(&path).unwrap();
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut stream = BufReader::new(stream);
+            for status in ["cached", "hub"] {
+                let mut line = String::new();
+                stream.read_line(&mut line).await.unwrap();
+                let request: boss_protocol::FrontendRequestEnvelope = serde_json::from_str(&line).unwrap();
+                let event = FrontendEvent::IdeasList {
+                    product_id: status.into(),
+                    ideas: vec![],
+                };
+                let key = if status == "cached" { "event" } else { "result" };
+                let reply = boss_protocol::FrontendEventEnvelope::response(
+                    request.request_id,
+                    FrontendEvent::WorkerGatewayResult {
+                        status: status.into(),
+                        value: serde_json::json!({key: event, "revision": 7, "observed_unix_ms": 12}),
+                    },
+                );
+                stream
+                    .get_mut()
+                    .write_all(format!("{}\n", serde_json::to_string(&reply).unwrap()).as_bytes())
+                    .await
+                    .unwrap();
+            }
+        });
+        let mut client = WorkerClient(BossClient::connect_socket(path.to_str().unwrap()).await.unwrap());
+        for status in ["cached", "hub"] {
+            let reply = client
+                .call(rpc::ListIdeas {
+                    product_id: "product".into(),
+                    status: None,
+                })
+                .await
+                .unwrap();
+            assert_eq!(reply.product_id, status);
+            assert!(reply.ideas.is_empty());
+        }
+        server.await.unwrap();
+    }
 
     #[test]
     fn worker_scope_elides_a_sibling_execution_without_hiding_own_runs() {

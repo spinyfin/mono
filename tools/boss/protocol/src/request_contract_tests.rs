@@ -782,7 +782,7 @@ fn per_variant_contract_matches_snapshot() {
             .collect()
     }
     let source = include_str!("request_contract.rs");
-    let table = source.split("    match request {").nth(1).unwrap();
+    let table = source.split("    crate::rpc::rpc_contract! { request;").nth(1).unwrap();
     let table = table.split("\n    }\n}").next().unwrap();
     let rows: Vec<_> = table.split("\n        R::").skip(1).collect();
     let names: Vec<_> = rows
@@ -797,6 +797,13 @@ fn per_variant_contract_matches_snapshot() {
         .iter()
         .map(|row| compact(row.trim().trim_end_matches(',')))
         .collect();
+    // The generated arms come from the declarations rather than a second
+    // hand-maintained request inventory. Keep the original contract snapshot.
+    actual.extend(
+        crate::rpc::CONTRACT_ROWS
+            .iter()
+            .map(|row| compact(row).strip_prefix("R::").unwrap().to_owned()),
+    );
     let mut expected = CONTRACT_SNAPSHOT
         .split("\nR::")
         .skip(1)

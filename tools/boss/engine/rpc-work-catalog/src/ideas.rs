@@ -10,7 +10,7 @@
 
 use super::*;
 
-pub async fn handle_create_idea(ctx: Dispatch, req: FrontendRequest) {
+pub async fn handle_create_idea(ctx: Dispatch, req: rpc::CreateIdea) {
     let Dispatch {
         services,
         work_db,
@@ -19,9 +19,7 @@ pub async fn handle_create_idea(ctx: Dispatch, req: FrontendRequest) {
         request_id,
         ..
     } = ctx;
-    let FrontendRequest::CreateIdea { input } = req else {
-        unreachable!()
-    };
+    let rpc::CreateIdea { input } = req;
     let product_id = input.product_id.clone();
     match work_db.create_idea(input) {
         Ok(idea) => {
@@ -41,46 +39,22 @@ pub async fn handle_create_idea(ctx: Dispatch, req: FrontendRequest) {
     }
 }
 
-pub async fn handle_list_ideas(ctx: Dispatch, req: FrontendRequest) {
-    let Dispatch {
-        work_db,
-        sink,
-        request_id,
-        ..
-    } = ctx;
-    let FrontendRequest::ListIdeas { product_id, status } = req else {
-        unreachable!()
-    };
-    match work_db.list_ideas(&product_id, status) {
-        Ok(ideas) => send_response(&sink, &request_id, FrontendEvent::IdeasList { product_id, ideas }),
-        Err(err) => send_work_error(&sink, &request_id, &err),
-    }
+pub async fn handle_list_ideas(ctx: Dispatch, req: rpc::ListIdeas) -> RpcResult<replies::IdeasList> {
+    let rpc::ListIdeas { product_id, status } = req;
+    let ideas = ctx.work_db.list_ideas(&product_id, status)?;
+    Ok(replies::IdeasList { product_id, ideas })
 }
 
-pub async fn handle_get_idea(ctx: Dispatch, req: FrontendRequest) {
-    let Dispatch {
-        work_db,
-        sink,
-        request_id,
-        ..
-    } = ctx;
-    let FrontendRequest::GetIdea { id } = req else {
-        unreachable!()
-    };
-    match work_db.get_idea(&id) {
-        Ok(Some(idea)) => send_response(&sink, &request_id, FrontendEvent::IdeaResult { idea }),
-        Ok(None) => send_response(
-            &sink,
-            &request_id,
-            FrontendEvent::WorkError {
-                message: format!("unknown idea: {id}"),
-            },
-        ),
-        Err(err) => send_work_error(&sink, &request_id, &err),
-    }
+pub async fn handle_get_idea(ctx: Dispatch, req: rpc::GetIdea) -> RpcResult<replies::IdeaResult> {
+    let rpc::GetIdea { id } = req;
+    let idea = ctx
+        .work_db
+        .get_idea(&id)?
+        .ok_or_else(|| anyhow::anyhow!("unknown idea: {id}"))?;
+    Ok(replies::IdeaResult { idea })
 }
 
-pub async fn handle_update_idea(ctx: Dispatch, req: FrontendRequest) {
+pub async fn handle_update_idea(ctx: Dispatch, req: rpc::UpdateIdea) {
     let Dispatch {
         services,
         work_db,
@@ -89,9 +63,7 @@ pub async fn handle_update_idea(ctx: Dispatch, req: FrontendRequest) {
         request_id,
         ..
     } = ctx;
-    let FrontendRequest::UpdateIdea { id, patch } = req else {
-        unreachable!()
-    };
+    let rpc::UpdateIdea { id, patch } = req;
     match work_db.update_idea(&id, patch) {
         Ok(idea) => {
             let product_id = idea.product_id.clone();
@@ -111,7 +83,7 @@ pub async fn handle_update_idea(ctx: Dispatch, req: FrontendRequest) {
     }
 }
 
-pub async fn handle_delete_idea(ctx: Dispatch, req: FrontendRequest) {
+pub async fn handle_delete_idea(ctx: Dispatch, req: rpc::DeleteIdea) {
     let Dispatch {
         services,
         work_db,
@@ -120,9 +92,7 @@ pub async fn handle_delete_idea(ctx: Dispatch, req: FrontendRequest) {
         request_id,
         ..
     } = ctx;
-    let FrontendRequest::DeleteIdea { id } = req else {
-        unreachable!()
-    };
+    let rpc::DeleteIdea { id } = req;
     let product_id = match work_db.get_idea(&id) {
         Ok(Some(idea)) => idea.product_id,
         Ok(None) => {
@@ -158,7 +128,7 @@ pub async fn handle_delete_idea(ctx: Dispatch, req: FrontendRequest) {
     }
 }
 
-pub async fn handle_graduate_idea(ctx: Dispatch, req: FrontendRequest) {
+pub async fn handle_graduate_idea(ctx: Dispatch, req: rpc::GraduateIdea) {
     let Dispatch {
         services,
         work_db,
@@ -168,16 +138,13 @@ pub async fn handle_graduate_idea(ctx: Dispatch, req: FrontendRequest) {
         peer_pid,
         ..
     } = ctx;
-    let FrontendRequest::GraduateIdea {
+    let rpc::GraduateIdea {
         id,
         target,
         name,
         effort_level,
         reasoning,
-    } = req
-    else {
-        unreachable!()
-    };
+    } = req;
     let provenance = services
         .clone()
         .resolve_write_basis(peer_pid, &session_id, &request_id, "rpc:graduate_idea")
