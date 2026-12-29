@@ -102,6 +102,7 @@ class BoundaryRegressionTests(unittest.TestCase):
     def test_char_literals_do_not_hide_production_calls(self):
         self.assertEqual(violations('''fn before() { let _ = '"'; }
         fn ordinary() { capture.__fixture_control(); }
+        fn after() { let _ = "x"; }
         ''', 'core/src/other.rs'), [2])
         self.assertEqual(violations('''#[cfg(test)]
         fn wrapper() { let _ = '{'; let _ = b'{'; }
