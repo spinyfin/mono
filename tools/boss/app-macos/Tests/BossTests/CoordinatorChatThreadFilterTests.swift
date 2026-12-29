@@ -383,7 +383,9 @@ final class CoordinatorChatThreadFilterTests: XCTestCase {
         scroll.contentView.scroll(to: NSPoint(x: 0, y: 2447))
         follow.noteRowFrame("estimated-landing", frame: CGRect(x: 0, y: 2430, width: 283, height: 67))
         observer.notePendingEntryJump(nil)
-        RunLoop.current.run(until: Date().addingTimeInterval(0.16))
+        let settled = expectation(description: "settle work dequeued")
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.16) { settled.fulfill() }
+        wait(for: [settled], timeout: 2)
         follow.noteRowFrame("requested", frame: CGRect(x: 0, y: 2623.5, width: 283, height: 67))
         follow.prepareNativeDrawing?()
         XCTAssertEqual(scroll.contentView.bounds.minY, 2623.5, accuracy: 0.5)
@@ -395,6 +397,84 @@ final class CoordinatorChatThreadFilterTests: XCTestCase {
         follow.noteRowFrame("requested", frame: CGRect(x: 0, y: 2800, width: 283, height: 67))
         follow.prepareNativeDrawing?()
         XCTAssertEqual(scroll.contentView.bounds.minY, 2800, accuracy: 0.5)
+    }
+
+    private func waitForExplicitSettle() {
+        let settled = expectation(description: "explicit settle dequeued")
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.16) { settled.fulfill() }
+        wait(for: [settled], timeout: 2)
+    }
+
+    func testConsumedUnmeasuredJumpRequestsRealization() {
+        final class Document: NSView { override var isFlipped: Bool { true } }
+        let follow = CoordinatorChatFollowState()
+        follow.pauseFollowing()
+        let scroll = NSScrollView(frame: NSRect(x: 0, y: 0, width: 300, height: 400))
+        scroll.documentView = Document(frame: NSRect(x: 0, y: 0, width: 300, height: 4000))
+        let observer = CoordinatorChatScrollLayoutCapture.Coordinator(follow: follow)
+        observer.attach(scroll)
+        defer { observer.attach(nil) }
+        let realized = expectation(description: "target requested")
+        follow.positionReadingAnchorRow = { id, anchor, _ in
+            XCTAssertEqual(id, "target")
+            XCTAssertEqual(anchor, .top)
+            follow.noteRowFrame(id, frame: CGRect(x: 0, y: 1800, width: 300, height: 100))
+            realized.fulfill()
+        }
+        observer.notePendingEntryJump(.entry(id: "target", alignTop: true))
+        observer.notePendingEntryJump(nil)
+        wait(for: [realized], timeout: 2)
+        XCTAssertEqual(scroll.contentView.bounds.minY, 1800, accuracy: 0.5)
+    }
+
+    func testNativeLiveScrollCancelsPendingRestore() {
+        final class Document: NSView { override var isFlipped: Bool { true } }
+        let follow = CoordinatorChatFollowState()
+        follow.pauseFollowing()
+        let scroll = NSScrollView(frame: NSRect(x: 0, y: 0, width: 300, height: 400))
+        scroll.documentView = Document(frame: NSRect(x: 0, y: 0, width: 300, height: 4000))
+        let observer = CoordinatorChatScrollLayoutCapture.Coordinator(follow: follow)
+        observer.attach(scroll)
+        defer { observer.attach(nil) }
+        observer.notePendingEntryJump(.entry(id: "target", alignTop: true))
+        observer.notePendingEntryJump(nil)
+        NotificationCenter.default.post(name: NSScrollView.willStartLiveScrollNotification, object: scroll)
+        scroll.contentView.scroll(to: NSPoint(x: 0, y: 900))
+        NotificationCenter.default.post(name: NSScrollView.didEndLiveScrollNotification, object: scroll)
+        waitForExplicitSettle()
+        follow.noteRowFrame("target", frame: CGRect(x: 0, y: 1800, width: 300, height: 100))
+        follow.prepareNativeDrawing?()
+        XCTAssertEqual(scroll.contentView.bounds.minY, 900, accuracy: 0.5)
+    }
+
+    func testAbandonedSeekResumesReadingAnchorCompensation() {
+        final class Document: NSView { override var isFlipped: Bool { true } }
+        for failed in [false, true] {
+            let (model, recorder) = connectedModel()
+            loadHistoryWithCursor(model)
+            let follow = model.followState
+            follow.pauseFollowing()
+            let scroll = NSScrollView(frame: NSRect(x: 0, y: 0, width: 300, height: 400))
+            scroll.documentView = Document(frame: NSRect(x: 0, y: 0, width: 300, height: 4000))
+            let observer = CoordinatorChatScrollLayoutCapture.Coordinator(follow: follow)
+            observer.attach(scroll)
+            defer { observer.attach(nil) }
+            model.showInFullChat(itemUid: "gen:gen-0:missing")
+            observer.notePendingEntryJump(model.pendingScrollJump)
+            scroll.contentView.scroll(to: NSPoint(x: 0, y: 900))
+            follow.noteRowFrame("reader", frame: CGRect(x: 0, y: 900, width: 300, height: 200))
+            if failed {
+                XCTAssertTrue(model.handleRequestError("boom", requestId: "hist-\(recorder.counter)"))
+            } else {
+                model.apply(.history(CoordinatorChatHistoryPage(items: [], sessionDividers: [], nextCursor: nil)),
+                            requestId: "hist-\(recorder.counter)")
+            }
+            observer.notePendingEntryJump(model.pendingScrollJump)
+            XCTAssertNil(model.pendingScrollJump)
+            follow.noteRowFrame("reader", frame: CGRect(x: 0, y: 1100, width: 300, height: 200))
+            follow.prepareNativeDrawing?()
+            XCTAssertEqual(scroll.contentView.bounds.minY, 1100, accuracy: 0.5)
+        }
     }
 
     // MARK: - Optimistic tagging isolation
@@ -599,7 +679,9 @@ final class CoordinatorChatThreadFilterTests: XCTestCase {
                 XCTAssertNil(model.pendingScrollJump, "reflow must happen after jump consumption")
                 if reflowPhase == .afterSettleWindow {
                     // The app starts its 0.12s window when consumption is observed.
-                    RunLoop.current.run(until: Date().addingTimeInterval(0.16))
+                    let settled = expectation(description: "settle work dequeued")
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.16) { settled.fulfill() }
+        wait(for: [settled], timeout: 2)
                     host.layoutSubtreeIfNeeded()
                 }
             }

@@ -19,7 +19,7 @@ import Foundation
 /// compact cards do not force-mount neighbours.
 enum CoordinatorChatTimelineSegment: Identifiable {
     case mounted(CoordinatorChatTimelineEntry)
-    case lazy([CoordinatorChatTimelineEntry], anchorAtEnd: Bool)
+    case lazy([CoordinatorChatTimelineEntry], anchorAtEnd: Bool, measuresTrailingRows: Bool = false)
 
     /// How an oversized message is split out of the surrounding lazy runs.
     enum OversizedPlacement: Equatable {
@@ -44,13 +44,15 @@ enum CoordinatorChatTimelineSegment: Identifiable {
     /// moves the message as the reader scrolls. Isolated automatic reports skip
     /// this so collapsed compact cards do not force-mount neighbours. The run
     /// at the tail is always lazy, so rows do not change containers as it grows.
+    /// Longer runs closed by an ordinary oversized reply also measure this
+    /// many trailing rows, preserving the leading prefix and run identity.
     static let mountedRunLimit = 16
 
     var id: String {
         switch self {
         case let .mounted(entry):
             return "mounted-\(entry.id)"
-        case let .lazy(entries, anchorAtEnd):
+        case let .lazy(entries, anchorAtEnd, _):
             let anchor = anchorAtEnd ? entries.last?.id : entries.first?.id
             let prefix = anchorAtEnd ? "lazy-end" : "lazy-start"
             return "\(prefix)-\(anchor ?? "")"
@@ -72,7 +74,7 @@ enum CoordinatorChatTimelineSegment: Identifiable {
             if beforeOversizedMessage && run.count <= mountedRunLimit {
                 segments += run.map(Self.mounted)
             } else {
-                segments.append(.lazy(run, anchorAtEnd: isHistoricalRun))
+                segments.append(.lazy(run, anchorAtEnd: isHistoricalRun, measuresTrailingRows: beforeOversizedMessage))
             }
             run = []
         }

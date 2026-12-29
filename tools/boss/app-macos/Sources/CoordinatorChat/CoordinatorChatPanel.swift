@@ -115,13 +115,6 @@ struct CoordinatorChatPanel: View {
         } else {
             nil
         }
-        let measuredTailSegmentIDs = Set(zip(segments, segments.dropFirst()).compactMap { segment, next -> String? in
-            guard case .lazy = segment,
-                  case let .mounted(.item(entry)) = next,
-                  case let .message(message) = entry.item.kind,
-                  CoordinatorChatTimelineSegment.oversizedPlacement(of: message) == .withShortNeighbours else { return nil }
-            return segment.id
-        })
         let tailState = currentLiveTailState
         let actions = segmentActions
         return ZStack(alignment: .bottomTrailing) {
@@ -144,14 +137,14 @@ struct CoordinatorChatPanel: View {
                                     onSetMessageExpanded: actions.onSetMessageExpanded
                                 )
                                 .equatable()
-                            case let .lazy(entries, anchorAtEnd):
+                            case let .lazy(entries, anchorAtEnd, measuresTrailingRows):
                                 CoordinatorChatLazySegmentView(
                                     segmentID: segment.id,
                                     anchorAtEnd: anchorAtEnd,
                                     rowSpacing: Self.rowSpacing,
                                     rows: entries.map { renderedRow(for: $0, waitingAgentIds: waitingAgentIds) },
                                     liveTail: segment.id == lazyTailID ? tailState : nil,
-                                    measuresTrailingRows: measuredTailSegmentIDs.contains(segment.id),
+                                    measuresTrailingRows: measuresTrailingRows,
                                     actions: actions
                                 )
                                 .equatable()
@@ -177,7 +170,9 @@ struct CoordinatorChatPanel: View {
                     historyPrependVersion: model.historyPrependVersion,
                     contentVersion: model.scrollVersion,
                     tailTargetID: currentTailRowTargetID,
-                    pendingEntryJump: model.pendingScrollJump
+                    pendingEntryJump: model.pendingScrollJump,
+                    canJumpToEntry: model.canJumpToTimelineEntry,
+                    isSeekingEntry: model.seekingFullChatEntryID != nil
                 ))
                 .background(CoordinatorChatSelectionQuoteCapture())
             }

@@ -65,6 +65,7 @@ final class CoordinatorChatFollowState {
     @ObservationIgnored var rowFramesDidUpdate: (@MainActor () -> Void)?
     @ObservationIgnored var pendingTailRealizationID: String?
     @ObservationIgnored var tailRowDidRealize: (@MainActor (String) -> Void)?
+    @ObservationIgnored var cancelExplicitEntryJump: (@MainActor () -> Void)?
     @ObservationIgnored var releaseRealizedAnchorRow: (@MainActor () -> Void)?
     @ObservationIgnored var positionReadingAnchorRow: (@MainActor (String, UnitPoint?, CGFloat) -> Void)?
     @ObservationIgnored weak var renderProbe: CoordinatorChatRenderProbe?

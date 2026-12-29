@@ -16,6 +16,8 @@ struct CoordinatorChatScrollLayoutCapture: NSViewRepresentable {
     var contentVersion: UInt64 = 0
     var tailTargetID: String? = nil
     var pendingEntryJump: CoordinatorChatScrollJump?
+    var canJumpToEntry: ((String) -> Bool)? = nil
+    var isSeekingEntry = false
 
     func makeCoordinator() -> Coordinator { Coordinator(follow: follow) }
 
@@ -31,6 +33,7 @@ struct CoordinatorChatScrollLayoutCapture: NSViewRepresentable {
     func updateNSView(_ view: Marker, context: Context) {
         context.coordinator.tailTargetID = tailTargetID
         context.coordinator.notePendingEntryJump(pendingEntryJump)
+        context.coordinator.noteEntryJumpAvailability(canJumpToEntry, isSeeking: isSeekingEntry)
         context.coordinator.attach(view.enclosingScrollView)
         context.coordinator.noteContentVersion(contentVersion)
         context.coordinator.noteHistoryPrependVersion(historyPrependVersion)
@@ -154,6 +157,25 @@ struct CoordinatorChatScrollLayoutCapture: NSViewRepresentable {
             follow.positionReadingAnchorRow?(anchor.rowID, unitAnchor, offsetY)
         }
 
+        func noteEntryJumpAvailability(_ contains: ((String) -> Bool)?, isSeeking: Bool) {
+            if let target = explicitEntryTarget, let contains, !isSeeking, !contains(target.id) {
+                cancelExplicitEntryJump()
+            }
+        }
+
+        private func cancelExplicitEntryJump() {
+            hasPendingEntryJump = false
+            explicitJumpSettleWorkItem?.cancel()
+            explicitJumpSettleWorkItem = nil
+            isSettlingExplicitEntryJump = false
+            explicitEntryTarget = nil
+            if requestedRealizeRowID != nil { follow.releaseRealizedAnchorRow?() }
+            requestedRealizeRowID = nil
+            if !follow.isFollowing, let geometry = currentGeometry {
+                captureReadingAnchor(from: geometry)
+            }
+        }
+
         func notePendingEntryJump(_ jump: CoordinatorChatScrollJump?) {
             let pending: Bool
             if case let .entry(id, alignTop) = jump {
@@ -196,13 +218,17 @@ struct CoordinatorChatScrollLayoutCapture: NSViewRepresentable {
             guard isSettlingExplicitEntryJump, !hasPendingEntryJump,
                   explicitJumpSettleWorkItem == nil else { return }
             guard !follow.isFollowing else {
-                isSettlingExplicitEntryJump = false
-                explicitEntryTarget = nil
+                cancelExplicitEntryJump()
                 return
             }
-            guard let target = explicitEntryTarget,
-                  let frame = frameForReadingAnchor(target.id), frame.height > 0,
-                  let geometry = currentGeometry else { return }
+            guard let target = explicitEntryTarget, let geometry = currentGeometry else { return }
+            guard let frame = frameForReadingAnchor(target.id), frame.height > 0 else {
+                if requestedRealizeRowID != target.id, follow.positionReadingAnchorRow != nil {
+                    requestedRealizeRowID = target.id
+                    follow.positionReadingAnchorRow?(target.id, target.alignTop ? .top : .center, geometry.offsetY)
+                }
+                return
+            }
             let offset = target.alignTop ? frame.minY
                 : frame.midY - geometry.containerSize.height / 2
             isSettlingExplicitEntryJump = false
@@ -216,6 +242,7 @@ struct CoordinatorChatScrollLayoutCapture: NSViewRepresentable {
 
         init(follow: CoordinatorChatFollowState) {
             self.follow = follow
+            follow.cancelExplicitEntryJump = { [weak self] in self?.cancelExplicitEntryJump() }
             follow.clearPrependAnchor = { [weak self] in
                 self?.clearPrependAnchor()
             }
@@ -254,10 +281,7 @@ struct CoordinatorChatScrollLayoutCapture: NSViewRepresentable {
             follow.userScrollDidEnd = { [weak self] in
                 guard let self, !self.follow.isFollowing, let geometry = self.currentGeometry else { return }
                 self.cancelRemountAnchorSettle()
-                self.explicitJumpSettleWorkItem?.cancel()
-                self.explicitJumpSettleWorkItem = nil
-                self.isSettlingExplicitEntryJump = false
-                self.explicitEntryTarget = nil
+                self.cancelExplicitEntryJump()
                 self.pendingDetachedUnpinnedOffsetY = nil
                 self.captureReadingAnchor(from: geometry)
             }
@@ -817,6 +841,8 @@ struct CoordinatorChatScrollLayoutCapture: NSViewRepresentable {
             cancelRemountAnchorSettle()
             if scroll == nil {
                 reportedAnchorRowID = nil
+                explicitEntryTarget = nil
+                hasPendingEntryJump = false
                 isSettlingExplicitEntryJump = false
                 requestedRealizeRowID = nil
             }
@@ -870,6 +896,7 @@ struct CoordinatorChatScrollLayoutCapture: NSViewRepresentable {
                 forName: NSScrollView.willStartLiveScrollNotification, object: scroll, queue: .main
             ) { [weak self] _ in
                 MainActor.assumeIsolated {
+                    self?.cancelExplicitEntryJump()
                     self?.clearPrependAnchor()
                     self?.clearPendingCollapseRestore()
                     self?.cancelRemountAnchorSettle()

@@ -104,14 +104,14 @@ final class CoordinatorLargeMessageRenderTests: XCTestCase {
             model.apply(CoordinatorChatTopicEvent(generation: "fixture-gen-1", update: .delta(
                 CoordinatorChatMessageDelta(itemId: "appended-\(index)", seq: UInt64(1000 + index * 2),
                     offset: 0, text: text))))
-            _ = try waitForTranscript(in: host, model: model, changedFrom: previousHeight)
+            _ = try waitForTranscript(in: host, model: model, changedFrom: previousHeight, requiredRowID: "streaming-appended-\(index)")
             timing.end("reply_\(index)_stream_wait")
             XCTAssertGreaterThan(try visibleInk(in: host, scroll: scroll), 100, "Streaming reply blank")
             timing.end("reply_\(index)_stream_capture")
             previousHeight = documentHeight()
             model.apply(CoordinatorChatTopicEvent(generation: "fixture-gen-1", update: .item(
                 message(id: "appended-\(index)", seq: UInt64(1001 + index * 2), text: text))))
-            _ = try waitForTranscript(in: host, model: model, changedFrom: previousHeight)
+            _ = try waitForTranscript(in: host, model: model, changedFrom: previousHeight, requiredRowID: "gen:fixture-gen-1:appended-\(index)")
             timing.end("reply_\(index)_commit_wait")
             print("APPEND \(index) visible=\(scroll.documentVisibleRect) document=\(String(describing: scroll.documentView?.frame))")
             if let output = ProcessInfo.processInfo.environment["TEST_UNDECLARED_OUTPUTS_DIR"],
@@ -220,7 +220,7 @@ final class CoordinatorLargeMessageRenderTests: XCTestCase {
                 if case .lazy = $0 { return true }
                 return false
             }
-            guard case let .lazy(_, anchorAtEnd)? = seedSegment else {
+            guard case let .lazy(_, anchorAtEnd, _)? = seedSegment else {
                 return XCTFail("Expected a lazy seed segment")
             }
             XCTAssertEqual(anchorAtEnd, historical)
@@ -249,23 +249,23 @@ final class CoordinatorLargeMessageRenderTests: XCTestCase {
             // realized even when the previous rows are uniformly short.
             var before = height()
             append(0, text: String(repeating: "An ordinary reply must remain visible. ", count: 60))
-            _ = try waitForTranscript(in: host, model: model, changedFrom: before)
+            _ = try waitForTranscript(in: host, model: model, changedFrom: before, requiredRowID: "gen:fixture-gen-1:matrix-0")
             try assertInk("direct_tall_reply")
             before = height()
             let count = CoordinatorChatTimelineSegment.mountedRunLimit + 4
             for index in 1...count { append(index, text: "Short reply \(index).") }
-            _ = try waitForTranscript(in: host, model: model, changedFrom: before)
+            _ = try waitForTranscript(in: host, model: model, changedFrom: before, requiredRowID: "gen:fixture-gen-1:matrix-\(count)")
             try assertInk("beyond_mounted_limit")
             before = height()
             let streamedIndex = count + 1
             model.apply(CoordinatorChatTopicEvent(generation: "fixture-gen-1", update: .delta(
                 CoordinatorChatMessageDelta(itemId: "matrix-\(streamedIndex)",
                     seq: UInt64(999 + streamedIndex * 2), offset: 0, text: "A short streaming reply."))))
-            _ = try waitForTranscript(in: host, model: model, changedFrom: before)
+            _ = try waitForTranscript(in: host, model: model, changedFrom: before, requiredRowID: "streaming-matrix-\(streamedIndex)")
             try assertInk("streaming")
             // A completed item can include the final bytes after the last delta.
             append(streamedIndex, text: "A short streaming reply, now complete and ready to read.")
-            _ = try waitForTranscript(in: host, model: model, changedFrom: 0)
+            _ = try waitForTranscript(in: host, model: model, changedFrom: 0, requiredRowID: "gen:fixture-gen-1:matrix-\(streamedIndex)")
             try assertInk("committed")
 
             for _ in 0..<3 {
@@ -308,8 +308,8 @@ final class CoordinatorLargeMessageRenderTests: XCTestCase {
     /// missing layout that resizing repairs.
     /// Lazy height estimates can shrink when rows are realized. Time out on
     /// stalled geometry, rather than counting active layout work against the
-    /// quiet period. Bazel still bounds the whole test if geometry never rests.
-    private func waitForTranscript(in host: NSView, model: CoordinatorChatModel, changedFrom height: CGFloat, timeout: TimeInterval = 3, atTail: Bool = true,
+    /// quiet period. Each wait also has a 30-second absolute deadline.
+    private func waitForTranscript(in host: NSView, model: CoordinatorChatModel, changedFrom height: CGFloat, timeout: TimeInterval = 3, atTail: Bool = true, requiredRowID: String? = nil,
                              file: StaticString = #filePath, line: UInt = #line) throws -> NSScrollView {
         let started = Date()
         var progress = TranscriptSettleProgress()
@@ -326,10 +326,14 @@ final class CoordinatorLargeMessageRenderTests: XCTestCase {
                 + "samples=[\(samples.joined(separator: "; "))]"
             settleDiagnostics.append(diagnostic)
             if settleDiagnostics.count > 32 { settleDiagnostics.removeFirst() }
-            if outcome == "stalled-geometry" { fputs(diagnostic + "\n", stderr) }
+            if !outcome.hasPrefix("changed-and-quiet") { fputs(diagnostic + "\n", stderr) }
         }
         repeat {
             RunLoop.current.run(until: Date().addingTimeInterval(0.02))
+            if progress.failureReason(at: Date().timeIntervalSince(started), timeout: timeout) == "absolute-deadline" {
+                outcome = "absolute-deadline"
+                break
+            }
             guard let scroll = CoordinatorChatFollowFixture.findScroll(in: host),
                   let document = scroll.documentView else { continue }
             let next = (visible: scroll.documentVisibleRect, height: document.frame.height)
@@ -343,7 +347,8 @@ final class CoordinatorLargeMessageRenderTests: XCTestCase {
                     + "pendingJump=\(String(describing: model.pendingScrollJump))")
                 if samples.count > 24 { samples.removeFirst() }
             }
-            if next.height > 0, next.height != height, (!atTail || next.visible.maxY >= next.height - 1),
+            if requiredRowID.map({ model.followState.rowFrames[$0] != nil }) ?? true,
+               next.height > 0, next.height != height, (!atTail || next.visible.maxY >= next.height - 1),
                progress.isQuiet(at: elapsed) {
                 outcome = "changed-and-quiet" + (atTail ? "-at-tail" : "-scrollback")
                 return scroll
@@ -353,7 +358,11 @@ final class CoordinatorLargeMessageRenderTests: XCTestCase {
                 fputs("LARGE_MESSAGE_SETTLE_DIAG wait=\(line) reason=layout-progress "
                     + "sample=\(samples.last ?? "none")\n", stderr)
             }
-        } while !progress.hasStalled(at: Date().timeIntervalSince(started), timeout: timeout)
+            if let reason = progress.failureReason(at: elapsed, timeout: timeout) {
+                outcome = reason
+                break
+            }
+        } while true
         XCTFail("Transcript did not settle from height \(height): \(String(describing: progress.previous))",
                 file: file, line: line)
         return try XCTUnwrap(CoordinatorChatFollowFixture.findScroll(in: host))
@@ -373,26 +382,55 @@ final class CoordinatorLargeMessageRenderTests: XCTestCase {
         XCTAssertTrue(progress.hasStalled(at: 6.91, timeout: 3), "Unchanged off-tail geometry must still time out")
     }
 
+    func testContinuousGeometryChangesStillReachAbsoluteDeadline() {
+        var progress = TranscriptSettleProgress()
+        for second in 0..<30 {
+            _ = progress.record(visible: .zero, height: CGFloat(1000 + second % 2), at: Double(second))
+            XCTAssertNil(progress.failureReason(at: Double(second), timeout: 3))
+        }
+        XCTAssertEqual(progress.failureReason(at: 30, timeout: 3), "absolute-deadline")
+    }
+
+    func testClosedLongRunCarriesCachedSuffixMeasurementPolicy() {
+        let short = (0...CoordinatorChatTimelineSegment.mountedRunLimit).map {
+            message(id: "short-\($0)", seq: UInt64($0), text: "short")
+        }
+        let reply = message(id: "reply", seq: 100, text: "classified by cache")
+        for placement in [CoordinatorChatTimelineSegment.OversizedPlacement.withShortNeighbours, .isolated] {
+            var classified: [String] = []
+            let segments = CoordinatorChatTimelineSegment.segments(of: entries(short + [reply])) { item, _ in
+                classified.append(item.id)
+                return item.id == "reply" ? placement : .none
+            }
+            guard case let .lazy(_, _, measuresTrailingRows) = segments.first else {
+                return XCTFail("Expected a long lazy run")
+            }
+            XCTAssertEqual(measuresTrailingRows, placement == .withShortNeighbours)
+            XCTAssertEqual(classified.filter { $0 == "reply" }.count, 1)
+        }
+    }
+
     func testOnlyOversizedMessagesStayMounted() {
         var timing = PhaseTimer(self)
         defer { timing.end("segments") }
         let large = String(repeating: "a", count: CoordinatorChatTimelineSegment.mountedMessageBytes + 1)
         let items = [message(id: "1", seq: 1, text: "short"), message(id: "2", seq: 2, text: large),
                      message(id: "3", seq: 3, text: "short"), message(id: "4", seq: 4, text: "short")]
-        func entries(_ items: [CoordinatorChatItem]) -> [CoordinatorChatTimelineEntry] {
-            items.map { .item(CoordinatorChatTimelineItem(
-                id: $0.id, sessionId: "gen:live", generationId: "live", item: $0, isLive: true
-            )) }
-        }
         let segments = CoordinatorChatTimelineSegment.segments(of: entries(items))
         XCTAssertEqual(segments.map(\.id), ["mounted-1", "mounted-2", "lazy-start-3"])
-        guard case let .lazy(tail, _) = segments.last else { return XCTFail("Expected a lazy tail") }
+        guard case let .lazy(tail, _, _) = segments.last else { return XCTFail("Expected a lazy tail") }
         XCTAssertEqual(tail.map(\.id), ["3", "4"])
 
         let limit = CoordinatorChatTimelineSegment.mountedRunLimit
         let longRun = (0...limit).map { message(id: "run-\($0)", seq: UInt64($0), text: "short") }
         XCTAssertEqual(CoordinatorChatTimelineSegment.segments(of: entries(longRun + [items[1]])).map(\.id),
                        ["lazy-start-run-0", "mounted-2"])
+    }
+
+    private func entries(_ items: [CoordinatorChatItem]) -> [CoordinatorChatTimelineEntry] {
+        items.map { .item(CoordinatorChatTimelineItem(
+            id: $0.id, sessionId: "gen:live", generationId: "live", item: $0, isLive: true
+        )) }
     }
 
     private func message(id: String, seq: UInt64, text: String) -> CoordinatorChatItem {
@@ -562,4 +600,8 @@ private struct TranscriptSettleProgress {
 
     func isQuiet(at time: TimeInterval) -> Bool { time - changedAt >= 0.25 }
     func hasStalled(at time: TimeInterval, timeout: TimeInterval) -> Bool { time - changedAt >= timeout }
+    func failureReason(at time: TimeInterval, timeout: TimeInterval) -> String? {
+        if time >= 30 { return "absolute-deadline" }
+        return hasStalled(at: time, timeout: timeout) ? "stalled-geometry" : nil
+    }
 }
