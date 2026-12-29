@@ -362,6 +362,32 @@ public struct UpdateInstaller: Sendable {
         return best
     }
 
+    /// What an operator-driven install of exactly `target` may swap in.
+    public enum OperatorSwapCandidate: Sendable {
+        case staged(ReadyUpdate)
+        /// An earlier attempt already swapped `target` in; only the relaunch is left.
+        case alreadyApplied(SwapPlan)
+        case refused(reason: String)
+    }
+
+    /// Unlike the "Install & Relaunch" button, this never installs a version
+    /// other than the one asked for and never clears a blocklist entry.
+    public func operatorSwapCandidate(target: VersionTuple, currentVersion: VersionTuple) -> OperatorSwapCandidate {
+        if isBlocked(target) {
+            return .refused(reason: "version \(target) is blocklisted after a failed launch")
+        }
+        if let ready = newestReadyUpdate(currentVersion: currentVersion) {
+            guard ready.version == target else {
+                return .refused(reason: "the staged update is \(ready.version), not the checked version \(target)")
+            }
+            return .staged(ready)
+        }
+        if let applied = appliedPendingAwaitingRelaunch(currentVersion: currentVersion), applied.version == target {
+            return .alreadyApplied(applied)
+        }
+        return .refused(reason: "no verified staged update for version \(target)")
+    }
+
     // MARK: Feasibility
 
     /// `true` when the install location's *parent* directory is writable, i.e. the

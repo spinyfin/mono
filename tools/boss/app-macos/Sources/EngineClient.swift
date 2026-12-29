@@ -1533,6 +1533,24 @@ final class EngineClient: @unchecked Sendable {
                 emit(.engineRequest(requestId: requestId, request: .openDocument(path: path)))
             case "list_hosted_panes":
                 emit(.engineRequest(requestId: requestId, request: .listHostedPanes))
+            case "app_update":
+                let opRaw = request["op"] as? String ?? ""
+                guard let op = EngineAppUpdateOp(rawValue: opRaw) else {
+                    emit(.error(message: "app_update: unknown op \(opRaw)"))
+                    sendAppUpdateResponse(
+                        requestId: requestId,
+                        snapshot: EngineAppUpdateSnapshot(
+                            status: .failed,
+                            from: nil,
+                            to: nil,
+                            attempt: nil,
+                            reason: "unknown app_update op",
+                            appVersion: Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? ""
+                        )
+                    )
+                    break
+                }
+                emit(.engineRequest(requestId: requestId, request: .appUpdate(op)))
             default:
                 emit(.error(message:"engine_request unknown kind: \(kind)"))
             }

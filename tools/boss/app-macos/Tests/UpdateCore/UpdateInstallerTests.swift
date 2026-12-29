@@ -465,6 +465,18 @@ extension UpdateInstallerTests {
     private var installParent: URL { tempRoot.appendingPathComponent("Applications", isDirectory: true) }
     private var installBundle: URL { installParent.appendingPathComponent("Boss.app", isDirectory: true) }
 
+    func testOperatorSwapCandidateInstallsOnlyTheCheckedVersion() {
+        plantReadyVersion("1.0.100")
+        let installer = makeInstaller()
+        guard case .refused = installer.operatorSwapCandidate(target: v("1.0.99"), currentVersion: v("1.0.0")) else {
+            return XCTFail("a different staged version must be refused")
+        }
+        guard case .staged(let ready) = installer.operatorSwapCandidate(
+            target: v("1.0.100"), currentVersion: v("1.0.0"))
+        else { return XCTFail("the checked version is staged") }
+        XCTAssertEqual(ready.version, v("1.0.100"))
+    }
+
     private func v(_ s: String) -> VersionTuple { VersionTuple.parse(s)! }
 
     private func makeInstaller() -> UpdateInstaller {

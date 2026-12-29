@@ -16,6 +16,13 @@ service SettingsService {
     option idempotency_level = IDEMPOTENT;
   }
   rpc UpdateHostTags(UpdateHostTagsRequest) returns (UpdateHostTagsResponse);
+  // Idempotent: a second call joins the update already running.
+  rpc StartAppUpdate(StartAppUpdateRequest) returns (AppUpdateResponse) {
+    option idempotency_level = IDEMPOTENT;
+  }
+  rpc GetAppUpdateStatus(GetAppUpdateStatusRequest) returns (AppUpdateResponse) {
+    option idempotency_level = NO_SIDE_EFFECTS;
+  }
 }
 
 message Host {
@@ -83,3 +90,32 @@ message UpdateHostTagsRequest {
   repeated string remove = 3;
 }
 message UpdateHostTagsResponse { Host host = 1; }
+
+message StartAppUpdateRequest {
+  // When true, report current and available versions and do not download,
+  // even if the app is in automatic mode.
+  bool check_only = 1;
+}
+message GetAppUpdateStatusRequest {}
+enum AppUpdateStatus {
+  APP_UPDATE_STATUS_UNSPECIFIED = 0;
+  APP_UPDATE_STATUS_IDLE = 1;
+  APP_UPDATE_STATUS_CHECKING = 2;
+  APP_UPDATE_STATUS_AVAILABLE = 3;
+  APP_UPDATE_STATUS_DOWNLOADING = 4;
+  APP_UPDATE_STATUS_INSTALLING = 5;
+  APP_UPDATE_STATUS_RESTARTING = 6;
+  APP_UPDATE_STATUS_UP_TO_DATE = 7;
+  APP_UPDATE_STATUS_FAILED = 8;
+  APP_UPDATE_STATUS_ROLLED_BACK = 9;
+  APP_UPDATE_STATUS_REFUSED = 10;
+}
+message AppUpdateResponse {
+  AppUpdateStatus status = 1;
+  optional string from = 2;
+  optional string to = 3;
+  optional string attempt = 4;
+  optional string reason = 5;
+  string app_version = 6;
+  string engine_version = 7;
+}

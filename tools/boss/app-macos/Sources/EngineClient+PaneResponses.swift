@@ -143,6 +143,25 @@ extension EngineClient {
         ])
     }
 
+    func sendAppUpdateResponse(requestId: String, snapshot: EngineAppUpdateSnapshot) {
+        var ok: [String: Any] = [
+            "status": snapshot.status.rawValue,
+            "app_version": snapshot.appVersion,
+        ]
+        if let from = snapshot.from { ok["from"] = from }
+        if let to = snapshot.to { ok["to"] = to }
+        if let attempt = snapshot.attempt { ok["attempt"] = attempt }
+        if let reason = snapshot.reason { ok["reason"] = reason }
+        sendLine([
+            "type": "engine_response",
+            "request_id": requestId,
+            "response": [
+                "kind": "app_update",
+                "result": ["Ok": ok],
+            ],
+        ])
+    }
+
     private func engineToAppErrorPayload(_ error: EngineSpawnError) -> [String: Any] {
         switch error {
         case .noAvailableSlot:

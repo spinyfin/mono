@@ -17,7 +17,8 @@ use boss_engine::work::{
 };
 use boss_feature_flags::{CLIENT_OPERATOR_API_FLAG, FeatureFlagsStore};
 use boss_protocol::{
-    Confidence, CoordinatorAccess, CreateProjectInput, EffortLevel, FrontendRequest, ProjectPlan, ProjectPlanEntry,
+    AppUpdatePhase, AppUpdateResult, Confidence, CoordinatorAccess, CreateProjectInput, EffortLevel,
+    EngineToAppRequest, EngineToAppResponse, FrontendRequest, ProjectPlan, ProjectPlanEntry,
     ProjectPlanProposalPayload, ProposalKind, ProposalState, TaskKind,
 };
 use boss_work_db_fixtures::WorkDbFixtures;
@@ -58,6 +59,27 @@ impl OperatorRuntime for TestRuntime {
 
     fn admit_local_request(&self, _peer_pid: Option<i32>, _request: &FrontendRequest) -> Result<(), Box<Status>> {
         Ok(())
+    }
+
+    async fn send_to_app(
+        &self,
+        _request: EngineToAppRequest,
+        _wait: std::time::Duration,
+    ) -> Result<EngineToAppResponse, Box<Status>> {
+        Ok(EngineToAppResponse::AppUpdate {
+            result: Ok(AppUpdateResult {
+                status: AppUpdatePhase::UpToDate,
+                from: Some("1.0.0".into()),
+                to: None,
+                attempt: None,
+                reason: None,
+                app_version: "1.0.0".into(),
+            }),
+        })
+    }
+
+    fn engine_version(&self) -> String {
+        "1.0.0".into()
     }
 }
 

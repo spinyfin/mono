@@ -293,6 +293,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// file straight back to Boss's own `application(_:open:)`.
     var chatModel: ChatViewModel? {
         didSet {
+            if let chatModel {
+                OperatorAppUpdateDriver.shared.attach(updateModel: updateModel, chat: chatModel)
+            }
             chatModel?.onDesignRendererWired = { [weak self] in
                 self?.flushPendingMarkdownOpens()
             }

@@ -112,7 +112,7 @@ async fn hosts_crud_and_provisioning_preserve_registry_state() {
             .any(|cap| cap.capability == "os=linux" && cap.source == "auto")
     );
 
-    *clients.provisioning.lock().unwrap() = WrapperPushOutcome::Failed {
+    *clients.hooks.provisioning.lock().unwrap() = WrapperPushOutcome::Failed {
         kind: "connection_lost".into(),
         detail: "SSH refused".into(),
     };
@@ -131,7 +131,7 @@ async fn hosts_crud_and_provisioning_preserve_registry_state() {
         .db
         .record_host_dispatch_failure("remote", "old failure")
         .unwrap();
-    *clients.provisioning.lock().unwrap() = WrapperPushOutcome::Ok {
+    *clients.hooks.provisioning.lock().unwrap() = WrapperPushOutcome::Ok {
         version: "new-version".into(),
         capabilities: vec!["arch=arm64".into()],
     };
@@ -258,7 +258,7 @@ async fn handler_admission_refusal_returns_permission_denied_without_writing() {
         .add_host("existing", "user@host", 1, &["keep".into()])
         .unwrap();
 
-    *clients.admit_denial.lock().unwrap() = Some(Box::new(|request| match request {
+    *clients.hooks.admit_denial.lock().unwrap() = Some(Box::new(|request| match request {
         FrontendRequest::ListHosts
         | FrontendRequest::GetHost { .. }
         | FrontendRequest::AddHost { .. }

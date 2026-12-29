@@ -377,6 +377,22 @@ final class UpdateModelTests: XCTestCase {
         XCTAssertEqual(count, 1, "automatic mode should download/stage exactly once")
     }
 
+    func testCheckNowAutoStageFalseDoesNotDownloadInAutomaticMode() async throws {
+        defaults.set("automatic", forKey: "boss.update.mode")
+        let recorder = StagedRecorder()
+        let model = makeModel(result: .availableMock, stager: recorder.stager())
+
+        await model.checkNow(autoStage: false)
+        await model.awaitStagingForTesting()
+
+        XCTAssertEqual(model.downloadState, .idle)
+        let count = await recorder.count
+        XCTAssertEqual(count, 0, "operator --check must not download even in automatic mode")
+        guard case .available = model.lastCheckResult else {
+            return XCTFail("check should still report the available update")
+        }
+    }
+
     func testDownloadProgressPlumbsIntoDownloadStateWhileDownloading() async throws {
         defaults.set("automatic", forKey: "boss.update.mode")
         let gate = ProgressGate()

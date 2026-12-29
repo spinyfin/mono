@@ -14,7 +14,8 @@ use boss_client_grpc::{
 use boss_client_operator::{OperatorRuntime, OperatorServices};
 use boss_feature_flags::{CLIENT_OPERATOR_API_FLAG, FeatureFlagsStore};
 use boss_protocol::{
-    Confidence, CoordinatorAccess, CreateProjectInput, EffortLevel, FrontendRequest, ProjectPlan, ProjectPlanEntry,
+    AppUpdatePhase, AppUpdateResult, Confidence, CoordinatorAccess, CreateProjectInput, EffortLevel,
+    EngineToAppRequest, EngineToAppResponse, FrontendRequest, ProjectPlan, ProjectPlanEntry,
     ProjectPlanProposalPayload, ProposalKind, ProposalState, TaskKind,
 };
 use boss_protocol_client::negotiate::{WIRE_EPOCH, WIRE_EPOCH_METADATA};
@@ -32,16 +33,47 @@ use tokio::sync::watch;
 use tonic::transport::{Certificate, Channel, ClientTlsConfig, Endpoint};
 use tonic::{Code, Request, Status};
 
+mod app_update;
 mod hosts;
 
 type AdmitDenialCheck = Box<dyn Fn(&FrontendRequest) -> Option<String> + Send + Sync>;
 type SharedAdmitDenial = Arc<std::sync::Mutex<Option<AdmitDenialCheck>>>;
+type AppUpdateReply = Result<EngineToAppResponse, Box<Status>>;
+type AppUpdateHandler = Box<dyn FnMut(&EngineToAppRequest) -> AppUpdateReply + Send>;
+
+struct AppUpdateScript {
+    calls: Vec<EngineToAppRequest>,
+    next: AppUpdateHandler,
+}
+
+impl Default for AppUpdateScript {
+    fn default() -> Self {
+        Self {
+            calls: Vec::new(),
+            next: Box::new(|_| Ok(up_to_date_app_update())),
+        }
+    }
+}
+
+fn up_to_date_app_update() -> EngineToAppResponse {
+    EngineToAppResponse::AppUpdate {
+        result: Ok(AppUpdateResult {
+            status: AppUpdatePhase::UpToDate,
+            from: Some("1.0.0".into()),
+            to: None,
+            attempt: None,
+            reason: None,
+            app_version: "1.0.0".into(),
+        }),
+    }
+}
 
 struct TestRuntime {
     db: WorkDb,
     flags: Arc<FeatureFlagsStore>,
     provisioning: Arc<std::sync::Mutex<boss_protocol::WrapperPushOutcome>>,
     admit_denial: SharedAdmitDenial,
+    app_update: Arc<std::sync::Mutex<AppUpdateScript>>,
 }
 
 #[async_trait::async_trait]
@@ -71,6 +103,20 @@ impl OperatorRuntime for TestRuntime {
         }
         Ok(())
     }
+
+    async fn send_to_app(
+        &self,
+        request: EngineToAppRequest,
+        _wait: std::time::Duration,
+    ) -> Result<EngineToAppResponse, Box<Status>> {
+        let mut script = self.app_update.lock().unwrap();
+        script.calls.push(request.clone());
+        (script.next)(&request)
+    }
+
+    fn engine_version(&self) -> String {
+        "1.0.0".into()
+    }
 }
 
 struct TestAdmission {
@@ -93,12 +139,18 @@ impl LocalOperationAdmission for TestAdmission {
     }
 }
 
+struct TestHooks {
+    provisioning: Arc<std::sync::Mutex<boss_protocol::WrapperPushOutcome>>,
+    admit_denial: SharedAdmitDenial,
+    app_update: Arc<std::sync::Mutex<AppUpdateScript>>,
+}
+
 struct TestClients {
     local: WorkCatalogServiceClient<Channel>,
     remote: WorkCatalogServiceClient<Channel>,
     hosts: boss_protocol_client_operator::v1::settings_service_client::SettingsServiceClient<Channel>,
-    provisioning: Arc<std::sync::Mutex<boss_protocol::WrapperPushOutcome>>,
-    admit_denial: SharedAdmitDenial,
+    hosts_remote: boss_protocol_client_operator::v1::settings_service_client::SettingsServiceClient<Channel>,
+    hooks: TestHooks,
 }
 
 struct Fixture {
@@ -125,11 +177,13 @@ impl Fixture {
             capabilities: vec!["os=linux".into()],
         }));
         let admit_denial: SharedAdmitDenial = Arc::new(std::sync::Mutex::new(None));
+        let app_update = Arc::new(std::sync::Mutex::new(AppUpdateScript::default()));
         let operator = Arc::new(OperatorServices::new(Arc::new(TestRuntime {
             db: db.clone(),
             flags: flags.clone(),
             provisioning: provisioning.clone(),
             admit_denial: admit_denial.clone(),
+            app_update: app_update.clone(),
         })));
         let server = ClientServer::start_with_coordinator(
             ClientServerStart::builder()
@@ -176,13 +230,19 @@ impl Fixture {
                 server,
             },
             TestClients {
-                provisioning,
-                admit_denial,
                 hosts: boss_protocol_client_operator::v1::settings_service_client::SettingsServiceClient::new(
                     local.clone(),
                 ),
+                hosts_remote: boss_protocol_client_operator::v1::settings_service_client::SettingsServiceClient::new(
+                    remote.clone(),
+                ),
                 local: WorkCatalogServiceClient::new(local),
                 remote: WorkCatalogServiceClient::new(remote),
+                hooks: TestHooks {
+                    provisioning,
+                    admit_denial,
+                    app_update,
+                },
             },
         )
     }

@@ -2,10 +2,15 @@
 //! admission callback to `ServerState`.
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use boss_client_grpc::{LocalOperationAdmission, Status};
 use boss_client_operator::OperatorRuntime;
-use boss_protocol::{CoordinatorAccess, FrontendRequest, WorkerTierDenial, WorkerTierDenialReason};
+use boss_execution_contracts::SendToAppError;
+use boss_protocol::{
+    CoordinatorAccess, EngineToAppRequest, EngineToAppResponse, FrontendRequest, WorkerTierDenial,
+    WorkerTierDenialReason,
+};
 use boss_work_db::WorkDb;
 
 use super::ServerState;
@@ -83,5 +88,34 @@ impl OperatorRuntime for AppOperatorRuntime {
             None => Ok(()),
             Some(denial) => Err(Box::new(Status::permission_denied(denial.message))),
         }
+    }
+
+    async fn send_to_app(
+        &self,
+        request: EngineToAppRequest,
+        wait: Duration,
+    ) -> Result<EngineToAppResponse, Box<Status>> {
+        match self.state.send_to_app(request, wait).await {
+            Ok(response) => Ok(response),
+            Err(SendToAppError::NotRegistered) => Err(Box::new(Status::failed_precondition(
+                "no Boss app session is registered — launch (or relaunch) the Boss app (`open -a Boss`) and try again",
+            ))),
+            Err(SendToAppError::Timeout) => Err(Box::new(Status::deadline_exceeded(
+                "the Boss app did not answer the update request; this build is too old to support `bossctl update`",
+            ))),
+            Err(SendToAppError::AppDisconnected) => {
+                Err(Box::new(Status::unavailable("app disconnected before responding")))
+            }
+            Err(SendToAppError::SessionWedged) => Err(Box::new(Status::unavailable(
+                "app session outbound queue is saturated; request could not be delivered",
+            ))),
+            Err(SendToAppError::ResponseKindMismatch(kind)) => Err(Box::new(Status::internal(format!(
+                "app returned unexpected response kind {kind}"
+            )))),
+        }
+    }
+
+    fn engine_version(&self) -> String {
+        boss_engine_runtime::build_info::version().to_owned()
     }
 }

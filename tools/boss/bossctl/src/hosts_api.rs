@@ -239,6 +239,30 @@ mod tests {
                 host: Some(Self::host(request.into_inner().id)),
             }))
         }
+
+        async fn start_app_update(
+            &self,
+            _request: Request<proto::StartAppUpdateRequest>,
+        ) -> Result<Response<proto::AppUpdateResponse>, Status> {
+            Ok(Response::new(proto::AppUpdateResponse {
+                status: proto::AppUpdateStatus::UpToDate as i32,
+                app_version: "1.0.0".into(),
+                engine_version: "1.0.0".into(),
+                ..Default::default()
+            }))
+        }
+
+        async fn get_app_update_status(
+            &self,
+            _request: Request<proto::GetAppUpdateStatusRequest>,
+        ) -> Result<Response<proto::AppUpdateResponse>, Status> {
+            Ok(Response::new(proto::AppUpdateResponse {
+                status: proto::AppUpdateStatus::UpToDate as i32,
+                app_version: "1.0.0".into(),
+                engine_version: "1.0.0".into(),
+                ..Default::default()
+            }))
+        }
     }
 
     #[tokio::test(start_paused = true)]

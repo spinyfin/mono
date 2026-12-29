@@ -115,6 +115,22 @@ impl ApiClient {
         Self::connect_with(discover(socket_path.as_deref())?, permission_hint).await
     }
 
+    /// One attempt against an already-running engine. Never autostarts: the
+    /// app replaces the engine during `bossctl update`, so starting a new
+    /// one here would race the relaunch.
+    pub(crate) async fn try_connect_no_autostart(
+        socket_path: &Option<String>,
+        permission_hint: PermissionHint,
+    ) -> Result<Option<Self>> {
+        let discovery = discover(socket_path.as_deref())?
+            .with_autostart(false)
+            .with_retry_overrides(true, None);
+        match Self::connect_with(discovery, permission_hint).await {
+            Ok(client) => Ok(Some(client)),
+            Err(_) => Ok(None),
+        }
+    }
+
     /// [`Self::connect`] for a command that also reads the state directory
     /// directly: `--state-root`, `BOSS_DB_PATH` and the socket overrides must
     /// all name the same engine.
