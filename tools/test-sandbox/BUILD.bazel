@@ -1,7 +1,9 @@
+load("@build_bazel_rules_apple//apple:macos.bzl", "macos_unit_test")
+load("@build_bazel_rules_swift//swift:swift.bzl", "swift_library")
 load("@rules_rust//rust:defs.bzl", "rust_test")
 load("@rules_shell//shell:sh_binary.bzl", "sh_binary")
 load("@rules_shell//shell:sh_test.bzl", "sh_test")
-load(":defs.bzl", "network_enabled_rust_test")
+load(":defs.bzl", "XCODE_TEST_ENV", "network_enabled_rust_test")
 load(":macos_direct_test_runner.bzl", "macos_direct_test_runner")
 load(
     ":repositories_test.bzl",
@@ -10,6 +12,10 @@ load(
     "linux_runtime_repository_test",
     "linux_runtime_tool_digest_is_fingerprinted_test",
     "macos_runtime_repository_test",
+)
+
+package(
+    features = ["swift.treat_warnings_as_errors"],
 )
 
 linux_runtime_repository_test(name = "linux_runtime_repository_test")
@@ -163,6 +169,43 @@ sh_test(
     size = "small",
     srcs = ["test_filter_guard_test.sh"],
     data = [":test_filter_fixture"],
+)
+
+# Fixture for :macos_xctest_filter_guard_test. Tagged manual: the guard drives
+# the generated runner with TESTBRIDGE_TEST_ONLY set or cleared explicitly.
+swift_library(
+    name = "macos_xctest_filter_fixture_lib",
+    testonly = True,
+    srcs = ["macos_xctest_filter_fixture.swift"],
+    copts = [
+        "-swift-version",
+        "6",
+    ],
+    module_name = "MacOSXCTestFilterFixture",
+    target_compatible_with = ["@platforms//os:macos"],
+)
+
+macos_unit_test(
+    name = "macos_xctest_filter_fixture",
+    size = "small",
+    env = XCODE_TEST_ENV,
+    minimum_os_version = "15.0",
+    runner = "//tools/test-sandbox:macos_direct_test_runner",
+    tags = ["manual"],
+    target_compatible_with = ["@platforms//os:macos"],
+    deps = [":macos_xctest_filter_fixture_lib"],
+)
+
+# Asserts `bazel test --test_filter=...` actually restricts the direct macOS
+# XCTest runner, fails loudly on an empty or unsupported filter, and still
+# reports a genuine XCTest failure under a filter.
+sh_test(
+    name = "macos_xctest_filter_guard_test",
+    size = "small",
+    srcs = ["macos_xctest_filter_guard_test.sh"],
+    data = [":macos_xctest_filter_fixture"],
+    env = {"MONO_TEST_XCODE_TOOLCHAIN": "1"},
+    target_compatible_with = ["@platforms//os:macos"],
 )
 
 # Scale regression for the same wrapper's sharding path. Drives the wrapper

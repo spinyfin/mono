@@ -541,21 +541,45 @@ The guard could not have passed on any host, under any configuration. It had sim
 - [Test target tags](https://bazel.build/reference/be/common-definitions#common-attributes-tests) — `requires-network`, `no-sandbox`, `local`, `manual`, `flaky`.
 - `sandbox-exec(1)` and Apple's Seatbelt profile language are undocumented by Apple; the profile syntax used here is the same dialect Bazel's own `darwin-sandbox` emits.
 
+## Direct macOS XCTest runner and `--test_filter`
+
+`macos_direct_test_runner` runs hostless `macos_unit_test` bundles with the pinned Xcode `xctest` tool inside the test action. Bazel passes `--test_filter` to that action as `TESTBRIDGE_TEST_ONLY`. The runner forwards a nonempty value as `xctest -XCTest <identifiers> <bundle>` — the selection form the tool documents:
+
+```
+xctest [-XCTest <TestClassOne/testMethodA>(,...)] <path to test bundle>
+```
+
+Supported identifiers, comma-separated when selecting more than one:
+
+| Filter                                  | What runs                                      |
+| --------------------------------------- | ---------------------------------------------- |
+| `PRDiffNativeViewTests`                 | every method on that class                     |
+| `PRDiffNativeViewTests/testName`        | that one method                                |
+| `BossTestsShard4.PRDiffNativeViewTests` | the same class, with an optional module prefix |
+| `AlphaTests,BetaTests`                  | every method on both classes                   |
+
+A module prefix is optional. The pinned `xctest` matches Swift classes by the XCTest class name (`PRDiffNativeViewTests`); `Module.Class` is accepted when that is how the bundle registers the class. Method names use a slash, not a dot.
+
+A filter that matches no test exits nonzero and names the filter (`matched none of the tests`). Syntax this runner does not support — globs (`Foo*`), `Class.method` as a method separator, Objective-C `-[Class method]` selectors, whitespace — also exits nonzero and **does not** run the bundle. An unset or empty `TESTBRIDGE_TEST_ONLY` still runs the full bundle; coverage (`LLVM_PROFILE_FILE` / `llvm-cov`) and `TEST_PREMATURE_EXIT_FILE` are unchanged, including when a supported filter is set.
+
+Guarded by `//tools/test-sandbox:macos_xctest_filter_guard_test`, which drives the generated runner the same way `test_filter_guard_test` drives the `rust_test` wrapper.
+
 ## File map
 
-| File                                           | Purpose                                                                                                                                                                                                                             |
-| ---------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `hermetic_test_wrapper.sh`                     | The `--run_under` wrapper. Builds the macOS Seatbelt profile, sets the audited `PATH`, unsets credentials, creates the short private temp root, captures stacks before `TEST_TIMEOUT` and on TERM, and cleans up the process group. |
-| `repositories.bzl`                             | `test_runtime_repository` — resolves the audited host tools (`bash`, `git`, `python3`, …) and declares them as symlinks, so the wrapper's `PATH` contains only declared inputs.                                                     |
-| `runtime_symlink_guard_test.sh`                | Asserts every `bin/<tool>` of the runtime is a symlink straight to its audited host path, so a change back to shipped copies is caught without a remote run.                                                                        |
-| `host_tool_symlink_guard_test.sh`              | The same assertion for one host tool that `host_tool_symlink` declares; the packages allowed to use `@host_lsof`, `@worker_zsh`, and `@codex_probe_runtime` run it.                                                                 |
-| `host_tmux_bundle_guard_test.sh`               | Asserts the macOS `host_tmux` bundle is self-contained: `tmux.bin` is beside `tmux` in the runfiles and every load command resolves to the system or to a bundled dylib. Skipped on a host with no tmux to bundle.                  |
-| `hermeticity_guard_test.rs`                    | The guards. Every property in the table above is asserted here. Built twice: `hermeticity_guard_test` and `xcode_capability_guard_test` (the latter with `MONO_TEST_XCODE_TOOLCHAIN=1`).                                            |
-| `linux_policy_source_test.sh`                  | Pins the exact `.bazelrc` / wrapper / `defs.bzl` strings so the policy cannot be silently relaxed.                                                                                                                                  |
-| `linux_remote_action_sandbox.sh`               | The per-action sandbox a Linux remote worker runs every action in. The workers install a copy; this file is the one they must match.                                                                                                |
-| `dev_remote_source_test.sh`                    | Pins the `.bazelrc` lines behind remote execution from a developer's Mac: their configs, their order, and that no endpoint or other selection of `dev-remote` is in the repository.                                                 |
-| `network_opt_in_test.rs`                       | Asserts the opt-in actually reaches the platform sandbox, so `network_enabled_rust_test` is not a no-op.                                                                                                                            |
-| `defs.bzl`                                     | `network_enabled_rust_test` and `network_enabled_twin_test` — the sanctioned ways to opt a target into external network access.                                                                                                     |
-| `cleanup_child.sh`, `cleanup_guard_test.sh`    | Assert that ending a test action tears down the whole test process group and removes the private root, rather than leaking processes and temp dirs. Covers a normal exit, an interrupted wrapper, and a wrapper killed outright.    |
-| `xcodebuild.sh`                                | `PATH` shim that refuses unless the target carries the Xcode capability marker, then redirects derived data into the private root.                                                                                                  |
-| `macos_direct_test_runner.bzl`, `.template.sh` | An XCTest runner that stays inside the test action instead of delegating to a host process.                                                                                                                                         |
+| File                                                                     | Purpose                                                                                                                                                                                                                             |
+| ------------------------------------------------------------------------ | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `hermetic_test_wrapper.sh`                                               | The `--run_under` wrapper. Builds the macOS Seatbelt profile, sets the audited `PATH`, unsets credentials, creates the short private temp root, captures stacks before `TEST_TIMEOUT` and on TERM, and cleans up the process group. |
+| `repositories.bzl`                                                       | `test_runtime_repository` — resolves the audited host tools (`bash`, `git`, `python3`, …) and declares them as symlinks, so the wrapper's `PATH` contains only declared inputs.                                                     |
+| `runtime_symlink_guard_test.sh`                                          | Asserts every `bin/<tool>` of the runtime is a symlink straight to its audited host path, so a change back to shipped copies is caught without a remote run.                                                                        |
+| `host_tool_symlink_guard_test.sh`                                        | The same assertion for one host tool that `host_tool_symlink` declares; the packages allowed to use `@host_lsof`, `@worker_zsh`, and `@codex_probe_runtime` run it.                                                                 |
+| `host_tmux_bundle_guard_test.sh`                                         | Asserts the macOS `host_tmux` bundle is self-contained: `tmux.bin` is beside `tmux` in the runfiles and every load command resolves to the system or to a bundled dylib. Skipped on a host with no tmux to bundle.                  |
+| `hermeticity_guard_test.rs`                                              | The guards. Every property in the table above is asserted here. Built twice: `hermeticity_guard_test` and `xcode_capability_guard_test` (the latter with `MONO_TEST_XCODE_TOOLCHAIN=1`).                                            |
+| `linux_policy_source_test.sh`                                            | Pins the exact `.bazelrc` / wrapper / `defs.bzl` strings so the policy cannot be silently relaxed.                                                                                                                                  |
+| `linux_remote_action_sandbox.sh`                                         | The per-action sandbox a Linux remote worker runs every action in. The workers install a copy; this file is the one they must match.                                                                                                |
+| `dev_remote_source_test.sh`                                              | Pins the `.bazelrc` lines behind remote execution from a developer's Mac: their configs, their order, and that no endpoint or other selection of `dev-remote` is in the repository.                                                 |
+| `network_opt_in_test.rs`                                                 | Asserts the opt-in actually reaches the platform sandbox, so `network_enabled_rust_test` is not a no-op.                                                                                                                            |
+| `defs.bzl`                                                               | `network_enabled_rust_test` and `network_enabled_twin_test` — the sanctioned ways to opt a target into external network access.                                                                                                     |
+| `cleanup_child.sh`, `cleanup_guard_test.sh`                              | Assert that ending a test action tears down the whole test process group and removes the private root, rather than leaking processes and temp dirs. Covers a normal exit, an interrupted wrapper, and a wrapper killed outright.    |
+| `xcodebuild.sh`                                                          | `PATH` shim that refuses unless the target carries the Xcode capability marker, then redirects derived data into the private root.                                                                                                  |
+| `macos_direct_test_runner.bzl`, `.template.sh`                           | An XCTest runner that stays inside the test action instead of delegating to a host process. Honours `TESTBRIDGE_TEST_ONLY` (`bazel test --test_filter`).                                                                            |
+| `macos_xctest_filter_fixture.swift`, `macos_xctest_filter_guard_test.sh` | Guard that the direct runner restricts, fails empty/unsupported filters, and still reports a genuine XCTest failure under a filter.                                                                                                 |
