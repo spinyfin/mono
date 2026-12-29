@@ -592,6 +592,7 @@ fn apply_verb(
         | ProposalKind::ReviewVerdict
         | ProposalKind::FindingDisposition
         | ProposalKind::FindingDecision
+        | ProposalKind::MergeIntentReview
         | ProposalKind::ReviewOutcomes
         | ProposalKind::RunDone
         | ProposalKind::Wait => Err(VerbError::Internal(anyhow::anyhow!(

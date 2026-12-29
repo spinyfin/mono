@@ -658,6 +658,7 @@ fn proposal_kinds_split_into_worker_only_shared_and_progression_verbs() {
         ProposalKind::ReviewVerdict,
         ProposalKind::FindingDisposition,
         ProposalKind::FindingDecision,
+        ProposalKind::MergeIntentReview,
     ] {
         assert!(
             !proposal_kind_decision(RpcTier::Progression, kind).is_allowed(),
