@@ -493,6 +493,8 @@ fn guard_tokens(mut estimate: ExperimentMetricEstimate, t: &ArmSamples, c: &ArmS
         treatment: units(t),
         control: units(c),
         cache_writes: compare_cache_writes(&t.token_writes, &c.token_writes),
+        treatment_unrecorded_share: t.token_writes.unrecorded_share(),
+        control_unrecorded_share: c.token_writes.unrecorded_share(),
         interval: estimate
             .difference
             .zip(estimate.interval_low)

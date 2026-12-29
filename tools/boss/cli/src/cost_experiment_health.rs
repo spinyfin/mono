@@ -344,4 +344,45 @@ mod tests {
             "{text}"
         );
     }
+
+    #[test]
+    fn a_cannot_tell_headline_prints_the_reason_interval_and_caveat() {
+        let cohort = serde_json::json!({
+            "sample_ratio": {"treatment_families": 40, "control_families": 40,
+                "expected_treatment_share": 0.5, "two_sided_p_value": 1.0,
+                "warning": false},
+            "arms": [],
+            "excluded": [],
+            "verdict": {
+                "state": "cannot_tell",
+                "metric": "Mean tokens / merged family",
+                "treatment": 195.0,
+                "control": 200.0,
+                "delta": -5.0,
+                "interval_low": -6.0,
+                "interval_high": -4.0,
+                "treatment_measured_families": 40,
+                "control_measured_families": 40,
+                "detail": "Approximate 95% interval, clustered by family.",
+                "cannot_tell_reason": "cache writes cannot be compared between the arms",
+                "caveats": [
+                    "Cache writes are recorded nowhere for 2 treatment and 0 control runs, so their totals omit them."
+                ]
+            }
+        });
+        let health: ExperimentHealth =
+            serde_json::from_value(serde_json::json!({"overall": cohort, "by_driver": []})).unwrap();
+        let text = verdict_lines(&health).join("\n");
+        assert!(
+            text.contains("Cannot tell: cache writes cannot be compared between the arms"),
+            "{text}"
+        );
+        assert!(text.contains("delta -5, approximate 95% interval -6 to -4"), "{text}");
+        assert!(
+            text.contains(
+                "Cache writes are recorded nowhere for 2 treatment and 0 control runs, so their totals omit them."
+            ),
+            "{text}"
+        );
+    }
 }

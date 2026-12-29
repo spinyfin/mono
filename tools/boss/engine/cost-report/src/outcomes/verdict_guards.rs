@@ -33,7 +33,15 @@ impl CacheWriteReporting {
     /// without cache writes.
     pub(super) fn count(&mut self, run: &CostRunRecord, without_cache_writes: bool) -> i64 {
         let driver = crate::record_driver_slug(run);
-        if run.cache_creation_tokens.is_some() {
+        // Historical Codex (and other in-input drivers) may store a placeholder
+        // 0; that is not a separately reported class. A positive count is.
+        let separately_reported = match run.cache_creation_tokens {
+            Some(n) if n > 0 => true,
+            Some(0) if driver.is_some_and(driver_counts_cache_writes_as_input) => false,
+            Some(_) => true,
+            None => false,
+        };
+        if separately_reported {
             self.separate += 1;
         } else if driver.is_some_and(driver_counts_cache_writes_as_input) {
             self.in_input += 1;
@@ -47,7 +55,7 @@ impl CacheWriteReporting {
         }
     }
 
-    fn unrecorded_share(&self) -> f64 {
+    pub(super) fn unrecorded_share(&self) -> f64 {
         share(self.unrecorded, self.separate + self.in_input + self.unrecorded)
     }
 }
@@ -154,11 +162,15 @@ impl Guard {
     }
 }
 
+#[derive(bon::Builder)]
 pub(super) struct GuardInputs {
     pub ratio_warning: bool,
     pub treatment: ArmUnits,
     pub control: ArmUnits,
     pub cache_writes: CacheWriteComparison,
+    /// Share of counted runs whose cache writes are recorded nowhere.
+    pub treatment_unrecorded_share: f64,
+    pub control_unrecorded_share: f64,
     /// `None` when the measured sample is too small for an interval.
     pub interval: Option<Interval>,
 }
@@ -170,6 +182,8 @@ pub(super) fn tripped(inputs: &GuardInputs) -> Vec<Guard> {
         treatment,
         control,
         cache_writes,
+        treatment_unrecorded_share,
+        control_unrecorded_share,
         interval,
     } = inputs;
     // Left-out units are assumed to be worth, in both arms alike, between
@@ -179,6 +193,13 @@ pub(super) fn tripped(inputs: &GuardInputs) -> Vec<Guard> {
     // zero claims no effect to explain.
     let gap = (treatment.left_out_share() - control.left_out_share()).abs();
     let uneven = gap > 0.0 && interval.is_some_and(|i| i.excludes_zero() && gap >= i.relative_effect());
+    // AllTokens is allowed while unrecorded-write shares differ by at most 5
+    // points, but those omitted writes can still be the whole directional
+    // effect. The same gap-vs-effect rule as left-out units then stops it.
+    let write_gap = (treatment_unrecorded_share - control_unrecorded_share).abs();
+    let unrecorded_explains = *cache_writes == CacheWriteComparison::AllTokens
+        && write_gap > 0.0
+        && interval.is_some_and(|i| i.excludes_zero() && write_gap >= i.relative_effect());
     [
         (*ratio_warning, Guard::SampleRatio),
         (
@@ -187,7 +208,7 @@ pub(super) fn tripped(inputs: &GuardInputs) -> Vec<Guard> {
         ),
         (uneven, Guard::UnevenMissing),
         (
-            *cache_writes == CacheWriteComparison::NoFairComparison,
+            *cache_writes == CacheWriteComparison::NoFairComparison || unrecorded_explains,
             Guard::CacheWrites,
         ),
         (interval.is_some_and(|i| i.low == i.high), Guard::NoVariation),
@@ -223,7 +244,18 @@ pub(super) fn sentence(guard: Guard, inputs: &GuardInputs, sample_ratio: &str, u
             percent(control.left_out_share()),
             percent(interval.map_or(0.0, |i| i.relative_effect())),
         ),
-        Guard::CacheWrites => "One arm has more runs that record no cache writes, and the other arm's writes are counted inside its input, so they cannot be taken out of both.".to_owned(),
+        Guard::CacheWrites => {
+            if inputs.cache_writes == CacheWriteComparison::AllTokens {
+                format!(
+                    "The arms omit cache writes from {} (treatment) and {} (control) of their runs, a gap large enough to explain a {} difference.",
+                    percent(inputs.treatment_unrecorded_share),
+                    percent(inputs.control_unrecorded_share),
+                    percent(interval.map_or(0.0, |i| i.relative_effect())),
+                )
+            } else {
+                "One arm has more runs that record no cache writes, and the other arm's writes are counted inside its input, so they cannot be taken out of both.".to_owned()
+            }
+        }
         Guard::NoVariation => "The measured samples show no variation, so there is no interval to judge.".to_owned(),
     }
 }
@@ -302,6 +334,8 @@ mod tests {
             treatment: arm(40, 0),
             control: arm(40, 0),
             cache_writes: CacheWriteComparison::AllTokens,
+            treatment_unrecorded_share: 0.0,
+            control_unrecorded_share: 0.0,
             interval: Some(around(-50.0, 1.0)),
         }
     }
@@ -374,6 +408,95 @@ mod tests {
         );
         assert_eq!(
             compare_cache_writes(&claude, &writes(0, 18, 2)),
+            CacheWriteComparison::NoFairComparison
+        );
+    }
+
+    #[test]
+    fn unrecorded_writes_that_could_explain_the_effect_stop_all_tokens() {
+        let writes = |separate, in_input, unrecorded| CacheWriteReporting {
+            separate,
+            in_input,
+            unrecorded,
+        };
+        // 5% unrecorded on treatment (Codex in input + agy-3p omitted), none on
+        // control (Claude separate). Share tolerance still picks AllTokens.
+        let treatment = writes(0, 950, 50);
+        let control = writes(1_000, 0, 0);
+        assert_eq!(
+            compare_cache_writes(&treatment, &control),
+            CacheWriteComparison::AllTokens
+        );
+        let at_bound = Interval {
+            delta: -5.0,
+            low: -6.35,
+            high: -3.65,
+            control: 200.0,
+        };
+        let below = Interval {
+            delta: -4.0,
+            low: -5.2,
+            high: -2.8,
+            control: 200.0,
+        };
+        let large = Interval {
+            delta: -80.0,
+            low: -90.0,
+            high: -70.0,
+            control: 200.0,
+        };
+        let judge = |unrecorded, interval| {
+            tripped(&GuardInputs {
+                cache_writes: CacheWriteComparison::AllTokens,
+                treatment_unrecorded_share: unrecorded,
+                control_unrecorded_share: 0.0,
+                interval: Some(interval),
+                ..inputs()
+            })
+        };
+        assert_eq!(judge(0.05, at_bound), [Guard::CacheWrites]);
+        assert_eq!(judge(0.04, below), [Guard::CacheWrites]);
+        assert_eq!(judge(0.05, large), []);
+    }
+
+    fn run_with(driver: &str, cache_creation: Option<i64>) -> CostRunRecord {
+        CostRunRecord::builder()
+            .run_id("run")
+            .execution_id("execution")
+            .work_item_id("item")
+            .execution_kind("task_implementation")
+            .execution_status("completed")
+            .run_status("completed")
+            .created_at_epoch_s(1)
+            .driver(driver)
+            .maybe_cache_creation_tokens(cache_creation)
+            .build()
+    }
+
+    #[test]
+    fn a_codex_zero_placeholder_counts_as_writes_inside_input() {
+        let classify = |driver, writes| {
+            let mut reporting = CacheWriteReporting::default();
+            reporting.count(&run_with(driver, writes), false);
+            reporting
+        };
+        let historical = classify("codex", Some(0));
+        assert_eq!(historical.in_input, 1);
+        assert_eq!(historical.separate, 0);
+        let current = classify("codex", None);
+        assert_eq!(current.in_input, 1);
+        assert_eq!(current.separate, 0);
+        let positive = classify("codex", Some(40));
+        assert_eq!(positive.separate, 1);
+        assert_eq!(positive.in_input, 0);
+        let claude_zero = classify("claude", Some(0));
+        assert_eq!(claude_zero.separate, 1);
+        assert_eq!(
+            compare_cache_writes(&historical, &classify(boss_protocol::DRIVER_SLUG_AGY_3P, None)),
+            CacheWriteComparison::NoFairComparison
+        );
+        assert_eq!(
+            compare_cache_writes(&current, &classify(boss_protocol::DRIVER_SLUG_AGY_3P, None)),
             CacheWriteComparison::NoFairComparison
         );
     }

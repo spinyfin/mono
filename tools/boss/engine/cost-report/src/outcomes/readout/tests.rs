@@ -260,10 +260,116 @@ fn differing_cache_write_reporting_compares_what_both_arms_count() {
     assert_eq!(row.verdict, Verdict::CannotTell);
     assert!(row.reason.as_deref().unwrap().contains("cannot be taken out of both"));
 
+    for placeholder in [Some(0), None] {
+        let mut families = driver_arms("codex", boss_protocol::DRIVER_SLUG_AGY_3P);
+        for family in &mut families {
+            if family.runs[0].driver.as_deref() == Some("codex") {
+                family.runs[0].cache_creation_tokens = placeholder;
+            }
+        }
+        let row = tokens_row(&families, &options());
+        assert_eq!(row.verdict, Verdict::CannotTell, "{placeholder:?}");
+        assert!(
+            !row.reason
+                .as_deref()
+                .unwrap_or("")
+                .starts_with("Cache writes are left out of both arms"),
+            "{placeholder:?} {:?}",
+            row.reason
+        );
+    }
+
     // Alike on both sides: nothing to say.
     let row = tokens_row(&driver_arms("codex", "codex"), &options());
     assert_eq!(row.verdict, Verdict::TreatmentBetter);
     assert_eq!(row.reason, None);
+}
+
+/// Each treatment family has `unrecorded_per_family` agy-3p runs that omit
+/// writes; the rest are Codex with writes already in input. Control is Claude
+/// reporting the same true total, writes separate.
+fn omitted_write_families(
+    n_families: usize,
+    runs_per_family: usize,
+    unrecorded_per_family: usize,
+) -> Vec<FamilyOutcomeRecord> {
+    let mut families = Vec::new();
+    for i in 0..n_families {
+        let bump = (i % 5) as i64;
+        let mut runs = Vec::new();
+        for r in 0..runs_per_family {
+            let mut family = family(TREATMENT, i * runs_per_family + r, true, Some(200 + bump));
+            let run = &mut family.runs[0];
+            if r < unrecorded_per_family {
+                run.driver = Some(boss_protocol::DRIVER_SLUG_AGY_3P.to_owned());
+                run.input_tokens = Some(100 + bump);
+                run.cache_creation_tokens = None;
+            } else {
+                run.driver = Some("codex".to_owned());
+                run.input_tokens = Some(200 + bump);
+                run.cache_creation_tokens = None;
+            }
+            runs.push(family.runs.remove(0));
+        }
+        families.push(
+            FamilyOutcomeRecord::builder()
+                .family_root(format!("t-{i}"))
+                .launch_arms(vec![RecordedLaunchArm::Arm(TREATMENT.to_owned())])
+                .merged(true)
+                .revisions(1)
+                .review_batches(0)
+                .findings(0)
+                .followups(0)
+                .opened_at_epoch_s(0)
+                .merged_at_epoch_s(100)
+                .runs(runs)
+                .build(),
+        );
+    }
+    for i in 0..n_families {
+        let bump = (i % 5) as i64;
+        let mut runs = Vec::new();
+        for r in 0..runs_per_family {
+            let mut family = family(CONTROL, i * runs_per_family + r, true, Some(200 + bump));
+            let run = &mut family.runs[0];
+            run.driver = Some("claude".to_owned());
+            run.input_tokens = Some(100 + bump);
+            run.cache_creation_tokens = Some(100);
+            runs.push(family.runs.remove(0));
+        }
+        families.push(
+            FamilyOutcomeRecord::builder()
+                .family_root(format!("c-{i}"))
+                .launch_arms(vec![RecordedLaunchArm::Arm(CONTROL.to_owned())])
+                .merged(true)
+                .revisions(1)
+                .review_batches(0)
+                .findings(0)
+                .followups(0)
+                .opened_at_epoch_s(0)
+                .merged_at_epoch_s(100)
+                .runs(runs)
+                .build(),
+        );
+    }
+    families
+}
+
+#[test]
+fn omitted_writes_within_five_percent_cannot_make_a_better_tokens_row() {
+    // 20 runs → 5% unrecorded; 25 runs → 4%. Every family is shifted by the
+    // omitted writes, so the median moves with the mean.
+    for (runs, unrecorded) in [(20, 1), (25, 1)] {
+        let row = tokens_row(&omitted_write_families(80, runs, unrecorded), &options());
+        assert_eq!(row.verdict, Verdict::CannotTell, "runs={runs} unrecorded={unrecorded}");
+        assert!(
+            row.reason.as_deref().unwrap().contains("omit cache writes")
+                || row.reason.as_deref().unwrap().contains("cannot be taken out of both"),
+            "runs={runs} {:?}",
+            row.reason
+        );
+        assert!(row.interval_high.unwrap() < 0.0, "{row:?}");
+    }
 }
 
 /// A merged family on a priced model, with all four token classes.

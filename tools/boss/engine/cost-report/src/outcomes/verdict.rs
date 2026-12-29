@@ -817,6 +817,8 @@ fn summarize(t: &Sample, c: &Sample, metric: HeadlineMetric<'_>, context: &Verdi
         treatment: treatment_units,
         control: control_units,
         cache_writes,
+        treatment_unrecorded_share: t.writes.unrecorded_share(),
+        control_unrecorded_share: c.writes.unrecorded_share(),
         interval,
     };
     let guards = verdict_guards::tripped(&inputs);
@@ -1589,6 +1591,125 @@ mod tests {
             Some("cache writes cannot be compared between the arms")
         );
         assert!(verdict.delta.is_some());
+    }
+
+    /// `unrecorded_per_family` of `runs_per_family` treatment runs omit writes
+    /// (agy-3p); the rest are Codex with writes already in input. Control is
+    /// Claude reporting the same true total, writes separate.
+    fn omitted_write_families(
+        n_families: usize,
+        runs_per_family: usize,
+        unrecorded_families: usize,
+        unrecorded_per_family: usize,
+    ) -> Vec<FamilyOutcomeRecord> {
+        let mut families = Vec::new();
+        for i in 0..n_families {
+            let bump = (i % 5) as i64;
+            let mut runs = Vec::new();
+            for r in 0..runs_per_family {
+                let mut run = claude_run(format!("t-{i}-{r}"), "filed_work", 200 + bump);
+                if i < unrecorded_families && r < unrecorded_per_family {
+                    run.driver = Some(boss_protocol::DRIVER_SLUG_AGY_3P.to_owned());
+                    run.input_tokens = Some(100 + bump);
+                    run.cache_creation_tokens = None;
+                } else {
+                    run.driver = Some("codex".to_owned());
+                    run.input_tokens = Some(200 + bump);
+                    run.cache_creation_tokens = None;
+                }
+                runs.push(run);
+            }
+            families.push(enrolled_family(TREATMENT, format!("t-{i}"), "codex", runs));
+        }
+        for i in 0..n_families {
+            let bump = (i % 5) as i64;
+            let mut runs = Vec::new();
+            for r in 0..runs_per_family {
+                let mut run = claude_run(format!("c-{i}-{r}"), "filed_work", 200 + bump);
+                run.driver = Some("claude".to_owned());
+                run.input_tokens = Some(100 + bump);
+                run.cache_creation_tokens = Some(100);
+                runs.push(run);
+            }
+            families.push(enrolled_family(CONTROL, format!("c-{i}"), "claude", runs));
+        }
+        families
+    }
+
+    fn omitted_write_verdict(
+        n_families: usize,
+        runs_per_family: usize,
+        unrecorded_families: usize,
+        unrecorded_per_family: usize,
+    ) -> ExperimentVerdict {
+        let families = omitted_write_families(n_families, runs_per_family, unrecorded_families, unrecorded_per_family);
+        let options = ExperimentOutcomesOptions {
+            experiment: Some("example"),
+            primary_stage: Some("filed_work"),
+            ..Default::default()
+        };
+        super::super::build_experiment_outcomes_with_options(&families, &options)
+            .health
+            .unwrap()
+            .overall
+            .verdict
+            .unwrap()
+    }
+
+    #[test]
+    fn omitted_writes_within_five_percent_cannot_make_a_promising_headline() {
+        // 200 one-run families: 5% (10) and 4% (8) agy-3p runs whose omitted
+        // writes are the whole mean gap against Claude.
+        for unrecorded in [10, 8] {
+            let verdict = omitted_write_verdict(200, 1, unrecorded, 1);
+            assert_eq!(
+                verdict.state,
+                ExperimentVerdictState::CannotTell,
+                "unrecorded={unrecorded} {verdict:?}"
+            );
+            assert_eq!(
+                verdict.cannot_tell_reason.as_deref(),
+                Some("cache writes cannot be compared between the arms")
+            );
+            assert!(verdict.interval_high.unwrap() < 0.0, "{verdict:?}");
+        }
+    }
+
+    #[test]
+    fn historical_codex_zero_and_current_none_are_not_a_removed_write_comparison() {
+        for placeholder in [Some(0), None] {
+            let mut families = Vec::new();
+            for (arm, driver, offset, writes) in [
+                (TREATMENT, "codex", 10_000, placeholder),
+                (CONTROL, boss_protocol::DRIVER_SLUG_AGY_3P, 100_000, None),
+            ] {
+                for i in 0..30 {
+                    let mut run = claude_run(format!("{arm}-{i}"), "filed_work", offset + i as i64 * 100);
+                    run.driver = Some(driver.to_owned());
+                    run.cache_creation_tokens = writes;
+                    families.push(enrolled_family(arm, format!("{arm}-{i}"), driver, vec![run]));
+                }
+            }
+            let options = ExperimentOutcomesOptions {
+                experiment: Some("example"),
+                ..Default::default()
+            };
+            let verdict = super::super::build_experiment_outcomes_with_options(&families, &options)
+                .health
+                .unwrap()
+                .overall
+                .verdict
+                .unwrap();
+            assert_eq!(verdict.state, ExperimentVerdictState::CannotTell, "{placeholder:?}");
+            assert!(
+                !verdict
+                    .caveats
+                    .iter()
+                    .any(|caveat| caveat.starts_with("Cache writes are left out of both arms")),
+                "{placeholder:?} {:?}",
+                verdict.caveats
+            );
+        }
     }
 
     #[test]

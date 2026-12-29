@@ -171,6 +171,7 @@ struct ExperimentDrillDownState: Equatable, Sendable {
     var groupPrimary: UsageDimension?
     var groupSecondary: UsageDimension?
     var selectedFilterValues: [UsageDimension: Set<String>]
+    var range: TokenUsageRangePreset
 }
 
 enum ExperimentNavigation {
@@ -179,14 +180,21 @@ enum ExperimentNavigation {
     }
 
     /// Clicking a usage cell opens Breakdown filtered to that arm with the
-    /// experiment selected.
-    static func drillDownToBreakdown(experiment: String, arm: String) -> ExperimentDrillDownState {
+    /// experiment selected. Whole experiment carries all history into the
+    /// destination; Window range keeps the range already on the window.
+    static func drillDownToBreakdown(
+        experiment: String,
+        arm: String,
+        period: ExperimentPeriod,
+        currentRange: TokenUsageRangePreset
+    ) -> ExperimentDrillDownState {
         ExperimentDrillDownState(
             tab: .breakdown,
             selectedExperiment: experiment,
             groupPrimary: nil,
             groupSecondary: nil,
-            selectedFilterValues: [.experimentArm: [arm]]
+            selectedFilterValues: [.experimentArm: [arm]],
+            range: period.destinationRange(current: currentRange)
         )
     }
 
@@ -194,14 +202,17 @@ enum ExperimentNavigation {
     /// experiment, clearing any single-arm filter so both arms plot together.
     static func jumpToOverTime(
         experiment: String,
-        existingFilters: [UsageDimension: Set<String>]
+        existingFilters: [UsageDimension: Set<String>],
+        period: ExperimentPeriod,
+        currentRange: TokenUsageRangePreset
     ) -> ExperimentDrillDownState {
         ExperimentDrillDownState(
             tab: .overTime,
             selectedExperiment: experiment,
             groupPrimary: .experimentArm,
             groupSecondary: nil,
-            selectedFilterValues: TokenUsageTree.filtersAfterExperimentChange(existingFilters)
+            selectedFilterValues: TokenUsageTree.filtersAfterExperimentChange(existingFilters),
+            range: period.destinationRange(current: currentRange)
         )
     }
 }

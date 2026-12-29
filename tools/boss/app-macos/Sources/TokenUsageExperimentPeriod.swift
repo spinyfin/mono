@@ -20,6 +20,13 @@ enum ExperimentPeriod: String, Sendable {
         self == .wholeLife || range == .all
     }
 
+    /// Breakdown and Over time follow the window's Range control. A drill-down
+    /// from Whole experiment must open them on all history so they show the
+    /// same rows as the figure that was clicked.
+    func destinationRange(current: TokenUsageRangePreset) -> TokenUsageRangePreset {
+        self == .wholeLife ? .all : current
+    }
+
     /// `rows` is the window's own rows query for `range`.
     func bounds(range: TokenUsageRangePreset, rows: TokenUsageQuery, now: Date) -> Bounds {
         if isAllTime(range: range) {

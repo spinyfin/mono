@@ -15,6 +15,18 @@ enum TokenUsageRangePreset: String, CaseIterable, Identifiable {
         case .custom: return "Custom"
         }
     }
+
+    /// Inclusive `[since, until]` the rows, series and drill-down queries use.
+    func queryInterval(now: Date, customSince: Date, customUntil: Date) -> (since: Date, until: Date) {
+        switch self {
+        case .h24: return (now.addingTimeInterval(-86_400), now)
+        case .d7: return (now.addingTimeInterval(-7 * 86_400), now)
+        case .d30: return (now.addingTimeInterval(-30 * 86_400), now)
+        case .d90: return (now.addingTimeInterval(-90 * 86_400), now)
+        case .all: return (Date(timeIntervalSince1970: 0), now)
+        case .custom: return (customSince, customUntil)
+        }
+    }
 }
 
 enum TokenUsageTab: String, CaseIterable, Identifiable {
@@ -1586,22 +1598,7 @@ struct TokenUsageWindow: View {
 
     private func makeQuery() -> TokenUsageQuery {
         let now = Date()
-        let until: Date
-        let since: Date
-        switch range {
-        case .h24:
-            until = now; since = now.addingTimeInterval(-86_400)
-        case .d7:
-            until = now; since = now.addingTimeInterval(-7 * 86_400)
-        case .d30:
-            until = now; since = now.addingTimeInterval(-30 * 86_400)
-        case .d90:
-            until = now; since = now.addingTimeInterval(-90 * 86_400)
-        case .all:
-            until = now; since = Date(timeIntervalSince1970: 0)
-        case .custom:
-            until = customUntil; since = customSince
-        }
+        let (since, until) = range.queryInterval(now: now, customSince: customSince, customUntil: customUntil)
         var groupBy: [UsageDimension] = []
         if let groupPrimary { groupBy.append(groupPrimary) }
         if groupPrimary != nil, let groupSecondary { groupBy.append(groupSecondary) }
@@ -1828,24 +1825,33 @@ struct TokenUsageWindow: View {
     }
 
     private func applyDrillDown(experiment: String, arm: String) {
-        let next = ExperimentNavigation.drillDownToBreakdown(experiment: experiment, arm: arm)
+        let next = ExperimentNavigation.drillDownToBreakdown(
+            experiment: experiment,
+            arm: arm,
+            period: experimentPeriod,
+            currentRange: range
+        )
         preserveFiltersOnNextExperimentChange = selectedExperiment != next.selectedExperiment
         selectedExperiment = next.selectedExperiment
         groupPrimary = next.groupPrimary
         groupSecondary = next.groupSecondary
         selectedFilterValues = next.selectedFilterValues
+        range = next.range
         tab = next.tab
     }
 
     private func applyJumpToOverTime(experiment: String) {
         let next = ExperimentNavigation.jumpToOverTime(
             experiment: experiment,
-            existingFilters: selectedFilterValues
+            existingFilters: selectedFilterValues,
+            period: experimentPeriod,
+            currentRange: range
         )
         selectedExperiment = next.selectedExperiment
         groupPrimary = next.groupPrimary
         groupSecondary = next.groupSecondary
         selectedFilterValues = next.selectedFilterValues
+        range = next.range
         tab = next.tab
     }
 
