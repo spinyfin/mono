@@ -7,37 +7,13 @@
 //! `app.rs`.
 
 use super::*;
-use boss_engine_runtime::host_registry::{Host, HostCapability};
-use boss_protocol::{HostCapabilitySnapshot, HostSnapshot};
+use boss_protocol::HostSnapshot;
 
 // ── Helpers ──────────────────────────────────────────────────────────────────
 
-fn to_host_snapshot(host: Host, caps: Vec<HostCapability>) -> HostSnapshot {
-    HostSnapshot {
-        id: host.id,
-        ssh_target: host.ssh_target,
-        pool_size: host.pool_size,
-        enabled: host.enabled,
-        last_seen_at: host.last_seen_at,
-        last_error_text: host.last_error_text,
-        consecutive_failures: host.consecutive_failures,
-        created_at: host.created_at,
-        capabilities: caps
-            .into_iter()
-            .map(|c| HostCapabilitySnapshot {
-                capability: c.capability,
-                source: c.source,
-            })
-            .collect(),
-    }
-}
-
 fn fetch_snapshot(work_db: &boss_work_db::WorkDb, id: &str) -> anyhow::Result<HostSnapshot> {
-    let host = work_db
-        .get_host(id)?
-        .ok_or_else(|| anyhow::anyhow!("host '{}' not found", id))?;
-    let caps = work_db.list_host_capabilities(id)?;
-    Ok(to_host_snapshot(host, caps))
+    boss_client_operator::host_lifecycle::require_host(work_db, id)
+        .map_err(|error| anyhow::anyhow!("{}", error.message()))
 }
 
 fn send_error_msg(sink: &super::SessionSink, request_id: &str, msg: impl Into<String>) {
@@ -56,23 +32,14 @@ pub(super) async fn handle_list_hosts(ctx: Dispatch, req: FrontendRequest) {
     let FrontendRequest::ListHosts = req else {
         unreachable!()
     };
-    let result = (|| -> anyhow::Result<Vec<HostSnapshot>> {
-        let hosts = work_db.list_hosts()?;
-        hosts
-            .into_iter()
-            .map(|h| {
-                let caps = work_db.list_host_capabilities(&h.id)?;
-                Ok(to_host_snapshot(h, caps))
-            })
-            .collect()
-    })();
+    let result = boss_client_operator::host_lifecycle::list_hosts(&work_db, false);
     match result {
         Ok(hosts) => {
             send_response(&sink, &request_id, FrontendEvent::HostsList { hosts });
         }
         Err(err) => {
             tracing::warn!(?err, "list_hosts failed");
-            send_error_msg(&sink, &request_id, err.to_string());
+            send_error_msg(&sink, &request_id, err.message());
         }
     }
 }
@@ -121,23 +88,18 @@ pub(super) async fn handle_add_host_with(ctx: Dispatch, req: FrontendRequest, pr
         unreachable!()
     };
 
-    // Insert the host row.
-    if let Err(err) = work_db.add_host(&id, &ssh_target, pool_size, &tags) {
-        send_error_msg(&sink, &request_id, err.to_string());
-        return;
-    }
-
-    // Eagerly provision the remote wrapper (same path as `bossctl hosts add`).
-    let outcome = provisioner.provision(&id, &ssh_target).await;
-    apply_provision_outcome(&work_db, &id, outcome);
-
-    match fetch_snapshot(&work_db, &id) {
-        Ok(host) => {
-            send_response(&sink, &request_id, FrontendEvent::HostResult { host });
-        }
-        Err(err) => {
-            send_error_msg(&sink, &request_id, err.to_string());
-        }
+    let result = boss_client_operator::host_lifecycle::add_host(
+        &work_db,
+        &id,
+        &ssh_target,
+        pool_size,
+        &tags,
+        Some(async { to_wrapper_outcome(provisioner.provision(&id, &ssh_target).await) }),
+    )
+    .await;
+    match result {
+        Ok((host, _)) => send_response(&sink, &request_id, FrontendEvent::HostResult { host }),
+        Err(error) => send_error_msg(&sink, &request_id, error.message()),
     }
 }
 
@@ -236,7 +198,7 @@ pub(super) async fn handle_remove_host_tag(ctx: Dispatch, req: FrontendRequest) 
 // ── Registration-time provisioning (shared with `bossctl hosts add`) ─────────
 
 /// What contacting a freshly-registered host produced. Separating the
-/// outcome from the DB writes it drives ([`apply_provision_outcome`]) keeps
+/// outcome from the DB writes it drives ([`boss_client_operator::host_lifecycle::apply_provision_outcome`]) keeps
 /// the talk-to-a-real-machine half behind [`HostProvisioner`], so the
 /// registration policy — "a host we could not provision must not be left
 /// enabled" — is exercisable without an actual remote.
@@ -285,42 +247,17 @@ impl HostProvisioner for SshHostProvisioner {
     }
 }
 
-/// Record a [`ProvisionOutcome`] on the host row. A host we could not
-/// provision is disabled with `last_error_text` set; the caller reads the
-/// updated snapshot back, so the UI sees disabled + error text = add
-/// failed. A host we could provision gets its discovered capabilities
-/// persisted, so `bossctl hosts show` reports what the machine actually said.
-///
-/// The writes are best-effort, carried over verbatim from the
-/// `eager_push_wrapper_rpc` this was extracted from. Note that dropping
-/// the disable's error is not harmless: the caller re-reads the row to
-/// build its reply, so a failed `set_host_enabled` makes AddHost report
-/// an unprovisionable host as enabled and healthy. Left as-is here to
-/// keep the extraction behaviour-preserving.
-fn apply_provision_outcome(work_db: &boss_work_db::WorkDb, host_id: &str, outcome: ProvisionOutcome) {
+fn to_wrapper_outcome(outcome: ProvisionOutcome) -> boss_protocol::WrapperPushOutcome {
+    use boss_protocol::WrapperPushOutcome;
     match outcome {
-        ProvisionOutcome::Skipped => {}
-        ProvisionOutcome::Ok { capabilities } => {
-            // A successful provision is a real contact: record it exactly as
-            // the dispatch path records a healthy cube call. The caller
-            // re-reads the row to build its reply, so this makes the AddHost
-            // reply and CLI provisioning output report the contact just made.
-            if let Err(err) = work_db.record_host_contact_success(host_id) {
-                tracing::warn!(host_id, ?err, "add_host: failed to record successful contact");
-            }
-            if let Err(err) = work_db.replace_auto_host_capabilities(host_id, &capabilities) {
-                // Non-fatal: the host is genuinely provisioned, and losing
-                // the capability rows degrades to the pre-fix behaviour
-                // (an empty auto set) rather than to a broken host. Logged
-                // loudly because that empty set is exactly the state an
-                // operator would otherwise have to root-cause by hand.
-                tracing::warn!(host_id, ?err, "add_host: failed to persist discovered capabilities");
-            }
-        }
-        ProvisionOutcome::Failed(detail) => {
-            tracing::warn!(host_id, %detail, "add_host: provisioning failed; disabling host");
-            let _ = work_db.set_host_enabled(host_id, false);
-            let _ = work_db.set_host_last_error(host_id, Some(&detail));
-        }
+        ProvisionOutcome::Skipped => WrapperPushOutcome::Skipped { reason: String::new() },
+        ProvisionOutcome::Ok { capabilities } => WrapperPushOutcome::Ok {
+            version: boss_engine_runtime::remote_wrapper::expected_version(),
+            capabilities,
+        },
+        ProvisionOutcome::Failed(detail) => WrapperPushOutcome::Failed {
+            kind: "unclassified".into(),
+            detail,
+        },
     }
 }

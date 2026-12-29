@@ -6,6 +6,9 @@
 
 use std::fmt;
 
+mod hosts;
+pub use hosts::*;
+
 use boss_protocol::{
     Confidence, EffortLevel, ProjectPlan, ProjectPlanEditorialReview, ProjectPlanEntry, ProjectPlanGeneratedDeletions,
     ProjectPlanMergeApproval, ProjectPlanMergeDisclosures, ProjectPlanRecord, ProjectPlanReviewRound,
