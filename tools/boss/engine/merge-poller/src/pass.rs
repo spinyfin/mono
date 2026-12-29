@@ -946,6 +946,7 @@ pub async fn run_one_pass_tracked(
                         .chain(blocked_other.iter())
                         .chain(stranded_blocked.iter())
                         .chain(awaiting_ci.iter())
+                        .chain(ci_waiting.iter())
                         .collect(),
                 )
                 .terminal_watch(
@@ -1617,7 +1618,8 @@ pub async fn run_one_pass_tracked(
                 .chain(blocked_ci.iter())
                 .chain(blocked_other.iter())
                 .chain(stranded_blocked.iter())
-                .chain(awaiting_ci.iter()),
+                .chain(awaiting_ci.iter())
+                .chain(ci_waiting.iter()),
             merge_in_flight.as_ref(),
             Some(&tiering.memory),
         )
