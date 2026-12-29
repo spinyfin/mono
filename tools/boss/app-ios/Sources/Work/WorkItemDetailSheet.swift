@@ -21,6 +21,7 @@ struct WorkItemDetailSheet: View {
     @State private var hasOwnerQuestionsCapability = false
     @State private var guideLoader: ReviewGuideLoader
     @State private var mergeController: MergeWhenReadyController
+    @State private var answerController: AnswerOwnerQuestionController
     @State private var secondaryGuideExpanded = false
     @State private var captureScrollTarget: String?
 
@@ -35,6 +36,7 @@ struct WorkItemDetailSheet: View {
         _detailModel = State(initialValue: WorkItemDetailOwnerQuestionsModel(board: board, rootID: card.rootID))
         _guideLoader = State(initialValue: ReviewGuideLoader(board: board, workItemID: card.rootID))
         _mergeController = State(initialValue: MergeWhenReadyController(card: card, board: board))
+        _answerController = State(initialValue: AnswerOwnerQuestionController(rootID: card.rootID, board: board))
     }
 
     private var workItem: Boss_Client_V1_WorkItem? { detailModel.workItem }
@@ -42,148 +44,142 @@ struct WorkItemDetailSheet: View {
     private var errorMessage: String? { detailModel.errorMessage }
 
     var body: some View {
+        sheetStack
+            .modifier(
+                WorkItemDetailLifecycleModifier(
+                    rootID: card.rootID,
+                    board: board,
+                    detailModel: detailModel,
+                    mergeController: mergeController,
+                    answerController: answerController,
+                    hasOwnerQuestionsCapability: $hasOwnerQuestionsCapability,
+                    screenshotViewer: $screenshotViewer,
+                    currentRevisionSeq: currentRevisionSeq,
+                    screenshots: screenshots,
+                    onDismiss: { dismiss() },
+                    onLoad: { await load() }
+                )
+            )
+    }
+
+    @ViewBuilder
+    private var sheetStack: some View {
         NavigationStack {
-            ScrollViewReader { proxy in
-                List {
-                    if ownerQuestionsVisible && (!displayedOwnerQuestions.isEmpty || !displayedResolvedTitles.isEmpty) {
-                        OwnerQuestionsSectionsView(
-                            questions: displayedOwnerQuestions,
-                            resolvedTitles: displayedResolvedTitles
-                        )
-                    }
-                    if isLoading && workItem == nil && displayCard.section == .ready {
-                        compactHeaderSection
-                        Section {
-                            HStack(spacing: 8) {
-                                ProgressView().controlSize(.small)
-                                Text("Loading…")
-                                    .font(.subheadline)
-                                    .foregroundStyle(.secondary)
-                            }
-                            .padding(.vertical, 4)
-                        }
-                    } else if leadsWithGuide {
-                        compactHeaderSection
-                        mergeDetailSection
-                        screenshotsSection
-                        if WorkPresentation.isGuideWriting(summary) {
-                            generatingSection
-                        }
-                        guideSection
-                        collapsedBriefSection
-                    } else {
-                        headerSection
-                        mergeDetailSection
-                        statusSection
-                        if !displayActivities.isEmpty {
-                            activitiesSection
-                        }
-                        if WorkPresentation.isGuideWriting(summary) {
-                            generatingSection
-                        }
-                        if WorkPresentation.isGuideFailedWithoutVersion(summary) {
-                            failedSection
-                        }
-                        screenshotsSection
-                        briefSection
-                        if offersSecondaryGuide {
-                            secondaryGuideSection
+            scrollContent
+                .safeAreaInset(edge: .bottom, spacing: 0) {
+                    if case let .visible(viewState) = mergeController.presentation {
+                        MergeWhenReadyBottomBarView(viewState: viewState) {
+                            mergeController.requestConfirmation()
                         }
                     }
-                    actionsSection
                 }
+                .navigationTitle(navigationTitle)
 #if os(iOS)
-                .listStyle(.insetGrouped)
+                .navigationBarTitleDisplayMode(.inline)
 #endif
-                .onChange(of: captureScrollTarget) { _, target in
-                    guard let target else { return }
-                    proxy.scrollTo(target, anchor: target == "work-detail-actions" ? .bottom : .center)
+                .toolbar {
+                    ToolbarItem(placement: .cancellationAction) {
+                        Button("Done") { dismiss() }
+                    }
+                }
+                .confirmationDialog(
+                    mergeController.confirmationTitle,
+                    isPresented: $mergeController.isShowingConfirmation,
+                    titleVisibility: .visible,
+                    presenting: mergeController.pendingConfirmation
+                ) { confirmation in
+                    Button("Merge When Ready") {
+                        Task { await mergeController.confirmMerge(confirmation) }
+                    }
+                    Button("Cancel", role: .cancel) {
+                        mergeController.cancelConfirmation()
+                    }
+                } message: { confirmation in
+                    Text(confirmation.message)
+                }
+                .modifier(
+                    AnswerOwnerQuestionDialogModifier(
+                        controller: answerController,
+                        presentCaptureOverlay: captureFlags.presentAnswerConfirmation
+                    )
+                )
+        }
+    }
+
+    @ViewBuilder
+    private var scrollContent: some View {
+        ScrollViewReader { proxy in
+            detailList
+                .onChange(of: captureScrollTarget) { _, _ in
+                    scrollCapture(proxy)
                 }
                 .onScrollGeometryChange(for: CGSize.self) { geometry in
                     geometry.contentSize
                 } action: { _, _ in
-                    // Expanded markdown can finish layout after the first scroll.
-                    guard let target = captureScrollTarget else { return }
-                    proxy.scrollTo(target, anchor: target == "work-detail-actions" ? .bottom : .center)
+                    scrollCapture(proxy)
                 }
+        }
+    }
+
+    @ViewBuilder
+    private var detailList: some View {
+        List {
+            if ownerQuestionsVisible && (!displayedOwnerQuestions.isEmpty || !displayedResolvedTitles.isEmpty) {
+                OwnerQuestionsSectionsView(
+                    questions: displayedOwnerQuestions,
+                    resolvedTitles: displayedResolvedTitles,
+                    controller: answerController
+                )
             }
-            .safeAreaInset(edge: .bottom, spacing: 0) {
-                if case let .visible(viewState) = mergeController.presentation {
-                    MergeWhenReadyBottomBarView(viewState: viewState) {
-                        mergeController.requestConfirmation()
+            if isLoading && workItem == nil && displayCard.section == .ready {
+                compactHeaderSection
+                Section {
+                    HStack(spacing: 8) {
+                        ProgressView().controlSize(.small)
+                        Text("Loading…")
+                            .font(.subheadline)
+                            .foregroundStyle(.secondary)
                     }
+                    .padding(.vertical, 4)
+                }
+            } else if leadsWithGuide {
+                compactHeaderSection
+                mergeDetailSection
+                screenshotsSection
+                if WorkPresentation.isGuideWriting(summary) {
+                    generatingSection
+                }
+                guideSection
+                collapsedBriefSection
+            } else {
+                headerSection
+                mergeDetailSection
+                statusSection
+                if !displayActivities.isEmpty {
+                    activitiesSection
+                }
+                if WorkPresentation.isGuideWriting(summary) {
+                    generatingSection
+                }
+                if WorkPresentation.isGuideFailedWithoutVersion(summary) {
+                    failedSection
+                }
+                screenshotsSection
+                briefSection
+                if offersSecondaryGuide {
+                    secondaryGuideSection
                 }
             }
-            .navigationTitle(navigationTitle)
+            actionsSection
+        }
 #if os(iOS)
-            .navigationBarTitleDisplayMode(.inline)
+        .listStyle(.insetGrouped)
 #endif
-            .toolbar {
-                ToolbarItem(placement: .cancellationAction) {
-                    Button("Done") { dismiss() }
-                }
-            }
-            .confirmationDialog(
-                mergeController.confirmationTitle,
-                isPresented: $mergeController.isShowingConfirmation,
-                titleVisibility: .visible,
-                presenting: mergeController.pendingConfirmation
-            ) { confirmation in
-                Button("Merge When Ready") {
-                    Task { await mergeController.confirmMerge(confirmation) }
-                }
-                Button("Cancel", role: .cancel) {
-                    mergeController.cancelConfirmation()
-                }
-            } message: { confirmation in
-                Text(confirmation.message)
-            }
-        }
-        .onChange(of: board.liveCard(rootID: card.rootID)) { _, _ in
-            mergeController.observeStreamState()
-        }
-        .onChange(of: board.ownerQuestionsSignature(rootID: card.rootID)) { _, _ in
-            detailModel.observeOwnerQuestionsUpdate()
-        }
-        .onChange(of: board.isStreamLiveAndCaughtUp) { _, _ in
-            detailModel.reconcileWithLiveStream()
-        }
-        .onChange(of: board.hasOwnerQuestions) { _, enabled in
-            hasOwnerQuestionsCapability = enabled
-            if !enabled {
-                detailModel.clearOwnerQuestionsState()
-            }
-        }
-        .onChange(of: board.status) { _, _ in
-            mergeController.observeStreamState()
-        }
-        .onChange(of: mergeController.closeRequest) { _, request in
-            guard let request,
-                request.presentationID == mergeController.presentationID,
-                request.rootID == card.rootID
-            else { return }
-#if os(iOS)
-            UINotificationFeedbackGenerator().notificationOccurred(.success)
-            UIAccessibility.post(notification: .announcement, argument: NSAttributedString(
-                string: request.announcement,
-                attributes: [.accessibilitySpeechQueueAnnouncement: true]
-            ))
-#endif
-            dismiss()
-        }
-        .onDisappear {
-            detailModel.cancel()
-            mergeController.invalidatePresentation()
-        }
-        .task(id: card.rootID) {
-            await load()
-        }
-        .screenshotViewer(
-            item: $screenshotViewer,
-            currentRevisionSeq: currentRevisionSeq,
-            screenshots: screenshots ?? [],
-            board: board
-        )
+    }
+
+    private func scrollCapture(_ proxy: ScrollViewProxy) {
+        guard let target = captureScrollTarget else { return }
+        proxy.scrollTo(target, anchor: target == "work-detail-actions" ? .bottom : .center)
     }
 
     private var ownerQuestionsVisible: Bool {
@@ -611,12 +607,14 @@ struct WorkItemDetailSheet: View {
     private func load() async {
         let mergeCapable = await board.hasMergeWhenReadyCapability()
         hasOwnerQuestionsCapability = await board.hasOwnerQuestionsCapability()
+        answerController.applyCapability(await board.hasAnswerOwnerQuestionsCapability())
         mergeController.applyLoaded(workItem: workItem, hasCapability: mergeCapable)
         mergeController.observeStreamState()
         if let fetched = await detailModel.load() {
             hasCapability = await board.hasReviewGuideCapability()
             screenshotCapability = await board.hasWorkItemScreenshotsCapability()
             hasOwnerQuestionsCapability = await board.hasOwnerQuestionsCapability()
+            answerController.applyCapability(await board.hasAnswerOwnerQuestionsCapability())
             mergeController.applyLoaded(workItem: fetched, hasCapability: mergeCapable)
             let shouldLoadScreenshots = WorkPresentation.screenshotLoadDecision(
                 hasCapability: screenshotCapability,
@@ -652,6 +650,7 @@ struct WorkItemDetailSheet: View {
                 Task { await mergeController.confirmMerge(pending) }
             }
         }
+        applyAnswerCaptureFlags()
         if captureFlags.initialScrollPosition != nil, offersSecondaryGuide {
             secondaryGuideExpanded = true
             await guideLoader.load()
@@ -668,6 +667,170 @@ struct WorkItemDetailSheet: View {
             captureScrollTarget = "work-screenshots"
         case nil:
             break
+        }
+    }
+
+    private func applyAnswerCaptureFlags() {
+        if captureFlags.perItemComplete,
+            let question = displayedOwnerQuestions.first(where: { !$0.choiceItems.isEmpty })
+        {
+            answerController.applyCaptureSelections(
+                questionID: question.questionID,
+                complete: true,
+                items: question.choiceItems,
+                choices: question.choices
+            )
+        }
+        if let phase = captureFlags.answerCapturePhase,
+            let question = displayedOwnerQuestions.first
+        {
+            answerController.applyCapturePhase(phase, questionID: question.questionID)
+        }
+        if captureFlags.presentAnswerConfirmation,
+            let question = displayedOwnerQuestions.first,
+            let choice = question.answerChoices.first(where: \.needsConfirmation)
+        {
+            answerController.choose(question, label: choice.label)
+        }
+        if captureFlags.triggerAnswerSubmission, let question = displayedOwnerQuestions.first {
+            let label = question.answerChoices.first(where: { !$0.needsConfirmation })?.label
+                ?? question.answerChoices.first?.label
+                ?? OwnerQuestionFormatting.yesNoLabels(for: question).yes
+            answerController.choose(question, label: label)
+            if let pending = answerController.pendingConfirmation {
+                answerController.isShowingConfirmation = false
+                Task { await answerController.confirm(pending) }
+            }
+        }
+    }
+}
+
+private struct WorkItemDetailLifecycleModifier: ViewModifier {
+    let rootID: String
+    var board: WorkBoardViewModel
+    @Bindable var detailModel: WorkItemDetailOwnerQuestionsModel
+    @Bindable var mergeController: MergeWhenReadyController
+    @Bindable var answerController: AnswerOwnerQuestionController
+    @Binding var hasOwnerQuestionsCapability: Bool
+    @Binding var screenshotViewer: ScreenshotViewerPresentation?
+    var currentRevisionSeq: Int?
+    var screenshots: [WorkScreenshot]?
+    var onDismiss: () -> Void
+    var onLoad: () async -> Void
+
+    func body(content: Content) -> some View {
+        content
+            .onChange(of: board.liveCard(rootID: rootID)) { _, _ in
+                mergeController.observeStreamState()
+            }
+            .onChange(of: board.ownerQuestionsSignature(rootID: rootID)) { _, _ in
+                detailModel.observeOwnerQuestionsUpdate()
+                answerController.observeLiveQuestions(
+                    Set(board.liveOwnerQuestions(rootID: rootID).map(\.questionID)),
+                    streamCaughtUp: board.isStreamLiveAndCaughtUp
+                )
+            }
+            .onChange(of: board.isStreamLiveAndCaughtUp) { _, _ in
+                detailModel.reconcileWithLiveStream()
+            }
+            .onChange(of: board.hasOwnerQuestions) { _, enabled in
+                hasOwnerQuestionsCapability = enabled
+                if !enabled {
+                    detailModel.clearOwnerQuestionsState()
+                }
+            }
+            .onChange(of: board.hasAnswerOwnerQuestions) { _, enabled in
+                answerController.applyCapability(enabled)
+            }
+            .onChange(of: board.status) { _, _ in
+                mergeController.observeStreamState()
+            }
+            .onChange(of: mergeController.closeRequest) { _, request in
+                handleCloseRequest(request)
+            }
+            .onDisappear {
+                detailModel.cancel()
+                mergeController.invalidatePresentation()
+            }
+            .task(id: rootID) {
+                await onLoad()
+            }
+            .screenshotViewer(
+                item: $screenshotViewer,
+                currentRevisionSeq: currentRevisionSeq,
+                screenshots: screenshots ?? [],
+                board: board
+            )
+    }
+
+    private func handleCloseRequest(_ request: MergeWhenReadyController.CloseRequest?) {
+        guard let request,
+            request.presentationID == mergeController.presentationID,
+            request.rootID == rootID
+        else { return }
+#if os(iOS)
+        UINotificationFeedbackGenerator().notificationOccurred(.success)
+        UIAccessibility.post(notification: .announcement, argument: NSAttributedString(
+            string: request.announcement,
+            attributes: [.accessibilitySpeechQueueAnnouncement: true]
+        ))
+#endif
+        onDismiss()
+    }
+}
+
+/// Split out of `WorkItemDetailSheet.body` so Swift can type-check the sheet
+/// in reasonable time. Overlay paints the same title, effect, and buttons as
+/// the dialog: system confirmationDialog chrome is not painted offscreen.
+private struct AnswerOwnerQuestionDialogModifier: ViewModifier {
+    @Bindable var controller: AnswerOwnerQuestionController
+    var presentCaptureOverlay: Bool
+
+    func body(content: Content) -> some View {
+        content
+            .confirmationDialog(
+                controller.pendingConfirmation?.title ?? "Confirm this answer?",
+                isPresented: $controller.isShowingConfirmation,
+                titleVisibility: .visible,
+                presenting: controller.pendingConfirmation
+            ) { pending in
+                Button("Confirm") {
+                    Task { await controller.confirm(pending) }
+                }
+                Button("Cancel", role: .cancel) {
+                    controller.cancelConfirmation()
+                }
+            } message: { pending in
+                Text(pending.message)
+            }
+            .overlay {
+                if presentCaptureOverlay, let pending = controller.pendingConfirmation {
+                    captureOverlay(pending)
+                }
+            }
+    }
+
+    @ViewBuilder
+    private func captureOverlay(_ pending: AnswerOwnerQuestionController.PendingConfirmation) -> some View {
+        ZStack {
+            Color.black.opacity(0.35)
+                .ignoresSafeArea()
+            VStack(alignment: .leading, spacing: 12) {
+                Text(pending.title)
+                    .font(.headline)
+                Text(pending.message)
+                    .font(.body)
+                    .fixedSize(horizontal: false, vertical: true)
+                HStack {
+                    Button("Cancel", role: .cancel) {}
+                    Spacer()
+                    Button("Confirm") {}
+                        .buttonStyle(.borderedProminent)
+                }
+            }
+            .padding(20)
+            .frame(maxWidth: 320)
+            .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 14))
         }
     }
 }

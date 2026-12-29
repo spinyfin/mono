@@ -118,6 +118,56 @@ final class SimulatorCaptureTests: XCTestCase {
         XCTAssertEqual(perItem?.flags.selectedTab, .ready)
         XCTAssertEqual(perItem?.flags.colorScheme, .dark)
         XCTAssertEqual(perItem?.flags.presentWorkItemRootID, FixtureBoardTransport.questionPerItemChoiceRootID)
+
+        let complete = SimulatorCapture.parse(["Boss", "--capture-scene", "question-per-item-complete"])
+        XCTAssertEqual(complete?.flags.perItemComplete, true)
+        XCTAssertEqual(complete?.flags.presentWorkItemRootID, FixtureBoardTransport.questionPerItemChoiceRootID)
+
+        let answerConfirm = SimulatorCapture.parse(["Boss", "--capture-scene", "question-confirmation"])
+        XCTAssertEqual(answerConfirm?.flags.presentAnswerConfirmation, true)
+        XCTAssertEqual(answerConfirm?.flags.presentWorkItemRootID, FixtureBoardTransport.questionYesNoWaitRootID)
+
+        let answerSending = SimulatorCapture.parse(["Boss", "--capture-scene", "question-sending"])
+        XCTAssertEqual(answerSending?.flags.triggerAnswerSubmission, true)
+        XCTAssertEqual(answerSending?.flags.answerCapturePhase, .sending)
+
+        let answerFailed = SimulatorCapture.parse(["Boss", "--capture-scene", "question-failed"])
+        XCTAssertEqual(answerFailed?.flags.triggerAnswerSubmission, true)
+        XCTAssertEqual(
+            answerFailed?.flags.answerCapturePhase,
+            .failed("That answer is not valid for this question.")
+        )
+
+        let answerLost = SimulatorCapture.parse(["Boss", "--capture-scene", "question-connection-lost"])
+        XCTAssertEqual(answerLost?.flags.triggerAnswerSubmission, true)
+        XCTAssertEqual(answerLost?.flags.answerCapturePhase, .connectionLost)
+
+        let already = SimulatorCapture.parse(["Boss", "--capture-scene", "question-already-answered"])
+        XCTAssertEqual(already?.flags.answerCapturePhase, .alreadyAnswered)
+
+        let closed = SimulatorCapture.parse(["Boss", "--capture-scene", "question-no-longer-open"])
+        XCTAssertEqual(closed?.flags.answerCapturePhase, .noLongerOpen)
+
+        let answeringOff = SimulatorCapture.parse(["Boss", "--capture-scene", "question-answering-off"])
+        XCTAssertEqual(answeringOff?.flags.presentWorkItemRootID, FixtureBoardTransport.questionYesNoRootID)
+    }
+
+    func testQuestionAnsweringOffSceneOmitsAnswerCapabilityAndKeepsQuestions() async {
+        let off = SimulatorCapture(scene: .questionAnsweringOff).makeModel()
+        off.start()
+        let ownerQuestionsOff = await off.board?.hasOwnerQuestionsCapability()
+        let answerOff = await off.board?.hasAnswerOwnerQuestionsCapability()
+        XCTAssertEqual(ownerQuestionsOff, true)
+        XCTAssertEqual(answerOff, false)
+        off.unpair()
+
+        let on = SimulatorCapture(scene: .questionYesNo).makeModel()
+        on.start()
+        let ownerQuestionsOn = await on.board?.hasOwnerQuestionsCapability()
+        let answerOn = await on.board?.hasAnswerOwnerQuestionsCapability()
+        XCTAssertEqual(ownerQuestionsOn, true)
+        XCTAssertEqual(answerOn, true)
+        on.unpair()
     }
 
     func testReviewNoCapabilitySceneOmitsOwnerQuestionsCapability() async {

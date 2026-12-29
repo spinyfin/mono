@@ -31,12 +31,24 @@ struct FixtureBoardTransport: BoardTransport {
         case connectionLost
     }
 
+    enum AnswerBehavior: Sendable {
+        case unimplemented
+        case accepted
+        case hold
+        case refused
+        case connectionLost
+        case alreadyAnswered
+        case noLongerOpen
+    }
+
     var capabilities: [String] = [
         BoardCapabilities.reviewGuide,
         BoardCapabilities.mergeWhenReady,
         BoardCapabilities.ownerQuestions,
+        BoardCapabilities.answerOwnerQuestions,
     ]
     var mergeBehavior: MergeBehavior = .unimplemented
+    var answerBehavior: AnswerBehavior = .unimplemented
     var screenshotMode: FixtureScreenshotMode = .none
 
     func mergeWhenReady(
@@ -59,6 +71,46 @@ struct FixtureBoardTransport: BoardTransport {
             return response
         case .connectionLost:
             throw RPCError(code: .unavailable, message: "connection lost before reply")
+        }
+    }
+
+    func answerOwnerQuestion(
+        questionID: String,
+        answer: Boss_Client_V1_OwnerQuestionAnswer
+    ) async throws -> Boss_Client_V1_AnswerOwnerQuestionResponse {
+        let _ = (questionID, answer)
+        switch answerBehavior {
+        case .unimplemented:
+            throw RPCError(code: .unimplemented, message: "answer-owner-questions/1 is not available")
+        case .hold:
+            try await Task.sleep(for: .seconds(3600))
+            throw RPCError(code: .cancelled, message: "cancelled")
+        case .refused:
+            var response = Boss_Client_V1_AnswerOwnerQuestionResponse()
+            response.questionID = questionID
+            response.outcome = .refused
+            response.detail = "That answer is not valid for this question."
+            return response
+        case .connectionLost:
+            throw RPCError(code: .unavailable, message: "connection lost before reply")
+        case .alreadyAnswered:
+            var response = Boss_Client_V1_AnswerOwnerQuestionResponse()
+            response.questionID = questionID
+            response.outcome = .alreadyAnswered
+            response.recordedAnswer = answer
+            return response
+        case .noLongerOpen:
+            var response = Boss_Client_V1_AnswerOwnerQuestionResponse()
+            response.questionID = questionID
+            response.outcome = .noLongerOpen
+            response.detail = "This question is no longer open."
+            return response
+        case .accepted:
+            var response = Boss_Client_V1_AnswerOwnerQuestionResponse()
+            response.questionID = questionID
+            response.outcome = .accepted
+            response.recordedAnswer = answer
+            return response
         }
     }
 
@@ -136,7 +188,9 @@ struct FixtureBoardTransport: BoardTransport {
         case .reviewReadyOnly, .reviewNoCapability:
             break
         case .questionYesNo, .questionYesNoWait, .questionMultipleChoice, .questionPerItemChoice,
-            .questionCreatePrereq, .questionLinkPrereq, .questionPreparing, .questionResolved:
+            .questionPerItemComplete, .questionCreatePrereq, .questionLinkPrereq, .questionPreparing,
+            .questionResolved, .questionConfirmation, .questionSending, .questionFailed,
+            .questionConnectionLost, .questionAlreadyAnswered, .questionNoLongerOpen, .questionAnsweringOff:
             cards = Self.questionCards(productID: productID) + cards
         default:
             break
@@ -944,6 +998,15 @@ struct FixtureBoardTransport: BoardTransport {
         func iso(minutesAgo: TimeInterval) -> String {
             ISO8601DateFormatter().string(from: now.addingTimeInterval(-minutesAgo * 60))
         }
+        func answerChoice(_ label: String, confirm: String? = nil) -> Boss_Client_V1_OwnerQuestionAnswerChoice {
+            var choice = Boss_Client_V1_OwnerQuestionAnswerChoice()
+            choice.label = label
+            if let confirm {
+                choice.needsConfirmation = true
+                choice.confirmationEffect = confirm
+            }
+            return choice
+        }
         switch rootID {
         case questionYesNoRootID:
             var q = Boss_Client_V1_OwnerQuestion()
@@ -965,6 +1028,7 @@ struct FixtureBoardTransport: BoardTransport {
                 Details:
                 Checked `pairing_invite.rs`: `INVITE_TTL_SECS = 900`. All existing unit tests expect 900s.
                 """
+            q.answerChoices = [answerChoice("Yes"), answerChoice("No")]
             return [q]
         case questionYesNoWaitRootID:
             var q = Boss_Client_V1_OwnerQuestion()
@@ -989,6 +1053,10 @@ struct FixtureBoardTransport: BoardTransport {
                 Recommendation:
                 I recommend No, wait so physical-device installs do not break on main.
                 """
+            q.answerChoices = [
+                answerChoice("Yes"),
+                answerChoice("No, wait", confirm: "This parks this work until the other task is done."),
+            ]
             return [q]
         case questionMultipleChoiceRootID:
             var q = Boss_Client_V1_OwnerQuestion()
@@ -1026,6 +1094,7 @@ struct FixtureBoardTransport: BoardTransport {
                 Recommendation:
                 I recommend Exponential with jitter (1s to 30s) because it matches the existing chat stream.
                 """
+            q.answerChoices = q.choices.map { answerChoice($0) }
             return [q]
         case questionPerItemChoiceRootID:
             var q = Boss_Client_V1_OwnerQuestion()
@@ -1086,6 +1155,7 @@ struct FixtureBoardTransport: BoardTransport {
             sd.rejectEffect = "Moves the helper into FriendlyDate in this PR."
             f2.scopeDeferral = sd
             q.choiceItems = [f1, f2]
+            q.answerChoices = q.choices.map { answerChoice($0) }
             return [q]
         case questionCreatePrereqRootID:
             var q1 = Boss_Client_V1_OwnerQuestion()
@@ -1125,6 +1195,10 @@ struct FixtureBoardTransport: BoardTransport {
                 Details:
                 48 non-deleted files changed across 3 packages.
                 """
+            q1.answerChoices = [
+                answerChoice("Split", confirm: "This parks this work until the other task is done."),
+                answerChoice("Bypass limit", confirm: "This grants an exception to the file-count limit."),
+            ]
             var q2 = Boss_Client_V1_OwnerQuestion()
             q2.questionID = "oq-create-prereq-2"
             q2.workItemID = "rev-1621-2"
@@ -1133,6 +1207,7 @@ struct FixtureBoardTransport: BoardTransport {
             q2.askedAt = iso(minutesAgo: 62)
             q2.contentVersion = "v1-cp-2"
             q2.explanation = "The second revision asked whether to keep capture fixtures alongside the UI changes."
+            q2.answerChoices = [answerChoice("Yes"), answerChoice("No")]
             return [q1, q2]
         case questionLinkPrereqRootID:
             var q = Boss_Client_V1_OwnerQuestion()
@@ -1157,6 +1232,10 @@ struct FixtureBoardTransport: BoardTransport {
                 Recommendation:
                 I recommend Yes to avoid resolving layout conflicts twice.
                 """
+            q.answerChoices = [
+                answerChoice("Yes", confirm: "This parks this work until the other task is done."),
+                answerChoice("No"),
+            ]
             return [q]
         case questionPreparingRootID:
             var q = Boss_Client_V1_OwnerQuestion()
@@ -1168,6 +1247,7 @@ struct FixtureBoardTransport: BoardTransport {
             q.preparing = true
             q.contentVersion = "v1-prep"
             q.explanation = "When a guide cannot be generated, the detail sheet falls back to the brief and shows a notice."
+            q.answerChoices = [answerChoice("Yes"), answerChoice("No")]
             return [q]
         case questionResolvedRootID:
             var q = Boss_Client_V1_OwnerQuestion()
@@ -1178,6 +1258,7 @@ struct FixtureBoardTransport: BoardTransport {
             q.askedAt = iso(minutesAgo: 11)
             q.contentVersion = "v1-res"
             q.explanation = "Proposed shorter copy: 'Pair this iPhone again to view work items.'"
+            q.answerChoices = [answerChoice("Yes"), answerChoice("No")]
             return [q]
         default:
             return []

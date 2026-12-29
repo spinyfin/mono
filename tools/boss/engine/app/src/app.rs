@@ -155,6 +155,7 @@ mod metrics;
 mod mod_order_test;
 mod native_boundary;
 mod non_blocking_review_routing;
+mod operator_question_answer;
 mod operator_runtime;
 mod pane_delivery;
 mod pane_ops;

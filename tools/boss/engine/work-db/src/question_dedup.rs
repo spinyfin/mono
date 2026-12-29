@@ -1593,6 +1593,28 @@ pub(super) fn apply_item_answer_in_tx(
             effect.minted_execution = restart.minted;
             effect.dispatch_work_item_id = restart.dispatch_work_item_id;
         }
+        (OperatorAnswer::PerItemChoice { choices }, OperatorAnswerType::PerItemChoice { .. }) => {
+            if ctx.is_canonical {
+                crate::finding_confirmation::record_per_item_answer(tx, &question.question.id, choices, ctx.now)?;
+            }
+            let chosen = choices
+                .iter()
+                .map(|(id, value)| format!("{id} → {value}"))
+                .collect::<Vec<_>>()
+                .join("; ");
+            let block = choice_block(&question.question, &chosen, &timestamp, ctx.actor);
+            let restart = restart_after_answer_from(
+                pending,
+                tx,
+                task,
+                &question.question,
+                &block,
+                RestartOptions::new(ctx.now, suppress_start).with_background_admission(ctx.background_admission),
+                attribution,
+            )?;
+            effect.minted_execution = restart.minted;
+            effect.dispatch_work_item_id = restart.dispatch_work_item_id;
+        }
         // `check_answer` above refuses every other pairing.
         (answer, answer_type) => anyhow::bail!("unhandled operator answer {answer:?} for {answer_type:?}"),
     }

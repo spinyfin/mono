@@ -36,10 +36,18 @@ final class SimulatorCapture {
         case questionYesNoWait = "question-yes-no-wait"
         case questionMultipleChoice = "question-multiple-choice"
         case questionPerItemChoice = "question-per-item-choice"
+        case questionPerItemComplete = "question-per-item-complete"
         case questionCreatePrereq = "question-create-prereq"
         case questionLinkPrereq = "question-link-prereq"
         case questionPreparing = "question-preparing"
         case questionResolved = "question-resolved"
+        case questionConfirmation = "question-confirmation"
+        case questionSending = "question-sending"
+        case questionFailed = "question-failed"
+        case questionConnectionLost = "question-connection-lost"
+        case questionAlreadyAnswered = "question-already-answered"
+        case questionNoLongerOpen = "question-no-longer-open"
+        case questionAnsweringOff = "question-answering-off"
         case tabsMerging = "tabs-merging"
         case mergingSingle = "merging-single"
         case mergingEmpty = "merging-empty"
@@ -106,7 +114,9 @@ final class SimulatorCapture {
         case .tabsReady, .reviewBothSections, .reviewReadyOnly, .reviewQuestionsOnly,
             .reviewEmpty, .reviewNoCapability,
             .questionYesNo, .questionYesNoWait, .questionMultipleChoice, .questionPerItemChoice,
-            .questionCreatePrereq, .questionLinkPrereq, .questionPreparing, .questionResolved,
+            .questionPerItemComplete, .questionCreatePrereq, .questionLinkPrereq, .questionPreparing,
+            .questionResolved, .questionConfirmation, .questionSending, .questionFailed,
+            .questionConnectionLost, .questionAlreadyAnswered, .questionNoLongerOpen, .questionAnsweringOff,
             .workDetailReadyGuide, .workDetailReadyGuideMiddle, .workDetailReadyGuideEnd,
             .workDetailReadyNoMergeCapability, .workDetailOutdatedGuide, .workDetailNoGuide,
             .workDetailMergeConfirmation, .workDetailMergeSending, .workDetailMergeRefused,
@@ -139,10 +149,14 @@ final class SimulatorCapture {
         case .workDetailMergeInProgress: presentedRoot = FixtureBoardTransport.mergeInProgressRootID
         case .workDetailMergeBlocked: presentedRoot = FixtureBoardTransport.mergeBlockedRootID
         case .workDetailMergeDroppedOut: presentedRoot = FixtureBoardTransport.mergeDroppedOutRootID
-        case .questionYesNo: presentedRoot = FixtureBoardTransport.questionYesNoRootID
-        case .questionYesNoWait: presentedRoot = FixtureBoardTransport.questionYesNoWaitRootID
+        case .questionYesNo, .questionSending, .questionFailed, .questionConnectionLost,
+            .questionAlreadyAnswered, .questionNoLongerOpen, .questionAnsweringOff:
+            presentedRoot = FixtureBoardTransport.questionYesNoRootID
+        case .questionYesNoWait, .questionConfirmation:
+            presentedRoot = FixtureBoardTransport.questionYesNoWaitRootID
         case .questionMultipleChoice: presentedRoot = FixtureBoardTransport.questionMultipleChoiceRootID
-        case .questionPerItemChoice: presentedRoot = FixtureBoardTransport.questionPerItemChoiceRootID
+        case .questionPerItemChoice, .questionPerItemComplete:
+            presentedRoot = FixtureBoardTransport.questionPerItemChoiceRootID
         case .questionCreatePrereq: presentedRoot = FixtureBoardTransport.questionCreatePrereqRootID
         case .questionLinkPrereq: presentedRoot = FixtureBoardTransport.questionLinkPrereqRootID
         case .questionPreparing: presentedRoot = FixtureBoardTransport.questionPreparingRootID
@@ -166,6 +180,19 @@ final class SimulatorCapture {
             presentBackgroundAgentsSheet: [.chatAgentsList, .chatAgentsOutsideWindow, .chatAgentsPartialWindow, .chatAgentsLimitedRoster].contains(scene),
             expandedAgentSessionIDs: scene == .chatAgentsExpanded ? ["sess-ci", "sess-nested"] : [],
             triggerMergeSubmission: [.workDetailMergeSending, .workDetailMergeRefused, .workDetailMergeConnectionLost].contains(scene),
+            presentAnswerConfirmation: scene == .questionConfirmation,
+            triggerAnswerSubmission: [.questionSending, .questionFailed, .questionConnectionLost].contains(scene),
+            answerCapturePhase: {
+                switch scene {
+                case .questionAlreadyAnswered: return .alreadyAnswered
+                case .questionNoLongerOpen: return .noLongerOpen
+                case .questionSending: return .sending
+                case .questionFailed: return .failed("That answer is not valid for this question.")
+                case .questionConnectionLost: return .connectionLost
+                default: return nil
+                }
+            }(),
+            perItemComplete: scene == .questionPerItemComplete,
             initialScrollPosition: scrollPosition,
             presentScreenshotViewer: scene == .workDetailScreenshotViewer,
             scrollScreenshots: scene == .workDetailFullSizeScroll,
@@ -222,11 +249,19 @@ final class SimulatorCapture {
                 BoardCapabilities.mergeWhenReady,
                 BoardCapabilities.workItemScreenshots,
             ]
+        case .questionAnsweringOff:
+            boardCapabilities = [
+                BoardCapabilities.reviewGuide,
+                BoardCapabilities.mergeWhenReady,
+                BoardCapabilities.ownerQuestions,
+                BoardCapabilities.workItemScreenshots,
+            ]
         default:
             boardCapabilities = [
                 BoardCapabilities.reviewGuide,
                 BoardCapabilities.mergeWhenReady,
                 BoardCapabilities.ownerQuestions,
+                BoardCapabilities.answerOwnerQuestions,
                 BoardCapabilities.workItemScreenshots,
             ]
         }
@@ -236,6 +271,19 @@ final class SimulatorCapture {
         case .workDetailMergeRefused: mergeBehavior = .refused
         case .workDetailMergeConnectionLost: mergeBehavior = .connectionLost
         default: mergeBehavior = .unimplemented
+        }
+        let answerBehavior: FixtureBoardTransport.AnswerBehavior
+        if !boardCapabilities.contains(BoardCapabilities.answerOwnerQuestions) {
+            answerBehavior = .unimplemented
+        } else {
+            switch scene {
+            case .questionSending: answerBehavior = .hold
+            case .questionFailed: answerBehavior = .refused
+            case .questionConnectionLost: answerBehavior = .connectionLost
+            case .questionAlreadyAnswered: answerBehavior = .alreadyAnswered
+            case .questionNoLongerOpen: answerBehavior = .noLongerOpen
+            default: answerBehavior = .accepted
+            }
         }
         let screenshotMode: FixtureScreenshotMode
         switch scene {
@@ -262,6 +310,7 @@ final class SimulatorCapture {
             boardTransport: FixtureBoardTransport(
                 capabilities: boardCapabilities,
                 mergeBehavior: mergeBehavior,
+                answerBehavior: answerBehavior,
                 screenshotMode: screenshotMode,
                 scene: scene
             ),
@@ -360,7 +409,8 @@ final class SimulatorCapture {
                 try? await Task.sleep(for: .milliseconds(20))
             }
             let waitMs = switch scene {
-            case .workDetailMergeConfirmation: 700
+            case .workDetailMergeConfirmation, .questionConfirmation: 700
+            case .questionSending, .questionFailed, .questionConnectionLost: 600
             case .questionResolved: 1200
             default: 400
             }
@@ -382,7 +432,9 @@ final class SimulatorCapture {
             .workDetailScreenshotImageFailed, .workDetailScreenshotRemoved,
             .workDetailFullSizeScroll,
             .questionYesNo, .questionYesNoWait, .questionMultipleChoice, .questionPerItemChoice,
-            .questionCreatePrereq, .questionLinkPrereq, .questionPreparing, .questionResolved:
+            .questionPerItemComplete, .questionCreatePrereq, .questionLinkPrereq, .questionPreparing,
+            .questionResolved, .questionConfirmation, .questionSending, .questionFailed,
+            .questionConnectionLost, .questionAlreadyAnswered, .questionNoLongerOpen, .questionAnsweringOff:
             true
         default:
             false
@@ -394,7 +446,9 @@ final class SimulatorCapture {
         case .pairingLoadFailed, .tabsChat, .tabsInProgress, .tabsReady,
             .reviewBothSections, .reviewReadyOnly, .reviewQuestionsOnly, .reviewEmpty, .reviewNoCapability,
             .questionYesNo, .questionYesNoWait, .questionMultipleChoice, .questionPerItemChoice,
-            .questionCreatePrereq, .questionLinkPrereq, .questionPreparing, .questionResolved,
+            .questionPerItemComplete, .questionCreatePrereq, .questionLinkPrereq, .questionPreparing,
+            .questionResolved, .questionConfirmation, .questionSending, .questionFailed,
+            .questionConnectionLost, .questionAlreadyAnswered, .questionNoLongerOpen, .questionAnsweringOff,
             .tabsMerging, .mergingSingle, .mergingEmpty, .mergingUnavailable, .chatAttachments, .chatCleared,
             .chatWorking, .chatStopping, .chatStopFailed, .chatAgentsNone, .chatAgentsOne,
             .chatAgentsSeveral, .chatAgentsExpanded, .chatAgentsList,
@@ -422,7 +476,9 @@ final class SimulatorCapture {
         case .tabsChat, .tabsInProgress, .tabsReady,
             .reviewBothSections, .reviewReadyOnly, .reviewQuestionsOnly, .reviewEmpty, .reviewNoCapability,
             .questionYesNo, .questionYesNoWait, .questionMultipleChoice, .questionPerItemChoice,
-            .questionCreatePrereq, .questionLinkPrereq, .questionPreparing, .questionResolved,
+            .questionPerItemComplete, .questionCreatePrereq, .questionLinkPrereq, .questionPreparing,
+            .questionResolved, .questionConfirmation, .questionSending, .questionFailed,
+            .questionConnectionLost, .questionAlreadyAnswered, .questionNoLongerOpen, .questionAnsweringOff,
             .tabsMerging, .mergingSingle, .mergingEmpty, .mergingUnavailable, .chatAttachments, .chatCleared,
             .chatWorking, .chatStopping, .chatStopFailed, .chatAgentsNone, .chatAgentsOne,
             .chatAgentsSeveral, .chatAgentsExpanded, .chatAgentsList,
@@ -488,7 +544,9 @@ final class SimulatorCapture {
         case .tabsChat, .tabsInProgress, .tabsReady,
             .reviewBothSections, .reviewReadyOnly, .reviewQuestionsOnly, .reviewEmpty, .reviewNoCapability,
             .questionYesNo, .questionYesNoWait, .questionMultipleChoice, .questionPerItemChoice,
-            .questionCreatePrereq, .questionLinkPrereq, .questionPreparing, .questionResolved,
+            .questionPerItemComplete, .questionCreatePrereq, .questionLinkPrereq, .questionPreparing,
+            .questionResolved, .questionConfirmation, .questionSending, .questionFailed,
+            .questionConnectionLost, .questionAlreadyAnswered, .questionNoLongerOpen, .questionAnsweringOff,
             .tabsMerging, .mergingSingle, .mergingEmpty, .mergingUnavailable, .chatAttachments, .chatCleared,
             .chatWorking, .chatStopping, .chatStopFailed, .chatAgentsNone, .chatAgentsOne,
             .chatAgentsSeveral, .chatAgentsExpanded, .chatAgentsList,

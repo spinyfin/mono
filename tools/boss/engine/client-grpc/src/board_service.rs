@@ -22,8 +22,8 @@ use crate::owner_questions;
 use crate::review_guide::{chunks_from_response, refuse_unary_oversize};
 use crate::stream_gate::{RemoteStreamGate, gated_replay};
 use boss_feature_flags::{
-    CLIENT_MERGE_WHEN_READY_FLAG, CLIENT_OWNER_QUESTIONS_FLAG, CLIENT_REVIEW_GUIDE_FLAG,
-    CLIENT_WORK_ITEM_SCREENSHOTS_FLAG,
+    CLIENT_ANSWER_OWNER_QUESTIONS_FLAG, CLIENT_MERGE_WHEN_READY_FLAG, CLIENT_OWNER_QUESTIONS_FLAG,
+    CLIENT_REVIEW_GUIDE_FLAG, CLIENT_WORK_ITEM_SCREENSHOTS_FLAG,
 };
 use boss_protocol_client::Validate;
 
@@ -34,6 +34,7 @@ pub(crate) const POLICIES: &[MethodPolicy] = &[
     MethodPolicy::operator_device_rpc("/boss.client.v1.BoardService/GetReviewGuide"),
     MethodPolicy::operator_device_rpc("/boss.client.v1.BoardService/GetReviewGuideStream"),
     MethodPolicy::operator_device_rpc("/boss.client.v1.BoardService/MergeWhenReady"),
+    MethodPolicy::operator_device_rpc("/boss.client.v1.BoardService/AnswerOwnerQuestion"),
     MethodPolicy {
         path: "/boss.client.v1.BoardService/ListWorkItemScreenshots",
         auth_mode: crate::method_policy::AuthMode::Standard,
@@ -150,6 +151,16 @@ pub trait BoardRuntime: Send + Sync {
     ) -> Result<MergeWhenReadyResponse, Box<Status>> {
         let _ = (caller, request);
         Err(Status::unimplemented("merge-when-ready/1 is not available").into())
+    }
+
+    /// Execute `AnswerOwnerQuestion` through the shared engine answer path.
+    async fn answer_owner_question(
+        &self,
+        caller: BoardWriteCaller,
+        request: AnswerOwnerQuestionRequest,
+    ) -> Result<AnswerOwnerQuestionResponse, Box<Status>> {
+        let _ = (caller, request);
+        Err(Status::unimplemented("answer-owner-questions/1 is not available").into())
     }
 
     /// List every screenshot for `work_item_id`'s revision family, newest
@@ -997,6 +1008,41 @@ impl board_service_server::BoardService for Boards {
             .map_err(|error| *error)?
             .runtime()
             .merge_when_ready(write_caller, request.into_inner())
+            .await
+            .map_err(|error| *error)?;
+        Ok(Response::new(response))
+    }
+
+    async fn answer_owner_question(
+        &self,
+        mut request: Request<AnswerOwnerQuestionRequest>,
+    ) -> Result<Response<AnswerOwnerQuestionResponse>, Status> {
+        let caller = self.auth.authorize_operator(&mut request).map_err(|error| *error)?;
+        request
+            .get_ref()
+            .validate()
+            .map_err(|error| Status::invalid_argument(error.to_string()))?;
+        if !self.auth.flags.is_enabled(CLIENT_ANSWER_OWNER_QUESTIONS_FLAG) {
+            return Err(Status::unimplemented("answer-owner-questions/1 is not available"));
+        }
+        crate::session_service::touch_caller(&self.auth.store, &caller, None)
+            .await
+            .map_err(|error| *error)?;
+        let write_caller = match caller {
+            CallerIdentity::RemotePairedDevice(device) => BoardWriteCaller::PairedDevice {
+                device_id: device.device_id,
+            },
+            CallerIdentity::LocalUnix {
+                credentials,
+                peer_class: LocalPeerClass::Operator,
+            } => BoardWriteCaller::LocalOperator { pid: credentials.pid },
+            _ => return Err(Status::permission_denied("operator access required")),
+        };
+        let response = self
+            .hub()
+            .map_err(|error| *error)?
+            .runtime()
+            .answer_owner_question(write_caller, request.into_inner())
             .await
             .map_err(|error| *error)?;
         Ok(Response::new(response))

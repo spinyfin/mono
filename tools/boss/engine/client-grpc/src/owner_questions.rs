@@ -11,15 +11,16 @@
 use std::collections::BTreeSet;
 
 use boss_protocol::{
-    AnswerOptionLabels, OperatorAnswerType, OperatorChoiceItem, OperatorQuestionOriginalSnapshot,
-    OperatorQuestionProvenance, OperatorQuestionProvenanceOrigin, OperatorQuestionSubject, OperatorQuestionView,
-    ScopeDeferralRecord, ScopeDeferralStatus, Task, TaskStatus,
+    AnswerAction, AnswerOptionLabels, ChoiceDisposition, OperatorAnswerType, OperatorChoiceItem,
+    OperatorQuestionOriginalSnapshot, OperatorQuestionProvenance, OperatorQuestionProvenanceOrigin,
+    OperatorQuestionSubject, OperatorQuestionView, OwnerAction, ScopeDeferralRecord, ScopeDeferralStatus, Task,
+    TaskStatus,
 };
 use boss_protocol_client::v1::{
-    NavigatorFrame, NavigatorSection, OwnerQuestion, OwnerQuestionChoiceItem, OwnerQuestionKind,
-    OwnerQuestionOptionLabels, OwnerQuestionOriginalSnapshot, OwnerQuestionPrerequisiteTask, OwnerQuestionProvenance,
-    OwnerQuestionProvenanceOrigin, OwnerQuestionScopeDeferral, OwnerQuestionScopeDeferralRecord, OwnerQuestionSubject,
-    OwnerQuestionSummary, WorkItem, navigator_frame,
+    NavigatorFrame, NavigatorSection, OwnerQuestion, OwnerQuestionAnswerChoice, OwnerQuestionChoiceItem,
+    OwnerQuestionKind, OwnerQuestionOptionLabels, OwnerQuestionOriginalSnapshot, OwnerQuestionPrerequisiteTask,
+    OwnerQuestionProvenance, OwnerQuestionProvenanceOrigin, OwnerQuestionScopeDeferral,
+    OwnerQuestionScopeDeferralRecord, OwnerQuestionSubject, OwnerQuestionSummary, WorkItem, navigator_frame,
 };
 
 /// Both full `WorkItem.owner_questions` and compact stream summaries for one
@@ -266,7 +267,146 @@ pub fn owner_question_from_view(work_item_id: &str, question: &OperatorQuestionV
         provenance: question.provenance.as_deref().map(map_provenance),
         storage_kind: question.question_kind.clone(),
         execution_id: (!question.execution_id.is_empty()).then(|| question.execution_id.clone()),
+        answer_choices: answer_choices_from_view(question),
     }
+}
+
+pub(crate) const EFFECT_ARCHIVE: &str = "This archives the work.";
+pub(crate) const EFFECT_PARK: &str = "This parks the work.";
+pub(crate) const EFFECT_ARCHIVE_REVISION: &str = "This archives the revision.";
+pub(crate) const EFFECT_MERGE: &str = "This requests a merge.";
+pub(crate) const EFFECT_STOP_WORKER: &str = "This stops the worker.";
+pub(crate) const EFFECT_FILE_COUNT: &str = "This grants an exception to the file-count limit.";
+pub(crate) const EFFECT_PREREQUISITE: &str = "This parks this work until the other task is done.";
+
+/// Engine-authored answer buttons from the stored question type. Bound
+/// `stop-worker` / `merge` confirmations are overlaid later from the proposal
+/// payload because they are not on `OperatorQuestionView`.
+pub fn answer_choices_from_view(question: &OperatorQuestionView) -> Vec<OwnerQuestionAnswerChoice> {
+    match &question.answer_type {
+        OperatorAnswerType::YesNo => yes_no_choices(None, None, None),
+        OperatorAnswerType::YesNoWait { .. } => yes_no_choices(None, None, Some(EFFECT_PREREQUISITE)),
+        OperatorAnswerType::CreatePrerequisiteTask {
+            name,
+            brief,
+            file_count_bypass,
+            option_labels,
+            ..
+        } => {
+            let empty_split = name.trim().is_empty() && brief.trim().is_empty();
+            let yes_effect = if empty_split && file_count_bypass.is_some() {
+                Some(EFFECT_FILE_COUNT)
+            } else {
+                Some(EFFECT_PREREQUISITE)
+            };
+            let no_effect = if file_count_bypass.is_some() && !empty_split {
+                Some(EFFECT_FILE_COUNT)
+            } else {
+                None
+            };
+            yes_no_choices(option_labels.as_ref(), yes_effect, no_effect)
+        }
+        OperatorAnswerType::LinkPrerequisiteTask { .. } => yes_no_choices(None, Some(EFFECT_PREREQUISITE), None),
+        OperatorAnswerType::MultipleChoice { choices, options, .. } => {
+            if options.is_empty() {
+                choices.iter().map(|label| choice(label, None)).collect()
+            } else {
+                options
+                    .iter()
+                    .map(|option| choice(&option.label, confirmation_for_disposition(option.disposition)))
+                    .collect()
+            }
+        }
+        OperatorAnswerType::PerItemChoice { choices, .. } => choices.iter().map(|label| choice(label, None)).collect(),
+    }
+}
+
+/// Overlay confirmation marks from bound `answer_actions` on the proposal
+/// payload. Matching is by answer token (`yes`/`no` or the option label).
+pub fn apply_bound_action_confirmations(question: &mut OwnerQuestion, actions: &[AnswerAction]) {
+    for action in actions {
+        let Some(effect) = confirmation_for_owner_action(&action.action) else {
+            continue;
+        };
+        for label in labels_for_bound_answer(question, &action.answer) {
+            upsert_choice(question, &label, effect);
+        }
+    }
+}
+
+fn yes_no_choices(
+    labels: Option<&AnswerOptionLabels>,
+    yes_effect: Option<&'static str>,
+    no_effect: Option<&'static str>,
+) -> Vec<OwnerQuestionAnswerChoice> {
+    let yes = labels
+        .map(|labels| labels.yes.as_str())
+        .filter(|label| !label.is_empty())
+        .unwrap_or("Yes");
+    let no = labels
+        .map(|labels| labels.no.as_str())
+        .filter(|label| !label.is_empty())
+        .unwrap_or("No");
+    vec![choice(yes, yes_effect), choice(no, no_effect)]
+}
+
+fn choice(label: impl Into<String>, effect: Option<&'static str>) -> OwnerQuestionAnswerChoice {
+    OwnerQuestionAnswerChoice {
+        label: label.into(),
+        needs_confirmation: effect.is_some(),
+        confirmation_effect: effect.unwrap_or("").to_owned(),
+    }
+}
+
+fn confirmation_for_disposition(disposition: ChoiceDisposition) -> Option<&'static str> {
+    match disposition {
+        ChoiceDisposition::Archive => Some(EFFECT_ARCHIVE),
+        ChoiceDisposition::Park => Some(EFFECT_PARK),
+        ChoiceDisposition::ArchiveRevision => Some(EFFECT_ARCHIVE_REVISION),
+        ChoiceDisposition::ForceMerge => Some(EFFECT_MERGE),
+        _ => None,
+    }
+}
+
+fn confirmation_for_owner_action(action: &OwnerAction) -> Option<&'static str> {
+    match action {
+        OwnerAction::ArchiveRevision { .. } => Some(EFFECT_ARCHIVE_REVISION),
+        OwnerAction::StopWorker { .. } => Some(EFFECT_STOP_WORKER),
+        OwnerAction::Merge { .. } => Some(EFFECT_MERGE),
+        _ => None,
+    }
+}
+
+fn labels_for_bound_answer(question: &OwnerQuestion, answer: &str) -> Vec<String> {
+    let token = answer.trim();
+    let yes = question
+        .option_labels
+        .as_ref()
+        .map(|labels| labels.yes.as_str())
+        .filter(|label| !label.is_empty())
+        .unwrap_or("Yes");
+    let no = question
+        .option_labels
+        .as_ref()
+        .map(|labels| labels.no.as_str())
+        .filter(|label| !label.is_empty())
+        .unwrap_or("No");
+    if token.eq_ignore_ascii_case("yes") {
+        vec![yes.to_owned()]
+    } else if token.eq_ignore_ascii_case("no") {
+        vec![no.to_owned()]
+    } else {
+        vec![token.to_owned()]
+    }
+}
+
+fn upsert_choice(question: &mut OwnerQuestion, label: &str, effect: &'static str) {
+    if let Some(existing) = question.answer_choices.iter_mut().find(|choice| choice.label == label) {
+        existing.needs_confirmation = true;
+        existing.confirmation_effect = effect.to_owned();
+        return;
+    }
+    question.answer_choices.push(choice(label, Some(effect)));
 }
 
 /// Parse `asked_at` (decimal epoch seconds or lenient ISO 8601 / RFC 3339).
@@ -760,5 +900,77 @@ mod tests {
         assert_eq!(body.upserted_cards[0].root_id, "r");
         assert!(body.upserted_cards[0].owner_questions.is_empty());
         assert_eq!(body.removed_root_ids, vec!["old", "q"]);
+    }
+
+    #[test]
+    fn answer_choices_mark_confirmation_from_type_not_wording() {
+        let yes_no = owner_question_from_view("t", &question("q1", "Ship?", "100"));
+        assert_eq!(
+            yes_no
+                .answer_choices
+                .iter()
+                .map(|c| (c.label.as_str(), c.needs_confirmation, c.confirmation_effect.as_str()))
+                .collect::<Vec<_>>(),
+            vec![("Yes", false, ""), ("No", false, "")]
+        );
+
+        let mut wait = question("q2", "Wait?", "100");
+        wait.answer_type = OperatorAnswerType::YesNoWait {
+            name: "Enable push".into(),
+            brief: "Turn on the capability.".into(),
+        };
+        let wait = owner_question_from_view("t", &wait);
+        assert!(!wait.answer_choices[0].needs_confirmation);
+        assert!(wait.answer_choices[1].needs_confirmation);
+        assert_eq!(wait.answer_choices[1].confirmation_effect, EFFECT_PREREQUISITE);
+
+        let mut archive = question("q3", "What next?", "100");
+        archive.answer_type = OperatorAnswerType::MultipleChoice {
+            choices: vec!["Keep going".into(), "Archive it".into()],
+            options: vec![
+                boss_protocol::OperatorChoiceOption::resume("Keep going"),
+                boss_protocol::OperatorChoiceOption::archive("Archive it"),
+            ],
+            scope_deferral: None,
+        };
+        let archive = owner_question_from_view("t", &archive);
+        assert!(!archive.answer_choices[0].needs_confirmation);
+        assert!(archive.answer_choices[1].needs_confirmation);
+        assert_eq!(archive.answer_choices[1].confirmation_effect, EFFECT_ARCHIVE);
+
+        let mut bypass = question("q4", "Split?", "100");
+        bypass.answer_type = OperatorAnswerType::CreatePrerequisiteTask {
+            name: String::new(),
+            brief: String::new(),
+            file_count_bypass: Some(boss_protocol::FileCountBypassSpec::new(48, 45)),
+            option_labels: None,
+            existing_id: None,
+            existing_pr: None,
+        };
+        let bypass = owner_question_from_view("t", &bypass);
+        assert!(bypass.answer_choices[0].needs_confirmation);
+        assert_eq!(bypass.answer_choices[0].confirmation_effect, EFFECT_FILE_COUNT);
+        assert!(!bypass.answer_choices[1].needs_confirmation);
+    }
+
+    #[test]
+    fn bound_actions_overlay_stop_worker_and_merge_confirmation() {
+        let mut mapped = owner_question_from_view("t", &question("q1", "Stop the worker?", "100"));
+        apply_bound_action_confirmations(
+            &mut mapped,
+            &[
+                AnswerAction {
+                    answer: "yes".into(),
+                    action: OwnerAction::StopWorker { item: "task_1".into() },
+                },
+                AnswerAction {
+                    answer: "no".into(),
+                    action: OwnerAction::Merge { item: "task_1".into() },
+                },
+            ],
+        );
+        assert_eq!(mapped.answer_choices[0].confirmation_effect, EFFECT_STOP_WORKER);
+        assert_eq!(mapped.answer_choices[1].confirmation_effect, EFFECT_MERGE);
+        assert!(mapped.answer_choices.iter().all(|c| c.needs_confirmation));
     }
 }
