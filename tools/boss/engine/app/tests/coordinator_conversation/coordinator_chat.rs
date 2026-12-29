@@ -1132,15 +1132,36 @@ async fn coordinator_missing_thread_tag_does_not_abort_other_turns() {
     );
 }
 
-/// A started opencode execution, its journal path and the file its launch
-/// credential is kept in.
-fn opencode_run(state: &TestServer) -> (String, std::path::PathBuf, std::path::PathBuf) {
+/// A started opencode execution, its journal path, the file its launch
+/// credential is kept in, and its optional throttle sidecar path.
+fn opencode_run_for(
+    state: &TestServer,
+    driver_slug: &str,
+) -> (
+    String,
+    std::path::PathBuf,
+    std::path::PathBuf,
+    Option<std::path::PathBuf>,
+) {
     let product = create_test_product(&state.work_db);
     let chore = boss_work_db::test_support::create_test_chore(&state.work_db, product.id, "Watch me");
     let execution = boss_work_db::test_support::create_execution_started_now(&state.work_db, &chore.id);
+    let driver = boss_engine_driver::DriverRegistry::shared()
+        .require_for_runtime_state(
+            driver_slug,
+            Some(&boss_protocol::DriverRuntimeState::new(
+                serde_json::json!({"harness": "opencode"}),
+            )),
+        )
+        .unwrap();
     state
         .work_db
-        .record_execution_launch_config(&execution, "bedrock", "ergo", None)
+        .record_execution_launch_config(
+            &execution,
+            driver_slug,
+            driver.descriptor().model_menu.engine_default,
+            None,
+        )
         .unwrap();
     let runtime = boss_protocol::DriverRuntimeState::new(serde_json::json!({"harness": "opencode"}));
     state
@@ -1149,16 +1170,112 @@ fn opencode_run(state: &TestServer) -> (String, std::path::PathBuf, std::path::P
         .unwrap();
     let Some(boss_engine_driver::PaneConversation::ConversationFeed {
         journal: Some(journal),
+        throttle_events,
         launch_credential: Some(credential),
-        ..
-    }) = boss_engine_driver::DriverRegistry::shared()
-        .require_for_runtime_state("bedrock", Some(&runtime))
-        .unwrap()
-        .pane_conversation(&execution)
+    }) = driver.pane_conversation(&execution)
     else {
         panic!("an opencode run serves a conversation feed");
     };
+    (execution, journal, credential, throttle_events)
+}
+
+fn opencode_run(state: &TestServer) -> (String, std::path::PathBuf, std::path::PathBuf) {
+    let (execution, journal, credential, _) = opencode_run_for(state, "bedrock");
     (execution, journal, credential)
+}
+
+#[tokio::test]
+async fn openrouter_conversation_loads_without_throttle_sidecar_and_redacts_keys() {
+    let (state, _dir) = test_server_state();
+    let (execution, journal, credential, throttle_events) = opencode_run_for(&state, "openrouter");
+    assert!(
+        throttle_events.is_none(),
+        "OpenRouter must not have a Bedrock throttle sidecar"
+    );
+    let launch_key = "openrouter-launch-canary-1234567890";
+    let replaced_key = "openrouter-replaced-canary-0987654321";
+    for path in [&journal, &credential] {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    }
+    std::fs::write(&credential, launch_key).unwrap();
+
+    // Save a replaced OpenRouter key in the app's credential store file (inside
+    // the hermetic test HOME). Remove it on drop so sibling tests are clean.
+    let key_store = boss_engine_driver::openrouter_credentials::key_store_path().expect("openrouter key store path");
+    std::fs::create_dir_all(key_store.parent().unwrap()).unwrap();
+    let prior_key = std::fs::read(&key_store).ok();
+    std::fs::write(&key_store, replaced_key).unwrap();
+    struct RestoreKey {
+        path: std::path::PathBuf,
+        prior: Option<Vec<u8>>,
+    }
+    impl Drop for RestoreKey {
+        fn drop(&mut self) {
+            match &self.prior {
+                Some(bytes) => {
+                    let _ = std::fs::write(&self.path, bytes);
+                }
+                None => {
+                    let _ = std::fs::remove_file(&self.path);
+                }
+            }
+        }
+    }
+    let _restore = RestoreKey {
+        path: key_store,
+        prior: prior_key,
+    };
+
+    let records = [
+        serde_json::json!({"jsonrpc": "2.0", "id": 1, "method": "session/prompt",
+            "params": {"sessionId": "ses_or", "prompt": [{"type": "text", "text": format!("brief with {launch_key} and {replaced_key}")}]}}),
+        serde_json::json!({"jsonrpc": "2.0", "method": "session/update",
+            "params": {"sessionId": "ses_or", "update": {"sessionUpdate": "agent_thought_chunk", "content": {"type": "text", "text": "thinking through it"}}}}),
+        serde_json::json!({"jsonrpc": "2.0", "method": "session/update",
+            "params": {"sessionId": "ses_or", "update": {"sessionUpdate": "tool_call", "toolCallId": "call-1", "title": "bash", "kind": "execute", "status": "completed", "rawInput": {"command": "ls"}, "rawOutput": {"output": "ok"}}}}),
+        serde_json::json!({"jsonrpc": "2.0", "method": "session/update",
+            "params": {"sessionId": "ses_or", "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "done"}}}}),
+        serde_json::json!({"jsonrpc": "2.0", "id": 1, "result": {"stopReason": "end_turn"}}),
+    ];
+    let mut journal_text = String::new();
+    for (idx, line) in records.iter().enumerate() {
+        let dir = if idx == 0 { "to_agent" } else { "from_agent" };
+        let record = serde_json::json!({"seq": idx + 1, "ts_ms": idx + 1, "dir": dir, "line": line.to_string()});
+        journal_text.push_str(&format!("{record}\n"));
+    }
+    std::fs::write(&journal, journal_text).unwrap();
+
+    let (engine, client) = tokio::net::UnixStream::pair().unwrap();
+    let connection = tokio::spawn(handle_frontend_connection(engine, state.clone(), None));
+    let (reader, mut writer) = client.into_split();
+    let mut reader = tokio::io::BufReader::new(reader).lines();
+    thread_socket_request(
+        &mut reader,
+        &mut writer,
+        "register",
+        serde_json::json!({"type": "register_app_session"}),
+    )
+    .await;
+
+    for (label, finish) in [("live", false), ("finished", true)] {
+        if finish {
+            state.work_db.cancel_execution(&execution).unwrap();
+        }
+        let read = serde_json::json!({"type": "worker_conversation", "run_id": execution});
+        let (page, _) = thread_socket_request(&mut reader, &mut writer, label, read).await;
+        assert!(page["view"]["unavailable"].is_null(), "{label}: {page}");
+        let serialized = page["view"]["items"].to_string();
+        assert!(serialized.contains("brief with"), "{label}: {page}");
+        assert!(serialized.contains("thinking through it"), "{label}: {page}");
+        assert!(serialized.contains("call-1"), "{label}: {page}");
+        assert!(serialized.contains("done"), "{label}: {page}");
+        assert!(!serialized.contains("Rate limited by Bedrock"), "{label}: {page}");
+        assert!(
+            serialized.contains("[redacted]") && !serialized.contains(launch_key) && !serialized.contains(replaced_key),
+            "{label}: {page}"
+        );
+    }
+    connection.abort();
 }
 
 #[tokio::test]

@@ -43,8 +43,8 @@ pub fn read_launch_credential(path: &Path) -> Option<String> {
 pub struct RunInfo {
     /// The agent host's ACP journal.
     pub journal: PathBuf,
-    /// The sidecar of Bedrock responses, which may not exist.
-    pub throttle_events: PathBuf,
+    /// The sidecar of Bedrock responses, when the driver records one.
+    pub throttle_events: Option<PathBuf>,
     /// Directory the journal must resolve inside, when the driver has one.
     pub root: Option<PathBuf>,
     /// The execution status shown with the conversation.

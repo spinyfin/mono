@@ -34,6 +34,7 @@ const RUN: &str = "exec_recorded";
 #[derive(Clone)]
 struct Source {
     journal: PathBuf,
+    throttle_events: Option<PathBuf>,
     live: bool,
     secrets: Vec<String>,
 }
@@ -42,7 +43,7 @@ impl RunSource for Source {
     fn lookup(&self, _run_id: &str) -> Result<RunInfo, String> {
         Ok(RunInfo::builder()
             .journal(self.journal.clone())
-            .throttle_events(self.journal.with_file_name("throttle-events.jsonl"))
+            .maybe_throttle_events(self.throttle_events.clone())
             .maybe_root(self.journal.parent().map(Path::to_path_buf))
             .status(if self.live { "running" } else { "completed" })
             .live(self.live)
@@ -54,6 +55,7 @@ impl RunSource for Source {
 fn source(dir: &Path) -> Source {
     Source {
         journal: dir.join("acp-journal.jsonl"),
+        throttle_events: Some(dir.join("throttle-events.jsonl")),
         live: false,
         secrets: Vec::new(),
     }
@@ -152,6 +154,33 @@ async fn a_recorded_run_reads_as_chat_items() {
     );
     assert!(!notices.iter().any(|text| text.contains("Coordinator")), "{notices:?}");
     assert_eq!(view.state.api_retry, None);
+}
+
+#[tokio::test]
+async fn a_recorded_run_without_a_throttle_sidecar_loads_live_and_finished() {
+    let dir = tempfile::tempdir().unwrap();
+    write_journal(dir.path(), usize::MAX);
+    let mut no_sidecar = source(dir.path());
+    no_sidecar.throttle_events = None;
+
+    for live in [true, false] {
+        no_sidecar.live = live;
+        let view = whole(no_sidecar.clone()).await;
+        assert_eq!(view.unavailable, None);
+        assert_eq!(
+            view.run_status.as_deref(),
+            Some(if live { "running" } else { "completed" })
+        );
+        assert_eq!(
+            tool(&view.items, "call-bash-1").status,
+            CoordinatorChatToolStatus::Completed
+        );
+        let notices = notices(&view.items);
+        assert!(
+            !notices.iter().any(|text| text.contains("Rate limited by Bedrock")),
+            "expected no Bedrock rate-limit notices without a sidecar: {notices:?}"
+        );
+    }
 }
 
 #[tokio::test]

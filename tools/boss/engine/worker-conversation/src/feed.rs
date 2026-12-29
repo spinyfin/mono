@@ -40,10 +40,10 @@ struct Window {
     dropped_older: bool,
 }
 
-/// The run's journal and its rate-limit sidecar.
+/// The run's journal and its optional rate-limit sidecar.
 struct Tails {
     journal: LineTail,
-    sidecar: LineTail,
+    sidecar: Option<LineTail>,
     /// Sidecar events newer than the journal records applied so far.
     pending: VecDeque<ThrottleEvent>,
     /// The sidecar had nothing more this refresh.
@@ -165,12 +165,16 @@ impl Feed {
     /// only as much of the sidecar as that takes. Returns `false` when the
     /// sidecar was rewritten.
     fn observe_before(&mut self, ts_ms: Option<u64>) -> io::Result<bool> {
+        let Some(sidecar) = self.tails.sidecar.as_mut() else {
+            self.tails.drained = true;
+            return Ok(true);
+        };
         loop {
             let Some(event) = self.tails.pending.front() else {
                 if self.tails.drained {
                     return Ok(true);
                 }
-                match self.tails.sidecar.read()? {
+                match sidecar.read()? {
                     Chunk::Idle => self.tails.drained = true,
                     Chunk::Replaced => return Ok(false),
                     // A sidecar line is one small event; a huge one is damage.
@@ -380,7 +384,10 @@ impl Feed {
 fn tails(info: &RunInfo) -> Tails {
     Tails {
         journal: LineTail::new(info.journal.clone(), info.root.clone()),
-        sidecar: LineTail::new(info.throttle_events.clone(), info.root.clone()),
+        sidecar: info
+            .throttle_events
+            .clone()
+            .map(|path| LineTail::new(path, info.root.clone())),
         pending: VecDeque::new(),
         drained: false,
     }

@@ -31,38 +31,55 @@ impl RunSource for Runs {
             .map_err(|_| format!("no run {run_id}"))?;
         let driver = boss_engine_completion::driver_transcript::driver_for_spawned_execution(&self.work_db, run_id);
         let conversation = driver.as_ref().and_then(|driver| driver.pane_conversation(run_id));
-        match conversation {
-            Some(PaneConversation::ConversationFeed {
-                journal: Some(journal),
-                throttle_events: Some(throttle_events),
-                launch_credential,
-            }) => Ok(RunInfo::builder()
-                .journal(journal)
-                .throttle_events(throttle_events)
-                .maybe_root(
-                    driver
-                        .map(|driver| driver.transcript_containment_root(run_id))
-                        .transpose()
-                        .map_err(|_| "this run's conversation cannot be located".to_owned())?
-                        .flatten(),
-                )
-                .status(execution.status.as_str())
-                .live(!execution.status.is_terminal())
-                // The one the run started with, and the current one in case
-                // the run has seen it since.
-                .secrets(
-                    launch_credential
-                        .and_then(|path| read_launch_credential(&path))
-                        .into_iter()
-                        .chain(boss_engine_driver::read_bedrock_bearer_token())
-                        .collect(),
-                )
-                .build()),
-            Some(PaneConversation::TerminalInterface) => {
-                Err("this run's pane shows the agent's own terminal interface".to_owned())
-            }
-            _ => Err("this run's conversation cannot be located".to_owned()),
+        let root = driver
+            .map(|driver| driver.transcript_containment_root(run_id))
+            .transpose()
+            .map_err(|_| "this run's conversation cannot be located".to_owned())?
+            .flatten();
+        conversation_to_run_info(
+            conversation,
+            root,
+            execution.status.as_str(),
+            !execution.status.is_terminal(),
+        )
+    }
+}
+
+fn conversation_to_run_info(
+    conversation: Option<PaneConversation>,
+    root: Option<std::path::PathBuf>,
+    status: &str,
+    live: bool,
+) -> Result<RunInfo, String> {
+    match conversation {
+        Some(PaneConversation::ConversationFeed {
+            journal: Some(journal),
+            throttle_events,
+            launch_credential,
+        }) => Ok(RunInfo::builder()
+            .journal(journal)
+            .maybe_throttle_events(throttle_events)
+            .maybe_root(root)
+            .status(status)
+            .live(live)
+            // The one the run started with, and the current ones in case
+            // the run has seen them since.
+            .secrets(
+                launch_credential
+                    .and_then(|path| read_launch_credential(&path))
+                    .into_iter()
+                    .chain(boss_engine_driver::read_bedrock_bearer_token())
+                    .chain(boss_engine_driver::openrouter_credentials::read_key())
+                    .collect(),
+            )
+            .build()),
+        Some(PaneConversation::ConversationFeed { journal: None, .. }) => {
+            Err("this run's conversation journal could not be found".to_owned())
         }
+        Some(PaneConversation::TerminalInterface) => {
+            Err("this run's pane shows the agent's own terminal interface".to_owned())
+        }
+        None => Err("this run's conversation cannot be located".to_owned()),
     }
 }
 
@@ -165,4 +182,43 @@ pub(super) async fn handle_worker_conversation(ctx: Dispatch, req: FrontendReque
             },
         );
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn missing_journal_reports_specific_error() {
+        let err = conversation_to_run_info(
+            Some(PaneConversation::ConversationFeed {
+                journal: None,
+                throttle_events: None,
+                launch_credential: None,
+            }),
+            None,
+            "running",
+            true,
+        )
+        .unwrap_err();
+        assert_eq!(err, "this run's conversation journal could not be found");
+    }
+
+    #[test]
+    fn conversation_feed_without_throttle_events_builds_run_info() {
+        let journal = std::path::PathBuf::from("/tmp/acp-journal.jsonl");
+        let info = conversation_to_run_info(
+            Some(PaneConversation::ConversationFeed {
+                journal: Some(journal.clone()),
+                throttle_events: None,
+                launch_credential: None,
+            }),
+            None,
+            "running",
+            true,
+        )
+        .unwrap();
+        assert_eq!(info.journal, journal);
+        assert_eq!(info.throttle_events, None);
+    }
 }
