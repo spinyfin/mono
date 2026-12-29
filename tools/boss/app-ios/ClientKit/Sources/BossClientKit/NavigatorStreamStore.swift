@@ -12,6 +12,8 @@ public struct NavigatorProjection: StreamProjection {
     public private(set) var cards: [Boss_Client_V1_NavigatorCard] = []
     /// Why a snapshot last replaced the cache, when the engine said.
     public private(set) var lastResetReason: Boss_Client_V1_ResetReason?
+    /// True once this stream has received at least one `caughtUp` frame.
+    public private(set) var hasCaughtUp = false
 
     public init() {}
 
@@ -43,6 +45,7 @@ public struct NavigatorProjection: StreamProjection {
         case .caughtUp:
             guard cursor.epochID == epochID else { return .reopen }
             revision = cursor.seq
+            hasCaughtUp = true
             return .caughtUp
         }
         return .applied

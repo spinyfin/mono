@@ -104,29 +104,7 @@ impl BoardRuntime for AppBoardRuntime {
                 None
             };
             let owner_questions_by_root = if runtime.state.feature_flags.is_enabled(CLIENT_OWNER_QUESTIONS_FLAG) {
-                let mut grouped: std::collections::HashMap<&str, Vec<&boss_protocol::Task>> =
-                    std::collections::HashMap::new();
-                for candidate in tree.tasks.iter().chain(&tree.chores) {
-                    if candidate.status == boss_protocol::TaskStatus::Archived || candidate.operator_question.is_none()
-                    {
-                        continue;
-                    }
-                    let root_id = candidate
-                        .navigator
-                        .as_deref()
-                        .map(|nav| nav.root_task_id.as_str())
-                        .unwrap_or(candidate.id.as_str());
-                    grouped.entry(root_id).or_default().push(candidate);
-                }
-                grouped
-                    .into_iter()
-                    .map(|(root_id, members)| {
-                        (
-                            root_id,
-                            boss_client_grpc::owner_questions::summaries_for_family(members),
-                        )
-                    })
-                    .collect::<std::collections::HashMap<_, _>>()
+                boss_client_grpc::owner_questions::group_by_root(tree.tasks.iter().chain(&tree.chores))
             } else {
                 std::collections::HashMap::new()
             };
@@ -137,7 +115,7 @@ impl BoardRuntime for AppBoardRuntime {
                 .filter_map(|task| {
                     let summaries = owner_questions_by_root
                         .get(task.id.as_str())
-                        .map(Vec::as_slice)
+                        .map(|family| family.summaries.as_slice())
                         .unwrap_or(&[]);
                     board_service::navigator_card_from_task_with_facts(task, true, merge_facts.as_ref(), summaries)
                 })
@@ -199,15 +177,9 @@ impl BoardRuntime for AppBoardRuntime {
                     .map(|projection| projection.root_task_id.as_str())
                     .unwrap_or(task.id.as_str());
                 let summaries = if owner_questions_enabled {
-                    let members = tree.tasks.iter().chain(&tree.chores).filter(|candidate| {
-                        let candidate_root = candidate
-                            .navigator
-                            .as_deref()
-                            .map(|nav| nav.root_task_id.as_str())
-                            .unwrap_or(candidate.id.as_str());
-                        candidate_root == root_id
-                    });
-                    let family_questions = boss_client_grpc::owner_questions::for_family(members);
+                    let mut grouped =
+                        boss_client_grpc::owner_questions::group_by_root(tree.tasks.iter().chain(&tree.chores));
+                    let family_questions = grouped.remove(root_id).unwrap_or_default();
                     full_owner_questions = family_questions.full;
                     family_questions.summaries
                 } else {

@@ -11,9 +11,7 @@ struct WorkItemDetailSheet: View {
 
     @Environment(\.dismiss) private var dismiss
     @Environment(\.simulatorCaptureFlags) private var captureFlags
-    @State private var workItem: Boss_Client_V1_WorkItem?
-    @State private var isLoading = true
-    @State private var errorMessage: String?
+    @State private var detailModel: WorkItemDetailOwnerQuestionsModel
     @State private var hasCapability = false
     @State private var screenshotCapability = false
     @State private var screenshots: [WorkScreenshot]?
@@ -25,9 +23,6 @@ struct WorkItemDetailSheet: View {
     @State private var mergeController: MergeWhenReadyController
     @State private var secondaryGuideExpanded = false
     @State private var captureScrollTarget: String?
-    @State private var seenQuestions: [String: String] = [:]
-    @State private var resolvedQuestions: [(id: String, title: String)] = []
-    @State private var refreshingQuestions = false
 
     init(
         card: Boss_Client_V1_NavigatorCard,
@@ -37,9 +32,14 @@ struct WorkItemDetailSheet: View {
         self.card = card
         self.board = board
         self.onAskCoordinator = onAskCoordinator
+        _detailModel = State(initialValue: WorkItemDetailOwnerQuestionsModel(board: board, rootID: card.rootID))
         _guideLoader = State(initialValue: ReviewGuideLoader(board: board, workItemID: card.rootID))
         _mergeController = State(initialValue: MergeWhenReadyController(card: card, board: board))
     }
+
+    private var workItem: Boss_Client_V1_WorkItem? { detailModel.workItem }
+    private var isLoading: Bool { detailModel.isLoading }
+    private var errorMessage: String? { detailModel.errorMessage }
 
     var body: some View {
         NavigationStack {
@@ -143,13 +143,12 @@ struct WorkItemDetailSheet: View {
             mergeController.observeStreamState()
         }
         .onChange(of: board.ownerQuestionsSignature(rootID: card.rootID)) { _, _ in
-            observeOwnerQuestionsUpdate()
+            detailModel.observeOwnerQuestionsUpdate()
         }
         .onChange(of: board.hasOwnerQuestions) { _, enabled in
             hasOwnerQuestionsCapability = enabled
             if !enabled {
-                seenQuestions = [:]
-                resolvedQuestions = []
+                detailModel.clearOwnerQuestionsState()
             }
         }
         .onChange(of: board.status) { _, _ in
@@ -170,6 +169,7 @@ struct WorkItemDetailSheet: View {
             dismiss()
         }
         .onDisappear {
+            detailModel.cancel()
             mergeController.invalidatePresentation()
         }
         .task(id: card.rootID) {
@@ -188,13 +188,11 @@ struct WorkItemDetailSheet: View {
     }
 
     private var displayedOwnerQuestions: [Boss_Client_V1_OwnerQuestion] {
-        guard ownerQuestionsVisible else { return [] }
-        return workItem?.ownerQuestions ?? []
+        detailModel.displayedOwnerQuestions(capabilityConfirmed: hasOwnerQuestionsCapability)
     }
 
     private var displayedResolvedTitles: [String] {
-        guard ownerQuestionsVisible else { return [] }
-        return resolvedQuestions.map(\.title)
+        detailModel.displayedResolvedTitles(capabilityConfirmed: hasOwnerQuestionsCapability)
     }
 
     private var displayCard: Boss_Client_V1_NavigatorCard {
@@ -596,16 +594,11 @@ struct WorkItemDetailSheet: View {
     }
 
     private func load() async {
-        isLoading = true
-        errorMessage = nil
         let mergeCapable = await board.hasMergeWhenReadyCapability()
         hasOwnerQuestionsCapability = await board.hasOwnerQuestionsCapability()
         mergeController.applyLoaded(workItem: workItem, hasCapability: mergeCapable)
         mergeController.observeStreamState()
-        do {
-            let fetched = try await board.loadWorkItem(workItemID: card.rootID)
-            workItem = fetched
-            reconcileOwnerQuestions(with: fetched.ownerQuestions)
+        if let fetched = await detailModel.load() {
             hasCapability = await board.hasReviewGuideCapability()
             screenshotCapability = await board.hasWorkItemScreenshotsCapability()
             hasOwnerQuestionsCapability = await board.hasOwnerQuestionsCapability()
@@ -629,10 +622,7 @@ struct WorkItemDetailSheet: View {
                 if shouldLoadGuide { await guideLoader.load() }
             }()
             _ = await (screenshotsTask, guideTask)
-        } catch {
-            errorMessage = WorkPresentation.describe(error)
         }
-        isLoading = false
         if captureFlags.presentMergeConfirmation {
             try? await Task.sleep(for: .milliseconds(150))
             mergeController.requestConfirmation()
@@ -658,39 +648,5 @@ struct WorkItemDetailSheet: View {
         case nil:
             break
         }
-    }
-
-    private func observeOwnerQuestionsUpdate() {
-        guard ownerQuestionsVisible, !refreshingQuestions else { return }
-        refreshingQuestions = true
-        Task {
-            defer { refreshingQuestions = false }
-            if let fetched = try? await board.loadWorkItem(workItemID: card.rootID) {
-                workItem = fetched
-                reconcileOwnerQuestions(with: fetched.ownerQuestions)
-            }
-        }
-    }
-
-    private func reconcileOwnerQuestions(with current: [Boss_Client_V1_OwnerQuestion]) {
-        guard ownerQuestionsVisible else {
-            seenQuestions = [:]
-            resolvedQuestions = []
-            return
-        }
-        let currentIDs = Set(current.map(\.questionID))
-        var stillSeen: [String: String] = [:]
-        for (id, title) in seenQuestions {
-            if currentIDs.contains(id) {
-                stillSeen[id] = title
-            } else if !resolvedQuestions.contains(where: { $0.id == id }) {
-                resolvedQuestions.append((id: id, title: title))
-            }
-        }
-        for question in current {
-            stillSeen[question.questionID] = question.text
-            resolvedQuestions.removeAll { $0.id == question.questionID }
-        }
-        seenQuestions = stillSeen
     }
 }

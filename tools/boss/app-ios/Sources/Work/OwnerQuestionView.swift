@@ -4,57 +4,6 @@ import BossQuestionExplanation
 import Foundation
 import SwiftUI
 
-/// Inline markdown stripper for compact question headlines and row previews.
-/// Mirrors `tools/boss/app-macos/Sources/OperatorQuestionMarkdown.swift`
-/// (`OperatorQuestionSummaryText`).
-enum OwnerQuestionSummaryText {
-    static func inlineSource(_ markdown: String) -> String {
-        markdown
-            .components(separatedBy: .newlines)
-            .map { stripBlockMarker($0.trimmingCharacters(in: .whitespaces)) }
-            .filter { !$0.isEmpty }
-            .joined(separator: " ")
-    }
-
-    static func attributed(_ markdown: String) -> AttributedString {
-        let source = inlineSource(markdown)
-        let options = AttributedString.MarkdownParsingOptions(
-            interpretedSyntax: .inlineOnly,
-            failurePolicy: .returnPartiallyParsedIfPossible
-        )
-        return (try? AttributedString(markdown: source, options: options)) ?? AttributedString(source)
-    }
-
-    static func plain(_ markdown: String) -> String {
-        String(attributed(markdown).characters)
-    }
-
-    private static func stripBlockMarker(_ line: String) -> String {
-        var rest = Substring(line)
-        while rest.hasPrefix(">") {
-            rest = rest.dropFirst().drop(while: { $0 == " " })
-        }
-        if rest.hasPrefix("#") {
-            let hashes = rest.prefix(while: { $0 == "#" })
-            let after = rest.dropFirst(hashes.count)
-            if hashes.count <= 6, after.first == " " {
-                rest = after.drop(while: { $0 == " " })
-            }
-        }
-        for bullet in ["- ", "* ", "+ "] where rest.hasPrefix(bullet) {
-            return String(rest.dropFirst(bullet.count)).trimmingCharacters(in: .whitespaces)
-        }
-        let digits = rest.prefix(while: { $0.isASCII && $0.isNumber })
-        if !digits.isEmpty, digits.count <= 9 {
-            let after = rest.dropFirst(digits.count)
-            if after.hasPrefix(". ") || after.hasPrefix(") ") {
-                return String(after.dropFirst(2)).trimmingCharacters(in: .whitespaces)
-            }
-        }
-        return String(rest)
-    }
-}
-
 /// Pure formatting and option-label helpers mirroring the Mac question view
 /// (`WorkBoardCardOperatorQuestion.swift` and `Models+OperatorQuestion.swift`).
 enum OwnerQuestionFormatting {
@@ -177,7 +126,7 @@ enum OwnerQuestionFormatting {
 
     /// Short plain-text preview for list rows in Needs Attention.
     static func rowPreview(_ summary: Boss_Client_V1_OwnerQuestionSummary) -> String {
-        let plain = OwnerQuestionSummaryText.plain(summary.text).trimmingCharacters(in: .whitespacesAndNewlines)
+        let plain = OperatorQuestionSummaryText.plain(summary.text).trimmingCharacters(in: .whitespacesAndNewlines)
         return plain.isEmpty ? "Open question" : plain
     }
 
@@ -231,7 +180,7 @@ private struct OwnerQuestionResolvedBannerView: View {
                 .font(.subheadline.weight(.medium))
                 .foregroundStyle(.green)
             ForEach(Array(titles.enumerated()), id: \.offset) { _, title in
-                let clean = OwnerQuestionSummaryText.plain(title)
+                let clean = OperatorQuestionSummaryText.plain(title)
                 if !clean.isEmpty {
                     Text(clean)
                         .font(.caption)
@@ -703,11 +652,11 @@ private struct OwnerQuestionItemRowView: View {
                         )
                 }
             }
-            Text(OwnerQuestionSummaryText.attributed(item.label))
+            Text(OperatorQuestionSummaryText.attributed(item.label))
                 .font(.subheadline.weight(.semibold))
                 .fixedSize(horizontal: false, vertical: true)
             if item.hasSummary, !item.summary.isEmpty {
-                Text(OwnerQuestionSummaryText.attributed(item.summary))
+                Text(OperatorQuestionSummaryText.attributed(item.summary))
                     .font(.caption)
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)

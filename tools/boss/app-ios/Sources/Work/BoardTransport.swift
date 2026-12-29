@@ -90,6 +90,9 @@ protocol BoardTransport: Sendable {
     ) -> NavigatorStreamStore
     func getWorkItem(workItemID: String) async throws -> Boss_Client_V1_WorkItem
     func hasCapability(_ name: String) async -> Bool
+    /// Whether the engine advertised `name` in Handshake, or `nil` when the
+    /// handshake could not be completed so callers keep their last known state.
+    func capabilityState(_ name: String) async -> Bool?
     func capabilityUpdates() -> AsyncStream<Set<String>>?
     func getReviewGuide(workItemID: String, onOpen: Bool) async throws -> Boss_Client_V1_GetReviewGuideResponse
     func listWorkItemScreenshots(workItemID: String) async throws -> Boss_Client_V1_ListWorkItemScreenshotsResponse
@@ -105,6 +108,10 @@ extension BoardTransport {
     func hasCapability(_ name: String) async -> Bool {
         let _ = name
         return false
+    }
+
+    func capabilityState(_ name: String) async -> Bool? {
+        await hasCapability(name)
     }
 
     func capabilityUpdates() -> AsyncStream<Set<String>>? {
@@ -154,11 +161,18 @@ struct LiveBoardTransport: BoardTransport {
         }
     }
 
-    func hasCapability(_ name: String) async -> Bool {
+    func capabilityState(_ name: String) async -> Bool? {
         if let info = await channel.serverInfo {
             return info.capabilities.contains(name)
         }
-        return (try? await channel.ensureServerInfo().capabilities.contains(name)) ?? false
+        guard let info = try? await channel.ensureServerInfo() else {
+            return nil
+        }
+        return info.capabilities.contains(name)
+    }
+
+    func hasCapability(_ name: String) async -> Bool {
+        await capabilityState(name) ?? false
     }
 
     func capabilityUpdates() -> AsyncStream<Set<String>>? {

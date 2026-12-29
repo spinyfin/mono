@@ -10,16 +10,20 @@ import XCTest
 private final class DynamicQuestionTransport: BoardTransport, Sendable {
     private let requestedSections = Mutex<[[Boss_Client_V1_NavigatorSection]]>([])
     private let capabilities: Mutex<Set<String>>
+    private let handshakeAvailable = Mutex(true)
     private let capabilityContinuation = Mutex<AsyncStream<Set<String>>.Continuation?>(nil)
     private let frames: @Sendable ([Boss_Client_V1_NavigatorSection], StreamStore<NavigatorProjection>.Deliver) async throws -> Void
+    private let capabilityHook: (@Sendable (String) async -> Void)?
 
     init(
         initialCapabilities: Set<String> = [],
+        capabilityHook: (@Sendable (String) async -> Void)? = nil,
         frames: @escaping @Sendable ([Boss_Client_V1_NavigatorSection], StreamStore<NavigatorProjection>.Deliver) async throws -> Void = { _, _ in
             try await Task.sleep(for: .seconds(60))
         }
     ) {
         self.capabilities = Mutex(initialCapabilities)
+        self.capabilityHook = capabilityHook
         self.frames = frames
     }
 
@@ -32,8 +36,20 @@ private final class DynamicQuestionTransport: BoardTransport, Sendable {
         _ = capabilityContinuation.withLock { $0?.yield(next) }
     }
 
+    func setHandshakeAvailable(_ available: Bool) {
+        handshakeAvailable.withLock { $0 = available }
+    }
+
+    func capabilityState(_ name: String) async -> Bool? {
+        if let capabilityHook {
+            await capabilityHook(name)
+        }
+        guard handshakeAvailable.withLock({ $0 }) else { return nil }
+        return capabilities.withLock { $0.contains(name) }
+    }
+
     func hasCapability(_ name: String) async -> Bool {
-        capabilities.withLock { $0.contains(name) }
+        await capabilityState(name) ?? false
     }
 
     func capabilityUpdates() -> AsyncStream<Set<String>>? {
@@ -293,6 +309,140 @@ final class OwnerQuestionsTests: XCTestCase {
         var stopped = Boss_Client_V1_OwnerQuestion()
         stopped.questionID = "oq_incomplete_1"
         XCTAssertEqual(OwnerQuestionFormatting.stoppedReason(for: stopped), "The worker gave no reason")
+    }
+
+    func testResumeWithFailedHandshakeKeepsCachedCardsAndSubscription() async throws {
+        let ready = navCard(id: "ready-1", section: .ready, sortKey: "0-a")
+        let questionCard = navCard(
+            id: "root-q",
+            section: .needsAttention,
+            sortKey: "0|100|root-q",
+            questions: [questionSummary(id: "q-1")]
+        )
+        let transport = DynamicQuestionTransport(
+            initialCapabilities: [BoardCapabilities.ownerQuestions],
+            frames: { sections, deliver in
+                let cards = sections.contains(.needsAttention) ? [ready, questionCard] : [ready]
+                for frame in snapshotFrame(cards: cards) {
+                    guard await deliver(frame) else { return }
+                }
+                try await Task.sleep(for: .seconds(60))
+            }
+        )
+        let board = WorkBoardViewModel(selectionStore: MemoryProductSelectionStore(), transport: transport)
+        board.syncProducts([Boss_Client_V1_ProductSummary.with { $0.productID = "prod-a"; $0.name = "Alpha" }])
+        board.activate()
+        defer { board.stop() }
+
+        try await waitUntil { board.needsAttentionCards.map(\.rootID) == ["root-q"] }
+        XCTAssertEqual(board.readyCards.map(\.rootID), ["ready-1"])
+        let sectionsBeforeResume = transport.recordedSections
+
+        transport.setHandshakeAvailable(false)
+        board.resume()
+        try await Task.sleep(for: .milliseconds(80))
+
+        XCTAssertEqual(board.readyCards.map(\.rootID), ["ready-1"])
+        XCTAssertEqual(board.needsAttentionCards.map(\.rootID), ["root-q"])
+        XCTAssertTrue(board.hasOwnerQuestions)
+        XCTAssertEqual(transport.recordedSections, sectionsBeforeResume)
+    }
+
+    func testDetailModelRewordsResolvesAndRequeuesChangesDuringFetch() async throws {
+        func makeItem(questions: [Boss_Client_V1_OwnerQuestion]) -> Boss_Client_V1_WorkItem {
+            var item = Boss_Client_V1_WorkItem()
+            item.workItemID = "root-1"
+            item.rootID = "root-1"
+            item.ownerQuestions = questions
+            return item
+        }
+        func makeQuestion(
+            id: String = "q-1",
+            text: String,
+            explanation: String,
+            preparing: Bool
+        ) -> Boss_Client_V1_OwnerQuestion {
+            var q = Boss_Client_V1_OwnerQuestion()
+            q.questionID = id
+            q.workItemID = "rev-1"
+            q.text = text
+            q.explanation = explanation
+            q.preparing = preparing
+            return q
+        }
+
+        let liveSummaries = Mutex<[Boss_Client_V1_OwnerQuestionSummary]>([
+            questionSummary(id: "q-1", text: "Initial?", preparing: true, version: "v1")
+        ])
+        let caughtUp = Mutex(true)
+        let fetchCount = Mutex(0)
+        let gate = Mutex<CheckedContinuation<Void, Never>?>(nil)
+        let initialItem = makeItem(questions: [
+            makeQuestion(text: "Initial?", explanation: "Old explanation.", preparing: true)
+        ])
+        let nextResult = Mutex<Result<Boss_Client_V1_WorkItem, Error>>(.success(initialItem))
+
+        let model = WorkItemDetailOwnerQuestionsModel(
+            fetchWorkItem: {
+                let count = fetchCount.withLock { c -> Int in
+                    c += 1
+                    return c
+                }
+                if count == 1 {
+                    await withCheckedContinuation { continuation in
+                        gate.withLock { $0 = continuation }
+                    }
+                    return initialItem
+                }
+                return try nextResult.withLock { $0 }.get()
+            },
+            liveSummaries: { liveSummaries.withLock { $0 } },
+            isStreamCaughtUp: { caughtUp.withLock { $0 } },
+            isOwnerQuestionsEnabled: { true }
+        )
+
+        // Start initial load; while it is in flight, a reword arrives on the stream.
+        let loadTask = Task { await model.load() }
+        try await waitUntil { gate.withLock { $0 != nil } }
+        liveSummaries.withLock {
+            $0 = [questionSummary(id: "q-1", text: "Reworded?", preparing: false, version: "v2")]
+        }
+        model.observeOwnerQuestionsUpdate()
+
+        // Complete the first fetch with the stale initial payload; the follow-up fetch
+        // must immediately run with the reworded text, explanation, and preparing=false.
+        nextResult.withLock {
+            $0 = .success(makeItem(questions: [
+                makeQuestion(text: "Reworded?", explanation: "New explanation.", preparing: false)
+            ]))
+        }
+        gate.withLock { $0?.resume(); $0 = nil }
+        _ = await loadTask.value
+
+        XCTAssertEqual(fetchCount.withLock { $0 }, 2)
+        let displayed = model.displayedOwnerQuestions(capabilityConfirmed: true)
+        XCTAssertEqual(displayed.count, 1)
+        XCTAssertEqual(displayed[0].text, "Reworded?")
+        XCTAssertEqual(displayed[0].explanation, "New explanation.")
+        XCTAssertFalse(displayed[0].preparing)
+        XCTAssertTrue(model.displayedResolvedTitles(capabilityConfirmed: true).isEmpty)
+
+        // Uncaught-up replacement stream with empty summaries must NOT hide open questions.
+        caughtUp.withLock { $0 = false }
+        liveSummaries.withLock { $0 = [] }
+        model.reconcileWithLiveStream()
+        XCTAssertEqual(model.displayedOwnerQuestions(capabilityConfirmed: true).count, 1)
+        XCTAssertTrue(model.displayedResolvedTitles(capabilityConfirmed: true).isEmpty)
+
+        // Caught-up stream drops the question while the detail fetch fails:
+        // open block disappears and the resolved notice appears anyway.
+        caughtUp.withLock { $0 = true }
+        nextResult.withLock { $0 = .failure(RPCError(code: .unavailable, message: "offline")) }
+        model.observeOwnerQuestionsUpdate()
+        await model.waitForPendingRefresh()
+
+        XCTAssertTrue(model.displayedOwnerQuestions(capabilityConfirmed: true).isEmpty)
+        XCTAssertEqual(model.displayedResolvedTitles(capabilityConfirmed: true), ["Reworded?"])
     }
 
     private func waitUntil(_ condition: () -> Bool) async throws {

@@ -69,6 +69,32 @@ pub fn summaries_for_family<'a>(members: impl IntoIterator<Item = &'a Task>) -> 
     for_family(members).summaries
 }
 
+/// Group open owner questions across a product tree by family root id.
+///
+/// Archived tasks and tasks without `operator_question` are skipped. Each
+/// question is grouped under `task.navigator.root_task_id`, falling back to
+/// `task.id` when no navigator projection is attached.
+pub fn group_by_root<'a>(
+    tasks: impl IntoIterator<Item = &'a Task>,
+) -> std::collections::HashMap<&'a str, FamilyOwnerQuestions> {
+    let mut grouped: std::collections::HashMap<&'a str, Vec<&'a Task>> = std::collections::HashMap::new();
+    for task in tasks {
+        if task.status == TaskStatus::Archived || task.operator_question.is_none() {
+            continue;
+        }
+        let root_id = task
+            .navigator
+            .as_deref()
+            .map(|nav| nav.root_task_id.as_str())
+            .unwrap_or(task.id.as_str());
+        grouped.entry(root_id).or_default().push(task);
+    }
+    grouped
+        .into_iter()
+        .map(|(root_id, members)| (root_id, for_family(members)))
+        .collect()
+}
+
 /// Build the `NavigatorCard.sort_key` for a Needs Attention card so byte-wise
 /// ascending order matches `needsAttentionDateSort`: oldest question `asked_at`
 /// first, missing/unparseable timestamps last, then `root_id` ascending.
@@ -472,6 +498,65 @@ mod tests {
         assert_eq!(result.full.len(), 4);
         assert_eq!(result.summaries[0].work_item_id, "rev-a");
         assert!(result.full[0].explanation.contains("Details about the decision"));
+    }
+
+    #[test]
+    fn group_by_root_places_revision_question_on_root_and_skips_archived() {
+        let root = task_with_question("root-1", TaskStatus::InReview, TaskKind::Task, None);
+        let mut revision = task_with_question(
+            "rev-1",
+            TaskStatus::Blocked,
+            TaskKind::Revision,
+            Some(question("q-rev", "Keep change?", "100")),
+        );
+        revision.navigator = Some(Box::new(NavigatorProjection {
+            version: boss_protocol::NAVIGATOR_PROJECTION_VERSION,
+            root_task_id: "root-1".into(),
+            root: None,
+        }));
+        let mut archived_revision = task_with_question(
+            "rev-arch",
+            TaskStatus::Archived,
+            TaskKind::Revision,
+            Some(question("q-arch", "Archived?", "50")),
+        );
+        archived_revision.navigator = Some(Box::new(NavigatorProjection {
+            version: boss_protocol::NAVIGATOR_PROJECTION_VERSION,
+            root_task_id: "root-1".into(),
+            root: None,
+        }));
+        let standalone = task_with_question(
+            "task-solo",
+            TaskStatus::Blocked,
+            TaskKind::Task,
+            Some(question("q-solo", "Solo?", "200")),
+        );
+
+        let grouped = group_by_root([&root, &revision, &archived_revision, &standalone]);
+        assert_eq!(grouped.len(), 2);
+
+        let root_questions = grouped.get("root-1").expect("revision question grouped on root");
+        assert_eq!(
+            root_questions
+                .summaries
+                .iter()
+                .map(|q| q.question_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["q-rev"]
+        );
+        assert_eq!(root_questions.full[0].work_item_id, "rev-1");
+
+        let solo_questions = grouped.get("task-solo").expect("standalone task grouped on itself");
+        assert_eq!(
+            solo_questions
+                .summaries
+                .iter()
+                .map(|q| q.question_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["q-solo"]
+        );
+        assert!(!grouped.contains_key("rev-1"));
+        assert!(!grouped.contains_key("rev-arch"));
     }
 
     #[test]

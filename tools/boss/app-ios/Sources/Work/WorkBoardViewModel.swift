@@ -154,7 +154,7 @@ final class WorkBoardViewModel {
         isActive = true
         observeCapabilityUpdates()
         if let selectedProductID {
-            subscribe(to: productIDOrSelected(selectedProductID))
+            subscribe(to: selectedProductID)
         }
     }
 
@@ -170,7 +170,7 @@ final class WorkBoardViewModel {
         }
         Task {
             let changed = await refreshCapabilities()
-            if changed || !isActive { return }
+            if changed || !isActive || self.store !== store { return }
             switch store.status {
             case .idle, .failed, .upgradeRequired:
                 run(store)
@@ -277,6 +277,11 @@ final class WorkBoardViewModel {
         return liveCard(rootID: rootID)?.ownerQuestions ?? []
     }
 
+    /// True once the current navigator stream has received a `caughtUp` frame.
+    var isStreamCaughtUp: Bool {
+        store?.projection.hasCaughtUp == true
+    }
+
     /// Changes whenever an open question arrives, resolves, finishes preparing,
     /// or is reworded in place under the same id.
     func ownerQuestionsSignature(rootID: String) -> String {
@@ -287,15 +292,18 @@ final class WorkBoardViewModel {
 
     /// Re-checks server capabilities and resubscribes if `owner-questions/1`
     /// changed. Returns `true` when a resubscription replaced the stream.
+    /// Leaves last known capabilities unchanged when the handshake fails.
     @discardableResult
     func refreshCapabilities() async -> Bool {
-        let merge = await hasMergeWhenReadyCapability()
-        let questions = await hasOwnerQuestionsCapability()
+        let merge = await transport.capabilityState(BoardCapabilities.mergeWhenReady)
+        let questions = await transport.capabilityState(BoardCapabilities.ownerQuestions)
         guard !Task.isCancelled else { return false }
-        return applyCapabilities(merge: merge, ownerQuestions: questions)
+        guard merge != nil || questions != nil else { return false }
+        return applyCapabilities(
+            merge: merge ?? mergeCapability,
+            ownerQuestions: questions ?? ownerQuestionsCapability
+        )
     }
-
-    private func productIDOrSelected(_ id: String) -> String { id }
 
     @discardableResult
     private func applyCapabilities(merge: Bool, ownerQuestions: Bool) -> Bool {
@@ -352,12 +360,8 @@ final class WorkBoardViewModel {
     private func run(_ store: NavigatorStreamStore) {
         streamTask?.cancel()
         streamTask = Task {
-            let merge = await hasMergeWhenReadyCapability()
-            let questions = await hasOwnerQuestionsCapability()
-            guard !Task.isCancelled else { return }
-            if applyCapabilities(merge: merge, ownerQuestions: questions) {
-                return
-            }
+            let changed = await refreshCapabilities()
+            guard !Task.isCancelled, self.store === store, !changed else { return }
             await store.run()
         }
     }
