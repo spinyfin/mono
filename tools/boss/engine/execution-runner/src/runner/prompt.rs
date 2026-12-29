@@ -23,10 +23,7 @@ mod block_boundary;
 pub(crate) mod ci_as_build;
 #[path = "prompt/ci_as_checkleft.rs"]
 pub(crate) mod ci_as_checkleft;
-#[path = "prompt/ci_fix_detailed.rs"]
-mod ci_fix_detailed;
 pub(crate) mod ci_release;
-use ci_fix_detailed::render_failed_checks_markdown;
 
 mod ci_log;
 use ci_log::{engine_ci_log_section, render_bk_log_commands, revision_ci_log_line};
@@ -155,11 +152,6 @@ pub(super) struct ExecutionPromptParams<'a> {
     #[builder(default)]
     ci_release: bool,
     ci_release_root_item: Option<&'a WorkItem>,
-    /// When true, a CI-fix revision prompt uses the launch-time detailed
-    /// failure brief alongside the complete check list. Set from
-    /// the `ci_fix_detailed_brief` arm recorded at launch.
-    #[builder(default)]
-    ci_fix_detailed_brief: bool,
     #[builder(default = true)]
     ci_retry_requires_repair: bool,
     /// When true, a pre-merge review-finding revision prompt includes pinned
@@ -308,7 +300,6 @@ fn compose_execution_prompt_body(
         ci_as_checkleft,
         ci_release,
         ci_release_root_item,
-        ci_fix_detailed_brief,
         ci_retry_requires_repair,
         review_fix_evidence_v1,
         review_fix_evidence,
@@ -519,13 +510,11 @@ fn compose_execution_prompt_body(
                     .ci_as_build(ci_as_build)
                     .ci_as_checkleft(ci_as_checkleft)
                     .ci_release(ci_release)
-                    .ci_fix_detailed_brief(ci_fix_detailed_brief)
                     .ci_retry_requires_repair(ci_retry_requires_repair)
                     .review_fix_evidence_v1(review_fix_evidence_v1)
                     .maybe_review_fix_evidence(review_fix_evidence)
                     .worker_terminal_protocol(worker_terminal_protocol)
                     .build(),
-                applications,
             ));
         }
         ExecutionKind::TaskImplementation | ExecutionKind::ChoreImplementation => {
@@ -1411,7 +1400,6 @@ struct RevisionDirectiveOpts<'a> {
     ci_as_checkleft: bool,
     #[builder(default)]
     ci_release: bool,
-    ci_fix_detailed_brief: bool,
     #[builder(default = true)]
     ci_retry_requires_repair: bool,
     #[builder(default)]
@@ -1427,7 +1415,6 @@ fn compose_revision_directive(
     attempts: (Option<&ConflictResolution>, Option<&CiRemediation>),
     merge_order_preservation: &[String],
     opts: RevisionDirectiveOpts<'_>,
-    applications: &mut crate::work::TreatmentApplications,
 ) -> String {
     let (conflict_attempt, ci_attempt) = attempts;
     let RevisionDirectiveOpts {
@@ -1445,7 +1432,6 @@ fn compose_revision_directive(
         ci_as_build,
         ci_as_checkleft,
         ci_release,
-        ci_fix_detailed_brief,
         ci_retry_requires_repair,
         review_fix_evidence_v1,
         review_fix_evidence,
@@ -1740,11 +1726,9 @@ fn compose_revision_directive(
         out.push_str(&compose_ci_remediation_fragment_with_evidence(
             attempt,
             bazel_workspace,
-            ci_fix_detailed_brief,
             run_done_proposals_seam_enabled,
             append_fix,
             ci_retry_requires_repair,
-            applications,
         ));
         if let WorkItem::Task(task) | WorkItem::Chore(task) = work_item
             && let Some(focus) = task
@@ -1821,11 +1805,7 @@ fn compose_merge_order_preservation_fragment(merged_siblings: &[String]) -> Stri
     out
 }
 
-fn compose_queue_ci_fragment(
-    attempt: &CiRemediation,
-    bazel_workspace: Option<bool>,
-    detailed: Option<&ci_fix_detailed::RenderedDetailedFailure>,
-) -> String {
+fn compose_queue_ci_fragment(attempt: &CiRemediation, bazel_workspace: Option<bool>) -> String {
     let mut out = format!(
         "\n## Merge-queue CI verification\n\nFailure source: the failing merge-queue build, its jobs and logs below. Checks from the old PR head do not verify a repair; fresh CI on the rebased head can qualify through the route below.\n\nPR: {}\nBranch: `{}`\nAttempt: `{}`\nQueue commit: `{}`\n\n### Failing required checks\n\n",
         attempt.pr_url,
@@ -1865,14 +1845,6 @@ fn compose_queue_ci_fragment(
             "<the command the engine accepts for this job>",
             "<command result summary with the real exit code>",
         ),
-    };
-    let narrow_bazel_targets = bazel_workspace != Some(false)
-        && detailed.is_some_and(|d| d.has_bazel_targets)
-        && !ci_fix_detailed::has_declared_contract(&attempt.failed_checks);
-    let step3 = if narrow_bazel_targets {
-        "On that main-rebased tree, reproduce only the failing targets named in Detailed failure, using the narrowest set. Use `bazel test` for failed test targets and `bazel build` (with Clippy when applicable) for failed build targets. Do not run full Bazel or Clippy sweeps. For any failing non-Bazel or lint job without a Bazel target, still run that job's own invocation (its declared contract command, npm/pnpm/yarn invocation, or `checkleft run` for lint). Include all shards of the named targets and preserve caches. Record each command, output and real exit code. A passing rerun on the old PR branch does not count."
-    } else {
-        step3
     };
     out.push_str(crate::work::queue_ci_evidence::EVIDENCE_UNAVAILABLE);
     out.push_str(&format!(
@@ -2233,57 +2205,21 @@ fn compose_conflict_resolution_fragment(
 /// bespoke `compose_ci_remediation_prompt` except that the branch/push spine
 /// is already covered by the shared revision directive.
 #[cfg(test)]
-fn compose_ci_remediation_fragment(attempt: &CiRemediation, bazel_workspace: Option<bool>, detailed: bool) -> String {
-    compose_ci_remediation_fragment_with_evidence(
-        attempt,
-        bazel_workspace,
-        detailed,
-        true,
-        false,
-        true,
-        &mut Default::default(),
-    )
+fn compose_ci_remediation_fragment(attempt: &CiRemediation, bazel_workspace: Option<bool>) -> String {
+    compose_ci_remediation_fragment_with_evidence(attempt, bazel_workspace, true, false, true)
 }
 
 fn compose_ci_remediation_fragment_with_evidence(
     attempt: &CiRemediation,
     bazel_workspace: Option<bool>,
-    detailed: bool,
     run_done_proposals_seam_enabled: bool,
     append_fix: bool,
     ci_retry_requires_repair: bool,
-    applications: &mut crate::work::TreatmentApplications,
 ) -> String {
     if crate::work::queue_ci_evidence::queue_ci_verification_required(attempt) {
-        let detail = detailed
-            .then(|| ci_fix_detailed::try_render_detailed_failure(attempt))
-            .flatten();
-        super::worker_spawn::application::decision(
-            applications,
-            crate::feature_flags::CI_FIX_DETAILED_BRIEF_EXPERIMENT,
-            detail.is_some(),
-            Some("prompt"),
-            "failure_detail_unavailable",
-        );
-        let mut fragment = compose_queue_ci_fragment(attempt, bazel_workspace, detail.as_ref());
-        if let Some(detail) = detail {
-            fragment.push_str(&detail.markdown);
-        }
-        return fragment;
+        return compose_queue_ci_fragment(attempt, bazel_workspace);
     }
     let is_trunk_eviction = attempt.failure_kind.as_deref() == Some("trunk_queue_eviction");
-    let detailed_section = if detailed {
-        ci_fix_detailed::try_render_detailed_failure(attempt)
-    } else {
-        None
-    };
-    super::worker_spawn::application::decision(
-        applications,
-        crate::feature_flags::CI_FIX_DETAILED_BRIEF_EXPERIMENT,
-        detailed_section.is_some(),
-        Some("prompt"),
-        "failure_detail_unavailable",
-    );
     let mut out = String::new();
     out.push_str("\n---\n\n");
 
@@ -2314,7 +2250,7 @@ fn compose_ci_remediation_fragment_with_evidence(
     out.push_str(&format!("**Attempt id**: `{}`\n\n", attempt.id));
 
     if ci_retry_requires_repair {
-        ci_fix_detailed::push_durable_flake_guidance(&mut out, attempt);
+        push_durable_flake_guidance(&mut out, attempt);
     }
 
     let captured_checks = render_failed_checks_markdown(&attempt.failed_checks);
@@ -2327,9 +2263,6 @@ fn compose_ci_remediation_fragment_with_evidence(
     // *may* land with empty checks when evidence enrichment misses; that
     // path returns early into the queue CI fragment, never the Trunk bail-out.
     let trunk_eviction_without_evidence = is_trunk_eviction && captured_checks.is_none();
-    if let Some(detail) = detailed_section.as_ref() {
-        out.push_str(&detail.markdown);
-    }
     out.push_str("### Failing required checks\n\n");
     match captured_checks {
         Some(md) => out.push_str(&md),
@@ -2514,7 +2447,7 @@ fn compose_ci_remediation_fragment_with_evidence(
             ));
         }
         out.push_str("**Step 2 — Read the log, classify, fix, push.**\n\n");
-        ci_fix_detailed::push_failure_evidence(&mut out, attempt, detailed_section.as_ref());
+        push_failure_log_excerpt(&mut out, attempt);
         out.push_str(
             "1. Classify the failure with `\"$BOSS_BIN\" engine ci classify --attempt-id <attempt-id> --class <tractable|flaky_or_infra|unfixable>`.\n   \
                 - `tractable` → there's a clear code change that resolves it. Make it. Push.\n   ",
@@ -2611,7 +2544,7 @@ fn compose_ci_remediation_prompt(
     prompt.push_str(&worker_escalation_protocol_directive(run_done_seam_enabled));
 
     if crate::work::queue_ci_evidence::queue_ci_verification_required(attempt) {
-        prompt.push_str(&compose_queue_ci_fragment(attempt, bazel_workspace, None));
+        prompt.push_str(&compose_queue_ci_fragment(attempt, bazel_workspace));
         prompt.push_str(check_bypass_prohibition());
         return prompt;
     }
@@ -2705,6 +2638,92 @@ fn render_diagnosis_markdown(diagnosis: &ConflictDiagnosis) -> String {
         out.push('\n');
     }
     out
+}
+
+/// Embed the engine-collected log tail (or say none was produced).
+fn push_failure_log_excerpt(out: &mut String, attempt: &CiRemediation) {
+    let excerpt = attempt.log_excerpt.as_deref().map(str::trim);
+    if excerpt.is_some_and(|e| e.starts_with(crate::ci_log_reader::FAILING_TESTS_HEADING)) {
+        out.push_str(
+            "Engine-collected log excerpt. The engine read the full logs of the failing jobs, so you \
+             do not need CI provider access to see which tests failed:\n\n",
+        );
+    } else {
+        out.push_str("Engine-collected log excerpt (failing job tail):\n\n");
+    }
+    match excerpt {
+        Some(tail) if !tail.is_empty() => {
+            out.push_str("```\n");
+            out.push_str(tail);
+            out.push_str("\n```\n\n");
+        }
+        _ => {
+            out.push_str(
+                "_The engine's pre-spawn log fetch did not produce an excerpt for this attempt. \
+                 Read it with `boss ci log` as described above; failing that, use the \
+                 ready-to-run `bk job log` commands or `gh run view --log-failed --job <job-id>` \
+                 (job id from the failing check URL)._\n\n",
+            );
+        }
+    }
+}
+
+/// Render the `failed_checks` JSON blob (one entry per failing required
+/// check at trigger time) as a small bulleted list for the worker
+/// prompt. Returns `None` when the blob is missing or malformed — the
+/// caller falls back to a generic instruction.
+fn render_failed_checks_markdown(failed_checks_json: &str) -> Option<String> {
+    #[derive(serde::Deserialize)]
+    struct Entry {
+        name: String,
+        conclusion: String,
+        target_url: String,
+        provider: String,
+        #[serde(default)]
+        provider_job_id: Option<String>,
+        #[serde(default)]
+        verification: Vec<crate::queue_ci_contract::RequiredRun>,
+    }
+    let entries: Vec<Entry> = serde_json::from_str(failed_checks_json).ok()?;
+    if entries.is_empty() {
+        return None;
+    }
+    let mut out = String::new();
+    for e in &entries {
+        out.push_str(&format!(
+            "- `{name}` — {conclusion} ({provider}): {url}",
+            name = e.name,
+            conclusion = e.conclusion,
+            provider = e.provider,
+            url = e.target_url,
+        ));
+        if let Some(job_id) = e.provider_job_id.as_deref() {
+            out.push_str(&format!(" (job `{job_id}`)"));
+        }
+        out.push('\n');
+        for run in &e.verification {
+            out.push_str(&format!(
+                "  Required {:?} verification ({:?}): `{}`\n",
+                run.kind, run.tool, run.command
+            ));
+        }
+    }
+    Some(out)
+}
+
+/// Durable flake failures override the generic retry playbook.
+fn push_durable_flake_guidance(out: &mut String, attempt: &CiRemediation) {
+    let durable_flakes = boss_work_db::failed_flaky_changed_tests(&attempt.failed_checks);
+    if !durable_flakes.is_empty() {
+        out.push_str(&format!(
+            "### A new commit is required\n\n{}\n\nThese failed `flaky-changed-test:` statuses are durable records on the head commit. Re-running the same commit cannot help, even if Bazel reports a cached pass. Classify this as `tractable`, not `flaky_or_infra`, and fix the flaky test. An empty commit or weakening the check is not a fix. If the test is unrelated to this PR and already fixed on `main`, bring that fix into a new head commit and validate it. This rule overrides the retrigger playbook below.\n\n",
+            durable_flakes
+                .iter()
+                .map(|name| format!("- `{name}`"))
+                .collect::<Vec<_>>()
+                .join("\n"),
+        ));
+    }
 }
 
 #[cfg(test)]

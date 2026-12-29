@@ -30,7 +30,7 @@ pub const COMPANIONS: &[(u32, FeatureFlagSpec)] = &[(
     },
 )];
 
-/// Behind `blocking_waits` (120), `ci_fix_detailed_brief` (150), `ci_as_checkleft` (160),
+/// Behind `blocking_waits` (120), `ci_as_checkleft` (160),
 /// and `containing_project_slim_v2` (180) in `ExperimentLane::WorkerPrompt`.
 pub const EXPERIMENT_PRIORITY: u32 = 190;
 pub const EXPERIMENT: ExperimentSpec = ExperimentSpec {
@@ -85,7 +85,6 @@ mod tests {
 
         for holder in [
             BLOCKING_WAITS_EXPERIMENT,
-            CI_FIX_DETAILED_BRIEF_EXPERIMENT,
             crate::flags::ci_as_checkleft::KEY,
             CONTAINING_PROJECT_SLIM_EXPERIMENT,
         ] {

@@ -10,15 +10,6 @@ use crate::work::{CiRemediation, WorkDb};
 /// are still stored.
 const EXCERPT_READ_DEADLINE: std::time::Duration = std::time::Duration::from_secs(40);
 
-/// Name of the first failing check that has a job log to read.
-pub(super) fn first_job_name(failures: &[RequiredCheckFailure]) -> String {
-    failures
-        .iter()
-        .find(|f| f.provider_job_id.is_some())
-        .map(|f| f.name.clone())
-        .unwrap_or_default()
-}
-
 /// Best-effort: store an excerpt of the failing jobs' logs on the
 /// `ci_remediations` row so the worker revision directive can embed concrete
 /// evidence. Skips silently when no job id is available or no log can be read;

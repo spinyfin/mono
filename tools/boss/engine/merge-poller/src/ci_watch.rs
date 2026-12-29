@@ -1083,72 +1083,9 @@ pub(crate) async fn maybe_spawn_ci_revision(
         )
         .build();
     // Gather CI evidence before the revision exists, so no scheduler tick can
-    // launch the worker while `failure_detail` or `log_excerpt` is still empty.
-    let root = work_db.review_cycle_root_id(&candidate.work_item_id);
-    let detailed = publisher.experiment_treated("ci_fix_detailed_brief", &root);
-    let mut stored_log_excerpt = attempt.log_excerpt.as_deref().is_some_and(|s| !s.is_empty());
-    if detailed {
-        let detail = if attempt.attempt_kind == "fix" {
-            let first_log = std::sync::Mutex::new(None);
-            let partial_jobs = std::sync::Mutex::new(Vec::new());
-            let detail = match tokio::time::timeout(
-                std::time::Duration::from_secs(45),
-                crate::ci_log_reader::failure_detail::collect_snapshot(
-                    &attempt.failed_checks,
-                    resolve_ci_log_reader_factory(),
-                    &first_log,
-                    Some(&partial_jobs),
-                ),
-            )
-            .await
-            {
-                Ok(json) => json,
-                Err(_) => {
-                    let jobs = partial_jobs.into_inner().unwrap_or_default();
-                    if jobs.is_empty() {
-                        crate::ci_log_reader::FailureDetail::fallback("gather_timeout").to_json()
-                    } else {
-                        crate::ci_log_reader::FailureDetail {
-                            ok: false,
-                            reason: Some("gather_timeout".into()),
-                            jobs,
-                            recent_same_target: Vec::new(),
-                            target_history: Some(crate::ci_log_reader::TargetHistoryStatus::Unavailable),
-                        }
-                        .to_json()
-                    }
-                }
-            };
-            if !stored_log_excerpt && let Some(full_log) = first_log.into_inner().ok().flatten() {
-                let excerpt = if failing_test_lines {
-                    crate::ci_log_reader::brief_log_excerpt(&[(first_job_name(failures), full_log)])
-                } else {
-                    crate::ci_log_reader::control_excerpt(&full_log)
-                };
-                if !excerpt.is_empty() {
-                    if let Err(err) = work_db.set_ci_remediation_log_excerpt(&attempt.id, &excerpt) {
-                        tracing::debug!(
-                            attempt_id = %attempt.id,
-                            ?err,
-                            "ci_watch: failed to store pre-spawn log excerpt from detailed gather",
-                        );
-                    } else {
-                        stored_log_excerpt = true;
-                    }
-                }
-            }
-            detail
-        } else {
-            crate::ci_log_reader::FailureDetail::fallback("unsupported_brief_path").to_json()
-        };
-        if let Err(err) = work_db.set_ci_remediation_failure_detail(&attempt.id, &detail) {
-            tracing::warn!(attempt_id = %attempt.id, ?err,
-                "ci_watch: optional failure detail could not be stored; keeping control brief");
-        }
-    }
-    // Rollback preserves the legacy lifecycle: detailed gathering precedes
-    // creation, but the control tail read follows it. Cancellation during
-    // detailed gathering must not create a revision when the flag is off.
+    // launch the worker while `log_excerpt` is still empty.
+    let stored_log_excerpt = attempt.log_excerpt.as_deref().is_some_and(|s| !s.is_empty());
+    // Rollback preserves the legacy lifecycle: the control tail read follows creation.
     let legacy_revision = if failing_test_lines {
         None
     } else {
@@ -1157,8 +1094,8 @@ pub(crate) async fn maybe_spawn_ci_revision(
     // With the flag on, store the excerpt before `create_revision` commits a
     // ready execution, so no scheduler tick can dispatch the worker while
     // `log_excerpt` is still NULL. Best-effort — a failure here is logged at
-    // debug and does not prevent the revision from running. Treated `fix`
-    // attempts and pre-populated grant attempts already have an excerpt stored.
+    // debug and does not prevent the revision from running. Pre-populated grant
+    // attempts already have an excerpt stored.
     if !stored_log_excerpt {
         fetch_and_store_log_excerpt(
             work_db,
@@ -1211,7 +1148,7 @@ mod log_excerpt;
 pub(crate) use grant::failing_checks_hooks;
 pub use grant::{GrantedCiFixAttempt, grant_ci_fix_attempt};
 pub(crate) use grant::{decode_failed_checks, encode_failed_checks};
-use log_excerpt::{fetch_and_store_log_excerpt, first_job_name};
+use log_excerpt::fetch_and_store_log_excerpt;
 
 /// What caused a CI-fix revision: the PR, the remediation attempt, the failing
 /// head and the first failing check's build.

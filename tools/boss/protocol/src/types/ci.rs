@@ -548,9 +548,9 @@ pub struct CiRemediation {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub failure_reason: Option<String>,
 
-    /// JSON snapshot of the failing jobs, Bazel targets and capped error
-    /// excerpts gathered at mint for the `ci_fix_detailed_brief` treatment.
-    /// `{"ok":false,"reason":...}` when gathering fell back to today's brief.
+    /// JSON snapshot of failing jobs, Bazel targets and capped error excerpts
+    /// (retained for existing rows, older clients and `review_fix_evidence_v1`).
+    /// `{"ok":false,"reason":...}` when gathering fell back.
     /// `None` on rows written before the column existed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub failure_detail: Option<String>,

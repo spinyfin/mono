@@ -1421,169 +1421,6 @@ async fn retired_terse_reviewer_records_retirement_exclusion() {
 }
 
 #[tokio::test]
-async fn ci_fix_detailed_brief_records_applied_and_specific_exclusions() {
-    use crate::feature_flags::CI_FIX_DETAILED_BRIEF_EXPERIMENT;
-    use crate::work::{CiRemediationInsertInput, TreatmentApplication};
-    use boss_protocol::{CREATED_VIA_CI_FIX_PREFIX, CreateExecutionInput, CreateRevisionInput};
-
-    let workspace = tempfile::tempdir().unwrap();
-    let detail_json = crate::ci_log_reader::FailureDetail {
-        ok: true,
-        reason: None,
-        jobs: vec![crate::ci_log_reader::JobDetail {
-            name: "buildkite/mono-ci".into(),
-            conclusion: "FAILURE".into(),
-            url: "https://buildkite.com/spinyfin/mono/builds/42".into(),
-            job_id: Some("job-1".into()),
-            provider: "buildkite".into(),
-            agent: Some("bk-agent-7".into()),
-            os: Some("macos".into()),
-            targets: vec![crate::ci_log_reader::TargetDetail {
-                label: "//tools/boss/engine/core:unit_test".into(),
-                status: "FAIL".into(),
-                error: Some("assertion failed".into()),
-            }],
-            log_tail: None,
-            context: Default::default(),
-        }],
-        recent_same_target: vec![],
-        target_history: Some(crate::ci_log_reader::TargetHistoryStatus::Found),
-    }
-    .to_json();
-
-    let compose_for_attempt = |failure_kind: &str, failure_detail: Option<&str>, arm: ExperimentArm| {
-        let workspace_path = workspace.path().to_path_buf();
-        let failure_kind = failure_kind.to_owned();
-        let failure_detail = failure_detail.map(str::to_owned);
-        async move {
-            let (_db_dir, db) = crate::test_support::open_db();
-            let product_id = crate::test_support::create_product(&db);
-            let parent = crate::test_support::create_test_chore(&db, product_id.clone(), "parent pr");
-            db.connect()
-                .unwrap()
-                .execute(
-                    "UPDATE tasks SET status = 'in_review', pr_url = 'https://github.com/org/repo/pull/77' WHERE id = ?1",
-                    [&parent.id],
-                )
-                .unwrap();
-            let attempt = db
-                .insert_ci_remediation(CiRemediationInsertInput {
-                    product_id,
-                    work_item_id: parent.id.clone(),
-                    pr_url: "https://github.com/org/repo/pull/77".into(),
-                    pr_number: 77,
-                    head_branch: "boss/test".into(),
-                    head_sha_at_trigger: "deadbeef".into(),
-                    attempt_kind: "fix".into(),
-                    consumes_budget: 1,
-                    failed_checks: r#"[{"name":"buildkite/mono-ci","conclusion":"FAILURE","url":"https://buildkite.com/spinyfin/mono/builds/42"}]"#.into(),
-                    failure_kind,
-                    before_commit_sha: None,
-                })
-                .unwrap()
-                .unwrap();
-            if let Some(detail) = failure_detail.as_deref() {
-                db.set_ci_remediation_failure_detail(&attempt.id, detail).unwrap();
-            }
-            let revision = db
-                .fixture_revision(
-                    CreateRevisionInput::builder()
-                        .parent_task_id(parent.id.clone())
-                        .description("Fix CI failure.")
-                        .created_via(format!("{CREATED_VIA_CI_FIX_PREFIX}{}", attempt.id))
-                        .build(),
-                    &crate::work::FakePrStateChecker::always(crate::work::PrOpenState::Open),
-                )
-                .unwrap();
-            let execution = db
-                .create_execution(
-                    CreateExecutionInput::builder()
-                        .work_item_id(revision.id.clone())
-                        .kind(ExecutionKind::RevisionImplementation)
-                        .repo_remote_url("git@github.com:org/repo.git")
-                        .build(),
-                )
-                .unwrap();
-            let mut arms = ExperimentArmSet::new();
-            arms.insert(CI_FIX_DETAILED_BRIEF_EXPERIMENT, arm);
-            compose_worker_spawn(
-                &db,
-                "worker-ci-detail",
-                &execution,
-                &WorkItem::Task(revision),
-                &workspace_path,
-                None,
-                WorkerSpawnOpts::builder()
-                    .review_signal_checks(|_| &[])
-                    .experiment_arms(arms)
-                    .build(),
-            )
-            .await
-            .unwrap()
-        }
-    };
-
-    // 1. Treated CI-fix revision with detailed failure snapshot -> Applied.
-    let applied = compose_for_attempt("pr_branch_ci", Some(&detail_json), ExperimentArm::Treatment).await;
-    assert!(
-        applied.prompt_text.contains("### Detailed failure"),
-        "expected detailed failure section in treated prompt"
-    );
-    assert_eq!(
-        applied.applications.get(CI_FIX_DETAILED_BRIEF_EXPERIMENT),
-        Some(&TreatmentApplication::applied(Some("prompt")))
-    );
-
-    // 2. A newly inserted attempt carries an explicit not-gathered snapshot.
-    let missing_detail = compose_for_attempt("pr_branch_ci", None, ExperimentArm::Treatment).await;
-    assert!(missing_detail.prompt_text.contains("### Detailed failure"));
-    assert!(
-        missing_detail
-            .prompt_text
-            .contains("CI log collection incomplete: not_gathered_on_path")
-    );
-    assert_eq!(
-        missing_detail.applications.get(CI_FIX_DETAILED_BRIEF_EXPERIMENT),
-        Some(&TreatmentApplication::applied(Some("prompt")))
-    );
-
-    // An unparseable snapshot still cannot apply the detailed prompt.
-    let invalid_detail = compose_for_attempt("pr_branch_ci", Some("null"), ExperimentArm::Treatment).await;
-    assert!(!invalid_detail.prompt_text.contains("### Detailed failure"));
-    assert_eq!(
-        invalid_detail.applications.get(CI_FIX_DETAILED_BRIEF_EXPERIMENT),
-        Some(&TreatmentApplication::not_applied("failure_detail_unavailable"))
-    );
-
-    // 3. Queue-CI revisions include the same captured failure evidence.
-    let queue_path = compose_for_attempt("merge_queue_rebounce", Some(&detail_json), ExperimentArm::Treatment).await;
-    assert!(queue_path.prompt_text.contains("### Detailed failure"));
-    assert_eq!(
-        queue_path.applications.get(CI_FIX_DETAILED_BRIEF_EXPERIMENT),
-        Some(&TreatmentApplication::applied(Some("prompt")))
-    );
-
-    // 4. Control / stopped CI-fix revision -> preserves assignment reason.
-    for (arm, expected_reason) in [(ExperimentArm::Control, "control"), (ExperimentArm::Stopped, "stopped")] {
-        let untreated = compose_for_attempt("pr_branch_ci", Some(&detail_json), arm).await;
-        assert!(!untreated.prompt_text.contains("### Detailed failure"));
-        assert_eq!(
-            untreated.applications.get(CI_FIX_DETAILED_BRIEF_EXPERIMENT),
-            Some(&TreatmentApplication::not_applied(expected_reason))
-        );
-    }
-
-    // 5. Treated non-CI-fix worker -> worker_kind.
-    let mut treated_arms = ExperimentArmSet::new();
-    treated_arms.insert(CI_FIX_DETAILED_BRIEF_EXPERIMENT, ExperimentArm::Treatment);
-    let non_ci_fix = compose_with(Some(treated_arms), workspace.path()).await;
-    assert_eq!(
-        non_ci_fix.applications.get(CI_FIX_DETAILED_BRIEF_EXPERIMENT),
-        Some(&TreatmentApplication::not_applied("worker_kind"))
-    );
-}
-
-#[tokio::test]
 async fn retired_delta_key_records_retirement_for_every_review_role() {
     use crate::feature_flags::DELTA_REREVIEW_EXPERIMENT;
     use crate::work::{
@@ -1882,9 +1719,7 @@ async fn ci_as_checkleft_reaches_the_prompt_only_when_treated_in_an_eligible_rep
 
 #[tokio::test]
 async fn ci_as_checkleft_ships_off_and_is_held_behind_other_worker_prompt_experiments() {
-    use crate::feature_flags::{
-        BLOCKING_WAITS_EXPERIMENT, CI_FIX_DETAILED_BRIEF_EXPERIMENT, FeatureFlagsStore, TOKEN_EXPERIMENTS_FLAG,
-    };
+    use crate::feature_flags::{BLOCKING_WAITS_EXPERIMENT, FeatureFlagsStore, TOKEN_EXPERIMENTS_FLAG};
     use crate::runner::experiment_arms::resolve_launch_experiment_arms;
     use crate::test_support::{create_product, create_ready_chore_execution, create_test_chore, open_db};
     use crate::work::experiment_bucket;
@@ -1905,13 +1740,12 @@ async fn ci_as_checkleft_ships_off_and_is_held_behind_other_worker_prompt_experi
 
     // Cannot run at the same time as any earlier worker-prompt experiment,
     // Earlier active experiments hold the lane.
-    for holder in [BLOCKING_WAITS_EXPERIMENT, CI_FIX_DETAILED_BRIEF_EXPERIMENT] {
-        flags.set(holder, true).unwrap();
-        flags.set(key, true).unwrap();
-        let held = resolve_launch_experiment_arms(&flags, &db, &execution, "claude");
-        assert_eq!(held.get(key), None, "{holder} must hold {key}");
-        flags.set(holder, false).unwrap();
-    }
+    let holder = BLOCKING_WAITS_EXPERIMENT;
+    flags.set(holder, true).unwrap();
+    flags.set(key, true).unwrap();
+    let held = resolve_launch_experiment_arms(&flags, &db, &execution, "claude");
+    assert_eq!(held.get(key), None, "{holder} must hold {key}");
+    flags.set(holder, false).unwrap();
 
     let split = resolve_launch_experiment_arms(&flags, &db, &execution, "claude");
     let expected = if experiment_bucket(&task.id, key) < 50 {

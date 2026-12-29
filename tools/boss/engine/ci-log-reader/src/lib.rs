@@ -44,9 +44,8 @@ pub const PROVIDER_CALL_TIMEOUT: std::time::Duration = std::time::Duration::from
 
 pub use boss_github::CiProvider;
 pub use failure_detail::{
-    CONTROL_EXCERPT_LINES, CollectedFailureDetail, FailureDetail, JobDetail, RecentTargetFailure, TargetDetail,
-    TargetHistoryStatus, collect_failure_detail, control_excerpt, format_detailed_brief,
-    format_detailed_brief_from_detail,
+    CONTROL_EXCERPT_LINES, FailureDetail, JobDetail, RecentTargetFailure, TargetDetail, TargetHistoryStatus,
+    control_excerpt,
 };
 pub use flaky::TestPassEvidence;
 pub use test_failures::{FAILING_TESTS_HEADING, brief_log_excerpt, gather_brief_excerpt};

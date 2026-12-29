@@ -9,7 +9,7 @@ pub const CONTAINING_PROJECT_SLIM_EXPERIMENT: &str = "containing_project_slim_v2
 pub const RANK: u32 = 320;
 pub const SPEC: FeatureFlagSpec = FeatureFlagSpec {
     name: CONTAINING_PROJECT_SLIM_EXPERIMENT,
-    description: "Slim project context in worker briefs and review guides: retain declared dependencies and summarize other items. Ships inert. Held behind blocking_waits, ci_fix_detailed_brief, ci_as_checkleft in worker_prompt; switching off restores subsequent launches.",
+    description: "Slim project context in worker briefs and review guides: retain declared dependencies and summarize other items. Ships inert. Held behind blocking_waits, ci_as_checkleft in worker_prompt; switching off restores subsequent launches.",
     category: "experiments",
     default_enabled: false,
     capability_id: None,
@@ -61,7 +61,7 @@ mod tests {
             store.resolve_experiment_arms(|_| 99).get(key),
             Some(ExperimentArm::Control)
         );
-        for holder in ["blocking_waits", "ci_fix_detailed_brief", "ci_as_checkleft"] {
+        for holder in ["blocking_waits", "ci_as_checkleft"] {
             store.set(holder, true).unwrap();
             assert_eq!(store.experiment_state(key), ExperimentState::Held { holder });
             assert_eq!(store.resolve_experiment_arms(|_| 0).get(key), None);
