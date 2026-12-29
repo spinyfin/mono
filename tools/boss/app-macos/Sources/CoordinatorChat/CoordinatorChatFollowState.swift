@@ -54,6 +54,7 @@ final class CoordinatorChatFollowState {
     @ObservationIgnored var layoutChanged: (@MainActor () -> Void)?
     @ObservationIgnored var onNearTop: (@MainActor () -> Void)?
     @ObservationIgnored var clearPrependAnchor: (@MainActor () -> Void)?
+    @ObservationIgnored var clearPendingCollapseRestore: (@MainActor () -> Void)?
     @ObservationIgnored var currentScrollOffset: (@MainActor () -> CGFloat?)?
     @ObservationIgnored var scheduleCollapseRestore: (@MainActor (String, CoordinatorChatPreExpandPosition) -> Void)?
     @ObservationIgnored let nativeRows = CoordinatorChatNativeRowGeometry()
@@ -62,6 +63,7 @@ final class CoordinatorChatFollowState {
     @ObservationIgnored var rowFrameDidReport: (@MainActor (String) -> Void)?
     @ObservationIgnored var userScrollDidEnd: (@MainActor () -> Void)?
     @ObservationIgnored var rowFramesDidUpdate: (@MainActor () -> Void)?
+    @ObservationIgnored var pendingTailRealizationID: String?
     @ObservationIgnored var tailRowDidRealize: (@MainActor (String) -> Void)?
     @ObservationIgnored var releaseRealizedAnchorRow: (@MainActor () -> Void)?
     @ObservationIgnored var positionReadingAnchorRow: (@MainActor (String, UnitPoint?, CGFloat) -> Void)?
@@ -115,7 +117,9 @@ final class CoordinatorChatFollowState {
     var hasPendingPrePhaseScroll: Bool { sawPrePhaseClipJump }
 
     func resetForFixture() {
+        pendingTailRealizationID = nil
         clearPrependAnchor?()
+        clearPendingCollapseRestore?()
         pendingExplicitJump = nil
         pendingScroll = nil
         catchUpScheduled = false
@@ -138,6 +142,7 @@ final class CoordinatorChatFollowState {
     func pinToBottom() {
         trace("pinToBottom")
         clearPrependAnchor?()
+        clearPendingCollapseRestore?()
         pendingExplicitJump = nil
         needsRemountScrollRestore = false
         savedDetachedOffsetY = nil
@@ -236,6 +241,7 @@ final class CoordinatorChatFollowState {
     }
 
     func setNativeLiveScrolling(_ active: Bool) {
+        if active { pendingTailRealizationID = nil }
         let wasActive = isNativeLiveScrolling
         isNativeLiveScrolling = active
         if wasActive, !active, !isUserScrollInProgress {

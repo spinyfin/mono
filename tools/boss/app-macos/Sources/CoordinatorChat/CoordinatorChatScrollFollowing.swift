@@ -84,7 +84,9 @@ struct CoordinatorChatScrollFollowing: ViewModifier {
                     && !follow.isUserScrollInProgress
                 follow.trace("phase=\(phase) clearAnchor=\(beginsUserScroll)")
                 if beginsUserScroll {
+                    follow.pendingTailRealizationID = nil
                     follow.clearPrependAnchor?()
+                    follow.clearPendingCollapseRestore?()
                     pendingMessageTarget = nil
                     pendingEdgeCatchUp = false
                     followsMeasuredEdge = false
@@ -180,6 +182,7 @@ struct CoordinatorChatScrollFollowing: ViewModifier {
                 // run's height, but a marker-only initial scroll can still leave
                 // lazy markdown unselectable during scrollback.
                 pendingMessageTarget = nil
+                follow.pendingTailRealizationID = messageTarget
                 follow.trace("scroll caller=ScrollFollowing trigger=\(trigger) version=\(latestContentVersion) anchor=message:\(messageTarget)")
                 position.scrollTo(id: messageTarget, anchor: .bottom)
             } else if followsMeasuredEdge {

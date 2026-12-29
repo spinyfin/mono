@@ -119,8 +119,7 @@ final class CoordinatorChatFlashbackRegressionTests: XCTestCase {
         Self.pumpAndMonitor(host: host, recorder: recorder, turns: 12)
         recorder.assertPinnedThroughout(
             phase: "large-message-arrival",
-            forbiddenCeilingY: forbiddenFlashCeilingY,
-            maxTransientGap: 300
+            forbiddenCeilingY: forbiddenFlashCeilingY
         )
 
         // 3. Full item-list refresh (.fetch snapshot reload).
@@ -196,8 +195,7 @@ final class CoordinatorChatFlashbackRegressionTests: XCTestCase {
         }
         recorder.assertPinnedThroughout(
             phase: "window-resize",
-            forbiddenCeilingY: forbiddenFlashCeilingY,
-            maxTransientGap: 200
+            forbiddenCeilingY: forbiddenFlashCeilingY
         )
 
         // 6. Switching away from the panel and back (surface visibility behind Agents + collapse/expand remount).
@@ -215,8 +213,7 @@ final class CoordinatorChatFlashbackRegressionTests: XCTestCase {
         Self.pumpAndMonitor(host: host, recorder: recorder, turns: 14)
         recorder.assertPinnedThroughout(
             phase: "panel-switch-and-remount",
-            forbiddenCeilingY: forbiddenFlashCeilingY,
-            maxTransientGap: 120
+            forbiddenCeilingY: forbiddenFlashCeilingY
         )
     }
 
@@ -388,7 +385,7 @@ final class CoordinatorChatFlashbackRegressionTests: XCTestCase {
             )
             XCTAssertEqual(
                 currentRowFrame.minY - currentScroll.documentVisibleRect.minY,
-                anchoredRowViewportY, accuracy: 48,
+                anchoredRowViewportY, accuracy: 4,
                 "Anchored row drifted out of place at width \(width)"
             )
         }
@@ -485,7 +482,7 @@ final class CoordinatorChatFlashbackRegressionTests: XCTestCase {
         recorder.assertAnchorThroughout(phase: "unpinned-mid-transcript-remount", expected: midAnchoredViewportY)
 
         // Continue walking upward across the ~3.9 KB wrapped-prose coordinator reply and lazy rows:
-        // no single scroll step may suffer a multi-screen LazyVStack height jump (was 1,999 pt before fix).
+        // no single scroll step may make a multi-screen LazyVStack height jump.
         recorder.beginPhase("upward-walk-across-wrapped-reply")
         var previousStepHeight = midRemountedScroll.documentView?.frame.height
         var maxSingleStepHeightDelta: CGFloat = 0
@@ -702,7 +699,7 @@ final class CoordinatorChatFlashbackRegressionTests: XCTestCase {
             // within one synchronous layout pass. Check every frame about to be
             // drawn, rather than pairing new bounds with an old row rectangle.
             let phaseSamples = samples(for: phase).filter {
-                ($0.source == "will-draw" || $0.source == "did-draw") && $0.docHeight > 1_000
+                $0.source == "will-draw" || $0.source == "did-draw"
             }
             XCTAssertFalse(phaseSamples.isEmpty, "Expected presentation samples during \(phase)", file: file, line: line)
             for sample in phaseSamples {
@@ -710,7 +707,7 @@ final class CoordinatorChatFlashbackRegressionTests: XCTestCase {
                     XCTFail("Anchor row missing during \(phase): \(sample)", file: file, line: line)
                     continue
                 }
-                XCTAssertEqual(offset, expected, accuracy: 48,
+                XCTAssertEqual(offset, expected, accuracy: 4,
                     "Visible anchor moved during \(phase): \(sample)", file: file, line: line)
             }
         }
@@ -718,11 +715,12 @@ final class CoordinatorChatFlashbackRegressionTests: XCTestCase {
         func assertPinnedThroughout(
             phase: String,
             forbiddenCeilingY: CGFloat,
-            maxTransientGap: CGFloat = 260,
             file: StaticString = #filePath,
             line: UInt = #line
         ) {
-            let phaseSamples = samples(for: phase).filter { $0.docHeight > 1_000 }
+            let phaseSamples = samples(for: phase).filter {
+                $0.source == "will-draw" || $0.source == "did-draw"
+            }
             XCTAssertFalse(phaseSamples.isEmpty, "Expected recorded scroll samples in phase \(phase)", file: file, line: line)
             for sample in phaseSamples {
                 XCTAssertGreaterThan(
@@ -733,8 +731,8 @@ final class CoordinatorChatFlashbackRegressionTests: XCTestCase {
                     line: line
                 )
                 XCTAssertLessThanOrEqual(
-                    sample.bottomGap,
-                    maxTransientGap,
+                    abs(sample.bottomGap),
+                    4,
                     "Pinned viewport lagged behind bottom during \(phase): \(sample)",
                     file: file,
                     line: line
@@ -985,7 +983,7 @@ final class CoordinatorChatFlashbackRegressionTests: XCTestCase {
     /// across dozens of visual lines in a narrow coordinator chat column.
     private static func makeWrappedProseReply(paragraphs: Int) -> String {
         (1...paragraphs).map { idx in
-            "Paragraph \(idx): When prose paragraphs contain several long sentences without hard line breaks, narrow chat widths wrap each paragraph across ten or more visual lines even though the raw newline count remains well below forty lines and total UTF-8 size stays just under four kilobytes, which previously allowed lazy estimation swings when scrolling upward."
+            "Paragraph \(idx): When prose paragraphs contain several long sentences without hard line breaks, narrow chat widths wrap each paragraph across ten or more visual lines even though the raw newline count remains well below forty lines and total UTF-8 size stays just under four kilobytes, with enough wrapped content to exercise small upward scroll gestures."
         }.joined(separator: "\n\n")
     }
 

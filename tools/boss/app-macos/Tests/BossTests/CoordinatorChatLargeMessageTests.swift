@@ -6,6 +6,21 @@ import XCTest
 
 @MainActor
 final class CoordinatorChatLargeMessageTests: XCTestCase {
+    func testOpenedPeerPreservesLiteralMarkupAndLineBreaks() throws {
+        try AccessibilityTestHelpers.withAccessibilityTree {
+            let text = "# literal heading\n<tag>literal payload</tag>\n*asterisks* and _underscores_\n" +
+                String(repeating: "{\"key\": \"value\"}\n", count: 100)
+            let item = makeMessageItem(id: "literal-peer", seq: 1, role: .peer, text: text)
+            let hosted = hostedRow(CoordinatorChatItemRow(item: item))
+            defer { hosted.window.orderOut(nil) }
+            let toggle = try XCTUnwrap(findToggleElement(in: hosted.hosting))
+            toggle.press()
+            settle(hosted.hosting)
+            XCTAssertTrue(visibleText(in: hosted.hosting).contains(text),
+                "Opening a peer report must preserve its exact text, including markup and single newlines")
+        }
+    }
+
     func testByteThresholdBoundary() {
         let atLimit = String(repeating: "a", count: CoordinatorChatLargeMessagePresentation.byteThreshold)
         let atPresentation = CoordinatorChatLargeMessagePresentation(text: atLimit)
@@ -665,14 +680,157 @@ final class CoordinatorChatLargeMessageTests: XCTestCase {
         try exerciseClosingAutomaticMessage(openWhileFollowing: true)
     }
 
-    private func exerciseClosingAutomaticMessage(openWhileFollowing: Bool) throws {
+    func testClosingAutomaticMessageWithLongSurroundingRunsRestoresPositionAndFollow() throws {
+        try exerciseClosingAutomaticMessage(openWhileFollowing: false, precedingCount: 24, followingCount: 24)
+    }
+
+    func testOpenedMultiScreenAutomaticMessageKeepsReadingRowStableAcrossScroll() throws {
+        try AccessibilityTestHelpers.withAccessibilityTree {
+            let handoffText = "[Boss handoff update write_id=hw_scroll from=main]\n"
+                + (1...180).map { "HANDOFF_SCROLL_LINE_\($0): detailed session handoff entry for measured height." }
+                    .joined(separator: "\n")
+            let preceding = CoordinatorChatTimelineSegment.mountedRunLimit + 8
+            let following = preceding + 32
+            var items: [CoordinatorChatItem] = []
+            for idx in 1...preceding {
+                items.append(makeMessageItem(
+                    id: "before-\(idx)",
+                    seq: UInt64(idx),
+                    role: .coordinator,
+                    text: "Earlier message \(idx) above the handoff.\n\nSecond paragraph for realistic row height."
+                ))
+            }
+            items.append(makeMessageItem(id: "handoff-mid", seq: UInt64(preceding + 1), role: .engine, text: handoffText))
+            for idx in 1...following {
+                items.append(makeMessageItem(
+                    id: "after-\(idx)",
+                    seq: UInt64(preceding + 1 + idx),
+                    role: .operator,
+                    text: "Later message \(idx) below the handoff.\n\nSecond paragraph for realistic row height."
+                ))
+            }
+
+            let model = CoordinatorChatModel(publishInterval: .zero)
+            model.appSessionRegistered()
+            model.loadFixture(items: items)
+            XCTAssertEqual(
+                model.timelineSegments.map(\.id),
+                [
+                    "lazy-start-gen:fixture-gen-1:before-1",
+                    "mounted-gen:fixture-gen-1:handoff-mid",
+                    "lazy-start-gen:fixture-gen-1:after-1",
+                ]
+            )
+
+            let probe = CoordinatorChatRenderProbe()
+            let host = NSHostingView(
+                rootView: HostedCoordinatorChatPanel(model: model)
+                    .environment(\.coordinatorChatRenderProbe, probe)
+                    .frame(width: 460, height: 560)
+            )
+            let window = NSWindow(
+                contentRect: NSRect(x: 0, y: 0, width: 460, height: 560),
+                styleMask: [.titled],
+                backing: .buffered,
+                defer: false
+            )
+            window.contentView = host
+            defer {
+                window.contentView = nil
+                window.orderOut(nil)
+            }
+            settle(host)
+
+            let scroll = try XCTUnwrap(findTranscriptScroll(in: host))
+            model.followState.pauseFollowing()
+            if probe.rowFrames["gen:fixture-gen-1:handoff-mid"] == nil {
+                let doc = try XCTUnwrap(scroll.documentView)
+                let step = max(120, scroll.contentView.bounds.height * 0.7)
+                var y = max(0, doc.frame.height - scroll.contentView.bounds.height)
+                for _ in 0..<20 where probe.rowFrames["gen:fixture-gen-1:handoff-mid"] == nil {
+                    y = max(0, y - step)
+                    scroll.contentView.scroll(to: NSPoint(x: 0, y: y))
+                    scroll.reflectScrolledClipView(scroll.contentView)
+                    settle(host)
+                    if y == 0 { break }
+                }
+            }
+
+            let openToggle = try XCTUnwrap(findToggleElement(in: host))
+            openToggle.press()
+            settle(host)
+            XCTAssertEqual(
+                model.timelineSegments.map(\.id),
+                [
+                    "lazy-start-gen:fixture-gen-1:before-1",
+                    "mounted-gen:fixture-gen-1:handoff-mid",
+                    "lazy-start-gen:fixture-gen-1:after-1",
+                ],
+                "Opening must not re-segment neighbouring containers"
+            )
+
+            let readingID = "gen:fixture-gen-1:handoff-mid"
+            let readingFrame = try XCTUnwrap(probe.rowFrames[readingID])
+            let readingMinY = max(0, readingFrame.minY - 40)
+            scroll.contentView.scroll(to: NSPoint(x: 0, y: readingMinY))
+            scroll.reflectScrolledClipView(scroll.contentView)
+            settle(host)
+            let settledReading = try XCTUnwrap(probe.rowFrames[readingID])
+            let preOffset = scroll.documentVisibleRect.minY
+            let preRowViewportOffset = settledReading.minY - preOffset
+            let preRowMinY = settledReading.minY
+            let preHeight = try XCTUnwrap(scroll.documentView?.frame.height)
+
+            let doc = try XCTUnwrap(scroll.documentView)
+            let viewportHeight = scroll.contentView.bounds.height
+            let maxOffset = max(0, doc.frame.height - viewportHeight)
+            let farY = min(maxOffset, settledReading.maxY + viewportHeight)
+            XCTAssertGreaterThanOrEqual(
+                farY,
+                settledReading.maxY,
+                "Must scroll past the opened report's maxY"
+            )
+            scroll.contentView.scroll(to: NSPoint(x: 0, y: farY))
+            scroll.reflectScrolledClipView(scroll.contentView)
+            settle(host)
+            let farReading = try XCTUnwrap(probe.rowFrames[readingID])
+            XCTAssertFalse(
+                farReading.intersects(scroll.documentVisibleRect),
+                "The opened report must leave the viewport after scrolling past it"
+            )
+            XCTAssertEqual(
+                scroll.documentView?.frame.height ?? 0,
+                preHeight,
+                accuracy: 2,
+                "Scrolling past an opened multi-screen automatic message must not change measured height"
+            )
+
+            scroll.contentView.scroll(to: NSPoint(x: 0, y: preOffset))
+            scroll.reflectScrolledClipView(scroll.contentView)
+            settle(host)
+            let backReading = try XCTUnwrap(probe.rowFrames[readingID])
+            XCTAssertEqual(backReading.minY, preRowMinY, accuracy: 2)
+            XCTAssertEqual(
+                backReading.minY - scroll.documentVisibleRect.minY,
+                preRowViewportOffset,
+                accuracy: 4,
+                "The reading row must stay at its pre-scroll viewport offset after scrolling past and back"
+            )
+        }
+    }
+
+    private func exerciseClosingAutomaticMessage(
+        openWhileFollowing: Bool,
+        precedingCount: Int = 12,
+        followingCount: Int = 16
+    ) throws {
         try AccessibilityTestHelpers.withAccessibilityTree {
             let handoffText = "[Boss handoff update write_id=hw_mid from=main]\n"
                 + (1...180).map { "HANDOFF_MID_LINE_\($0): detailed session handoff entry for scroll restoration." }
                     .joined(separator: "\n")
 
             var items: [CoordinatorChatItem] = []
-            for idx in 1...12 {
+            for idx in 1...precedingCount {
                 items.append(makeMessageItem(
                     id: "before-\(idx)",
                     seq: UInt64(idx),
@@ -680,13 +838,16 @@ final class CoordinatorChatLargeMessageTests: XCTestCase {
                     text: "Earlier message \(idx) above the handoff update.\n\nSecond paragraph for realistic row height."
                 ))
             }
-            items.append(makeMessageItem(id: "handoff-mid", seq: 20, role: .engine, text: handoffText))
-            for idx in (openWhileFollowing ? [] : Array(21...36)) {
+            let midSeq = precedingCount + 10
+            items.append(makeMessageItem(id: "handoff-mid", seq: UInt64(midSeq), role: .engine, text: handoffText))
+            let tailCount = openWhileFollowing ? 0 : followingCount
+            for idx in 0..<tailCount {
+                let seq = midSeq + 1 + idx
                 items.append(makeMessageItem(
-                    id: "after-\(idx)",
-                    seq: UInt64(idx),
-                    role: idx.isMultiple(of: 2) ? .coordinator : .operator,
-                    text: "Later message \(idx) below the handoff update.\n\nSecond paragraph for realistic row height."
+                    id: "after-\(seq)",
+                    seq: UInt64(seq),
+                    role: seq.isMultiple(of: 2) ? .coordinator : .operator,
+                    text: "Later message \(seq) below the handoff update.\n\nSecond paragraph for realistic row height."
                 ))
             }
 
@@ -714,13 +875,36 @@ final class CoordinatorChatLargeMessageTests: XCTestCase {
             settle(host)
 
             let scroll = try XCTUnwrap(findTranscriptScroll(in: host))
-            let midRowFrame = try XCTUnwrap(probe.rowFrames["gen:fixture-gen-1:handoff-mid"])
-            let preOpenMinY = openWhileFollowing ? scroll.documentVisibleRect.minY : max(0, midRowFrame.minY - 90)
             if !openWhileFollowing { model.followState.pauseFollowing() }
+            if precedingCount > CoordinatorChatTimelineSegment.mountedRunLimit,
+               probe.rowFrames["gen:fixture-gen-1:handoff-mid"] == nil {
+                // Step upward through the lazy transcript until the collapsed target row is realized.
+                let doc = try XCTUnwrap(scroll.documentView)
+                let step = max(120, scroll.contentView.bounds.height * 0.7)
+                var y = max(0, doc.frame.height - scroll.contentView.bounds.height)
+                for _ in 0..<20 where probe.rowFrames["gen:fixture-gen-1:handoff-mid"] == nil {
+                    y = max(0, y - step)
+                    scroll.contentView.scroll(to: NSPoint(x: 0, y: y))
+                    scroll.reflectScrolledClipView(scroll.contentView)
+                    settle(host)
+                    if y == 0 { break }
+                }
+            }
+            var midRowFrame = try XCTUnwrap(probe.rowFrames["gen:fixture-gen-1:handoff-mid"])
+            var preOpenMinY = openWhileFollowing ? scroll.documentVisibleRect.minY : max(0, midRowFrame.minY - 90)
             XCTAssertEqual(model.followState.isFollowing, openWhileFollowing)
             scroll.contentView.scroll(to: NSPoint(x: 0, y: preOpenMinY))
             scroll.reflectScrolledClipView(scroll.contentView)
             settle(host)
+            // Isolated oversized reports leave neighbouring lazy rows still
+            // measuring after the first jump; re-pin 90 pt above the settled row.
+            if !openWhileFollowing {
+                midRowFrame = try XCTUnwrap(probe.rowFrames["gen:fixture-gen-1:handoff-mid"])
+                preOpenMinY = max(0, midRowFrame.minY - 90)
+                scroll.contentView.scroll(to: NSPoint(x: 0, y: preOpenMinY))
+                scroll.reflectScrolledClipView(scroll.contentView)
+                settle(host)
+            }
             XCTAssertEqual(scroll.documentVisibleRect.minY, preOpenMinY, accuracy: 2)
 
             // Open handoff-mid, then scroll 1,800 pt deep inside its expanded body.
@@ -745,12 +929,72 @@ final class CoordinatorChatLargeMessageTests: XCTestCase {
             XCTAssertTrue(AccessibilityTestHelpers.performPress(closeBottom))
             settle(host)
 
-            XCTAssertEqual(
-                scroll.documentVisibleRect.minY,
-                preOpenMinY,
-                accuracy: 4,
-                "Closing an opened automatic message must return the reader to their pre-open position"
-            )
+            if !openWhileFollowing && precedingCount > CoordinatorChatTimelineSegment.mountedRunLimit {
+                // Preceding lazy rows may finish measuring while the message is open,
+                // shifting document Y; assert the row returns to the same viewport offset.
+                let restoredMidFrame = try XCTUnwrap(probe.rowFrames["gen:fixture-gen-1:handoff-mid"])
+                let preOpenRowViewportOffset = midRowFrame.minY - preOpenMinY
+                XCTAssertEqual(
+                    restoredMidFrame.minY - scroll.documentVisibleRect.minY,
+                    preOpenRowViewportOffset,
+                    accuracy: 4,
+                    "Closing an opened automatic message must return the row to its pre-open viewport offset"
+                )
+
+                // Move the clip view before growing the row above. A 60 pt
+                // programmatic shift does not clear a pending restore; a stuck
+                // restore would snap back to the pre-open offset on growth.
+                let shiftedOffset = scroll.documentVisibleRect.minY + 60
+                scroll.contentView.scroll(to: NSPoint(x: 0, y: shiftedOffset))
+                scroll.reflectScrolledClipView(scroll.contentView)
+                settle(host)
+                XCTAssertEqual(scroll.documentVisibleRect.minY, shiftedOffset, accuracy: 2)
+                let shiftedMidFrame = try XCTUnwrap(probe.rowFrames["gen:fixture-gen-1:handoff-mid"])
+                let shiftedViewportOffset = shiftedMidFrame.minY - scroll.documentVisibleRect.minY
+
+                // Grow a measured row above the restored message. This only
+                // keeps the viewport offset if collapse restore finished and
+                // reading-anchor correction is active again; pinToBottom would
+                // clear a stuck restore and hide that failure.
+                let grown = CoordinatorChatItem(
+                    id: "before-1",
+                    seq: 1,
+                    updatedSeq: 10_000,
+                    tsMs: 1_000,
+                    kind: .message(CoordinatorChatMessageItem(
+                        role: .operator,
+                        text: "Earlier message 1 above the handoff update.\n\n"
+                            + String(
+                                repeating: "Extra paragraph to grow the row above the restored message.\n\n",
+                                count: 12
+                            ),
+                        clientMessageId: nil,
+                        messageId: nil,
+                        sender: nil
+                    ))
+                )
+                model.apply(CoordinatorChatTopicEvent(generation: "fixture-gen-1", update: .item(grown)))
+                settle(host)
+                let afterGrowthFrame = try XCTUnwrap(probe.rowFrames["gen:fixture-gen-1:handoff-mid"])
+                XCTAssertGreaterThan(
+                    afterGrowthFrame.minY,
+                    shiftedMidFrame.minY + 40,
+                    "Growing a preceding row must move the restored message down in the document"
+                )
+                XCTAssertEqual(
+                    afterGrowthFrame.minY - scroll.documentVisibleRect.minY,
+                    shiftedViewportOffset,
+                    accuracy: 4,
+                    "After collapse restore, growing a row above must keep the restored row's viewport offset"
+                )
+            } else {
+                XCTAssertEqual(
+                    scroll.documentVisibleRect.minY,
+                    preOpenMinY,
+                    accuracy: 4,
+                    "Closing an opened automatic message must return the reader to their pre-open position"
+                )
+            }
             XCTAssertEqual(model.followState.isFollowing, openWhileFollowing)
         }
     }
@@ -993,7 +1237,20 @@ final class CoordinatorChatLargeMessageTests: XCTestCase {
     }
 
     private func selectablePlainTexts(in root: NSView) -> [String] {
-        CoordinatorChatSelectionQuoteView.descendants(of: root, as: (any TextualSelectionHost).self)
+        var plain: [String] = []
+        AccessibilityTestHelpers.walk(root) { node in
+            let setter = NSSelectorFromString("setAccessibilitySelectedTextRange:")
+            guard node.responds(to: setter),
+                  let text = AccessibilityTestHelpers.value(of: node) as? String else { return }
+            typealias SetRange = @convention(c) (AnyObject, Selector, NSRange) -> Void
+            let setRange = unsafeBitCast(node.method(for: setter), to: SetRange.self)
+            setRange(node, setter, NSRange(location: 0, length: text.utf16.count))
+            if let selected = AccessibilityTestHelpers.property("accessibilitySelectedText", of: node) as? String {
+                plain.append(selected)
+            }
+            setRange(node, setter, NSRange(location: 0, length: 0))
+        }
+        return plain + CoordinatorChatSelectionQuoteView.descendants(of: root, as: (any TextualSelectionHost).self)
             .compactMap { textHost in
                 textHost.selectAll(nil)
                 defer { textHost.clearSelection() }

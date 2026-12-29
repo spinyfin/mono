@@ -145,9 +145,9 @@ func setCoordinatorChatMessageExpanded(
     update(next)
 }
 
-struct CoordinatorChatCompactAutomaticMessage: View {
+struct CoordinatorChatCompactAutomaticMessage<Content: View>: View {
     let presentation: CoordinatorChatLargeMessagePresentation
-    let text: String
+    @ViewBuilder let content: () -> Content
     let label: String
     let icon: String
     let expanded: Bool
@@ -211,11 +211,7 @@ struct CoordinatorChatCompactAutomaticMessage: View {
 
             if expanded {
                 Divider()
-                CoordinatorChatMarkdownBlockView(
-                    markdown: text,
-                    allowCodeBlockCopy: true
-                )
-                .equatable()
+                content()
 
                 Button {
                     setExpanded(false)
@@ -366,7 +362,10 @@ private struct CoordinatorChatMessageCard: View {
         VStack(alignment: .leading, spacing: 6) {
             if presentation.isCompactAutomatic {
                 CoordinatorChatCompactAutomaticMessage(
-                    presentation: presentation, text: message.text, label: label, icon: icon,
+                    presentation: presentation, content: {
+                        CoordinatorChatMarkdownBlockView(markdown: message.text, allowCodeBlockCopy: true)
+                            .equatable()
+                    }, label: label, icon: icon,
                     expanded: expanded, setExpanded: setExpanded
                 )
             } else {

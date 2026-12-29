@@ -232,7 +232,7 @@ private struct WorkerConversationTimeline: View {
 
                     Color.clear
                         .frame(height: 1)
-                        .modifier(CoordinatorChatRowFrameProbe(id: Self.bottomID))
+                        .modifier(CoordinatorChatRowFrameProbe(id: Self.bottomID, tracksScrollAnchor: false))
                         .id(Self.bottomID)
                 }
                 .scrollTargetLayout()

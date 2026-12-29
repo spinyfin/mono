@@ -7,9 +7,28 @@ import Foundation
 /// pages preserves `LazyVStack` identity, and naming live trailing runs by
 /// their first entry (`anchorAtEnd = false`) so appending new live messages
 /// preserves `LazyVStack` identity.
+///
+/// Compact automatic engine/peer reports stay in lazy runs unless they exceed
+/// the raw 4 KB / 40-newline mounting thresholds. Ordinary 3–4 KB wrapping
+/// reports therefore stay virtualized whether collapsed or opened — the wrapped
+/// visual-line heuristic that trips at about 2.9 KB would otherwise mount every
+/// compact card. Reports that do exceed those raw thresholds occupy their own
+/// always-mounted segment so an opened multi-screen body keeps a measured
+/// height. Neighbouring short runs stay lazy: opening or closing the report
+/// does not change neighbouring segment ids or containers, and collapsed
+/// compact cards do not force-mount neighbours.
 enum CoordinatorChatTimelineSegment: Identifiable {
     case mounted(CoordinatorChatTimelineEntry)
     case lazy([CoordinatorChatTimelineEntry], anchorAtEnd: Bool)
+
+    /// How an oversized message is split out of the surrounding lazy runs.
+    enum OversizedPlacement: Equatable {
+        case none
+        /// Own mounted segment; a short preceding run is mounted too.
+        case withShortNeighbours
+        /// Own mounted segment; neighbouring runs stay lazy.
+        case isolated
+    }
 
     /// Messages longer than this many UTF-8 bytes, newline breaks, or wrapped
     /// visual lines stay mounted so multi-screen markdown replies (including
@@ -22,8 +41,9 @@ enum CoordinatorChatTimelineSegment: Identifiable {
 
     /// A run this short that ends at an oversized message is mounted too:
     /// virtualizing it saves little, and an estimated height above the message
-    /// moves the message as the reader scrolls. The run at the tail is always
-    /// lazy, so rows do not change containers as it grows.
+    /// moves the message as the reader scrolls. Isolated automatic reports skip
+    /// this so collapsed compact cards do not force-mount neighbours. The run
+    /// at the tail is always lazy, so rows do not change containers as it grows.
     static let mountedRunLimit = 16
 
     var id: String {
@@ -39,8 +59,8 @@ enum CoordinatorChatTimelineSegment: Identifiable {
 
     static func segments(
         of entries: [CoordinatorChatTimelineEntry],
-        classify: (CoordinatorChatTimelineItem, CoordinatorChatMessageItem) -> Bool = { _, message in
-            isOversizedMessage(message)
+        classify: (CoordinatorChatTimelineItem, CoordinatorChatMessageItem) -> OversizedPlacement = { _, message in
+            oversizedPlacement(of: message)
         }
     ) -> [Self] {
         var segments: [Self] = []
@@ -63,14 +83,15 @@ enum CoordinatorChatTimelineSegment: Identifiable {
                 flushRun(beforeOversizedMessage: false)
                 segments.append(.mounted(entry))
             case let .item(timelineItem):
-                if case let .message(message) = timelineItem.item.kind,
-                   classify(timelineItem, message)
-                {
-                    flushRun(beforeOversizedMessage: true)
-                    segments.append(.mounted(entry))
-                } else {
-                    run.append(entry)
+                if case let .message(message) = timelineItem.item.kind {
+                    let placement = classify(timelineItem, message)
+                    if placement != .none {
+                        flushRun(beforeOversizedMessage: placement == .withShortNeighbours)
+                        segments.append(.mounted(entry))
+                        continue
+                    }
                 }
+                run.append(entry)
             case .compactionDivider:
                 run.append(entry)
             }
@@ -80,18 +101,47 @@ enum CoordinatorChatTimelineSegment: Identifiable {
     }
 
     static func isOversizedMessage(_ message: CoordinatorChatMessageItem) -> Bool {
+        oversizedPlacement(of: message) != .none
+    }
+
+    static func oversizedPlacement(of message: CoordinatorChatMessageItem) -> OversizedPlacement {
+        let compactAutomatic = CoordinatorChatLargeMessagePresentation.isAutomaticRole(message.role)
+            && CoordinatorChatLargeMessagePresentation(text: message.text, role: message.role).isCompactAutomatic
+        if compactAutomatic {
+            // Collapsed compact cards are one row, so wrapped visual lines must
+            // not isolate ordinary 3–4 KB reports. Isolate only when the raw
+            // byte or newline thresholds that mark multi-screen bodies trip;
+            // classification is independent of expansion so toggle does not
+            // re-segment neighbours.
+            guard exceedsRawMountingThresholds(message) else { return .none }
+            return .isolated
+        }
+        guard exceedsMountingThresholds(message) else { return .none }
+        return .withShortNeighbours
+    }
+
+    private static func exceedsRawMountingThresholds(_ message: CoordinatorChatMessageItem) -> Bool {
         if message.text.utf8.count > mountedMessageBytes {
             return true
         }
         var newlines = 0
+        for byte in message.text.utf8 where byte == UInt8(ascii: "\n") {
+            newlines += 1
+            if newlines > mountedMessageLines {
+                return true
+            }
+        }
+        return false
+    }
+
+    private static func exceedsMountingThresholds(_ message: CoordinatorChatMessageItem) -> Bool {
+        if exceedsRawMountingThresholds(message) {
+            return true
+        }
         var visualLines = 0
         var currentLineBytes = 0
         for byte in message.text.utf8 {
             if byte == UInt8(ascii: "\n") {
-                newlines += 1
-                if newlines > mountedMessageLines {
-                    return true
-                }
                 visualLines += max(1, (currentLineBytes + assumedBytesPerVisualLine - 1) / assumedBytesPerVisualLine)
                 if visualLines > mountedVisualLines {
                     return true
@@ -117,7 +167,8 @@ final class CoordinatorChatMessageSizeCache {
     private struct Classification {
         let updatedSeq: UInt64
         let text: String
-        let oversized: Bool
+        let role: CoordinatorChatMessageRole
+        let placement: CoordinatorChatTimelineSegment.OversizedPlacement
     }
 
     private var classifications: [String: Classification] = [:]
@@ -128,18 +179,20 @@ final class CoordinatorChatMessageSizeCache {
             let classification: Classification
             if let cached = self.classifications[entry.id],
                cached.updatedSeq == entry.item.updatedSeq,
-               cached.text == message.text
+               cached.text == message.text,
+               cached.role == message.role
             {
                 classification = cached
             } else {
                 classification = Classification(
                     updatedSeq: entry.item.updatedSeq,
                     text: message.text,
-                    oversized: CoordinatorChatTimelineSegment.isOversizedMessage(message)
+                    role: message.role,
+                    placement: CoordinatorChatTimelineSegment.oversizedPlacement(of: message)
                 )
             }
             retained[entry.id] = classification
-            return classification.oversized
+            return classification.placement
         }
         classifications = retained
         return result
