@@ -296,15 +296,16 @@ build:requested --remote_execution_priority=40
 
 # Linux: pipelined compilation off. Metadata is ~90% of a full rustc, so
 # pipelining compiles most libraries twice while Linux CI already waits for
-# remote workers. Measured 2026-12-28 on Darwin arm64 remote workers with a
-# one-line engine/app edit: worker-seconds ~50% lower, idle elapsed ~1s
-# slower, 3-wide concurrent elapsed ~17% slower (critical path loses
-# metadata overlap). Re-measure on Linux CI and after a rustc or rules_rust
-# change that shortens the metadata pass. One-setting undo: change false to
-# true (and pass =true from bazel-step-flags.sh on Linux again). All Linux
-# steps that share Rust results must keep this value. macOS CI and workers
+# remote workers. Measured 2026-12-29 on Linux CI bazel-build-test with a
+# one-line engine/app edit: 3-wide concurrent BUILD elapsed ~45% lower off
+# (496-536s vs 881-1077s on), sequential same-agent BUILD 136s faster off
+# (263s vs 399s). Worker-seconds also lower off. Re-measure after a rustc
+# or rules_rust change that shortens the metadata pass. One-setting undo:
+# change false to true on this build:linux line. Linux omits the
+# command-line flag, so this line is the only setting. All Linux steps
+# that share Rust results must keep this value. macOS CI and workers
 # stay pipelined so they keep sharing darwin_arm64 cache keys.
-build:linux --@rules_rust//rust/settings:pipelined_compilation=true
+build:linux --@rules_rust//rust/settings:pipelined_compilation=false
 
 # Linux test actions must use the namespace-capable sandbox. Naming the
 # strategy explicitly prevents Bazel from silently falling back to

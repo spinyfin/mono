@@ -33,7 +33,8 @@
 # Linux omits pipelined_compilation so it stays at the rules_rust default
 # (false), matching `build:linux` in .bazelrc. Darwin keeps it on so macOS
 # CI, workers (`build:agent`), and local Clippy share one action key.
-# Undo Linux: pass =true here again and flip `build:linux` in .bazelrc.
+# Undo Linux: flip `build:linux` in .bazelrc from false to true. Linux omits
+# this command-line flag, so that bazelrc line is the only setting.
 # The last flag makes the engine binaries compile a constant, obviously fake
 # build identity (commit sha) instead of the real one, so a new commit does not
 # recompile, relink or re-run Clippy on `engine` / `engine_fixture_test`. Release
