@@ -1190,7 +1190,6 @@ dependencies = [
  "boss-event-bus",
  "boss-execution-contracts",
  "boss-feature-flags",
- "boss-metrics",
  "boss-protocol",
  "boss-rpc-session-queue",
  "boss-tmux",
