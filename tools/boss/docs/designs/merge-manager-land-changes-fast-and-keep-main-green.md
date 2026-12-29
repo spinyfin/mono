@@ -6,33 +6,41 @@
 - **Source baseline:** `802d9c8d` on `main`
 - **Related:** [intelligent merge queue investigation (`mono#3739`)](https://github.com/spinyfin/mono/pull/3739), [main-red CI wait (`mono#4880`)](https://github.com/spinyfin/mono/pull/4880), [continuous CI flakiness investigation (`mono#4088`)](https://github.com/spinyfin/mono/pull/4088), [automatic merge intent (`mono#4465`)](auto-merge-intent-for-low-risk-prs.md), [merge-backend head contract](../investigations/auto-merge-backend-head-contract.md), [merge intent](../merge-intent.md), [human attention and urgent escalation](human-attention-getting-the-operator-s-attention-well.md), [required CI checks](../../../../.buildkite/REQUIRED_CHECKS.md)
 
-Today, merging an already-green pull request in `spinyfin/mono` takes a median of 28.9 minutes (88 minutes at p90) waiting on merge-queue builds, while breakages and platform-only errors that still slip onto `main` can leave `main` red for 21 hours waiting for a human Merge click (`mono#5294`) as concurrent workers pile onto broken code. Furthermore, merge, conflict, and CI-repair logic lives tightly coupled inside Boss's monolithic engine crates and `state.db`, making it unusable outside Boss and expensive to rebuild. This design introduces **Merge Manager** (`tools/merge-manager`), a placement-agnostic, standalone-capable component with its own state and strict one-way boundaries that gates landings with fast deterministic checks, lands green PRs without a long queue wait once the queue is turned off, publishes a verified `main-green` pointer so new work never starts from broken code, and automatically repairs `main` breakages and flaky tests forward under deterministic plain-code validators.
+Today, merging an already-green pull request in `spinyfin/mono` takes a median of 28.9 minutes (88 minutes at p90) waiting on merge-queue builds, while breakages and platform-only errors that still slip onto `main` can leave `main` red for 21 hours waiting for a human Merge click (`mono#5294`) as concurrent workers pile onto broken code. Furthermore, merge, conflict, and CI-repair logic lives tightly coupled inside Boss's monolithic engine crates and `state.db`, making it unusable outside Boss and expensive to rebuild. This design introduces **Merge Manager** (`tools/merge-manager`), a placement-agnostic, standalone-capable component with its own state and strict one-way boundaries that gates landings with fast deterministic checks, lands green PRs without a long queue wait once the queue is turned off, publishes a verified `main-green` pointer so new work never starts from broken or unverified code, and automatically repairs `main` breakages and flaky tests forward under deterministic plain-code validators.
 
 ## Scope vs. the ask
 
 1. **What was asked** — Project goal: _"A separate component, usable with or without Boss, that lands ready PRs without a long queue wait and automatically fixes conflicts, breakages and flaky tests so that main stays healthy."_ The brief requires: (a) comparing three landing models (**A. A queue that repairs**, **B. Land first, repair main**, **C. Land first, publish when green**) and re-testing `mono#3739`'s November 2026 conclusion against December's 28.9-minute queue latency and a 120-merge, 8-breakage day; (b) designing a placement-agnostic **merge manager** component (`AI writes fixes, plain code decides what lands`) obeying seven boundary rules — works without Boss from a TOML file, better with Boss extras, narrow ports for host/CI/fixer/context/notifications, owns its own database without reading Boss's, zero `tools/boss/engine` imports so neither rebuilds the other, placement-agnostic contract tested across two placements (informed by `cube` and `checkleft`), and one owner per decision during transition; (c) covering all ten operational requirements (dual-platform Linux/macOS `main` watching within a tight GitHub/Buildkite call budget, 4-way deterministic classification, single-flight prioritized forward breakage repair, root-cause flake repair building on `mono#4088`, trial-then-enforce auto-merge with wrong-fix safeguards and human-only exclusions, `last_green_sha` containment, active 2-attempt escalation, live + replay proof before turning the queue off, visibility, and kill switches); and (d) planning Phases 1 and 2 in small PRs while outlining Phase 3 (early warning to running workers) with zero tasks.
 
-2. **What this design solves** — All of it, recommending **Model C (Land first, publish when green via a Merge-Manager-maintained `last_green_sha` / `refs/heads/main-green` pointer)** inside a standalone-capable `tools/merge-manager` daemon and library connected to Boss solely through `merge-manager-protocol`, delivered across eight PR-sized entries (Phase 1 in PRs 1–5, Phase 2 and proof in PRs 6–8, Phase 3 outlined only).
+2. **What this design solves** — All of it, recommending **Model C (Land first, publish when green via a Merge-Manager-maintained `last_green_sha` / `refs/heads/main-green` pointer)** inside a standalone-capable `tools/merge-manager` daemon and library connected to Boss solely through `merge-manager-protocol`, delivered across thirteen PR-sized entries (Phase 1 in Entries 1–10, replay harness in Entry 11, Phase 2 flakes in Entry 12, post-burn-in proof ledger in Entry 13; Phase 3 outlined only).
 
 3. **Scope changes** —
 
-   1. **Decision S1 (pin `bazel-build-test` to both Linux and macOS on `main` and repair branches only, leaving ordinary PR builds unchanged).** Today `bazel-build-test` runs once per build on `bazel-any` (mixing Linux and macOS agents), which let `mono#5283` and `mono#5329` fail on macOS, pass on Linux, merge, and break `main` on macOS. Splitting Linux (`buildkite/mono/bazel-build-test`) and macOS (`buildkite/mono/bazel-build-test-macos`) on `main` (~38 builds/day) and repair branches (`boss/main-repair-*`, `merge-manager/repair-*`) guarantees "`main` is green" means green on both OSes without doubling CI across ~47 open PRs or requiring GitHub ruleset edits. Recommendation: approve.
+   1. **Decision S1 (pin `bazel-build-test` to both Linux and macOS on `main` and repair PRs only, leaving ordinary PR builds unchanged).** Today `bazel-build-test` runs once per build on `bazel-any` (mixing Linux and macOS agents), which let `mono#5283` and `mono#5329` fail on macOS, pass on Linux, merge, and break `main` on macOS. Splitting Linux (`buildkite/mono/bazel-build-test`) and macOS (`buildkite/mono/bazel-build-test-macos`) on `main` (~38 builds/day) and repair PRs (selected by branch-name-independent signals — `MERGE_MANAGER_REPAIR=1` build env / `main-repair` PR label, with `Merge-Manager-Repair:` trailer fallback — so custom prefixes and opaque-hash branch names work) guarantees "`main` is green" means green on both OSes without doubling CI across ~47 open PRs or requiring GitHub ruleset edits. `mac-app-build` already runs in full on `main` and never skips (`.buildkite/steps/mac_app_build_decision.py:138-139`). Recommendation: approve.
 
-   2. **Decision S2 (ship local Unix-socket daemon placement first, proven alongside in-process placement in one shared contract test suite).** Linking `merge-manager-core` directly into `boss-engine` would violate Rule 5's physical build goal by relinking `boss-engine` on every `merge-manager` edit. Shipping `merge-manager serve` over a local Unix socket (`merge-manager.sock`) while Boss imports only the tiny `merge-manager-protocol` crate keeps both builds physically independent and exercises the exact standalone binary in production, at a cost of ~250 lines (<0.5 PR) over an in-process-only wiring. Both `InProcessTransport` and `UnixSocketTransport` run the same contract test suite on every CI run. Recommendation: approve.
+   2. **Decision S2 (ship local Unix-socket daemon placement first, proven alongside in-process placement in one shared contract test suite).** Linking `merge-manager-core` into `engine_lib` or `merge-manager-bridge` would violate Rule 5's physical build isolation by relinking `engine_lib` on every `merge-manager-core` edit. Shipping `merge-manager serve` over a local Unix socket (`merge-manager.sock`) while Boss links only `merge-manager-protocol` keeps both builds physically independent (enforced by forward and reverse Bazel `genquery` checks) and exercises the exact standalone binary in production, at a cost of ~250 lines (<0.5 PR). An optional separate leaf composition binary (`tools/boss/engine/inproc-host`) can host `InProcessTransport` without touching `engine_lib` or `merge-manager-bridge` if in-engine placement is ever chosen later. Recommendation: approve.
 
-   3. **Decision S3 (ship narrow deterministic `main_repair` auto-merge after trial mode without waiting for `mono#4465`; gate green-`main` flake auto-merge behind `main_auto_merge_flake_repairs`, default off).** The owner approved automatic merge for failing-`main` repairs on 2026-12-20; `mono#4465` is a 10-PR low-risk PR pipeline that hard-excludes `tools/boss/engine/**`, `tools/cube/**`, and `BUILD*`. Merge Manager enforces `repair_mode = "trial"` first (proposing repairs without landing) and then lands qualifying repairs via head-bound `enqueuePullRequest(expectedHeadOid)` (queue on) or synchronous `mergePullRequest(expectedHeadOid)` (queue off) under plain-code addition-survival, blast-radius, and human-only path validators ([Section 5](#5-trial-mode-wrong-fix-safeguards-and-merging-the-repair)). Green-`main` pass-on-retry flake repairs have their own default-off auto-merge switch for explicit owner opt-in. Recommendation: approve.
+   3. **Decision S3 (ship narrow deterministic `main_repair` auto-merge after trial mode without waiting for `mono#4465`; gate green-`main` flake auto-merge behind `main_auto_merge_flake_repairs`, default off).** The owner approved automatic merge for failing-`main` repairs on 2026-12-20; `mono#4465` is a 10-PR low-risk PR pipeline that hard-excludes `tools/boss/engine/**`, `tools/cube/**`, and `BUILD*`. Safe behaviors (`merge_manager_watching_enabled`, `main_auto_repair_breakages`, `main_auto_repair_flakes`, `main_last_green_base`) default on in `trial` mode (proposing repairs without landing); `main_auto_merge_repairs` defaults off until trial burn-in and replay verification pass, then lands qualifying repairs via head-bound `enqueuePullRequest(expectedHeadOid)` (queue on) or synchronous `mergePullRequest(expectedHeadOid)` (queue off) under plain-code test-preservation, addition-survival, blast-radius, and human-only path validators ([Section 5](#5-trial-mode-wrong-fix-safeguards-and-merging-the-repair)). Green-`main` pass-on-retry flake repairs keep their own default-off auto-merge switch for explicit owner opt-in. Recommendation: approve.
 
-   4. **Decision S4 (prioritize Boss repair workers via an engine `main_repair` dispatch tier above `high`, not human-only `critical`).** `tools/boss/engine/work-db/src/critical_priority.rs:64` reserves `critical` for humans because it overrides operator dispatch pauses. A dedicated `main_repair` tier sorts ahead of all ordinary `high` work and reviews with one reserved main-pool overflow slot while still honoring operator pauses. Recommendation: approve.
+   4. **Decision S4 (prioritize Boss repair workers via an engine `main_repair` dispatch tier above `high`, not human-only `critical`).** `tools/boss/engine/work-db/src/critical_priority.rs:3-5` reserves `critical` for humans because it overrides operator dispatch pauses. A dedicated `main_repair` tier sorts ahead of all ordinary `high` work and reviews with one reserved main-pool overflow slot while still honoring operator pauses. Recommendation: approve.
 
-4. **Not delivered** — Turning off `spinyfin/mono`'s merge queue (an owner action after Entry 8's proof ledger); cross-PR blame for unmerged PR failures (out of scope; `mono#4880` waiting is reused); Phase 3 implementation tasks (outlined only, per brief); Trunk merge-queue auto-arming (`spinyfin/mono` uses GitHub Direct/queue, and Trunk lacks expected-head submission per `auto-merge-backend-head-contract.md`); and `mono#4088`'s multi-tab `Window -> CI Health` analytics app.
+4. **Not delivered** — Turning off `spinyfin/mono`'s merge queue (an owner action after Entry 13's proof ledger); cross-PR blame for unmerged PR failures (out of scope; `mono#4880` waiting is reused); Phase 3 implementation tasks (outlined only, per brief); Trunk merge-queue auto-arming (`spinyfin/mono` uses GitHub Direct/queue, and Trunk lacks expected-head submission per `auto-merge-backend-head-contract.md`); a GitHub status-checks `CiProvider` (only Buildkite is shipped now); and `mono#4088`'s multi-tab `Window -> CI Health` analytics app.
 
 ## Verdict
 
-1. **Choose Model C (`Land first, publish when green`) with a `refs/heads/main-green` + `last_green_sha` pointer** rather than a separate integration branch. Before landing any green PR, Merge Manager runs a serialized <2-second deterministic pre-land check (`git merge-tree` against `main` tip + 3,000-line combined file check), catching all textual conflicts (48/week) and 22% of semantic breakages (6/27 file-size crossings) with **zero Bazel build wait**. Once the merge queue is off, clean PRs land on `main` in **under a minute**; `main`'s own Linux + macOS CI then advances `main-green` when green or triggers one forward repair when red, while new work, rebases, and releases consume only `main-green`.
-2. **Decouple Merge Manager cleanly (`tools/merge-manager/{protocol,core,cli}`).** Plain code owns `merge-manager.db`, landing serialization, `main` watching, classification, trial holds, and repair merge validators; AI fixers (`StandalonePatchFixer` or `BossWorkerFixer`) hold zero merge credentials and only return proposed repair branches/PRs. Boss depends only on `merge-manager-protocol`, enforced by a Bazel `genquery` boundary test.
-3. **Prove in trial and enforce modes with the merge queue still ON first.** Repairs start in `trial` mode (proposing without landing), graduate to `enforce` on real `main` failures and >=15 replayed December conflicts on an isolated scratch repo, and establish empirically calibrated queue-off and queue-back-on thresholds before the owner turns the merge queue off.
+1. **Choose Model C (`Land first, publish when green`) with a `refs/heads/main-green` + `last_green_sha` pointer** rather than a separate integration branch. Before landing any green PR, Merge Manager runs a serialized <2-second deterministic pre-land check (`git merge-tree` against `main` tip + 3,000-line combined file check), catching all textual conflicts (48/week) and 22% of semantic breakages (6/27 file-size crossings) with **zero Bazel build wait**. Once the merge queue is off, clean PRs land on `main` in **under a minute**; `main`'s own Linux + macOS CI then advances `main-green` when green or triggers one forward repair when red, while new work, rebases, and releases consume only verified `main-green` commits (never falling back to unverified `main@origin` on staleness or cold start).
+2. **Decouple Merge Manager cleanly (`tools/merge-manager/{protocol,core,cli}` + `lib/rust/merge_resolvers`).** Plain code owns `merge-manager.db`, landing serialization, `main` watching, classification, trial holds, and repair merge validators; AI fixers (`StandalonePatchFixer` or `BossWorkerFixer`) hold zero merge credentials and only return proposed repair PRs. Boss depends only on `merge-manager-protocol`, enforced by forward and reverse Bazel `genquery` tests.
+3. **Default safe watching and trial proposals ON, decouple watching from landing cutover, and prove before turning the queue off.** `merge_manager_watching_enabled`, `main_auto_repair_breakages`, `main_auto_repair_flakes`, and `main_last_green_base` default `true` in `trial` mode (proposing without landing), while `merge_manager_landing_enabled` (handoff of ordinary PR landings off legacy Boss paths) and `main_auto_merge_repairs` (click-free landing) default `false` until verified. The replay harness (Entry 11) and live trial/enforce ledger (Entry 13) run with `spinyfin/mono`'s merge queue still ON and derive numeric queue-off and queue-back-on thresholds from measured results.
 
-Success is measured by five properties none of which holds today: (a) a Bazel `genquery` test proves `//tools/merge-manager/...` has zero dependency edges to `//tools/boss/...` and editing `merge-manager-core` does not recompile `boss-engine`; (b) standalone `merge-manager` runs end-to-end from `merge-manager.toml` with no Boss binary or database; (c) pre-land checks catch textual conflicts and combined >3,000-line crossings in <2 seconds without a build; (d) a red Linux or macOS gate on `main` dispatches one prioritized forward repair and lands it without a click after checks, review, and addition-survival validators pass while ordinary work branches from `main-green`; and (e) the proof ledger records zero harmful repairs.
+Outcome success metrics (paired with today's baselines; queue-off thresholds still come from Entry 13, not invented here):
+
+- **Time from requested merge to landed:** today **28.9 min median / 88 min p90** (with merge queue on); tracked in isolated-repo replay and post-cutover (target regime: <1 min once the owner turns the queue off).
+- **Time from `main` break to repair landing and to confirmed green (`main-green` advanced):** today **no automated repair**, up to **21 h** (`mono#5294`, 2026-12-19); tracked stage-by-stage (median and p90).
+- **Share of `main` breakages and recurring flakes repaired without a human click:** today **0%**; tracked separately by failure class (compile/Clippy, test expectation, 3,000-line split, macOS-only escape, flake).
+- **Cumulative hours `main` is red (per week and per 8-breakage day):** today **12 red builds/week (4.5%)**, up to 21 continuous hours on one unmerged repair.
+- **Wrong or harmful repairs alongside real volume:** `harmful_count == 0` **across at least 15 replayed conflict/escape episodes and the >= 14-day live window** (so zero repairs can never trivially pass).
+
+Supporting boundary criteria (structural invariants): forward and reverse Bazel `genquery` checks prove zero `//tools/merge-manager/...` -> `//tools/boss/...` edges and zero `//tools/boss/engine/core:engine` or `merge-manager-bridge` -> `//tools/merge-manager/core/...` edges; standalone `merge-manager` runs end-to-end from `merge-manager.toml` with no Boss binary or DB; and pre-land checks catch textual conflicts and combined >3,000-line crossings in <2 seconds without a build.
 
 ## Comparing the three models (and re-testing `mono#3739`)
 
@@ -57,21 +65,21 @@ In the December 21–28 window, the queue saw **48 textual conflict evictions** 
 Before landing a PR in _any_ model, Merge Manager serializes landings per repository and runs a **<2-second, zero-Bazel-build pre-land check** on a persistent bare/worktree scratch repo:
 
 1. **Exact-tip `git merge-tree --write-tree <main_tip> <pr_head>`:** Detects 100% of textual conflicts in ~50 ms against the exact just-landed `main` commit. _What is missing from Boss's current conflict path:_ today `conflict_ladder.rs` waits for GitHub's lazy `mergeable` recomputation (which lags up to 120 seconds — `GITHUB_AGREEMENT_SECS` — after a merge, causing back-to-back landings to race stale `MERGEABLE` reads) or learns about conflicts only after a queue eviction. Running `git merge-tree` synchronously inside Merge Manager's landing lock closes that race completely and routes textual conflicts straight into the shared deterministic resolvers (`Cargo.lock`, `MODULE.bazel.lock`, keep-both insertions in `lib/rust/merge_resolvers`) and, if unresolvable mechanically, to a conflict fixer before landing.
-2. **Combined-tree static checks (no compile):** On every file touched by the merged tree, check `CHECKS.yaml`'s **3,000-line `max_lines` limit**, conflict markers, and forbidden `boss-ism/file-text-leakage` patterns. This catches **all 6 of the 27 semantic breakages (22%)** _before_ landing — bouncing a combined >3,000-line PR pair into pre-land split resolution without breaking `main` or spending a CI build!
+2. **Combined-tree static checks (no compile):** On every file touched by the merged tree, check `CHECKS.yaml`'s **3,000-line `max_lines` limit**, conflict markers, and forbidden `boss-ism/file-text-leakage` patterns. This catches **all 6 of the 27 semantic breakages (22%)** _before_ landing — returning a typed `PreLandOutcome::NeedsSplitFix` outcome that routes the PR into Boss's existing `conflict_watch` / split-revision path (or `StandalonePatchFixer` in standalone mode) without breaking `main` or spending a CI build!
 
 ### Three-model comparison (including a 120-merge, 8-breakage day)
 
-On a peak day with **120 merges** (~1 merge every 6 minutes across a 12-hour day) and **8 post-PR breakages** (reduced to **~6 on `main`** once pre-land catches the ~22% 3,000-line crossings):
+On a peak day with **120 merges** (~1 merge every 6 minutes across a 12-hour day) and **8 post-PR breakages** (roughly 2 of 8 — 22%, matching 6 of 27 in the measured week — are 3,000-line crossings caught pre-land, leaving **~6 breakages reaching `main`**):
 
-| Dimension                                       | Model A: A queue that repairs                                                                                                                                                                                                  | Model B: Land first, repair `main`                                                                                                                              | Model C: Land first, publish when green (Recommended)                                                                                                                                     |
-| ----------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| **Time from "merge" to landed**                 | **30–60+ min median, 2–3+ hr p90** at 120 merges/day: 14.3-min queue builds + speculative chain restarts on 8 breaks + flakes (`(1-p)/p ≈ 5` max chain; holding the queue for an in-queue repair stalls everything behind it). | **< 1 minute** for clean PRs (~2s pre-land check + synchronous `mergePullRequest`).                                                                             | **< 1 minute** for clean PRs (~2s pre-land check + synchronous `mergePullRequest`).                                                                                                       |
-| **Time from "merge" to known good**             | Same as time to landed (**30–60+ min**).                                                                                                                                                                                       | **6–24 min** (`main` build) when green; **~31 min median** during a breakage repair.                                                                            | **6–24 min** (`main-green` advances on green `main` build); **~31 min median** during a breakage repair.                                                                                  |
-| **What other work & releases see while broken** | `main` stays green (except platform escapes unless every queue build runs both Linux and macOS).                                                                                                                               | **Broken `main` tip!** Across ~3.5–4.5 cumulative red hours, ~30–40% of worker spawns and rebases pull broken `main` and fail CI.                               | **Known-good `main-green` (`last_green_sha`) only!** Workers, rebases, and releases never consume unverified or broken commits — matching Model A's safety.                               |
-| **How culprit is identified**                   | Exact queued entry (or batch of `b`).                                                                                                                                                                                          | Commit window `(last_green_sha..=failing_sha]` (at 1 merge / 6 min and ~8–10 min build fail, typically **1–2 commits**), intersected with failing paths/crates. | Same narrow **1–2 commit** `(last_green_sha..=failing_sha]` window + colliding-PR path/symbol intersection.                                                                               |
-| **Extra CI load (120-merge day)**               | **+150 to +180 full builds/day** (120 queue entries + ~30–60 speculative rebuilds after failures; doubled again if dual-OS).                                                                                                   | **0 queue builds**; only `main` push builds (naturally coalesced by Buildkite during bursts) + ~6–8 repair PR builds.                                           | **0 queue builds**; only `main` push builds (Linux + macOS `bazel-build-test`) + ~6–8 repair PR builds.                                                                                   |
-| **New machinery**                               | Custom speculative chain scheduler, candidate `boss-queue/*` branches, chain invalidation/bisection, in-queue patch splicing.                                                                                                  | `main` watcher, classifier, single-flight forward repairer, exact-head repair merger.                                                                           | Model B + `refs/heads/main-green` pointer advancement and `last_green_sha` base selection (2 small hooks).                                                                                |
-| **120-merge, 8-breakage day behavior**          | Queue depth saturates whenever two breakages or flakes hit back-to-back; every developer and agent waits 30–120+ minutes to land.                                                                                              | PRs land in <1 min, saving ~55+ PR-hours of queue wait, **but** 3.5–4.5 cumulative red hours poison ~40+ concurrent worker runs.                                | PRs land in <1 min; ~2 file-size collisions caught pre-land in <2s; ~6 breakages heal forward on `main` in ~30–35 min episodes (~3–4.5h cumulative) with **zero poisoned worker starts**. |
+| Dimension                                       | Model A: A queue that repairs                                                                                                                                                                                                  | Model B: Land first, repair `main`                                                                                                                                                        | Model C: Land first, publish when green (Recommended)                                                                                                                                                                                                                                        |
+| ----------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| **Time from "merge" to landed**                 | **30–60+ min median, 2–3+ hr p90** at 120 merges/day: 14.3-min queue builds + speculative chain restarts on 8 breaks + flakes (`(1-p)/p ≈ 5` max chain; holding the queue for an in-queue repair stalls everything behind it). | **< 1 minute** for clean PRs (~2s pre-land check + synchronous `mergePullRequest`).                                                                                                       | **< 1 minute** for clean PRs (~2s pre-land check + synchronous `mergePullRequest`).                                                                                                                                                                                                          |
+| **Time from "merge" to known good**             | Same as time to landed (**30–60+ min**).                                                                                                                                                                                       | **6–24 min** (`main` build) when green; during a breakage repair, **~31.5 min median to repair landing** and **~37.5–43.5 min (~40 min midpoint) to confirmed green** (post-merge build). | **6–24 min** (`main-green` advances on green `main` build); during a breakage repair, **~31.5 min median to repair landing** and **~37.5–43.5 min (~40 min midpoint) to confirmed green** (`main-green` advanced after the post-merge build).                                                |
+| **What other work & releases see while broken** | `main` stays green (except platform escapes unless every queue build runs both Linux and macOS).                                                                                                                               | **Broken `main` tip!** Across ~3.5–4.7 cumulative red hours (~4.7–6.3 h if all 8 reach `main`), ~30–40% of worker spawns and rebases pull broken `main` and fail CI.                      | **Known-good `main-green` (`last_green_sha`) only!** Workers, rebases, and releases keep using the verified commit however old it is (escalating past 24h) and hold on cold start until a verified ancestor exists — never consuming unverified or broken commits.                           |
+| **How culprit is identified**                   | Exact queued entry (or batch of `b`).                                                                                                                                                                                          | Commit window `(last_green_sha..=failing_sha]` (at 1 merge / 6 min and ~8–10 min build fail, typically **1–2 commits**), intersected with failing paths/crates.                           | Same narrow **1–2 commit** `(last_green_sha..=failing_sha]` window + colliding-PR path/symbol intersection.                                                                                                                                                                                  |
+| **Extra CI load (120-merge day)**               | **+150 to +180 full builds/day** (120 queue entries + ~30–60 speculative rebuilds after failures; doubled again if dual-OS).                                                                                                   | **0 queue builds**; only `main` push builds (naturally coalesced by Buildkite during bursts) + ~6–8 repair PR builds.                                                                     | **0 queue builds**; only `main` push builds (Linux + macOS `bazel-build-test`) + ~6–8 repair PR builds.                                                                                                                                                                                      |
+| **New machinery**                               | Custom speculative chain scheduler, candidate `boss-queue/*` branches, chain invalidation/bisection, in-queue patch splicing.                                                                                                  | `main` watcher, classifier, single-flight forward repairer, exact-head repair merger.                                                                                                     | Model B + `refs/heads/main-green` pointer advancement and `last_green_sha` base selection (2 small hooks).                                                                                                                                                                                   |
+| **120-merge, 8-breakage day behavior**          | Queue depth saturates whenever two breakages or flakes hit back-to-back; every developer and agent waits 30–120+ minutes to land.                                                                                              | PRs land in <1 min, saving ~55+ PR-hours of queue wait, **but** ~3.5–4.7 cumulative red hours to confirmed green poison concurrent worker runs.                                           | PRs land in <1 min; roughly 2 of 8 breakages (22%) are 3,000-line crossings caught pre-land in <2s; ~6 breakages heal forward in **~3.5–4.7 cumulative red hours to confirmed green** (~2.8–3.6 h to repair landing; ~4.7–6.3 h if all 8 reach `main`) with **zero poisoned worker starts**. |
 
 #### Two forms of Model C: pointer vs. separate integration branch
 
@@ -85,7 +93,7 @@ Model C can separate "landed" from "known good" in two ways:
 - Provide a standalone-capable, placement-agnostic **Merge Manager** component (`tools/merge-manager`) with zero `tools/boss` dependencies, its own SQLite database, narrow host/CI/fixer/context/notification ports, and deterministic plain-code landing authority.
 - Land ready PRs cleanly with <2-second pre-land textual-conflict (`git merge-tree`) and combined 3,000-line file-size gates (plus mechanical lockfile/keep-both resolution), and verify every `main` and repair build on **both Linux and macOS**.
 - Maintain a monotonic known-good `last_green_sha` (`refs/heads/main-green`) so ordinary worker spawns and local rebases never start from broken or unverified `main` commits.
-- Detect `main` breakages and recurring flaky tests within a tiny GitHub/Buildkite API budget (<8% of GraphQL quota), separate infrastructure retries from code/test repairs, dispatch at most one prioritized forward repair, run repairs in `trial` mode before `enforce` auto-merging under strict addition-survival and human-only validators, and escalate actively after two failed attempts.
+- Detect `main` breakages and recurring flaky tests within a tiny GitHub/Buildkite API budget (<8% of GraphQL quota during normal polling, plus bounded cursor catch-up after restarts), separate infrastructure retries from code/test repairs, dispatch at most one prioritized forward repair, run repairs in `trial` mode before `enforce` auto-merging under strict test-preservation, addition-survival, and human-only validators, and escalate actively after two failed attempts or 24-hour `last_green_sha` staleness.
 - Prove both standalone and Boss-integrated operation on real `main` failures and >=15 historical replays with the merge queue still ON before proposing numeric queue-off and queue-back-on thresholds.
 
 ## Non-goals
@@ -93,7 +101,7 @@ Model C can separate "landed" from "known good" in two ways:
 - Turning off `spinyfin/mono`'s merge queue during implementation, automatically reverting merged features, skipping/weakening tests, raising retry counts/timeouts/size limits, or busting Bazel caches.
 - Building a speculative multi-lane custom merge queue scheduler (Model A) or cross-PR failure attribution for unmerged PRs.
 - Implementing Phase 3 (early symbol-rename warnings to running workers) in this plan — outlined only, per brief.
-- Building `mono#4088`'s multi-tab `Window -> CI Health` historical analytics dashboard or Trunk expected-head auto-arming.
+- Building `mono#4088`'s multi-tab `Window -> CI Health` historical analytics dashboard, a GitHub status-checks `CiProvider`, or Trunk expected-head auto-arming.
 
 ## Alternatives considered
 
@@ -134,7 +142,7 @@ flowchart LR
 
 #### 1. Works without Boss (standalone setup)
 
-A team with a GitHub repository and Buildkite (or GitHub status checks) runs Merge Manager with **one binary (`merge-manager`), one TOML file, `git`, `gh`, and `bk`** — no Boss engine, app, Cube pool, or `state.db`:
+A team with a GitHub repository and Buildkite CI runs Merge Manager with **one binary (`merge-manager`), one TOML file, `git`, `gh`, and `bk`** — no Boss engine, app, Cube pool, or `state.db`:
 
 ```toml
 # merge-manager.toml
@@ -188,26 +196,31 @@ Defined in `tools/merge-manager/core/src/ports.rs` with plain serializable struc
 
 #### 4. State ownership and source-of-truth boundaries
 
-Merge Manager owns `merge-manager.db` (SQLite WAL: `repo_watch_state`, `commit_gate_verdicts`, `landing_requests`, `main_incidents`, `repair_attempts`, `flake_observations`, `idempotency_keys`, `event_outbox`). Merge Manager never opens Boss's `state.db`, and Boss never opens `merge-manager.db`.
+Merge Manager owns `merge-manager.db` (SQLite WAL: `repo_watch_state`, `in_flight_commits`, `commit_gate_verdicts`, `landing_requests`, `main_incidents`, `repair_attempts`, `flake_observations`, `idempotency_keys`, `event_outbox`). Merge Manager never opens Boss's `state.db`, and Boss never opens `merge-manager.db`.
 
 | Fact / lifecycle record                                                                               | Authoritative source of truth                                       | How the other side interacts                                                                                                                                                                                                       |
 | ----------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | Human standing merge intent (`merge_intents`) & Boss pre-merge AI review verdict                      | **Boss (`state.db`)** (in Boss mode; CLI/GitHub in standalone mode) | Once Boss's review and approval gates pass on `head_sha`, Boss calls idempotent `SubmitLanding { repo, pr, approved_head_sha, review_clean_head_sha, pr_summary }`.                                                                |
 | Pre-land `merge-tree` / 3,000-line verdict, landing serialization, queue entry, and landed receipt    | **Merge Manager (`merge-manager.db`)**                              | Boss subscribes to `ListEvents(after_seq)` / `GetLandingState` to render card badges (`Pre-land conflict`, `Queued`, `Landed`) and retire `merge_intents` on merge or definitive refusal.                                          |
-| `main` gate verdicts, `last_green_sha` (`main-green`), active `main` incidents, and `main_red_checks` | **Merge Manager (`merge-manager.db`)**                              | Boss reads `GetMainHealth` / `GetMainBase` to arm `ci_main_red_waits` (`mono#4880`), position workspaces on `last_green_sha`, and render UI chrome.                                                                                |
+| `main` gate verdicts, `last_green_sha` (`main-green`), active `main` incidents, and `main_red_checks` | **Merge Manager (`merge-manager.db`)**                              | Boss reads `GetMainHealth` (including `last_green_sha` over `merge-manager-protocol`) to arm `ci_main_red_waits` (`mono#4880`), position workspaces on `last_green_sha`, and render UI chrome.                                     |
 | Repair attempt count, `trial` vs `enforce` admission verdict, and repair auto-merge execution         | **Merge Manager (`merge-manager.db`)**                              | In Boss mode, Boss executes the worker chore for a `RepairRequest` and reports `(pr_url, head_sha)` + AI review status; Merge Manager's deterministic validator decides whether to hold (`trial` / exclusion) or land (`enforce`). |
 
 #### 5. One-way dependencies and build isolation
 
-- `tools/merge-manager/protocol`, `tools/merge-manager/core`, and `tools/merge-manager/cli` import **zero** crates under `tools/boss/`. Pure git/lockfile/keep-both conflict resolvers currently in `tools/boss/engine/deterministic-resolvers` move into `lib/rust/merge_resolvers` (re-exported by `boss-deterministic-resolvers` for existing callers), avoiding the dependency leak seen in `tools/cube/Cargo.toml:9` (`boss-pr-template`).
-- Inside Boss, a thin bridge crate `tools/boss/engine/merge-manager-bridge` depends **only** on `tools/merge-manager/protocol` (never `merge-manager-core`). Editing `merge-manager-core` therefore triggers **zero** recompilation of `boss-engine`, `bossctl`, or `Boss.app`, and editing `tools/boss/engine/**` triggers **zero** recompilation of `merge-manager`. A Bazel `genquery` test enforces `deps(//tools/merge-manager/...) intersect //tools/boss/... == empty` in CI.
+- `tools/merge-manager/protocol`, `tools/merge-manager/core`, and `tools/merge-manager/cli` import **zero** crates under `tools/boss/`. Pure git/lockfile/keep-both conflict resolvers currently in `tools/boss/engine/deterministic-resolvers` (19 `src/**/*.rs` files, ~6,586 lines; `examples/keep_both_replay.rs` stays in `tools/boss/engine/deterministic-resolvers`) move verbatim into `lib/rust/merge_resolvers` (with `boss-deterministic-resolvers` converted into a thin re-export wrapper so zero sources compile from the old package and zero Boss callers change). Its two `tools/boss` dependencies are cleanly decoupled in the same extraction entry:
+  - `ConflictedFile` moves to a tiny zero-bloat `lib/rust/conflict_types` crate (re-exported by `boss-conflict-diagnosis`, avoiding pulling `globset`/`toml`/`git_utils` into `boss-conflict-diagnosis`).
+  - Generic async `CommandOutput`, `CommandRunner`, and `RealCommandRunner` move into `lib/rust/process_runner` (`src/async_runner.rs`, re-exported by `boss-command-runner` alongside `BossEnvStrippingRunner` and `CancelGuard`), reusing the existing `lib/rust/process_runner` crate without dragging Boss env-stripping or tmux semantics into `lib/rust/`.
+    This avoids the dependency leak seen in `tools/cube/Cargo.toml:9` (`boss-pr-template`).
+- Inside Boss, a thin bridge crate `tools/boss/engine/merge-manager-bridge` depends **only** on `tools/merge-manager/protocol` (never `merge-manager-core`). Editing `merge-manager-core` therefore triggers **zero** recompilation of `engine_lib`, `boss-engine`, `bossctl`, or `Boss.app`, and editing `tools/boss/engine/**` triggers **zero** recompilation of `merge-manager`. Two Bazel `genquery` tests enforce both directions in CI:
+  - **Forward fence:** `deps(//tools/merge-manager/...) intersect //tools/boss/... == empty` (and `deps(//lib/rust/merge_resolvers/...) intersect //tools/boss/... == empty`).
+  - **Reverse fence:** `deps(//tools/boss/engine/core:engine) intersect //tools/merge-manager/core/... == empty` and `deps(//tools/boss/engine/merge-manager-bridge/...) intersect //tools/merge-manager/core/... == empty`.
 
 #### 6. Placement-agnostic contract, lessons from `cube` and `checkleft`, and first placement
 
 **Lessons from existing separations in `spinyfin/mono`:**
 
 - **`checkleft` (`tools/checkleft/`):** Succeeded at strict dependency isolation (zero `tools/boss` dependencies, standalone release binary, identical local and CI behavior). Its limitation is stateless one-shot CLI stdout/exit-code communication: when a GitHub PR-description call hits HTTP 504, exit code `1` conflates infrastructure errors with real findings, forcing `tools/boss/engine/ci-log-reader/src/transient.rs:14` to scrape stdout text.
-- **`cube` (`tools/cube/`):** Succeeded at separate SQLite ownership (`cube.db` vs `state.db`) and remote-capable JSON transport (`CubeJsonTransport` in `tools/boss/engine/host-execution/src/cube.rs` runs identically locally and over SSH). Three things caused friction: (1) a `boss-pr-template` crate dependency leaked into `tools/cube/Cargo.toml:9`; (2) spawning a cold CLI process per call required 30–90s timeout wrappers, flock contention handling, and orphan lease reapers in Boss; and (3) `tools/cube/src/app/workspace_local_rebase.rs:33` had to shell _back_ into `$BOSS_BIN engine conflicts resolve-rebase` via environment variables.
+- **`cube` (`tools/cube/`):** Succeeded at separate SQLite ownership (`cube.db` vs `state.db`) and remote-capable JSON transport (`CubeJsonTransport` in `tools/boss/engine/host-execution/src/cube.rs` runs identically locally and over SSH). Three things caused friction: (1) a `boss-pr-template` crate dependency leaked into `tools/cube/Cargo.toml:9`; (2) spawning a cold CLI process per call required 30–90s timeout wrappers, flock contention handling, and orphan lease reapers in Boss; and (3) `tools/cube/src/app/workspace_local_rebase.rs:33` had to shell _back_ into `$BOSS_BIN engine conflicts resolve-rebase` via environment variables (which is why this design passes `last_green_sha` / `origin/main-green` straight to `cube` via `--base` / `CUBE_MAIN_BASE_REF` instead of adding a `$BOSS_BIN engine main-base` shellout).
 
 **Merge Manager's transport contract:**
 
@@ -216,53 +229,63 @@ Merge Manager owns `merge-manager.db` (SQLite WAL: `repo_watch_state`, `commit_g
 
 **Recommended first placement — local Unix-socket daemon (`merge-manager serve`), supervised by `merge-manager-bridge`:**
 
-- **Why over in-process:** In-process linking would force `//tools/boss/engine/core:engine` to relink on every `merge-manager-core` edit (breaking Rule 5's build isolation) and leave standalone daemon startup unexercised in daily production. The socket daemon costs ~250 lines of supervisor glue (<0.5 PR, inside Entry 2/4) while keeping builds decoupled and surviving `boss-engine` restarts without dropping `main` monitoring. _(Smallest fallback noted per brief: if ever desired, `merge-manager-bridge` can swap `UnixSocketTransport` for `InProcessTransport` in one configuration line while keeping `merge-manager.db` and `merge-manager-protocol` intact, saving ~250 lines at the cost of relinking `engine`.)_
-- **Start, crash/restart, upgrade, version mismatch, and credentials:**
-  - _Start & crash/restart:_ When `merge_manager_enabled` is on (or in standalone `serve`), `merge-manager-bridge` connects to `~/Library/Application Support/Boss/merge-manager.sock` and spawns `merge-manager serve` on connect-refused (guarded by an advisory lockfile `.pid` so concurrent callers never double-spawn). On crash, SQLite WAL preserves committed rows and `merge-manager-bridge` reconnects with backoff and replays unacknowledged idempotent requests from its cursor.
+- **Why over in-process:** Linking `merge-manager-core` into `engine_lib` or `merge-manager-bridge` would break Rule 5's physical build isolation and leave standalone daemon startup unexercised in daily production. The socket daemon costs ~250 lines of supervisor glue (<0.5 PR) while keeping builds decoupled and surviving `boss-engine` restarts without dropping `main` monitoring.
+- **Composition point for optional in-engine placement (preserving Rules 4 and 5):** If in-engine placement is ever selected, `merge-manager-core` is linked **only** into a separate leaf composition binary target (`tools/boss/engine/inproc-host`, e.g., `//tools/boss/engine/inproc-host:engine_inproc`, chosen by build/packaging configuration). That leaf binary constructs `MergeManagerService` wrapped in `InProcessTransport` and passes `Arc<dyn MergeManagerTransport>` into `boss-engine-app`. Neither `engine_lib`, `boss-engine-app`, `merge-manager-bridge`, nor the default `//tools/boss/engine/core:engine` binary ever depends on `merge-manager-core` — preserving Rules 4 and 5 and limiting any relink cost to that optional leaf binary. This design ships only the Unix-socket daemon placement in production plus `InProcessTransport` in the contract test suite.
+- **Bundling, discovery, start, crash/restart, upgrade, version mismatch, and credentials:**
+  - _Bundling & discovery:_ `//tools/merge-manager/cli:merge-manager` (`stamp = 0`, satisfying `bundled_binaries_default_stamp` in `tools/boss/engine/core/BUILD.bazel:1624`) is added to `BUNDLED_APP_ADDITIONAL_CONTENTS` in `tools/boss/engine/core/bundled_binaries.bzl` (`"Resources/bin"`) and to `//tools/boss/engine/core:engine`'s dev-mode `data` runfiles, with minimal visibility (`//tools/boss/app-macos:__pkg__`, `//tools/boss/engine/core:__pkg__`, `//tools/boss/installer:__pkg__`). `sign-boss-app.sh` signs all Mach-Os under `Contents/Resources/bin/` automatically (`tools/boss/installer/sign_boss_app_test.sh` asserts `${BUNDLE_ID}.merge-manager`). `merge-manager-bridge` locates the binary via a new `resolve_merge_manager` helper in `tools/boss/engine/worker-bin/src/merge_manager.rs` (reusing `resolve_engine_binary` at `tools/boss/engine/worker-bin/src/lib.rs:234`: env override -> `BOSS_BIN_DIR` -> runfiles -> `bazel-bin` -> sibling of `current_exe()`, **no PATH fallback**, and excluded from worker `launcher_names()`).
+  - _Start & crash/restart:_ When `merge_manager_watching_enabled` or `merge_manager_landing_enabled` is on (or in standalone `serve`), `merge-manager-bridge` connects to `~/Library/Application Support/Boss/merge-manager.sock` and spawns `merge-manager serve` on connect-refused (guarded by an advisory lockfile `.pid` so concurrent callers never double-spawn). On crash, SQLite WAL preserves committed rows and `merge-manager-bridge` reconnects with backoff and replays unacknowledged idempotent requests from its cursor.
   - _Upgrade & version mismatch:_ On connect, `Hello` exchanges `(protocol_version, binary_build_id)`. Additive fields use `#[serde(default)]`. When a newly deployed Boss bundle carries a newer `merge-manager` binary build ID than the running daemon, `merge-manager-bridge` sends `GracefulShutdown` (which finishes any active <2s landing call and exits) and launches the updated binary. If `protocol_version` is incompatible (e.g., an external daemon from another branch), the client refuses mutations and raises a clear `merge_manager_version_mismatch` `EngineHealthIssue`.
   - _Credentials:_ The daemon inherits host `gh` and `bk` CLI access for GitHub status/merge calls and Buildkite reads/retries; spawned fixers never receive merge authority.
 
 #### 7. One owner per decision and safe transition
 
-| Decision / behavior                                                                             | Owner when `merge_manager_enabled = false` (today)                 | Owner when `merge_manager_enabled = true`                                                                                                   |
-| ----------------------------------------------------------------------------------------------- | ------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------- |
-| Standing human merge approval & pre-merge AI review                                             | Boss Engine (`merge_intents`, `pr_review`)                         | **Stays in Boss Engine** (calls `SubmitLanding` once ready; calls `CancelLanding` on withdrawal/park/veto).                                 |
-| Pre-land conflict check, mechanical rebase/resolvers at merge time, & GitHub queue/direct merge | Boss Engine (`merge_when_ready`, `conflict_ladder`, `merge_queue`) | **Moves to Merge Manager** (requests a Boss conflict revision only if Tier-1 mechanical resolvers leave unresolvable hunks).                |
-| `main` polling, `last_green_sha` (`main-green`), & `main` infra job retries                     | Partial reactive probe in Boss (`CommandMainCiProbe`)              | **Moves to Merge Manager** (`watcher.rs`).                                                                                                  |
-| Holding open PRs whose only failing check is red on `main` (`mono#4880`)                        | Boss Engine (`ci_main_red`)                                        | **Split cleanly:** Merge Manager owns _which checks are red on `main`_; Boss `ci_main_red` consumes that fact to hold/wake Kanban PR cards. |
-| Per-PR `ci_watch` remediation for failures **not** red on `main`                                | Boss Engine (`ci_watch`)                                           | **Stays in Boss Engine** unchanged.                                                                                                         |
-| `main` breakage & flake repair lifecycle and repair auto-merge                                  | None today (manual filing & manual Merge click)                    | **Merge Manager** owns incident/attempt/validator/merge state; **Boss** executes worker chores via `BossWorkerFixer`.                       |
+Ownership switches **independently** for watching/trial repairs (`merge_manager_watching_enabled`, **default `true`**) and PR landing (`merge_manager_landing_enabled`, **default `false`**) so `spinyfin/mono` immediately starts watching `main`, publishing `main-green`, and proposing `trial` repairs without moving every PR merge onto new code on day one:
 
-- **Zero double-action during transition:** Ownership is gated per product/repository by `merge_manager_enabled` (default `false`). While `false`, Merge Manager may run with `observe_only = true` (shadow watching `main` without mutating GitHub or filing repairs). Before transitioning a repo to `true`, `merge-manager-bridge` waits for any active `conflict_resolutions` or `disarm_drain` row on a PR to settle; while `true`, legacy `merge_poller` merge submission, queue-rebounce handling, merge-time `conflict_watch`, and `CommandMainCiProbe` check `!merge_manager_enabled` at entry and stand down. Flipping `merge_manager_enabled` back to `false` calls `WithdrawAllActiveQueueSubmissions` and immediately restores legacy engine ownership.
-- **Reusable pattern & cost for future Boss splits:** _(1) zero-dependency protocol crate with idempotent plain-data messages + `event_seq` outbox -> (2) engine-free core crate with its own SQLite DB and <=5 domain ports, sharing low-level utilities only via `lib/rust/` -> (3) local socket daemon + parameterized in-process/socket contract test + Bazel `genquery` fence -> (4) per-product cutover switch fencing legacy paths._ Upfront cost is **~1 PR (~1,000–1,150 lines)**, eliminating cross-crate rebuilds and `state.db` lock contention permanently.
+| Decision / behavior                                                                      | Legacy owner (`landing = false, watching = false`)                 | Intermediate state (`watching = true, landing = false`, default)                                                           | Full cutover (`watching = true, landing = true`)                                                                                                                                |
+| ---------------------------------------------------------------------------------------- | ------------------------------------------------------------------ | -------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Standing human merge approval & pre-merge AI review                                      | Boss Engine (`merge_intents`, `pr_review`)                         | **Boss Engine**                                                                                                            | **Stays in Boss Engine** (calls `SubmitLanding` once ready; calls `CancelLanding` on withdrawal/park/veto).                                                                     |
+| Pre-land conflict check, mechanical resolvers at merge time, & GitHub queue/direct merge | Boss Engine (`merge_when_ready`, `conflict_ladder`, `merge_queue`) | **Boss Engine** (legacy paths keep handling ordinary PR landings and conflicts unchanged)                                  | **Moves to Merge Manager**; unresolvable hunks (`NeedsConflictFix`) and >3,000-line crossings (`NeedsSplitFix`) route back to Boss `conflict_watch::on_conflict_detected_with`. |
+| `main` polling, `last_green_sha` (`main-green`), & `main` infra job retries              | Partial reactive probe in Boss (`CommandMainCiProbe`)              | **Merge Manager** (`watcher.rs`; Boss does not call `CommandMainCiProbe` or double-retry `main`)                           | **Merge Manager** (`watcher.rs`).                                                                                                                                               |
+| Holding open PRs whose only failing check is red on `main` (`mono#4880`)                 | Boss Engine (`ci_main_red`)                                        | **Split cleanly:** Merge Manager owns `main_red_checks`; Boss `ci_main_red` consumes it to hold/wake Kanban PR cards       | **Same clean split.**                                                                                                                                                           |
+| Per-PR `ci_watch` remediation for failures **not** red on `main`                         | Boss Engine (`ci_watch`)                                           | **Stays in Boss Engine** unchanged                                                                                         | **Stays in Boss Engine** unchanged.                                                                                                                                             |
+| `main` breakage & flake repair lifecycle and repair auto-merge                           | None today (manual filing & manual Merge click)                    | **Merge Manager** owns incident/attempt/validator state (`trial` default, proposing only); **Boss** runs `BossWorkerFixer` | **Merge Manager** owns incident/attempt/validator/merge state; **Boss** executes worker chores via `BossWorkerFixer`.                                                           |
+
+- **Zero double-action during transition (exact legacy stand-down sites):**
+  - When `merge_manager_watching_enabled = true`, `tools/boss/engine/merge-poller/src/ci_main_red.rs`, `tools/boss/engine/merge-poller/src/pass.rs:605`, and `tools/boss/engine/completion/src/run_done_declaration.rs:1033` read `main_red_checks` from Merge Manager instead of calling `CommandMainCiProbe`, and Boss never retries `main` Buildkite jobs.
+  - Before flipping `merge_manager_landing_enabled` from `false` to `true` for a repository, `merge-manager-bridge` waits for any active `conflict_resolutions` or `disarm_drain` row on a PR to settle. While `true`, every legacy landing/conflict path checks `!merge_manager_landing_enabled` at entry and stands down: `tools/boss/engine/core/src/merge_when_ready.rs` (`disarm_stopped_merge`, `resume_after_conflict`), `merge_waiting.rs` (`resume_waiting_merge`), `conflict_watch.rs` (`resolve_conflict`, `on_conflict_detected`, `on_conflict_detected_with`, `resume_owed_resolution`), `conflict_ladder.rs` (`try_mechanical_rungs`), `merge_poller_adapters.rs`, `merge_intent.rs`, `tools/boss/engine/merge-poller/src/pass.rs`, `sweep.rs`, and `merge_queue.rs`.
+  - When Merge Manager returns `PreLandOutcome::NeedsConflictFix` or `NeedsSplitFix` in Boss mode, `merge-manager-bridge` invokes Boss's existing `conflict_watch::on_conflict_detected_with` / `conflict_remediation` flow (reusing existing conflict resolution rather than dropping it when legacy polling stands down). Flipping `merge_manager_landing_enabled` back to `false` calls `WithdrawAllActiveQueueSubmissions` and immediately restores legacy engine ownership.
+- **Reusable pattern & cost for future Boss splits:** _(1) zero-dependency protocol crate with idempotent plain-data messages + `event_seq` outbox -> (2) engine-free core crate with its own SQLite DB and <=5 domain ports, sharing low-level utilities only via `lib/rust/` -> (3) local socket daemon + parameterized in-process/socket contract test + forward & reverse Bazel `genquery` fences -> (4) split watching/landing cutover switches fencing legacy paths._ Upfront cost is **~2 PRs** (the component skeleton/contract suite plus the mechanical `lib/rust/merge_resolvers` extraction), eliminating cross-crate rebuilds and `state.db` lock contention permanently.
 
 ---
 
 ### Operational design: watching, classifying, repairing, and landing
 
-#### 1. Watching `main`, dual-platform gates, and API call budget
+#### 1. Watching `main`, dual-platform gates, catch-up, and API call budget
 
 **Invariant:** _A `main` commit `C` is verified green (`last_green_sha` / `refs/heads/main-green`) if and only if every configured watched gate across both Linux and macOS has a terminal `SUCCESS` verdict on `C` itself (`SKIPPED` and `NEUTRAL` never count as `main` passes)._
 
-- **Dual-platform Buildkite steps (`.buildkite/pipeline.yml`, `.buildkite/pipeline-verify.yml`):** On `main` builds and repair branches (`boss/main-repair-*`, `merge-manager/repair-*`), `bazel-build-test` pins `os: linux` (`buildkite/mono/bazel-build-test`) and runs in parallel with `bazel-build-test-macos` pinned to `os: darwin` on `bazel-any` (`buildkite/mono/bazel-build-test-macos`, added to `depends_on` for `boss-release` and NativeLink selectors), alongside `mac-app-build` (`macos-arm64`) and `checks`. Ordinary PR builds keep single `bazel-build-test` on `bazel-any`.
-- **Two-stage polling (60s cadence, throttled automatically when `rateLimit.remaining` drops below low-water):**
+- **`mac-app-build` never skips on `main`:** `.buildkite/steps/mac_app_build_decision.py:138-139` forces a full run on the default branch (`if branch == default_branch: return 'a build of the default branch'`), and `.buildkite/pipeline.yml:171` declares `mac-app-build` directly for `main` webhook builds (while `main` schedule/ui/api builds run `mac-app-build-release` via `.buildkite/pipeline-verify.yml`, emitting the same `buildkite/mono/mac-app-build` status).
+- **Dual-platform Buildkite steps (`.buildkite/pipeline.yml`, `.buildkite/pipeline-verify.yml`):** On `main` builds and **repair PRs** (selected via branch-name-independent signals — `MERGE_MANAGER_REPAIR=1` build env and the `main-repair` GitHub PR label, with `Merge-Manager-Repair:` commit trailer fallback on pushes before PR creation — so custom `worker_branch_prefix`, `OpaqueHash`, `CustomPrefix`, and standalone `merge-manager/repair-*` branches all trigger identically), `bazel-build-test` pins `os: linux` (`buildkite/mono/bazel-build-test`) and runs in parallel with `bazel-build-test-macos` pinned to `os: darwin` on `bazel-any` (`buildkite/mono/bazel-build-test-macos`, added to `depends_on` for `boss-release` and NativeLink selectors), alongside full `mac-app-build` (`macos-arm64`) and `checks`. If a repair PR's initial build lacked `bazel-build-test-macos`, Merge Manager explicitly triggers a Buildkite build on exact `head_sha` with `MERGE_MANAGER_REPAIR=1`. Ordinary PR builds keep single `bazel-build-test` on `bazel-any`.
+- **Two-stage polling, cursor catch-up beyond 20 commits, and `in_flight_commits` tracking (60s cadence, throttled when `rateLimit.remaining` drops below low-water):**
   - _Idle & terminal:_ 1-point GraphQL tip OID query (`defaultBranchRef.target.oid` + `rateLimit`) = **60 pts/hr (1.2% of the 5,000 pt/hr personal-token limit)** and **0 `bk` calls**.
-  - _Advancing, in-flight, or red:_ One 20-commit GraphQL rollup query (`history(first: 20)`, `contexts(first: 30)` with `pageInfo.hasNextPage` truncation guard + `rateLimit`, ~6 pts/call) = **~360 pts/hr (7.2% of quota)**, eliminating `ci_main_red`'s duplicate query.
-  - _On newly failed `(commit, gate)` (persisted once in `merge-manager.db`):_ **2–3 `bk` calls** (`build view`, `job log`, and `flaky-tests.json` artifact when present) plus **<= 10 GitHub REST PR/compare lookups** across `(last_green_sha..=failing_sha]`.
-- **Fast pushes and restarts:** Walking newest-to-oldest above `last_green_sha` per gate `G`: a terminal `Pass` on `C_pass > C_fail` proves `G` already recovered; a latest completed `Fail` on `C_fail` while newer commits `C_new > C_fail` are still `InFlight` triggers classification immediately without waiting 20 minutes for queued builds ahead to fail on the same broken tree. `last_green_sha` and `refs/heads/main-green` advance monotonically to the newest commit where all four gates are `SUCCESS` with no newer failure. Startup loads `merge-manager.db` and reconciles against the 20-commit window idempotently.
+  - _Advancing, in-flight, or red (newest 20 commits):_ One 20-commit GraphQL rollup query (`history(first: 20)`, `contexts(first: 30)` with `pageInfo.hasNextPage` truncation guard + `rateLimit`, ~6 pts/call) = **~360 pts/hr (7.2% of quota)**, replacing `ci_main_red`'s duplicate query.
+  - _Startup & burst catch-up past 20 commits:_ `merge-manager.db` persists `last_observed_tip_sha`. Whenever neither `last_observed_tip_sha` nor `last_green_sha` appears in the newest-20 window (e.g., after an overnight outage or >20-commit burst), the watcher paginates backward via `history(first: 50, after: $endCursor)` (capped at 10 pages = 500 commits per cycle; **~15–30 GraphQL pts** for a 100-commit catch-up, ~0.6% of hourly quota). If still truncated after 10 pages, it emits a truncation escalation instead of silently dropping missed history.
+  - _Unfinished commits leaving the newest-20 window:_ `merge-manager.db` persists every commit in `in_flight_commits` (all commits newer than `last_green_sha`, plus any commit whose watched gates remain `Pending`/`InFlight`, regardless of age). Aged in-flight commits are polled via batched GraphQL aliases (`c0: object(oid: "...") { ... on Commit { statusCheckRollup { contexts(first: 30) { ... } } } }`, **~2 pts per 20 aged commits** while unfinished) until every gate reaches a terminal state, so slow or queued macOS builds are never orphaned.
+  - _On newly failed `(commit, gate)` (persisted once in `merge-manager.db`):_ **2–3 `bk` calls** (`build view`, `job log`, and `flaky-tests.json` artifact when present) plus **<= 10 GitHub REST PR/compare lookups** across `(last_green_sha..=failing_sha]` (plus 1 `flaky-tests.json` artifact fetch per green `main` build in Phase 2, ~38/day, skipped when Buildkite metadata carries no `FLAKY` annotation).
+- **Fast pushes and restarts:** Walking newest-to-oldest above `last_green_sha` per gate `G`: a terminal `Pass` on `C_pass > C_fail` proves `G` already recovered; a latest completed `Fail` on `C_fail` while newer commits `C_new > C_fail` are still `InFlight` triggers classification immediately without waiting 20 minutes for queued builds ahead to fail on the same broken tree. `last_green_sha` and `refs/heads/main-green` advance monotonically to the newest commit where all four gates are `SUCCESS` with no newer failure. Startup reconciles through cursor pagination above rather than assuming a 20-commit window.
 
 #### 2. Four-way deterministic failure classification
 
-Evaluated in strict precedence order using structured job state and 5,000-line log signatures (reusing `transient.rs` rules):
+Evaluated in strict precedence order using structured job state and 5,000-line log signatures (reusing `transient.rs` rules). **Every red `main` gate — real breakage, flaky test, or unclear (and infrastructure once retries exhaust) — immediately publishes `main_red_checks`**, arming `mono#4880` `waiting_main_ci` for open PRs from minute zero:
 
-1. **Infrastructure:** Buildkite agent-loss `signal_reason` (`agent_stop`, `agent_lost`, `expired`, etc.), `checkleft` exit `3` (`CheckInputUnavailable`), or hard host/remote signatures (`BazelExit34`, `BazelExit36`, `DiskFull`, `CacheIoError`, `RemoteExecutionUnavailable`, `UpstreamUnavailable`) **with zero concrete code/test defect markers** (`FAIL: //`, `TIMEOUT: //`, `error[E`, `** TEST FAILED **`, `** BUILD FAILED **`, or in-repo `BUILD`/`.bzl` errors). **Action:** Never edit code; call Buildkite `retry_job` at most **2 times** (immediate, then 3-minute backoff); escalate on retry exhaustion or >=3 `main` infra failures in 30 minutes.
-2. **Flaky test:** Test-only failure (`FAIL:` / `TIMEOUT:` / `** TEST FAILED **`) with a **non-cached fresh pass** (`cached_locally == false`, `cachedRemotely == false`) of the same `(target, case_or_target)` on the same `main` commit or in the 7-day `main` flake ledger where `(last_green_sha..=failing_sha]` did not touch that target's package/sources (plus silent recording of green `main` builds carrying `FLAKY` pass-on-retry entries in `flaky-tests.json`). **Action:** Never retry to "turn green"; dispatch a root-cause flake repair (immediate if `main` is red; at `>= 2` occurrences in 7 days if `main` stayed green).
-3. **Real breakage:** Any compile/Clippy/`checkleft`/packaging failure, or any test failure without a verified non-cached pass witness. **Action:** Immediately broadcast `main_red_checks` (arming `mono#4880` `waiting_main_ci` for open PRs from minute zero) and start one breakage repair.
-4. **Unclear:** Unreadable log or non-zero exit with neither infra nor defect markers. **Action:** Retry log/metadata fetch **once** on the next 60s tick; if still unclear, immediately dispatch an owned breakage repair with raw job metadata and `bk` hints (if the worker proves an external host fault, its `Blocked` report triggers immediate owner escalation). **No failure sits unowned past one 60-second poll.**
+1. **Infrastructure:** Buildkite agent-loss `signal_reason` (`agent_stop`, `agent_lost`, `expired`, etc.), `checkleft` exit `3` (`CheckInputUnavailable`), or hard host/remote signatures (`BazelExit34`, `BazelExit36`, `DiskFull`, `CacheIoError`, `RemoteExecutionUnavailable`, `UpstreamUnavailable`) **with zero concrete code/test defect markers** (`FAIL: //`, `TIMEOUT: //`, `error[E`, `** TEST FAILED **`, `** BUILD FAILED **`, or in-repo `BUILD`/`.bzl` errors). **Action:** Never edit code; Merge Manager calls Buildkite `retry_job` at most **2 times** (immediate, then 3-minute backoff; Boss never double-retries `main`); escalate on retry exhaustion (publishing `main_red_checks`) or >=3 `main` infra failures in 30 minutes.
+2. **Flaky test:** Test-only failure (`FAIL:` / `TIMEOUT:` / `** TEST FAILED **`) with a **non-cached fresh pass** (`cachedLocally == false`, `cachedRemotely == false`) of the same `(target, case_or_target)` **from the exact same gate, platform (`os`/`arch`), and Bazel test `configuration`** (a Linux pass **never** witnesses a macOS failure, preventing the `mono#5283`/`mono#5329` escape class!). Across different commits in the 7-day `main` flake ledger, "same test inputs" requires **either** an identical **Bazel test action/input digest** (from BEP / execlog) **or**, when a digest is unavailable, a **full `bazel query` reverse-dependency-closure check** confirming no file changed in `(last_green_sha..=failing_sha]` is in `deps(<target>)` (including transitive dependencies and Bazel/CI config files). Fail closed: if neither matches, classify as **Real breakage**. Green `main` builds carrying `FLAKY` pass-on-retry entries in `flaky-tests.json` are also recorded silently. **Action:** Publish `main_red_checks` if `main` is red; never retry to "turn green"; dispatch a root-cause flake repair (immediate if `main` is red; at `>= 2` occurrences in 7 days if `main` stayed green).
+3. **Real breakage:** Any compile/Clippy/`checkleft`/packaging failure, or any test failure without a verified same-platform, same-config, same-input pass witness. **Action:** Immediately publish `main_red_checks` and start one breakage repair.
+4. **Unclear:** Unreadable log or non-zero exit with neither infra nor defect markers. **Action:** Immediately publish `main_red_checks`, retry log/metadata fetch **once** on the next 60s tick; if still unclear, immediately dispatch an owned breakage repair with raw job metadata and `bk` hints (if the worker proves an external host fault, its `Blocked` report triggers immediate owner escalation). **No failure sits unowned past one 60-second poll.**
 
 #### 3. Repairing a breakage (Phase 1)
 
-- **Single-flight & priority:** `merge-manager.db` enforces `UNIQUE(repo_slug) WHERE kind = 'breakage' AND status = 'active'`. In Boss mode (`main_auto_repair_breakages`), `BossWorkerFixer` creates one chore (`created_via = "main-repair:breakage:<incident_id>"`, branch `boss/main-repair-<exec_id>`) sorted ahead of all ordinary `high`/`medium`/`low` work and reviews with one reserved main-pool overflow slot (respecting operator pauses). In standalone mode, `StandalonePatchFixer` runs one bounded repair job on `merge-manager/repair-<incident_id>`.
+- **Single-flight & priority:** `merge-manager.db` enforces `UNIQUE(repo_slug) WHERE kind = 'breakage' AND status = 'active'`. In Boss mode (`main_auto_repair_breakages`, default `true` in `trial` mode), `BossWorkerFixer` creates one chore (`created_via = "main-repair:breakage:<incident_id>"`) using **standard Boss execution branch naming** via `expected_branch_name` in `tools/boss/engine/storage-values/src/branch_identity.rs` (preserving `boss/exec_<id>`, custom `worker_branch_prefix`, `OpaqueHash`, `CustomPrefix`, and `work-db/src/published_pr.rs`'s `boss/exec_` recovery path unchanged), tagged with the **`main-repair` GitHub PR label** and **`Merge-Manager-Repair: <incident_id>` commit trailer** so Buildkite's branch-name-independent selector always runs both Linux and macOS checks. It sorts ahead of all ordinary `high`/`medium`/`low` work and reviews with one reserved main-pool overflow slot (respecting operator pauses). In standalone mode, `StandalonePatchFixer` runs one bounded repair job on `merge-manager/repair-<incident_id>` with the same label and trailer.
 - **Collision-aware repair brief (positioned on `main@origin` tip):** Includes failing gate(s) and platform (`linux` / `macos`), cleaned diagnostic excerpt, every commit and PR summary in `(last_green_sha..=failing_sha]`, and side-by-side diffs of colliding PRs whose changed paths intersect the failing crate/file/target — instructing the fixer to **preserve every merged feature forward** (e.g., updating a newly added caller to a renamed signature, or cleanly splitting a file that two PRs pushed over 3,000 lines).
 - **Several breakages at once:** All currently red gates on `main` are bundled into the single active breakage repair so one PR brings the tree green across all required checks; if an independent gate fails later after repair 1 merges, `main`'s post-merge build immediately starts a fresh incident and 2-attempt budget for gate 2.
 - **New merges landing during a repair:** Updates `latest_observed_main_sha` without spawning a second repair; textual conflicts on the open repair PR resolve via `lib/rust/merge_resolvers` and re-verify exact-head CI and validators before landing.
@@ -271,10 +294,13 @@ Evaluated in strict precedence order using structured job state and 5,000-line l
 
 #### 4. Repairing a flake (Phase 2, building on `mono#4088`)
 
-- **Evidence, threshold, and priority (`main_auto_repair_flakes`):** Requires a fresh failure and a non-cached BEP fresh pass on `main` (existing retry settings — `--flaky_test_attempts=2` on `bazel-build-test`, 1 attempt on `mac-app-build` — are **never** raised). Red-`main` flakes trigger immediately at breakage priority (`threshold = 1`); green-`main` pass-on-retry `FLAKY` targets trigger at **`>= 2` fresh `main` occurrences in a rolling 7-day window** (filtering out the ~7/29 singletons while catching `AppIdleTests` (7), `BoardResponsivenessTests` (6), and `probe_progress` (3)). Green-`main` flake repairs run single-flight at `medium` priority on Boss's automation pool and **pause dispatch whenever `main` is red**. Recurrences count only on `main` commits descending from the merged fix commit.
-- **Root-cause & repeated-run proof under failure conditions:** The repair brief requires a deterministic ordering/budget test (fake clock, synchronization barrier, or CPU budget assertion as in `mono#5294`) plus **`bazel test --runs_per_test=20 <target>`** (`20/20` fresh passes on the failing OS with all Bazel caches left intact; if real contention is unavoidable, at most two bounded helper processes cleaned up on exit per shared-machine rules).
+- **Evidence, threshold, and priority (`main_auto_repair_flakes`, default `true` in `trial` mode):** Requires a fresh failure and a non-cached BEP fresh pass on `main` meeting Section 2's **same-gate, same-platform, same-Bazel-configuration, and same-input-digest (or full `deps()` closure)** rule (existing retry settings — `--flaky_test_attempts=2` on `bazel-build-test`, 1 attempt on `mac-app-build` — are **never** raised). Red-`main` flakes trigger immediately at breakage priority (`threshold = 1`); green-`main` pass-on-retry `FLAKY` targets trigger at **`>= 2` fresh `main` occurrences in a rolling 7-day window** (filtering out the ~7/29 singletons while catching `AppIdleTests` (7), `BoardResponsivenessTests` (6), and `probe_progress` (3)). Green-`main` flake repairs run single-flight at `medium` priority on Boss's automation pool and **pause dispatch whenever `main` is red**. Recurrences count only on `main` commits descending from the merged fix commit.
+- **Triggering-condition reproduction & repeated-run proof:**
+  1. **Record triggering conditions:** The repair brief captures the failure's observed environment from Buildkite/BEP metadata (`os`/`arch`, Bazel config/flags, parallel full-suite vs isolated execution, observed load/concurrency context, and any test seed/args).
+  2. **Reproduce before the fix:** The repair must reproduce the failure under those same triggering conditions **before** editing code (recording exact command and fail/run ratio). If the failure **cannot be reproduced**, the repair must state concretely why and is **held for a human** (never auto-merged as a speculative un-reproduced fix).
+  3. **Pass repeated runs under the same conditions:** Require a deterministic ordering/budget test (fake clock, synchronization barrier, or CPU budget assertion as in `mono#5294`) **plus** **`bazel test --runs_per_test=20 <target>` (`20/20` fresh passes)** **under those same triggering conditions** (when load-sensitive, using at most two bounded busy helper processes cleaned up on exit including on failure, per shared-machine rules) with all Bazel caches left intact.
 - **Reused, simplified, and dropped from `mono#4088`:**
-  - _Reused:_ Extending `.buildkite/steps/report-flaky-tests.py` to emit final `FAILED`/`TIMEOUT` cases alongside `FLAKY` attempts while flagging `cached_locally` / `cachedRemotely`; wiring `mac-app-build.sh` to upload BEP/XCTest reports without changing retries; infra filtering; target-level single-flight dedupe; post-fix ancestry checks; and anti-bandaid rules.
+  - _Reused:_ Extending `.buildkite/steps/report-flaky-tests.py` to emit final `FAILED`/`TIMEOUT` cases alongside `FLAKY` attempts while recording `os`/`arch`, `configuration`, action/input digest, and `cachedLocally` / `cachedRemotely`; wiring `mac-app-build.sh` to upload BEP/XCTest reports without changing retries; infra filtering; target-level single-flight dedupe; post-fix ancestry checks; and anti-bandaid rules.
   - _Simplified:_ Ingest **`main` builds only** (~38/day) with `1` red or `>= 2`/7d `FLAKY` thresholds in one `flake_observations` table, instead of all-branch pagination (40 `bk` calls/pass, 30-day backfill, full passing-case denominators `F/N`, `R/N`, `H/N`, and 6 rollup tables).
   - _Dropped:_ Cross-PR merge-queue timeline attribution, 100M-token rolling admission ledger, and the standalone multi-tab `Window -> CI Health` analytics app.
 
@@ -286,58 +312,70 @@ Evaluated in strict precedence order using structured job state and 5,000-line l
 2. **Plain-code deterministic validators (`tools/merge-manager/core/src/validators.rs`) — all conjunctive before auto-merge:**
    - **Provenance & active incident:** PR was registered for an active `merge-manager.db` repair attempt (`main` has not self-recovered), PR is open/non-draft targeting `main`, and zero writers are active on the PR.
    - **Exact-head dual-platform CI & review:** Every required check **plus** `buildkite/mono/bazel-build-test-macos` (and real `mac-app-build`) is `SUCCESS` on `head_sha`; in Boss mode, pre-merge AI review (briefed with the colliding PRs' summaries + patches vs. the repair patch) completed `completed_clean` on `head_sha` with zero unresolved findings or `CHANGES_REQUESTED` reviews.
-   - **Colliding-PR addition-survival & both-parents deletion check:** Compares non-comment/non-import lines and symbols (`fn `, `struct `, `enum `, `func `, test cases) added by the commits in `(last_green_sha..=failing_sha]` against the repair diff; if a repair deletes a merged PR's newly added symbols or test functions instead of integrating them, plain code **refuses auto-merge** and escalates!
+   - **Pre-existing test/assertion preservation & colliding-PR addition survival:** Two distinct structural checks:
+     - _Pre-existing test preservation (all commits, regardless of age):_ Refuses auto-merge whenever the repair diff **removes, comments out, or renames any existing test case or test target, or removes/loosens assertion lines** (`assert!`, `assert_eq!`, `assert_ne!`, `XCTAssert*`, `#expect`, `self.assert*`, `#[test]`, `#[tokio::test]`, `func test*`, `*_test` rules in `BUILD*`), paired with before/after test-case count checks where structured reports exist. Line-preserving >3,000-line splits must preserve every test name and assertion line with zero net loss.
+     - _Colliding-PR addition survival:_ Compares non-comment/non-import lines and symbols (`fn `, `struct `, `enum `, `func `, test cases) added by commits in `(last_green_sha..=failing_sha]` against the repair diff; deleting a merged PR's newly added symbols or code instead of integrating them refuses auto-merge and escalates.
    - **Locality & blast-radius bound:** `<= 15` changed files and `<= 600` added+deleted lines (except verified line-preserving splits of a >3,000-line file within one package touching `<= 6` files with net non-import line delta within `±30`).
    - **Hard human-only exclusions (never auto-merged — held in Review + immediate owner escalation):**
-     - _CI, sandbox, check limits, & agent policy:_ `.buildkite/**`, `.github/**`, `.cube/**`, `tools/test-sandbox/**`, `CHECKS.yaml` (any depth), `BOSS_AUTO_MERGE.json`, `merge-manager.toml`, `AGENTS.md`, `CLAUDE.md`, `BOSS.md`, `BOSS_COORDINATOR.md`.
+     - _CI, Bazel/test config, sandbox, check limits, & agent policy:_ `.buildkite/**`, `.github/**`, `.cube/**`, `tools/test-sandbox/**`, `.bazelrc`, `.bazelrc.*`, `*.bazelrc`, `.bazelversion`, `.bazelignore`, `REPO.bazel`, `WORKSPACE*`, `pytest.ini`, `pyproject.toml`, `Package.swift` test settings, `CHECKS.yaml` (any depth), `BOSS_AUTO_MERGE.json`, `merge-manager.toml`, `AGENTS.md`, `CLAUDE.md`, `BOSS.md`, `BOSS_COORDINATOR.md`.
      - _Auth, signing, credentials, permissions, & installer:_ `tools/boss/trunk_auth/**`, `tools/boss/credential-store/**`, `tools/boss/keychain/**`, `tools/boss/spoke-credentials/**`, `tools/boss/installer/**`, `tools/boss/engine/worker-policy/**`, `tools/boss/engine/shell-guard/**`, `*Auth*`, `*Signing*`, `*Credential*`, `*Permission*`.
      - _Database migrations & third-party dependencies:_ any `migrations`, `schema_migration_registry.rs`, `schema_init.rs`, `MODULE.bazel*`, or root `Cargo.toml` `[workspace.dependencies]` edits (first-party crate wiring in `BUILD.bazel`, member `Cargo.toml`, and `Cargo.lock` is allowed).
-     - _Test or check weakenings:_ added `#[ignore`, `XCTSkip`, `flaky = True`, `flaky = 1`, `BYPASS_`, `#[allow(`, `swiftlint:disable`, `# noqa`, or raised `timeout` attributes in `BUILD*`.
-3. **Exact-head landing & post-merge confirmation:** Submits via `enqueuePullRequest(expectedHeadOid: head_sha)` when a queue ruleset is active or synchronous `gh pr merge --squash --match-head-commit <head_sha>` when the queue is off (**never** persistent `enablePullRequestAutoMerge`), with immediate `dequeuePullRequest` withdrawal on any head change, self-recovery, veto, or flag-off. The incident stays `awaiting_main_confirmation` until `main`'s post-merge build passes all four Linux/macOS gates.
+     - _Test or check weakenings:_ added `#[ignore`, `XCTSkip`, `flaky = True`, `flaky = 1`, `BYPASS_`, `#[allow(`, `swiftlint:disable`, `# noqa`, added `manual`/`exclusive` tags on test targets, removed suite entries, **raised test `size`** (`small` -> `medium` -> `large` -> `enormous`), **raised `timeout` attributes in `BUILD*`**, or **raised `--test_timeout`, `--flaky_test_attempts`, or `--test_retries` settings**.
+3. **Exact-head landing & post-merge confirmation:** Submits via `enqueuePullRequest(expectedHeadOid: head_sha)` when a queue ruleset is active or synchronous `gh pr merge --squash --match-head-commit <head_sha>` when the queue is off (**never** persistent `enablePullRequestAutoMerge`), with immediate `dequeuePullRequest` withdrawal on any head change, self-recovery, veto, or flag-off. The incident stays `awaiting_main_confirmation` until `main`'s post-merge build passes all four Linux/macOS gates (advancing `main-green`).
 4. **How a subtle wrong fix is noticed after landing:** Every auto-merged repair carries commit trailer `Merge-Manager-Repair: <incident_id>`, appears in `merge-manager audit` and Boss's post-merge review feed, and is monitored for 7 days: if a subsequent `main` failure, revert, or hotfix hits the same package within 7 days, Merge Manager automatically trips a **per-repo repair circuit breaker** (dropping `repair_mode` back to `trial`) and escalates to the owner!
 
 - **Owner decision list for flake auto-merging:** Failing-`main` repairs (including a test flake currently turning `main` red) auto-merge when `main_auto_merge_repairs` is on; green-`main` pass-on-retry flake repairs require **both** `main_auto_merge_repairs` and `main_auto_merge_flake_repairs` (default **off**) so the owner can approve green-`main` flake auto-merging separately after burn-in.
 
 #### 6. Containing the damage: `main-green` (`last_green_sha`) starting points
 
-Behind `main_last_green_base`:
+Behind `main_last_green_base` (default **`true`**):
 
 - Whenever `last_green_sha` advances, Merge Manager updates `refs/heads/main-green` on GitHub. Standalone users and scripts branch or release from `origin/main-green`.
-- In Boss, fresh-branch worker spawns in `tools/boss/engine/dispatch/src/coordinator/execution.rs` position onto `jj new <last_green_sha>` (verified ancestor of `main@origin`), and worker-session `cube workspace local-rebase` (`tools/cube/src/app/workspace_local_rebase.rs`) queries `boss engine main-base` (or `origin/main-green` when configured standalone) so workers about to publish do not rebase onto a newly broken `main` tip while still targeting GitHub PR base branch `main`.
-- `main-repair` runs always base onto `main@origin` tip; optional `merge_freshness` rebases defer while `main` is red; cold-start or >24h-stale `last_green_sha` falls back safely to `main@origin`.
+- In Boss, fresh-branch worker spawns in `tools/boss/engine/dispatch/src/coordinator/execution.rs` read the verified `last_green_sha` from `merge-manager-bridge` and position onto `jj new <last_green_sha>` (verified ancestor of `main@origin`), and pass the verified base explicitly to `cube` (`--base <sha>` or `CUBE_MAIN_BASE_REF=origin/main-green` in `tools/cube/src/app/workspace_local_rebase.rs`) — eliminating any reverse `$BOSS_BIN` shellout and removing the need for a `GetMainBase` engine RPC. Workers still target GitHub PR base branch `main`.
+- **No fallback to unverified `main@origin` on staleness or cold start:**
+  - **Stale pointer (>24 hours old):** Keep using the verified `last_green_sha` **however old it is** and fire an age-based staleness escalation (Section 7) so the owner fixes the blocked `main` rather than silently spawning new work onto broken code.
+  - **Cold start (no persisted `last_green_sha` yet):** Walk backward through `main` commit history to find the **newest verified ancestor** passing all four Linux + macOS watched gates. If no verified ancestor exists yet, **hold ordinary worker spawns and `cube workspace local-rebase` calls** with an explicit waiting reason (`"awaiting initial verified main-green commit"`) until one exists.
+- **Exemptions & kill switch:** `main-repair` executions always base onto `main@origin` tip; optional `merge_freshness` rebases defer while `main` is red. Flipping `main_last_green_base = false` immediately switches new spawns and engine-initiated rebases to `main@origin`; already-live workers invoking bare `cube workspace local-rebase` read `origin/main-green` unless passed `--base main`, which remains safe mid-session because `main-green` is always a verified ancestor of `main`.
 
 #### 7. Escalation
 
-After **2 failed repair attempts** (or **45 minutes** continuous red `main`), **2 failed `main` Buildkite infra retries** (or >=3 infra failures in 30m), **2 failed flake repair generations in 30 days**, or a **human-only exclusion hold**, Merge Manager fires an active escalation once per incident:
+After **2 failed repair attempts** (or **45 minutes** continuous red `main`), **24-hour `last_green_sha` staleness** (or cold-start no-verified-ancestor hold), **2 failed `main` Buildkite infra retries** (or >=3 infra failures in 30m), **2 failed flake repair generations in 30 days**, **history catch-up truncation (>500 missed commits)**, or a **human-only exclusion hold**, Merge Manager fires an active escalation once per incident:
 
-- **In Boss:** Simultaneous (1) foreground-interrupting macOS `UNUserNotificationCenter` alert (`mainBrokenEscalationCategory` with `[.banner, .list, .sound]` in `ReviewNotificationCenter.swift`), (2) full-width red `error` `EngineHealthBanner` (`ContentViewChrome.swift` and paired iOS banner) with one-click buttons to open any held repair PR or failing build, and (3) engine-authored fixed-template interrupt message in `CoordinatorChat` (fencing any worker blocker summary as untrusted text and naming the broken SHA, suspected breaking PRs, held repair PR, and `last_green_sha`). All three clear/withdraw automatically when `main` turns green.
+- **In Boss (all in Phase 1):** Simultaneous (1) full-width red `error` `EngineHealthBanner` (`ContentViewChrome.swift` and paired iOS banner) with one-click buttons to open any held repair PR or failing build, (2) engine-authored fixed-template interrupt message in `CoordinatorChat` (fencing any worker blocker summary as untrusted text and naming the broken SHA, suspected breaking PRs, held repair PR, and `last_green_sha`) — both delivered in Entry 8 (`boss-repair-dispatch-and-escalation`), and (3) foreground-interrupting macOS `UNUserNotificationCenter` alert (`mainBrokenEscalationCategory` with `[.banner, .list, .sound]` in `ReviewNotificationCenter.swift`, via `FrontendEvent::MainCiEscalated`) delivered in Entry 9 (`main-status-visibility`, **Phase 1 — not gated on flakes**). All three clear/withdraw automatically when `main` turns green.
 - **Standalone:** Structured `ESCALATED` event to stderr/audit log plus configured webhook POST or alert command.
 
 #### 8. Proof before turning the queue off (and 8-breakage day estimate)
 
-This validation campaign evaluates the completed system **while `spinyfin/mono`'s production merge queue stays ON** (its gate governs only the owner's subsequent decision to turn the queue off):
+This validation campaign evaluates the completed system **while `spinyfin/mono`'s production merge queue stays ON** (its gate governs only the owner's subsequent decision to turn the queue off). It is split across **Entry 11 (`replay-harness`, starting immediately after Phase 1 breakage repair)** and **Entry 13 (`proof-ledger-and-thresholds`, post-burn-in investigation)** so no single worker sleeps through a 14-day window:
 
-1. **>= 14-day live `spinyfin/mono` run (`trial` -> `enforce`):** Runs first in `trial` mode and then `enforce` mode on live `main` failures (~12 red builds/week today) and `FLAKY` runs.
-2. **>= 15-episode stratified replay on an isolated scratch repository (both standalone and Boss-connected, queue OFF on the scratch repo):** Replays real December 21–28 collisions (textual/mechanical conflicts, ~9 compile/Clippy collisions, ~3 test expectations, ~3 >3,000-line crossings, and macOS escapes `mono#5283`/`mono#5329`).
+1. **>= 15-episode stratified replay (`replay-harness`, Entry 11):** Replays real December 21–28 collisions (textual/mechanical conflicts, ~9 compile/Clippy collisions, ~3 test expectations, ~3 >3,000-line crossings, and macOS escapes `mono#5283`/`mono#5329`) through **both** standalone and Boss-connected `merge-manager` on an isolated scratch repository (queue OFF on the scratch repo), publishing baseline results in `tools/boss/docs/investigations/merge-manager-replay-baseline.md`.
+2. **>= 14-day live `spinyfin/mono` run (`trial` -> `enforce`, recorded automatically for Entry 13):**
+   - _What records evidence automatically:_ `merge-manager.db` records every incident, attempt, validator verdict, `would_auto_merge` decision, stage-by-stage timestamp, and 7-day post-merge regression outcome, exported via `merge-manager audit --export-ledger`.
+   - _Who switches `trial` to `enforce` and when:_ the repo owner flips `main_auto_merge_repairs = true` after inspecting early `trial` proposals and Entry 11's replay ledger (and optionally flips `main_auto_merge_flake_repairs` later).
+   - _What starts the final report:_ once >= 14 days of live records (including Phase 2 flakes from Entry 12) and >= 15 replay episodes exist, a time-gated scheduled/human trigger launches Entry 13 (`proof-ledger-and-thresholds`).
 3. **Thresholds derived from measured results (`tools/boss/docs/investigations/merge-manager-proof-ledger.md`), not guessed now:**
-   - _Turn queue OFF only when:_ `harmful_count == 0` across 100% of trial and enforce episodes; pre-land checks catch 100% of replayed textual and >3,000-line collisions; expected weekly owner escalations `7 * λ_post_preland * (1 - p_repair)` is accepted by the owner with no failure class systematically failing; and measured `T_break_to_green` p90 keeps `main-green` well inside `merge.freshness_max_base_age_hours` (6h).
+   - _Turn queue OFF only when:_ `harmful_count == 0` across 100% of trial and enforce episodes (paired with >= 15 real replayed + live episodes); pre-land checks catch 100% of replayed textual and >3,000-line collisions; expected weekly owner escalations `7 * λ_post_preland * (1 - p_repair)` is accepted by the owner with no failure class systematically failing; and measured `T_break_to_confirmed_green` p90 keeps `main-green` well inside `merge.freshness_max_base_age_hours` (6h).
    - _Turn queue BACK ON (one GitHub ruleset toggle; Merge Manager adapts automatically) if:_ `>= 1` harmful auto-merged repair occurs; any non-infra breakage stays red past `max(2 * T_p90_measured, 60 min)`; rolling 7-day failure rate `1 - p_live` exceeds `2 * (1 - p_repair_proof)`; or post-recovery conflict rate on `main-green`-based PRs exceeds `1.5x` baseline.
-4. **Estimated red duration on a day with 8 breakages:** Pre-land 3,000-line checking stops ~22% of those 8 breakages (**~1.8 -> ~2 breakages prevented pre-land** in <2s), leaving **~6 breakages reaching `main`** (or if all 8 are compile/test collisions reaching `main`: per incident, `~8 min` `main` fail + `0.5 min` poll + `11 min` fixer edit & local test + `12 min` PR CI & parallel AI review & <0.5m direct merge = **~31.5 minutes median** tree-broken and status-red duration). Across **8 breakages on `main`** (accounting for ~2 overlapping busy-hour collisions offset by ~15% second-attempt retries at +25 min), `main` is red for **~3.5 to 5.5 cumulative hours** (~2.7–4.2 hours when 2 of the 8 are 3,000-line crossings caught pre-land), vs **21 continuous hours** from one breakage on 2026-12-19 — while concurrent work on `main-green` experiences **zero minutes of broken-base failures**.
+4. **Estimated red duration on a day with 8 breakages (consistent with the comparison table above):**
+   - _Per single-attempt incident:_ `~8 min` `main` fail + `0.5 min` poll/classify + `11 min` fixer edit & local test + `12 min` dual-OS PR CI + parallel AI review + <0.5 min exact-head merge = **`~31.5 min` median to repair landing**; plus **`~6–12 min` post-merge `main` build** across all four Linux/macOS gates (baseline `main` median 6 min, p90 24 min) = **`~37.5–43.5 min` (`~40 min` midpoint) to confirmed green (`main-green` advanced, `awaiting_main_confirmation` cleared)**. Including ~15% second-attempt retries (+25 min), expected duration per incident is **`~44 min` to confirmed green**.
+   - _With pre-land 3,000-line checking (roughly 2 of 8 breakages — 22%, matching 6 of 27 in the measured week — prevented pre-land in <2s, leaving **6 reaching `main`**):_ serial sum `6 × 43.75 min ≈ 4.4 h`; accounting for ~1–2 overlapping busy-hour collisions (~15–20% overlap, since one active breakage repair bundles concurrent red gates), `main` is red for **`~3.5–4.7` cumulative hours to confirmed green** (`~2.8–3.6 h` to repair landing).
+   - _Worst case (all 8 breakages reaching `main`):_ serial sum `8 × 43.75 min ≈ 5.8 h`; with ~2 overlapping collisions, **`~4.7–6.3` cumulative hours to confirmed green** (`~3.5–4.5 h` to repair landing) — vs **21 continuous hours** from one breakage on 2026-12-19, while concurrent work on `main-green` experiences **zero minutes of broken-base failures**.
 
 #### 9. Visibility
 
-- **Standalone:** `merge-manager status [--json]` and `merge-manager audit`.
-- **Boss CLI & macOS App:** `boss engine main-status [--json]`; `ContentViewChrome.swift` `main-ci-pill` (`main: green` / `checking` / `red — Repair #15090 (1/2)`) with a 4-gate Linux/macOS + `main-green` popover; `EngineHealthBanner` one-click **Select Repair Card** and **Open Build/PR** buttons; and `"Waiting on main repair #<short_id>"` on `waiting_main_ci` Kanban cards (`tools/boss/app-macos/Sources/WorkCardStatus.swift:359`).
+- **Standalone:** `merge-manager status [--json]` and `merge-manager audit [--export-ledger]`.
+- **Boss CLI & macOS App (Phase 1, Entry 9 — not gated on flakes):** `boss engine main-status [--json]`; `ContentViewChrome.swift` `main-ci-pill` (`main: green` / `checking` / `red — Repair #15090 (1/2)` plus `last_green_sha` staleness age) with a 4-gate Linux/macOS + `main-green` popover; `EngineHealthBanner` one-click **Select Repair Card** and **Open Build/PR** buttons; foreground macOS `UNUserNotificationCenter` escalation alert; and `"Waiting on main repair #<short_id>"` on `waiting_main_ci` Kanban cards (`tools/boss/app-macos/Sources/WorkCardStatus.swift:359`). Phase 2 (Entry 12) extends the popover with flake observation counts and active flake repairs.
 
 #### 10. Kill switches
 
-Five independent per-file live switches in `tools/boss/engine/feature-flags/src/flags/` (mirrored to Merge Manager config overrides via `SetRuntimeFlags`):
+Six independent per-file live switches in `tools/boss/engine/feature-flags/src/flags/` (mirrored to Merge Manager config overrides via `SetRuntimeFlags`), with safe non-merging behaviors **default on**:
 
-1. `merge_manager_enabled` (default `false`): master per-repo ownership handoff between legacy Boss merge poller and Merge Manager (off withdraws open Merge Manager queue entries and restores legacy poller).
-2. `main_auto_repair_breakages` (default `false`): automatic breakage repair creation and `main` Buildkite infra retries.
-3. `main_auto_repair_flakes` (default `false`): automatic red-`main` and `>= 2`/7d green-`main` flake repairs.
-4. `main_auto_merge_repairs` (default `false`, plus companion `main_auto_merge_flake_repairs`, default `false`): switches repairs from `trial` (propose only) to `enforce` (click-free landing); flipping off immediately dequeues/disarms any queued repair PR.
-5. `main_last_green_base` (default `false`): `main-green` (`last_green_sha`) positioning for fresh worker spawns and `cube workspace local-rebase` (flipping off immediately returns `main@origin`).
+1. `merge_manager_watching_enabled` (default **`true`**): `main` watching, `last_green_sha` / `refs/heads/main-green` publishing, `main` Buildkite infra retries, and `main_red_checks` feeding `ci_main_red_waits` (flipping off restores `CommandMainCiProbe`).
+2. `merge_manager_landing_enabled` (default **`false`**): per-repo PR landing ownership cutover off legacy Boss `merge_when_ready`/`conflict_watch`/`merge_queue` paths. _Why off initially:_ separates live watching/trial proof from moving every PR merge onto new code; turned on per repo by the repo owner after Entry 7 lands and shadow `main` watching looks clean. Flipping off calls `WithdrawAllActiveQueueSubmissions` and restores legacy paths.
+3. `main_auto_repair_breakages` (default **`true`**): automatic single-flight breakage repair creation (proposes in `trial` mode until `main_auto_merge_repairs` is enabled).
+4. `main_auto_repair_flakes` (default **`true`**): Phase 2 automatic red-`main` and `>= 2`/7d green-`main` flake repair proposals (in `trial` mode; paused whenever `main` is red).
+5. `main_auto_merge_repairs` (default **`false`**, plus companion `main_auto_merge_flake_repairs`, default **`false`**): switches repairs from `trial` (propose only) to `enforce` (click-free landing). _Why off initially:_ brief mandates `trial` burn-in before auto-merging; turned on by the repo owner after Entry 11's replay ledger and early live `trial` proposals show zero harmful fixes (green-`main` flakes require a separate owner opt-in). Flipping off immediately dequeues/disarms any queued repair PR.
+6. `main_last_green_base` (default **`true`**): verified `last_green_sha` / `origin/main-green` positioning for fresh worker spawns and `cube workspace local-rebase` (flipping off immediately switches new spawns and engine-initiated rebases to `main@origin`).
 
 #### Phase 3 outline (no tasks in this plan): early warning to running workers
 
@@ -345,26 +383,27 @@ Once Phases 1 and 2 are live, Merge Manager already diffs every newly green `mai
 
 ## Risks / open questions
 
-- **Silent wrong fix passing CI:** Mitigated by mandatory `trial` mode burn-in, the colliding-PR addition-survival validator, Incident 002's deletion tripwire, 15-file / 600-line locality bounds, human-only exclusions, independent AI review against colliding PR intents, and the 7-day post-merge regression circuit breaker that drops back to `trial`.
-- **Cold-cache drift on `main` builds after turning the queue off:** Without queue builds warming combined commits, `main` builds may move toward 12–20 minutes on multi-PR bursts; Entry 8's replay and post-cutover recovery-time circuit breaker measure this directly.
-- **Two processes on the Boss host (`boss-engine` + `merge-manager`):** Mitigated by lockfile-guarded lazy autostart, `Hello` build-ID auto-restart on Boss upgrades, SQLite WAL crash safety, and the shared dual-placement contract test suite.
-- **Mac `bazel-any` capacity for `bazel-build-test-macos` on `main`:** Adds ~38–45 remote-execution-enabled macOS builds/day (vs hundreds if enabled on all PRs); Entry 1 verifies `bazel-any` darwin queue wait times before Entry 8 cutover review.
+- **Silent wrong fix passing CI:** Mitigated by mandatory `trial` mode burn-in, full pre-existing test/assertion preservation, the colliding-PR addition-survival validator, Incident 002's deletion tripwire, 15-file / 600-line locality bounds, expanded human-only exclusions (including `.bazelrc*` and test configs), independent AI review against colliding PR intents, and the 7-day post-merge regression circuit breaker that drops back to `trial`.
+- **Cold-cache drift on `main` builds after turning the queue off:** Without queue builds warming combined commits, `main` builds may move toward 12–20 minutes on multi-PR bursts; Entry 11's replay and Entry 13's post-cutover recovery-time circuit breaker measure this directly.
+- **Two processes on the Boss host (`boss-engine` + `merge-manager`):** Mitigated by bundling `merge-manager` (`stamp = 0`) in `Contents/Resources/bin/`, lockfile-guarded lazy autostart, `Hello` build-ID auto-restart on Boss upgrades, SQLite WAL crash safety, and the shared dual-placement contract test suite.
+- **Mac `bazel-any` capacity for `bazel-build-test-macos` on `main`:** Adds ~38–45 remote-execution-enabled macOS builds/day (vs hundreds if enabled on all PRs); Entry 1 verifies `bazel-any` darwin queue wait times before Entry 13's cutover review.
+- **Cold-start hold on a brand-new repository:** Holding ordinary spawns/rebases until one verified ancestor exists (rather than falling back to unverified `main@origin`) prevents poisoned starts; a repo with zero green builds must complete its first green `main` build (or temporarily flip `main_last_green_base = false`) before ordinary work launches.
 
 ## Proposed implementation task breakdown
 
-Breakdown size: 8 entries (8 in-scope, 0 deferred) — delivering a standalone-capable, placement-agnostic merge manager without delaying Phase 1 cuts naturally into eight PR-sized capabilities: dual-platform Buildkite main verification, the engine-free merge-manager component boundary and contract suite, deterministic pre-land gates plus main watching and standalone trial fixer, Boss integration for prioritized single-flight breakage repair and exact-head auto-merge, known-good main-green workspace and rebase containment, Phase 2 flaky-test reporting and repair, CLI and macOS visibility, and the trial-then-enforce proof campaign that calibrates queue-off thresholds (Phase 3 early warning is outlined only and has zero plan entries). Success is measured by five properties none of which holds today: a Bazel genquery test proves tools/merge-manager has zero dependency edges to tools/boss while changing merge-manager-core does not recompile boss-engine, standalone merge-manager runs end-to-end from a TOML file with no Boss process or database, pre-land checks catch textual conflicts and combined 3,000-line crossings in under two seconds without a Bazel build, red Linux or macOS main gates trigger one prioritized forward repair that lands automatically after checks, review, and addition-survival validation pass while ordinary work branches from main-green, and the proof ledger records zero harmful repairs before the owner turns the merge queue off.
+Breakdown size: 13 entries (13 in-scope, 0 deferred) — (12 project_task, 1 investigation) — this footprint exceeds 10 entries because the project spans Buildkite dual-platform CI, a new standalone component (`tools/merge-manager`), a pure mechanical resolver extraction (~6,586 lines moved verbatim, ~320 net edited lines), Boss daemon bundling/cutover/conflict handoff, prioritized repair dispatch, Phase 1 visibility and macOS alerts, verified `main-green` containment in Boss and `cube`, Phase 2 flake detection and repair, the replay harness, and the post-burn-in proof ledger; splitting keeps every non-mechanical PR <= 29 files and <= 1,350 net changed lines with <= 3 deliverables (rather than under-splitting to stay under 10). Smallest set completing Phase 1 end to end: Entries 1-6 for standalone Model C (dual-platform CI, component boundary, resolver extraction, pre-land gates, main watching, standalone repair/validators), Entries 1-9 for full Boss-integrated breakage repair with UI and foreground alerts, plus Entry 10 for verified `main-green` containment. Success is measured by outcome metrics paired with today's baselines rather than structural properties alone: (1) time from requested merge to landed (baseline today: 28.9 min median, 88 min p90 with queue on; post-cutover regime <1 min, tracked in replay meanwhile), (2) time from `main` break to repair landing and to confirmed green (`main-green` advanced; baseline: up to 21 h on 2026-12-19, zero auto-repairs), (3) share of breakages and recurring flakes repaired without a human click (baseline: 0%), (4) cumulative hours `main` is red (baseline: 12 red builds/week, 4.5%), and (5) `harmful_count == 0` reported alongside >= 15 replayed conflict/escape episodes and the >= 14-day live window (queue-off and queue-back-on thresholds still come from Entry 13, not invented now).
 
 ### Verify main and main-repair builds on both Linux and macOS in Buildkite
 
-Split default-branch and repair-branch verification across explicit Linux and macOS steps on the shared `bazel-any` pool while leaving ordinary PR builds and branch-protection status names unchanged, closing the mono#5283 and mono#5329 platform escape path. Runs in parallel with the `merge-manager` component boundary PR because their file sets are disjoint.
+Split `main` and repair-PR verification across explicit Linux and macOS steps on the shared `bazel-any` pool while leaving ordinary PR builds and branch-protection status names unchanged, using branch-name-independent repair signals so custom prefixes and opaque-hash branch names trigger full dual-OS verification. Runs in parallel with component boundary setup and resolver extraction.
 
 Task kind: project_task
 
 Major deliverables:
 
-1. Pin main-branch `bazel-build-test` verification in `.buildkite/pipeline.yml` and `.buildkite/pipeline-verify.yml` to `os: linux` under `buildkite/mono/bazel-build-test` and add a parallel `os: darwin` step reporting `buildkite/mono/bazel-build-test-macos` (gating `boss-release` and NativeLink main selectors) without doubling ordinary PR builds.
-2. Run both Linux and macOS `bazel-build-test` steps (and real `mac-app-build` verification) on `boss/main-repair-*` and `merge-manager/repair-*` branches so a repair PR cannot pass on Linux while broken on macOS.
-3. Extend `.buildkite/steps/tests` pipeline exclusivity coverage and `.buildkite/REQUIRED_CHECKS.md` so no build ever emits duplicate GitHub commit-status contexts.
+1. Pin default-branch `bazel-build-test` in `.buildkite/pipeline.yml` and `.buildkite/pipeline-verify.yml` to `os: linux` under `buildkite/mono/bazel-build-test`, add a parallel `os: darwin` step reporting `buildkite/mono/bazel-build-test-macos` (gating `boss-release` and NativeLink main selectors), and confirm `mac-app-build` always runs in full on `main` (`mac_app_build_decision.py:138-139`, never the skip stub) without doubling ordinary PR builds.
+2. Trigger both Linux and macOS `bazel-build-test` steps and full `mac-app-build` on repair PRs via branch-name-independent signals (`MERGE_MANAGER_REPAIR=1` build env and the `main-repair` PR label, plus `Merge-Manager-Repair:` commit trailer fallback) so selection works for standard `boss/exec_*`, custom `worker_branch_prefix`, `OpaqueHash`, `CustomPrefix`, and standalone `merge-manager/repair-*` branches without changing `branch_identity.rs`.
+3. Extend `.buildkite/steps/tests` pipeline exclusivity coverage and `.buildkite/REQUIRED_CHECKS.md` so no build emits duplicate GitHub commit-status contexts.
 
 Likely changed files:
 
@@ -374,10 +413,11 @@ Likely changed files:
 - `.buildkite/README.md`
 - `.buildkite/steps/mac_app_build_decision.py`
 - `.buildkite/steps/tests/mac_app_build_decision_test.py`
+- `.buildkite/steps/tests/nativelink_pipeline_test.py`
 
-Estimated size: ~6 files / ~320 changed lines
+Estimated size: ~7 files / ~360 changed lines
 
-Reasoning: Delivers the dual-platform health precondition for "A separate component, usable with or without Boss, that lands ready PRs without a long queue wait and automatically fixes conflicts, breakages and flaky tests so that main stays healthy": today `bazel-build-test` runs once per build on `bazel-any` (Linux or macOS at random), allowing macOS-only Rust breakages like mono#5283 and mono#5329 to report green on Linux.
+Reasoning: Delivers the dual-platform health precondition for "A separate component, usable with or without Boss, that lands ready PRs without a long queue wait and automatically fixes conflicts, breakages and flaky tests so that main stays healthy": today `bazel-build-test` runs once per build on `bazel-any`, allowing macOS-only breakages like mono#5283 and mono#5329 to pass on Linux and break `main` on macOS.
 
 Scope: in-scope
 
@@ -387,15 +427,15 @@ Dependencies: none
 
 ### Create the standalone merge-manager component, protocol crate, SQLite store, and contract suite
 
-Introduce the engine-free `tools/merge-manager` workspace packages, standalone TOML config and daemon/CLI binary, isolated SQLite persistence, five domain ports, Bazel no-boss-deps boundary test, and dual-placement (in-process + Unix socket) contract test suite. Ships inert with no Boss wiring yet; runs in parallel with the Buildkite dual-platform CI entry.
+Introduce the engine-free `tools/merge-manager` workspace packages, standalone TOML config and daemon/CLI binary (`stamp = 0`), isolated SQLite persistence, five domain ports, forward and reverse Bazel `genquery` boundary checks, and the dual-placement contract test suite. Ships inert with no Boss wiring yet.
 
 Task kind: project_task
 
 Major deliverables:
 
-1. Add `tools/merge-manager/protocol` (plain versioned data messages, idempotency keys, `Hello` version handshake, and `MergeManagerClient` over both `InProcessTransport` and `UnixSocketTransport`) and enforce one-way dependency isolation with a Bazel `genquery` test proving `//tools/merge-manager/...` has zero transitive dependencies on `//tools/boss/...`.
-2. Add `tools/merge-manager/core` with its own SQLite database (`merge-manager.db`, never touching Boss `state.db`) and the five narrow port traits (`CodeHost`, `CiProvider`, `Fixer`, `ChangeContextProvider`, and `Notifier`) plus `tools/merge-manager/cli` (`merge-manager serve`, `status`, `submit`, `cancel`, `audit`) driven from a standalone `merge-manager.toml` configuration file.
-3. Run one parameterized placement contract test suite exercising idempotent landing submission, duplicate retry, crash/restart recovery, and protocol version-mismatch handling identically against both the in-process router and a spawned `merge-manager serve` daemon process.
+1. Add `tools/merge-manager/protocol` (plain versioned data messages, idempotency keys, `Hello` version handshake, and `MergeManagerClient` over both `InProcessTransport` and `UnixSocketTransport`) and enforce one-way dependency isolation with a forward Bazel `genquery` test proving `//tools/merge-manager/...` has zero transitive dependencies on `//tools/boss/...` plus a reverse-direction `genquery` check proving `//tools/boss/engine/core:engine` and `//tools/boss/engine/merge-manager-bridge/...` do not reach `//tools/merge-manager/core/...`.
+2. Add `tools/merge-manager/core` with its own SQLite WAL database (`merge-manager.db`, including `repo_watch_state`, `in_flight_commits`, `commit_gate_verdicts`, `landing_requests`, `main_incidents`, `repair_attempts`, `idempotency_keys`, and `event_outbox`, never touching Boss `state.db`) and the five narrow port traits (`CodeHost`, `CiProvider`, `Fixer`, `ChangeContextProvider`, `Notifier`), plus `tools/merge-manager/cli` (`merge-manager serve`, `status`, `submit`, `cancel`, `audit`) driven by `merge-manager.toml`.
+3. Run one parameterized placement contract test suite exercising idempotent submission, duplicate retry, crash/restart recovery, and protocol version-mismatch handling identically against both `InProcessTransport` and a spawned `merge-manager serve` daemon process.
 
 Likely changed files:
 
@@ -418,7 +458,7 @@ Likely changed files:
 
 Estimated size: ~16 files / ~1150 changed lines
 
-Reasoning: Establishes the owner-mandated component boundary for "A separate component, usable with or without Boss, that lands ready PRs without a long queue wait and automatically fixes conflicts, breakages and flaky tests so that main stays healthy" in a single self-contained PR so Boss can later depend solely on `merge-manager-protocol` without cross-rebuilding `boss-engine`.
+Reasoning: Establishes the owner-mandated component boundary for "A separate component, usable with or without Boss, that lands ready PRs without a long queue wait and automatically fixes conflicts, breakages and flaky tests so that main stays healthy" so Boss depends solely on `merge-manager-protocol` without cross-rebuilding `boss-engine`.
 
 Scope: in-scope
 
@@ -426,42 +466,131 @@ Effort: large
 
 Dependencies: none
 
-### Implement pre-land conflict and size gates, main watching, main-green publishing, and standalone trial fixer
+### Extract deterministic conflict resolvers and shared types to lib/rust/merge_resolvers
 
-Equip `merge-manager` with real GitHub and Buildkite adapters, serialized <2-second pre-land `git merge-tree` and file-size checks, shared `lib/rust/merge_resolvers` mechanical conflict resolution, quota-safe dual-platform `main` watching that publishes `refs/heads/main-green`, deterministic repair validation (including trial mode and addition-survival checks), and the standalone fixer.
+Pure mechanical refactor (~320 net edited lines of wiring/re-exports plus ~6,586 lines moved verbatim with zero behavior change; if deleted origin paths push the diff check over 45 files, use the documented `BYPASS_CHANGE_FILE_COUNT=Mechanical refactor:` exception). Runs in parallel with dual-platform CI and the `merge-manager` skeleton.
 
 Task kind: project_task
 
 Major deliverables:
 
-1. Move pure git/lockfile/keep-both deterministic conflict resolvers into `lib/rust/merge_resolvers` (re-exported by `boss-deterministic-resolvers` with no behavior change) and implement serialized pre-land verification in `merge-manager-core`: in-memory `git merge-tree` against `main` tip, combined 3,000-line `max_lines` check on touched files, automatic mechanical conflict resolution before landing, and head-bound landing (`enqueuePullRequest` when a queue ruleset is active, synchronous `mergePullRequest(expectedHeadOid)` when off).
-2. Implement the GitHub `CodeHost` and Buildkite `CiProvider` adapters with two-stage quota-safe `main` polling (1-point tip check when idle, 20-commit rollup window when advancing or red), monotonic `last_green_sha` and `refs/heads/main-green` advancement across Linux and macOS watched gates, and deterministic four-way classification (`infra` with at most two Buildkite job retries, `breakage`, `flake`, and 1-retry `unclear`).
-3. Implement `StandalonePatchFixer` (worktree deterministic resolution plus optional bounded command/model patch generator with zero merge credentials), trial-mode holding (`repair_mode = trial` vs `enforce`), and plain-code repair validators (colliding-PR addition-survival check, locality and 15-file/600-line ceiling, human-only path denylist, and anti-weakening scan for `#[ignore]`, `XCTSkip`, `flaky`, `BYPASS_`, and timeout bumps) so standalone setups work end-to-end without Boss.
+1. Extract `ConflictedFile` into `lib/rust/conflict_types` (re-exported verbatim by `boss-conflict-diagnosis` with no added deps) and extract the generic async `CommandOutput`, `CommandRunner`, and `RealCommandRunner` into `lib/rust/process_runner` (re-exported by `boss-command-runner` alongside `BossEnvStrippingRunner` and `CancelGuard`), removing both `tools/boss` dependency edges from the resolver library.
+2. Move all 19 resolver source and unit-test files (~6,586 lines) verbatim from `tools/boss/engine/deterministic-resolvers/src/` into `lib/rust/merge_resolvers/src/` (keeping `examples/keep_both_replay.rs` in `tools/boss/engine/deterministic-resolvers`) and convert `boss-deterministic-resolvers` into a thin re-export wrapper so zero sources are compiled from the old package and zero Boss callers change behavior.
+3. Verify `bazel test //lib/rust/conflict_types/... //lib/rust/process_runner/... //lib/rust/merge_resolvers/... //tools/boss/engine/deterministic-resolvers/...` and confirm `//lib/rust/merge_resolvers/...` has zero dependency edges to `//tools/boss/...`.
 
 Likely changed files:
 
 - `Cargo.toml`
 - `Cargo.lock`
+- `lib/rust/conflict_types/BUILD.bazel` (new)
+- `lib/rust/conflict_types/Cargo.toml` (new)
+- `lib/rust/conflict_types/src/lib.rs` (new)
+- `tools/boss/engine/conflict-diagnosis/BUILD.bazel`
+- `tools/boss/engine/conflict-diagnosis/Cargo.toml`
+- `tools/boss/engine/conflict-diagnosis/src/lib.rs`
+- `lib/rust/process_runner/BUILD.bazel`
+- `lib/rust/process_runner/Cargo.toml`
+- `lib/rust/process_runner/src/async_runner.rs` (new)
+- `lib/rust/process_runner/src/lib.rs`
+- `tools/boss/command-runner/BUILD.bazel`
+- `tools/boss/command-runner/Cargo.toml`
+- `tools/boss/command-runner/src/lib.rs`
 - `lib/rust/merge_resolvers/BUILD.bazel` (new)
 - `lib/rust/merge_resolvers/Cargo.toml` (new)
-- `lib/rust/merge_resolvers/src/lib.rs` (new)
-- `tools/boss/engine/deterministic-resolvers/Cargo.toml`
+- `lib/rust/merge_resolvers/src/command.rs` (moved)
+- `lib/rust/merge_resolvers/src/conflict_lockfiles.rs` (moved)
+- `lib/rust/merge_resolvers/src/keep_both/lexer.rs` (moved)
+- `lib/rust/merge_resolvers/src/keep_both/markers.rs` (moved)
+- `lib/rust/merge_resolvers/src/keep_both/mod.rs` (moved)
+- `lib/rust/merge_resolvers/src/keep_both/rust_items.rs` (moved)
+- `lib/rust/merge_resolvers/src/keep_both/tests.rs` (moved)
+- `lib/rust/merge_resolvers/src/keep_both/use_list.rs` (moved)
+- `lib/rust/merge_resolvers/src/lib.rs` (moved)
+- `lib/rust/merge_resolvers/src/lockfile.rs` (moved)
+- `lib/rust/merge_resolvers/src/lockfile_base_tests.rs` (moved)
+- `lib/rust/merge_resolvers/src/recipe_config.rs` (moved)
+- `lib/rust/merge_resolvers/src/registry.rs` (moved)
+- `lib/rust/merge_resolvers/src/resolvers/bazel_module_lock.rs` (moved)
+- `lib/rust/merge_resolvers/src/resolvers/cargo_lock.rs` (moved)
+- `lib/rust/merge_resolvers/src/resolvers/generated_lock.rs` (moved)
+- `lib/rust/merge_resolvers/src/resolvers/keep_both.rs` (moved)
+- `lib/rust/merge_resolvers/src/resolvers/mod.rs` (moved)
+- `lib/rust/merge_resolvers/src/resolvers/recipe.rs` (moved)
 - `tools/boss/engine/deterministic-resolvers/BUILD.bazel`
+- `tools/boss/engine/deterministic-resolvers/Cargo.toml`
 - `tools/boss/engine/deterministic-resolvers/src/lib.rs`
+
+Estimated size: ~39 files / ~320 changed lines
+
+Reasoning: Removes the `tools/boss` dependency blocker so `merge-manager` can reuse existing lockfile and keep-both resolvers for "automatically fixes conflicts, breakages and flaky tests so that main stays healthy" while keeping zero dependency edges from `tools/merge-manager` to `tools/boss`.
+
+Scope: in-scope
+
+Effort: medium
+
+Dependencies: none
+
+### Implement pre-land conflict and size gates and head-bound GitHub landing
+
+Add the pre-land `git merge-tree` + 3,000-line gate, mechanical resolver integration, and exact-head GitHub landing adapter to `merge-manager`. Independent of `main` watching so both can land in parallel.
+
+Task kind: project_task
+
+Major deliverables:
+
+1. Implement serialized per-repository pre-land verification in `merge-manager-core` on a persistent scratch worktree: exact-tip `git merge-tree --write-tree`, combined 3,000-line `max_lines` check, conflict-marker check, and `boss-ism/file-text-leakage` scan with zero Bazel build wait.
+2. Wire `lib/rust/merge_resolvers` into the pre-land path to resolve mechanical lockfile and keep-both conflicts automatically, returning typed `PreLandOutcome::NeedsConflictFix` or `NeedsSplitFix` outcomes when non-mechanical hunks or combined >3,000-line crossings require a fixer.
+3. Implement the GitHub `CodeHost` landing adapter (`enqueuePullRequest(expectedHeadOid)` when a queue ruleset is active, synchronous `mergePullRequest(expectedHeadOid)` when off, `dequeuePullRequest` withdrawal) with fixture-repo tests covering races, conflicts, 3,000-line blocks, and head mismatches.
+
+Likely changed files:
+
+- `tools/merge-manager/protocol/src/lib.rs`
 - `tools/merge-manager/core/Cargo.toml`
 - `tools/merge-manager/core/BUILD.bazel`
+- `tools/merge-manager/core/src/lib.rs`
 - `tools/merge-manager/core/src/github_host.rs` (new)
-- `tools/merge-manager/core/src/buildkite_ci.rs` (new)
 - `tools/merge-manager/core/src/pre_land.rs` (new)
-- `tools/merge-manager/core/src/watcher.rs` (new)
-- `tools/merge-manager/core/src/validators.rs` (new)
-- `tools/merge-manager/core/src/standalone_fixer.rs` (new)
 - `tools/merge-manager/core/src/service.rs`
+- `tools/merge-manager/core/tests/pre_land_test.rs` (new)
 - `tools/merge-manager/cli/src/main.rs`
 
-Estimated size: ~18 files / ~1350 changed lines
+Estimated size: ~9 files / ~900 changed lines
 
-Reasoning: Delivers standalone end-to-end Model C operation and plain-code landing/repair authority for "A separate component, usable with or without Boss, that lands ready PRs without a long queue wait and automatically fixes conflicts, breakages and flaky tests so that main stays healthy", catching textual conflicts and 3,000-line file overflows pre-land without a Bazel build.
+Reasoning: Delivers fast deterministic landing and pre-land conflict/size rejection for "A separate component, usable with or without Boss, that lands ready PRs without a long queue wait and automatically fixes conflicts, breakages and flaky tests so that main stays healthy", stopping all textual conflicts and 22% of semantic breakages (3,000-line crossings) in under two seconds without a build.
+
+Scope: in-scope
+
+Effort: medium
+
+Dependencies: Create the standalone merge-manager component, protocol crate, SQLite store, and contract suite, Extract deterministic conflict resolvers and shared types to lib/rust/merge_resolvers
+
+### Implement quota-safe main watching, catch-up, classification, and main-green publishing
+
+Add quota-safe `main` watching with restart/burst catch-up beyond 20 commits, tracked in-flight builds, Buildkite log/retry integration, `refs/heads/main-green` publishing, and fail-closed four-way classification to `merge-manager`. Independent of `pre-land-checks-and-landing`.
+
+Task kind: project_task
+
+Major deliverables:
+
+1. Implement two-stage GitHub polling (1 pt/min idle; ~6 pts/min advancing/red) plus cursor-based `history(first: 50, after: $cursor)` catch-up past the 20-commit window (capped at 10 pages with truncation escalation), `in_flight_commits` batched polling for unfinished builds leaving the newest-20 window, cold-start verified-ancestor search, and monotonic `last_green_sha` / `refs/heads/main-green` advancement across Linux and macOS `SUCCESS` gates.
+2. Implement the Buildkite `CiProvider` adapter (`build view`, cleaned 5,000-line `job log`, and at most two Buildkite `retry_job` calls for infrastructure failures) with explicit call-budget accounting and rate-limit low-water backoff.
+3. Implement strict four-way classification (`infra`, `flake` requiring same gate + platform + Bazel config and same action/input digest or full `deps()` closure check with fail-closed fallback to `breakage`, `breakage`, and 1-retry `unclear`), publishing `main_red_checks` on every red `main` gate (flaky or not), with unit and replay-fixture tests.
+
+Likely changed files:
+
+- `tools/merge-manager/core/BUILD.bazel`
+- `tools/merge-manager/core/src/github_watch.rs` (new)
+- `tools/merge-manager/core/src/buildkite_ci.rs` (new)
+- `tools/merge-manager/core/src/watcher.rs` (new)
+- `tools/merge-manager/core/src/classify.rs` (new)
+- `tools/merge-manager/core/src/store.rs`
+- `tools/merge-manager/core/src/service.rs`
+- `tools/merge-manager/core/tests/watcher_test.rs` (new)
+- `tools/merge-manager/cli/src/main.rs`
+
+Estimated size: ~9 files / ~1100 changed lines
+
+Reasoning: Implements reliable dual-platform `main` watching and known-good pointer publishing for "A separate component, usable with or without Boss, that lands ready PRs without a long queue wait and automatically fixes conflicts, breakages and flaky tests so that main stays healthy" without exhausting GitHub quota or misclassifying single-platform breakages as flakes.
 
 Scope: in-scope
 
@@ -469,71 +598,151 @@ Effort: large
 
 Dependencies: Create the standalone merge-manager component, protocol crate, SQLite store, and contract suite
 
-### Connect Boss to merge-manager for landing handoff, prioritized breakage repairs, and owner escalation
+### Implement repair lifecycle, trial mode, deterministic validators, and standalone fixer
 
-Add `tools/boss/engine/merge-manager-bridge` (depending on `merge-manager-protocol`, never `merge-manager-core`) to supervise the local `merge-manager` daemon, hand off approved PR landings without double-acting alongside legacy pollers, fulfill repair requests with single-flight prioritized Boss workers and PR review context, and drive active two-attempt owner escalation. Runs in parallel with known-good `main-green` workspace positioning after Entry 3.
+Add the single-flight repair state machine, strict test-preservation and human-only validators, standalone zero-credential fixer, webhook/command notifications, and automatic ledger export. Completes standalone Phase 1 operation with no Boss binary or database required.
 
 Task kind: project_task
 
 Major deliverables:
 
-1. Wire `boss-engine` exclusively to `merge-manager-protocol` (auto-starting or connecting to the local `merge-manager` daemon socket) with per-repository ownership cutover (`merge_manager_enabled`, plus `main_auto_repair_breakages` and `main_auto_merge_repairs` runtime flags, all default off) that cleanly disables legacy engine merge/conflict/main-probe actions on Merge-Manager-owned repos while feeding `ci_main_red_waits` (mono#4880) proactively from Merge Manager's snapshot.
-2. Implement Boss's `ChangeContextProvider` (supplying PR purpose, exact-head pre-merge AI review `completed_clean` state, and owner vetoes) and `BossWorkerFixer` creating at most one prioritized `main-repair` chore ahead of ordinary work (with one reserved main-pool overflow slot respecting operator pauses, never using human-only `critical`) briefed on `main@origin` with failing logs and colliding-PR summaries and diffs.
-3. Handle mid-repair merges and `main` self-recovery (cancelling/closing superseded repair PRs and releasing worker leases), enforce `trial` vs `enforce` repair auto-merge with post-merge `main` green confirmation and automatic trial-mode hold on post-merge regression, and escalate actively after two failed attempts (or 45 minutes red) via `EngineHealthIssue`, engine-authored `CoordinatorChat` interrupt notice, and `FrontendEvent::MainCiEscalated`.
+1. Implement the single-flight breakage repair lifecycle in `merge-manager-core` (`repair_mode = "trial"` default proposing without landing; `enforce` after proof), mid-repair merge handling, `main` self-recovery PR withdrawal/closure, `awaiting_main_confirmation`, and the 7-day post-merge regression circuit breaker that drops back to `trial` and escalates.
+2. Implement plain-code validators (`validators.rs`): colliding-PR addition survival, refusal to remove or rename any pre-existing test case/target or assertion line regardless of age, 15-file/600-line locality bound (line-preserving >3,000-line split exception), human-only exclusions including `.bazelrc*`, `.bazelversion`, `.bazelignore`, `REPO.bazel`, `WORKSPACE*`, and test-config files, and anti-weakening scans covering raised test `size`, `timeout`, `--test_timeout`, `--flaky_test_attempts`, and `manual`/`exclusive` tags.
+3. Implement `StandalonePatchFixer` (worktree deterministic resolvers plus optional bounded patch command with zero merge credentials, adding the `main-repair` PR label and `Merge-Manager-Repair:` trailer), webhook/command `Notifier`, and `merge-manager audit --export-ledger`, with exhaustive validator and lifecycle tests.
 
 Likely changed files:
 
-- `tools/boss/engine/feature-flags/src/flags/merge_manager_enabled.rs` (new)
-- `tools/boss/engine/feature-flags/src/flags/main_auto_repair_breakages.rs` (new)
-- `tools/boss/engine/feature-flags/src/flags/main_auto_merge_repairs.rs` (new)
-- `tools/boss/engine/merge-manager-bridge/BUILD.bazel` (new)
-- `tools/boss/engine/merge-manager-bridge/Cargo.toml` (new)
-- `tools/boss/engine/merge-manager-bridge/src/lib.rs` (new)
-- `tools/boss/engine/merge-manager-bridge/src/fixer.rs` (new)
-- `tools/boss/engine/merge-manager-bridge/src/supervisor.rs` (new)
-- `Cargo.toml`
-- `Cargo.lock`
-- `tools/boss/engine/work-db/src/progression/progression_candidates.rs`
-- `tools/boss/engine/dispatch/src/coordinator/scheduler.rs`
-- `tools/boss/engine/dispatch/src/coordinator/execution.rs`
-- `tools/boss/engine/merge-poller/Cargo.toml`
-- `tools/boss/engine/merge-poller/BUILD.bazel`
-- `tools/boss/engine/merge-poller/src/ci_main_red.rs`
-- `tools/boss/engine/merge-poller/src/pass.rs`
-- `tools/boss/engine/core/src/merge_intent.rs`
-- `tools/boss/engine/coordinator-chat/src/service.rs`
-- `tools/boss/protocol/src/health_wire.rs`
-- `tools/boss/protocol/src/wire/events.rs`
-- `tools/boss/engine/app/src/app/conditions.rs`
+- `tools/merge-manager/core/BUILD.bazel`
+- `tools/merge-manager/core/src/validators.rs` (new)
+- `tools/merge-manager/core/src/standalone_fixer.rs` (new)
+- `tools/merge-manager/core/src/repair_loop.rs` (new)
+- `tools/merge-manager/core/src/notifier.rs` (new)
+- `tools/merge-manager/core/src/store.rs`
+- `tools/merge-manager/core/src/service.rs`
+- `tools/merge-manager/core/tests/validators_test.rs` (new)
+- `tools/merge-manager/cli/src/main.rs`
 
-Estimated size: ~22 files / ~1350 changed lines
+Estimated size: ~9 files / ~1050 changed lines
 
-Reasoning: Completes Phase 1 end-to-end with Boss for "lands ready PRs without a long queue wait and automatically fixes conflicts, breakages and flaky tests so that main stays healthy", keeping Boss coupled only to `merge-manager-protocol` via a focused `merge-manager-bridge` crate.
+Reasoning: Delivers standalone end-to-end trial-then-enforce repair and plain-code merge authority for "A separate component, usable with or without Boss, that lands ready PRs without a long queue wait and automatically fixes conflicts, breakages and flaky tests so that main stays healthy" so no wrong or test-weakening repair can land automatically.
 
 Scope: in-scope
 
 Effort: large
 
-Dependencies: Implement pre-land conflict and size gates, main watching, main-green publishing, and standalone trial fixer, Verify main and main-repair builds on both Linux and macOS in Buildkite
+Dependencies: Extract deterministic conflict resolvers and shared types to lib/rust/merge_resolvers, Implement quota-safe main watching, catch-up, classification, and main-green publishing
 
-### Start new workspaces and local rebases from the known-good main-green commit
+### Bundle merge-manager, add Boss bridge, split cutover flags, and wire conflict handoff
 
-Separate landed `main` from known-good `main-green` across Boss worker spawns, `cube workspace local-rebase`, and standalone `origin/main-green` workflows behind `main_last_green_base`, exempting `main-repair` runs that must fix `main@origin` forward. Can run in parallel with Boss integration (Entry 4) after Entry 3.
+Ship the bundled `merge-manager` binary, protocol-only `merge-manager-bridge` supervisor, separate watching vs. landing cutover flags, legacy stand-down guards, and Boss conflict/split revision handoff reusing existing `conflict_watch` machinery.
 
 Task kind: project_task
 
 Major deliverables:
 
-1. Add the `main_last_green_base` feature flag (default off) and `GetMainBase` / `boss engine main-base` reading the verified `last_green_sha` (`main-green`) from Merge Manager (falling back cleanly to `main@origin` when disabled, uninitialized, or running a `main-repair` execution).
-2. Position fresh-branch worker spawns in `dispatch` onto `last_green_sha` when `main_last_green_base` is enabled and defer optional `merge_freshness` rebases while `main` is red.
-3. Teach `cube workspace local-rebase` (using `origin/main-green` in standalone checkouts when configured, or `BOSS_BIN engine main-base` inside Boss worker sessions via `tools/cube/src/app/workspace_local_rebase.rs`) to rebase ordinary work onto the known-good commit while keeping the GitHub PR target branch `main`.
+1. Bundle `//tools/merge-manager/cli:merge-manager` (`stamp = 0`) in `tools/boss/engine/core/bundled_binaries.bzl` and dev-mode `engine` runfiles, update `tools/merge-manager/cli/BUILD.bazel` minimal visibility and `tools/boss/installer/sign_boss_app_test.sh`, and add `resolve_merge_manager` in `tools/boss/engine/worker-bin/src/merge_manager.rs` (reusing `resolve_engine_binary`, no PATH fallback, excluded from worker launchers).
+2. Create `tools/boss/engine/merge-manager-bridge` (depending solely on `merge-manager-protocol`, verified by the reverse Bazel `genquery` fence) to supervise the local Unix-socket daemon with lockfile autostart and `Hello` build-ID upgrade restarts.
+3. Add independent runtime flags `merge_manager_watching_enabled` (default `true`: watching, `main-green`, `main` infra retries, and feeding `ci_main_red_waits` instead of `CommandMainCiProbe`) and `merge_manager_landing_enabled` (default `false`: PR landing ownership cutover); add stand-down guards to all legacy merge/conflict/probe paths when landing is enabled; and route Merge Manager's `NeedsConflictFix` and `NeedsSplitFix` outcomes to Boss's existing `conflict_watch::on_conflict_detected_with` / `conflict_remediation` path so unresolvable conflicts and >3,000-line splits keep working.
 
 Likely changed files:
 
-- `tools/boss/engine/feature-flags/src/flags/main_last_green_base.rs` (new)
+- `Cargo.toml`
+- `Cargo.lock`
+- `tools/merge-manager/cli/BUILD.bazel`
+- `tools/boss/engine/core/bundled_binaries.bzl`
+- `tools/boss/engine/core/BUILD.bazel`
+- `tools/boss/installer/sign_boss_app_test.sh`
+- `tools/boss/engine/worker-bin/src/merge_manager.rs` (new)
+- `tools/boss/engine/worker-bin/src/lib.rs`
+- `tools/boss/engine/merge-manager-bridge/BUILD.bazel` (new)
+- `tools/boss/engine/merge-manager-bridge/Cargo.toml` (new)
+- `tools/boss/engine/merge-manager-bridge/src/lib.rs` (new)
+- `tools/boss/engine/merge-manager-bridge/src/supervisor.rs` (new)
+- `tools/boss/engine/feature-flags/src/flags/merge_manager_watching_enabled.rs` (new)
+- `tools/boss/engine/feature-flags/src/flags/merge_manager_landing_enabled.rs` (new)
+- `tools/boss/engine/core/src/merge_when_ready.rs`
+- `tools/boss/engine/core/src/merge_waiting.rs`
+- `tools/boss/engine/core/src/conflict_watch.rs`
+- `tools/boss/engine/core/src/conflict_ladder.rs`
+- `tools/boss/engine/core/src/merge_poller_adapters.rs`
+- `tools/boss/engine/core/src/merge_intent.rs`
+- `tools/boss/engine/merge-poller/Cargo.toml`
+- `tools/boss/engine/merge-poller/BUILD.bazel`
+- `tools/boss/engine/merge-poller/src/pass.rs`
+- `tools/boss/engine/merge-poller/src/sweep.rs`
+- `tools/boss/engine/merge-poller/src/merge_queue.rs`
+- `tools/boss/engine/merge-poller/src/ci_main_red.rs`
+- `tools/boss/engine/completion/src/run_done_declaration.rs`
+- `tools/boss/engine/app/BUILD.bazel`
+- `tools/boss/engine/app/src/app/merge_manager.rs` (new)
+
+Estimated size: ~29 files / ~1350 changed lines
+
+Reasoning: Connects Boss cleanly over the one-way protocol boundary for "A separate component, usable with or without Boss, that lands ready PRs without a long queue wait and automatically fixes conflicts, breakages and flaky tests so that main stays healthy", enabling immediate `main` watching and `main-green` publishing without prematurely switching ordinary PR landings off legacy Boss paths.
+
+Scope: in-scope
+
+Effort: large
+
+Dependencies: Implement pre-land conflict and size gates and head-bound GitHub landing, Implement quota-safe main watching, catch-up, classification, and main-green publishing, Implement repair lifecycle, trial mode, deterministic validators, and standalone fixer, Verify main and main-repair builds on both Linux and macOS in Buildkite
+
+### Wire prioritized Boss breakage repair workers, context snapshots, and active escalation
+
+Connect `BossWorkerFixer`, `ChangeContextProvider`, prioritized `main_repair` dispatch, self-recovery cleanup, and active `EngineHealthIssue` + `CoordinatorChat` escalation over `merge-manager-bridge` using standard Boss branch naming.
+
+Task kind: project_task
+
+Major deliverables:
+
+1. Add `main_auto_repair_breakages` (default `true`, proposing in `trial` mode without landing) and `main_auto_merge_repairs` (default `false`, owner flips on after trial burn-in and replay verification) and implement Boss's `ChangeContextProvider` supplying PR summaries, exact-head AI review `completed_clean` state, and owner vetoes.
+2. Add the `main_repair` dispatch priority tier sorting ahead of ordinary `high` work (one reserved main-pool overflow slot, honoring operator dispatch pauses, never using human-only `critical`) and implement `BossWorkerFixer` using standard execution branch names (`expected_branch_name`), the `main-repair` PR label and `Merge-Manager-Repair:` trailer, colliding-PR summaries/diffs briefed on `main@origin`, and self-recovery lease cancellation.
+3. Wire active escalation after 2 failed repair attempts, 45 minutes red, 24-hour `last_green_sha` staleness, 2 failed `main` infra retries, or any human-only exclusion hold via `EngineHealthIssue` and an engine-authored `CoordinatorChat` interrupt notice (paired with foreground macOS notification in `main-status-visibility`).
+
+Likely changed files:
+
+- `tools/boss/engine/feature-flags/src/flags/main_auto_repair_breakages.rs` (new)
+- `tools/boss/engine/feature-flags/src/flags/main_auto_merge_repairs.rs` (new)
+- `tools/boss/engine/merge-manager-bridge/BUILD.bazel`
+- `tools/boss/engine/merge-manager-bridge/src/fixer.rs` (new)
+- `tools/boss/engine/merge-manager-bridge/src/context.rs` (new)
+- `tools/boss/engine/merge-manager-bridge/src/lib.rs`
+- `tools/boss/engine/work-db/src/progression/progression_candidates.rs`
+- `tools/boss/engine/dispatch/src/coordinator/scheduler.rs`
+- `tools/boss/engine/dispatch/src/coordinator/execution.rs`
+- `tools/boss/engine/coordinator-chat/src/service.rs`
+- `tools/boss/protocol/src/health_wire.rs`
+- `tools/boss/engine/app/src/app/conditions.rs`
+- `tools/boss/engine/app/src/app/merge_manager.rs`
+
+Estimated size: ~13 files / ~1100 changed lines
+
+Reasoning: Completes Phase 1 Boss-integrated breakage repair and active escalation for "automatically fixes conflicts, breakages and flaky tests so that main stays healthy" while immediately starting live `trial` proposals on real `main` failures without risking unreviewed auto-merges.
+
+Scope: in-scope
+
+Effort: large
+
+Dependencies: Bundle merge-manager, add Boss bridge, split cutover flags, and wire conflict handoff
+
+### Surface Phase 1 main health, breaking PRs, active repairs, and macOS escalation alerts
+
+Project Merge Manager's live status and breakage-repair escalations through Boss CLI, window chrome, Kanban cards, and `UNUserNotificationCenter` inside Phase 1 (depends only on breakage repair dispatch, never on flakes; the flake entry extends the popover later).
+
+Task kind: project_task
+
+Major deliverables:
+
+1. Expose `GetMainHealth`, `boss engine main-status [--json]`, and `FrontendEvent::MainCiEscalated` projecting Merge Manager's `MainHealthSnapshot` (per-gate Linux and macOS verdicts, `head_sha`, `last_green_sha`, staleness age, `trial` vs `enforce` mode, suspected breaking PRs, active breakage repair status, and attempt counts) with full protocol, read-admission, worker-policy, and wire/replay test updates.
+2. Render a compact `main-ci-pill` and detail popover in `ContentViewChrome.swift`, add one-click Select Repair Card and Open Build/PR actions to `EngineHealthBanner`, link `waiting_main_ci` cards in `WorkCardStatus.swift` to the active repair short ID, and deliver foreground-interrupting macOS escalation alerts in `ReviewNotificationCenter.swift`.
+3. Verify healthy, trial-held, repairing, waiting-card, stale-pointer, and escalated states with parser/unit tests and registered quiet component captures.
+
+Likely changed files:
+
 - `tools/boss/protocol/src/types/main_watch.rs` (new)
 - `tools/boss/protocol/src/types.rs`
 - `tools/boss/protocol/src/wire/requests.rs`
+- `tools/boss/protocol/src/wire/events.rs`
+- `tools/boss/protocol/src/wire/frontend_event_wire_tests.rs`
 - `tools/boss/protocol/src/wire/sorted_request_variants_test.rs`
 - `tools/boss/protocol/src/request_contract.rs`
 - `tools/boss/protocol/src/request_contract_tests.rs`
@@ -542,33 +751,101 @@ Likely changed files:
 - `tools/boss/engine/app/src/app/dispatch.rs`
 - `tools/boss/engine/app/src/app/read_admission/lane.rs`
 - `tools/boss/engine/app/src/app/background_confinement.rs`
+- `tools/boss/engine/app/src/app/broadcasts.rs`
 - `tools/boss/cli/src/engine_cmds.rs`
-- `tools/boss/engine/dispatch/src/coordinator/execution.rs`
-- `tools/boss/engine/core/src/merge_waiting.rs`
-- `tools/cube/src/app/workspace_local_rebase.rs`
-- `tools/cube/src/app/tests/rebase_tests.rs`
+- `tools/boss/app-macos/Sources/Models.swift`
+- `tools/boss/app-macos/Sources/EngineClient+Parsers.swift`
+- `tools/boss/app-macos/Sources/ContentViewChrome.swift`
+- `tools/boss/app-macos/Sources/WorkCardStatus.swift`
+- `tools/boss/app-macos/Sources/ReviewNotificationCenter.swift`
+- `tools/boss/app-macos/Sources/ChatViewModel.swift`
+- `tools/boss/app-macos/Sources/ChatViewModel+EventHandling.swift`
+- `tools/boss/app-macos/Tests/BossTests/MainCiStatusTests.swift` (new)
+- `tools/boss/app-macos/Sources/ComponentCapture/MainCiStatusComponentScene.swift` (new)
+- `tools/boss/app-macos/BUILD.bazel`
 
-Estimated size: ~17 files / ~900 changed lines
+Estimated size: ~25 files / ~1150 changed lines
 
-Reasoning: Implements Model C's known-good isolation for "lands ready PRs without a long queue wait and automatically fixes conflicts, breakages and flaky tests so that main stays healthy", ensuring broken or still-testing `main` commits never poison concurrent worker branches or standalone developers using `main-green`.
+Reasoning: Delivers Phase 1 operator visibility and foreground macOS escalation alerts for "lands ready PRs without a long queue wait and automatically fixes conflicts, breakages and flaky tests so that main stays healthy" without waiting for Phase 2 flake work.
 
 Scope: in-scope
 
 Effort: medium
 
-Dependencies: Implement pre-land conflict and size gates, main watching, main-green publishing, and standalone trial fixer
+Dependencies: Wire prioritized Boss breakage repair workers, context snapshots, and active escalation
 
-### Detect and repair main flaky tests with BEP cache-aware reports and repeated-run proof
+### Start new workspaces and local rebases strictly from verified main-green commits
 
-Add structured test-outcome reporting to `mac-app-build` and final failures in `report-flaky-tests.py` without changing retry counts, ingest non-cached `main` flake witnesses into `merge-manager.db`, dispatch single-flight root-cause flake repairs subordinated to any broken `main`, and gate green-`main` flake auto-merging behind `main_auto_merge_flake_repairs`.
+Use verified `last_green_sha` / `origin/main-green` strictly for ordinary spawns and local rebases via `merge-manager-bridge` and spawn-supplied `cube` base arguments (no `$BOSS_BIN` shellout, no `GetMainBase` RPC, and no fallback to unverified `main@origin` on staleness or cold start). Depends on `boss-bridge-and-cutover`.
 
 Task kind: project_task
 
 Major deliverables:
 
-1. Extend `.buildkite/steps/report-flaky-tests.py` and wire `.buildkite/steps/mac-app-build.sh` (keeping existing retry counts unchanged) to upload structured BEP and XCTest/libtest/JUnit attempt and failing-case records for both pass-on-retry `FLAKY` targets and final `FAILED`/`TIMEOUT` targets, marking local and remote Bazel cache replays explicitly.
-2. Add `main_auto_repair_flakes` and `main_auto_merge_flake_repairs` feature flags (both default off) and `merge-manager.db` flake observation tracking, dispatching immediate high-priority repairs on red-`main` flakes and single-flight background repairs at `>= 2` fresh pass-on-retry `main` occurrences in 7 days (paused whenever `main` is red), with post-fix commit-ancestry recurrence checks and 2-generation escalation.
-3. Compose flake repair requests requiring deterministic root-cause tests and 20-run `bazel test --runs_per_test=20` verification under normal caching and shared-machine contention bounds, rejecting retries, skips, or timeout bumps.
+1. Add `main_last_green_base` (default `true`) and position fresh-branch worker spawns in `dispatch` onto the verified `last_green_sha` read from `merge-manager-bridge` (exempting `main-repair` executions), keeping a verified `last_green_sha` however old it is (escalating past 24 hours rather than falling back to `main@origin`) and holding ordinary spawns/rebases on cold start until a verified ancestor exists.
+2. Defer optional `merge_freshness` rebases while `main` is red so idle branches never rebase onto broken commits.
+3. Pass the verified base ref (`origin/main-green` or explicit `--base <sha>`) to `cube` spawns and `cube workspace local-rebase` via `CUBE_MAIN_BASE_REF` / `--base` (removing any reverse `$BOSS_BIN` shellout and avoiding a `GetMainBase` RPC), while keeping GitHub PR target branch `main` and documenting how `main_last_green_base = false` takes effect.
+
+Likely changed files:
+
+- `tools/boss/engine/feature-flags/src/flags/main_last_green_base.rs` (new)
+- `tools/boss/engine/merge-manager-bridge/src/lib.rs`
+- `tools/boss/engine/dispatch/src/coordinator/execution.rs`
+- `tools/boss/engine/core/src/merge_waiting.rs`
+- `tools/cube/src/app/workspace_local_rebase.rs`
+- `tools/cube/src/app/tests/rebase_tests.rs`
+
+Estimated size: ~6 files / ~480 changed lines
+
+Reasoning: Implements Model C's verified-base containment for "lands ready PRs without a long queue wait and automatically fixes conflicts, breakages and flaky tests so that main stays healthy", guaranteeing ordinary work never starts from or rebases onto broken or unverified `main` commits.
+
+Scope: in-scope
+
+Effort: medium
+
+Dependencies: Bundle merge-manager, add Boss bridge, split cutover flags, and wire conflict handoff
+
+### Build and run isolated conflict and platform-escape replay harness for Phase 1 proof
+
+Isolate the historical conflict/escape replay harness and baseline run as its own reviewable entry starting right after Phase 1 breakage repair dispatch, feeding the later proof-ledger investigation.
+
+Task kind: project_task
+
+Major deliverables:
+
+1. Build `tools/merge-manager/tests/replay_harness.rs` plus `replay_fixtures.toml` capturing at least 15 stratified December 2026 queue-caught conflicts and platform escapes (textual/mechanical, compile/Clippy collisions, test-expectation drifts, >3,000-line crossings, and mono#5283/mono#5329 macOS escapes).
+2. Execute the replay set against both standalone `merge-manager` and Boss-integrated `merge-manager` on an isolated scratch repository (queue OFF on the scratch repo) and export structured timing, pre-land catch, validator verdict, and proposed-diff audit records.
+3. Publish initial Phase 1 replay baseline results in `tools/boss/docs/investigations/merge-manager-replay-baseline.md` so breakage-loop proof starts immediately after Phase 1 without waiting for Phase 2 flakes or UI work.
+
+Likely changed files:
+
+- `tools/merge-manager/tests/replay_harness.rs` (new)
+- `tools/merge-manager/tests/replay_fixtures.toml` (new)
+- `tools/merge-manager/tests/BUILD.bazel` (new)
+- `tools/merge-manager/core/BUILD.bazel`
+- `tools/boss/docs/investigations/merge-manager-replay-baseline.md` (new)
+
+Estimated size: ~5 files / ~850 changed lines
+
+Reasoning: Generates repeatable pre-cutover evidence for "A separate component, usable with or without Boss, that lands ready PRs without a long queue wait and automatically fixes conflicts, breakages and flaky tests so that main stays healthy" immediately after the Phase 1 breakage loop is wired, without blocking on a 14-day live wait inside one task.
+
+Scope: in-scope
+
+Effort: medium
+
+Dependencies: Wire prioritized Boss breakage repair workers, context snapshots, and active escalation
+
+### Detect and repair main flaky tests with input-digest witnesses and triggering-condition proof
+
+Add structured BEP/XCTest/libtest reporting without raising retries, `merge-manager.db` flake tracking, trial-default flake repair dispatch subordinated to broken `main`, triggering-condition reproduction and 20-run proof, and additive flake status rows in the already-shipped Phase 1 popover.
+
+Task kind: project_task
+
+Major deliverables:
+
+1. Extend `.buildkite/steps/report-flaky-tests.py` and wire `.buildkite/steps/mac-app-build.sh` (keeping existing retry counts unchanged) to upload structured BEP and XCTest/libtest/JUnit records for both pass-on-retry `FLAKY` targets and final `FAILED`/`TIMEOUT` targets, including `os`/`arch`, `configuration`, action/input digest, and `cachedLocally`/`cachedRemotely` flags.
+2. Add `main_auto_repair_flakes` (default `true`, proposing in `trial` mode and paused whenever `main` is red) and `main_auto_merge_flake_repairs` (default `false`, separate owner opt-in for green-`main` flakes), dispatching immediate high-priority repairs on red-`main` flakes and single-flight repairs at `>= 2` fresh `main` occurrences in 7 days with post-fix commit-ancestry recurrence checks and 2-generation escalation.
+3. Enforce the triggering-condition proof protocol (record triggering conditions, reproduce the failure under those conditions before the fix or hold for a human with an explanation, pass `bazel test --runs_per_test=20 <target>` under those same conditions within the 2-helper-process shared-machine bound alongside deterministic ordering/budget tests) and extend the `main-ci-pill` popover with flake observation counts and active flake repairs.
 
 Likely changed files:
 
@@ -585,89 +862,47 @@ Likely changed files:
 - `tools/merge-manager/core/src/service.rs`
 - `tools/boss/engine/merge-manager-bridge/src/fixer.rs`
 - `tools/boss/engine/merge-manager-bridge/src/lib.rs`
+- `tools/boss/app-macos/Sources/Models.swift`
+- `tools/boss/app-macos/Sources/ContentViewChrome.swift`
+- `tools/boss/app-macos/Tests/BossTests/MainCiStatusTests.swift`
 
-Estimated size: ~13 files / ~1050 changed lines
+Estimated size: ~16 files / ~1150 changed lines
 
-Reasoning: Delivers Phase 2 ("automatically fixes conflicts, breakages and flaky tests so that main stays healthy"), reusing mono#4088's cache-aware BEP reporter design inside `merge-manager` without building a cross-branch analytics warehouse.
+Reasoning: Delivers Phase 2 ("automatically fixes conflicts, breakages and flaky tests so that main stays healthy"), reusing mono#4088's cache-aware BEP reporter with strict same-platform/config/digest flake evidence and failing-condition 20-run proof.
 
 Scope: in-scope
 
 Effort: large
 
-Dependencies: Connect Boss to merge-manager for landing handoff, prioritized breakage repairs, and owner escalation, Verify main and main-repair builds on both Linux and macOS in Buildkite
+Dependencies: Surface Phase 1 main health, breaking PRs, active repairs, and macOS escalation alerts, Verify main and main-repair builds on both Linux and macOS in Buildkite, Wire prioritized Boss breakage repair workers, context snapshots, and active escalation
 
-### Surface merge-manager main health, breaking PRs, and active repairs in CLI and macOS app
+### Audit live trial/enforce evidence and replay baseline to derive queue-off thresholds
 
-Project Merge Manager's live status through the Boss engine socket, CLI, macOS window chrome, health banner, foreground notification center, and `waiting_main_ci` Kanban cards without recomputing policy in SwiftUI. Forward-port shared request-registration lines with `GetMainBase` preservingly.
-
-Task kind: project_task
-
-Major deliverables:
-
-1. Expose `GetMainHealth` and `boss engine main-status [--json]` projecting Merge Manager's `MainHealthSnapshot` (per-gate Linux and macOS verdicts, `head_sha`, `last_green_sha`, trial vs enforce mode, suspected breaking PRs, active breakage or flake repair status, and attempt counts).
-2. Render a compact `main-ci-pill` and detail popover in `ContentViewChrome.swift`, add one-click Select Repair Card and Open Build/PR actions to `EngineHealthBanner`, link `waiting_main_ci` cards in `WorkCardStatus.swift` to the active `main` repair short ID, and deliver foreground-interrupting macOS escalation alerts in `ReviewNotificationCenter.swift`.
-3. Verify healthy, trial-held, repairing, waiting-card, and escalated states with parser/unit tests and registered quiet component captures.
-
-Likely changed files:
-
-- `tools/boss/protocol/src/types/main_watch.rs`
-- `tools/boss/protocol/src/wire/requests.rs`
-- `tools/boss/protocol/src/wire/sorted_request_variants_test.rs`
-- `tools/boss/protocol/src/request_contract.rs`
-- `tools/boss/protocol/src/request_contract_tests.rs`
-- `tools/boss/engine/worker-policy/src/policy.rs`
-- `tools/boss/engine/app/src/app/dispatch.rs`
-- `tools/boss/engine/app/src/app/read_admission/lane.rs`
-- `tools/boss/engine/app/src/app/background_confinement.rs`
-- `tools/boss/cli/src/engine_cmds.rs`
-- `tools/boss/app-macos/Sources/Models.swift`
-- `tools/boss/app-macos/Sources/EngineClient+Parsers.swift`
-- `tools/boss/app-macos/Sources/ContentViewChrome.swift`
-- `tools/boss/app-macos/Sources/WorkCardStatus.swift`
-- `tools/boss/app-macos/Sources/ReviewNotificationCenter.swift`
-- `tools/boss/app-macos/Sources/ChatViewModel.swift`
-- `tools/boss/app-macos/Tests/BossTests/MainCiStatusTests.swift` (new)
-- `tools/boss/app-macos/BUILD.bazel`
-
-Estimated size: ~18 files / ~1050 changed lines
-
-Reasoning: Provides operator visibility and foreground macOS escalation interrupts for "lands ready PRs without a long queue wait and automatically fixes conflicts, breakages and flaky tests so that main stays healthy", complementing standalone `merge-manager status` with native Boss board and window-chrome projection.
-
-Scope: in-scope
-
-Effort: medium
-
-Dependencies: Connect Boss to merge-manager for landing handoff, prioritized breakage repairs, and owner escalation, Detect and repair main flaky tests with BEP cache-aware reports and repeated-run proof
-
-### Validate trial and enforce modes on live failures and historical replays to calibrate queue-off thresholds
-
-Exercise standalone and Boss-connected `merge-manager` first in `trial` mode (proposing without landing) and then in `enforce` mode across isolated-repo conflict replays and live `spinyfin/mono` failures with the production merge queue still ON, auditing every repair diff for silent wrong fixes and deriving the numeric thresholds for turning the queue off and back on.
+Time-gated post-burn-in investigation triggered once >= 14 days of automated `merge-manager.db` ledger entries and >= 15 replay episodes exist (no single worker sleeps through the 14-day window; `merge-manager audit --export-ledger` records evidence automatically while the owner flips `trial` -> `enforce`).
 
 Task kind: investigation
 
 Major deliverables:
 
-1. Build a replay harness driving at least 15 stratified December 2026 queue-caught conflict and platform-escape episodes (textual/mechanical conflicts, compile/Clippy collisions, test-expectation drifts, 3,000-line file-limit crossings, and mono#5283/mono#5329 macOS escapes) through both standalone `merge-manager` and Boss-integrated `merge-manager` on an isolated scratch repository, alongside a >= 14-day trial-then-enforce burn-in on `spinyfin/mono` with the production merge queue kept ON.
-2. Publish `tools/boss/docs/investigations/merge-manager-proof-ledger.md` reporting pre-land catch rates, automatic repair share by class, stage-by-stage median and p90 break-to-green times, a complete semantic audit of every proposed/merged repair (`harmful_count` required to be zero), a recalibrated 120-merge / 8-breakage day figure, and concrete numeric queue-off and queue-back-on thresholds derived from those measured results.
+1. Once at least 14 days of automated `merge-manager audit --export-ledger` records (with `spinyfin/mono`'s merge queue kept ON, after the owner switches `main_auto_merge_repairs` from `trial` to `enforce` on clean early proposals) and the >= 15 `replay-harness` episodes are recorded, audit every proposed and merged repair diff for silent wrong fixes (`harmful_count == 0` required alongside >= 15 real episodes).
+2. Publish `tools/boss/docs/investigations/merge-manager-proof-ledger.md` reporting measured outcome metrics against today's baselines (requested-merge-to-landed vs 28.9 min median / 88 min p90, time to repair landing vs confirmed green, repair share by class for breakages and flakes, cumulative red hours, and recalibrated 120-merge / 8-breakage totals) and proposing empirically derived numeric queue-off and queue-back-on thresholds.
 
 Likely changed files:
 
-- `tools/merge-manager/tests/replay_harness.rs` (new)
-- `tools/merge-manager/core/BUILD.bazel`
 - `tools/boss/docs/investigations/merge-manager-proof-ledger.md` (new)
 - `tools/boss/docs/designs/merge-manager-land-changes-fast-and-keep-main-green.md`
 
-Estimated size: ~4 files / ~800 changed lines
+Estimated size: ~2 files / ~350 changed lines
 
-Reasoning: Proves trial and enforce behavior on real and replayed failures before the owner acts on turning the merge queue off for "lands ready PRs without a long queue wait and automatically fixes conflicts, breakages and flaky tests so that main stays healthy", deriving cutover and rollback thresholds from evidence rather than guesses.
+Reasoning: Produces the empirical cutover and rollback decision record for "lands ready PRs without a long queue wait and automatically fixes conflicts, breakages and flaky tests so that main stays healthy", deriving queue-off and queue-back-on thresholds from recorded live and replayed results rather than guesses.
 
 Scope: in-scope
 
-Effort: large
+Effort: medium
 
-Dependencies: Connect Boss to merge-manager for landing handoff, prioritized breakage repairs, and owner escalation, Detect and repair main flaky tests with BEP cache-aware reports and repeated-run proof, Start new workspaces and local rebases from the known-good main-green commit, Surface merge-manager main health, breaking PRs, and active repairs in CLI and macOS app
+Dependencies: Build and run isolated conflict and platform-escape replay harness for Phase 1 proof, Detect and repair main flaky tests with input-digest witnesses and triggering-condition proof, Start new workspaces and local rebases strictly from verified main-green commits
 
 Non-blocking merge-order hints:
 
-- Connect Boss to merge-manager for landing handoff, prioritized breakage repairs, and owner escalation / Start new workspaces and local rebases from the known-good main-green commit: Both entries can run in parallel after pre-land-checks-and-watching and share incidental edits in tools/boss/engine/dispatch/src/coordinator/execution.rs (identifying main-repair runs vs positioning ordinary spawns onto last_green_sha); whichever lands second must forward-port the first entry's spawn predicate preservingly.
-- Start new workspaces and local rebases from the known-good main-green commit / Surface merge-manager main health, breaking PRs, and active repairs in CLI and macOS app: Both entries register one read-only engine request (GetMainBase and GetMainHealth) across tools/boss/protocol/src/wire/requests.rs, request_contract.rs, worker-policy, and tools/boss/cli/src/engine_cmds.rs; whichever merges second must keep both sorted request variants and CLI subcommands.
+- Implement pre-land conflict and size gates and head-bound GitHub landing / Implement quota-safe main watching, catch-up, classification, and main-green publishing: Both entries are independent and can run in parallel after `merge-manager-component-boundary`, sharing thin wiring edits in `tools/merge-manager/core/BUILD.bazel`, `tools/merge-manager/core/src/service.rs`, and `tools/merge-manager/cli/src/main.rs`; whichever merges second must preserve both modules and subcommands.
+- Wire prioritized Boss breakage repair workers, context snapshots, and active escalation / Start new workspaces and local rebases strictly from verified main-green commits: Both entries depend on `boss-bridge-and-cutover` and can run in parallel afterward; they share incidental edits in `tools/boss/engine/merge-manager-bridge/src/lib.rs` and `tools/boss/engine/dispatch/src/coordinator/execution.rs` (repair dispatch vs. verified `last_green_sha` spawn positioning); whichever lands second must keep both.
