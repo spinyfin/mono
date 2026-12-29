@@ -1,11 +1,14 @@
 //! Native background-task lifecycles. Assistant text is never a task signal.
 //!
-//! Claude records Bash's `backgroundTaskId`, Monitor's `taskId`, and async
-//! Agent/Task launches (`isAsync` / `status: "async_launched"` with `agentId`
-//! or `tool_use_id`), and clears them on terminal `toolUseResult.task`,
-//! `TaskStop`, or `<task-notification>` records independently of whether
-//! another model turn starts. An unfollowable Claude background launch sets
-//! `has_untracked_launch` so probes report indeterminate rather than zero.
+//! Claude records Bash's `backgroundTaskId`, Monitor launches (`taskId` with
+//! `timeoutMs` / `persistent`, or a `Monitor` tool use), async Agent/Task
+//! launches (`isAsync` / `status: "async_launched"` with `agentId` or
+//! `tool_use_id`), and SendMessage resumes (`resumedAgentId`). It clears them
+//! on terminal `toolUseResult.task`, `TaskStop`, or `<task-notification>`
+//! records — including a Monitor expiry event with no `<status>` tag —
+//! independently of whether another model turn starts. An unfollowable Claude
+//! background launch sets `has_untracked_launch` so probes report indeterminate
+//! rather than zero.
 //! Codex records yielded command results and later correlated results.
 //! Antigravity has its own RUNNING/completion rows. Other harnesses do not
 //! currently expose a background-task lifecycle here; absence of evidence is
@@ -27,6 +30,9 @@ struct ClaudeBackgroundTasks {
     running: HashMap<String, i64>,
     /// Secondary ids (e.g. `tool_use_id`) mapped to the primary tracked task id.
     aliases: HashMap<String, String>,
+    /// `tool_use` id → tool name, so a later result can be recognised as Monitor
+    /// even when `timeoutMs` / `persistent` are absent from `toolUseResult`.
+    tool_names: HashMap<String, String>,
     /// Set when a background launch lacks any trackable identifier so probes
     /// stay indeterminate rather than reporting zero live tasks.
     untracked_launch: bool,
@@ -113,6 +119,9 @@ impl BackgroundTaskCorrelation {
             }
             BackgroundTaskHarness::Claude => {}
         }
+        if raw["type"] == "assistant" {
+            remember_claude_tool_uses(&raw, &mut self.claude.tool_names);
+        }
         let epoch = raw
             .get("timestamp")
             .and_then(Value::as_str)
@@ -142,15 +151,28 @@ impl BackgroundTaskCorrelation {
                 let bg_id = non_empty_str(result.get("backgroundTaskId"));
                 let task_id = non_empty_str(result.get("taskId")).filter(|_| !is_terminal);
                 let agent_id = non_empty_str(result.get("agentId"));
+                let resumed_id = non_empty_str(result.get("resumedAgentId"));
                 let is_async =
                     result.get("isAsync").and_then(Value::as_bool) == Some(true) || status == Some("async_launched");
                 let tool_use_id = first_tool_result_id(&raw);
+                let originating_tool = originating_claude_tool(&raw, tool_use_id, &self.claude.tool_names);
+                let is_monitor = originating_tool == Some("Monitor")
+                    || result.contains_key("timeoutMs")
+                    || result.contains_key("persistent");
 
                 if let Some(id) = bg_id {
                     self.claude.running.entry(id.to_owned()).or_insert(epoch);
                 }
-                if let Some(id) = task_id {
+                if let Some(id) = task_id.filter(|_| is_monitor || is_async) {
                     self.claude.running.entry(id.to_owned()).or_insert(epoch);
+                }
+                if let Some(id) = resumed_id {
+                    self.claude.running.entry(id.to_owned()).or_insert(epoch);
+                    if let Some(tuid) = tool_use_id
+                        && tuid != id
+                    {
+                        self.claude.aliases.insert(tuid.to_owned(), id.to_owned());
+                    }
                 }
                 if is_async {
                     if let Some(id) = agent_id {
@@ -168,13 +190,9 @@ impl BackgroundTaskCorrelation {
                         }
                     }
                 }
-                if result
-                    .get("backgroundTaskId")
-                    .is_some_and(|v| !v.is_null() && v.as_str().is_none_or(|s| s.trim().is_empty()))
-                    || result
-                        .get("taskId")
-                        .is_some_and(|v| !v.is_null() && v.as_str().is_none_or(|s| s.trim().is_empty()))
-                        && !is_terminal
+                if present_but_not_nonempty_str(result, "backgroundTaskId")
+                    || ((is_monitor || is_async) && present_but_not_nonempty_str(result, "taskId") && !is_terminal)
+                    || present_but_not_nonempty_str(result, "resumedAgentId")
                 {
                     self.claude.untracked_launch = true;
                 }
@@ -195,7 +213,7 @@ impl BackgroundTaskCorrelation {
         };
         if let Some(text) = notification
             && let Some(body) = text.trim_start().strip_prefix("<task-notification>")
-            && matches!(tag(body, "status"), Some("completed" | "failed" | "killed"))
+            && is_terminal_task_notification(body)
         {
             if let Some(id) = tag(body, "task-id") {
                 self.clear_claude_task(id);
@@ -209,6 +227,45 @@ impl BackgroundTaskCorrelation {
 
 fn non_empty_str(value: Option<&Value>) -> Option<&str> {
     value.and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty())
+}
+
+fn present_but_not_nonempty_str(result: &serde_json::Map<String, Value>, key: &str) -> bool {
+    result
+        .get(key)
+        .is_some_and(|v| !v.is_null() && v.as_str().is_none_or(|s| s.trim().is_empty()))
+}
+
+fn remember_claude_tool_uses(raw: &Value, tool_names: &mut HashMap<String, String>) {
+    let Some(items) = raw.pointer("/message/content").and_then(Value::as_array) else {
+        return;
+    };
+    for item in items {
+        if item.get("type").and_then(Value::as_str) != Some("tool_use") {
+            continue;
+        }
+        let Some(id) = non_empty_str(item.get("id")) else {
+            continue;
+        };
+        let Some(name) = non_empty_str(item.get("name")) else {
+            continue;
+        };
+        tool_names.insert(id.to_owned(), name.to_owned());
+    }
+}
+
+fn originating_claude_tool<'a>(
+    raw: &'a Value,
+    tool_use_id: Option<&str>,
+    tool_names: &'a HashMap<String, String>,
+) -> Option<&'a str> {
+    tool_use_id
+        .and_then(|id| tool_names.get(id).map(String::as_str))
+        .or_else(|| non_empty_str(raw.get("tool_name")))
+}
+
+fn is_terminal_task_notification(body: &str) -> bool {
+    matches!(tag(body, "status"), Some("completed" | "failed" | "killed"))
+        || tag(body, "event").is_some_and(|event| event.contains("Monitor expired"))
 }
 
 fn first_tool_result_id(raw: &Value) -> Option<&str> {
@@ -344,6 +401,7 @@ mod tests {
     #[test]
     fn claude_monitor_task_id_launch_and_completion() {
         let mut tasks = BackgroundTaskCorrelation::new(BackgroundTaskHarness::Claude);
+        // Launch shape from Claude Code transcripts: `{taskId, timeoutMs, persistent}`.
         tasks.apply_line(
             &json!({
                 "type": "user",
@@ -381,7 +439,9 @@ mod tests {
             &json!({
                 "type": "user",
                 "toolUseResult": {
-                    "taskId": "mon-1"
+                    "taskId": "mon-1",
+                    "timeoutMs": 30000,
+                    "persistent": false
                 }
             })
             .to_string(),
@@ -391,13 +451,16 @@ mod tests {
             &json!({
                 "type": "user",
                 "toolUseResult": {
-                    "taskId": "mon-2"
+                    "taskId": "mon-2",
+                    "timeoutMs": 60000,
+                    "persistent": true
                 }
             })
             .to_string(),
             101,
         );
         assert!(tasks.has_blocking_task_since(0));
+        // TaskStop shape from Claude Code transcripts: `{message, task_id, task_type}`.
         tasks.apply_line(
             &json!({
                 "type": "user",
@@ -419,6 +482,188 @@ mod tests {
             })
             .to_string(),
             200,
+        );
+        assert!(!tasks.has_blocking_task_since(0));
+    }
+
+    #[test]
+    fn claude_monitor_expiry_notification_clears_without_status() {
+        let mut tasks = BackgroundTaskCorrelation::new(BackgroundTaskHarness::Claude);
+        tasks.apply_line(
+            &json!({
+                "type": "user",
+                "toolUseResult": {
+                    "taskId": "b7k2n9",
+                    "timeoutMs": 30000,
+                    "persistent": false
+                }
+            })
+            .to_string(),
+            100,
+        );
+        assert!(tasks.has_blocking_task_since(0));
+        // Live Monitor events have an `<event>` tag and no `<status>`; they
+        // must not clear the watch.
+        tasks.apply_line(
+            &json!({
+                "type": "queue-operation",
+                "operation": "enqueue",
+                "content": "<task-notification>\n<task-id>b7k2n9</task-id>\n<summary>log line</summary>\n<event>ready</event>\n</task-notification>"
+            })
+            .to_string(),
+            150,
+        );
+        assert!(tasks.has_blocking_task_since(0));
+        // Expiry shape from Claude Code transcripts: `<task-id>`, `<summary>`,
+        // `<event>[Monitor expired after ...]`, and no `<status>` tag.
+        tasks.apply_line(
+            &json!({
+                "type": "queue-operation",
+                "operation": "enqueue",
+                "content": "<task-notification>\n<task-id>b7k2n9</task-id>\n<summary>Monitor expired after 30s</summary>\n<event>[Monitor expired after 30s with no events delivered.]</event>\n</task-notification>"
+            })
+            .to_string(),
+            200,
+        );
+        assert!(!tasks.has_blocking_task_since(0));
+        assert!(!tasks.has_untracked_launch());
+    }
+
+    #[test]
+    fn claude_monitor_launch_recognised_by_originating_tool_name() {
+        let mut tasks = BackgroundTaskCorrelation::new(BackgroundTaskHarness::Claude);
+        tasks.apply_line(
+            &json!({
+                "type": "assistant",
+                "message": {
+                    "content": [
+                        {
+                            "type": "tool_use",
+                            "id": "toolu_mon_1",
+                            "name": "Monitor",
+                            "input": { "command": "tail -f /tmp/log" }
+                        }
+                    ]
+                }
+            })
+            .to_string(),
+            90,
+        );
+        tasks.apply_line(
+            &json!({
+                "type": "user",
+                "message": {
+                    "content": [
+                        {
+                            "type": "tool_result",
+                            "tool_use_id": "toolu_mon_1",
+                            "content": "Monitor started"
+                        }
+                    ]
+                },
+                "toolUseResult": { "taskId": "mon-by-name" }
+            })
+            .to_string(),
+            100,
+        );
+        assert!(tasks.has_blocking_task_since(0));
+        assert!(!tasks.has_untracked_launch());
+    }
+
+    #[test]
+    fn claude_task_update_result_is_not_a_launch() {
+        let mut tasks = BackgroundTaskCorrelation::new(BackgroundTaskHarness::Claude);
+        tasks.apply_line(
+            &json!({
+                "type": "user",
+                "toolUseResult": {
+                    "success": true,
+                    "taskId": "todo-1",
+                    "updatedFields": { "subject": "rewrite the parser" },
+                    "statusChange": { "from": "pending", "to": "in_progress" }
+                }
+            })
+            .to_string(),
+            100,
+        );
+        assert!(!tasks.has_blocking_task_since(0));
+        assert!(!tasks.has_untracked_launch());
+    }
+
+    #[test]
+    fn claude_send_message_resume_tracks_until_next_completion() {
+        let mut tasks = BackgroundTaskCorrelation::new(BackgroundTaskHarness::Claude);
+        tasks.apply_line(
+            &json!({
+                "type": "user",
+                "message": {
+                    "content": [
+                        {
+                            "type": "tool_result",
+                            "tool_use_id": "toolu_agent_1",
+                            "content": "Async agent launched successfully."
+                        }
+                    ]
+                },
+                "toolUseResult": {
+                    "isAsync": true,
+                    "status": "async_launched",
+                    "agentId": "a564c8bb15a6e8912"
+                }
+            })
+            .to_string(),
+            100,
+        );
+        assert!(tasks.has_blocking_task_since(0));
+        tasks.apply_line(
+            &json!({
+                "type": "user",
+                "isMeta": true,
+                "origin": { "kind": "task-notification" },
+                "message": {
+                    "content": "<task-notification>\n<task-id>a564c8bb15a6e8912</task-id>\n<status>completed</status>\n</task-notification>"
+                }
+            })
+            .to_string(),
+            200,
+        );
+        assert!(!tasks.has_blocking_task_since(0));
+        // SendMessage result shape from Claude Code transcripts:
+        // `{success, message, resumedAgentId}`.
+        tasks.apply_line(
+            &json!({
+                "type": "user",
+                "message": {
+                    "content": [
+                        {
+                            "type": "tool_result",
+                            "tool_use_id": "toolu_send_1",
+                            "content": "Resumed agent"
+                        }
+                    ]
+                },
+                "toolUseResult": {
+                    "success": true,
+                    "message": "Resumed agent a564c8bb15a6e8912",
+                    "resumedAgentId": "a564c8bb15a6e8912"
+                }
+            })
+            .to_string(),
+            300,
+        );
+        assert!(tasks.has_blocking_task_since(0));
+        assert!(!tasks.has_untracked_launch());
+        tasks.apply_line(
+            &json!({
+                "type": "user",
+                "isMeta": true,
+                "origin": { "kind": "task-notification" },
+                "message": {
+                    "content": "<task-notification>\n<tool-use-id>toolu_send_1</tool-use-id>\n<status>completed</status>\n</task-notification>"
+                }
+            })
+            .to_string(),
+            400,
         );
         assert!(!tasks.has_blocking_task_since(0));
     }
