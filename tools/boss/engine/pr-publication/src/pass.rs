@@ -6,7 +6,7 @@
 //! also says, on the work item, when a draft has been left with nothing that
 //! will publish it.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use anyhow::Result;
 use boss_engine_storage_values::attention_kinds::PR_DRAFT_UNPUBLISHED;
@@ -40,10 +40,47 @@ impl DraftPrPublisher<'_> {
         declarations_required: bool,
         now: i64,
     ) -> PassReport {
+        self.publish_ready_for(watches, probes, None, declarations_required, now)
+            .await
+    }
+
+    /// Publish every watched draft whose conditions now hold. When
+    /// `expected_urls` is `Some`, a missing probe is logged only for non-manual
+    /// watches in that set so targeted passes do not log false omissions.
+    pub async fn publish_ready_for(
+        &self,
+        watches: &[DraftWatch],
+        probes: &HashMap<String, Result<PrLifecycleProbe, String>>,
+        expected_urls: Option<&HashSet<String>>,
+        declarations_required: bool,
+        now: i64,
+    ) -> PassReport {
         let mut report = PassReport::default();
         for watch in watches {
-            let Some(Ok(probe)) = probes.get(&watch.pr_url) else {
-                continue;
+            let probe = match probes.get(&watch.pr_url) {
+                Some(Ok(probe)) => probe,
+                Some(Err(error)) => {
+                    tracing::warn!(
+                        pr_url = %watch.pr_url,
+                        work_item_id = %watch.work_item_id,
+                        manual = watch.manual,
+                        owned = watch.owned,
+                        %error,
+                        "draft publication skipped: probe failed",
+                    );
+                    continue;
+                }
+                None => {
+                    if !watch.manual && expected_urls.is_none_or(|urls| urls.contains(&watch.pr_url)) {
+                        tracing::warn!(
+                            pr_url = %watch.pr_url,
+                            work_item_id = %watch.work_item_id,
+                            owned = watch.owned,
+                            "draft publication skipped: probe absent",
+                        );
+                    }
+                    continue;
+                }
             };
             if let Err(error) = self
                 .advance(watch, probe, declarations_required, now, &mut report)

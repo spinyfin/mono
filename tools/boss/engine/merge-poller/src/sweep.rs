@@ -440,12 +440,20 @@ pub(crate) async fn reconcile_batch_unlocked(
         )
         .await;
     }
+    let expected_probe_urls: std::collections::HashSet<String> = probe_urls.iter().cloned().collect();
     drafts
-        .publish(host, work_db, publisher, &probe_results, &HashMap::new())
+        .publish(
+            host,
+            work_db,
+            publisher,
+            &probe_results,
+            &HashMap::new(),
+            Some(&expected_probe_urls),
+        )
         .await;
     if let Some(host) = host {
         let due = host
-            .reconcile_ci_continuations(work_db, publisher, &probe_results)
+            .reconcile_ci_continuations(work_db, publisher, &probe_results, Some(&expected_probe_urls))
             .await;
         if let Some(handler) = completion_handler {
             for row in &due {

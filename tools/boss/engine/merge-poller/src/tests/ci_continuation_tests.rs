@@ -477,6 +477,7 @@ impl crate::SweepHost for ReconcileContinuationHost {
         work_db: &WorkDb,
         _publisher: &dyn ExecutionPublisher,
         probes: &HashMap<String, Result<PrLifecycleProbe, String>>,
+        _expected_urls: Option<&std::collections::HashSet<String>>,
     ) -> Vec<boss_work_db::CiContinuation> {
         for (url, result) in probes {
             if let Ok(probe) = result

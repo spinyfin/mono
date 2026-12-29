@@ -143,27 +143,39 @@ pub enum CiContinuationBlocker {
     LaterWriter,
 }
 
-pub(crate) type DiagnosticKeys = std::collections::HashMap<(String, String), std::collections::HashSet<String>>;
+#[derive(Default)]
+pub(crate) struct DiagnosticKeys {
+    entries: std::collections::HashMap<(String, String), std::collections::HashSet<String>>,
+    latest_head: std::collections::HashMap<String, String>,
+}
 
 impl WorkDb {
-    /// Keep diagnostic memory bounded by the accepted and observed heads of
-    /// open holds. This state is shared across clones, and starts fresh after
-    /// an engine restart so the new log contains the current reason too.
+    /// Keep diagnostic memory bounded by the accepted, observed, and latest
+    /// diagnostically probed heads of open holds. This state is shared across
+    /// clones, and starts fresh after an engine restart so the new log contains
+    /// the current reason too.
     pub fn retain_ci_continuation_diagnostics(&self, rows: &[CiContinuation]) {
-        self.ci_continuation_diagnostics
-            .lock()
-            .unwrap()
-            .retain(|(url, head), _| {
-                rows.iter()
-                    .any(|row| &row.pr_url == url && (head == &row.head || head == &row.accepted_head))
-            });
+        let mut state = self.ci_continuation_diagnostics.lock().unwrap();
+        state
+            .latest_head
+            .retain(|url, _| rows.iter().any(|row| &row.pr_url == url));
+        let DiagnosticKeys { entries, latest_head } = &mut *state;
+        entries.retain(|(url, head), _| {
+            rows.iter().any(|row| {
+                &row.pr_url == url
+                    && (head == &row.head
+                        || head == &row.accepted_head
+                        || latest_head.get(url).is_some_and(|latest| latest == head))
+            })
+        });
     }
 
     /// Whether this is the first report of this head and reason.
     pub fn first_ci_continuation_diagnostic(&self, pr_url: &str, head: &str, reason: &str) -> bool {
-        self.ci_continuation_diagnostics
-            .lock()
-            .unwrap()
+        let mut state = self.ci_continuation_diagnostics.lock().unwrap();
+        state.latest_head.insert(pr_url.to_owned(), head.to_owned());
+        state
+            .entries
             .entry((pr_url.to_owned(), head.to_owned()))
             .or_default()
             .insert(reason.to_owned())

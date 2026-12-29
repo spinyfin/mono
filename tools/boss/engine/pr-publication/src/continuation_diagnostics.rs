@@ -62,6 +62,10 @@ impl Drop for Evaluation<'_> {
     }
 }
 
+fn is_routine(reason: &str) -> bool {
+    matches!(reason, "parked" | "merge_conflict") || reason.ends_with(":Pending") || reason.ends_with(":Failed")
+}
+
 pub(crate) fn held(
     db: &WorkDb,
     row: &CiContinuation,
@@ -73,20 +77,39 @@ pub(crate) fn held(
     if !db.first_ci_continuation_diagnostic(&row.pr_url, head, reason) {
         return;
     }
-    tracing::warn!(
-        pr_url = %row.pr_url,
-        work_item_id = %row.work_item_id,
-        delivering_item_id = %row.delivering_item_id,
-        execution_id = %row.execution_id,
-        head,
-        accepted_head = %row.accepted_head,
-        state = ?row.state,
-        reason,
-        ?evidence,
-        node_id = ?probe.and_then(|p| p.node_id.as_deref()),
-        is_draft = ?probe.and_then(|p| p.is_draft),
-        lifecycle = ?probe.map(|p| &p.state),
-        checks = ?probe.and_then(|p| p.ci_checks.as_ref()),
-        "CI continuation held",
-    );
+    if is_routine(reason) {
+        tracing::info!(
+            pr_url = %row.pr_url,
+            work_item_id = %row.work_item_id,
+            delivering_item_id = %row.delivering_item_id,
+            execution_id = %row.execution_id,
+            head,
+            accepted_head = %row.accepted_head,
+            state = ?row.state,
+            reason,
+            ?evidence,
+            node_id = ?probe.and_then(|p| p.node_id.as_deref()),
+            is_draft = ?probe.and_then(|p| p.is_draft),
+            lifecycle = ?probe.map(|p| &p.state),
+            checks = ?probe.and_then(|p| p.ci_checks.as_ref()),
+            "CI continuation held",
+        );
+    } else {
+        tracing::warn!(
+            pr_url = %row.pr_url,
+            work_item_id = %row.work_item_id,
+            delivering_item_id = %row.delivering_item_id,
+            execution_id = %row.execution_id,
+            head,
+            accepted_head = %row.accepted_head,
+            state = ?row.state,
+            reason,
+            ?evidence,
+            node_id = ?probe.and_then(|p| p.node_id.as_deref()),
+            is_draft = ?probe.and_then(|p| p.is_draft),
+            lifecycle = ?probe.map(|p| &p.state),
+            checks = ?probe.and_then(|p| p.ci_checks.as_ref()),
+            "CI continuation held",
+        );
+    }
 }

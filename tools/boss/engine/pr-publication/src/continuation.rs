@@ -6,7 +6,7 @@
 //! failure stays with the CI watch, and admitting the owed review with the
 //! caller.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use anyhow::Result;
 use boss_engine_storage_values::attention_kinds::PR_CI_CONTINUATION_STALLED;
@@ -45,6 +45,18 @@ impl DraftPrPublisher<'_> {
         probes: &HashMap<String, Result<PrLifecycleProbe, String>>,
         now: i64,
     ) -> ContinuationReport {
+        self.reconcile_ci_continuations_for(probes, None, now).await
+    }
+
+    /// Reconcile open CI continuations against `probes`. When `expected_urls`
+    /// is `Some`, only those URLs are treated as missing a probe if absent from
+    /// `probes`, avoiding false `probe_absent` diagnostics on targeted passes.
+    pub async fn reconcile_ci_continuations_for(
+        &self,
+        probes: &HashMap<String, Result<PrLifecycleProbe, String>>,
+        expected_urls: Option<&HashSet<String>>,
+        now: i64,
+    ) -> ContinuationReport {
         let mut report = ContinuationReport::default();
         match self.db.retire_finished_ci_continuations() {
             Ok(retired) => {
@@ -70,8 +82,9 @@ impl DraftPrPublisher<'_> {
                 diagnostics::held(self.db, &row, None, &row.head, "parked", &());
                 continue;
             }
+            let expected_probe = expected_urls.is_none_or(|urls| urls.contains(&row.pr_url));
             match probes.get(&row.pr_url) {
-                None => diagnostics::held(self.db, &row, None, &row.head, "probe_absent", &()),
+                None if expected_probe => diagnostics::held(self.db, &row, None, &row.head, "probe_absent", &()),
                 Some(Err(error)) => diagnostics::held(self.db, &row, None, &row.head, "probe_failed", error),
                 _ => {}
             }
