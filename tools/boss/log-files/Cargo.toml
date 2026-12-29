@@ -8,8 +8,13 @@ workspace = "../../.."
 anyhow = { workspace = true }
 bon = { workspace = true }
 boss-engine-utils = { path = "../engine/utils" }
+boss-task-scope = { path = "../engine/task-scope" }
 chrono = { workspace = true }
+serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }
+tokio = { workspace = true, features = ["macros", "rt", "sync", "time"] }
+tracing = { workspace = true }
 
 [dev-dependencies]
 tempfile = { workspace = true }
+tokio = { workspace = true, features = ["macros", "rt", "rt-multi-thread", "sync"] }

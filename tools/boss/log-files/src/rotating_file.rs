@@ -18,7 +18,7 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
-use boss_log_files::{next_rotated_path, rotated_segments};
+use crate::{next_rotated_path, rotated_segments};
 
 /// Open (or create) `path` for appending, creating its parent if needed.
 pub fn open_append_file(path: &Path) -> io::Result<File> {
@@ -224,7 +224,7 @@ mod tests {
         let dir = TempDir::new().unwrap();
         let path = dir.path().join("engine.log");
         for timestamp in 1_000..1_005 {
-            fs::write(boss_log_files::rotated_segment_path(&path, timestamp), b"old").unwrap();
+            fs::write(crate::rotated_segment_path(&path, timestamp), b"old").unwrap();
         }
 
         // Startup prunes independently of a new write, so repeated starts

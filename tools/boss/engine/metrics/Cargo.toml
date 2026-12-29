@@ -14,7 +14,7 @@ bon = { workspace = true }
 boss-engine-metrics-registry = { path = "../metrics-registry" }
 tokio = { workspace = true, features = ["full"] }
 tracing = { workspace = true }
-boss-engine-day-rotated-log = { path = "../day-rotated-log" }
+boss-log-files = { path = "../../log-files" }
 boss-engine-utils = { path = "../utils" }
 boss-protocol = { path = "../../protocol" }
 serde = { workspace = true, features = ["derive"] }

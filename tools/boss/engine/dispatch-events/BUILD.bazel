@@ -20,7 +20,6 @@ rust_library(
         "//tools/boss/engine/work-db:__pkg__",
     ],
     deps = [
-        "//tools/boss/engine/jsonl-append",
         "//tools/boss/engine/utils",
         "//tools/boss/log-files",
     ] + all_crate_deps(
@@ -35,7 +34,6 @@ rust_test(
     crate = ":dispatch-events",
     edition = "2024",
     deps = [
-        "//tools/boss/engine/jsonl-append",
         "//tools/boss/engine/utils",
         "//tools/boss/log-files",
     ] + all_crate_deps(

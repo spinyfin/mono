@@ -70,7 +70,7 @@
 //! `IsolationPaths::resolve_diagnostics_dir`.) The directory is resolved once
 //! at startup and installed with [`install_global`]. Rotation,
 //! retention, and the background-writer task are the generic machinery in
-//! the generic `boss_engine_day_rotated_log` crate, shared with `crate::ipc_log`.
+//! the generic `boss_log_files::day_rotated_log` module, shared with `crate::ipc_log`.
 //!
 //! # Correlation
 //!
@@ -92,7 +92,7 @@ use std::time::Instant;
 
 use serde::Serialize;
 
-use boss_engine_day_rotated_log::DayRotatedLogger;
+use boss_log_files::day_rotated_log::DayRotatedLogger;
 
 use crate::population_progress::{ProgressReporter, ProgressSink, SLOW_POPULATION_MS, SlowPopulation};
 
@@ -232,7 +232,7 @@ pub struct EnginePopulationRecord {
     pub owners: Option<i64>,
 }
 
-impl boss_engine_day_rotated_log::TimestampedRecord for EnginePopulationRecord {
+impl boss_log_files::day_rotated_log::TimestampedRecord for EnginePopulationRecord {
     fn ts_epoch_ms(&self) -> u128 {
         self.ts_epoch_ms
     }
@@ -437,7 +437,7 @@ impl PopulationTrace {
         let cpu_ms = self.take_stage_cpu_ms(segment::DB_AI_REVIEW_STATE);
         self.segments.push(
             PendingSegment::builder()
-                .ts_epoch_ms(boss_engine_day_rotated_log::now_ms())
+                .ts_epoch_ms(boss_log_files::day_rotated_log::now_ms())
                 .segment(segment::DB_AI_REVIEW_STATE)
                 .duration_ms(duration_ms)
                 .maybe_cpu_ms(cpu_ms)
@@ -465,7 +465,7 @@ impl PopulationTrace {
         }
         self.segments.push(
             PendingSegment::builder()
-                .ts_epoch_ms(boss_engine_day_rotated_log::now_ms())
+                .ts_epoch_ms(boss_log_files::day_rotated_log::now_ms())
                 .segment(segment)
                 .duration_ms(duration_ms)
                 .rows((cache_hits + cache_misses) as i64)
@@ -592,7 +592,7 @@ impl PopulationTrace {
         let cpu_ms = self.take_stage_cpu_ms(segment);
         self.segments.push(
             PendingSegment::builder()
-                .ts_epoch_ms(boss_engine_day_rotated_log::now_ms())
+                .ts_epoch_ms(boss_log_files::day_rotated_log::now_ms())
                 .segment(segment)
                 .duration_ms(duration_ms)
                 .maybe_cpu_ms(cpu_ms)
@@ -671,7 +671,7 @@ pub fn elapsed_ms(start: Instant) -> f64 {
 const FILE_PREFIX: &str = "engine-population-timing-";
 
 /// Non-blocking, append-only day-rotated writer for the engine
-/// population-timing log. Built on [`boss_engine_day_rotated_log::DayRotatedLogger`],
+/// population-timing log. Built on [`boss_log_files::day_rotated_log::DayRotatedLogger`],
 /// the same machinery [`crate::ipc_log::IpcLogger`] uses.
 pub struct PopulationTimingLog {
     inner: DayRotatedLogger<EnginePopulationRecord>,
@@ -1196,7 +1196,7 @@ mod tests {
         let log = PopulationTimingLog::new(dir.path());
 
         log.emit(EnginePopulationRecord {
-            ts_epoch_ms: boss_engine_day_rotated_log::now_ms(),
+            ts_epoch_ms: boss_log_files::day_rotated_log::now_ms(),
             product_id: "prod-1".to_owned(),
             request_id: "req-1".to_owned(),
             fetch_seq: Some(3),

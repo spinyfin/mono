@@ -40,7 +40,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock};
 
 use async_trait::async_trait;
-use boss_engine_jsonl_append::JsonlAppender;
+use boss_log_files::jsonl_append::JsonlAppender;
 use serde::{Deserialize, Serialize};
 use std::sync::Mutex;
 
@@ -1357,7 +1357,7 @@ pub const CURRENT_MAX_BYTES_ENV: &str = "BOSS_DISPATCH_EVENTS_MAX_BYTES";
 pub const CURRENT_MAX_FILES_ENV: &str = "BOSS_DISPATCH_EVENTS_MAX_FILES";
 
 /// Default maximum size of `current.jsonl` before it is rotated: 100 MiB.
-/// Matches `engine-trace.jsonl`'s threshold (`boss_engine_log_rotation::trace_rotation::DEFAULT_TRACE_MAX_BYTES`)
+/// Matches `engine-trace.jsonl`'s threshold (`boss_log_files::trace_rotation::DEFAULT_TRACE_MAX_BYTES`)
 /// — `current.jsonl` is the forensic surface of last resort when the engine
 /// is wedged, so retention is generous rather than minimal. At the observed
 /// growth rate of ~1.5 MB/day (116 MB accumulated over 78 days with no
@@ -1372,7 +1372,7 @@ pub const DEFAULT_CURRENT_MAX_FILES: usize = 5;
 
 /// Process-wide lock serializing the stat+rename+prune sequence in
 /// [`JsonlFileSink::maybe_rotate_current`]. Living at crate scope (rather than
-/// as an instance field), like `boss_engine_jsonl_append::APPEND_LOCK`, is
+/// as an instance field), like `boss_log_files::jsonl_append::APPEND_LOCK`, is
 /// what makes the "two concurrent emits crossing the threshold at once can't
 /// both act on a stale size" guarantee true regardless of how many
 /// `JsonlFileSink` values a caller constructs against the same or different
@@ -1442,7 +1442,7 @@ impl JsonlFileSink {
     /// `current.jsonl` is never observably absent to a concurrent reader such
     /// as `TimelineIndex::refresh`. That recreate opens with `create(true)`
     /// and `append(true)` rather than truncating: `emit`'s append path holds
-    /// only the crate-wide `boss_engine_jsonl_append::APPEND_LOCK`, not
+    /// only the crate-wide `boss_log_files::jsonl_append::APPEND_LOCK`, not
     /// `ROTATION_LOCK`, so an emit can land between the rename and the
     /// recreate and write its line into a freshly-created `current.jsonl`
     /// before this method gets to it — a truncating recreate would silently
@@ -1502,7 +1502,7 @@ impl JsonlFileSink {
 /// Ensures `path` exists without truncating it. Used to recreate the live
 /// file immediately after rotation's rename — non-truncating because an
 /// `emit` can land between that rename and this recreate (it holds only
-/// `boss_engine_jsonl_append::APPEND_LOCK`, not `ROTATION_LOCK`) and write its
+/// `boss_log_files::jsonl_append::APPEND_LOCK`, not `ROTATION_LOCK`) and write its
 /// line into a freshly-created file before this call runs; a truncating
 /// create (e.g. `tokio::fs::File::create`) would silently erase that line.
 fn recreate_live_file(path: &Path) -> std::io::Result<()> {
@@ -1629,7 +1629,7 @@ mod tests {
     }
 
     /// Rotation prunes segments beyond `max_files`, keeping only the most
-    /// recent ones — mirrors `boss_engine_log_rotation::trace_rotation::prune_old_rotated`.
+    /// recent ones — mirrors `boss_log_files::trace_rotation::prune_old_rotated`.
     #[tokio::test]
     async fn prunes_old_segments_beyond_max_files() {
         let dir = TempDir::new().unwrap();
