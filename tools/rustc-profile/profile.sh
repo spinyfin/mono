@@ -50,17 +50,35 @@ if (($# == 0)); then
     usage
     exit 2
 fi
+target_name() {
+    local label=${1#//}
+    label=${label//:/__}
+    printf '%s\n' "${label//\//_}"
+}
+
+seen_names=()
 for target in "$@"; do
     if [[ $target != //*:* ]]; then
         echo "profile.sh: name each target in full, as //package:name (got $target)" >&2
         exit 2
     fi
+    name=$(target_name "$target")
+    for seen in "${seen_names[@]+"${seen_names[@]}"}"; do
+        if [[ $seen == "$name" ]]; then
+            echo "profile.sh: targets produce the same output name '$name' (got $target)" >&2
+            exit 2
+        fi
+    done
+    seen_names+=("$name")
 done
 
+if [[ -n $out ]]; then
+    mkdir -p "$out"
+    out=$(cd "$out" && pwd)
+fi
 here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 cd "$here/../.."
 out=${out:-$(mktemp -d "${TMPDIR:-/tmp}/rustc-profile.XXXXXX")}
-mkdir -p "$out"
 out=$(cd "$out" && pwd)
 
 # rules_rust matches the part before `@` as a prefix of the target's label, so
@@ -78,7 +96,7 @@ bazel build "${flags[@]}" "--execution_log_json_file=$out/execution.json" -- "$@
 
 found=0
 for target in "$@"; do
-    name=${target##*:}
+    name=$(target_name "$target")
     # The profile directory is one of the target's outputs. One compiler
     # process writes one file into it, and because the directory is an output
     # a file from an earlier profile cannot be left in it.

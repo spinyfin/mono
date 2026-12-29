@@ -35,12 +35,14 @@ OBLIGATION = (
 class ProfileWriter:
     """Writes the single-file profile layout that rustc produces."""
 
-    def __init__(self):
+    def __init__(self, page_size=None, use_refs=False):
         header = struct.pack("<I", summarizer.FORMAT_VERSION)
         self.strings = bytearray(b"MMSD" + header)
         self.events = bytearray(b"MMES" + header)
         self.index = bytearray(b"MMSI" + header)
         self.ids = {}
+        self.page_size = page_size
+        self.use_refs = use_refs
 
     def string(self, text):
         """Store a string and return its id, which is its address."""
@@ -49,15 +51,38 @@ class ProfileWriter:
             self.strings += text.encode() + bytes([summarizer.STRING_TERMINATOR])
         return self.ids[text]
 
+    def event_string(self, label, key):
+        """Store an event id, optionally referencing a separately stored key."""
+        if not key:
+            return self.string(label)
+        if not self.use_refs:
+            return self.string(f"{label}{summarizer.ARG_SEPARATOR}{key}")
+        key_id = self.string(key)
+        cache_key = (label, key_id)
+        if cache_key not in self.ids:
+            self.ids[cache_key] = len(self.strings) + summarizer.FIRST_REGULAR_STRING_ID
+            self.strings += (
+                f"{label}{summarizer.ARG_SEPARATOR}".encode()
+                + bytes([summarizer.STRING_REF_TAG])
+                + struct.pack("<Q", key_id)
+                + bytes([summarizer.STRING_TERMINATOR])
+            )
+        return self.ids[cache_key]
+
     def interval(self, label, key, start, end, thread=1):
         """Record a query that ran on `key` from `start` to `end` seconds."""
-        event_id = self.string(f"{label}{summarizer.ARG_SEPARATOR}{key}" if key else label)
+        event_id = self.event_string(label, key)
         start *= SECOND
         end *= SECOND
         upper = ((start >> 32) << 16) | (end >> 32)
         self.events += summarizer.EVENT.pack(
             self.string(QUERY_KIND), event_id, thread, start & 0xFFFF_FFFF, end & 0xFFFF_FFFF, upper
         )
+
+    def _pages(self, stream):
+        if self.page_size is None:
+            return [stream]
+        return [stream[i : i + self.page_size] for i in range(0, len(stream), self.page_size)]
 
     def write(self, path):
         metadata = len(self.strings)
@@ -69,7 +94,8 @@ class ProfileWriter:
             (summarizer.PAGE_EVENTS, self.events),
             (summarizer.PAGE_STRING_INDEX, self.index),
         ):
-            data += bytes([tag]) + struct.pack("<I", len(stream)) + stream
+            for page in self._pages(stream):
+                data += bytes([tag]) + struct.pack("<I", len(page)) + page
         path.write_bytes(data)
 
 
@@ -78,7 +104,13 @@ class SummarizerTest(unittest.TestCase):
         temp = tempfile.TemporaryDirectory(dir=os.environ["TEST_TMPDIR"])
         self.addCleanup(temp.cleanup)
         self.path = Path(temp.name) / "fixture.mm_profdata"
-        writer = ProfileWriter()
+        self.ref_path = Path(temp.name) / "fixture-paged-refs.mm_profdata"
+        self._write_fixture(self.path)
+        self._write_fixture(self.ref_path, page_size=13, use_refs=True)
+
+    @staticmethod
+    def _write_fixture(path, page_size=None, use_refs=False):
+        writer = ProfileWriter(page_size=page_size, use_refs=use_refs)
         # rustc records an interval when it ends, so inner ones come first.
         # `slow` runs for 100 s, 40 s of it in two trait proofs.
         writer.interval("evaluate_obligation", OBLIGATION % "Hub", 10, 40)
@@ -87,46 +119,54 @@ class SummarizerTest(unittest.TestCase):
         # `fast` proves the same thing as `slow` did, in 10 s of its 50 s.
         writer.interval("evaluate_obligation", OBLIGATION % "Hub", 110, 120)
         writer.interval("check_coroutine_obligations", "fixture::b::fast", 100, 150)
-        writer.write(self.path)
+        writer.write(path)
 
     def test_self_time_excludes_the_queries_inside(self):
-        summary = summarizer.summarize(self.path)
-        self.assertEqual(summary["wall_seconds"], 150)
-        labels = summary["labels"]
-        self.assertEqual(labels["evaluate_obligation"]["self_seconds"], 50)
-        self.assertEqual(labels["evaluate_obligation"]["count"], 3)
-        self.assertEqual(labels["check_coroutine_obligations"]["self_seconds"], 100)
-        self.assertEqual(labels["check_coroutine_obligations"]["total_seconds"], 150)
+        for path in (self.path, self.ref_path):
+            with self.subTest(path=path.name):
+                summary = summarizer.summarize(path)
+                self.assertEqual(summary["wall_seconds"], 150)
+                labels = summary["labels"]
+                self.assertEqual(labels["evaluate_obligation"]["self_seconds"], 50)
+                self.assertEqual(labels["evaluate_obligation"]["count"], 3)
+                self.assertEqual(labels["check_coroutine_obligations"]["self_seconds"], 100)
+                self.assertEqual(labels["check_coroutine_obligations"]["total_seconds"], 150)
 
     def test_callers_names_the_function_that_asked(self):
-        summary = summarizer.summarize(self.path, callers_of=["evaluate_obligation"])
-        callers = summary["callers"]["evaluate_obligation"]
-        self.assertEqual(callers["parents"], {"check_coroutine_obligations": {"self_seconds": 50, "count": 3}})
-        self.assertEqual(
-            callers["items"],
-            {
-                "check_coroutine_obligations(fixture::a::slow)": {"self_seconds": 40, "count": 2},
-                "check_coroutine_obligations(fixture::b::fast)": {"self_seconds": 10, "count": 1},
-            },
-        )
+        for path in (self.path, self.ref_path):
+            with self.subTest(path=path.name):
+                summary = summarizer.summarize(path, callers_of=["evaluate_obligation"])
+                callers = summary["callers"]["evaluate_obligation"]
+                self.assertEqual(callers["parents"], {"check_coroutine_obligations": {"self_seconds": 50, "count": 3}})
+                self.assertEqual(
+                    callers["items"],
+                    {
+                        "check_coroutine_obligations(fixture::a::slow)": {"self_seconds": 40, "count": 2},
+                        "check_coroutine_obligations(fixture::b::fast)": {"self_seconds": 10, "count": 1},
+                    },
+                )
 
     def test_items_lists_the_predicates_readably(self):
-        summary = summarizer.summarize(self.path, items_for=["evaluate_obligation"])
-        self.assertEqual(
-            summary["items"]["evaluate_obligation"],
-            [
-                {"item": "<Hub as std::marker::Send> where ['a: 'b]", "self_seconds": 40, "count": 2},
-                {"item": "<Leaf as std::marker::Send> where ['a: 'b]", "self_seconds": 10, "count": 1},
-            ],
-        )
+        for path in (self.path, self.ref_path):
+            with self.subTest(path=path.name):
+                summary = summarizer.summarize(path, items_for=["evaluate_obligation"])
+                self.assertEqual(
+                    summary["items"]["evaluate_obligation"],
+                    [
+                        {"item": "<Hub as std::marker::Send> where ['a: 'b]", "self_seconds": 40, "count": 2},
+                        {"item": "<Leaf as std::marker::Send> where ['a: 'b]", "self_seconds": 10, "count": 1},
+                    ],
+                )
 
     def test_within_keeps_only_one_functions_work(self):
-        summary = summarizer.summarize(self.path, items_for=["evaluate_obligation"], within="b::fast")
-        self.assertEqual(
-            summary["items"]["evaluate_obligation"],
-            [{"item": "<Hub as std::marker::Send> where ['a: 'b]", "self_seconds": 10, "count": 1}],
-        )
-        self.assertIn("inside queries on `b::fast`", summarizer.render(summary, top=5))
+        for path in (self.path, self.ref_path):
+            with self.subTest(path=path.name):
+                summary = summarizer.summarize(path, items_for=["evaluate_obligation"], within="b::fast")
+                self.assertEqual(
+                    summary["items"]["evaluate_obligation"],
+                    [{"item": "<Hub as std::marker::Send> where ['a: 'b]", "self_seconds": 10, "count": 1}],
+                )
+                self.assertIn("inside queries on `b::fast`", summarizer.render(summary, top=5))
 
     def test_another_format_version_is_refused(self):
         data = bytearray(self.path.read_bytes())

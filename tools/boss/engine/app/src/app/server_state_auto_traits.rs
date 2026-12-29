@@ -6,10 +6,10 @@
 //! contain. A plain `async fn` pays for that walk once, because the result is
 //! cached for the whole crate. An `#[async_trait]` method cannot use that
 //! cache: its future has to be `Send` under the method's own lifetime bounds,
-//! so each such method repeated the walk, two thousand trait queries at a
-//! time. That was close to half of this crate's compile time as a library and
-//! about a third of its test build. With the traits declared, the proof for
-//! `ServerState` is one step wherever it is asked for.
+//! so without these impls each such method repeats the walk, two thousand
+//! trait queries at a time — close to half of this crate's compile time as a
+//! library and about a third of its test build. With the traits declared, the
+//! proof for `ServerState` is one step wherever it is asked for.
 //!
 //! How to measure this again:
 //! `tools/boss/docs/investigations/engine-app-compile-cost-2026-12-28.md`.
@@ -21,9 +21,8 @@ use super::ServerState;
 // and `server_state_fields!` below makes it apply the same rule: it names
 // every field, the compiler rejects the list if a field is missing, and each
 // field is passed to a function that only accepts `Send + Sync` values. A
-// field that is not safe to share therefore fails the build here, as it would
-// have failed at the first `tokio::spawn` before. A field that refers back to
-// `ServerState` (`_self_weak`) is checked on the assumption that these impls
+// field that is not safe to share therefore fails the build here. A field that
+// refers back to `ServerState` (`_self_weak`) is checked on the assumption that these impls
 // hold, which is also how the inferred traits treat a cycle.
 unsafe impl Send for ServerState {}
 unsafe impl Sync for ServerState {}
