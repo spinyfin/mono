@@ -56,7 +56,88 @@ echo 'not-a-label progress line'
 '''
 
 
+# The real build-type detection, which the steps get from ci-env.sh. Every stub
+# ci-env.sh below sources it so that the steps see the same merge-queue signal.
+SOURCE_BUILD_TYPE = ('source "${TEST_SRCDIR}/${TEST_WORKSPACE}'
+                     '/.buildkite/steps/remote-execution.sh"\n')
+
+
 class ClippyGateTest(unittest.TestCase):
+    def test_only_merge_queue_build_phases_stop_at_the_first_error(self):
+        workspace = Path(os.environ['TEST_SRCDIR']) / os.environ['TEST_WORKSPACE']
+        steps = workspace / '.buildkite/steps'
+        builds = {
+            'pull_request': ('', 'feature', '5750'),
+            'main': ('push', 'main', 'false'),
+            'merge_group': ('merge_group', 'gh-readonly-queue/main/pr-5750', 'false'),
+            'queue_branch': ('', 'gh-readonly-queue/main/pr-5750', 'false'),
+            'trunk_merge': ('', 'trunk-merge/pr-5750/abc', 'false'),
+        }
+        queue = {'merge_group', 'queue_branch', 'trunk_merge'}
+        for name in ('bazel-build-test.sh', 'mac-app-build.sh'):
+            tests = {}
+            for kind, (event, branch, pr) in builds.items():
+                with self.subTest(step=name, build=kind):
+                    with tempfile.TemporaryDirectory() as temp:
+                        root = Path(temp)
+                        for filename in (name, 'clippy-manual-targets.sh',
+                                         'macos_only_tests.py'):
+                            shutil.copyfile(steps / filename, root / filename)
+                        (root / 'ci-env.sh').write_text(SOURCE_BUILD_TYPE + '''
+ci_set_exit_trap() { trap "$1" EXIT; }
+bazel_verify_only() { printf '%s\\n' "$*" >> "$CALLS"; }
+''')
+                        query = root / 'query'
+                        query.write_text(
+                            '#!/bin/bash\n'
+                            'if [[ "$*" == *--output=streamed_jsonproto* ]]; then echo "$GRAPH"; exit; fi\n'
+                            'echo //fixture:manual_rust_test\n')
+                        query.chmod(0o755)
+                        stub = root / 'tools/boss/app-macos/scripts/stub-ghosttykit-xcframework.sh'
+                        stub.parent.mkdir(parents=True)
+                        stub.write_text('#!/bin/bash\nexit 0\n')
+                        stub.chmod(0o755)
+                        for report in ('report-flaky-tests.py',
+                                       'upload-failed-test-logs.py', 'flaky_test_gate.py'):
+                            (root / report).write_text('')
+                        calls = root / 'calls'
+                        env = {key: value for key, value in os.environ.items()
+                               if not key.startswith('BUILDKITE_')}
+                        env.update(BUILDKITE_BRANCH=branch, BUILDKITE_PULL_REQUEST=pr,
+                                   BUILDKITE_GITHUB_EVENT=event, CALLS=str(calls),
+                                   CI_REAL_BAZEL=str(query), GRAPH=MACOS_ONLY_GRAPH)
+                        result = subprocess.run(['bash', str(root / name)], cwd=root,
+                                                env=env, capture_output=True, text=True)
+                        self.assertEqual(result.returncode, 0,
+                                         result.stdout + result.stderr)
+                        commands = [line.split() for line in calls.read_text().splitlines()]
+                        build_phase = [cmd for cmd in commands if cmd[0] == 'build']
+                        if name == 'bazel-build-test.sh':
+                            keep_going = [kind not in queue] * 2
+                        else:
+                            # The Apple build never passed --keep_going; only
+                            # its manual-target Clippy depends on the build.
+                            keep_going = [False, kind not in queue]
+                        self.assertEqual(['--keep_going' in cmd for cmd in build_phase],
+                                         keep_going)
+                        # The report paths differ on each run; nothing else may.
+                        tests[kind] = [
+                            [arg for arg in cmd
+                             if not arg.startswith('--build_event_json_file=')]
+                            for cmd in commands if cmd[0] == 'test']
+                        if name == 'bazel-build-test.sh':
+                            self.assertIn('--keep_going', tests[kind][0])
+            # Test flags never depend on the kind of build. mac-app-build's test
+            # targets do (it also tests the assembled installer in some
+            # builds), so whole commands are compared for bazel-build-test only.
+            flags = {kind: [[arg for arg in cmd if arg.startswith('--') and arg != '--']
+                            for cmd in commands]
+                     for kind, commands in tests.items()}
+            for kind in builds:
+                self.assertEqual(flags[kind], flags['pull_request'], (name, kind))
+                if name == 'bazel-build-test.sh':
+                    self.assertEqual(tests[kind], tests['pull_request'], (name, kind))
+
     def test_merge_group_build_and_test_selection(self):
         workspace = Path(os.environ['TEST_SRCDIR']) / os.environ['TEST_WORKSPACE']
         steps = workspace / '.buildkite/steps'
@@ -79,7 +160,7 @@ class ClippyGateTest(unittest.TestCase):
                     root = Path(temp)
                     for filename in (name, 'clippy-manual-targets.sh', 'macos_only_tests.py'):
                         shutil.copyfile(steps / filename, root / filename)
-                    (root / 'ci-env.sh').write_text('''ci_set_exit_trap() { trap "$1" EXIT; }
+                    (root / 'ci-env.sh').write_text(SOURCE_BUILD_TYPE + '''ci_set_exit_trap() { trap "$1" EXIT; }
 bazel_verify_only() {
   printf '%s\\n' "$*" >> "$CALLS"
   local phase="$1"
@@ -175,7 +256,7 @@ bazel_verify_only() {
                         real_bazel = root / 'real-bazel'
                         real_bazel.write_text(REAL_BAZEL_STUB)
                         real_bazel.chmod(real_bazel.stat().st_mode | stat.S_IEXEC)
-                        (root / 'ci-env.sh').write_text('''ci_set_exit_trap() { trap "$1" EXIT; }
+                        (root / 'ci-env.sh').write_text(SOURCE_BUILD_TYPE + '''ci_set_exit_trap() { trap "$1" EXIT; }
 bazel() {
   echo 'bazel() wrapper must not run query' >&2
   printf 'WRAPPER %s\\n' "$*" >> "$QUERIES"
@@ -322,6 +403,7 @@ bazel_verify_only() {
                         'echo ' + live + '\n')
                     real_bazel.chmod(real_bazel.stat().st_mode | stat.S_IEXEC)
                     (root / 'ci-env.sh').write_text(
+                        SOURCE_BUILD_TYPE +
                         'bazel_verify_only() {\n'
                         '  printf \'%s\\n\' "$*" >> "$CALLS"\n'
                         '  if [[ "$*" == *--output_groups=clippy_checks* ]]; then\n'
@@ -374,7 +456,7 @@ bazel_verify_only() {
             real_bazel = root / 'real-bazel'
             real_bazel.write_text(REAL_BAZEL_STUB)
             real_bazel.chmod(real_bazel.stat().st_mode | stat.S_IEXEC)
-            (root / 'ci-env.sh').write_text('''ci_set_exit_trap() { trap "$1" EXIT; }
+            (root / 'ci-env.sh').write_text(SOURCE_BUILD_TYPE + '''ci_set_exit_trap() { trap "$1" EXIT; }
 bazel_verify_only() {
   printf '%s\\n' "$*" >> "$CALLS"
   return 0
@@ -431,7 +513,7 @@ echo 'partial //tools/boss/engine/core:tmux_recovery_integration_test'
 exit 7
 ''')
             real_bazel.chmod(real_bazel.stat().st_mode | stat.S_IEXEC)
-            (root / 'ci-env.sh').write_text('''ci_set_exit_trap() { trap "$1" EXIT; }
+            (root / 'ci-env.sh').write_text(SOURCE_BUILD_TYPE + '''ci_set_exit_trap() { trap "$1" EXIT; }
 bazel_verify_only() {
   printf '%s\\n' "$*" >> "$CALLS"
   return 0

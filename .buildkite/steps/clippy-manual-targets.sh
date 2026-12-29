@@ -16,9 +16,24 @@
 # must stay the same expression as the query below (mac_app_build_decision_test
 # compares them).
 #
+# Also provides ci_build_keep_going_flag, for every build and Clippy invocation.
+#
 # Usage: clippy_manual_targets [-//excluded/pattern/... ...]
 # Each argument is a negative pattern (leading "-") limiting the scope to match
 # the calling step's own target set.
+
+# ci_build_keep_going_flag
+#
+# Prints the --keep_going setting for a build or Clippy (never test) command:
+# nothing in a merge queue build, so that the first compile or lint error fails
+# the job and GitHub can rebuild the queue groups behind it; --keep_going in
+# every other build, so that all errors are listed. ci_remote_build_type is
+# from remote-execution.sh, which ci-env.sh sources.
+ci_build_keep_going_flag() {
+  if [[ "$(ci_remote_build_type)" != "merge-queue" ]]; then
+    echo "--keep_going"
+  fi
+}
 
 clippy_manual_targets() {
   local scope="//..."
@@ -76,7 +91,10 @@ clippy_manual_targets() {
     echo "[clippy-manual] no manual Rust targets"
     return 0
   fi
+  local keep_going
+  keep_going="$(ci_build_keep_going_flag)"
   # Word splitting of the label list is intended; labels contain no spaces.
+  # Unquoted so that an empty keep_going adds no argument.
   # shellcheck disable=SC2086
-  bazel_verify_only build --skip_incompatible_explicit_targets --aspects=@rules_rust//rust:defs.bzl%rust_clippy_aspect --output_groups=clippy_checks --verbose_failures --keep_going -- $labels
+  bazel_verify_only build --skip_incompatible_explicit_targets --aspects=@rules_rust//rust:defs.bzl%rust_clippy_aspect --output_groups=clippy_checks --verbose_failures $keep_going -- $labels
 }

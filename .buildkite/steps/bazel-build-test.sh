@@ -27,7 +27,11 @@ echo "--- [bazel-build] building and checking Clippy"
 # Add to the default output groups so normal binaries still build. The same
 # wildcard includes rust_test targets, covering their #[cfg(test)] code.
 # Diagnostic policy is shared with normal builds through .bazelrc.
-if ! bazel_verify_only build --aspects=@rules_rust//rust:defs.bzl%rust_clippy_aspect --output_groups=+clippy_checks --verbose_failures --keep_going -- //... -//tools/boss/app-macos/... -//tools/boss/app-ios/... -//tools/boss/installer/... -//lib/swift/... -//tools/capture-service/macos/...; then
+# Empty in a merge queue build, which stops at the first error. The test phase
+# below always keeps going.
+keep_going="$(ci_build_keep_going_flag)"
+# shellcheck disable=SC2086 # unquoted so that an empty value adds no argument.
+if ! bazel_verify_only build --aspects=@rules_rust//rust:defs.bzl%rust_clippy_aspect --output_groups=+clippy_checks --verbose_failures $keep_going -- //... -//tools/boss/app-macos/... -//tools/boss/app-ios/... -//tools/boss/installer/... -//lib/swift/... -//tools/capture-service/macos/...; then
   echo "^^^ +++"
   echo "[bazel-build] build/Clippy FAILED"
   exit 1

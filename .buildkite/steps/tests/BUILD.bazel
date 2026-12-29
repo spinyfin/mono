@@ -72,6 +72,8 @@ sh_test(
         "//.buildkite/steps:integrity-bazel.sh",
         "//.buildkite/steps:mac-app-build.sh",
         "//.buildkite/steps:macos_only_tests.py",
+        "//.buildkite/steps:remote-execution.sh",
+        "//tools/remote-execution:remote-status.sh",
     ],
 )
 
