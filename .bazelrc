@@ -294,17 +294,14 @@ build:local-fallback --remote_local_fallback
 # "Remote execution priority".
 build:requested --remote_execution_priority=40
 
-# Linux: pipelined compilation off. Metadata is ~90% of a full rustc, so
-# pipelining compiles most libraries twice while Linux CI already waits for
-# remote workers. Measured 2026-12-29 on Linux CI bazel-build-test after a
-# finished one-time recompile, unique engine/app edits, and normal caches:
-# 3-wide concurrent BUILD elapsed about 21% lower off (454-507s vs 604-625s
-# on); sequential BUILD was not slower off (295-493s vs 480-530s on).
-# Re-measure after a rustc or rules_rust change that shortens the metadata
-# pass. One-setting undo: change false to true on this build:linux line.
+# Linux: proposed pipelined compilation off; performance benefit is unproven.
+# The 2026-12-29 Linux CI samples ran all on builds before all off builds
+# while fleet load fell. Queue time confounds the elapsed-time comparison;
+# the samples establish neither a speedup nor sequential non-regression.
+# Do not merge this setting change without a fair alternating comparison.
+# One-setting undo: change false to true on this build:linux line.
 # Linux omits the command-line flag, so this line is the only setting.
-# All Linux steps that share Rust results must keep this value. macOS CI
-# and workers stay pipelined so they keep sharing darwin_arm64 cache keys.
+# macOS CI and workers stay pipelined and share darwin_arm64 cache keys.
 build:linux --@rules_rust//rust/settings:pipelined_compilation=false
 
 # Linux test actions must use the namespace-capable sandbox. Naming the
