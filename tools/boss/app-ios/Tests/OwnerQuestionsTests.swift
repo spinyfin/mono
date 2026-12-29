@@ -348,6 +348,41 @@ final class OwnerQuestionsTests: XCTestCase {
         XCTAssertEqual(transport.recordedSections, sectionsBeforeResume)
     }
 
+    func testDetailFetchAheadOfStreamStaysOpenUntilLiveDisappearance() async {
+        let question = Boss_Client_V1_OwnerQuestion.with {
+            $0.questionID = "new-question"
+            $0.text = "New question?"
+        }
+        let item = Boss_Client_V1_WorkItem.with { $0.ownerQuestions = [question] }
+        let live = Mutex<[Boss_Client_V1_OwnerQuestionSummary]>([])
+        let connected = Mutex(true)
+        let model = WorkItemDetailOwnerQuestionsModel(
+            fetchWorkItem: { item },
+            liveSummaries: { live.withLock { $0 } },
+            isStreamLiveAndCaughtUp: { connected.withLock { $0 } },
+            isOwnerQuestionsEnabled: { true }
+        )
+        XCTAssertTrue(model.isLoading)
+        await model.load()
+        XCTAssertFalse(model.isLoading)
+        XCTAssertEqual(model.displayedOwnerQuestions(capabilityConfirmed: true).map(\.questionID), ["new-question"])
+        XCTAssertTrue(model.displayedResolvedTitles(capabilityConfirmed: true).isEmpty)
+        live.withLock { $0 = [questionSummary(id: "new-question", text: "New question?")] }
+        model.reconcileWithLiveStream()
+        connected.withLock { $0 = false }
+        live.withLock { $0 = [] }
+        model.reconcileWithLiveStream()
+        XCTAssertEqual(model.displayedOwnerQuestions(capabilityConfirmed: true).count, 1)
+        XCTAssertTrue(model.displayedResolvedTitles(capabilityConfirmed: true).isEmpty)
+        connected.withLock { $0 = true }
+        model.reconcileWithLiveStream()
+        XCTAssertTrue(model.displayedOwnerQuestions(capabilityConfirmed: true).isEmpty)
+        XCTAssertEqual(model.displayedResolvedTitles(capabilityConfirmed: true), ["New question?"])
+        await model.load()
+        XCTAssertEqual(model.displayedOwnerQuestions(capabilityConfirmed: true).count, 1)
+        XCTAssertTrue(model.displayedResolvedTitles(capabilityConfirmed: true).isEmpty)
+    }
+
     func testDetailModelRewordsResolvesAndRequeuesChangesDuringFetch() async throws {
         func makeItem(questions: [Boss_Client_V1_OwnerQuestion]) -> Boss_Client_V1_WorkItem {
             var item = Boss_Client_V1_WorkItem()
@@ -397,7 +432,7 @@ final class OwnerQuestionsTests: XCTestCase {
                 return try nextResult.withLock { $0 }.get()
             },
             liveSummaries: { liveSummaries.withLock { $0 } },
-            isStreamCaughtUp: { caughtUp.withLock { $0 } },
+            isStreamLiveAndCaughtUp: { caughtUp.withLock { $0 } },
             isOwnerQuestionsEnabled: { true }
         )
 
@@ -443,6 +478,77 @@ final class OwnerQuestionsTests: XCTestCase {
 
         XCTAssertTrue(model.displayedOwnerQuestions(capabilityConfirmed: true).isEmpty)
         XCTAssertEqual(model.displayedResolvedTitles(capabilityConfirmed: true), ["Reworded?"])
+    }
+
+    func testResponseRequestedBeforeResolutionCannotReopenQuestion() async throws {
+        for duringInitialLoad in [false, true] {
+            for followUpFails in [false, true] {
+                try await assertStaleResponseStaysResolved(
+                    duringInitialLoad: duringInitialLoad,
+                    followUpFails: followUpFails
+                )
+            }
+        }
+    }
+
+    private func assertStaleResponseStaysResolved(
+        duringInitialLoad: Bool,
+        followUpFails: Bool
+    ) async throws {
+        let scenario = "duringInitialLoad=\(duringInitialLoad) followUpFails=\(followUpFails)"
+        let openItem = Boss_Client_V1_WorkItem.with {
+            $0.ownerQuestions = [
+                Boss_Client_V1_OwnerQuestion.with {
+                    $0.questionID = "q-1"
+                    $0.text = "Split PR?"
+                }
+            ]
+        }
+        let live = Mutex<[Boss_Client_V1_OwnerQuestionSummary]>([questionSummary(id: "q-1")])
+        let staleCall = duringInitialLoad ? 1 : 2
+        let fetchCount = Mutex(0)
+        let staleGate = Mutex<CheckedContinuation<Void, Never>?>(nil)
+        let followUpGate = Mutex<CheckedContinuation<Void, Never>?>(nil)
+        let model = WorkItemDetailOwnerQuestionsModel(
+            fetchWorkItem: {
+                let count = fetchCount.withLock { c -> Int in
+                    c += 1
+                    return c
+                }
+                if count == staleCall {
+                    await withCheckedContinuation { continuation in staleGate.withLock { $0 = continuation } }
+                }
+                if count <= staleCall { return openItem }
+                await withCheckedContinuation { continuation in followUpGate.withLock { $0 = continuation } }
+                if followUpFails { throw RPCError(code: .unavailable, message: "offline") }
+                return Boss_Client_V1_WorkItem()
+            },
+            liveSummaries: { live.withLock { $0 } },
+            isStreamLiveAndCaughtUp: { true },
+            isOwnerQuestionsEnabled: { true }
+        )
+
+        let loadTask = Task { await model.load() }
+        if !duringInitialLoad {
+            _ = await loadTask.value
+            model.observeOwnerQuestionsUpdate()
+        }
+        try await waitUntil { staleGate.withLock { $0 != nil } }
+
+        live.withLock { $0 = [] }
+        model.observeOwnerQuestionsUpdate()
+        staleGate.withLock { $0?.resume(); $0 = nil }
+
+        // The old response has been applied and the follow-up is still pending.
+        try await waitUntil { followUpGate.withLock { $0 != nil } }
+        XCTAssertTrue(model.displayedOwnerQuestions(capabilityConfirmed: true).isEmpty, scenario)
+        XCTAssertEqual(model.displayedResolvedTitles(capabilityConfirmed: true), ["Split PR?"], scenario)
+
+        followUpGate.withLock { $0?.resume(); $0 = nil }
+        _ = await loadTask.value
+        await model.waitForPendingRefresh()
+        XCTAssertTrue(model.displayedOwnerQuestions(capabilityConfirmed: true).isEmpty, scenario)
+        XCTAssertEqual(model.displayedResolvedTitles(capabilityConfirmed: true), ["Split PR?"], scenario)
     }
 
     private func waitUntil(_ condition: () -> Bool) async throws {

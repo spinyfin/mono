@@ -9,22 +9,26 @@ import Observation
 /// - A change that arrives while a load or refresh is in flight sets a dirty
 ///   flag and triggers another fetch once the active fetch finishes.
 /// - Results from an older fetch never overwrite state from a newer one.
-/// - When the navigator stream is caught up and no longer lists a question id,
+/// - When a live, caught-up navigator stream drops a previously observed id,
 ///   that question is hidden as open and moved to the resolved notice even if
 ///   the detail fetch fails. Uncaught-up replacement streams never clear open
 ///   questions.
+/// - Only a fetch issued after a question was resolved can reopen it, so a
+///   response requested earlier cannot undo a live resolution.
 @MainActor
 @Observable
 final class WorkItemDetailOwnerQuestionsModel {
     private(set) var workItem: Boss_Client_V1_WorkItem?
-    private(set) var isLoading = false
+    private(set) var isLoading = true
     private(set) var errorMessage: String?
     private(set) var seenQuestions: [String: String] = [:]
-    private(set) var resolvedQuestions: [(id: String, title: String)] = []
+    /// `resolvedAt` is the newest fetch generation issued when the question
+    /// was resolved; only later fetches may reopen it.
+    private(set) var resolvedQuestions: [(id: String, title: String, resolvedAt: UInt64)] = []
 
     @ObservationIgnored private let fetchWorkItem: @Sendable () async throws -> Boss_Client_V1_WorkItem
     @ObservationIgnored private let liveSummaries: @MainActor () -> [Boss_Client_V1_OwnerQuestionSummary]
-    @ObservationIgnored private let isStreamCaughtUp: @MainActor () -> Bool
+    @ObservationIgnored private let isStreamLiveAndCaughtUp: @MainActor () -> Bool
     @ObservationIgnored private let isOwnerQuestionsEnabled: @MainActor () -> Bool
 
     @ObservationIgnored private var nextGeneration: UInt64 = 0
@@ -37,7 +41,7 @@ final class WorkItemDetailOwnerQuestionsModel {
         self.init(
             fetchWorkItem: { try await board.loadWorkItem(workItemID: rootID) },
             liveSummaries: { board.liveOwnerQuestions(rootID: rootID) },
-            isStreamCaughtUp: { board.isStreamCaughtUp },
+            isStreamLiveAndCaughtUp: { board.isStreamLiveAndCaughtUp },
             isOwnerQuestionsEnabled: { board.hasOwnerQuestions }
         )
     }
@@ -45,21 +49,20 @@ final class WorkItemDetailOwnerQuestionsModel {
     init(
         fetchWorkItem: @escaping @Sendable () async throws -> Boss_Client_V1_WorkItem,
         liveSummaries: @escaping @MainActor () -> [Boss_Client_V1_OwnerQuestionSummary],
-        isStreamCaughtUp: @escaping @MainActor () -> Bool,
+        isStreamLiveAndCaughtUp: @escaping @MainActor () -> Bool,
         isOwnerQuestionsEnabled: @escaping @MainActor () -> Bool
     ) {
         self.fetchWorkItem = fetchWorkItem
         self.liveSummaries = liveSummaries
-        self.isStreamCaughtUp = isStreamCaughtUp
+        self.isStreamLiveAndCaughtUp = isStreamLiveAndCaughtUp
         self.isOwnerQuestionsEnabled = isOwnerQuestionsEnabled
     }
 
     func displayedOwnerQuestions(capabilityConfirmed: Bool) -> [Boss_Client_V1_OwnerQuestion] {
         guard capabilityConfirmed && isOwnerQuestionsEnabled() else { return [] }
         let current = workItem?.ownerQuestions ?? []
-        guard isStreamCaughtUp() else { return current }
-        let liveIDs = Set(liveSummaries().map(\.questionID))
-        return current.filter { liveIDs.contains($0.questionID) }
+        let resolvedIDs = Set(resolvedQuestions.map(\.id))
+        return current.filter { !resolvedIDs.contains($0.questionID) }
     }
 
     func displayedResolvedTitles(capabilityConfirmed: Bool) -> [String] {
@@ -79,7 +82,7 @@ final class WorkItemDetailOwnerQuestionsModel {
             clearOwnerQuestionsState()
             return
         }
-        guard isStreamCaughtUp() else { return }
+        guard isStreamLiveAndCaughtUp() else { return }
         let live = liveSummaries()
         let liveIDs = Set(live.map(\.questionID))
         var stillSeen: [String: String] = [:]
@@ -88,11 +91,6 @@ final class WorkItemDetailOwnerQuestionsModel {
                 stillSeen[id] = title
             } else {
                 appendResolved(id: id, title: title)
-            }
-        }
-        if let itemQuestions = workItem?.ownerQuestions {
-            for question in itemQuestions where !liveIDs.contains(question.questionID) {
-                appendResolved(id: question.questionID, title: question.text)
             }
         }
         for summary in live {
@@ -108,6 +106,8 @@ final class WorkItemDetailOwnerQuestionsModel {
     func load() async -> Boss_Client_V1_WorkItem? {
         isLoading = true
         errorMessage = nil
+        // Record what is open now, so a resolution during the fetch is noticed.
+        reconcileWithLiveStream()
         inFlightFetch = true
         let generation = issueGeneration()
         var loadedItem: Boss_Client_V1_WorkItem?
@@ -116,7 +116,7 @@ final class WorkItemDetailOwnerQuestionsModel {
             if generation > appliedGeneration {
                 appliedGeneration = generation
                 workItem = fetched
-                reconcileWithFetched(fetched.ownerQuestions)
+                reconcileWithFetched(fetched.ownerQuestions, generation: generation)
                 loadedItem = fetched
             }
         } catch {
@@ -186,7 +186,7 @@ final class WorkItemDetailOwnerQuestionsModel {
                 if generation > appliedGeneration {
                     appliedGeneration = generation
                     workItem = fetched
-                    reconcileWithFetched(fetched.ownerQuestions)
+                    reconcileWithFetched(fetched.ownerQuestions, generation: generation)
                 }
             } catch {
                 reconcileWithLiveStream()
@@ -205,33 +205,24 @@ final class WorkItemDetailOwnerQuestionsModel {
         return nextGeneration
     }
 
-    private func reconcileWithFetched(_ current: [Boss_Client_V1_OwnerQuestion]) {
+    private func reconcileWithFetched(_ current: [Boss_Client_V1_OwnerQuestion], generation: UInt64) {
         guard isOwnerQuestionsEnabled() else {
             clearOwnerQuestionsState()
             return
         }
-        let currentIDs = Set(current.map(\.questionID))
-        var stillSeen: [String: String] = [:]
-        for (id, title) in seenQuestions {
-            if currentIDs.contains(id) {
-                stillSeen[id] = title
-            } else {
-                appendResolved(id: id, title: title)
-            }
-        }
+        // Fetches may lead or lag the stream. Only a live-stream transition
+        // can resolve a question; fetched-only ids never enter seenQuestions.
+        // A fetch can also re-raise an id before its next stream delta, but
+        // only if it was issued after the id was resolved.
         for question in current {
-            stillSeen[question.questionID] = question.text
-            resolvedQuestions.removeAll { $0.id == question.questionID }
+            resolvedQuestions.removeAll { $0.id == question.questionID && generation > $0.resolvedAt }
         }
-        seenQuestions = stillSeen
-        if isStreamCaughtUp() {
-            reconcileWithLiveStream()
-        }
+        reconcileWithLiveStream()
     }
 
     private func appendResolved(id: String, title: String) {
         if !resolvedQuestions.contains(where: { $0.id == id }) {
-            resolvedQuestions.append((id: id, title: title))
+            resolvedQuestions.append((id: id, title: title, resolvedAt: nextGeneration))
         }
     }
 }

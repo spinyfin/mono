@@ -4,8 +4,7 @@ import BossQuestionExplanation
 import Foundation
 import SwiftUI
 
-/// Pure formatting and option-label helpers mirroring the Mac question view
-/// (`WorkBoardCardOperatorQuestion.swift` and `Models+OperatorQuestion.swift`).
+/// Adapts phone protocol values to the shared question presentation rules.
 enum OwnerQuestionFormatting {
     /// Mirrors `OperatorQuestionFullView.askedLabel` (`WorkBoardCardOperatorQuestion.swift:508`).
     static func askedLabel(_ raw: String, now: Date = Date()) -> String? {
@@ -17,58 +16,27 @@ enum OwnerQuestionFormatting {
         return "\(absolute) (\(formatter.localizedString(for: date, relativeTo: now)))"
     }
 
-    /// Mirrors `OperatorQuestionPresentation.stoppedReason` (`Models+OperatorQuestion.swift:464-469`).
     static func stoppedReason(for question: Boss_Client_V1_OwnerQuestion) -> String? {
-        guard question.questionID.hasPrefix("oq_incomplete_"),
-            !(question.hasProvenance && question.provenance.forwardedRewrite)
-        else { return nil }
-        let trimmed = question.runSummary.trimmingCharacters(in: .whitespacesAndNewlines)
-        return trimmed.isEmpty ? "The worker gave no reason" : trimmed
+        OwnerQuestionPresentation.stoppedReason(
+            questionID: question.questionID,
+            forwardedRewrite: question.hasProvenance && question.provenance.forwardedRewrite,
+            runSummary: question.hasRunSummary ? question.runSummary : nil
+        )
     }
 
-    /// Mirrors `OperatorQuestionSubject.prLabel` (`Models+OperatorQuestion.swift:263`).
     static func prLabel(for subject: Boss_Client_V1_OwnerQuestionSubject) -> String {
-        subject.hasPrNumber ? "PR #\(subject.prNumber)" : "Pull request"
+        OwnerQuestionPresentation.prLabel(number: subject.hasPrNumber ? Int(subject.prNumber) : nil)
     }
 
-    /// Mirrors `OperatorQuestionSubject.fileURL` (`Models+OperatorQuestion.swift:269-280`).
     static func fileURL(path: String, subject: Boss_Client_V1_OwnerQuestionSubject?) -> URL? {
-        let parts = path.split(separator: "/", omittingEmptySubsequences: false)
-        guard !path.isEmpty,
-            !path.contains(where: { $0.isWhitespace }),
-            !parts.contains(where: { $0.isEmpty || $0 == "." || $0 == ".." }),
-            path.contains("/") || path.contains("."),
-            let subject, subject.hasPrURL,
-            let rawURL = WorkPresentation.safeWebURL(subject.prURL),
-            var components = URLComponents(url: rawURL, resolvingAgainstBaseURL: false),
-            components.scheme?.lowercased() == "https",
-            components.host != nil
-        else { return nil }
-        let prParts = components.path.split(separator: "/")
-        guard prParts.count == 4, prParts[2] == "pull", Int(prParts[3]) != nil else { return nil }
-        components.path = "/\(prParts[0])/\(prParts[1])/blob/refs/pull/\(prParts[3])/head/" + path
-        components.query = nil
-        components.fragment = nil
-        return components.url
+        OwnerQuestionPresentation.fileURL(path: path, prURL: subject?.hasPrURL == true ? subject?.prURL : nil)
     }
 
-    /// Mirrors `WorkBoardCardOperatorQuestion.swift:194-207`.
-    static func yesNoHeadings(for question: Boss_Client_V1_OwnerQuestion) -> (yes: String, no: String) {
-        if question.hasOptionLabels, !question.optionLabels.yes.isEmpty, !question.optionLabels.no.isEmpty {
-            return (question.optionLabels.yes, question.optionLabels.no)
-        }
-        return ("Yes", "No")
-    }
-
-    /// Mirrors `WorkBoardCardOperatorQuestion.swift:202-207`.
     static func yesNoLabels(for question: Boss_Client_V1_OwnerQuestion) -> (yes: String, no: String) {
-        let hasCustomLabels = question.hasOptionLabels
-            && !question.optionLabels.yes.isEmpty
-            && !question.optionLabels.no.isEmpty
-        if !hasCustomLabels && question.kind == .yesNoWait {
-            return ("Yes", "No, wait")
-        }
-        return yesNoHeadings(for: question)
+        OwnerQuestionPresentation.yesNoLabels(
+            yes: question.optionLabels.yes, no: question.optionLabels.no,
+            waitsForPerson: question.kind == .yesNoWait
+        )
     }
 
     static func parsedExplanation(for question: Boss_Client_V1_OwnerQuestion) -> OperatorQuestionExplanation? {
@@ -85,22 +53,19 @@ enum OwnerQuestionFormatting {
         FindingDecisionExplanation(question.explanation, choices: question.choices)
     }
 
-    /// Mirrors `WorkBoardCardOperatorQuestion.swift:179-184`.
     static func recommendedChoice(for question: Boss_Client_V1_OwnerQuestion) -> String? {
-        parsedFindingExplanation(for: question)?.choice
-            ?? parsedExplanation(for: question)?.recommendedOption(among: question.choices)
+        OwnerQuestionPresentation.recommendedChoice(
+            explanation: question.explanation, choices: question.choices,
+            yes: question.optionLabels.yes, no: question.optionLabels.no
+        )
     }
 
-    /// Mirrors `WorkBoardCardOperatorQuestion.swift:210-218`.
     static func recommendedYesNo(for question: Boss_Client_V1_OwnerQuestion) -> String? {
-        let headings = yesNoHeadings(for: question)
-        let labels = yesNoLabels(for: question)
-        let recommended = parsedExplanation(for: question)?.recommendedOption(among: [headings.yes, headings.no])
-        switch recommended {
-        case headings.yes?: return labels.yes
-        case headings.no?: return labels.no
-        default: return nil
-        }
+        OwnerQuestionPresentation.recommendedYesNo(
+            explanation: question.explanation,
+            yes: question.optionLabels.yes, no: question.optionLabels.no,
+            waitsForPerson: question.kind == .yesNoWait
+        )
     }
 
     static func hasTechnicalDetails(for question: Boss_Client_V1_OwnerQuestion) -> Bool {

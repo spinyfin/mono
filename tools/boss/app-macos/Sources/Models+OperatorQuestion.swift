@@ -1,3 +1,4 @@
+import BossQuestionExplanation
 import Foundation
 
 /// The open question a blocked worker asked the user, as projected onto a
@@ -262,24 +263,13 @@ struct OperatorQuestionSubject: Hashable {
 
     /// "PR #12", or "Pull request" when only the URL is known.
     var prLabel: String {
-        prNumber.map { "PR #\($0)" } ?? "Pull request"
+        OwnerQuestionPresentation.prLabel(number: prNumber)
     }
 
     /// Open the file at the PR head even when it is outside the changed-file set.
     /// Descriptive labels and unsafe/non-repository paths stay plain text.
     func fileURL(_ path: String) -> URL? {
-        let parts = path.split(separator: "/", omittingEmptySubsequences: false)
-        guard !path.isEmpty, !path.contains(where: { $0.isWhitespace }),
-              !parts.contains(where: { $0.isEmpty || $0 == "." || $0 == ".." }),
-              path.contains("/") || path.contains("."),
-              let prURL, var components = URLComponents(string: prURL),
-              components.scheme == "https", components.host != nil else { return nil }
-        let prParts = components.path.split(separator: "/")
-        guard prParts.count == 4, prParts[2] == "pull", Int(prParts[3]) != nil else { return nil }
-        components.path = "/\(prParts[0])/\(prParts[1])/blob/refs/pull/\(prParts[3])/head/" + path
-        components.query = nil
-        components.fragment = nil
-        return components.url
+        OwnerQuestionPresentation.fileURL(path: path, prURL: prURL)
     }
 }
 
@@ -458,10 +448,9 @@ struct OperatorQuestionPresentation: Equatable {
 
     /// The reason is the recorded completion summary, never inferred from card prose.
     var stoppedReason: String? {
-        guard questionID.hasPrefix("oq_incomplete_"), provenance?.forwardedRewrite != true else { return nil }
-        guard let reason = runSummary, !reason.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-        else { return "The worker gave no reason" }
-        return reason
+        OwnerQuestionPresentation.stoppedReason(
+            questionID: questionID, forwardedRewrite: provenance?.forwardedRewrite == true, runSummary: runSummary
+        )
     }
 
     /// The inline question is capped here; the full-question sheet shows the whole text.
