@@ -17,6 +17,7 @@ final class BossIdleScenario {
     private let workers: [WorkerLiveState]
     private let tasks: [WorkTask]
     private let doingSections: [String: DoingSection]
+    private var publishedWorkers: [WorkerLiveState] = []
 
     init(hostWindow: Bool = true) {
         let defaults = UserDefaults(suiteName: defaultsName)!
@@ -245,18 +246,38 @@ final class BossIdleScenario {
         return results
     }
 
+    /// One engine-shaped live-state publication, for scenes that drive their
+    /// own run loop. Each revision changes one worker's status, tool and
+    /// activity; every fifth also drops a worker, which the next one restores.
+    func publishWorkerUpdate(revision: Int) {
+        if publishedWorkers.isEmpty { publishedWorkers = workers }
+        let index = revision % publishedWorkers.count
+        publishedWorkers[index] = Self.updated(publishedWorkers[index],
+            tool: revision.isMultiple(of: 2) ? "Bash" : "Edit",
+            activity: revision.isMultiple(of: 3) ? .waitingForInput : .working,
+            status: "Inspecting project update \(revision)")
+        var states = publishedWorkers
+        if revision % 5 == 4 { states.remove(at: index) }
+        model.applyEventForTest(.workerLiveStatesList(states: states, doingSections: doingSections))
+    }
+
+    private static func updated(_ worker: WorkerLiveState, tool: String, activity: WorkerActivity,
+                                status: String) -> WorkerLiveState {
+        WorkerLiveState(name: worker.name, slotId: worker.slotId,
+            runId: worker.runId, model: worker.model, shellPid: 0, lastEventAt: nil, currentTool: tool,
+            lastToolEndedAt: nil, activity: activity, liveStatus: status,
+            liveStatusAt: nil, recoveryStatus: nil, tmuxHosted: true, agentType: worker.agentType,
+            projectId: worker.projectId, projectName: worker.projectName, hostId: worker.hostId,
+            startedAt: worker.startedAt, pool: worker.pool, workItemId: worker.workItemId,
+            workItemName: worker.workItemName, productId: worker.productId)
+    }
+
     private func eventBatches(changing: Bool, revision: Int = 0) -> [[EngineEvent]] {
         (0..<100).map { index -> [EngineEvent] in
             var live = workers
             if changing {
-                let worker = live[index % live.count]
-                live[index % live.count] = WorkerLiveState(name: worker.name, slotId: worker.slotId,
-                    runId: worker.runId, model: worker.model, shellPid: 0, lastEventAt: nil, currentTool: "Read",
-                    lastToolEndedAt: nil, activity: .working, liveStatus: "Inspecting project update \(revision):\(index)",
-                    liveStatusAt: nil, recoveryStatus: nil, tmuxHosted: true, agentType: worker.agentType,
-                    projectId: worker.projectId, projectName: worker.projectName, hostId: worker.hostId,
-                    startedAt: worker.startedAt, pool: worker.pool, workItemId: worker.workItemId,
-                    workItemName: worker.workItemName, productId: worker.productId)
+                live[index % live.count] = Self.updated(live[index % live.count], tool: "Read",
+                    activity: .working, status: "Inspecting project update \(revision):\(index)")
             }
             var task = tasks[index % 50]
             if changing {

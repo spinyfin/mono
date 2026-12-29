@@ -14,6 +14,9 @@ final class WorkerConversationStore {
     /// Runs the engine has said are shown as a conversation. Kept after the
     /// run's live state is released, so a finished pane keeps its view.
     private(set) var conversationRuns: Set<String> = []
+    /// Mirrors `coordinator_chat_agent_status_clock` for the panes' subagent
+    /// rows. Observed, so an open pane follows a toggle.
+    var usesAgentStatusClock = true
 
     @ObservationIgnored var transport = WorkerConversationTransport()
     @ObservationIgnored private var models: [String: WorkerConversationModel] = [:]

@@ -62,10 +62,13 @@ enum PanelLayoutComponentScene {
                     offset: 0, text: "Waiting for the next streaming chunk."))))
         }
         let workspace = WorkersWorkspaceModel()
+        var agents = WorkersDetailView(workspace: workspace,
+            liveStates: fixture.model.liveWorkerStates, remotePanes: fixture.model.remotePaneViewer,
+            isVisible: true, conversations: fixture.model.workerConversations)
+        // Shows that worker updates reach rendered slots, not only the store.
+        agents.onSlotRender = { _, _ in AppIdleMeasurement.active?.work["agents_slot_render", default: 0] += 1 }
         return AnyView(HStack(spacing: 0) {
-            ParentSizedPanel(content: WorkersDetailView(workspace: workspace,
-                liveStates: fixture.model.liveWorkerStates, remotePanes: fixture.model.remotePaneViewer,
-                isVisible: true, conversations: fixture.model.workerConversations))
+            ParentSizedPanel(content: agents)
             Divider()
             HostedCoordinatorChatPanel(model: fixture.model.coordinatorChat).frame(width: 580)
         })
@@ -94,9 +97,20 @@ enum PanelLayoutComponentScene {
         var text = staticStream ? "Waiting for the next streaming chunk." : ""
         let ticks = phase == "pointer" ? 300 : 40
         let interval = 5.0 / Double(ticks)
+        // Live worker state arrives every 200 ms, as in the idle replay.
+        let updatesWorkers = !context.arguments.contains("--static-workers")
+        var workerRevision = 0
+        func publishWorkerUpdate() {
+            guard updatesWorkers else { return }
+            scenarios.forEach { $0.publishWorkerUpdate(revision: workerRevision) }
+            workerRevision += 1
+        }
         for index in 0..<ticks {
             let cpuBefore = try AppIdleMeasurement.cpuSeconds()
             let layoutsBefore = probe.work["window_layout", default: 0]
+            if Int(Double(index + 1) * interval / 0.2) > Int(Double(index) * interval / 0.2) {
+                publishWorkerUpdate()
+            }
             if phase == "streaming", !staticStream {
                 let chunk = "The **current evidence** supports the next step. "
                 for fixture in scenarios {
@@ -132,6 +146,9 @@ enum PanelLayoutComponentScene {
                 throw NSError(domain: "PanelLayoutSampleFailed", code: Int(sample.terminationStatus))
             }
         }
+        if updatesWorkers, result["agents_slot_render", default: 0] == 0 {
+            throw NSError(domain: "PanelLayoutWorkerUpdatesNotRendered", code: 1)
+        }
         if phase == "pointer", result["chat_hit_test_count", default: 0] == 0 {
             throw NSError(domain: "PanelLayoutPointerNotDelivered", code: 1)
         }
@@ -146,10 +163,15 @@ enum PanelLayoutComponentScene {
                         offset: text.utf8.count, text: "Attribution sample."))))
             }
         }
-        RunLoop.current.run(until: Date().addingTimeInterval(2))
-        _ = try attribution.finish()
+        for _ in 0..<10 {
+            publishWorkerUpdate()
+            RunLoop.current.run(until: Date().addingTimeInterval(0.2))
+        }
+        let attributed = try attribution.finish()
         let record: [String: Any] = ["phase": phase, "arguments": context.arguments, "host": environment.host,
-            "metrics": result, "invalidationStacks": attribution.invalidationStacks,
+            "loadavg1": environment.loadAverage.0,
+            "metrics": result, "attributionMetrics": attributed, "workerUpdates": workerRevision,
+            "invalidationStacks": attribution.invalidationStacks,
             "tickCPUMs": tickCPU, "tickLayouts": tickLayouts,
             "transcriptItems": scenario.model.coordinatorChat.items.count,
             "workers": scenario.model.liveWorkerStates.byRunID.count]
