@@ -71,6 +71,7 @@ impl ProcessRunner for ProcessCommandRunner {
         stall: Option<Duration>,
     ) -> Result<CommandOutput, RunnerError> {
         let mut cmd = release_process::std_command(command);
+        // R2 keys belong to the HTTP client, never to git/gh or other subprocesses.
         cmd.env_remove("BOSS_R2_ACCESS_KEY_ID");
         cmd.env_remove("BOSS_R2_SECRET_ACCESS_KEY");
         let output = release_process::run_bounded(&mut cmd, timeout, stall)

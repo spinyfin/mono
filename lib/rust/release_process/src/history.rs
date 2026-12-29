@@ -7,7 +7,7 @@ use anyhow::{Result, bail};
 
 const ATTEMPTS: usize = 3;
 const BACKOFF: Duration = Duration::from_secs(5);
-const FETCH_TIMEOUT: Duration = Duration::from_secs(180);
+const FETCH_TIMEOUT: Duration = Duration::from_secs(300);
 
 /// Recheck shallow state before each fetch: another process or an interrupted
 /// fetch may have already completed the unshallow operation.

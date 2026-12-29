@@ -131,9 +131,13 @@ pub trait CommandRunner {
         self.run(command)
     }
 
-    /// Stream non-secret output directly to the terminal.
-    fn run_streaming(&self, command: &Command, timeout: Duration) -> Result<bool, RunnerError> {
-        Ok(self.run_with_timeout(command, timeout)?.success)
+    /// Stream non-secret output directly to the terminal. Runners that do not
+    /// override this return an error rather than silently capturing and
+    /// discarding the output.
+    fn run_streaming(&self, _command: &Command, _timeout: Duration) -> Result<bool, RunnerError> {
+        Err(RunnerError::new(
+            "this command runner does not support streaming output",
+        ))
     }
 
     /// Waits between retry attempts. Production runners use the default;
@@ -142,14 +146,14 @@ pub trait CommandRunner {
         std::thread::sleep(duration);
     }
 
-    /// The current wall-clock time, used to date the claim a run records on a
-    /// draft release. Fixtures override it to keep those dates deterministic.
+    /// The current wall-clock time, for callers that record dates. Fixtures
+    /// override it to keep those dates deterministic.
     fn now(&self) -> SystemTime {
         SystemTime::now()
     }
 }
 
-/// Production command runner for the release CLI.
+/// Production subprocess runner: bounded capture and terminal streaming.
 #[derive(Debug, Default)]
 pub struct ProcessCommandRunner;
 
