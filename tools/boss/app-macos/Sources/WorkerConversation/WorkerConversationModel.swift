@@ -284,6 +284,7 @@ final class WorkerConversationModel {
             tailCovered: tailCovered,
             previousRunIDs: toolRunIDs
         )
+        toolRunExpansion.revealFoldedOpenMembers(in: grouped.runIDs, previousRunIDs: toolRunIDs)
         toolRunIDs = grouped.runIDs
         return grouped.rows.map { row in
             switch row {

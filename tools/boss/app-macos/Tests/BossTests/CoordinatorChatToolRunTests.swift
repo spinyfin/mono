@@ -178,6 +178,55 @@ final class CoordinatorChatToolRunGroupingTests: XCTestCase {
         XCTAssertEqual(rows.summaries[0].sentence, "Ran 600 shell commands")
     }
 
+    func testRepeatedIdenticalShellCommandsUseCountedFormAsTheRunGrows() {
+        XCTAssertEqual(group([call("c1", command: "git status")]).summaries[0].sentence, "Ran git status")
+        XCTAssertEqual(
+            group([call("c1", command: "git status"), call("c2", command: "git status")]).summaries[0].sentence,
+            "Ran 2 shell commands"
+        )
+        XCTAssertEqual(
+            group((1...3).map { call("c\($0)", command: "git status") }).summaries[0].sentence,
+            "Ran 3 shell commands"
+        )
+        let ten = (1...10).map { call("c\($0)", command: "git status") }
+        XCTAssertEqual(group(ten).summaries[0].sentence, "Ran 10 shell commands")
+
+        let retry = [
+            call("r1", command: "make", status: .failed),
+            call("r2", command: "make", status: .failed),
+            call("r3", command: "make", status: .failed),
+            call("r4", command: "make", status: .failed),
+        ]
+        XCTAssertEqual(group(retry).summaries[0].sentence, "Ran 4 shell commands · 4 failed, last: make")
+    }
+
+    func testRepeatedOtherKindToolUsesCountedForm() {
+        let two = [
+            call("f1", kind: .fetch, title: "Fetch https://a.example", name: "WebFetch"),
+            call("f2", kind: .fetch, title: "Fetch https://b.example", name: "WebFetch"),
+        ]
+        XCTAssertEqual(group(two).summaries[0].sentence, "Used 2 tools")
+
+        let ten = (1...10).map {
+            call("f\($0)", kind: .fetch, title: "Fetch https://example.com/\($0)", name: "WebFetch")
+        }
+        XCTAssertEqual(group(ten).summaries[0].sentence, "Used 10 tools")
+    }
+
+    func testDifferentMultilineCommandsWithSameFirstLineAreDistinctAndCounted() {
+        let first = call(
+            "m1",
+            title: "python3 - <<'EOF'",
+            input: #"{"command":"python3 - <<'EOF'\nprint(1)\nEOF"}"#
+        )
+        let second = call(
+            "m2",
+            title: "python3 - <<'EOF'",
+            input: #"{"command":"python3 - <<'EOF'\nprint(2)\nEOF"}"#
+        )
+        XCTAssertEqual(group([first, second]).summaries[0].sentence, "Ran 2 shell commands")
+    }
+
     // MARK: - Fixtures
 
     private struct Grouped {
@@ -229,6 +278,92 @@ final class CoordinatorChatToolRunModelTests: XCTestCase {
         XCTAssertEqual(model.displayTimeline.entries.map(\.id), ["gen:g:m", "gen:g:a"])
         XCTAssertEqual(model.displayEntryID(for: "gen:g:b"), "gen:g:a")
         XCTAssertEqual(model.displayEntryID(for: "gen:g:m"), "gen:g:m")
+    }
+
+    func testOpenedRunningCallStaysOpenWhenItFinishesAndFolds() {
+        let model = CoordinatorChatModel(publishInterval: .zero)
+        let base = [
+            CoordinatorChatItem(id: "a", seq: 1, updatedSeq: 1, tsMs: 0, kind: call("a", command: "make").kind),
+            CoordinatorChatItem(
+                id: "b", seq: 2, updatedSeq: 2, tsMs: 0, kind: call("b", command: "ls", status: .inProgress).kind
+            ),
+        ]
+        model.loadFixture(generation: "g", items: base, state: .initial)
+        // Before `b` finishes, `a` is the run and `b` is pinned.
+        XCTAssertEqual(model.displayTimeline.entries.map(\.id), ["gen:g:a", "gen:g:b"])
+
+        // Reader opens the pinned running call `b`.
+        model.toolRunExpansion.binding(forCall: "gen:g:b").wrappedValue = true
+        XCTAssertFalse(model.toolRunExpansion.isRunOpen("gen:g:a"))
+        XCTAssertTrue(model.toolRunExpansion.isCallOpen("gen:g:b"))
+
+        // `b` finishes and folds into run `gen:g:a`.
+        model.apply(CoordinatorChatTopicEvent(
+            generation: "g",
+            update: .item(CoordinatorChatItem(id: "b", seq: 2, updatedSeq: 3, tsMs: 0, kind: call("b", command: "ls").kind))
+        ))
+        XCTAssertEqual(model.displayTimeline.entries.map(\.id), ["gen:g:a"])
+        XCTAssertTrue(model.toolRunExpansion.isRunOpen("gen:g:a"))
+        XCTAssertTrue(model.toolRunExpansion.isCallOpen("gen:g:b"))
+
+        // Reader collapses the run; a new closed call joining does not reopen it.
+        model.toolRunExpansion.setRunOpen("gen:g:a", false)
+        model.apply(CoordinatorChatTopicEvent(
+            generation: "g",
+            update: .item(CoordinatorChatItem(id: "c", seq: 3, updatedSeq: 4, tsMs: 0, kind: call("c", command: "pwd").kind))
+        ))
+        _ = model.displayTimeline
+        XCTAssertFalse(model.toolRunExpansion.isRunOpen("gen:g:a"))
+    }
+
+    func testOpenedLatestThoughtStaysOpenWhenItFolds() {
+        let model = CoordinatorChatModel(publishInterval: .zero)
+        let items = [
+            CoordinatorChatItem(id: "a", seq: 1, updatedSeq: 1, tsMs: 0, kind: call("a", command: "make").kind),
+            CoordinatorChatItem(id: "t", seq: 2, updatedSeq: 2, tsMs: 0, kind: thought("t").kind),
+        ]
+        model.loadFixture(generation: "g", items: items, state: .initial)
+        XCTAssertEqual(model.displayTimeline.entries.map(\.id), ["gen:g:a", "gen:g:t"])
+
+        // Reader opens the pinned latest thought.
+        model.toolRunExpansion.binding(forCall: "gen:g:t").wrappedValue = true
+        XCTAssertFalse(model.toolRunExpansion.isRunOpen("gen:g:a"))
+
+        // A message follows, so the thought folds into run `gen:g:a`.
+        model.apply(CoordinatorChatTopicEvent(
+            generation: "g",
+            update: .item(CoordinatorChatItem(id: "m", seq: 3, updatedSeq: 3, tsMs: 0, kind: message("m").kind))
+        ))
+        XCTAssertEqual(model.displayTimeline.entries.map(\.id), ["gen:g:a", "gen:g:m"])
+        XCTAssertTrue(model.toolRunExpansion.isRunOpen("gen:g:a"))
+        XCTAssertTrue(model.toolRunExpansion.isCallOpen("gen:g:t"))
+    }
+
+    func testOpenedOneCallRunStaysOpenWithItsCallWhenASecondCallJoins() {
+        let expansion = CoordinatorChatToolRunExpansion()
+        let first = CoordinatorChatToolRun(
+            id: "a",
+            members: [.init(id: "a", item: call("a", command: "make"))],
+            isFollowedByWork: false
+        )
+
+        // Open the one-call run via its binding.
+        expansion.binding(forRun: first).wrappedValue = true
+        XCTAssertTrue(expansion.isCallOpen("a"))
+        XCTAssertTrue(expansion.isRunOpen("a"))
+
+        // A second call joins the run; both the run and the first call remain open.
+        let joined = CoordinatorChatToolRun(
+            id: "a",
+            members: [
+                .init(id: "a", item: call("a", command: "make")),
+                .init(id: "b", item: call("b", command: "ls")),
+            ],
+            isFollowedByWork: false
+        )
+        XCTAssertTrue(expansion.binding(forRun: joined).wrappedValue)
+        XCTAssertTrue(expansion.binding(forCall: "a").wrappedValue)
+        XCTAssertFalse(expansion.binding(forCall: "b").wrappedValue)
     }
 }
 

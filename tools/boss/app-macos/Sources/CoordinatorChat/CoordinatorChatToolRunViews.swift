@@ -33,6 +33,68 @@ final class CoordinatorChatToolRunExpansion {
         calls[id] = open
     }
 
+    /// Opens a run when a member whose details were already open folds into it,
+    /// so the reader keeps seeing what they had opened without reopening it.
+    func revealFoldedOpenMembers(in runIDs: [String: String], previousRunIDs: [String: String]) {
+        for (memberID, runID) in runIDs {
+            guard previousRunIDs[memberID] != runID else { continue }
+            if calls[memberID] == true {
+                runs[runID] = true
+            }
+        }
+    }
+
+    /// Store-backed binding for a single call or thought row, whether pinned
+    /// on its own or listed inside an expanded run.
+    func binding(
+        forCall id: String,
+        entryID: String? = nil,
+        default fallback: Bool = false,
+        control: CoordinatorChatTailFollowControl? = nil
+    ) -> Binding<Bool> {
+        let scrollID = entryID ?? id
+        return Binding(
+            get: { [self] in self.isCallOpen(id, default: fallback) },
+            set: { [self] open in
+                setCoordinatorChatMessageExpanded(
+                    open, current: self.isCallOpen(id, default: fallback), entryID: scrollID, control: control
+                ) { self.setCallOpen(id, $0) }
+            }
+        )
+    }
+
+    /// Store-backed binding for a tool run header. A one-call run reads and
+    /// writes the call's own open state and also records the run open so it
+    /// stays open when a second call joins.
+    func binding(
+        forRun run: CoordinatorChatToolRun,
+        default fallback: Bool = false,
+        control: CoordinatorChatTailFollowControl? = nil
+    ) -> Binding<Bool> {
+        let loneID: String? = if run.members.count == 1, case .toolCall = run.members[0].item.kind {
+            run.members[0].id
+        } else {
+            nil
+        }
+        let id = run.id
+        return Binding(
+            get: { [self] in
+                if let loneID { return self.isCallOpen(loneID, default: fallback) }
+                return self.isRunOpen(id, default: fallback)
+            },
+            set: { [self] open in
+                let current = loneID.map { self.isCallOpen($0, default: fallback) }
+                    ?? self.isRunOpen(id, default: fallback)
+                setCoordinatorChatMessageExpanded(
+                    open, current: current, entryID: id, control: control
+                ) { next in
+                    self.setRunOpen(id, next)
+                    if let loneID { self.setCallOpen(loneID, next) }
+                }
+            }
+        )
+    }
+
     func limit(for runID: String) -> Int {
         limits[runID] ?? Self.pageSize
     }
@@ -80,18 +142,7 @@ struct CoordinatorChatToolRunView: View {
     }
 
     private var isOpen: Binding<Bool> {
-        let store = expansion
-        let id = run.id
-        let fallback = startsExpanded
-        let control = tailFollow
-        return Binding(
-            get: { store.isRunOpen(id, default: fallback) },
-            set: { open in
-                setCoordinatorChatMessageExpanded(
-                    open, current: store.isRunOpen(id, default: fallback), entryID: id, control: control
-                ) { store.setRunOpen(id, $0) }
-            }
-        )
+        expansion.binding(forRun: run, default: startsExpanded, control: tailFollow)
     }
 
     var body: some View {
@@ -168,18 +219,7 @@ struct CoordinatorChatToolRunView: View {
     }
 
     private func callBinding(_ id: String) -> Binding<Bool> {
-        let store = expansion
-        let fallback = startsExpanded
-        let control = tailFollow
-        let runID = run.id
-        return Binding(
-            get: { store.isCallOpen(id, default: fallback) },
-            set: { open in
-                setCoordinatorChatMessageExpanded(
-                    open, current: store.isCallOpen(id, default: fallback), entryID: runID, control: control
-                ) { store.setCallOpen(id, $0) }
-            }
-        )
+        expansion.binding(forCall: id, entryID: run.id, default: startsExpanded, control: tailFollow)
     }
 
     /// Only the numbers and failures stand out.

@@ -9,6 +9,10 @@ import Textual
 /// body evaluation and markdown reparsing for completed rows while a later
 /// coordinator reply streams.
 struct CoordinatorChatItemRow: View, @MainActor Equatable {
+    @Environment(\.coordinatorChatToolRunExpansion) private var toolRunExpansion
+    @Environment(\.coordinatorChatDetailsStartExpanded) private var startsExpanded
+    @Environment(\.coordinatorChatTailFollowControl) private var tailFollow
+
     let item: CoordinatorChatItem
     var entryID: String? = nil
     var agentItems: [CoordinatorChatItem] = []
@@ -73,6 +77,14 @@ struct CoordinatorChatItemRow: View, @MainActor Equatable {
         }
     }
 
+    private func pinnedExpansion() -> Binding<Bool>? {
+        toolRunExpansion?.binding(
+            forCall: entryID ?? item.id,
+            default: startsExpanded,
+            control: tailFollow
+        )
+    }
+
     @ViewBuilder
     private var itemBody: some View {
         switch item.kind {
@@ -116,13 +128,20 @@ struct CoordinatorChatItemRow: View, @MainActor Equatable {
                 if let agent = CoordinatorChatAgentItem.legacy(tool) {
                     CoordinatorChatAgentRow(item: item, agent: agent, items: agentItems, coordinatorIsWaiting: coordinatorIsWaiting)
                 } else {
-                    CoordinatorChatToolRow(tool: tool, startedAtMs: item.tsMs)
+                    CoordinatorChatToolRow(
+                        tool: tool,
+                        startedAtMs: item.tsMs,
+                        expansion: pinnedExpansion()
+                    )
                 }
             }
             .modifier(activityJumpStrip)
         case let .thought(thought):
-            CoordinatorChatThoughtRow(thought: thought)
-                .modifier(activityJumpStrip)
+            CoordinatorChatThoughtRow(
+                thought: thought,
+                expansion: pinnedExpansion()
+            )
+            .modifier(activityJumpStrip)
         case let .permissionRequest(request):
             CoordinatorChatPermissionCard(
                 request: request,

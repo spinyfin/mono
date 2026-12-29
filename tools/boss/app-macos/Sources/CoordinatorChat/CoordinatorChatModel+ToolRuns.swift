@@ -52,6 +52,7 @@ extension CoordinatorChatModel {
         let timeline = CoordinatorChatDisplayTimeline.folding(
             timelineEntries, tailCovered: tailCovered, previousRunIDs: toolRunIDs
         )
+        toolRunExpansion.revealFoldedOpenMembers(in: timeline.runIDs, previousRunIDs: toolRunIDs)
         // Merged, not replaced: a thread filter shows only some of the calls.
         toolRunIDs.merge(timeline.runIDs) { _, new in new }
         cachedDisplayTimeline = timeline

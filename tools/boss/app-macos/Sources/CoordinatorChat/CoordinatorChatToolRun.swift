@@ -339,7 +339,8 @@ struct CoordinatorChatToolRunSummary: Equatable, Sendable {
             if isNew, names.count < 3 { names.append(target.name) }
             if isNew || action == .ran || action == .other { count += 1 }
         }
-        let named = namesFit(names, distinct: seen.count)
+        let allowsNames = (action != .ran && action != .other) || count == seen.count
+        let named = allowsNames && namesFit(names, distinct: seen.count)
             ? [Segment(text: "\(action.verb) \(names.joined(separator: " and "))", style: .plain)]
             : nil
         return Clause(named: named, counted: [
@@ -375,19 +376,28 @@ struct CoordinatorChatToolRunSummary: Equatable, Sendable {
             let path = CoordinatorChatToolInput.string(input, "path", "directory") ?? titleSubject(tool)
             return Target(key: path, name: path)
         case .ran:
-            let command = callName(tool)
-            return Target(key: command, name: command)
+            let command = fullCommand(tool)
+            return Target(key: command, name: firstLine(of: command))
         case .other:
             let name = tool.toolName.flatMap { $0.isEmpty ? nil : $0 } ?? callName(tool)
             return Target(key: name, name: name)
         }
     }
 
+    /// The full command string (or else the call's title), used to tell
+    /// distinct shell commands apart.
+    private static func fullCommand(_ tool: CoordinatorChatToolCallItem) -> String {
+        let command = CoordinatorChatToolInput.string(CoordinatorChatToolInput.fields(tool.input), "command")
+        return command ?? CoordinatorChatToolPresentation(tool).title
+    }
+
+    private static func firstLine(of text: String) -> String {
+        text.split(whereSeparator: \.isNewline).first.map(String.init) ?? text
+    }
+
     /// The one line that identifies a call: its command, or else its title.
     private static func callName(_ tool: CoordinatorChatToolCallItem) -> String {
-        let command = CoordinatorChatToolInput.string(CoordinatorChatToolInput.fields(tool.input), "command")
-        let text = command ?? CoordinatorChatToolPresentation(tool).title
-        return text.split(whereSeparator: \.isNewline).first.map(String.init) ?? text
+        firstLine(of: fullCommand(tool))
     }
 
     /// The title without its leading verb, for a call whose input was cut off
