@@ -125,9 +125,9 @@ pub(super) async fn handle_send_input_to_worker(ctx: Dispatch, req: FrontendRequ
             );
             return;
         }
-        server_state.restart_run_report_allowance(&run_id);
         match server_state.send_input_to_worker_with_receipt(&run_id, text).await {
             Ok((slot_id, probe_id)) => {
+                server_state.restart_run_report_allowance(&run_id);
                 tracing::info!(
                     run_id = %run_id,
                     slot_id,
@@ -144,6 +144,13 @@ pub(super) async fn handle_send_input_to_worker(ctx: Dispatch, req: FrontendRequ
                 );
             }
             Err(err) => {
+                if matches!(
+                    err,
+                    crate::app::pane_ops::SendInputError::NudgeDelivery { state, .. }
+                        if delivery_state_reached_or_queued(state)
+                ) {
+                    server_state.restart_run_report_allowance(&run_id);
+                }
                 tracing::warn!(?err, run_id = %run_id, "send_input_to_worker failed");
                 send_response(
                     &sink,
@@ -153,6 +160,47 @@ pub(super) async fn handle_send_input_to_worker(ctx: Dispatch, req: FrontendRequ
                     },
                 );
             }
+        }
+    }
+}
+
+fn delivery_state_reached_or_queued(state: boss_protocol::ProbeDeliveryState) -> bool {
+    matches!(
+        state,
+        boss_protocol::ProbeDeliveryState::Queued
+            | boss_protocol::ProbeDeliveryState::Injected
+            | boss_protocol::ProbeDeliveryState::Buffered
+            | boss_protocol::ProbeDeliveryState::Consumed
+            | boss_protocol::ProbeDeliveryState::Replied
+            | boss_protocol::ProbeDeliveryState::Unconfirmed
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::delivery_state_reached_or_queued;
+    use boss_protocol::ProbeDeliveryState;
+
+    #[test]
+    fn restarts_allowance_only_for_reached_or_queued_states() {
+        for state in [
+            ProbeDeliveryState::Queued,
+            ProbeDeliveryState::Injected,
+            ProbeDeliveryState::Buffered,
+            ProbeDeliveryState::Consumed,
+            ProbeDeliveryState::Replied,
+            ProbeDeliveryState::Unconfirmed,
+        ] {
+            assert!(delivery_state_reached_or_queued(state), "{state:?}");
+        }
+        for state in [
+            ProbeDeliveryState::Dropped,
+            ProbeDeliveryState::Abandoned,
+            ProbeDeliveryState::Orphaned,
+            ProbeDeliveryState::InterruptFailed,
+            ProbeDeliveryState::Undeliverable,
+        ] {
+            assert!(!delivery_state_reached_or_queued(state), "{state:?}");
         }
     }
 }

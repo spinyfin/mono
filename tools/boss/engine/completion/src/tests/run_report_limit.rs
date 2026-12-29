@@ -226,3 +226,105 @@ async fn with_the_flag_off_the_run_is_left_alone() {
     run.sweep().await;
     assert!(run.status().is_live());
 }
+
+fn make_progression_run(run: &mut LimitedRun) {
+    run.db()
+        .connect()
+        .unwrap()
+        .execute(
+            "UPDATE work_executions SET kind = 'progression' WHERE id = ?1",
+            [&run.execution_id],
+        )
+        .unwrap();
+}
+
+#[tokio::test]
+async fn a_progression_run_at_the_limit_is_accepted_with_a_criterion() {
+    let mut run = LimitedRun::new();
+    make_progression_run(&mut run);
+    run.refuse(blocked());
+    assert_eq!(run.settle().await, ReportLimitOutcome::Ended);
+    run.assert_ended_with_one_question().await;
+    let WorkItem::Chore(task) = run.db().get_work_item(&run.chore_id).unwrap() else {
+        panic!("expected chore");
+    };
+    assert_eq!(task.blocked_reason.as_deref(), Some("awaiting_operator_answer"));
+}
+
+#[tokio::test]
+async fn a_progression_run_at_the_limit_fallback_opens_a_question() {
+    let mut run = LimitedRun::new();
+    make_progression_run(&mut run);
+    run.refuse(blocked());
+    // Force the normal blocked declaration to fail so the direct-end fallback runs.
+    run.db()
+        .connect()
+        .unwrap()
+        .execute_batch(
+            "CREATE TRIGGER no_more_reports BEFORE INSERT ON worker_proposals
+             BEGIN SELECT RAISE(ABORT, 'simulated proposal failure'); END;",
+        )
+        .unwrap();
+    assert_eq!(run.settle().await, ReportLimitOutcome::Ended);
+    assert_eq!(run.status(), ExecutionStatus::Failed);
+    run.assert_ended_with_one_question().await;
+    let WorkItem::Chore(task) = run.db().get_work_item(&run.chore_id).unwrap() else {
+        panic!("expected chore");
+    };
+    assert_eq!(task.blocked_reason.as_deref(), Some("awaiting_operator_answer"));
+}
+
+#[tokio::test]
+async fn a_closed_unmerged_pr_at_the_limit_ends_with_a_question() {
+    let mut run = LimitedRun::new();
+    report_pr_created(run.db(), &run.execution_id, PR_URL);
+    run.refuse(delivered());
+    // Simulate the delivered declaration already being applied so the ordinary
+    // pending-declaration sweep runs before the report-limit sweep.
+    run.db()
+        .submit_worker_proposal_with_verified_ci(
+            crate::work::SubmitWorkerProposalInput {
+                execution_id: &run.execution_id,
+                work_item_id: &run.chore_id,
+                kind: ProposalKind::RunDone,
+                payload_json: &delivered().to_string(),
+                idempotency_key: "engine:applied-before-sweep",
+            },
+            None,
+            &|_| false,
+            boss_work_db::ProposalApplyFlags {
+                engine_report_at_limit: true,
+                ..crate::proposal_flags::proposal_apply_flags(&run.flags)
+            },
+            Ok(None),
+        )
+        .unwrap()
+        .unwrap();
+    let db = run.harness.handler.work_db.clone();
+    let mut harness = LimitedRun::handler(db, &run.flags, &run.execution_id);
+    harness.handler = harness
+        .handler
+        .with_pr_state_checker(Arc::new(crate::work::FakePrStateChecker::always(
+            crate::work::PrOpenState::ClosedUnmerged,
+        )));
+    run.harness = harness;
+
+    let outcome = run.sweep().await;
+    assert_eq!(outcome.finalized, 1);
+    run.assert_ended_with_one_question().await;
+
+    // Replay after an engine restart changes nothing.
+    let db = run.harness.handler.work_db.clone();
+    let mut harness = LimitedRun::handler(db, &run.flags, &run.execution_id);
+    harness.handler = harness
+        .handler
+        .with_pr_state_checker(Arc::new(crate::work::FakePrStateChecker::always(
+            crate::work::PrOpenState::ClosedUnmerged,
+        )));
+    run.harness = harness;
+    assert_eq!(run.settle().await, ReportLimitOutcome::NothingPending);
+    let replay = run.sweep().await;
+    assert_eq!((replay.finalized, replay.limits_settled), (0, 0));
+    assert_eq!(run.open_questions(), 1);
+    assert!(run.status().is_terminal());
+}

@@ -1010,9 +1010,8 @@ mod owner_decision_tests;
 mod repository_tests;
 
 /// Plan review, not the worker, decides how many reports a design run makes.
-/// Three sets of rounds with two owner send-backs between them must still end
-/// in an accepted report, while a report repeated with no answer in between is
-/// refused at the limit.
+/// More than eight engine-requested rounds, including two owner send-backs,
+/// must still end in an accepted report, with one report per round.
 #[test]
 fn engine_requested_rounds_do_not_use_up_the_report_allowance() {
     let (_dir, db, design, execution) = fixture();
@@ -1035,8 +1034,14 @@ fn engine_requested_rounds_do_not_use_up_the_report_allowance() {
     };
     let mut reports = 0;
     let mut round = 0;
-    for _ in 0..2 {
-        for _ in 0..DEFAULT_MAX_PROJECT_PLAN_REVIEW_ROUNDS {
+    let mut send_backs = 0;
+    for set in 0..3 {
+        let rounds_in_set = if set < 2 {
+            DEFAULT_MAX_PROJECT_PLAN_REVIEW_ROUNDS
+        } else {
+            DEFAULT_MAX_PROJECT_PLAN_REVIEW_ROUNDS - 1
+        };
+        for _ in 0..rounds_in_set {
             round += 1;
             submit_with_bg(
                 &db,
@@ -1045,34 +1050,51 @@ fn engine_requested_rounds_do_not_use_up_the_report_allowance() {
                 &plan(&format!("Try {round}")),
                 &format!("p-{round}"),
             );
-            // The run reports twice a round: before the review and on its findings.
-            for step in ["waiting", "again"] {
-                submit_run_done_delivered(&db, &execution, &format!("done-{round}-{step}"));
-                reports += 1;
-            }
+            let done = submit_run_done_delivered(&db, &execution, &format!("done-{round}"));
+            assert_eq!(done.state, ProposalState::Rejected, "round {round}: {done:?}");
+            assert!(
+                done.decision_reason
+                    .as_deref()
+                    .is_some_and(|reason| reason.contains("still awaiting background coordinator editorial review")),
+                "round {round}: {done:?}"
+            );
+            reports += 1;
             review(round, ProjectPlanReviewVerdict::RequestChanges);
         }
-        let question = db
-            .project_plan_for_design_task(&design)
-            .unwrap()
-            .unwrap()
-            .review
-            .escalation_question_id
+        if set < 2 {
+            let question = db
+                .project_plan_for_design_task(&design)
+                .unwrap()
+                .unwrap()
+                .review
+                .escalation_question_id
+                .unwrap();
+            db.answer_operator_question_from(
+                &question,
+                boss_protocol::OperatorAnswer::YesNo { value: false },
+                db.pr_state_checker.as_ref(),
+                "human",
+                None,
+                false,
+            )
             .unwrap();
-        db.answer_operator_question_from(
-            &question,
-            boss_protocol::OperatorAnswer::YesNo { value: false },
-            db.pr_state_checker.as_ref(),
-            "human",
-            None,
-            false,
-        )
-        .unwrap();
+            send_backs += 1;
+        }
     }
-    assert!(reports > boss_protocol::PROPOSAL_CAP_PER_KIND_PER_EXECUTION);
+    assert_eq!(send_backs, 2);
 
+    round += 1;
     submit_with_bg(&db, &design, &execution, &plan("Final"), "p-final");
-    review(round + 1, ProjectPlanReviewVerdict::Approve);
+    review(round, ProjectPlanReviewVerdict::Approve);
     let accepted = submit_run_done_delivered(&db, &execution, "done-final");
+    reports += 1;
     assert_eq!(accepted.state, ProposalState::Applied, "{accepted:?}");
+    assert!(
+        round > boss_protocol::PROPOSAL_CAP_PER_KIND_PER_EXECUTION,
+        "rounds={round}"
+    );
+    assert!(
+        reports > boss_protocol::PROPOSAL_CAP_PER_KIND_PER_EXECUTION,
+        "reports={reports}"
+    );
 }

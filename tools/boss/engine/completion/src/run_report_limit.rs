@@ -40,7 +40,7 @@ pub const REPORT_LIMIT_DEADLINE_SECS: i64 = 5 * 60;
 pub enum ReportLimitOutcome {
     /// No refused report is waiting, or the feature flag is off.
     NothingPending,
-    /// The run waits for a plan decision or is held by an operator; its
+    /// The run waits for a plan decision or is on hold; its
     /// deadline moves along with the wait.
     Waiting,
     /// The run has ended.
@@ -255,13 +255,26 @@ impl WorkerCompletionHandler {
     ) -> anyhow::Result<ReportLimitOutcome> {
         let summary = "The run reached its limit of completion reports, so the engine ended it.".to_owned();
         let question = self.report_limit_question(limit, reason);
-        let payload = serde_json::to_string(&RunDoneProposalPayload {
+        let mut payload_value = serde_json::to_value(RunDoneProposalPayload {
             outcome: RunDoneOutcome::Blocked,
             summary: summary.clone(),
             question: Some(question.clone()),
             queue_ci_evidence: None,
             superseded_by: None,
         })?;
+        if execution.kind == ExecutionKind::Progression
+            && let Some(obj) = payload_value.as_object_mut()
+        {
+            obj.insert(
+                "criterion".to_owned(),
+                serde_json::Value::String(
+                    boss_protocol::ProgressionQuestionCriterion::HumanDecision
+                        .as_str()
+                        .to_owned(),
+                ),
+            );
+        }
+        let payload = serde_json::to_string(&payload_value)?;
         let filed = on_heap(|| self.file_report_at_limit(limit, &payload, "blocked")).await;
         if let Filed::Refused(why) | Filed::Inconclusive(why) = &filed {
             tracing::warn!(execution_id = %execution.id, why, "run at the report limit: blocked declaration refused; ending the run directly");
@@ -287,7 +300,8 @@ impl WorkerCompletionHandler {
                 return Ok(ReportLimitOutcome::NothingPending);
             }
             if execution.kind == ExecutionKind::Progression {
-                self.finalize_progression_run(execution, Some(detail), true).await;
+                self.finalize_progression_at_limit_with_question(execution, &detail, &question)
+                    .await;
             } else {
                 self.finalize_worker_failure_or_question(
                     execution,
@@ -305,7 +319,54 @@ impl WorkerCompletionHandler {
         })
     }
 
-    fn report_limit_question(&self, limit: &RunReportLimit, reason: &str) -> OperatorQuestion {
+    async fn finalize_progression_at_limit_with_question(
+        &self,
+        execution: &crate::work::WorkExecution,
+        detail: &str,
+        question: &OperatorQuestion,
+    ) {
+        let workspace_path = execution.workspace_path.clone();
+        let teardown = self.begin_teardown(&execution.id);
+        match self
+            .work_db
+            .fail_progression_with_question_at_limit(&execution.id, detail, question)
+        {
+            Ok(Some(completion)) => {
+                self.publisher.publish_attention_batch(&completion.attentions).await;
+            }
+            Ok(None) => tracing::debug!(
+                execution_id = %execution.id,
+                "progression report-limit finalise: execution already terminal; nothing to do",
+            ),
+            Err(err) => {
+                tracing::error!(
+                    execution_id = %execution.id,
+                    ?err,
+                    "failed to finalise progression execution at report limit with question",
+                );
+                return;
+            }
+        }
+        self.finish_worker_teardown(
+            &execution.id,
+            &execution.work_item_id,
+            None,
+            workspace_path.as_deref().map(std::path::Path::new),
+            "progression",
+            teardown,
+        )
+        .await;
+        self.publisher
+            .publish(&execution.id, &execution.work_item_id, "failed", "progression_failed")
+            .await;
+        if let Ok(item) = self.work_db.get_work_item(&execution.work_item_id) {
+            self.publisher
+                .publish_work_item_changed(item.product_id(), &execution.work_item_id, "progression_failed")
+                .await;
+        }
+    }
+
+    pub(super) fn report_limit_question(&self, limit: &RunReportLimit, reason: &str) -> OperatorQuestion {
         let item = self.work_db.get_work_item(&limit.work_item_id).ok();
         let (title, can_set_aside) = match &item {
             Some(crate::work::WorkItem::Task(task) | crate::work::WorkItem::Chore(task)) => (
