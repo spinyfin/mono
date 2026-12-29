@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use boss_client_grpc::auth_interceptor::CallerIdentity;
-use boss_client_grpc::{AuthMode, LocalAccess, MethodPolicy};
+use boss_client_grpc::{AuthMode, LocalAccess, MethodPolicy, paginate_by_bytes};
 use boss_feature_flags::CLIENT_OPERATOR_API_FLAG;
 use boss_protocol::{CoordinatorAccess, ExecutionStatus, FrontendEvent, FrontendRequest};
 use boss_protocol_client::DEFAULT_PAGE_BYTES;
@@ -61,26 +61,6 @@ fn validate_required_id(value: &str, field: &str) -> Result<(), Box<Status>> {
         return Err(Box::new(Status::invalid_argument(format!("invalid {field}"))));
     }
     Ok(())
-}
-
-fn paginate_by_bytes<T: prost::Message>(items: Vec<T>, offset: usize, budget_bytes: usize) -> (Vec<T>, Option<u64>) {
-    if offset >= items.len() {
-        return (Vec::new(), None);
-    }
-    let total = items.len();
-    let mut page = Vec::new();
-    let mut used = 0usize;
-    for item in items.into_iter().skip(offset) {
-        let size = item.encoded_len().saturating_add(16);
-        if !page.is_empty() && used.saturating_add(size) > budget_bytes {
-            let next = (offset + page.len()) as u64;
-            return (page, Some(next));
-        }
-        used = used.saturating_add(size);
-        page.push(item);
-    }
-    let next = (offset + page.len() < total).then_some((offset + page.len()) as u64);
-    (page, next)
 }
 
 fn caller_peer_pid<T>(request: &Request<T>) -> Option<i32> {

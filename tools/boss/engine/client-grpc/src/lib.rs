@@ -9,6 +9,7 @@ pub mod limits;
 pub mod merge_status;
 pub mod method_policy;
 pub mod owner_questions;
+pub mod pagination;
 mod pairing_invite;
 pub mod review_guide;
 pub mod session_service;
@@ -62,6 +63,7 @@ pub use method_policy::{
     AuthMode, DISABLED_FLAG_TRAILER, ExtraServices, LocalAccess, LocalOperationAdmission, MethodPolicy,
     MethodPolicyTable, core_policies, disabled_by_flag_status,
 };
+pub use pagination::paginate_by_bytes;
 pub use tonic::Status;
 
 /// Keeps startup arguments independent of the app crate's private state.

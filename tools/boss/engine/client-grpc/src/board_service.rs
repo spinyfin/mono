@@ -1125,32 +1125,12 @@ impl board_service_server::BoardService for Boards {
             .await
             .map_err(|error| *error)?;
         let (attachments, next_offset) =
-            paginate_attachments(response.attachments, offset, boss_protocol_client::DEFAULT_PAGE_BYTES);
+            crate::paginate_by_bytes(response.attachments, offset, boss_protocol_client::DEFAULT_PAGE_BYTES);
         Ok(Response::new(ListAttachmentsResponse {
             attachments,
             next_offset,
         }))
     }
-}
-
-fn paginate_attachments(items: Vec<Attachment>, offset: usize, budget_bytes: usize) -> (Vec<Attachment>, Option<u64>) {
-    if offset >= items.len() {
-        return (Vec::new(), None);
-    }
-    let mut page = Vec::new();
-    let mut used = 0usize;
-    let total = items.len();
-    for item in items.into_iter().skip(offset) {
-        let size = prost::Message::encoded_len(&item).saturating_add(16);
-        if !page.is_empty() && used.saturating_add(size) > budget_bytes {
-            let next = (offset + page.len()) as u64;
-            return (page, Some(next));
-        }
-        used = used.saturating_add(size);
-        page.push(item);
-    }
-    let next = (offset + page.len() < total).then_some((offset + page.len()) as u64);
-    (page, next)
 }
 
 fn strip_merge_from_frame(frame: &mut NavigatorFrame) {
