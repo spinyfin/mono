@@ -149,6 +149,7 @@ steps:
       - "bazel-execlogs/**/*"
     agents:
       queue: "${BUILDKITE_ANY_QUEUE:-bazel-any}"
+      os: linux
     notify:
       - github_commit_status:
           context: "buildkite/mono/bazel-build-test"
@@ -223,6 +224,7 @@ steps:
       - "bazel-execlogs/**/*"
     agents:
       queue: "${BUILDKITE_ANY_QUEUE:-bazel-any}"
+      os: linux
     notify:
       - github_commit_status:
           context: "buildkite/mono/checks"
