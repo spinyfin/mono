@@ -158,7 +158,8 @@ struct ActivityFeedSection: Identifiable, Equatable {
 enum ActivityFeedPurpose: Equatable, Sendable {
     /// The first page for new filters; replaces the content.
     case reload
-    /// The newest page again; never changes what is on screen.
+    /// The newest page again; new rows are inserted. When `pinVisibleRow`
+    /// is set, the row being read stays put.
     case refresh
     /// The next older page; appends below what is on screen.
     case older
@@ -189,12 +190,16 @@ struct ActivityFeedState {
     private(set) var hasLoaded = false
     private(set) var droppedNewerCount = 0
     private(set) var pending: ActivityFeedPendingRequest?
-    /// A newer first page held back so it cannot shift rows being read.
-    private(set) var waiting: ActivityFeedPage?
+    /// True while the person has scrolled away from the newest row, so a
+    /// refresh inserts above without moving the row they are reading.
+    var pinVisibleRow = false
+    /// How many newly inserted events sit above the pinned row. Zero when
+    /// the list is following the head.
+    private(set) var newAboveCount = 0
     /// The ledger position of the newest event this feed has shown. Kept apart
     /// from `events`, whose newest rows the sliding window may drop.
     private var newestSeenLedgerID: Int64 = 0
-    /// Counts the times the reader asked for the newest events, so the view
+    /// Counts the times the list jumped to the newest events, so the view
     /// starts again at the top instead of holding its place.
     private(set) var headRevision = 0
     var error: String?
@@ -208,10 +213,8 @@ struct ActivityFeedState {
     var isEmpty: Bool { events.isEmpty }
     var hasDroppedNewer: Bool { droppedNewerCount > 0 }
 
-    /// How many events arrived while reading that are not shown yet.
-    var waitingCount: Int {
-        waiting.map(unseenCount) ?? 0
-    }
+    /// How many newly inserted events sit above the row being read.
+    var waitingCount: Int { newAboveCount }
 
     private func unseenCount(in page: ActivityFeedPage) -> Int {
         page.events.count { $0.ledgerId > newestSeenLedgerID }
@@ -242,7 +245,7 @@ struct ActivityFeedState {
             hasLoaded = false
             droppedNewerCount = 0
             newestSeenLedgerID = 0
-            waiting = nil
+            newAboveCount = 0
             olderError = nil
             disabled = false
         }
@@ -304,25 +307,17 @@ struct ActivityFeedState {
         return true
     }
 
-    /// Show what `refresh` held back. Called by the person choosing to see it.
-    mutating func showWaiting() {
-        guard let page = waiting else { return }
-        waiting = nil
+    /// Jump to the newest rows already inserted above the pinned position.
+    mutating func jumpToNewHead() {
+        guard newAboveCount > 0 else { return }
+        newAboveCount = 0
+        pinVisibleRow = false
         headRevision += 1
-        // An older page still in flight continues from a cursor this replaces.
-        if pending?.purpose == .older { pending = nil }
-        let shown = Set(events.map(\.id))
-        if !hasDroppedNewer, page.events.contains(where: { shown.contains($0.id) }) {
-            // Contiguous with what is shown: put the new rows above it.
-            let incoming = Set(page.events.map(\.id))
-            let floor = page.events.last?.ledgerId ?? Int64.max
-            let older = events.filter { !incoming.contains($0.id) && $0.ledgerId < floor }
-            setEvents(page.events + older, cursor: nextCursor ?? page.nextCursor)
-        } else {
-            // More new events than one page, or the window had slid past the newest rows.
-            droppedNewerCount = 0
-            setEvents(page.events, cursor: page.nextCursor)
-        }
+    }
+
+    /// The list is back at the newest row, so the jump indicator can clear.
+    mutating func clearNewAbove() {
+        newAboveCount = 0
     }
 
     private mutating func report(_ message: String, purpose: ActivityFeedPurpose) {
@@ -336,11 +331,38 @@ struct ActivityFeedState {
                 return
             }
             droppedNewerCount = 0
+            newAboveCount = 0
             setEvents(page.events, cursor: page.nextCursor)
             hasLoaded = true
             return
         }
-        waiting = unseenCount(in: page) > 0 ? page : nil
+        let unseen = unseenCount(in: page)
+        guard unseen > 0 else { return }
+        applyNewHead(page, unseen: unseen)
+    }
+
+    /// Insert a newer first page. Contiguous pages prepend; a gap of more
+    /// than one page replaces so the list has no silent hole.
+    private mutating func applyNewHead(_ page: ActivityFeedPage, unseen: Int) {
+        let shown = Set(events.map(\.id))
+        if !hasDroppedNewer, page.events.contains(where: { shown.contains($0.id) }) {
+            let incoming = Set(page.events.map(\.id))
+            let floor = page.events.last?.ledgerId ?? Int64.max
+            let older = events.filter { !incoming.contains($0.id) && $0.ledgerId < floor }
+            if pinVisibleRow {
+                newAboveCount += unseen
+            } else {
+                newAboveCount = 0
+                headRevision += 1
+            }
+            setEvents(page.events + older, cursor: nextCursor ?? page.nextCursor)
+        } else {
+            droppedNewerCount = 0
+            newAboveCount = 0
+            headRevision += 1
+            if pending?.purpose == .older { pending = nil }
+            setEvents(page.events, cursor: page.nextCursor)
+        }
     }
 
     private mutating func appendOlder(_ page: ActivityFeedPage) {

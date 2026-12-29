@@ -45,14 +45,20 @@ struct ActivityFeedWindow: View {
         .onChange(of: model.isConnected) { _, connected in
             if loadsOnAppear, connected { model.activityFeedAppeared() }
         }
+        .onReceive(NSWorkspace.shared.notificationCenter.publisher(for: NSWorkspace.didWakeNotification)) { _ in
+            if loadsOnAppear { model.catchUpActivityFeedFromWake() }
+        }
+        .onReceive(NSWorkspace.shared.notificationCenter.publisher(for: NSWorkspace.screensDidWakeNotification)) { _ in
+            if loadsOnAppear { model.catchUpActivityFeedFromWake() }
+        }
     }
 
     @ViewBuilder private func topOverlays(_ state: ActivityFeedState) -> some View {
         let showOffline = !model.isConnected
         let showError = state.error != nil && !state.isEmpty
-        let showWaiting = state.waitingCount > 0
-        let showBackToLatest = state.hasDroppedNewer && !showWaiting
-        if showOffline || showError || showWaiting || showBackToLatest {
+        let showNewAbove = state.newAboveCount > 0
+        let showBackToLatest = state.hasDroppedNewer && !showNewAbove
+        if showOffline || showError || showNewAbove || showBackToLatest {
             VStack(spacing: 6) {
                 if showOffline {
                     Label("Offline · reconnect to update activity", systemImage: "wifi.slash")
@@ -62,7 +68,7 @@ struct ActivityFeedWindow: View {
                         .overlay(Capsule().strokeBorder(Color.primary.opacity(0.08), lineWidth: 1))
                 }
                 if showError { errorBanner(state) }
-                if showWaiting { waitingButton(state.waitingCount) }
+                if showNewAbove { jumpToNewButton(state.newAboveCount) }
                 if showBackToLatest { backToLatestButton() }
             }
             .padding(.top, 8)
@@ -160,6 +166,12 @@ struct ActivityFeedWindow: View {
         .scrollPosition(id: $topRowID, anchor: .top)
         .id(state.headRevision)
         .accessibilityIdentifier("activity-feed-list")
+        .onAppear { updatePin(state) }
+        .onChange(of: state.headRevision) { _, _ in
+            topRowID = nil
+            updatePin(state)
+        }
+        .onChange(of: topRowID) { _, _ in updatePin(state) }
         .onDisappear { topRowID = nil }
     }
 
@@ -198,19 +210,35 @@ struct ActivityFeedWindow: View {
         .overlay(Capsule().strokeBorder(Color.orange.opacity(0.35), lineWidth: 1))
     }
 
-    private func waitingButton(_ count: Int) -> some View {
+    private func jumpToNewButton(_ count: Int) -> some View {
         Button {
             topRowID = nil
-            model.showWaitingActivity()
+            model.jumpToNewActivity()
         } label: {
-            Label(count == 1 ? "Show 1 new event" : "Show \(count) new events", systemImage: "arrow.up")
+            Label(count == 1 ? "1 new event" : "\(count) new events", systemImage: "arrow.up")
                 .font(.callout)
                 .padding(.horizontal, 12).padding(.vertical, 5)
                 .background(.regularMaterial, in: Capsule())
                 .overlay(Capsule().strokeBorder(Color.accentColor.opacity(0.4), lineWidth: 1))
         }
         .buttonStyle(.plain)
-        .accessibilityIdentifier("activity-feed-show-new")
+        .accessibilityIdentifier("activity-feed-jump-new")
+        .help("Jump to the newest events. They are already in the list.")
+    }
+
+    /// Follow the head while the newest row is on screen; pin it once the
+    /// person has scrolled so a later insert cannot move the row they are
+    /// reading. `topRowID` is unset until the list reports a row, so an
+    /// unset value does not override a pin already taken from a refresh.
+    private func updatePin(_ state: ActivityFeedState) {
+        guard let topRowID, let first = state.events.first?.id else { return }
+        let atTop = topRowID == first
+        if model.activityFeed.pinVisibleRow == atTop {
+            model.activityFeed.pinVisibleRow = !atTop
+        }
+        if atTop, model.activityFeed.newAboveCount > 0 {
+            model.activityFeed.clearNewAbove()
+        }
     }
 
     private func backToLatestButton() -> some View {

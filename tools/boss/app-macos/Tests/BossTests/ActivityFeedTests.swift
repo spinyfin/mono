@@ -87,18 +87,36 @@ final class ActivityFeedTests: XCTestCase {
         XCTAssertEqual(state.events.count, 14)
     }
 
-    func testRefreshHoldsNewEventsInsteadOfMovingRows() {
+    func testRefreshInsertsAtTheHeadWhenTheListIsFollowing() {
+        let busy = ActivityFeedFixtures.busyDay()
+        var state = ActivityFeedFixtures.loaded(Array(busy.dropFirst(3)))
+        let revision = state.headRevision
+        state.begin(requestID: "r", purpose: .refresh, key: state.key!)
+        state.receive(ActivityFeedPage(events: busy), requestID: "r")
+        XCTAssertEqual(state.events.map(\.id), busy.map(\.id))
+        XCTAssertEqual(state.newAboveCount, 0)
+        XCTAssertEqual(state.headRevision, revision + 1)
+    }
+
+    func testRefreshInsertsWithoutMovingRowsWhenPinned() {
         let busy = ActivityFeedFixtures.busyDay()
         var state = ActivityFeedFixtures.loaded(Array(busy.dropFirst(3)))
         let before = state.events
+        let revision = state.headRevision
+        let reading = before.first!.id
+        state.pinVisibleRow = true
         state.begin(requestID: "r", purpose: .refresh, key: state.key!)
         state.receive(ActivityFeedPage(events: busy), requestID: "r")
-        XCTAssertEqual(state.events, before, "refresh must not change the rows on screen")
-        XCTAssertEqual(state.waitingCount, 3)
+        XCTAssertEqual(state.events.map(\.id), busy.map(\.id), "new rows are in the list")
+        XCTAssertEqual(Array(state.events.dropFirst(3)), before, "the rows being read stay in place")
+        XCTAssertEqual(state.events.first { $0.id == reading }?.id, reading)
+        XCTAssertEqual(state.newAboveCount, 3)
+        XCTAssertEqual(state.headRevision, revision, "the list does not jump to the head")
 
-        state.showWaiting()
+        state.jumpToNewHead()
+        XCTAssertEqual(state.newAboveCount, 0)
+        XCTAssertEqual(state.headRevision, revision + 1)
         XCTAssertEqual(state.events.map(\.id), busy.map(\.id))
-        XCTAssertEqual(state.waitingCount, 0)
     }
 
     func testRefreshWithNothingNewHoldsNothing() {
@@ -109,15 +127,15 @@ final class ActivityFeedTests: XCTestCase {
         XCTAssertEqual(state.waitingCount, 0)
     }
 
-    func testMoreNewEventsThanOnePageReplacesTheFeedWhenShown() {
+    func testMoreNewEventsThanOnePageReplacesTheFeed() {
         let many = ActivityFeedFixtures.many(120)
         var state = ActivityFeedFixtures.loaded(Array(many.suffix(50)))
         state.begin(requestID: "r", purpose: .refresh, key: state.key!)
         state.receive(ActivityFeedPage(events: Array(many.prefix(50)), nextCursor: ActivityFeedCursor(epochId: "e", seq: 5)),
                       requestID: "r")
-        state.showWaiting()
         XCTAssertEqual(state.events.map(\.id), many.prefix(50).map(\.id))
         XCTAssertEqual(state.nextCursor?.seq, 5)
+        XCTAssertEqual(state.newAboveCount, 0, "a gap replace jumps to the newest page")
     }
 
     func testOlderPageAppendsBelowAndKeepsTheRowsAbove() {
@@ -161,7 +179,7 @@ final class ActivityFeedTests: XCTestCase {
         XCTAssertNil(paged.nextCursor, "cursor clears only when the engine has no more rows")
         XCTAssertEqual(paged.events.last?.id, events.last?.id)
 
-        // Showing a waiting refresh after sliding replaces with the newest page and resets dropped state.
+        // A refresh after sliding replaces with the newest page so there is no silent gap.
         paged.begin(requestID: "refresh", purpose: .refresh, key: paged.key!)
         paged.receive(
             ActivityFeedPage(events: Array(events.prefix(50)), nextCursor: ActivityFeedCursor(epochId: "task_status_audit_v1", seq: 9950)),
@@ -172,8 +190,7 @@ final class ActivityFeedTests: XCTestCase {
         paged.receive(
             ActivityFeedPage(events: Array(arrived.prefix(50)), nextCursor: ActivityFeedCursor(epochId: "task_status_audit_v1", seq: 9954)),
             requestID: "newer")
-        XCTAssertEqual(paged.waitingCount, 3)
-        paged.showWaiting()
+        XCTAssertEqual(paged.newAboveCount, 0, "a gap of more than one page replaces immediately")
         XCTAssertFalse(paged.hasDroppedNewer)
         XCTAssertEqual(paged.events.first?.id, arrived.first?.id)
         XCTAssertEqual(paged.nextCursor?.seq, 9954)
@@ -253,12 +270,13 @@ final class ActivityFeedTests: XCTestCase {
         let scrollBefore = try XCTUnwrap(findScrollView(in: host))
         let frameBefore = scrollBefore.convert(scrollBefore.bounds, to: host)
 
-        // Trigger a refresh that makes the "Show 3 new events" button appear.
+        // Trigger a refresh that inserts above a pinned row and shows the jump control.
         var state = model.activityFeed
+        state.pinVisibleRow = true
         state.begin(requestID: "r", purpose: .refresh, key: state.key!)
         state.receive(ActivityFeedPage(events: busy), requestID: "r")
         model.activityFeed = state
-        XCTAssertEqual(model.activityFeed.waitingCount, 3)
+        XCTAssertEqual(model.activityFeed.newAboveCount, 3)
 
         host.layoutSubtreeIfNeeded()
         RunLoop.current.run(until: Date().addingTimeInterval(0.1))
@@ -375,11 +393,11 @@ final class ActivityFeedTests: XCTestCase {
         await model.activityFeedRefreshTask?.value
         XCTAssertEqual(sent().count, 2)
 
+        model.activityFeed.pinVisibleRow = true
         reply(model, busy)
-        XCTAssertEqual(model.activityFeed.events, shown)
-        XCTAssertEqual(model.activityFeed.waitingCount, 2)
-        model.showWaitingActivity()
-        XCTAssertEqual(model.activityFeed.events.map(\.id), busy.map(\.id))
+        XCTAssertEqual(model.activityFeed.events.map(\.id), busy.map(\.id), "new rows are inserted")
+        XCTAssertEqual(Array(model.activityFeed.events.dropFirst(2)), shown, "the rows being read stay in place")
+        XCTAssertEqual(model.activityFeed.newAboveCount, 2)
 
         model.activityFeedDisappeared()
         model.refreshActivityFeed(productID: boss.id, delay: .zero)
@@ -472,6 +490,85 @@ final class ActivityFeedTests: XCTestCase {
         XCTAssertFalse(model.subscribedWorkTopics.contains("work.product.prod_docs"), "closing window drops extra topics")
     }
 
+    func testAllProductsInvalidationFromEachProductSchedulesARefresh() async {
+        let (model, sent) = connectedModel()
+        let now = "2026-12-01T00:00:00Z"
+        model.products.append(WorkProduct(
+            id: "prod_docs", name: "Docs site", slug: "docs-site", description: "", repoRemoteURL: nil,
+            status: "active", createdAt: now, updatedAt: now))
+        model.refetchCoalescingPolicy = RefetchCoalescingPolicy(window: .zero, maxWait: .seconds(1))
+        model.activityFeedRefreshDelay = .zero
+
+        model.activityFeedAppeared()
+        reply(model, ActivityFeedFixtures.busyDay())
+        var filters = model.activityFeed.filters
+        filters.scope = .allProducts
+        model.setActivityFeedFilters(filters)
+        reply(model, ActivityFeedFixtures.allProducts())
+
+        let countBefore = sent().count
+        model.applyEventForTest(.workInvalidated(
+            topic: model.workTopic(forProductID: "prod_docs"), productId: "prod_docs",
+            itemIds: ["task_theme"]))
+        await waitForActivityRefresh(model)
+        XCTAssertEqual(sent().count, countBefore + 1, "an other-product signal refreshes the all-products feed")
+        reply(model, ActivityFeedFixtures.allProducts())
+
+        let afterDocs = sent().count
+        model.applyEventForTest(.workInvalidated(
+            topic: model.workTopic(forProductID: boss.id), productId: boss.id,
+            itemIds: ["task_cache"]))
+        await waitForActivityRefresh(model)
+        XCTAssertEqual(sent().count, afterDocs + 1, "the selected product also refreshes the all-products feed")
+        reply(model, ActivityFeedFixtures.allProducts())
+
+        filters.scope = .selectedProduct
+        model.setActivityFeedFilters(filters)
+        reply(model, ActivityFeedFixtures.busyDay())
+        let afterSwitch = sent().count
+        model.applyEventForTest(.workInvalidated(
+            topic: model.workTopic(forProductID: "prod_docs"), productId: "prod_docs",
+            itemIds: ["task_theme"]))
+        for _ in 0..<40 { await Task.yield() }
+        await model.activityFeedRefreshTask?.value
+        XCTAssertEqual(sent().count, afterSwitch, "a selected-product feed ignores another product's signal")
+    }
+
+    func testRefreshDoesNotDuplicateOrReorderRows() {
+        let busy = ActivityFeedFixtures.busyDay()
+        var state = ActivityFeedFixtures.loaded(Array(busy.dropFirst(2)))
+        state.pinVisibleRow = true
+        state.begin(requestID: "r1", purpose: .refresh, key: state.key!)
+        state.receive(ActivityFeedPage(events: busy), requestID: "r1")
+        let ids = state.events.map(\.id)
+        XCTAssertEqual(ids, busy.map(\.id))
+        XCTAssertEqual(Set(ids).count, ids.count)
+
+        state.begin(requestID: "r2", purpose: .refresh, key: state.key!)
+        state.receive(ActivityFeedPage(events: busy), requestID: "r2")
+        XCTAssertEqual(state.events.map(\.id), ids)
+        XCTAssertEqual(Set(state.events.map(\.id)).count, state.events.count)
+        XCTAssertEqual(state.newAboveCount, 2, "a second refresh of the same head does not add more")
+    }
+
+    func testReconnectAndWakeCatchUpWithoutAClick() {
+        let (model, sent) = connectedModel()
+        model.activityFeedAppeared()
+        reply(model, ActivityFeedFixtures.busyDay())
+        let loaded = sent().count
+
+        model.activityFeedAppeared()
+        XCTAssertEqual(sent().count, loaded + 1, "reconnect refreshes the loaded feed")
+        reply(model, ActivityFeedFixtures.busyDay())
+
+        model.catchUpActivityFeedFromWake()
+        XCTAssertEqual(sent().count, loaded + 2, "wake refreshes while the window is open")
+
+        model.activityFeedDisappeared()
+        model.catchUpActivityFeedFromWake()
+        XCTAssertEqual(sent().count, loaded + 2, "a closed window does no refresh work")
+    }
+
     func testFollowingTheSelectedProductReloadsWhenItChanges() {
         let (model, sent) = connectedModel()
         let now = "2026-12-01T00:00:00Z"
@@ -501,7 +598,6 @@ final class ActivityFeedTests: XCTestCase {
         state.begin(requestID: "r", purpose: .refresh, key: state.key!)
         state.receive(
             ActivityFeedPage(events: Array(all.prefix(50)), nextCursor: cursor(after: all[49])), requestID: "r")
-        state.showWaiting()
         XCTAssertEqual(state.events.map(\.id), all.prefix(1_000).map(\.id))
 
         // Answer the next older page as the engine would: rows before the cursor.
@@ -579,6 +675,13 @@ final class ActivityFeedTests: XCTestCase {
     private static func scrollView(in view: NSView) -> NSScrollView? {
         if let found = view as? NSScrollView { return found }
         return view.subviews.lazy.compactMap { scrollView(in: $0) }.first
+    }
+
+    private func waitForActivityRefresh(_ model: ChatViewModel) async {
+        for _ in 0..<200 where model.activityFeedRefreshTask == nil {
+            await Task.yield()
+        }
+        await model.activityFeedRefreshTask?.value
     }
 
     func testTopicsAddedByTheWindowRecoverRemediationState() {

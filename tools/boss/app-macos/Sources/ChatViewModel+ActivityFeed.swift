@@ -6,9 +6,10 @@ extension EngineClient {
     }
 }
 
-/// The Activity window's client side: send the filters, hold the page, and keep
-/// new events from moving rows the person is reading. No selection, grouping or
-/// wording happens here.
+/// The Activity window's client side: send the filters, hold the page, and
+/// insert new events as update signals arrive. When the person has scrolled,
+/// rows they are reading stay put. No selection, grouping or wording happens
+/// here.
 extension ChatViewModel {
     var activityFeedRequestKey: ActivityFeedRequestKey {
         activityFeed.filters.requestKey(selectedProductID: currentSelectedProductID)
@@ -65,7 +66,7 @@ extension ChatViewModel {
         loadOlderActivity()
     }
 
-    /// Re-read the newest page. Anything new waits behind "Show new events".
+    /// Re-read the newest page and insert anything new.
     func refreshActivityFeedNow() {
         guard isConnected, !activityFeed.loading, activityFeed.hasLoaded, let key = activityFeed.key else { return }
         requestActivityFeed(purpose: .refresh, key: key, cursor: nil)
@@ -76,12 +77,22 @@ extension ChatViewModel {
         if activityFeed.hasLoaded { refreshActivityFeedNow() } else { reloadActivityFeed() }
     }
 
-    func showWaitingActivity() {
-        activityFeed.showWaiting()
+    func jumpToNewActivity() {
+        activityFeed.jumpToNewHead()
     }
 
     func jumpToLatestActivity() {
         reloadActivityFeed()
+    }
+
+    /// Catch up after the Mac wakes. No work while the window is closed.
+    func catchUpActivityFeedFromWake() {
+        guard activityFeedVisible, isConnected else { return }
+        if activityFeed.hasLoaded {
+            refreshActivityFeedNow()
+        } else {
+            reloadActivityFeed()
+        }
     }
 
     private func requestActivityFeed(purpose: ActivityFeedPurpose, key: ActivityFeedRequestKey, cursor: ActivityFeedCursor?) {
@@ -113,7 +124,8 @@ extension ChatViewModel {
     /// Bound the per-product update signal to one automatic refresh per ten
     /// seconds, as the item history does, keeping a trailing refresh so the last
     /// update in a burst is not lost.
-    func refreshActivityFeed(productID: String, delay: Duration = .seconds(10)) {
+    func refreshActivityFeed(productID: String, delay: Duration? = nil) {
+        let delay = delay ?? activityFeedRefreshDelay
         guard activityFeedVisible, activityFeed.hasLoaded, let key = activityFeed.key,
               productID == Self.unscopedRefetchKey || key.productID == nil || key.productID == productID,
               activityFeedRefreshTask == nil else { return }
