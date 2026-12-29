@@ -105,6 +105,35 @@ enum CoordinatorSettingsPresentation {
         }
         return "Changes apply at the next idle boundary and never interrupt an active event."
     }
+
+    static func intSettingUnitLabel(_ value: Int64, singular: String, plural: String) -> String {
+        value == 1 ? singular : plural
+    }
+
+    static func intSettingRangeHint(
+        _ setting: EngineIntSetting,
+        singularUnit: String,
+        pluralUnit: String,
+        zeroLabel: String? = nil,
+        note: String? = nil
+    ) -> String {
+        let defaultUnit = intSettingUnitLabel(setting.defaultValue, singular: singularUnit, plural: pluralUnit)
+        let defaultText: String
+        if setting.defaultValue == 0, let zeroLabel {
+            defaultText = "0 (\(zeroLabel))"
+        } else {
+            defaultText = "\(setting.defaultValue) \(defaultUnit)"
+        }
+        var parts: [String] = []
+        if let zeroLabel {
+            parts.append("0 = \(zeroLabel).")
+        }
+        parts.append("Default: \(defaultText) (\(setting.min)–\(setting.max)).")
+        if let note, !note.isEmpty {
+            parts.append(note)
+        }
+        return parts.joined(separator: " ")
+    }
 }
 
 /// Driver picker for the interactive coordinator (`coordinator.driver`).
@@ -438,5 +467,139 @@ struct CoordinatorStatusSummaryView: View {
         if status.busy && status.restartPending { return .orange }
         if status.restartPending { return .accentColor }
         return .secondary
+    }
+}
+
+/// Bounded integer setting row backed by `set_setting` (`int_value`). Deliberately
+/// avoids optimistic mutation: edits commit via `Apply` (or Return), engine
+/// rejections come back inline via `errorMessage`, and the saved value updates
+/// only once `setting_set` confirms persistence.
+struct CoordinatorIntSettingRow: View {
+    let title: String
+    let setting: EngineIntSetting
+    let singularUnit: String
+    let pluralUnit: String
+    var zeroLabel: String? = nil
+    var note: String? = nil
+    let isSaving: Bool
+    let errorMessage: String?
+    let onApply: (Int64) -> Void
+    let onClearError: () -> Void
+
+    @State private var draftText = ""
+
+    private var trimmedDraft: String {
+        draftText.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private var parsedDraft: Int64? {
+        Int64(trimmedDraft)
+    }
+
+    private var hasUnappliedChange: Bool {
+        guard let parsedDraft else { return false }
+        return parsedDraft != setting.value
+    }
+
+    private var stepperValue: Binding<Int64> {
+        Binding(
+            get: {
+                let candidate = parsedDraft ?? setting.value
+                return min(max(candidate, setting.min), setting.max)
+            },
+            set: { next in
+                draftText = String(next)
+                if errorMessage != nil {
+                    onClearError()
+                }
+            }
+        )
+    }
+
+    private var displayUnit: String {
+        let count = parsedDraft ?? setting.value
+        return CoordinatorSettingsPresentation.intSettingUnitLabel(
+            count,
+            singular: singularUnit,
+            plural: pluralUnit
+        )
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 8) {
+                Text(title)
+                Spacer(minLength: 12)
+                if let zeroLabel, parsedDraft == 0 {
+                    Text(zeroLabel)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                TextField("", text: $draftText)
+                    .labelsHidden()
+                    .textFieldStyle(.roundedBorder)
+                    .font(.body.monospacedDigit())
+                    .multilineTextAlignment(.trailing)
+                    .frame(width: 72)
+                    .disabled(isSaving)
+                    .onSubmit { submit() }
+                    .onChange(of: draftText) { oldValue, newValue in
+                        if !oldValue.isEmpty, oldValue != newValue, errorMessage != nil {
+                            onClearError()
+                        }
+                    }
+                Stepper("", value: stepperValue, in: setting.min...setting.max)
+                    .labelsHidden()
+                    .disabled(isSaving)
+                Text(displayUnit)
+                    .foregroundStyle(.secondary)
+                    .frame(minWidth: 38, alignment: .leading)
+                Button("Apply") {
+                    submit()
+                }
+                .disabled(!hasUnappliedChange || isSaving)
+                if isSaving {
+                    ProgressView()
+                        .controlSize(.small)
+                }
+            }
+
+            if !trimmedDraft.isEmpty && parsedDraft == nil {
+                Text("Enter a whole number.")
+                    .font(.caption)
+                    .foregroundStyle(.red)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+
+            Text(CoordinatorSettingsPresentation.intSettingRangeHint(
+                setting,
+                singularUnit: singularUnit,
+                pluralUnit: pluralUnit,
+                zeroLabel: zeroLabel,
+                note: note
+            ))
+            .font(.caption)
+            .foregroundStyle(.secondary)
+            .fixedSize(horizontal: false, vertical: true)
+
+            if let errorMessage {
+                Text(errorMessage)
+                    .font(.caption)
+                    .foregroundStyle(.red)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+        .padding(.vertical, 2)
+        .onAppear {
+            draftText = String(setting.value)
+        }
+        .onChange(of: setting.value) { _, newValue in
+            draftText = String(newValue)
+        }
+    }
+
+    private func submit() {
+        guard let candidate = parsedDraft, candidate != setting.value else { return }
+        onApply(candidate)
     }
 }

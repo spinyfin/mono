@@ -1811,6 +1811,7 @@ fn tag_cases_6() -> Vec<TagCase> {
             event: FrontendEvent::SettingsList {
                 settings: vec![],
                 string_settings: vec![],
+                int_settings: vec![],
                 coordinators: None,
             },
             expected_tag: "settings_list",
@@ -1834,6 +1835,7 @@ fn tag_cases_6() -> Vec<TagCase> {
                 key: "some_setting".into(),
                 enabled: true,
                 value: None,
+                int_value: None,
                 coordinators: None,
             },
             expected_tag: "setting_set",
