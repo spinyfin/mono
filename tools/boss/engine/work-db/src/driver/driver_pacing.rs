@@ -680,10 +680,10 @@ pub(crate) fn park_slot_wait(conn: &Connection, id: &str, wait: &DriverPacingSlo
     conn.execute(
         "UPDATE work_executions
             SET status = CASE WHEN status = 'claimed' THEN 'ready' ELSE status END,
-                dispatch_not_before = CASE WHEN dispatch_not_before_source IN (?3, ?4, ?5, ?6, ?7) THEN NULL ELSE dispatch_not_before END,
-                dispatch_not_before_source = CASE WHEN dispatch_not_before_source IN (?3, ?4, ?5, ?6, ?7) THEN NULL ELSE dispatch_not_before_source END,
+                dispatch_not_before = CASE WHEN dispatch_not_before_source IN (?3, ?4, ?5, ?6, ?7, ?8) THEN NULL ELSE dispatch_not_before END,
+                dispatch_not_before_source = CASE WHEN dispatch_not_before_source IN (?3, ?4, ?5, ?6, ?7, ?8) THEN NULL ELSE dispatch_not_before_source END,
                 dispatch_wait_reason = ?2,
-                dispatch_wait_since = COALESCE(dispatch_wait_since, ?8)
+                dispatch_wait_since = COALESCE(dispatch_wait_since, ?9)
           WHERE id = ?1",
         params![
             id,
@@ -693,6 +693,7 @@ pub(crate) fn park_slot_wait(conn: &Connection, id: &str, wait: &DriverPacingSlo
             sources[2],
             sources[3],
             sources[4],
+            sources[5],
             now,
         ],
     )?;
@@ -710,8 +711,8 @@ pub(crate) fn refresh_quota_and_pacing_waiters(conn: &Connection, pending: &mut 
                FROM work_executions we INDEXED BY work_executions_ready_idx
                LEFT JOIN execution_driver_decisions edd ON edd.execution_id = we.id
               WHERE we.status = 'ready'
-                AND (we.dispatch_not_before_source IN (?1, ?2, ?3, ?4, ?5)
-                     OR (we.dispatch_not_before_source IS NULL AND edd.reason = ?6))
+                AND (we.dispatch_not_before_source IN (?1, ?2, ?3, ?4, ?5, ?6)
+                     OR (we.dispatch_not_before_source IS NULL AND edd.reason = ?7))
                 AND NOT EXISTS (
                     SELECT 1 FROM pr_review_batch_members m
                     JOIN pr_review_batches b ON b.id = m.batch_id
