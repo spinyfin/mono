@@ -744,6 +744,7 @@ impl ServerState {
     }
 
     /// Makes `backend` the chat service the `CoordinatorChat` RPC talks to.
+    #[doc(alias = "fixture_control")]
     pub(super) fn set_coordinator_chat(&self, backend: Option<Arc<dyn ChatBackend>>) {
         let mut registry = self.coordinator.chat.lock().expect("coordinator_chat lock");
         let slot = registry.main_mut();
@@ -757,10 +758,12 @@ impl ServerState {
 
     /// Installs a live [`ChatService`] directly for reset/handoff tests without
     /// spawning the topic forwarder.
+    #[doc(alias = "fixture_control")]
     pub(super) fn set_live_coordinator_chat_service(&self, service: Option<ChatService>) {
         self.set_live_coordinator_chat_service_for_instance(MAIN_COORDINATOR_INSTANCE_ID, service);
     }
 
+    #[doc(alias = "fixture_control")]
     pub(super) fn set_live_coordinator_chat_service_for_instance(
         &self,
         instance_id: &str,
@@ -777,6 +780,7 @@ impl ServerState {
 
     /// Per-instance form of [`Self::set_test_chat_launch_overrides`], which also
     /// pins the Claude config home used for the shared-memory symlink.
+    #[doc(alias = "fixture_control")]
     pub(super) fn set_test_instance_launch_overrides(
         &self,
         instance_id: &str,
@@ -791,6 +795,7 @@ impl ServerState {
 
     /// Overrides chat launch settings (preflight, host socket, generation store)
     /// for in-process chat lifecycle tests.
+    #[doc(alias = "fixture_control")]
     pub(super) fn set_test_chat_launch_overrides(&self, overrides: Option<ChatLaunchContext>) {
         self.coordinator
             .chat

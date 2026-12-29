@@ -1,10 +1,13 @@
 //! Server constructors shared by proposal integration suites.
 
 pub use super::ServerStateOverrides;
+#[doc(inline)]
 pub use super::TestServer as ServerState;
+#[doc(inline)]
 pub use super::TestServer;
 #[cfg(test)]
 pub use super::test_credentials;
+#[doc(inline)]
 pub use crate::app::Credentials;
 use anyhow::Result;
 use boss_engine_runtime::config::RuntimeConfig;
@@ -149,6 +152,8 @@ pub(in crate::app) fn register_working_worker_inner(server_state: &crate::app::S
 }
 
 impl TestServer {
+    /// Fixture-only forwarder of the production `refresh_decisions` operation. Shipped binaries
+    /// must not call this.
     pub async fn refresh_decisions(&self, force: bool) {
         use crate::app::decision_notifications::DecisionNotifications;
         self.topic_broker.refresh_decisions(&self.work_db, force).await;
@@ -164,6 +169,8 @@ impl TestServer {
         Self::new_arc_with_credentials(cfg, app_pid, control_token, overrides, test_credentials())
     }
 
+    /// Fixture-only forwarder of the production `new_arc_with_credentials` operation. Shipped
+    /// binaries must not call this.
     pub fn new_arc_with_credentials(
         cfg: Arc<RuntimeConfig>,
         app_pid: Option<libc::pid_t>,
@@ -176,18 +183,26 @@ impl TestServer {
         Ok(Arc::new(super::wrap_state(state)))
     }
 
+    /// Fixture-only forwarder of the production `set_bg_coordinator_pid` operation. Shipped
+    /// binaries must not call this.
     pub fn set_bg_coordinator_pid(&self, pid: Option<libc::pid_t>) {
         self.inner.set_bg_coordinator_pid(pid);
     }
 
+    /// Fixture-only forwarder of the production `bind_gatekeeper_event` operation. Shipped binaries
+    /// must not call this.
     pub fn bind_gatekeeper_event(&self, binding: Option<boss_work_db::gatekeeper_guard::GatekeeperBinding>) {
         self.inner.bind_gatekeeper_event(binding);
     }
 
+    /// Fixture-only forwarder of the production `classify_peer` operation. Shipped binaries must
+    /// not call this.
     pub fn classify_peer(&self, pid: Option<libc::pid_t>) -> crate::app::PeerClass {
         self.inner.classify_peer(pid)
     }
 
+    /// Fixture-only forwarder of the production `live_worker_states_snapshot` operation. Shipped
+    /// binaries must not call this.
     pub fn live_worker_states_snapshot(&self) -> Vec<boss_protocol::LiveWorkerState> {
         self.inner.live_worker_states_snapshot()
     }

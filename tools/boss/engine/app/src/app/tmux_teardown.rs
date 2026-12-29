@@ -157,6 +157,7 @@ impl ServerState {
     /// `detach_untracked_worker_viewer`) end-to-end against a scripted
     /// `CommandRunner`, the same way [`Self::reap_tmux_worker_with`]'s own
     /// direct-call tests do.
+    #[doc(alias = "fixture_control")]
     pub(crate) fn set_tmux_override_for_test(&self, tmux: Tmux) {
         *self.tmux.test_override.lock().unwrap() = Some(tmux);
     }

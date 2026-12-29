@@ -1,8 +1,13 @@
 //! Preserve the real worker service traits at the opaque fixture boundary.
+//!
+//! Each impl forwards to the production `ServerState` trait implementation so
+//! independent suites can drive spawn, husk sweep, pane release, and related
+//! seams without naming the private server type.
 
 use super::TestServer;
 use crate::app::*;
 
+/// Production [`WorkerSpawner`] on the opaque [`TestServer`] facade.
 #[async_trait::async_trait]
 impl boss_engine_runtime::spawn_flow::WorkerSpawner for TestServer {
     async fn send_to_app_request(
@@ -119,6 +124,7 @@ impl boss_engine_runtime::spawn_flow::WorkerSpawner for TestServer {
 }
 
 #[async_trait::async_trait]
+/// Production [`TransientRecoveryReaper`] on the opaque [`TestServer`] facade.
 impl boss_engine_runtime::transient_recovery::TransientRecoveryReaper for TestServer {
     async fn reap_worker(&self, execution_id: &str) -> PaneReleaseOutcome {
         boss_engine_runtime::transient_recovery::TransientRecoveryReaper::reap_worker(self.inner.as_ref(), execution_id)
@@ -127,6 +133,7 @@ impl boss_engine_runtime::transient_recovery::TransientRecoveryReaper for TestSe
 }
 
 #[async_trait::async_trait]
+/// Production [`WorkerNudger`] on the opaque [`TestServer`] facade.
 impl boss_engine_runtime::transient_recovery::WorkerNudger for TestServer {
     async fn nudge_worker(&self, run_id: &str, text: String) -> Result<(), String> {
         boss_engine_runtime::transient_recovery::WorkerNudger::nudge_worker(self.inner.as_ref(), run_id, text).await
@@ -188,6 +195,7 @@ impl boss_engine_runtime::transient_recovery::WorkerNudger for TestServer {
 }
 
 #[async_trait::async_trait]
+/// Production [`SpawnAckReaper`] on the opaque [`TestServer`] facade.
 impl boss_engine_runtime::spawn_ack_sweep::SpawnAckReaper for TestServer {
     async fn resubmit_prompt(&self, execution_id: &str) -> anyhow::Result<()> {
         boss_engine_runtime::spawn_ack_sweep::SpawnAckReaper::resubmit_prompt(self.inner.as_ref(), execution_id).await
@@ -199,6 +207,7 @@ impl boss_engine_runtime::spawn_ack_sweep::SpawnAckReaper for TestServer {
 }
 
 #[async_trait::async_trait]
+/// Production [`WorkerViewerDetach`] on the opaque [`TestServer`] facade.
 impl boss_engine_runtime::pool_claim_sweep::WorkerViewerDetach for TestServer {
     async fn confirm_process_torn_down(&self, execution_id: &str) -> Result<(), String> {
         boss_engine_runtime::pool_claim_sweep::WorkerViewerDetach::confirm_process_torn_down(
@@ -218,6 +227,7 @@ impl boss_engine_runtime::pool_claim_sweep::WorkerViewerDetach for TestServer {
 }
 
 #[async_trait::async_trait]
+/// Production [`HuskPaneSweepSource`] on the opaque [`TestServer`] facade.
 impl boss_engine_runtime::husk_pane_sweep::HuskPaneSweepSource for TestServer {
     async fn list_husk_candidates(&self) -> Option<Vec<boss_engine_runtime::tmux_adoption::UntrackedTmuxSession>> {
         boss_engine_runtime::husk_pane_sweep::HuskPaneSweepSource::list_husk_candidates(self.inner.as_ref()).await
@@ -233,6 +243,7 @@ impl boss_engine_runtime::husk_pane_sweep::HuskPaneSweepSource for TestServer {
 }
 
 #[async_trait::async_trait]
+/// Production [`LiveWorkerConvergence`] on the opaque [`TestServer`] facade.
 impl boss_engine_runtime::worker_readoption::LiveWorkerConvergence for TestServer {
     async fn converge_live_worker(&self, execution_id: &str, trigger: &str) {
         boss_engine_runtime::worker_readoption::LiveWorkerConvergence::converge_live_worker(

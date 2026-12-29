@@ -1,6 +1,12 @@
 load("@mono_crates_rs//boss-spawn-setup-probe:data.bzl", "all_crate_deps")
 load("@rules_rust//rust:defs.bzl", "rust_binary")
 
+filegroup(
+    name = "srcs",
+    srcs = glob(["src/**/*.rs"]),
+    visibility = ["//tools/boss/engine/service-fixture-adapters:__pkg__"],
+)
+
 # Manual diagnostic: times local worker setup through production functions.
 # Never starts a worker pane or an engine.
 rust_binary(

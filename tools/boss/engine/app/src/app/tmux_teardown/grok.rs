@@ -89,10 +89,12 @@ struct ResolvedGrokTeardown {
 }
 
 impl ServerState {
+    #[doc(alias = "fixture_control")]
     pub(crate) fn set_grok_teardown_settle_window_for_test(&self, window: Duration) {
         *self.grok_teardown_settle_window_override.lock().unwrap() = Some(window);
     }
 
+    #[doc(alias = "fixture_control")]
     pub(crate) fn set_grok_teardown_lookup_budget_for_test(&self, budget: Duration) {
         *self.grok_teardown_lookup_budget_override.lock().unwrap() = Some(budget);
     }
@@ -101,6 +103,7 @@ impl ServerState {
         *self.grok_teardown_lookup_budget_override.lock().unwrap()
     }
 
+    #[doc(alias = "fixture_control")]
     pub(crate) fn set_grok_teardown_first_poll_budget_for_test(&self, budget: Duration) {
         *self.grok_teardown_first_poll_budget_override.lock().unwrap() = Some(budget);
     }
@@ -109,6 +112,7 @@ impl ServerState {
         *self.grok_teardown_first_poll_budget_override.lock().unwrap()
     }
 
+    #[doc(alias = "fixture_control")]
     pub(crate) fn set_grok_lookup_gate_for_test(
         &self,
         started: std::sync::mpsc::SyncSender<()>,
@@ -123,6 +127,7 @@ impl ServerState {
         self.grok_lookup_gate.lock().unwrap().take()
     }
 
+    #[doc(alias = "fixture_control")]
     pub(crate) fn set_grok_first_poll_gate_for_test(
         &self,
         started: std::sync::mpsc::SyncSender<()>,
@@ -154,6 +159,7 @@ impl ServerState {
         }
     }
 
+    #[doc(alias = "fixture_control")]
     pub(crate) fn last_grok_teardown_settle_diag_for_test(&self) -> Option<GrokTeardownSettleDiag> {
         self.grok_teardown_settle_diag.lock().unwrap().clone()
     }
@@ -165,6 +171,7 @@ impl ServerState {
         GROK_TEARDOWN_SETTLE_WINDOW
     }
 
+    #[doc(alias = "fixture_control")]
     pub(crate) fn set_grok_ingest_gate_for_test(
         &self,
         started: std::sync::mpsc::SyncSender<()>,

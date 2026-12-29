@@ -9,7 +9,14 @@ use boss_engine_runtime::config::RuntimeConfig;
 use boss_engine_runtime::external_tracker::github_oauth;
 use boss_engine_runtime::merge_poller::MergeProbe;
 
-pub use boss_engine_app::app::*;
+// Explicit facade: never glob-re-export `boss_engine_app::app`, which would
+// leak `test_api` as `boss_engine::app::test_api` to engine_lib consumers.
+pub use boss_engine_app::app::{
+    AppChannelHealth, AppChannelHealthSnapshot, BgCoordinatorOverrides, BrokerExecutionPublisher, CaptureRuntime,
+    CaptureSubmitSpec, CaptureTransportError, Credentials, Dispatch, LEGACY_PID_PATH, LEGACY_SOCKET_PATH, PeerClass,
+    RpcTier, SendToAppError, ServeDependencies, ServeOverrides, ServerStateOverrides, default_pid_path,
+    default_socket_path, isolation, process_is_alive,
+};
 
 fn native_credentials() -> Credentials {
     Credentials {

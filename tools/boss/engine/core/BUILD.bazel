@@ -1854,6 +1854,9 @@ twin_test(
 
 filegroup(
     name = "fixture_boundary_srcs",
-    srcs = glob(["src/**/*.rs"]),
+    srcs = glob(["src/**/*.rs"]) + [
+        "BUILD.bazel",
+        "bootstrap.rs",
+    ],
     visibility = ["//tools/boss/engine/service-fixture-adapters:__pkg__"],
 )

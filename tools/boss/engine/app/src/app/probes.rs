@@ -1612,6 +1612,7 @@ impl ServerState {
     /// `[task-update]` notice and a notice queued meanwhile cancel out:
     /// both records are [`ProbeDeliveryState::Dropped`] and the queue is
     /// left without them.
+    #[doc(alias = "fixture_control")]
     pub(super) fn requeue_probe_front(&self, run_id: String, probe: PendingProbe) -> ProbeRequeueOutcome {
         if !self.run_can_take_queued_probes(&run_id) {
             tracing::warn!(
@@ -1702,11 +1703,13 @@ impl ServerState {
     /// Pop the next pending probe for `run_id`, if any, without claiming the
     /// run's in-flight slot.
     ///
-    /// Test-only: every production delivery site goes through
-    /// [`Self::try_reserve_probe_for_delivery`], which pops *and* claims
-    /// atomically. A bare pop would reintroduce the window this rule exists to
-    /// close, so it stays out of the shipped build rather than sitting there
-    /// as the obvious-looking wrong choice.
+    /// Compiled into the production library for fixtures only. Every production
+    /// delivery site goes through [`Self::try_reserve_probe_for_delivery`],
+    /// which pops *and* claims atomically. A bare pop would reintroduce the
+    /// window that rule exists to close. Callers outside `test_api` and
+    /// `#[cfg(test)]` are rejected by `fixture_control_boundary_test` via the
+    /// `fixture_control` marker on this definition.
+    #[doc(alias = "fixture_control")]
     pub(super) fn pop_pending_probe(&self, run_id: &str) -> Option<PendingProbe> {
         let mut guard = self.pane.pending_probes.lock().expect("pending_probes mutex poisoned");
         let queue = guard.get_mut(run_id)?;

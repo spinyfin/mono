@@ -65,7 +65,17 @@ FIXTURE_BOUNDARY_PACKAGES = _unique_sorted(
     CORE_RUNTIME_CONSUMERS,
 )
 
+# engine_lib consumers live outside engine/* package names passed as argv.
+# A new engine_lib visibility entry must also be added here and in
+# ENGINE_LIB_CONSUMER_ROOTS in fixture_control_boundary_test.py.
+FIXTURE_BOUNDARY_CONSUMER_DATA = [
+    "//tools/boss/bossctl:srcs",
+    "//tools/boss/cli:srcs",
+    "//tools/boss/client:srcs",
+    "//tools/boss/engine/spawn-setup-probe:srcs",
+]
+
 FIXTURE_BOUNDARY_DATA = [
     FIXTURE_BOUNDARY_SRC_TARGETS[pkg]
     for pkg in FIXTURE_BOUNDARY_PACKAGES
-]
+] + FIXTURE_BOUNDARY_CONSUMER_DATA
