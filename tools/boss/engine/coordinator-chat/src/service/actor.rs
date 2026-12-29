@@ -23,7 +23,8 @@ use std::time::Instant;
 use boss_acp_client::schema::RequestId;
 use boss_protocol::{
     CoordinatorChatConnectionPhase, CoordinatorChatConnectionState, CoordinatorChatFetchOutcome,
-    CoordinatorChatItemKind, CoordinatorChatPermissionResolution, CoordinatorChatTopicUpdate,
+    CoordinatorChatItemKind, CoordinatorChatPermissionResolution, CoordinatorChatReturnedDraft,
+    CoordinatorChatTopicUpdate,
 };
 use tokio::sync::{broadcast, mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
@@ -34,7 +35,7 @@ use super::lines::{self, PermissionAnswer};
 use super::push::{ChatPush, PushQueue};
 use super::{
     CancelOutcome, ChatActivitySnapshot, ChatError, ConnectionStatus, EnginePromptDelivery, EnginePromptWaitReason,
-    EngineWithdrawal, PendingHandoffDelta, ReplacementPreparation, ReturnedDraft, ServiceTuning,
+    EngineWithdrawal, PendingHandoffDelta, ReplacementPreparation, ServiceTuning,
 };
 use super::{ConnectError, HostConnection, HostEndpoint, HostFrame, LinkError};
 use crate::intent::{IntentLog, WithdrawReason};
@@ -138,7 +139,7 @@ pub(super) enum Command {
         reply: oneshot::Sender<Result<ReplacementPreparation, ChatError>>,
     },
     WithdrawForReplacement {
-        reply: oneshot::Sender<Result<Vec<ReturnedDraft>, ChatError>>,
+        reply: oneshot::Sender<Result<Vec<CoordinatorChatReturnedDraft>, ChatError>>,
     },
     AppendNotice {
         key: Option<String>,
@@ -922,7 +923,7 @@ impl Actor {
     fn withdraw_operator_prompts_for_stop(
         &mut self,
         prompts: &[crate::queue::QueuedPrompt],
-    ) -> Result<Vec<ReturnedDraft>, ChatError> {
+    ) -> Result<Vec<CoordinatorChatReturnedDraft>, ChatError> {
         let mut returned = Vec::with_capacity(prompts.len());
         for prompt in prompts {
             let record = self
@@ -946,7 +947,7 @@ impl Actor {
                     }
                 }
             }
-            returned.push(ReturnedDraft {
+            returned.push(CoordinatorChatReturnedDraft {
                 images: crate::images::project(prompt.images(), &self.wiring.redactor),
                 client_message_id: prompt.client_message_id.clone(),
                 text: self.wiring.redactor.redact_str(prompt.text()),
@@ -1240,7 +1241,7 @@ impl Actor {
     /// Withdraws queued unsent prompts after all fallible recovery work has
     /// succeeded. The generation must already be frozen by
     /// [`Self::prepare_for_replacement`].
-    fn withdraw_for_replacement(&mut self) -> Result<Vec<ReturnedDraft>, ChatError> {
+    fn withdraw_for_replacement(&mut self) -> Result<Vec<CoordinatorChatReturnedDraft>, ChatError> {
         let queued = self.convo.reducer.queue().queued().to_vec();
         let mut returned_to_composer = Vec::new();
         for prompt in queued {
@@ -1263,7 +1264,7 @@ impl Actor {
                             self.release_accepted_sends(message_id);
                         }
                     }
-                    returned_to_composer.push(ReturnedDraft {
+                    returned_to_composer.push(CoordinatorChatReturnedDraft {
                         images: crate::images::project(prompt.images(), &self.wiring.redactor),
                         client_message_id: prompt.client_message_id.clone(),
                         text: self.wiring.redactor.redact_str(prompt.text()),

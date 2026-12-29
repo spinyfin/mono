@@ -506,24 +506,13 @@ pub enum ChatError {
     Storage(String),
 }
 
-/// A queued operator message that Stop took back out of the queue so the app
-/// can put it in the composer again.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ReturnedDraft {
-    pub client_message_id: Option<String>,
-    /// The message text, with the generation's credential removed.
-    pub text: String,
-    /// Stored images to restore alongside the returned text.
-    pub images: Vec<boss_protocol::CoordinatorChatMessageImage>,
-}
-
 /// What Stop did.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CancelOutcome {
     /// A turn was running and `session/cancel` was sent for it.
     pub cancelled_turn: bool,
     /// Operator messages that were still queued and were not sent.
-    pub returned_to_composer: Vec<ReturnedDraft>,
+    pub returned_to_composer: Vec<boss_protocol::CoordinatorChatReturnedDraft>,
 }
 
 /// Snapshot captured right before tearing down a retiring chat generation for
@@ -536,7 +525,7 @@ pub struct ReplacementPreparation {
     pub items: Vec<boss_protocol::CoordinatorChatItem>,
     /// Queued-but-unsent operator messages withdrawn so they are not silently
     /// sent into the retiring generation.
-    pub returned_to_composer: Vec<ReturnedDraft>,
+    pub returned_to_composer: Vec<boss_protocol::CoordinatorChatReturnedDraft>,
     /// True when a turn was in flight or dispatched awaiting host echo at the
     /// moment the generation was frozen for replacement.
     pub interrupted_turn: bool,
@@ -970,7 +959,9 @@ impl ChatService {
     /// Withdraws queued unsent prompts after recovery persistence succeeds.
     /// Operator prompts are returned for app-side composer reconciliation;
     /// engine prompts are failed rather than sent into the retiring session.
-    pub async fn withdraw_for_replacement(&self) -> Result<Vec<ReturnedDraft>, ChatError> {
+    pub async fn withdraw_for_replacement(
+        &self,
+    ) -> Result<Vec<boss_protocol::CoordinatorChatReturnedDraft>, ChatError> {
         self.ask(|reply| Command::WithdrawForReplacement { reply }).await?
     }
 
@@ -1094,15 +1085,7 @@ impl ChatBackend for ChatService {
             CoordinatorChatOperation::Cancel => {
                 let outcome = self.cancel().await?;
                 Ok(CoordinatorChatOutcome::Cancelled {
-                    returned_to_composer: outcome
-                        .returned_to_composer
-                        .into_iter()
-                        .map(|draft| boss_protocol::CoordinatorChatReturnedDraft {
-                            client_message_id: draft.client_message_id,
-                            text: draft.text,
-                            images: draft.images,
-                        })
-                        .collect(),
+                    returned_to_composer: outcome.returned_to_composer,
                 })
             }
             CoordinatorChatOperation::AnswerPermission { request_id, option_id } => {

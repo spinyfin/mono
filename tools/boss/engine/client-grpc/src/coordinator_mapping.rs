@@ -1,19 +1,18 @@
 //! Map engine chat types onto `boss.client.v1` coordinator messages.
 
-use boss_engine_coordinator_chat::{ChatError, PromptImageRef, ReturnedDraft, opaque_image_id};
+use boss_engine_coordinator_chat::{ChatError, PromptImageRef, opaque_image_id};
 use boss_protocol::{
     CoordinatorChatAgentStatus, CoordinatorChatAttachmentRejectionReason, CoordinatorChatConnectionPhase,
     CoordinatorChatConnectionState, CoordinatorChatFetchOutcome, CoordinatorChatHistoricalItem,
     CoordinatorChatHistoryPage, CoordinatorChatInProgressMessage, CoordinatorChatItem, CoordinatorChatItemKind,
     CoordinatorChatMessageDelta, CoordinatorChatMessageImage, CoordinatorChatMessageRole, CoordinatorChatNoticeKind,
-    CoordinatorChatPermissionOptionKind, CoordinatorChatPermissionResolution, CoordinatorChatSessionDivider,
-    CoordinatorChatToolStatus,
+    CoordinatorChatPermissionOptionKind, CoordinatorChatPermissionResolution, CoordinatorChatReturnedDraft,
+    CoordinatorChatSessionDivider, CoordinatorChatToolStatus,
 };
 use boss_protocol_client::v1::{
     ActivityKind, ChatActivity, ChatImage, ChatItem, ChatMessage, ConversationPhase, ConversationSnapshot,
     ConversationState, HistoryEntry, InProgressMessage, MessageDelta, MessageRole, PermissionOption,
-    PermissionOptionKind, PermissionRequest, PermissionResolution, ResetReason, ReturnedDraft as ProtoDraft,
-    TurnBoundary, chat_item,
+    PermissionOptionKind, PermissionRequest, PermissionResolution, ResetReason, ReturnedDraft, TurnBoundary, chat_item,
 };
 
 pub fn conversation_state(state: &CoordinatorChatConnectionState) -> ConversationState {
@@ -93,11 +92,8 @@ pub fn chat_item(item: CoordinatorChatItem) -> Option<ChatItem> {
         }),
         CoordinatorChatItemKind::Thought(thought) => chat_item::Body::Activity(ChatActivity {
             kind: ActivityKind::Thought as i32,
-            title: String::new(),
             text: thought.text,
-            status: String::new(),
-            parent_item_id: None,
-            tool_call_id: None,
+            ..Default::default()
         }),
         CoordinatorChatItemKind::ToolCall(call) => chat_item::Body::Activity(ChatActivity {
             kind: ActivityKind::ToolCall as i32,
@@ -112,24 +108,18 @@ pub fn chat_item(item: CoordinatorChatItem) -> Option<ChatItem> {
             title: agent.name,
             text: agent.latest_activity.unwrap_or_default(),
             status: agent_status(agent.status).to_owned(),
-            parent_item_id: None,
-            tool_call_id: None,
+            ..Default::default()
         }),
         CoordinatorChatItemKind::Notice(notice) => chat_item::Body::Activity(ChatActivity {
             kind: ActivityKind::Notice as i32,
             title: notice_kind(notice.notice_kind).to_owned(),
             text: notice.text,
-            status: String::new(),
-            parent_item_id: None,
-            tool_call_id: None,
+            ..Default::default()
         }),
         CoordinatorChatItemKind::Usage(usage) => chat_item::Body::Activity(ChatActivity {
             kind: ActivityKind::Usage as i32,
-            title: String::new(),
             text: format!("{} tokens", usage.size),
-            status: String::new(),
-            parent_item_id: None,
-            tool_call_id: None,
+            ..Default::default()
         }),
         CoordinatorChatItemKind::PermissionRequest(request) => chat_item::Body::Permission(PermissionRequest {
             request_id: request.request_id,
@@ -168,47 +158,29 @@ pub fn chat_item(item: CoordinatorChatItem) -> Option<ChatItem> {
 }
 
 pub fn chat_image(image: CoordinatorChatMessageImage) -> ChatImage {
-    prompt_image(
-        image.mime_type,
-        image.filename,
-        image.byte_len,
-        image.pixel_width.unwrap_or_default(),
-        image.pixel_height.unwrap_or_default(),
-        opaque_image_id(&image.path),
-    )
-}
-
-pub fn prompt_chat_image(image: &PromptImageRef) -> ChatImage {
-    prompt_image(
-        image.mime_type.clone(),
-        image.filename.clone(),
-        image.byte_len.unwrap_or_default(),
-        image.pixel_width.unwrap_or_default(),
-        image.pixel_height.unwrap_or_default(),
-        opaque_image_id(&image.path),
-    )
-}
-
-fn prompt_image(
-    mime_type: String,
-    filename: Option<String>,
-    byte_len: u64,
-    pixel_width: u32,
-    pixel_height: u32,
-    image_id: String,
-) -> ChatImage {
     ChatImage {
-        image_id,
-        mime_type,
-        filename,
-        byte_len,
-        pixel_width,
-        pixel_height,
+        image_id: opaque_image_id(&image.path),
+        mime_type: image.mime_type,
+        filename: image.filename,
+        byte_len: image.byte_len,
+        pixel_width: image.pixel_width.unwrap_or_default(),
+        pixel_height: image.pixel_height.unwrap_or_default(),
     }
 }
 
-pub fn returned_draft(draft: ReturnedDraft) -> ProtoDraft {
-    ProtoDraft {
+pub fn prompt_chat_image(image: &PromptImageRef) -> ChatImage {
+    ChatImage {
+        image_id: opaque_image_id(&image.path),
+        mime_type: image.mime_type.clone(),
+        filename: image.filename.clone(),
+        byte_len: image.byte_len.unwrap_or_default(),
+        pixel_width: image.pixel_width.unwrap_or_default(),
+        pixel_height: image.pixel_height.unwrap_or_default(),
+    }
+}
+
+pub fn returned_draft(draft: CoordinatorChatReturnedDraft) -> ReturnedDraft {
+    ReturnedDraft {
         client_message_id: draft.client_message_id,
         text: draft.text,
         images: draft.images.into_iter().map(chat_image).collect(),
@@ -442,5 +414,34 @@ mod status_mapping_tests {
             panic!("a tool call maps to an activity");
         };
         assert_eq!(activity.status, "in_progress");
+    }
+
+    #[test]
+    fn values_unknown_to_this_build_map_as_unknown() {
+        let item = |kind| {
+            chat_item(CoordinatorChatItem {
+                id: "item-1".into(),
+                seq: 1,
+                updated_seq: 2,
+                ts_ms: 0,
+                kind,
+            })
+        };
+        assert_eq!(item(CoordinatorChatItemKind::Unknown), None);
+        let notice = serde_json::from_value(serde_json::json!({
+            "type": "notice", "notice_kind": "from_a_newer_build", "text": "hello",
+        }))
+        .unwrap();
+        assert_eq!(
+            item(notice).and_then(|item| item.body),
+            Some(chat_item::Body::Activity(ChatActivity {
+                kind: ActivityKind::Notice as i32,
+                title: "unknown".into(),
+                text: "hello".into(),
+                status: String::new(),
+                parent_item_id: None,
+                tool_call_id: None,
+            }))
+        );
     }
 }
