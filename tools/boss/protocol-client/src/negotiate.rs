@@ -5,8 +5,9 @@ use crate::{Validate, ValidationError, v1};
 pub const WIRE_EPOCH: u32 = 1;
 pub const WIRE_EPOCH_METADATA: &str = "x-boss-wire-epoch";
 
-/// Handshake capability for `BoardService.GetReviewGuide` and
-/// `WorkItem.review_guide`. Older engines omit it; older clients ignore it.
+/// Handshake capability for `BoardService.GetReviewGuide` /
+/// `GetReviewGuideStream` and `WorkItem.review_guide`. Older engines omit it;
+/// older clients ignore it.
 pub const REVIEW_GUIDE_CAPABILITY: &str = "review-guide/1";
 pub const CHAT_CLEAR_CAPABILITY: &str = "chat-clear/1";
 

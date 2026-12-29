@@ -33,8 +33,10 @@ guide sub-message. Ordinary none / generating / failed cases are successful
 replies with `guide` unset; `NOT_FOUND` is only for an unknown or non-task
 work item. Markdown larger than 3 MiB is refused with `RESOURCE_EXHAUSTED` so
 the whole reply fits in the 4 MiB tonic/iOS default receive size. An oversized
-guide is never truncated. Live findings travel on the response, not on the
-summary.
+guide is never truncated. Phone clients call `GetReviewGuideStream`, which
+delivers the same envelope in chunks so a guide above that bound arrives whole.
+Older engines that lack the stream still serve unary `GetReviewGuide`. Live
+findings travel on the response, not on the summary.
 
 Call `Validate::validate` before using decoded requests. Validation checks
 required identities, epoch ranges, cursors, supported board filters, retry keys

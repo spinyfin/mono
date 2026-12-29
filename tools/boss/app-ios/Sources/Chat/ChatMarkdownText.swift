@@ -7,13 +7,20 @@ import Textual
 /// the message whose text actually changed, not every message above it.
 struct ChatMarkdownText: View, Equatable {
     let text: String
+    /// Review-guide markdown cannot fetch URL images on the phone API.
+    /// Chat replies keep Textual's default image loader.
+    var replaceUnservedImages: Bool = false
 
     var body: some View {
-        StructuredText(markdown: Self.phoneMarkdown(text))
+        StructuredText(markdown: Self.displayedMarkdown(text, replaceUnservedImages: replaceUnservedImages))
             .textual.textSelection(.enabled)
             .textual.codeBlockStyle(PhoneCodeBlockStyle())
             .textual.tableStyle(PhoneTableStyle())
             .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    static func displayedMarkdown(_ source: String, replaceUnservedImages: Bool) -> String {
+        replaceUnservedImages ? phoneMarkdown(source) : source
     }
 
     /// Images the phone API cannot serve become italic caption or alt text.

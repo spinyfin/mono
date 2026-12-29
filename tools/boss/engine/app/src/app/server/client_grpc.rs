@@ -179,7 +179,7 @@ impl BoardRuntime for AppBoardRuntime {
                 .work_db
                 .lookup_review_guide(&work_item_id, None)
                 .map_err(|error| client_review_guide::status_from_lookup(&work_item_id, error))?;
-            let response = client_review_guide::response_from_snapshot(&snapshot)?;
+            let response = client_review_guide::response_from_snapshot(&snapshot);
             if on_open && let Some(version) = snapshot.version.as_ref() {
                 record_review_guide_opened(
                     &runtime.state,
@@ -1079,8 +1079,9 @@ mod board_runtime_tests {
                 rusqlite::params![above, version_id],
             )
             .unwrap();
-        let refused = runtime.get_review_guide(&root, false).await.unwrap_err();
-        assert_eq!(refused.code(), tonic::Code::ResourceExhausted);
+        let oversize = runtime.get_review_guide(&root, false).await.unwrap();
+        assert_eq!(oversize.guide.as_ref().unwrap().markdown, above);
+        boss_client_grpc::review_guide::refuse_unary_oversize(&oversize).unwrap_err();
     }
 
     /// The Mac viewer's two handlers, driven through their real dispatch path.

@@ -383,6 +383,41 @@ final class WorkPresentationTests: XCTestCase {
             "Could not reach the engine.")
     }
 
+    func testChatMarkdownLeavesImagesUnlessReplacementIsOptedIn() {
+        let source = "See ![Diagram](https://example.com/a.png \"Architecture\") here."
+        XCTAssertEqual(ChatMarkdownText.displayedMarkdown(source, replaceUnservedImages: false), source)
+        XCTAssertEqual(
+            ChatMarkdownText.displayedMarkdown(source, replaceUnservedImages: true),
+            "See *Architecture* here.")
+    }
+
+    func testReviewGuideStreamMustAddUpToItsDeclaredLength() throws {
+        var header = Boss_Client_V1_GetReviewGuideResponse()
+        header.state = .ready
+        var guide = Boss_Client_V1_ReviewGuide()
+        guide.versionID = "ver-1"
+        header.guide = guide
+
+        var first = Boss_Client_V1_ReviewGuideChunk()
+        first.header = header
+        first.markdownByteLen = 5
+        first.offset = 0
+        first.markdown = Data("hello".utf8)
+        first.eof = true
+        var whole = ReviewGuideAssembly()
+        try whole.append(first)
+        XCTAssertEqual(try whole.response().guide.markdown, "hello")
+
+        var short = Boss_Client_V1_ReviewGuideChunk()
+        short.header = header
+        short.markdownByteLen = 5
+        short.markdown = Data("hi".utf8)
+        short.eof = true
+        var incomplete = ReviewGuideAssembly()
+        try incomplete.append(short)
+        XCTAssertThrowsError(try incomplete.response())
+    }
+
     func testPhoneMarkdownReplacesImagesWithCaptionOrAlt() {
         XCTAssertEqual(
             PhoneMarkdown.replacingUnservedImages("See ![Diagram](https://example.com/a.png \"Architecture\") here."),

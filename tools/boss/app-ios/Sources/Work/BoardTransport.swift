@@ -3,9 +3,48 @@ import BossClientProtocol
 import Foundation
 import GRPCCore
 
-/// Handshake capability for `GetReviewGuide` and `WorkItem.review_guide`.
+/// Handshake capability for `GetReviewGuide` / `GetReviewGuideStream` and
+/// `WorkItem.review_guide`.
 enum BoardCapabilities {
     static let reviewGuide = "review-guide/1"
+}
+
+/// The review-guide stream ended early, skipped bytes, or did not add up.
+struct IncompleteReviewGuide: Error {}
+
+/// Joins a `GetReviewGuideStream`, refusing anything but the whole guide.
+struct ReviewGuideAssembly {
+    private var header: Boss_Client_V1_GetReviewGuideResponse?
+    private var data = Data()
+    private var byteLength: UInt64?
+    private var reachedEnd = false
+
+    mutating func append(_ chunk: Boss_Client_V1_ReviewGuideChunk) throws {
+        guard chunk.offset == UInt64(data.count) else { throw IncompleteReviewGuide() }
+        if header == nil {
+            guard chunk.hasHeader else { throw IncompleteReviewGuide() }
+            header = chunk.header
+            byteLength = chunk.markdownByteLen
+        }
+        data.append(chunk.markdown)
+        reachedEnd = chunk.eof
+    }
+
+    func response() throws -> Boss_Client_V1_GetReviewGuideResponse {
+        guard reachedEnd, let header, let byteLength, byteLength == UInt64(data.count) else {
+            throw IncompleteReviewGuide()
+        }
+        var assembled = header
+        if assembled.hasGuide {
+            guard let markdown = String(data: data, encoding: .utf8) else {
+                throw IncompleteReviewGuide()
+            }
+            assembled.guide.markdown = markdown
+        } else if !data.isEmpty {
+            throw IncompleteReviewGuide()
+        }
+        return assembled
+    }
 }
 
 /// The read-only board calls the In Progress and Ready to Merge tabs make.
@@ -59,7 +98,18 @@ struct LiveBoardTransport: BoardTransport {
         request.workItemID = workItemID
         request.onOpen = onOpen
         return try await channel.call(retry: WorkPresentation.reviewGuideRetryPolicy(onOpen: onOpen)) { [request] client in
-            try await Boss_Client_V1_BoardService.Client(wrapping: client).getReviewGuide(request)
+            let board = Boss_Client_V1_BoardService.Client(wrapping: client)
+            do {
+                return try await board.getReviewGuideStream(request) { response in
+                    var assembly = ReviewGuideAssembly()
+                    for try await chunk in response.messages {
+                        try assembly.append(chunk)
+                    }
+                    return try assembly.response()
+                }
+            } catch let error as RPCError where error.code == .unimplemented {
+                return try await board.getReviewGuide(request)
+            }
         }
     }
 }

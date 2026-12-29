@@ -16,6 +16,7 @@ use tonic::{Request, Response, Status};
 use crate::auth_interceptor::ClientAuthInterceptor;
 use crate::coordinator_service::buffered_stream_with_shutdown;
 use crate::limits::ClientApiLimits;
+use crate::review_guide::{chunks_from_response, refuse_unary_oversize};
 use crate::stream_gate::{RemoteStreamGate, gated_replay};
 use boss_feature_flags::CLIENT_REVIEW_GUIDE_FLAG;
 use boss_protocol_client::Validate;
@@ -522,6 +523,25 @@ impl Boards {
             .as_ref()
             .ok_or_else(|| Status::failed_precondition("board runtime is not configured").into())
     }
+
+    async fn load_review_guide(
+        &self,
+        mut request: Request<GetReviewGuideRequest>,
+    ) -> Result<GetReviewGuideResponse, Box<Status>> {
+        let _caller = self.auth.authorize_operator(&mut request)?;
+        request
+            .get_ref()
+            .validate()
+            .map_err(|error| Status::invalid_argument(error.to_string()))?;
+        if !self.auth.flags.is_enabled(CLIENT_REVIEW_GUIDE_FLAG) {
+            return Err(Status::unimplemented("review-guide/1 is not available").into());
+        }
+        let input = request.into_inner();
+        self.hub()?
+            .runtime()
+            .get_review_guide(&input.work_item_id, input.on_open)
+            .await
+    }
 }
 
 #[tonic::async_trait]
@@ -652,25 +672,27 @@ impl board_service_server::BoardService for Boards {
 
     async fn get_review_guide(
         &self,
-        mut request: Request<GetReviewGuideRequest>,
+        request: Request<GetReviewGuideRequest>,
     ) -> Result<Response<GetReviewGuideResponse>, Status> {
-        let _caller = self.auth.authorize_operator(&mut request).map_err(|error| *error)?;
-        request
-            .get_ref()
-            .validate()
-            .map_err(|error| Status::invalid_argument(error.to_string()))?;
-        if !self.auth.flags.is_enabled(CLIENT_REVIEW_GUIDE_FLAG) {
-            return Err(Status::unimplemented("review-guide/1 is not available"));
-        }
-        let input = request.into_inner();
-        let guide = self
-            .hub()
-            .map_err(|error| *error)?
-            .runtime()
-            .get_review_guide(&input.work_item_id, input.on_open)
-            .await
-            .map_err(|error| *error)?;
+        let guide = self.load_review_guide(request).await.map_err(|error| *error)?;
+        refuse_unary_oversize(&guide).map_err(|error| *error)?;
         Ok(Response::new(guide))
+    }
+
+    type GetReviewGuideStreamStream = BoxStream<'static, Result<ReviewGuideChunk, Status>>;
+
+    async fn get_review_guide_stream(
+        &self,
+        request: Request<GetReviewGuideRequest>,
+    ) -> Result<Response<Self::GetReviewGuideStreamStream>, Status> {
+        let guide = self.load_review_guide(request).await.map_err(|error| *error)?;
+        let chunks = chunks_from_response(guide);
+        let stream = async_stream::try_stream! {
+            for chunk in chunks {
+                yield chunk;
+            }
+        };
+        Ok(Response::new(Box::pin(stream)))
     }
 }
 

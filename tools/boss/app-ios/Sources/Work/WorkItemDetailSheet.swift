@@ -368,7 +368,9 @@ struct WorkItemDetailSheet: View {
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
-            ChatMarkdownText(text: displayedGuideMarkdown(guide, findings: guideLoader.findings))
+            ChatMarkdownText(
+                text: displayedGuideMarkdown(guide, findings: guideLoader.findings),
+                replaceUnservedImages: true)
                 .padding(.vertical, 4)
         }
     }

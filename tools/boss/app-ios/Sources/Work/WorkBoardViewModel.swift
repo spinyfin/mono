@@ -108,7 +108,9 @@ final class WorkBoardViewModel {
         await transport.hasCapability(BoardCapabilities.reviewGuide)
     }
 
-    /// Loads a readable review-guide body. Does not start generation.
+    /// Loads a readable review-guide body via `GetReviewGuideStream`,
+    /// falling back to unary `GetReviewGuide` on an older engine.
+    /// Does not start generation.
     func loadReviewGuide(workItemID: String, onOpen: Bool) async throws -> Boss_Client_V1_GetReviewGuideResponse {
         try await transport.getReviewGuide(workItemID: workItemID, onOpen: onOpen)
     }
