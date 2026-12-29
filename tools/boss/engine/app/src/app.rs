@@ -1084,7 +1084,6 @@ struct ServerState {
     /// caller and `current_app_pid`/`set_app_pid`.
     app_pid: StdMutex<Option<libc::pid_t>>,
     /// Startup app identity; permissive session registration cannot replace it.
-    #[builder(default)]
     verified_instruction_app_pid: Option<libc::pid_t>,
     /// Pid of the engine-owned coordinator tmux pane. Used as the second
     /// trust root: a peer whose process tree
