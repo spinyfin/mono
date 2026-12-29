@@ -12,7 +12,7 @@ pub(crate) use helpers::*;
 /// Re-export the compiled test API as `crate::app`, the path suite modules
 /// use to reach it.
 pub mod app {
-    pub use boss_engine_app::app::test_api::*;
+    pub use boss_engine_app_fixtures::*;
 }
 
 mod background_confinement;

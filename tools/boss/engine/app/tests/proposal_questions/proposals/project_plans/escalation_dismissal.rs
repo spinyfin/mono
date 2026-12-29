@@ -17,7 +17,7 @@ async fn retry_old_escalation_dismissal_preserves_new_card_and_wait() {
 }
 
 async fn escalation_dismissal(flag_off: bool, retry_old_card: bool) {
-    use boss_engine_app::app::test_api::{dispatch_worker_event_fanout, proposal_probes};
+    use boss_engine_app_fixtures::{dispatch_worker_event_fanout, proposal_probes};
     use boss_protocol::{
         GatekeeperOutcome, GatekeeperResolution, OperatorAnswerType, OperatorQuestion, ProjectPlanReviewVerdict,
         WorkerEvent,

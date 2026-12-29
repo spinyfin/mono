@@ -444,6 +444,7 @@ def runtime_libraries():
         crate_name = "boss_engine_runtime_test_support",
         visibility = [
             "//tools/boss/engine/app:__pkg__",
+            "//tools/boss/engine/app-fixtures:__pkg__",
             "//tools/boss/engine/app-test-support:__pkg__",
             "//tools/boss/engine/engine-test-support:__pkg__",
             "//tools/boss/engine/spoke-adapter:__pkg__",

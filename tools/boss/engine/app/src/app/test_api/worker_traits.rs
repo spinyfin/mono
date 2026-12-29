@@ -244,6 +244,7 @@ impl boss_engine_runtime::worker_readoption::LiveWorkerConvergence for TestServe
     }
 }
 
+#[cfg(test)]
 #[async_trait::async_trait]
 impl boss_engine_app_test_support::worker_fixture::WorkerFixture for ServerState {
     fn work_db(&self) -> &Arc<WorkDb> {
@@ -266,6 +267,7 @@ impl boss_engine_app_test_support::worker_fixture::WorkerFixture for ServerState
     }
 }
 
+#[cfg(test)]
 #[async_trait::async_trait]
 impl boss_engine_app_test_support::worker_fixture::WorkerFixture for TestServer {
     fn work_db(&self) -> &Arc<WorkDb> {
@@ -288,6 +290,7 @@ impl boss_engine_app_test_support::worker_fixture::WorkerFixture for TestServer 
     }
 }
 
+#[cfg(test)]
 #[async_trait::async_trait]
 impl boss_engine_app_test_support::worker_fixture::ProbeFixture for TestServer {
     fn clone_probe_fixture(&self) -> Arc<dyn boss_engine_app_test_support::worker_fixture::ProbeFixture> {

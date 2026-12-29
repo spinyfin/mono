@@ -1169,6 +1169,33 @@ dependencies = [
 ]
 
 [[package]]
+name = "boss-engine-app-fixtures"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "boss-engine-app",
+ "boss-engine-app-test-support",
+ "boss-engine-completion",
+ "boss-engine-coordinator-chat",
+ "boss-engine-driver",
+ "boss-engine-live-worker-state",
+ "boss-engine-runtime",
+ "boss-engine-test-support",
+ "boss-event-bus",
+ "boss-execution-contracts",
+ "boss-feature-flags",
+ "boss-protocol",
+ "boss-rpc-session-queue",
+ "boss-tmux",
+ "boss-work-db",
+ "libc",
+ "serde_json",
+ "tempfile",
+ "tokio",
+]
+
+[[package]]
 name = "boss-engine-app-test-support"
 version = "0.1.0"
 dependencies = [

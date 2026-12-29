@@ -488,7 +488,7 @@ async fn pane_release_preserves_execution_with_queued_or_in_flight_review() {
                 ProbeDeliveryState::Abandoned
             }
         );
-        boss_engine_app::app::test_api::proposal_probes::handle_undelivered_project_plan_review_probe(
+        boss_engine_app_fixtures::proposal_probes::handle_undelivered_project_plan_review_probe(
             fx.server_state.clone(),
             fx.execution_id.clone(),
             probe,
@@ -518,7 +518,7 @@ async fn pane_release_preserves_execution_with_queued_or_in_flight_review() {
         fx.server_state
             .abandon_pending_probes_for_terminated_run(&fx.execution_id, "worker pane released");
         let record = fx.server_state.probe_record(&late).unwrap();
-        boss_engine_app::app::test_api::proposal_probes::handle_undelivered_project_plan_review_probe(
+        boss_engine_app_fixtures::proposal_probes::handle_undelivered_project_plan_review_probe(
             fx.server_state.clone(),
             fx.execution_id.clone(),
             late,
@@ -563,7 +563,7 @@ async fn consumed_review_interrupted_by_human_preserves_execution() {
         vec![review.clone()]
     );
     let record = fx.server_state.probe_record(&review).unwrap();
-    boss_engine_app::app::test_api::proposal_probes::handle_undelivered_project_plan_review_probe(
+    boss_engine_app_fixtures::proposal_probes::handle_undelivered_project_plan_review_probe(
         fx.server_state.clone(),
         fx.execution_id.clone(),
         review,
@@ -1807,7 +1807,7 @@ pub(super) fn design_hook(
 }
 
 pub(super) async fn wait_for_pane_paste(
-    runner: &boss_engine_app::app::test_api::tmux_stub::RecordingPaneRunner,
+    runner: &boss_engine_app_fixtures::tmux_stub::RecordingPaneRunner,
     needle: &str,
 ) -> String {
     tokio::time::timeout(Duration::from_secs(5), async {
@@ -1830,7 +1830,7 @@ pub(super) async fn wait_for_pane_paste(
 
 #[tokio::test]
 async fn plan_review_approval_while_busy_delivers_on_turn_end_and_allows_delivery() {
-    use boss_engine_app::app::test_api::{dispatch_worker_event_fanout, proposal_probes};
+    use boss_engine_app_fixtures::{dispatch_worker_event_fanout, proposal_probes};
     use boss_protocol::{GatekeeperOutcome, GatekeeperResolution, ProjectPlanReviewVerdict, WorkerEvent};
     use boss_work_db::gatekeeper_guard::GatekeeperBinding;
 
@@ -1966,7 +1966,7 @@ async fn plan_review_approval_while_busy_delivers_on_turn_end_and_allows_deliver
 
 #[tokio::test]
 async fn idle_design_worker_is_not_reaped_and_receives_changes_requested_promptly() {
-    use boss_engine_app::app::test_api::{dispatch_worker_event_fanout, proposal_probes};
+    use boss_engine_app_fixtures::{dispatch_worker_event_fanout, proposal_probes};
     use boss_protocol::{GatekeeperOutcome, GatekeeperResolution, ProjectPlanReviewVerdict, WorkerEvent};
     use boss_work_db::gatekeeper_guard::GatekeeperBinding;
 
@@ -2174,7 +2174,7 @@ async fn idle_design_worker_is_not_reaped_and_receives_changes_requested_promptl
 
 #[tokio::test]
 async fn owner_approval_of_escalated_plan_while_busy_delivers_on_turn_end_and_allows_delivery() {
-    use boss_engine_app::app::test_api::{dispatch_worker_event_fanout, proposal_probes};
+    use boss_engine_app_fixtures::{dispatch_worker_event_fanout, proposal_probes};
     use boss_protocol::{
         GatekeeperOutcome, GatekeeperResolution, OperatorAnswer, OperatorAnswerType, OperatorQuestion,
         ProjectPlanReviewVerdict, WorkerEvent,
@@ -2376,8 +2376,8 @@ async fn owner_approval_of_escalated_plan_while_busy_delivers_on_turn_end_and_al
 
 #[tokio::test]
 async fn plan_review_decision_queued_while_working_survives_queue_timeout_and_delivers_on_stop() {
-    use boss_engine_app::app::test_api::worker_routes::probe_deadline::NON_INTERRUPTING_QUEUE_TIMEOUT;
-    use boss_engine_app::app::test_api::{dispatch_worker_event_fanout, proposal_probes};
+    use boss_engine_app_fixtures::worker_routes::probe_deadline::NON_INTERRUPTING_QUEUE_TIMEOUT;
+    use boss_engine_app_fixtures::{dispatch_worker_event_fanout, proposal_probes};
     use boss_protocol::{GatekeeperOutcome, GatekeeperResolution, ProjectPlanReviewVerdict, WorkerEvent};
     use boss_work_db::gatekeeper_guard::GatekeeperBinding;
 
@@ -2533,8 +2533,8 @@ async fn plan_review_decision_queued_while_working_survives_queue_timeout_and_de
 
 #[tokio::test]
 async fn plan_review_probe_expires_at_queue_timeout_while_working_when_defer_flag_is_off() {
-    use boss_engine_app::app::test_api::worker_routes::probe_deadline::NON_INTERRUPTING_QUEUE_TIMEOUT;
-    use boss_engine_app::app::test_api::{dispatch_worker_event_fanout, proposal_probes};
+    use boss_engine_app_fixtures::worker_routes::probe_deadline::NON_INTERRUPTING_QUEUE_TIMEOUT;
+    use boss_engine_app_fixtures::{dispatch_worker_event_fanout, proposal_probes};
     use boss_protocol::{GatekeeperOutcome, GatekeeperResolution, ProjectPlanReviewVerdict, WorkerEvent};
     use boss_work_db::gatekeeper_guard::GatekeeperBinding;
 
@@ -2643,7 +2643,7 @@ async fn plan_review_probe_expires_at_queue_timeout_while_working_when_defer_fla
 
 #[tokio::test]
 async fn idle_design_worker_receives_owner_approval_of_escalated_plan_and_can_deliver() {
-    use boss_engine_app::app::test_api::{dispatch_worker_event_fanout, proposal_probes};
+    use boss_engine_app_fixtures::{dispatch_worker_event_fanout, proposal_probes};
     use boss_protocol::{
         GatekeeperOutcome, GatekeeperResolution, OperatorAnswer, OperatorAnswerType, OperatorQuestion,
         ProjectPlanReviewVerdict, WorkerEvent,
