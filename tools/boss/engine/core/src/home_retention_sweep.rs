@@ -307,7 +307,7 @@ pub async fn run_one_pass(work_db: &WorkDb, dry_run: bool) -> HomeRetentionSweep
 /// Read the runtime switch on each automatic pass without writing a sidecar.
 fn kiro_home_retention_enabled(work_db: &WorkDb) -> bool {
     use crate::feature_flags::FeatureFlagsStore;
-    use boss_engine_feature_flags::KIRO_HOME_RETENTION_FLAG;
+    use boss_feature_flags::KIRO_HOME_RETENTION_FLAG;
 
     let Some(root) = work_db.path().parent().filter(|parent| !parent.as_os_str().is_empty()) else {
         return FeatureFlagsStore::new(PathBuf::new()).is_enabled(KIRO_HOME_RETENTION_FLAG);
