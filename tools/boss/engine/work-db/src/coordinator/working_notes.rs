@@ -152,7 +152,7 @@ fn import_mirror_in_tx(tx: &Transaction<'_>, instance_id: &str) -> Result<Option
         Ok(note) => note,
         Err(error) => {
             return Ok(Some(format!(
-                "stored coordinator working notes are not valid JSON: {error}"
+                "stored coordinator reset notes are not valid JSON: {error}"
             )));
         }
     };

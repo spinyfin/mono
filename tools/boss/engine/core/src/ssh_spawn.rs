@@ -1134,6 +1134,10 @@ mod tests {
         use crate::driver::{AgentDriver, GrokDriver};
         use crate::worker_setup::{WorkerKind, WorkerSetupInput};
 
+        // Grok's rules destination reads a process-wide env var that other
+        // tests override, and it is resolved once here and once when staging.
+        let homes = tempfile::tempdir().unwrap();
+        let _grok = boss_engine_driver::test_support::grok_homes_override(homes.path());
         let driver = GrokDriver::default();
         for kind in [
             WorkerKind::AnswerAgent,

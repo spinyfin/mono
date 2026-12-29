@@ -3,7 +3,7 @@
 
 use anyhow::{Context, Result, bail};
 use boss_engine_storage_values::{
-    CarryoverDelta, CoordinatorHandoff, MAX_ACTIVE_SHARED_FACTS, MAX_SHARED_FACT_BODY_BYTES,
+    CarryoverDelta, CoordinatorHandoff, HandoffState, MAX_ACTIVE_SHARED_FACTS, MAX_SHARED_FACT_BODY_BYTES,
     MAX_SHARED_FACTS_BODY_BYTES, SHARED_FACTS_GC_RETENTION_SECS, SHARED_FACTS_SOFT_BYTES, SHARED_FACTS_SOFT_COUNT,
     SHARED_FACTS_V1_SUPERSEDE_INSTANCE, SharedFact, SharedFactCursor, StructuredHandoffDelta,
     StructuredHandoffSnapshot, V1CarryoverState, carryover_write_marker,
@@ -1346,7 +1346,7 @@ impl WorkDb {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use boss_engine_storage_values::{HandoffState, SHARED_FACTS_REVIEW_AGE_SECS};
+    use boss_engine_storage_values::SHARED_FACTS_REVIEW_AGE_SECS;
     use std::path::PathBuf;
 
     const NOW: i64 = 1_756_800_000;
