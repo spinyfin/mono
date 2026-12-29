@@ -43,11 +43,12 @@ enum ChatItems {
     }
 
     static func page(
-        session: String, startedAtMs: UInt64, _ items: [Boss_Client_V1_ChatItem], next: String = ""
+        session: String, startedAtMs: UInt64, _ items: [Boss_Client_V1_ChatItem], next: String = "",
+        generationID: String? = nil
     ) -> Boss_Client_V1_ListHistoryResponse {
         var entry = Boss_Client_V1_HistoryEntry()
         entry.sessionID = session
-        entry.generationID = "generation-\(session)"
+        entry.generationID = generationID ?? "generation-\(session)"
         entry.startedAtMs = startedAtMs
         entry.items = items
         var response = Boss_Client_V1_ListHistoryResponse()
@@ -122,6 +123,45 @@ final class CoordinatorChatTimelineTests: XCTestCase {
         boundary.error = "model overloaded"
         XCTAssertEqual(ChatTimeline.turnNote(boundary)?.text, "model overloaded")
         XCTAssertEqual(ChatTimeline.turnNote(boundary)?.isError, true)
+    }
+
+    func testGenerationlessHistorySessionsWithSharedItemIDsStaySeparateWithoutLiveEpoch() {
+        var history = ChatHistory()
+        history.merge(ChatItems.page(
+            session: "import-a", startedAtMs: 10,
+            [ChatItems.message("claude-user-1", seq: 1), ChatItems.message("claude-asst-2", seq: 2)],
+            generationID: ""))
+        history.merge(ChatItems.page(
+            session: "import-b", startedAtMs: 20,
+            [ChatItems.message("claude-user-1", seq: 1), ChatItems.message("claude-asst-2", seq: 2)],
+            generationID: ""))
+
+        let rows = history.rows(including: ConversationProjection())
+
+        XCTAssertEqual(rows.map(\.id), [
+            "session/import-a", "import-a/claude-user-1", "import-a/claude-asst-2",
+            "session/import-b", "import-b/claude-user-1", "import-b/claude-asst-2",
+        ])
+    }
+
+    func testCurrentSessionDividerPrecedesMergedHistoryAndLiveRows() {
+        var history = ChatHistory()
+        history.merge(ChatItems.page(
+            session: "old", startedAtMs: 10,
+            [ChatItems.message("old-msg", seq: 1)]))
+        history.merge(ChatItems.page(
+            session: "active", startedAtMs: 20,
+            [ChatItems.message("current-old", seq: 2)]))
+        let projection = projection(items: [ChatItems.message("live", seq: 3)])
+
+        let rows = history.rows(including: projection)
+
+        XCTAssertEqual(rows.map(\.id), [
+            "session/old", "old/old-msg", "session/active", "current-old", "live",
+        ])
+        XCTAssertFalse(rows[1].isLive)
+        XCTAssertFalse(rows[3].isLive)
+        XCTAssertTrue(rows[4].isLive)
     }
 
     func testHistoryMergesPagesOldestFirstWithoutLiveItems() {
@@ -406,11 +446,11 @@ final class CoordinatorChatTimelineTests: XCTestCase {
             agentItem("agent", seq: 1, sessionID: "s1", mode: .background)
         ]))
         let rows = history.rows(including: projection)
-        XCTAssertEqual(rows.count, 1)
-        guard case .agent(let agent) = rows[0].content else { return XCTFail("expected agent") }
+        XCTAssertEqual(rows.map(\.id), ["session/active", "agent"])
+        guard case .agent(let agent) = rows[1].content else { return XCTFail("expected agent") }
         XCTAssertFalse(agent.isUnloadedPlaceholder)
         XCTAssertEqual(agent.toolCallCount, 1)
-        XCTAssertEqual(rows[0].generationID, "generation-active")
+        XCTAssertEqual(rows[1].generationID, "generation-active")
     }
 
     func testLiveAgentTakesOwnershipOfHistoricalCallsAndKeepsActions() {
@@ -430,17 +470,17 @@ final class CoordinatorChatTimelineTests: XCTestCase {
             imageMessage,
         ]))
         let rows = history.rows(including: projection)
-        XCTAssertEqual(rows.count, 3)
-        guard case .agent(let resolved) = rows[0].content else { return XCTFail("expected agent") }
+        XCTAssertEqual(rows.map(\.id), ["session/active", "agent", "image-message", "permission"])
+        guard case .agent(let resolved) = rows[1].content else { return XCTFail("expected agent") }
         XCTAssertEqual(resolved.toolCallCount, 1)
         XCTAssertEqual(resolved.status, .running)
-        guard case .message(let message) = rows[1].content else { return XCTFail("expected image message") }
+        guard case .message(let message) = rows[2].content else { return XCTFail("expected image message") }
         XCTAssertEqual(message.images, [image])
-        XCTAssertTrue(rows[0].isLive)
-        XCTAssertFalse(rows[1].isLive)
-        XCTAssertEqual(rows[1].generationID, "generation-active")
-        XCTAssertTrue(rows[2].isLive)
-        XCTAssertEqual(rows[2].content, .permission(permission))
+        XCTAssertTrue(rows[1].isLive)
+        XCTAssertFalse(rows[2].isLive)
+        XCTAssertEqual(rows[2].generationID, "generation-active")
+        XCTAssertTrue(rows[3].isLive)
+        XCTAssertEqual(rows[3].content, .permission(permission))
     }
 
     private func projection(items: [Boss_Client_V1_ChatItem]) -> ConversationProjection {

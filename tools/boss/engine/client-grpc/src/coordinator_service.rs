@@ -106,11 +106,16 @@ pub struct Coordinators {
 
 const IMAGE_CHUNK: usize = 64 * 1024;
 
+/// Activity text changes on every child tool event. Coalesce those roster
+/// refreshes; count and status changes are still sent immediately.
+const ROSTER_ACTIVITY_COALESCE: std::time::Duration = std::time::Duration::from_millis(500);
+
 enum WatchEvent {
     Shutdown,
     Interrupt,
     Status(Result<(), watch::error::RecvError>),
     View,
+    RosterActivity,
     Push(Result<Box<ChatPush>, broadcast::error::RecvError>),
 }
 
@@ -192,6 +197,8 @@ impl Coordinators {
         let catch_up_stream = gated_replay(catch_up, ctx.gate.clone(), shutdown.clone());
         let flags = ctx.flags.clone();
         let live_stream = async_stream::try_stream! {
+            let mut pending_roster_refresh = false;
+            let mut roster_refresh_at = tokio::time::Instant::now();
             loop {
                 if *shutdown.borrow() {
                     break;
@@ -200,11 +207,14 @@ impl Coordinators {
                     Err(Status::unavailable("the coordinator chat service is no longer running"))?;
                 }
                 ctx.gate.check().map_err(|error| *error)?;
+                let roster_refresh = tokio::time::sleep_until(roster_refresh_at);
+                tokio::pin!(roster_refresh);
                 let event = tokio::select! {
                     biased;
                     _ = shutdown.changed() => WatchEvent::Shutdown,
                     result = status.changed() => WatchEvent::Status(result),
                     _ = ctx.gate.interrupted() => WatchEvent::Interrupt,
+                    _ = &mut roster_refresh, if pending_roster_refresh => WatchEvent::RosterActivity,
                     Ok(()) = views.changed() => WatchEvent::View,
                     push = pushes.recv() => WatchEvent::Push(push.map(Box::new)),
                 };
@@ -215,17 +225,38 @@ impl Coordinators {
                     WatchEvent::Status(Err(_)) => {
                         Err(Status::unavailable("the coordinator chat service terminated"))?;
                     }
+                    WatchEvent::RosterActivity => {
+                        pending_roster_refresh = false;
+                        let mut state = map::conversation_state(&last_state);
+                        tracker.stamp(&mut state, ctx.flags.is_enabled(boss_feature_flags::CLIENT_AGENT_ROSTER_FLAG));
+                        state = stamp_view(state, &view);
+                        yield frame(
+                            service.generation_id(),
+                            dedupe.last_seq,
+                            conversation_frame::Body::State(state),
+                        );
+                    }
                     WatchEvent::Push(Ok(push)) => {
                         let same_epoch = push.generation == service.generation_id();
+                        let roster_enabled = ctx.flags.is_enabled(boss_feature_flags::CLIENT_AGENT_ROSTER_FLAG);
+                        let is_hidden = hidden(&push.update, &view);
+                        let mut activity_refresh = false;
                         let agents_changed = if same_epoch {
                             match &push.update {
                                 CoordinatorChatTopicUpdate::Item { item } => {
-                                    let before = tracker.counts();
+                                    let before_counts = tracker.counts();
+                                    let before_signature = roster_enabled.then(|| tracker.roster_signature());
                                     let changed = tracker.observe_item(item);
-                                    if ctx.flags.is_enabled(boss_feature_flags::CLIENT_AGENT_ROSTER_FLAG) {
-                                        changed
+                                    tracker.note_item_visibility(&item.id, !is_hidden);
+                                    let counts_changed = tracker.counts() != before_counts;
+                                    if roster_enabled {
+                                        let status_changed = before_signature
+                                            .is_some_and(|before| before != tracker.roster_signature());
+                                        let urgent = counts_changed || status_changed;
+                                        activity_refresh = changed && !urgent;
+                                        urgent
                                     } else {
-                                        tracker.counts() != before
+                                        counts_changed
                                     }
                                 },
                                 CoordinatorChatTopicUpdate::State { state } => {
@@ -237,7 +268,6 @@ impl Coordinators {
                         } else {
                             false
                         };
-                        let is_hidden = hidden(&push.update, &view);
                         let mut emitted_state = false;
                         if !is_hidden
                             && let Some(mut f) = live_frame(service.generation_id(), *push, &mut dedupe)
@@ -249,6 +279,9 @@ impl Coordinators {
                             }
                             yield f;
                         }
+                        if emitted_state || agents_changed {
+                            pending_roster_refresh = false;
+                        }
                         if agents_changed && !emitted_state {
                             let mut state = map::conversation_state(&last_state);
                             tracker.stamp(&mut state, ctx.flags.is_enabled(boss_feature_flags::CLIENT_AGENT_ROSTER_FLAG));
@@ -258,6 +291,9 @@ impl Coordinators {
                                 dedupe.last_seq,
                                 conversation_frame::Body::State(state),
                             );
+                        } else if activity_refresh && !pending_roster_refresh {
+                            pending_roster_refresh = true;
+                            roster_refresh_at = tokio::time::Instant::now() + ROSTER_ACTIVITY_COALESCE;
                         }
                     }
                     resync @ (WatchEvent::View | WatchEvent::Push(Err(broadcast::error::RecvError::Lagged(_)))) => {
@@ -272,6 +308,7 @@ impl Coordinators {
                             .map_err(|error| *error)?;
                         tracker = next_tracker;
                         last_state = next_state;
+                        pending_roster_refresh = false;
                         dedupe = LiveDedupe::default();
                         for frame in frames {
                             dedupe.observe_frame(&frame);
@@ -976,9 +1013,12 @@ async fn catch_up_snapshot(
     let epoch = service.generation_id().to_owned();
     // Compute running-agent counts from the whole live conversation before
     // applying the clear view or snapshot size trimming.
-    let tracker = map::RunningAgentTracker::from_items(&fetch.items);
+    let mut tracker = map::RunningAgentTracker::from_items(&fetch.items);
     let last_state = fetch.state.clone();
     view.retain(&mut fetch.items);
+    // Counts and running agents cover the whole conversation, but a cleared
+    // transcript must not leave finished agents in the roster.
+    tracker.hide_finished_from_roster(view);
     let (mut snapshot, watermark) = map::snapshot(*fetch, reset_reason);
     snapshot.state = snapshot.state.map(|mut state| {
         tracker.stamp(&mut state, roster_enabled);
@@ -1017,7 +1057,7 @@ async fn replay_frames(
         .await
         .map_err(map::map_chat_error)?;
     let lifecycle = service.agent_lifecycle().await.map_err(map::map_chat_error)?;
-    let tracker = map::RunningAgentTracker::from_lifecycle(lifecycle);
+    let mut tracker = map::RunningAgentTracker::from_lifecycle(lifecycle);
     let epoch = service.generation_id().to_owned();
     let mut watermark = after_seq.max(fetch.last_seq);
     let mut frames = Vec::new();
@@ -1025,6 +1065,7 @@ async fn replay_frames(
     let in_progress = fetch.in_progress.clone();
     let mut items = order_items_for_replay(fetch.items);
     view.retain(&mut items);
+    tracker.hide_finished_from_roster(view);
     for item in items {
         watermark = watermark.max(item.updated_seq);
         if let Some(chat_item) = map::chat_item(item) {

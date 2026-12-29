@@ -164,19 +164,53 @@ impl MockHost {
         append_wire(&self.shared.log.journal, &self.shared.log.wire_path, dir, line)
     }
 
-    /// Appends a `FromAgent` record and pushes it to the current live client,
-    /// mirroring a live adapter notification (such as `usage_update`).
-    pub fn emit_from_agent(&self, payload: Value) -> WireRecord {
-        let rec = append_wire(
+    /// Journals a record and pushes it to the current live client.
+    pub fn emit_wire(&self, dir: Direction, payload: Value) -> WireRecord {
+        self.emit_wire_at(dir, payload, None)
+    }
+
+    /// Like [`Self::emit_wire`], with an explicit `ts_ms` when the default
+    /// mock epoch would fall outside a wall-clock window (for example the
+    /// independent roster's 30-minute recent list).
+    pub fn emit_wire_at(&self, dir: Direction, payload: Value, ts_ms: Option<u64>) -> WireRecord {
+        let rec = append_wire_with_ts(
             &self.shared.log.journal,
             &self.shared.log.wire_path,
-            Direction::FromAgent,
+            dir,
             payload.to_string(),
+            ts_ms,
         );
         if let Some(out) = self.shared.echo.out.lock().unwrap().as_ref() {
             let _ = out.send(format!("{}\n", serde_json::to_string(&rec).unwrap()));
         }
         rec
+    }
+
+    /// Appends a `FromAgent` record and pushes it to the current live client,
+    /// mirroring a live adapter notification (such as `usage_update`).
+    pub fn emit_from_agent(&self, payload: Value) -> WireRecord {
+        self.emit_wire(Direction::FromAgent, payload)
+    }
+
+    /// Re-announce `initialize` with `nativeSubagentLaunchMode` so later
+    /// `subagent_spawned` frames keep the advertised launch mode.
+    pub fn announce_native_subagent_launch_mode(&self) {
+        self.emit_wire(
+            Direction::ToAgent,
+            json!({"jsonrpc":"2.0","id":90_001,"method":"initialize","params":{"protocolVersion":1}}),
+        );
+        self.emit_from_agent(json!({
+            "jsonrpc": "2.0",
+            "id": 90_001,
+            "result": {
+                "protocolVersion": 1,
+                "agentInfo": { "name": "claude-agent-acp", "version": "0.110.0" },
+                "_meta": { "jetbrains": { "air": {
+                    "version": 1,
+                    "capabilities": ["nativeSubagentLaunchMode"]
+                }}}
+            }
+        }));
     }
 
     /// Simulate an adapter failing session creation after tmux has started.
@@ -417,12 +451,22 @@ async fn serve(stream: tokio::net::UnixStream, shared: &Shared) {
 
 /// Appends a record to the journal and the on-disk wire file.
 pub fn append_wire(journal: &Journal, wire_path: &Path, dir: Direction, line: String) -> WireRecord {
+    append_wire_with_ts(journal, wire_path, dir, line, None)
+}
+
+fn append_wire_with_ts(
+    journal: &Journal,
+    wire_path: &Path,
+    dir: Direction,
+    line: String,
+    ts_ms: Option<u64>,
+) -> WireRecord {
     use std::io::Write;
     let mut locked = journal.lock().unwrap();
     let seq = locked.last().map_or(1, |r| r.seq + 1);
     let rec = WireRecord {
         seq,
-        ts_ms: 1_700_000_000_000 + seq,
+        ts_ms: ts_ms.unwrap_or(1_700_000_000_000 + seq),
         dir,
         line,
         invalid: None,

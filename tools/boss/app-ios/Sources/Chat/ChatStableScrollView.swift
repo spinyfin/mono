@@ -40,7 +40,7 @@ struct ChatScrollPositionPolicy {
         previousPendingCount: Int, pendingCount: Int
     ) {
         if pendingCount > previousPendingCount { followsTail = true }
-        if Self.prependedHistory(previousFirst: previousRowIDs.first, rowIDs: rowIDs) {
+        if Self.prependedHistory(previousRowIDs: previousRowIDs, rowIDs: rowIDs) {
             historyWasPrepended = true
         }
     }
@@ -72,9 +72,17 @@ struct ChatScrollPositionPolicy {
     mutating func resumeFollowing() { followsTail = true }
     mutating func statusBarScrollToTop() { followsTail = false }
 
+    static func prependedHistory(previousRowIDs: [String], rowIDs: [String]) -> Bool {
+        // Anchor on the first old row that still exists. The old first row may
+        // be an unloaded-agent placeholder that the real agent replaces.
+        guard let anchor = previousRowIDs.first(where: { rowIDs.contains($0) }) else {
+            return false
+        }
+        return anchor != rowIDs.first
+    }
+
     static func prependedHistory(previousFirst: String?, rowIDs: [String]) -> Bool {
-        guard let previousFirst else { return false }
-        return previousFirst != rowIDs.first && rowIDs.contains(previousFirst)
+        prependedHistory(previousRowIDs: previousFirst.map { [$0] } ?? [], rowIDs: rowIDs)
     }
 
     /// Reader positions within this many points of the end count as the end.

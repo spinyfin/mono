@@ -594,13 +594,47 @@ struct ChatHistory {
 
     /// Resolve ownership once across both windows of the active generation.
     func rows(including projection: ConversationProjection) -> [ChatRow] {
-        let generationID = projection.epochID ?? ""
-        let current = sessions.values.filter { $0.generationID == generationID }
-            .flatMap { $0.items.values }
+        let liveRows = ChatTimeline.liveRows(projection)
+        guard let generationID = projection.epochID, !generationID.isEmpty,
+            let currentID = currentSessionID(for: generationID, liveItems: projection.items),
+            let current = sessions[currentID]
+        else {
+            return rows(excluding: projection.items) + liveRows
+        }
+        // Merge only the one session that owns the live generation. Items from
+        // every other session stay in their own id namespace, so generation-less
+        // imported transcripts with reused item ids cannot collide here.
         var earlier = self
-        earlier.sessions = sessions.filter { $0.value.generationID != generationID }
-        return earlier.rows(excluding: projection.items)
-            + ChatTimeline.liveRows(projection, historyItems: current)
+        earlier.sessions = sessions.filter { $0.key != currentID }
+        let shown = Set(projection.items.map { ItemKey(id: $0.id, timestampMs: $0.timestampMs) })
+        let hasHistory = current.items.values.contains {
+            !shown.contains(ItemKey(id: $0.id, timestampMs: $0.timestampMs))
+        }
+        var rows = earlier.rows(excluding: projection.items)
+        if hasHistory {
+            rows.append(
+                ChatRow(
+                    id: "session/\(currentID)",
+                    timestampMs: current.startedAtMs,
+                    generationID: current.generationID,
+                    isLive: false,
+                    content: .sessionStarted))
+        }
+        return rows + ChatTimeline.liveRows(projection, historyItems: Array(current.items.values))
+    }
+
+    /// The live generation belongs to one session. Imported history has no
+    /// generation at all, so it must never be swept into this merge.
+    private func currentSessionID(
+        for generationID: String, liveItems: [Boss_Client_V1_ChatItem]
+    ) -> String? {
+        let candidates = sessions.filter { $0.value.generationID == generationID }
+        let ordered = candidates.sorted {
+            ($0.value.startedAtMs, $0.key) < ($1.value.startedAtMs, $1.key)
+        }
+        let liveIDs = Set(liveItems.map(\.id))
+        return ordered.last { !Set($0.value.items.keys).isDisjoint(with: liveIDs) }?.key
+            ?? ordered.last?.key
     }
 
     /// Oldest session first, without the items `live` already shows.
