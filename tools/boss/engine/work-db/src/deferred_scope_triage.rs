@@ -8,8 +8,6 @@ use boss_protocol::{
     DeferredScopeVerdict as Verdict, GatekeeperEvent, GatekeeperEventState, GatekeeperOutcome, GatekeeperTriggerKind,
 };
 
-pub(crate) const MIGRATION_ID: &str = "20261211_2100_deferred_scope_triage";
-
 /// Shared judgement criteria for coordinator and future candidate-store triage.
 pub const GUIDANCE: &str = r#"Review this held deferred-scope item against the originating PR body and diff
 summary supplied in the evidence, the worker's stated reason, current source,
@@ -106,57 +104,6 @@ fn review_retry_backoff_elapsed_sql(unavailable_streak_sql: &str) -> String {
         "CAST(e.resolved_at AS INTEGER) < CAST(strftime('%s', 'now') AS INTEGER) \
          - MIN(3600, 60 * (1 << MIN(MAX(COALESCE(r.attempts, 1), {unavailable_streak_sql}, 1) - 1, 6)))"
     )
-}
-
-fn add_column_if_missing(conn: &Connection, column: &str, ddl: &str) -> Result<()> {
-    let present: bool = conn.query_row(
-        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('deferred_scope_reviews') WHERE name = ?1)",
-        [column],
-        |r| r.get(0),
-    )?;
-    if !present {
-        conn.execute_batch(&format!("ALTER TABLE deferred_scope_reviews ADD COLUMN {ddl}"))?;
-    }
-    Ok(())
-}
-
-pub(crate) fn migrate(conn: &Connection) -> Result<()> {
-    conn.execute_batch(
-        "CREATE TABLE IF NOT EXISTS deferred_scope_reviews (
-            task_id TEXT PRIMARY KEY REFERENCES tasks(id),
-            origin_id TEXT NOT NULL REFERENCES tasks(id),
-            marker TEXT NOT NULL,
-            event_id TEXT UNIQUE REFERENCES gatekeeper_events(id),
-            verdict TEXT CHECK (verdict IN ('START', 'KEEP', 'REJECT', 'RAISE')),
-            reason TEXT,
-            decided_at TEXT
-         );",
-    )?;
-    // The owner's answer to a RAISE question, and the review-retry counter.
-    add_column_if_missing(conn, "attempts", "attempts INTEGER NOT NULL DEFAULT 0")?;
-    add_column_if_missing(
-        conn,
-        "owner_decision",
-        "owner_decision TEXT CHECK (owner_decision IN ('YES', 'NO'))",
-    )?;
-    conn.execute_batch(
-        "DROP TRIGGER IF EXISTS deferred_scope_task_hold;
-         DROP TRIGGER IF EXISTS deferred_scope_execution_hold;
-         CREATE INDEX IF NOT EXISTS deferred_scope_reviews_pending ON deferred_scope_reviews(task_id) WHERE verdict IS NULL;
-         CREATE INDEX IF NOT EXISTS gatekeeper_deferred_scope_active ON gatekeeper_events(state) WHERE trigger_kind = 'deferred_scope';
-          CREATE TRIGGER deferred_scope_task_hold BEFORE UPDATE OF autostart, status ON tasks
-          WHEN (NEW.autostart = 1 OR NEW.status = 'active')
-            AND EXISTS (SELECT 1 FROM deferred_scope_reviews r WHERE r.task_id = NEW.id
-              AND (r.verdict IS NULL OR r.verdict = 'REJECT'
-                OR (r.verdict = 'RAISE' AND (r.owner_decision IS NULL OR r.owner_decision = 'NO'))))
-          BEGIN SELECT RAISE(ABORT, 'Deferred scope requires a coordinator verdict and any owner answer before starting'); END;
-          CREATE TRIGGER deferred_scope_execution_hold BEFORE INSERT ON work_executions
-          WHEN EXISTS (SELECT 1 FROM deferred_scope_reviews r WHERE r.task_id = NEW.work_item_id
-            AND (r.verdict IS NULL OR r.verdict = 'REJECT'
-              OR (r.verdict = 'RAISE' AND (r.owner_decision IS NULL OR r.owner_decision = 'NO'))))
-         BEGIN SELECT RAISE(ABORT, 'Deferred scope has not been released for execution'); END;",
-    )?;
-    Ok(())
 }
 
 pub(crate) fn hold_in_tx(conn: &Connection, task: &Task, origin_id: &str, marker: &str) -> Result<()> {

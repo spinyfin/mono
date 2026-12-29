@@ -16,8 +16,6 @@ use boss_protocol::{
 use chrono::{DateTime, Utc};
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 
-pub(crate) const MIGRATION_ID: &str = "20261213_0340_major_deferred_scope_owner_gate";
-
 /// Owner choices offered on a major deferred-scope question.
 pub const CHOICE_DO_THE_REST: &str = "Do the rest in this PR";
 pub const CHOICE_SHIP_AND_FOLLOWUP: &str = "Ship this and file the rest as a follow-up";
@@ -171,32 +169,6 @@ pub(crate) struct MajorDeferralAnswerEffect {
     pub minted_execution: bool,
     pub dispatch_work_item_id: Option<String>,
     pub touched_work_item_ids: Vec<String>,
-}
-
-pub(crate) fn migrate(conn: &Connection) -> Result<()> {
-    conn.execute_batch(
-        "CREATE TABLE IF NOT EXISTS deferred_scope_owner_decisions (
-            question_id TEXT PRIMARY KEY REFERENCES operator_questions(id) ON DELETE CASCADE,
-            proposal_id TEXT NOT NULL,
-            execution_id TEXT NOT NULL,
-            source_task_id TEXT NOT NULL REFERENCES tasks(id),
-            origin_task_id TEXT NOT NULL REFERENCES tasks(id),
-            marker_line TEXT NOT NULL,
-            summary TEXT NOT NULL,
-            reason TEXT NOT NULL,
-            deferred_count INTEGER,
-            target_count INTEGER,
-            requirement_revised INTEGER NOT NULL DEFAULT 0,
-            owner_choice TEXT,
-            followup_task_id TEXT REFERENCES tasks(id),
-            extra_scopes_json TEXT NOT NULL DEFAULT '[]',
-            decided_at TEXT,
-            created_at TEXT NOT NULL
-        );
-        CREATE INDEX IF NOT EXISTS deferred_scope_owner_decisions_by_origin
-            ON deferred_scope_owner_decisions(origin_task_id, owner_choice);",
-    )?;
-    Ok(())
 }
 
 /// Detect whether a deferred-scope declaration covers most of its deliverable

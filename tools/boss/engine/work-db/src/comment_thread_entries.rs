@@ -14,35 +14,7 @@
 //! `list_comment_thread_entries` below).
 use super::*;
 use crate::comments::query_comment;
-use crate::schema_init::table_has_column;
 use boss_protocol::{AnswerProposedEdit, ProposedEditInput, ProposedEditState};
-
-/// Migration that adds the stored-proposal column and the trigger that
-/// supersedes a still-open proposal when its answered question is followed up
-/// or reclassified.
-pub(crate) const PROPOSED_EDIT_MIGRATION_ID: &str = "20261118_1030_answer_proposed_edits";
-
-/// Idempotent: the column and trigger are each created only when absent.
-pub(crate) fn migrate_proposed_edits(conn: &Connection) -> Result<()> {
-    if !table_has_column(conn, "comment_thread_entries", "proposed_edit")? {
-        conn.execute_batch("ALTER TABLE comment_thread_entries ADD COLUMN proposed_edit TEXT")?;
-    }
-    // Only `answered` -> `awaiting_followup` (operator follow-up) and
-    // `answered` -> `active` (reclassified to a revision) supersede. Resolving
-    // or dismissing the question retains the proposal, but approval still
-    // requires an answered question.
-    conn.execute_batch(
-        "CREATE TRIGGER IF NOT EXISTS supersede_answer_proposals
-         AFTER UPDATE OF status ON work_comments
-         WHEN OLD.status = 'answered' AND NEW.status IN ('awaiting_followup', 'active')
-         BEGIN
-             UPDATE comment_thread_entries
-             SET proposed_edit = json_set(proposed_edit, '$.state', 'superseded')
-             WHERE comment_id = NEW.id AND json_extract(proposed_edit, '$.state') = 'proposed';
-         END",
-    )?;
-    Ok(())
-}
 
 /// Column list for every `comment_thread_entries` SELECT. Order must
 /// match [`map_comment_thread_entry`]. `pub` so callers that already

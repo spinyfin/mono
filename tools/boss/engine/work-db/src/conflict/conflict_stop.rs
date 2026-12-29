@@ -4,9 +4,6 @@ use crate::*;
 pub const CONFLICT_WORKSPACE_FAILURE: &str = "workspace_preparation_failed: ";
 pub const REPEATED_DECLARED_BLOCKER_REASON: &str = "repeated_declared_blocker";
 
-pub(crate) const MIGRATION_ID: &str = "20261109_1500_conflict_workspace_recovery";
-pub(crate) const DECLARED_BLOCKER_MIGRATION_ID: &str = "20261203_1945_conflict_declared_blocker";
-
 /// Outcome of evaluating a dead conflict-resolution revision before superseding
 /// its attempt.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -18,70 +15,6 @@ pub enum DeadConflictRevisionVerdict {
     /// with the same declared blocker; this attempt was marked `failed` and
     /// surfaced on the parent card and attention item.
     StoppedRepeatedBlocker(Box<ConflictResolution>),
-}
-
-/// Durable columns for tracking declared conflict-worker blockers, the base
-/// branch tip observed when an attempt ran, and the last failing shell command
-/// observed on an execution.
-pub(crate) fn migrate_declared_blocker(conn: &Connection) -> Result<()> {
-    for (table, column, ddl) in [
-        (
-            "conflict_resolutions",
-            "observed_base_sha",
-            "ALTER TABLE conflict_resolutions ADD COLUMN observed_base_sha TEXT",
-        ),
-        (
-            "conflict_resolutions",
-            "declared_blocker",
-            "ALTER TABLE conflict_resolutions ADD COLUMN declared_blocker TEXT",
-        ),
-        (
-            "work_executions",
-            "last_failed_command",
-            "ALTER TABLE work_executions ADD COLUMN last_failed_command TEXT",
-        ),
-    ] {
-        if !crate::schema_init::table_has_column(conn, table, column)? {
-            conn.execute_batch(ddl)?;
-        }
-    }
-    Ok(())
-}
-
-/// Per-attempt recovery bookkeeping for a failed conflict workspace: how many
-/// times a recovery probe resumed it, the host whose refusal failed it
-/// (`NULL` for a local or mechanical-rung failure), the failure context
-/// (host plus PR head and base) the last resume saw, whether its revision's
-/// failure was already consumed by a resume, and how many consecutive
-/// mechanical-rung lease failures it has had.
-pub(crate) fn migrate(conn: &Connection) -> Result<()> {
-    for (column, ddl) in [
-        (
-            "workspace_resumes",
-            "ALTER TABLE conflict_resolutions ADD COLUMN workspace_resumes INTEGER NOT NULL DEFAULT 0",
-        ),
-        (
-            "workspace_failure_host",
-            "ALTER TABLE conflict_resolutions ADD COLUMN workspace_failure_host TEXT",
-        ),
-        (
-            "workspace_resume_context",
-            "ALTER TABLE conflict_resolutions ADD COLUMN workspace_resume_context TEXT",
-        ),
-        (
-            "workspace_failure_consumed",
-            "ALTER TABLE conflict_resolutions ADD COLUMN workspace_failure_consumed INTEGER NOT NULL DEFAULT 0",
-        ),
-        (
-            "rung1_lease_failures",
-            "ALTER TABLE conflict_resolutions ADD COLUMN rung1_lease_failures INTEGER NOT NULL DEFAULT 0",
-        ),
-    ] {
-        if !crate::schema_init::table_has_column(conn, "conflict_resolutions", column)? {
-            conn.execute_batch(ddl)?;
-        }
-    }
-    Ok(())
 }
 
 pub fn conflict_workspace_failed(attempt: &ConflictResolution) -> bool {

@@ -223,9 +223,8 @@ fn fail_requeued_timeout(db: &WorkDb, task: &Task) {
 }
 
 #[test]
-fn migration_replay_preserves_pending_holds_and_recorded_verdicts() {
+fn rejected_hold_stays_archived_and_never_dispatches() {
     let (_dir, db, origin, task) = fixture();
-    migrate(&db.connect().unwrap()).unwrap();
     assert!(
         db.update_work_item(&task.id, WorkItemPatch::builder().autostart(true).build())
             .is_err()
@@ -240,7 +239,6 @@ fn migration_replay_preserves_pending_holds_and_recorded_verdicts() {
         },
     )
     .unwrap();
-    migrate(&db.connect().unwrap()).unwrap();
     assert_eq!(current(&db, &task).status, TaskStatus::Archived);
     assert_eq!(
         db.get_gatekeeper_event(&binding.event_id)

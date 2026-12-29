@@ -14,49 +14,6 @@ use std::collections::HashMap;
 
 use crate::*;
 
-pub(crate) const MIGRATION_ID: &str = "20261202_1600_ci_repair_outcomes";
-pub(crate) const REVISION_TASK_INDEX_MIGRATION_ID: &str = "20261214_0417_ci_remediations_revision_task_idx";
-
-pub(crate) fn migrate(conn: &Connection) -> Result<()> {
-    conn.execute_batch(
-        "CREATE TABLE IF NOT EXISTS ci_repair_outcomes (
-            attempt_id        TEXT PRIMARY KEY,
-            work_item_id      TEXT NOT NULL,
-            revision_task_id  TEXT,
-            attempt_kind      TEXT NOT NULL,
-            exclusion         TEXT,
-            original_head     TEXT,
-            repair_head       TEXT,
-            ci_result         TEXT,
-            ci_in_flight      INTEGER NOT NULL DEFAULT 0,
-            bandaid           TEXT NOT NULL,
-            elapsed_ms        INTEGER,
-            created_at        TEXT NOT NULL,
-            updated_at        TEXT NOT NULL
-         );
-         CREATE INDEX IF NOT EXISTS ci_repair_outcomes_item_head
-            ON ci_repair_outcomes (work_item_id, repair_head);
-         CREATE TABLE IF NOT EXISTS ci_head_first_observations (
-            work_item_id      TEXT NOT NULL,
-            head_sha          TEXT NOT NULL,
-            ci_result         TEXT,
-            ci_in_flight      INTEGER NOT NULL DEFAULT 0,
-            updated_at        TEXT NOT NULL,
-            PRIMARY KEY (work_item_id, head_sha)
-         );",
-    )?;
-    Ok(())
-}
-
-pub(crate) fn migrate_revision_task_index(conn: &Connection) -> Result<()> {
-    crate::recurring_read_indexes::apply_with_stat1_guard(
-        conn,
-        "CREATE INDEX IF NOT EXISTS ci_remediations_revision_task_idx
-             ON ci_remediations(revision_task_id);",
-        "ANALYZE ci_remediations_revision_task_idx;",
-    )
-}
-
 /// Why a stored attempt is omitted from countable green / band-aid rates.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CiRepairExclusion {
@@ -2011,9 +1968,17 @@ mod tests {
                 "fresh" => conn.execute_batch("ANALYZE;").unwrap(),
                 "averages_only" => conn.execute_batch("ANALYZE; DELETE FROM sqlite_stat4;").unwrap(),
                 "upgraded" => {
-                    conn.execute_batch("DROP INDEX IF EXISTS ci_remediations_revision_task_idx; ANALYZE;")
+                    // An index added after the last ANALYZE has no statistics.
+                    let index_sql: String = conn
+                        .query_row(
+                            "SELECT sql FROM sqlite_master WHERE name = 'ci_remediations_revision_task_idx'",
+                            [],
+                            |row| row.get(0),
+                        )
                         .unwrap();
-                    migrate_revision_task_index(&conn).unwrap();
+                    conn.execute_batch("DROP INDEX ci_remediations_revision_task_idx; ANALYZE;")
+                        .unwrap();
+                    conn.execute_batch(&index_sql).unwrap();
                 }
                 _ => unreachable!(),
             }

@@ -17,31 +17,6 @@ use crate::gatekeeper::{
 use crate::gatekeeper_guard::refuse;
 use crate::*;
 
-pub(crate) const MIGRATION_ID: &str = "20261207_0045_ci_coordinator_judgement";
-
-pub(crate) fn migrate(conn: &Connection) -> Result<()> {
-    conn.execute_batch(
-        "CREATE TABLE IF NOT EXISTS ci_coordinator_extra_attempts (
-            id                  TEXT PRIMARY KEY,
-            product_id          TEXT NOT NULL,
-            work_item_id        TEXT NOT NULL,
-            pr_url              TEXT NOT NULL,
-            head_sha            TEXT NOT NULL,
-            gatekeeper_event_id TEXT NOT NULL,
-            granted             INTEGER NOT NULL,
-            focus               TEXT,
-            reason              TEXT NOT NULL,
-            consumed_attempt_id TEXT,
-            created_at          TEXT NOT NULL,
-            UNIQUE (work_item_id, pr_url, head_sha)
-        );
-        CREATE UNIQUE INDEX IF NOT EXISTS idx_ci_coordinator_one_granted_per_pr
-            ON ci_coordinator_extra_attempts (work_item_id, pr_url)
-            WHERE granted = 1;",
-    )?;
-    Ok(())
-}
-
 /// Durable record of a coordinator extra-attempt decision on a PR.
 #[derive(Debug, Clone, PartialEq, Eq, bon::Builder)]
 #[builder(on(String, into))]

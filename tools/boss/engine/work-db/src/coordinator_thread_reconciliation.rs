@@ -2,33 +2,6 @@
 use super::*;
 use rusqlite::OptionalExtension;
 
-pub(crate) const MIGRATION_ID: &str = "20261216_2110_coordinator_thread_reconciliation";
-
-pub(crate) fn migrate(conn: &Connection) -> Result<()> {
-    conn.execute_batch(
-        "CREATE TABLE IF NOT EXISTS coordinator_thread_rpc_observations (
-            generation TEXT NOT NULL, turn_id TEXT NOT NULL, target_id TEXT NOT NULL,
-            operation TEXT NOT NULL, started INTEGER NOT NULL,
-            PRIMARY KEY(generation,turn_id,target_id,operation)
-         );
-         CREATE TABLE IF NOT EXISTS coordinator_thread_work_states (
-            target_id TEXT PRIMARY KEY, state TEXT NOT NULL, revision INTEGER NOT NULL
-         );
-         CREATE TABLE IF NOT EXISTS coordinator_thread_notices (
-            id TEXT PRIMARY KEY, text TEXT NOT NULL, thread_ids TEXT NOT NULL,
-            item_uid TEXT, created_at INTEGER NOT NULL
-         );
-         CREATE TABLE IF NOT EXISTS coordinator_thread_agent_activity (
-            thread_id TEXT PRIMARY KEY REFERENCES coordinator_threads(id) ON DELETE CASCADE,
-            status_line TEXT NOT NULL
-         );
-         CREATE INDEX IF NOT EXISTS coordinator_thread_notices_pending ON coordinator_thread_notices(created_at)
-            WHERE item_uid IS NULL;
-         CREATE INDEX IF NOT EXISTS coordinator_thread_notice_items ON coordinator_history_items(item_id) WHERE item_kind='notice';",
-    )?;
-    Ok(())
-}
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CoordinatorThreadRpc {
     pub turn_id: String,

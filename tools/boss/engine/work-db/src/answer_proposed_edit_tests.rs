@@ -7,7 +7,6 @@ use boss_protocol::{
     AnswerProposedEdit, COMMENT_STATUS_RESOLVED, ProposedEditInput, ProposedEditState, ProposedTextReplacement,
     WorkItem, WorkItemPatch,
 };
-use rusqlite::Connection;
 use std::sync::Arc;
 
 const REPO: &str = "https://example.test/repo.git";
@@ -413,42 +412,4 @@ fn proposal_survives_reopen_and_concurrent_approvals_create_one_revision() {
         })
         .collect();
     assert_eq!(ids[0], ids[1]);
-}
-
-#[test]
-fn migration_adds_the_column_once_and_leaves_existing_entries_without_proposals() {
-    let conn = Connection::open_in_memory().unwrap();
-    conn.execute_batch(
-        "CREATE TABLE work_comments (id TEXT PRIMARY KEY, status TEXT);
-         CREATE TABLE comment_thread_entries (id TEXT PRIMARY KEY, comment_id TEXT);
-         INSERT INTO work_comments VALUES ('c', 'answered');
-         INSERT INTO comment_thread_entries VALUES ('old', 'c');",
-    )
-    .unwrap();
-    for _ in 0..2 {
-        crate::comment_thread_entries::migrate_proposed_edits(&conn).unwrap();
-    }
-    let old: Option<String> = conn
-        .query_row(
-            "SELECT proposed_edit FROM comment_thread_entries WHERE id = 'old'",
-            [],
-            |r| r.get(0),
-        )
-        .unwrap();
-    assert_eq!(old, None);
-    conn.execute(
-        "UPDATE comment_thread_entries SET proposed_edit = '{\"state\":\"proposed\"}' WHERE id = 'old'",
-        [],
-    )
-    .unwrap();
-    conn.execute("UPDATE work_comments SET status = 'awaiting_followup'", [])
-        .unwrap();
-    let state: String = conn
-        .query_row(
-            "SELECT json_extract(proposed_edit, '$.state') FROM comment_thread_entries WHERE id = 'old'",
-            [],
-            |r| r.get(0),
-        )
-        .unwrap();
-    assert_eq!(state, "superseded");
 }

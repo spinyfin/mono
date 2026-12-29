@@ -178,13 +178,30 @@ fn registry_source_sort_key(id: &str) -> (bool, &str, &str) {
 
 #[test]
 fn registry_entries_are_sorted_by_name() {
-    let ids: Vec<_> = registry::all().into_iter().map(|m| m.id).collect();
+    // Squashed ids are listed apart; new entries never go there.
+    let ids: Vec<_> = registry::all()
+        .into_iter()
+        .map(|m| m.id)
+        .filter(|id| !registry::SQUASHED.contains(&id.as_str()))
+        .collect();
     let mut sorted = ids.clone();
     sorted.sort_by(|a, b| registry_source_sort_key(a).cmp(&registry_source_sort_key(b)));
     assert_eq!(
         ids, sorted,
         "schema_migration_registry entries must be in name order so concurrent additions insert at different lines. Keep the frozen 00000000_0000_vNNN_* block first in version order, then insert named entries by the suffix after YYYYMMDD_HHMM_, not at the end of the list."
     );
+}
+
+/// A squashed migration never runs, so only one a supported database is
+/// guaranteed to have applied may be squashed.
+#[test]
+fn squashed_migrations_are_at_or_below_the_floor() {
+    for id in registry::SQUASHED {
+        assert!(
+            super::super::floor::MIGRATION_IDS.contains(id),
+            "{id} is newer than the compatibility floor"
+        );
+    }
 }
 
 #[test]

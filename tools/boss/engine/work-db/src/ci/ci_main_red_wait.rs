@@ -29,41 +29,6 @@ use rusqlite::{Connection, OptionalExtension, Row, TransactionBehavior, params};
 
 use crate::*;
 
-pub(crate) const MIGRATION_ID: &str = "20261214_0730_ci_main_red_waits";
-
-pub(crate) fn migrate(conn: &Connection) -> Result<()> {
-    conn.execute_batch(
-        "CREATE TABLE IF NOT EXISTS ci_main_red_waits (
-            id                      TEXT PRIMARY KEY,
-            work_item_id            TEXT NOT NULL,
-            parent_work_item_id     TEXT NOT NULL,
-            revision_task_id        TEXT,
-            remediation_attempt_id  TEXT,
-            repo_slug               TEXT NOT NULL,
-            check_name              TEXT NOT NULL,
-            claimed_main_sha        TEXT NOT NULL,
-            failing_main_sha        TEXT NOT NULL,
-            failing_main_build_url  TEXT,
-            status                  TEXT NOT NULL DEFAULT 'waiting',
-            created_at              TEXT NOT NULL,
-            updated_at              TEXT NOT NULL,
-            resolved_at             TEXT,
-            resolved_main_sha       TEXT,
-            resolved_main_build_url TEXT,
-            resume_execution_id     TEXT,
-            probe_error_count       INTEGER NOT NULL DEFAULT 0,
-            unreadable_since        TEXT
-         );
-         CREATE INDEX IF NOT EXISTS idx_ci_main_red_waits_active_check
-             ON ci_main_red_waits(status, repo_slug, check_name);
-         CREATE INDEX IF NOT EXISTS idx_ci_main_red_waits_work_item
-             ON ci_main_red_waits(work_item_id, status);
-         CREATE INDEX IF NOT EXISTS idx_ci_main_red_waits_parent
-             ON ci_main_red_waits(parent_work_item_id, status);",
-    )?;
-    Ok(())
-}
-
 /// One durable wait record linking a waiting CI-fix revision (or held parent
 /// PR) to the failing check and build on `main`.
 #[derive(Debug, Clone, PartialEq, Eq, bon::Builder)]

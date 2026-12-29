@@ -14,9 +14,6 @@ use super::*;
 use crate::gatekeeper_guard::refuse;
 use boss_protocol::GatekeeperRefusal as Refusal;
 
-/// Migration id for the table recording the repository an item was declared for.
-pub(crate) const MIGRATION_ID: &str = "20261219_1400_work_item_target_repo";
-
 /// `metadata` key mirroring the engine's `bg_cross_product_creation` flag.
 const ENABLED_METADATA_KEY: &str = "bg_cross_product_creation";
 
@@ -24,19 +21,6 @@ const ENABLED_METADATA_KEY: &str = "bg_cross_product_creation";
 /// one its product works in. Dispatch holds the item instead of leaving a
 /// ready row that is rejected on every pass.
 pub(crate) const BLOCKED_REASON_REPO_MISMATCH: &str = "repo_mismatch";
-
-pub(super) fn migrate(conn: &Connection) -> Result<()> {
-    conn.execute_batch(
-        "CREATE TABLE IF NOT EXISTS work_item_target_repo (
-             work_item_id        TEXT PRIMARY KEY REFERENCES tasks(id) ON DELETE CASCADE ON UPDATE CASCADE,
-             repo_remote_url     TEXT NOT NULL,
-             declared_by         TEXT NOT NULL,
-             gatekeeper_event_id TEXT,
-             declared_at         TEXT NOT NULL
-         );",
-    )?;
-    Ok(())
-}
 
 /// Whether the coordinator may create in another product. A database that was
 /// never told otherwise allows it.

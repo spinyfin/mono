@@ -535,30 +535,6 @@ fn a_resumed_review_guide_execution_keeps_the_owning_task() {
     assert_eq!(usage.tasks[0].task_id, task);
 }
 
-/// A database from before the column: the migration fills the owner for
-/// guide executions whose comparison still exists.
-#[test]
-fn the_owner_migration_backfills_guide_executions_from_their_comparisons() {
-    let (_dir, db) = open_db();
-    let (task, comparison) = task_with_guide_series(&db, "Fix cursor flicker");
-    let (execution, _) = completed_guide_run(&db, &comparison, Some(guide_usage()));
-    let conn = db.connect().unwrap();
-    conn.execute(
-        "UPDATE work_executions SET owner_task_id = NULL WHERE id = ?1",
-        params![execution],
-    )
-    .unwrap();
-    migrate_execution_owner_task(&conn).unwrap();
-    let owner: Option<String> = conn
-        .query_row(
-            "SELECT owner_task_id FROM work_executions WHERE id = ?1",
-            params![execution],
-            |r| r.get(0),
-        )
-        .unwrap();
-    assert_eq!(owner.as_deref(), Some(task.as_str()));
-}
-
 /// Plan lines that walk a whole base table, by the aliases the fetches use.
 fn full_table_scans(plan: &str) -> Vec<&str> {
     const ALIASES: [&str; 3] = ["we", "wr", "t"];

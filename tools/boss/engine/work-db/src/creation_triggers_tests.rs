@@ -231,7 +231,7 @@ fn migration_creates_the_table_on_fresh_databases() {
     let applied: i64 = conn
         .query_row(
             "SELECT COUNT(*) FROM schema_migrations WHERE id = ?1",
-            [creation_triggers::MIGRATION_ID],
+            ["20261217_1200_work_item_creation_triggers"],
             |row| row.get(0),
         )
         .unwrap();
