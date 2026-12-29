@@ -568,6 +568,7 @@ swift_deps.configure_package(
         "//third_party/patches:swiftpkg_textual-0.3.1-layout-feedback.patch",
         "//third_party/patches:swiftpkg_textual-0.3.1-selection-host.patch",
         "//third_party/patches:swiftpkg_textual-0.3.1-idle-text-layout.patch",
+        "//third_party/patches:swiftpkg_textual-0.3.1-balanced-text-join.patch",
     ],
 )
 use_repo(

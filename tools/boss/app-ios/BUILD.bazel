@@ -79,6 +79,7 @@ swift_library(
         "//tools/boss/app-ios/ClientKit:boss_client_kit",
         "//tools/boss/protocol-client:client_v1_swift_proto",
         "@swiftpkg_grpc_swift_2//:GRPCCore",
+        "@swiftpkg_textual//:Textual",
     ],
 )
 

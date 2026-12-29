@@ -57,51 +57,23 @@ final class PhoneMarkdownTableTests: XCTestCase {
         }
     }
 
-    private struct HostedDocument {
-        let window: NSWindow
-        let hosting: NSView
-    }
-
-    private func settle(_ hosting: NSView) {
-        for _ in 0..<12 {
-            hosting.layoutSubtreeIfNeeded()
-            RunLoop.current.run(until: Date().addingTimeInterval(0.05))
-        }
-    }
-
     private func inWindow(
         _ source: String, width: CGFloat, file: StaticString = #filePath, line: UInt = #line
-    ) -> HostedDocument {
-        let window = NSWindow(
-            contentRect: NSRect(x: 0, y: 0, width: width, height: 820),
-            styleMask: [.titled, .resizable], backing: .buffered, defer: false)
-        let hosting = NSHostingView(
-            rootView: ChatMarkdownText(text: source)
+    ) -> HostedMarkdownWindow.Document {
+        HostedMarkdownWindow.host(
+            ChatMarkdownText(text: source)
                 .frame(width: width, alignment: .leading)
-                .padding(16)
+                .padding(16),
+            width: width,
+            file: file,
+            line: line
         )
-        hosting.frame = NSRect(x: 0, y: 0, width: width, height: 820)
-        window.contentView = hosting
-        XCTAssertFalse(window.isVisible, "layout window must never be presented", file: file, line: line)
-        settle(hosting)
-        XCTAssertFalse(window.isVisible, "layout window must never be presented", file: file, line: line)
-        return HostedDocument(window: window, hosting: hosting)
-    }
-
-    private func scrollViews(in root: NSView) -> [NSScrollView] {
-        var found: [NSScrollView] = []
-        func walk(_ view: NSView) {
-            if let scroll = view as? NSScrollView { found.append(scroll) }
-            view.subviews.forEach(walk)
-        }
-        walk(root)
-        return found
     }
 
     private func tableMetrics(
-        in document: HostedDocument, file: StaticString = #filePath, line: UInt = #line
+        in document: HostedMarkdownWindow.Document, file: StaticString = #filePath, line: UInt = #line
     ) throws -> Metrics {
-        let nested = scrollViews(in: document.hosting)
+        let nested = HostedMarkdownWindow.descendants(of: document.hosting, as: NSScrollView.self)
         let scroll = try XCTUnwrap(nested.last, "no table scroll view found", file: file, line: line)
         let content = try XCTUnwrap(
             scroll.documentView, "table scroll view has no document view", file: file, line: line)
