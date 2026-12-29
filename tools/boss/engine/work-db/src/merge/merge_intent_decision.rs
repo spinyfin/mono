@@ -11,7 +11,7 @@
 //! clicks continue unimpeded.
 
 use crate::board_notifications::stage_task_board_change;
-use crate::merge_intent::{MergeIntentEnd, record_merge_intent_in_tx};
+use crate::merge_intent::{MergeIntentEnd, record_merge_intent_in_tx_keeping_decision};
 use crate::*;
 use boss_protocol::{
     ChoiceDisposition, CreateChoreInput, CreateExecutionInput, ExecutionKind, ExecutionStatus, MERGE_INTENT_ACTIVE,
@@ -34,6 +34,9 @@ pub const OWNER_APPROVED_REMERGE_REASON: &str = "owner_approved";
 /// (e.g. out-of-scope files or reversed owner decision) rather than a routine
 /// diff-check flag. Recovery skips rows with this error class.
 pub const OWNER_JUDGEMENT_ERROR_CLASS: &str = "owner_judgement_required";
+
+/// Significance-review holds must never be replaced by a routine delta review.
+pub const REVIEW_FIX_OWNER_DECISION_ERROR_CLASS: &str = "review_fix_owner_decision";
 
 pub const CHOICE_MERGE_PR: &str = "Merge this pull request";
 pub const CHOICE_LEAVE_IN_REVIEW: &str = "Leave in review without merging";
@@ -96,19 +99,46 @@ pub(crate) fn question_text(pr_number: Option<i64>) -> String {
     }
 }
 
-fn plain_context_for_detail(raw_detail: &str) -> &'static str {
-    let lower = raw_detail.to_ascii_lowercase();
-    if lower.contains("repair review failed")
-        || lower.contains("repair review did not finish")
-        || lower.contains("no repair review api key")
-    {
-        "An automatic fix updated this pull request after merge was requested, and the automatic diff check could not run to confirm that behavior stayed the same."
-    } else if lower.contains("no ci fix was started") {
-        "This pull request left the merge queue on failed checks earlier without an automatic repair, and its checks are now passing again."
-    } else if lower.contains("could not be confirmed unchanged") {
-        "The commit originally approved for merge was not recorded, so the engine cannot verify on its own that the pull request is unchanged."
-    } else {
-        "An automatic fix updated this pull request after merge was requested, and the diff check flagged changes to confirm before merging."
+/// Typed cause for holding a standing merge request for owner confirmation.
+/// Selects the plain-language question context without parsing free-form detail.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MergeDecisionCause {
+    /// An automatic conflict/CI repair changed the PR and diff review flagged changes.
+    RepairDiffFlagged,
+    /// An automatic repair diff check could not finish (transient failures or unconfigured).
+    RepairReviewUnavailable,
+    /// An automatic PR review-finding fix changed the PR and significance review flagged changes.
+    ReviewFixDiffFlagged,
+    /// Significance review of an automatic review-finding fix could not finish.
+    ReviewFixReviewUnavailable,
+    /// The PR left the merge queue on failed checks and no automatic CI fix started.
+    QueueCiFixNotStarted,
+    /// The commit originally approved for merge was not recorded.
+    ApprovedHeadUnrecorded,
+}
+
+impl MergeDecisionCause {
+    pub(crate) fn context(self) -> &'static str {
+        match self {
+            Self::RepairDiffFlagged => {
+                "An automatic fix updated this pull request after merge was requested, and the diff check flagged changes to confirm before merging."
+            }
+            Self::RepairReviewUnavailable => {
+                "An automatic fix updated this pull request after merge was requested, and the automatic diff check could not run to confirm that behavior stayed the same."
+            }
+            Self::ReviewFixDiffFlagged => {
+                "An automatic review-finding fix updated this pull request after merge was requested, and the significance review flagged changes to confirm before merging."
+            }
+            Self::ReviewFixReviewUnavailable => {
+                "An automatic review-finding fix updated this pull request after merge was requested, and the automatic significance review could not finish."
+            }
+            Self::QueueCiFixNotStarted => {
+                "This pull request left the merge queue on failed checks earlier without an automatic repair, and its checks are now passing again."
+            }
+            Self::ApprovedHeadUnrecorded => {
+                "The commit originally approved for merge was not recorded, so the engine cannot verify on its own that the pull request is unchanged."
+            }
+        }
     }
 }
 
@@ -141,8 +171,10 @@ fn build_explanation_with_context(
     )
 }
 
+#[cfg(test)]
 pub(crate) fn build_question(
     pr_number: Option<i64>,
+    cause: MergeDecisionCause,
     raw_detail: &str,
     pr_url: &str,
     approved_head: Option<&str>,
@@ -150,7 +182,7 @@ pub(crate) fn build_question(
 ) -> OperatorQuestion {
     build_question_with_context(
         pr_number,
-        plain_context_for_detail(raw_detail),
+        cause.context(),
         raw_detail,
         pr_url,
         approved_head,
@@ -178,7 +210,9 @@ fn build_question_with_context(
 
 pub(crate) fn format_card_review_detail(raw_detail: &str) -> String {
     let trimmed = raw_detail.trim();
-    if trimmed.starts_with("Review before merging") {
+    if trimmed.starts_with("Review before merging")
+        || trimmed.starts_with(crate::merge_intent_continuation::REVIEW_FIX_REVIEW_PREFIX)
+    {
         trimmed.to_owned()
     } else {
         format!("Review before merging: {trimmed}")
@@ -321,6 +355,78 @@ pub(crate) fn reconcile_head_move_in_tx(
         }
     }
 
+    // Restore the original question without re-judging or forgetting the hold.
+    // In particular, an owed CI fix may already have been cleared when held.
+    struct HeldDecision {
+        intent_id: String,
+        decided_head: Option<String>,
+        pr_url: String,
+        approved_head: Option<String>,
+        detail: String,
+    }
+    let awaiting_intents: Vec<HeldDecision> = {
+        let mut stmt = conn.prepare(
+            "SELECT id, decided_head_sha, pr_url, approved_head_sha, COALESCE(detail, '')
+             FROM merge_intents WHERE work_item_id = ?1 AND status = ?2 AND reason = ?3",
+        )?;
+        collect_rows(stmt.query_map(
+            params![
+                work_item_id,
+                MERGE_INTENT_ACTIVE,
+                MERGE_INTENT_REASON_AWAITING_OWNER_DECISION
+            ],
+            |row| {
+                Ok(HeldDecision {
+                    intent_id: row.get(0)?,
+                    decided_head: row.get(1)?,
+                    pr_url: row.get(2)?,
+                    approved_head: row.get(3)?,
+                    detail: row.get(4)?,
+                })
+            },
+        )?)?
+    };
+    for HeldDecision {
+        intent_id,
+        decided_head,
+        pr_url,
+        approved_head,
+        detail,
+    } in awaiting_intents
+    {
+        let created_via = created_via_for_decision(work_item_id, &intent_id, decided_head.as_deref());
+        if live_decision_chore_id(conn, &created_via)?.is_none()
+            && let Some(owner) = query_task(conn, work_item_id)?
+        {
+            let stored_question: Option<String> = conn
+                .query_row(
+                    "SELECT q.question_json FROM operator_questions q JOIN tasks t ON t.id = q.work_item_id
+                 WHERE t.created_via = ?1 ORDER BY q.created_at DESC, q.id DESC LIMIT 1",
+                    [&created_via],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            let pr_number = stored_pr_number(&pr_url).or(owner.origin_pr_number);
+            let question = match stored_question {
+                Some(json) => serde_json::from_str(&json)?,
+                None => build_question_with_context(
+                    pr_number,
+                    "The standing merge request still requires owner confirmation.",
+                    &detail,
+                    &pr_url,
+                    approved_head.as_deref(),
+                    decided_head.as_deref(),
+                ),
+            };
+            let mut orphan_pending = PendingEvents::new();
+            create_decision_chore_in_tx(conn, &mut orphan_pending, &owner, &pr_url, &created_via, &question)?;
+            if let Some(events) = pending.as_deref_mut() {
+                events.append(orphan_pending);
+            }
+            progressed = true;
+        }
+    }
+
     let like_pattern = format!("{CREATED_VIA_PREFIX}{work_item_id}:%");
     let mut stmt = conn.prepare(
         "SELECT id, created_via FROM tasks
@@ -430,6 +536,7 @@ pub(crate) enum ReviewAttemptUpdate<'a> {
     None,
     AwaitingDecision(&'a str),
     StructuredReviewJson(&'a str),
+    ReviewFixOwnerDecision(&'a str),
     OwnerJudgement { detail: &'a str },
 }
 
@@ -437,17 +544,38 @@ pub(crate) fn hold_merge_intent_for_owner_decision_with_attempt(
     db: &WorkDb,
     intent_id: &str,
     head_sha: Option<&str>,
+    cause: MergeDecisionCause,
     raw_detail: &str,
     attempt_update: ReviewAttemptUpdate<'_>,
 ) -> Result<bool> {
-    hold_merge_intent_for_owner_decision_inner(db, intent_id, head_sha, None, raw_detail, raw_detail, attempt_update)
+    let attempt_update = if matches!(
+        cause,
+        MergeDecisionCause::ReviewFixDiffFlagged | MergeDecisionCause::ReviewFixReviewUnavailable
+    ) {
+        let detail = match attempt_update {
+            ReviewAttemptUpdate::StructuredReviewJson(detail) | ReviewAttemptUpdate::AwaitingDecision(detail) => detail,
+            _ => raw_detail,
+        };
+        ReviewAttemptUpdate::ReviewFixOwnerDecision(detail)
+    } else {
+        attempt_update
+    };
+    hold_merge_intent_for_owner_decision_inner(
+        db,
+        intent_id,
+        head_sha,
+        cause.context(),
+        raw_detail,
+        raw_detail,
+        attempt_update,
+    )
 }
 
 fn hold_merge_intent_for_owner_decision_inner(
     db: &WorkDb,
     intent_id: &str,
     head_sha: Option<&str>,
-    explicit_context: Option<&str>,
+    explicit_context: &str,
     card_summary: &str,
     question_detail: &str,
     attempt_update: ReviewAttemptUpdate<'_>,
@@ -494,6 +622,14 @@ fn hold_merge_intent_for_owner_decision_inner(
                     params![intent_id, head, detail],
                 )?;
             }
+            ReviewAttemptUpdate::ReviewFixOwnerDecision(detail) => {
+                tx.execute(
+                    "INSERT INTO merge_intent_review_attempts(intent_id, head_sha, attempts, last_attempt, error_class, detail)
+                     VALUES (?1, ?2, 1, unixepoch(), ?3, ?4)
+                     ON CONFLICT(intent_id, head_sha) DO UPDATE SET error_class = ?3, detail = ?4",
+                    params![intent_id, head, REVIEW_FIX_OWNER_DECISION_ERROR_CLASS, detail],
+                )?;
+            }
             ReviewAttemptUpdate::OwnerJudgement { detail } => {
                 tx.execute(
                     "INSERT INTO merge_intent_review_attempts(intent_id, head_sha, attempts, last_attempt, error_class, detail)
@@ -537,65 +673,73 @@ fn hold_merge_intent_for_owner_decision_inner(
 
     if live_decision_chore_id(&tx, &created_via)?.is_none() {
         let pr_number = stored_pr_number(&pr_url).or(owner.origin_pr_number);
-        let pr_title = recorded_pr_title(&tx, &work_item_id)?;
-        let name = decision_title(pr_number, pr_title.as_deref().unwrap_or(&owner.name));
-        let question = match explicit_context {
-            Some(context) => build_question_with_context(
-                pr_number,
-                context,
-                question_detail,
-                &pr_url,
-                approved_head.as_deref(),
-                clean_head,
-            ),
-            None => build_question(
-                pr_number,
-                question_detail,
-                &pr_url,
-                approved_head.as_deref(),
-                clean_head,
-            ),
-        };
-        question
-            .answer_type
-            .validate_for_creation()
-            .map_err(anyhow::Error::msg)?;
+        let question = build_question_with_context(
+            pr_number,
+            explicit_context,
+            question_detail,
+            &pr_url,
+            approved_head.as_deref(),
+            clean_head,
+        );
+        create_decision_chore_in_tx(&tx, &mut pending, &owner, &pr_url, &created_via, &question)?;
+    }
 
-        let chore = insert_chore_with_project_in_tx(
-            &tx,
-            CreateChoreInput::builder()
-                .product_id(owner.product_id.clone())
-                .name(name)
-                .description(format!(
-                    "Standing merge request requires owner confirmation before merging.\n\n{}",
-                    question.explanation
-                ))
-                .created_via(created_via)
-                .autostart(false)
-                .force_duplicate(true)
-                .maybe_origin_task_short_id(owner.short_id)
-                .maybe_origin_pr_number(pr_number)
-                .maybe_repo_remote_url(owner.repo_remote_url.clone())
-                .build(),
-            owner.project_id.as_deref(),
-            boss_protocol::CreationTrigger::StandingMergeRequest {
-                pr: crate::creation_triggers::trigger_pull_request(&pr_url),
-            },
-        )?;
+    stage_task_board_change(&mut pending, &tx, &work_item_id)?;
+    commit_and_publish(tx, pending, db.event_bus())?;
+    Ok(true)
+}
 
-        let now = now_string();
-        let execution = insert_execution(
-            &tx,
-            CreateExecutionInput::builder()
-                .work_item_id(chore.id.clone())
-                .kind(ExecutionKind::ChoreImplementation)
-                .status(ExecutionStatus::Cancelled)
-                .finished_at(now.clone())
-                .build(),
-        )?;
+fn create_decision_chore_in_tx(
+    conn: &Connection,
+    pending: &mut PendingEvents,
+    owner: &Task,
+    pr_url: &str,
+    created_via: &str,
+    question: &OperatorQuestion,
+) -> Result<()> {
+    let pr_number = stored_pr_number(pr_url).or(owner.origin_pr_number);
+    let pr_title = recorded_pr_title(conn, &owner.id)?;
+    let name = decision_title(pr_number, pr_title.as_deref().unwrap_or(&owner.name));
+    question
+        .answer_type
+        .validate_for_creation()
+        .map_err(anyhow::Error::msg)?;
 
-        let _ = crate::gatekeeper::clear_pending_gatekeeper_for_item_in_tx(&tx, &chore.id, Some(&execution.id), &now)?;
-        tx.execute(
+    let chore = insert_chore_with_project_in_tx(
+        conn,
+        CreateChoreInput::builder()
+            .product_id(owner.product_id.clone())
+            .name(name)
+            .description(format!(
+                "Standing merge request requires owner confirmation before merging.\n\n{}",
+                question.explanation
+            ))
+            .created_via(created_via.to_owned())
+            .autostart(false)
+            .force_duplicate(true)
+            .maybe_origin_task_short_id(owner.short_id)
+            .maybe_origin_pr_number(pr_number)
+            .maybe_repo_remote_url(owner.repo_remote_url.clone())
+            .build(),
+        owner.project_id.as_deref(),
+        boss_protocol::CreationTrigger::StandingMergeRequest {
+            pr: crate::creation_triggers::trigger_pull_request(pr_url),
+        },
+    )?;
+
+    let now = now_string();
+    let execution = insert_execution(
+        conn,
+        CreateExecutionInput::builder()
+            .work_item_id(chore.id.clone())
+            .kind(ExecutionKind::ChoreImplementation)
+            .status(ExecutionStatus::Cancelled)
+            .finished_at(now.clone())
+            .build(),
+    )?;
+
+    let _ = crate::gatekeeper::clear_pending_gatekeeper_for_item_in_tx(conn, &chore.id, Some(&execution.id), &now)?;
+    conn.execute(
             "INSERT INTO operator_questions
              (id, work_item_id, execution_id, proposal_id, question_json, status, withdrawn_reason, created_at, stuck_classification)
              VALUES (?1, ?2, ?3, ?4, ?5, 'open', NULL, ?6, 'S8_operator_question')",
@@ -604,34 +748,30 @@ fn hold_merge_intent_for_owner_decision_inner(
                 chore.id,
                 execution.id,
                 PROPOSAL_ID,
-                serde_json::to_string(&question)?,
+                serde_json::to_string(question)?,
                 now,
             ],
         )?;
-        crate::task_status_audit::execute(
-            &tx,
-            "merge_intent_decision",
-            boss_protocol::LAST_STATUS_ACTOR_ENGINE,
-            "UPDATE tasks
+    crate::task_status_audit::execute(
+        conn,
+        "merge_intent_decision",
+        boss_protocol::LAST_STATUS_ACTOR_ENGINE,
+        "UPDATE tasks
              SET status = 'blocked', blocked_reason = 'awaiting_operator_answer', blocked_detail = ?2,
                  blocked_attempt_id = NULL, autostart = 0, pr_url = NULL,
                  dispatch_failed_reason = NULL, dispatch_failed_error = NULL, dispatch_failed_at = NULL,
                  last_status_actor = ?4, updated_at = ?3
              WHERE id = ?1 AND deleted_at IS NULL AND status NOT IN ('done', 'archived')",
-            params![
-                chore.id,
-                question.text,
-                now_string(),
-                boss_protocol::LAST_STATUS_ACTOR_ENGINE
-            ],
-        )?;
-        crate::dispatch_admission::resolve_deliberate_park_attention(&tx, &chore.id)?;
-        stage_task_board_change(&mut pending, &tx, &chore.id)?;
-    }
-
-    stage_task_board_change(&mut pending, &tx, &work_item_id)?;
-    commit_and_publish(tx, pending, db.event_bus())?;
-    Ok(true)
+        params![
+            chore.id,
+            question.text,
+            now_string(),
+            boss_protocol::LAST_STATUS_ACTOR_ENGINE
+        ],
+    )?;
+    crate::dispatch_admission::resolve_deliberate_park_attention(conn, &chore.id)?;
+    stage_task_board_change(pending, conn, &chore.id)?;
+    Ok(())
 }
 
 #[work_db_boundary::instrument]
@@ -684,6 +824,7 @@ impl WorkDb {
         &self,
         intent_id: &str,
         head_sha: Option<&str>,
+        cause: MergeDecisionCause,
         raw_detail: &str,
         update_review_attempt: bool,
     ) -> Result<bool> {
@@ -692,7 +833,7 @@ impl WorkDb {
         } else {
             ReviewAttemptUpdate::None
         };
-        hold_merge_intent_for_owner_decision_with_attempt(self, intent_id, head_sha, raw_detail, attempt_update)
+        hold_merge_intent_for_owner_decision_with_attempt(self, intent_id, head_sha, cause, raw_detail, attempt_update)
     }
 
     /// Hold `intent_id` awaiting owner judgement with a concrete explanation of
@@ -720,7 +861,7 @@ impl WorkDb {
             self,
             intent_id,
             Some(head_sha),
-            Some(concrete_context),
+            concrete_context,
             summary,
             detail,
             ReviewAttemptUpdate::OwnerJudgement {
@@ -734,7 +875,7 @@ impl WorkDb {
     /// review (e.g. items parked before delta AI review rolled out).
     ///
     /// Returns `false` for non-repair holds (missing baseline head, no CI fix
-    /// started) and for explicit `owner_judgement_required` escalations.
+    /// started), review-fix significance holds, and explicit owner-judgement escalations.
     pub fn is_merge_intent_recoverable_diff_check_hold(
         &self,
         intent: &MergeIntent,
@@ -773,7 +914,10 @@ impl WorkDb {
                 |row| row.get(0),
             )
             .optional()?;
-        if error_class.flatten().as_deref() == Some(OWNER_JUDGEMENT_ERROR_CLASS) {
+        if matches!(
+            error_class.flatten().as_deref(),
+            Some(OWNER_JUDGEMENT_ERROR_CLASS | REVIEW_FIX_OWNER_DECISION_ERROR_CLASS)
+        ) {
             return Ok(false);
         }
         Ok(true)
@@ -903,7 +1047,14 @@ impl WorkDb {
                 let target_intent_id = match active_id {
                     Some(id) => id,
                     None if !pr_url.is_empty() && parent.status == TaskStatus::InReview => {
-                        record_merge_intent_in_tx(tx, work_item_id, &pr_url, approved_target)?.id
+                        record_merge_intent_in_tx_keeping_decision(
+                            tx,
+                            work_item_id,
+                            &pr_url,
+                            approved_target,
+                            Some(&decision_task.created_via),
+                        )?
+                        .id
                     }
                     None => return Ok(touched),
                 };
@@ -1022,19 +1173,44 @@ mod tests {
 
     #[test]
     fn generated_question_passes_cold_reader_and_handoff_validators() {
-        for raw_detail in [
-            "tools/boss/engine/core/src/foo.rs removed two assertions (observed in exec_123 on task_abc)",
-            "repair review failed three times: provider unavailable",
-            "No repair review API key is configured",
-            "Review before merging again: the merge left the queue on failed checks and no CI fix was started.",
-            "Review before merging again: the merge ended and the PR could not be confirmed unchanged.",
+        for (cause, raw_detail) in [
+            (
+                MergeDecisionCause::RepairDiffFlagged,
+                "tools/boss/engine/core/src/foo.rs removed two assertions (observed in exec_123 on task_abc)",
+            ),
+            (
+                MergeDecisionCause::RepairReviewUnavailable,
+                "repair review failed three times: provider unavailable",
+            ),
+            (
+                MergeDecisionCause::ReviewFixDiffFlagged,
+                "Review updated commits before merging: The review fix changed public behavior.",
+            ),
+            (
+                MergeDecisionCause::ReviewFixReviewUnavailable,
+                "significance review of the review fix failed three times: provider unavailable",
+            ),
+            (
+                MergeDecisionCause::QueueCiFixNotStarted,
+                "Review before merging again: the merge left the queue on failed checks and no CI fix was started.",
+            ),
+            (
+                MergeDecisionCause::ApprovedHeadUnrecorded,
+                "Review before merging again: the merge ended and the PR could not be confirmed unchanged.",
+            ),
         ] {
             let q = build_question(
                 Some(4027),
+                cause,
                 raw_detail,
                 "https://github.com/spinyfin/mono/pull/4027",
                 Some("e0049071"),
                 Some("72498e1e"),
+            );
+            assert!(
+                q.explanation.contains(cause.context()),
+                "explanation must include typed context for {cause:?}: {}",
+                q.explanation
             );
             assert_eq!(owner_handoff_wording(&q.text), None, "{}", q.text);
             if let OperatorAnswerType::MultipleChoice { options, .. } = &q.answer_type {
@@ -1051,7 +1227,7 @@ mod tests {
             let validated = boss_engine_proposal_validation::validate_payload(ProposalKind::RunDone, &payload);
             assert!(
                 validated.is_ok(),
-                "merge decision question must pass cold-reader proposal validation for {raw_detail:?}: {validated:?}"
+                "merge decision question must pass cold-reader proposal validation for {cause:?}: {validated:?}"
             );
         }
     }

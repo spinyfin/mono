@@ -1211,8 +1211,8 @@ async fn merge_intent_bounce_runs_significance_gate_for_waiting_review_fix_when_
         MergeHeadBounceReason::CommitsAppended
     );
 
-    // Significant review fix fails the significance gate and ends for human review
-    // without dispatching a reviewer pair.
+    // Significant review fix fails the significance gate and holds the standing
+    // intent for an owner decision without dispatching a reviewer pair.
     let significant = DeltaReviewScene::new(APPROVED, FIXED);
     significant
         .db
@@ -1255,9 +1255,14 @@ async fn merge_intent_bounce_runs_significance_gate_for_waiting_review_fix_when_
     .unwrap();
     assert_eq!(sig_review.review_fix_calls.load(Ordering::SeqCst), 1);
     assert!(sig_dispatcher.dispatched().is_empty());
-    assert!(significant.standing().is_none());
-    let ended = ending_card(&significant).merge_intent.unwrap();
-    assert_eq!(ended.status, MERGE_INTENT_NEEDS_REVIEW);
+    let held = significant.standing().unwrap();
+    assert_eq!(held.status, MERGE_INTENT_ACTIVE);
+    assert_eq!(
+        held.reason.as_deref(),
+        Some(MERGE_INTENT_REASON_AWAITING_OWNER_DECISION)
+    );
+    assert_eq!(significant.open_decision_chores().len(), 1);
+    assert!(significant.github.merges().is_empty());
 }
 
 #[tokio::test]
