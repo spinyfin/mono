@@ -1,5 +1,6 @@
 import BossClientKit
 import BossClientProtocol
+import Darwin
 import Foundation
 import GRPCCore
 import Synchronization
@@ -18,6 +19,7 @@ final class ScreenshotTrackingTransport: BoardTransport, @unchecked Sendable {
 
     private let heldFetch = Mutex<HeldFetchState>(HeldFetchState())
     var dataByID: [String: Data] = [:]
+    var dataProvider: ((String) -> Data)?
     var delay: Duration?
 
     func holdNextDataFetch() {
@@ -92,7 +94,7 @@ final class ScreenshotTrackingTransport: BoardTransport, @unchecked Sendable {
             }
         }
         if let delay { try await Task.sleep(for: delay) }
-        guard let data = dataByID[screenshotID] else {
+        guard let data = dataByID[screenshotID] ?? dataProvider?(screenshotID) else {
             throw RPCError(code: .notFound, message: "missing")
         }
         return data
@@ -228,9 +230,9 @@ final class WorkScreenshotTests: XCTestCase {
         transport.holdNextDataFetch()
         cancelled.start()
         await transport.waitForHeldFetch()
-        let cancelledTask = cancelled.cancel()
+        let cancelledTask = try XCTUnwrap(cancelled.cancel())
         transport.releaseHeldFetch()
-        await cancelledTask?.value
+        await cancelledTask.value
         if case .loaded = cancelled.state {
             XCTFail("Cancelled screenshot model must never reach .loaded")
         }
@@ -252,15 +254,15 @@ final class WorkScreenshotTests: XCTestCase {
         transport.holdNextDataFetch()
         model.start()
         await transport.waitForHeldFetch()
-        let first = model.cancel()
+        let first = try XCTUnwrap(model.cancel())
         transport.holdNextDataFetch()
         model.start()
         await transport.waitForHeldFetch()
         transport.releaseHeldFetch()
-        await first?.value
-        let second = model.cancel()
+        await first.value
+        let second = try XCTUnwrap(model.cancel())
         transport.releaseHeldFetch()
-        await second?.value
+        await second.value
         if case .loaded = model.state {
             XCTFail("Replacement fetch cancelled after the first task finished must not reach .loaded")
         }
@@ -269,13 +271,16 @@ final class WorkScreenshotTests: XCTestCase {
 
     func testNinetySixFullSizeImagesStayBoundedWhileScrolling() async throws {
         let transport = ScreenshotTrackingTransport()
-        let fullSizeImage = Data(repeating: 9, count: 8 * 1024 * 1024)
-        for index in 0..<96 {
-            transport.dataByID["large-\(index)"] = fullSizeImage
+        let fullSizeBytes = 8 * 1024 * 1024
+        transport.dataProvider = { screenshotID in
+            let index = Int(screenshotID.split(separator: "-").last ?? "") ?? 0
+            return Data(repeating: UInt8(truncatingIfNeeded: index &+ 1), count: fullSizeBytes)
         }
         let cache = ScreenshotImageCache(totalCostLimit: 64 * 1024 * 1024, countLimit: 96)
         let board = WorkBoardViewModel(selectionStore: MemoryProductSelectionStore(), transport: transport, screenshotCache: cache)
 
+        let baseline = try Self.physicalFootprintBytes()
+        var peak = baseline
         var models: [WorkScreenshotImageModel] = []
         for index in 0..<96 {
             let model = WorkScreenshotImageModel(
@@ -287,7 +292,10 @@ final class WorkScreenshotTests: XCTestCase {
             try await waitUntil {
                 if case .loaded = model.state { true } else { false }
             }
-            model.cancel()
+            peak = max(peak, try Self.physicalFootprintBytes())
+            let cancelledTask = model.cancel()
+            await cancelledTask?.value
+            peak = max(peak, try Self.physicalFootprintBytes())
         }
 
         // Keep all models alive and verify inactive ones retain no full image bytes.
@@ -298,12 +306,43 @@ final class WorkScreenshotTests: XCTestCase {
         }
         XCTAssertEqual(transport.requestedIDs.count, 96)
         XCTAssertLessThan(cache.storedCount, 96)
-        let retainedMiB = cache.storedCount * 8
+        let retainedCount = cache.storedCount
+        let retainedMiB = retainedCount * 8
+        let afterScroll = try Self.physicalFootprintBytes()
         XCTAssertLessThanOrEqual(
-            cache.storedCount,
+            retainedCount,
             32,
-            "After scrolling 96 full-size 8 MiB screenshots (768 MiB if all retained), cache kept \(cache.storedCount) images (~\(retainedMiB) MiB) under the 64 MiB cost / 96-count limit"
+            "After scrolling 96 full-size 8 MiB screenshots (768 MiB if all retained), cache kept \(retainedCount) images (~\(retainedMiB) MiB) under the 64 MiB cost / 96-count limit"
         )
+        print(
+            String(
+                format: "Full-size scroll memory (phys_footprint): baseline %.1f MiB, peak %.1f MiB, after scrolling %.1f MiB with %d cached entries",
+                Self.mebibytes(baseline),
+                Self.mebibytes(peak),
+                Self.mebibytes(afterScroll),
+                retainedCount
+            )
+        )
+    }
+
+    private static func physicalFootprintBytes() throws -> UInt64 {
+        var info = task_vm_info_data_t()
+        var count = mach_msg_type_number_t(
+            MemoryLayout<task_vm_info_data_t>.size / MemoryLayout<natural_t>.size
+        )
+        let result = withUnsafeMutablePointer(to: &info) { pointer in
+            pointer.withMemoryRebound(to: integer_t.self, capacity: Int(count)) { rebound in
+                task_info(mach_task_self_, task_flavor_t(TASK_VM_INFO), rebound, &count)
+            }
+        }
+        guard result == KERN_SUCCESS else {
+            throw NSError(domain: "WorkScreenshotTests.physicalFootprint", code: Int(result))
+        }
+        return UInt64(info.phys_footprint)
+    }
+
+    private static func mebibytes(_ bytes: UInt64) -> Double {
+        Double(bytes) / 1_048_576
     }
 
     func testInFlightFetchAfterCacheClearDoesNotRefillCache() async throws {
