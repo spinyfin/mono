@@ -57,6 +57,7 @@ final class AppModel {
     @ObservationIgnored private let watch: StreamStore<EngineStatusProjection>.Subscribe?
     @ObservationIgnored private let chatTransport: (any CoordinatorChatTransport)?
     @ObservationIgnored private let boardTransport: (any BoardTransport)?
+    @ObservationIgnored private let productSelectionStore: any ProductSelectionStore
     @ObservationIgnored private var channel: BossChannelManager?
     /// Watches the network path for as long as the session lasts.
     @ObservationIgnored private var pathMonitorTask: Task<Void, Never>?
@@ -74,7 +75,8 @@ final class AppModel {
         runWatch: Bool = true,
         watch: StreamStore<EngineStatusProjection>.Subscribe? = nil,
         chatTransport: (any CoordinatorChatTransport)? = nil,
-        boardTransport: (any BoardTransport)? = nil
+        boardTransport: (any BoardTransport)? = nil,
+        productSelectionStore: any ProductSelectionStore = UserDefaultsProductSelectionStore()
     ) {
         self.store = store
         self.identity = identity
@@ -85,6 +87,7 @@ final class AppModel {
         self.watch = watch
         self.chatTransport = chatTransport
         self.boardTransport = boardTransport
+        self.productSelectionStore = productSelectionStore
     }
 
     /// Bundle version sent in Handshake and RedeemPairingToken.
@@ -266,6 +269,7 @@ final class AppModel {
             transport: chatTransport ?? LiveCoordinatorChatTransport(channel: channel))
         board?.stop()
         board = WorkBoardViewModel(
+            selectionStore: productSelectionStore,
             transport: boardTransport ?? LiveBoardTransport(channel: channel))
         guard runWatch else { return }
         pathMonitorTask = Task { [weak self] in

@@ -17,10 +17,14 @@ final class WorkBoardViewModel {
     private(set) var products: [Boss_Client_V1_ProductSummary] = []
 
     @ObservationIgnored private let transport: any BoardTransport
+    @ObservationIgnored private let selectionStore: any ProductSelectionStore
+    @ObservationIgnored private var preferredProductID: String?
     @ObservationIgnored private var streamTask: Task<Void, Never>?
     @ObservationIgnored private var isActive = false
 
-    init(transport: any BoardTransport) {
+    init(selectionStore: any ProductSelectionStore, transport: any BoardTransport) {
+        self.selectionStore = selectionStore
+        preferredProductID = selectionStore.load()
         self.transport = transport
     }
 
@@ -48,17 +52,23 @@ final class WorkBoardViewModel {
             }
             return
         }
-        if let selectedProductID, next.contains(where: { $0.productID == selectedProductID }) {
-            if store == nil, isActive {
-                subscribe(to: selectedProductID)
-            }
-            return
+        if let preferredProductID, next.contains(where: { $0.productID == preferredProductID }) {
+            applySelection(preferredProductID)
+        } else if let selectedProductID, next.contains(where: { $0.productID == selectedProductID }) {
+            applySelection(selectedProductID)
+        } else {
+            applySelection(next[0].productID)
         }
-        let fallback = next[0].productID
-        selectProduct(fallback)
     }
 
+    /// Called by the picker only; automatic selection never changes the preference.
     func selectProduct(_ productID: String) {
+        preferredProductID = productID
+        selectionStore.save(productID)
+        applySelection(productID)
+    }
+
+    private func applySelection(_ productID: String) {
         guard productID != selectedProductID || store == nil else { return }
         selectedProductID = productID
         if isActive {

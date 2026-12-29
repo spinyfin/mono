@@ -476,9 +476,80 @@ final class WorkPresentationTests: XCTestCase {
 
 @MainActor
 final class WorkBoardViewModelTests: XCTestCase {
+    func testNewBoardRestoresUserChoiceFromTheSameStore() {
+        let preferences = MemoryProductSelectionStore()
+        let first = makeProduct("prod-a", "Alpha")
+        let second = makeProduct("prod-b", "Beta")
+        let board = WorkBoardViewModel(selectionStore: preferences, transport: StubBoardTransport())
+        board.syncProducts([first, second])
+        XCTAssertEqual(board.selectedProductID, "prod-a")
+        XCTAssertTrue(preferences.writes.isEmpty)
+        board.selectProduct("prod-b")
+
+        let transport = StubBoardTransport()
+        let restored = WorkBoardViewModel(selectionStore: preferences, transport: transport)
+        restored.syncProducts([first, second])
+        restored.activate()
+        XCTAssertEqual(restored.selectedProductID, "prod-b")
+        XCTAssertEqual(transport.products, ["prod-b"])
+        XCTAssertEqual(preferences.writes, ["prod-b"])
+        restored.stop()
+    }
+
+    func testEmptyListBeforeLoadingSubscribesOnlyToRestoredProduct() {
+        let preferences = MemoryProductSelectionStore("prod-b")
+        let transport = StubBoardTransport()
+        let board = WorkBoardViewModel(selectionStore: preferences, transport: transport)
+        board.activate()
+        board.syncProducts([])
+        board.resume()
+        XCTAssertNil(board.selectedProductID)
+        XCTAssertTrue(transport.products.isEmpty)
+        XCTAssertEqual(preferences.load(), "prod-b")
+
+        board.syncProducts([makeProduct("prod-a", "Alpha"), makeProduct("prod-b", "Beta")])
+        XCTAssertEqual(board.selectedProductID, "prod-b")
+        XCTAssertEqual(transport.products, ["prod-b"])
+        XCTAssertTrue(preferences.writes.isEmpty)
+        board.stop()
+    }
+
+    func testMissingSavedProductFallsBackWithoutOverwritingAndReturnsWhenAvailable() {
+        let preferences = MemoryProductSelectionStore("prod-b")
+        let transport = StubBoardTransport()
+        let board = WorkBoardViewModel(selectionStore: preferences, transport: transport)
+        let first = makeProduct("prod-a", "Alpha")
+        board.syncProducts([first])
+        board.activate()
+        XCTAssertEqual(board.selectedProductID, "prod-a")
+        XCTAssertEqual(preferences.load(), "prod-b")
+
+        board.syncProducts([])
+        XCTAssertNil(board.selectedProductID)
+        XCTAssertEqual(preferences.load(), "prod-b")
+        board.syncProducts([first])
+        XCTAssertEqual(board.selectedProductID, "prod-a")
+        board.syncProducts([first, makeProduct("prod-b", "Beta")])
+        XCTAssertEqual(board.selectedProductID, "prod-b")
+        XCTAssertEqual(transport.products, ["prod-a", "prod-a", "prod-b"])
+        XCTAssertTrue(preferences.writes.isEmpty)
+        board.stop()
+    }
+
+    func testUserCanSaveTheCurrentFallbackAsANewPreference() {
+        let preferences = MemoryProductSelectionStore("prod-b")
+        let board = WorkBoardViewModel(selectionStore: preferences, transport: StubBoardTransport())
+        let first = makeProduct("prod-a", "Alpha")
+        board.syncProducts([first])
+        board.selectProduct("prod-a")
+        board.syncProducts([first, makeProduct("prod-b", "Beta")])
+        XCTAssertEqual(board.selectedProductID, "prod-a")
+        XCTAssertEqual(preferences.writes, ["prod-a"])
+    }
+
     func testSyncProductsSelectsFirstAndFallsBackWhenRemoved() {
         let transport = StubBoardTransport()
-        let board = WorkBoardViewModel(transport: transport)
+        let board = WorkBoardViewModel(selectionStore: MemoryProductSelectionStore(), transport: transport)
         let first = makeProduct("prod-a", "Alpha")
         let second = makeProduct("prod-b", "Beta")
 
@@ -520,7 +591,7 @@ final class WorkBoardViewModelTests: XCTestCase {
             try await Task.sleep(for: .seconds(60))
         })
 
-        let board = WorkBoardViewModel(transport: transport)
+        let board = WorkBoardViewModel(selectionStore: MemoryProductSelectionStore(), transport: transport)
         board.syncProducts([makeProduct("prod-a", "Alpha")])
         board.activate()
 
@@ -548,7 +619,7 @@ final class WorkBoardViewModelTests: XCTestCase {
             }
             try await Task.sleep(for: .seconds(60))
         })
-        let board = WorkBoardViewModel(transport: transport)
+        let board = WorkBoardViewModel(selectionStore: MemoryProductSelectionStore(), transport: transport)
         board.syncProducts([makeProduct("prod-a", "Alpha")])
         board.activate()
 
@@ -571,7 +642,7 @@ final class WorkBoardViewModelTests: XCTestCase {
             item.descriptionMarkdown = "Brief body"
             return item
         })
-        let board = WorkBoardViewModel(transport: transport)
+        let board = WorkBoardViewModel(selectionStore: MemoryProductSelectionStore(), transport: transport)
         let item = try await board.loadWorkItem(workItemID: "task-1")
         XCTAssertEqual(item.title, "Real item")
         XCTAssertEqual(item.descriptionMarkdown, "Brief body")
@@ -594,7 +665,7 @@ final class WorkBoardViewModelTests: XCTestCase {
                 return guideResponse(versionID: "ver-1")
             }
         )
-        let board = WorkBoardViewModel(transport: transport)
+        let board = WorkBoardViewModel(selectionStore: MemoryProductSelectionStore(), transport: transport)
         let capable = await board.hasReviewGuideCapability()
         XCTAssertTrue(capable)
         let first = try await board.loadReviewGuide(workItemID: "task-1", onOpen: true)
@@ -604,7 +675,7 @@ final class WorkBoardViewModelTests: XCTestCase {
         XCTAssertEqual(transport.recordedGuideOpens, [true, false])
 
         let missingCapability = StubBoardTransport()
-        let fallback = WorkBoardViewModel(transport: missingCapability)
+        let fallback = WorkBoardViewModel(selectionStore: MemoryProductSelectionStore(), transport: missingCapability)
         let fallbackCapable = await fallback.hasReviewGuideCapability()
         XCTAssertFalse(fallbackCapable)
         do {
@@ -627,7 +698,7 @@ final class WorkBoardViewModelTests: XCTestCase {
                 return guideResponse(versionID: "ver-retry", markdown: "ok")
             }
         )
-        let loader = ReviewGuideLoader(board: WorkBoardViewModel(transport: transport), workItemID: "task-1")
+        let loader = ReviewGuideLoader(board: WorkBoardViewModel(selectionStore: MemoryProductSelectionStore(), transport: transport), workItemID: "task-1")
         await loader.load()
         XCTAssertNil(loader.guide)
         XCTAssertNotNil(loader.errorMessage)
@@ -647,7 +718,7 @@ final class WorkBoardViewModelTests: XCTestCase {
             hasCapability: { _ in true },
             getReviewGuide: { _, _ in guideResponse(versionID: "ver-working") }
         )
-        let loader = ReviewGuideLoader(board: WorkBoardViewModel(transport: transport), workItemID: "task-working")
+        let loader = ReviewGuideLoader(board: WorkBoardViewModel(selectionStore: MemoryProductSelectionStore(), transport: transport), workItemID: "task-working")
         // An in-progress item appears: nothing is fetched until the guide is expanded.
         XCTAssertEqual(
             WorkPresentation.guideFetchMoment(section: .working, hasCapability: true, summary: readySummary()),
@@ -672,7 +743,7 @@ final class WorkBoardViewModelTests: XCTestCase {
             hasCapability: { _ in true },
             getReviewGuide: { _, _ in responses.withLock { $0.removeFirst() } }
         )
-        let loader = ReviewGuideLoader(board: WorkBoardViewModel(transport: transport), workItemID: "task-1")
+        let loader = ReviewGuideLoader(board: WorkBoardViewModel(selectionStore: MemoryProductSelectionStore(), transport: transport), workItemID: "task-1")
         await loader.load()
         XCTAssertNil(loader.guide)
         XCTAssertTrue(loader.loadedWithoutGuide)
@@ -772,7 +843,7 @@ final class MergeWhenReadyControllerTests: XCTestCase {
     func testHiddenAndNoOpWhenServerLacksMergeCapability() async {
         let card = makeReadyCardWithMerge()
         let transport = StubBoardTransport(hasCapability: { _ in false })
-        let board = WorkBoardViewModel(transport: transport)
+        let board = WorkBoardViewModel(selectionStore: MemoryProductSelectionStore(), transport: transport)
         let controller = MergeWhenReadyController(card: card, board: board)
 
         controller.applyLoaded(workItem: makeWorkItem(for: card), hasCapability: false)
@@ -787,7 +858,7 @@ final class MergeWhenReadyControllerTests: XCTestCase {
     }
 
     func testEachMergeStateRendersEngineStateAndRefusalReasons() {
-        let board = WorkBoardViewModel(transport: StubBoardTransport(hasCapability: { _ in true }))
+        let board = WorkBoardViewModel(selectionStore: MemoryProductSelectionStore(), transport: StubBoardTransport(hasCapability: { _ in true }))
 
         // 1. NONE + eligible: enabled Merge When Ready button, no status banner.
         let readyCard = makeReadyCardWithMerge(merge: makeMerge(state: .none, canMerge: true))
@@ -1000,7 +1071,7 @@ final class MergeWhenReadyControllerTests: XCTestCase {
             hasCapability: { _ in true },
             mergeWhenReady: { _ in throw RPCError(code: .unavailable, message: "lost reply") }
         )
-        let board = WorkBoardViewModel(transport: transport)
+        let board = WorkBoardViewModel(selectionStore: MemoryProductSelectionStore(), transport: transport)
         let controller = MergeWhenReadyController(card: initial, board: board)
         controller.applyLoaded(workItem: makeWorkItem(for: initial), hasCapability: true)
         controller.requestConfirmation()
@@ -1033,7 +1104,7 @@ final class MergeWhenReadyControllerTests: XCTestCase {
                 return response
             }
         )
-        let controller = MergeWhenReadyController(card: previous, board: WorkBoardViewModel(transport: transport))
+        let controller = MergeWhenReadyController(card: previous, board: WorkBoardViewModel(selectionStore: MemoryProductSelectionStore(), transport: transport))
         controller.applyLoaded(workItem: makeWorkItem(for: previous), hasCapability: true)
         controller.requestConfirmation()
         await controller.confirmMerge()
@@ -1068,7 +1139,7 @@ final class MergeWhenReadyControllerTests: XCTestCase {
                 return response
             }
         )
-        let board = WorkBoardViewModel(transport: transport)
+        let board = WorkBoardViewModel(selectionStore: MemoryProductSelectionStore(), transport: transport)
         board.syncProducts([makeProduct("prod-a", "Alpha")])
         board.activate()
         defer { board.stop() }
@@ -1102,7 +1173,7 @@ final class MergeWhenReadyControllerTests: XCTestCase {
             merge: makeMerge(sha: "head-abc")
         )
         let transport = StubBoardTransport(hasCapability: { _ in true })
-        let board = WorkBoardViewModel(transport: transport)
+        let board = WorkBoardViewModel(selectionStore: MemoryProductSelectionStore(), transport: transport)
         let controller = MergeWhenReadyController(card: card, board: board)
         controller.applyLoaded(workItem: makeWorkItem(for: card), hasCapability: true)
 
@@ -1142,7 +1213,7 @@ final class MergeWhenReadyControllerTests: XCTestCase {
                 return response
             }
         )
-        let board = WorkBoardViewModel(transport: transport)
+        let board = WorkBoardViewModel(selectionStore: MemoryProductSelectionStore(), transport: transport)
         let controller = MergeWhenReadyController(card: card, board: board)
         controller.applyLoaded(workItem: makeWorkItem(for: card), hasCapability: true)
 
@@ -1228,7 +1299,7 @@ final class MergeWhenReadyControllerTests: XCTestCase {
                 return response
             }
         )
-        let board = WorkBoardViewModel(transport: transport)
+        let board = WorkBoardViewModel(selectionStore: MemoryProductSelectionStore(), transport: transport)
         board.syncProducts([makeProduct("prod-a", "Alpha")])
         board.activate()
         let failDeadline = ContinuousClock.now + .seconds(2)
@@ -1290,7 +1361,7 @@ final class MergeWhenReadyControllerTests: XCTestCase {
                 throw RPCError(code: .deadlineExceeded, message: "deadline exceeded after server commit")
             }
         )
-        let board = WorkBoardViewModel(transport: transport)
+        let board = WorkBoardViewModel(selectionStore: MemoryProductSelectionStore(), transport: transport)
         let controller = MergeWhenReadyController(card: initialCard, board: board)
         controller.applyLoaded(workItem: makeWorkItem(for: initialCard), hasCapability: true)
 
@@ -1368,7 +1439,7 @@ final class MergeWhenReadyControllerTests: XCTestCase {
             hasCapability: { _ in true }
         )
 
-        let board = WorkBoardViewModel(transport: transport)
+        let board = WorkBoardViewModel(selectionStore: MemoryProductSelectionStore(), transport: transport)
         board.syncProducts([makeProduct("prod-a", "Alpha")])
         board.activate()
         let liveDeadline = ContinuousClock.now + .seconds(2)
