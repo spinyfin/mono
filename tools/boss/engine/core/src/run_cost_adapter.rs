@@ -695,6 +695,17 @@ mod tests {
             driver.pane_conversation(&execution.id),
             Some(boss_engine_driver::PaneConversation::TerminalInterface)
         ));
+        // A new OpenCode attempt can reuse the execution while keeping its old rollout.
+        let current = store.join(&execution.id).join("transcripts/bedrock/sessions");
+        std::fs::create_dir_all(&current).unwrap();
+        assert_eq!(
+            driver.transcript_containment_root(&execution.id).unwrap(),
+            Some(current.canonicalize().unwrap())
+        );
+        assert!(matches!(
+            driver.pane_conversation(&execution.id),
+            Some(boss_engine_driver::PaneConversation::ConversationFeed { .. })
+        ));
     }
 
     #[test]

@@ -177,6 +177,16 @@ impl OpencodeBedrockDriver {
         if self.profile.slug != boss_protocol::DRIVER_SLUG_BEDROCK {
             return None;
         }
+        let store = match &self.options {
+            Some(opts) => opts.transcripts_root.clone(),
+            None => crate::transcript_store::transcript_store_root().ok()?,
+        };
+        if crate::transcript_store::durable_sessions_dir(&store, self.profile.transcript_namespace, run)
+            .ok()?
+            .is_dir()
+        {
+            return None;
+        }
         if let Some(opts) = &self.options {
             return crate::transcript_store::durable_transcript_containment_root_in(
                 &opts.homes_root.join(run).join("sessions"),
