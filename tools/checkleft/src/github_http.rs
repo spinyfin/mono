@@ -67,7 +67,7 @@ impl GithubRetryPolicy {
 
     /// Short, unjittered delays so tests exercise the retry loop without
     /// waiting on production backoff.
-    #[cfg(test)]
+    #[doc(hidden)]
     pub fn for_tests() -> Self {
         Self {
             max_attempts: GITHUB_RETRY_MAX_ATTEMPTS,
