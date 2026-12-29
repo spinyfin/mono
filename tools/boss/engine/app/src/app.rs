@@ -2110,7 +2110,7 @@ impl ServerState {
             // same bus via `ExecutionCoordinator::event_bus()` (through
             // `server_state.execution_coordinator`) instead of standing up
             // a second, unreachable one — see the boot-time wiring check in
-            // `serve_with_merge_probe`.
+            // `serve_with_overrides`.
             execution_coordinator_inner.set_event_bus(Arc::new(boss_event_bus::EventBus::new()));
             // Bounded merge_order dispatch stagger (direction 2, default off).
             // Already clamped to MAX_MERGE_ORDER_STAGGER_SECS at config load.

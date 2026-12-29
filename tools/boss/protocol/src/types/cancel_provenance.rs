@@ -143,8 +143,7 @@ impl CancelSource {
     /// `true` for the surfaces a client may name in a request. Engine
     /// subsystems are attributed by the engine itself and must never be
     /// accepted from the wire.
-    #[cfg(test)]
-    fn is_client_surface(self) -> bool {
+    pub fn is_client_surface(self) -> bool {
         matches!(self, Self::App | Self::BossCli | Self::Bossctl)
     }
 }

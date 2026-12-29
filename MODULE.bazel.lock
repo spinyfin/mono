@@ -297,7 +297,7 @@
   "moduleExtensions": {
     "//tools/boss/engine/core:codex_test_archives.bzl%codex_test_archives": {
       "general": {
-        "bzlTransitiveDigest": "CaSOJSgct4ivQC2Xes8rFGjn0n9Xe04dbjlCW4lXNcs=",
+        "bzlTransitiveDigest": "i/05nZH2uu5D9QQHUDo4kkNzYj/ieJhFVQBdKn9TPEs=",
         "usagesDigest": "QmWeV3Me4wHQnuSR7xGrIVbHYc1t0vbRtZn2lCk2/F4=",
         "recordedInputs": [],
         "generatedRepoSpecs": {

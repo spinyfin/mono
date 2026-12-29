@@ -781,7 +781,8 @@ pub struct ExecutionCoordinator {
     /// every execution instead of failing it with "driver discovery has
     /// not run". Distinct from `dispatch_preflight_block_reason` so lifting
     /// this hold can never lift a failed tmux preflight. See
-    /// `boss_engine::host_registry::refresh_local_host_auto_capabilities`.
+    /// `boss_engine::host_registry::discover_local_capabilities` and the
+    /// app crate's startup path in `engine/app/src/app/server.rs`.
     #[builder(default)]
     local_capability_discovery_pending: AtomicBool,
     /// `true` from engine startup until tmux adoption and the boot-only

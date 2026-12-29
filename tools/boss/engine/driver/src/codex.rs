@@ -1151,6 +1151,12 @@ pub fn toml_basic_string(s: &str) -> String {
 // Spawn command (pane-safe)
 // ---------------------------------------------------------------------------
 
+/// Build the Codex CLI command with the launch knobs the runner resolved from
+/// the arm set. A set
+/// [`LaunchOptions::codex_background_terminal_timeout_ms`] appends one
+/// per-launch `-c background_terminal_max_timeout=<ms>` override, which
+/// `--strict-config` accepts on the pinned Codex.
+///
 /// Build the bare `codex …` command body — the interactive TUI, no
 /// subcommand. Retired `codex exec` for the one-shape decision recorded in
 /// `docs/investigations/codex-tui-pivot-pricing-2026-07-30.md`: two of the
@@ -1189,11 +1195,6 @@ pub fn toml_basic_string(s: &str) -> String {
 /// home — so the flag this contract already requires is the guarantee.
 /// `--no-daemon` would add nothing on 0.160.1 and is a hard argument error on
 /// 0.153.4, which production hosts may still be running.
-/// Build the Codex CLI command with the launch knobs the runner resolved from
-/// the arm set. A set
-/// [`LaunchOptions::codex_background_terminal_timeout_ms`] appends one
-/// per-launch `-c background_terminal_max_timeout=<ms>` override, which
-/// `--strict-config` accepts on the pinned Codex.
 pub fn build_codex_command_with_options(request: &SpawnRequest<'_>, options: &LaunchOptions) -> String {
     let SpawnRequest {
         model,

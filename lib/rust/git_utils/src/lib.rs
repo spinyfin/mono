@@ -10,8 +10,8 @@
 //!   predicates used to distinguish a cube reponame from a clone URL.
 //! - [`gh_cli`] — small `gh`-CLI helpers for fetching PR head metadata, and
 //!   the shared classification of `gh` failures from stderr.
-//! - [`jj_provenance`] — the shared rule for proving one jj commit is a
-//!   recorded predecessor of a commit a head already contains.
+//! - [`jj_provenance`] — shared `jj log` / `jj evolog` commit-id template
+//!   and candidate revset used by cube and the boss engine.
 //! - [`pr_bookmark`] — the reserved local-only `pr/<n>` bookmark
 //!   namespace helpers.
 //!

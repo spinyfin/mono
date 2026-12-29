@@ -314,7 +314,7 @@ pub fn normalize_session_start_source(mut event: WorkerEvent) -> WorkerEvent {
 /// `--strict-config` additionally pins the session to embedded mode on
 /// codex-cli ≥ 0.157, where the TUI otherwise attaches to (and auto-starts)
 /// a shared background app-server daemon — measured on 0.160.1, see
-/// `CodexDriver::build_codex_command`. Dropping it would change process
+/// `build_codex_command_with_options`. Dropping it would change process
 /// lifetime, not just config strictness.
 pub const CODEX_REQUIRED_FLAGS: &[&str] = &["--strict-config", "--no-alt-screen", "-a never"];
 
