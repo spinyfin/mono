@@ -305,6 +305,7 @@ fn cohort(
             .iter()
             .filter(|family| {
                 family.exclusion.is_none()
+                    && !super::cost::family_is_kiro_only(family)
                     && (options.legacy_live_verdict || family_has_settled_execution(family))
                     && (!options.reached_stage
                         || scope.is_none_or(|s| {

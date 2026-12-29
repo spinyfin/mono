@@ -4,7 +4,10 @@
 //! are the independent units, including when a family has many runs.
 use std::collections::BTreeSet;
 
-use super::cost::{CostGap, cost_comparable, fold_family_cost, fold_run_costs, has_launched_run};
+use super::cost::{
+    CostGap, cost_comparable, family_has_credit_billed_run, family_is_kiro_first, family_is_kiro_only,
+    fold_family_cost, fold_run_costs, has_launched_run,
+};
 use super::measurement::{
     ClassCoverage, family_has_settled_execution, measure_family_runs, measure_run, run_is_settled,
 };
@@ -193,34 +196,45 @@ impl Sample {
 fn add_finished_family(sample: &mut Sample, family: &FamilyOutcomeRecord, stage: Option<&str>) {
     sample.merged_families += 1;
     if !has_launched_run(family) {
-        sample.unmeasured_families += 1;
+        if family_is_kiro_first(family) {
+            sample.credit_billed_families += 1;
+        } else {
+            sample.unmeasured_families += 1;
+        }
         return;
     }
-    let stage_runs: Vec<_> = family
+    let launched: Vec<_> = family
         .runs
         .iter()
-        .filter(|run| stage.is_none_or(|stage| run_stage(run) == stage) && !crate::is_never_launched(run))
+        .filter(|run| !crate::is_never_launched(run))
         .collect();
-    let (credit_runs, token_runs): (Vec<_>, Vec<_>) =
-        stage_runs.iter().copied().partition(|run| crate::is_credit_billed(run));
-    let (tokens, unmeasured) = measure_family_runs(token_runs.iter().copied(), &mut sample.classes);
-    // A measured family with no runs in this stage contributes a real zero.
-    let tokens = if stage_runs.is_empty() { Some(0) } else { tokens };
-    let family_cost = fold_family_cost(true, stage_runs.iter().copied());
-    sample.priced_runs += family_cost.priced_runs;
-    sample.unpriced_runs += family_cost.unpriced_runs;
-    sample.unmeasured_runs += unmeasured;
-    // Credit-billed (Kiro) families and mixed Kiro+token families stay out of
-    // the token mean and out of unmeasured_families so Kiro never blocks the
-    // token verdict and a mixed family's partial token total is never treated
-    // as complete.
-    if credit_runs.is_empty() {
+    // Credit membership is the family's launched runs, not the headline stage
+    // slice: a Kiro-only family with no run in this stage is not a 0-token,
+    // $0.00 observation.
+    let credit_billed = launched.iter().any(|run| crate::is_credit_billed(run));
+    let stage_runs: Vec<_> = launched
+        .iter()
+        .copied()
+        .filter(|run| stage.is_none_or(|stage| run_stage(run) == stage))
+        .collect();
+    if !credit_billed {
+        let (tokens, unmeasured) = measure_family_runs(stage_runs.iter().copied(), &mut sample.classes);
+        // A token-billed family with no runs in this stage contributes a real zero.
+        let tokens = if stage_runs.is_empty() { Some(0) } else { tokens };
+        sample.unmeasured_runs += unmeasured;
         if let Some(tokens) = tokens {
             sample.families.push((tokens as f64, 1.0));
         } else {
             sample.unmeasured_families += 1;
         }
     }
+    if family_is_kiro_first(family) || launched.iter().all(|run| crate::is_credit_billed(run)) {
+        sample.credit_billed_families += 1;
+        return;
+    }
+    let family_cost = fold_family_cost(true, stage_runs.iter().copied());
+    sample.priced_runs += family_cost.priced_runs;
+    sample.unpriced_runs += family_cost.unpriced_runs;
     if let Some(usd) = family_cost.total_usd {
         sample.priced_usd.push((usd, 1.0));
     } else if family_cost.gap == Some(CostGap::Unpriced) {
@@ -266,7 +280,9 @@ fn sample(
                 continue;
             }
         }
-        sample.comparison_families += 1;
+        if !family_is_kiro_only(family) {
+            sample.comparison_families += 1;
+        }
         match metric {
             HeadlineMetric::TokensPerMergedFamily => {
                 if family.merged {
@@ -280,30 +296,32 @@ fn sample(
             }
             HeadlineMetric::StagePerRun(stage) => {
                 debug_assert_eq!(run_scope.unwrap().primary_stage, stage);
-                let (mut tokens, mut runs) = (0i64, 0u64);
                 let settled_runs: Vec<_> = contributing
                     .into_iter()
                     .filter(|run| (options.legacy_live_verdict || settled(run)) && !crate::is_never_launched(run))
                     .collect();
-                for run in &settled_runs {
-                    if crate::is_credit_billed(run) {
-                        continue;
-                    }
-                    match measure_run(run) {
-                        Some(measured) => {
-                            tokens += measured.tokens;
-                            runs += 1;
-                            sample.note_coverage(measured.present, measured.missing);
+                if !family_has_credit_billed_run(family) {
+                    let (mut tokens, mut runs) = (0i64, 0u64);
+                    for run in &settled_runs {
+                        match measure_run(run) {
+                            Some(measured) => {
+                                tokens += measured.tokens;
+                                runs += 1;
+                                sample.note_coverage(measured.present, measured.missing);
+                            }
+                            None => sample.unmeasured_runs += 1,
                         }
-                        None => sample.unmeasured_runs += 1,
                     }
+                    if runs > 0 {
+                        sample.families.push((tokens as f64, runs as f64));
+                    }
+                }
+                if family_is_kiro_first(family) {
+                    continue;
                 }
                 let run_costs = fold_run_costs(settled_runs.iter().copied());
                 sample.priced_runs += run_costs.priced.len() as u64;
                 sample.unpriced_runs += run_costs.unpriced;
-                if runs > 0 {
-                    sample.families.push((tokens as f64, runs as f64));
-                }
                 if !run_costs.priced.is_empty() {
                     sample
                         .priced_usd

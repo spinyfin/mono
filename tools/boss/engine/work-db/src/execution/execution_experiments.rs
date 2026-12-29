@@ -102,10 +102,14 @@ impl WorkDb {
     /// Read stored arms and launch outcomes for only the requested executions
     /// and their families. No flag lookup or assignment happens on this path;
     /// `applicable_drivers` only scopes how a family counts in the cost report.
+    /// `enrol_kiro` is the live `kiro_experiment_enrolment` value: when false,
+    /// a family first launched on Kiro is `NotApplicable` regardless of
+    /// declared scope.
     pub fn execution_experiments(
         &self,
         ids: &[&str],
         applicable_drivers: ApplicableDriversOf<'_>,
+        enrol_kiro: bool,
     ) -> Result<BTreeMap<String, ExecutionExperiments>> {
         if ids.is_empty() {
             return Ok(BTreeMap::new());
@@ -175,10 +179,7 @@ impl WorkDb {
                 .map(|key| {
                     let arms: Vec<_> = launches.iter().map(|l| l.arm(&key)).collect();
                     let scope = applicable_drivers(&key);
-                    // This path cannot look up live flags; it uses the default-on
-                    // enrolment behaviour. Launch recording and cost readouts
-                    // honour `kiro_experiment_enrolment` themselves.
-                    let value = match experiment_enrolment(&arms, first_driver, scope, true) {
+                    let value = match experiment_enrolment(&arms, first_driver, scope, enrol_kiro) {
                         Enrolment::Arm(arm) => FamilyExperiment {
                             status: FamilyEnrolmentStatus::Enrolled,
                             counted_arm: report_eligible.then(|| arm.to_owned()),

@@ -47,8 +47,9 @@ pub struct ExperimentExecutionCohort<'a> {
     /// Counted here so the SQL load can stay on the selected stage without
     /// losing the named exclusion.
     pub off_stage_executions: u64,
-    /// When false, restore the previous hard Kiro exclusion at enrolment.
-    /// Matches `kiro_experiment_enrolment` (default on).
+    /// When false, a family first launched on Kiro is NotApplicable at enrolment
+    /// regardless of declared scope. Matches `kiro_experiment_enrolment`
+    /// (default on).
     pub enrol_kiro: bool,
 }
 

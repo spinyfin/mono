@@ -96,6 +96,7 @@ pub(super) struct ExecutionIdentity {
 struct ProjectionState {
     data_version: Option<i64>,
     experiment_ids: BTreeSet<String>,
+    enrol_kiro: Option<bool>,
     ai_review: Option<Versioned<Arc<Vec<String>>>>,
     experiments: HashMap<String, Versioned<ExecutionExperiments>>,
     execution_identities: HashMap<String, Versioned<Option<ExecutionIdentity>>>,
@@ -138,7 +139,12 @@ impl LiveWorkerBoardProjection {
 
     /// Build one snapshot's inputs, reading the database only for inputs
     /// whose epoch moved since the previous snapshot.
-    pub(super) fn inputs_for(&self, db: &WorkDb, states: &[LiveWorkerState]) -> LiveWorkerBoardInputs {
+    pub(super) fn inputs_for(
+        &self,
+        db: &WorkDb,
+        states: &[LiveWorkerState],
+        enrol_kiro: bool,
+    ) -> LiveWorkerBoardInputs {
         // Serialize freshness checks so an older concurrent check cannot mark
         // inputs read before an independent commit as fresh.
         {
@@ -182,7 +188,7 @@ impl LiveWorkerBoardProjection {
         }
         let owners = self.owners(db, &owner_ids);
         let ai_review_revisions = self.ai_review_revisions(db);
-        let experiments = self.experiments(db, &experiment_ids);
+        let experiments = self.experiments(db, &experiment_ids, enrol_kiro);
         LiveWorkerBoardInputs {
             doing: DoingSectionInputs {
                 execution_identities,
@@ -320,11 +326,17 @@ impl LiveWorkerBoardProjection {
         revisions
     }
 
-    fn experiments(&self, db: &WorkDb, ids: &BTreeSet<String>) -> Option<Arc<BTreeMap<String, ExecutionExperiments>>> {
+    fn experiments(
+        &self,
+        db: &WorkDb,
+        ids: &BTreeSet<String>,
+        enrol_kiro: bool,
+    ) -> Option<Arc<BTreeMap<String, ExecutionExperiments>>> {
         let epoch = {
             let mut state = self.state.lock().expect("live-worker board projection poisoned");
-            if state.experiment_ids != *ids {
+            if state.experiment_ids != *ids || state.enrol_kiro != Some(enrol_kiro) {
                 state.experiment_ids = ids.clone();
+                state.enrol_kiro = Some(enrol_kiro);
                 self.epochs.experiments.fetch_add(1, Ordering::AcqRel);
             }
             self.epochs.experiments()
@@ -346,13 +358,15 @@ impl LiveWorkerBoardProjection {
             // Every family value depends on the complete requested population,
             // including when a concurrent snapshot pruned only part of the cache.
             let id_refs: Vec<&str> = ids.iter().map(String::as_str).collect();
-            let fresh = match db.execution_experiments(&id_refs, &super::executions::experiment_applicable_drivers) {
-                Ok(fresh) => fresh,
-                Err(err) => {
-                    tracing::warn!(?err, "could not read recorded worker experiments");
-                    return None;
-                }
-            };
+            let fresh =
+                match db.execution_experiments(&id_refs, &super::executions::experiment_applicable_drivers, enrol_kiro)
+                {
+                    Ok(fresh) => fresh,
+                    Err(err) => {
+                        tracing::warn!(?err, "could not read recorded worker experiments");
+                        return None;
+                    }
+                };
             let mut state = self.state.lock().expect("live-worker board projection poisoned");
             for id in ids {
                 let value = fresh.get(id).cloned().unwrap_or_default();

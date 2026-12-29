@@ -30,8 +30,8 @@ pub enum Enrolment<'a> {
 /// experiment. `first_driver` and `applicable_drivers` scope the experiment to
 /// the drivers it applies to; `None` for the latter means every driver.
 ///
-/// When `enrol_kiro` is false, a Kiro-first family is `not_applicable`
-/// regardless of declared scope (the previous hard exclusion).
+/// When `enrol_kiro` is false, a family first launched on Kiro is
+/// `NotApplicable` regardless of declared scope.
 pub fn experiment_enrolment<'a>(
     arms: &'a [RecordedLaunchArm],
     first_driver: Option<&str>,

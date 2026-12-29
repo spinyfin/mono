@@ -187,6 +187,12 @@ impl ArmSamples {
         let mut tokens_unmeasured = 0u64;
         let mut token_classes = ClassCoverage::default();
         for family in measurable {
+            // Credit-billed and mixed families stay in enrolment and in the
+            // non-token metrics; they are not token observations and must not
+            // mark coverage incomplete.
+            if super::cost::family_has_credit_billed_run(family) {
+                continue;
+            }
             match measure_family_runs(&family.runs, &mut token_classes).0 {
                 Some(tokens_total) => tokens.push(tokens_total as f64),
                 None => tokens_unmeasured += 1,

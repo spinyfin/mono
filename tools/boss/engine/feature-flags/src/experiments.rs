@@ -127,8 +127,7 @@ impl ApplicableDrivers {
     }
 
     /// [`Self::includes`] with the live [`KIRO_EXPERIMENT_ENROLMENT_FLAG`] value.
-    /// When `enrol_kiro` is false, Kiro is excluded regardless of declared scope
-    /// (the previous hard exclusion).
+    /// When `enrol_kiro` is false, Kiro is excluded regardless of declared scope.
     pub fn includes_with_kiro_enrolment(self, driver: &str, enrol_kiro: bool) -> bool {
         if driver == "kiro" && !enrol_kiro {
             return false;

@@ -45,6 +45,30 @@ pub(super) fn has_launched_run(family: &FamilyOutcomeRecord) -> bool {
     family.runs.iter().any(|run| !crate::is_never_launched(run))
 }
 
+fn launched_runs(family: &FamilyOutcomeRecord) -> impl Iterator<Item = &CostRunRecord> {
+    family
+        .runs
+        .iter()
+        .chain(&family.post_merge_runs)
+        .filter(|run| !crate::is_never_launched(run))
+}
+
+/// True when any launched run of the family is billed in provider credits.
+pub(super) fn family_has_credit_billed_run(family: &FamilyOutcomeRecord) -> bool {
+    launched_runs(family).any(crate::is_credit_billed)
+}
+
+/// True when the family first launched on Kiro and has no token-billed run.
+pub(super) fn family_is_kiro_only(family: &FamilyOutcomeRecord) -> bool {
+    family.first_driver.as_deref() == Some(boss_protocol::DRIVER_SLUG_KIRO)
+        && launched_runs(family).all(crate::is_credit_billed)
+}
+
+/// True when the family's first launched execution ran on Kiro.
+pub(super) fn family_is_kiro_first(family: &FamilyOutcomeRecord) -> bool {
+    family.first_driver.as_deref() == Some(boss_protocol::DRIVER_SLUG_KIRO)
+}
+
 /// Per-arm estimated-cost fold: run counts over the whole cohort, family
 /// estimates only over fully priced merged families.
 #[derive(Debug, Default)]

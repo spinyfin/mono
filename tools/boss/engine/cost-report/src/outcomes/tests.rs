@@ -1673,6 +1673,37 @@ fn mixed_kiro_and_token_family_is_left_out_of_the_token_mean_without_incomplete_
             .merged_families_tokens_credit_billed,
         1
     );
+
+    let mut messy = kiro_family(TREATMENT);
+    messy.family_root = "mixed-messy".into();
+    let mut unmeasured = priced_staged_run("filed_work", "claude-sonnet-5-5", 9_000_000, 0, 0, 0);
+    unmeasured.run_id = "mixed-unmeasured".into();
+    unmeasured.execution_id = "exec-mixed-unmeasured".into();
+    unmeasured.input_tokens = None;
+    unmeasured.output_tokens = None;
+    unmeasured.cache_read_tokens = None;
+    unmeasured.cache_creation_tokens = None;
+    let mut partial = priced_staged_run("filed_work", "claude-sonnet-5-5", 9_000_000, 0, 0, 0);
+    partial.run_id = "mixed-partial".into();
+    partial.execution_id = "exec-mixed-partial".into();
+    partial.cache_read_tokens = None;
+    let mut other_class = priced_staged_run("filed_work", "claude-sonnet-5-5", 9_000_000, 0, 0, 0);
+    other_class.run_id = "mixed-codex".into();
+    other_class.execution_id = "exec-mixed-codex".into();
+    other_class.driver = Some("codex".into());
+    other_class.cache_creation_tokens = None;
+    messy.runs.extend([unmeasured, partial, other_class]);
+    let mut with_messy = base.clone();
+    with_messy.push(messy);
+    let messy_report = build_experiment_outcomes_with_options(&with_messy, &options);
+    assert_eq!(verdict_state(&base_report), verdict_state(&messy_report));
+    assert_eq!(
+        arm(&messy_report, TREATMENT).outcomes.tokens_per_merged_family,
+        arm(&base_report, TREATMENT).outcomes.tokens_per_merged_family
+    );
+    let messy_verdict = messy_report.health.as_ref().unwrap().overall.verdict.as_ref().unwrap();
+    assert!(!messy_verdict.detail.contains("Incomplete token coverage"));
+    assert!(!messy_verdict.detail.contains("coverage is not comparable"));
 }
 
 #[test]
@@ -1729,6 +1760,88 @@ fn adding_a_kiro_only_family_leaves_the_per_run_token_verdict_unchanged() {
     assert_eq!(kiro_verdict.control, Some(200.0));
     assert!(!kiro_verdict.detail.contains("Incomplete token coverage"));
     assert!(!kiro_verdict.detail.contains("unmeasured"));
+}
+
+#[test]
+fn kiro_family_with_no_headline_stage_run_is_not_a_zero_token_or_usd_observation() {
+    let stage = "review_finding_revision";
+    let mut base = Vec::new();
+    for _ in 0..MIN_COMPARABLE_FAMILIES_PER_ARM {
+        let mut t = family(&[arm_val(TREATMENT)]);
+        t.first_driver = Some("claude".into());
+        t.merged = true;
+        t.runs = vec![priced_staged_run(stage, "claude-sonnet-5-5", 500_000, 0, 0, 0)];
+        base.push(t);
+        let mut c = family(&[arm_val(CONTROL)]);
+        c.first_driver = Some("claude".into());
+        c.merged = true;
+        c.runs = vec![priced_staged_run(stage, "claude-sonnet-5-5", 1_000_000, 0, 0, 0)];
+        base.push(c);
+    }
+    let mut kiro_only = kiro_family(TREATMENT);
+    kiro_only.family_root = "kiro-off-stage".into();
+    kiro_only.runs = vec![kiro_run("r_kiro_filed", "filed_work")];
+    let mut mixed = kiro_family(TREATMENT);
+    mixed.family_root = "mixed-off-stage".into();
+    mixed.runs = vec![
+        kiro_run("r_kiro_off", "filed_work"),
+        priced_staged_run(stage, "claude-sonnet-5-5", 9_000_000, 0, 0, 0),
+    ];
+    let mut with_kiro = base.clone();
+    with_kiro.push(kiro_only);
+    with_kiro.push(mixed);
+    let options = ExperimentOutcomesOptions {
+        experiment: Some("revision_gate_bar"),
+        primary_stage: Some(stage),
+        reached_stage: false,
+        ..Default::default()
+    };
+    let base_report = build_experiment_outcomes_with_options(&base, &options);
+    let kiro_report = build_experiment_outcomes_with_options(&with_kiro, &options);
+    assert_eq!(verdict_state(&base_report), verdict_state(&kiro_report));
+    let base_verdict = base_report.health.as_ref().unwrap().overall.verdict.as_ref().unwrap();
+    let kiro_verdict = kiro_report.health.as_ref().unwrap().overall.verdict.as_ref().unwrap();
+    assert_eq!(base_verdict.treatment, kiro_verdict.treatment);
+    assert_eq!(base_verdict.control, kiro_verdict.control);
+    assert!(!kiro_verdict.detail.contains("Incomplete token coverage"));
+    assert_eq!(
+        arm(&kiro_report, TREATMENT).outcomes.estimated_usd_per_merged_family,
+        arm(&base_report, TREATMENT).outcomes.estimated_usd_per_merged_family
+    );
+    assert_eq!(
+        arm(&kiro_report, TREATMENT).outcomes.merged_families_credit_billed,
+        arm(&base_report, TREATMENT).outcomes.merged_families_credit_billed + 2
+    );
+}
+
+#[test]
+fn kiro_only_families_stay_out_of_comparison_counts() {
+    let base = comparable_claude_families();
+    let mut with_kiro = base.clone();
+    with_kiro.push(kiro_family(TREATMENT));
+    let options = ExperimentOutcomesOptions {
+        experiment: Some("any_cost_experiment"),
+        ..Default::default()
+    };
+    let base_report = build_experiment_outcomes_with_options(&base, &options);
+    let kiro_report = build_experiment_outcomes_with_options(&with_kiro, &options);
+    let base_health = base_report.health.as_ref().unwrap();
+    let kiro_health = kiro_report.health.as_ref().unwrap();
+    assert_eq!(
+        kiro_health.overall.arms[0].comparison_projection.observed,
+        base_health.overall.arms[0].comparison_projection.observed
+    );
+    assert_eq!(
+        kiro_health.overall.sample_ratio.treatment_families,
+        base_health.overall.sample_ratio.treatment_families + 1
+    );
+    let base_verdict = base_health.overall.verdict.as_ref().unwrap();
+    let kiro_verdict = kiro_health.overall.verdict.as_ref().unwrap();
+    assert_eq!(
+        kiro_verdict.treatment_measured_families,
+        base_verdict.treatment_measured_families
+    );
+    assert_eq!(verdict_state(&base_report), verdict_state(&kiro_report));
 }
 
 #[test]

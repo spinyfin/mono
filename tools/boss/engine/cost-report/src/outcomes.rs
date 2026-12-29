@@ -139,8 +139,9 @@ pub struct ExperimentOutcomesOptions<'a> {
     /// Kiro credit allowance used by the quota-share Kiro line. When absent
     /// and the arm has Kiro runs, that line reads "allowance not set".
     pub kiro: Option<&'a KiroAllowance>,
-    /// When false, restore the previous hard Kiro exclusion at readout.
-    /// Matches `kiro_experiment_enrolment` (default on).
+    /// When false, a family first launched on Kiro is NotApplicable at readout
+    /// regardless of declared scope. Matches `kiro_experiment_enrolment`
+    /// (default on).
     #[builder(default = true)]
     pub enrol_kiro: bool,
 }
