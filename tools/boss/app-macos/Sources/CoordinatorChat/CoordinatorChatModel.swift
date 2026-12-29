@@ -119,9 +119,16 @@ final class CoordinatorChatModel: ObservableObject {
     private var cachedTranscriptItems: [CoordinatorChatItem]?
     private var cachedKnownAgentsByIdentity: [String: CoordinatorChatAgentItem]?
     private var cachedTimelineEntries: [CoordinatorChatTimelineEntry]? {
+        didSet { cachedDisplayTimeline = nil }
+    }
+    var cachedDisplayTimeline: CoordinatorChatDisplayTimeline? {
         didSet { cachedTimelineSegments = nil }
     }
     private var cachedTimelineSegments: [CoordinatorChatTimelineSegment]?
+    /// Keeps each run's row id stable as calls join it.
+    var toolRunIDs: [String: String] = [:]
+    /// What the reader has opened in tool runs.
+    let toolRunExpansion = CoordinatorChatToolRunExpansion()
     private let messageSizeCache = CoordinatorChatMessageSizeCache()
     private var updatingUnownedItem = false
     private var cachedHistoricalSessionItems: [String: [CoordinatorChatItem]]?
@@ -155,8 +162,10 @@ final class CoordinatorChatModel: ObservableObject {
     }
 
     var timelineSegments: [CoordinatorChatTimelineSegment] {
+        // Read first: it clears the segments when the runs have changed.
+        let entries = displayTimeline.entries
         if let cachedTimelineSegments { return cachedTimelineSegments }
-        let segments = messageSizeCache.segments(of: timelineEntries)
+        let segments = messageSizeCache.segments(of: entries)
         cachedTimelineSegments = segments
         return segments
     }
@@ -1735,6 +1744,9 @@ final class CoordinatorChatModel: ObservableObject {
         self.fullChatSeekPagesRemaining = 0
         self.pendingScrollJump = nil
         self.messageExpansionOverrides = [:]
+        self.toolRunIDs = [:]
+        self.toolRunExpansion.reset()
+        self.cachedDisplayTimeline = nil
         self.followState.resetForFixture()
         self.threadTagRevision = 0
         self.permissionAnswers = [:]

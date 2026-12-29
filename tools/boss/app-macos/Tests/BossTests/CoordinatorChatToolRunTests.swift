@@ -1,0 +1,287 @@
+import XCTest
+@testable import Boss
+
+final class CoordinatorChatToolRunGroupingTests: XCTestCase {
+    func testMixedKindsBetweenTwoMessagesFoldIntoOneSentence() {
+        let rows = group([
+            message("before"),
+            call("e1", kind: .edit, input: #"{"file_path":"/repo/src/a.rs"}"#, name: "Edit"),
+            call("e2", kind: .edit, input: #"{"file_path":"/repo/src/b.rs"}"#, name: "Edit"),
+            call("r1", kind: .read, input: #"{"file_path":"/repo/c.rs"}"#, name: "Read"),
+            call("r2", kind: .read, input: #"{"file_path":"/repo/c.rs"}"#, name: "Read"),
+            call("r3", kind: .read, input: #"{"file_path":"/repo/d.rs"}"#, name: "Read"),
+            call("r4", kind: .read, input: #"{"file_path":"/repo/e.rs"}"#, name: "Read"),
+            call("s1", kind: .search, input: #"{"pattern":"TODO"}"#, name: "Grep"),
+            call("l1", kind: .other, input: #"{"path":"src"}"#, name: "LS"),
+            call("x1", command: "ls -l"),
+            call("x2", command: "pwd"),
+            call("x3", command: "date"),
+            message("after"),
+        ])
+
+        XCTAssertEqual(rows.shape, ["before", "run(11)", "after"])
+        let summary = rows.summaries[0]
+        // Repeated reads of one file count once, and the sentence gives up the
+        // edited files' names to stay one line.
+        XCTAssertEqual(
+            summary.sentence,
+            "Edited 2 files, read 3 files, searched for “TODO”, listed src, ran 3 shell commands"
+        )
+        XCTAssertEqual(summary.segments.filter { $0.style == .count }.map(\.text), ["2", "3", "3"])
+    }
+
+    func testOneOrTwoTargetsAreNamed() {
+        let reads = group([
+            call("r1", kind: .read, input: #"{"file_path":"/repo/a.rs"}"#, name: "Read"),
+            call("r2", kind: .read, input: #"{"file_path":"/repo/b.rs"}"#, name: "Read"),
+        ])
+        XCTAssertEqual(reads.summaries.map(\.sentence), ["Read a.rs and b.rs"])
+    }
+
+    func testALoneCallIsOneRunNamingItself() {
+        XCTAssertEqual(group([call("x", command: "ls -l")]).summaries.map(\.sentence), ["Ran ls -l"])
+        let fetch = call("f", kind: .fetch, title: "Fetch https://example.com", name: "WebFetch")
+        XCTAssertEqual(group([fetch]).summaries.map(\.sentence), ["Fetch https://example.com"])
+    }
+
+    func testACallWhoseInputWasCutOffIsNamedFromItsTitle() {
+        let write = call("w", kind: .edit, title: "Write src/clock.rs", input: #"{"file_path":"src/cl"#, name: "Write")
+        XCTAssertEqual(group([write]).summaries.map(\.sentence), ["Edited clock.rs"])
+    }
+
+    func testAFailureFollowedByMoreWorkOnlyCounts() {
+        let rows = group([
+            call("a", command: "make"),
+            call("b", command: "cargo build", status: .failed),
+            call("c", command: "ls"),
+        ])
+        let summary = rows.summaries[0]
+        XCTAssertEqual(summary.sentence, "Ran 3 shell commands · 1 failed")
+        XCTAssertEqual(summary.segments.filter { $0.style == .failure }.map(\.text), ["1 failed"])
+    }
+
+    func testAFailureAtTheEndIsNamed() {
+        let one = group([call("a", command: "make"), call("b", command: "cargo build", status: .failed)])
+        XCTAssertEqual(one.summaries[0].sentence, "Ran make and cargo build · 1 failed: cargo build")
+
+        let two = group([
+            call("a", command: "make", status: .failed),
+            call("b", command: "ls"),
+            call("c", command: "cargo build", status: .failed),
+        ])
+        XCTAssertEqual(two.summaries[0].sentence, "Ran 3 shell commands · 2 failed, last: cargo build")
+    }
+
+    func testAFailureBeforeACallStillRunningIsNotTheEndOfTheRun() {
+        let rows = group([
+            call("a", command: "make"),
+            call("b", command: "cargo build", status: .failed),
+            call("c", command: "cargo test", status: .inProgress),
+        ])
+        XCTAssertEqual(rows.summaries[0].sentence, "Ran make and cargo build · 1 failed")
+    }
+
+    func testACallThatNeverRanIsNotAFailure() {
+        let rows = group([
+            call("a", command: "make"),
+            call("b", command: "rm -rf build", status: .failed, nonExecutionKind: "user-rejected"),
+        ])
+        let summary = rows.summaries[0]
+        XCTAssertEqual(summary.sentence, "Ran make and rm -rf build · 1 not run")
+        XCTAssertFalse(summary.segments.contains { $0.style == .failure })
+    }
+
+    func testTheRunningLastCallKeepsItsOwnLineAfterTheSummary() {
+        let items = [
+            call("a", command: "make"),
+            call("b", command: "ls"),
+            call("c", command: "cargo test", status: .inProgress),
+        ]
+        XCTAssertEqual(group(items).shape, ["run(2)", "c"])
+        // In an archived session nothing is still running.
+        XCTAssertEqual(group(items, live: false).shape, ["run(3)"])
+    }
+
+    func testACallAwaitingPermissionStaysVisibleWithItsRequest() {
+        let rows = group([
+            call("a", command: "make"),
+            call("b", command: "git push", status: .pending),
+            permission("ask", toolCallId: "b", resolution: .pending),
+        ])
+        XCTAssertEqual(rows.shape, ["run(1)", "b", "ask"])
+
+        let answered = group([
+            call("a", command: "make"),
+            call("b", command: "git push"),
+            permission("ask", toolCallId: "b", resolution: .selected(optionId: "allow", optionName: "Allow")),
+        ])
+        XCTAssertEqual(answered.shape, ["run(2)", "ask"])
+    }
+
+    func testAnAgentInTheMiddleKeepsItsCardAndDoesNotSplitTheRun() {
+        for agentItem in [agent("agent"), call("agent", kind: .think, title: "Explore", name: "Agent")] {
+            let rows = group([call("a", command: "make"), agentItem, call("b", command: "ls")])
+            XCTAssertEqual(rows.shape, ["run(2)", "agent"])
+        }
+    }
+
+    func testVisibleTextSplitsRuns() {
+        let rows = group([
+            call("a", command: "make"), message("note"), call("b", command: "ls"),
+        ])
+        XCTAssertEqual(rows.shape, ["run(1)", "note", "run(1)"])
+    }
+
+    func testThinkingFoldsInOnceSomethingFollowsIt() {
+        let items = [call("a", command: "make"), thought("t")]
+        XCTAssertEqual(group(items).shape, ["run(1)", "t"])
+
+        let covered = group(items, tailCovered: true)
+        XCTAssertEqual(covered.shape, ["run(2)"])
+        XCTAssertEqual(covered.summaries[0].sentence, "Ran make, thought")
+
+        // With no call beside it, thinking stays its own short line.
+        XCTAssertEqual(group([message("m"), thought("t"), message("n")]).shape, ["m", "t", "n"])
+    }
+
+    func testARunKeepsItsIdWhileCallsStreamIntoIt() {
+        let started = group([message("m"), call("a", command: "make", status: .inProgress)])
+        XCTAssertEqual(started.shape, ["m", "a"])
+
+        let finished = group(
+            [message("m"), call("a", command: "make"), call("b", command: "ls", status: .inProgress)],
+            previousRunIDs: started.runIDs
+        )
+        XCTAssertEqual(finished.runs.map(\.id), ["a"])
+
+        let joined = group(
+            [message("m"), call("a", command: "make"), call("b", command: "ls")],
+            previousRunIDs: finished.runIDs
+        )
+        XCTAssertEqual(joined.runs.map(\.id), ["a"])
+        XCTAssertEqual(joined.runIDs, ["a": "a", "b": "a"])
+    }
+
+    func testAnEarlierCallFinishingLateDoesNotRenameTheRun() {
+        let first = group([call("a", command: "make", status: .inProgress), call("b", command: "ls")])
+        XCTAssertEqual(first.runs.map(\.id), ["b"])
+
+        let second = group(
+            [call("a", command: "make"), call("b", command: "ls")], previousRunIDs: first.runIDs
+        )
+        XCTAssertEqual(second.runs.map(\.id), ["b"])
+    }
+
+    func testSeveralHundredCallsAreOneRow() {
+        let rows = group((0..<600).map { call("c\($0)", command: "echo \($0)") })
+        XCTAssertEqual(rows.shape, ["run(600)"])
+        XCTAssertEqual(rows.summaries[0].sentence, "Ran 600 shell commands")
+    }
+
+    // MARK: - Fixtures
+
+    private struct Grouped {
+        let rows: [CoordinatorChatToolRunGrouping.Row]
+        let runIDs: [String: String]
+        /// Each row as its item's id, or `run(member count)`.
+        let shape: [String]
+        var runs: [CoordinatorChatToolRun] {
+            rows.compactMap { if case let .run(run, _) = $0 { run } else { nil } }
+        }
+        var summaries: [CoordinatorChatToolRunSummary] { runs.map(CoordinatorChatToolRunSummary.init) }
+    }
+
+    private func group(
+        _ items: [CoordinatorChatItem],
+        live: Bool = true,
+        tailCovered: Bool = false,
+        previousRunIDs: [String: String] = [:]
+    ) -> Grouped {
+        let result = CoordinatorChatToolRunGrouping.group(
+            items.map { .init(id: $0.id, item: $0, isLive: live) },
+            tailCovered: tailCovered,
+            previousRunIDs: previousRunIDs
+        )
+        let shape = result.rows.map { row in
+            switch row {
+            case let .source(index): items[index].id
+            case let .run(run, _): "run(\(run.members.count))"
+            }
+        }
+        return Grouped(rows: result.rows, runIDs: result.runIDs, shape: shape)
+    }
+}
+
+@MainActor
+final class CoordinatorChatToolRunModelTests: XCTestCase {
+    func testTheChatTimelineFoldsCallsAndRedirectsJumpsToTheRun() {
+        let model = CoordinatorChatModel(publishInterval: .zero)
+        model.loadFixture(
+            generation: "g",
+            items: [message("m"), call("a", command: "make"), call("b", command: "ls")].enumerated().map { index, item in
+                CoordinatorChatItem(
+                    id: item.id, seq: UInt64(index + 1), updatedSeq: UInt64(index + 1), tsMs: 0, kind: item.kind
+                )
+            },
+            state: .initial
+        )
+
+        XCTAssertEqual(model.displayTimeline.entries.map(\.id), ["gen:g:m", "gen:g:a"])
+        XCTAssertEqual(model.displayEntryID(for: "gen:g:b"), "gen:g:a")
+        XCTAssertEqual(model.displayEntryID(for: "gen:g:m"), "gen:g:m")
+    }
+}
+
+private func item(_ id: String, _ kind: CoordinatorChatItemKind) -> CoordinatorChatItem {
+    CoordinatorChatItem(id: id, seq: 1, updatedSeq: 1, tsMs: 0, kind: kind)
+}
+
+private func message(_ id: String) -> CoordinatorChatItem {
+    item(id, .message(CoordinatorChatMessageItem(
+        role: .coordinator, text: id, clientMessageId: nil, messageId: nil, sender: nil
+    )))
+}
+
+private func thought(_ id: String) -> CoordinatorChatItem {
+    item(id, .thought(CoordinatorChatThoughtItem(text: "hmm")))
+}
+
+private func call(
+    _ id: String,
+    kind: CoordinatorChatToolKind = .execute,
+    command: String? = nil,
+    title: String? = nil,
+    input: String? = nil,
+    status: CoordinatorChatToolStatus = .completed,
+    nonExecutionKind: String? = nil,
+    name: String? = "Bash"
+) -> CoordinatorChatItem {
+    item(id, .toolCall(CoordinatorChatToolCallItem(
+        toolCallId: id,
+        blockedByAutoMode: false,
+        status: status,
+        title: title ?? command ?? id,
+        toolKind: kind,
+        input: input ?? command.map { "{\"command\":\"\($0)\"}" },
+        nonExecutionKind: nonExecutionKind,
+        output: nil,
+        parentToolCallId: nil,
+        toolName: name
+    )))
+}
+
+private func permission(
+    _ id: String, toolCallId: String, resolution: CoordinatorChatPermissionResolution
+) -> CoordinatorChatItem {
+    item(id, .permissionRequest(CoordinatorChatPermissionRequestItem(
+        requestId: id, options: [], resolution: resolution, title: "Allow?",
+        toolKind: .execute, input: nil, toolCallId: toolCallId
+    )))
+}
+
+private func agent(_ id: String) -> CoordinatorChatItem {
+    item(id, .agent(CoordinatorChatAgentItem(
+        sessionId: id, name: "Explore", status: .running,
+        parentSessionId: nil, endedTsMs: nil, latestActivity: nil
+    )))
+}

@@ -18,6 +18,9 @@ struct WorkerConversationRow: Identifiable, Equatable, Sendable {
     var agentItems: [CoordinatorChatItem] = []
     /// The worker's opening instructions, shown collapsed.
     var isBrief = false
+    /// Set when this row stands for a folded run of calls; `item` is then the
+    /// member whose id the run took.
+    var toolRun: CoordinatorChatToolRun? = nil
 
     var id: String { item.id }
 }
@@ -78,6 +81,8 @@ final class WorkerConversationModel {
     private(set) var historyPrependVersion: UInt64 = 0
     private(set) var renderLimit = WorkerConversationModel.renderWindowStep
     var draft = ""
+    /// What the reader has opened in tool runs.
+    @ObservationIgnored let toolRunExpansion = CoordinatorChatToolRunExpansion()
     private(set) var sendStatus: WorkerConversationSendStatus = .idle
     private(set) var interruptStatus: WorkerConversationInterruptStatus = .idle
 
@@ -97,6 +102,8 @@ final class WorkerConversationModel {
     @ObservationIgnored private var pushedSinceRequest: [CoordinatorChatItem]?
     @ObservationIgnored private var timeoutTask: Task<Void, Never>?
     @ObservationIgnored private var isViewportFollowing = true
+    /// Keeps each run's row id stable as calls join it.
+    @ObservationIgnored private var toolRunIDs: [String: String] = [:]
 
     init(runId: String, transport: WorkerConversationTransport, loadTimeout: Duration = .seconds(15)) {
         self.runId = runId
@@ -261,9 +268,33 @@ final class WorkerConversationModel {
         if hasLandedPage, !hasOlder, let brief = next.firstIndex(where: { Self.isEngineMessage($0.item) }) {
             next[brief].isBrief = true
         }
+        next = folded(next, tailCovered: display != nil)
         if rows != next { rows = next }
         if streaming != display { streaming = display }
         contentVersion &+= 1
+    }
+
+    /// `rows` with each run of calls folded into one. Done before the render
+    /// window, so the window counts rows as drawn.
+    private func folded(_ rows: [WorkerConversationRow], tailCovered: Bool) -> [WorkerConversationRow] {
+        // A call left unfinished by a run that has ended will never finish.
+        let isLive = !WorkerConversationStatus.hasEnded(runStatus: runStatus)
+        let grouped = CoordinatorChatToolRunGrouping.group(
+            rows.map { .init(id: $0.id, item: $0.item, isLive: isLive) },
+            tailCovered: tailCovered,
+            previousRunIDs: toolRunIDs
+        )
+        toolRunIDs = grouped.runIDs
+        return grouped.rows.map { row in
+            switch row {
+            case let .source(index):
+                return rows[index]
+            case let .run(run, representative):
+                var folded = rows[representative]
+                folded.toolRun = run
+                return folded
+            }
+        }
     }
 
     /// The message being streamed, unless its finished item is already held.

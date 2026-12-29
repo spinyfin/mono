@@ -158,6 +158,7 @@ enum ComponentCaptureRegistry {
         CoordinatorIntSettingsComponentScene.scene,
         WorkerConversationComponentScene.scene,
         WorkerActivityComponentScene.scene,
+        ToolRunComponentScene.scene,
     ]
 
     static func scene(named name: String) -> ComponentCaptureScene? {

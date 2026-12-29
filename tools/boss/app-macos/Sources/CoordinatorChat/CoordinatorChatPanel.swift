@@ -96,6 +96,7 @@ struct CoordinatorChatPanel: View {
         .background(Color(nsColor: .textBackgroundColor))
         .environment(\.coordinatorChatAgentStatusClock, model.usesAgentStatusClock)
         .environment(\.coordinatorChatTailFollowControl, CoordinatorChatTailFollowControl(state: follow))
+        .environment(\.coordinatorChatToolRunExpansion, model.toolRunExpansion)
         .environment(\.openURL, OpenURLAction { url in
             if let workItemID = CoordinatorChatLinks.workItemID(from: url) {
                 model.requestRevealWorkItem(workItemID)
@@ -187,7 +188,7 @@ struct CoordinatorChatPanel: View {
                 appendedMessageTarget: appendedMessageTarget,
                 contentVersion: model.scrollVersion,
                 sendVersion: model.sendScrollVersion,
-                pendingJump: model.pendingScrollJump,
+                pendingJump: model.displayedScrollJump,
                 canJumpToEntry: { model.canJumpToTimelineEntry($0) },
                 onJumpConsumed: { model.consumeScrollJump() },
                 onNearTop: { model.loadOlderHistoryIfNeeded() },
@@ -227,7 +228,7 @@ struct CoordinatorChatPanel: View {
         if let streaming = model.visibleStreamingDisplay {
             return "streaming-\(streaming.itemId)"
         }
-        return model.timelineEntries.last?.id
+        return model.displayTimeline.entries.last?.id
     }
 
     /// Keep streaming replies and pending sends in the final lazy run so
@@ -417,7 +418,7 @@ struct CoordinatorChatPanel: View {
             generation: timelineItem.generationId ?? (timelineItem.isLive ? model.generation : nil),
             permissionAnswer: timelineItem.isLive ? permissionAnswer(for: timelineItem.item) : nil,
             canAnswerPermission: timelineItem.isLive && canAnswerPermission(for: timelineItem.item),
-            threadBadges: model.threadBadges(forItemUid: timelineItem.id),
+            threadBadges: model.threadBadges(for: timelineItem),
             showsJumpToFullChat: model.activeFilterThreadID != nil,
             isMessageExpanded: model.messageExpansionOverride(for: timelineItem.id)
         )

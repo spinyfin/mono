@@ -12,6 +12,9 @@ struct CoordinatorChatItemRow: View, @MainActor Equatable {
     let item: CoordinatorChatItem
     var entryID: String? = nil
     var agentItems: [CoordinatorChatItem] = []
+    /// Set when this row stands for a folded run of calls; `item` is then the
+    /// member whose id the run took.
+    var toolRun: CoordinatorChatToolRun? = nil
     var peerAgent: CoordinatorChatAgentItem? = nil
     var coordinatorIsWaiting = false
     var generation: String? = nil
@@ -33,6 +36,7 @@ struct CoordinatorChatItemRow: View, @MainActor Equatable {
         guard lhs.item == rhs.item
             && lhs.entryID == rhs.entryID
             && lhs.agentItems == rhs.agentItems
+            && lhs.toolRun == rhs.toolRun
             && lhs.peerAgent?.sessionId == rhs.peerAgent?.sessionId
             && lhs.peerAgent?.name == rhs.peerAgent?.name
             && lhs.coordinatorIsWaiting == rhs.coordinatorIsWaiting
@@ -59,7 +63,18 @@ struct CoordinatorChatItemRow: View, @MainActor Equatable {
         )
     }
 
+    @ViewBuilder
     var body: some View {
+        if let toolRun {
+            CoordinatorChatToolRunView(run: toolRun)
+                .modifier(activityJumpStrip)
+        } else {
+            itemBody
+        }
+    }
+
+    @ViewBuilder
+    private var itemBody: some View {
         switch item.kind {
         case let .message(message):
             CoordinatorChatMessageCard(
@@ -101,7 +116,7 @@ struct CoordinatorChatItemRow: View, @MainActor Equatable {
                 if let agent = CoordinatorChatAgentItem.legacy(tool) {
                     CoordinatorChatAgentRow(item: item, agent: agent, items: agentItems, coordinatorIsWaiting: coordinatorIsWaiting)
                 } else {
-                    CoordinatorChatToolRow(tool: tool)
+                    CoordinatorChatToolRow(tool: tool, startedAtMs: item.tsMs)
                 }
             }
             .modifier(activityJumpStrip)

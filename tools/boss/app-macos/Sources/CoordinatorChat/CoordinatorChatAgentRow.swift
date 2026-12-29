@@ -235,7 +235,11 @@ struct CoordinatorChatAgentRow: View {
                             items: CoordinatorChatAgentItem.descendants(of: child, in: items)
                         ))
                     } else if case let .toolCall(tool) = child.kind {
-                        CoordinatorChatToolRow(tool: tool, isNested: false)
+                        CoordinatorChatToolRow(
+                            tool: tool, isNested: false,
+                            startedAtMs: agent.status == .running ? child.tsMs : nil,
+                            isListed: true
+                        )
                     }
                 }
                 .padding(.leading, 18)
