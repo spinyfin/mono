@@ -12,6 +12,7 @@ members = [
   "lib/rust/git_utils",
   "lib/rust/process_runner",
   "lib/rust/process_single_flight",
+  "lib/rust/test_git",
   "lib/rust/workspace_procs",
   "tools/boss/bossctl",
   "tools/boss/bossctl-offline",

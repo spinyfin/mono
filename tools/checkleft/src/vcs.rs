@@ -50,7 +50,7 @@ impl<'a> GithubApiContext<'a> {
     }
 
     /// Same as [`Self::new`] but with short, unjittered retry delays for tests.
-    #[cfg(any(test, feature = "test-support"))]
+    #[cfg(test)]
     pub fn testing(base_url: &'a str, timeout: Duration) -> Self {
         Self::new(base_url, timeout).with_retry(GithubRetryPolicy::for_tests())
     }
@@ -1348,7 +1348,7 @@ R docs/old.md => docs/new.md
         }
 
         let temp = tempdir().expect("create temp dir");
-        crate::test_git::init_repo_with_branch(temp.path(), "main");
+        test_git::init_repo_with_branch(temp.path(), "main");
         run_git(
             temp.path(),
             &["remote", "add", "origin", "git@github.com:example/flunge.git"],
@@ -1469,7 +1469,7 @@ R docs/old.md => docs/new.md
         // Pin HEAD so the test does not depend on the machine default branch
         // name (CI leaves it unset, which defaults to `master`, breaking the
         // `git merge-base main HEAD` below).
-        crate::test_git::init_repo_with_branch(temp.path(), "main");
+        test_git::init_repo_with_branch(temp.path(), "main");
         run_git(temp.path(), &["config", "user.email", "test@checkleft.example"]);
         run_git(temp.path(), &["config", "user.name", "Checkleft Test"]);
 
@@ -1529,7 +1529,7 @@ R docs/old.md => docs/new.md
         }
 
         let temp = tempdir().expect("create temp dir");
-        crate::test_git::init_repo_with_branch(temp.path(), "main");
+        test_git::init_repo_with_branch(temp.path(), "main");
         run_git(temp.path(), &["config", "user.email", "test@checkleft.example"]);
         run_git(temp.path(), &["config", "user.name", "Checkleft Test"]);
 
@@ -1597,7 +1597,7 @@ R docs/old.md => docs/new.md
         }
 
         let temp = tempdir().expect("create temp dir");
-        crate::test_git::init_repo_with_branch(temp.path(), "main");
+        test_git::init_repo_with_branch(temp.path(), "main");
         run_git(temp.path(), &["config", "user.email", "test@checkleft.example"]);
         run_git(temp.path(), &["config", "user.name", "Checkleft Test"]);
 
@@ -1696,7 +1696,7 @@ R docs/old.md => docs/new.md
         }
 
         let temp = tempdir().expect("create temp dir");
-        crate::test_git::init_repo_with_branch(temp.path(), "main");
+        test_git::init_repo_with_branch(temp.path(), "main");
         run_git(temp.path(), &["config", "user.email", "test@checkleft.example"]);
         run_git(temp.path(), &["config", "user.name", "Checkleft Test"]);
 
