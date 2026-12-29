@@ -28,6 +28,7 @@ pub(crate) const POLICIES: &[MethodPolicy] = &[
     MethodPolicy::operator_device_rpc("/boss.client.v1.BoardService/WatchNavigator"),
     MethodPolicy::operator_device_rpc("/boss.client.v1.BoardService/GetWorkItem"),
     MethodPolicy::operator_device_rpc("/boss.client.v1.BoardService/GetReviewGuide"),
+    MethodPolicy::operator_device_rpc("/boss.client.v1.BoardService/GetReviewGuideStream"),
 ];
 
 /// Outbound broadcast capacity for per-product board updates inside the gRPC
