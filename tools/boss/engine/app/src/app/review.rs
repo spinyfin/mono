@@ -2124,7 +2124,11 @@ pub(super) async fn handle_trunk_queue_merge(
                         ?err,
                         "merge_when_ready: live head probe failed before Trunk submit"
                     );
-                    Some("This pull request could not be verified against GitHub; try merging again.")
+                    Some(if caller_expected_head_sha.is_some() {
+                        "This pull request could not be verified against GitHub; try merging again."
+                    } else {
+                        "This design PR could not be verified against GitHub; try merging again."
+                    })
                 }
             };
             if let Some(message) = refusal {
