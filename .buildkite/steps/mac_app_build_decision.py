@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """Decide whether a branch build needs the mac-app-build step.
 
-mac-app-build.sh builds and tests ROOT_PATTERNS on a macOS agent, and lints
-the same manual-tagged rust_* rules as integrity-bazel.sh (MANUAL_RUST_QUERY).
+mac-app-build.sh builds and tests ROOT_PATTERNS on a macOS agent, tests the
+macOS-only tests that macos_only_tests.py selects, and lints the same
+manual-tagged rust_* rules as integrity-bazel.sh (MANUAL_RUST_QUERY).
 A build needs that only when a file it changes is an input of those targets,
 and this script answers that on any agent, without building anything. It is
 run by mac-app-build-decide.sh, which acts on the answer and runs the step in
@@ -50,13 +51,13 @@ import tempfile
 import threading
 import time
 
+import macos_only_tests
 from exec_with_timeout import TERM_GRACE_SECS, terminate_group
 
 # The target patterns mac-app-build.sh builds and tests. A test compares this
-# with that script.
-ROOT_PATTERNS = ('//tools/boss/app-macos/...', '//tools/boss/app-ios/...', '//tools/boss/installer/...',
-                 '//lib/swift/...', '//tools/capture-service/macos/...',
-                 '//tools/boss/engine/core:opencode_dispatch_test')
+# with that script. The macOS-only tests it runs besides are not listed: they
+# come from macos_only_tests, which the step runs too.
+ROOT_PATTERNS = macos_only_tests.APPLE_PATTERNS
 
 # Manual-tagged rust_* rules that `//...` skips. Must match the cquery in
 # clippy-manual-targets.sh (integrity-bazel.sh and mac-app-build.sh both call
@@ -645,29 +646,28 @@ def resolve_target(workspace, graph, label, declared_in):
     return rules, []
 
 
-def step_closure(workspace, module, patterns=ROOT_PATTERNS):
+def step_closure(workspace, module):
     """The Closure of everything the step builds, from bazel queries."""
-    graph = Graph.parse(workspace.query(
-        '//...', '--output=streamed_jsonproto', '--proto:output_rule_attrs=',
-        '--noproto:default_values'))
+    text = workspace.query('//...', *macos_only_tests.GRAPH_OPTIONS)
+    graph = Graph.parse(text)
+    # The tests the step runs outside its patterns, selected by the same code
+    # from the same query, so a change to any of their inputs runs the step.
+    try:
+        extra_roots = macos_only_tests.select_tests(text)
+    except macos_only_tests.SelectionError as error:
+        raise CannotDecide('selecting the macOS-only tests: %s' % error)
     # `//...` omits `manual` rules. Merge them so a live-test source or a
     # dependency used only by those tests is visible to the walk.
     manual_text = workspace.query(
         MANUAL_RUST_QUERY, '--output=streamed_jsonproto', '--proto:output_rule_attrs=',
         '--noproto:default_values')
-    extra_roots = []
     if manual_text.strip():
         manual_graph = Graph.parse(manual_text)
         graph.rules.update(manual_graph.rules)
         graph.outputs.update(manual_graph.outputs)
-        extra_roots = list(manual_graph.rules)
+        extra_roots += list(manual_graph.rules)
     rules, files = [], []
-    for pattern in patterns:
-        if not pattern.endswith('/...'):
-            more_rules, more_files = resolve_target(workspace, graph, pattern, 'mac-app-build.sh')
-            rules += more_rules
-            files += more_files
-            continue
+    for pattern in ROOT_PATTERNS:
         directory = pattern_directory(pattern)
         found = graph.in_directory(directory)
         if not found:
@@ -690,7 +690,7 @@ def step_closure(workspace, module, patterns=ROOT_PATTERNS):
     for label in build_files.split():
         if label.startswith('//'):
             closure.add_file(label)
-    for pattern in patterns:
+    for pattern in ROOT_PATTERNS:
         directory = pattern_directory(pattern)
         if not any(under(path, directory) and posixpath.basename(path) in BUILD_FILE_NAMES
                    for path in closure.files):
@@ -698,10 +698,10 @@ def step_closure(workspace, module, patterns=ROOT_PATTERNS):
     return closure
 
 
-def fixed_reasons(changes, module, patterns=ROOT_PATTERNS):
+def fixed_reasons(changes, module):
     """Reasons to run that need no dependency graph."""
     reasons = []
-    directories = [pattern_directory(pattern) for pattern in patterns if pattern.endswith('/...')]
+    directories = [pattern_directory(pattern) for pattern in ROOT_PATTERNS]
     for change in changes:
         why = always_run_path(change.path)
         if why:
@@ -775,9 +775,10 @@ def decide(workspace, branch, tag, default_branch):
         log('could not read the dependency graph (the decision does not depend on it): %s' % error)
 
     if reasons:
-        return Decision('run', 'runs in full: %d of %d changed files can affect the macOS app or installer'
+        return Decision('run', 'runs in full: %d of %d changed files can affect what mac-app-build runs'
                         % (len(reasons), len(changes)), reasons)
-    return Decision('skip', SKIP_SUMMARY, ['none of the %d changed files is an input of %s'
+    return Decision('skip', SKIP_SUMMARY, ['none of the %d changed files is an input of %s '
+                                           'or of a macOS-only test'
                                            % (len(changes), ' or '.join(ROOT_PATTERNS))])
 
 

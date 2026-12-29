@@ -44,6 +44,7 @@ mkdir -p "${work}/.buildkite/steps" "${work}/tools/boss/app-macos" "${work}/tool
   "${work}/tools/capture-service/macos"
 cp "${workspace}/.buildkite/steps/mac-app-build-decide.sh" \
   "${workspace}/.buildkite/steps/mac_app_build_decision.py" \
+  "${workspace}/.buildkite/steps/macos_only_tests.py" \
   "${workspace}/.buildkite/steps/exec_with_timeout.py" \
   "${workspace}/.buildkite/steps/bazel-startup-flags.sh" \
   "${workspace}/.buildkite/steps/bazel-server-lock.sh" "${work}/.buildkite/steps/"
@@ -95,7 +96,7 @@ printf '%s\n' \
   '{"type":"RULE","rule":{"name":"//tools/boss/app-ios:boss_client_kit","ruleClass":"swift_library","ruleInput":[]}}' \
   '{"type":"RULE","rule":{"name":"//tools/boss/installer:boss_pkg_payload","ruleClass":"boss_pkg_payload","ruleInput":["//tools/boss/app-macos:Boss"]}}' \
   '{"type":"RULE","rule":{"name":"//tools/boss/engine/core:engine","ruleClass":"rust_binary","ruleInput":["//tools/boss/engine/core:src/main.rs"]}}' \
-  '{"type":"RULE","rule":{"name":"//tools/boss/engine/core:opencode_dispatch_test","ruleClass":"rust_test","ruleInput":["//tools/boss/engine/core:engine"]}}' \
+  '{"type":"RULE","rule":{"name":"//tools/boss/engine/core:opencode_dispatch_test","ruleClass":"rust_test","ruleInput":["//tools/boss/engine/core:engine"],"attribute":[{"name":"target_compatible_with","type":"LABEL_LIST","stringListValue":["@platforms//os:osx"]}]}}' \
   > "${tmpdir}/graph.jsonl"
 printf '%s\n' \
   '//lib/swift/diff-viewer:BUILD.bazel' \

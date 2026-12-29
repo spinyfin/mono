@@ -61,6 +61,7 @@ exports_files(
         "mac-app-build-decide.sh",
         "mac-app-build.sh",
         "mac_app_build_decision.py",
+        "macos_only_tests.py",
         "nativelink_pipeline.py",
         "nativelink_grafana_publish.py",
         "nativelink_verify_source.py",

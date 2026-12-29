@@ -1,7 +1,7 @@
 # Uploaded by .buildkite/steps/mac-app-build-decide.sh in place of the
 # mac-app-build step, into a build whose changes are not inputs of the macOS
-# app or the installer (see "Deciding whether mac-app-build runs" in
-# README.md).
+# app, the installer or a macOS-only test (see "Deciding whether mac-app-build
+# runs" in README.md).
 #
 # The step builds nothing and needs no Mac. It exists because
 # `buildkite/mono/mac-app-build` is a required check that branch protection
