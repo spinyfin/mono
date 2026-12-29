@@ -896,9 +896,21 @@ struct UsageSeriesMapper {
             case .perCompletedExecution:
                 // This numerator excludes coordinator spend, unlike the cell total.
                 scale = cell.executionsCompleted > 0 ? 1 / Double(cell.executionsCompleted) : nil
-            case .perRun, .perActiveHour:
-                // The worker-run divisor is absent from the wire. Active-hour
-                // spend excludes credit-only runs entirely.
+            case .perRun:
+                // usdPerRun = W / workerRunsMeasured and usdPerCompletedExecution
+                // = W / executionsCompleted, so 1 / workerRunsMeasured equals
+                // usdPerRun / (usdPerCompletedExecution * executionsCompleted).
+                if let usdPerRun = cell.ratios.usdPerRun,
+                   let perExecution = cell.ratios.usdPerCompletedExecution,
+                   cell.executionsCompleted > 0
+                {
+                    let denominator = perExecution * Double(cell.executionsCompleted)
+                    scale = denominator > 0 ? usdPerRun / denominator : nil
+                } else {
+                    scale = nil
+                }
+            case .perActiveHour:
+                // Active-hour spend excludes credit-only runs entirely.
                 scale = nil
             }
             let derived: [CreditUsdDerivation]
@@ -923,7 +935,10 @@ struct UsageSeriesMapper {
                 creditDerived: derived,
                 unit: normalizer.unitLabel
             ) {
-                let disclosure = normalizer == .perRun && !measurement.creditDerivedUsd.isEmpty && !figure.isUnknown
+                let disclosure = normalizer == .perRun
+                    && derived.isEmpty
+                    && !measurement.creditDerivedUsd.isEmpty
+                    && !figure.isUnknown
                     ? " (includes derived Kiro dollars)" : ""
                 value = (figure.isUnknown ? (figure.annotation ?? "not priced") : figure.display) + disclosure
             } else {

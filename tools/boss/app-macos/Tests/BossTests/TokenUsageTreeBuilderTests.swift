@@ -2079,8 +2079,36 @@ final class TokenUsageByStageTests: XCTestCase {
         var derivedReport = TokenUsageByStageFixtures.report(.partial)
         derivedReport.overall.creditDerivedUsd = [derived]
         let derivedNote = TokenUsageStageFormatter.coverageNote(derivedReport, estimateRequested: true)
-        XCTAssertTrue(derivedNote.exclusions.contains("Kiro runs with recorded credits are included in dollars as a derived value; runs without recorded credits are not priced."))
+        XCTAssertTrue(derivedNote.exclusions.hasPrefix(
+            "Excluded from every figure: \(derivedReport.coverage.runsUnmeasured) unmeasured runs (no recorded tokens)."
+        ))
+        XCTAssertTrue(derivedNote.exclusions.contains(
+            "Credit-billed (Kiro) runs: \(derivedReport.coverage.runsExcludedCreditBilled), excluded from token figures."
+        ))
+        XCTAssertTrue(derivedNote.exclusions.contains("Those with recorded credits are included in dollars as a derived value; those without are not priced."))
+        XCTAssertFalse(derivedNote.exclusions.contains("(billed in credits, not tokens): excluded from tokens"))
         XCTAssertTrue(derivedNote.footnotes.contains { $0.contains("configured per-credit rate as a derived view") })
+    }
+
+    func testKiroOnlyWindowShowsStageContentWhenUsdEstimatesIncludeDerivedDollars() {
+        var report = TokenUsageByStageFixtures.report(.unmeasured)
+        XCTAssertEqual(report.overall.runsMeasured, 0)
+        XCTAssertFalse(report.stages.isEmpty)
+        XCTAssertFalse(TokenUsageStageFormatter.showsStageContent(report, estimateUsd: true))
+        XCTAssertFalse(TokenUsageStageFormatter.showsStageContent(report, estimateUsd: false))
+
+        let derived = CreditUsdDerivation(unit: "kiro_credit", credits: 4, usdPerCredit: 0.04, usd: 0.16)
+        report.overall.creditDerivedUsd = [derived]
+        report.overall.estimatedUsd = 0.16
+        XCTAssertTrue(TokenUsageStageFormatter.showsStageContent(report, estimateUsd: true))
+        XCTAssertFalse(TokenUsageStageFormatter.showsStageContent(report, estimateUsd: false))
+
+        XCTAssertTrue(TokenUsageStageFormatter.showsStageContent(
+            TokenUsageByStageFixtures.report(.complete), estimateUsd: false
+        ))
+        var empty = TokenUsageByStageFixtures.report(.empty)
+        empty.overall.creditDerivedUsd = [derived]
+        XCTAssertFalse(TokenUsageStageFormatter.showsStageContent(empty, estimateUsd: true))
     }
 }
 

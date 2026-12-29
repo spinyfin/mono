@@ -16,7 +16,9 @@ enum TokenUsageKiroDerivedComponentScene {
             "top-runs",
             "work-item-cost",
             "over-time",
+            "over-time-per-run",
             "by-stage",
+            "by-stage-kiro-only",
             "waste",
         ],
         makeView: { context in
@@ -102,6 +104,24 @@ enum TokenUsageKiroDerivedComponentScene {
                 .background(Color(nsColor: .windowBackgroundColor))
             )
 
+        case "over-time-per-run":
+            return AnyView(
+                TokenUsageOverTimeView(
+                    report: mixedPerRunSeriesReport(),
+                    loading: false,
+                    estimateUsd: true,
+                    connected: true,
+                    requestedGroupBy: nil,
+                    initial: TokenUsageOverTimeInitial(
+                        usdNormalizer: .perRun,
+                        tokensByClass: false,
+                        hover: TokenUsageHover(bucketIndex: 2, card: .usd)
+                    )
+                )
+                .frame(width: size.width, height: size.height)
+                .background(Color(nsColor: .windowBackgroundColor))
+            )
+
         case "by-stage":
             model.tokenUsageStageBreakdown.report = stageReport()
             model.tokenUsageStageBreakdown.receivedAt = Date()
@@ -109,6 +129,18 @@ enum TokenUsageKiroDerivedComponentScene {
                 TokenUsageWindow(chatModel: model, captureScene: .byStageDrivers)
                     .frame(width: size.width, height: size.height)
                     .background(Color(nsColor: .windowBackgroundColor))
+            )
+
+        case "by-stage-kiro-only":
+            return AnyView(
+                TokenUsageByStageView(
+                    report: kiroOnlyStageReport(),
+                    loading: false,
+                    estimateUsd: true,
+                    connected: true
+                )
+                .frame(width: size.width, height: size.height)
+                .background(Color(nsColor: .windowBackgroundColor))
             )
 
         case "waste":
@@ -448,6 +480,102 @@ enum TokenUsageKiroDerivedComponentScene {
             groupBy: .driver,
             groupLabels: ["claude": "Claude", "kiro": "Kiro"]
         )
+    }
+
+    /// Mixed worker + Kiro cell with per-run and per-execution ratios so the
+    /// Over-time Per run hover can recover the worker-run scale.
+    private static func mixedPerRunSeriesReport() -> TokenUsageSeriesReport {
+        let day: Int64 = 86_400
+        let start: Int64 = 1_796_428_800
+        let buckets = (0..<5).map { offset -> UsageBucket in
+            let scale = Double(offset + 1)
+            let derived = CreditUsdDerivation(
+                unit: "kiro_credit",
+                credits: 25 * scale,
+                usdPerCredit: 0.04,
+                usd: 1.0 * scale
+            )
+            let mixed = CostMeasurement(
+                usageUnavailable: [],
+                tokensPartial: false,
+                agentActiveMs: 3_600_000,
+                runsWithActiveTime: 1,
+                cacheCreationTokens: 100_000,
+                cacheReadTokens: 200_000,
+                estimatedUsdPartial: false,
+                inputTokens: 400_000,
+                outputTokens: 300_000,
+                runsMeasured: 2,
+                runsTotal: 3,
+                runsUnmeasured: 0,
+                runsZero: 0,
+                totalTokens: Int64(10_000 * scale),
+                estimatedUsd: 10 * scale,
+                runsExcludedCreditBilled: 1,
+                creditDerivedUsd: [derived]
+            )
+            return UsageBucket(
+                startEpochS: start + Int64(offset) * day,
+                cells: [
+                    UsageCell(
+                        distinctPrs: 2,
+                        executionsCompleted: 2,
+                        group: "(all)",
+                        measurement: mixed,
+                        ratios: UsageRatios(
+                            usdPerPr: 5 * scale,
+                            usdPerRun: 5 * scale,
+                            usdPerCompletedExecution: 2.5 * scale,
+                            usdPerActiveHour: 4 * scale
+                        ),
+                        tasksCompleted: 1,
+                        tasksCompletedCost: .empty,
+                        shareOfBucketTotalTokens: 1.0
+                    ),
+                ]
+            )
+        }
+        return TokenUsageSeriesReport(
+            bucketSecs: day,
+            bucketWidth: .day,
+            captureStartEpochS: start - 30 * day,
+            coverage: UsageSeriesCoverage(
+                byCaveat: [], notes: [], runsExcludedFromActiveHour: 0,
+                dataFromEpochS: start, dimensionFromEpochS: start,
+                runsExcludedCreditBilled: 5
+            ),
+            generatedAtEpochS: start + 5 * day,
+            sinceEpochS: start,
+            spansCaptureBoundary: false,
+            untilEpochS: start + 5 * day,
+            buckets: buckets,
+            groups: ["(all)"],
+            pricingGaps: [],
+            groupBy: nil,
+            groupLabels: [:]
+        )
+    }
+
+    /// A range with only credit-billed Kiro runs: no measured tokens, but
+    /// derived dollars on the overall, stage, and driver rows.
+    private static func kiroOnlyStageReport() -> TokenUsageStageBreakdownReport {
+        var report = TokenUsageByStageFixtures.report(.unmeasured)
+        let derived = derivedTwelve
+        report.overall.creditDerivedUsd = [derived]
+        report.overall.estimatedUsd = derived.usd
+        if !report.stages.isEmpty {
+            report.stages[0].measurement.creditDerivedUsd = [derived]
+            report.stages[0].measurement.estimatedUsd = derived.usd
+            if !report.stages[0].drivers.isEmpty {
+                report.stages[0].drivers[0].measurement.creditDerivedUsd = [derived]
+                report.stages[0].drivers[0].measurement.estimatedUsd = derived.usd
+            }
+        }
+        if !report.buckets.isEmpty {
+            report.buckets[0].measurement.creditDerivedUsd = [derived]
+            report.buckets[0].measurement.estimatedUsd = derived.usd
+        }
+        return report
     }
 
     private static func stageReport() -> TokenUsageStageBreakdownReport {
