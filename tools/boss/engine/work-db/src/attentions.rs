@@ -447,15 +447,6 @@ pub(crate) fn create_attention_in_tx(
     Ok((attention, group))
 }
 
-pub(super) const ANSWER_ACTOR_MIGRATION_ID: &str = "20261202_1300_attention_answer_actor";
-
-pub(super) fn migrate_answer_actor(conn: &Connection) -> Result<()> {
-    if !crate::schema_init::table_has_column(conn, "attentions", "answer_actor")? {
-        conn.execute_batch("ALTER TABLE attentions ADD COLUMN answer_actor TEXT NOT NULL DEFAULT 'human'")?;
-    }
-    Ok(())
-}
-
 struct SubmissionPrSnapshot(Option<(String, std::result::Result<crate::PrOpenState, String>)>);
 
 impl PrStateChecker for SubmissionPrSnapshot {

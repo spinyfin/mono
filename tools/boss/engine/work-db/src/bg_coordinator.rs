@@ -5,15 +5,6 @@ use boss_protocol::GatekeeperEvent;
 
 const RECORD: &str = "bg_coordinator.session";
 pub(crate) const AVAILABLE: &str = "bg_coordinator.available";
-pub(super) const MIGRATION_ID: &str = "20261204_1824_background_coordinator_session_index";
-
-pub(super) fn migrate(conn: &Connection) -> Result<()> {
-    conn.execute_batch(
-        "CREATE INDEX IF NOT EXISTS gatekeeper_events_by_generation_state
-        ON gatekeeper_events(coordinator_spawn_token, state) WHERE coordinator_spawn_token IS NOT NULL;",
-    )?;
-    Ok(())
-}
 
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize, bon::Builder)]
 #[builder(on(String, into))]

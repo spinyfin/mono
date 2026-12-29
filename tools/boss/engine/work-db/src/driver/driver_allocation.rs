@@ -101,7 +101,6 @@ use sha2::{Digest, Sha256};
 use crate::*;
 
 pub(crate) mod dispatch;
-pub(crate) mod launch_flag_fold_migration;
 pub(crate) mod traffic_split_migration;
 
 /// Metadata KV key for the persisted split, stored as the JSON encoding of
@@ -1973,45 +1972,6 @@ pub(crate) mod sol_selection {
     /// never push work off Sol.
     const FAILURE_STATUSES: &str = "'failed','abandoned'";
 
-    /// Sol became the standard model for eligible work (default share 100%).
-    /// The share row is only written by an explicit set, but a stored 50 cannot
-    /// be told apart from the former 50% default being stepped away from and
-    /// back, so a stored 50 moves to 100. Any other stored value was
-    /// deliberately chosen and is kept.
-    pub(crate) fn migrate_default_full_share(conn: &Connection) -> Result<()> {
-        conn.execute(
-            "UPDATE metadata SET value='100' WHERE key='codex_sol_percentage' AND value='50'",
-            [],
-        )?;
-        Ok(())
-    }
-
-    pub fn migrate(conn: &Connection) -> Result<()> {
-        conn.execute_batch(&format!(
-            "CREATE TABLE IF NOT EXISTS execution_sol_decisions (
-            execution_id TEXT PRIMARY KEY REFERENCES work_executions(id) ON DELETE CASCADE,
-            eligible INTEGER NOT NULL, bucket INTEGER NOT NULL,
-            percentage INTEGER NOT NULL, escalated INTEGER NOT NULL,
-            arm TEXT NOT NULL, selected_model TEXT NOT NULL
-         );
-         CREATE TABLE IF NOT EXISTS sol_pr_outcomes (
-            work_item_id TEXT PRIMARY KEY REFERENCES tasks(id),
-            baseline_head TEXT, first_head TEXT, first_ci TEXT, merged_at TEXT
-         );
-         CREATE TABLE IF NOT EXISTS sol_failed_work_items (work_item_id TEXT PRIMARY KEY);
-         CREATE TRIGGER IF NOT EXISTS sol_failure_execution AFTER UPDATE OF status,model,run_undeclared_at,run_done_outcome ON work_executions
-         WHEN NEW.model='{SOL_MODEL}' AND (NEW.status IN ({FAILURE_STATUSES})
-             OR NEW.run_undeclared_at IS NOT NULL OR NEW.run_done_outcome='blocked')
-         BEGIN INSERT OR IGNORE INTO sol_failed_work_items VALUES (NEW.work_item_id); END;
-         CREATE TRIGGER IF NOT EXISTS sol_failure_run AFTER UPDATE OF status ON work_runs
-         WHEN NEW.status IN ({FAILURE_STATUSES})
-         BEGIN INSERT OR IGNORE INTO sol_failed_work_items
-             SELECT work_item_id FROM work_executions WHERE id=NEW.execution_id
-             AND (model='{SOL_MODEL}' OR NEW.model='{SOL_MODEL}'); END;"
-        ))?;
-        Ok(())
-    }
-
     #[work_db_boundary::instrument]
     impl WorkDb {
         pub fn get_codex_sol_percentage(&self) -> Result<u8> {
@@ -2176,22 +2136,6 @@ pub(crate) mod sol_selection {
         use super::*;
         use crate::test_support::{create_product, create_ready_chore_execution, create_test_chore, open_db};
         use boss_engine_effort::sol::ASTRA_MODEL;
-
-        #[test]
-        fn default_share_migration_moves_stored_fifty_only() {
-            for (stored, expected) in [("50", 100), ("35", 35), ("0", 0), ("100", 100)] {
-                let (_dir, db) = open_db();
-                db.connect()
-                    .unwrap()
-                    .execute(
-                        "INSERT INTO metadata(key,value) VALUES ('codex_sol_percentage',?1)",
-                        [stored],
-                    )
-                    .unwrap();
-                migrate_default_full_share(&db.connect().unwrap()).unwrap();
-                assert_eq!(db.get_codex_sol_percentage().unwrap(), expected, "stored {stored}");
-            }
-        }
 
         #[test]
         fn setting_and_draw_are_durable_and_zero_preserves_the_existing_model() {

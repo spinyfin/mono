@@ -39,8 +39,6 @@ use crate::task_status_audit::{AbandonCause, EXECUTION_ABANDONED_PROPERTY, START
 use boss_protocol::AutoStopNotice;
 use std::collections::HashMap;
 
-pub(super) const MIGRATION_ID: &str = "20261118_1700_task_auto_stop_ack";
-
 /// Execution statuses that mean an attempt is queued or running.
 const IN_FLIGHT_EXECUTION_STATUSES: &str =
     "'queued', 'ready', 'waiting_dependency', 'claimed', 'running', 'waiting_human'";
@@ -49,18 +47,6 @@ const IN_FLIGHT_EXECUTION_STATUSES: &str =
 /// keep NULL `reason_code`; `basis` still names the writer, so the first word
 /// of `basis` is the same derivation the recorder uses.
 const DERIVED_REASON_SQL: &str = "COALESCE(a.reason_code, substr(a.basis, 1, instr(a.basis || ' ', ' ') - 1))";
-
-pub(super) fn migrate(conn: &Connection) -> Result<()> {
-    conn.execute_batch(
-        "CREATE TABLE IF NOT EXISTS task_auto_stop_ack (
-            work_item_id TEXT PRIMARY KEY REFERENCES tasks(id) ON DELETE CASCADE,
-            acked_audit_id INTEGER NOT NULL,
-            acked_at TEXT NOT NULL,
-            acked_by TEXT NOT NULL
-        );",
-    )?;
-    Ok(())
-}
 
 /// Abandonments that withdraw an execution on purpose: the work was closed,
 /// replaced, retired as unnecessary or held by a human, so the item is not

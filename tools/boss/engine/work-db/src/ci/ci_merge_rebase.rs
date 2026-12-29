@@ -15,26 +15,10 @@
 
 use crate::*;
 
-pub(crate) const MIGRATION_ID: &str = "20261123_1625_ci_merge_rebases";
-
 /// `merge_queue_detail.source` value for a Merge-click CI rebase whose rebased
 /// head still failed CI. Preserved by `update_task_pr_poll_state` and handled
 /// by the disarm recovery helpers alongside `conflict_resolution`.
 pub(crate) const CI_MERGE_REBASE_DETAIL_SOURCE: &str = "ci_merge_rebase";
-
-pub(crate) fn migrate(conn: &Connection) -> Result<()> {
-    conn.execute_batch(
-        "CREATE TABLE IF NOT EXISTS ci_merge_rebases (
-            work_item_id     TEXT PRIMARY KEY,
-            pr_url           TEXT NOT NULL,
-            base_branch      TEXT NOT NULL,
-            head_sha_before  TEXT,
-            rebased_head_sha TEXT,
-            created_at       TEXT NOT NULL
-         );",
-    )?;
-    Ok(())
-}
 
 /// Durable record of a mechanical rebase triggered by a Merge click on a
 /// CI-blocked card.

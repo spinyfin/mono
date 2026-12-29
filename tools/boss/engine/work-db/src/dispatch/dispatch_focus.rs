@@ -58,13 +58,6 @@ pub(crate) fn record_explicit_launch_on(conn: &Connection, work_item_id: &str) -
     Ok(())
 }
 
-pub(crate) fn migrate_explicit_launch(conn: &Connection) -> Result<()> {
-    if !crate::schema_init::table_has_column(conn, "tasks", "explicitly_launched")? {
-        conn.execute_batch("ALTER TABLE tasks ADD COLUMN explicitly_launched INTEGER NOT NULL DEFAULT 0")?;
-    }
-    Ok(())
-}
-
 /// Resolves scope for a batch of work items against one focus set, memoising
 /// per work item so a drain pass pays for each distinct item once.
 struct ScopeResolver<'a> {

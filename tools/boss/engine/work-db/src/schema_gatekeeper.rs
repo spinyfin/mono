@@ -56,16 +56,6 @@ CREATE INDEX IF NOT EXISTS gatekeeper_actions_by_event
     ON gatekeeper_actions(gatekeeper_event_id, created_at);
 ";
 
-/// Prefer the origin's worker card when a candidate Raise is also open.
-pub(crate) const OPEN_OPERATOR_QUESTIONS_WORKER_PREFERENCE_SQL: &str = "\
-oq.id = COALESCE(
-    (SELECT id FROM operator_questions
-     WHERE work_item_id = oq.work_item_id AND status = 'open' AND question_kind = 'worker'),
-    (SELECT id FROM operator_questions
-     WHERE work_item_id = oq.work_item_id AND status = 'open'
-       AND question_kind = 'candidate_review')
-)";
-
 const OPEN_OPERATOR_QUESTIONS_VIEW_SQL: &str = "
 DROP VIEW IF EXISTS open_operator_questions;
 CREATE VIEW open_operator_questions AS

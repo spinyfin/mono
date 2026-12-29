@@ -26,79 +26,11 @@ use boss_protocol::{
     OperatorAnswerType, OperatorQuestion, OperatorQuestionView,
 };
 
-pub(crate) const MIGRATION_ID: &str = "20261102_1500_conflict_architectural_mismatch";
-
-/// Persist the human's operator-forced admission on an execution an answer
-/// created, so a writer wait, pool cap, preflight, or drain race cannot drop
-/// it. Independent of [`MIGRATION_ID`]: that migration may already have
-/// applied on databases this binary upgrades.
-pub(crate) const OPERATOR_FORCED_ADMISSION_MIGRATION_ID: &str = "20261103_1800_operator_forced_admission";
-
 const TERMINAL_EXECUTION_STATUSES: &str = "'completed', 'failed', 'cancelled', 'orphaned', 'abandoned'";
 
 /// Archive mechanism recorded on the conflict revision a *Rewrite* answer
 /// replaces with a port revision.
 pub const ARCHIVE_MECHANISM_CONFLICT_REWRITE_ANSWER: &str = "conflict_rewrite_answer";
-
-pub(crate) fn migrate(conn: &Connection) -> Result<()> {
-    for (table, column, ddl) in [
-        (
-            "conflict_resolutions",
-            "mismatch_evidence_json",
-            "ALTER TABLE conflict_resolutions ADD COLUMN mismatch_evidence_json TEXT",
-        ),
-        (
-            "conflict_resolutions",
-            "mismatch_exit_barred",
-            "ALTER TABLE conflict_resolutions ADD COLUMN mismatch_exit_barred INTEGER NOT NULL DEFAULT 0",
-        ),
-        (
-            "operator_questions",
-            "conflict_resolution_id",
-            "ALTER TABLE operator_questions ADD COLUMN conflict_resolution_id TEXT",
-        ),
-    ] {
-        if !crate::schema_init::table_has_column(conn, table, column)? {
-            conn.execute_batch(ddl)?;
-        }
-    }
-    Ok(())
-}
-
-/// Persist operator-forced admission on `work_executions` and copy it onto a
-/// later non-terminal execution of the same work item (a restart). Consume it
-/// when the row becomes terminal so a cancelled wait does not keep forcing.
-pub(crate) fn migrate_operator_forced_admission(conn: &Connection) -> Result<()> {
-    if !crate::schema_init::table_has_column(conn, "work_executions", "operator_forced_admission")? {
-        conn.execute_batch(
-            "ALTER TABLE work_executions ADD COLUMN operator_forced_admission INTEGER NOT NULL DEFAULT 0",
-        )?;
-    }
-    conn.execute_batch(
-        "CREATE INDEX IF NOT EXISTS work_executions_operator_forced_idx
-           ON work_executions(work_item_id) WHERE operator_forced_admission = 1;
-         CREATE TRIGGER IF NOT EXISTS work_executions_copy_operator_forced_admission
-         AFTER INSERT ON work_executions
-         BEGIN
-           UPDATE work_executions SET operator_forced_admission = 1 WHERE id = NEW.id
-             AND EXISTS (
-               SELECT 1 FROM work_executions AS prev
-               WHERE prev.work_item_id = NEW.work_item_id
-                 AND prev.id != NEW.id
-                 AND prev.operator_forced_admission = 1
-                 AND prev.status NOT IN ('completed', 'failed', 'cancelled', 'orphaned', 'abandoned')
-             );
-         END;
-         CREATE TRIGGER IF NOT EXISTS work_executions_clear_operator_forced_on_terminal
-         AFTER UPDATE OF status ON work_executions
-         WHEN NEW.operator_forced_admission = 1
-          AND NEW.status IN ('completed', 'failed', 'cancelled', 'orphaned', 'abandoned')
-         BEGIN
-           UPDATE work_executions SET operator_forced_admission = 0 WHERE id = NEW.id;
-         END;",
-    )?;
-    Ok(())
-}
 
 #[work_db_boundary::instrument]
 impl WorkDb {

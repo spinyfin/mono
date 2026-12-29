@@ -24,8 +24,6 @@
 use crate::*;
 use rusqlite::TransactionBehavior;
 
-pub(crate) const MIGRATION_ID: &str = "20261111_1900_conflict_resolution_deferral";
-
 /// Status of a ledger row that records a conflict whose resolution is being
 /// held back. Deliberately not one of the in-flight statuses.
 pub const CONFLICT_STATUS_DEFERRED: &str = "deferred";
@@ -146,50 +144,6 @@ impl ConflictDeferralState {
             },
         }
     }
-}
-
-pub(crate) fn migrate(conn: &Connection) -> Result<()> {
-    for (column, ddl) in [
-        (
-            "deferral_arm",
-            "ALTER TABLE conflict_resolutions ADD COLUMN deferral_arm TEXT",
-        ),
-        (
-            "deferral_end_reason",
-            "ALTER TABLE conflict_resolutions ADD COLUMN deferral_end_reason TEXT",
-        ),
-    ] {
-        if !crate::schema_init::table_has_column(conn, "conflict_resolutions", column)? {
-            conn.execute_batch(ddl)?;
-        }
-    }
-    create_board_journal_triggers(conn)?;
-    Ok(())
-}
-
-/// Journal a deferral starting or ending as a board input.
-///
-/// A Review card says when its conflict is deferred, so a deferral starting
-/// or ending is journaled against the card like every other board input. The
-/// triggers are deliberately not named `board_changes_*`:
-/// `board_projection_schema::refine_triggers` drops every trigger with that
-/// prefix and rebuilds only the ones `board_projection_schema::migrate`
-/// defines, so a later board-input migration would silently delete these.
-pub(crate) fn create_board_journal_triggers(conn: &Connection) -> Result<()> {
-    conn.execute_batch(&format!(
-        "CREATE TRIGGER IF NOT EXISTS conflict_deferral_board_insert
-            AFTER INSERT ON conflict_resolutions WHEN NEW.status = '{CONFLICT_STATUS_DEFERRED}'
-         BEGIN
-            INSERT INTO board_changes(item_id, source) VALUES (NEW.work_item_id, 'conflict_resolutions');
-         END;
-         CREATE TRIGGER IF NOT EXISTS conflict_deferral_board_update
-            AFTER UPDATE OF status ON conflict_resolutions
-            WHEN OLD.status = '{CONFLICT_STATUS_DEFERRED}' AND NEW.status IS NOT OLD.status
-         BEGIN
-            INSERT INTO board_changes(item_id, source) VALUES (NEW.work_item_id, 'conflict_resolutions');
-         END;"
-    ))?;
-    Ok(())
 }
 
 fn query_open_deferral(conn: &Connection, work_item_id: &str) -> Result<Option<ConflictResolution>> {

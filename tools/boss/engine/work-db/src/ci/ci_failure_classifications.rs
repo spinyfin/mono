@@ -8,50 +8,12 @@ use boss_protocol::CiFailureClassification;
 
 use crate::*;
 
-pub(crate) const MIGRATION_ID: &str = "20261206_0515_ci_failure_classifications";
-
 /// Maximum recent classification rows attached per card on board / single-item
 /// reads.
 const MAX_ATTACHED_PER_ITEM: usize = 5;
 
 /// Maximum recent classification rows included on `CiBudgetSnapshot`.
 pub(crate) const MAX_BUDGET_SNAPSHOT_CLASSIFICATIONS: usize = 10;
-
-pub(crate) fn migrate(conn: &Connection) -> Result<()> {
-    conn.execute_batch(
-        "CREATE TABLE IF NOT EXISTS ci_failure_classifications (
-            id                  TEXT PRIMARY KEY,
-            product_id          TEXT NOT NULL,
-            work_item_id        TEXT NOT NULL,
-            pr_url              TEXT NOT NULL,
-            head_sha            TEXT NOT NULL,
-            check_name          TEXT NOT NULL,
-            build_id            TEXT,
-            job_id              TEXT NOT NULL,
-            host                TEXT,
-            verdict             TEXT NOT NULL,
-            decision            TEXT NOT NULL,
-            matched_signature   TEXT,
-            signal_label        TEXT,
-            log_excerpt         TEXT,
-            retry_job_id        TEXT,
-            retry_source_job_id TEXT,
-            prior_host          TEXT,
-            retry_host          TEXT,
-            retry_requested     INTEGER NOT NULL DEFAULT 0,
-            same_host_retry     INTEGER NOT NULL DEFAULT 0,
-            refunded_attempt_id TEXT,
-            provider_url        TEXT,
-            created_at          TEXT NOT NULL,
-            UNIQUE (work_item_id, head_sha, job_id)
-        );
-        CREATE INDEX IF NOT EXISTS idx_ci_failure_classifications_work_item
-            ON ci_failure_classifications (work_item_id, created_at DESC, id DESC);
-        CREATE INDEX IF NOT EXISTS idx_ci_failure_classifications_job_id
-            ON ci_failure_classifications (work_item_id, job_id);",
-    )?;
-    Ok(())
-}
 
 /// Input for recording one pre-dispatch CI failure classification.
 #[derive(Debug, Clone, bon::Builder)]

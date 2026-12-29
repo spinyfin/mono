@@ -183,8 +183,7 @@ pub enum CreationTrigger {
     /// `hold_merge_intent_for_owner_decision_inner`.
     StandingMergeRequest { pr: TriggerPullRequest },
     /// Deferred-scope chore and remaining-scope revision:
-    /// `work-db/src/deferred_scope.rs` `create_followup_in_tx`,
-    /// `create_followup_in_tx_with_start`;
+    /// `work-db/src/deferred_scope.rs` `create_followup_in_tx`;
     /// `work-db/src/deferred_scope_owner_gate.rs` `answer_in_tx`.
     DeferredScope {
         origin_work_item_id: String,

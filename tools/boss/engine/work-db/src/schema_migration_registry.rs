@@ -3,6 +3,57 @@
 use super::*;
 use migrations::Migration;
 
+/// Migrations at or below the compatibility floor whose functions have been
+/// deleted. Every supported database records these ids without running them;
+/// they stay known so a database that applied them still opens.
+pub(super) const SQUASHED: &[&str] = &[
+    "00000000_0000_v051_ci_failure_identity",
+    "20261118_1030_answer_proposed_edits",
+    "20261202_1300_attention_answer_actor",
+    "20261202_0725_attention_group_lifecycle_cleanup",
+    "20261209_0022_auto_merge",
+    "20261209_0145_auto_merge_decision_guards",
+    "20261211_0410_auto_merge_revision_hold",
+    "20261204_1824_background_coordinator_session_index",
+    "20261211_2345_candidate_review",
+    "20261207_0045_ci_coordinator_judgement",
+    "20261206_0515_ci_failure_classifications",
+    "20261214_0730_ci_main_red_waits",
+    "20261123_1625_ci_merge_rebases",
+    "20261214_0417_ci_remediations_revision_task_idx",
+    "20261202_1600_ci_repair_outcomes",
+    "20261102_1500_conflict_architectural_mismatch",
+    "20261203_1945_conflict_declared_blocker",
+    "20261112_0001_conflict_ladder_outcomes",
+    "20261111_1900_conflict_resolution_deferral",
+    "20261109_1500_conflict_workspace_recovery",
+    "20261216_2110_coordinator_thread_reconciliation",
+    "20261127_2305_coordinator_usage_capture_state",
+    "20261130_1500_coordinator_usage_context_events",
+    "20261127_2215_coordinator_usage_facts",
+    "20261128_0235_coordinator_usage_facts_typed_and_indexes",
+    "20261205_1800_coordinator_usage_kind",
+    "20261127_2035_coordinator_usage_slices",
+    "20261029_1430_critical_requests",
+    "20261211_2100_deferred_scope_triage",
+    "20261127_2130_execution_owner_task",
+    "20261109_0451_explicit_launch_focus",
+    "20261205_2230_five_way_driver_split",
+    "20261121_2000_fold_launch_flags_into_shares",
+    "20261111_2350_four_way_driver_split",
+    "20261213_0340_major_deferred_scope_owner_gate",
+    "20261207_0015_migrate_deferred_scope_attentions",
+    "20261103_1800_operator_forced_admission",
+    "20261030_0900_sol_default_full_share",
+    "20261029_0420_sol_selection",
+    "20261118_1700_task_auto_stop_ack",
+    "20261206_0415_work_executions_duration_window_idx",
+    "20261214_0125_work_executions_experiment_duration_indexes",
+    "20261217_1200_work_item_creation_triggers",
+    "20261219_1400_work_item_target_repo",
+    "20261123_1830_work_runs_created_at_epoch_idx",
+];
+
 pub(super) fn all() -> Vec<Migration> {
     // Versions 1..32 were squashed into the compatibility baseline.
     let mut migrations: Vec<_> = (1..=32)
@@ -11,6 +62,10 @@ pub(super) fn all() -> Vec<Migration> {
             apply: |_| Ok(()),
         })
         .collect();
+    migrations.extend(SQUASHED.iter().map(|id| Migration {
+        id: (*id).into(),
+        apply: |_| Ok(()),
+    }));
     // Frozen 00000000_0000_vNNN_* ids stay first in version order; named
     // entries follow by the suffix after YYYYMMDD_HHMM_. Source order is
     // only for merge-conflict locality. The runner sorts by id.
@@ -153,13 +208,6 @@ pub(super) fn all() -> Vec<Migration> {
             },
         },
         Migration {
-            id: "00000000_0000_v051_ci_failure_identity".into(),
-            apply: |conn| {
-                ci_failure_identity::migrate(conn)?;
-                Ok(())
-            },
-        },
-        Migration {
             id: "00000000_0000_v052_progression_neighbourhood".into(),
             apply: |conn| {
                 if !table_has_column(conn, "work_executions", "progression_neighbourhood")? {
@@ -248,14 +296,6 @@ pub(super) fn all() -> Vec<Migration> {
             apply: review_drivers::migrate_agy_reviewer_role,
         },
         Migration {
-            id: comment_thread_entries::PROPOSED_EDIT_MIGRATION_ID.into(),
-            apply: comment_thread_entries::migrate_proposed_edits,
-        },
-        Migration {
-            id: attentions::ANSWER_ACTOR_MIGRATION_ID.into(),
-            apply: attentions::migrate_answer_actor,
-        },
-        Migration {
             id: "20261201_0300_attention_bound_pr_at_raise".into(),
             apply: |conn| {
                 if !table_has_column(conn, "work_attention_items", "bound_pr_url_at_raise")? {
@@ -263,10 +303,6 @@ pub(super) fn all() -> Vec<Migration> {
                 }
                 Ok(())
             },
-        },
-        Migration {
-            id: attentions::lifecycle::MIGRATION_ID.into(),
-            apply: attentions::lifecycle::migrate,
         },
         Migration {
             id: "20261222_1440_attention_source_execution_id".into(),
@@ -278,18 +314,6 @@ pub(super) fn all() -> Vec<Migration> {
                 }
                 Ok(())
             },
-        },
-        Migration {
-            id: auto_merge_migration::MIGRATION_ID.into(),
-            apply: auto_merge_migration::migrate,
-        },
-        Migration {
-            id: "20261209_0145_auto_merge_decision_guards".into(),
-            apply: auto_merge_migration::migrate_decision_guards,
-        },
-        Migration {
-            id: auto_merge_migration::REVISION_HOLD_MIGRATION_ID.into(),
-            apply: auto_merge_migration::migrate_revision_hold,
         },
         Migration {
             id: schema_automation_provenance::MIGRATION_ID.into(),
@@ -316,10 +340,6 @@ pub(super) fn all() -> Vec<Migration> {
         Migration {
             id: schema_gatekeeper::MIGRATION_ID.into(),
             apply: schema_gatekeeper::migrate,
-        },
-        Migration {
-            id: bg_coordinator::MIGRATION_ID.into(),
-            apply: bg_coordinator::migrate,
         },
         Migration {
             id: bedrock_budget::BEDROCK_DRIVER_INDEXES_MIGRATION_ID.into(),
@@ -371,24 +391,12 @@ pub(super) fn all() -> Vec<Migration> {
             },
         },
         Migration {
-            id: crate::candidate_review::MIGRATION_ID.into(),
-            apply: crate::candidate_review::migrate,
-        },
-        Migration {
             id: candidate_tasks::MIGRATION_ID.into(),
             apply: candidate_tasks::migrate,
         },
         Migration {
             id: crate::ci_continuation::NO_REPAIR_REASON_MIGRATION_ID.into(),
             apply: crate::ci_continuation::migrate_no_repair_reason,
-        },
-        Migration {
-            id: ci_coordinator_judgement::MIGRATION_ID.into(),
-            apply: ci_coordinator_judgement::migrate,
-        },
-        Migration {
-            id: ci_failure_classifications::MIGRATION_ID.into(),
-            apply: ci_failure_classifications::migrate,
         },
         Migration {
             id: "20261202_1800_ci_failure_detail".into(),
@@ -411,14 +419,6 @@ pub(super) fn all() -> Vec<Migration> {
             },
         },
         Migration {
-            id: ci_main_red_wait::MIGRATION_ID.into(),
-            apply: ci_main_red_wait::migrate,
-        },
-        Migration {
-            id: ci_merge_rebase::MIGRATION_ID.into(),
-            apply: ci_merge_rebase::migrate,
-        },
-        Migration {
             id: "20261214_0125_ci_observed_head_sha".into(),
             apply: |conn| {
                 if !table_has_column(conn, "tasks", "ci_observed_head_sha")? {
@@ -439,36 +439,8 @@ pub(super) fn all() -> Vec<Migration> {
             apply: merge_blocking::migrate_ci_remediations_board_journal,
         },
         Migration {
-            id: ci_repair_outcomes::REVISION_TASK_INDEX_MIGRATION_ID.into(),
-            apply: ci_repair_outcomes::migrate_revision_task_index,
-        },
-        Migration {
-            id: ci_repair_outcomes::MIGRATION_ID.into(),
-            apply: ci_repair_outcomes::migrate,
-        },
-        Migration {
             id: unverified_local_workers::CLEAR_LEGACY_HOLD_MIGRATION_ID.into(),
             apply: unverified_local_workers::migrate_clear_legacy_dispatch_hold,
-        },
-        Migration {
-            id: conflict_mismatch::MIGRATION_ID.into(),
-            apply: conflict_mismatch::migrate,
-        },
-        Migration {
-            id: conflict_stop::DECLARED_BLOCKER_MIGRATION_ID.into(),
-            apply: conflict_stop::migrate_declared_blocker,
-        },
-        Migration {
-            id: "20261112_0001_conflict_ladder_outcomes".into(),
-            apply: conflict_ladder_telemetry::migrate,
-        },
-        Migration {
-            id: conflict_deferral::MIGRATION_ID.into(),
-            apply: conflict_deferral::migrate,
-        },
-        Migration {
-            id: conflict_stop::MIGRATION_ID.into(),
-            apply: conflict_stop::migrate,
         },
         Migration {
             id: coordinator_chat_clear::MIGRATION_ID.into(),
@@ -503,10 +475,6 @@ pub(super) fn all() -> Vec<Migration> {
             apply: schema_coordinator_threads::migrate_overrides,
         },
         Migration {
-            id: coordinator_threads::reconciliation::MIGRATION_ID.into(),
-            apply: coordinator_threads::reconciliation::migrate,
-        },
-        Migration {
             id: coordinator_threads::lifecycle::MIGRATION_ID.into(),
             apply: coordinator_threads::lifecycle::migrate,
         },
@@ -517,38 +485,6 @@ pub(super) fn all() -> Vec<Migration> {
         Migration {
             id: schema_coordinator_threads::MIGRATION_ID.into(),
             apply: schema_coordinator_threads::migrate,
-        },
-        Migration {
-            id: "20261127_2305_coordinator_usage_capture_state".into(),
-            apply: coordinator_usage::migrate_capture_state,
-        },
-        Migration {
-            id: coordinator_usage::CONTEXT_EVENTS_MIGRATION_ID.into(),
-            apply: coordinator_usage::migrate_context_events,
-        },
-        Migration {
-            id: "20261127_2215_coordinator_usage_facts".into(),
-            apply: coordinator_usage::migrate_facts,
-        },
-        Migration {
-            id: coordinator_usage::FACTS_TYPED_AND_INDEXES_MIGRATION_ID.into(),
-            apply: coordinator_usage::migrate_facts_typed_and_indexes,
-        },
-        Migration {
-            id: coordinator_usage::KIND_MIGRATION_ID.into(),
-            apply: coordinator_usage::migrate_kind,
-        },
-        Migration {
-            id: coordinator_usage::MIGRATION_ID.into(),
-            apply: coordinator_usage::migrate,
-        },
-        Migration {
-            id: "20261029_1430_critical_requests".into(),
-            apply: critical_requests::migrate,
-        },
-        Migration {
-            id: crate::deferred_scope_triage::MIGRATION_ID.into(),
-            apply: crate::deferred_scope_triage::migrate,
         },
         Migration {
             id: crate::work_dependencies::cycle::MIGRATION_ID.into(),
@@ -696,10 +632,6 @@ pub(super) fn all() -> Vec<Migration> {
             },
         },
         Migration {
-            id: cost_report_db::OWNER_TASK_MIGRATION_ID.into(),
-            apply: cost_report_db::migrate_execution_owner_task,
-        },
-        Migration {
             id: "20261202_0600_execution_provider_limit_cause".into(),
             apply: |conn| {
                 if !table_has_column(conn, "work_executions", "terminal_cause")? {
@@ -741,10 +673,6 @@ pub(super) fn all() -> Vec<Migration> {
             apply: stuck_report::migrate_wait_history,
         },
         Migration {
-            id: "20261109_0451_explicit_launch_focus".into(),
-            apply: dispatch_focus::migrate_explicit_launch,
-        },
-        Migration {
             id: explicit_start_queue::MIGRATION_ID.into(),
             apply: explicit_start_queue::migrate,
         },
@@ -769,16 +697,8 @@ pub(super) fn all() -> Vec<Migration> {
             apply: finding_identity::migrate,
         },
         Migration {
-            id: driver_allocation::traffic_split_migration::FIVE_WAY_MIGRATION_ID.into(),
-            apply: driver_allocation::traffic_split_migration::migrate_five_way,
-        },
-        Migration {
             id: schema_fleet_episodes::MIGRATION_ID.into(),
             apply: schema_fleet_episodes::migrate,
-        },
-        Migration {
-            id: driver_allocation::launch_flag_fold_migration::MIGRATION_ID.into(),
-            apply: driver_allocation::launch_flag_fold_migration::migrate,
         },
         Migration {
             id: schema_gatekeeper::FOLLOWUP_MATERIALIZATIONS_MIGRATION_ID.into(),
@@ -787,10 +707,6 @@ pub(super) fn all() -> Vec<Migration> {
         Migration {
             id: crate::forwarded_question::MIGRATION_ID.into(),
             apply: crate::forwarded_question::migrate,
-        },
-        Migration {
-            id: driver_allocation::traffic_split_migration::MIGRATION_ID.into(),
-            apply: driver_allocation::traffic_split_migration::migrate,
         },
         Migration {
             id: "20261215_0200_friendly_merge_retry".into(),
@@ -884,10 +800,6 @@ pub(super) fn all() -> Vec<Migration> {
             apply: legacy_store_cleanup::migrate,
         },
         Migration {
-            id: deferred_scope_owner_gate::MIGRATION_ID.into(),
-            apply: deferred_scope_owner_gate::migrate,
-        },
-        Migration {
             id: merge_blocking::MIGRATION_ID.into(),
             apply: merge_blocking::migrate,
         },
@@ -968,10 +880,6 @@ pub(super) fn all() -> Vec<Migration> {
             apply: crate::merge_request_ended::migrate,
         },
         Migration {
-            id: deferred_scope::MIGRATE_ATTENTIONS_ID.into(),
-            apply: deferred_scope::migrate_open_attentions,
-        },
-        Migration {
             id: "20261117_0212_no_op_completion_ready".into(),
             apply: |conn| {
                 if !table_has_column(conn, "worker_proposals", "no_op_completion_ready")? {
@@ -983,10 +891,6 @@ pub(super) fn all() -> Vec<Migration> {
         Migration {
             id: crate::review::non_blocking_finding_routing::MIGRATION_ID.into(),
             apply: crate::review::non_blocking_finding_routing::migrate,
-        },
-        Migration {
-            id: conflict_mismatch::OPERATOR_FORCED_ADMISSION_MIGRATION_ID.into(),
-            apply: conflict_mismatch::migrate_operator_forced_admission,
         },
         Migration {
             id: "20261215_0600_operator_question_ci_rerun".into(),
@@ -1357,14 +1261,6 @@ pub(super) fn all() -> Vec<Migration> {
             apply: crate::review_waiting::migrate_scope_decision_invalidation,
         },
         Migration {
-            id: "20261030_0900_sol_default_full_share".into(),
-            apply: driver_allocation::sol_selection::migrate_default_full_share,
-        },
-        Migration {
-            id: "20261029_0420_sol_selection".into(),
-            apply: driver_allocation::sol_selection::migrate,
-        },
-        Migration {
             id: spoke_projection::APPLIED_WRITES_MIGRATION_ID.into(),
             apply: spoke_projection::migrate_applied_writes,
         },
@@ -1387,10 +1283,6 @@ pub(super) fn all() -> Vec<Migration> {
         Migration {
             id: spoke_projection::TURN_STATE_MIGRATION_ID.into(),
             apply: spoke_projection::migrate_turn_state,
-        },
-        Migration {
-            id: crate::auto_stop_notice::MIGRATION_ID.into(),
-            apply: crate::auto_stop_notice::migrate,
         },
         Migration {
             id: task_status_audit::DEFERRED_MIGRATION_ID.into(),
@@ -1441,14 +1333,6 @@ pub(super) fn all() -> Vec<Migration> {
             apply: recurring_read_indexes::migrate_periodic_sweep,
         },
         Migration {
-            id: cost_report_db::DURATION_WINDOW_INDEX_MIGRATION_ID.into(),
-            apply: cost_report_db::migrate_duration_window_index,
-        },
-        Migration {
-            id: cost_report_db::EXPERIMENT_DURATION_INDEXES_MIGRATION_ID.into(),
-            apply: cost_report_db::migrate_experiment_duration_indexes,
-        },
-        Migration {
             id: "20261029_0735_work_executions_item_kind_status_finished_idx".into(),
             apply: |conn| {
                 conn.execute_batch(WORK_EXECUTIONS_ITEM_KIND_STATUS_FINISHED_INDEX)?;
@@ -1460,20 +1344,8 @@ pub(super) fn all() -> Vec<Migration> {
             apply: work_provenance::migrate,
         },
         Migration {
-            id: creation_triggers::MIGRATION_ID.into(),
-            apply: creation_triggers::migrate,
-        },
-        Migration {
             id: work_item_history_timestamps::MIGRATION_ID.into(),
             apply: work_item_history_timestamps::migrate,
-        },
-        Migration {
-            id: bg_cross_product_target::MIGRATION_ID.into(),
-            apply: bg_cross_product_target::migrate,
-        },
-        Migration {
-            id: cost_report_db::USAGE_WINDOW_INDEX_MIGRATION_ID.into(),
-            apply: cost_report_db::migrate_usage_window_index,
         },
         Migration {
             id: recurring_read_indexes::WORK_RUNS_CREATED_AT_INDEX_MIGRATION_ID.into(),

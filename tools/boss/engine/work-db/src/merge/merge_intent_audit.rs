@@ -16,7 +16,7 @@ pub(crate) fn migrate(conn: &Connection) -> Result<()> {
             WHERE property = 'merge_intent';",
     )?;
     for spec in LIFECYCLE_TRIGGER_SPECS {
-        install_one_lifecycle_trigger(conn, spec, false)?;
+        install_one_lifecycle_trigger(conn, spec)?;
     }
     // Older requests have no recoverable caller or intermediate history. Keep
     // their stored final state visible without inventing lifecycle events.
@@ -153,39 +153,18 @@ const LIFECYCLE_TRIGGER_SPECS: &[LifecycleTriggerSpec] = &[
     },
 ];
 
-fn install_one_lifecycle_trigger(conn: &Connection, spec: &LifecycleTriggerSpec, with_provenance: bool) -> Result<()> {
+fn install_one_lifecycle_trigger(conn: &Connection, spec: &LifecycleTriggerSpec) -> Result<()> {
     let detail = if spec.table == "merge_intents" {
         "CASE WHEN NEW.reason = 'new_request' THEN 'A newer merge request replaced this request.' ELSE NEW.detail END"
     } else {
         "NULL"
     };
-    let origin = if spec.table == "merge_intents" {
-        "NEW.origin"
-    } else {
-        "(SELECT origin FROM merge_intents WHERE work_item_id = NEW.work_item_id AND pr_url = NEW.pr_url ORDER BY (status = 'active') DESC, CAST(created_at AS INTEGER) DESC, rowid DESC LIMIT 1)"
-    };
-    let decision_id = if spec.table == "merge_intents" {
-        "NEW.decision_id"
-    } else {
-        "(SELECT decision_id FROM merge_intents WHERE work_item_id = NEW.work_item_id AND pr_url = NEW.pr_url ORDER BY (status = 'active') DESC, CAST(created_at AS INTEGER) DESC, rowid DESC LIMIT 1)"
-    };
-    let payload = if with_provenance {
-        format!(
-            "json_object('event', {event}, 'intent_id', NEW.id, 'pr_url', NEW.pr_url,
-                        'head_sha', {head}, 'surface', 'engine_internal',
-                        'origin', {origin}, 'decision_id', {decision_id},
-                        'policy_digest', (SELECT policy_digest FROM auto_merge_decisions WHERE id = {decision_id}))",
-            event = spec.event,
-            head = spec.head,
-        )
-    } else {
-        format!(
-            "json_object('event', {event}, 'intent_id', NEW.id, 'pr_url', NEW.pr_url,
+    let payload = format!(
+        "json_object('event', {event}, 'intent_id', NEW.id, 'pr_url', NEW.pr_url,
                         'head_sha', {head}, 'surface', 'engine_internal')",
-            event = spec.event,
-            head = spec.head,
-        )
-    };
+        event = spec.event,
+        head = spec.head,
+    );
     conn.execute_batch(&format!(
         "CREATE TRIGGER IF NOT EXISTS merge_lifecycle_{name} AFTER {operation} ON {table}
          WHEN {condition} BEGIN
@@ -206,15 +185,7 @@ fn install_one_lifecycle_trigger(conn: &Connection, spec: &LifecycleTriggerSpec,
     Ok(())
 }
 
-/// Recreate lifecycle observers after origin and decision columns exist.
-pub(crate) fn install_lifecycle_triggers_with_provenance(conn: &Connection) -> Result<()> {
-    drop_lifecycle_triggers(conn)?;
-    for spec in LIFECYCLE_TRIGGER_SPECS {
-        install_one_lifecycle_trigger(conn, spec, true)?;
-    }
-    Ok(())
-}
-
+#[cfg(test)]
 pub(crate) fn drop_lifecycle_triggers(conn: &Connection) -> Result<()> {
     let names: Vec<String> = conn
         .prepare("SELECT name FROM sqlite_master WHERE type = 'trigger' AND name LIKE 'merge_lifecycle_%'")?

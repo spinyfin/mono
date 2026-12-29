@@ -22,9 +22,9 @@ The missing-id refusal has a kill switch, the engine feature flag `db_schema_flo
 db_schema_floor_check = false
 ```
 
-With the flag off, a ledger missing a floor id has its pending migrations run as before. A database with no `schema_migrations` table is still refused.
+With the flag off, a ledger missing a floor id has its pending migrations run. Floor migrations whose functions have been deleted (`SQUASHED` in the registry) are only recorded, so they no longer upgrade such a database. A database with no `schema_migrations` table is still refused.
 
-Frozen ids `00000000_0000_vNNN_name` stay in the registry so an up-to-date database opens normally. They preserve the integer order: versions 1–32 identify the earlier 1.0.707 squash (their apply functions are no-ops), version 57 had no separate schema step, and the remaining entries preserve the historical upgrade operations through version 60. New migrations never extend the integer history. There is no integer-version bootstrap: a database without a ledger is below the floor.
+Frozen ids `00000000_0000_vNNN_name` stay in the registry so an up-to-date database opens normally. They preserve the integer order: versions 1–32 identify the earlier 1.0.707 squash (their apply functions are no-ops), version 57 had no separate schema step, and the remaining entries preserve the historical upgrade operations through version 60, or are listed in `SQUASHED` once their functions are deleted. New migrations never extend the integer history. There is no integer-version bootstrap: a database without a ledger is below the floor.
 
 Downgrading to an older engine requires restoring a compatible database backup along with the older binary. A database last written by a binary older than 1.0.1550 must be opened with 1.0.1550 (or any later release that still upgrades from that floor) before this binary will accept it.
 

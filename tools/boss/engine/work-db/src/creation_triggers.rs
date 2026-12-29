@@ -13,21 +13,7 @@ use crate::schema_init::table_exists;
 use crate::work_provenance::{is_enabled, to_rusqlite_error};
 use crate::{Result, WorkDb};
 
-pub(crate) const MIGRATION_ID: &str = "20261217_1200_work_item_creation_triggers";
-
 const TABLE: &str = "work_item_creation_triggers";
-
-pub(crate) fn migrate(conn: &Connection) -> Result<()> {
-    conn.execute_batch(
-        "CREATE TABLE IF NOT EXISTS work_item_creation_triggers (
-             work_item_id TEXT PRIMARY KEY,
-             kind         TEXT NOT NULL,
-             trigger_json TEXT NOT NULL,
-             recorded_at  TEXT NOT NULL
-         );",
-    )?;
-    Ok(())
-}
 
 impl WorkDb {
     /// What causes the rows made by materializing planner run `planner_run_id`

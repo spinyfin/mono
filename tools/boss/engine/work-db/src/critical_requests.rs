@@ -3,22 +3,6 @@
 use super::*;
 use anyhow::ensure;
 
-pub(super) fn migrate(conn: &Connection) -> Result<()> {
-    conn.execute_batch(
-        "CREATE TABLE IF NOT EXISTS critical_requests (
-            id TEXT PRIMARY KEY, items TEXT NOT NULL, ask TEXT NOT NULL,
-            expires_at INTEGER NOT NULL, resolved_at TEXT, confirmed_by TEXT
-        );
-        CREATE INDEX IF NOT EXISTS critical_requests_pending ON critical_requests(expires_at) WHERE resolved_at IS NULL;
-        CREATE TABLE IF NOT EXISTS critical_request_changes (
-            request_id TEXT NOT NULL REFERENCES critical_requests(id),
-            work_item_id TEXT NOT NULL, previous_priority TEXT NOT NULL,
-            PRIMARY KEY(request_id, work_item_id)
-        );",
-    )?;
-    Ok(())
-}
-
 impl WorkDb {
     pub fn request_critical(&self, ids: &[String], ask: &str) -> Result<String> {
         ensure!(!ids.is_empty() && ids.len() <= 50, "select between one and fifty items");
@@ -152,15 +136,6 @@ mod tests {
             })
             .collect();
         (dir, db, ids)
-    }
-
-    #[test]
-    fn migration_replay_preserves_pending_authorization() {
-        let (_dir, db, ids) = fixture();
-        let id = db.request_critical(&ids, "both critical").unwrap();
-        migrate(&db.connect().unwrap()).unwrap();
-        assert_eq!(db.list_critical_requests().unwrap()[0]["id"], id);
-        assert_eq!(db.resolve_critical_request(&id, true).unwrap(), ids);
     }
 
     #[test]

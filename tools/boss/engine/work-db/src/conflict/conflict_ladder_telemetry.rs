@@ -1,15 +1,6 @@
 //! Durable ladder decisions; history preserves intermediate tiers and retries.
 use crate::*;
 
-pub(crate) fn migrate(conn: &Connection) -> Result<()> {
-    for column in ["ladder_outcomes", "ladder_reason"] {
-        if !schema_init::table_has_column(conn, "conflict_resolutions", column)? {
-            conn.execute_batch(&format!("ALTER TABLE conflict_resolutions ADD COLUMN {column} TEXT"))?;
-        }
-    }
-    Ok(())
-}
-
 impl WorkDb {
     /// Append one completed tier decision and count it using bounded labels.
     /// Reasons are data, never metric names (command errors have high cardinality).
@@ -143,45 +134,6 @@ pub(crate) fn annotate_latest_ladder_outcome_in_tx(
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn upgrade_preserves_historical_rows_without_inventing_reasons() {
-        let conn = Connection::open_in_memory().unwrap();
-        conn.execute_batch(
-            "CREATE TABLE conflict_resolutions (id TEXT PRIMARY KEY, failure_reason TEXT);
-             INSERT INTO conflict_resolutions VALUES ('old', 'push failed');",
-        )
-        .unwrap();
-        migrate(&conn).unwrap();
-        migrate(&conn).unwrap();
-        let historical: (String, Option<String>, Option<String>) = conn
-            .query_row(
-                "SELECT failure_reason, ladder_outcomes, ladder_reason FROM conflict_resolutions WHERE id = 'old'",
-                [],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-            )
-            .unwrap();
-        assert_eq!(historical, ("push failed".into(), None, None));
-    }
-
-    #[test]
-    fn upgrade_completes_partial_columns_without_losing_decisions() {
-        let conn = Connection::open_in_memory().unwrap();
-        conn.execute_batch(
-            "CREATE TABLE conflict_resolutions (id TEXT PRIMARY KEY, ladder_outcomes TEXT);
-             INSERT INTO conflict_resolutions VALUES ('old', '[]');",
-        )
-        .unwrap();
-        migrate(&conn).unwrap();
-        let saved: (String, Option<String>) = conn
-            .query_row(
-                "SELECT ladder_outcomes, ladder_reason FROM conflict_resolutions",
-                [],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )
-            .unwrap();
-        assert_eq!(saved, ("[]".into(), None));
-    }
 
     #[test]
     fn ci_merge_rebase_counters_are_withheld_until_reclassified_as_conflict() {
