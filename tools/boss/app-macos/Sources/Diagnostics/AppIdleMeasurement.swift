@@ -34,12 +34,17 @@ struct AppIdleTypingSample: Sendable {
     let scheduleCpuMs: [Double]
     let workMs: [Double]
     let workCpuMs: [Double]
+    let insertMs: [Double]
+    let layoutMs: [Double]
+    let stalls: [String]
     let mainCPUMs: Double
     let wallMs: Double
     let replayedEvents: Int
     let host: String
     let processors: Int
     let loadAverage: (Double, Double, Double)
+
+    var failureDetails: String { ([line] + stalls).joined(separator: "\n") }
 
     var inputs: Int { latenciesMs.count }
     var p95Ms: Double { Self.percentile(latenciesMs, 95) }
@@ -98,6 +103,8 @@ struct AppIdleTypingSample: Sendable {
             "schedule_cpu_ms=\(scheduleCpuMs.map(Self.field).joined(separator: ","))",
             "work_ms=\(workMs.map(Self.field).joined(separator: ","))",
             "work_cpu_ms=\(workCpuMs.map(Self.field).joined(separator: ","))",
+            "insert_ms=\(insertMs.map(Self.field).joined(separator: ","))",
+            "layout_ms=\(layoutMs.map(Self.field).joined(separator: ","))",
             "schedule_p95_ms=\(Self.field(scheduleP95Ms))",
             "schedule_max_ms=\(Self.field(scheduleMaxMs))",
             "work_p95_ms=\(Self.field(workP95Ms))",
@@ -212,7 +219,7 @@ final class AppIdleMeasurement {
 /// Owns a send right for the measured thread, so the replay queue reads main
 /// thread CPU rather than its own. Retained until the final input is drained.
 final class AppIdleThreadCPU: @unchecked Sendable {
-    private let thread = mach_thread_self()
+    let thread = mach_thread_self()
 
     deinit { mach_port_deallocate(mach_task_self_, thread) }
 
@@ -221,7 +228,9 @@ final class AppIdleThreadCPU: @unchecked Sendable {
         return (end - start) * 1_000
     }
 
-    func seconds() throws -> Double {
+    func seconds() throws -> Double { try snapshot().seconds }
+
+    func snapshot() throws -> (seconds: Double, runState: Int32) {
         var info = thread_basic_info()
         var count = mach_msg_type_number_t(MemoryLayout<thread_basic_info>.size / MemoryLayout<integer_t>.size)
         let status = withUnsafeMutablePointer(to: &info) {
@@ -230,8 +239,9 @@ final class AppIdleThreadCPU: @unchecked Sendable {
             }
         }
         guard status == KERN_SUCCESS else { throw NSError(domain: "MainThreadCPU", code: Int(status)) }
-        return Double(info.user_time.seconds + info.system_time.seconds)
+        let seconds = Double(info.user_time.seconds + info.system_time.seconds)
             + Double(info.user_time.microseconds + info.system_time.microseconds) / 1_000_000
+        return (seconds, info.run_state)
     }
 }
 

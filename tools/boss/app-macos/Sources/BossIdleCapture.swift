@@ -141,15 +141,24 @@ final class BossIdleScenario {
         var scheduleCpuMs: [Double] = []
         var workMs: [Double] = []
         var workCpuMs: [Double] = []
+        var insertMs: [Double] = []
+        var layoutMs: [Double] = []
+        let watchdog = AppIdleTypingWatchdog()
+        defer { _ = watchdog.finish() }
         let probe = try AppIdleMeasurement()
         let mainThread = AppIdleThreadCPU()
         let insert: @MainActor (UInt64, Double?) -> Void = { sent, cpuSent in
             let started = DispatchTime.now().uptimeNanoseconds
             let cpuBefore = try? mainThread.seconds()
-            input.insertText("x", replacementRange: NSRange(location: NSNotFound, length: 0))
-            host.layoutSubtreeIfNeeded()
+            let timing = watchdog.measure(key: latencies.count) {
+                input.insertText("x", replacementRange: NSRange(location: NSNotFound, length: 0))
+            } layout: {
+                host.layoutSubtreeIfNeeded()
+            }
             let cpuAfter = try? mainThread.seconds()
             let ended = DispatchTime.now().uptimeNanoseconds
+            insertMs.append(timing.insertMs)
+            layoutMs.append(timing.layoutMs)
             scheduleMs.append(Double(started - sent) / 1_000_000)
             workMs.append(Double(ended - started) / 1_000_000)
             scheduleCpuMs.append(AppIdleThreadCPU.milliseconds(from: cpuSent, to: cpuBefore))
@@ -187,6 +196,9 @@ final class BossIdleScenario {
             scheduleCpuMs: scheduleCpuMs,
             workMs: workMs,
             workCpuMs: workCpuMs,
+            insertMs: insertMs,
+            layoutMs: layoutMs,
+            stalls: watchdog.finish(),
             mainCPUMs: cpuPercent / 100 * wall * 1000,
             wallMs: wall * 1000,
             replayedEvents: Int(measured["engine_events"] ?? 0),
