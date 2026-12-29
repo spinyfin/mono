@@ -2079,7 +2079,7 @@ final class TokenUsageByStageTests: XCTestCase {
         var derivedReport = TokenUsageByStageFixtures.report(.partial)
         derivedReport.overall.creditDerivedUsd = [derived]
         let derivedNote = TokenUsageStageFormatter.coverageNote(derivedReport, estimateRequested: true)
-        XCTAssertTrue(derivedNote.exclusions.contains("excluded from tokens, included in dollars as a derived value"))
+        XCTAssertTrue(derivedNote.exclusions.contains("Kiro runs with recorded credits are included in dollars as a derived value; runs without recorded credits are not priced."))
         XCTAssertTrue(derivedNote.footnotes.contains { $0.contains("configured per-credit rate as a derived view") })
     }
 }

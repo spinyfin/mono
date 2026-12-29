@@ -93,7 +93,7 @@ enum TokenUsageKiroDerivedComponentScene {
                     connected: true,
                     requestedGroupBy: .driver,
                     initial: TokenUsageOverTimeInitial(
-                        usdNormalizer: .perRun,
+                        usdNormalizer: .perCompletedExecution,
                         tokensByClass: false,
                         hover: TokenUsageHover(bucketIndex: 2, card: .usd)
                     )
@@ -406,7 +406,7 @@ enum TokenUsageKiroDerivedComponentScene {
                 executionsCompleted: 2,
                 group: "kiro",
                 measurement: kiroOnlyMeasurement(runs: 4, derived: kiroDerived),
-                ratios: UsageRatios(usdPerRun: kiroUsd / 4.0),
+                ratios: UsageRatios(usdPerPr: kiroUsd / 2.0, usdPerCompletedExecution: kiroUsd / 2.0),
                 tasksCompleted: 1,
                 tasksCompletedCost: .empty,
                 shareOfBucketTotalTokens: nil
@@ -422,7 +422,7 @@ enum TokenUsageKiroDerivedComponentScene {
                     runsMeasured: 4, runsTotal: 4, runsUnmeasured: 0, runsZero: 0,
                     totalTokens: Int64(1_000_000 * scale), estimatedUsd: claudeUsd
                 ),
-                ratios: UsageRatios(tokensPerRun: 250_000 * scale, usdPerRun: claudeUsd / 4.0),
+                ratios: UsageRatios(tokensPerRun: 250_000 * scale, usdPerRun: claudeUsd / 4.0, usdPerCompletedExecution: claudeUsd / 2.0, usdPerActiveHour: claudeUsd),
                 tasksCompleted: 1,
                 tasksCompletedCost: .empty,
                 shareOfBucketTotalTokens: 1.0

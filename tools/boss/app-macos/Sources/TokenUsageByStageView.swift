@@ -58,7 +58,7 @@ enum TokenUsageStageFormatter {
             reasons.append("Some runs recorded only some token classes, so their totals are floors.")
         }
         let exclusions = hasDerived
-            ? "Excluded from every figure: \(countPhrase(unmeasured, "unmeasured run")) (no recorded tokens). \(countPhrase(credit, "credit-billed (Kiro) run")) (billed in credits, not tokens): excluded from tokens, included in dollars as a derived value."
+            ? "Excluded from every figure: \(countPhrase(unmeasured, "unmeasured run")) (no recorded tokens). \(countPhrase(credit, "credit-billed (Kiro) run")) (billed in credits, not tokens): excluded from tokens. Kiro runs with recorded credits are included in dollars as a derived value; runs without recorded credits are not priced."
             : "Excluded from every figure: \(countPhrase(unmeasured, "unmeasured run")) (no recorded tokens) and \(countPhrase(credit, "credit-billed (Kiro) run")) (billed in credits, not tokens)."
         var footnotes: [String] = []
         if estimateRequested {

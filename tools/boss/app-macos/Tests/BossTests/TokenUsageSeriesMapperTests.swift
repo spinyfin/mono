@@ -961,64 +961,58 @@ final class TokenUsageSeriesMapperTests: XCTestCase {
     }
 
     func testKiroDerivedSeriesNormalizesHoverAndSwitchesCaption() {
-        // Without creditDerivedUsd, today's wording is preserved.
         let absent = makeMapper(report(buckets: [(day0, [cell(measurement: measurement(usd: 2.0))])]))
         XCTAssertFalse(absent.hasCreditDerivedUsd)
         XCTAssertTrue(absent.usdCaption(.total).contains("Unpriceable and credit-billed runs are not priced."))
-        XCTAssertEqual(absent.hoverUsd(0, normalizer: .total).rows.first?.value, "est. $2.00")
+        XCTAssertEqual(absent.hoverUsd(0).rows.first?.value, "est. $2.00")
 
-        // Kiro-only bucket (4 runs, 16 credits at $0.04/credit = $0.64 total, $0.16/run).
-        var kiroOnly = measurement(measured: 0, total: 4, tokens: 0, input: nil, output: nil, cacheWrite: nil, cacheRead: nil, usd: 0.64)
-        kiroOnly.runsExcludedCreditBilled = 4
-        kiroOnly.creditDerivedUsd = [
-            CreditUsdDerivation(unit: "kiro_credit", credits: 16, usdPerCredit: 0.04, usd: 0.64),
-        ]
-        let kiroMapper = makeMapper(report(buckets: [(day0, [
-            cell("kiro", measurement: kiroOnly, ratios: UsageRatios(usdPerPr: 0.32, usdPerRun: 0.16, usdPerActiveHour: 0.64)),
+        // Credit-only runs have no measured worker-run or active-hour divisor.
+        var kiro = measurement(measured: 0, total: 4, tokens: 0, input: nil, output: nil, cacheWrite: nil, cacheRead: nil, usd: 0.64)
+        kiro.agentActiveMs = nil
+        kiro.runsWithActiveTime = 0
+        kiro.runsExcludedCreditBilled = 4
+        kiro.creditDerivedUsd = [CreditUsdDerivation(unit: "kiro_credit", credits: 16, usdPerCredit: 0.04, usd: 0.64)]
+        let mapper = makeMapper(report(buckets: [(day0, [
+            cell("kiro", measurement: kiro, ratios: UsageRatios(usdPerPr: 0.32), prs: 2),
         ])]))
-        XCTAssertTrue(kiroMapper.hasCreditDerivedUsd)
-        XCTAssertTrue(kiroMapper.usdCaption(.total).contains("Kiro is excluded from tokens but included in dollars as a derived value"))
-        XCTAssertFalse(kiroMapper.usdCaption(.total).contains("credit-billed runs are not priced"))
-        XCTAssertEqual(
-            kiroMapper.hoverUsd(0, normalizer: .total).rows.first?.value,
-            "≈ $0.64 (16 credits at $0.04/credit)"
-        )
-        XCTAssertEqual(
-            kiroMapper.hoverUsd(0, normalizer: .perRun).rows.first?.value,
-            "≈ $0.16 (4 credits at $0.04/credit) / run"
-        )
-        XCTAssertEqual(
-            kiroMapper.hoverUsd(0, normalizer: .perPr).rows.first?.value,
-            "≈ $0.32 (8 credits at $0.04/credit) / PR"
-        )
+        XCTAssertTrue(mapper.hasCreditDerivedUsd)
+        XCTAssertTrue(mapper.usdCaption(.total).contains("Kiro runs with recorded credits are included in dollars as a derived value"))
+        XCTAssertTrue(mapper.usdCaption(.total).contains("runs without recorded credits are not priced"))
+        XCTAssertEqual(mapper.hoverUsd(0).rows.first?.value, "≈ $0.64 (16 credits at $0.04/credit)")
+        XCTAssertEqual(mapper.hoverUsd(0, normalizer: .perPr).rows.first?.value, "≈ $0.32 (8 credits at $0.04/credit) / PR")
+        for normalizer in [UsageUsdNormalizer.perRun, .perActiveHour] {
+            XCTAssertEqual(mapper.hoverUsd(0, normalizer: normalizer).rows.first?.value, "no value (zero denominator or not priced)")
+        }
+        kiro.estimatedUsdPartial = true
+        let partial = makeMapper(report(buckets: [(day0, [cell("kiro", measurement: kiro, ratios: UsageRatios(usdPerPr: 0.32), prs: 2)])]))
+        XCTAssertEqual(partial.hoverUsd(0, normalizer: .perPr).rows.first?.value, "≥ ≈ $0.32 (8 credits at $0.04/credit) / PR (some usage not priced)")
+    }
 
-        // Kiro-only + partial keeps ≥ marker on normalized hover.
-        var kiroPartial = kiroOnly
-        kiroPartial.estimatedUsdPartial = true
-        let partialMapper = makeMapper(report(buckets: [(day0, [
-            cell("kiro", measurement: kiroPartial, ratios: UsageRatios(usdPerRun: 0.16)),
+    func testWorkerNormalizersExcludeCoordinatorSpendFromDerivedScaling() {
+        // $4 measured worker + $1 Kiro + $5 coordinator; only the measured worker has one active hour.
+        var mixed = measurement(measured: 2, total: 3, tokens: 10_000, usd: 10)
+        mixed.agentActiveMs = 3_600_000
+        mixed.runsWithActiveTime = 1
+        mixed.runsExcludedCreditBilled = 1
+        mixed.creditDerivedUsd = [CreditUsdDerivation(unit: "kiro_credit", credits: 25, usdPerCredit: 0.04, usd: 1)]
+        let mapper = makeMapper(report(buckets: [(day0, [
+            cell(measurement: mixed, ratios: UsageRatios(usdPerPr: 5, usdPerRun: 5, usdPerCompletedExecution: 2.5, usdPerActiveHour: 4), executions: 2, prs: 2),
         ])]))
-        XCTAssertEqual(
-            partialMapper.hoverUsd(0, normalizer: .perRun).rows.first?.value,
-            "≥ ≈ $0.16 (4 credits at $0.04/credit) / run (some usage not priced)"
-        )
+        XCTAssertEqual(mapper.hoverUsd(0).rows.first?.value, "est. $10.00 (includes derived: ≈ $1.00 (25 credits at $0.04/credit))")
+        XCTAssertEqual(mapper.hoverUsd(0, normalizer: .perPr).rows.first?.value, "est. $5.00 / PR (includes derived: ≈ $0.50 (12.5 credits at $0.04/credit))")
+        XCTAssertEqual(mapper.hoverUsd(0, normalizer: .perCompletedExecution).rows.first?.value, "est. $2.50 / execution (includes derived: ≈ $0.50 (12.5 credits at $0.04/credit))")
+        XCTAssertEqual(mapper.hoverUsd(0, normalizer: .perRun).rows.first?.value, "est. $5.00 / run (includes derived Kiro dollars)")
+        XCTAssertEqual(mapper.hoverUsd(0, normalizer: .perActiveHour).rows.first?.value, "est. $4.00 / active hour")
+        XCTAssertFalse(mapper.usdCaption(.perActiveHour).contains("included in dollars"))
+        XCTAssertTrue(mapper.usdCaption(.perActiveHour).contains("Kiro runs are excluded"))
+    }
 
-        // Mixed bucket scales derived portion proportionally for normalized hover.
-        var mixed = measurement(measured: 2, total: 4, tokens: 10_000, usd: 4.0)
-        mixed.runsExcludedCreditBilled = 2
-        mixed.creditDerivedUsd = [
-            CreditUsdDerivation(unit: "kiro_credit", credits: 25, usdPerCredit: 0.04, usd: 1.0),
-        ]
-        let mixedMapper = makeMapper(report(buckets: [(day0, [
-            cell("(all)", measurement: mixed, ratios: UsageRatios(usdPerRun: 1.0)),
-        ])]))
-        XCTAssertEqual(
-            mixedMapper.hoverUsd(0, normalizer: .total).rows.first?.value,
-            "est. $4.00 (includes derived: ≈ $1.00 (25 credits at $0.04/credit))"
-        )
-        XCTAssertEqual(
-            mixedMapper.hoverUsd(0, normalizer: .perRun).rows.first?.value,
-            "est. $1.00 / run (includes derived: ≈ $0.25 (6.25 credits at $0.04/credit))"
-        )
+    func testCompletedTaskDerivedHoverUsesCompletedChainCost() {
+        var chain = measurement(usd: 6)
+        chain.creditDerivedUsd = [CreditUsdDerivation(unit: "kiro_credit", credits: 50, usdPerCredit: 0.04, usd: 2)]
+        var completed = cell(measurement: measurement(usd: 100), ratios: UsageRatios(usdPerCompletedTask: 3), tasks: 2)
+        completed.tasksCompletedCost = chain
+        let mapper = makeMapper(report(buckets: [(day0, [completed])]))
+        XCTAssertEqual(mapper.hoverUsd(0, normalizer: .perCompletedTask).rows.first?.value, "est. $3.00 / task (includes derived: ≈ $1.00 (25 credits at $0.04/credit))")
     }
 }

@@ -87,8 +87,10 @@ enum UsageUsdNormalizer: String, CaseIterable, Identifiable, Sendable {
     }
 
     func caption(creditDerived: Bool) -> String {
-        let estimate = creditDerived
-            ? "ESTIMATE, not billing truth. Includes API-equivalent estimates for subscription drivers. Kiro is excluded from tokens but included in dollars as a derived value (credits × configured rate); other unpriceable runs are not priced."
+        let estimate = creditDerived && self == .perActiveHour
+            ? "ESTIMATE, not billing truth. Includes API-equivalent estimates for subscription drivers. Kiro runs are excluded from this active-hour figure because they have no measured tokens and active time."
+            : creditDerived
+            ? "ESTIMATE, not billing truth. Includes API-equivalent estimates for subscription drivers. Kiro is excluded from tokens. Kiro runs with recorded credits are included in dollars as a derived value (credits × configured rate); runs without recorded credits are not priced. Other unpriceable runs are not priced."
             : "ESTIMATE, not billing truth. Includes API-equivalent estimates for subscription drivers. Unpriceable and credit-billed runs are not priced."
         let rule: String
         switch self {
@@ -881,24 +883,30 @@ struct UsageSeriesMapper {
                 fallbackCause = nil
             }
             let normalizedValue = normalizer.value(cell)
+            let scale: Double?
+            switch normalizer {
+            case .total:
+                scale = 1
+            case .perPr, .perCompletedTask:
+                if let normalizedValue, let total = measurement.estimatedUsd, total > 0 {
+                    scale = normalizedValue / total
+                } else {
+                    scale = nil
+                }
+            case .perCompletedExecution:
+                // This numerator excludes coordinator spend, unlike the cell total.
+                scale = cell.executionsCompleted > 0 ? 1 / Double(cell.executionsCompleted) : nil
+            case .perRun, .perActiveHour:
+                // The worker-run divisor is absent from the wire. Active-hour
+                // spend excludes credit-only runs entirely.
+                scale = nil
+            }
             let derived: [CreditUsdDerivation]
-            if normalizer == .total {
-                derived = measurement.creditDerivedUsd
-            } else if let normalizedValue,
-                      let total = measurement.estimatedUsd,
-                      total > 0,
-                      (normalizedValue / total).isFinite
-            {
-                // The engine does not send a separate normalized credit-derived
-                // breakdown, so scale the cell's derived portion by the same
-                // ratio as the normalized dollar figure beside it.
-                let scale = normalizedValue / total
+            if let scale, scale.isFinite {
                 derived = measurement.creditDerivedUsd.map { entry in
                     CreditUsdDerivation(
-                        unit: entry.unit,
-                        credits: entry.credits * scale,
-                        usdPerCredit: entry.usdPerCredit,
-                        usd: entry.usd * scale
+                        unit: entry.unit, credits: entry.credits * scale,
+                        usdPerCredit: entry.usdPerCredit, usd: entry.usd * scale
                     )
                 }
             } else {
@@ -915,7 +923,9 @@ struct UsageSeriesMapper {
                 creditDerived: derived,
                 unit: normalizer.unitLabel
             ) {
-                value = figure.isUnknown ? (figure.annotation ?? "not priced") : figure.display
+                let disclosure = normalizer == .perRun && !measurement.creditDerivedUsd.isEmpty && !figure.isUnknown
+                    ? " (includes derived Kiro dollars)" : ""
+                value = (figure.isUnknown ? (figure.annotation ?? "not priced") : figure.display) + disclosure
             } else {
                 value = "not priced"
             }

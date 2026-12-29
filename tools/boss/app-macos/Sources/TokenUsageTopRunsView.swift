@@ -41,6 +41,15 @@ struct TokenUsageTopRunsView: View {
     /// Asked to fetch a ranked run the Breakdown has not loaded.
     var onSelectRun: ((String) -> Void)? = nil
 
+    static func creditUsdColumnWidth(rows: [CostCreditTopRow], estimateUsd: Bool) -> (min: CGFloat, ideal: CGFloat) {
+        guard estimateUsd else { return (1, 1) }
+        return rows.contains { $0.creditDerivedUsd != nil } ? (220, 280) : (90, 160)
+    }
+
+    private var creditUsdColumnWidth: (min: CGFloat, ideal: CGFloat) {
+        Self.creditUsdColumnWidth(rows: report?.creditRows ?? [], estimateUsd: estimateUsd)
+    }
+
     @State private var selection: Set<String> = []
 
     var body: some View {
@@ -178,7 +187,7 @@ struct TokenUsageTopRunsView: View {
                 EmptyView()
             }
         }
-        .width(min: estimateUsd ? 220 : 1, ideal: estimateUsd ? 280 : 1)
+        .width(min: creditUsdColumnWidth.min, ideal: creditUsdColumnWidth.ideal)
     }
 
     // The columns that answer "what was it and what did it cost" come first, so

@@ -207,16 +207,7 @@ struct CreditUsdDerivation: Codable, Equatable, Hashable, Sendable {
         let amount = (usd > 0 && usd < 0.01)
             ? String(format: "$%.4f", usd)
             : String(format: "$%.2f", usd)
-        return "≈ \(amount) (\(Self.compact(credits)) credits at $\(Self.compact(usdPerCredit))/credit)"
-    }
-
-    private static func compact(_ value: Double) -> String {
-        guard value.isFinite else { return "unknown" }
-        if value == 0 { return "0" }
-        var formatted = String(format: "%.6f", value)
-        while formatted.hasSuffix("0") { formatted.removeLast() }
-        if formatted.hasSuffix(".") { formatted.removeLast() }
-        return formatted.isEmpty || formatted == "-0" ? "0" : formatted
+        return "≈ \(amount) (\(TokenUsageFormatter.creditAmount(credits)) credits at $\(TokenUsageFormatter.creditAmount(usdPerCredit))/credit)"
     }
 }
 

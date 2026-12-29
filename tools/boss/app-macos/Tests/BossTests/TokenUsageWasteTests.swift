@@ -76,7 +76,7 @@ final class TokenUsageWasteTests: XCTestCase {
         )
         XCTAssertEqual(
             TokenUsageWasteFormatter.exclusions(coverage, creditDerivedUsd: true),
-            "Left out of tokens and shares, though counted under Runs: unmeasured runs (no recorded tokens): 2 (also left out of USD); credit-billed (Kiro) runs: 2 (excluded from tokens and shares, included in dollars as a derived value)."
+            "Left out of tokens and shares, though counted under Runs: unmeasured runs (no recorded tokens): 2 (also left out of USD); credit-billed (Kiro) runs: 2 (excluded from tokens and shares). Kiro runs with recorded credits are included in dollars as a derived value; runs without recorded credits are not priced."
         )
     }
 }

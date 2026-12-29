@@ -2296,6 +2296,18 @@ struct TokenUsageInspector: View {
         }
     }
 
+    /// Preserve the inspector's concise estimate; subscription detail is shown elsewhere.
+    static func usdFigure(_ measurement: CostMeasurement) -> TokenUsageFormatter.Figure? {
+        TokenUsageFormatter.usd(
+            estimated: measurement.estimatedUsd,
+            partial: measurement.estimatedUsdPartial,
+            unpriceableCause: nil,
+            unpricedCauses: measurement.unpricedCauses,
+            unpricedShare: measurement.unpricedTokenShare,
+            creditDerived: measurement.creditDerivedUsd
+        )
+    }
+
     private func measurementBlock(
         _ title: String,
         _ measurement: CostMeasurement,
@@ -2330,7 +2342,7 @@ struct TokenUsageInspector: View {
                         .font(.caption.monospacedDigit())
                 }
             }
-            if let usd = TokenUsageFormatter.usd(measurement: measurement) {
+            if let usd = Self.usdFigure(measurement) {
                 Text(usd.display)
                     .font(.caption.monospacedDigit())
                     .foregroundStyle(usd.isUnknown ? .secondary : .primary)

@@ -365,7 +365,7 @@ enum TokenUsageWasteFormatter {
     /// columns leave them out.
     static func exclusions(_ coverage: UsageCoverage, creditDerivedUsd: Bool = false) -> String {
         if creditDerivedUsd {
-            return "Left out of tokens and shares, though counted under Runs: unmeasured runs (no recorded tokens): \(coverage.runsUnmeasured) (also left out of USD); credit-billed (Kiro) runs: \(coverage.runsExcludedCreditBilled) (excluded from tokens and shares, included in dollars as a derived value)."
+            return "Left out of tokens and shares, though counted under Runs: unmeasured runs (no recorded tokens): \(coverage.runsUnmeasured) (also left out of USD); credit-billed (Kiro) runs: \(coverage.runsExcludedCreditBilled) (excluded from tokens and shares). Kiro runs with recorded credits are included in dollars as a derived value; runs without recorded credits are not priced."
         }
         return "Left out of tokens, shares and USD, though counted under Runs: unmeasured runs (no recorded tokens): \(coverage.runsUnmeasured); credit-billed (Kiro) runs: \(coverage.runsExcludedCreditBilled)."
     }

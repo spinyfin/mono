@@ -15,6 +15,36 @@ final class TokenUsageCostFormatterTests: XCTestCase {
         XCTAssertEqual(TokenUsageFormatter.caveatLabel(code: "metered_usage", detail: nil), "metered tokens")
     }
 
+    @MainActor
+    func testLegacySubscriptionInspectorKeepsItsOriginalDollarText() {
+        var subscription = measurement(usd: 2.4)
+        subscription.subscriptionEstimatedUsd = 2.4
+        XCTAssertEqual(TokenUsageInspector.usdFigure(subscription)?.display, "est. $2.40")
+        subscription.creditDerivedUsd = [CreditUsdDerivation(unit: "kiro_credit", credits: 4, usdPerCredit: 0.04, usd: 0.16)]
+        subscription.estimatedUsd = 2.56
+        XCTAssertEqual(TokenUsageInspector.usdFigure(subscription)?.display, "est. $2.56 (includes derived: ≈ $0.16 (4 credits at $0.04/credit))")
+    }
+
+    @MainActor
+    func testCreditDollarColumnOnlyWidensForDerivedRows() {
+        let legacy = CostCreditTopRow(
+            executionId: "execution", runId: "run", workItemId: "work", shortId: nil,
+            kind: "implementation", name: "Credit run", status: "completed", driver: "kiro",
+            providerCredits: RunProviderCredits(unit: "kiro_credit", main: nil, auxiliary: nil, delegated: nil, basis: nil)
+        )
+        let narrow = TokenUsageTopRunsView.creditUsdColumnWidth(rows: [legacy], estimateUsd: true)
+        XCTAssertEqual(narrow.min, 90)
+        XCTAssertEqual(narrow.ideal, 160)
+        var derived = legacy
+        derived.creditDerivedUsd = CreditUsdDerivation(unit: "kiro_credit", credits: 4, usdPerCredit: 0.04, usd: 0.16)
+        let wide = TokenUsageTopRunsView.creditUsdColumnWidth(rows: [legacy, derived], estimateUsd: true)
+        XCTAssertEqual(wide.min, 220)
+        XCTAssertEqual(wide.ideal, 280)
+        let hidden = TokenUsageTopRunsView.creditUsdColumnWidth(rows: [derived], estimateUsd: false)
+        XCTAssertEqual(hidden.min, 1)
+        XCTAssertEqual(hidden.ideal, 1)
+    }
+
     // MARK: - Fixtures
 
     private func topRow(
