@@ -17,7 +17,7 @@ slot 16: baseline
 slot 17: baseline
 slot 18: baseline
 slot 19: baseline
-slot 20: baseline
+slot 20: experiment b
 slot 21: baseline
 slot 22: baseline
 slot 23: baseline
