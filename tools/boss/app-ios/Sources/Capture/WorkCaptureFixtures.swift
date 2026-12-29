@@ -9,6 +9,8 @@ import GRPCCore
 struct FixtureBoardTransport: BoardTransport {
     var capabilities: [String] = [BoardCapabilities.reviewGuide, BoardCapabilities.mergeWhenReady]
 
+    var scene: SimulatorCapture.Scene = .tabsReady
+
     static var fixtureProducts: [Boss_Client_V1_ProductSummary] {
         var mono = Boss_Client_V1_ProductSummary()
         mono.productID = "prod-mono"
@@ -26,7 +28,7 @@ struct FixtureBoardTransport: BoardTransport {
             cursor.seq = 1
 
             var snapshot = Boss_Client_V1_NavigatorSnapshot()
-            snapshot.cards = Self.fixtureCards(productID: productID)
+            snapshot.cards = captureCards(productID: productID)
                 .filter { sections.isEmpty || sections.contains($0.section) }
 
             var first = Boss_Client_V1_NavigatorFrame()
@@ -42,6 +44,50 @@ struct FixtureBoardTransport: BoardTransport {
             }
             try await Task.sleep(for: .seconds(3600))
         }
+    }
+
+    func captureCards(productID: String) -> [Boss_Client_V1_NavigatorCard] {
+        var cards = Self.fixtureCards(productID: productID)
+        if [.tabsMerging, .mergingSingle].contains(scene) {
+            guard var queued = cards.first(where: { $0.rootID == Self.mergeInProgressRootID }) else { return cards }
+            cards = cards.map { card in
+                var card = card
+                if card.rootID == Self.mergeInProgressRootID { card.sortKey = "0002" }
+                return card
+            }
+            queued.rootID = "task-queued"
+            queued.shortID = 42
+            queued.title = "Keep queue ordering in sync"
+            queued.merge.state = .inQueue
+            queued.mergeReadiness = "Merge: in queue"
+            queued.merge.detail = "Queued at position 1 on main."
+            queued.sortKey = "0001"
+            var repair = queued
+            repair.rootID = "task-repair"
+            repair.shortID = 43
+            repair.title = "Repair failing checks automatically"
+            repair.section = .working
+            repair.merge.state = .waiting
+            repair.mergeReadiness = "Merge: repairing checks"
+            repair.merge.detail = "Boss is repairing failing checks."
+            repair.sortKey = "0003"
+            var activity = Boss_Client_V1_NavigatorActivity()
+            activity.label = "Fixing CI"
+            repair.activities = [activity]
+            cards += [queued, repair]
+            if scene == .mergingSingle { return [queued] }
+        }
+        if scene == .mergingEmpty {
+            cards = cards.filter { ![.requested, .waiting, .inQueue, .merged].contains($0.merge.state) }
+        }
+        if !capabilities.contains(BoardCapabilities.mergeWhenReady) {
+            cards = cards.map { card in
+                var card = card
+                card.clearMerge()
+                return card
+            }
+        }
+        return cards
     }
 
     func getWorkItem(workItemID: String) async throws -> Boss_Client_V1_WorkItem {

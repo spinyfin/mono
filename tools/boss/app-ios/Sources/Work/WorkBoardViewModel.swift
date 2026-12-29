@@ -4,7 +4,7 @@ import Foundation
 import GRPCCore
 import Observation
 
-/// State and actions for the read-only In Progress and Ready to Merge tabs.
+/// State and actions for the In Progress, Ready and Merging tabs.
 ///
 /// Follows one product's `BoardService.WatchNavigator` stream across both v1
 /// sections (`working` and `ready`) so cards moving between tabs update
@@ -14,6 +14,7 @@ import Observation
 final class WorkBoardViewModel {
     private(set) var selectedProductID: String?
     private(set) var store: NavigatorStreamStore?
+    private var mergeCapability = false
     private(set) var products: [Boss_Client_V1_ProductSummary] = []
 
     @ObservationIgnored private let transport: any BoardTransport
@@ -28,14 +29,38 @@ final class WorkBoardViewModel {
         self.transport = transport
     }
 
-    /// Cards currently in `NavigatorSection.working`, preserving engine sort order.
+    /// Working cards without an active merge, preserving engine sort order.
     var workingCards: [Boss_Client_V1_NavigatorCard] {
-        cards(in: .working)
+        cards(in: .inProgress)
     }
 
-    /// Cards currently in `NavigatorSection.ready`, preserving engine sort order.
+    /// Ready cards without an active merge, preserving engine sort order.
     var readyCards: [Boss_Client_V1_NavigatorCard] {
         cards(in: .ready)
+    }
+
+    var mergingCards: [Boss_Client_V1_NavigatorCard] {
+        cards(in: .merging)
+    }
+
+    var hasMergeStatus: Bool {
+        let cards = store?.projection.cards ?? []
+        return cards.isEmpty ? mergeCapability : cards.contains { $0.hasMerge }
+    }
+
+    /// Merge progress takes precedence over a running repair's Working section.
+    static func tab(for card: Boss_Client_V1_NavigatorCard) -> ShellTab? {
+        if card.hasMerge {
+            switch card.merge.state {
+            case .requested, .waiting, .inQueue, .merged: return .merging
+            default: break
+            }
+        }
+        switch card.section {
+        case .working: return .inProgress
+        case .ready: return .ready
+        default: return nil
+        }
     }
 
     var status: StreamStatus {
@@ -148,8 +173,13 @@ final class WorkBoardViewModel {
         (store?.projection.cards ?? []).first { $0.rootID == rootID }
     }
 
-    private func cards(in section: Boss_Client_V1_NavigatorSection) -> [Boss_Client_V1_NavigatorCard] {
-        (store?.projection.cards ?? []).filter { $0.section == section }
+    private func cards(in tab: ShellTab) -> [Boss_Client_V1_NavigatorCard] {
+        (store?.projection.cards ?? []).filter { Self.tab(for: $0) == tab }.sorted {
+            if !$0.sortKey.utf8.elementsEqual($1.sortKey.utf8) {
+                return $0.sortKey.utf8.lexicographicallyPrecedes($1.sortKey.utf8)
+            }
+            return $0.rootID < $1.rootID
+        }
     }
 
     private func subscribe(to productID: String) {
@@ -160,12 +190,18 @@ final class WorkBoardViewModel {
 
     private func run(_ store: NavigatorStreamStore) {
         streamTask?.cancel()
-        streamTask = Task { await store.run() }
+        streamTask = Task {
+            let capability = await hasMergeWhenReadyCapability()
+            guard !Task.isCancelled else { return }
+            mergeCapability = capability
+            await store.run()
+        }
     }
 
     private func tearDownStore() {
         streamTask?.cancel()
         streamTask = nil
         store = nil
+        mergeCapability = false
     }
 }

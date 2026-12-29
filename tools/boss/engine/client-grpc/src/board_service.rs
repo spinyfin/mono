@@ -1027,12 +1027,22 @@ pub fn navigator_card_from_task_with_merge(
         .map(|status| status.tone.clone())
         .unwrap_or_default();
     let merge = merge_facts.map(|facts| crate::merge_status::work_item_merge_from_task(task, facts));
+    let sort_key = merge
+        .as_ref()
+        .filter(|merge| {
+            matches!(
+                merge.state(),
+                MergeState::Requested | MergeState::Waiting | MergeState::InQueue | MergeState::Merged
+            )
+        })
+        .map(|_| crate::merge_status::merging_sort_key(task))
+        .unwrap_or_else(|| root.sort_key.clone());
     Some(NavigatorCard {
         root_id: projection.root_task_id.clone(),
         product_id: task.product_id.clone(),
         title: task.name.clone(),
         section: section as i32,
-        sort_key: root.sort_key.clone(),
+        sort_key,
         reason_label: root.reason_label.clone(),
         activities,
         pr_url: task.pr_url.clone(),

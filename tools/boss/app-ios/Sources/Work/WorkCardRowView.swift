@@ -28,6 +28,12 @@ struct WorkCardRowView: View {
             if hasDetailsRow {
                 detailsRow
             }
+            if card.hasMerge, !card.merge.detail.isEmpty {
+                Text(card.merge.detail)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
         }
         .frame(maxWidth: .infinity, minHeight: WorkCardRowMetrics.minHeight, alignment: .leading)
         .contentShape(Rectangle())

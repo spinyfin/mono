@@ -40,6 +40,19 @@ pub fn retain_in_ready_section(task: &Task) -> bool {
     has_active_merge(task) || has_dropped_out_merge(task)
 }
 
+/// Preserve the Mac Merging section's signed numeric rank in a lexical key.
+/// Missing or malformed ranks sort last; Navigator breaks ties by root id.
+pub fn merging_sort_key(task: &Task) -> String {
+    let order = task
+        .merge_queue_detail
+        .as_deref()
+        .and_then(|detail| serde_json::from_str::<serde_json::Value>(detail).ok())
+        .and_then(|detail| detail.get("section_order").and_then(serde_json::Value::as_i64))
+        .unwrap_or(i64::MAX);
+    let unsigned_order = i128::from(order) - i128::from(i64::MIN);
+    format!("{unsigned_order:020}")
+}
+
 /// Compute the typed [`WorkItemMerge`] summary for `task`.
 pub fn work_item_merge_from_task(task: &Task, facts: &BoardMergeFacts) -> WorkItemMerge {
     let pr_head_sha = facts.pr_head_shas.get(&task.id).cloned();
@@ -577,6 +590,48 @@ mod tests {
         let mut facts = BoardMergeFacts::default();
         facts.pr_head_shas.insert("task_1".into(), head.into());
         facts
+    }
+
+    #[test]
+    fn merge_order_matches_numeric_ranks_and_position_changes_emit_delta() {
+        use crate::board_service::navigator_card_from_task_with_merge;
+        use boss_board_projection::NavigatorDeltaRing;
+        use std::collections::BTreeMap;
+
+        let facts = facts_with_head("sha");
+        let mut queued = base_ready_task();
+        queued.merge_queue_state = Some("queued".into());
+        queued.merge_queue_detail = Some(r#"{"section_order":2}"#.into());
+        let before = navigator_card_from_task_with_merge(&queued, true, Some(&facts)).unwrap();
+        let mut waiting = queued.clone();
+        waiting.merge_queue_state = Some("auto_merge_enabled".into());
+        waiting.merge_queue_detail = Some(r#"{"section_order":1000000}"#.into());
+        let waiting_card = navigator_card_from_task_with_merge(&waiting, true, Some(&facts)).unwrap();
+        assert!(before.sort_key < waiting_card.sort_key);
+        assert_eq!(waiting_card.merge.unwrap().state(), MergeState::Waiting);
+        let mut ring = NavigatorDeltaRing::new(
+            "epoch".into(),
+            8,
+            1,
+            BTreeMap::from([(before.root_id.clone(), before.clone())]),
+        );
+        queued.merge_queue_detail = Some(r#"{"section_order":10}"#.into());
+        let after = navigator_card_from_task_with_merge(&queued, true, Some(&facts)).unwrap();
+        assert!(before.sort_key < after.sort_key);
+        let delta = ring
+            .apply_revision(2, BTreeMap::from([(after.root_id.clone(), after.clone())]))
+            .unwrap()
+            .unwrap();
+        assert_eq!(delta.upserted, vec![after]);
+        assert!(delta.removed_root_ids.is_empty());
+        for missing in [None, Some("invalid"), Some(r#"{"section_order":"bad"}"#)] {
+            waiting.merge_queue_detail = missing.map(str::to_owned);
+            assert!(merging_sort_key(&queued) < merging_sort_key(&waiting));
+        }
+        queued.merge_queue_detail = Some(r#"{"section_order":-1}"#.into());
+        assert!(merging_sort_key(&queued) < before.sort_key);
+        let legacy = navigator_card_from_task_with_merge(&queued, true, None).unwrap();
+        assert_eq!(legacy.sort_key, "0|1");
     }
 
     #[test]
