@@ -100,8 +100,14 @@ fn accepted_then_exit(expect_accepted: &Path) -> String {
     )
 }
 
-fn server(agent: PathBuf) -> (Arc<ServerState>, tempfile::TempDir) {
-    test_server_state_with_overrides(ServerStateOverrides {
+fn server(
+    agent: PathBuf,
+) -> (
+    Arc<ServerState>,
+    tempfile::TempDir,
+    finding_decision_loop::EphemeralFrontendSocket,
+) {
+    finding_decision_loop::server_state_with_socket(ServerStateOverrides {
         propose_agent_program: Some(agent),
         ..Default::default()
     })
@@ -115,7 +121,7 @@ fn engine_agent(state: &Arc<ServerState>, deadline: Duration) -> Arc<dyn RepairR
 async fn an_accepted_submission_decides_the_merge() {
     let dir = tempfile::tempdir().unwrap();
     let accepted = dir.path().join("accepted");
-    let (state, _state_dir) = server(script(dir.path(), "agent.sh", &accepted_then_exit(&accepted)));
+    let (state, _state_dir, _socket) = server(script(dir.path(), "agent.sh", &accepted_then_exit(&accepted)));
 
     let decision = assess(engine_agent(&state, PATIENT)).await.unwrap();
 
@@ -134,7 +140,7 @@ async fn a_refused_submission_is_corrected_in_the_same_run() {
         refused.display(),
         accepted_then_exit(&accepted)
     );
-    let (state, _state_dir) = server(script(dir.path(), "agent.sh", &body));
+    let (state, _state_dir, _socket) = server(script(dir.path(), "agent.sh", &body));
 
     let decision = assess(engine_agent(&state, PATIENT)).await.unwrap();
 
@@ -152,7 +158,7 @@ async fn an_answer_for_a_head_the_pr_has_left_is_refused() {
         submit("src/feature.rs"),
         refused.display()
     );
-    let (state, _state_dir) = server(script(dir.path(), "agent.sh", &body));
+    let (state, _state_dir, _socket) = server(script(dir.path(), "agent.sh", &body));
     let product = state
         .work_db
         .create_product(
@@ -191,7 +197,7 @@ async fn an_answer_for_a_head_the_pr_has_left_is_refused() {
 async fn an_answer_after_the_old_limit_is_accepted_within_the_new_one() {
     let dir = tempfile::tempdir().unwrap();
     let accepted = dir.path().join("accepted");
-    let (state, _state_dir) = server(script(dir.path(), "agent.sh", &accepted_then_exit(&accepted)));
+    let (state, _state_dir, _socket) = server(script(dir.path(), "agent.sh", &accepted_then_exit(&accepted)));
 
     // Start the run with the budget it would have left after 35 seconds of a
     // 90-second allowance, so the answer lands past the old 35-second limit
@@ -206,7 +212,7 @@ async fn an_answer_after_the_old_limit_is_accepted_within_the_new_one() {
 #[tokio::test]
 async fn a_late_answer_is_an_unavailable_model() {
     let dir = tempfile::tempdir().unwrap();
-    let (state, _state_dir) = server(script(dir.path(), "agent.sh", "sleep 60"));
+    let (state, _state_dir, _socket) = server(script(dir.path(), "agent.sh", "sleep 60"));
 
     let failure = assess(engine_agent(&state, Duration::from_millis(400)))
         .await
@@ -227,7 +233,7 @@ async fn a_review_interrupted_by_a_restart_approves_nothing_and_runs_again() {
             run_file.display()
         ),
     );
-    let (before, _before_dir) = server(hung);
+    let (before, _before_dir, _before_socket) = server(hung);
     let review = tokio::spawn(assess(engine_agent(&before, PATIENT)));
     tokio::time::timeout(PATIENT, async {
         while !run_file.exists() {
@@ -241,7 +247,7 @@ async fn a_review_interrupted_by_a_restart_approves_nothing_and_runs_again() {
     let old_run = std::fs::read_to_string(&run_file).unwrap();
 
     let accepted = dir.path().join("accepted");
-    let (after, _after_dir) = server(script(dir.path(), "agent.sh", &accepted_then_exit(&accepted)));
+    let (after, _after_dir, _after_socket) = server(script(dir.path(), "agent.sh", &accepted_then_exit(&accepted)));
     assert!(
         after.propose_runs.allowed_kind(&old_run).is_none(),
         "the restarted engine must not take an answer from the interrupted run"
@@ -256,7 +262,7 @@ async fn a_review_interrupted_by_a_restart_approves_nothing_and_runs_again() {
 async fn turning_the_flag_off_stops_the_short_run_without_a_restart() {
     let dir = tempfile::tempdir().unwrap();
     let marker = dir.path().join("agent-ran");
-    let (state, _state_dir) = server(script(dir.path(), "agent.sh", &format!("touch '{}'", marker.display())));
+    let (state, _state_dir, _socket) = server(script(dir.path(), "agent.sh", &format!("touch '{}'", marker.display())));
     let agent = engine_agent(&state, PATIENT);
     assert!(agent.enabled(), "the flag defaults on");
 

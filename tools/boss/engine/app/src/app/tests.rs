@@ -141,7 +141,7 @@ mod finding_decision_loop {
         }
     }
 
-    struct EphemeralFrontendSocket {
+    pub(super) struct EphemeralFrontendSocket {
         path: std::path::PathBuf,
         _dir: tempfile::TempDir,
         accept_task: tokio::task::JoinHandle<()>,
@@ -188,7 +188,7 @@ mod finding_decision_loop {
         }
     }
 
-    fn server_state_with_socket(
+    pub(super) fn server_state_with_socket(
         overrides: ServerStateOverrides,
     ) -> (Arc<ServerState>, tempfile::TempDir, EphemeralFrontendSocket) {
         let (state, dir) = test_server_state_with_overrides(overrides);
