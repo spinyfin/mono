@@ -108,8 +108,7 @@ extension ChatViewModel {
         guard let generation = activityFeed.begin(requestID: requestID, purpose: purpose, key: key) else { return }
         Task { @MainActor [weak self] in
             try? await Task.sleep(for: .seconds(45))
-            guard let self, self.activityFeed.failOnTimeout(generation: generation) else { return }
-            self.continueActivityFeedAfterReply()
+            self?.activityFeedTimedOut(generation: generation)
         }
     }
 
@@ -122,6 +121,11 @@ extension ChatViewModel {
         let accepted = activityFeed.fail(message: message, requestID: requestId)
         if accepted { continueActivityFeedAfterReply() }
         return accepted
+    }
+
+    func activityFeedTimedOut(generation: UInt64) {
+        guard activityFeed.failOnTimeout(generation: generation) else { return }
+        continueActivityFeedAfterReply()
     }
 
     func disconnectActivityFeed() {

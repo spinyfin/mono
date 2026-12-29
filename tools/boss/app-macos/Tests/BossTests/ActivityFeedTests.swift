@@ -497,6 +497,58 @@ final class ActivityFeedTests: XCTestCase {
         XCTAssertNil(sent()[2]["product"])
     }
 
+    func testRefreshReplyRestartsOlderLoadWhenTheFooterIsVisible() {
+        let (model, sent) = connectedModel()
+        model.activityFeedAppeared()
+        let cursor = ActivityFeedCursor(epochId: "task_status_audit_v1", seq: 127)
+        reply(model, ActivityFeedFixtures.busyDay(), cursor: cursor)
+        model.refreshActivityFeedNow()
+        XCTAssertEqual(sent().count, 2)
+        model.activityFeedFooterVisible = true
+        model.loadOlderActivity()
+        XCTAssertEqual(sent().count, 2, "a refresh in flight blocks the older load")
+        reply(model, ActivityFeedFixtures.busyDay(), cursor: cursor)
+        XCTAssertEqual(sent().count, 3)
+        XCTAssertEqual((sent()[2]["cursor"] as? [String: Any])?["seq"] as? Int64, 127)
+        XCTAssertEqual((sent()[2]["cursor"] as? [String: Any])?["epoch_id"] as? String, "task_status_audit_v1")
+    }
+
+    func testRefreshReplyDoesNotLoadOlderWhenTheFooterIsHidden() {
+        let (model, sent) = connectedModel()
+        model.activityFeedAppeared()
+        let cursor = ActivityFeedCursor(epochId: "task_status_audit_v1", seq: 127)
+        reply(model, ActivityFeedFixtures.busyDay(), cursor: cursor)
+        model.refreshActivityFeedNow()
+        model.activityFeedFooterVisible = false
+        reply(model, ActivityFeedFixtures.busyDay(), cursor: cursor)
+        XCTAssertEqual(sent().count, 2)
+    }
+
+    func testFailedRefreshRestartsOlderLoadWhenTheFooterIsVisible() {
+        let (model, sent) = connectedModel()
+        model.activityFeedAppeared()
+        let cursor = ActivityFeedCursor(epochId: "task_status_audit_v1", seq: 127)
+        reply(model, ActivityFeedFixtures.busyDay(), cursor: cursor)
+        model.refreshActivityFeedNow()
+        model.activityFeedFooterVisible = true
+        model.applyEventForTest(.workError(message: "boom", requestId: model.activityFeed.pending?.id))
+        XCTAssertEqual(sent().count, 3)
+        XCTAssertEqual((sent()[2]["cursor"] as? [String: Any])?["seq"] as? Int64, 127)
+    }
+
+    func testTimedOutRefreshRestartsOlderLoadWhenTheFooterIsVisible() throws {
+        let (model, sent) = connectedModel()
+        model.activityFeedAppeared()
+        let cursor = ActivityFeedCursor(epochId: "task_status_audit_v1", seq: 127)
+        reply(model, ActivityFeedFixtures.busyDay(), cursor: cursor)
+        model.refreshActivityFeedNow()
+        model.activityFeedFooterVisible = true
+        let generation = try XCTUnwrap(model.activityFeed.pending?.generation)
+        model.activityFeedTimedOut(generation: generation)
+        XCTAssertEqual(sent().count, 3)
+        XCTAssertEqual((sent()[2]["cursor"] as? [String: Any])?["seq"] as? Int64, 127)
+    }
+
     func testScrollingToTheEndRequestsOlderEventsFromTheCursor() {
         let (model, sent) = connectedModel()
         model.activityFeedAppeared()

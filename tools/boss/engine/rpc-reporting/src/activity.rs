@@ -41,26 +41,13 @@ pub async fn handle_get_activity_feed(ctx: Dispatch, req: rpc::GetActivityFeed) 
     )?;
     let query = boss_protocol::ActivityFeedQuery {
         product_id,
-        kinds: expand_categories(kinds, &categories),
+        kinds,
+        categories,
         importance,
         limit: limit.unwrap_or(50) as usize,
     };
     let feed = boss_work_item_history::build_activity_feed(&snapshot, &query);
     Ok(replies::ActivityFeed { feed: Box::new(feed) })
-}
-
-/// The feed's kind filter: the listed kinds plus every kind of the listed
-/// categories. Empty on both sides means no kind restriction.
-fn expand_categories(
-    mut kinds: Vec<boss_protocol::WorkItemHistoryEventKind>,
-    categories: &[boss_protocol::ActivityCategory],
-) -> Vec<boss_protocol::WorkItemHistoryEventKind> {
-    for kind in categories.iter().flat_map(|category| category.kinds()) {
-        if !kinds.contains(kind) {
-            kinds.push(*kind);
-        }
-    }
-    kinds
 }
 
 #[cfg(test)]

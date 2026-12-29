@@ -66,8 +66,9 @@ struct ActivityFeedPage: Decodable, Equatable, Sendable {
 /// Event categories offered by the type filter. The raw value is the engine's
 /// category id; the engine decides which event kinds each category contains.
 enum ActivityEventType: String, CaseIterable, Identifiable, Sendable {
-    case created, started, failed, attention, review, merge, removed
+    case created, started, failed, attention
     case pullRequest = "pull_request"
+    case review, merge, removed
 
     var id: String { rawValue }
 

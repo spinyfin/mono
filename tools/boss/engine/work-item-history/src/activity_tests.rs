@@ -1,7 +1,7 @@
 use std::collections::HashSet;
 
 use boss_engine_storage_values::work_item_history::{ActivityFeedSnapshot, HistoryAuditRow, HistoryTaskRecord};
-use boss_protocol::{ActivityFeedQuery, ActivityImportance, WorkItemHistoryEventKind as Kind};
+use boss_protocol::{ActivityCategory, ActivityFeedQuery, ActivityImportance, WorkItemHistoryEventKind as Kind};
 use serde_json::json;
 
 use super::*;
@@ -1032,6 +1032,31 @@ fn filtering_the_feed_by_merge_cancelled_and_merge_dequeued_returns_those_events
     );
     assert_eq!(dequeued.events.len(), 1, "{:?}", kinds(&dequeued));
     assert_eq!(dequeued.events[0].event.kind, Kind::MergeDequeued);
+
+    let merge = build_activity_feed(
+        &snapshot,
+        &ActivityFeedQuery {
+            categories: vec![ActivityCategory::Merge],
+            limit: 100,
+            ..Default::default()
+        },
+    );
+    assert!(
+        merge.events.iter().all(|event| {
+            matches!(
+                event.event.kind,
+                Kind::MergeCancelled | Kind::MergeDequeued | Kind::MergeRequested | Kind::PrMerged
+            )
+        }),
+        "{:?}",
+        kinds(&merge)
+    );
+    assert!(
+        merge
+            .events
+            .iter()
+            .any(|event| event.event.kind == Kind::MergeCancelled)
+    );
 }
 
 #[test]

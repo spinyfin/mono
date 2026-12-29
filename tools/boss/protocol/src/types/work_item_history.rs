@@ -210,31 +210,36 @@ pub enum ActivityCategory {
     Removed,
 }
 
-impl ActivityCategory {
-    /// Every category, in the order clients should offer them.
-    pub const ALL: &'static [Self] = &[
-        Self::Created,
-        Self::Started,
-        Self::Failed,
-        Self::Attention,
-        Self::PullRequest,
-        Self::Review,
-        Self::Merge,
-        Self::Removed,
-    ];
-
-    /// The event kinds the Activity feed can emit for this category.
-    pub fn kinds(self) -> &'static [WorkItemHistoryEventKind] {
-        use WorkItemHistoryEventKind as K;
+impl WorkItemHistoryEventKind {
+    /// The Activity-feed type filter this kind belongs to. `None` for kinds the
+    /// feed does not emit. Exhaustive so a new kind must pick a category or
+    /// explicitly stay out of the feed.
+    pub fn activity_category(self) -> Option<ActivityCategory> {
+        use ActivityCategory as C;
         match self {
-            Self::Created => &[K::WorkItemCreated],
-            Self::Started => &[K::WorkItemStarted, K::WorkItemResumed],
-            Self::Failed => &[K::WorkItemFailed],
-            Self::Attention => &[K::AttentionRaised, K::DecisionRecorded, K::CiResult],
-            Self::PullRequest => &[K::PrOpened, K::PrDrafted, K::PrPublished, K::PrReturnedToDraft],
-            Self::Review => &[K::ReviewStarted, K::ReviewCompleted],
-            Self::Merge => &[K::MergeRequested, K::MergeCancelled, K::MergeDequeued, K::PrMerged],
-            Self::Removed => &[K::WorkItemArchived, K::WorkItemDeleted, K::WorkItemRestored],
+            Self::WorkItemCreated => Some(C::Created),
+            Self::WorkItemStarted | Self::WorkItemResumed => Some(C::Started),
+            Self::WorkItemFailed => Some(C::Failed),
+            Self::AttentionRaised | Self::DecisionRecorded | Self::CiResult => Some(C::Attention),
+            Self::PrOpened | Self::PrDrafted | Self::PrPublished | Self::PrReturnedToDraft => Some(C::PullRequest),
+            Self::ReviewStarted | Self::ReviewCompleted => Some(C::Review),
+            Self::MergeRequested | Self::MergeCancelled | Self::MergeDequeued | Self::PrMerged => Some(C::Merge),
+            Self::WorkItemArchived | Self::WorkItemDeleted | Self::WorkItemRestored => Some(C::Removed),
+            Self::AttentionResolved
+            | Self::ExecutionAbandoned
+            | Self::MergeDeferred
+            | Self::MergeEnded
+            | Self::MergeNote
+            | Self::MergeQueued
+            | Self::ParkScheduleChanged
+            | Self::PrHeadUpdated
+            | Self::ReviewGuideFailed
+            | Self::ReviewGuideGenerated
+            | Self::ReviewGuideViewed
+            | Self::RevisionCreated
+            | Self::RevisionDelivered
+            | Self::RunFinished
+            | Self::RunStarted => None,
         }
     }
 }
@@ -290,6 +295,9 @@ pub struct ActivityFeed {
 pub struct ActivityFeedQuery {
     pub product_id: Option<String>,
     pub kinds: Vec<WorkItemHistoryEventKind>,
+    /// Keep events whose emitted kind maps to one of these categories. Combined
+    /// with `kinds` as a union; empty on both sides means no kind restriction.
+    pub categories: Vec<ActivityCategory>,
     pub importance: Option<ActivityImportance>,
     /// Maximum events to return. The scan limit is independent.
     pub limit: usize,
