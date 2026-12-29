@@ -409,7 +409,9 @@ async fn assess_comparison(
                 }
                 ReviewKind::ReviewFix => {
                     let mut fallback = boss_protocol::MergeRepairReview::fallback(detail);
-                    fallback.summary = "The review fix needs your review before merging.".into();
+                    if let Some(concern) = &fallback.primary_concern {
+                        fallback.summary = concern.clone();
+                    }
                     db.hold_merge_intent_after_structured_review_fix(&intent.id, head, &fallback)?;
                 }
             }

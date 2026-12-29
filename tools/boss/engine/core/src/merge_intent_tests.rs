@@ -1192,6 +1192,21 @@ async fn a_stale_owed_fix_with_no_attempt_ends_in_review() {
         assert_eq!(still_open[0].id, decision_id);
         assert!(f.github.merges().is_empty());
     }
+    // Once the owed-fix timestamp is consumed, only the preserved decision can
+    // require confirmation; recomputing the outcome could merge without it.
+    f.db.delete_work_item(&decision_id).unwrap();
+    assert!(f.open_decision_chores().is_empty());
+    f.settle().await;
+    let restored = f.open_decision_chores();
+    assert_eq!(restored.len(), 1);
+    assert_ne!(restored[0].id, decision_id);
+    assert_eq!(restored[0].description, open[0].description);
+    let held = f.standing().expect("orphan recovery must preserve owner confirmation");
+    assert_eq!(held.id, standing.id);
+    assert_eq!(held.reason, standing.reason);
+    assert_eq!(held.detail, standing.detail);
+    assert_eq!(held.decided_head_sha, standing.decided_head_sha);
+    assert!(f.github.merges().is_empty());
 }
 
 #[tokio::test]

@@ -1530,25 +1530,48 @@ async fn deleting_open_decision_chore_recovers_on_next_settle() {
         .unwrap();
     assert_eq!(first, Some(Settled::ReviewProgress));
     let first_chore = scene.open_decision_chores()[0].clone();
+    if let Ok(directory) = std::env::var("TEST_UNDECLARED_OUTPUTS_DIR") {
+        let tree = scene.db.get_work_tree(&scene.candidate.product_id).unwrap();
+        let card = tree
+            .chores
+            .iter()
+            .find(|card| card.id == scene.candidate.work_item_id)
+            .unwrap();
+        std::fs::write(
+            std::path::Path::new(&directory).join("review-fix-owner-hold.json"),
+            serde_json::to_vec_pretty(&serde_json::json!({"task": card})).unwrap(),
+        )
+        .unwrap();
+    }
 
     // Delete the decision chore outside answer/dismiss.
     scene.db.delete_work_item(&first_chore.id).unwrap();
     assert!(scene.open_decision_chores().is_empty());
 
     // The next settle must reconcile the orphaned awaiting_owner_decision hold,
-    // clear its review-attempt backoff, re-run review, and raise a fresh chore.
+    // preserve its review result and raise the same question on a fresh chore.
     let recovered = settle_with_options(&scene.db, &scene.candidate, &scene.executor, &reviewer, true)
         .await
         .unwrap();
-    assert_eq!(recovered, Some(Settled::ReviewProgress));
+    assert_eq!(recovered, None, "restored owner decision must keep settlement waiting");
     assert_eq!(
         reviewer.calls().len(),
-        2,
-        "reconciling an orphaned hold must clear backoff and re-run review"
+        1,
+        "reconciling an orphaned hold must preserve the original review"
     );
     let reopened = scene.open_decision_chores();
     assert_eq!(reopened.len(), 1, "a fresh decision chore must be raised");
     assert_ne!(reopened[0].id, first_chore.id);
+    assert_eq!(reopened[0].description, first_chore.description);
+    assert!(
+        scene
+            .on_card()
+            .unwrap()
+            .detail
+            .unwrap()
+            .contains("widened retry behavior")
+    );
+    assert!(scene.executor.merges().is_empty());
 }
 
 #[tokio::test]
@@ -1615,4 +1638,73 @@ async fn resume_answer_without_active_intent_preserves_operator_answer_attributi
         Some("merge_intent_decision_retired"),
         "Resume decision chore must keep operator-answer attribution, not engine retirement"
     );
+}
+
+#[tokio::test]
+async fn review_fix_owner_holds_survive_delta_review_recovery() {
+    use crate::merge_flow_test_stubs::StubDeltaReviewDispatcher;
+    for exhausted in [false, true] {
+        let scene = ReviewFixScene::new();
+        let rev = scene.create_review_revision("prop_delta_hold", "Review findings", "src/a.rs", true);
+        scene.finish_revision_and_green_pr(&rev.id, FIXED_1);
+        let reviewer = RecordingReviewFixReviewer::returning(if exhausted {
+            Err(TransientFailure("service unavailable".into()))
+        } else {
+            Ok(Decision::StructuredNeedsReview(MergeRepairReview::fallback(
+                "The fix widens retry admission.",
+            )))
+        });
+        let dispatcher = StubDeltaReviewDispatcher::new("base111");
+        let options = SettleOptions {
+            auto_review_bounce: true,
+            repair_return_to_ready: true,
+            delta_ai_review: true,
+            keep_minor_review_fix: true,
+            review_wakeup: false,
+        };
+        for _ in 0..if exhausted { 3 } else { 1 } {
+            settle_with_delta_options(
+                &scene.db,
+                &scene.candidate,
+                &scene.executor,
+                &reviewer,
+                Some(&dispatcher),
+                options,
+            )
+            .await
+            .unwrap();
+            scene
+                .db
+                .connect()
+                .unwrap()
+                .execute(
+                    "UPDATE merge_intent_review_attempts SET last_attempt = last_attempt - 300",
+                    [],
+                )
+                .unwrap();
+        }
+        let original = scene.open_decision_chores();
+        assert_eq!(original.len(), 1);
+        for _ in 0..2 {
+            settle_with_delta_options(
+                &scene.db,
+                &scene.candidate,
+                &scene.executor,
+                &reviewer,
+                Some(&dispatcher),
+                options,
+            )
+            .await
+            .unwrap();
+            let held = scene.on_card().unwrap();
+            assert_eq!(
+                held.reason.as_deref(),
+                Some(MERGE_INTENT_REASON_AWAITING_OWNER_DECISION)
+            );
+            assert_eq!(held.decided_head_sha.as_deref(), Some(FIXED_1));
+            assert_eq!(scene.open_decision_chores()[0].id, original[0].id);
+            assert!(dispatcher.dispatched().is_empty());
+            assert!(scene.executor.merges().is_empty());
+        }
+    }
 }

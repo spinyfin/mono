@@ -486,11 +486,15 @@ fn load_reviews(
          JOIN merge_intents i ON i.id = json_extract(wanted.value, '$.id')
              AND i.decided_head_sha = json_extract(wanted.value, '$.head')
          JOIN merge_intent_review_attempts r ON r.intent_id = i.id AND r.head_sha = i.decided_head_sha
-         WHERE (r.error_class IS NULL OR r.error_class = 'owner_judgement_required')",
+         WHERE (r.error_class IS NULL OR r.error_class = 'owner_judgement_required' OR r.error_class = ?2)",
     )?;
-    let rows = statement.query_map([serde_json::to_string(&ids)?], |row| {
-        Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?))
-    })?;
+    let rows = statement.query_map(
+        rusqlite::params![
+            serde_json::to_string(&ids)?,
+            crate::merge_intent_decision::REVIEW_FIX_OWNER_DECISION_ERROR_CLASS
+        ],
+        |row| Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?)),
+    )?;
     let mut result = HashMap::new();
     for row in rows {
         let (id, raw) = row?;

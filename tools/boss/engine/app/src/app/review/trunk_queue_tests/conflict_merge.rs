@@ -1046,7 +1046,7 @@ async fn merge_click_on_conflicting_pr_with_old_review_block_immediately_records
     );
 }
 
-/// Reproduces the exact legacy starting state from the incident: an ended
+/// Reproduces a legacy merge block decided at an older head: an ended
 /// `needs_review`/`no_decision` row decided at `72498e1e` (older than the
 /// current head `a73b10d5`). Verifies that the legacy block is present on
 /// `72498e1e`, clears when the head moves to `a73b10d5` (before any conflict),
@@ -1068,7 +1068,7 @@ async fn merge_click_on_conflicting_pr_with_legacy_no_decision_block_clears_bloc
     let pr = "https://github.com/spinyfin/mono/pull/4027";
     let id = in_review_chore(&state.work_db, &product.id, "fix-merge-click-legacy", pr);
 
-    // 1. Seed the exact legacy incident row: ended needs_review/no_decision on `72498e1e`.
+    // 1. Seed the legacy row decided at an older head: ended needs_review/no_decision on `72498e1e`.
     let old_intent = state.work_db.record_merge_intent(&id, pr, Some("e0049071")).unwrap();
     state
         .work_db
