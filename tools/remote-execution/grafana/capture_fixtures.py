@@ -370,13 +370,17 @@ def history_seconds(dashboard):
 
 
 def sample_offsets(history, span):
-    """Seconds relative to the anchor: dense near it, sparser further back."""
+    """Seconds relative to the anchor: dense near it, sparser beyond 72h."""
     dense = min(history, max(2 * 3600, min(span + 1800, 6 * 3600)))
-    if history <= 72 * 3600:
-        return list(range(-history, -dense, 120)) + list(range(-dense, 1, 30))
+    recent = min(history, 72 * 3600)
     week = min(history, 7 * 86400)
-    offsets = list(range(-history, -week, 86400))
-    offsets += list(range(-week, -dense, 3600))
+    offsets = []
+    if history > week:
+        offsets += list(range(-history, -week, 86400))
+    if week > recent:
+        offsets += list(range(-week, -recent, 3600))
+    if recent > dense:
+        offsets += list(range(-recent, -dense, 120))
     offsets += list(range(-dense, 1, 30))
     return offsets
 

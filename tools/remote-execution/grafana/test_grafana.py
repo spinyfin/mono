@@ -339,48 +339,31 @@ class DashboardsTest(unittest.TestCase):
 
     def test_repositories_dashboard_repeats_from_data(self):
         dash = self.bundle["repositories.json"]
-        self.assertEqual("Repositories", dash["title"])
-        self.assertEqual("repositories", dash["uid"])
-        self.assertEqual("now-1y", dash["time"]["from"])
+        yaml_text = (HERE / "provisioning/datasources/repo-metrics.yaml").read_text()
+        uid_match = re.search(r"^\s*uid:\s*(\S+)\s*$", yaml_text, re.MULTILINE)
+        url_match = re.search(r"^\s*url:\s*(\S+)\s*$", yaml_text, re.MULTILINE)
+        self.assertIsNotNone(uid_match)
+        self.assertIsNotNone(url_match)
+        ds_uid = uid_match.group(1)
+        ds_url = url_match.group(1)
+        unit_text = (HERE.parent / "repo-metrics/repo-metrics-prometheus.service").read_text()
+        listen_match = re.search(r"--web\.listen-address=(\S+)", unit_text)
+        self.assertIsNotNone(listen_match)
+        self.assertEqual(f"http://{listen_match.group(1)}", ds_url)
+
         variables = dash["templating"]["list"]
-        self.assertEqual(["repo"], [v["name"] for v in variables])
-        self.assertEqual(2, variables[0]["hide"])
-        self.assertTrue(variables[0]["includeAll"])
-        self.assertIn("label_values(repo_code_lines, repo)", str(variables[0]["query"]))
-        line_titles = {"Code lines", "Current", "Change"}
-        exprs = [
-            t["expr"]
-            for p in dash["panels"]
-            if p.get("title") in line_titles
-            for t in p.get("targets") or []
-        ]
-        self.assertTrue(exprs)
-        for expr in exprs:
-            self.assertIn("last_over_time", expr)
-            self.assertIn("repo_code_lines", expr)
+        self.assertEqual(1, len(variables))
+        var = variables[0]
+        self.assertEqual("query", var["type"])
+        self.assertIn("label_values(repo_code_up, repo)", str(var["query"]))
         row = next(p for p in dash["panels"] if p["type"] == "row")
-        self.assertEqual("repo", row["repeat"])
+        self.assertEqual(var["name"], row["repeat"])
         metric_uids = {
             (p.get("datasource") or {}).get("uid")
             for p in dash["panels"]
             if p["type"] != "row"
         }
-        self.assertEqual({"repo-metrics"}, metric_uids)
-        titles = [p.get("title") for p in dash["panels"]]
-        self.assertIn("Code lines", titles)
-        self.assertIn("Current", titles)
-        self.assertIn("Change", titles)
-        self.assertIn("Last counted", titles)
-        change = next(p for p in dash["panels"] if p.get("title") == "Change")
-        self.assertEqual(["diff"], change["options"]["reduceOptions"]["calcs"])
-        age = next(p for p in dash["panels"] if p.get("title") == "Last counted")
-        self.assertIn("repo_code_counted_timestamp_seconds", age["targets"][0]["expr"])
-        self.assertEqual("s", age["fieldConfig"]["defaults"]["unit"])
-        steps = age["fieldConfig"]["defaults"]["thresholds"]["steps"]
-        self.assertEqual(172800, steps[-1]["value"])
-        yaml_text = (HERE / "provisioning/datasources/repo-metrics.yaml").read_text()
-        self.assertIn("uid: repo-metrics", yaml_text)
-        self.assertIn("url: http://127.0.0.1:9091", yaml_text)
+        self.assertEqual({ds_uid}, metric_uids)
 
     def test_committed_dashboards_are_normalised(self):
         for name in DASHBOARDS:

@@ -1,5 +1,10 @@
 load("@rules_shell//shell:sh_test.bzl", "sh_test")
 
+exports_files(
+    ["repo-metrics-prometheus.service"],
+    visibility = ["//tools/remote-execution/grafana:__pkg__"],
+)
+
 config_setting(
     name = "linux_arm64",
     constraint_values = [

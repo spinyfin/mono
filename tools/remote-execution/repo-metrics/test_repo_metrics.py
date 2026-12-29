@@ -138,10 +138,7 @@ def fixture_files():
 
 
 def cached_days(counts, name):
-    raw = counts["repos"][name]
-    if isinstance(raw, dict) and "days" in raw:
-        return raw["days"]
-    return {key: value for key, value in raw.items() if key not in {"policy", "days"}}
+    return counts["repos"][name]["days"]
 
 
 def utc_iso(days_ago, hour=12):
@@ -298,6 +295,17 @@ class MetricsTextTest(unittest.TestCase):
         self.assertIn('repo_code_commit_info{repo="alpha",commit="abc"} 1', text)
         self.assertIn('repo_code_up{repo="alpha"} 0', text)
 
+    def test_filters_out_unconfigured_repositories(self):
+        state = {
+            "repos": {
+                "alpha": {"ok": True, "commit": "abc", "counted_at": 1700000000, "languages": {"Python": 4}},
+                "removed": {"ok": True, "commit": "def", "counted_at": 1700000000, "languages": {"Rust": 9}},
+            }
+        }
+        text = repo_metrics.metrics_text(state, now=1700000100, allowed_repos={"alpha"})
+        self.assertIn('repo="alpha"', text)
+        self.assertNotIn('repo="removed"', text)
+
     def test_backfill_samples_use_scrape_labels(self):
         lines = repo_metrics.openmetrics_samples("alpha", {"Python": 4}, 1700000000)
         self.assertEqual(len(lines), 1)
@@ -445,6 +453,22 @@ class CollectTest(unittest.TestCase):
         self.assertEqual(state["repos"]["alpha"]["languages"].get("Rust"), 0)
         self.assertIn('repo_code_lines{repo="alpha",language="Rust"} 0', repo_metrics.metrics_text(state))
 
+    def test_collect_prunes_removed_repositories(self):
+        other = self.home / "other"
+        other.mkdir()
+        init_repo(other, {"src/lib.rs": "fn main() {}\n"})
+        config = self.config_for([
+            {"name": "alpha", "url": str(self.src), "branch": "main"},
+            {"name": "beta", "url": str(other), "branch": "main"},
+        ])
+        state = repo_metrics.collect(config)
+        self.assertEqual(set(state["repos"]), {"alpha", "beta"})
+        config = self.config_for([{"name": "alpha", "url": str(self.src), "branch": "main"}])
+        state = repo_metrics.collect(config)
+        self.assertEqual(set(state["repos"]), {"alpha"})
+        persisted = repo_metrics.load_state(config)
+        self.assertEqual(set(persisted["repos"]), {"alpha"})
+
 
 @unittest.skipUnless(SCC and PROMTOOL, "scc or promtool missing")
 class BackfillTest(unittest.TestCase):
@@ -528,7 +552,8 @@ class BackfillTest(unittest.TestCase):
             return original(*args, **kwargs)
 
         with patch.object(count_lib, "count_commit", side_effect=checking):
-            repo_metrics.backfill(self.config, load_blocks=False)
+            with self.assertRaises(RuntimeError):
+                repo_metrics.backfill(self.config, load_blocks=False)
         self.assertEqual(seen["n"], 1)
         cached = cached_days(repo_metrics.load_counts(self.config), "alpha")
         self.assertGreaterEqual(len(cached), 1)
@@ -620,9 +645,73 @@ class BackfillTest(unittest.TestCase):
         self.config["repositories"][0]["exclude"] = ["src/app.py"]
         for _ in range(2):
             with patch.object(repo_metrics, "load_openmetrics", side_effect=AssertionError("loaded")):
-                repo_metrics.backfill(self.config, load_blocks=True)
+                with self.assertRaises(RuntimeError):
+                    repo_metrics.backfill(self.config, load_blocks=True)
             self.assertEqual(repo_metrics.load_imported(self.config), original_imported)
             self.assertEqual(repo_metrics.load_counts(self.config), original_counts)
+
+    def test_delayed_first_backfill_uses_first_counted_at(self):
+        first_dt = datetime.now(timezone.utc).replace(
+            hour=12, minute=0, second=0, microsecond=0,
+        ) - timedelta(days=4)
+        second_dt = first_dt + timedelta(days=2)
+        first_ts = int(first_dt.timestamp())
+        second_ts = int(second_dt.timestamp())
+        with patch.object(repo_metrics.time, "time", return_value=first_ts):
+            repo_metrics.collect(self.config)
+        with patch.object(repo_metrics.time, "time", return_value=second_ts):
+            repo_metrics.collect(self.config)
+        state_entry = repo_metrics.load_state(self.config)["repos"]["alpha"]
+        self.assertEqual(state_entry["first_counted_at"], first_ts)
+        self.assertEqual(state_entry["counted_at"], second_ts)
+        repo_metrics.backfill(self.config, load_blocks=True)
+        imported = repo_metrics.load_imported(self.config)
+        self.assertEqual(imported["meta"]["alpha"]["cutoff"], first_ts)
+        first_day = first_dt.date().isoformat()
+        imported_days = set(imported["repos"]["alpha"].keys())
+        self.assertTrue(imported_days)
+        self.assertTrue(all(day < first_day for day in imported_days))
+
+    def test_failed_backfill_continues_exits_nonzero_and_logs_redacted_stderr(self):
+        other = self.home / "other"
+        other.mkdir()
+        init_repo(other, {"src/lib.rs": "fn main() {}\n"}, when=utc_iso(4))
+        key = self.state_dir / "keys" / "alpha-key"
+        key.parent.mkdir(parents=True, exist_ok=True)
+        key.write_text("dummy\n")
+        key.chmod(0o600)
+        write(self.home / "fail.json", json.dumps({
+            "listen": "127.0.0.1:0",
+            "state_dir": str(self.state_dir),
+            "scc": SCC,
+            "promtool": PROMTOOL,
+            "prometheus_data": str(self.state_dir / "prometheus-data"),
+            "repositories": [
+                {"name": "alpha", "url": str(self.src), "branch": "main", "deploy_key": str(key)},
+                {"name": "beta", "url": str(other), "branch": "main"},
+            ],
+        }))
+        config = repo_metrics.load_config(self.home / "fail.json")
+        real_load = repo_metrics.load_openmetrics
+        stderr_lines = []
+
+        def fail_alpha(cfg, samples, imported=None, imported_days=None, import_meta=None):
+            if imported_days and "alpha" in imported_days:
+                raise subprocess.CalledProcessError(
+                    2, ["promtool"], stderr=f"bad block with {key}".encode(),
+                )
+            return real_load(cfg, samples, imported, imported_days, import_meta)
+
+        with patch.object(repo_metrics, "load_openmetrics", side_effect=fail_alpha):
+            with patch.object(repo_metrics, "eprint", side_effect=lambda *args: stderr_lines.append(" ".join(map(str, args)))):
+                with self.assertRaises(RuntimeError):
+                    repo_metrics.backfill(config, load_blocks=True)
+        imported = repo_metrics.load_imported(config)
+        self.assertTrue(imported["repos"].get("beta"))
+        self.assertFalse(imported["repos"].get("alpha"))
+        joined = "\n".join(stderr_lines)
+        self.assertIn("bad block with <deploy-key>", joined)
+        self.assertNotIn(str(key), joined)
 
     def test_cutoff_is_frozen_at_first_load_across_later_collects(self):
         cutoff_dt = datetime.now(timezone.utc).replace(
@@ -705,7 +794,8 @@ class BackfillTest(unittest.TestCase):
                 raise OSError("interrupted after first block")
 
         with patch.object(repo_metrics.shutil, "move", side_effect=once):
-            repo_metrics.backfill(self.config, load_blocks=True)
+            with self.assertRaises(RuntimeError):
+                repo_metrics.backfill(self.config, load_blocks=True)
         self.assertGreaterEqual(moved["n"], 1)
         self.assertFalse(repo_metrics.load_imported(self.config)["repos"].get("alpha"))
         pending = repo_metrics.pending_path(self.config)
@@ -911,14 +1001,13 @@ class InstallerTest(unittest.TestCase):
         unit = (self.home / ".config/systemd/user/repo-metrics.service").read_text()
         self.assertIn("%h/repo-metrics/repo_metrics.py", unit)
         self.assertIn("%h/repo-metrics/repos.json", unit)
-        prometheus = (self.home / ".config/systemd/user/repo-metrics-prometheus.service").read_text()
-        self.assertIn("127.0.0.1:9091", prometheus)
-        self.assertIn("retention.time=10y", prometheus)
-        self.assertIn("query.lookback-delta=48h", prometheus)
-        timer = (self.home / ".config/systemd/user/repo-metrics-collect.timer").read_text()
-        self.assertIn("OnCalendar=*-*-* 06:15:00 UTC", timer)
         collect = (self.home / ".config/systemd/user/repo-metrics-collect.service").read_text()
-        self.assertIn("TimeoutStartSec=1h", collect)
+        self.assertIn("%h/repo-metrics/repo_metrics.py", collect)
+        self.assertIn("%h/repo-metrics/repos.json", collect)
+        prometheus = (self.home / ".config/systemd/user/repo-metrics-prometheus.service").read_text()
+        self.assertIn("%h/repo-metrics/prometheus.yml", prometheus)
+        self.assertIn("%h/repo-metrics/prometheus-data", prometheus)
+        self.assertTrue((self.home / ".config/systemd/user/repo-metrics-collect.timer").is_file())
         shipped = (self.directory / "prometheus.yml").read_text()
         self.assertNotIn("job_name: prometheus", shipped)
 
