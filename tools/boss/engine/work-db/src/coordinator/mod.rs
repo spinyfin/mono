@@ -43,6 +43,6 @@ pub use coordinator_usage::{
 };
 pub use shared_facts::{
     AddSharedFactInput, BG_COORDINATOR_CONSUMER_ID, RemoveSharedFactInput, RetireLegacyOutcome,
-    SHARED_FACTS_NEXT_SEQ_KEY, SharedFactRemoveOutcome, SharedFactWriteOutcome, UpdateSharedFactInput,
-    V1ReconcileOutcome,
+    SHARED_FACTS_NEXT_SEQ_KEY, SharedFactRemoveOutcome, SharedFactWriteOutcome, StructuredHandoffCursorAdvance,
+    UpdateSharedFactInput, V1ReconcileOutcome,
 };

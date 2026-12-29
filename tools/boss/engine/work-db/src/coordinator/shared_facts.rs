@@ -115,6 +115,19 @@ pub struct RemoveSharedFactInput<'a> {
     pub now_epoch_secs: i64,
 }
 
+/// Named cursor positions for one confirmed structured handoff delivery.
+/// Grouping the adjacent sequence and carry-over ids keeps callers from
+/// silently swapping them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, bon::Builder)]
+pub struct StructuredHandoffCursorAdvance<'a> {
+    pub spawn_token: &'a str,
+    pub baseline_seq: i64,
+    pub new_seq: i64,
+    pub baseline_carryover_write_id: &'a str,
+    pub new_carryover_write_id: &'a str,
+    pub delivered_at: i64,
+}
+
 /// Result of adding or updating a shared fact.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SharedFactWriteOutcome {
@@ -307,20 +320,47 @@ fn active_carryover_write_id_in_tx(tx: &Transaction<'_>) -> Result<String> {
     })
 }
 
-fn format_fact_mirror_line(fact: &SharedFact) -> String {
-    let ts = boss_engine_utils::iso8601::format_epoch_iso8601(fact.updated_at);
-    let mut meta = format!("{} · rev {} · {}", fact.id, fact.revision, fact.kind.as_str());
-    if let Some(product_id) = &fact.product_id {
-        meta.push_str(&format!(" · {product_id}"));
+fn format_fact_mirror_line(fact: &SharedFact, now_epoch_secs: i64) -> String {
+    fact.to_view(now_epoch_secs)
+        .format_line_with(boss_engine_utils::iso8601::format_epoch_iso8601)
+}
+
+fn v2_mirror_expiry_refresh_writer(conn: &Connection, now_epoch_secs: i64) -> Result<Option<(String, String)>> {
+    let Some(raw): Option<String> = conn
+        .query_row(
+            "SELECT value FROM metadata WHERE key = ?1",
+            [HANDOFF_METADATA_KEY],
+            |row| row.get(0),
+        )
+        .optional()?
+    else {
+        return Ok(None);
+    };
+    let Ok(mirror) = serde_json::from_str::<CoordinatorHandoff>(&raw) else {
+        return Ok(None);
+    };
+    let last_mirror: Option<String> = conn
+        .query_row(
+            "SELECT value FROM metadata WHERE key = ?1",
+            [LAST_V2_MIRROR_WRITE_ID_KEY],
+            |row| row.get(0),
+        )
+        .optional()?;
+    if last_mirror.as_deref() != Some(mirror.write_id.as_str()) {
+        return Ok(None);
     }
-    meta.push_str(&format!(" · {} · {ts}", fact.updated_by_instance));
-    if let Some(expires_at) = fact.expires_at {
-        meta.push_str(&format!(
-            " · expires {}",
-            boss_engine_utils::iso8601::format_epoch_iso8601(expires_at)
-        ));
-    }
-    format!("- [{meta}] {}", fact.body)
+    let has_newly_expired: bool = conn.query_row(
+        "SELECT EXISTS(
+             SELECT 1 FROM coordinator_shared_facts
+             WHERE removed_at IS NULL
+               AND expires_at IS NOT NULL
+               AND expires_at > ?1
+               AND expires_at <= ?2
+         )",
+        params![mirror.written_at, now_epoch_secs],
+        |row| row.get(0),
+    )?;
+    Ok(has_newly_expired.then_some((mirror.writer_spawn_token, mirror.writer_instance_id)))
 }
 
 pub(super) fn reconcile_v1_handoff_in_tx(tx: &Transaction<'_>, now_epoch_secs: i64) -> Result<V1ReconcileOutcome> {
@@ -426,8 +466,17 @@ pub(super) fn rebuild_v2_mirror_in_tx(
     let active_facts = list_active_facts_in_tx(tx, now_epoch_secs)?;
     let (carryover_state, carryover) = load_carryover_in_tx(tx)?;
     let main_notes = match get_meta(tx, MAIN_WORKING_NOTES_KEY)? {
-        Some(raw) => serde_json::from_str::<CoordinatorHandoff>(&raw).ok(),
-        None => None,
+        Some(raw) => match serde_json::from_str::<CoordinatorHandoff>(&raw) {
+            Ok(notes) => HandoffState::Present(notes),
+            Err(error) => {
+                tracing::warn!(
+                    %error,
+                    "coordinator handoff: failed to parse main reset notes for the rollback mirror"
+                );
+                HandoffState::Unreadable(format!("stored coordinator reset notes are not valid JSON: {error}"))
+            }
+        },
+        None => HandoffState::Missing,
     };
 
     let mut sections = Vec::new();
@@ -435,14 +484,14 @@ pub(super) fn rebuild_v2_mirror_in_tx(
         let mut lines = Vec::with_capacity(active_facts.len() + 1);
         lines.push("## Shared facts".to_owned());
         for fact in &active_facts {
-            lines.push(format_fact_mirror_line(fact));
+            lines.push(format_fact_mirror_line(fact, now_epoch_secs));
         }
         sections.push(lines.join("\n"));
     }
     if carryover_state == V1CarryoverState::Active
         && let Some(carryover) = carryover
     {
-        if sections.is_empty() && main_notes.is_none() {
+        if sections.is_empty() && matches!(&main_notes, HandoffState::Missing) {
             sections.push(carryover.body);
         } else {
             sections.push(format!(
@@ -451,8 +500,14 @@ pub(super) fn rebuild_v2_mirror_in_tx(
             ));
         }
     }
-    if let Some(notes) = main_notes {
-        sections.push(format!("## Session notes (main)\n{}", notes.body));
+    match main_notes {
+        HandoffState::Present(notes) => {
+            sections.push(format!("## Session notes (main)\n{}", notes.body));
+        }
+        HandoffState::Unreadable(reason) => {
+            sections.push(format!("## Session notes (main)\nsession notes unreadable: {reason}"));
+        }
+        HandoffState::Missing => {}
     }
 
     if sections.is_empty() {
@@ -605,7 +660,7 @@ impl WorkDb {
     /// Reconcile an existing or off-mode-modified `metadata["coordinator.handoff"]`
     /// into `v1_carryover` (soft-removing prior active rows on `v1_supersede`).
     pub fn reconcile_v1_handoff_if_needed(&self, now_epoch_secs: i64) -> Result<V1ReconcileOutcome> {
-        let needs_check = {
+        let (needs_reconcile, needs_expiry_refresh) = {
             let conn = self.connect()?;
             let raw_v1: Option<String> = conn
                 .query_row(
@@ -631,7 +686,7 @@ impl WorkDb {
                     |row| row.get(0),
                 )
                 .optional()?;
-            match serde_json::from_str::<CoordinatorHandoff>(&raw_v1) {
+            let needs_reconcile = match serde_json::from_str::<CoordinatorHandoff>(&raw_v1) {
                 Ok(v1) => {
                     (last_mirror.is_none() && carryover_state.is_none())
                         || last_mirror.as_deref() != Some(v1.write_id.as_str())
@@ -641,14 +696,32 @@ impl WorkDb {
                         "stored coordinator handoff is not valid JSON: {error}"
                     )));
                 }
-            }
+            };
+            let needs_expiry_refresh = v2_mirror_expiry_refresh_writer(&conn, now_epoch_secs)?.is_some();
+            (needs_reconcile, needs_expiry_refresh)
         };
-        if !needs_check {
+        if !needs_reconcile && !needs_expiry_refresh {
             return Ok(V1ReconcileOutcome::Unchanged);
         }
         let mut conn = self.connect()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let outcome = reconcile_v1_handoff_in_tx(&tx, now_epoch_secs)?;
+        let outcome = if needs_reconcile {
+            reconcile_v1_handoff_in_tx(&tx, now_epoch_secs)?
+        } else {
+            V1ReconcileOutcome::Unchanged
+        };
+        if matches!(&outcome, V1ReconcileOutcome::Unchanged)
+            && let Some((writer_spawn_token, writer_instance_id)) =
+                v2_mirror_expiry_refresh_writer(&tx, now_epoch_secs)?
+        {
+            rebuild_v2_mirror_in_tx(
+                &tx,
+                self.token_generator.as_ref(),
+                &writer_spawn_token,
+                &writer_instance_id,
+                now_epoch_secs,
+            )?;
+        }
         tx.commit()?;
         Ok(outcome)
     }
@@ -1195,17 +1268,19 @@ impl WorkDb {
 
     /// Advance a consumer's durable cursor after wire confirmation (or accepted queue in bg coordinator).
     /// A missing cursor, or one left by another spawn, is replaced with the delivered position.
-    #[allow(clippy::too_many_arguments)]
     pub fn confirm_structured_handoff_delta(
         &self,
         consumer_id: &str,
-        spawn_token: &str,
-        baseline_seq: i64,
-        new_seq: i64,
-        baseline_carryover_write_id: &str,
-        new_carryover_write_id: &str,
-        delivered_at: i64,
+        advance: StructuredHandoffCursorAdvance<'_>,
     ) -> Result<bool> {
+        let StructuredHandoffCursorAdvance {
+            spawn_token,
+            baseline_seq,
+            new_seq,
+            baseline_carryover_write_id,
+            new_carryover_write_id,
+            delivered_at,
+        } = advance;
         let mut conn = self.connect()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let existing: Option<(String, i64, String, i64)> = tx
@@ -1451,12 +1526,14 @@ mod tests {
         assert!(
             db.confirm_structured_handoff_delta(
                 "main",
-                "tok-new",
-                delta.baseline_seq,
-                delta.new_seq,
-                &delta.baseline_carryover_write_id,
-                &delta.new_carryover_write_id,
-                delta.delivered_at,
+                StructuredHandoffCursorAdvance {
+                    spawn_token: "tok-new",
+                    baseline_seq: delta.baseline_seq,
+                    new_seq: delta.new_seq,
+                    baseline_carryover_write_id: &delta.baseline_carryover_write_id,
+                    new_carryover_write_id: &delta.new_carryover_write_id,
+                    delivered_at: delta.delivered_at,
+                },
             )
             .unwrap()
         );
@@ -1805,6 +1882,123 @@ mod tests {
             NOW + 6 + 2 * SHARED_FACTS_GC_RETENTION_SECS,
         );
         assert!(f4.updated_seq > highest_before_full_gc);
+    }
+
+    #[test]
+    fn structured_read_refreshes_expired_facts_out_of_the_rollback_mirror() {
+        let db = open_db();
+        let expiring = add_expiring(&db, "expires soon");
+        let permanent = add_fact(
+            &db,
+            SharedFactKind::WorldFact,
+            "still active",
+            "main",
+            "tok-1",
+            None,
+            NOW + 1,
+        );
+        let HandoffState::Present(before) = db.coordinator_handoff_state() else {
+            panic!("expected a rollback mirror after writes");
+        };
+        assert!(before.body.contains("expires soon"), "{}", before.body);
+        assert!(before.body.contains("still active"), "{}", before.body);
+
+        assert_eq!(
+            db.reconcile_v1_handoff_if_needed(NOW + 11).unwrap(),
+            V1ReconcileOutcome::Unchanged
+        );
+        let HandoffState::Present(after) = db.coordinator_handoff_state() else {
+            panic!("expected a rebuilt rollback mirror");
+        };
+        assert!(!after.body.contains("expires soon"), "{}", after.body);
+        assert!(!after.body.contains(&expiring), "{}", after.body);
+        assert!(after.body.contains("still active"), "{}", after.body);
+        assert!(after.body.contains(&permanent.id), "{}", after.body);
+        assert_ne!(after.write_id, before.write_id);
+        assert_eq!(
+            db.get_metadata(LAST_V2_MIRROR_WRITE_ID_KEY).unwrap().as_deref(),
+            Some(after.write_id.as_str())
+        );
+
+        assert_eq!(
+            db.reconcile_v1_handoff_if_needed(NOW + 11).unwrap(),
+            V1ReconcileOutcome::Unchanged
+        );
+        let HandoffState::Present(second_read) = db.coordinator_handoff_state() else {
+            panic!("expected the rebuilt rollback mirror to remain present");
+        };
+        assert_eq!(second_read.write_id, after.write_id);
+    }
+
+    #[test]
+    fn expiring_the_last_fact_removes_the_rollback_mirror_on_structured_read() {
+        let db = open_db();
+        add_expiring(&db, "expires soon");
+        assert!(matches!(db.coordinator_handoff_state(), HandoffState::Present(_)));
+
+        assert_eq!(
+            db.reconcile_v1_handoff_if_needed(NOW + 11).unwrap(),
+            V1ReconcileOutcome::Unchanged
+        );
+        assert!(matches!(db.coordinator_handoff_state(), HandoffState::Missing));
+        assert_eq!(
+            db.get_metadata(LAST_V2_MIRROR_WRITE_ID_KEY).unwrap().as_deref(),
+            Some(EMPTY_MIRROR_SENTINEL)
+        );
+    }
+
+    #[test]
+    fn rollback_mirror_uses_the_shared_fact_view_formatter_for_stale_markers() {
+        let db = open_db();
+        let old = add_fact(&db, SharedFactKind::WorldFact, "old fact", "main", "tok-1", None, NOW);
+        add_fact(
+            &db,
+            SharedFactKind::WorldFact,
+            "new fact",
+            "main",
+            "tok-1",
+            None,
+            NOW + SHARED_FACTS_REVIEW_AGE_SECS,
+        );
+
+        let HandoffState::Present(mirror) = db.coordinator_handoff_state() else {
+            panic!("expected a rollback mirror");
+        };
+        let old_line = old
+            .to_view(NOW + SHARED_FACTS_REVIEW_AGE_SECS)
+            .format_line_with(boss_engine_utils::iso8601::format_epoch_iso8601);
+        assert!(old_line.contains("14d+ old — remove or update if obsolete"));
+        assert!(mirror.body.contains(&old_line), "{}", mirror.body);
+    }
+
+    #[test]
+    fn unreadable_main_reset_notes_are_marked_in_the_rollback_mirror() {
+        let db = open_db();
+        add_fact(&db, SharedFactKind::WorldFact, "first fact", "main", "tok-1", None, NOW);
+        db.set_metadata(MAIN_WORKING_NOTES_KEY, "{not valid json").unwrap();
+        add_fact(
+            &db,
+            SharedFactKind::WorldFact,
+            "second fact",
+            "main",
+            "tok-1",
+            None,
+            NOW + 1,
+        );
+
+        let HandoffState::Present(mirror) = db.coordinator_handoff_state() else {
+            panic!("expected a rollback mirror");
+        };
+        assert!(
+            mirror
+                .body
+                .contains("## Session notes (main)\nsession notes unreadable:"),
+            "{}",
+            mirror.body
+        );
+        assert!(mirror.body.contains("not valid JSON"), "{}", mirror.body);
+        assert!(mirror.body.contains("first fact"), "{}", mirror.body);
+        assert!(mirror.body.contains("second fact"), "{}", mirror.body);
     }
 
     #[test]

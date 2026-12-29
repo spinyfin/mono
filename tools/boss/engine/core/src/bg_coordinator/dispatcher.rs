@@ -611,12 +611,14 @@ impl BgCoordinatorDispatcher {
             prev_cursor_to_save = Some(prev_cursor);
             if let Err(error) = self.db.confirm_structured_handoff_delta(
                 boss_work_db::BG_COORDINATOR_CONSUMER_ID,
-                &session.record.generation_id,
-                delta.baseline_seq,
-                delta.new_seq,
-                &delta.baseline_carryover_write_id,
-                &delta.new_carryover_write_id,
-                delta.delivered_at,
+                boss_work_db::StructuredHandoffCursorAdvance {
+                    spawn_token: &session.record.generation_id,
+                    baseline_seq: delta.baseline_seq,
+                    new_seq: delta.new_seq,
+                    baseline_carryover_write_id: &delta.baseline_carryover_write_id,
+                    new_carryover_write_id: &delta.new_carryover_write_id,
+                    delivered_at: delta.delivered_at,
+                },
             ) {
                 tracing::warn!(
                     ?error,
