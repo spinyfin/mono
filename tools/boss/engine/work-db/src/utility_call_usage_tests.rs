@@ -487,35 +487,6 @@ fn a_call_owned_by_a_revision_is_attributed_to_the_chain_root_family() {
 }
 
 #[test]
-fn the_migration_upgrades_an_older_database_and_is_idempotent() {
-    let (dir, db) = open_db();
-    let path = db.path().to_path_buf();
-    {
-        let conn = db.connect().unwrap();
-        assert!(crate::table_exists(&conn, "utility_call_usage").unwrap());
-        conn.execute_batch(&format!(
-            "DROP TABLE utility_call_usage; DELETE FROM schema_migrations WHERE id = '{MIGRATION_ID}';"
-        ))
-        .unwrap();
-    }
-    drop(db);
-    for _ in 0..2 {
-        let upgraded = crate::test_support::open_with_cached_schema(path.clone()).unwrap();
-        let conn = upgraded.connect().unwrap();
-        assert!(crate::table_exists(&conn, "utility_call_usage").unwrap());
-        let applied: i64 = conn
-            .query_row(
-                "SELECT COUNT(*) FROM schema_migrations WHERE id = ?1",
-                [MIGRATION_ID],
-                |row| row.get(0),
-            )
-            .unwrap();
-        assert_eq!(applied, 1);
-    }
-    drop(dir);
-}
-
-#[test]
 fn window_and_owner_reads_seek_indexes() {
     let (_dir, db) = open_db();
     let conn = db.connect().unwrap();

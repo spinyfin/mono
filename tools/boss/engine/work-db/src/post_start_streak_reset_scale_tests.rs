@@ -1,12 +1,7 @@
-//! Production-shaped measurement of the one-time post-start streak upgrade
-//! (`post_start_streak_intentional_outcomes` and
-//! `post_start_streak_reset_boundaries`), which runs inside `WorkDb::init`
-//! before the engine binds its sockets.
-//!
-//! Sized from a 1.78 GB production database: about 52,700 terminal
+//! Production-shaped measurement of post-start streak reset-boundary recovery
+//! at the cardinality of a 1.78 GB production database: about 52,700 terminal
 //! executions, 80% of them completed, a few thousand terminals in failure
-//! islands, and no planner statistics for the `post_start_*` tables, which
-//! were created after the last `ANALYZE`.
+//! islands, and no planner statistics for the `post_start_*` tables.
 use super::*;
 use crate::db_diagnostics::read_volume::measure;
 use std::time::Instant;
@@ -114,18 +109,6 @@ fn query_plan(conn: &Connection, sql: &str) -> String {
         .join("\n")
 }
 
-/// Undo the upgrade, as a database written by the previous release has it.
-fn forget_upgrade(fx: &Fx) {
-    fx.sql(
-        "DELETE FROM post_start_resets;
-         DELETE FROM metadata WHERE key = 'post_start_reset_boundaries';
-         DELETE FROM schema_migrations WHERE id IN (
-             '20261215_1200_post_start_streak_intentional_outcomes',
-             '20261216_0332_post_start_streak_reset_boundaries');
-         PRAGMA shrink_memory;",
-    );
-}
-
 #[test]
 #[ignore = "production-cardinality scale measurement; run by //tools/boss/engine/work-db:work_db_scale_test"]
 fn reset_boundary_upgrade_scale_measurement() {
@@ -174,20 +157,6 @@ fn reset_boundary_upgrade_scale_measurement() {
         &super::super::schema::reset_boundaries_sql(),
     );
     eprintln!("reset boundary scale: plan\n{plan}");
-
-    forget_upgrade(&fx);
-    let started = Instant::now();
-    let ((), recovery) = measure(|| {
-        let conn = fx.db.connect_new().unwrap();
-        crate::post_start_streak::preserve_reset_boundaries(&conn).unwrap();
-    });
-    eprintln!(
-        "reset boundary scale: boundary recovery {:?}, {} pages",
-        started.elapsed(),
-        recovery.pages
-    );
-
-    forget_upgrade(&fx);
     drop(fx);
     let started = Instant::now();
     let (db, measured) = measure(|| crate::test_support::open_with_cached_schema(path.clone()).unwrap());
@@ -206,13 +175,6 @@ fn reset_boundary_upgrade_scale_measurement() {
             top.sql.chars().take(120).collect::<String>()
         );
     }
-    let recovered: i64 = db
-        .connect()
-        .unwrap()
-        .query_row("SELECT COUNT(*) FROM post_start_resets", [], |r| r.get(0))
-        .unwrap();
-    eprintln!("reset boundary scale: recovered {recovered} reset boundaries");
-    assert!(recovered > 0, "the seeded legacy resets must be recovered");
     assert!(
         !plan.contains("work_executions_ready_idx"),
         "boundary recovery drives from every completed execution:\n{plan}"

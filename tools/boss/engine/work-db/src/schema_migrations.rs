@@ -21,7 +21,7 @@ pub(super) fn applied(conn: &Connection) -> Result<BTreeSet<String>> {
         .collect::<rusqlite::Result<_>>()?)
 }
 
-fn record(conn: &Connection, id: &str) -> Result<()> {
+pub(super) fn record(conn: &Connection, id: &str) -> Result<()> {
     conn.execute(
         "INSERT INTO schema_migrations (id, applied_at) VALUES (?1, strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))",
         [id],
@@ -30,7 +30,7 @@ fn record(conn: &Connection, id: &str) -> Result<()> {
 }
 
 /// The caller commits only after all migrations and startup data succeed.
-/// The opener records a fresh ledger or refuses a database below the floor;
+/// The opener records floor ids on a fresh database, or refuses one below the floor;
 /// this never seeds from an integer schema version.
 pub(super) fn apply(tx: &Transaction<'_>, migrations: &[Migration]) -> Result<()> {
     let mut known = BTreeMap::new();

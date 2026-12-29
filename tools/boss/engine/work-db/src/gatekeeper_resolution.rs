@@ -2400,37 +2400,6 @@ mod scoped_notes_tests {
     use super::*;
 
     #[test]
-    fn upgrade_clears_legacy_shared_notes_once_without_erasing_new_session_notes() {
-        let (_dir, db) = crate::test_support::open_db();
-        let path = db.path().to_path_buf();
-        db.set_metadata(BG_COORDINATOR_NOTES_KEY, "Mixed legacy observations")
-            .unwrap();
-        db.connect()
-            .unwrap()
-            .execute(
-                "DELETE FROM schema_migrations WHERE id = '20261206_1919_gatekeeper_scoped_notes'",
-                [],
-            )
-            .unwrap();
-        drop(db);
-        let db = crate::test_support::open_with_cached_schema(path.clone()).unwrap();
-        assert_eq!(db.gatekeeper_notes().unwrap(), "");
-        db.set_metadata(BG_COORDINATOR_NOTES_KEY, "New cross-cutting state")
-            .unwrap();
-        drop(db);
-        let db = crate::test_support::open_with_cached_schema(path).unwrap();
-        assert_eq!(db.gatekeeper_notes().unwrap(), "New cross-cutting state");
-        assert_eq!(db.gatekeeper_digest(None, 10).unwrap().notes, "New cross-cutting state");
-        assert!(db.gatekeeper_digest(Some("product"), 10).unwrap().notes.is_empty());
-        assert!(
-            db.gatekeeper_digest_filtered(None, Some("item"), 10)
-                .unwrap()
-                .notes
-                .is_empty()
-        );
-    }
-
-    #[test]
     fn session_note_write_stays_in_event_detail_without_body_and_excluded_from_item_digest() {
         let (_dir, db) = crate::test_support::open_db();
         let product = db
@@ -2536,75 +2505,6 @@ mod scoped_notes_tests {
         assert_eq!(
             item_note_actions[0].event_note_body().as_deref(),
             Some("event-only note")
-        );
-    }
-
-    #[test]
-    fn upgrade_clears_orphaned_notes_event_ids_only_when_notes_absent() {
-        let (_dir, db) = crate::test_support::open_db();
-        let path = db.path().to_path_buf();
-        db.set_metadata(
-            crate::gatekeeper_notes::NOTES_EVENTS_KEY,
-            r#"{"stale line":"gk_old_1"}"#,
-        )
-        .unwrap();
-        db.connect()
-            .unwrap()
-            .execute(
-                "DELETE FROM schema_migrations WHERE id = '20261214_0311_gatekeeper_scoped_notes_sources'",
-                [],
-            )
-            .unwrap();
-        drop(db);
-
-        let db = crate::test_support::open_with_cached_schema(path.clone()).unwrap();
-        let remaining: Option<String> = db
-            .connect()
-            .unwrap()
-            .query_row(
-                "SELECT value FROM metadata WHERE key = ?1",
-                [crate::gatekeeper_notes::NOTES_EVENTS_KEY],
-                |row| row.get(0),
-            )
-            .optional()
-            .unwrap();
-        assert_eq!(
-            remaining, None,
-            "orphaned notes_event_ids must be cleared when bg_coordinator.notes is absent"
-        );
-
-        // When a new --session write has populated both keys, the migration must preserve them.
-        db.set_metadata(BG_COORDINATOR_NOTES_KEY, "Active session note")
-            .unwrap();
-        db.set_metadata(
-            crate::gatekeeper_notes::NOTES_EVENTS_KEY,
-            r#"{"Active session note":"gk_new_1"}"#,
-        )
-        .unwrap();
-        db.connect()
-            .unwrap()
-            .execute(
-                "DELETE FROM schema_migrations WHERE id = '20261214_0311_gatekeeper_scoped_notes_sources'",
-                [],
-            )
-            .unwrap();
-        drop(db);
-
-        let db = crate::test_support::open_with_cached_schema(path).unwrap();
-        let preserved: Option<String> = db
-            .connect()
-            .unwrap()
-            .query_row(
-                "SELECT value FROM metadata WHERE key = ?1",
-                [crate::gatekeeper_notes::NOTES_EVENTS_KEY],
-                |row| row.get(0),
-            )
-            .optional()
-            .unwrap();
-        assert_eq!(
-            preserved.as_deref(),
-            Some(r#"{"Active session note":"gk_new_1"}"#),
-            "notes_event_ids must be preserved when bg_coordinator.notes is present"
         );
     }
 }

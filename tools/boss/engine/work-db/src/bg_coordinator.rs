@@ -300,25 +300,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn generation_index_is_installed_on_upgrade() {
-        let (dir, db) = crate::test_support::open_db();
-        db.connect()
-            .unwrap()
-            .execute_batch("DROP INDEX gatekeeper_events_by_generation_state")
-            .unwrap();
-        db.connect()
-            .unwrap()
-            .execute("DELETE FROM schema_migrations WHERE id = ?1", [MIGRATION_ID])
-            .unwrap();
-        drop(db);
-        let db = crate::test_support::open_with_cached_schema(dir.path().join("state.db")).unwrap();
-        let plan: String = db.connect().unwrap().query_row(
-            "EXPLAIN QUERY PLAN SELECT COUNT(*) FROM gatekeeper_events WHERE coordinator_spawn_token = 'generation' AND state IN ('resolved', 'passthrough')",
-            [], |row| row.get(3)).unwrap();
-        assert!(plan.contains("gatekeeper_events_by_generation_state"), "{plan}");
-    }
-
-    #[test]
     fn background_identity_does_not_overwrite_interactive_identity() {
         let db = crate::test_support::open_with_cached_schema(PathBuf::from(":memory:")).unwrap();
         db.record_coordinator_tmux_spawn_intent("boss-coordinator", "interactive", "opus", None)

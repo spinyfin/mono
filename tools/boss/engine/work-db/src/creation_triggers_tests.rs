@@ -224,23 +224,9 @@ fn project_rows_record_their_trigger() {
 }
 
 #[test]
-fn migration_creates_the_table_on_fresh_and_upgraded_databases() {
+fn migration_creates_the_table_on_fresh_databases() {
     let (_dir, db) = open_db();
-    let path = db.path().to_path_buf();
-    {
-        let conn = db.connect().unwrap();
-        assert!(table_exists(&conn, "work_item_creation_triggers").unwrap());
-        conn.execute_batch(&format!(
-            "DROP TABLE work_item_creation_triggers;
-             DELETE FROM schema_migrations WHERE id = '{}';",
-            creation_triggers::MIGRATION_ID,
-        ))
-        .unwrap();
-    }
-    drop(db);
-
-    let upgraded = crate::test_support::open_with_cached_schema(path).unwrap();
-    let conn = upgraded.connect().unwrap();
+    let conn = db.connect().unwrap();
     assert!(table_exists(&conn, "work_item_creation_triggers").unwrap());
     let applied: i64 = conn
         .query_row(

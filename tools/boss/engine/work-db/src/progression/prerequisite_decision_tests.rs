@@ -315,31 +315,6 @@ fn completed_wait_question_uses_existing_edge_resolution_and_continuation() {
 }
 
 #[test]
-fn snapshot_migration_upgrades_existing_database() {
-    let (_dir, db) = crate::test_support::open_db();
-    let path = db.path().to_path_buf();
-    db.connect()
-        .unwrap()
-        .execute_batch(
-            "DROP TABLE progression_question_prior_state;
-        DELETE FROM schema_migrations WHERE id = '20261209_2320_prerequisite_decision_state';",
-        )
-        .unwrap();
-    drop(db);
-    let upgraded = crate::test_support::open_with_cached_schema(path).unwrap();
-    let conn = upgraded.connect().unwrap();
-    assert!(crate::schema_init::table_has_column(&conn, "progression_question_prior_state", "state_json").unwrap());
-    let count: i64 = conn
-        .query_row(
-            "SELECT COUNT(*) FROM schema_migrations WHERE id = '20261209_2320_prerequisite_decision_state'",
-            [],
-            |row| row.get(0),
-        )
-        .unwrap();
-    assert_eq!(count, 1);
-}
-
-#[test]
 fn a_dependent_pr_returns_to_review_for_progression_after_its_prerequisite_merges() {
     let fx = fx();
     let prerequisite = fx.pr_item("Test prerequisite", "pass");

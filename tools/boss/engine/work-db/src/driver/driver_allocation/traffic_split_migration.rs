@@ -46,7 +46,7 @@ pub(crate) fn migrate_five_way(conn: &Connection) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_support::{create_ready_chore_execution, create_test_chore, create_test_product, open_db};
+    use crate::test_support::open_db;
     use boss_protocol::DriverTrafficSplit;
 
     #[test]
@@ -109,59 +109,6 @@ mod tests {
         assert!(!legacy.contains("agy"));
     }
 
-    fn mark_five_way_pending(db: &WorkDb) {
-        db.connect()
-            .unwrap()
-            .execute("DELETE FROM schema_migrations WHERE id = ?1", [FIVE_WAY_MIGRATION_ID])
-            .unwrap();
-    }
-
-    #[test]
-    fn startup_preserves_four_way_settings_and_appends_a_zero_agy_3p_share() {
-        let (_dir, db) = open_db();
-        let product = create_test_product(&db);
-        let chore = create_test_chore(&db, &product.id, "allocated before five-way upgrade");
-        let execution = create_ready_chore_execution(&db, &chore.id);
-        let before = db.get_execution_driver_decision(&execution.id).unwrap().unwrap();
-        for (grok, claude, codex, agy) in [(10, 20, 30, 40), (100, 0, 0, 0), (0, 0, 0, 100), (0, 100, 0, 0)] {
-            let raw = format!(r#"{{"grok":{grok},"claude":{claude},"codex":{codex},"agy":{agy}}}"#);
-            db.set_metadata("driver_traffic_split", &raw).unwrap();
-            db.connect()
-                .unwrap()
-                .execute(
-                    "UPDATE execution_driver_decisions SET split_at_decision = ?1 WHERE execution_id = ?2",
-                    params![raw, execution.id],
-                )
-                .unwrap();
-            mark_five_way_pending(&db);
-            db.init().unwrap();
-            let expected = DriverTrafficSplit::new(grok, claude, codex, agy);
-            assert_eq!(expected.agy_3p, 0);
-            assert_eq!(db.get_driver_traffic_split().unwrap(), expected);
-            let stored = db.get_metadata("driver_traffic_split").unwrap().unwrap();
-            let stored_value: serde_json::Value = serde_json::from_str(&stored).unwrap();
-            assert_eq!(stored_value["agy-3p"], 0);
-            let decision = db.get_execution_driver_decision(&execution.id).unwrap().unwrap();
-            assert_eq!(decision.split_at_decision, Some(expected));
-            assert_eq!(decision.driver, before.driver);
-            assert_eq!(decision.reason, before.reason);
-            for bucket in 0..100 {
-                let four_way = if bucket < codex {
-                    "codex"
-                } else if u16::from(bucket) < u16::from(codex) + u16::from(claude) {
-                    "claude"
-                } else if u16::from(bucket) < u16::from(codex) + u16::from(claude) + u16::from(grok) {
-                    "grok"
-                } else {
-                    "agy"
-                };
-                assert_eq!(expected.driver_for_bucket(bucket), four_way);
-            }
-            db.init().unwrap();
-            assert_eq!(db.get_driver_traffic_split().unwrap(), expected);
-        }
-    }
-
     #[test]
     fn fresh_database_keeps_the_zero_agy_3p_share_without_storing_a_setting() {
         let (_dir, db) = open_db();
@@ -179,35 +126,6 @@ mod tests {
             )
             .unwrap();
         assert!(applied);
-    }
-
-    #[test]
-    fn existing_five_way_values_and_invalid_data_are_not_overwritten() {
-        let (_dir, db) = open_db();
-        for raw in [
-            r#"{"grok":10,"claude":20,"codex":30,"agy":35,"agy-3p":5}"#,
-            r#"{"grok":0,"claude":100,"codex":0,"agy":0,"agy-3p":null}"#,
-            "not json",
-            "null",
-            "[]",
-            "42",
-        ] {
-            db.set_metadata("driver_traffic_split", raw).unwrap();
-            mark_five_way_pending(&db);
-            db.init().unwrap();
-            assert_eq!(db.get_metadata("driver_traffic_split").unwrap().as_deref(), Some(raw));
-        }
-        for raw in [r#"{"grok":50,"claude":50,"codex":50,"agy":0}"#, r#"{"grok":0}"#] {
-            db.set_metadata("driver_traffic_split", raw).unwrap();
-            mark_five_way_pending(&db);
-            db.init().unwrap();
-            assert!(
-                db.get_driver_traffic_split()
-                    .unwrap_err()
-                    .to_string()
-                    .contains("persisted split")
-            );
-        }
     }
 
     #[test]

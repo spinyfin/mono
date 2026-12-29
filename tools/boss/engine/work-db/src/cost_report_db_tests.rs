@@ -872,48 +872,6 @@ fn the_window_predicate_seeks_the_created_at_index() {
     );
 }
 
-#[test]
-fn a_database_without_the_created_at_index_gains_it_on_open() {
-    let (dir, db) = open_db();
-    let path = db.path().to_path_buf();
-    {
-        let conn = db.connect().unwrap();
-        let migration_id = crate::recurring_read_indexes::WORK_RUNS_CREATED_AT_INDEX_MIGRATION_ID;
-        conn.execute_batch(&format!(
-            "DROP INDEX work_runs_created_at_idx;
-             {USAGE_WINDOW_INDEX_SQL};
-             DELETE FROM schema_migrations WHERE id = '{migration_id}';"
-        ))
-        .unwrap();
-    }
-    drop(db);
-    let upgraded = crate::test_support::open_with_cached_schema(path).unwrap();
-    let conn = upgraded.connect().unwrap();
-    let composite_present: bool = conn
-        .query_row(
-            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = 'work_runs_created_at_idx')",
-            [],
-            |row| row.get(0),
-        )
-        .unwrap();
-    let legacy_present: bool = conn
-        .query_row(
-            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = 'work_runs_created_at_epoch_idx')",
-            [],
-            |row| row.get(0),
-        )
-        .unwrap();
-    assert!(
-        composite_present,
-        "opening an older database must add work_runs_created_at_idx"
-    );
-    assert!(
-        !legacy_present,
-        "upgrading must drop the superseded work_runs_created_at_epoch_idx"
-    );
-    drop(dir);
-}
-
 /// The seed fixture is the only way an isolated engine gets usage to show,
 /// so it must keep applying to the current schema and keep covering every
 /// case the usage rows request has to render.

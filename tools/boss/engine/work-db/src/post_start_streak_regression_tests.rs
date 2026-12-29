@@ -124,67 +124,6 @@ fn streak_reads_do_not_walk_large_terminal_history() {
 }
 
 #[test]
-fn upgrade_replays_existing_history_once_and_preserves_recovery() {
-    let (_dir, db) = crate::test_support::open_db();
-    let path = db.path().to_path_buf();
-    let product = create_test_product(&db).id;
-    let fx = Fx { db, product };
-    let a = fx.stuck_chore("Upgrade A");
-    let b = fx.stuck_chore("Upgrade B");
-    for item in [&a, &b, &a, &b, &a] {
-        fx.progression_run(item, "codex", "failed", Some("crash"), now() - HOUR);
-    }
-    {
-        let conn = fx.db.connect().unwrap();
-        let triggers: Vec<String> = conn
-            .prepare("SELECT name FROM sqlite_master WHERE type = 'trigger' AND name LIKE 'post_start_%'")
-            .unwrap()
-            .query_map([], |r| r.get(0))
-            .unwrap()
-            .collect::<rusqlite::Result<_>>()
-            .unwrap();
-        for trigger in triggers {
-            conn.execute_batch(&format!("DROP TRIGGER {trigger}")).unwrap();
-        }
-        conn.execute_batch(
-            "DROP TABLE post_start_members;
-             DROP TABLE post_start_terminals;
-             DROP TABLE post_start_pairs;
-             DROP TABLE post_start_items;
-             DROP TABLE post_start_islands;
-             DELETE FROM schema_migrations WHERE id = '20261130_1958_post_start_streak_state';",
-        )
-        .unwrap();
-    }
-    drop(fx);
-    let db = crate::test_support::open_with_cached_schema(path.clone()).unwrap();
-    assert_eq!(
-        db.active_post_start_failure_streaks().unwrap()[0].consecutive_failures,
-        5
-    );
-    drop(db);
-    let db = crate::test_support::open_with_cached_schema(path).unwrap();
-    assert_eq!(
-        db.active_post_start_failure_streaks().unwrap()[0].consecutive_failures,
-        5
-    );
-    let fx = Fx {
-        db,
-        product: String::new(),
-    };
-    fx.progression_run(&a, "codex", "completed", None, now());
-    assert!(fx.db.active_post_start_failure_streaks().unwrap().is_empty());
-    assert!(
-        fx.db
-            .progression_ladder_state(&a, "S5_merge_conflict")
-            .unwrap()
-            .runs
-            .iter()
-            .all(|r| r.status == "completed" || r.driver_streak_failed)
-    );
-}
-
-#[test]
 fn late_run_error_classification_updates_streak_membership() {
     let fx = fx();
     let a = fx.stuck_chore("Late error A");
