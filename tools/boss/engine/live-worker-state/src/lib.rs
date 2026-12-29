@@ -37,8 +37,10 @@ pub use declaration_activity::DeclarationActivity;
 pub use driver_start::{DriverSignalKind, DriverStartExpectation, ReadoptionEvidence, UnverifiedDriverStart};
 pub use hook_events::{ApplyEventOutcome, HookApplied, HookOrigin, TurnBoundary};
 pub use spawn_routing::{LiveSpawnRouting, attributed_pool_label};
+mod parked_activity;
 pub mod semantic_progress;
 mod wait_park;
+pub use parked_activity::{ParkedActivityEvidence, ParkedActivitySource};
 mod wait_resume;
 pub use declared_wait::{DeclaredWait, DeclaredWaitIdentity, DeclaredWaitSource};
 use declared_wait::{SharedWaitSource, effective_wait, reconcile_parked};
@@ -165,6 +167,7 @@ pub struct LiveWorkerStateRegistry {
 /// and tools that have no use for it.
 #[derive(Default)]
 struct Collaborators {
+    parked_activity: Mutex<Option<std::sync::Arc<dyn ParkedActivitySource>>>,
     persona_store: Option<std::sync::Arc<boss_work_db::WorkDb>>,
     /// Where a parked worker's own declared wait is read from; unset reads as
     /// "no wait".
@@ -232,6 +235,8 @@ struct NotificationRepair {
 
 #[derive(bon::Builder)]
 struct SlotMeta {
+    #[builder(required, default = None)]
+    parked_activity: Option<ParkedActivityEvidence>,
     #[builder(default)]
     open_tools: open_tools::OpenTools,
     /// Last hook/driver activity other than Stop. A Stop makes delivery safe;
@@ -947,9 +952,11 @@ impl LiveWorkerStateRegistry {
         let Some(source) = self.wait_source() else {
             return Vec::new();
         };
+        let evidence = self.parked_evidence(now_epoch_secs);
         let mut guard = self.inner.lock().expect("registry mutex poisoned");
         let mut changed = Vec::new();
         for (slot_id, entry) in guard.iter_mut() {
+            entry.meta.parked_activity = evidence.get(&entry.state.run_id).copied().flatten();
             let snapshot = WaitSnapshot {
                 wait: source.declared_wait(&entry.state.run_id, now_epoch_secs),
                 identity: source.wait_identity(&entry.state.run_id),
@@ -959,7 +966,20 @@ impl LiveWorkerStateRegistry {
                 snapshot.wait,
                 lapsed_wait_consumed(&entry.meta, snapshot.identity.as_ref()),
             );
-            if let Some(next) = reconcile_parked(entry.state.activity, entry.meta.blocking_prompt_pending, wait) {
+            let parked = matches!(
+                entry.state.activity,
+                WorkerActivity::Idle
+                    | WorkerActivity::WaitingForInput
+                    | WorkerActivity::WaitingOnWork
+                    | WorkerActivity::WaitOverdue
+            );
+            let next = if parked {
+                parked_activity::classify(&entry.meta, wait)
+            } else {
+                None
+            }
+            .or_else(|| reconcile_parked(entry.state.activity, entry.meta.blocking_prompt_pending, wait));
+            if let Some(next) = next.filter(|next| *next != entry.state.activity) {
                 changed.push((*slot_id, entry.state.activity, next));
                 entry.state.activity = next;
                 note_wait_park(&mut entry.meta, next, snapshot.identity);
@@ -1259,6 +1279,7 @@ impl LiveWorkerStateRegistry {
     /// hook fires within seconds of spawn) always have `last_event_at`
     /// set before the threshold elapses; this method ignores them.
     pub fn mark_stalled_spawns(&self, now_epoch_secs: i64, threshold_secs: i64) -> Vec<u8> {
+        let evidence = self.parked_evidence(now_epoch_secs);
         let mut guard = self.inner.lock().expect("registry mutex poisoned");
         let cutoff = now_epoch_secs.saturating_sub(threshold_secs);
         let mut changed = Vec::new();
@@ -1285,7 +1306,8 @@ impl LiveWorkerStateRegistry {
                 // restored turn is not a directory-trust prompt.
                 continue;
             }
-            let promoted = if meta.awaiting_input_capable {
+            let native = evidence.get(&state.run_id).is_some_and(Option::is_some);
+            let promoted = if meta.awaiting_input_capable && !native {
                 WorkerActivity::WaitingForInput
             } else if meta.driver_signal_at.is_some() {
                 // No capability-backed basis to claim "awaits a human", but

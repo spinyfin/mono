@@ -38,7 +38,10 @@ use crate::{ProgressIdentityStore, ProgressSessionNormalizer, TranscriptSessionN
 /// Progress tracking requires a `call_id`; transcript rendering does not.
 /// Shared pure reshape (exec → Bash, argv coerce) lives in the lower crate so
 /// `transcript-markdown` can reuse it without depending on this driver module.
-fn canonical_rollout_tool_call(item_type: &str, payload: &Map<String, Value>) -> Option<(String, RolloutToolCall)> {
+pub(super) fn canonical_rollout_tool_call(
+    item_type: &str,
+    payload: &Map<String, Value>,
+) -> Option<(String, RolloutToolCall)> {
     let CanonicalRolloutToolCall {
         call_id,
         tool_name,

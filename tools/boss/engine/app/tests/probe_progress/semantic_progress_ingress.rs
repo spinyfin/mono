@@ -991,7 +991,7 @@ pub(crate) mod hung_workers {
     }
 
     #[tokio::test]
-    async fn agy_background_task_with_freshly_written_log_is_not_flagged() {
+    async fn background_task_with_freshly_written_log_is_not_flagged() {
         let (state, dir) = test_server_state();
         let now = boss_engine_utils::epoch_time::now_epoch_secs();
         let task_log_path = dir.path().join("task-2.log");
@@ -1006,7 +1006,7 @@ pub(crate) mod hung_workers {
     }
 
     #[tokio::test]
-    async fn agy_background_task_of_a_dead_worker_is_flagged() {
+    async fn background_task_of_a_dead_worker_is_flagged() {
         let (state, dir) = test_server_state();
         let now = boss_engine_utils::epoch_time::now_epoch_secs();
         let task_log_path = dir.path().join("task-2.log");

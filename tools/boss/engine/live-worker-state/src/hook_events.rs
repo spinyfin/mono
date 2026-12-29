@@ -144,9 +144,9 @@ impl LiveWorkerStateRegistry {
     /// Whether a permission or other blocking prompt still requires the owner.
     pub fn has_blocking_prompt(&self, slot_id: u8) -> bool {
         let guard = self.inner.lock().expect("registry mutex poisoned");
-        guard
-            .get(&slot_id)
-            .is_some_and(|entry| entry.meta.blocking_prompt_pending)
+        guard.get(&slot_id).is_some_and(|entry| {
+            entry.meta.blocking_prompt_pending || entry.meta.parked_activity.is_some_and(|e| e.open_question)
+        })
     }
 
     /// [`Self::apply_sequenced_event`] with the hook's full provenance, and
@@ -189,6 +189,15 @@ impl LiveWorkerStateRegistry {
         // Resolved before `inner` is locked: the source has its own lock and
         // must never be taken while the slot map is held.
         let wait_source = self.wait_source();
+        let activity_evidence = matches!(event, WorkerEvent::Stop { .. } | WorkerEvent::Notification { .. })
+            .then(|| self.get(slot_id))
+            .flatten()
+            .map(|state| {
+                let evidence = self
+                    .parked_activity_source()
+                    .and_then(|source| source.evidence(&state.run_id, boss_engine_utils::epoch_time::now_epoch_secs()));
+                (state.run_id, evidence)
+            });
         let mut guard = self.inner.lock().expect("registry mutex poisoned");
         let now_secs = boss_engine_utils::epoch_time::now_epoch_secs();
         // The wire state and the per-slot bookkeeping this arm reads and
@@ -201,6 +210,11 @@ impl LiveWorkerStateRegistry {
                 repaired: false,
             };
         };
+        if let Some((run_id, evidence)) = activity_evidence
+            && run_id == state.run_id
+        {
+            meta.parked_activity = evidence;
+        }
         if meta.observed_dead {
             return HookApplied {
                 outcome: ApplyEventOutcome::ObservedDead,
@@ -446,7 +460,7 @@ impl LiveWorkerStateRegistry {
                 } else {
                     WorkerActivity::Idle
                 };
-                if meta.awaiting_input_capable {
+                if meta.awaiting_input_capable || meta.parked_activity.is_some() {
                     settle_slot(state, meta, raw, snapshot);
                 } else {
                     state.activity = raw;

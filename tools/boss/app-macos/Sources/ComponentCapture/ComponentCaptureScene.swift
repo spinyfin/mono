@@ -154,6 +154,7 @@ enum ComponentCaptureRegistry {
         CoordinatorThreadsPaneComponentScene.scene,
         CoordinatorChatThreadFilterComponentScene.scene,
         WorkerConversationComponentScene.scene,
+        WorkerActivityComponentScene.scene,
     ]
 
     static func scene(named name: String) -> ComponentCaptureScene? {

@@ -1,6 +1,6 @@
-//! Incremental `agy` background-task scan cache for hang detection.
+//! Incremental native background-task scan cache for hang detection.
 //!
-//! Feeds `boss_engine_driver::agy::BackgroundTaskCorrelation` from
+//! Feeds `boss_engine_driver::background_tasks::BackgroundTaskCorrelation` from
 //! `boss_transcript_tail::raw::read_contained_sync`, preserving the shared
 //! crate's descriptor-verified containment, partial-line framing, and
 //! same-inode truncate-and-regrow detection.
@@ -9,7 +9,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
-use boss_engine_driver::agy::BackgroundTaskCorrelation;
+use boss_engine_driver::background_tasks::BackgroundTaskCorrelation;
 use boss_transcript_tail::raw;
 
 use crate::build_wait_tracker::DEFAULT_BUILD_WAIT_HORIZON_SECS;
@@ -18,7 +18,7 @@ use crate::build_wait_tracker::DEFAULT_BUILD_WAIT_HORIZON_SECS;
 /// poll continue from the updated cursor until EOF.
 const MAX_TRANSCRIPT_SCAN_BATCH_BYTES: usize = 64 * 1024 * 1024;
 
-/// Whether the `agy` worker process is still alive.
+/// Whether the worker process is still alive.
 ///
 /// Silence from a background task (an unwritten log, buffered output) is not
 /// evidence that it exited, so only a positive signal produces `Exited`.
@@ -64,6 +64,7 @@ pub struct BackgroundTaskScanCache {
 struct Verdicts {
     live: HashSet<String>,
     warned: HashSet<String>,
+    observed: HashMap<String, (i64, bool)>,
 }
 
 impl BackgroundTaskScanCache {
@@ -85,56 +86,71 @@ impl BackgroundTaskScanCache {
         let scan = Arc::clone(
             self.scans
                 .lock()
-                .expect("agy background-task scan cache poisoned")
+                .expect("native background-task scan cache poisoned")
                 .entry(execution_id.to_owned())
                 .or_default(),
         );
-        let mut scan = scan.lock().expect("agy background-task scan poisoned");
-        poll_scan(
+        let mut scan = scan.lock().expect("native background-task scan poisoned");
+        let live = poll_scan(
             &mut scan,
             path,
             containment_root,
             now_epoch,
             MAX_TRANSCRIPT_SCAN_BATCH_BYTES,
             probe,
-        )
+        );
+        self.verdicts
+            .lock()
+            .expect("background verdicts poisoned")
+            .observed
+            .insert(execution_id.to_owned(), (now_epoch, live));
+        live
     }
 
-    /// Whether the agy-only transcript poll has visited this run. Snapshot
-    /// readers use this cached harness evidence without querying the database.
+    /// Fresh native evidence only: a stopped or failed scanner cannot hide a
+    /// parked worker forever. The ordinary poll interval is ten seconds.
+    pub fn has_live_run(&self, execution_id: &str, now: i64) -> bool {
+        self.verdicts
+            .lock()
+            .expect("background verdicts poisoned")
+            .observed
+            .get(execution_id)
+            .is_some_and(|(observed, live)| *live && now.saturating_sub(*observed) < 60)
+    }
+
     pub fn has_scanned_run(&self, execution_id: &str) -> bool {
         self.scans
             .lock()
-            .expect("agy background-task scan cache poisoned")
+            .expect("native background-task scan cache poisoned")
             .contains_key(execution_id)
     }
 
-    /// Unfinished background launches seen by the last poll of `execution_id`,
+    /// Unfinished Antigravity launches seen by the last poll of `execution_id`,
     /// oldest first, as (key, launch time, daemon). Includes daemons and tasks
     /// past the hang horizon.
     pub fn running_launches(&self, execution_id: &str) -> Vec<(String, i64, bool)> {
         let scan = self
             .scans
             .lock()
-            .expect("agy background-task scan cache poisoned")
+            .expect("native background-task scan cache poisoned")
             .get(execution_id)
             .cloned();
         let Some(scan) = scan else {
             return Vec::new();
         };
-        let scan = scan.lock().expect("agy background-task scan poisoned");
-        let mut launches: Vec<_> = scan.correlation.running_launches().collect();
+        let scan = scan.lock().expect("native background-task scan poisoned");
+        let mut launches: Vec<_> = scan.correlation.agy_running_launches().collect();
         launches.sort_by(|a, b| (a.1, &a.0).cmp(&(b.1, &b.0)));
         launches
     }
 
     /// Executions the last sweep found covered by a live background task.
     pub fn live_runs(&self) -> HashSet<String> {
-        self.verdicts.lock().expect("agy verdicts poisoned").live.clone()
+        self.verdicts.lock().expect("background verdicts poisoned").live.clone()
     }
 
     pub fn replace_live_runs(&self, live: HashSet<String>) {
-        self.verdicts.lock().expect("agy verdicts poisoned").live = live;
+        self.verdicts.lock().expect("background verdicts poisoned").live = live;
     }
 
     /// True the first time `execution_id` is reported, so a persistent
@@ -142,7 +158,7 @@ impl BackgroundTaskScanCache {
     pub fn first_warning(&self, execution_id: &str) -> bool {
         self.verdicts
             .lock()
-            .expect("agy verdicts poisoned")
+            .expect("background verdicts poisoned")
             .warned
             .insert(execution_id.to_owned())
     }
@@ -150,10 +166,11 @@ impl BackgroundTaskScanCache {
     pub fn forget(&self, execution_id: &str) {
         self.scans
             .lock()
-            .expect("agy background-task scan cache poisoned")
+            .expect("native background-task scan cache poisoned")
             .remove(execution_id);
-        let mut verdicts = self.verdicts.lock().expect("agy verdicts poisoned");
+        let mut verdicts = self.verdicts.lock().expect("background verdicts poisoned");
         verdicts.live.remove(execution_id);
+        verdicts.observed.remove(execution_id);
         verdicts.warned.remove(execution_id);
     }
 }

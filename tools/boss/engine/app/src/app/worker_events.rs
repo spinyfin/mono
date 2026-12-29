@@ -898,11 +898,30 @@ async fn dispatch_live_worker_state_outcome(
     server_state
         .live_worker_states
         .record_turn_evidence(run_id, &incoming.event);
+    // Refresh native tasks before classifying a parked turn or deciding its
+    // completion nudge. A launch can have occurred since the periodic scan.
+    if matches!(
+        incoming.event,
+        boss_protocol::WorkerEvent::Stop { .. } | boss_protocol::WorkerEvent::Notification { .. }
+    ) && server_state
+        .feature_flags
+        .is_enabled(boss_engine_completion::parked_activity::FLAG)
+    {
+        let server = Arc::clone(server_state);
+        let execution_id = run_id.to_owned();
+        if let Err(error) = tokio::task::spawn_blocking(move || {
+            server.has_live_background_task(&execution_id, boss_engine_utils::epoch_time::now_epoch_secs())
+        })
+        .await
+        {
+            tracing::warn!(%error, "native background task refresh failed");
+        }
+    }
     let prior_state = server_state.live_worker_states.get(slot_id);
     let prior_wait_idle = server_state.live_worker_states.wait_resume_token(run_id);
     let prior_activity = prior_state.as_ref().map(|s| s.activity);
     let now = boss_engine_utils::epoch_time::now_epoch_secs();
-    let has_background_task = server_state.agy_background_tasks.live_runs().contains(run_id);
+    let has_background_task = server_state.background_tasks.live_runs().contains(run_id);
     let was_hung = prior_state
         .as_ref()
         .and_then(|state| server_state.worker_hung_since(state, has_background_task, now));

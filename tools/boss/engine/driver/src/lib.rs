@@ -2820,6 +2820,7 @@ mod checkleft_preamble;
 pub use checkleft_preamble::{checkleft_preamble_sentence, checkleft_preamble_sentence_for_options};
 
 pub mod agy;
+pub mod background_tasks;
 pub mod bedrock_credentials;
 pub mod claude;
 pub mod codex;

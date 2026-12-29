@@ -185,17 +185,17 @@ impl ServerState {
 
     /// Snapshot of every allocated worker slot's live runtime state.
     ///
-    /// Performs no database, filesystem or process probing: the `agy`
+    /// Performs no database, filesystem or process probing: the native
     /// background-task verdict that suppresses hang detection is the one the
     /// periodic [`Self::refresh_hung_workers`] tick last computed off the async
     /// runtime, so the hook-driven broadcasts stay lightweight.
     pub fn live_worker_states_snapshot(&self) -> Vec<boss_protocol::LiveWorkerState> {
-        let live_background = self.agy_background_tasks.live_runs();
+        let live_background = self.background_tasks.live_runs();
         self.build_live_worker_states(|run_id| live_background.contains(run_id))
     }
 
     /// Build the snapshot, asking `has_live_background_task(run_id)`
-    /// whether each run is covered by a still-running `agy` background task.
+    /// whether each run is covered by a still-running native background task.
     fn build_live_worker_states(
         &self,
         mut has_live_background_task: impl FnMut(&str) -> bool,
@@ -260,7 +260,7 @@ impl ServerState {
         let checkpoint = self.live_worker_states.semantic_progress_for_slot(state.slot_id);
         if !self.feature_flags.is_enabled("bounded_tool_hang_probe")
             && self.live_worker_states.has_backgrounded_call(state.slot_id)
-            && self.agy_background_tasks.has_scanned_run(&state.run_id)
+            && self.background_tasks.has_scanned_run(&state.run_id)
         {
             return None;
         }
@@ -275,35 +275,31 @@ impl ServerState {
         boss_engine_runtime::hung_worker::hung_since(state, checkpoint.as_ref(), fidelity, signals, now)
     }
 
-    /// Recompute which runs have a live `agy` background task and publish the
+    /// Recompute which runs have a live native background task and publish the
     /// verdicts for [`Self::live_worker_states_snapshot`]. Blocking: it reads
     /// SQLite and transcript files, so callers run it off the async runtime.
     fn refresh_background_task_verdicts(&self) -> Vec<boss_protocol::LiveWorkerState> {
         let now = boss_engine_utils::epoch_time::now_epoch_secs();
         let mut live = std::collections::HashSet::new();
         let states = self.build_live_worker_states(|run_id| {
-            let verdict = self.agy_has_live_background_task(run_id, now);
+            let verdict = self.has_live_background_task(run_id, now);
             self.record_backgrounded_tools(run_id);
             if verdict {
                 live.insert(run_id.to_owned());
             }
             verdict
         });
-        self.agy_background_tasks.replace_live_runs(live);
+        self.background_tasks.replace_live_runs(live);
         states
     }
 
-    /// Whether `execution_id` is an `agy` run whose transcript shows a
-    /// background task that is not a daemon, has no matching completion
-    /// `SYSTEM_MESSAGE`, and was launched within the unmatched-`RUNNING`
-    /// horizon, while the worker process has not been seen dead.
     /// Record calls the polled transcript shows in the background as yielded,
     /// so their missing `PostToolUse` cannot hold the worker in flight.
     fn record_backgrounded_tools(&self, execution_id: &str) {
         if !self.feature_flags.is_enabled("bounded_tool_hang_probe") {
             return;
         }
-        let launches = self.agy_background_tasks.running_launches(execution_id);
+        let launches = self.background_tasks.running_launches(execution_id);
         let Some((slot_id, condition)) = self.live_worker_states.mark_tools_backgrounded(execution_id, &launches)
         else {
             return;
@@ -323,15 +319,18 @@ impl ServerState {
         super::worker_events::finish_semantic_progress(execution_id, pending);
     }
 
-    fn agy_has_live_background_task(&self, execution_id: &str, now: i64) -> bool {
-        use boss_engine_completion::agy_background_task::BackgroundTaskLiveness;
+    pub(super) fn has_live_background_task(&self, execution_id: &str, now: i64) -> bool {
+        use boss_engine_completion::background_task::BackgroundTaskLiveness;
 
         let Some(driver) =
             boss_engine_completion::driver_transcript::driver_for_spawned_execution(&self.work_db, execution_id)
         else {
             return false;
         };
-        agy_background_task_for_driver(driver.as_ref(), || {
+        let native = self
+            .feature_flags
+            .is_enabled(boss_engine_completion::parked_activity::FLAG);
+        background_task_for_driver(driver.as_ref(), native, || {
             let transcript_path = self
                 .transcript_path_cache
                 .get(execution_id)
@@ -342,26 +341,36 @@ impl ServerState {
             let containment_root = match driver.transcript_containment_root(execution_id) {
                 Ok(root) => root,
                 Err(error) => {
-                    if self.agy_background_tasks.first_warning(execution_id) {
-                        tracing::warn!(execution_id, %error, "agy transcript containment check failed");
+                    if self.background_tasks.first_warning(execution_id) {
+                        tracing::warn!(execution_id, %error, "native transcript containment check failed");
                     }
                     return false;
                 }
             };
-            self.agy_background_tasks.poll_with_probe(
+            self.background_tasks.poll_with_probe(
                 execution_id,
                 std::path::Path::new(&transcript_path),
                 containment_root.as_deref(),
                 now,
-                || match self.live_worker_states.shell_pid_for_run(execution_id) {
-                    Some(pid) if pid > 0 && super::process_signals::pid_is_alive(pid as libc::pid_t) => {
-                        BackgroundTaskLiveness::Alive
+                || match self
+                    .live_worker_states
+                    .snapshot()
+                    .into_iter()
+                    .find(|state| state.run_id == execution_id)
+                {
+                    Some(state) if state.slot_id >= boss_engine_runtime::worker_registry::REMOTE_SLOT_BASE => {
+                        BackgroundTaskLiveness::Unknown
                     }
-                    // Only a dead worker is positive evidence the task is gone. A
-                    // live process whose task is quiet stays covered until the
-                    // per-task horizon expires.
-                    Some(pid) if pid > 0 => BackgroundTaskLiveness::Exited,
-                    _ => BackgroundTaskLiveness::Unknown,
+                    state => match state.map(|state| state.shell_pid) {
+                        Some(pid) if pid > 0 && super::process_signals::pid_is_alive(pid as libc::pid_t) => {
+                            BackgroundTaskLiveness::Alive
+                        }
+                        // Only a dead worker is positive evidence the task is gone. A
+                        // live process whose task is quiet stays covered until the
+                        // per-task horizon expires.
+                        Some(pid) if pid > 0 => BackgroundTaskLiveness::Exited,
+                        _ => BackgroundTaskLiveness::Unknown,
+                    },
                 },
             )
         })
@@ -725,14 +734,25 @@ impl ServerState {
 /// running on the Antigravity harness writes the same `brain/` transcript
 /// schema and needs unmatched-background-task suppression for hung-worker
 /// detection.
-fn agy_background_task_for_driver(driver: &dyn boss_engine_driver::AgentDriver, scan: impl FnOnce() -> bool) -> bool {
-    driver.descriptor().is_agy_harness() && scan()
+fn background_task_for_driver(
+    driver: &dyn boss_engine_driver::AgentDriver,
+    native: bool,
+    scan: impl FnOnce() -> bool,
+) -> bool {
+    let harness = driver.descriptor().harness;
+    (driver.descriptor().is_agy_harness()
+        || (native
+            && matches!(
+                harness,
+                boss_engine_driver::HARNESS_CLAUDE | boss_engine_driver::HARNESS_CODEX
+            )))
+        && scan()
 }
 
 #[cfg(test)]
 mod tests {
-    use super::agy_background_task_for_driver;
-    use boss_engine_completion::agy_background_task::{BackgroundTaskLiveness, BackgroundTaskScanCache};
+    use super::background_task_for_driver;
+    use boss_engine_completion::background_task::{BackgroundTaskLiveness, BackgroundTaskScanCache};
     use boss_engine_driver::DriverRegistry;
     use boss_engine_driver::test_support::AgyHarnessAliasDriver;
     use std::sync::Arc;
@@ -759,7 +779,7 @@ mod tests {
             let cache = BackgroundTaskScanCache::new();
             let mut scanned = false;
             assert_eq!(
-                agy_background_task_for_driver(driver.as_ref(), || {
+                background_task_for_driver(driver.as_ref(), false, || {
                     scanned = true;
                     cache.poll_with_probe(slug, &path, Some(tmp.path()), 1_700_000_000, || {
                         BackgroundTaskLiveness::Alive

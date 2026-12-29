@@ -41,7 +41,8 @@ pub(super) fn settle_slot(
 ) {
     observe_wait_declaration(meta, snapshot);
     let wait = effective_wait(snapshot.wait, lapsed_wait_consumed(meta, snapshot.identity.as_ref()));
-    state.activity = settle_parked(raw, meta.blocking_prompt_pending, wait);
+    state.activity = super::parked_activity::classify(meta, wait)
+        .unwrap_or_else(|| settle_parked(raw, meta.blocking_prompt_pending, wait));
     note_wait_park(meta, state.activity, snapshot.identity);
 }
 
