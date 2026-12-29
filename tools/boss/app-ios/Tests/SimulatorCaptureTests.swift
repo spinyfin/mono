@@ -78,6 +78,33 @@ final class SimulatorCaptureTests: XCTestCase {
             "Boss", "--capture-scene", "work-detail-merge-dropped-out",
         ])
         XCTAssertEqual(dropped?.flags.presentWorkItemRootID, FixtureBoardTransport.mergeDroppedOutRootID)
+
+        let middle = SimulatorCapture.parse([
+            "Boss", "--capture-scene", "work-detail-ready-guide-middle",
+        ])
+        XCTAssertEqual(middle?.flags.initialScrollPosition, .middle)
+        XCTAssertEqual(middle?.flags.presentWorkItemRootID, FixtureBoardTransport.readyGuideRootID)
+
+        let end = SimulatorCapture.parse([
+            "Boss", "--capture-scene", "work-detail-ready-guide-end",
+        ])
+        XCTAssertEqual(end?.flags.initialScrollPosition, .end)
+        XCTAssertEqual(end?.flags.presentWorkItemRootID, FixtureBoardTransport.readyGuideRootID)
+
+        let sending = SimulatorCapture.parse([
+            "Boss", "--capture-scene", "work-detail-merge-sending",
+        ])
+        XCTAssertEqual(sending?.flags.triggerMergeSubmission, true)
+
+        let refused = SimulatorCapture.parse([
+            "Boss", "--capture-scene", "work-detail-merge-refused",
+        ])
+        XCTAssertEqual(refused?.flags.triggerMergeSubmission, true)
+
+        let lost = SimulatorCapture.parse([
+            "Boss", "--capture-scene", "work-detail-merge-connection-lost",
+        ])
+        XCTAssertEqual(lost?.flags.triggerMergeSubmission, true)
     }
 
     func testNoMergeCapabilitySceneOmitsMergeCapabilityFromFixtureTransport() async {

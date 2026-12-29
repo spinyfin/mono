@@ -7,7 +7,38 @@ import GRPCCore
 
 /// Canned read-only board data for Simulator screenshots: no network calls.
 struct FixtureBoardTransport: BoardTransport {
+    enum MergeBehavior: Sendable {
+        case unimplemented
+        case hold
+        case refused
+        case connectionLost
+    }
+
     var capabilities: [String] = [BoardCapabilities.reviewGuide, BoardCapabilities.mergeWhenReady]
+    var mergeBehavior: MergeBehavior = .unimplemented
+
+    func mergeWhenReady(
+        workItemID: String,
+        clientRequestID: String,
+        expectedHeadSHA: String
+    ) async throws -> Boss_Client_V1_MergeWhenReadyResponse {
+        let _ = (workItemID, clientRequestID, expectedHeadSHA)
+        switch mergeBehavior {
+        case .unimplemented:
+            throw RPCError(code: .unimplemented, message: "merge-when-ready/1 is not available")
+        case .hold:
+            try await Task.sleep(for: .seconds(3600))
+            throw RPCError(code: .cancelled, message: "cancelled")
+        case .refused:
+            var response = Boss_Client_V1_MergeWhenReadyResponse()
+            response.outcome = .refused
+            response.refusalReason = .checksFailing
+            response.detail = "Required checks are failing; fix them before merging."
+            return response
+        case .connectionLost:
+            throw RPCError(code: .unavailable, message: "connection lost before reply")
+        }
+    }
 
     var scene: SimulatorCapture.Scene = .tabsReady
 

@@ -1,5 +1,10 @@
 import SwiftUI
 
+enum CaptureScrollPosition: Equatable, Sendable {
+    case middle
+    case end
+}
+
 /// Presentation overrides the views read. Only Simulator screenshot fixtures
 /// change them from their defaults.
 struct SimulatorCaptureFlags: Equatable, Sendable {
@@ -10,6 +15,8 @@ struct SimulatorCaptureFlags: Equatable, Sendable {
     var presentMergeConfirmation = false
     var presentBackgroundAgentsSheet = false
     var expandedAgentSessionIDs: Set<String> = []
+    var triggerMergeSubmission = false
+    var initialScrollPosition: CaptureScrollPosition?
     var selectedTab: ShellTab = .chat
     var colorScheme: ColorScheme?
     var dynamicTypeSize: DynamicTypeSize?

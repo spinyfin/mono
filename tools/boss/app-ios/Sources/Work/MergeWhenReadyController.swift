@@ -47,7 +47,17 @@ final class MergeWhenReadyController {
         case visible(ViewState)
     }
 
+    struct CloseRequest: Equatable, Sendable {
+        let id: UUID
+        let presentationID: UUID
+        let rootID: String
+        let announcement: String
+    }
+
     let rootID: String
+    /// Matches macOS's `reviewGuideViewerPresentationID` / `mergeViewerPresentationIDsByTaskID`
+    /// pattern: only a reply for the user's own tap on this active presentation may close it.
+    let presentationID: UUID
     private let initialCard: Boss_Client_V1_NavigatorCard
     private let board: WorkBoardViewModel
 
@@ -56,6 +66,8 @@ final class MergeWhenReadyController {
     private(set) var pendingConfirmation: PendingConfirmation?
     private(set) var isSubmitting = false
     private(set) var feedbackBanner: FeedbackBanner?
+    private(set) var closeRequest: CloseRequest?
+    private(set) var isPresentationActive = true
 
     /// Non-nil after `MergeWhenReady` returned `ACCEPTED` or `ALREADY_REQUESTED`
     /// while waiting for the board stream or refreshed item to reflect it.
@@ -64,6 +76,12 @@ final class MergeWhenReadyController {
     /// Set only when `MergeWhenReady` returned `ALREADY_MERGED` before the
     /// refreshed card arrives.
     private var rpcConfirmedMergedDetail: String?
+    /// Set when the user confirms a merge RPC on this presentation; cleared on
+    /// cancel, definite refusal/error, close request, or presentation invalidation.
+    private var awaitingOwnMergePresentationID: UUID?
+    /// Set only after the user's own merge RPC ended with an unknown outcome, so
+    /// a later refresh/stream confirming an active or merged state can close the sheet.
+    private var awaitingUnknownOutcomeConfirmation = false
     /// Preserved across an unknown-outcome network drop so retrying for the
     /// same PR head reuses the exact `client_request_id`.
     private var retryToken: (clientRequestID: String, expectedHeadSHA: String)?
@@ -74,10 +92,20 @@ final class MergeWhenReadyController {
     private var sawLiveCardOnStream = false
     private var refreshingDisappearedCard = false
 
-    init(card: Boss_Client_V1_NavigatorCard, board: WorkBoardViewModel) {
+    init(card: Boss_Client_V1_NavigatorCard, board: WorkBoardViewModel, presentationID: UUID = UUID()) {
         self.rootID = card.rootID
+        self.presentationID = presentationID
         self.initialCard = card
         self.board = board
+    }
+
+    /// Marks this sheet presentation inactive so a late reply cannot close a
+    /// sheet dismissed or replaced in the meantime.
+    func invalidatePresentation() {
+        isPresentationActive = false
+        awaitingOwnMergePresentationID = nil
+        awaitingUnknownOutcomeConfirmation = false
+        pendingConfirmation = nil
     }
 
     func applyLoaded(workItem: Boss_Client_V1_WorkItem?, hasCapability: Bool) {
@@ -182,6 +210,8 @@ final class MergeWhenReadyController {
         observedSubmittedActive = false
         isSubmitting = true
         feedbackBanner = nil
+        awaitingUnknownOutcomeConfirmation = false
+        awaitingOwnMergePresentationID = isPresentationActive ? presentationID : nil
 
         let clientRequestID: String
         if let existing = retryToken, existing.expectedHeadSHA == confirmation.expectedHeadSHA {
@@ -202,18 +232,29 @@ final class MergeWhenReadyController {
             isSubmitting = false
             retryToken = nil
             switch response.outcome {
-            case .accepted, .alreadyRequested:
+            case .accepted:
                 let detail = response.detail.trimmingCharacters(in: .whitespacesAndNewlines)
                 submittedPendingDetail = detail.isEmpty
                     ? "Merge requested; Boss will merge once required checks pass."
                     : detail
+                requestCloseIfOwned(announcement: "Merge requested")
+                await refreshWorkItem()
+            case .alreadyRequested:
+                let detail = response.detail.trimmingCharacters(in: .whitespacesAndNewlines)
+                submittedPendingDetail = detail.isEmpty
+                    ? "Merge requested; Boss will merge once required checks pass."
+                    : detail
+                requestCloseIfOwned(announcement: "Merge already requested")
                 await refreshWorkItem()
             case .alreadyMerged:
                 let detail = response.detail.trimmingCharacters(in: .whitespacesAndNewlines)
                 rpcConfirmedMergedDetail = detail.isEmpty ? "The pull request has been merged." : detail
                 submittedPendingDetail = nil
+                requestCloseIfOwned(announcement: "Already merged")
                 await refreshWorkItem()
             case .refused:
+                awaitingOwnMergePresentationID = nil
+                awaitingUnknownOutcomeConfirmation = false
                 submittedPendingDetail = nil
                 let detail = response.detail.trimmingCharacters(in: .whitespacesAndNewlines)
                 let text = detail.isEmpty
@@ -223,6 +264,7 @@ final class MergeWhenReadyController {
                 await refreshWorkItem()
             case .unspecified, .UNRECOGNIZED:
                 submittedPendingDetail = nil
+                awaitingUnknownOutcomeConfirmation = isPresentationActive && awaitingOwnMergePresentationID == presentationID
                 feedbackBanner = .unknownOutcome(
                     "Received an unrecognized merge reply from Boss. Refreshing status…"
                 )
@@ -231,11 +273,14 @@ final class MergeWhenReadyController {
         } catch {
             isSubmitting = false
             if WorkPresentation.isUnknownMergeOutcomeError(error) {
+                awaitingUnknownOutcomeConfirmation = isPresentationActive && awaitingOwnMergePresentationID == presentationID
                 feedbackBanner = .unknownOutcome(
                     "Connection lost before Boss confirmed the merge request. Refreshing status…"
                 )
                 await refreshAfterUnknownOutcome()
             } else {
+                awaitingOwnMergePresentationID = nil
+                awaitingUnknownOutcomeConfirmation = false
                 retryToken = nil
                 feedbackBanner = .error(WorkPresentation.describeDefiniteMergeError(error))
                 if let rpc = error as? RPCError, rpc.code == .alreadyExists {
@@ -453,6 +498,20 @@ final class MergeWhenReadyController {
         )
     }
 
+    private func requestCloseIfOwned(announcement: String) {
+        guard isPresentationActive,
+            awaitingOwnMergePresentationID == presentationID
+        else { return }
+        awaitingOwnMergePresentationID = nil
+        awaitingUnknownOutcomeConfirmation = false
+        closeRequest = CloseRequest(
+            id: UUID(),
+            presentationID: presentationID,
+            rootID: rootID,
+            announcement: announcement
+        )
+    }
+
     private func reconcileLocalStateWithEngine() {
         guard let merge = effectiveMerge else { return }
         switch merge.state {
@@ -463,11 +522,17 @@ final class MergeWhenReadyController {
             if case .unknownOutcome = feedbackBanner {
                 feedbackBanner = nil
             }
+            if awaitingUnknownOutcomeConfirmation && !isSubmitting {
+                requestCloseIfOwned(announcement: "Merge requested")
+            }
         case .merged:
             retryToken = nil
             submittedPendingDetail = nil
             rpcConfirmedMergedDetail = nil
             feedbackBanner = nil
+            if awaitingUnknownOutcomeConfirmation && !isSubmitting {
+                requestCloseIfOwned(announcement: "Already merged")
+            }
         case .droppedOut:
             // A prior ended request may still be in the stream while the RPC
             // is running. Only a new attempt or a witnessed active request
@@ -523,19 +588,49 @@ final class MergeWhenReadyController {
     }
 }
 
-/// Detail-sheet section rendering the engine's Merge When Ready state and action.
-struct MergeWhenReadySectionView: View {
+/// Detail-sheet section showing longer merge status explanations without
+/// duplicating the action button from the fixed bottom bar.
+struct MergeWhenReadyDetailSectionView: View {
+    let viewState: MergeWhenReadyController.ViewState
+
+    var body: some View {
+        if let banner = viewState.statusBanner, Self.hasDetailBeyondHeadline(banner) {
+            Section {
+                MergeWhenReadyStatusRow(banner: banner, showsDetail: true)
+                    .padding(.vertical, 4)
+            }
+        }
+    }
+
+    static func hasDetailBeyondHeadline(_ banner: MergeWhenReadyController.StatusBanner) -> Bool {
+        switch banner {
+        case let .inProgress(headline, detail),
+            let .merged(headline, detail),
+            let .droppedOut(headline, detail):
+            let trimmed = detail.trimmingCharacters(in: .whitespacesAndNewlines)
+            return !trimmed.isEmpty && trimmed != headline
+        }
+    }
+}
+
+/// Bottom-docked bar keeping "Merge When Ready" (and short status, refusal, or
+/// error text that explains it) reachable while scrolling a long review guide.
+struct MergeWhenReadyBottomBarView: View {
     let viewState: MergeWhenReadyController.ViewState
     let onTapMerge: () -> Void
 
     var body: some View {
-        Section {
-            VStack(alignment: .leading, spacing: 10) {
-                if let statusBanner = viewState.statusBanner {
-                    statusRow(statusBanner)
+        VStack(spacing: 0) {
+            Divider()
+            VStack(alignment: .leading, spacing: 8) {
+                if let statusBanner = viewState.statusBanner, viewState.button?.isSubmitting != true {
+                    MergeWhenReadyStatusRow(banner: statusBanner, showsDetail: false)
+                }
+                if let feedback = viewState.feedbackBanner {
+                    MergeWhenReadyFeedbackRow(feedback: feedback)
                 }
                 if let button = viewState.button {
-                    VStack(alignment: .leading, spacing: 6) {
+                    VStack(alignment: .leading, spacing: 4) {
                         Button(action: onTapMerge) {
                             HStack(spacing: 8) {
                                 if button.isSubmitting {
@@ -550,6 +645,7 @@ struct MergeWhenReadySectionView: View {
                             .frame(maxWidth: .infinity)
                         }
                         .buttonStyle(.borderedProminent)
+                        .controlSize(.large)
                         .disabled(!button.isEnabled)
 
                         if let reason = button.disabledReason, !reason.isEmpty {
@@ -560,16 +656,20 @@ struct MergeWhenReadySectionView: View {
                         }
                     }
                 }
-                if let feedback = viewState.feedbackBanner {
-                    feedbackRow(feedback)
-                }
             }
-            .padding(.vertical, 4)
+            .padding(.horizontal, 16)
+            .padding(.vertical, 10)
+            .frame(maxWidth: .infinity, alignment: .leading)
         }
+        .background(.bar)
     }
+}
 
-    @ViewBuilder
-    private func statusRow(_ banner: MergeWhenReadyController.StatusBanner) -> some View {
+private struct MergeWhenReadyStatusRow: View {
+    let banner: MergeWhenReadyController.StatusBanner
+    let showsDetail: Bool
+
+    var body: some View {
         switch banner {
         case let .inProgress(headline, detail):
             HStack(alignment: .top, spacing: 10) {
@@ -579,10 +679,12 @@ struct MergeWhenReadySectionView: View {
                 VStack(alignment: .leading, spacing: 2) {
                     Text(headline)
                         .font(.subheadline.weight(.semibold))
-                    Text(detail)
-                        .font(.footnote)
-                        .foregroundStyle(.secondary)
-                        .fixedSize(horizontal: false, vertical: true)
+                    if showsDetail {
+                        Text(detail)
+                            .font(.footnote)
+                            .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
                 }
             }
         case let .merged(headline, detail):
@@ -593,10 +695,12 @@ struct MergeWhenReadySectionView: View {
                 VStack(alignment: .leading, spacing: 2) {
                     Text(headline)
                         .font(.subheadline.weight(.semibold))
-                    Text(detail)
-                        .font(.footnote)
-                        .foregroundStyle(.secondary)
-                        .fixedSize(horizontal: false, vertical: true)
+                    if showsDetail {
+                        Text(detail)
+                            .font(.footnote)
+                            .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
                 }
             }
         case let .droppedOut(headline, detail):
@@ -607,17 +711,22 @@ struct MergeWhenReadySectionView: View {
                 VStack(alignment: .leading, spacing: 2) {
                     Text(headline)
                         .font(.subheadline.weight(.semibold))
-                    Text(detail)
-                        .font(.footnote)
-                        .foregroundStyle(.secondary)
-                        .fixedSize(horizontal: false, vertical: true)
+                    if showsDetail {
+                        Text(detail)
+                            .font(.footnote)
+                            .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
                 }
             }
         }
     }
+}
 
-    @ViewBuilder
-    private func feedbackRow(_ feedback: MergeWhenReadyController.FeedbackBanner) -> some View {
+private struct MergeWhenReadyFeedbackRow: View {
+    let feedback: MergeWhenReadyController.FeedbackBanner
+
+    var body: some View {
         switch feedback {
         case let .unknownOutcome(message):
             Label {

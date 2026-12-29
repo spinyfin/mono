@@ -1523,4 +1523,259 @@ final class MergeWhenReadyControllerTests: XCTestCase {
         XCTAssertTrue(transport.recordedMergeCalls.isEmpty)
         board.stop()
     }
+
+    func testCloseRequestForEachOutcomeOfUsersOwnTap() async throws {
+        // Accepted -> closes.
+        do {
+            let card = makeReadyCardWithMerge(merge: makeMerge(sha: "sha-acc"))
+            let transport = StubBoardTransport(
+                getWorkItem: { _ in makeWorkItem(for: card) },
+                hasCapability: { _ in true },
+                mergeWhenReady: { _ in
+                    var r = Boss_Client_V1_MergeWhenReadyResponse()
+                    r.outcome = .accepted
+                    return r
+                }
+            )
+            let controller = MergeWhenReadyController(
+                card: card,
+                board: WorkBoardViewModel(selectionStore: MemoryProductSelectionStore(), transport: transport)
+            )
+            controller.applyLoaded(workItem: makeWorkItem(for: card), hasCapability: true)
+            controller.requestConfirmation()
+            await controller.confirmMerge()
+            XCTAssertEqual(controller.closeRequest?.presentationID, controller.presentationID)
+            XCTAssertEqual(controller.closeRequest?.rootID, card.rootID)
+            XCTAssertEqual(controller.closeRequest?.announcement, "Merge requested")
+        }
+
+        // Already requested -> closes.
+        do {
+            let card = makeReadyCardWithMerge(merge: makeMerge(sha: "sha-dup"))
+            let transport = StubBoardTransport(
+                getWorkItem: { _ in makeWorkItem(for: card) },
+                hasCapability: { _ in true },
+                mergeWhenReady: { _ in
+                    var r = Boss_Client_V1_MergeWhenReadyResponse()
+                    r.outcome = .alreadyRequested
+                    return r
+                }
+            )
+            let controller = MergeWhenReadyController(
+                card: card,
+                board: WorkBoardViewModel(selectionStore: MemoryProductSelectionStore(), transport: transport)
+            )
+            controller.applyLoaded(workItem: makeWorkItem(for: card), hasCapability: true)
+            controller.requestConfirmation()
+            await controller.confirmMerge()
+            XCTAssertEqual(controller.closeRequest?.announcement, "Merge already requested")
+        }
+
+        // Already merged -> closes.
+        do {
+            let card = makeReadyCardWithMerge(merge: makeMerge(sha: "sha-merged"))
+            let transport = StubBoardTransport(
+                getWorkItem: { _ in makeWorkItem(for: card) },
+                hasCapability: { _ in true },
+                mergeWhenReady: { _ in
+                    var r = Boss_Client_V1_MergeWhenReadyResponse()
+                    r.outcome = .alreadyMerged
+                    return r
+                }
+            )
+            let controller = MergeWhenReadyController(
+                card: card,
+                board: WorkBoardViewModel(selectionStore: MemoryProductSelectionStore(), transport: transport)
+            )
+            controller.applyLoaded(workItem: makeWorkItem(for: card), hasCapability: true)
+            controller.requestConfirmation()
+            await controller.confirmMerge()
+            XCTAssertEqual(controller.closeRequest?.announcement, "Already merged")
+        }
+
+        // Refused -> stays open with message.
+        do {
+            let card = makeReadyCardWithMerge(merge: makeMerge(sha: "sha-ref"))
+            let transport = StubBoardTransport(
+                getWorkItem: { _ in makeWorkItem(for: card) },
+                hasCapability: { _ in true },
+                mergeWhenReady: { _ in
+                    var r = Boss_Client_V1_MergeWhenReadyResponse()
+                    r.outcome = .refused
+                    r.refusalReason = .checksFailing
+                    r.detail = "Required checks are failing."
+                    return r
+                }
+            )
+            let controller = MergeWhenReadyController(
+                card: card,
+                board: WorkBoardViewModel(selectionStore: MemoryProductSelectionStore(), transport: transport)
+            )
+            controller.applyLoaded(workItem: makeWorkItem(for: card), hasCapability: true)
+            controller.requestConfirmation()
+            await controller.confirmMerge()
+            XCTAssertNil(controller.closeRequest)
+            if case let .visible(state) = controller.presentation {
+                XCTAssertEqual(state.feedbackBanner, .refused("Required checks are failing."))
+            } else {
+                XCTFail("expected visible refused state")
+            }
+        }
+
+        // Definite RPC error -> stays open with message.
+        do {
+            let card = makeReadyCardWithMerge(merge: makeMerge(sha: "sha-err"))
+            let transport = StubBoardTransport(
+                getWorkItem: { _ in makeWorkItem(for: card) },
+                hasCapability: { _ in true },
+                mergeWhenReady: { _ in
+                    throw RPCError(code: .permissionDenied, message: "forbidden")
+                }
+            )
+            let controller = MergeWhenReadyController(
+                card: card,
+                board: WorkBoardViewModel(selectionStore: MemoryProductSelectionStore(), transport: transport)
+            )
+            controller.applyLoaded(workItem: makeWorkItem(for: card), hasCapability: true)
+            controller.requestConfirmation()
+            await controller.confirmMerge()
+            XCTAssertNil(controller.closeRequest)
+            if case let .visible(state) = controller.presentation {
+                XCTAssertEqual(state.feedbackBanner, .error("This iPhone is no longer authorized to request merges."))
+            } else {
+                XCTFail("expected visible error state")
+            }
+        }
+    }
+
+    func testUnknownOutcomeStaysOpenThenClosesWhenLaterConfirmedAccepted() async throws {
+        let initial = makeReadyCardWithMerge(merge: makeMerge(state: .none, sha: "sha-unk"))
+        var active = initial
+        active.merge.state = .requested
+        active.merge.canMerge = false
+        let currentItem = Mutex(makeWorkItem(for: initial))
+        let transport = StubBoardTransport(
+            getWorkItem: { _ in currentItem.withLock { $0 } },
+            hasCapability: { _ in true },
+            mergeWhenReady: { _ in
+                throw RPCError(code: .unavailable, message: "connection lost")
+            }
+        )
+        let board = WorkBoardViewModel(selectionStore: MemoryProductSelectionStore(), transport: transport)
+        let controller = MergeWhenReadyController(card: initial, board: board)
+        controller.applyLoaded(workItem: makeWorkItem(for: initial), hasCapability: true)
+
+        controller.requestConfirmation()
+        await controller.confirmMerge()
+        XCTAssertNil(controller.closeRequest)
+        if case let .visible(state) = controller.presentation, case .unknownOutcome? = state.feedbackBanner {
+            // Expected: sheet stays open with unknown outcome banner.
+        } else {
+            XCTFail("expected unknownOutcome banner, got \(controller.presentation)")
+        }
+
+        // Later update confirms the engine accepted the request -> now close.
+        controller.applyLoaded(workItem: makeWorkItem(for: active), hasCapability: true)
+        XCTAssertEqual(controller.closeRequest?.announcement, "Merge requested")
+        XCTAssertEqual(controller.closeRequest?.presentationID, controller.presentationID)
+    }
+
+    func testLateReplyAfterInvalidatingPresentationDoesNotCloseSheet() async throws {
+        let card = makeReadyCardWithMerge(rootID: "task-a", merge: makeMerge(sha: "sha-late"))
+        let releaseRPC = Mutex<CheckedContinuation<Void, Never>?>(nil)
+        let rpcEntered = Mutex(false)
+        let transport = StubBoardTransport(
+            getWorkItem: { _ in makeWorkItem(for: card) },
+            hasCapability: { _ in true },
+            mergeWhenReady: { _ in
+                rpcEntered.withLock { $0 = true }
+                await withCheckedContinuation { continuation in
+                    releaseRPC.withLock { $0 = continuation }
+                }
+                var r = Boss_Client_V1_MergeWhenReadyResponse()
+                r.outcome = .accepted
+                return r
+            }
+        )
+        let board = WorkBoardViewModel(selectionStore: MemoryProductSelectionStore(), transport: transport)
+        let controller = MergeWhenReadyController(card: card, board: board)
+        controller.applyLoaded(workItem: makeWorkItem(for: card), hasCapability: true)
+
+        controller.requestConfirmation()
+        let confirmation = try XCTUnwrap(controller.pendingConfirmation)
+        let task = Task { await controller.confirmMerge(confirmation) }
+        let deadline = ContinuousClock.now + .seconds(2)
+        while !rpcEntered.withLock({ $0 }), ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        // User dismisses / switches to another item before the reply arrives.
+        controller.invalidatePresentation()
+        XCTAssertFalse(controller.isPresentationActive)
+
+        releaseRPC.withLock { $0?.resume(); $0 = nil }
+        await task.value
+        XCTAssertNil(controller.closeRequest)
+    }
+
+    func testNeverClosesBeforeReplyArrivesOrWhenStreamChangesDuringInFlightRPC() async throws {
+        let card = makeReadyCardWithMerge(rootID: "task-inflight", merge: makeMerge(sha: "sha-inf"))
+        var waiting = card
+        waiting.merge.state = .waiting
+        waiting.merge.canMerge = false
+        let releaseRPC = Mutex<CheckedContinuation<Void, Never>?>(nil)
+        let rpcEntered = Mutex(false)
+        let transport = StubBoardTransport(
+            getWorkItem: { _ in makeWorkItem(for: card) },
+            hasCapability: { _ in true },
+            mergeWhenReady: { _ in
+                rpcEntered.withLock { $0 = true }
+                await withCheckedContinuation { continuation in
+                    releaseRPC.withLock { $0 = continuation }
+                }
+                var r = Boss_Client_V1_MergeWhenReadyResponse()
+                r.outcome = .refused
+                r.detail = "Head changed."
+                return r
+            }
+        )
+        let board = WorkBoardViewModel(selectionStore: MemoryProductSelectionStore(), transport: transport)
+        let controller = MergeWhenReadyController(card: card, board: board)
+        controller.applyLoaded(workItem: makeWorkItem(for: card), hasCapability: true)
+
+        controller.requestConfirmation()
+        let confirmation = try XCTUnwrap(controller.pendingConfirmation)
+        let task = Task { await controller.confirmMerge(confirmation) }
+        let deadline = ContinuousClock.now + .seconds(2)
+        while !rpcEntered.withLock({ $0 }), ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        // Even if the card flips to waiting while the RPC is still in flight, do not close.
+        controller.applyLoaded(workItem: makeWorkItem(for: waiting), hasCapability: true)
+        XCTAssertNil(controller.closeRequest)
+
+        releaseRPC.withLock { $0?.resume(); $0 = nil }
+        await task.value
+        XCTAssertNil(controller.closeRequest)
+    }
+
+    func testDetailSectionOnlyShowsLongerExplanationBeyondHeadline() {
+        XCTAssertFalse(
+            MergeWhenReadyDetailSectionView.hasDetailBeyondHeadline(
+                .inProgress(headline: "Merge requested", detail: "Merge requested")
+            )
+        )
+        XCTAssertFalse(
+            MergeWhenReadyDetailSectionView.hasDetailBeyondHeadline(
+                .inProgress(headline: "Merge requested", detail: "   ")
+            )
+        )
+        XCTAssertTrue(
+            MergeWhenReadyDetailSectionView.hasDetailBeyondHeadline(
+                .droppedOut(
+                    headline: "Left merge queue: checks failed",
+                    detail: "Removed after bazel-build-test failed; ready to retry."
+                )
+            )
+        )
+    }
 }
