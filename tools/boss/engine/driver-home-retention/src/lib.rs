@@ -248,7 +248,8 @@ pub fn execute_reclaim(
 
 /// Apply retention with optional transcript protection and a custom removal
 /// hook (used by harnesses that need pre-delete teardown or permission resets
-/// before removing the directory).
+/// before removing the directory). The hook also runs for selected missing
+/// homes, allowing cleanup of external artifacts; these remain already absent.
 pub fn execute_reclaim_with(
     homes: &[OwnedHome],
     now_epoch: i64,
@@ -271,16 +272,14 @@ pub fn execute_reclaim_with(
                 errors.push(format!("{}: safety refused: {err:#}", path.display()));
                 continue;
             }
-            if !path.exists() {
-                // Already gone; this pass removed no bytes.
-                already_absent.push(path.clone());
-                continue;
-            }
+            let existed = path.exists();
             let result = match remove {
                 Some(remove_fn) => remove_fn(path),
-                None => std::fs::remove_dir_all(path).map_err(anyhow::Error::from),
+                None if existed => std::fs::remove_dir_all(path).map_err(anyhow::Error::from),
+                None => Ok(()),
             };
             match result {
+                Ok(()) if !existed => already_absent.push(path.clone()),
                 Ok(()) => deleted.push(path.clone()),
                 Err(err)
                     if err

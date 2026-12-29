@@ -279,6 +279,9 @@ pub async fn run_one_pass(work_db: &WorkDb, dry_run: bool) -> HomeRetentionSweep
 
     let mut total = HomeRetentionSweepOutcome::default();
     for spec in HARNESS_RETENTION_SPECS {
+        if spec.harness == HARNESS_KIRO && !kiro_home_retention_enabled(work_db) {
+            continue;
+        }
         let policy = spec.policy_from_env();
         let outcome = run_spec_over_executions(spec, &executions, now_epoch, &policy, dry_run);
         if outcome.deleted > 0 || outcome.errors > 0 || outcome.kept_for_transcripts > 0 {
@@ -299,6 +302,17 @@ pub async fn run_one_pass(work_db: &WorkDb, dry_run: bool) -> HomeRetentionSweep
         total.accumulate(&outcome);
     }
     total
+}
+
+/// Read the runtime switch on each automatic pass without writing a sidecar.
+fn kiro_home_retention_enabled(work_db: &WorkDb) -> bool {
+    use crate::feature_flags::FeatureFlagsStore;
+    use boss_engine_feature_flags::KIRO_HOME_RETENTION_FLAG;
+
+    let Some(root) = work_db.path().parent().filter(|parent| !parent.as_os_str().is_empty()) else {
+        return FeatureFlagsStore::new(PathBuf::new()).is_enabled(KIRO_HOME_RETENTION_FLAG);
+    };
+    FeatureFlagsStore::new(FeatureFlagsStore::default_path(root)).peek_enabled(KIRO_HOME_RETENTION_FLAG)
 }
 
 /// Run a single reclaim pass for one harness with an explicit policy
@@ -1159,6 +1173,14 @@ mod tests {
             seed_opencode("bedrock-old", "completed", now - 40 * DAY, &BEDROCK_PROFILE);
         let (or_old, or_old_sock, or_old_journal) =
             seed_opencode("openrouter-old", "completed", now - 40 * DAY, &OPENROUTER_PROFILE);
+        let (br_absent, br_absent_sock, br_absent_journal) =
+            seed_opencode("bedrock-absent", "completed", now - 40 * DAY, &BEDROCK_PROFILE);
+        let (or_absent, or_absent_sock, or_absent_journal) =
+            seed_opencode("openrouter-absent", "completed", now - 40 * DAY, &OPENROUTER_PROFILE);
+        for home in [&br_absent, &or_absent] {
+            opencode_home::reclaim(home).unwrap();
+            assert!(!home.exists());
+        }
         let (br_live, _, _) = seed_opencode("bedrock-live", "running", now - 40 * DAY, &BEDROCK_PROFILE);
         let (or_live, _, _) = seed_opencode("openrouter-live", "running", now - 40 * DAY, &OPENROUTER_PROFILE);
         let orphan = homes_root.join("orphan-unrecorded");
@@ -1188,7 +1210,11 @@ mod tests {
         // Dry run touches nothing.
         let policy = default_policy();
         let dry = run_async(run_harness_pass_with_policy(&db, spec, &policy, true));
-        assert_eq!(dry.deleted, 2);
+        assert_eq!(dry.deleted, 4);
+        for socket in [&br_absent_sock, &or_absent_sock] {
+            assert!(socket.exists());
+            assert!(socket.parent().unwrap().exists());
+        }
         assert!(br_old.exists() && or_old.exists());
         assert!(or_old.join(OPENROUTER_PROFILE.credential_filename).is_file());
 
@@ -1197,6 +1223,14 @@ mod tests {
         assert_eq!(outcome.errors, 0, "{outcome:?}");
         assert_eq!(outcome.deleted, 2, "{outcome:?}");
         assert_eq!(outcome.skipped_live, 2, "{outcome:?}");
+        assert_eq!(outcome.already_absent, 2, "{outcome:?}");
+        for socket in [&br_absent_sock, &or_absent_sock] {
+            assert!(!socket.exists());
+            assert!(!socket.parent().unwrap().exists());
+        }
+        for journal in [&br_absent_journal, &or_absent_journal] {
+            assert_eq!(std::fs::read_to_string(journal).unwrap(), "{\"ok\":true}\n");
+        }
         assert!(!br_old.exists());
         assert!(!or_old.exists());
         assert!(!br_old_sock.exists());
@@ -1289,6 +1323,50 @@ mod tests {
             assert_eq!(outcome2.already_absent, 1);
             assert_eq!(outcome2.deleted, 0);
         });
+    }
+
+    #[test]
+    fn automatic_sweep_rereads_kiro_kill_switch_and_keeps_other_harnesses_active() {
+        let (dir, db) = open_db();
+        let kiro_root = dir.path().join("kiro-homes");
+        let codex_root = dir.path().join("codex-homes");
+        let _kiro = boss_engine_driver::test_support::kiro_homes_override(&kiro_root);
+        let _codex = boss_engine_driver::test_support::codex_homes_override(&codex_root);
+        let product = create_test_product(&db);
+        let kiro_home = kiro_root.join("old-run");
+        let codex_home = codex_root.join("old-run");
+        for home in [&kiro_home, &codex_home] {
+            std::fs::create_dir_all(home).unwrap();
+            std::fs::write(home.join("marker"), "keep until reclaimed").unwrap();
+        }
+        for (name, state) in [
+            ("kiro", kiro_state("old-run", &kiro_home)),
+            ("codex", codex_state(&codex_home)),
+        ] {
+            seed_execution(
+                &db,
+                &new_chore(&db, &product.id, name),
+                "completed",
+                now_epoch() - 40 * DAY,
+                &state,
+            );
+        }
+        let flags = crate::feature_flags::FeatureFlagsStore::new(
+            crate::feature_flags::FeatureFlagsStore::default_path(db.path().parent().unwrap()),
+        );
+        assert!(flags.is_enabled("kiro_home_retention"));
+        flags.set("kiro_home_retention", false).unwrap();
+        let outcome = run_async(run_one_pass(&db, false));
+        assert_eq!(outcome.errors, 0, "{outcome:?}");
+        assert_eq!(outcome.deleted, 1);
+        assert!(kiro_home.join("marker").exists());
+        assert!(!codex_home.exists());
+
+        flags.set("kiro_home_retention", true).unwrap();
+        let outcome = run_async(run_one_pass(&db, false));
+        assert_eq!(outcome.errors, 0, "{outcome:?}");
+        assert_eq!(outcome.deleted, 1);
+        assert!(!kiro_home.exists());
     }
 
     #[test]
