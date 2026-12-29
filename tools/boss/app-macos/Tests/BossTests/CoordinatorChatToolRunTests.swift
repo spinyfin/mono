@@ -365,6 +365,72 @@ final class CoordinatorChatToolRunModelTests: XCTestCase {
         XCTAssertTrue(expansion.binding(forCall: "a").wrappedValue)
         XCTAssertFalse(expansion.binding(forCall: "b").wrappedValue)
     }
+
+    func testOpenedRunningCallPastPageLimitRemainsListedWhenItFolds() {
+        let model = CoordinatorChatModel(publishInterval: .zero)
+        let pageSize = CoordinatorChatToolRunExpansion.pageSize
+        let finishedCount = pageSize + 5
+        var items = (0..<finishedCount).map { index in
+            CoordinatorChatItem(
+                id: "c\(index)",
+                seq: UInt64(index + 1),
+                updatedSeq: UInt64(index + 1),
+                tsMs: 0,
+                kind: call("c\(index)", command: "cmd-\(index)").kind
+            )
+        }
+        let runningID = "c\(finishedCount)"
+        let runningSeq = UInt64(finishedCount + 1)
+        items.append(CoordinatorChatItem(
+            id: runningID,
+            seq: runningSeq,
+            updatedSeq: runningSeq,
+            tsMs: 0,
+            kind: call(runningID, command: "cmd-running", status: .inProgress).kind
+        ))
+        model.loadFixture(generation: "g", items: items, state: .initial)
+
+        let runEntryID = "gen:g:c0"
+        let fullRunningID = "gen:g:\(runningID)"
+        XCTAssertEqual(model.displayTimeline.entries.map(\.id), [runEntryID, fullRunningID])
+
+        // Reader opens the pinned running call beyond the first page.
+        model.toolRunExpansion.binding(forCall: fullRunningID).wrappedValue = true
+        XCTAssertFalse(model.toolRunExpansion.isRunOpen(runEntryID))
+
+        // Running call finishes and folds into the long run.
+        model.apply(CoordinatorChatTopicEvent(
+            generation: "g",
+            update: .item(CoordinatorChatItem(
+                id: runningID,
+                seq: runningSeq,
+                updatedSeq: runningSeq + 1,
+                tsMs: 0,
+                kind: call(runningID, command: "cmd-running").kind
+            ))
+        ))
+        XCTAssertEqual(model.displayTimeline.entries.map(\.id), [runEntryID])
+        XCTAssertTrue(model.toolRunExpansion.isRunOpen(runEntryID))
+        guard case let .item(entryItem) = model.displayTimeline.entries[0],
+              let run = entryItem.toolRun
+        else {
+            return XCTFail("Expected a folded tool run entry")
+        }
+        XCTAssertEqual(run.members.count, finishedCount + 1)
+
+        let listed = model.toolRunExpansion.listedMembers(for: run)
+        XCTAssertEqual(listed.members.count, pageSize + 1)
+        XCTAssertEqual(listed.members.prefix(pageSize).map(\.id), (0..<pageSize).map { "gen:g:c\($0)" })
+        XCTAssertEqual(listed.members.last?.id, fullRunningID)
+        XCTAssertEqual(listed.remaining, finishedCount - pageSize)
+        XCTAssertEqual(model.toolRunExpansion.limit(for: run.id), pageSize)
+
+        // Expanding the next page places the opened member once, in natural order.
+        model.toolRunExpansion.showMore(run.id)
+        let expanded = model.toolRunExpansion.listedMembers(for: run)
+        XCTAssertEqual(expanded.members.map(\.id), run.members.map(\.id))
+        XCTAssertEqual(expanded.remaining, 0)
+    }
 }
 
 private func item(_ id: String, _ kind: CoordinatorChatItemKind) -> CoordinatorChatItem {

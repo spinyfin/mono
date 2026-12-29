@@ -95,8 +95,31 @@ final class CoordinatorChatToolRunExpansion {
         )
     }
 
+    struct ListedMembers {
+        let members: [CoordinatorChatToolRun.Member]
+        let remaining: Int
+    }
+
     func limit(for runID: String) -> Int {
         limits[runID] ?? Self.pageSize
+    }
+
+    /// Returns the first `limit` members plus any later members whose open
+    /// state is set (in order), and the count of hidden closed members left.
+    func listedMembers(for run: CoordinatorChatToolRun) -> ListedMembers {
+        let pageLimit = limit(for: run.id)
+        let prefix = run.members.prefix(pageLimit)
+        let tail = run.members.dropFirst(pageLimit)
+        var members = Array(prefix)
+        var remaining = 0
+        for member in tail {
+            if calls[member.id] == true {
+                members.append(member)
+            } else {
+                remaining += 1
+            }
+        }
+        return ListedMembers(members: members, remaining: remaining)
     }
 
     func showMore(_ runID: String) {
@@ -189,10 +212,9 @@ struct CoordinatorChatToolRunView: View {
     }
 
     private var callList: some View {
-        let limit = expansion.limit(for: run.id)
-        let remaining = run.members.count - limit
+        let listed = expansion.listedMembers(for: run)
         return VStack(alignment: .leading, spacing: 0) {
-            ForEach(run.members.prefix(limit), id: \.id) { member in
+            ForEach(listed.members, id: \.id) { member in
                 switch member.item.kind {
                 case let .toolCall(tool):
                     CoordinatorChatToolRow(tool: tool, expansion: callBinding(member.id), isListed: true)
@@ -202,8 +224,8 @@ struct CoordinatorChatToolRunView: View {
                     EmptyView()
                 }
             }
-            if remaining > 0 {
-                Button("Show \(min(remaining, CoordinatorChatToolRunExpansion.morePageSize)) more (\(remaining) left)") {
+            if listed.remaining > 0 {
+                Button("Show \(min(listed.remaining, CoordinatorChatToolRunExpansion.morePageSize)) more (\(listed.remaining) left)") {
                     tailFollow?.willExpandMessage(run.id)
                     expansion.showMore(run.id)
                 }
