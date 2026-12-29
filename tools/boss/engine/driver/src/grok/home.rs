@@ -203,8 +203,9 @@ pub const COMPAT_SURFACES: &[&str] = &["hooks", "agents", "skills", "mcps", "rul
 /// T-01 findings). There is no effectual `permissions = false` cell; HOME
 /// scoping is the permission-isolation lever. Official cells are
 /// hooks/agents/skills/mcps/rules/sessions — not `plugins`. Also pins
-/// `[ui] vim_mode = false` (design T-12/T-13) so the interrupt control verb
-/// (Esc) is never silently broken by fullscreen vim-scrollback mode.
+/// `[ui] vim_mode = false` so typed text always lands in the composer, and
+/// `[ui] follow_up_behavior = "steer"` so text submitted mid-turn reaches the
+/// model at the next tool boundary instead of waiting for the turn to end.
 pub fn render_base_config_toml() -> String {
     // Keep this byte-stable for tests and for `grok inspect` assertions.
     r#"# Boss-owned Grok config. Written every provision (idempotent overwrite).
@@ -230,12 +231,13 @@ rules = false
 sessions = false
 
 [ui]
-# Esc-cancel is swallowed as a no-op in fullscreen vim-scrollback mode
-# (design T-12/T-13; user-guide 03-keyboard-shortcuts.md / 05-configuration.md),
-# which would silently break the ControlVerbs interrupt path. `vim_mode`
-# already defaults to false upstream, but Boss owns this explicitly rather
-# than depend on a default that could change.
+# Vim mode changes what typed keys mean, and Boss types into this pane.
+# `vim_mode` already defaults to false upstream, but Boss owns this
+# explicitly rather than depend on a default that could change.
 vim_mode = false
+# Text submitted mid-turn joins the running turn after the current tool call.
+# The upstream default ("queue") holds it until the whole turn ends.
+follow_up_behavior = "steer"
 "#
     .to_owned()
 }

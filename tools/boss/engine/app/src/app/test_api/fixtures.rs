@@ -119,6 +119,19 @@ pub fn resume_into_long_tool_call(server: &TestServer, slot_id: u8) {
     resume_into_long_tool_call_state(&server.inner, slot_id);
 }
 
+/// Every shipped pane driver takes mid-turn input, so a test about one that
+/// does not uses Grok with the kill switch that takes it away.
+pub(in crate::app) fn refuse_mid_turn_input_on_grok_state(server_state: &ServerState) {
+    server_state
+        .feature_flags
+        .set(boss_feature_flags::GROK_MID_TURN_DELIVERY_FLAG, false)
+        .unwrap();
+}
+
+pub fn refuse_mid_turn_input_on_grok(server: &TestServer) {
+    refuse_mid_turn_input_on_grok_state(&server.inner);
+}
+
 pub(in crate::app) fn park_once_interrupted_state(
     server_state: &ServerState,
     runner: &Arc<tmux_stub::RecordingPaneRunner>,

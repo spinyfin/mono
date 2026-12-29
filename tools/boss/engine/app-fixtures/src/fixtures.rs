@@ -12,6 +12,15 @@ pub use boss_engine_app_test_support::database_fixtures::{
 pub use boss_engine_app_test_support::proposal_fakes::{FixedPrDetector, SettableHeadRefVerifier};
 pub use boss_engine_app_test_support::worker_helpers::register_idle_worker_handles;
 
+/// Every shipped pane driver takes mid-turn input, so a test about one that
+/// does not uses Grok with the kill switch that takes it away.
+pub fn refuse_mid_turn_input_on_grok(server: &TestServer) {
+    server
+        .feature_flags
+        .set(boss_feature_flags::GROK_MID_TURN_DELIVERY_FLAG, false)
+        .unwrap();
+}
+
 pub fn register_idle_worker(server: &TestServer, run_id: &str, slot_id: u8) {
     register_idle_worker_handles(&server.worker_registry, &server.live_worker_states, run_id, slot_id);
 }

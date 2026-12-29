@@ -83,6 +83,32 @@ pub trait WorkerEventSink: Send + Sync {
     /// reader once the queue fills.
     async fn dispatch_worker_event(&self, incoming: IncomingHookEvent);
 
+    /// Called by [`crate::interrupt_recovery`] just before it dispatches the
+    /// turn end it recovered. Returning `false` withholds that event, for a
+    /// sink that can see the turn is in fact still running.
+    ///
+    /// `outcome` says whether the driver recorded the cancellation or the
+    /// settle window merely ran out, so the sink can remember which it was.
+    async fn admit_recovered_turn_end(
+        &self,
+        _run_id: &str,
+        _outcome: crate::interrupt_recovery::InterruptRecoveryOutcome,
+    ) -> bool {
+        true
+    }
+
+    /// Whether [`crate::interrupt_recovery`] should keep watching after its
+    /// first synthesized turn end was vetoed because the pane still looked
+    /// busy.
+    ///
+    /// Defaults to `false`, which preserves the one-shot behaviour for sinks
+    /// that have no notion of a later real event. The production engine sink
+    /// returns `true` while the run is still live and no driver-originated
+    /// event has superseded the synthesized idle state.
+    async fn interrupt_recovery_should_continue(&self, _run_id: &str) -> bool {
+        false
+    }
+
     /// Record a file-ingress lifecycle milestone for `run_id` — the rollout
     /// was attached, or discovery is overdue / has failed. Telemetry only:
     /// nothing downstream may change behaviour on it. The production sink

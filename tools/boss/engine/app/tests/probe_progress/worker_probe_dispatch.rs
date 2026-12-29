@@ -338,7 +338,7 @@ async fn dispatch_probe_reply_emits_probe_replied_after_followup_stop() {
 }
 
 /// Safety guard: a probe on PostToolUse must **not** write to the pane when
-/// the worker is mid-turn on a driver that rejects stdin (`grok`). Live tmux
+/// the worker is mid-turn on a driver that rejects stdin. Live tmux
 /// delivery is installed so the posture guard is what refuses the write, not
 /// a missing transport. Injecting into a non-consuming foreground process is
 /// a safety issue (ghostty-codex-pane-viability Q2 Layer D), not hygiene.
@@ -357,6 +357,7 @@ async fn dispatch_probe_defers_when_worker_not_accepting_input() {
     use boss_protocol::WorkerEvent;
 
     let (server_state, _dir) = test_server_state();
+    refuse_mid_turn_input_on_grok(&server_state);
     let run_id = register_working_worker_with_driver(&server_state, 5, Some("grok"));
     let runner = install_live_tmux_delivery(&server_state, &run_id, 5, "boss-5");
 
@@ -871,7 +872,8 @@ async fn probe_defers_through_fanout_then_delivers_on_stop() {
     use boss_protocol::WorkerEvent;
 
     let (server_state, _dir) = test_server_state();
-    // Grok rejects mid-turn stdin, but the execution still has a concrete
+    refuse_mid_turn_input_on_grok(&server_state);
+    // This worker refuses mid-turn stdin, but the execution still has a concrete
     // driver identity that the terminal Stop-boundary delivery can verify.
     let run_id = register_working_worker_with_driver(&server_state, 3, Some("grok"));
     let runner = install_live_tmux_delivery(&server_state, &run_id, 3, "boss-3");

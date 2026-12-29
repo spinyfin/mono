@@ -535,10 +535,13 @@ impl ServerState {
         if self.work_db.get_execution(run_id).is_err() {
             return boss_engine_driver::MidTurnPaneInput::Rejects;
         }
-        boss_engine_completion::driver_transcript::driver_for_spawned_execution(&self.work_db, run_id)
-            .map_or(boss_engine_driver::MidTurnPaneInput::Rejects, |driver| {
-                driver.mid_turn_pane_input()
-            })
+        boss_engine_completion::driver_transcript::driver_for_spawned_execution(&self.work_db, run_id).map_or(
+            boss_engine_driver::MidTurnPaneInput::Rejects,
+            |driver| match driver.pane_input_kill_switch() {
+                Some(switch) if !self.feature_flags.is_enabled(switch.flag) => switch.mid_turn,
+                _ => driver.mid_turn_pane_input(),
+            },
+        )
     }
 
     /// Resolve the full [`PaneInputPosture`] for `run_id` on `slot_id`:

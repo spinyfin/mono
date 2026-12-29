@@ -68,7 +68,7 @@ pub enum TurnEndEvidence {
     /// ([`crate::AgentDriver::prepare_interrupt_recovery`]) is what supplies the turn
     /// end — by observing the driver's own cancellation record, or by
     /// synthesizing one when the settle window elapses. Grok is this case:
-    /// an Esc-cancelled turn writes only a `turn_ended`/`cancelled` record to
+    /// a cancelled turn writes only a `turn_ended`/`cancelled` record to
     /// `events.jsonl` and never fires `Stop`.
     ///
     /// A plan declaring this is asserting that the driver also returns `Some`
@@ -147,6 +147,18 @@ impl InterruptPlan {
             });
         per_attempt * u32::from(self.max_attempts.max(1))
     }
+}
+
+/// What the engine uses in place of a driver's own pane-input answers while
+/// [`Self::flag`] is off. See [`crate::AgentDriver::pane_input_kill_switch`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PaneInputKillSwitch {
+    /// Feature flag that must be on for the driver's own answers to apply.
+    pub flag: &'static str,
+    /// Stands in for [`crate::AgentDriver::mid_turn_pane_input`].
+    pub mid_turn: crate::MidTurnPaneInput,
+    /// Stands in for [`crate::AgentDriver::interrupt_plan`].
+    pub interrupt_plan: Option<InterruptPlan>,
 }
 
 /// Per-key transport for [`send_interrupt_gesture`].
@@ -280,18 +292,18 @@ pub enum ReapDelivery {
 /// Pre-interrupt snapshot for [`crate::AgentDriver::prepare_interrupt_recovery`] /
 /// the engine's bounded interrupt-recovery observer.
 ///
-/// Closes the Esc-cancelled-turn-boundary hazard: most drivers' interrupt
+/// Closes the cancelled-turn-boundary hazard: most drivers' interrupt
 /// path still produces a normal turn boundary through the regular
 /// [`crate::Capability::TurnBoundary`] channel (Claude's Esc-cancelled turn still
 /// fires a `Stop` hook), but a driver whose interrupt path skips that
-/// channel entirely (Grok: Esc-cancelled turns skip the `Stop` hook, see
+/// channel entirely (Grok: cancelled turns skip the `Stop` hook, see
 /// the ControlVerbs design) needs the engine to watch for — or, failing
 /// that, synthesize — the turn end itself.
 ///
 /// `offset` is the byte length already on disk at snapshot time (0 if the
 /// file does not exist yet), captured by [`crate::AgentDriver::prepare_interrupt_recovery`]
 /// **before** the engine delivers the interrupt: a cancellation record
-/// written in the race between "Esc reaches the pty" and "the recovery
+/// written in the race between "the key reaches the pty" and "the recovery
 /// observer starts tailing" would otherwise be missed and wrongly treated
 /// as evidence the interrupt never took.
 #[derive(Debug, Clone)]

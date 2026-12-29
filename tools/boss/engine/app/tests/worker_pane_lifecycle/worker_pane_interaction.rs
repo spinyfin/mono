@@ -1026,13 +1026,14 @@ async fn nudge_reports_its_state_when_a_sibling_probe_holds_the_slot() {
     );
 }
 
-/// A driver that reads no mid-turn input (Grok) is unchanged by the
+/// A driver that reads no mid-turn input is unchanged by the
 /// interrupting send: the send is refused with the typed error, with no
 /// Escape, no text, and no probe left queued or claimed as a side effect.
 #[tokio::test(start_paused = true)]
 async fn send_to_a_rejecting_driver_is_refused_without_side_effects() {
     use boss_protocol::WorkerActivity;
     let (server_state, _dir) = test_server_state();
+    refuse_mid_turn_input_on_grok(&server_state);
     let run_id = register_working_worker_with_driver(&server_state, 4, Some("grok"));
     let runner = install_live_tmux_delivery(&server_state, &run_id, 4, "boss-4");
 
@@ -1061,6 +1062,7 @@ async fn send_to_a_rejecting_driver_is_refused_without_side_effects() {
 #[tokio::test(start_paused = true)]
 async fn engine_nudge_to_a_rejecting_driver_waits_for_its_boundary() {
     let (server_state, _dir) = test_server_state();
+    refuse_mid_turn_input_on_grok(&server_state);
     let run_id = register_working_worker_with_driver(&server_state, 4, Some("grok"));
     let runner = install_live_tmux_delivery(&server_state, &run_id, 4, "boss-4");
     let queuer = server_state.probe_queuer();
@@ -1402,6 +1404,7 @@ async fn no_boundary_declaration_asks_yield_confirmed_claims_but_refuse_unconfir
 #[tokio::test(start_paused = true)]
 async fn no_boundary_ask_waits_on_posture_retries_and_is_withdrawn_when_parked() {
     let (server, _dir) = test_server_state();
+    refuse_mid_turn_input_on_grok(&server);
     let run = register_working_worker_with_driver(&server, 4, Some("grok"));
     let runner = install_live_tmux_delivery(&server, &run, 4, "boss-4");
     let queuer = server.probe_queuer();

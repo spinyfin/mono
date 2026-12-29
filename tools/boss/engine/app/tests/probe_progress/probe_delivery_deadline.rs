@@ -28,7 +28,7 @@ async fn boundary_dispatch_preserves_interrupt_contract_for_pane_drivers() {
         let parker = park_once_interrupted(&server, &runner, 3);
 
         // Claim through the tool-boundary dispatcher and require it to follow
-        // the probe's interrupt policy (Escape before writing) rather than
+        // the probe's interrupt policy (its key before writing) rather than
         // writing straight into the composer.
         assert_eq!(
             dispatch_probe_on_post_tool_use(&server, &tool_boundary(&run)).await,
@@ -40,7 +40,7 @@ async fn boundary_dispatch_preserves_interrupt_contract_for_pane_drivers() {
         let calls = runner.calls();
         let escape = calls
             .iter()
-            .position(|c| c.last().is_some_and(|v| v == "Escape"))
+            .position(|c| c.last().is_some_and(|v| v == "Escape" || v == "C-c"))
             .unwrap();
         let text = calls.iter().position(|c| c.iter().any(|v| v == "load-buffer")).unwrap();
         assert!(escape < text, "{driver}: {calls:?}");
@@ -686,6 +686,7 @@ async fn tight_deadline_skips_escape_and_post_escape_write_gets_its_own_budget()
 #[tokio::test(start_paused = true)]
 async fn non_interrupting_probe_survives_long_turn_on_boundary_driver_and_still_bounds_wait() {
     let (server, _dir) = test_server_state();
+    refuse_mid_turn_input_on_grok(&server);
     let run = register_working_worker_with_driver(&server, 3, Some("grok"));
     let runner = tmux_hosted(&server, &run, 3);
 

@@ -1,5 +1,6 @@
 //! Independent worker pane lifecycle suite over the shared app fixture.
 
+use boss_engine_app_fixtures::refuse_mid_turn_input_on_grok;
 use boss_engine_app_fixtures::worker_prelude::*;
 use boss_engine_app_fixtures::worker_routes as app;
 use boss_engine_app_test_support::probe_helpers as probe_interrupt;

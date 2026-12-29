@@ -265,7 +265,7 @@ fn clean_grok_dialog_line(line: &str) -> &str {
 /// modal dialog (such as `"You hit your weekly limit"` with choices to buy more
 /// credits or try again) opens, it replaces that live composer at the bottom of
 /// the screen. Scanning only below any closed `│ ❯` composer box (and refusing
-/// active busy chrome `Esc:cancel` / `[stop]`) ensures assistant prose, file
+/// active busy chrome such as `Ctrl+c:cancel` / `[stop]`) ensures assistant prose, file
 /// reads, or test output above an active composer can never match as a dialog.
 pub fn extract_grok_pane_provider_limit(pane_text: &str, now_epoch_s: i64) -> Option<crate::ProviderLimitSignal> {
     use crate::provider_limit::{ProviderLimitKind, contains_any, signal_from_text};
@@ -292,10 +292,11 @@ pub fn extract_grok_pane_provider_limit(pane_text: &str, now_epoch_s: i64) -> Op
     }
 
     let active = &lines[active_start..];
-    if active
-        .iter()
-        .any(|line| line.contains("Esc:cancel") || line.contains("[stop]"))
-    {
+    if active.iter().any(|line| {
+        ["Ctrl+c:cancel", "Esc:cancel", "[stop]"]
+            .iter()
+            .any(|busy| line.contains(busy))
+    }) {
         return None;
     }
 

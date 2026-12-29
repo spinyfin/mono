@@ -881,8 +881,8 @@ async fn grok_propose_done_mid_turn_cancels_open_turn_captures_usage_and_reaps_p
     let calls = runner.calls();
     let esc_pos = calls
         .iter()
-        .position(|args| args.iter().any(|a| a == "send-keys") && args.last().map(String::as_str) == Some("Escape"))
-        .expect("Escape must be sent to cancel open Grok turn");
+        .position(|args| args.iter().any(|a| a == "send-keys") && args.last().map(String::as_str) == Some("C-c"))
+        .expect("Ctrl+C must be sent to cancel open Grok turn");
     let kill_pos = calls
         .iter()
         .position(|args| args.iter().any(|a| a == "if-shell" || a == "kill-session"))
@@ -998,8 +998,8 @@ async fn grok_missing_turn_completed_reaps_after_bound_with_specific_reason() {
     assert!(
         calls
             .iter()
-            .any(|args| args.iter().any(|a| a == "send-keys") && args.last().map(String::as_str) == Some("Escape")),
-        "Escape must have been sent: {calls:?}"
+            .any(|args| args.iter().any(|a| a == "send-keys") && args.last().map(String::as_str) == Some("C-c")),
+        "Ctrl+C must have been sent: {calls:?}"
     );
     assert!(
         calls

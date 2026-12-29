@@ -16,12 +16,12 @@
 //! * at most one waits per run: an edit made while a notice is still queued
 //!   is folded into it ([`ServerState::queue_task_update_probe`]), so the
 //!   worker gets one re-read prompt however many edits piled up;
-//! * it never sends `Escape` into a running build or tool call: when no
+//! * it never interrupts a running build or tool call: when no
 //!   other probe holds the slot, it routes through
 //!   [`dispatch_probe_now`](super::worker_events::dispatch_probe_now), which
 //!   types into a parked prompt, buffers into a mid-turn composer without
-//!   interrupting, or stays queued for the next boundary when mid-turn input
-//!   is refused.
+//!   interrupting (the driver hands it to the model inside the same turn),
+//!   or stays queued for the next boundary when mid-turn input is refused.
 
 use super::probes::TaskUpdateQueued;
 use super::*;
@@ -150,7 +150,7 @@ impl ServerState {
     ///   the notice waits. Interrupting there would settle that probe as
     ///   undelivered and count a delivery failure against a healthy worker.
     /// * Otherwise the queue is drained in order through the ordinary
-    ///   immediate dispatch without sending `Escape`: a parked worker is
+    ///   immediate dispatch without interrupting: a parked worker is
     ///   handed the front of the queue now, a mid-turn buffering driver takes
     ///   it into its composer without interrupting any running build or tool
     ///   call, and a worker with no injectable posture keeps the notice

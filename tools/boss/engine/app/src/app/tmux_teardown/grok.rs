@@ -465,7 +465,7 @@ impl ServerState {
         let result = settle_open_turn(
             initial_poll_deadline,
             GROK_TEARDOWN_POLL_INTERVAL,
-            resolved.driver.interrupt_plan(),
+            self.driver_interrupt_plan(resolved.driver.as_ref()),
             &mut transport,
         )
         .await;

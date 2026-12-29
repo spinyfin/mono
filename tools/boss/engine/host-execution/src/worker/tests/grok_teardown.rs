@@ -3,8 +3,8 @@ use super::{
     stop_command, stored,
 };
 use crate::homes;
-use crate::worker::Supervisor;
 use crate::worker::grok_teardown::override_settle_window;
+use crate::worker::{ExecutionRecord, ExecutionStore, Supervisor};
 use boss_engine_driver::grok::GROK_TEARDOWN_USAGE_UNAVAILABLE_REASON;
 use boss_protocol_spoke::v1::ResultCode;
 use std::io::Write;
@@ -116,7 +116,7 @@ async fn grok_stop_cancels_open_turn_and_waits_for_usage_before_kill() {
     let sent = fake.sent.lock().unwrap().clone();
     assert!(
         sent.iter()
-            .any(|args| args.iter().any(|arg| arg == "send-keys") && args.last().map(String::as_str) == Some("Escape")),
+            .any(|args| args.iter().any(|arg| arg == "send-keys") && args.last().map(String::as_str) == Some("C-c")),
         "Grok stop must send the interrupt gesture: {sent:?}"
     );
     assert!(
@@ -164,9 +164,8 @@ async fn grok_stop_times_out_within_bound_when_turn_completed_never_arrives() {
 
     let sent = fake.sent.lock().unwrap().clone();
     assert!(
-        sent.iter()
-            .any(|args| args.last().map(String::as_str) == Some("Escape")),
-        "Escape must still be sent: {sent:?}"
+        sent.iter().any(|args| args.last().map(String::as_str) == Some("C-c")),
+        "the interrupt must still be sent: {sent:?}"
     );
     assert!(
         !fake.killed.lock().unwrap().is_empty(),
@@ -263,4 +262,54 @@ async fn grok_stop_on_exited_pane_skips_send_keys_and_settle_delay() {
         "exited pane must not receive send-keys: {sent:?}"
     );
     assert!(!fake.killed.lock().unwrap().is_empty());
+}
+
+fn observing_session_files(
+    supervisor: &Supervisor<ListingCube, super::driver_hooks::ObservingStore>,
+) -> (std::path::PathBuf, std::path::PathBuf) {
+    let bytes = supervisor.store.load("run-test", "token").unwrap().unwrap();
+    let record: ExecutionRecord = serde_json::from_slice(&bytes).unwrap();
+    let home = record.home.expect("grok home");
+    boss_engine_driver::grok::session_files_for_home(&home).expect("session files")
+}
+
+#[tokio::test]
+async fn grok_stop_honors_the_replica_kill_switch() {
+    for (flags, expected_key) in [("", "C-c"), ("grok_mid_turn_delivery = false\n", "Escape")] {
+        let root = tempfile::tempdir().unwrap();
+        let fake = Arc::new(FakeTmux::default());
+        live(&fake);
+        // Spawn through a store without observation paths: Grok installs its
+        // own hooks, which an observing host would refuse. Then hand the same
+        // record to the observing supervisor so Stop reads the live replica.
+        let spawning = grok_supervisor(root.path(), fake.clone()).await;
+        *fake.delivered_home.lock().unwrap() = Some(
+            homes::grok_root(&spawning.homes_root)
+                .join("run-test")
+                .join("grok-home"),
+        );
+        let _env = grok_env(&homes::grok_root(&spawning.homes_root), root.path());
+        let result = spawning.execute(&grok_spawn_command(), false, 1).await;
+        assert_eq!(result.code, ResultCode::Ok as i32, "{}", result.reason);
+        let record = stored(&spawning.store);
+        let supervisor = super::driver_hooks::grok_observing_supervisor(root.path(), fake.clone()).await;
+        supervisor
+            .store
+            .inner
+            .save("run-test", "token", &serde_json::to_vec(&record).unwrap())
+            .unwrap();
+        std::fs::write(root.path().join("events.feature-flags.toml"), flags).unwrap();
+        let (events, updates) = observing_session_files(&supervisor);
+        write_open_turn(&events, &updates);
+        let _guard = override_settle_window(Duration::from_millis(80));
+
+        let stopped = supervisor.execute(&stop_command(), false, 1).await;
+        assert_eq!(stopped.code, ResultCode::Ok as i32, "{flags:?}: {}", stopped.reason);
+        let sent = fake.sent.lock().unwrap().clone();
+        assert!(
+            sent.iter().any(|args| args.iter().any(|arg| arg == "send-keys")
+                && args.last().map(String::as_str) == Some(expected_key)),
+            "{flags:?}: expected {expected_key}: {sent:?}"
+        );
+    }
 }

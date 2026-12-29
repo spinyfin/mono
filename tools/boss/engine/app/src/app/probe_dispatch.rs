@@ -7,14 +7,28 @@ enum InterruptSpawn {
     Direct(Box<super::probes::PendingProbe>),
 }
 
-fn spawn_reserved_interrupt_if_needed(
+async fn spawn_reserved_interrupt_if_needed(
     server_state: &Arc<ServerState>,
     run_id: &str,
     slot_id: u8,
     posture: PaneInputPosture,
     probe: super::probes::PendingProbe,
 ) -> InterruptSpawn {
-    if probe.interrupt && posture != PaneInputPosture::Parked {
+    // A `Parked` posture alone is not proof the worker's turn ended: the
+    // unreadable-pane recovery fallback parks a still-running worker the same
+    // way. When the turn end is unproven, take the interrupt path instead of
+    // typing into a turn that may still be running.
+    let turn_end_proven = if posture != PaneInputPosture::Parked {
+        false
+    } else if server_state.boundary_control_for_run(run_id).is_some() {
+        // A native boundary control's own `input_ready()` is the authoritative
+        // answer for its driver (Kiro); the pane-scrape evidence does not
+        // apply to that transport.
+        true
+    } else {
+        server_state.slot_turn_ended(run_id, slot_id).await
+    };
+    if probe.interrupt && !turn_end_proven {
         server_state.mark_in_flight_probe_interrupting(run_id, &probe.probe_id);
         let server = server_state.clone();
         let run = run_id.to_owned();
@@ -34,7 +48,7 @@ pub(super) async fn write_claimed_probe(
     probe: super::probes::PendingProbe,
     success_message: &'static str,
 ) -> ProbeDispatchOutcome {
-    let probe = match spawn_reserved_interrupt_if_needed(server_state, run_id, slot_id, posture, probe) {
+    let probe = match spawn_reserved_interrupt_if_needed(server_state, run_id, slot_id, posture, probe).await {
         InterruptSpawn::Spawned(outcome) => return outcome,
         InterruptSpawn::Direct(probe) => *probe,
     };
@@ -328,7 +342,7 @@ pub(super) async fn inject_claimed_probe(
         .await;
     }
     let (transcript_path, offset_bytes) = server_state.in_flight_probe_snapshot(run_id, &probe.probe_id);
-    let probe = match spawn_reserved_interrupt_if_needed(server_state, run_id, slot_id, posture, probe) {
+    let probe = match spawn_reserved_interrupt_if_needed(server_state, run_id, slot_id, posture, probe).await {
         InterruptSpawn::Spawned(outcome) => return outcome,
         InterruptSpawn::Direct(probe) => *probe,
     };

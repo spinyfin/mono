@@ -26,7 +26,8 @@ pub use boundary_control::{BoundaryControl, BoundaryControlOptions};
 mod control_verbs;
 pub use control_verbs::{
     AcpWorkerLaunch, InterruptDelivery, InterruptGesture, InterruptKeySink, InterruptPlan, InterruptRecoverySnapshot,
-    ProbeDelivery, ReapDelivery, StopDelivery, THROTTLE_EVENTS_FILE, TurnEndEvidence, send_interrupt_gesture,
+    PaneInputKillSwitch, ProbeDelivery, ReapDelivery, StopDelivery, THROTTLE_EVENTS_FILE, TurnEndEvidence,
+    send_interrupt_gesture,
 };
 
 mod bounded_command;
@@ -2022,7 +2023,7 @@ pub trait AgentDriver: Send + Sync {
 
     /// Substrings the engine uses to screen-scrape this driver's tmux pane
     /// content — e.g. confirming a turn actually ended before declaring an
-    /// interrupt delivered (see `probe_interrupt::pane_text_shows_turn_ended`).
+    /// interrupt delivered (see `turn_end_evidence::pane_text_shows_turn_ended`).
     ///
     /// Default `None` — a driver with no spec contributes nothing positive
     /// to that confirmation, so callers fall back to other evidence.
@@ -2642,6 +2643,27 @@ pub trait AgentDriver: Send + Sync {
     /// actual process.
     fn mid_turn_pane_input(&self) -> MidTurnPaneInput {
         MidTurnPaneInput::Rejects
+    }
+
+    /// Whether a turn that hangs with no tool call open can only be reached by
+    /// interrupting it.
+    fn hung_turn_needs_interrupt(&self) -> bool {
+        !self.mid_turn_pane_input().buffers()
+    }
+
+    /// The pane-input behaviour the engine uses for this driver while a
+    /// feature flag is off, for a driver whose [`Self::mid_turn_pane_input`]
+    /// or [`Self::interrupt_plan`] shipped behind a kill switch.
+    fn pane_input_kill_switch(&self) -> Option<PaneInputKillSwitch> {
+        None
+    }
+
+    /// Whether this driver's TUI shows submitted text it is still holding in
+    /// a queue of its own, i.e. text the model has not been given.
+    ///
+    /// Default `false`: a driver with no visible queue has nothing to report.
+    fn pane_shows_queued_input(&self, _pane_text: &str) -> bool {
+        false
     }
 
     /// Prepare pane input for this driver's composer. The engine must use the

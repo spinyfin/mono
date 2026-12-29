@@ -223,6 +223,7 @@ mod token_usage_push;
 mod transcript_persist;
 mod trunk_auth;
 mod trust;
+mod turn_end_evidence;
 mod unpark;
 mod viewer_reconcile;
 mod wait_resume;
@@ -680,6 +681,9 @@ struct ServerState {
     /// still running. See [`boss_engine_completion::teardown_registry`].
     #[builder(default)]
     teardown_registry: Arc<boss_engine_completion::teardown_registry::TeardownRegistry>,
+    /// Runs parked by a timeout rather than by evidence that their turn ended.
+    #[builder(default)]
+    unproven_turn_ends: turn_end_evidence::UnprovenTurnEnds,
     /// Cross-work-item spawn-capability circuit breaker. Fed by the periodic
     /// [`boss_engine_runtime::spawn_ack_sweep`]; when too many DISTINCT work items fail to
     /// spawn a shell in a short window it pauses dispatch and raises one loud
@@ -2650,6 +2654,7 @@ impl ServerState {
         self.run_cost_capture.forget(run_id);
         self.agy_background_tasks.forget(run_id);
         self.wait_registry.forget(run_id);
+        self.unproven_turn_ends.forget(run_id);
         if self
             .work_db
             .get_execution(run_id)

@@ -1,8 +1,8 @@
 //! Engine-owned executor for [`crate::driver::AgentDriver::prepare_interrupt_recovery`]
-//! (design T-12: turn-end recovery for Esc-cancelled Grok turns).
+//! (design T-12: turn-end recovery for cancelled Grok turns).
 //!
 //! A driver whose interrupt path does not produce a normal turn boundary
-//! (Grok: Esc-cancelled turns skip the `Stop` hook entirely) returns a
+//! (Grok: cancelled turns skip the `Stop` hook entirely) returns a
 //! [`crate::driver::InterruptRecoverySnapshot`] from `prepare_interrupt_recovery`,
 //! captured *before* the engine delivers the interrupt. [`run_interrupt_recovery`]
 //! is the bounded tail-with-fallback loop that consumes it: poll the named
@@ -21,6 +21,11 @@
 //! within the settle window, unstick the slot anyway" path — the latter is
 //! expected to fire occasionally (see the design's Esc-cancel hazard
 //! writeup) but must stay visible when it does.
+//!
+//! The fallback is asked for permission first
+//! ([`WorkerEventSink::admit_recovered_turn_end`]): the likeliest reason for
+//! a missing record is an interrupt the driver ignored, and parking the slot
+//! then would report a running turn as ended.
 
 use std::path::Path;
 use std::sync::Arc;
@@ -37,6 +42,11 @@ use crate::stdout_progress::WorkerEventSink;
 /// than waiting out most of the window.
 const POLL_INTERVAL: Duration = Duration::from_millis(150);
 
+/// After the first synthesized turn end is vetoed, how often the observer
+/// re-reads the pane while it keeps tailing the driver's event file. Slower
+/// than [`POLL_INTERVAL`] because each check captures a tmux pane.
+const POST_VETO_POLL_INTERVAL: Duration = Duration::from_secs(1);
+
 /// Whether the recovered turn end was actually observed in the driver's
 /// evidence file, or synthesized after the settle window elapsed with none
 /// found. Returned so callers (and tests) can distinguish the two without
@@ -47,8 +57,13 @@ pub enum InterruptRecoveryOutcome {
     Observed,
     /// No matching record appeared before the settle window elapsed; a
     /// turn end was synthesized so the slot does not pin at `Working`
-    /// forever. Sanctioned and expected to happen occasionally.
+    /// forever. Sanctioned and expected to happen occasionally, but it is a
+    /// guess: nothing may read it back as proof that the interrupt worked.
     Fallback,
+    /// No matching record appeared, and the sink saw the turn still running
+    /// ([`WorkerEventSink::admit_recovered_turn_end`]). The interrupt did not
+    /// take, so no turn end was dispatched.
+    StillRunning,
 }
 
 /// Run the bounded interrupt-recovery observation for `run_id` and dispatch
@@ -72,12 +87,35 @@ where
     S: WorkerEventSink + 'static,
 {
     let observed = poll_for_turn_end(driver.as_ref(), &snapshot).await;
-    let outcome = if observed {
+    let mut outcome = if observed {
         InterruptRecoveryOutcome::Observed
     } else {
         InterruptRecoveryOutcome::Fallback
     };
+    if !sink.admit_recovered_turn_end(&run_id, outcome).await {
+        outcome = InterruptRecoveryOutcome::StillRunning;
+    }
+    if outcome == InterruptRecoveryOutcome::StillRunning {
+        // The pane still showed a running turn when the settle window ran
+        // out. A cancelled Grok/Agy turn has no Stop hook, so that one-shot
+        // veto used to leave the slot at Working forever when the cancel
+        // landed just after the check (or the first check was a false
+        // positive). Keep the observer alive: tail the same file and re-read
+        // the pane until the turn actually ends, or a real event / the end of
+        // the run supersedes it.
+        let Some(next) = observe_after_veto(driver.as_ref(), &run_id, &snapshot, &sink).await else {
+            tracing::warn!(
+                run_id,
+                events_path = %snapshot.events_path.display(),
+                settle_window_secs = snapshot.settle_window.as_secs_f64(),
+                "interrupt recovery: stopped watching after a veto; the run ended or reported real progress",
+            );
+            return InterruptRecoveryOutcome::StillRunning;
+        };
+        outcome = next;
+    }
     match outcome {
+        InterruptRecoveryOutcome::StillRunning => unreachable!("the veto loop always resolves an outcome"),
         InterruptRecoveryOutcome::Observed => {
             tracing::info!(
                 run_id,
@@ -103,6 +141,46 @@ where
     let incoming = IncomingHookEvent::resolve(driver.as_ref(), event, Some(run_id), None, None);
     sink.dispatch_worker_event(incoming).await;
     outcome
+}
+
+/// Continue after a vetoed synthesized turn end.
+///
+/// Returns the outcome to dispatch, or `None` when the run ended or a
+/// driver-originated event superseded the synthetic idle state. The events
+/// file is tailed from the same snapshot offset the first pass used; lines
+/// already seen are harmless because matching one is idempotent.
+async fn observe_after_veto<S: WorkerEventSink + ?Sized>(
+    driver: &dyn AgentDriver,
+    run_id: &str,
+    snapshot: &InterruptRecoverySnapshot,
+    sink: &S,
+) -> Option<InterruptRecoveryOutcome> {
+    let mut offset = snapshot.offset;
+    loop {
+        if !sink.interrupt_recovery_should_continue(run_id).await {
+            return None;
+        }
+        let (lines, new_offset) = read_new_complete_lines(&snapshot.events_path, offset).await;
+        offset = new_offset;
+        if lines
+            .iter()
+            .any(|line| driver.is_interrupt_recovery_line(line, snapshot))
+        {
+            return sink
+                .admit_recovered_turn_end(run_id, InterruptRecoveryOutcome::Observed)
+                .await
+                .then_some(InterruptRecoveryOutcome::Observed);
+        }
+        // Re-ask the sink whether the pane has stopped looking busy. A `true`
+        // here means the turn ended while we kept watching.
+        if sink
+            .admit_recovered_turn_end(run_id, InterruptRecoveryOutcome::Fallback)
+            .await
+        {
+            return Some(InterruptRecoveryOutcome::Fallback);
+        }
+        tokio::time::sleep(POST_VETO_POLL_INTERVAL).await;
+    }
 }
 
 /// Poll `snapshot.events_path` from `snapshot.offset` until `driver`
@@ -380,6 +458,103 @@ mod tests {
             1,
             "the fallback must still unstick the slot with a Stop event"
         );
+        assert!(events[0].is_turn_boundary());
+    }
+
+    /// The settle window running out proves nothing by itself, so a sink that
+    /// can see the worker still running gets no synthesized turn end.
+    #[tokio::test]
+    async fn a_worker_seen_still_running_gets_no_synthesized_turn_end() {
+        #[derive(Default, Clone)]
+        struct StillRunningSink(RecordingSink);
+
+        #[async_trait]
+        impl WorkerEventSink for StillRunningSink {
+            async fn admit_recovered_turn_end(&self, _run_id: &str, outcome: InterruptRecoveryOutcome) -> bool {
+                outcome != InterruptRecoveryOutcome::Fallback
+            }
+
+            async fn dispatch_worker_event(&self, incoming: IncomingHookEvent) {
+                self.0.dispatch_worker_event(incoming).await;
+            }
+        }
+
+        let tmp = TempDir::new().unwrap();
+        let sink = StillRunningSink::default();
+        let outcome = run_interrupt_recovery(
+            Arc::new(FakeRecoveryDriver),
+            "run-still-running".to_owned(),
+            snapshot(tmp.path().join("events.jsonl"), 0, Duration::from_millis(50)),
+            sink.clone(),
+        )
+        .await;
+
+        assert_eq!(outcome, InterruptRecoveryOutcome::StillRunning);
+        assert!(sink.0.events.lock().unwrap().is_empty());
+    }
+
+    /// A cancellation record can land just after the settle-window check
+    /// vetoed the synthesized turn end. The observer must stay alive and
+    /// dispatch the real boundary rather than leaving the slot stuck.
+    #[tokio::test]
+    async fn a_cancellation_after_the_first_veto_is_still_dispatched() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        #[derive(Default, Clone)]
+        struct LateCancellationSink {
+            inner: RecordingSink,
+            vetoed: Arc<AtomicBool>,
+        }
+
+        #[async_trait]
+        impl WorkerEventSink for LateCancellationSink {
+            async fn admit_recovered_turn_end(&self, _run_id: &str, outcome: InterruptRecoveryOutcome) -> bool {
+                match outcome {
+                    InterruptRecoveryOutcome::Fallback => {
+                        self.vetoed.store(true, Ordering::SeqCst);
+                        false
+                    }
+                    _ => true,
+                }
+            }
+
+            async fn interrupt_recovery_should_continue(&self, _run_id: &str) -> bool {
+                true
+            }
+
+            async fn dispatch_worker_event(&self, incoming: IncomingHookEvent) {
+                self.inner.dispatch_worker_event(incoming).await;
+            }
+        }
+
+        let tmp = TempDir::new().unwrap();
+        let path = tmp.path().join("events.jsonl");
+        std::fs::write(&path, b"{\"type\":\"turn_started\"}\n").unwrap();
+        let offset = std::fs::metadata(&path).unwrap().len();
+        let sink = LateCancellationSink::default();
+        let vetoed = Arc::clone(&sink.vetoed);
+
+        let write_path = path.clone();
+        tokio::spawn(async move {
+            while !vetoed.load(Ordering::SeqCst) {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            let mut existing = std::fs::read(&write_path).unwrap();
+            existing.extend_from_slice(b"{\"type\":\"turn_ended\",\"cancelled\":true}\n");
+            std::fs::write(&write_path, existing).unwrap();
+        });
+
+        let outcome = run_interrupt_recovery(
+            Arc::new(FakeRecoveryDriver),
+            "run-late-cancel".to_owned(),
+            snapshot(path, offset, Duration::from_millis(50)),
+            sink.clone(),
+        )
+        .await;
+
+        assert_eq!(outcome, InterruptRecoveryOutcome::Observed);
+        let events = sink.inner.events.lock().unwrap();
+        assert_eq!(events.len(), 1);
         assert!(events[0].is_turn_boundary());
     }
 

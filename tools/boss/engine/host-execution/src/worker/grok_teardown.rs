@@ -66,14 +66,18 @@ pub(crate) async fn settle_open_grok_turn(
     grok_home: Option<&Path>,
     execution_id: &str,
     driver_id: &str,
+    interrupt_plan: Option<boss_engine_driver::InterruptPlan>,
 ) -> GrokSettleOutcome {
     if driver_id != boss_engine_driver::grok::TRANSCRIPT_DRIVER_SLUG {
         return GrokSettleOutcome::Skipped;
     }
-    let Ok(driver) = DriverRegistry::default().require(driver_id) else {
+    if DriverRegistry::default().require(driver_id).is_err() {
+        return GrokSettleOutcome::Skipped;
+    }
+    let Some(home) = grok_home.map(Path::to_path_buf) else {
         return GrokSettleOutcome::Skipped;
     };
-    let Some(home) = grok_home.map(Path::to_path_buf) else {
+    let Some(interrupt_plan) = interrupt_plan else {
         return GrokSettleOutcome::Skipped;
     };
     let window = settle_window();
@@ -149,7 +153,7 @@ pub(crate) async fn settle_open_grok_turn(
     let result = settle_open_turn(
         deadline,
         GROK_TEARDOWN_POLL_INTERVAL,
-        driver.interrupt_plan(),
+        Some(interrupt_plan),
         &mut transport,
     )
     .await;
