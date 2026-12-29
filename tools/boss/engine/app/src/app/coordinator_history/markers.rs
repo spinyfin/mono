@@ -2,7 +2,7 @@
 //! sources are already stored, and the per-pass cache of the work-item lookups
 //! that attribute turns to products.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::{BTreeSet, HashMap};
 use std::hash::Hash;
 
@@ -72,24 +72,56 @@ impl WorkItemAttribution {
 
 type Memo<K, V> = RefCell<HashMap<K, Option<V>>>;
 
+fn is_missing_work_item_error(err: &anyhow::Error) -> bool {
+    let msg = err.to_string();
+    msg.starts_with("unknown product: ")
+        || msg.starts_with("unknown project: ")
+        || msg.starts_with("unknown task: ")
+        || msg.starts_with("unknown work item id format: ")
+}
+
+fn is_missing_project_error(err: &anyhow::Error) -> bool {
+    err.to_string().starts_with("unknown project: ")
+}
+
 /// Work-item lookups, each made at most once. Loading a work item is far more
 /// expensive than reading a turn, and a history mentions the same few items in
 /// turn after turn. Build one per pass: it never notices later edits.
+#[derive(bon::Builder)]
 pub(super) struct WorkLookups<'a> {
     work_db: &'a WorkDb,
+    #[builder(default)]
     work_items: Memo<String, WorkItemAttribution>,
+    #[builder(default)]
     short_ids: Memo<(String, i64), WorkItemAttribution>,
+    #[builder(default)]
     projects: Memo<String, (String, String)>,
+    #[builder(default)]
     bare_short_ids: Memo<i64, (String, String)>,
+    #[builder(default)]
+    had_error: Cell<bool>,
 }
 
-fn memoized<K: Eq + Hash, V: Clone>(memo: &Memo<K, V>, key: K, load: impl FnOnce(&K) -> Option<V>) -> Option<V> {
+fn memoized<K: Eq + Hash, V: Clone>(
+    memo: &Memo<K, V>,
+    had_error: &Cell<bool>,
+    key: K,
+    load: impl FnOnce(&K) -> Result<Option<V>>,
+) -> Option<V> {
     if let Some(hit) = memo.borrow().get(&key) {
         return hit.clone();
     }
-    let value = load(&key);
-    memo.borrow_mut().insert(key, value.clone());
-    value
+    match load(&key) {
+        Ok(value) => {
+            memo.borrow_mut().insert(key, value.clone());
+            value
+        }
+        Err(err) => {
+            tracing::warn!(?err, "work lookup failed during coordinator history attribution");
+            had_error.set(true);
+            None
+        }
+    }
 }
 
 impl<'a> WorkLookups<'a> {
@@ -100,46 +132,60 @@ impl<'a> WorkLookups<'a> {
             short_ids: Memo::default(),
             projects: Memo::default(),
             bare_short_ids: Memo::default(),
+            had_error: Cell::new(false),
         }
     }
 
+    pub(super) fn clear_error(&self) {
+        self.had_error.set(false);
+    }
+
+    pub(super) fn take_error(&self) -> bool {
+        self.had_error.replace(false)
+    }
+
     pub(super) fn work_item(&self, id: &str) -> Option<WorkItemAttribution> {
-        memoized(&self.work_items, id.to_owned(), |id| {
-            self.work_db
-                .get_work_item(id)
-                .ok()
-                .map(|item| WorkItemAttribution::of(&item))
+        memoized(&self.work_items, &self.had_error, id.to_owned(), |id| {
+            match self.work_db.get_work_item(id) {
+                Ok(item) => Ok(Some(WorkItemAttribution::of(&item))),
+                Err(err) if is_missing_work_item_error(&err) => Ok(None),
+                Err(err) => Err(err),
+            }
         })
     }
 
     pub(super) fn work_item_by_short_id(&self, product_id: &str, short_id: i64) -> Option<WorkItemAttribution> {
         memoized(
             &self.short_ids,
+            &self.had_error,
             (product_id.to_owned(), short_id),
             |(product_id, short_id)| {
-                let item = self.work_db.get_work_item_by_short_id(product_id, *short_id).ok()?;
-                item.map(|item| WorkItemAttribution::of(&item))
+                let item = self.work_db.get_work_item_by_short_id(product_id, *short_id)?;
+                Ok(item.map(|item| WorkItemAttribution::of(&item)))
             },
         )
     }
 
     /// `(project id, product id)`.
     pub(super) fn project(&self, id: &str) -> Option<(String, String)> {
-        memoized(&self.projects, id.to_owned(), |id| {
-            let project = self.work_db.get_project(id).ok()?;
-            Some((project.id, project.product_id))
+        memoized(&self.projects, &self.had_error, id.to_owned(), |id| {
+            match self.work_db.get_project(id) {
+                Ok(project) => Ok(Some((project.id, project.product_id))),
+                Err(err) if is_missing_project_error(&err) => Ok(None),
+                Err(err) => Err(err),
+            }
         })
     }
 
     /// `(product id, item id)` for a short id that only one product uses.
     pub(super) fn unambiguous_short_id(&self, short_id: i64) -> Option<(String, String)> {
-        memoized(&self.bare_short_ids, short_id, |short_id| {
-            let candidates = self.work_db.list_short_id_candidates(*short_id).ok()?;
+        memoized(&self.bare_short_ids, &self.had_error, short_id, |short_id| {
+            let candidates = self.work_db.list_short_id_candidates(*short_id)?;
             let products: BTreeSet<&str> = candidates.iter().map(|c| c.product.id.as_str()).collect();
             if products.len() != 1 {
-                return None;
+                return Ok(None);
             }
-            candidates.first().map(|c| (c.product.id.clone(), c.id.clone()))
+            Ok(candidates.first().map(|c| (c.product.id.clone(), c.id.clone())))
         })
     }
 }

@@ -151,6 +151,10 @@ fn compiled_patterns() -> Result<&'static CompiledRedactorPatterns, RedactionErr
         .map_err(|msg| RedactionError::PatternCompilation(msg.clone()))
 }
 
+/// Bump whenever the redaction rules change so incremental history imports
+/// re-read and re-redact already-stored sources on the next start.
+pub const CONVERSATION_REDACTION_RULES_VERSION: u32 = 1;
+
 fn compile_patterns() -> Result<CompiledRedactorPatterns, String> {
     let compile = |pattern: &str| Regex::new(pattern).map_err(|e| format!("{pattern}: {e}"));
 

@@ -658,7 +658,7 @@ impl ArchiveSnapshot {
         }
         let revision = server_state.current_work_revision();
         if progress.products.as_ref().is_none_or(|(old, _)| *old != revision) {
-            progress.products = Some((revision, ProductLookupIndex::load(work_db)));
+            progress.products = Some((revision, ProductLookupIndex::load(work_db)?));
         }
         let index = &progress.products.as_ref().expect("product index populated").1;
         let products = server_state
@@ -773,7 +773,7 @@ pub fn archive_live_items_blocking(
         &known_secrets,
     )
     .context("fail-closed redaction failed during live coordinator history archival")?;
-    let index = ProductLookupIndex::load(work_db);
+    let index = ProductLookupIndex::load(work_db)?;
     let mut session_to_write = session.clone();
     if let Some(first_ts) = turns.first().map(|t| t.started_at_ms).filter(|&v| v > 0)
         && (session_to_write.started_at_ms <= 0 || (first_ts as i64) < session_to_write.started_at_ms)
@@ -802,8 +802,9 @@ pub fn archive_live_items_blocking(
     Ok(())
 }
 
-/// Pin journals before returning, then backfill in the background. Only
-/// generation creation/retention waits for this barrier; adopting a live
+/// Pin journals before returning, then backfill in the background. Retention
+/// waits for this barrier; generation creation waits only when
+/// `coordinator_launch_ahead_of_history_import` is off, and adopting a live
 /// coordinator must not wait for every historical transcript to be imported.
 pub(super) async fn spawn_startup_history_import(
     server_state: Arc<ServerState>,
@@ -1105,7 +1106,16 @@ fn import_inventory_blocking(
     } = options;
     let known_secrets = load_known_secrets_fail_closed(work_db)?;
     let mut report = HistoryImportReport::default();
-    let index = ProductLookupIndex::load(work_db);
+    let (index, index_failed) = match ProductLookupIndex::load(work_db) {
+        Ok(index) => (index, false),
+        Err(err) => {
+            tracing::warn!(
+                ?err,
+                "failed loading product lookup index during coordinator history import"
+            );
+            (ProductLookupIndex::empty(), true)
+        }
+    };
     let lookups = WorkLookups::new(work_db);
     let markers = ImportMarkers::load(work_db, reimport_unchanged)?;
     for (path, err) in &inventory.errors {
@@ -1132,6 +1142,7 @@ fn import_inventory_blocking(
         // items this import appends to that turn.
         let turns_to_tag = session.turns.clone();
         let mut images_pending = false;
+        lookups.clear_error();
         let turn_inputs = match build_turn_inputs(
             &lookups,
             &index,
@@ -1151,6 +1162,7 @@ fn import_inventory_blocking(
                 return Ok(false);
             }
         };
+        let attribution_failed = index_failed || lookups.take_error();
         if !enabled() {
             return Ok(false);
         }
@@ -1176,7 +1188,7 @@ fn import_inventory_blocking(
                         }
                     }
                 }
-                Ok(!images_pending)
+                Ok(!images_pending && !attribution_failed)
             }
             Err(err) => {
                 report.skipped_errors += 1;
@@ -1339,8 +1351,21 @@ struct ProductLookupIndex {
 }
 
 impl ProductLookupIndex {
-    fn load(work_db: &WorkDb) -> Self {
-        let products = work_db.list_products().unwrap_or_default();
+    fn empty() -> Self {
+        Self {
+            products: Vec::new(),
+            product_id_by_slug: HashMap::new(),
+            repo_hints: Vec::new(),
+            projects_by_short_id: HashMap::new(),
+            projects_by_product_and_short: HashMap::new(),
+            projects_by_design_doc: HashMap::new(),
+        }
+    }
+
+    fn load(work_db: &WorkDb) -> Result<Self> {
+        let products = work_db
+            .list_products()
+            .context("listing products for coordinator history attribution")?;
         let mut product_id_by_slug = HashMap::new();
         let mut repo_hints = Vec::new();
         let mut projects_by_short_id: HashMap<i64, Vec<Project>> = HashMap::new();
@@ -1354,29 +1379,30 @@ impl ProductLookupIndex {
             {
                 repo_hints.push((owner_repo.to_ascii_lowercase(), product.id.clone()));
             }
-            if let Ok(projects) = work_db.list_projects(&product.id, None) {
-                for project in projects {
-                    if let Some(short_id) = project.short_id {
-                        projects_by_short_id.entry(short_id).or_default().push(project.clone());
-                        projects_by_product_and_short.insert((product.id.clone(), short_id), project.clone());
-                    }
-                    if let Some(doc_path) = project.design_doc_path.as_deref()
-                        && !doc_path.is_empty()
-                    {
-                        projects_by_design_doc.insert(doc_path.to_owned(), project);
-                    }
+            let projects = work_db
+                .list_projects(&product.id, None)
+                .with_context(|| format!("listing projects for product {}", product.id))?;
+            for project in projects {
+                if let Some(short_id) = project.short_id {
+                    projects_by_short_id.entry(short_id).or_default().push(project.clone());
+                    projects_by_product_and_short.insert((product.id.clone(), short_id), project.clone());
+                }
+                if let Some(doc_path) = project.design_doc_path.as_deref()
+                    && !doc_path.is_empty()
+                {
+                    projects_by_design_doc.insert(doc_path.to_owned(), project);
                 }
             }
         }
 
-        Self {
+        Ok(Self {
             products,
             product_id_by_slug,
             repo_hints,
             projects_by_short_id,
             projects_by_product_and_short,
             projects_by_design_doc,
-        }
+        })
     }
 }
 

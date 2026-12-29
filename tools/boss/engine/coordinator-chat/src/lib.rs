@@ -53,8 +53,8 @@ mod turns_tests;
 
 pub use boss_agent_host::journal::{Direction, WireRecord, read_records};
 pub use conversation::{
-    AUTHORIZATION_MARKER_PREFIX, ConversationError, ConversationQuery, ConversationRedactor,
-    DEFAULT_CONVERSATION_LIMIT, DEFAULT_CONVERSATION_MAX_BYTES, DEFAULT_CONVERSATION_WINDOW_SECS,
+    AUTHORIZATION_MARKER_PREFIX, CONVERSATION_REDACTION_RULES_VERSION, ConversationError, ConversationQuery,
+    ConversationRedactor, DEFAULT_CONVERSATION_LIMIT, DEFAULT_CONVERSATION_MAX_BYTES, DEFAULT_CONVERSATION_WINDOW_SECS,
     DefaultConversationRedactor, GenerationItems, MAX_CONVERSATION_LIMIT, MAX_CONVERSATION_MAX_BYTES,
     MAX_SINGLE_ENTRY_BYTES, RESET_REQUEST_MARKER_PREFIX, RedactionError, build_conversation_page,
     load_archived_generations_since,

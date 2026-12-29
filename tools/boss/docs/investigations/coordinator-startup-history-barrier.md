@@ -16,9 +16,12 @@ attach, resize, and rendering had not started. The reported heavy reads from
 `persist_coordinator_history_session` belong to this import, not to the small
 metadata lookup in `coordinator_tmux_record`.
 
-The barrier now protects generation creation and retention instead. Existing
-terminal and chat sessions can be adopted while import proceeds; creating a new
-chat generation still waits so retention cannot delete unarchived journals.
+The barrier now protects retention instead of launch or adoption. Existing
+terminal and chat sessions can be adopted while import proceeds, and creating
+a new chat generation proceeds immediately while retention waits so it cannot
+delete unarchived journals. Turning off
+`coordinator_launch_ahead_of_history_import` restores the wait on generation
+creation.
 The background live archive writer also waits before draining its coalesced
 snapshot, so a stale startup import cannot overwrite newer live messages.
 Topic forwarding does not wait for that writer. Adoption can proceed when the
@@ -86,6 +89,8 @@ those phases. Relevant phases are:
 
 - `coordinator_history_import` and `coordinator_history_sources`: whole import
   and chat/Claude/Codex source phases.
+- `coordinator_launch`: engine start through the first coordinator of the
+  process, reporting `engine_start_to_launch` or `engine_start_to_adopt`.
 - `coordinator_attach`: lifecycle-lock wait, tmux resolution, session recovery,
   chat service installation, and viewer attachment.
 - `coordinator_session_lookup` and `coordinator_session_adoption`: metadata,
@@ -93,7 +98,10 @@ those phases. Relevant phases are:
   and instruction-change nudge.
 - `coordinator_viewer_request`: history rollback barrier, pane PID, version
   probes, and the app RPC.
-- `coordinator_generation_creation`: archival wait followed by create/prune.
+- `coordinator_generation_creation`: immediate `create` when launching ahead
+  of a held import (retention is deferred until the barrier frees), or
+  `history_import_wait` followed by `create_and_prune` when the barrier is free
+  or `coordinator_launch_ahead_of_history_import` is off.
 
 App unified logs in category `coordinator-startup` record registration sent,
 attach received, viewer installed, surface creation, first geometry, and

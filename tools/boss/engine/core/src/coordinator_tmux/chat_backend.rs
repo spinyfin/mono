@@ -1558,12 +1558,23 @@ pub async fn create_generation_after_history_import(
     Ok(generation)
 }
 
-/// Apply the default retention policy once `barrier` is free, sparing `live_id`.
+/// Apply the default retention policy to generations created before `live_id`
+/// once `barrier` is free. Later generations (such as retries created while
+/// this prune waited) are left to their own prune pass.
 fn prune_generations_after(barrier: Arc<tokio::sync::Mutex<()>>, store_root: PathBuf, live_id: String) {
+    prune_generations_after_with_policy(barrier, store_root, live_id, RetentionPolicy::default());
+}
+
+fn prune_generations_after_with_policy(
+    barrier: Arc<tokio::sync::Mutex<()>>,
+    store_root: PathBuf,
+    live_id: String,
+    policy: RetentionPolicy,
+) -> tokio::task::JoinHandle<()> {
     boss_task_scope::spawn(async move {
         let _history = barrier.lock_owned().await;
         let pruned = tokio::task::spawn_blocking(move || {
-            GenerationStore::new(store_root).prune(&live_id, &RetentionPolicy::default(), SystemTime::now())
+            GenerationStore::new(store_root).prune_before(&live_id, &policy, SystemTime::now())
         })
         .await;
         match pruned {
@@ -1584,7 +1595,7 @@ fn prune_generations_after(barrier: Arc<tokio::sync::Mutex<()>>, store_root: Pat
             }
             Err(error) => tracing::warn!(%error, "coordinator chat generation pruning task failed"),
         }
-    });
+    })
 }
 
 /// Outcome of a coordinator lifecycle operation that may start, adopt, or
