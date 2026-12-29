@@ -1001,10 +1001,18 @@ final class TokenUsageSeriesMapperTests: XCTestCase {
         XCTAssertEqual(mapper.hoverUsd(0).rows.first?.value, "est. $10.00 (includes derived: ≈ $1.00 (25 credits at $0.04/credit))")
         XCTAssertEqual(mapper.hoverUsd(0, normalizer: .perPr).rows.first?.value, "est. $5.00 / PR (includes derived: ≈ $0.50 (12.5 credits at $0.04/credit))")
         XCTAssertEqual(mapper.hoverUsd(0, normalizer: .perCompletedExecution).rows.first?.value, "est. $2.50 / execution (includes derived: ≈ $0.50 (12.5 credits at $0.04/credit))")
-        XCTAssertEqual(mapper.hoverUsd(0, normalizer: .perRun).rows.first?.value, "est. $5.00 / run (includes derived Kiro dollars)")
+        XCTAssertEqual(mapper.hoverUsd(0, normalizer: .perRun).rows.first?.value, "est. $5.00 / run (includes derived: ≈ $1.00 (25 credits at $0.04/credit))")
         XCTAssertEqual(mapper.hoverUsd(0, normalizer: .perActiveHour).rows.first?.value, "est. $4.00 / active hour")
         XCTAssertFalse(mapper.usdCaption(.perActiveHour).contains("included in dollars"))
         XCTAssertTrue(mapper.usdCaption(.perActiveHour).contains("Kiro runs are excluded"))
+
+        let noExecutions = makeMapper(report(buckets: [(day0, [
+            cell(measurement: mixed, ratios: UsageRatios(usdPerRun: 5, usdPerCompletedExecution: 2.5), executions: 0, prs: 2),
+        ])]))
+        XCTAssertEqual(
+            noExecutions.hoverUsd(0, normalizer: .perRun).rows.first?.value,
+            "est. $5.00 / run (includes derived Kiro dollars)"
+        )
     }
 
     func testCompletedTaskDerivedHoverUsesCompletedChainCost() {

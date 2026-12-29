@@ -15,6 +15,18 @@ struct TokenUsageStageCoverageNote: Equatable {
 }
 
 enum TokenUsageStageFormatter {
+    /// By stage hides when there is nothing to show. A Kiro-only window has
+    /// no measured token runs, but with USD estimates on and derived dollars
+    /// it still has labelled amounts.
+    static func showsStageContent(
+        _ report: TokenUsageStageBreakdownReport,
+        estimateUsd: Bool
+    ) -> Bool {
+        guard !report.stages.isEmpty else { return false }
+        if report.overall.runsMeasured > 0 { return true }
+        return estimateUsd && hasCreditDerivedUsd(report)
+    }
+
     static func hasCreditDerivedUsd(_ report: TokenUsageStageBreakdownReport) -> Bool {
         !report.overall.creditDerivedUsd.isEmpty
             || report.buckets.contains { !$0.measurement.creditDerivedUsd.isEmpty }
@@ -58,7 +70,7 @@ enum TokenUsageStageFormatter {
             reasons.append("Some runs recorded only some token classes, so their totals are floors.")
         }
         let exclusions = hasDerived
-            ? "Excluded from every figure: \(countPhrase(unmeasured, "unmeasured run")) (no recorded tokens). \(countPhrase(credit, "credit-billed (Kiro) run")) (billed in credits, not tokens): excluded from tokens. Kiro runs with recorded credits are included in dollars as a derived value; runs without recorded credits are not priced."
+            ? "Excluded from every figure: \(countPhrase(unmeasured, "unmeasured run")) (no recorded tokens). Credit-billed (Kiro) runs: \(credit), excluded from token figures. Those with recorded credits are included in dollars as a derived value; those without are not priced."
             : "Excluded from every figure: \(countPhrase(unmeasured, "unmeasured run")) (no recorded tokens) and \(countPhrase(credit, "credit-billed (Kiro) run")) (billed in credits, not tokens)."
         var footnotes: [String] = []
         if estimateRequested {
@@ -181,10 +193,10 @@ struct TokenUsageByStageView: View {
                 if note.isPartial {
                     partialBanner(note)
                 }
-                if report.stages.isEmpty || report.overall.runsMeasured == 0 {
-                    emptyState()
-                } else {
+                if TokenUsageStageFormatter.showsStageContent(report, estimateUsd: estimateUsd) {
                     content(report)
+                } else {
+                    emptyState()
                 }
                 Divider()
                 footer(note, drivers: report.coverage.byDriver)
