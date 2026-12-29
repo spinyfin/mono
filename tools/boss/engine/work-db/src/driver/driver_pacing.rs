@@ -676,26 +676,33 @@ pub(crate) fn filter_drivers_by_pacing<'a>(
 /// deadline, so `release_worker_and_kick` picks it up as soon as a slot frees.
 pub(crate) fn park_slot_wait(conn: &Connection, id: &str, wait: &DriverPacingSlotWait) -> Result<()> {
     let now = now_string();
+    let sources = crate::driver_exhaustion::RECOVERABLE_WAIT_SOURCES;
     conn.execute(
         "UPDATE work_executions
             SET status = CASE WHEN status = 'claimed' THEN 'ready' ELSE status END,
-                dispatch_not_before = CASE WHEN dispatch_not_before_source = ?3 THEN NULL ELSE dispatch_not_before END,
-                dispatch_not_before_source = CASE WHEN dispatch_not_before_source = ?3 THEN NULL ELSE dispatch_not_before_source END,
+                dispatch_not_before = CASE WHEN dispatch_not_before_source IN (?3, ?4, ?5, ?6, ?7, ?8) THEN NULL ELSE dispatch_not_before END,
+                dispatch_not_before_source = CASE WHEN dispatch_not_before_source IN (?3, ?4, ?5, ?6, ?7, ?8) THEN NULL ELSE dispatch_not_before_source END,
                 dispatch_wait_reason = ?2,
-                dispatch_wait_since = COALESCE(dispatch_wait_since, ?4)
+                dispatch_wait_since = COALESCE(dispatch_wait_since, ?9)
           WHERE id = ?1",
         params![
             id,
             wait.to_string(),
-            boss_engine_storage_values::dispatch_wait::DISPATCH_WAIT_REASON_DRIVER_QUOTA,
+            sources[0],
+            sources[1],
+            sources[2],
+            sources[3],
+            sources[4],
+            sources[5],
             now,
         ],
     )?;
     Ok(())
 }
 
-/// Re-evaluate ready executions waiting on quota or pacing (`dispatch_not_before_source = driver_quota`
-/// or `dispatch_not_before_source IS NULL AND execution_driver_decisions.reason = 'allocation_wait'`).
+/// Re-evaluate ready executions waiting on a recoverable driver wait (quota,
+/// CLI admission, or subscription concurrency) or pacing (`dispatch_not_before_source IS NULL`
+/// AND `execution_driver_decisions.reason = 'allocation_wait'`).
 /// Unrelated backoff sources (`provider_rate_limit`, `failure_backoff`) keep their deadlines.
 pub(crate) fn refresh_quota_and_pacing_waiters(conn: &Connection, pending: &mut PendingEvents) -> Result<()> {
     let ids = {
@@ -704,8 +711,8 @@ pub(crate) fn refresh_quota_and_pacing_waiters(conn: &Connection, pending: &mut 
                FROM work_executions we INDEXED BY work_executions_ready_idx
                LEFT JOIN execution_driver_decisions edd ON edd.execution_id = we.id
               WHERE we.status = 'ready'
-                AND (we.dispatch_not_before_source IN (?1, ?3)
-                     OR (we.dispatch_not_before_source IS NULL AND edd.reason = ?2))
+                AND (we.dispatch_not_before_source IN (?1, ?2, ?3, ?4, ?5, ?6)
+                     OR (we.dispatch_not_before_source IS NULL AND edd.reason = ?7))
                 AND NOT EXISTS (
                     SELECT 1 FROM pr_review_batch_members m
                     JOIN pr_review_batches b ON b.id = m.batch_id
@@ -714,11 +721,11 @@ pub(crate) fn refresh_quota_and_pacing_waiters(conn: &Connection, pending: &mut 
                 )",
         )?;
         stmt.query_map(
-            params![
-                boss_engine_storage_values::dispatch_wait::DISPATCH_WAIT_REASON_DRIVER_QUOTA,
-                crate::driver_allocation::REASON_ALLOCATION_WAIT,
-                boss_engine_storage_values::dispatch_wait::DISPATCH_WAIT_REASON_DRIVER_CLI_ADMISSION,
-            ],
+            rusqlite::params_from_iter(
+                crate::driver_exhaustion::RECOVERABLE_WAIT_SOURCES
+                    .into_iter()
+                    .chain([crate::driver_allocation::REASON_ALLOCATION_WAIT]),
+            ),
             |r| r.get::<_, String>(0),
         )?
         .collect::<rusqlite::Result<Vec<_>>>()?

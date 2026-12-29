@@ -182,6 +182,47 @@ async fn set_bedrock_max_workers_replies_publishes_and_refuses_values_out_of_bou
     assert_eq!(state.work_db.bedrock_concurrency_status().unwrap().max_limit, 4);
 }
 
+#[tokio::test]
+async fn set_bedrock_routing_mode_replies_publishes_and_follows_its_kill_switch() {
+    let (state, _dir) = test_server_state();
+    let caller = make_session_sink();
+    let subscriber = make_session_sink();
+    for (id, sink) in [("caller", &caller), ("subscriber", &subscriber)] {
+        state.topic_broker.register_session(id, sink.clone()).await;
+    }
+    state
+        .topic_broker
+        .subscribe("subscriber", &[boss_protocol::TOPIC_DRIVER_TRAFFIC_SPLIT.to_owned()])
+        .await;
+    let reported = |event: FrontendEvent| match event {
+        FrontendEvent::DriverTrafficSplitResult { routing, .. } => routing.bedrock_routing.unwrap(),
+        other => panic!("expected split result, got {other:?}"),
+    };
+
+    bedrock_routing::handle_set_mode(
+        state.dispatch_ctx(&caller, "caller", "overflow"),
+        FrontendRequest::SetBedrockRoutingMode {
+            mode: boss_protocol::BedrockRoutingMode::OverflowOnly,
+        },
+    )
+    .await;
+    assert!(reported(next_split_event(&caller, Some("overflow")).await).overflow_only());
+    assert!(reported(next_split_event(&subscriber, None).await).overflow_only());
+
+    engine_meta::handle_set_feature_flag(
+        state.dispatch_ctx(&caller, "caller", "kill"),
+        FrontendRequest::SetFeatureFlag {
+            name: boss_feature_flags::BEDROCK_SUBSCRIPTION_OVERFLOW_FLAG.to_owned(),
+            enabled: false,
+            source: None,
+        },
+    )
+    .await;
+    let setting = state.work_db.bedrock_routing_setting().unwrap();
+    assert_eq!(setting.mode, boss_protocol::BedrockRoutingMode::OverflowOnly);
+    assert!(!setting.overflow_only());
+}
+
 fn quota_signal(reset: i64) -> boss_engine_driver::ProviderLimitSignal {
     boss_engine_driver::ProviderLimitSignal {
         kind: boss_engine_driver::ProviderLimitKind::QuotaExhausted,

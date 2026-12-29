@@ -12,6 +12,17 @@ use boss_engine_storage_values::dispatch_wait::{
     DISPATCH_WAIT_REASON_PROVIDER_RATE_LIMIT,
 };
 
+/// Wait sources that a driver recovery path may re-evaluate. Quota, CLI
+/// admission and concurrency waits all clear as soon as allocation succeeds.
+pub(crate) const RECOVERABLE_WAIT_SOURCES: [&str; 6] = [
+    DISPATCH_WAIT_REASON_DRIVER_QUOTA,
+    DISPATCH_WAIT_REASON_DRIVER_CLI_ADMISSION,
+    DISPATCH_WAIT_REASON_KIRO_CONCURRENCY,
+    DISPATCH_WAIT_REASON_BEDROCK_CONCURRENCY,
+    DISPATCH_WAIT_REASON_OPENROUTER_CONCURRENCY,
+    DISPATCH_WAIT_REASON_BEDROCK_BUDGET,
+];
+
 /// Unknown resets are retried after fifteen minutes, never disabled indefinitely.
 pub const DRIVER_REPROBE_SECS: i64 = 15 * 60;
 /// Two sampler intervals plus a full probe timeout, allowing a delayed refresh.
@@ -139,6 +150,12 @@ pub struct DriverAvailability {
     /// maximum is broadcast either way.
     pub bedrock_max_workers: Option<boss_protocol::BedrockMaxWorkersSetting>,
     pub bedrock_budget: Option<boss_protocol::BedrockMonthlyBudgetStatus>,
+    pub bedrock_routing: Option<boss_protocol::BedrockRoutingSetting>,
+    /// Bedrock is kept off the split for overflow and could take it: nothing
+    /// but its concurrency cap would keep routine work from it once every
+    /// subscription is exhausted.
+    #[builder(default)]
+    pub bedrock_overflow_ready: bool,
     #[builder(default)]
     pub pacing: Vec<boss_protocol::DriverPacingStatus>,
 }
@@ -153,6 +170,7 @@ impl DriverAvailability {
             bedrock_concurrency: self.bedrock_concurrency.clone(),
             bedrock_max_workers: self.bedrock_max_workers,
             bedrock_budget: self.bedrock_budget.clone(),
+            bedrock_routing: self.bedrock_routing,
             pacing: self.pacing.clone(),
         }
     }
@@ -184,6 +202,10 @@ pub struct DriverAllocationWait {
     /// Reason Bedrock is held by its monthly dollar limit (or fail-closed when
     /// spend cannot be established). Never bypassed by a probe execution.
     pub bedrock_budget: Option<String>,
+    /// The exhausted subscriptions this run would overflow from, when what
+    /// holds it is Bedrock in overflow-only mode. Empty otherwise.
+    #[builder(default)]
+    pub overflow_from: Vec<String>,
 }
 
 /// Drivers held because their CLI refused admission, and why.
@@ -273,6 +295,19 @@ impl DriverAllocationWait {
 }
 impl std::fmt::Display for DriverAllocationWait {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if !self.overflow_from.is_empty() {
+            // Name what holds Bedrock, then why the run was offered to it.
+            let bedrock = Self {
+                drivers: vec![boss_protocol::DRIVER_SLUG_BEDROCK.to_owned()],
+                overflow_from: Vec::new(),
+                ..self.clone()
+            };
+            return write!(
+                f,
+                "{bedrock} (subscriptions exhausted: {})",
+                self.overflow_from.join(", ")
+            );
+        }
         if self.kiro_concurrency {
             return write!(f, "Waiting for Kiro concurrency headroom");
         }
@@ -1003,6 +1038,12 @@ pub(crate) fn driver_availability(conn: &Connection) -> Result<DriverAvailabilit
     let refusals = crate::driver_cli_admission::refusals(conn)?;
     let mut blocked = Vec::new();
     let mut exclusions = configured.zero_share_exclusions();
+    let bedrock_routing = crate::driver_allocation::subscription_overflow::setting(conn)?;
+    let overflow_only = crate::driver_allocation::subscription_overflow::is_active(conn)?;
+    if overflow_only {
+        // Bedrock's share does not apply in overflow-only mode.
+        exclusions.retain(|line| !line.starts_with(boss_protocol::DRIVER_SLUG_BEDROCK));
+    }
     let mut available = Vec::new();
     for driver in boss_protocol::DriverTrafficSplit::DRIVERS_IN_BUCKET_ORDER
         .into_iter()
@@ -1092,7 +1133,9 @@ pub(crate) fn driver_availability(conn: &Connection) -> Result<DriverAvailabilit
         && let Some(hosted) = crate::host_storage::hosted_drivers_on_enabled_hosts(conn)?
     {
         for driver in boss_protocol::DriverTrafficSplit::DRIVERS_IN_BUCKET_ORDER {
-            if configured.share_for(driver).is_some_and(|share| share > 0) && !hosted.contains(driver) {
+            let routable = configured.share_for(driver).is_some_and(|share| share > 0)
+                || (overflow_only && driver == boss_protocol::DRIVER_SLUG_BEDROCK);
+            if routable && !hosted.contains(driver) {
                 available.retain(|candidate| *candidate != driver);
                 exclusions.push(crate::driver_allocation::host_capability_exclusion(driver));
             }
@@ -1125,6 +1168,13 @@ pub(crate) fn driver_availability(conn: &Connection) -> Result<DriverAvailabilit
     } else {
         Vec::new()
     };
+    let bedrock_overflow_ready = overflow_only && available.contains(&boss_protocol::DRIVER_SLUG_BEDROCK);
+    if overflow_only {
+        available.retain(|driver| *driver != boss_protocol::DRIVER_SLUG_BEDROCK);
+        exclusions.push(
+            "bedrock excluded: overflow only (takes routine work when every subscription is exhausted)".to_owned(),
+        );
+    }
     let (effective, all_unavailable) = match configured.renormalised_over(&available) {
         Ok(split) => (Some(split), false),
         Err(_) => (None, true),
@@ -1142,6 +1192,8 @@ pub(crate) fn driver_availability(conn: &Connection) -> Result<DriverAvailabilit
         .maybe_bedrock_concurrency(bedrock_concurrency)
         .bedrock_max_workers(bedrock_max_workers)
         .bedrock_budget(bedrock_budget)
+        .bedrock_routing(bedrock_routing)
+        .bedrock_overflow_ready(bedrock_overflow_ready)
         .pacing(pacing)
         .build())
 }
@@ -1673,17 +1725,9 @@ pub(crate) fn refresh_quota_waiters(conn: &Connection, pending: &mut PendingEven
                      AND b.quota_parked_reason IS NOT NULL
                )",
         )?;
-        stmt.query_map(
-            [
-                DISPATCH_WAIT_REASON_DRIVER_QUOTA,
-                DISPATCH_WAIT_REASON_DRIVER_CLI_ADMISSION,
-                DISPATCH_WAIT_REASON_KIRO_CONCURRENCY,
-                DISPATCH_WAIT_REASON_BEDROCK_CONCURRENCY,
-                DISPATCH_WAIT_REASON_OPENROUTER_CONCURRENCY,
-                DISPATCH_WAIT_REASON_BEDROCK_BUDGET,
-            ],
-            |r| r.get::<_, String>(0),
-        )?
+        stmt.query_map(rusqlite::params_from_iter(RECOVERABLE_WAIT_SOURCES), |r| {
+            r.get::<_, String>(0)
+        })?
         .collect::<rusqlite::Result<Vec<_>>>()?
     };
     for id in ids {
