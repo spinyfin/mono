@@ -140,15 +140,22 @@ pub(super) fn migrate_review_attempts(conn: &Connection) -> Result<()> {
     Ok(())
 }
 
-/// Persist which work item opened the current editorial-review series so an
-/// unchanged resubmission can rebind `submitted_execution_id` without spending
-/// that revision's fresh round count.
+/// Persist which work item opened the current editorial-review series, and
+/// every work item that has opened a series on this design, so an unchanged
+/// resubmission can rebind `submitted_execution_id` without spending that
+/// revision's fresh round count, and a later person-requested revision that
+/// already opened a series continues the count.
 pub(super) fn migrate_review_series_work_item(conn: &Connection) -> Result<()> {
     migrate_review_attempts(conn)?;
     if !crate::schema_init::table_has_column(conn, "project_plan_proposals", "review_series_work_item_id")? {
         conn.execute_batch(
             "ALTER TABLE project_plan_proposals ADD COLUMN review_series_work_item_id TEXT
              REFERENCES tasks(id) ON DELETE SET NULL",
+        )?;
+    }
+    if !crate::schema_init::table_has_column(conn, "project_plan_proposals", "review_series_opener_ids")? {
+        conn.execute_batch(
+            "ALTER TABLE project_plan_proposals ADD COLUMN review_series_opener_ids TEXT NOT NULL DEFAULT '[]'",
         )?;
     }
     conn.execute_batch(
@@ -158,7 +165,11 @@ pub(super) fn migrate_review_series_work_item(conn: &Connection) -> Result<()> {
              WHERE we.id = project_plan_proposals.submitted_execution_id
          )
          WHERE review_series_work_item_id IS NULL
-           AND review_status IN ('pending', 'changes_requested')",
+           AND review_status IN ('pending', 'changes_requested');
+         UPDATE project_plan_proposals
+         SET review_series_opener_ids = json_array(review_series_work_item_id)
+         WHERE review_series_work_item_id IS NOT NULL
+           AND (review_series_opener_ids IS NULL OR review_series_opener_ids = '[]')",
     )?;
     Ok(())
 }
@@ -1694,6 +1705,7 @@ pub(super) fn apply_project_plan(
     let previous = load_project_plan_in_tx(tx, &context.design_task_id)?;
     let delivery_fix_enabled = project_plan_review_delivery_enabled(tx)?;
     let series_work_item_id = review_rounds::review_series_work_item_id_in_tx(tx, &context.design_task_id)?;
+    let series_opener_ids = review_rounds::review_series_opener_ids_in_tx(tx, &context.design_task_id)?;
     if flags.background_coordinator
         && let Some(ref prev) = previous
         && prev.review.status == ProjectPlanReviewStatus::Escalated
@@ -1701,11 +1713,7 @@ pub(super) fn apply_project_plan(
         let accept_person_requested_revision = delivery_fix_enabled
             && review_rounds::human_revision_review_rounds_enabled(tx)?
             && !keep_approved::same_plan_entries(&prev.plan, &payload.plan)
-            && review_rounds::person_requested_revision_starts_new_series(
-                tx,
-                execution_id,
-                series_work_item_id.as_deref(),
-            )?;
+            && review_rounds::person_requested_revision_starts_new_series(tx, execution_id, &series_opener_ids)?;
         if !accept_person_requested_revision {
             let instruction = plan_wait_instruction(execution_receives_plan_decision_in_tx(tx, execution_id, prev)?);
             return Ok(proposal_apply::ApplyDecision::Rejected(format!(
@@ -1729,9 +1737,11 @@ pub(super) fn apply_project_plan(
         return Ok(proposal_apply::ApplyDecision::Rejected(reason));
     }
 
-    // Same entries, edges and merge-order hints are not a changed plan: a
-    // doc-only revision that only moves the PR head must not open a new
-    // series or spend a person-requested revision's reset.
+    // Same entries, edges and merge-order hints are not a changed plan and
+    // must not spend a person-requested revision's reset. An Approved plan
+    // keeps its approval even when the PR head moved. Pending,
+    // AwaitingMergeApproval, and ChangesRequested rebind only on the same
+    // PR head; a moved head is a new editorial review in the current series.
     if flags.background_coordinator
         && let Some(ref prev) = previous
         && let Some(decision) = keep_approved::rebind_if_unchanged_plan_in_tx(
@@ -1757,11 +1767,7 @@ pub(super) fn apply_project_plan(
                 && delivery_fix_enabled
                 && review_rounds::human_revision_review_rounds_enabled(tx)?
                 && !keep_approved::same_plan_entries(&prev.plan, &payload.plan)
-                && review_rounds::person_requested_revision_starts_new_series(
-                    tx,
-                    execution_id,
-                    series_work_item_id.as_deref(),
-                )?;
+                && review_rounds::person_requested_revision_starts_new_series(tx, execution_id, &series_opener_ids)?;
             let round = if !flags.background_coordinator {
                 0
             } else if person_requested_reset {
@@ -1793,6 +1799,10 @@ pub(super) fn apply_project_plan(
             None => review_rounds::work_item_id_for_execution_in_tx(tx, execution_id)?,
         }
     };
+    let opener_ids_json = serde_json::to_string(&review_rounds::with_series_opener(
+        series_opener_ids,
+        series_opener.as_deref(),
+    ))?;
 
     // The previous current plan is superseded only once a replacement has
     // passed every check. Invalid submissions leave it untouched.
@@ -1830,8 +1840,9 @@ pub(super) fn apply_project_plan(
               pr_head_sha, plan_json, created_at, updated_at,
               review_status, review_round, review_event_id, review_verdict,
               review_findings_json, review_summary, reviewed_at, reviewed_by,
-              escalation_question_id, review_history_json, review_series_work_item_id)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?7, 'pending', ?8, NULL, NULL, '[]', NULL, NULL, NULL, NULL, ?9, ?10)
+              escalation_question_id, review_history_json, review_series_work_item_id,
+              review_series_opener_ids)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?7, 'pending', ?8, NULL, NULL, '[]', NULL, NULL, NULL, NULL, ?9, ?10, ?11)
          ON CONFLICT(design_task_id) DO UPDATE SET
              proposal_id = excluded.proposal_id,
              submitted_execution_id = excluded.submitted_execution_id,
@@ -1852,6 +1863,7 @@ pub(super) fn apply_project_plan(
              merge_approval_json = NULL,
              review_history_json = excluded.review_history_json,
              review_series_work_item_id = excluded.review_series_work_item_id,
+             review_series_opener_ids = excluded.review_series_opener_ids,
              review_attempts = 0,
              review_last_attempt_at = NULL",
         params![
@@ -1865,6 +1877,7 @@ pub(super) fn apply_project_plan(
             i64::from(next_round),
             history_json,
             series_opener,
+            opener_ids_json,
         ],
     )?;
 

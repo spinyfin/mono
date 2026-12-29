@@ -4,7 +4,8 @@
 //! forth on the same piece of work. A revision a person requested is a new
 //! piece of work: its first changed-plan submission starts at round 1. Later
 //! submissions of that same revision (including a restarted run) still count
-//! toward the cap. Engine-created revisions keep the existing count. Origin is
+//! toward the cap, even when another person-requested revision opened a series
+//! in between. Engine-created revisions keep the existing count. Origin is
 //! the revision's `created_via` stamp, never its title.
 
 use rusqlite::{Connection, OptionalExtension};
@@ -45,6 +46,38 @@ pub(crate) fn review_series_work_item_id_in_tx(tx: &Connection, design_task_id: 
     .map_err(Into::into)
 }
 
+/// Every work item that has opened an editorial-review series on this design.
+/// A person-requested revision already in this list continues the count
+/// instead of starting another three rounds.
+pub(crate) fn review_series_opener_ids_in_tx(tx: &Connection, design_task_id: &str) -> Result<Vec<String>> {
+    let row: Option<(Option<String>, Option<String>)> = tx
+        .query_row(
+            "SELECT review_series_work_item_id, review_series_opener_ids
+             FROM project_plan_proposals WHERE design_task_id = ?1",
+            [design_task_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()?;
+    let Some((current, raw_ids)) = row else {
+        return Ok(Vec::new());
+    };
+    let ids: Vec<String> = match raw_ids.as_deref() {
+        Some(raw) if !raw.trim().is_empty() => serde_json::from_str(raw)?,
+        _ => Vec::new(),
+    };
+    Ok(with_series_opener(ids, current.as_deref()))
+}
+
+/// Append `opener` when it is not already recorded.
+pub(crate) fn with_series_opener(mut ids: Vec<String>, opener: Option<&str>) -> Vec<String> {
+    if let Some(id) = opener.filter(|id| !id.is_empty())
+        && !ids.iter().any(|existing| existing == id)
+    {
+        ids.push(id.to_owned());
+    }
+    ids
+}
+
 pub(crate) fn work_item_id_for_execution_in_tx(tx: &Connection, execution_id: &str) -> Result<Option<String>> {
     Ok(submitter_origin_in_tx(tx, execution_id)?.map(|origin| origin.work_item_id))
 }
@@ -55,7 +88,7 @@ pub(crate) fn work_item_id_for_execution_in_tx(tx: &Connection, execution_id: &s
 pub(crate) fn person_requested_revision_starts_new_series(
     tx: &Connection,
     execution_id: &str,
-    series_work_item_id: Option<&str>,
+    series_opener_ids: &[String],
 ) -> Result<bool> {
     let Some(current) = submitter_origin_in_tx(tx, execution_id)? else {
         return Ok(false);
@@ -63,7 +96,7 @@ pub(crate) fn person_requested_revision_starts_new_series(
     if !is_person_requested_revision(&current.kind, &current.created_via) {
         return Ok(false);
     }
-    Ok(series_work_item_id != Some(current.work_item_id.as_str()))
+    Ok(!series_opener_ids.iter().any(|id| id == &current.work_item_id))
 }
 
 /// Series already recorded on history, ignoring owner-decision / merge-signoff
@@ -257,5 +290,15 @@ mod tests {
         assert_eq!(review_series_of_history(&history), 1);
         assert_eq!(review_series_for_round(&history, 1), 1);
         assert_eq!(review_series_for_round(&history, 2), 1);
+    }
+
+    #[test]
+    fn with_series_opener_records_each_work_item_once() {
+        let first = with_series_opener(Vec::new(), Some("task-a"));
+        assert_eq!(first, ["task-a"]);
+        let second = with_series_opener(first, Some("task-b"));
+        assert_eq!(second, ["task-a", "task-b"]);
+        assert_eq!(with_series_opener(second.clone(), Some("task-a")), second);
+        assert_eq!(with_series_opener(second.clone(), None), second);
     }
 }

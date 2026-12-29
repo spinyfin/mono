@@ -55,9 +55,11 @@ pub(super) struct Resubmission<'a> {
 /// If `submission` carries the same entries as `previous`, keep the stored
 /// review state: rebind proposal, execution and PR head, and do not open a
 /// new series or queue a new review. Escalated plans are left to the caller.
-/// Approved rows also require the keep-approved kill switch. Non-approved
-/// unchanged rows require `delivery_fix_enabled` (the same-head shortcuts
-/// this generalizes). Returns `None` when the normal submission path must run.
+/// Approved rows also require the keep-approved kill switch (a moved PR head
+/// still keeps the approval). Pending, AwaitingMergeApproval, and
+/// ChangesRequested rebind only on the same PR head: a moved head is a new
+/// editorial review of the document in the current series. Returns `None`
+/// when the normal submission path must run.
 pub(super) fn rebind_if_unchanged_plan_in_tx(
     tx: &Transaction<'_>,
     previous: &ProjectPlanRecord,
@@ -67,10 +69,10 @@ pub(super) fn rebind_if_unchanged_plan_in_tx(
     if !same_plan_entries(&previous.plan, submission.plan) {
         return Ok(None);
     }
+    let same_head = previous.pr_head_sha == submission.context.pr_head_sha;
     match previous.review.status {
         ProjectPlanReviewStatus::Escalated => Ok(None),
         ProjectPlanReviewStatus::Approved => {
-            let same_head = previous.pr_head_sha == submission.context.pr_head_sha;
             if !keep_approved_entries_enabled(tx)? && !(delivery_fix_enabled && same_head) {
                 return Ok(None);
             }
@@ -96,7 +98,7 @@ pub(super) fn rebind_if_unchanged_plan_in_tx(
         ProjectPlanReviewStatus::AwaitingMergeApproval
         | ProjectPlanReviewStatus::Pending
         | ProjectPlanReviewStatus::ChangesRequested => {
-            if !delivery_fix_enabled {
+            if !delivery_fix_enabled || !same_head {
                 return Ok(None);
             }
             let (superseded_note, decision_note) = match previous.review.status {
@@ -127,8 +129,9 @@ pub(super) fn rebind_if_unchanged_plan_in_tx(
 }
 
 /// Rebind the stored plan without changing its review state, history, or
-/// series opener. Unchanged resubmissions (including a moved PR head) use
-/// this path so they cannot spend a person-requested revision's reset.
+/// series opener. Unchanged same-head resubmissions use this path so they
+/// cannot spend a person-requested revision's reset. Disclosures stay bound
+/// to the PR head a reviewer actually read.
 pub(super) fn rebind_current_review_in_tx(
     tx: &Transaction<'_>,
     previous: &ProjectPlanRecord,
@@ -148,14 +151,17 @@ pub(super) fn rebind_current_review_in_tx(
            AND state = 'applied' AND id != ?2",
         params![design_task_id, submission.proposal_id, submission.now, superseded_note],
     )?;
+    let same_head = previous.pr_head_sha == submission.context.pr_head_sha;
     let mut disclosures: Option<ProjectPlanMergeDisclosures> = previous.review.merge_disclosures.clone();
     if let Some(disclosures) = disclosures.as_mut() {
         disclosures.proposal_id = submission.proposal_id.to_owned();
-        if let Some(url) = submission.context.pr_url.as_ref() {
-            disclosures.reviewed_pr_url = url.clone();
-        }
-        if let Some(head) = submission.context.pr_head_sha.as_ref() {
-            disclosures.reviewed_pr_head_sha = head.clone();
+        if same_head {
+            if let Some(url) = submission.context.pr_url.as_ref() {
+                disclosures.reviewed_pr_url = url.clone();
+            }
+            if let Some(head) = submission.context.pr_head_sha.as_ref() {
+                disclosures.reviewed_pr_head_sha = head.clone();
+            }
         }
     }
     let disclosures_json = disclosures.as_ref().map(serde_json::to_string).transpose()?;

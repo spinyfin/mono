@@ -1,8 +1,8 @@
 use super::*;
 use boss_protocol::{
     CREATED_VIA_DOC_COMMENT_PREFIX, CREATED_VIA_MAC_APP, CREATED_VIA_PR_REVIEW_PREFIX,
-    DEFAULT_MAX_PROJECT_PLAN_REVIEW_ROUNDS, GatekeeperResolution, OperatorQuestionStatus, ProjectPlanReviewStatus,
-    ProjectPlanReviewVerdict,
+    DEFAULT_MAX_PROJECT_PLAN_REVIEW_ROUNDS, GatekeeperEventState, GatekeeperResolution, OperatorQuestionStatus,
+    ProjectPlanReviewStatus, ProjectPlanReviewVerdict,
 };
 
 fn design_revision_with_origin(db: &WorkDb, design: &str, created_via: &str) -> (String, String) {
@@ -321,7 +321,7 @@ fn unchanged_then_changed_submission_from_the_same_person_revision_still_starts_
 }
 
 #[test]
-fn unchanged_person_revision_in_awaiting_merge_with_moved_head_does_not_start_a_new_count() {
+fn unchanged_moved_head_in_awaiting_merge_cannot_reach_merge_on_an_unread_commit() {
     let (_dir, db, design, execution) = fixture();
     let approved_plan = plan("Approved at cap");
     submit_with_bg(&db, &design, &execution, &approved_plan, "orig-1");
@@ -338,28 +338,94 @@ fn unchanged_person_revision_in_awaiting_merge_with_moved_head_does_not_start_a_
     .unwrap();
     let before = db.project_plan_for_design_task(&design).unwrap().unwrap();
     assert_eq!(before.review.status, ProjectPlanReviewStatus::AwaitingMergeApproval);
-    let events_before = db
-        .gatekeeper_digest_filtered(None, Some(&design), 20)
-        .unwrap()
-        .events
-        .len();
+    let reviewed_head = before
+        .review
+        .merge_disclosures
+        .as_ref()
+        .expect("merge disclosures")
+        .reviewed_pr_head_sha
+        .clone();
+    assert_eq!(reviewed_head, "head-1");
 
     let (_revision, rev_exec) = design_revision_with_origin(&db, &design, CREATED_VIA_MAC_APP);
     move_pr_head(&db, &design, "head-2");
     let resub = submit_with_bg(&db, &design, &rev_exec, &approved_plan, "human-same");
     assert_eq!(resub.state, ProposalState::Applied);
     let stored = db.project_plan_for_design_task(&design).unwrap().unwrap();
-    assert_eq!(stored.review.status, ProjectPlanReviewStatus::AwaitingMergeApproval);
-    assert_eq!(stored.review.round, before.review.round);
-    assert_eq!(stored.submitted_execution_id, rev_exec);
+    assert_eq!(stored.review.status, ProjectPlanReviewStatus::Pending);
+    assert_eq!(stored.review.round, before.review.round + 1);
     assert_eq!(stored.pr_head_sha.as_deref(), Some("head-2"));
-    assert!(db.get_active_gatekeeper_event_for_item(&design).unwrap().is_none());
-    let events_after = db
-        .gatekeeper_digest_filtered(None, Some(&design), 20)
+    assert!(stored.review.merge_disclosures.is_none());
+    let event = db
+        .get_active_gatekeeper_event_for_item(&design)
         .unwrap()
-        .events
-        .len();
-    assert_eq!(events_after, events_before);
+        .expect("a moved document head must queue a fresh editorial review");
+    let payload: serde_json::Value = serde_json::from_str(&event.original_payload_json).unwrap();
+    assert_eq!(payload["pr_head_sha"], "head-2");
+    match db
+        .preflight_design_plan_merge_signoff(&design, "https://github.com/o/r/pull/7", true, true)
+        .unwrap()
+    {
+        DesignPlanMergePreflight::Refused(reason) => {
+            assert!(reason.contains("awaiting editorial review"), "{reason}");
+        }
+        other => panic!("unread head must not be mergeable, got {other:?}"),
+    }
+}
+
+#[test]
+fn unchanged_moved_head_while_pending_replaces_the_review_event() {
+    let (_dir, db, design, execution) = fixture();
+    submit_with_bg(&db, &design, &execution, &plan("Draft"), "orig-1");
+    let old_event = db.get_active_gatekeeper_event_for_item(&design).unwrap().unwrap();
+    let old_payload: serde_json::Value = serde_json::from_str(&old_event.original_payload_json).unwrap();
+    assert_eq!(old_payload["pr_head_sha"], "head-1");
+
+    move_pr_head(&db, &design, "head-2");
+    let resub = submit_with_bg(&db, &design, &execution, &plan("Draft"), "orig-head-2");
+    assert_eq!(resub.state, ProposalState::Applied);
+    let stored = db.project_plan_for_design_task(&design).unwrap().unwrap();
+    assert_eq!(stored.review.status, ProjectPlanReviewStatus::Pending);
+    assert_eq!(stored.review.round, 1);
+    assert_eq!(stored.pr_head_sha.as_deref(), Some("head-2"));
+
+    let (old_state, old_disposition): (String, Option<String>) = db
+        .connect()
+        .unwrap()
+        .query_row(
+            "SELECT state, disposition FROM gatekeeper_events WHERE id = ?1",
+            [&old_event.id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(old_state, GatekeeperEventState::Resolved.as_str());
+    assert_eq!(old_disposition.as_deref(), Some("superseded_by_newer_event"));
+
+    let new_event = db
+        .get_active_gatekeeper_event_for_item(&design)
+        .unwrap()
+        .expect("the pending review must name the new document head");
+    assert_ne!(new_event.id, old_event.id);
+    let new_payload: serde_json::Value = serde_json::from_str(&new_event.original_payload_json).unwrap();
+    assert_eq!(new_payload["pr_head_sha"], "head-2");
+
+    let old_binding = crate::gatekeeper_guard::GatekeeperBinding {
+        event_id: old_event.id.clone(),
+        spawn_token: "tok-bg".to_owned(),
+    };
+    let stale_verdict = db.resolve_structured_gatekeeper_event(
+        &old_binding,
+        &review_outcome("Approve the unread head."),
+        GatekeeperResolution::ProjectPlanMergeSignoff {
+            size_signoff: false,
+            size_note: None,
+            scope_decisions: vec!["Decision S1: Keep v1 local.".into()],
+        },
+    );
+    assert!(
+        stale_verdict.is_err(),
+        "a verdict against the unread document head must not record"
+    );
 }
 
 #[test]
@@ -392,6 +458,61 @@ fn person_revision_is_not_reset_when_another_work_item_submits_in_between() {
     let pending = db.project_plan_for_design_task(&design).unwrap().unwrap();
     assert_eq!(pending.review.status, ProjectPlanReviewStatus::Pending);
     assert_eq!(pending.review.round, 3);
+}
+
+#[test]
+fn two_person_revisions_then_the_first_again_continues_the_count() {
+    let (_dir, db, design, execution) = fixture();
+    submit_with_bg(&db, &design, &execution, &plan("Initial"), "orig-1");
+    approve_plan(&db, &design);
+
+    let (_revision_a, rev_a) = design_revision_named(&db, &design, CREATED_VIA_MAC_APP, "Person revision A");
+    submit_with_bg(&db, &design, &rev_a, &plan("Human A first try"), "human-a1");
+    request_changes(&db, &design, "Split the requested slice.");
+    assert_eq!(
+        db.project_plan_for_design_task(&design).unwrap().unwrap().review.round,
+        1
+    );
+
+    let (_revision_b, rev_b) = design_revision_named(&db, &design, CREATED_VIA_MAC_APP, "Person revision B");
+    submit_with_bg(&db, &design, &rev_b, &plan("Human B first try"), "human-b1");
+    let after_b = db.project_plan_for_design_task(&design).unwrap().unwrap();
+    assert_eq!(after_b.review.status, ProjectPlanReviewStatus::Pending);
+    assert_eq!(after_b.review.round, 1);
+    request_changes(&db, &design, "B still bundled.");
+
+    submit_with_bg(&db, &design, &rev_a, &plan("Human A second try"), "human-a2");
+    let pending = db.project_plan_for_design_task(&design).unwrap().unwrap();
+    assert_eq!(pending.review.status, ProjectPlanReviewStatus::Pending);
+    assert_eq!(
+        pending.review.round, 2,
+        "a person revision that already opened a series must continue the count"
+    );
+}
+
+#[test]
+fn kill_switch_off_queues_review_when_the_document_head_moves() {
+    let (_dir, db, design, execution) = fixture();
+    db.set_project_plan_human_revision_review_rounds(false).unwrap();
+    submit_with_bg(&db, &design, &execution, &plan("Draft"), "orig-1");
+    request_changes(&db, &design, "Split the transport.");
+    assert_eq!(
+        db.project_plan_for_design_task(&design).unwrap().unwrap().review.status,
+        ProjectPlanReviewStatus::ChangesRequested
+    );
+
+    move_pr_head(&db, &design, "head-2");
+    let resub = submit_with_bg(&db, &design, &execution, &plan("Draft"), "orig-head-2");
+    assert_eq!(resub.state, ProposalState::Applied);
+    let stored = db.project_plan_for_design_task(&design).unwrap().unwrap();
+    assert_eq!(stored.review.status, ProjectPlanReviewStatus::Pending);
+    assert_eq!(stored.review.round, 2);
+    let event = db
+        .get_active_gatekeeper_event_for_item(&design)
+        .unwrap()
+        .expect("flag off must restore head-sensitive review routing");
+    let payload: serde_json::Value = serde_json::from_str(&event.original_payload_json).unwrap();
+    assert_eq!(payload["pr_head_sha"], "head-2");
 }
 
 #[test]
