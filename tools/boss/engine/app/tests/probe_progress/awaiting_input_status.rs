@@ -252,15 +252,11 @@ async fn a_late_notification_never_drags_a_settled_row_back() {
     );
 }
 
-/// The directory-trust-prompt stall: a pid-bearing, capability-declaring
-/// slot that never receives a single hook. `mark_stalled_spawns` (the
-/// timer-driven sweep in `app/server.rs`, not the hook-dispatch path) is
-/// the only thing that ever observes this, so it must mirror the promotion
-/// onto the row itself — see `awaiting_input_status::mirror_stalled_spawn_waits`,
-/// the exact function `app/server.rs`'s timer calls, exercised here rather
-/// than a re-typed copy of its body.
+/// Silence alone cannot distinguish slow startup from a trust prompt. Keep
+/// the spawn visible without claiming a human must act; an actual permission
+/// notification still updates both surfaces through the normal ingress.
 #[tokio::test]
-async fn a_stalled_spawn_with_no_hooks_ever_mirrors_onto_the_row() {
+async fn a_silent_spawn_needs_permission_evidence_before_waiting_on_a_human() {
     let (server_state, _dir) = test_server_state();
     let execution_id = spawned_worker(&server_state);
 
@@ -271,7 +267,7 @@ async fn a_stalled_spawn_with_no_hooks_ever_mirrors_onto_the_row() {
     let stalled = server_state
         .live_worker_states
         .mark_stalled_spawns(now, boss_engine_live_worker_state::STALLED_SPAWN_THRESHOLD_SECS);
-    assert_eq!(stalled, vec![SLOT], "the pid-bearing, capable slot must be promoted");
+    assert!(stalled.is_empty(), "silence does not prove a permission prompt");
 
     boss_engine_runtime::awaiting_input_status::mirror_stalled_spawn_waits(
         &server_state.live_worker_states,
@@ -284,18 +280,23 @@ async fn a_stalled_spawn_with_no_hooks_ever_mirrors_onto_the_row() {
     assert_surfaces_agree(
         &server_state,
         &execution_id,
+        ExecutionStatus::Running,
+        WorkerActivity::Spawning,
+        "silent startup without evidence of a human prompt",
+    );
+    dispatch_worker_event_fanout(&server_state, &notification(&execution_id)).await;
+    assert_surfaces_agree(
+        &server_state,
+        &execution_id,
         ExecutionStatus::WaitingHuman,
         WorkerActivity::WaitingForInput,
-        "stalled on the directory-trust prompt with no hook ever received",
+        "a real permission prompt after silent startup",
     );
 }
 
-/// The same stall, but for a `pr_review` reviewer: the stalled-spawn sweep
-/// must apply the same exclusion `mirror_awaiting_input` applies on the
-/// hook-dispatch path, or a reviewer stuck on the directory-trust prompt
-/// would have its row promoted to `waiting_human` with nothing able to ever
-/// clear it — the resumption edge lives solely in `mirror_awaiting_input`,
-/// which returns early for reviewers.
+/// A silent reviewer also stays spawning. Once a permission notification
+/// arrives, only its pane waits: the execution's review lifecycle remains
+/// owned by the review path, as on ordinary hook ingress.
 #[tokio::test]
 async fn a_stalled_pr_review_spawn_never_moves_the_row_off_running() {
     let (server_state, _dir) = test_server_state();
@@ -324,10 +325,10 @@ async fn a_stalled_pr_review_spawn_never_moves_the_row_off_running() {
     let stalled = server_state
         .live_worker_states
         .mark_stalled_spawns(now, boss_engine_live_worker_state::STALLED_SPAWN_THRESHOLD_SECS);
+    assert!(stalled.is_empty());
     assert_eq!(
-        stalled,
-        vec![SLOT],
-        "the pid-bearing, capable reviewer slot must still be promoted at the pane"
+        server_state.live_worker_states.get(SLOT).unwrap().activity,
+        WorkerActivity::Spawning
     );
 
     boss_engine_runtime::awaiting_input_status::mirror_stalled_spawn_waits(
@@ -338,6 +339,11 @@ async fn a_stalled_pr_review_spawn_never_moves_the_row_off_running() {
     )
     .await;
 
+    dispatch_worker_event_fanout(&server_state, &notification(&execution.id)).await;
+    assert_eq!(
+        server_state.live_worker_states.get(SLOT).unwrap().activity,
+        WorkerActivity::WaitingForInput
+    );
     let status = server_state.work_db.get_execution(&execution.id).unwrap().status;
     assert_eq!(
         status,

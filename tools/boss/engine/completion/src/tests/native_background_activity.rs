@@ -1,6 +1,7 @@
 use super::*;
 use crate::background_task::{BackgroundTaskLiveness, BackgroundTaskScanCache};
 use crate::parked_activity::{FLAG, NativeParkedActivity};
+use boss_engine_driver::background_tasks::BackgroundTaskHarness;
 use boss_engine_live_worker_state::{LiveWorkerStateRegistry, ParkedActivitySource};
 use boss_protocol::{StopReason, WorkerActivity, WorkerEvent};
 
@@ -22,11 +23,14 @@ fn native_background_activity_tracks_completion_without_a_model_wakeup() {
     let launch = "{\"type\":\"user\",\"toolUseResult\":{\"backgroundTaskId\":\"check\"}}\n";
     std::fs::write(&transcript, launch).unwrap();
     let now = boss_engine_utils::epoch_time::now_epoch_secs();
-    assert!(
-        tasks.poll_with_probe(&run, &transcript, Some(workspace.path()), now, || {
-            BackgroundTaskLiveness::Alive
-        })
-    );
+    assert!(tasks.poll_with_probe(
+        &run,
+        BackgroundTaskHarness::Claude,
+        &transcript,
+        Some(workspace.path()),
+        now,
+        || { BackgroundTaskLiveness::Alive }
+    ));
     registry.apply_event(
         1,
         &WorkerEvent::Stop {
@@ -42,11 +46,14 @@ fn native_background_activity_tracks_completion_without_a_model_wakeup() {
     assert!(!source.evidence(&run, now + 60).unwrap().background_running);
     let completion = serde_json::json!({"type":"queue-operation","operation":"enqueue","content":"<task-notification><task-id>check</task-id><status>completed</status></task-notification>"});
     std::fs::write(&transcript, format!("{launch}{completion}\n")).unwrap();
-    assert!(
-        !tasks.poll_with_probe(&run, &transcript, Some(workspace.path()), now + 1, || {
-            BackgroundTaskLiveness::Alive
-        })
-    );
+    assert!(!tasks.poll_with_probe(
+        &run,
+        BackgroundTaskHarness::Claude,
+        &transcript,
+        Some(workspace.path()),
+        now + 1,
+        || { BackgroundTaskLiveness::Alive }
+    ));
     registry.reconcile_declared_waits(now + 1);
     assert_eq!(registry.get(1).unwrap().activity, WorkerActivity::Idle);
     assert_eq!(registry.has_native_background_work(&run, now + 1), Some(false));
@@ -77,11 +84,14 @@ fn native_background_activity_keeps_a_real_open_question_visible() {
     )
     .unwrap();
     let now = boss_engine_utils::epoch_time::now_epoch_secs();
-    assert!(
-        tasks.poll_with_probe(&run, &transcript, Some(workspace.path()), now, || {
-            BackgroundTaskLiveness::Alive
-        })
-    );
+    assert!(tasks.poll_with_probe(
+        &run,
+        BackgroundTaskHarness::Claude,
+        &transcript,
+        Some(workspace.path()),
+        now,
+        || { BackgroundTaskLiveness::Alive }
+    ));
     let registry = LiveWorkerStateRegistry::new();
     registry.register_spawn(1, &run, "opus", 42, None);
     registry.set_parked_activity_source(source.clone());
@@ -121,11 +131,14 @@ async fn native_background_exit_releases_the_existing_recurring_nudge() {
     )
     .unwrap();
     let now = boss_engine_utils::epoch_time::now_epoch_secs();
-    assert!(
-        tasks.poll_with_probe(&run, &transcript, Some(workspace.path()), now, || {
-            BackgroundTaskLiveness::Alive
-        })
-    );
+    assert!(tasks.poll_with_probe(
+        &run,
+        BackgroundTaskHarness::Claude,
+        &transcript,
+        Some(workspace.path()),
+        now,
+        || { BackgroundTaskLiveness::Alive }
+    ));
     assert!(matches!(
         handler.on_stop(&run).await,
         StopOutcome::BackgroundChildrenPending { .. }
@@ -133,11 +146,14 @@ async fn native_background_exit_releases_the_existing_recurring_nudge() {
     assert!(probes.snapshot().is_empty());
     assert!(handler.pending_background_nudge_execution_ids().contains(&run));
     std::fs::write(&transcript, "{\"type\":\"queue-operation\",\"operation\":\"enqueue\",\"content\":\"<task-notification><task-id>check</task-id><status>completed</status></task-notification>\"}\n").unwrap();
-    assert!(
-        !tasks.poll_with_probe(&run, &transcript, Some(workspace.path()), now, || {
-            BackgroundTaskLiveness::Alive
-        })
-    );
+    assert!(!tasks.poll_with_probe(
+        &run,
+        BackgroundTaskHarness::Claude,
+        &transcript,
+        Some(workspace.path()),
+        now,
+        || { BackgroundTaskLiveness::Alive }
+    ));
     assert_eq!(
         handler.recheck_background_nudge(&run).await,
         Some(StopOutcome::AwaitingInput)

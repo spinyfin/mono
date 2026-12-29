@@ -330,7 +330,7 @@ impl ServerState {
         let native = self
             .feature_flags
             .is_enabled(boss_engine_completion::parked_activity::FLAG);
-        background_task_for_driver(driver.as_ref(), native, || {
+        background_task_for_driver(driver.as_ref(), native, |harness| {
             let transcript_path = self
                 .transcript_path_cache
                 .get(execution_id)
@@ -349,6 +349,7 @@ impl ServerState {
             };
             self.background_tasks.poll_with_probe(
                 execution_id,
+                harness,
                 std::path::Path::new(&transcript_path),
                 containment_root.as_deref(),
                 now,
@@ -737,16 +738,15 @@ impl ServerState {
 fn background_task_for_driver(
     driver: &dyn boss_engine_driver::AgentDriver,
     native: bool,
-    scan: impl FnOnce() -> bool,
+    scan: impl FnOnce(boss_engine_driver::background_tasks::BackgroundTaskHarness) -> bool,
 ) -> bool {
-    let harness = driver.descriptor().harness;
-    (driver.descriptor().is_agy_harness()
-        || (native
-            && matches!(
-                harness,
-                boss_engine_driver::HARNESS_CLAUDE | boss_engine_driver::HARNESS_CODEX
-            )))
-        && scan()
+    use boss_engine_driver::background_tasks::BackgroundTaskHarness;
+    match driver.descriptor().harness {
+        boss_engine_driver::HARNESS_AGY => scan(BackgroundTaskHarness::Antigravity),
+        boss_engine_driver::HARNESS_CLAUDE if native => scan(BackgroundTaskHarness::Claude),
+        boss_engine_driver::HARNESS_CODEX if native => scan(BackgroundTaskHarness::Codex),
+        _ => false,
+    }
 }
 
 #[cfg(test)]
@@ -779,9 +779,9 @@ mod tests {
             let cache = BackgroundTaskScanCache::new();
             let mut scanned = false;
             assert_eq!(
-                background_task_for_driver(driver.as_ref(), false, || {
+                background_task_for_driver(driver.as_ref(), false, |harness| {
                     scanned = true;
-                    cache.poll_with_probe(slug, &path, Some(tmp.path()), 1_700_000_000, || {
+                    cache.poll_with_probe(slug, harness, &path, Some(tmp.path()), 1_700_000_000, || {
                         BackgroundTaskLiveness::Alive
                     })
                 }),

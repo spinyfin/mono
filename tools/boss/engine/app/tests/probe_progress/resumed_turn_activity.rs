@@ -218,7 +218,7 @@ async fn a_stop_whose_ingress_finishes_after_the_next_turns_tool_hook_does_not_r
     dispatch_worker_event_fanout(&server_state, &post_tool_use(&execution_id, "Bash", 5)).await;
     dispatch_worker_event_fanout(&server_state, &stop(&execution_id, 6)).await;
     let idle = snapshot(&server_state);
-    assert_eq!(idle.activity, WorkerActivity::WaitingForInput);
+    assert_eq!(idle.activity, WorkerActivity::Idle);
     assert!(idle.current_tool.is_none());
 }
 

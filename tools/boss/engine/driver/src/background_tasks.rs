@@ -9,8 +9,17 @@
 use serde_json::Value;
 use std::collections::HashMap;
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum BackgroundTaskHarness {
+    #[default]
+    Antigravity,
+    Claude,
+    Codex,
+}
+
 #[derive(Default)]
 pub struct BackgroundTaskCorrelation {
+    harness: BackgroundTaskHarness,
     agy: crate::agy::BackgroundTaskCorrelation,
     claude: HashMap<String, i64>,
     codex: crate::codex::background_tasks::BackgroundTasks,
@@ -23,8 +32,19 @@ impl std::fmt::Debug for BackgroundTaskCorrelation {
 }
 
 impl BackgroundTaskCorrelation {
+    pub fn new(harness: BackgroundTaskHarness) -> Self {
+        Self {
+            harness,
+            ..Self::default()
+        }
+    }
+
+    pub fn harness(&self) -> BackgroundTaskHarness {
+        self.harness
+    }
+
     pub fn reset(&mut self) {
-        *self = Self::default();
+        *self = Self::new(self.harness);
     }
 
     pub fn has_blocking_task_since(&self, cutoff: i64) -> bool {
@@ -51,8 +71,17 @@ impl BackgroundTaskCorrelation {
         let Ok(raw) = serde_json::from_str::<Value>(line) else {
             return;
         };
-        self.agy.apply_row(&raw, now);
-        self.codex.apply_row(&raw, now);
+        match self.harness {
+            BackgroundTaskHarness::Antigravity => {
+                self.agy.apply_row(&raw, now);
+                return;
+            }
+            BackgroundTaskHarness::Codex => {
+                self.codex.apply_row(&raw, now);
+                return;
+            }
+            BackgroundTaskHarness::Claude => {}
+        }
         let epoch = raw
             .get("timestamp")
             .and_then(Value::as_str)
@@ -107,8 +136,35 @@ mod tests {
     use serde_json::json;
 
     #[test]
+    fn task_metadata_is_only_accepted_from_its_own_harness() {
+        let claude_launch = json!({"type":"user", "toolUseResult":{"backgroundTaskId":"check"}}).to_string();
+        let agy_launch = json!({"type":"GENERIC", "source":"MODEL", "status":"RUNNING",
+            "content":"Tool is running as a background task with task id: conv/check\n"})
+        .to_string();
+        let mut claude = BackgroundTaskCorrelation::new(BackgroundTaskHarness::Claude);
+        claude.apply_line(&agy_launch, 100);
+        assert!(!claude.has_blocking_task_since(0));
+        claude.apply_line(&claude_launch, 100);
+        assert!(claude.has_blocking_task_since(0));
+        claude.reset();
+        claude.apply_line(&agy_launch, 100);
+        assert!(!claude.has_blocking_task_since(0), "reset preserves the harness");
+
+        let mut agy = BackgroundTaskCorrelation::new(BackgroundTaskHarness::Antigravity);
+        agy.apply_line(&claude_launch, 100);
+        assert!(!agy.has_blocking_task_since(0));
+        agy.apply_line(&agy_launch, 100);
+        assert!(agy.has_blocking_task_since(0));
+
+        let mut codex = BackgroundTaskCorrelation::new(BackgroundTaskHarness::Codex);
+        codex.apply_line(&claude_launch, 100);
+        codex.apply_line(&agy_launch, 100);
+        assert!(!codex.has_blocking_task_since(0));
+    }
+
+    #[test]
     fn claude_launch_stop_then_queued_completion_without_a_wakeup() {
-        let mut tasks = BackgroundTaskCorrelation::default();
+        let mut tasks = BackgroundTaskCorrelation::new(BackgroundTaskHarness::Claude);
         tasks.apply_line(
             &json!({"type":"user", "toolUseResult":{"backgroundTaskId":"check"}}).to_string(),
             100,
@@ -124,7 +180,7 @@ mod tests {
 
     #[test]
     fn prose_and_unrelated_completions_do_not_invent_or_clear_work() {
-        let mut tasks = BackgroundTaskCorrelation::default();
+        let mut tasks = BackgroundTaskCorrelation::new(BackgroundTaskHarness::Claude);
         tasks.apply_line(
             &json!({"type":"assistant","content":"Running in background with ID check"}).to_string(),
             1,

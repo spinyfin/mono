@@ -9,7 +9,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
-use boss_engine_driver::background_tasks::BackgroundTaskCorrelation;
+use boss_engine_driver::background_tasks::{BackgroundTaskCorrelation, BackgroundTaskHarness};
 use boss_transcript_tail::raw;
 
 use crate::build_wait_tracker::DEFAULT_BUILD_WAIT_HORIZON_SECS;
@@ -75,6 +75,7 @@ impl BackgroundTaskScanCache {
     pub fn poll_with_probe<F>(
         &self,
         execution_id: &str,
+        harness: BackgroundTaskHarness,
         path: &Path,
         containment_root: Option<&Path>,
         now_epoch: i64,
@@ -91,6 +92,10 @@ impl BackgroundTaskScanCache {
                 .or_default(),
         );
         let mut scan = scan.lock().expect("native background-task scan poisoned");
+        if scan.correlation.harness() != harness {
+            scan.reset();
+            scan.correlation = BackgroundTaskCorrelation::new(harness);
+        }
         let live = poll_scan(
             &mut scan,
             path,
@@ -384,18 +389,24 @@ mod tests {
         )
         .unwrap();
         let cache = BackgroundTaskScanCache::new();
-        assert!(
-            !cache.poll_with_probe("exec-out", &outside, Some(&root), 1_700_000_000, || {
-                BackgroundTaskLiveness::Alive
-            })
-        );
+        assert!(!cache.poll_with_probe(
+            "exec-out",
+            BackgroundTaskHarness::Antigravity,
+            &outside,
+            Some(&root),
+            1_700_000_000,
+            || { BackgroundTaskLiveness::Alive }
+        ));
         let inside = root.join("inside.jsonl");
         std::fs::copy(&outside, &inside).unwrap();
-        assert!(
-            cache.poll_with_probe("exec-in", &inside, Some(&root), 1_700_000_000, || {
-                BackgroundTaskLiveness::Alive
-            })
-        );
+        assert!(cache.poll_with_probe(
+            "exec-in",
+            BackgroundTaskHarness::Antigravity,
+            &inside,
+            Some(&root),
+            1_700_000_000,
+            || { BackgroundTaskLiveness::Alive }
+        ));
     }
 
     #[test]
