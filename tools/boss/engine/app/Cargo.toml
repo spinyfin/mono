@@ -4,6 +4,7 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
+boss-merge-request = { path = "../merge-request" }
 boss-engine-test-support = { path = "../engine-test-support", optional = true }
 boss-client-auth = { path = "../client-auth" }
 boss-client-grpc = { path = "../client-grpc" }

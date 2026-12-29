@@ -3,10 +3,12 @@ import BossClientProtocol
 import Foundation
 import GRPCCore
 
-/// Handshake capability for `GetReviewGuide` / `GetReviewGuideStream` and
-/// `WorkItem.review_guide`.
+/// Handshake capabilities advertised by `BoardService`: review guides
+/// (`GetReviewGuide` / `GetReviewGuideStream`, `WorkItem.review_guide`) and
+/// Merge When Ready.
 enum BoardCapabilities {
     static let reviewGuide = "review-guide/1"
+    static let mergeWhenReady = "merge-when-ready/1"
 }
 
 /// The review-guide stream ended early, skipped bytes, or did not add up.
@@ -57,6 +59,11 @@ protocol BoardTransport: Sendable {
     func getWorkItem(workItemID: String) async throws -> Boss_Client_V1_WorkItem
     func hasCapability(_ name: String) async -> Bool
     func getReviewGuide(workItemID: String, onOpen: Bool) async throws -> Boss_Client_V1_GetReviewGuideResponse
+    func mergeWhenReady(
+        workItemID: String,
+        clientRequestID: String,
+        expectedHeadSHA: String
+    ) async throws -> Boss_Client_V1_MergeWhenReadyResponse
 }
 
 extension BoardTransport {
@@ -68,6 +75,15 @@ extension BoardTransport {
     func getReviewGuide(workItemID: String, onOpen: Bool) async throws -> Boss_Client_V1_GetReviewGuideResponse {
         let _ = (workItemID, onOpen)
         throw RPCError(code: .unimplemented, message: "review-guide/1 is not available")
+    }
+
+    func mergeWhenReady(
+        workItemID: String,
+        clientRequestID: String,
+        expectedHeadSHA: String
+    ) async throws -> Boss_Client_V1_MergeWhenReadyResponse {
+        let _ = (workItemID, clientRequestID, expectedHeadSHA)
+        throw RPCError(code: .unimplemented, message: "merge-when-ready/1 is not available")
     }
 }
 
@@ -110,6 +126,20 @@ struct LiveBoardTransport: BoardTransport {
             } catch let error as RPCError where error.code == .unimplemented {
                 return try await board.getReviewGuide(request)
             }
+        }
+    }
+
+    func mergeWhenReady(
+        workItemID: String,
+        clientRequestID: String,
+        expectedHeadSHA: String
+    ) async throws -> Boss_Client_V1_MergeWhenReadyResponse {
+        var request = Boss_Client_V1_MergeWhenReadyRequest()
+        request.workItemID = workItemID
+        request.clientRequestID = clientRequestID
+        request.expectedHeadSha = expectedHeadSHA
+        return try await channel.call(retry: .never) { [request] client in
+            try await Boss_Client_V1_BoardService.Client(wrapping: client).mergeWhenReady(request)
         }
     }
 }

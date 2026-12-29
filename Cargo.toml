@@ -87,6 +87,7 @@ members = [
   "tools/boss/engine/pr-publication",
   "tools/boss/engine/shell-guard",
   "tools/boss/engine/single-flight",
+  "tools/boss/engine/merge-request",
   "tools/boss/engine/spoke-adapter",
   "tools/boss/engine/spoke-journal",
   "tools/boss/engine/spoke-preflight",

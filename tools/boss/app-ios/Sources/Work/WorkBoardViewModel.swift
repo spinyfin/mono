@@ -115,6 +115,29 @@ final class WorkBoardViewModel {
         try await transport.getReviewGuide(workItemID: workItemID, onOpen: onOpen)
     }
 
+    /// Whether the current engine advertised `merge-when-ready/1` in Handshake.
+    func hasMergeWhenReadyCapability() async -> Bool {
+        await transport.hasCapability(BoardCapabilities.mergeWhenReady)
+    }
+
+    /// Requests "Merge When Ready" for `workItemID` pinned to `expectedHeadSHA`.
+    func mergeWhenReady(
+        workItemID: String,
+        clientRequestID: String,
+        expectedHeadSHA: String
+    ) async throws -> Boss_Client_V1_MergeWhenReadyResponse {
+        try await transport.mergeWhenReady(
+            workItemID: workItemID,
+            clientRequestID: clientRequestID,
+            expectedHeadSHA: expectedHeadSHA
+        )
+    }
+
+    /// Live card from the current stream projection across `working` and `ready`.
+    func liveCard(rootID: String) -> Boss_Client_V1_NavigatorCard? {
+        (store?.projection.cards ?? []).first { $0.rootID == rootID }
+    }
+
     private func cards(in section: Boss_Client_V1_NavigatorSection) -> [Boss_Client_V1_NavigatorCard] {
         (store?.projection.cards ?? []).filter { $0.section == section }
     }

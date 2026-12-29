@@ -193,7 +193,7 @@ pub(super) async fn resume_trunk_conflict_resolution(
             let _ = work_db.release_merge_intent_claim(&claim);
         }
         if !reply_already_sent {
-            super::review::refuse_merge_when_ready(
+            super::review::merge_storage_error(
                 sink,
                 request_id,
                 &work_item_id,
@@ -210,14 +210,12 @@ pub(super) async fn resume_trunk_conflict_resolution(
         return;
     }
     if !reply_already_sent {
-        send_response(
+        super::review::merge_accepted(
             sink,
             request_id,
-            FrontendEvent::MergeWhenReadyAccepted {
-                work_item_id: work_item_id.clone(),
-                pr_url: pr_url.clone(),
-                action: merge_when_ready::MergeAction::Requested.as_str().to_owned(),
-            },
+            work_item_id.clone(),
+            pr_url.clone(),
+            merge_when_ready::MergeAction::Requested,
         );
     }
     if claim.is_some() {
@@ -420,10 +418,11 @@ pub(super) async fn handle_known_conflict_merge(
     (confirmed_now, accepted_action): (&[boss_protocol::OpenMergeRevision], merge_when_ready::MergeAction),
 ) {
     if !work_db.product_auto_pr_maintenance_enabled(product_id).unwrap_or(true) {
-        super::review::refuse_merge_when_ready(
+        super::review::refuse_merge_when_ready_typed(
             sink,
             request_id,
             &work_item_id,
+            boss_client_grpc::ClientMergeRefusalReason::ConflictMaintenanceDisabled,
             super::review::AUTO_PR_MAINTENANCE_DISABLED_FOR_CONFLICT.to_owned(),
         );
         return;
@@ -433,7 +432,7 @@ pub(super) async fn handle_known_conflict_merge(
             let confirmation = match work_db.remember_confirmed_merge_revisions(&work_item_id, &pr_url, confirmed_now) {
                 Ok(confirmation) => confirmation,
                 Err(err) => {
-                    super::review::refuse_merge_when_ready(
+                    super::review::merge_storage_error(
                         sink,
                         request_id,
                         &work_item_id,
@@ -467,17 +466,9 @@ pub(super) async fn handle_known_conflict_merge(
                 let _ = work_db.forget_confirmed_merge_revisions(&confirmation);
             }
             if started {
-                send_response(
-                    sink,
-                    request_id,
-                    FrontendEvent::MergeWhenReadyAccepted {
-                        work_item_id,
-                        pr_url,
-                        action: accepted_action.as_str().to_owned(),
-                    },
-                );
+                super::review::merge_accepted(sink, request_id, work_item_id, pr_url, accepted_action);
             } else {
-                super::review::refuse_merge_when_ready(
+                super::review::merge_storage_error(
                     sink,
                     request_id,
                     &work_item_id,
@@ -492,7 +483,15 @@ pub(super) async fn handle_known_conflict_merge(
                 &pr_url,
                 &target_branch,
             ) {
-                super::review::refuse_merge_when_ready(sink, request_id, &work_item_id, err);
+                use super::review_ci_rebase::TrunkConflictIntentError;
+                let reason = match &err {
+                    TrunkConflictIntentError::InvalidPr(_) => boss_client_grpc::ClientMergeRefusalReason::NoPullRequest,
+                    TrunkConflictIntentError::OtherActivePr(_) => {
+                        boss_client_grpc::ClientMergeRefusalReason::QueueWithdrawalPending
+                    }
+                    TrunkConflictIntentError::Storage(_) => boss_client_grpc::ClientMergeRefusalReason::GithubRefused,
+                };
+                super::review::refuse_merge_when_ready_typed(sink, request_id, &work_item_id, reason, err.to_string());
                 return;
             }
             resume_trunk_conflict_resolution(

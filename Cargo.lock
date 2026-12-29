@@ -1131,6 +1131,7 @@ dependencies = [
  "boss-gh-telemetry",
  "boss-github",
  "boss-log-files",
+ "boss-merge-request",
  "boss-metrics",
  "boss-observation-contracts",
  "boss-prose-vocabulary",
@@ -2606,6 +2607,15 @@ dependencies = [
  "chrono",
  "serde_json",
  "tempfile",
+]
+
+[[package]]
+name = "boss-merge-request"
+version = "0.1.0"
+dependencies = [
+ "boss-protocol-client",
+ "tokio",
+ "tonic",
 ]
 
 [[package]]

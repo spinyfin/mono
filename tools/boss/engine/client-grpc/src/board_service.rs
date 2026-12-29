@@ -13,14 +13,13 @@ use futures::stream::BoxStream;
 use tokio::sync::{Mutex, broadcast, watch};
 use tonic::{Request, Response, Status};
 
-use crate::auth_interceptor::ClientAuthInterceptor;
+use crate::auth_interceptor::{CallerIdentity, ClientAuthInterceptor, LocalPeerClass};
 use crate::coordinator_service::buffered_stream_with_shutdown;
 use crate::limits::ClientApiLimits;
 use crate::method_policy::MethodPolicy;
 use crate::review_guide::{chunks_from_response, refuse_unary_oversize};
 use crate::stream_gate::{RemoteStreamGate, gated_replay};
-
-use boss_feature_flags::CLIENT_REVIEW_GUIDE_FLAG;
+use boss_feature_flags::{CLIENT_MERGE_WHEN_READY_FLAG, CLIENT_REVIEW_GUIDE_FLAG};
 use boss_protocol_client::Validate;
 
 /// Per-operation caller policies for `BoardService`.
@@ -29,6 +28,7 @@ pub(crate) const POLICIES: &[MethodPolicy] = &[
     MethodPolicy::operator_device_rpc("/boss.client.v1.BoardService/GetWorkItem"),
     MethodPolicy::operator_device_rpc("/boss.client.v1.BoardService/GetReviewGuide"),
     MethodPolicy::operator_device_rpc("/boss.client.v1.BoardService/GetReviewGuideStream"),
+    MethodPolicy::operator_device_rpc("/boss.client.v1.BoardService/MergeWhenReady"),
 ];
 
 /// Outbound broadcast capacity for per-product board updates inside the gRPC
@@ -52,6 +52,14 @@ pub struct NavigatorProductSnapshot {
     pub cards: Vec<NavigatorCard>,
 }
 
+/// Authenticated caller attribution passed from the gRPC boundary to the
+/// engine runtime for consequential board writes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BoardWriteCaller {
+    LocalOperator { pid: Option<i32> },
+    PairedDevice { device_id: String },
+}
+
 /// Process-local board state provider implemented by the engine app (and by
 /// in-process test doubles). `client-grpc` does not depend on `engine/app`.
 #[async_trait::async_trait]
@@ -68,6 +76,16 @@ pub trait BoardRuntime: Send + Sync {
     async fn get_review_guide(&self, work_item_id: &str, on_open: bool) -> Result<GetReviewGuideResponse, Box<Status>> {
         let _ = (work_item_id, on_open);
         Err(Status::unimplemented("review-guide/1 is not available").into())
+    }
+
+    /// Execute `MergeWhenReady` through the shared engine merge path.
+    async fn merge_when_ready(
+        &self,
+        caller: BoardWriteCaller,
+        request: MergeWhenReadyRequest,
+    ) -> Result<MergeWhenReadyResponse, Box<Status>> {
+        let _ = (caller, request);
+        Err(Status::unimplemented("merge-when-ready/1 is not available").into())
     }
 
     /// Subscribe to board invalidation events emitted as products change.
@@ -568,17 +586,23 @@ impl board_service_server::BoardService for Boards {
         let filter = SectionFilter::from_proto(&input.sections);
         let hub = Arc::clone(self.hub().map_err(|error| *error)?);
         let product_id = input.product_id;
-        let (watcher_guard, catch_up, mut updates) = hub
+        let (watcher_guard, mut catch_up, mut updates) = hub
             .subscribe_and_catch_up(&product_id, filter, input.resume_cursor)
             .await
             .map_err(|error| *error)?;
+        let flags = self.auth.flags.clone();
+        if !flags.is_enabled(CLIENT_MERGE_WHEN_READY_FLAG) {
+            for frame in &mut catch_up {
+                strip_merge_from_frame(frame);
+            }
+        }
         let mut cursor_state = StreamCursor::default();
         for frame in &catch_up {
             cursor_state.observe_frame(frame);
         }
         let mut shutdown = self.shutdown.clone();
         let buffer_shutdown = shutdown.clone();
-        let flags = self.auth.flags.clone();
+        let stream_flags = flags.clone();
         let catch_up_stream = gated_replay(catch_up, gate.clone(), shutdown.clone());
         let live_stream = async_stream::try_stream! {
             let _watcher_guard = watcher_guard;
@@ -609,14 +633,20 @@ impl board_service_server::BoardService for Boards {
                                 .catch_up_from_ring(&product_id, filter, resume)
                                 .await
                                 .map_err(|error| *error)?;
-                            for frame in frames {
+                            for mut frame in frames {
+                                if !stream_flags.is_enabled(CLIENT_MERGE_WHEN_READY_FLAG) {
+                                    strip_merge_from_frame(&mut frame);
+                                }
                                 cursor_state.observe_frame(&frame);
                                 gate.check().map_err(|error| *error)?;
                                 yield frame;
                             }
                             continue;
                         }
-                        let frame = delta_frame(&epoch_id, &entry, filter);
+                        let mut frame = delta_frame(&epoch_id, &entry, filter);
+                        if !stream_flags.is_enabled(CLIENT_MERGE_WHEN_READY_FLAG) {
+                            strip_merge_from_frame(&mut frame);
+                        }
                         cursor_state.observe_frame(&frame);
                         yield frame;
                     }
@@ -625,7 +655,10 @@ impl board_service_server::BoardService for Boards {
                             continue;
                         }
                         let frames = snapshot_frames(&epoch_id, revision, &cards, reason, filter);
-                        for frame in frames {
+                        for mut frame in frames {
+                            if !stream_flags.is_enabled(CLIENT_MERGE_WHEN_READY_FLAG) {
+                                strip_merge_from_frame(&mut frame);
+                            }
                             cursor_state.observe_frame(&frame);
                             gate.check().map_err(|error| *error)?;
                             yield frame;
@@ -637,7 +670,10 @@ impl board_service_server::BoardService for Boards {
                             .catch_up_from_ring(&product_id, filter, resume)
                             .await
                             .map_err(|error| *error)?;
-                        for frame in frames {
+                        for mut frame in frames {
+                            if !stream_flags.is_enabled(CLIENT_MERGE_WHEN_READY_FLAG) {
+                                strip_merge_from_frame(&mut frame);
+                            }
                             cursor_state.observe_frame(&frame);
                             gate.check().map_err(|error| *error)?;
                             yield frame;
@@ -677,6 +713,11 @@ impl board_service_server::BoardService for Boards {
         if !self.auth.flags.is_enabled(CLIENT_REVIEW_GUIDE_FLAG) {
             item.review_guide = None;
         }
+        if !self.auth.flags.is_enabled(CLIENT_MERGE_WHEN_READY_FLAG)
+            && let Some(card) = item.card.as_mut()
+        {
+            card.merge = None;
+        }
         Ok(Response::new(item))
     }
 
@@ -703,6 +744,57 @@ impl board_service_server::BoardService for Boards {
             }
         };
         Ok(Response::new(Box::pin(stream)))
+    }
+
+    async fn merge_when_ready(
+        &self,
+        mut request: Request<MergeWhenReadyRequest>,
+    ) -> Result<Response<MergeWhenReadyResponse>, Status> {
+        let caller = self.auth.authorize_operator(&mut request).map_err(|error| *error)?;
+        request
+            .get_ref()
+            .validate()
+            .map_err(|error| Status::invalid_argument(error.to_string()))?;
+        if !self.auth.flags.is_enabled(CLIENT_MERGE_WHEN_READY_FLAG) {
+            return Err(Status::unimplemented("merge-when-ready/1 is not available"));
+        }
+        crate::session_service::touch_caller(&self.auth.store, &caller, None)
+            .await
+            .map_err(|error| *error)?;
+        let write_caller = match caller {
+            CallerIdentity::RemotePairedDevice(device) => BoardWriteCaller::PairedDevice {
+                device_id: device.device_id,
+            },
+            CallerIdentity::LocalUnix {
+                credentials,
+                peer_class: LocalPeerClass::Operator,
+            } => BoardWriteCaller::LocalOperator { pid: credentials.pid },
+            _ => return Err(Status::permission_denied("operator access required")),
+        };
+        let response = self
+            .hub()
+            .map_err(|error| *error)?
+            .runtime()
+            .merge_when_ready(write_caller, request.into_inner())
+            .await
+            .map_err(|error| *error)?;
+        Ok(Response::new(response))
+    }
+}
+
+fn strip_merge_from_frame(frame: &mut NavigatorFrame) {
+    match frame.body.as_mut() {
+        Some(navigator_frame::Body::Snapshot(snapshot)) => {
+            for card in &mut snapshot.cards {
+                card.merge = None;
+            }
+        }
+        Some(navigator_frame::Body::Delta(delta)) => {
+            for card in &mut delta.upserted_cards {
+                card.merge = None;
+            }
+        }
+        Some(navigator_frame::Body::CaughtUp(_)) | None => {}
     }
 }
 
@@ -875,9 +967,26 @@ pub fn proto_navigator_section(section: boss_protocol::NavigatorSection) -> Navi
 /// root (`root: None`). When `only_v1_sections` is true, cards outside `Ready`
 /// and `Working` also return `None`.
 pub fn navigator_card_from_task(task: &boss_protocol::Task, only_v1_sections: bool) -> Option<NavigatorCard> {
+    navigator_card_from_task_with_merge(task, only_v1_sections, None)
+}
+
+/// Like [`navigator_card_from_task`], attaching `NavigatorCard.merge` when
+/// `merge_facts` is `Some` and retaining active/dropped-out merge items in
+/// `NavigatorSection::Ready` when `only_v1_sections` is true.
+pub fn navigator_card_from_task_with_merge(
+    task: &boss_protocol::Task,
+    only_v1_sections: bool,
+    merge_facts: Option<&boss_work_db::BoardMergeFacts>,
+) -> Option<NavigatorCard> {
     let projection = task.navigator.as_deref()?;
     let root = projection.root.as_ref()?;
-    let section = proto_navigator_section(root.section);
+    let mut section = proto_navigator_section(root.section);
+    if section == NavigatorSection::Unspecified
+        && merge_facts.is_some()
+        && crate::merge_status::retain_in_ready_section(task)
+    {
+        section = NavigatorSection::Ready;
+    }
     if only_v1_sections && section == NavigatorSection::Unspecified {
         return None;
     }
@@ -917,6 +1026,7 @@ pub fn navigator_card_from_task(task: &boss_protocol::Task, only_v1_sections: bo
         .as_ref()
         .map(|status| status.tone.clone())
         .unwrap_or_default();
+    let merge = merge_facts.map(|facts| crate::merge_status::work_item_merge_from_task(task, facts));
     Some(NavigatorCard {
         root_id: projection.root_task_id.clone(),
         product_id: task.product_id.clone(),
@@ -930,6 +1040,7 @@ pub fn navigator_card_from_task(task: &boss_protocol::Task, only_v1_sections: bo
         merge_readiness,
         merge_readiness_tone,
         short_id: task.short_id.and_then(|id| u64::try_from(id).ok()),
+        merge,
     })
 }
 
@@ -980,6 +1091,7 @@ mod tests {
             merge_readiness: String::new(),
             merge_readiness_tone: String::new(),
             short_id: None,
+            merge: None,
         }
     }
 

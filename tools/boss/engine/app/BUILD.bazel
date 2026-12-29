@@ -18,6 +18,7 @@ filegroup(
 )
 
 APP_DEPS = [
+    "//tools/boss/engine/merge-request",
     "//tools/boss/engine/client-auth",
     "//tools/boss/engine/client-grpc",
     "//tools/boss/engine/client-operator",

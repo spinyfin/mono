@@ -2791,3 +2791,59 @@ async fn active_intent_keeps_conflict_and_other_blocks_off_the_direct_merge_path
         }
     }
 }
+
+#[tokio::test]
+async fn phone_merge_trunk_repair_continuation_refuses_an_external_push() {
+    use super::super::review::AfterRebaseRecord;
+    use super::{ArmAfterCiRebaseArgs, arm_after_ci_rebase};
+    let queue = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(200))
+        .expect(0)
+        .mount(&queue)
+        .await;
+    let pr = "https://github.com/spinyfin/mono/pull/454";
+    let executor = Arc::new(FakeDirectMergeExecutor::returning("adopted-head"));
+    let probe = ScriptedMergeProbe::new(clean_probe(pr, "external-head"), false);
+    let (state, _temp) = test_server(
+        trunk_client_for(queue.uri()),
+        executor.clone(),
+        RebaseCube::clean_pushed(),
+        probe,
+    );
+    let (product_id, root) = seed_ci_blocked_chore(&state.work_db, "phone-trunk-repair", pr, false, true);
+    let product = state.work_db.get_product(&product_id).unwrap().unwrap();
+    let sink = make_session_sink();
+    arm_after_ci_rebase(
+        ArmAfterCiRebaseArgs::builder()
+            .server_state(state.clone())
+            .work_db(state.work_db.clone())
+            .sink(sink.clone())
+            .request_id("phone-repair")
+            .product_id(product_id)
+            .product_name(product.name)
+            .product_slug(product.slug)
+            .work_item_id(root.clone())
+            .pr_url(pr)
+            .mechanism(boss_engine_runtime::merge_mechanism::MergeMechanism::TrunkQueue {
+                target_branch: "main".into(),
+            })
+            .confirmed_revisions(Vec::new())
+            .publisher(state.publisher.clone())
+            .pin_caller_head(true)
+            .build(),
+        AfterRebaseRecord {
+            base_branch: "main".into(),
+            head_sha_before: Some("approved-head".into()),
+            rebased_head_sha: Some("adopted-head".into()),
+        },
+    )
+    .await;
+    let reply = next_reply(&sink, "head-change refusal").await;
+    assert!(
+        matches!(reply.payload, FrontendEvent::WorkError { message } if message.contains("changed since you opened it"))
+    );
+    assert!(state.work_db.get_active_trunk_merge_intent(&root).unwrap().is_none());
+    assert!(executor.calls().is_empty());
+    queue.verify().await;
+}

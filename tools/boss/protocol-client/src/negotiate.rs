@@ -11,6 +11,10 @@ pub const WIRE_EPOCH_METADATA: &str = "x-boss-wire-epoch";
 pub const REVIEW_GUIDE_CAPABILITY: &str = "review-guide/1";
 pub const CHAT_CLEAR_CAPABILITY: &str = "chat-clear/1";
 
+/// Handshake capability for `BoardService.MergeWhenReady` and
+/// `NavigatorCard.merge`. Older engines omit it; older clients ignore it.
+pub const MERGE_WHEN_READY_CAPABILITY: &str = "merge-when-ready/1";
+
 /// Negotiate this release's epoch. Capabilities come from the implemented server,
 /// never from a static promise that every schema RPC is already implemented.
 /// An incompatible peer gets a readable rejection before version-specific checks.

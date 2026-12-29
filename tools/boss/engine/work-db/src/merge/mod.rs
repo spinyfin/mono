@@ -1,5 +1,6 @@
 //! Merge blocking, intent, evidence, popover, and conflict-handoff persistence.
 
+pub mod board_merge_facts;
 pub(crate) mod merge_blocking;
 pub mod merge_conflict_handoff;
 pub(crate) mod merge_conflict_merging;
@@ -18,6 +19,7 @@ pub mod merge_request_ended;
 pub(crate) mod merge_retry;
 pub(crate) mod review_hold_withdrawal;
 
+pub use board_merge_facts::BoardMergeFacts;
 pub use merge_conflict_merging::human_reason as human_conflict_stop_reason;
 pub use merge_evidence::{MergeEvidence, MergeObservation};
 pub use merge_freshness::{

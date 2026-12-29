@@ -3,7 +3,8 @@ package boss.client.v1;
 
 import "boss/client/v1/common.proto";
 
-// Read-only v1 surface. No screenshot blob or thread mutation RPCs.
+// Board projections for Ready and Working, plus capability-gated review-guide
+// reads and Merge When Ready requests. No screenshot blob or thread mutation RPCs.
 service BoardService {
   rpc WatchNavigator(WatchNavigatorRequest) returns (stream NavigatorFrame);
   rpc GetWorkItem(GetWorkItemRequest) returns (WorkItem);
@@ -28,6 +29,19 @@ service BoardService {
   // whole. Ordinary none / generating / failed cases are a single eof chunk
   // with `guide` unset.
   rpc GetReviewGuideStream(GetReviewGuideRequest) returns (stream ReviewGuideChunk);
+  // Request "Merge When Ready" for a work item's pull request. Advertised as
+  // handshake capability "merge-when-ready/1". Resolves a revision to its
+  // chain root, checks `expected_head_sha` against the current pull request
+  // head, and runs the same merge path and standing-intent recording as the
+  // Mac app.
+  //
+  // Safe to repeat: identical retries within the caller's scope return the
+  // original result (reusing `client_request_id` for a different item or head
+  // returns `ALREADY_EXISTS`), and a second tap when the merge is already
+  // active or completed returns `ALREADY_REQUESTED` or `ALREADY_MERGED`
+  // without creating another request. `NOT_FOUND` is only for an unknown or
+  // non-task work item.
+  rpc MergeWhenReady(MergeWhenReadyRequest) returns (MergeWhenReadyResponse);
 }
 enum NavigatorSection {
   NAVIGATOR_SECTION_UNSPECIFIED = 0;
@@ -72,6 +86,9 @@ message NavigatorCard {
   // Engine-chosen tone for merge_readiness: "neutral", "progress", "pending",
   // "attention", or "good". Empty when the engine has no tone to offer.
   string merge_readiness_tone = 12;
+  // Present when the engine advertises "merge-when-ready/1". Carries typed
+  // merge progress and engine-decided merge eligibility for this root item.
+  optional WorkItemMerge merge = 13;
 }
 message NavigatorActivity {
   string execution_id = 1;
@@ -149,4 +166,105 @@ message ReviewGuideChunk {
   uint64 offset = 3; // Contiguous byte offset, starting at zero.
   bytes markdown = 4; // UTF-8 fragment; empty when there is no body.
   bool eof = 5; // Final chunk; total must equal markdown_byte_len.
+}
+// Lifecycle of a merge request on a work item's pull request.
+enum MergeState {
+  MERGE_STATE_UNSPECIFIED = 0;
+  MERGE_STATE_NONE = 1;
+  MERGE_STATE_REQUESTED = 2;
+  MERGE_STATE_WAITING = 3;
+  MERGE_STATE_IN_QUEUE = 4;
+  MERGE_STATE_MERGED = 5;
+  MERGE_STATE_DROPPED_OUT = 6;
+}
+// What an active merge request is waiting on when `state` is `WAITING`.
+enum MergeWaitReason {
+  MERGE_WAIT_REASON_UNSPECIFIED = 0;
+  MERGE_WAIT_REASON_CHECKS = 1;
+  MERGE_WAIT_REASON_CONFLICT_RESOLUTION = 2;
+  MERGE_WAIT_REASON_CI_REPAIR = 3;
+  MERGE_WAIT_REASON_AI_REVIEW = 4;
+  MERGE_WAIT_REASON_REVISION = 5;
+  MERGE_WAIT_REASON_BASE_UPDATE = 6;
+  MERGE_WAIT_REASON_GITHUB_RETRY = 7;
+  MERGE_WAIT_REASON_HUMAN_REVIEW = 8;
+}
+// Why a previous merge request ended or left the queue without merging.
+enum MergeDropReason {
+  MERGE_DROP_REASON_UNSPECIFIED = 0;
+  MERGE_DROP_REASON_REMOVED_FROM_QUEUE = 1;
+  MERGE_DROP_REASON_CHECKS_FAILED = 2;
+  MERGE_DROP_REASON_CONFLICT = 3;
+  MERGE_DROP_REASON_PR_CHANGED = 4;
+  MERGE_DROP_REASON_CHANGES_REQUESTED = 5;
+  MERGE_DROP_REASON_PARKED = 6;
+  MERGE_DROP_REASON_BLOCKED = 7;
+  MERGE_DROP_REASON_GITHUB_REFUSED = 8;
+}
+// Engine-decided reason an item cannot be merged right now or a request was refused.
+enum MergeRefusalReason {
+  MERGE_REFUSAL_REASON_UNSPECIFIED = 0;
+  MERGE_REFUSAL_REASON_HEAD_CHANGED = 1;
+  MERGE_REFUSAL_REASON_HEAD_UNKNOWN = 2;
+  MERGE_REFUSAL_REASON_NO_PULL_REQUEST = 3;
+  MERGE_REFUSAL_REASON_NOT_IN_REVIEW = 4;
+  MERGE_REFUSAL_REASON_PARKED = 5;
+  MERGE_REFUSAL_REASON_CHANGES_REQUESTED = 6;
+  MERGE_REFUSAL_REASON_REVIEW_FINDINGS = 7;
+  MERGE_REFUSAL_REASON_OPEN_QUESTION = 8;
+  MERGE_REFUSAL_REASON_DELETION_SIGNOFF = 9;
+  MERGE_REFUSAL_REASON_PREREQUISITE_PENDING = 10;
+  MERGE_REFUSAL_REASON_CHECKS_FAILING = 11;
+  MERGE_REFUSAL_REASON_OPEN_REVISIONS = 12;
+  MERGE_REFUSAL_REASON_PLAN_APPROVAL_REQUIRED = 13;
+  MERGE_REFUSAL_REASON_CONFLICT_MAINTENANCE_DISABLED = 14;
+  MERGE_REFUSAL_REASON_PR_CLOSED = 15;
+  MERGE_REFUSAL_REASON_QUEUE_WITHDRAWAL_PENDING = 16;
+  MERGE_REFUSAL_REASON_MERGE_MECHANISM_UNAVAILABLE = 17;
+  MERGE_REFUSAL_REASON_GITHUB_REFUSED = 18;
+  MERGE_REFUSAL_REASON_REPAIR_IN_PROGRESS = 19;
+}
+// Typed merge progress and eligibility carried on NavigatorCard.
+message WorkItemMerge {
+  MergeState state = 1;
+  // Set when `state` is `WAITING`.
+  MergeWaitReason waiting_on = 2;
+  // Set when `state` is `DROPPED_OUT`.
+  MergeDropReason drop_reason = 3;
+  // Plain-language explanation of the current merge state.
+  string detail = 4;
+  // True only when the engine will accept a MergeWhenReady request now.
+  bool can_merge = 5;
+  // Observed PR head commit SHA to pass as `expected_head_sha`.
+  optional string pr_head_sha = 6;
+  // Why `can_merge` is false when a merge is not already active or merged.
+  MergeRefusalReason refusal_reason = 7;
+  // Plain-language explanation for `refusal_reason`.
+  string refusal_detail = 8;
+  // Stable identity of the latest standing request, including after it ends.
+  string attempt_id = 9;
+}
+// Result of `BoardService.MergeWhenReady`.
+enum MergeOutcome {
+  MERGE_OUTCOME_UNSPECIFIED = 0;
+  MERGE_OUTCOME_ACCEPTED = 1;
+  MERGE_OUTCOME_ALREADY_REQUESTED = 2;
+  MERGE_OUTCOME_ALREADY_MERGED = 3;
+  MERGE_OUTCOME_REFUSED = 4;
+}
+message MergeWhenReadyRequest {
+  string work_item_id = 1;
+  // Caller-scoped idempotency key; same retry rules as SendMessage.
+  string client_request_id = 2;
+  // Pull request head commit SHA the person was looking at.
+  string expected_head_sha = 3;
+}
+message MergeWhenReadyResponse {
+  string root_id = 1;
+  string client_request_id = 2;
+  MergeOutcome outcome = 3;
+  // Set when `outcome` is `REFUSED`.
+  MergeRefusalReason refusal_reason = 4;
+  // Plain-language explanation when `outcome` is `REFUSED` (or status detail).
+  string detail = 5;
 }

@@ -3,8 +3,8 @@
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use boss_client_auth::{InviteSecret, RedeemInviteInput, RedeemInviteResult};
-use boss_feature_flags::{CLIENT_REVIEW_GUIDE_FLAG, COORDINATOR_CHAT_CLEAR_FLAG};
-use boss_protocol_client::negotiate::{CHAT_CLEAR_CAPABILITY, REVIEW_GUIDE_CAPABILITY};
+use boss_feature_flags::{CLIENT_MERGE_WHEN_READY_FLAG, CLIENT_REVIEW_GUIDE_FLAG, COORDINATOR_CHAT_CLEAR_FLAG};
+use boss_protocol_client::negotiate::{CHAT_CLEAR_CAPABILITY, MERGE_WHEN_READY_CAPABILITY, REVIEW_GUIDE_CAPABILITY};
 use boss_protocol_client::{Validate, negotiate, v1::*};
 use boss_work_db::RevokePairedClientOutcome;
 use futures::stream::BoxStream;
@@ -85,6 +85,9 @@ pub(crate) fn advertised_server_capabilities(flags: &boss_feature_flags::Feature
     if flags.is_enabled(COORDINATOR_CHAT_CLEAR_FLAG) {
         capabilities.push(CHAT_CLEAR_CAPABILITY.to_owned());
     }
+    if flags.is_enabled(CLIENT_MERGE_WHEN_READY_FLAG) {
+        capabilities.push(MERGE_WHEN_READY_CAPABILITY.to_owned());
+    }
     capabilities
 }
 
@@ -99,21 +102,28 @@ fn internal(error: impl std::fmt::Display) -> Status {
     Status::internal("client session storage is unavailable")
 }
 
+pub(crate) async fn touch_caller(
+    store: &boss_client_auth::ClientAuthStore,
+    caller: &CallerIdentity,
+    version: Option<String>,
+) -> Result<(), Box<Status>> {
+    if let CallerIdentity::RemotePairedDevice(device) = caller {
+        let store = store.clone();
+        let id = device.device_id.clone();
+        let active = tokio::task::spawn_blocking(move || store.touch_last_seen(&id, now_epoch_s(), version.as_deref()))
+            .await
+            .map_err(internal)?
+            .map_err(internal)?;
+        if !active {
+            return Err(Status::unauthenticated("device revoked").into());
+        }
+    }
+    Ok(())
+}
+
 impl Sessions {
     async fn touch(&self, caller: &CallerIdentity, version: Option<String>) -> Result<(), Box<Status>> {
-        if let CallerIdentity::RemotePairedDevice(device) = caller {
-            let store = self.auth.store.clone();
-            let id = device.device_id.clone();
-            let active =
-                tokio::task::spawn_blocking(move || store.touch_last_seen(&id, now_epoch_s(), version.as_deref()))
-                    .await
-                    .map_err(internal)?
-                    .map_err(internal)?;
-            if !active {
-                return Err(Status::unauthenticated("device revoked").into());
-            }
-        }
-        Ok(())
+        touch_caller(&self.auth.store, caller, version).await
     }
 }
 

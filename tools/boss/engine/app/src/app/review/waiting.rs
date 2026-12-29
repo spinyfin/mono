@@ -17,14 +17,12 @@ pub(super) async fn accept(
             // The fresh reconciliation supplies a queue URL only after verifying
             // that this PR's repository and base branch have a GitHub queue.
             if !reply_already_sent {
-                send_response(
+                super::merge_accepted(
                     sink,
                     request_id,
-                    FrontendEvent::MergeWhenReadyAccepted {
-                        work_item_id: work_item_id.to_owned(),
-                        pr_url: pr_url.to_owned(),
-                        action: merge_when_ready::MergeAction::Requested.as_str().to_owned(),
-                    },
+                    work_item_id.to_owned(),
+                    pr_url.to_owned(),
+                    merge_when_ready::MergeAction::Requested,
                 );
             }
             event_bus.publish(Event::PrReconcileRequested {
@@ -50,7 +48,7 @@ pub(super) async fn accept(
                 )
                 .await;
             } else {
-                refuse_merge_when_ready(sink, request_id, work_item_id, message);
+                super::merge_storage_error(sink, request_id, work_item_id, message);
             }
         }
     }
@@ -82,14 +80,12 @@ pub(super) async fn accept_retry(
     match saved {
         Ok(true) => {
             if !reply_already_sent {
-                send_response(
+                super::merge_accepted(
                     sink,
                     request_id,
-                    FrontendEvent::MergeWhenReadyAccepted {
-                        work_item_id: work_item_id.into(),
-                        pr_url: pr_url.into(),
-                        action: merge_when_ready::MergeAction::Requested.as_str().into(),
-                    },
+                    work_item_id.into(),
+                    pr_url.into(),
+                    merge_when_ready::MergeAction::Requested,
                 );
             }
             publisher
@@ -113,7 +109,7 @@ pub(super) async fn accept_retry(
                 )
                 .await;
             } else {
-                refuse_merge_when_ready(sink, request_id, work_item_id, message);
+                super::merge_storage_error(sink, request_id, work_item_id, message);
             }
         }
     }
