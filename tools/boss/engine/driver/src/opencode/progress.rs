@@ -110,7 +110,10 @@ impl JournalState {
                 return Ok(vec![WorkerEvent::SessionStart {
                     session_id: root.to_owned(),
                     source: SessionStartSource::Startup,
-                    model: Some(super::config::MODEL.to_owned()),
+                    // One decoder serves every ACP provider and the journal
+                    // names no model, so live state keeps the model seeded
+                    // from the run's launch data.
+                    model: None,
                 }]);
             }
             if request["method"] == "session/prompt"

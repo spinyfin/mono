@@ -32,6 +32,24 @@ fn start(session: &mut dyn ProgressSessionNormalizer) {
 }
 
 #[test]
+fn session_start_leaves_the_model_to_launch_data() {
+    let mut session = progress::OpencodeProgress::new(&ProgressSessionConfig::default());
+    session
+        .normalize_progress_events(&record(
+            Direction::ToAgent,
+            json!({"id": 1, "method": "session/new", "params": {"cwd": "/workspace"}}),
+        ))
+        .unwrap();
+    let events = session
+        .normalize_progress_events(&record(
+            Direction::FromAgent,
+            json!({"id": 1, "result": {"sessionId": "root"}}),
+        ))
+        .unwrap();
+    assert!(matches!(&events[0], WorkerEvent::SessionStart { model: None, .. }));
+}
+
+#[test]
 fn journal_resume_keeps_command_input_and_cancel_correlation() {
     let mut session = progress::OpencodeProgress::new(&ProgressSessionConfig::default());
     start(&mut session);

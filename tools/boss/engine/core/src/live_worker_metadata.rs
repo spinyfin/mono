@@ -9,7 +9,7 @@
 
 use boss_protocol::{AgentType, ExecutionKind, LiveWorkerMetadata, WorkItem};
 
-use crate::work::{WorkDb, WorkExecution};
+use crate::work::{StoredLaunchEvidence, WorkDb, WorkExecution};
 
 /// Keep the durable binding even for execution owners (such as review-guide
 /// comparisons and comments) that are not ordinary work-item variants.
@@ -29,19 +29,32 @@ pub(crate) use boss_engine_completion::driver_transcript::guide_launch_config;
 
 /// Shared identity for both restart registration paths, with the execution
 /// stamp taking precedence over the pre-spawn guide configuration.
+///
+/// ACP workers never report a model themselves, so what is returned here stays
+/// on display for the rest of the run: a driver label would pass for a model.
+/// They fall back to the model recorded in launch evidence (written before
+/// spawn, unlike the execution stamp), then to `unknown`.
 pub fn adopted_identity(
     work_db: &WorkDb,
     execution: &WorkExecution,
     driver: Option<&dyn crate::driver::AgentDriver>,
 ) -> (String, bool) {
+    let acp = driver.is_some_and(|driver| driver.descriptor().uses_harness(crate::driver::HARNESS_OPENCODE));
     let model = execution
         .model
         .clone()
+        .or_else(|| acp.then(|| launch_evidence_model(work_db, &execution.id)).flatten())
         .or_else(|| guide_launch_config(work_db, execution).map(|(_, model)| model))
-        .unwrap_or_else(|| {
-            driver
-                .map(|driver| driver.descriptor().label.to_owned())
-                .unwrap_or_else(|| "Unknown driver".to_owned())
+        .unwrap_or_else(|| match driver {
+            Some(_) if acp => {
+                tracing::warn!(
+                    execution_id = %execution.id,
+                    "adoption: launched model unavailable; reporting unknown"
+                );
+                "unknown".to_owned()
+            }
+            Some(driver) => driver.descriptor().label.to_owned(),
+            None => "Unknown driver".to_owned(),
         });
     let awaiting_input_capable = driver.is_some_and(|driver| {
         driver
@@ -49,6 +62,22 @@ pub fn adopted_identity(
             .provides(crate::driver::Capability::AwaitingInputSignal)
     });
     (model, awaiting_input_capable)
+}
+
+/// Resolved model of the newest launch recorded for `execution_id`.
+fn launch_evidence_model(work_db: &WorkDb, execution_id: &str) -> Option<String> {
+    match work_db.launch_evidence(execution_id, None, 1) {
+        Ok(StoredLaunchEvidence::Recorded(launches)) => launches
+            .into_iter()
+            .next()
+            .map(|launch| launch.model)
+            .filter(|model| !model.trim().is_empty()),
+        Ok(StoredLaunchEvidence::Missing) => None,
+        Err(error) => {
+            tracing::warn!(execution_id, %error, "could not read launch evidence");
+            None
+        }
+    }
 }
 
 /// Project attribution for a dispatched work item, in precedence order:

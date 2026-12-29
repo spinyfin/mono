@@ -2483,3 +2483,5 @@ async fn unconfirmed_viewer_abort_does_not_mark_the_run() {
         "an unconfirmed worker abort must stay unmarked"
     );
 }
+
+mod acp_live_model;
