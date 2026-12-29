@@ -51,18 +51,18 @@ What decides whether a build executes remotely is elsewhere: [`.buildkite/README
 
 The hub is a Linux host with the stores on an internal disk. It runs no actions. Its listen addresses, data directory, store caps, expected worker count, and any optional `NL_HEALTH_*` overrides are declared in [`nativelink/release/hub.json`](nativelink/release/hub.json), which renders `~/nativelink-macos-hub/hub.env` for the [gated hub rollout](nativelink/release/README.md#hub-config-rendered-from-the-repo); `hub.json5` lists the expanded variables. The formerly documented `NL_HUB_CAS_MAX_BYTES` was 3734977866444 bytes (95% of the filesystem minus 5 GB AC). The size-partitioned CAS reserves 300 GB for small blobs, sets `NL_HUB_CAS_LARGE_MAX_BYTES` to 3.4 TB, and grows AC to 20 GB; `hub_install.py preflight` verifies the live disk budget (accounting for declared one-time `data_retirements` in `hub.json`) before stopping the hub. See the [disk preflight](nativelink/release/README.md#headcrash-disk-preflight).
 
-Live LaunchAgents inspected on 2026-12-06 already have the intended content caps and slots below. Use these values for new installations; set slots by hand. No worker cap/slot rollout is needed; provision the disk-headroom and missing-monitor alerts and complete the owner-run capacity plan below.
+Inventory slots and content caps below come from `nativelink/release/hosts.json`. Hardware and internal capacity are from the 2026-12-06 inspection. Use these values for new installations. A slot change in `hosts.json` is applied by the automatic worker rollout after merge; provision the disk-headroom and missing-monitor alerts and complete the owner-run capacity plan below.
 
-| Mac           | Model       | Cores | RAM   | Live slots | Live `NL_WORKER_STORE_MAX_BYTES` | Internal capacity (GB / GiB) |
-| ------------- | ----------- | ----- | ----- | ---------- | -------------------------------- | ---------------------------- |
-| `anaplian`    | Mac16,10    | 10    | 16 GB | 12         | 40000000000                      | 494 / 460                    |
-| `skaffen`     | Mac16,10    | 10    | 16 GB | 12         | 40000000000                      | 494 / 460                    |
-| `arbitrary`   | Mac18,5     | 12    | 16 GB | 10         | 40000000000                      | 245 / 228                    |
-| `determinist` | Mac18,5     | 12    | 16 GB | 10         | 40000000000                      | 245 / 228                    |
-| `rascal`      | Mac18,5     | 12    | 16 GB | 10         | 40000000000                      | 245 / 228                    |
-| `zakalwe`     | 10-core Mac | 10    | 16 GB | 12         | 25000000000                      | 245 / 228                    |
+| Mac           | Model       | Cores | RAM   | Slots | `NL_WORKER_STORE_MAX_BYTES` | Internal capacity (GB / GiB) |
+| ------------- | ----------- | ----- | ----- | ----- | --------------------------- | ---------------------------- |
+| `anaplian`    | Mac16,10    | 10    | 16 GB | 12    | 40000000000                 | 494 / 460                    |
+| `skaffen`     | Mac16,10    | 10    | 16 GB | 12    | 40000000000                 | 494 / 460                    |
+| `arbitrary`   | Mac18,5     | 12    | 16 GB | 10    | 40000000000                 | 245 / 228                    |
+| `determinist` | Mac18,5     | 12    | 16 GB | 12    | 40000000000                 | 245 / 228                    |
+| `rascal`      | Mac18,5     | 12    | 16 GB | 10    | 40000000000                 | 245 / 228                    |
+| `zakalwe`     | 10-core Mac | 10    | 16 GB | 12    | 25000000000                 | 245 / 228                    |
 
-The [macOS remote-execution investigation](../../docs/investigations/nativelink-macos-remote-execution.md) measured about four concurrent Rust compiles as RAM-safe on a 16 GB host. Memory pressure should therefore be expected on these workers; the scheduler’s `worker_timeout_s` allows for pauses under that pressure before evicting a silent worker. This is background for the timeout policy; retain the live slot counts above.
+The [macOS remote-execution investigation](../../docs/investigations/nativelink-macos-remote-execution.md) measured about four concurrent Rust compiles as RAM-safe on a 16 GB host. Memory pressure should therefore be expected on these workers; the scheduler’s `worker_timeout_s` allows for pauses under that pressure before evicting a silent worker. This is background for the timeout policy; retain the inventory slot counts above.
 
 `zakalwe` now runs a worker with `NL_WORKER_DATA=$HOME/nativelink-data/v1.8` on the internal data volume. The other five use `$HOME/nativelink/v1.8`. Its internal disk had less than 1 GB available during this inspection; the owner should pause new builds and restore headroom before resuming it. Merging does not change live workers.
 All six macOS workers are scraped by Prometheus in `node`, `nativelink-volume`, and `fseventsd`.
@@ -75,7 +75,7 @@ The Linux workers are the hosts in [`.buildkite/linux-agents-runbook.md`](../../
 
 NativeLink 1.8.6's filesystem `max_bytes` counts `store/content`. On these Macs `std::fs::copy` creates APFS clones for `store/content.exec`; action executables are cloned too. Rascal's executable variants measured 39.85 GB of allocated blocks but **zero private bytes** on 2026-12-06. Adding their `du` size to content or work double-counts shared blocks. There is no evidence for an 80 GB physical store. Preserve the current content caps; reserve temporary writes and work separately. See [clone-aware measurements, capacity diagnosis and rollout commands](disk-budget.md).
 
-All amounts below are decimal GB. Preserve all 66 action slots, including rascal at 10. `worker_disk_budget.py` only enforces the existing content cap, preserving lower limits and all slot settings. `NL_WORKER_STORE_MAX_BYTES` drives content eviction: 40 GB, or 25 GB on zakalwe. Executable variants share blocks; no smaller split cap is installed.
+All amounts below are decimal GB. Preserve all 68 action slots, including rascal and arbitrary at 10. `worker_disk_budget.py` only enforces the existing content cap, preserving lower limits and all slot settings. `NL_WORKER_STORE_MAX_BYTES` drives content eviction: 40 GB, or 25 GB on zakalwe. Executable variants share blocks; no smaller split cap is installed.
 
 The baseline counts existing container allocation once, including content, work, output bases and caches. Add full work/temp reserves without crediting drained work. Free headroom is `max(40 GB, 15% of capacity)`, rounded up to 75 GB on the large Macs to match their alert. The [per-host reclamation plan](disk-budget.md#close-the-shortfalls) relocates output bases on the four small Macs to a separate external APFS container; zakalwe additionally relocates Library caches and removes its measured simulator runtime. Its expected savings and acceptance checks are explicit below. No live deletion or relocation is automated.
 
@@ -86,7 +86,7 @@ The existing [CI disk-cache policy](../../.buildkite/steps/disk-cache-gc-cap.sh)
 | `anaplian`    | 12    | 40          | 494.4             | 310.7                       | 4                             | 24                      | 75                   | +80.7                        |
 | `skaffen`     | 12    | 40          | 494.4             | 343.1                       | 4                             | 24                      | 75                   | +48.3                        |
 | `arbitrary`   | 10    | 40          | 245.1             | 203.6                       | 4                             | 20                      | 40                   | -22.5                        |
-| `determinist` | 10    | 40          | 245.1             | 198.6                       | 4                             | 20                      | 40                   | -17.5                        |
+| `determinist` | 12    | 40          | 245.1             | 198.6                       | 4                             | 24                      | 40                   | -21.5                        |
 | `rascal`      | 10    | 40          | 245.1             | 195.1                       | 4                             | 20                      | 40                   | -14.0                        |
 | `zakalwe`     | 12    | 25          | 245.1             | 245.0                       | 4                             | 24                      | 40                   | -67.9                        |
 

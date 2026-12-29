@@ -20,7 +20,7 @@ hosts:
   gravitas: { class: mac-studio, os: mac, notes: "28 slots, 4 macos-arm64 + 2 bazel-any agents" }
   killingtime: { class: mac-studio, os: mac, notes: "28 slots, 4 macos-arm64 + 2 bazel-any agents" }
   determinist:
-    { class: m6-mini, os: mac, notes: "10 slots; CI output bases on /Volumes/build-storage" }
+    { class: m6-mini, os: mac, notes: "12 slots; CI output bases on /Volumes/build-storage" }
   rascal: { class: m6-mini, os: mac, notes: "10 slots; CI output bases on /Volumes/build-storage" }
   arbitrary:
     { class: m6-mini, os: mac, notes: "10 slots; CI output bases on /Volumes/build-storage" }
@@ -50,7 +50,7 @@ hosts:
     }
   empiricist: { class: beelink-ser, os: linux, notes: "Linux worker (20 slots), 2 agents" }
   zoologist: { class: nuc11, os: linux, notes: "Linux worker (3 slots), 1 agent; BIOS 0058" }
-  diziet: { class: nuc11, os: linux, notes: "Linux worker (2 slots), 1 agent; BIOS 0051" }
+  diziet: { class: nuc11, os: linux, notes: "Linux worker (3 slots), 1 agent; BIOS 0051" }
   ethicsgradient:
     {
       class: beelink-ser,
@@ -133,7 +133,7 @@ The step's details follow as indented paragraphs and code blocks. `<host>` in a 
 | ------------- | --------------------- | ----------- | ------------- | ----------------------------- | ------------------------------------------ | ------------ | --------- | -------------------------------------------------- | ---------------------------------------------- |
 | `gravitas`    | Mac17,14 (Mac Studio) | 18 / 64 GB  | 994 GB        | 100 GB quota volume, internal | none                                       | 28           | 40 GB     | `~/nativelink/v1.8`                                | 4 + 2                                          |
 | `killingtime` | Mac17,14 (Mac Studio) | 18 / 64 GB  | 994 GB        | 100 GB quota volume, internal | none                                       | 28           | 40 GB     | `~/nativelink/v1.8`                                | 4 + 2                                          |
-| `determinist` | Mac18,5 (M6 mini)     | 12 / 16 GB  | 228 GB        | 40 GB quota volume, internal  | `/Volumes/build-storage` (CI output bases) | 10           | 40 GB     | `~/nativelink/v1.8`                                | 2 + 2                                          |
+| `determinist` | Mac18,5 (M6 mini)     | 12 / 16 GB  | 228 GB        | 40 GB quota volume, internal  | `/Volumes/build-storage` (CI output bases) | 12           | 40 GB     | `~/nativelink/v1.8`                                | 2 + 2                                          |
 | `rascal`      | Mac18,5 (M6 mini)     | 12 / 16 GB  | 228 GB        | 40 GB quota volume, internal  | `/Volumes/build-storage` (CI output bases) | 10           | 40 GB     | `~/nativelink/v1.8`                                | 2 + 2                                          |
 | `arbitrary`   | Mac18,5 (M6 mini)     | 12 / 16 GB  | 228 GB        | 40 GB quota volume, internal  | `/Volumes/build-storage` (CI output bases) | 10           | 40 GB     | `~/nativelink/v1.8`                                | 2 + 2                                          |
 | `anaplian`    | Mac16,10 (M4 mini)    | 10 / 16 GB  | 460 GB        | external 4 TB USB SSD         | (the SSD)                                  | 12           | 40 GB     | `~/nativelink/v1.8`                                | 2 + 2                                          |
@@ -161,7 +161,7 @@ Common to every Mac:
 | `headcrash`      | Beelink SER (Ryzen AI 9 HX 470, 24 threads, ~61 GiB usable with a 512 MB UMA frame buffer) | Hub (system unit) + Linux worker + Prometheus/Grafana | 16                         | 150 GB    | `/mnt/ssd/nativelink-linux-worker/v1.8` | `127.0.0.1`                  | `headcrash-1`, `headcrash-2`   |
 | `empiricist`     | Beelink SER (AMD), 57 GiB                                                                  | Linux worker + agents                                 | 20                         | 150 GB    | `~/nativelink/worker-v1.8`              | `rbe.local`                  | `empiricist-1`, `empiricist-2` |
 | `zoologist`      | Intel NUC11PAHi5, 14 GiB                                                                   | Linux worker + agent                                  | 3                          | 150 GB    | `~/nativelink/worker-v1.8`              | `rbe.local`                  | `zoologist-1`                  |
-| `diziet`         | Intel NUC11PAHi5                                                                           | Linux worker + agent                                  | 2                          | 150 GB    | `~/nativelink/worker-v1.8`              | `rbe.local`                  | `diziet-1`                     |
+| `diziet`         | Intel NUC11PAHi5                                                                           | Linux worker + agent                                  | 3                          | 150 GB    | `~/nativelink/worker-v1.8`              | `rbe.local`                  | `diziet-1`                     |
 | `ethicsgradient` | Beelink SER (AMD), 4 TB                                                                    | Being onboarded (2026-12-09): Linux worker + agents   | 24 (J14 36G/40G exception) | 150 GB    | to be chosen (F7)                       | `rbe.local`                  | 6 (`spawn=6`; agent 28G/32G)   |
 
 Common to every local Linux host (`beelink-ser`, `nuc11`):
@@ -2528,9 +2528,9 @@ Slots: start at the value for the host's class and raise only after a day of rea
 | Host class                | Starting slots                                                                                     | Store cap                                                                       | Notes                                                                                                                                     |
 | ------------------------- | -------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------- |
 | 10-core M4 mini, 16 GB    | 12                                                                                                 | 40 GB (25 GB on a full 228 GB disk)                                             |                                                                                                                                           |
-| 12-core M6 mini, 16 GB    | 10                                                                                                 | 40 GB                                                                           | determinist was cut from 18 on 2026-12-02                                                                                                 |
+| 12-core M6 mini, 16 GB    | 10                                                                                                 | 40 GB                                                                           | class start stays 10 (rascal and arbitrary stay there); determinist runs 12; determinist was cut from 18 on 2026-12-02                    |
 | 18-core Mac Studio, 64 GB | 22, then 28                                                                                        | 40 GB                                                                           | cores are the limit, not memory                                                                                                           |
-| Linux                     | by RAM: reserve 3 GiB OS + 2 GiB/agent (+ 8 GiB on headcrash), then 1 slot per 2 GiB (matches J14) | 150 GB                                                                          | headcrash 16, empiricist 20, zoologist 3, diziet 2, ethicsgradient 24 (J14 36G/40G exception)                                             |
+| Linux                     | by RAM: reserve 3 GiB OS + 2 GiB/agent (+ 8 GiB on headcrash), then 1 slot per 2 GiB (matches J14) | 150 GB                                                                          | headcrash 16, empiricist 20, zoologist 3, diziet 3, ethicsgradient 24 (J14 36G/40G exception)                                             |
 | Azure Spot `F32ads_v7`    | 32 (1 per physical core; 0 Buildkite agents; fixed `MemoryHigh=112G`, `MemoryMax=120G`)            | 240 GiB initial ext4 (`257698037760` B); 450 GiB (`483183820800` B) provisional | `/mnt/ephemeral` one 880 GiB disposable NVMe disk; non-reflink ext4 duplicates uncounted `content.exec` up to `2x` `max_bytes` (F11, J21) |
 
 ### macOS
@@ -2754,7 +2754,7 @@ Slots: start at the value for the host's class and raise only after a day of rea
   - `MemoryHigh = 2 * slots` GiB
   - `MemoryMax = MemoryHigh + min(4, max(2, slots // 4))` GiB
   - `OOMScoreAdjust = 300`
-  - RAM guard: `MemoryMax <= total_ram_gib - (3 + 2 * agents + (8 if host == 'headcrash' else 0))` (for example, `headcrash` at 16 slots on ~61 GiB with 2 agents gets `32G`/`36G`, `empiricist` at 20 slots on 57 GiB gets `40G`/`44G`, and `zoologist` at 3 slots on 14 GiB gets `6G`/`8G`).
+  - RAM guard: `MemoryMax <= total_ram_gib - (3 + 2 * agents + (8 if host == 'headcrash' else 0))` (for example, `headcrash` at 16 slots on ~61 GiB with 2 agents gets `32G`/`36G`, `empiricist` at 20 slots on 57 GiB gets `40G`/`44G`, and `zoologist` and `diziet` at 3 slots on 14 GiB get `6G`/`8G`).
 
   `ethicsgradient` departs from the per-slot rule on purpose. At 24 slots the rule gives `48G`/`52G`, which fails the RAM guard on its ~60 GiB with 6 agents (budget 45). The repo owner decided on 2026-12-09 to raise it from 20 to 24 slots and keep the limits that were in place at 20 slots: `MemoryHigh=36G`, `MemoryMax=40G`. Measurement over about 80 minutes, including a burst with all 20 slots busy, showed whole-host RAM used p95 26 GB and max 43 GB, with the worker at its 36G soft limit but mostly reclaimable file cache, no OOM kills and negligible memory stalls. Run J14 there with `SLOTS=24 MEMORY_HIGH_GIB=36 MEMORY_MAX_GIB=40`; the RAM guard still applies to the override (40 <= 60 - (3 + 2 \* 6) = 45). Re-measure after a full day of CI at 24 slots and again after the host moves to the 10G switch, then revisit these values. On 2026-12-11 the repo owner raised Buildkite to `spawn=6` in `/etc/buildkite-agent/buildkite-agent.cfg` and its agent cgroup to `MemoryHigh=28G`, `MemoryMax=32G` in `/etc/systemd/system/buildkite-agent.service.d/50-coordinator.conf`; `Nice=10`, `CPUWeight=20`, and `IOWeight=20` are unchanged. The former four-agent cgroup thrashed at 16G/20G during a local-fallback build (17.5 GB RAM, 33.8 GB swap, about 96% memory pressure), and all agents lost their Buildkite heartbeats. The host has 60 GB, with the remainder available to the NativeLink worker; the worker limits above are unchanged.
 
