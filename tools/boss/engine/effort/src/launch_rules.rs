@@ -417,7 +417,7 @@ mod tests {
         assert_eq!(inv.effort_source, EffortResolutionSource::EffortLevel);
         assert_eq!(inv_ev.codex_reasoning_effort_reason, Some("not_standard_reasoning"));
 
-        // Non-Codex drivers (including Bedrock which shares the Codex CLI harness) are never treated.
+        // Non-Codex drivers, including Bedrock, are never treated.
         for driver in ["claude", "grok", "agy", "bedrock"] {
             let mut ev = SpawnExperimentEvidence::default();
             let control = resolve_spawn_config_in_with_experiment_evidence(

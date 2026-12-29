@@ -2,7 +2,7 @@
 
 The route trial has no automated readout, sample-ratio check, or auto-pause.
 The owner reviews these queries and the linked run artifacts before applying
-the [graduation gates](driver-traffic-and-api-key-settings.md#graduation-gates-before-retiring-codexproviderbedrock).
+the [graduation gates](driver-traffic-and-api-key-settings.md#graduation-gates-before-raising-the-bedrock-share).
 If evidence is missing, the gate is unproven. Disable enrolment with
 `bossctl flags set bedrock_opencode_trial_5pct false` when a gate fails.
 

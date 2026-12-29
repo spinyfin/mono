@@ -9,7 +9,7 @@ use anyhow::anyhow;
 /// tests). Mirrors `APIKeyStore.bedrockFileOverrideEnvVar` in the macOS app.
 pub const BOSS_BEDROCK_TOKEN_FILE_ENV: &str = "BOSS_BEDROCK_TOKEN_FILE";
 pub(crate) const BEDROCK_SECRET_STORE_FILENAME: &str = "bedrock-bearer-token";
-/// Codex `env_key` / pane export for the Bedrock OpenAI-compatible API.
+/// Pane env var that carries the Bedrock bearer token to OpenCode.
 pub const AWS_BEARER_TOKEN_BEDROCK_ENV: &str = "AWS_BEARER_TOKEN_BEDROCK";
 pub const BEDROCK_AWS_REGION: &str = "us-east-2";
 

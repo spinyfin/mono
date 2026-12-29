@@ -1312,8 +1312,8 @@ impl RunCostCaptureCore {
         } {
             snapshot.full_replacement |= full_replacement;
             if is_opencode_journal(transcript_path) {
-                // Keep Bedrock's established on-disk gross-input convention for
-                // historical Codex runs and rollback; OpenRouter shares this
+                // Keep Bedrock's established on-disk gross-input convention to
+                // match historical Codex-harness rows; OpenRouter shares this
                 // journal and stores input the same way. NativeUsage retains the
                 // provider's net counts; all report consumers subtract cache
                 // reads once via normalise_run_tokens, yielding net input.
