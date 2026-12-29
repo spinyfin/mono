@@ -228,7 +228,7 @@ impl WorkDb {
     /// Errors when the execution is unknown or already terminal —
     /// callers shouldn't try to reap a row that's already done.
     pub fn mark_execution_orphaned(&self, execution_id: &str, reason: &str) -> Result<WorkExecution> {
-        self.mark_execution_orphaned_inner(execution_id, reason, None)
+        self.mark_execution_orphaned_inner(execution_id, reason, None, false)
     }
 
     /// Transition a non-terminal execution to `orphaned` and atomically record
@@ -243,7 +243,17 @@ impl WorkDb {
         reason: &str,
         stale_reap: StaleReapGuardrailInput,
     ) -> Result<WorkExecution> {
-        self.mark_execution_orphaned_inner(execution_id, reason, Some(stale_reap))
+        self.mark_execution_orphaned_inner(execution_id, reason, Some(stale_reap), false)
+    }
+
+    /// Record the stop intent in the same transaction as terminalization.
+    pub fn mark_execution_stopping(
+        &self,
+        execution_id: &str,
+        reason: &str,
+        stale_reap: Option<StaleReapGuardrailInput>,
+    ) -> Result<WorkExecution> {
+        self.mark_execution_orphaned_inner(execution_id, reason, stale_reap, true)
     }
 
     fn mark_execution_orphaned_inner(
@@ -251,6 +261,7 @@ impl WorkDb {
         execution_id: &str,
         reason: &str,
         stale_reap: Option<StaleReapGuardrailInput>,
+        stopping: bool,
     ) -> Result<WorkExecution> {
         let mut conn = self.connect()?;
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
@@ -261,6 +272,11 @@ impl WorkDb {
                 existing.status
             );
         }
+        if stopping {
+            super::worker_stops::begin(&tx, execution_id, reason)?;
+        }
+        let stop_reason = super::worker_stops::recorded_reason(&tx, execution_id)?;
+        let reason = stop_reason.as_deref().unwrap_or(reason);
         let now = now_string();
         tx.execute(
             "UPDATE work_executions
@@ -441,6 +457,9 @@ impl WorkDb {
                  inferred death; only `orphaned` may be re-adopted",
                 existing.status
             );
+        }
+        if super::worker_stops::recorded_reason(&tx, execution_id)?.is_some() {
+            bail!("refusing to re-adopt {execution_id}: engine stop recorded");
         }
         let conflicting: Option<String> = tx
             .query_row(

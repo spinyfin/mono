@@ -1748,6 +1748,11 @@ pub(super) fn all() -> Vec<Migration> {
             apply: quota_token_captures::migrate_usage_updated_at,
         },
         Migration {
+            id: "20261229_0431_worker_stops".into(),
+            legacy_version: None,
+            apply: execution::worker_stops::migrate,
+        },
+        Migration {
             id: "20261104_1700_workspace_lease_boundary".into(),
             legacy_version: None,
             apply: preserved_work::migrate_lease_boundary,

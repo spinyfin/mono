@@ -716,6 +716,10 @@ impl boss_engine_runtime::terminal_work_sweep::WorkerReaper for TestServer {
 
 #[async_trait::async_trait]
 impl boss_engine_runtime::stale_worker_sweep::StaleWorkerReaper for TestServer {
+    fn record_worker_stop(&self) -> bool {
+        boss_engine_runtime::stale_worker_sweep::StaleWorkerReaper::record_worker_stop(&*self.inner)
+    }
+
     async fn reap_worker(&self, execution_id: &str) {
         boss_engine_runtime::stale_worker_sweep::StaleWorkerReaper::reap_worker(self.inner.as_ref(), execution_id)
             .await;

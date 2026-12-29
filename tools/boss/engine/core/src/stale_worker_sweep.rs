@@ -562,6 +562,11 @@ pub enum StaleReapCleanupOutcome {
 /// another retire path that skipped teardown).
 #[async_trait::async_trait]
 pub trait StaleWorkerReaper: Send + Sync {
+    /// Runtime emergency switch for recording new deliberate stop intents.
+    fn record_worker_stop(&self) -> bool {
+        true
+    }
+
     /// Kill the worker process tree for `execution_id` and release its
     /// pane/slot. Idempotent: a worker already gone is a no-op.
     async fn reap_worker(&self, execution_id: &str);
@@ -1612,11 +1617,16 @@ pub async fn recover_wedged_worker(
     } = deps;
     let execution_id = &state.run_id;
 
-    let orphan_result = match report.reap_guardrail {
-        Some(reap_guardrail) => {
-            work_db.mark_execution_orphaned_with_stale_reap(execution_id, report.reason, reap_guardrail)
+    let record_stop = reaper.record_worker_stop();
+    let orphan_result = if record_stop {
+        work_db.mark_execution_stopping(execution_id, report.reason, report.reap_guardrail)
+    } else {
+        match report.reap_guardrail {
+            Some(reap_guardrail) => {
+                work_db.mark_execution_orphaned_with_stale_reap(execution_id, report.reason, reap_guardrail)
+            }
+            None => work_db.mark_execution_orphaned(execution_id, report.reason),
         }
-        None => work_db.mark_execution_orphaned(execution_id, report.reason),
     };
     if let Err(err) = orphan_result {
         tracing::warn!(
@@ -1654,7 +1664,9 @@ pub async fn recover_wedged_worker(
     .await;
 
     // Token-verified / process-tree reap.
-    if let StaleReapCleanupOutcome::Failed { detail } = reaper.reap_worker_with_outcome(execution_id).await {
+    if let StaleReapCleanupOutcome::Failed { detail } =
+        crate::worker_stop::reap_recorded_worker(work_db, reaper, execution_id).await
+    {
         record_stale_reap_cleanup_failure(
             work_db,
             execution_id,
@@ -1663,6 +1675,9 @@ pub async fn recover_wedged_worker(
             now_epoch_secs,
             detail,
         );
+        if record_stop {
+            return false;
+        }
     }
 
     // Release engine bookkeeping immediately after pane teardown (also rescans
@@ -1944,7 +1959,13 @@ async fn run_cadence_fallback(
         .slot_id(state.slot_id)
         .detail(&reason)
         .build();
-    if let Err(err) = work_db.mark_execution_orphaned_with_stale_reap(execution_id, &reason, reap_guardrail) {
+    let record_stop = reaper.record_worker_stop();
+    let orphan_result = if record_stop {
+        work_db.mark_execution_stopping(execution_id, &reason, Some(reap_guardrail))
+    } else {
+        work_db.mark_execution_orphaned_with_stale_reap(execution_id, &reason, reap_guardrail)
+    };
+    if let Err(err) = orphan_result {
         tracing::warn!(
             execution_id,
             ?err,
@@ -2009,7 +2030,9 @@ async fn run_cadence_fallback(
     // This must precede any lease release; a lease freed while the
     // process lives is what turned the false cancel into a
     // workspace-sharing catastrophe.
-    if let StaleReapCleanupOutcome::Failed { detail } = reaper.reap_worker_with_outcome(execution_id).await {
+    if let StaleReapCleanupOutcome::Failed { detail } =
+        crate::worker_stop::reap_recorded_worker(work_db, reaper, execution_id).await
+    {
         record_stale_reap_cleanup_failure(
             work_db,
             execution_id,
@@ -2018,6 +2041,9 @@ async fn run_cadence_fallback(
             now_epoch_secs,
             detail,
         );
+        if record_stop {
+            return;
+        }
     }
 
     // Release the worker pool slot so the orphan sweep detects the

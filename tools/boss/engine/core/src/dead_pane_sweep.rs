@@ -185,6 +185,17 @@ pub async fn run_one_pass(
     let now_epoch_secs = boss_engine_utils::epoch_time::now_epoch_secs();
     let live_states = coordinator.live_worker_states();
 
+    // Interrupted teardown is durable and must be retried even without a pid
+    // or a recent terminal row. The convergence owner serializes each retry.
+    match work_db.interrupted_worker_stops() {
+        Ok(ids) => {
+            for id in ids {
+                convergence.converge_live_worker(&id, "interrupted_worker_stop").await;
+            }
+        }
+        Err(err) => tracing::warn!(?err, "pane-death sweep: could not load interrupted stops"),
+    }
+
     let db = work_db.clone();
     let candidates = match crate::work::db_diagnostics::spawn_blocking(move || {
         db.list_non_terminal_executions_with_local_shell_pid()
