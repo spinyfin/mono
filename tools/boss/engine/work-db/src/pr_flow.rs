@@ -1083,22 +1083,6 @@ impl WorkDb {
         // the row looking failed when it is waiting on a human.
         let mut pending = PendingEvents::new();
         let auto_split = question.filter(|q| q.answer_type.over_limit_split().is_some());
-        let auto_applied = if let (Some(question), Some(task)) = (
-            auto_split,
-            query_task(&tx, &work_item_id)?.filter(|task| task.deleted_at.is_none()),
-        ) {
-            super::prerequisite_question::try_auto_apply_over_limit_split(
-                &mut pending,
-                &mut tx,
-                &task,
-                execution_id,
-                question,
-                &now,
-            )?
-            .is_some()
-        } else {
-            false
-        };
         // An edge may have answered the declaration before this completion
         // terminalized the asking run. Do not create a fallback or park again.
         let edge_answer = tx.query_row(
@@ -1118,7 +1102,7 @@ impl WorkDb {
         //   and therefore DOES get the cause and waiting text.
         // - Gated by the `owner_question_neutral_run` kill switch.
         let owner_question_neutral = crate::post_start_streak::owner_question_neutral_run_enabled(&tx)?;
-        let awaiting_answer_text = (owner_question_neutral && edge_answer.is_none() && !auto_applied)
+        let mut awaiting_answer_text = (owner_question_neutral && edge_answer.is_none())
             .then_some(worker_question)
             .flatten()
             .map(|question| format!("Waiting for an answer: {}", question.text.trim()));
@@ -1149,6 +1133,33 @@ impl WorkDb {
                  WHERE id = ?1",
                 params![execution_id, now, failure_error],
             )?;
+        }
+        // Finish the asking run before linking a dependency: parking a live
+        // run would cancel it and could queue an unintended continuation.
+        let auto_applied = if let (Some(question), Some(task)) = (
+            auto_split,
+            query_task(&tx, &work_item_id)?.filter(|task| task.deleted_at.is_none()),
+        ) {
+            super::prerequisite_question::try_auto_apply_over_limit_split(
+                &mut pending,
+                &mut tx,
+                &task,
+                execution_id,
+                question,
+                &now,
+            )?
+            .is_some()
+        } else {
+            false
+        };
+        if auto_applied {
+            // Accepted splits have their own revocable churn exemption. Updating
+            // the cause also refreshes Sol accounting and the failure streak.
+            tx.execute(
+                "UPDATE work_executions SET terminal_cause = NULL, last_error = ?2 WHERE id = ?1",
+                params![execution_id, failure_error],
+            )?;
+            awaiting_answer_text = None;
         }
         let failure_error = awaiting_answer_text.unwrap_or(failure_error);
         if let Some(record) = &edge_answer {
