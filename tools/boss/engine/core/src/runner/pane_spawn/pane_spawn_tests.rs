@@ -642,6 +642,12 @@ async fn writes_initial_prompt_to_workspace_dot_claude() {
     );
 }
 
+/// The real Codex CLI can take longer than the production 10s to answer the
+/// hook-trust query on a loaded CI host.
+fn pinned_codex_driver(binary: PathBuf) -> crate::driver::CodexDriver {
+    crate::driver::CodexDriver::with_hook_trust_binary(binary).and_observe_timeout(std::time::Duration::from_secs(45))
+}
+
 /// Decode the exact payload carried on `command` for `channel`
 /// (`--append-system-prompt`, `--rules`, or Codex's `-c developer_instructions=...`),
 /// returning `None` when that channel does not appear in the launch args.
@@ -721,7 +727,7 @@ async fn assert_driver_retired_instruction_channel_absence(
         let binary = PathBuf::from(std::env::var_os("BOSS_TEST_CODEX").expect("Bazel provides pinned Codex"))
             .canonicalize()
             .unwrap();
-        runner.set_driver(Arc::new(crate::driver::CodexDriver::with_hook_trust_binary(binary)));
+        runner.set_driver(Arc::new(pinned_codex_driver(binary)));
     }
 
     runner
@@ -1574,7 +1580,7 @@ async fn every_execution_kind_yields_worker_pane_alive() {
             let binary = PathBuf::from(std::env::var_os("BOSS_TEST_CODEX").expect("Bazel provides pinned Codex"))
                 .canonicalize()
                 .unwrap();
-            runner.set_driver(Arc::new(crate::driver::CodexDriver::with_hook_trust_binary(binary)));
+            runner.set_driver(Arc::new(pinned_codex_driver(binary)));
             execution.id = guide_execution.id.clone();
             execution.work_item_id = guide_execution.work_item_id.clone();
             repo.worker.as_path()
