@@ -8,7 +8,10 @@ use boss_client_grpc::{
     ClientServer, ClientServerStart, EngineHealth, EngineStatus, NavigatorProductSnapshot, ProductSummary,
     RunningServer, board_service, review_guide as client_review_guide,
 };
-use boss_feature_flags::{CLIENT_MERGE_WHEN_READY_FLAG, CLIENT_REVIEW_GUIDE_FLAG, CLIENT_WORK_ITEM_SCREENSHOTS_FLAG};
+use boss_feature_flags::{
+    CLIENT_MERGE_WHEN_READY_FLAG, CLIENT_OWNER_QUESTIONS_FLAG, CLIENT_REVIEW_GUIDE_FLAG,
+    CLIENT_WORK_ITEM_SCREENSHOTS_FLAG,
+};
 use boss_work_db::MAIN_COORDINATOR_INSTANCE_ID;
 
 const BOARD_CHANGE_CHANNEL_CAPACITY: usize = 1024;
@@ -100,11 +103,22 @@ impl BoardRuntime for AppBoardRuntime {
             } else {
                 None
             };
+            let owner_questions_by_root = if runtime.state.feature_flags.is_enabled(CLIENT_OWNER_QUESTIONS_FLAG) {
+                boss_client_grpc::owner_questions::group_by_root(tree.tasks.iter().chain(&tree.chores))
+            } else {
+                std::collections::HashMap::new()
+            };
             let cards = tree
                 .tasks
                 .iter()
                 .chain(&tree.chores)
-                .filter_map(|task| board_service::navigator_card_from_task_with_merge(task, true, merge_facts.as_ref()))
+                .filter_map(|task| {
+                    let summaries = owner_questions_by_root
+                        .get(task.id.as_str())
+                        .map(|family| family.summaries.as_slice())
+                        .unwrap_or(&[]);
+                    board_service::navigator_card_from_task_with_facts(task, true, merge_facts.as_ref(), summaries)
+                })
                 .collect();
             Ok(NavigatorProductSnapshot {
                 revision: *revision,
@@ -150,6 +164,8 @@ impl BoardRuntime for AppBoardRuntime {
                     ))));
                 }
             };
+            let owner_questions_enabled = runtime.state.feature_flags.is_enabled(CLIENT_OWNER_QUESTIONS_FLAG);
+            let mut full_owner_questions = Vec::new();
             let root_card = runtime.load_tree(&task.product_id).ok().and_then(|loaded| {
                 let (_, tree) = loaded.value.as_ref().ok()?;
                 let root_id = tree
@@ -160,6 +176,15 @@ impl BoardRuntime for AppBoardRuntime {
                     .and_then(|candidate| candidate.navigator.as_deref())
                     .map(|projection| projection.root_task_id.as_str())
                     .unwrap_or(task.id.as_str());
+                let summaries = if owner_questions_enabled {
+                    let mut grouped =
+                        boss_client_grpc::owner_questions::group_by_root(tree.tasks.iter().chain(&tree.chores));
+                    let family_questions = grouped.remove(root_id).unwrap_or_default();
+                    full_owner_questions = family_questions.full;
+                    family_questions.summaries
+                } else {
+                    Vec::new()
+                };
                 let merge_facts = if runtime.state.feature_flags.is_enabled(CLIENT_MERGE_WHEN_READY_FLAG) {
                     runtime
                         .state
@@ -174,29 +199,17 @@ impl BoardRuntime for AppBoardRuntime {
                     .chain(&tree.chores)
                     .find(|candidate| candidate.id == root_id)
                     .and_then(|root| {
-                        board_service::navigator_card_from_task_with_merge(root, false, merge_facts.as_ref())
+                        board_service::navigator_card_from_task_with_facts(
+                            root,
+                            false,
+                            merge_facts.as_ref(),
+                            &summaries,
+                        )
                     })
             });
             let mut item = board_service::work_item_from_task(&task, root_card);
-            item.screenshots_available = if runtime
-                .state
-                .feature_flags
-                .is_enabled(CLIENT_WORK_ITEM_SCREENSHOTS_FLAG)
-            {
-                let root_id = runtime
-                    .state
-                    .work_db
-                    .get_revision_chain_root_task_id(&task.id)
-                    .unwrap_or_else(|| task.id.clone());
-                runtime
-                    .state
-                    .work_db
-                    .list_work_attachments_for_chain(&root_id)
-                    .map(|attachments| !attachments.is_empty())
-                    .unwrap_or(false)
-            } else {
-                false
-            };
+            item.screenshots_available = runtime.screenshots_available(&task.id);
+            item.owner_questions = full_owner_questions;
             if runtime.state.feature_flags.is_enabled(CLIENT_REVIEW_GUIDE_FLAG) {
                 let root_id = item.root_id.clone();
                 match runtime.state.work_db.lookup_review_guide_summary(&root_id, None) {

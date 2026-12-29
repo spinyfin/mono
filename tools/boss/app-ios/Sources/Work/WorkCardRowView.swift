@@ -12,10 +12,23 @@ private enum WorkCardRowMetrics {
     static let rowInsets = EdgeInsets(top: 12, leading: 16, bottom: 12, trailing: 16)
 }
 
-/// Compact read-only card row shared by In Progress and Ready to Merge lists.
+/// One grouped section inside `WorkSectionListView`.
+struct WorkListSection: Identifiable {
+    let id: String
+    let title: String?
+    let cards: [Boss_Client_V1_NavigatorCard]
+    var showsOwnerQuestions: Bool = false
+}
+
+/// Compact read-only card row shared by In Progress, Review, and Merging lists.
 struct WorkCardRowView: View {
     let card: Boss_Client_V1_NavigatorCard
+    var showsOwnerQuestions: Bool = false
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+
+    private var visibleQuestions: [Boss_Client_V1_OwnerQuestionSummary] {
+        showsOwnerQuestions ? card.ownerQuestions : []
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: WorkCardRowMetrics.titleToDetailsSpacing) {
@@ -24,6 +37,10 @@ struct WorkCardRowView: View {
                 .foregroundStyle(.primary)
                 .lineLimit(2)
                 .frame(maxWidth: .infinity, alignment: .leading)
+
+            if let first = visibleQuestions.first {
+                questionSummaryView(first, totalCount: visibleQuestions.count)
+            }
 
             if hasDetailsRow {
                 detailsRow
@@ -38,6 +55,33 @@ struct WorkCardRowView: View {
         .frame(maxWidth: .infinity, minHeight: WorkCardRowMetrics.minHeight, alignment: .leading)
         .contentShape(Rectangle())
         .accessibilityElement(children: .combine)
+    }
+
+    @ViewBuilder
+    private func questionSummaryView(_ first: Boss_Client_V1_OwnerQuestionSummary, totalCount: Int) -> some View {
+        VStack(alignment: .leading, spacing: 3) {
+            HStack(spacing: 6) {
+                StatusBadgeView(
+                    badge: .init(
+                        label: totalCount == 1 ? "Question" : "\(totalCount) questions",
+                        systemImage: "questionmark.circle.fill",
+                        tone: .warning
+                    ),
+                    allowsWrapping: detailsAllowWrapping
+                )
+                if visibleQuestions.contains(where: { $0.preparing }) {
+                    Text("Preparing explanation…")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(detailsAllowWrapping ? nil : 1)
+                }
+            }
+            Text(OwnerQuestionFormatting.rowPreview(first))
+                .font(.subheadline)
+                .foregroundStyle(.secondary)
+                .lineLimit(detailsAllowWrapping ? nil : 2)
+                .fixedSize(horizontal: false, vertical: true)
+        }
     }
 
     /// Accessibility sizes wrap; default sizes stay on one line and shorten chips.
@@ -99,9 +143,12 @@ struct WorkCardRowView: View {
     }
 
     private var idAndReasonLabel: String? {
+        let hideReason = reasonRepeatsActivity
+            || card.reasonLabel.isEmpty
+            || (!visibleQuestions.isEmpty && card.reasonLabel.caseInsensitiveCompare("question") == .orderedSame)
         let parts = [
             WorkPresentation.shortIDLabel(card.shortID),
-            reasonRepeatsActivity || card.reasonLabel.isEmpty ? nil : card.reasonLabel,
+            hideReason ? nil : card.reasonLabel,
         ].compactMap { $0 }
         guard !parts.isEmpty else { return nil }
         return parts.joined(separator: " · ")
@@ -198,11 +245,11 @@ struct StatusBadgeView: View {
     }
 }
 
-/// Shared list shell for the read-only In Progress and Ready to Merge tabs.
+/// Shared list shell for the read-only In Progress, Review, and Merging tabs.
 struct WorkSectionListView: View {
     @Bindable var board: WorkBoardViewModel
     let title: String
-    let cards: [Boss_Client_V1_NavigatorCard]
+    let sections: [WorkListSection]
     let emptyTitle: String
     let emptySystemImage: String
     let emptyDescription: String
@@ -210,6 +257,50 @@ struct WorkSectionListView: View {
     let onAskCoordinator: (String) -> Void
 
     @State private var selectedCard: Boss_Client_V1_NavigatorCard?
+
+    init(
+        board: WorkBoardViewModel,
+        title: String,
+        cards: [Boss_Client_V1_NavigatorCard],
+        emptyTitle: String,
+        emptySystemImage: String,
+        emptyDescription: String,
+        products: [Boss_Client_V1_ProductSummary],
+        onAskCoordinator: @escaping (String) -> Void
+    ) {
+        self.board = board
+        self.title = title
+        self.sections = cards.isEmpty ? [] : [WorkListSection(id: "default", title: nil, cards: cards)]
+        self.emptyTitle = emptyTitle
+        self.emptySystemImage = emptySystemImage
+        self.emptyDescription = emptyDescription
+        self.products = products
+        self.onAskCoordinator = onAskCoordinator
+    }
+
+    init(
+        board: WorkBoardViewModel,
+        title: String,
+        sections: [WorkListSection],
+        emptyTitle: String,
+        emptySystemImage: String,
+        emptyDescription: String,
+        products: [Boss_Client_V1_ProductSummary],
+        onAskCoordinator: @escaping (String) -> Void
+    ) {
+        self.board = board
+        self.title = title
+        self.sections = sections
+        self.emptyTitle = emptyTitle
+        self.emptySystemImage = emptySystemImage
+        self.emptyDescription = emptyDescription
+        self.products = products
+        self.onAskCoordinator = onAskCoordinator
+    }
+
+    private var hasCards: Bool {
+        sections.contains { !$0.cards.isEmpty }
+    }
 
     var body: some View {
         NavigationStack {
@@ -254,10 +345,10 @@ struct WorkSectionListView: View {
 
     @ViewBuilder private var content: some View {
         switch board.status {
-        case .idle where cards.isEmpty, .connecting where cards.isEmpty:
+        case .idle where !hasCards, .connecting where !hasCards:
             ProgressView("Loading \(title.lowercased())…")
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
-        case .failed(let message) where cards.isEmpty:
+        case .failed(let message) where !hasCards:
             ContentUnavailableView {
                 Label("Could not load \(title.lowercased())", systemImage: "exclamationmark.triangle")
             } description: {
@@ -265,20 +356,20 @@ struct WorkSectionListView: View {
             } actions: {
                 Button("Retry") { board.resume() }
             }
-        case .upgradeRequired(let message) where cards.isEmpty:
+        case .upgradeRequired(let message) where !hasCards:
             ContentUnavailableView(
                 "Update required",
                 systemImage: "arrow.down.app",
                 description: Text(message.isEmpty ? "Update Boss iOS to view work items." : message)
             )
-        case .unauthorized where cards.isEmpty:
+        case .unauthorized where !hasCards:
             ContentUnavailableView(
                 "Device unpaired",
                 systemImage: "lock.slash",
                 description: Text("Pair this iPhone again to view work items.")
             )
         default:
-            if cards.isEmpty {
+            if !hasCards {
                 ContentUnavailableView(
                     emptyTitle,
                     systemImage: emptySystemImage,
@@ -286,15 +377,26 @@ struct WorkSectionListView: View {
                 )
             } else {
                 List {
-                    Section {
-                        ForEach(cards) { card in
-                            Button {
-                                selectedCard = card
-                            } label: {
-                                WorkCardRowView(card: card)
+                    ForEach(sections) { section in
+                        if !section.cards.isEmpty {
+                            Section {
+                                ForEach(section.cards) { card in
+                                    Button {
+                                        selectedCard = card
+                                    } label: {
+                                        WorkCardRowView(
+                                            card: card,
+                                            showsOwnerQuestions: section.showsOwnerQuestions
+                                        )
+                                    }
+                                    .buttonStyle(.plain)
+                                    .listRowInsets(WorkCardRowMetrics.rowInsets)
+                                }
+                            } header: {
+                                if let header = section.title {
+                                    Text(header)
+                                }
                             }
-                            .buttonStyle(.plain)
-                            .listRowInsets(WorkCardRowMetrics.rowInsets)
                         }
                     }
                 }

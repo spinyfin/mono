@@ -18,9 +18,13 @@ use crate::auth_interceptor::{CallerIdentity, ClientAuthInterceptor, LocalPeerCl
 use crate::coordinator_service::buffered_stream_with_shutdown;
 use crate::limits::ClientApiLimits;
 use crate::method_policy::MethodPolicy;
+use crate::owner_questions;
 use crate::review_guide::{chunks_from_response, refuse_unary_oversize};
 use crate::stream_gate::{RemoteStreamGate, gated_replay};
-use boss_feature_flags::{CLIENT_MERGE_WHEN_READY_FLAG, CLIENT_REVIEW_GUIDE_FLAG, CLIENT_WORK_ITEM_SCREENSHOTS_FLAG};
+use boss_feature_flags::{
+    CLIENT_MERGE_WHEN_READY_FLAG, CLIENT_OWNER_QUESTIONS_FLAG, CLIENT_REVIEW_GUIDE_FLAG,
+    CLIENT_WORK_ITEM_SCREENSHOTS_FLAG,
+};
 use boss_protocol_client::Validate;
 
 /// Per-operation caller policies for `BoardService`.
@@ -176,11 +180,13 @@ pub trait BoardRuntime: Send + Sync {
 }
 
 /// Deduplicated section filter derived from `WatchNavigatorRequest.sections`.
-/// Empty request sections select both v1 sections (`Ready` and `Working`).
+/// Empty request sections select both v1 sections (`Ready` and `Working`) so
+/// older clients never receive `NAVIGATOR_SECTION_NEEDS_ATTENTION`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SectionFilter {
     ready: bool,
     working: bool,
+    needs_attention: bool,
 }
 
 impl SectionFilter {
@@ -189,24 +195,32 @@ impl SectionFilter {
             return Self {
                 ready: true,
                 working: true,
+                needs_attention: false,
             };
         }
         let mut ready = false;
         let mut working = false;
+        let mut needs_attention = false;
         for section in sections {
             match NavigatorSection::try_from(*section) {
                 Ok(NavigatorSection::Ready) => ready = true,
                 Ok(NavigatorSection::Working) => working = true,
+                Ok(NavigatorSection::NeedsAttention) => needs_attention = true,
                 Ok(NavigatorSection::Unspecified) | Err(_) => {}
             }
         }
-        Self { ready, working }
+        Self {
+            ready,
+            working,
+            needs_attention,
+        }
     }
 
     pub fn matches(self, section: i32) -> bool {
         match NavigatorSection::try_from(section) {
             Ok(NavigatorSection::Ready) => self.ready,
             Ok(NavigatorSection::Working) => self.working,
+            Ok(NavigatorSection::NeedsAttention) => self.needs_attention,
             Ok(NavigatorSection::Unspecified) | Err(_) => false,
         }
     }
@@ -670,10 +684,12 @@ impl board_service_server::BoardService for Boards {
             .await
             .map_err(|error| *error)?;
         let flags = self.auth.flags.clone();
-        if !flags.is_enabled(CLIENT_MERGE_WHEN_READY_FLAG) {
-            for frame in &mut catch_up {
+        let include_questions = filter.needs_attention && flags.is_enabled(CLIENT_OWNER_QUESTIONS_FLAG);
+        for frame in &mut catch_up {
+            if !flags.is_enabled(CLIENT_MERGE_WHEN_READY_FLAG) {
                 strip_merge_from_frame(frame);
             }
+            owner_questions::strip_owner_questions_from_frame(frame, include_questions);
         }
         let mut cursor_state = StreamCursor::default();
         for frame in &catch_up {
@@ -716,6 +732,10 @@ impl board_service_server::BoardService for Boards {
                                 if !stream_flags.is_enabled(CLIENT_MERGE_WHEN_READY_FLAG) {
                                     strip_merge_from_frame(&mut frame);
                                 }
+                                owner_questions::strip_owner_questions_from_frame(
+                                    &mut frame,
+                                    filter.needs_attention && stream_flags.is_enabled(CLIENT_OWNER_QUESTIONS_FLAG),
+                                );
                                 cursor_state.observe_frame(&frame);
                                 gate.check().map_err(|error| *error)?;
                                 yield frame;
@@ -726,6 +746,10 @@ impl board_service_server::BoardService for Boards {
                         if !stream_flags.is_enabled(CLIENT_MERGE_WHEN_READY_FLAG) {
                             strip_merge_from_frame(&mut frame);
                         }
+                        owner_questions::strip_owner_questions_from_frame(
+                            &mut frame,
+                            filter.needs_attention && stream_flags.is_enabled(CLIENT_OWNER_QUESTIONS_FLAG),
+                        );
                         cursor_state.observe_frame(&frame);
                         yield frame;
                     }
@@ -738,6 +762,10 @@ impl board_service_server::BoardService for Boards {
                             if !stream_flags.is_enabled(CLIENT_MERGE_WHEN_READY_FLAG) {
                                 strip_merge_from_frame(&mut frame);
                             }
+                            owner_questions::strip_owner_questions_from_frame(
+                                &mut frame,
+                                filter.needs_attention && stream_flags.is_enabled(CLIENT_OWNER_QUESTIONS_FLAG),
+                            );
                             cursor_state.observe_frame(&frame);
                             gate.check().map_err(|error| *error)?;
                             yield frame;
@@ -753,6 +781,10 @@ impl board_service_server::BoardService for Boards {
                             if !stream_flags.is_enabled(CLIENT_MERGE_WHEN_READY_FLAG) {
                                 strip_merge_from_frame(&mut frame);
                             }
+                            owner_questions::strip_owner_questions_from_frame(
+                                &mut frame,
+                                filter.needs_attention && stream_flags.is_enabled(CLIENT_OWNER_QUESTIONS_FLAG),
+                            );
                             cursor_state.observe_frame(&frame);
                             gate.check().map_err(|error| *error)?;
                             yield frame;
@@ -799,6 +831,9 @@ impl board_service_server::BoardService for Boards {
         }
         if !self.auth.flags.is_enabled(CLIENT_WORK_ITEM_SCREENSHOTS_FLAG) {
             item.screenshots_available = false;
+        }
+        if !self.auth.flags.is_enabled(CLIENT_OWNER_QUESTIONS_FLAG) {
+            owner_questions::strip_owner_questions_from_work_item(&mut item);
         }
         Ok(Response::new(item))
     }
@@ -1016,7 +1051,7 @@ fn filtered_card_map(cards: Vec<NavigatorCard>) -> BTreeMap<String, NavigatorCar
         .filter(|card| {
             matches!(
                 NavigatorSection::try_from(card.section),
-                Ok(NavigatorSection::Ready | NavigatorSection::Working)
+                Ok(NavigatorSection::Ready | NavigatorSection::Working | NavigatorSection::NeedsAttention)
             )
         })
         .map(|card| (card.root_id.clone(), card))
@@ -1164,9 +1199,27 @@ pub fn navigator_card_from_task_with_merge(
     only_v1_sections: bool,
     merge_facts: Option<&boss_work_db::BoardMergeFacts>,
 ) -> Option<NavigatorCard> {
+    navigator_card_from_task_with_facts(task, only_v1_sections, merge_facts, &[])
+}
+
+/// Like [`navigator_card_from_task_with_merge`], also attaching family open
+/// owner-question summaries. Open owner questions take precedence over active
+/// merges, Working, and Ready placement, setting `section` to
+/// `NAVIGATOR_SECTION_NEEDS_ATTENTION` and `sort_key` to oldest question first.
+pub fn navigator_card_from_task_with_facts(
+    task: &boss_protocol::Task,
+    only_v1_sections: bool,
+    merge_facts: Option<&boss_work_db::BoardMergeFacts>,
+    owner_questions: &[OwnerQuestionSummary],
+) -> Option<NavigatorCard> {
     let projection = task.navigator.as_deref()?;
     let root = projection.root.as_ref()?;
-    let mut section = proto_navigator_section(root.section);
+    let has_open_questions = !owner_questions.is_empty();
+    let mut section = if has_open_questions {
+        NavigatorSection::NeedsAttention
+    } else {
+        proto_navigator_section(root.section)
+    };
     if section == NavigatorSection::Unspecified
         && merge_facts.is_some()
         && crate::merge_status::retain_in_ready_section(task)
@@ -1213,16 +1266,20 @@ pub fn navigator_card_from_task_with_merge(
         .map(|status| status.tone.clone())
         .unwrap_or_default();
     let merge = merge_facts.map(|facts| crate::merge_status::work_item_merge_from_task(task, facts));
-    let sort_key = merge
-        .as_ref()
-        .filter(|merge| {
-            matches!(
-                merge.state(),
-                MergeState::Requested | MergeState::Waiting | MergeState::InQueue | MergeState::Merged
-            )
-        })
-        .map(|_| crate::merge_status::merging_sort_key(task))
-        .unwrap_or_else(|| root.sort_key.clone());
+    let sort_key = if has_open_questions {
+        owner_questions::sort_key(owner_questions, &projection.root_task_id)
+    } else {
+        merge
+            .as_ref()
+            .filter(|merge| {
+                matches!(
+                    merge.state(),
+                    MergeState::Requested | MergeState::Waiting | MergeState::InQueue | MergeState::Merged
+                )
+            })
+            .map(|_| crate::merge_status::merging_sort_key(task))
+            .unwrap_or_else(|| root.sort_key.clone())
+    };
     Some(NavigatorCard {
         root_id: projection.root_task_id.clone(),
         product_id: task.product_id.clone(),
@@ -1237,6 +1294,7 @@ pub fn navigator_card_from_task_with_merge(
         merge_readiness_tone,
         short_id: task.short_id.and_then(|id| u64::try_from(id).ok()),
         merge,
+        owner_questions: owner_questions.to_vec(),
     })
 }
 
@@ -1263,6 +1321,7 @@ pub fn work_item_from_task(task: &boss_protocol::Task, root_card: Option<Navigat
         short_id: task.short_id.and_then(|id| u64::try_from(id).ok()),
         review_guide: None,
         screenshots_available: task.has_attachments,
+        owner_questions: Vec::new(),
     }
 }
 
@@ -1306,6 +1365,7 @@ mod tests {
             merge_readiness_tone: String::new(),
             short_id: None,
             merge: None,
+            owner_questions: vec![],
         }
     }
 

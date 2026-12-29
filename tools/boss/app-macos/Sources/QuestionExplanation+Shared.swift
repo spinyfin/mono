@@ -5,6 +5,7 @@ import BossQuestionExplanation
 /// unqualified.
 typealias OperatorQuestionExplanation = BossQuestionExplanation.OperatorQuestionExplanation
 typealias FindingDecisionExplanation = BossQuestionExplanation.FindingDecisionExplanation
+typealias OperatorQuestionSummaryText = BossQuestionExplanation.OperatorQuestionSummaryText
 
 extension OperatorQuestionExplanation {
     /// Forwards the engine's two-path names as plain strings.

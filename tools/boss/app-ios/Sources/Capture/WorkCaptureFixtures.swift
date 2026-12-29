@@ -6,6 +6,7 @@ import CoreGraphics
 import Foundation
 import GRPCCore
 import ImageIO
+import Synchronization
 import UniformTypeIdentifiers
 
 enum FixtureScreenshotMode: Equatable {
@@ -30,7 +31,11 @@ struct FixtureBoardTransport: BoardTransport {
         case connectionLost
     }
 
-    var capabilities: [String] = [BoardCapabilities.reviewGuide, BoardCapabilities.mergeWhenReady]
+    var capabilities: [String] = [
+        BoardCapabilities.reviewGuide,
+        BoardCapabilities.mergeWhenReady,
+        BoardCapabilities.ownerQuestions,
+    ]
     var mergeBehavior: MergeBehavior = .unimplemented
     var screenshotMode: FixtureScreenshotMode = .none
 
@@ -58,6 +63,10 @@ struct FixtureBoardTransport: BoardTransport {
     }
 
     var scene: SimulatorCapture.Scene = .tabsReady
+    private final class FlagBox: Sendable {
+        let value = Mutex(false)
+    }
+    private let resolvedQuestionFlag = FlagBox()
 
     static var fixtureProducts: [Boss_Client_V1_ProductSummary] {
         var mono = Boss_Client_V1_ProductSummary()
@@ -90,12 +99,56 @@ struct FixtureBoardTransport: BoardTransport {
             if await deliver(first) {
                 _ = await deliver(second)
             }
+            if scene == .questionResolved, sections.contains(.needsAttention) {
+                try? await Task.sleep(for: .milliseconds(650))
+                resolvedQuestionFlag.value.withLock { $0 = true }
+                var resolvedCard = Self.questionCards(productID: productID)
+                    .first(where: { $0.rootID == Self.questionResolvedRootID })!
+                resolvedCard.section = .ready
+                resolvedCard.sortKey = "0-0001"
+                resolvedCard.reasonLabel = "Ready to merge"
+                resolvedCard.ownerQuestions = []
+                var deltaCursor = Boss_Client_V1_Cursor()
+                deltaCursor.epochID = "fixture-nav"
+                deltaCursor.seq = 2
+                var delta = Boss_Client_V1_NavigatorDelta()
+                delta.baseSeq = 1
+                delta.upsertedCards = [resolvedCard]
+                var frame = Boss_Client_V1_NavigatorFrame()
+                frame.cursor = deltaCursor
+                frame.body = .delta(delta)
+                _ = await deliver(frame)
+            }
             try await Task.sleep(for: .seconds(3600))
         }
     }
 
     func captureCards(productID: String) -> [Boss_Client_V1_NavigatorCard] {
         var cards = Self.fixtureCards(productID: productID)
+        let includeQuestions = capabilities.contains(BoardCapabilities.ownerQuestions)
+        switch scene {
+        case .reviewBothSections:
+            cards = Array(Self.questionCards(productID: productID).prefix(2)) + cards
+        case .reviewQuestionsOnly:
+            cards = Array(Self.questionCards(productID: productID).prefix(4))
+        case .reviewEmpty:
+            cards = []
+        case .reviewReadyOnly, .reviewNoCapability:
+            break
+        case .questionYesNo, .questionYesNoWait, .questionMultipleChoice, .questionPerItemChoice,
+            .questionCreatePrereq, .questionLinkPrereq, .questionPreparing, .questionResolved:
+            cards = Self.questionCards(productID: productID) + cards
+        default:
+            break
+        }
+        if !includeQuestions {
+            cards = cards.compactMap { card in
+                if card.section == .needsAttention { return nil }
+                var copy = card
+                copy.ownerQuestions = []
+                return copy
+            }
+        }
         if [.tabsMerging, .mergingSingle].contains(scene) {
             guard var queued = cards.first(where: { $0.rootID == Self.mergeInProgressRootID }) else { return cards }
             cards = cards.map { card in
@@ -139,7 +192,8 @@ struct FixtureBoardTransport: BoardTransport {
     }
 
     func getWorkItem(workItemID: String) async throws -> Boss_Client_V1_WorkItem {
-        guard let card = Self.fixtureCards(productID: "prod-mono").first(where: { $0.rootID == workItemID }) else {
+        let allCards = Self.questionCards(productID: "prod-mono") + Self.fixtureCards(productID: "prod-mono")
+        guard let card = allCards.first(where: { $0.rootID == workItemID }) else {
             throw RPCError(code: .notFound, message: "Work item not found.")
         }
         var item = Boss_Client_V1_WorkItem()
@@ -148,7 +202,7 @@ struct FixtureBoardTransport: BoardTransport {
         item.productID = card.productID
         item.title = card.title
         item.shortID = card.shortID
-        item.status = card.section == .ready ? "in_review" : "active"
+        item.status = card.section == .ready ? "in_review" : (card.section == .needsAttention ? "blocked" : "active")
         item.card = card
         item.descriptionMarkdown = """
             ## Summary
@@ -158,6 +212,19 @@ struct FixtureBoardTransport: BoardTransport {
             - Streams live card updates from `BoardService.WatchNavigator`.
             - Opens the pull request in Safari when available.
             """
+        if capabilities.contains(BoardCapabilities.ownerQuestions) {
+            let isResolved = scene == .questionResolved
+                && workItemID == Self.questionResolvedRootID
+                && resolvedQuestionFlag.value.withLock { $0 }
+            if !isResolved {
+                item.ownerQuestions = Self.fullQuestions(for: workItemID)
+            } else {
+                item.status = "in_review"
+                item.card.section = .ready
+                item.card.reasonLabel = "Ready to merge"
+                item.card.ownerQuestions = []
+            }
+        }
         if let summary = Self.summary(for: workItemID) {
             item.reviewGuide = summary
         }
@@ -691,6 +758,304 @@ struct FixtureBoardTransport: BoardTransport {
     static let mergeInProgressRootID = "task-ready-running"
     static let mergeBlockedRootID = "task-ready-failing-ci"
     static let mergeDroppedOutRootID = "task-ready-conflict"
+    static let questionYesNoRootID = "task-q-yes-no"
+    static let questionYesNoWaitRootID = "task-q-yes-no-wait"
+    static let questionMultipleChoiceRootID = "task-q-multiple-choice"
+    static let questionPerItemChoiceRootID = "task-q-per-item"
+    static let questionCreatePrereqRootID = "task-q-create-prereq"
+    static let questionLinkPrereqRootID = "task-q-link-prereq"
+    static let questionPreparingRootID = "task-q-preparing"
+    static let questionResolvedRootID = "task-q-resolved"
+
+    static func summaryFromQuestion(_ question: Boss_Client_V1_OwnerQuestion) -> Boss_Client_V1_OwnerQuestionSummary {
+        var summary = Boss_Client_V1_OwnerQuestionSummary()
+        summary.questionID = question.questionID
+        summary.workItemID = question.workItemID
+        summary.text = question.text
+        summary.kind = question.kind
+        summary.askedAt = question.askedAt
+        summary.preparing = question.preparing
+        summary.contentVersion = question.contentVersion
+        return summary
+    }
+
+    static func questionCards(productID: String) -> [Boss_Client_V1_NavigatorCard] {
+        let specs: [(rootID: String, shortID: UInt64, title: String, pr: Int, sortKey: String, merging: Bool)] = [
+            (questionCreatePrereqRootID, 1621, "Split client protocol update into smaller PRs", 1482, "0|0001|a", false),
+            (questionPerItemChoiceRootID, 1624, "Address review findings on cache invalidation", 1485, "0|0002|b", true),
+            (questionPreparingRootID, 1627, "Decide fallback for empty review guides", 1488, "0|0003|c", false),
+            (questionYesNoRootID, 1629, "Keep existing pairing link expiry window", 1490, "0|0004|d", false),
+            (questionYesNoWaitRootID, 1630, "Ship push notification entitlement update", 1491, "0|0005|e", false),
+            (questionMultipleChoiceRootID, 1631, "Choose retry policy for board stream reconnects", 1492, "0|0006|f", false),
+            (questionLinkPrereqRootID, 1632, "Wait for shared table layout helper", 1493, "0|0007|g", false),
+            (questionResolvedRootID, 1633, "Confirm banner wording for unpaired devices", 1494, "0|0008|h", false),
+        ]
+        return specs.map { spec in
+            var card = Boss_Client_V1_NavigatorCard()
+            card.rootID = spec.rootID
+            card.productID = productID
+            card.shortID = spec.shortID
+            card.title = spec.title
+            card.section = .needsAttention
+            card.sortKey = spec.sortKey
+            card.reasonLabel = "Question"
+            card.prURL = "https://github.com/spinyfin/mono/pull/\(spec.pr)"
+            card.ciStatus = "passing"
+            if spec.merging {
+                card.mergeReadiness = "Merge: in queue"
+                card.mergeReadinessTone = "progress"
+                card.merge.state = .inQueue
+                card.merge.detail = "Queued behind PR #1480; paused on open question."
+            }
+            card.ownerQuestions = fullQuestions(for: spec.rootID).map(summaryFromQuestion)
+            return card
+        }
+    }
+
+    static func fullQuestions(for rootID: String) -> [Boss_Client_V1_OwnerQuestion] {
+        let now = Date()
+        func iso(minutesAgo: TimeInterval) -> String {
+            ISO8601DateFormatter().string(from: now.addingTimeInterval(-minutesAgo * 60))
+        }
+        switch rootID {
+        case questionYesNoRootID:
+            var q = Boss_Client_V1_OwnerQuestion()
+            q.questionID = "oq-yes-no"
+            q.workItemID = rootID
+            q.text = "Keep the 15-minute expiry window for pairing links?"
+            q.kind = .yesNo
+            q.askedAt = iso(minutesAgo: 42)
+            q.contentVersion = "v1-yn"
+            q.explanation = """
+                Context:
+                Pairing links currently expire after 15 minutes. Shortening the window to 5 minutes adds a failure case when someone copies a link from Mac to iPhone.
+                Yes:
+                Keep the 15-minute expiry window and finish the pull request as written.
+                No:
+                Shorten the expiry window to 5 minutes and add a countdown label in the pairing sheet.
+                Recommendation:
+                Yes, keeping 15 minutes matches the existing Mac pairing flow and avoids unnecessary churn.
+                Details:
+                Checked `pairing_invite.rs`: `INVITE_TTL_SECS = 900`. All existing unit tests expect 900s.
+                """
+            return [q]
+        case questionYesNoWaitRootID:
+            var q = Boss_Client_V1_OwnerQuestion()
+            q.questionID = "oq-yes-no-wait"
+            q.workItemID = rootID
+            q.text = "Merge the entitlement change before provisioning is updated?"
+            q.kind = .yesNoWait
+            q.askedAt = iso(minutesAgo: 28)
+            q.contentVersion = "v1-ynw"
+            var task = Boss_Client_V1_OwnerQuestionPrerequisiteTask()
+            task.name = "Enable Push Notifications in Apple Developer portal"
+            task.brief = "Turn on the capability for `dev.spinyfin.bossios` and download the updated provisioning profile."
+            task.confirmedByPerson = true
+            q.prerequisiteTask = task
+            q.explanation = """
+                Context:
+                The simulator build passes with the new entitlement, but physical-device signing requires the matching capability on the provisioning profile.
+                Yes:
+                Merge now and update the provisioning profile before the next device build.
+                No:
+                Create a reminder task for you to update the profile and hold this PR until it is done.
+                Recommendation:
+                I recommend No, wait so physical-device installs do not break on main.
+                """
+            return [q]
+        case questionMultipleChoiceRootID:
+            var q = Boss_Client_V1_OwnerQuestion()
+            q.questionID = "oq-multiple-choice"
+            q.workItemID = rootID
+            q.text = "Which backoff policy should the board stream use after a disconnect?"
+            q.kind = .multipleChoice
+            q.askedAt = iso(minutesAgo: 19)
+            q.contentVersion = "v1-mc"
+            q.choices = [
+                "Exponential with jitter (1s to 30s)",
+                "Fixed 5-second retry",
+                "Wait for foreground or manual Retry",
+            ]
+            var deferral = Boss_Client_V1_OwnerQuestionScopeDeferral()
+            deferral.givesUp = "Manual-only retry leaves the board stale during brief Wi-Fi drops."
+            deferral.confirmEffect = "Applies the chosen retry policy on the phone stream."
+            var record = Boss_Client_V1_OwnerQuestionScopeDeferralRecord()
+            record.id = "rec-1"
+            record.workItemID = "task-backoff-metrics"
+            record.summary = "Add reconnect telemetry counters"
+            record.prURL = "https://github.com/spinyfin/mono/pull/1499"
+            record.reason = "Kept out of this behavior PR."
+            deferral.records = [record]
+            q.scopeDeferral = deferral
+            q.explanation = """
+                Context:
+                Brief tailnet transitions drop the HTTP/2 stream for a few seconds.
+                Exponential with jitter (1s to 30s):
+                Reconnects quickly after short drops while avoiding synchronized retries across devices.
+                Fixed 5-second retry:
+                Predictable recovery, slightly higher idle traffic during outages.
+                Wait for foreground or manual Retry:
+                Zero background retries, but stale rows stay on screen until tapped.
+                Recommendation:
+                I recommend Exponential with jitter (1s to 30s) because it matches the existing chat stream.
+                """
+            return [q]
+        case questionPerItemChoiceRootID:
+            var q = Boss_Client_V1_OwnerQuestion()
+            q.questionID = "oq-per-item"
+            q.workItemID = rootID
+            q.text = "Decide how to handle the two review findings on cache invalidation."
+            q.kind = .perItemChoice
+            q.askedAt = iso(minutesAgo: 55)
+            q.contentVersion = "v1-pic"
+            q.choices = ["Fix in this PR", "Accept: leave out of this PR"]
+            q.bulkLabels = ["Fix all", "Accept all"]
+            var subject = Boss_Client_V1_OwnerQuestionSubject()
+            subject.prNumber = 1485
+            subject.prURL = "https://github.com/spinyfin/mono/pull/1485"
+            subject.workItemID = rootID
+            subject.workItemName = "Address review findings on cache invalidation"
+            q.subject = subject
+            var f1 = Boss_Client_V1_OwnerQuestionChoiceItem()
+            f1.id = "F1"
+            f1.severity = "high"
+            f1.label = "Drop stale cached cards immediately when capability turns off"
+            f1.summary = "Cached question summaries stay visible until the next snapshot arrives."
+            f1.file = "tools/boss/app-ios/Sources/Work/WorkBoardViewModel.swift"
+            f1.sourceURL = "https://github.com/spinyfin/mono/pull/1485#discussion_r1"
+            f1.sourceLabel = "Review comment"
+            f1.recommendation = "Fix in this PR because the switch must clear cached question data on every frame."
+            f1.recommendedChoice = "Fix in this PR"
+            f1.evidence = "Reproduced by toggling owner-questions/1 off while the list remained open."
+            f1.detail = """
+                What this question is asking:
+                Whether to filter cached question cards on read when the capability flips off.
+                What the finding wants:
+                Check the capability flag when reading cards rather than waiting for the resubscribed snapshot.
+                What the scope increase would be:
+                About 6 lines in `WorkBoardViewModel.swift` plus one unit test.
+                What happens if you drop it:
+                Stale question rows briefly remain visible until the new snapshot replaces them.
+                Recommendation:
+                Fix in this PR
+                The fix is tiny and closes a real race with the off switch.
+                Details:
+                Observed on simulator disconnect/reconnect replay.
+                """
+            var f2 = Boss_Client_V1_OwnerQuestionChoiceItem()
+            f2.id = "F2"
+            f2.severity = "medium"
+            f2.label = "Extract shared relative-time formatter"
+            f2.summary = "Timestamp formatting mirrors the Mac helper in a second call site."
+            f2.file = "tools/boss/app-ios/Sources/Work/OwnerQuestionView.swift"
+            f2.sourceURL = "https://github.com/spinyfin/mono/pull/1485#discussion_r2"
+            f2.sourceLabel = "Review report"
+            f2.recommendation = "Accept: leave out of this PR to keep the diff focused."
+            f2.recommendedChoice = "Accept: leave out of this PR"
+            var sd = Boss_Client_V1_OwnerQuestionScopeDeferral()
+            sd.requiredByOriginalBrief = false
+            sd.givesUp = "Leaves a 3-line wrapper in OwnerQuestionView.swift."
+            sd.confirmEffect = "Accepts the finding without adding a cross-app edit."
+            sd.rejectEffect = "Moves the helper into FriendlyDate in this PR."
+            f2.scopeDeferral = sd
+            q.choiceItems = [f1, f2]
+            return [q]
+        case questionCreatePrereqRootID:
+            var q1 = Boss_Client_V1_OwnerQuestion()
+            q1.questionID = "oq-create-prereq"
+            q1.workItemID = "rev-1621-1"
+            q1.text = "Split the schema update into a separate prerequisite pull request?"
+            q1.kind = .createPrerequisiteTask
+            q1.askedAt = iso(minutesAgo: 95)
+            q1.contentVersion = "v1-cp"
+            var labels = Boss_Client_V1_OwnerQuestionOptionLabels()
+            labels.yes = "Split"
+            labels.no = "Bypass limit"
+            q1.optionLabels = labels
+            var task = Boss_Client_V1_OwnerQuestionPrerequisiteTask()
+            task.name = "Add board proto fields and capability flag"
+            task.brief = "Land the additive proto schema and default-on feature flag ahead of the iOS UI change."
+            q1.prerequisiteTask = task
+            var prov = Boss_Client_V1_OwnerQuestionProvenance()
+            prov.gatekeeperEventID = "evt-1621"
+            prov.origin = .rewritten
+            prov.forwardedRewrite = true
+            prov.decisionSummary = "Forwarded because the split touches 48 files against a 45-file cap."
+            var orig = Boss_Client_V1_OwnerQuestionOriginalSnapshot()
+            orig.text = "Raw worker prompt: schema + engine + iOS together hits 48 files."
+            orig.explanation = "Should I split the proto update first or proceed as one PR?"
+            prov.originalQuestion = orig
+            q1.provenance = prov
+            q1.explanation = """
+                Context:
+                Including both the protocol changes and the iPhone UI reaches 48 files, slightly above the 45-file guideline.
+                Split:
+                Land the protocol and engine changes first, then rebase the iPhone UI onto main.
+                Bypass limit:
+                Keep the end-to-end change in one pull request so reviewers see both sides together.
+                Recommendation:
+                I recommend Split so each pull request stays smaller and easier to verify.
+                Details:
+                48 non-deleted files changed across 3 packages.
+                """
+            var q2 = Boss_Client_V1_OwnerQuestion()
+            q2.questionID = "oq-create-prereq-2"
+            q2.workItemID = "rev-1621-2"
+            q2.text = "Also include the updated capture fixtures in the follow-up PR?"
+            q2.kind = .yesNo
+            q2.askedAt = iso(minutesAgo: 62)
+            q2.contentVersion = "v1-cp-2"
+            q2.explanation = "The second revision asked whether to keep capture fixtures alongside the UI changes."
+            return [q1, q2]
+        case questionLinkPrereqRootID:
+            var q = Boss_Client_V1_OwnerQuestion()
+            q.questionID = "oq-link-prereq"
+            q.workItemID = rootID
+            q.text = "Wait for the existing shared table layout PR before continuing?"
+            q.kind = .linkPrerequisiteTask
+            q.askedAt = iso(minutesAgo: 15)
+            q.contentVersion = "v1-lp"
+            var existing = Boss_Client_V1_OwnerQuestionPrerequisiteTask()
+            existing.name = "Refactor shared horizontal table scrolling"
+            existing.prURL = "https://github.com/spinyfin/mono/pull/1478"
+            existing.existing = true
+            q.prerequisiteTask = existing
+            q.explanation = """
+                Context:
+                PR #1478 is already updating the shared table layout used inside the question detail view.
+                Yes:
+                Link this task behind PR #1478 and resume automatically after it merges.
+                No:
+                Continue now with the current table helper and rebase later if needed.
+                Recommendation:
+                I recommend Yes to avoid resolving layout conflicts twice.
+                """
+            return [q]
+        case questionPreparingRootID:
+            var q = Boss_Client_V1_OwnerQuestion()
+            q.questionID = "oq-preparing"
+            q.workItemID = rootID
+            q.text = "Should tasks with an unavailable review guide still lead with the brief?"
+            q.kind = .yesNo
+            q.askedAt = iso(minutesAgo: 6)
+            q.preparing = true
+            q.contentVersion = "v1-prep"
+            q.explanation = "When a guide cannot be generated, the detail sheet falls back to the brief and shows a notice."
+            return [q]
+        case questionResolvedRootID:
+            var q = Boss_Client_V1_OwnerQuestion()
+            q.questionID = "oq-resolved"
+            q.workItemID = rootID
+            q.text = "Use the shorter unpaired-device banner copy on iPhone?"
+            q.kind = .yesNo
+            q.askedAt = iso(minutesAgo: 11)
+            q.contentVersion = "v1-res"
+            q.explanation = "Proposed shorter copy: 'Pair this iPhone again to view work items.'"
+            return [q]
+        default:
+            return []
+        }
+    }
 
     static func summary(for workItemID: String) -> Boss_Client_V1_ReviewGuideSummary? {
         switch workItemID {

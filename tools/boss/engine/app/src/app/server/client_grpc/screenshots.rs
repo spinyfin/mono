@@ -106,6 +106,23 @@ impl AppBoardRuntime {
             .unwrap_or(0)
     }
 
+    /// Whether `GetWorkItem` should report screenshot evidence for this
+    /// item's revision family. False while the capability is off.
+    pub(super) fn screenshots_available(&self, work_item_id: &str) -> bool {
+        if !self.state.feature_flags.is_enabled(CLIENT_WORK_ITEM_SCREENSHOTS_FLAG) {
+            return false;
+        }
+        let root_id = self
+            .state
+            .work_db
+            .get_revision_chain_root_task_id(work_item_id)
+            .unwrap_or_else(|| work_item_id.to_owned());
+        self.state
+            .work_db
+            .list_work_attachments_for_chain(&root_id)
+            .is_ok_and(|attachments| !attachments.is_empty())
+    }
+
     pub(super) async fn list_screenshots(
         &self,
         work_item_id: &str,

@@ -105,6 +105,33 @@ final class SimulatorCaptureTests: XCTestCase {
             "Boss", "--capture-scene", "work-detail-merge-connection-lost",
         ])
         XCTAssertEqual(lost?.flags.triggerMergeSubmission, true)
+
+        let reviewBoth = SimulatorCapture.parse([
+            "Boss", "--capture-scene", "review-both-sections", "--capture-dynamic-type", "accessibility3",
+        ])
+        XCTAssertEqual(reviewBoth?.flags.selectedTab, .ready)
+        XCTAssertEqual(reviewBoth?.flags.dynamicTypeSize, .accessibility3)
+
+        let perItem = SimulatorCapture.parse([
+            "Boss", "--capture-scene", "question-per-item-choice", "--capture-appearance", "dark",
+        ])
+        XCTAssertEqual(perItem?.flags.selectedTab, .ready)
+        XCTAssertEqual(perItem?.flags.colorScheme, .dark)
+        XCTAssertEqual(perItem?.flags.presentWorkItemRootID, FixtureBoardTransport.questionPerItemChoiceRootID)
+    }
+
+    func testReviewNoCapabilitySceneOmitsOwnerQuestionsCapability() async {
+        let withoutCap = SimulatorCapture(scene: .reviewNoCapability).makeModel()
+        withoutCap.start()
+        let capableWithout = await withoutCap.board?.hasOwnerQuestionsCapability()
+        XCTAssertEqual(capableWithout, false)
+        withoutCap.unpair()
+
+        let withCap = SimulatorCapture(scene: .reviewBothSections).makeModel()
+        withCap.start()
+        let capableWith = await withCap.board?.hasOwnerQuestionsCapability()
+        XCTAssertEqual(capableWith, true)
+        withCap.unpair()
     }
 
     func testNoMergeCapabilitySceneOmitsMergeCapabilityFromFixtureTransport() async {

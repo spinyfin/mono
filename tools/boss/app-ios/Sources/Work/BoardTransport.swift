@@ -4,12 +4,14 @@ import Foundation
 import GRPCCore
 
 /// Handshake capabilities advertised by `BoardService`: review guides
-/// (`GetReviewGuide` / `GetReviewGuideStream`, `WorkItem.review_guide`) and
-/// Merge When Ready.
+/// (`GetReviewGuide` / `GetReviewGuideStream`, `WorkItem.review_guide`),
+/// Merge When Ready, and open owner questions (`NAVIGATOR_SECTION_NEEDS_ATTENTION`,
+/// `NavigatorCard.owner_questions`, `WorkItem.owner_questions`).
 enum BoardCapabilities {
     static let reviewGuide = "review-guide/1"
     static let mergeWhenReady = "merge-when-ready/1"
     static let workItemScreenshots = "work-item-screenshots/1"
+    static let ownerQuestions = "owner-questions/1"
 }
 
 /// The screenshot stream ended early, skipped bytes, or did not add up.
@@ -88,6 +90,10 @@ protocol BoardTransport: Sendable {
     ) -> NavigatorStreamStore
     func getWorkItem(workItemID: String) async throws -> Boss_Client_V1_WorkItem
     func hasCapability(_ name: String) async -> Bool
+    /// Whether the engine advertised `name` in Handshake, or `nil` when the
+    /// handshake could not be completed so callers keep their last known state.
+    func capabilityState(_ name: String) async -> Bool?
+    func capabilityUpdates() -> AsyncStream<Set<String>>?
     func getReviewGuide(workItemID: String, onOpen: Bool) async throws -> Boss_Client_V1_GetReviewGuideResponse
     func listWorkItemScreenshots(workItemID: String) async throws -> Boss_Client_V1_ListWorkItemScreenshotsResponse
     func workItemScreenshotData(workItemID: String, screenshotID: String) async throws -> Data
@@ -102,6 +108,14 @@ extension BoardTransport {
     func hasCapability(_ name: String) async -> Bool {
         let _ = name
         return false
+    }
+
+    func capabilityState(_ name: String) async -> Bool? {
+        await hasCapability(name)
+    }
+
+    func capabilityUpdates() -> AsyncStream<Set<String>>? {
+        nil
     }
 
     func getReviewGuide(workItemID: String, onOpen: Bool) async throws -> Boss_Client_V1_GetReviewGuideResponse {
@@ -147,8 +161,31 @@ struct LiveBoardTransport: BoardTransport {
         }
     }
 
+    func capabilityState(_ name: String) async -> Bool? {
+        if let info = await channel.serverInfo {
+            return info.capabilities.contains(name)
+        }
+        guard let info = try? await channel.ensureServerInfo() else {
+            return nil
+        }
+        return info.capabilities.contains(name)
+    }
+
     func hasCapability(_ name: String) async -> Bool {
-        await channel.serverInfo?.capabilities.contains(name) ?? false
+        await capabilityState(name) ?? false
+    }
+
+    func capabilityUpdates() -> AsyncStream<Set<String>>? {
+        let channel = self.channel
+        return AsyncStream { continuation in
+            let task = Task {
+                for await info in await channel.serverInfoUpdates() {
+                    continuation.yield(Set(info.capabilities))
+                }
+                continuation.finish()
+            }
+            continuation.onTermination = { _ in task.cancel() }
+        }
     }
 
     func getReviewGuide(workItemID: String, onOpen: Bool) async throws -> Boss_Client_V1_GetReviewGuideResponse {
