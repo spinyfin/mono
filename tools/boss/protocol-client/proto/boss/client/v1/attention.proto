@@ -1,0 +1,180 @@
+syntax = "proto3";
+package boss.client.v1;
+
+// Operator reads over document and work-item comments (local Unix socket only;
+// excluded from the iOS Swift proto bundle until a mobile client needs them).
+//
+// A request the engine cannot satisfy is answered with NOT_FOUND,
+// INVALID_ARGUMENT or FAILED_PRECONDITION and a message meant to be shown to
+// the operator as it stands.
+service AttentionService {
+  // Comments with their threads, for one artifact or for all of them.
+  rpc ListComments(ListCommentsRequest) returns (ListCommentsResponse) {
+    option idempotency_level = NO_SIDE_EFFECTS;
+  }
+  // One comment with its thread and answer-agent runs.
+  rpc GetComment(GetCommentRequest) returns (GetCommentResponse) {
+    option idempotency_level = NO_SIDE_EFFECTS;
+  }
+  // The answer-agent runs for one comment.
+  rpc ListCommentAnswerRuns(ListCommentAnswerRunsRequest) returns (ListCommentAnswerRunsResponse) {
+    option idempotency_level = NO_SIDE_EFFECTS;
+  }
+}
+
+enum ProposedEditState {
+  PROPOSED_EDIT_STATE_UNSPECIFIED = 0;
+  PROPOSED_EDIT_STATE_PROPOSED = 1;
+  PROPOSED_EDIT_STATE_APPROVED = 2;
+  PROPOSED_EDIT_STATE_DISMISSED = 3;
+  PROPOSED_EDIT_STATE_SUPERSEDED = 4;
+}
+
+message CommentAnchor {
+  string exact = 1;
+  string prefix = 2;
+  string suffix = 3;
+}
+
+message GuideCommentContext {
+  string version_id = 1;
+  string comparison_id = 2;
+  string packet_hash = 3;
+  string base_sha = 4;
+  string merge_base_sha = 5;
+  string head_sha = 6;
+}
+
+message Comment {
+  string id = 1;
+  string artifact_kind = 2;
+  string artifact_id = 3;
+  string doc_version = 4;
+  int64 plain_text_projection_version = 5;
+  CommentAnchor anchor = 6;
+  GuideCommentContext guide_context = 7;
+  string author = 8;
+  string body = 9;
+  string status = 10;
+  string created_at = 11;
+  string updated_at = 12;
+  optional string dismissed_at = 13;
+  optional string last_resolved_with = 14;
+  optional string status_actor = 15;
+  optional string intent = 16;
+  optional double intent_confidence = 17;
+  optional string intent_classified_at = 18;
+  optional string intent_overridden_by = 19;
+  optional string revise_task_id = 20;
+  optional string intent_classification_failed_at = 21;
+  optional string intent_classification_error = 22;
+  optional string reopened_at = 23;
+}
+
+message ProposedTextReplacement {
+  string path = 1;
+  string old_text = 2;
+  string new_text = 3;
+}
+
+message ProposedEditInput {
+  uint32 version = 1;
+  string title = 2;
+  string instruction = 3;
+  repeated ProposedTextReplacement replacements = 4;
+}
+
+message AnswerProposedEdit {
+  ProposedEditInput proposal = 1;
+  ProposedEditState state = 2;
+  optional string revision_id = 3;
+  optional string revision_status = 4;
+  optional string revision_product_id = 5;
+}
+
+message CommentThreadEntry {
+  string id = 1;
+  string comment_id = 2;
+  string entry_kind = 3;
+  string author = 4;
+  string body = 5;
+  optional string revise_task_id = 6;
+  optional string answer_agent_run_id = 7;
+  string created_at = 8;
+  AnswerProposedEdit proposed_edit = 9;
+}
+
+message CommentWithThread {
+  Comment comment = 1;
+  repeated CommentThreadEntry thread_entries = 2;
+  bool answer_agent_running = 3;
+  bool answer_agent_failed = 4;
+}
+
+message AnswerAgentRun {
+  string id = 1;
+  string comment_id = 2;
+  string artifact_kind = 3;
+  string artifact_id = 4;
+  string doc_version = 5;
+  int64 thread_turn = 6;
+  string status = 7;
+  string created_at = 8;
+  optional string execution_id = 9;
+  optional string workspace_lease_id = 10;
+  optional string reply_body = 11;
+  optional string error_kind = 12;
+  optional string completed_at = 13;
+  optional bool workspace_positioned = 14;
+}
+
+message CommentAnswerRun {
+  AnswerAgentRun run = 1;
+  // The workspace the run's execution used. Neither is set when the run has no
+  // execution or the execution had no workspace.
+  oneof workspace {
+    string workspace_id = 2;
+    // Why the run's execution could not be read.
+    string workspace_error = 3;
+  }
+}
+
+// The thing a set of comments is attached to.
+message CommentArtifact {
+  string kind = 1;
+  string id = 2;
+}
+
+message ListCommentsRequest {
+  // Absent lists comments across every artifact.
+  CommentArtifact artifact = 1;
+  bool include_resolved = 2;
+}
+
+message ListCommentsResponse {
+  // The artifact that was queried, with a `pr_doc` id normalised to the
+  // spelling it is stored under. Absent when none was asked for.
+  CommentArtifact artifact = 1;
+  repeated CommentWithThread comments = 2;
+  // A stored `pr_doc` id with the same branch and path as the one asked for but
+  // another repository spelling, for suggesting when nothing matched.
+  optional string pr_doc_hint = 3;
+}
+
+message GetCommentRequest {
+  string comment_id = 1;
+}
+
+message GetCommentResponse {
+  Comment comment = 1;
+  repeated CommentThreadEntry thread_entries = 2;
+  repeated CommentAnswerRun answer_runs = 3;
+}
+
+message ListCommentAnswerRunsRequest {
+  string comment_id = 1;
+}
+
+message ListCommentAnswerRunsResponse {
+  repeated CommentAnswerRun answer_runs = 1;
+}

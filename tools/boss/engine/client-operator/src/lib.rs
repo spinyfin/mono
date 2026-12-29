@@ -2,7 +2,10 @@
 //! client router. Kept separate from `client-grpc` so operator handlers evolve
 //! without recompiling transport, TLS, or mobile stream code.
 
+pub mod attention_service;
 pub mod host_lifecycle;
+pub mod merge_review_service;
+mod read;
 pub mod settings_app_update;
 pub mod settings_hosts;
 pub mod work_catalog_service;
@@ -12,11 +15,15 @@ use std::time::Duration;
 
 use boss_client_grpc::{ExtraServices, MethodPolicy};
 use boss_protocol::{EngineToAppRequest, EngineToAppResponse, FrontendRequest, WrapperPushOutcome};
+use boss_protocol_client_operator::v1::attention_service_server::AttentionServiceServer;
+use boss_protocol_client_operator::v1::merge_review_service_server::MergeReviewServiceServer;
 use boss_protocol_client_operator::v1::settings_service_server::SettingsServiceServer;
 use boss_protocol_client_operator::v1::work_catalog_service_server::WorkCatalogServiceServer;
 use boss_work_db::WorkDb;
 use tonic::Status;
 
+pub use attention_service::AttentionServiceImpl;
+pub use merge_review_service::MergeReviewServiceImpl;
 pub use work_catalog_service::WorkCatalogServiceImpl;
 
 /// Process-local engine surface used by operator gRPC handlers (implemented by
@@ -66,6 +73,8 @@ impl OperatorServices {
     /// Policies for every operator RPC registered by this crate.
     pub fn all_policies() -> Vec<MethodPolicy> {
         let mut policies = Vec::new();
+        policies.extend_from_slice(attention_service::POLICIES);
+        policies.extend_from_slice(merge_review_service::POLICIES);
         policies.extend_from_slice(work_catalog_service::POLICIES);
         policies.extend_from_slice(settings_hosts::POLICIES);
         policies.extend_from_slice(settings_app_update::POLICIES);
@@ -79,19 +88,28 @@ impl ExtraServices for OperatorServices {
     }
 
     fn register(&self, builder: &mut tonic::service::RoutesBuilder, max_frame_bytes: Option<usize>) {
-        let mut work_catalog = WorkCatalogServiceServer::new(WorkCatalogServiceImpl::new(self.runtime.clone()));
-        if let Some(limit) = max_frame_bytes {
-            work_catalog = work_catalog
-                .max_decoding_message_size(limit)
-                .max_encoding_message_size(limit);
+        macro_rules! add {
+            ($server:expr) => {{
+                let mut service = $server;
+                if let Some(limit) = max_frame_bytes {
+                    service = service
+                        .max_decoding_message_size(limit)
+                        .max_encoding_message_size(limit);
+                }
+                builder.add_service(service);
+            }};
         }
-        builder.add_service(work_catalog);
-        let mut settings = SettingsServiceServer::new(settings_hosts::SettingsServiceImpl::new(self.runtime.clone()));
-        if let Some(limit) = max_frame_bytes {
-            settings = settings
-                .max_decoding_message_size(limit)
-                .max_encoding_message_size(limit);
-        }
-        builder.add_service(settings);
+        add!(AttentionServiceServer::new(AttentionServiceImpl::new(
+            self.runtime.clone()
+        )));
+        add!(MergeReviewServiceServer::new(MergeReviewServiceImpl::new(
+            self.runtime.clone()
+        )));
+        add!(WorkCatalogServiceServer::new(WorkCatalogServiceImpl::new(
+            self.runtime.clone()
+        )));
+        add!(SettingsServiceServer::new(settings_hosts::SettingsServiceImpl::new(
+            self.runtime.clone()
+        )));
     }
 }

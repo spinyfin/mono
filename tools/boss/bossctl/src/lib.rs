@@ -44,6 +44,7 @@ mod pause;
 mod probe;
 mod proposals;
 mod review;
+mod review_views;
 mod selected_product;
 mod stuck_report;
 mod traffic_split;
@@ -364,10 +365,10 @@ enum Command {
     },
     /// Read-only inspection of `work_comments` and `answer_agent_runs` rows.
     ///
-    /// Reads `state.db` directly (same resolution as `metrics`/`hosts`) —
-    /// works even when the engine is wedged. Exists so diagnosing a stuck
-    /// comment thread or a missing answer-agent reply doesn't require raw
-    /// `sqlite3` against `state.db`.
+    /// Asks the engine over its API, so it needs an engine that answers.
+    /// While the `client_operator_api` flag is off it reads `state.db`
+    /// directly. Exists so diagnosing a stuck comment thread or a missing
+    /// answer-agent reply doesn't require raw `sqlite3` against `state.db`.
     Comments {
         #[command(subcommand)]
         action: comments::CommentsAction,
@@ -1445,7 +1446,7 @@ async fn dispatch(cli: Cli) -> Result<()> {
         } => review::review_start(&cli.socket_path, cli.json, pr_number, repo).await,
         Command::Review {
             action: review::ReviewAction::Show { work_item, state_root },
-        } => review::review_show(cli.json, state_root, work_item),
+        } => review::review_show(&cli.socket_path, cli.json, state_root, work_item).await,
         Command::Review {
             action:
                 review::ReviewAction::Batches {
@@ -1453,14 +1454,14 @@ async fn dispatch(cli: Cli) -> Result<()> {
                     reports,
                     state_root,
                 },
-        } => review::review_batches(cli.json, state_root, work_item, reports),
+        } => review::review_batches(&cli.socket_path, cli.json, state_root, work_item, reports).await,
         Command::Review {
             action:
                 review::ReviewAction::Report {
                     proposal_or_member_id,
                     state_root,
                 },
-        } => review::review_report(cli.json, state_root, proposal_or_member_id),
+        } => review::review_report(&cli.socket_path, cli.json, state_root, proposal_or_member_id).await,
         Command::Review {
             action:
                 review::ReviewAction::LiveBatches {
@@ -1468,7 +1469,7 @@ async fn dispatch(cli: Cli) -> Result<()> {
                     reports,
                     state_root,
                 },
-        } => review::review_live_batches(cli.json, state_root, limit, reports),
+        } => review::review_live_batches(&cli.socket_path, cli.json, state_root, limit, reports).await,
         Command::Review {
             action:
                 review::ReviewAction::Stats {
@@ -1477,7 +1478,7 @@ async fn dispatch(cli: Cli) -> Result<()> {
                     until,
                     state_root,
                 },
-        } => review::review_stats(cli.json, state_root, product, since, until),
+        } => review::review_stats(&cli.socket_path, cli.json, state_root, product, since, until).await,
         Command::Review {
             action: review::ReviewAction::Drivers { action },
         } => review::review_drivers(&cli.socket_path, cli.json, action).await,
@@ -1778,29 +1779,33 @@ async fn dispatch(cli: Cli) -> Result<()> {
                     older_than,
                     state_root,
                 },
-        } => comments::comments_list(
-            cli.json,
-            comments::CommentsListOptions {
-                state_root,
-                selector: comments::CommentsListSelector {
-                    task,
-                    artifact,
-                    artifact_kind,
+        } => {
+            comments::comments_list(
+                &cli.socket_path,
+                cli.json,
+                comments::CommentsListOptions {
+                    state_root,
+                    selector: comments::CommentsListSelector {
+                        task,
+                        artifact,
+                        artifact_kind,
+                    },
+                    filters: comments::CommentsListFilters {
+                        include_resolved,
+                        intent,
+                        awaiting_answer,
+                        older_than,
+                    },
                 },
-                filters: comments::CommentsListFilters {
-                    include_resolved,
-                    intent,
-                    awaiting_answer,
-                    older_than,
-                },
-            },
-        ),
+            )
+            .await
+        }
         Command::Comments {
             action: comments::CommentsAction::Show { comment_id, state_root },
-        } => comments::comments_show(cli.json, state_root, &comment_id),
+        } => comments::comments_show(&cli.socket_path, cli.json, state_root, &comment_id).await,
         Command::Comments {
             action: comments::CommentsAction::Runs { comment_id, state_root },
-        } => comments::comments_runs(cli.json, state_root, &comment_id),
+        } => comments::comments_runs(&cli.socket_path, cli.json, state_root, &comment_id).await,
         Command::SelectedProduct => selected_product::selected_product(&cli.socket_path, cli.json).await,
         Command::Reveal { id } => agents::reveal_work_item(&cli.socket_path, cli.json, id).await,
         Command::MergeClicks { args } => merge_clicks::run(&cli.socket_path, cli.json, &args).await,

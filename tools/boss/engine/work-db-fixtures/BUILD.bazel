@@ -14,6 +14,7 @@ rust_library(
         "//tools/boss/bossctl:__pkg__",
         "//tools/boss/bossctl-offline:__pkg__",
         "//tools/boss/cli:__pkg__",
+        "//tools/boss/engine/client-operator:__pkg__",
         "//tools/boss/engine/coordinator-thread-lifecycle:__pkg__",
         "//tools/boss/engine/coordinator-thread-reconciler:__pkg__",
         "//tools/boss/engine/core:__pkg__",

@@ -743,6 +743,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "async-trait",
+ "bon",
  "boss-client-auth",
  "boss-client-grpc",
  "boss-feature-flags",
@@ -750,6 +751,7 @@ dependencies = [
  "boss-protocol-client",
  "boss-protocol-client-convert",
  "boss-work-db",
+ "boss-work-db-fixtures",
  "hyper-util",
  "prost",
  "prost-types",

@@ -1,171 +1,22 @@
-//! Verify `bossctl work project-plan` produces identical output with
-//! `client_operator_api` on and off against one fixture, and never falls back
-//! to `state.db` on `UNIMPLEMENTED` or a missing API socket.
+//! Verify every `bossctl` command moved to the engine API produces identical
+//! output with `client_operator_api` on and off against one fixture, and never
+//! falls back to `state.db` on `UNIMPLEMENTED` or a missing API socket.
 
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
 
-use boss_client_auth::{ClientApiConfig, ClientAuthStore};
-use boss_client_grpc::auth_interceptor::LocalPeerClass;
-use boss_client_grpc::{
-    ClientServer, ClientServerStart, EngineHealth, EngineStatus, LocalOperationAdmission, RunningServer,
-};
-use boss_client_operator::{OperatorRuntime, OperatorServices};
 use boss_engine::work::{
     CreateExecutionInput, CreateProductInput, ExecutionKind, ExecutionStatus, SubmitWorkerProposalInput, WorkDb,
 };
-use boss_feature_flags::{CLIENT_OPERATOR_API_FLAG, FeatureFlagsStore};
 use boss_protocol::{
-    AppUpdatePhase, AppUpdateResult, Confidence, CoordinatorAccess, CreateProjectInput, EffortLevel,
-    EngineToAppRequest, EngineToAppResponse, FrontendRequest, ProjectPlan, ProjectPlanEntry,
-    ProjectPlanProposalPayload, ProposalKind, ProposalState, TaskKind,
+    Confidence, CreateProjectInput, EffortLevel, ProjectPlan, ProjectPlanEntry, ProjectPlanProposalPayload,
+    ProposalKind, ProposalState, TaskKind,
 };
 use boss_work_db_fixtures::WorkDbFixtures;
-use tokio::sync::watch;
+use bossctl_test_support::engine::{Engine, bind_dummy_frontend, bossctl, bossctl_with_home};
+use bossctl_test_support::review_fixture::{self, DOC_ARTIFACT_OTHER_HOST, DOC_ARTIFACT_SLUG, ReviewFixture};
 use tokio_stream::wrappers::UnixListenerStream;
-use tonic::Status;
 
 mod hosts_switch_parity;
-
-struct TestRuntime {
-    flags: Arc<FeatureFlagsStore>,
-    db: WorkDb,
-    reads: Arc<AtomicUsize>,
-}
-
-#[async_trait::async_trait]
-impl OperatorRuntime for TestRuntime {
-    fn host_db(&self) -> WorkDb {
-        self.reads.fetch_add(1, Ordering::SeqCst);
-        self.db.clone()
-    }
-    fn host_provisioning_enabled(&self) -> bool {
-        self.flags
-            .is_enabled(boss_feature_flags::OPERATOR_HOST_PROVISIONING_FLAG)
-    }
-    async fn provision_host(&self, _id: &str, _ssh_target: &str) -> boss_protocol::WrapperPushOutcome {
-        boss_protocol::WrapperPushOutcome::Skipped {
-            reason: "HOME unset; cannot determine control-socket dir".into(),
-        }
-    }
-
-    fn read_db(&self) -> Result<WorkDb, Box<Status>> {
-        self.reads.fetch_add(1, Ordering::SeqCst);
-        self.db
-            .query_connection()
-            .map_err(|error| Box::new(Status::internal(error.to_string())))
-    }
-
-    fn admit_local_request(&self, _peer_pid: Option<i32>, _request: &FrontendRequest) -> Result<(), Box<Status>> {
-        Ok(())
-    }
-
-    async fn send_to_app(
-        &self,
-        _request: EngineToAppRequest,
-        _wait: std::time::Duration,
-    ) -> Result<EngineToAppResponse, Box<Status>> {
-        Ok(EngineToAppResponse::AppUpdate {
-            result: Ok(AppUpdateResult {
-                status: AppUpdatePhase::UpToDate,
-                from: Some("1.0.0".into()),
-                to: None,
-                attempt: None,
-                reason: None,
-                app_version: "1.0.0".into(),
-            }),
-        })
-    }
-
-    fn engine_version(&self) -> String {
-        "1.0.0".into()
-    }
-}
-
-struct AllowAll;
-
-impl LocalOperationAdmission for AllowAll {
-    fn admit(
-        &self,
-        _peer_pid: Option<i32>,
-        _verb: &str,
-        _access: CoordinatorAccess,
-        _is_read: bool,
-    ) -> Result<(), String> {
-        Ok(())
-    }
-}
-
-/// The real operator services and feature-flag store behind a real
-/// `ClientServer`, listening beside a frontend socket that only accepts.
-struct Engine {
-    frontend: PathBuf,
-    flags: Arc<FeatureFlagsStore>,
-    /// Calls that reached the service handler.
-    reads: Arc<AtomicUsize>,
-    server: RunningServer,
-    frontend_task: tokio::task::JoinHandle<()>,
-}
-
-impl Engine {
-    async fn start(dir: &Path, db: WorkDb) -> Self {
-        let frontend = dir.join("engine.sock");
-        let frontend_task = bind_dummy_frontend(&frontend).await;
-        let flags = Arc::new(FeatureFlagsStore::new(dir.join("flags.toml")));
-        let reads = Arc::new(AtomicUsize::new(0));
-        let (_status_tx, status_rx) = watch::channel(EngineStatus {
-            health: EngineHealth::Healthy as i32,
-            engine_version: "test-engine".into(),
-            ..Default::default()
-        });
-        let operator = OperatorServices::new(Arc::new(TestRuntime {
-            db: db.clone(),
-            flags: flags.clone(),
-            reads: reads.clone(),
-        }));
-        let server = ClientServer::start_with_coordinator(
-            ClientServerStart::builder()
-                .path(dir.join("engine.grpc.sock"))
-                .config(
-                    ClientApiConfig::builder()
-                        .listen("127.0.0.1:0")
-                        .tls_dir(dir.join("tls"))
-                        .build(),
-                )
-                .fixture(true)
-                .auth(ClientAuthStore::open(db).unwrap())
-                .flags(flags.clone())
-                .classify(Arc::new(|_| LocalPeerClass::Operator))
-                .status(status_rx)
-                .local_admission(Arc::new(AllowAll))
-                .extra_services(vec![Arc::new(operator)])
-                .build(),
-        )
-        .await
-        .unwrap();
-        Self {
-            frontend,
-            flags,
-            reads,
-            server,
-            frontend_task,
-        }
-    }
-
-    fn set_switch(&self, on: bool) {
-        self.flags.set(CLIENT_OPERATOR_API_FLAG, on).unwrap();
-    }
-
-    fn reads(&self) -> usize {
-        self.reads.load(Ordering::SeqCst)
-    }
-
-    async fn stop(self) {
-        self.server.shutdown().await;
-        self.frontend_task.abort();
-    }
-}
 
 fn seed_fixture(dir: &Path) -> (WorkDb, String, String) {
     let db = WorkDb::open(dir.join("state.db")).unwrap();
@@ -268,42 +119,6 @@ fn seed_fixture(dir: &Path) -> (WorkDb, String, String) {
         .unwrap();
     assert_eq!(submitted.proposal.state, ProposalState::Applied);
     (db, with_plan.id, without_plan.id)
-}
-
-async fn bind_dummy_frontend(path: &Path) -> tokio::task::JoinHandle<()> {
-    let listener = tokio::net::UnixListener::bind(path).unwrap();
-    tokio::spawn(async move {
-        while let Ok((stream, _)) = listener.accept().await {
-            drop(stream);
-        }
-    })
-}
-
-/// Run `bossctl --no-retry <args>` with only the given engine environment.
-async fn bossctl(args: &[&str], env: &[(&str, &Path)]) -> std::process::Output {
-    bossctl_with_home(args, env, false).await
-}
-
-async fn bossctl_with_home(args: &[&str], env: &[(&str, &Path)], unset_home: bool) -> std::process::Output {
-    let mut cmd = tokio::process::Command::new(std::env::var("BOSSCTL_TEST_BINARY").unwrap());
-    if unset_home {
-        cmd.env_remove("HOME").env_remove("BOSS_RUNTIME_DIR");
-    }
-    for name in [
-        "BOSS_SOCKET_PATH",
-        "BOSS_DB_PATH",
-        "BOSS_RUN_ID",
-        "BOSS_ENGINE_PID_PATH",
-        "BOSS_ENGINE_CONTROL_TOKEN_PATH",
-    ] {
-        cmd.env_remove(name);
-    }
-    cmd.envs(env.iter().copied());
-    cmd.arg("--no-retry").args(args).kill_on_drop(true);
-    tokio::time::timeout(std::time::Duration::from_secs(30), cmd.output())
-        .await
-        .expect("bossctl timed out")
-        .unwrap()
 }
 
 async fn run_bossctl(frontend_socket: &Path, state_root: &Path, task_id: &str, json: bool) -> std::process::Output {
@@ -524,4 +339,202 @@ async fn missing_api_socket_reports_clear_error_without_db_fallback() {
     assert!(stderr.contains("missing or unavailable"), "{stderr}");
 
     frontend_task.abort();
+}
+
+/// Run `bossctl [--json] <command> --state-root <dir>`.
+async fn run_read(dir: &Path, command: &[&str], json: bool) -> std::process::Output {
+    let mut args = Vec::new();
+    if json {
+        args.push("--json");
+    }
+    args.extend(command);
+    args.extend(["--state-root", dir.to_str().unwrap()]);
+    bossctl(&args, &[]).await
+}
+
+/// Require the same stdout, stderr and exit code with the switch on and off,
+/// for both output forms, and that only the switch-on run reaches the engine.
+async fn assert_parity(engine: &Engine, dir: &Path, command: &[&str], succeeds: bool) {
+    for json in [false, true] {
+        engine.set_switch(true);
+        let before_on = engine.reads();
+        let on = run_read(dir, command, json).await;
+        assert!(engine.reads() > before_on, "{command:?} did not reach the engine");
+
+        engine.set_switch(false);
+        let before_off = engine.reads();
+        let off = run_read(dir, command, json).await;
+        assert_eq!(engine.reads(), before_off, "the kill switch must refuse {command:?}");
+
+        let text = |bytes: &[u8]| String::from_utf8_lossy(bytes).into_owned();
+        assert_eq!(on.status.success(), succeeds, "{command:?}: {}", text(&on.stderr));
+        assert_eq!(on.status.code(), off.status.code(), "{command:?} json={json}");
+        assert_eq!(text(&on.stdout), text(&off.stdout), "stdout of {command:?} json={json}");
+        assert_eq!(text(&on.stderr), text(&off.stderr), "stderr of {command:?} json={json}");
+    }
+}
+
+async fn review_engine(dir: &Path) -> (Engine, ReviewFixture) {
+    let fixture = review_fixture::seed(dir);
+    let engine = Engine::start(dir, fixture.db.clone()).await;
+    (engine, fixture)
+}
+
+/// Compare both output forms of `command` with output recorded from the
+/// database-reading `bossctl`.
+async fn assert_recorded(command: &[&str], fixture_args: fn(&ReviewFixture) -> Vec<String>, recorded: &str) {
+    let dir = tempfile::tempdir().unwrap();
+    let (engine, fixture) = review_engine(dir.path()).await;
+    let extra = fixture_args(&fixture);
+    let full: Vec<&str> = command
+        .iter()
+        .copied()
+        .chain(extra.iter().map(String::as_str))
+        .collect();
+    let mut actual = String::new();
+    for json in [false, true] {
+        let output = run_read(dir.path(), &full, json).await;
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+        actual.push_str(if json { "--- json\n" } else { "--- text\n" });
+        actual.push_str(&fixture.normalize(&String::from_utf8_lossy(&output.stdout)));
+    }
+    if actual != recorded {
+        println!("{actual}");
+        panic!("output of {full:?} differs from the recorded snapshot");
+    }
+    engine.stop().await;
+}
+
+#[tokio::test]
+async fn review_show_keeps_its_recorded_output() {
+    assert_recorded(
+        &["review", "show"],
+        |fixture| vec![fixture.task_id.clone()],
+        include_str!("snapshots/review_show.txt"),
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn comments_list_keeps_its_recorded_output() {
+    assert_recorded(
+        &["comments", "list", "--include-resolved"],
+        |_| Vec::new(),
+        include_str!("snapshots/comments_list.txt"),
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn review_show_is_the_same_with_the_switch_on_and_off() {
+    let dir = tempfile::tempdir().unwrap();
+    let (engine, fixture) = review_engine(dir.path()).await;
+    let task = fixture.task_id.as_str();
+    assert_parity(&engine, dir.path(), &["review", "show", task], true).await;
+    for unknown in ["task_missing", "typo"] {
+        assert_parity(&engine, dir.path(), &["review", "show", unknown], false).await;
+    }
+    engine.stop().await;
+}
+
+#[tokio::test]
+async fn review_batches_is_the_same_with_the_switch_on_and_off() {
+    let dir = tempfile::tempdir().unwrap();
+    let (engine, fixture) = review_engine(dir.path()).await;
+    let task = fixture.task_id.as_str();
+    assert_parity(&engine, dir.path(), &["review", "batches", task], true).await;
+    assert_parity(&engine, dir.path(), &["review", "batches", task, "--reports"], true).await;
+    for unknown in ["task_missing", "typo"] {
+        assert_parity(&engine, dir.path(), &["review", "batches", unknown], false).await;
+    }
+    engine.stop().await;
+}
+
+#[tokio::test]
+async fn review_report_is_the_same_with_the_switch_on_and_off() {
+    let dir = tempfile::tempdir().unwrap();
+    let (engine, fixture) = review_engine(dir.path()).await;
+    for (id, succeeds) in [
+        (fixture.reported_member_id.as_str(), true),
+        (fixture.report_proposal_id.as_str(), true),
+        (fixture.pending_member_id.as_str(), false),
+        (fixture.blocked_proposal_id.as_str(), false),
+        ("typo", false),
+    ] {
+        assert_parity(&engine, dir.path(), &["review", "report", id], succeeds).await;
+    }
+    engine.stop().await;
+}
+
+#[tokio::test]
+async fn review_live_batches_is_the_same_with_the_switch_on_and_off() {
+    let dir = tempfile::tempdir().unwrap();
+    let (engine, _fixture) = review_engine(dir.path()).await;
+    assert_parity(&engine, dir.path(), &["review", "live-batches"], true).await;
+    assert_parity(&engine, dir.path(), &["review", "live-batches", "--reports"], true).await;
+    engine.stop().await;
+}
+
+#[tokio::test]
+async fn review_stats_is_the_same_with_the_switch_on_and_off() {
+    let dir = tempfile::tempdir().unwrap();
+    let (engine, _fixture) = review_engine(dir.path()).await;
+    for args in [
+        &[][..],
+        &["--product", "review-parity"],
+        &["--product", "no-such-product"],
+        &["--since", "1700000750", "--until", "1700000900"],
+    ] {
+        let command = [&["review", "stats"][..], args].concat();
+        assert_parity(&engine, dir.path(), &command, true).await;
+    }
+    engine.stop().await;
+}
+
+#[tokio::test]
+async fn comments_list_is_the_same_with_the_switch_on_and_off() {
+    let dir = tempfile::tempdir().unwrap();
+    let (engine, fixture) = review_engine(dir.path()).await;
+    for args in [
+        &[][..],
+        &["--include-resolved"],
+        &["--task", fixture.task_id.as_str()],
+        &["--artifact", DOC_ARTIFACT_SLUG],
+        &["--artifact", DOC_ARTIFACT_OTHER_HOST],
+        &["--intent", "question"],
+        &["--awaiting-answer"],
+        &["--awaiting-answer", "--older-than", "1h"],
+    ] {
+        let command = [&["comments", "list"][..], args].concat();
+        assert_parity(&engine, dir.path(), &command, true).await;
+    }
+    engine.stop().await;
+}
+
+#[tokio::test]
+async fn comments_show_is_the_same_with_the_switch_on_and_off() {
+    let dir = tempfile::tempdir().unwrap();
+    let (engine, fixture) = review_engine(dir.path()).await;
+    for (id, succeeds) in [
+        (fixture.question_comment_id.as_str(), true),
+        (fixture.resolved_comment_id.as_str(), true),
+        ("typo", false),
+    ] {
+        assert_parity(&engine, dir.path(), &["comments", "show", id], succeeds).await;
+    }
+    engine.stop().await;
+}
+
+#[tokio::test]
+async fn comments_runs_is_the_same_with_the_switch_on_and_off() {
+    let dir = tempfile::tempdir().unwrap();
+    let (engine, fixture) = review_engine(dir.path()).await;
+    for (id, succeeds) in [
+        (fixture.question_comment_id.as_str(), true),
+        (fixture.resolved_comment_id.as_str(), true),
+        ("typo", false),
+    ] {
+        assert_parity(&engine, dir.path(), &["comments", "runs", id], succeeds).await;
+    }
+    engine.stop().await;
 }
