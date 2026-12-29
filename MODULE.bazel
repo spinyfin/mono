@@ -623,6 +623,36 @@ http_file(
     urls = ["https://github.com/buildkite/buildkite-agent-metrics/releases/download/v5.13.0/buildkite-agent-metrics-linux-amd64"],
 )
 
+# scc v4.1.0: code/comment/blank counter for repo-metrics. Digests are the
+# GitHub release asset SHA-256 values for that tag.
+_SCC_BUILD = """
+exports_files(
+    ["scc"],
+    visibility = ["@mono//tools/remote-execution/repo-metrics:__pkg__"],
+)
+"""
+
+http_archive(
+    name = "scc_darwin_arm64",
+    build_file_content = _SCC_BUILD,
+    sha256 = "7201c7aa4aace058d43308462cba72adb18f6094c08c0741727455976d0a0747",
+    urls = ["https://github.com/boyter/scc/releases/download/v4.1.0/scc_Darwin_arm64.tar.gz"],
+)
+
+http_archive(
+    name = "scc_linux_amd64",
+    build_file_content = _SCC_BUILD,
+    sha256 = "c7328436d3027f4357d3d7853f7dc3ac2bbcb4ca08f1adad91a27c593884079b",
+    urls = ["https://github.com/boyter/scc/releases/download/v4.1.0/scc_Linux_x86_64.tar.gz"],
+)
+
+http_archive(
+    name = "scc_linux_arm64",
+    build_file_content = _SCC_BUILD,
+    sha256 = "6e0d2a1f8d3540ba7df185477dec40bb7340f1b214bfd303147de5cad2bd7b8b",
+    urls = ["https://github.com/boyter/scc/releases/download/v4.1.0/scc_Linux_arm64.tar.gz"],
+)
+
 # Maintained launch, retry, and lifecycle extensions, built from pinned upstream source.
 acp_source = use_repo_rule("//tools/boss/claude-agent-acp:repositories.bzl", "acp_source")
 

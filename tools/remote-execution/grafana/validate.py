@@ -4,12 +4,14 @@ import json
 from pathlib import Path
 import sys
 
-DASHBOARDS = (
+# The host helper that pre-dates repositories.json accepts only these four.
+LEGACY_DASHBOARDS = (
     "buildkite-pipelines.json",
     "mac-fseventsd.json",
     "nativelink-overview.json",
     "nativelink-workers.json",
 )
+DASHBOARDS = LEGACY_DASHBOARDS + ("repositories.json",)
 PROVIDER = "nativelink.yaml"
 DIRECTORY = "/etc/grafana/nativelink-dashboards"
 # This exact allowlisted provider is also the privileged installer's policy.
@@ -174,19 +176,25 @@ def normalize_dashboard(dashboard, uid):
     return canonical(dashboard)
 
 
+def dashboard_names(bundle):
+    return tuple(name for name in bundle if name != PROVIDER)
+
+
 def validate_bundle(bundle):
-    if set(bundle) != {*DASHBOARDS, PROVIDER}:
+    names = frozenset(dashboard_names(bundle))
+    allowed = {frozenset(LEGACY_DASHBOARDS), frozenset(DASHBOARDS)}
+    if PROVIDER not in bundle or names not in allowed:
         raise ValueError("publication must contain exactly the provisioned dashboards and provider")
     if bundle[PROVIDER] != PROVISIONING:
         raise ValueError("provider must be read-only and scoped to the NativeLink folder and directory")
-    for name in DASHBOARDS:
+    for name in names:
         validate_dashboard(bundle[name], Path(name).stem)
     canonical(bundle)  # Reject non-finite numbers anywhere in the export.
 
 
-def load_bundle(directory):
+def load_bundle(directory, names=DASHBOARDS):
     bundle = {PROVIDER: (directory / "provisioning" / PROVIDER).read_text()}
-    for name in DASHBOARDS:
+    for name in names:
         text = (directory / "dashboards" / name).read_text()
         dashboard = parse(text)
         assert_sorted_keys(dashboard, name)
@@ -225,8 +233,10 @@ if __name__ == "__main__":
     else:
         bundle = load_bundle(Path(__file__).resolve().parent)
         if sys.argv[1:] == ["--bundle"]:
+            print(canonical({name: bundle[name] for name in (*LEGACY_DASHBOARDS, PROVIDER)}), end="")
+        elif sys.argv[1:] == ["--bundle-all"]:
             print(canonical(bundle), end="")
         elif sys.argv[1:]:
-            sys.exit("usage: validate.py [--bundle | --normalize <target>]")
+            sys.exit("usage: validate.py [--bundle | --bundle-all | --normalize <target>]")
         else:
             print(f"Validated {len(DASHBOARDS)} dashboards and provisioning")

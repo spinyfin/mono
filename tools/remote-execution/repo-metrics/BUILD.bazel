@@ -1,0 +1,67 @@
+load("@rules_shell//shell:sh_test.bzl", "sh_test")
+
+config_setting(
+    name = "linux_arm64",
+    constraint_values = [
+        "@platforms//os:linux",
+        "@platforms//cpu:aarch64",
+    ],
+)
+
+config_setting(
+    name = "linux_amd64",
+    constraint_values = [
+        "@platforms//os:linux",
+        "@platforms//cpu:x86_64",
+    ],
+)
+
+alias(
+    name = "scc_host",
+    actual = select({
+        "@platforms//os:macos": "@scc_darwin_arm64//:scc",
+        ":linux_arm64": "@scc_linux_arm64//:scc",
+        ":linux_amd64": "@scc_linux_amd64//:scc",
+    }),
+)
+
+# Materialize the Linux amd64 pin for install.py without executing it.
+genrule(
+    name = "scc_linux_amd64_bin",
+    srcs = ["@scc_linux_amd64//:scc"],
+    outs = ["scc"],
+    cmd = "cp $(location @scc_linux_amd64//:scc) $@ && chmod 755 $@",
+    tags = ["manual"],
+    target_compatible_with = [
+        "@platforms//cpu:x86_64",
+        "@platforms//os:linux",
+    ],
+)
+
+sh_test(
+    name = "repo_metrics_test",
+    size = "medium",
+    srcs = ["test.sh"],
+    data = [
+        "count.py",
+        "github_known_hosts",
+        "install.py",
+        "prometheus.yml",
+        "repo-metrics.service",
+        "repo-metrics-collect.service",
+        "repo-metrics-collect.timer",
+        "repo-metrics-prometheus.service",
+        "repo_metrics.py",
+        "repos.example.json",
+        "test_repo_metrics.py",
+        ":scc_host",
+        "//tools/remote-execution:replace_file.py",
+        "//tools/remote-execution/prometheus",
+        "//tools/remote-execution/prometheus:promtool",
+    ],
+    env = {
+        "PROMTOOL": "$(rootpath //tools/remote-execution/prometheus:promtool)",
+        "PROMETHEUS": "$(rootpath //tools/remote-execution/prometheus:prometheus)",
+        "SCC": "$(rootpath :scc_host)",
+    },
+)

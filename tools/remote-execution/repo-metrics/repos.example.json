@@ -1,0 +1,23 @@
+{
+  "listen": "127.0.0.1:9113",
+  "repositories": [
+    {
+      "branch": "main",
+      "exclude": ["third_party"],
+      "name": "mono",
+      "url": "https://github.com/spinyfin/mono.git"
+    },
+    {
+      "branch": "main",
+      "deploy_key": "keys/flunge",
+      "name": "flunge",
+      "url": "git@github.com:brianduff/flunge.git"
+    },
+    {
+      "branch": "main",
+      "deploy_key": "keys/appoint",
+      "name": "appoint",
+      "url": "git@github.com:brianduff/appoint.git"
+    }
+  ]
+}

@@ -11,13 +11,13 @@ import sys
 # Installed beside this file in a root-owned directory, never from a checkout.
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from root_fs import replace, trusted_directory
-from validate import DASHBOARDS, DIRECTORY, PROVIDER, canonical, parse, validate_bundle
+from validate import DIRECTORY, PROVIDER, canonical, dashboard_names, parse, validate_bundle
 
 
 def publish(bundle, directory, provider, owner, restart):
     validate_bundle(bundle)  # Validate everything before any write.
     marker = directory / ".reload-required"
-    for name in DASHBOARDS:
+    for name in dashboard_names(bundle):
         replace(directory / name, canonical(bundle[name]), owner)
     desired = bundle[PROVIDER]
     if provider.is_symlink():

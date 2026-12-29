@@ -1,0 +1,10 @@
+[Unit]
+Description=Prometheus TSDB for repository metrics (10y retention)
+After=repo-metrics.service
+[Service]
+ExecStart=/usr/local/bin/prometheus --config.file=%h/repo-metrics/prometheus.yml --storage.tsdb.path=%h/repo-metrics/prometheus-data --storage.tsdb.retention.time=10y --storage.tsdb.retention.size=2GB --query.lookback-delta=48h --web.listen-address=127.0.0.1:9091 --web.enable-lifecycle --log.level=warn
+Restart=always
+RestartSec=10
+MemoryMax=400M
+[Install]
+WantedBy=default.target

@@ -17,6 +17,7 @@ sys.path.append(str(HERE.parent))
 import install
 from validate import (
     DASHBOARDS,
+    LEGACY_DASHBOARDS,
     PROVIDER,
     assert_sorted_keys,
     canonical,
@@ -295,7 +296,7 @@ class DashboardsTest(unittest.TestCase):
     def test_publication_boundary(self):
         mutations = [
             lambda b: b.update({"../outside.json": {}}),
-            lambda b: b.pop(DASHBOARDS[1]),
+            lambda b: (b.pop(DASHBOARDS[0]), b.pop(DASHBOARDS[1])),
             lambda b: b[DASHBOARDS[0]].update(uid="another-dashboard"),
             lambda b: b[DASHBOARDS[0]].update(id=1),
             lambda b: b[DASHBOARDS[0]].update(version=12),
@@ -309,6 +310,77 @@ class DashboardsTest(unittest.TestCase):
                 mutation(bundle)
                 with self.assertRaises(ValueError):
                     validate_bundle(bundle)
+
+    def test_legacy_and_full_bundles_are_accepted(self):
+        full = load_bundle(HERE)
+        validate_bundle(full)
+        self.assertIn("repositories.json", full)
+        legacy = {name: full[name] for name in (*LEGACY_DASHBOARDS, PROVIDER)}
+        validate_bundle(legacy)
+        incomplete = {name: full[name] for name in (*LEGACY_DASHBOARDS[:3], PROVIDER)}
+        with self.assertRaises(ValueError):
+            validate_bundle(incomplete)
+
+    def test_bundle_cli_keeps_four_and_bundle_all_adds_repositories(self):
+        four = subprocess.run(
+            [sys.executable, str(HERE / "validate.py"), "--bundle"],
+            capture_output=True, text=True,
+        )
+        self.assertEqual(0, four.returncode, four.stderr)
+        four_bundle = parse(four.stdout)
+        self.assertEqual(set(four_bundle), {*LEGACY_DASHBOARDS, PROVIDER})
+        all_out = subprocess.run(
+            [sys.executable, str(HERE / "validate.py"), "--bundle-all"],
+            capture_output=True, text=True,
+        )
+        self.assertEqual(0, all_out.returncode, all_out.stderr)
+        all_bundle = parse(all_out.stdout)
+        self.assertEqual(set(all_bundle), {*DASHBOARDS, PROVIDER})
+
+    def test_repositories_dashboard_repeats_from_data(self):
+        dash = self.bundle["repositories.json"]
+        self.assertEqual("Repositories", dash["title"])
+        self.assertEqual("repositories", dash["uid"])
+        self.assertEqual("now-1y", dash["time"]["from"])
+        variables = dash["templating"]["list"]
+        self.assertEqual(["repo"], [v["name"] for v in variables])
+        self.assertEqual(2, variables[0]["hide"])
+        self.assertTrue(variables[0]["includeAll"])
+        self.assertIn("label_values(repo_code_lines, repo)", str(variables[0]["query"]))
+        line_titles = {"Code lines", "Current", "Change"}
+        exprs = [
+            t["expr"]
+            for p in dash["panels"]
+            if p.get("title") in line_titles
+            for t in p.get("targets") or []
+        ]
+        self.assertTrue(exprs)
+        for expr in exprs:
+            self.assertIn("last_over_time", expr)
+            self.assertIn("repo_code_lines", expr)
+        row = next(p for p in dash["panels"] if p["type"] == "row")
+        self.assertEqual("repo", row["repeat"])
+        metric_uids = {
+            (p.get("datasource") or {}).get("uid")
+            for p in dash["panels"]
+            if p["type"] != "row"
+        }
+        self.assertEqual({"repo-metrics"}, metric_uids)
+        titles = [p.get("title") for p in dash["panels"]]
+        self.assertIn("Code lines", titles)
+        self.assertIn("Current", titles)
+        self.assertIn("Change", titles)
+        self.assertIn("Last counted", titles)
+        change = next(p for p in dash["panels"] if p.get("title") == "Change")
+        self.assertEqual(["diff"], change["options"]["reduceOptions"]["calcs"])
+        age = next(p for p in dash["panels"] if p.get("title") == "Last counted")
+        self.assertIn("repo_code_counted_timestamp_seconds", age["targets"][0]["expr"])
+        self.assertEqual("s", age["fieldConfig"]["defaults"]["unit"])
+        steps = age["fieldConfig"]["defaults"]["thresholds"]["steps"]
+        self.assertEqual(172800, steps[-1]["value"])
+        yaml_text = (HERE / "provisioning/datasources/repo-metrics.yaml").read_text()
+        self.assertIn("uid: repo-metrics", yaml_text)
+        self.assertIn("url: http://127.0.0.1:9091", yaml_text)
 
     def test_committed_dashboards_are_normalised(self):
         for name in DASHBOARDS:
@@ -544,6 +616,13 @@ class PublisherTest(unittest.TestCase):
     def publish(self):
         install.publish(self.bundle, self.directory, self.provider, self.owner, self.restart)
 
+    def test_legacy_bundle_does_not_write_repositories(self):
+        legacy = {name: self.bundle[name] for name in (*LEGACY_DASHBOARDS, PROVIDER)}
+        install.publish(legacy, self.directory, self.provider, self.owner, self.restart)
+        self.assertFalse((self.directory / "repositories.json").exists())
+        for name in LEGACY_DASHBOARDS:
+            self.assertTrue((self.directory / name).is_file())
+
     def test_repeat_publish_preserves_unrelated_files_and_dashboard_mtime(self):
         unrelated = self.directory / "unrelated.json"
         unrelated.write_text("untouched")
@@ -638,6 +717,38 @@ class PublisherTest(unittest.TestCase):
         self.assertIn("sudo called", result.stdout)
         self.assertIn("skipping Prometheus publication", result.stderr)
         self.assertIn("missing-prometheus-install.py", result.stderr)
+
+        count = self.root / "sudo-count"
+        stub("sudo", f"""
+n=$(cat {count} 2>/dev/null || echo 0)
+n=$((n+1))
+echo "$n" > {count}
+cat >/dev/null
+echo "sudo called $n"
+if [ "$n" -eq 1 ]; then exit 0; fi
+echo "ValueError: publication must contain exactly the provisioned dashboards and provider" >&2
+exit 1
+""")
+        result = run({})
+        self.assertEqual(0, result.returncode, result.stderr)
+        self.assertIn("sudo called 1", result.stdout)
+        self.assertIn("rejected the full dashboard bundle", result.stderr)
+
+        count.write_text("0\n")
+        stub("sudo", f"""
+n=$(cat {count} 2>/dev/null || echo 0)
+n=$((n+1))
+echo "$n" > {count}
+cat >/dev/null
+echo "sudo called $n"
+if [ "$n" -eq 1 ]; then exit 0; fi
+echo "OSError: disk full" >&2
+exit 1
+""")
+        result = run({})
+        self.assertNotEqual(0, result.returncode)
+        self.assertIn("disk full", result.stderr)
+        self.assertNotIn("rejected the full dashboard bundle", result.stderr)
 
 
 if __name__ == "__main__":

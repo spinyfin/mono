@@ -22,6 +22,7 @@ import capture_fixtures
 import capture_plan
 
 DATASOURCE_UID = "PBFA97CFB590B2093"
+REPO_METRICS_UID = "repo-metrics"
 DASHBOARD_DIR = "tools/remote-execution/grafana/dashboards"
 
 
@@ -87,7 +88,7 @@ def prometheus(workdir, dashboard, anchor, overrides):
     print(f"Loading {series} synthetic series into Prometheus", flush=True)
     data = os.path.join(workdir, "tsdb")
     subprocess.run(
-        [os.environ["PROMTOOL_BIN"], "tsdb", "create-blocks-from", "openmetrics", "--max-block-duration=96h", metrics, data],
+        [os.environ["PROMTOOL_BIN"], "tsdb", "create-blocks-from", "openmetrics", "--max-block-duration=8760h", metrics, data],
         check=True,
         stdout=subprocess.DEVNULL,
     )
@@ -119,9 +120,13 @@ def grafana(workdir, dashboard, datasource_url, theme):
         with open(path, "w") as out:
             out.write(content)
 
-    # JSON is valid YAML.
-    datasource = {"name": "prometheus", "type": "prometheus", "uid": DATASOURCE_UID, "access": "proxy", "url": datasource_url, "isDefault": True, "jsonData": {"timeInterval": "30s"}}
-    write(os.path.join(paths["provisioning"], "datasources", "capture.yaml"), json.dumps({"apiVersion": 1, "datasources": [datasource]}))
+    # JSON is valid YAML. Both UIDs point at the same fixture Prometheus so
+    # NativeLink dashboards and Repositories render without a second TSDB.
+    datasources = [
+        {"name": "prometheus", "type": "prometheus", "uid": DATASOURCE_UID, "access": "proxy", "url": datasource_url, "isDefault": True, "jsonData": {"timeInterval": "30s"}},
+        {"name": "repo-metrics", "type": "prometheus", "uid": REPO_METRICS_UID, "access": "proxy", "url": datasource_url, "isDefault": False, "jsonData": {"timeInterval": "1m"}},
+    ]
+    write(os.path.join(paths["provisioning"], "datasources", "capture.yaml"), json.dumps({"apiVersion": 1, "datasources": datasources}))
     provider = {"name": "capture", "type": "file", "options": {"path": paths["dashboards"]}}
     write(os.path.join(paths["provisioning"], "dashboards", "capture.yaml"), json.dumps({"apiVersion": 1, "providers": [provider]}))
     write(os.path.join(paths["dashboards"], "dashboard.json"), json.dumps({**dashboard, "id": None, "refresh": ""}))

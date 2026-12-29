@@ -1,0 +1,12 @@
+apiVersion: 1
+datasources:
+  - name: repo-metrics
+    type: prometheus
+    uid: repo-metrics
+    access: proxy
+    url: http://127.0.0.1:9091
+    isDefault: false
+    editable: false
+    jsonData:
+      httpMethod: POST
+      timeInterval: 1m

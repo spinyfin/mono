@@ -1,0 +1,10 @@
+[Unit]
+Description=Count code lines in configured git repositories
+[Service]
+Type=oneshot
+TimeoutStartSec=1h
+Nice=19
+CPUWeight=1
+IOSchedulingClass=idle
+MemoryMax=1G
+ExecStart=/usr/bin/python3 %h/repo-metrics/repo_metrics.py --config %h/repo-metrics/repos.json collect

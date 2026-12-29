@@ -4,26 +4,15 @@
 import os
 from pathlib import Path
 import platform
-import shutil
 import subprocess
-import tempfile
+import sys
 
 HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE.parent))
+from replace_file import replace_file
+
 TARGET = "//tools/remote-execution/buildkite-metrics:collector"
 UNITS = ("buildkite-builds-exporter.service", "buildkite-agent-metrics.service")
-
-
-def replace_file(source, destination, mode):
-    """Replace via rename, including when the old binary is still running."""
-    fd, temporary = tempfile.mkstemp(prefix=".install-", dir=destination.parent)
-    try:
-        with os.fdopen(fd, "wb") as output, source.open("rb") as contents:
-            shutil.copyfileobj(contents, output)
-            os.fchmod(output.fileno(), mode)
-        os.replace(temporary, destination)
-    finally:
-        if os.path.exists(temporary):
-            os.unlink(temporary)
 
 
 def install(home):
