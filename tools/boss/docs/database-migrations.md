@@ -16,6 +16,14 @@ The runner sorts entries by id, independently of their source order, and applies
 
 The compatibility floor is Boss 1.0.1250 (commit `beb7e5845a98`, 2026-12-04, public PR 4252). An existing database is refused before anything is written, with a message naming that release to install first, if it has no `schema_migrations` table or if that table lacks any migration id shipped in that release. Membership uses the list of ids in that release's registry (`schema_floor.rs`), not a timestamp comparison: a migration with an earlier timestamp can merge later. Fresh databases still install the Boss 1.0.707 baseline and then run all later migrations, including the frozen ids and every named migration after that baseline. The refusal does not apply to an empty database.
 
+The missing-id refusal has a kill switch, the engine feature flag `db_schema_floor_check`, which is on by default. The engine reads it once at startup and a refusal stops startup, so `bossctl flags set` and the app's flags pane (both go through the running engine) cannot turn it off after a refusal. With the engine down, add this line to `feature-flags.toml` in the same directory as the database (normally the Boss state root), creating the file if needed, then restart:
+
+```toml
+db_schema_floor_check = false
+```
+
+With the flag off, a ledger missing a floor id has its pending migrations run as before. A database with no `schema_migrations` table is still refused.
+
 Frozen ids `00000000_0000_vNNN_name` preserve the integer order: versions 1–32 identify the already-squashed 1.0.707 baseline (their apply functions are no-ops), version 57 had no separate schema step, and the remaining entries preserve the historical upgrade operations through version 60. New migrations never extend the integer history. There is no integer-version bootstrap: a database without a ledger is below the floor.
 
 Downgrading to an older engine requires restoring a compatible database backup along with the older binary. A database last written by a binary older than 1.0.1250 must be opened with 1.0.1250 (or any later release that still upgrades from that floor) before this binary will accept it.

@@ -2045,6 +2045,39 @@ mod tests {
     }
 
     #[test]
+    fn legacy_aggregate_rows_preserve_known_floor_with_explicit_gap() {
+        let (_dir, db) = open_db();
+        db.upsert_coordinator_session_usage(
+            &CoordinatorSessionSnapshot::builder()
+                .session_id("legacy")
+                .slices(vec![measured_slice("legacy", 3600, 700, 3900)])
+                .build(),
+        )
+        .unwrap();
+        // An aggregate-only row kept by an upgraded database: a slice with no
+        // identified facts and no capture state behind it.
+        db.connect()
+            .unwrap()
+            .execute_batch(
+                "DELETE FROM coordinator_usage_facts WHERE session_id = 'legacy';
+                 DELETE FROM coordinator_usage_capture_state WHERE session_id = 'legacy';",
+            )
+            .unwrap();
+        let facts = BTreeMap::from([("message:parent".into(), measured_slice("legacy", 3600, 100, 3800))]);
+        let update = CoordinatorSessionSnapshot::builder()
+            .session_id("legacy")
+            .facts(facts)
+            .slices(vec![measured_slice("legacy", 3600, 100, 3800)])
+            .build();
+        db.upsert_coordinator_session_usage(&update).unwrap();
+        db.upsert_coordinator_session_usage(&update).unwrap();
+        let rows = db.cost_records_for_window(0, 10000).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].input_tokens, Some(700));
+        assert!(rows[0].usage_unavailable.as_ref().unwrap().contains("Legacy aggregate"));
+    }
+
+    #[test]
     fn coordinator_window_query_uses_bucket_index() {
         let (_dir, db) = open_db();
         let conn = db.connect().unwrap();
@@ -2406,6 +2439,56 @@ mod tests {
         assert!(
             coordinator_runs(&db).iter().all(|r| r.experiment_arms.is_none()),
             "a flag turned on later is never read back onto earlier usage"
+        );
+    }
+
+    #[test]
+    fn kept_legacy_fact_in_same_bucket_keeps_peak_compactions_and_inbound_unknown() {
+        let (_dir, db) = open_db();
+        db.upsert_coordinator_session_usage(&facts_snapshot(
+            vec![("message:legacy", call_fact(3_600, Some(100), 10))],
+            None,
+        ))
+        .unwrap();
+        // A fact and slice kept by an upgraded database: recorded before prompt
+        // size and event counts were captured.
+        db.connect()
+            .unwrap()
+            .execute_batch(
+                "UPDATE coordinator_usage_facts
+                    SET peak_context_tokens = NULL, context_unknown = 1, compactions = NULL, inbound_turns = NULL;
+                 UPDATE coordinator_usage_slices
+                    SET peak_context_tokens = NULL, compactions = NULL, inbound_turns = NULL;",
+            )
+            .unwrap();
+        // A later incremental snapshot adds a newly scanned call and event fact
+        // in the same hour bucket while the legacy fact is missing from the
+        // reread and kept. Its unknown state must not be overwritten by the new
+        // facts' known values.
+        let mut event = call_fact(3_600, None, 20);
+        event.rounds = None;
+        event.peak_context_tokens = None;
+        event.context_unknown = false;
+        event.compactions = Some(1);
+        event.inbound_turns = Some(2);
+        db.upsert_coordinator_session_usage(&facts_snapshot(
+            vec![("message:new", call_fact(3_600, Some(50_000), 15)), ("event:c1", event)],
+            None,
+        ))
+        .unwrap();
+        let runs = coordinator_runs(&db);
+        assert_eq!(runs.len(), 1);
+        assert_eq!(
+            runs[0].peak_context_tokens, None,
+            "a kept legacy fact with unknown prompt size keeps the bucket peak unknown"
+        );
+        assert_eq!(
+            runs[0].compactions, None,
+            "a kept legacy fact predating event counts keeps bucket compactions unknown"
+        );
+        assert_eq!(
+            runs[0].inbound_turns, None,
+            "a kept legacy fact predating event counts keeps bucket inbound turns unknown"
         );
     }
 }

@@ -47,7 +47,7 @@ fn check_floor_ids(conn: &Connection) -> Result<()> {
     let applied = migrations::applied(conn)?;
     anyhow::ensure!(
         floor::MIGRATION_IDS.iter().all(|id| applied.contains(*id)),
-        "{}",
+        "{}; to skip this check, set db_schema_floor_check = false in feature-flags.toml next to the database and restart",
         below_floor_error()
     );
     Ok(())
