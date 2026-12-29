@@ -3,7 +3,7 @@
 
 use boss_protocol::{TokenUsageStageBreakdownReport, UsageWasteBreakdown, short_id_label};
 
-use super::driver_coverage::{mark_minimum_usd, unpriced_lines};
+use super::driver_coverage::unpriced_lines;
 use super::{
     DisplayTz, format_epoch, format_measurement_tokens, format_usd_estimate, new_dynamic_table, print_table,
     resolve_window,
@@ -38,10 +38,7 @@ fn percent(share: Option<f64>) -> String {
 }
 
 fn usd(measurement: &boss_protocol::CostMeasurement) -> String {
-    measurement.estimated_usd.map_or_else(
-        || "—".to_owned(),
-        |value| mark_minimum_usd(format_usd_estimate(value), measurement),
-    )
+    crate::cost_cmds::credits::measurement_usd_cell(measurement, format_usd_estimate)
 }
 
 /// The category table, including the all-waste row.
@@ -110,7 +107,8 @@ fn coverage_lines(report: &TokenUsageStageBreakdownReport, waste: &UsageWasteBre
     let coverage = &report.coverage;
     let mut lines = vec![format!(
         "Coverage: {} run(s) in the window; {} unmeasured (no token data) and {} credit-billed (for example Kiro) \
-         are left out of tokens, shares and USD, though counted under Runs",
+         are left out of token totals and shares, though counted under Runs; recorded Kiro credits are valued in USD \
+         only as a labelled derived view",
         coverage.runs_total, coverage.runs_unmeasured, coverage.runs_excluded_credit_billed,
     )];
     lines.extend(

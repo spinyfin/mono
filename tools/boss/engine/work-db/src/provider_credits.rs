@@ -158,6 +158,44 @@ pub(crate) fn attach_cost_record_credits(
     Ok(())
 }
 
+pub(crate) fn attach_family_record_credits(
+    conn: &Connection,
+    records: &mut [boss_engine_storage_values::FamilyOutcomeRecord],
+    events: &mut [boss_engine_storage_values::ExperimentEventRecord],
+) -> Result<()> {
+    // Only Kiro (and driver-unresolved) runs can carry provider credits; skip
+    // the lookup entirely for other drivers so large token-only reads pay
+    // nothing for this table.
+    let ids: Vec<&str> = records
+        .iter()
+        .flat_map(|family| family.runs.iter().chain(family.post_merge_runs.iter()))
+        .chain(events.iter().map(|event| &event.run))
+        .filter(|run| {
+            run.driver
+                .as_deref()
+                .is_none_or(|driver| driver == boss_protocol::DRIVER_SLUG_KIRO)
+        })
+        .map(|run| run.run_id.as_str())
+        .collect();
+    if ids.is_empty() {
+        return Ok(());
+    }
+    let credits = provider_credits_for_runs(conn, &ids)?;
+    if credits.is_empty() {
+        return Ok(());
+    }
+    for run in records
+        .iter_mut()
+        .flat_map(|family| family.runs.iter_mut().chain(family.post_merge_runs.iter_mut()))
+        .chain(events.iter_mut().map(|event| &mut event.run))
+    {
+        if let Some(credits) = credits.get(&run.run_id) {
+            run.provider_credits = Some(credits.clone());
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn attach_usage_record_credits(
     conn: &Connection,
     records: &mut [boss_usage_report::UsageRunRecord],

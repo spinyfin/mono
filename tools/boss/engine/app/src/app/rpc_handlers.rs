@@ -95,6 +95,10 @@ impl boss_rpc_reporting::ReportingServices for ServerState {
     fn kiro_allowance(&self) -> boss_protocol::KiroAllowance {
         quota_calibration::kiro_allowance(self, &self.work_db)
     }
+    fn kiro_credit_usd_rate(&self) -> Option<f64> {
+        self.settings
+            .get_non_negative_decimal(boss_engine_runtime::settings::KIRO_CREDIT_USD_RATE_SETTING)
+    }
 }
 
 #[async_trait]

@@ -63,4 +63,7 @@ impl ReportingServices for TestServices {
             allowance_source: None,
         }
     }
+    fn kiro_credit_usd_rate(&self) -> Option<f64> {
+        None
+    }
 }

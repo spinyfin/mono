@@ -525,7 +525,7 @@ fn format_family_cost(metrics: &boss_protocol::FamilyOutcomeMetrics, pricing_as_
     // Outside the priced share on purpose, so say so next to it.
     if metrics.credit_billed_runs > 0 {
         notes.push(format!(
-            "{} credit-billed runs and {} merged credit-billed left out, no dollar price",
+            "{} credit-billed runs and {} merged credit-billed have no recorded credit amount to value and are left out of the dollar mean",
             metrics.credit_billed_runs, metrics.merged_families_credit_billed
         ));
     }

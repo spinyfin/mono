@@ -15,6 +15,9 @@ pub trait ReportingServices: WorkItemResolver {
     fn probe_recorded_pid(&self, pid: Option<i64>) -> bool;
     fn quota_calibration(&self) -> Option<boss_protocol::QuotaCalibrationReport>;
     fn kiro_allowance(&self) -> boss_protocol::KiroAllowance;
+    /// Configured Kiro per-credit USD rate override for derived dollar views,
+    /// from `kiro.credit_usd_rate`. `None` uses Kiro's published default.
+    fn kiro_credit_usd_rate(&self) -> Option<f64>;
 }
 
 pub mod activity;

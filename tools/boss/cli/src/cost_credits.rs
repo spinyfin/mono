@@ -165,8 +165,24 @@ pub(super) fn measurement_has_credits(m: &CostMeasurement) -> bool {
 }
 
 pub(super) fn measurement_usd_cell(m: &CostMeasurement, format_usd: impl Fn(f64) -> String) -> String {
+    let derived: Vec<String> = m.credit_derived_usd.iter().map(|d| d.label()).collect();
     match m.estimated_usd {
-        Some(usd) => mark_minimum_usd(format_usd(usd), m),
+        Some(usd) => {
+            if derived.is_empty() {
+                mark_minimum_usd(format_usd(usd), m)
+            } else {
+                let derived_usd: f64 = m.credit_derived_usd.iter().map(|d| d.usd).sum();
+                if (usd - derived_usd).abs() <= 1e-9 {
+                    format!("derived: {}", derived.join("; "))
+                } else {
+                    format!(
+                        "{} (includes derived: {})",
+                        mark_minimum_usd(format_usd(usd), m),
+                        derived.join("; ")
+                    )
+                }
+            }
+        }
         None => match format_unpriced_causes(&m.unpriced_causes) {
             Some(causes) => format!("— ({causes})"),
             None => "—".to_owned(),
@@ -188,7 +204,10 @@ pub(super) fn print_credit_top_section(report: &TopCostReport, tz: &DisplayTz) {
         return;
     }
     println!();
-    let include_usd = report.credit_rows.iter().any(|row| row.unpriceable_cause.is_some());
+    let include_usd = report
+        .credit_rows
+        .iter()
+        .any(|row| row.unpriceable_cause.is_some() || row.credit_derived_usd.is_some());
     let mut headers = vec![
         "WORK ITEM",
         "KIND",
@@ -237,9 +256,10 @@ fn credit_top_row_cells(row: &CostCreditTopRow, include_usd: bool, tz: &DisplayT
         row.status.clone(),
     ];
     if include_usd {
-        let usd = match row.unpriceable_cause.as_deref() {
-            Some(cause) => format!("— ({cause})"),
-            None => "—".to_owned(),
+        let usd = match (&row.credit_derived_usd, row.unpriceable_cause.as_deref()) {
+            (Some(derived), _) => format!("derived: {}", derived.label()),
+            (None, Some(cause)) => format!("— ({cause})"),
+            (None, None) => "—".to_owned(),
         };
         cells.push(usd);
     }

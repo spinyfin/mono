@@ -32,6 +32,7 @@ fn ergo_prices_all_four_classes_as_metered_usage_without_a_lifetime_proxy() {
             usd,
             unsplit_cache_write,
             notes,
+            ..
         } = outcome
         else {
             panic!("Ergo's complete usage must be priceable: {outcome:?}");

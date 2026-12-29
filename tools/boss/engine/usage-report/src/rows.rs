@@ -871,10 +871,23 @@ fn run_row(facts: &RunFacts<'_>) -> RunUsageRow {
             tokens: tokens.clone(),
         })
         .collect();
-    let (estimated_usd, unpriceable_cause) = match facts.usd {
-        UsdOutcome::NotRequested => (None, None),
-        UsdOutcome::Estimate { usd, .. } => (Some(usd), None),
-        UsdOutcome::Unpriceable(cause) => (None, Some(cause.to_owned())),
+    let (estimated_usd, unpriceable_cause, credit_derived_usd) = match facts.usd {
+        UsdOutcome::NotRequested => (None, None, None),
+        UsdOutcome::Estimate {
+            usd, credit_derived, ..
+        } => (
+            Some(usd),
+            None,
+            credit_derived.map(|derived| {
+                derived.to_derivation(
+                    rec.provider_credits
+                        .as_ref()
+                        .map(|credits| credits.unit.as_str())
+                        .unwrap_or_default(),
+                )
+            }),
+        ),
+        UsdOutcome::Unpriceable(cause) => (None, Some(cause.to_owned()), None),
     };
     let usage_unavailable =
         crate::classify::effective_usage_unavailable(rec.usage_unavailable.as_deref(), facts.is_credit_billed())
@@ -913,6 +926,7 @@ fn run_row(facts: &RunFacts<'_>) -> RunUsageRow {
         .maybe_usage_unavailable(usage_unavailable)
         .maybe_estimated_usd(estimated_usd)
         .maybe_unpriceable_cause(unpriceable_cause)
+        .maybe_credit_derived_usd(credit_derived_usd)
         .maybe_tool_calls(facts.tool_calls.clone())
         .maybe_tool_class(run_tool_class(facts))
         .maybe_provider_credits(rec.provider_credits.clone())

@@ -203,6 +203,13 @@ pub trait UsdEstimator {
             notes: PricingNotes::default(),
         })
     }
+
+    /// USD per provider credit for `unit`, when this estimator values credits
+    /// (for example Kiro's published per-credit rate). `None` leaves credit
+    /// runs unpriced under their named cause.
+    fn credit_usd_per_unit(&self, _unit: &str) -> Option<f64> {
+        None
+    }
 }
 
 impl<F: Fn(&str, PricedTokens) -> Option<f64>> UsdEstimator for F {
@@ -658,6 +665,7 @@ pub fn price_run_tokens(
                 usd: est.usd,
                 unsplit_cache_write: est.unsplit_cache_write,
                 notes,
+                credit_derived: None,
             }
         }
         None => UsdOutcome::Unpriceable(cause::UNKNOWN_MODEL),
@@ -690,9 +698,31 @@ pub fn priceable_run_model<'a>(run_model: Option<&'a str>, execution_model: Opti
 }
 
 pub(crate) fn price_run(rec: &UsageRunRecord, driver: Option<&str>, pricer: Option<&dyn UsdEstimator>) -> UsdOutcome {
+    let Some(pricer) = pricer else {
+        return UsdOutcome::NotRequested;
+    };
     let tokens = run_tokens(rec);
-    if pricer.is_some() && is_credit_billed_run(driver, tokens, rec.provider_credits.is_some()) {
-        return UsdOutcome::Unpriceable(cause::CREDIT_BILLED_UNPRICED);
+    if is_credit_billed_run(driver, tokens, rec.provider_credits.is_some()) {
+        // Kiro has no per-token price: its recorded credits are valued directly
+        // at the configured per-credit rate, labelled as a derived view. An
+        // unknown credit amount or unknown rate stays unpriced, never zero.
+        let derivation = rec.provider_credits.as_ref().and_then(|credits| {
+            let rate = pricer.credit_usd_per_unit(&credits.unit)?;
+            crate::credit_usd_derivation(credits, rate)
+        });
+        return match derivation {
+            Some(credit_derived) => UsdOutcome::Estimate {
+                usd: credit_derived.usd,
+                unsplit_cache_write: false,
+                notes: PricingNotes::default(),
+                credit_derived: Some(crate::CreditUsd {
+                    credits: credit_derived.credits,
+                    usd_per_credit: credit_derived.usd_per_credit,
+                    usd: credit_derived.usd,
+                }),
+            },
+            None => UsdOutcome::Unpriceable(cause::CREDIT_BILLED_UNPRICED),
+        };
     }
     let usd = price_run_tokens(
         driver,
@@ -701,7 +731,7 @@ pub(crate) fn price_run(rec: &UsageRunRecord, driver: Option<&str>, pricer: Opti
         rec.cache_creation_5m_tokens,
         rec.cache_creation_1h_tokens,
         rec.peak_context_tokens.or(rec.first_call_context_tokens),
-        pricer,
+        Some(pricer),
     );
     refine_model_cause(usd, rec.run_model.as_deref(), rec.execution_model.as_deref())
 }

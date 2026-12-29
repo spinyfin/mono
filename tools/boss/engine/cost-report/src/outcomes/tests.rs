@@ -1537,34 +1537,85 @@ fn verdict_state(report: &ExperimentOutcomes) -> Option<boss_protocol::Experimen
 }
 
 #[test]
-fn kiro_enrols_when_the_flag_is_on_and_stays_out_of_token_means() {
+fn kiro_families_enter_dollar_means_but_stay_out_of_token_figures() {
+    use boss_engine_storage_values::provider_credits::{
+        ProviderCreditBasis, ProviderCreditUnit, RunProviderCredits as StoredCredits,
+    };
+
+    let claude_run = |id: &str, input: i64| {
+        let mut run = priced_staged_run("filed_work", "claude-sonnet-5-5", input, 0, 0, 0);
+        run.run_id = id.to_owned();
+        run
+    };
+
     let mut claude_t = family(&[arm_val("treatment")]);
     claude_t.first_driver = Some("claude".into());
     claude_t.merged = true;
-    claude_t.runs = vec![staged_run("r_c_t", "filed_work", Some(1_000))];
+    claude_t.runs = vec![claude_run("r_c_t", 1_000_000)];
 
     let mut claude_c = family(&[arm_val("control")]);
     claude_c.first_driver = Some("claude".into());
     claude_c.merged = true;
-    claude_c.runs = vec![staged_run("r_c_c", "filed_work", Some(2_000))];
+    claude_c.runs = vec![claude_run("r_c_c", 1_000_000)];
 
-    let kiro_t = kiro_family("treatment");
-    let report = build_experiment_outcomes(Some("any_token_experiment"), &[claude_t, claude_c, kiro_t.clone()]);
+    let mut kiro_t = family(&[arm_val("treatment")]);
+    kiro_t.first_driver = Some(boss_protocol::DRIVER_SLUG_KIRO.into());
+    kiro_t.merged = true;
+    let mut kiro_run = CostRunRecord::builder()
+        .run_id("r_k_t")
+        .execution_id("exec-r_k_t")
+        .work_item_id("item")
+        .execution_kind("task_implementation")
+        .execution_status("completed")
+        .run_status("completed")
+        .created_at_epoch_s(10)
+        .driver(boss_protocol::DRIVER_SLUG_KIRO)
+        .model("claude-sonnet-5-5")
+        .pipeline_stage("filed_work")
+        .build();
+    kiro_run.provider_credits = Some(StoredCredits {
+        unit: ProviderCreditUnit::KiroCredit,
+        main: Some(2.5),
+        auxiliary: None,
+        delegated: None,
+        basis: Some(ProviderCreditBasis::SessionCumulative),
+    });
+    kiro_t.runs = vec![kiro_run];
+
+    // Kiro families enrol like any other driver when the experiment does not
+    // exclude them. Their credits are valued in estimated USD (2.5 * 0.04 =
+    // 0.10), while token figures still exclude them.
+    let report = build_experiment_outcomes(
+        Some("any_cost_experiment"),
+        &[claude_t.clone(), claude_c.clone(), kiro_t.clone()],
+    );
     assert_eq!(report.not_applicable_families, 0);
     assert_eq!(report.arms[0].outcomes.families, 2);
     assert_eq!(report.arms[1].outcomes.families, 1);
-    assert_eq!(report.arms[0].outcomes.tokens_per_merged_family, Some(1_000.0));
-    assert_eq!(report.arms[1].outcomes.tokens_per_merged_family, Some(2_000.0));
+    assert_eq!(report.arms[0].outcomes.tokens_per_merged_family, Some(1_000_000.0));
+    assert_eq!(report.arms[1].outcomes.tokens_per_merged_family, Some(1_000_000.0));
     assert_eq!(report.arms[0].outcomes.merged_families_tokens_credit_billed, 1);
-    assert!(
-        report.arms[0]
-            .by_driver
-            .iter()
-            .any(|driver| driver.driver == boss_protocol::DRIVER_SLUG_KIRO)
-    );
+    let default_rate = boss_cost_pricing::KIRO_USD_PER_CREDIT;
+    let treatment_usd = report.arms[0].outcomes.estimated_usd_per_merged_family.unwrap();
+    assert!((treatment_usd - (2.0 + 2.5 * default_rate) / 2.0).abs() < 1e-9);
+    assert!(report.arms[0].by_driver.iter().any(|driver| driver.driver == "kiro"));
 
-    // Unexperimented all-families view: Kiro is never counted as a 0-token
-    // merged family. It is credit-billed, not a token gap.
+    // Overriding the Kiro per-credit rate changes the dollar mean only.
+    let mut options = ExperimentOutcomesOptions {
+        experiment: Some("any_cost_experiment"),
+        ..Default::default()
+    };
+    options.kiro_usd_per_credit = Some(0.20);
+    let overridden = build_experiment_outcomes_with_options(&[claude_t, claude_c, kiro_t.clone()], &options);
+    let overridden_usd = overridden.arms[0].outcomes.estimated_usd_per_merged_family.unwrap();
+    assert!((overridden_usd - (2.0 + 2.5 * 0.20) / 2.0).abs() < 1e-9);
+    assert_eq!(overridden.arms[0].outcomes.tokens_per_merged_family, Some(1_000_000.0));
+
+    // In the unexperimented all-families view, a Kiro family without recorded
+    // credits is still not counted as a 0-token merged family.
+    let mut kiro_without_credits = staged_run("r_k_t", "filed_work", None);
+    kiro_without_credits.driver = Some(boss_protocol::DRIVER_SLUG_KIRO.into());
+    kiro_t.runs = vec![kiro_without_credits];
     let all = build_experiment_outcomes(None, &[kiro_t]);
     let outcomes = &all.arms[0].outcomes;
     assert_eq!(outcomes.tokens_per_merged_family, None);
@@ -1576,7 +1627,7 @@ fn kiro_enrols_when_the_flag_is_on_and_stays_out_of_token_means() {
     assert!(
         all.notes
             .iter()
-            .any(|note| note.contains("1 credit-billed runs (1 merged families)")),
+            .any(|note| note.contains("no recorded credit amount to value")),
         "left out of the priced share, so it is stated: {:?}",
         all.notes
     );

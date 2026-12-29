@@ -2626,8 +2626,18 @@ fn large_codex_revision_record_counts_cache_reads_once() {
 }
 
 #[test]
-fn mixed_driver_rows_keep_kiro_credits_separate_unpriced_and_out_of_token_totals() {
+fn mixed_driver_rows_value_kiro_credits_in_dollars_and_keep_them_out_of_token_totals() {
     use boss_protocol::{DRIVER_SLUG_KIRO, PROVIDER_CREDIT_UNIT_KIRO, RunProviderCredits};
+
+    struct PricedCredits(f64);
+    impl UsdEstimator for PricedCredits {
+        fn estimate_usd(&self, model: &str, _tokens: PricedTokens) -> Option<f64> {
+            model.starts_with("claude").then_some(1.5)
+        }
+        fn credit_usd_per_unit(&self, unit: &str) -> Option<f64> {
+            (unit == PROVIDER_CREDIT_UNIT_KIRO).then_some(self.0)
+        }
+    }
 
     let claude = with_model(
         tokens(run("r_claude", "e_claude", "t_claude", BASE_EPOCH_S), 100, 20, 10, 50),
@@ -2664,24 +2674,38 @@ fn mixed_driver_rows_keep_kiro_credits_separate_unpriced_and_out_of_token_totals
             .build(),
     );
 
-    let report = build_usage_rows_report(
-        &window(),
-        &records(
-            vec![claude, kiro_full, kiro_aux],
+    let input_records = || {
+        records(
+            vec![claude.clone(), kiro_full.clone(), kiro_aux.clone()],
             vec![task("t_claude", "t_claude", 1), task("t_kiro", "t_kiro", 2)],
-        ),
-        Some(&priced_only_claude),
-    );
+        )
+    };
+    let report = build_usage_rows_report(&window(), &input_records(), Some(&PricedCredits(0.04)));
 
+    let kiro_credits = 0.0891193294527363 + 0.0058450264013267 + 0.0125;
+    let derived_usd = kiro_credits * 0.04;
     assert_eq!(report.overall.runs_total, 3);
     assert_eq!(report.overall.runs_measured, 1);
     assert_eq!(report.overall.runs_unmeasured, 0);
     assert_eq!(report.overall.runs_zero, 0);
     assert_eq!(report.overall.runs_excluded_credit_billed, 2);
+    // Token totals are unchanged by Kiro runs.
     assert_eq!(report.overall.total_tokens, 180);
-    assert_eq!(report.overall.estimated_usd, Some(1.5));
+    assert!((report.overall.estimated_usd.unwrap() - (1.5 + derived_usd)).abs() < 1e-9);
     assert!(!report.overall.estimated_usd_partial);
     assert!(report.pricing_gaps.is_empty());
+    assert_eq!(report.overall.credit_derived_usd.len(), 1);
+    assert!((report.overall.credit_derived_usd[0].credits - kiro_credits).abs() < 1e-12);
+    assert!((report.overall.credit_derived_usd[0].usd_per_credit - 0.04).abs() < 1e-12);
+    assert!((report.overall.credit_derived_usd[0].usd - derived_usd).abs() < 1e-12);
+
+    // Overriding the configured rate changes the derived dollars only.
+    let overridden = build_usage_rows_report(&window(), &input_records(), Some(&PricedCredits(0.10)));
+    let overridden_usd = kiro_credits * 0.10;
+    assert!((overridden.overall.estimated_usd.unwrap() - (1.5 + overridden_usd)).abs() < 1e-9);
+    assert_eq!(overridden.overall.total_tokens, 180);
+    assert!((overridden.overall.credit_derived_usd[0].usd - overridden_usd).abs() < 1e-12);
+    assert!((overridden.overall.credit_derived_usd[0].credits - kiro_credits).abs() < 1e-12);
     assert_eq!(report.coverage.runs_total, 1);
     assert_eq!(report.coverage.runs_complete, 1);
     assert_eq!(report.coverage.runs_unmeasured, 0);
@@ -2709,11 +2733,12 @@ fn mixed_driver_rows_keep_kiro_credits_separate_unpriced_and_out_of_token_totals
     let kiro_row = &kiro_task.executions[0].runs[0];
     assert_eq!(kiro_row.tokens, None);
     assert_eq!(kiro_row.total_tokens, None);
-    assert_eq!(kiro_row.estimated_usd, None);
-    assert_eq!(
-        kiro_row.unpriceable_cause.as_deref(),
-        Some(cause::CREDIT_BILLED_UNPRICED)
-    );
+    let row_credits = 0.0891193294527363 + 0.0058450264013267;
+    assert!((kiro_row.estimated_usd.unwrap() - row_credits * 0.04).abs() < 1e-12);
+    assert!(kiro_row.unpriceable_cause.is_none());
+    let row_derived = kiro_row.credit_derived_usd.as_ref().unwrap();
+    assert!((row_derived.credits - row_credits).abs() < 1e-12);
+    assert!((row_derived.usd_per_credit - 0.04).abs() < 1e-12);
     assert_eq!(kiro_row.usage_unavailable, None);
     assert!(kiro_row.caveats.iter().any(|c| c.code == caveat::CREDIT_BILLED));
     assert!(!kiro_row.caveats.iter().any(|c| c.code == caveat::USAGE_UNAVAILABLE));
@@ -2789,7 +2814,9 @@ fn series_excludes_kiro_from_buckets_shares_and_ratios_and_reports_excluded_coun
 
     assert_eq!(report.buckets.len(), 1);
     let cell = &report.buckets[0].cells[0];
-    assert_eq!(cell.measurement.runs_total, 1);
+    assert_eq!(cell.measurement.runs_total, 2);
+    assert_eq!(cell.measurement.runs_measured, 1);
+    assert_eq!(cell.measurement.runs_excluded_credit_billed, 1);
     assert_eq!(cell.measurement.total_tokens, 1_200);
     assert_eq!(cell.executions_completed, 1);
     assert_eq!(cell.tasks_completed, 1);

@@ -232,7 +232,7 @@ fn add_finished_family(sample: &mut Sample, family: &FamilyOutcomeRecord, stage:
         sample.credit_billed_families += 1;
         return;
     }
-    let family_cost = fold_family_cost(true, stage_runs.iter().copied());
+    let family_cost = fold_family_cost(true, stage_runs.iter().copied(), kiro_usd_per_credit);
     sample.priced_runs += family_cost.priced_runs;
     sample.unpriced_runs += family_cost.unpriced_runs;
     if let Some(usd) = family_cost.total_usd {
@@ -252,6 +252,7 @@ fn sample(
     metric: HeadlineMetric<'_>,
 ) -> Sample {
     let mut sample = Sample::default();
+    let kiro_usd_per_credit = options.kiro_usd_per_credit.unwrap_or(boss_cost_pricing::KIRO_USD_PER_CREDIT);
     let run_scope = matches!(metric, HeadlineMetric::StagePerRun(_))
         .then(|| scope.expect("per-run headline metric requires a stage scope"));
     for family in families.iter().copied().filter(|family| {
@@ -286,12 +287,12 @@ fn sample(
         match metric {
             HeadlineMetric::TokensPerMergedFamily => {
                 if family.merged {
-                    add_finished_family(&mut sample, family, None);
+                    add_finished_family(&mut sample, family, None, kiro_usd_per_credit);
                 }
             }
             HeadlineMetric::StagePerFinishedFamily(stage) => {
                 if family.merged {
-                    add_finished_family(&mut sample, family, Some(stage));
+                    add_finished_family(&mut sample, family, Some(stage), kiro_usd_per_credit);
                 }
             }
             HeadlineMetric::StagePerRun(stage) => {
@@ -325,7 +326,7 @@ fn sample(
                 if family_is_kiro_first(family) {
                     continue;
                 }
-                let run_costs = fold_run_costs(settled_runs.iter().copied());
+                let run_costs = fold_run_costs(settled_runs.iter().copied(), kiro_usd_per_credit);
                 sample.priced_runs += run_costs.priced.len() as u64;
                 sample.unpriced_runs += run_costs.unpriced;
                 if !run_costs.priced.is_empty() {

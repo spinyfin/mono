@@ -940,6 +940,11 @@ pub struct RunUsageRow {
     /// Why no USD estimate exists for this run, when one was requested.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub unpriceable_cause: Option<String>,
+    /// When this run's USD estimate came from provider credits at a configured
+    /// per-credit rate (for example Kiro), the labelled derivation. Derived
+    /// view only, never billing truth or token list pricing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub credit_derived_usd: Option<super::CreditUsdDerivation>,
     /// Per-class tool-call counts, first-written result sizes, and poll
     /// timing sums. `None` where the driver's transcript carries no captured
     /// tool calls or for runs predating the capture.

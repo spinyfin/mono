@@ -143,6 +143,7 @@ pub struct ExperimentOutcomesOptions<'a> {
     /// regardless of declared scope. Matches `kiro_experiment_enrolment`
     /// (default on).
     #[builder(default = true)]
+    pub kiro_usd_per_credit: Option<f64>,
     pub enrol_kiro: bool,
 }
 
@@ -166,6 +167,7 @@ impl Default for ExperimentOutcomesOptions<'_> {
             quota_calibration: None,
             kiro: None,
             enrol_kiro: true,
+            kiro_usd_per_credit: None,
         }
     }
 }
@@ -278,6 +280,9 @@ pub fn build_experiment_outcomes_with_options(
         _ => None,
     };
     let reached_stage = options.reached_stage && stage_scope.is_some();
+    let kiro_usd_per_credit = options
+        .kiro_usd_per_credit
+        .unwrap_or(boss_cost_pricing::KIRO_USD_PER_CREDIT);
     let scoped_drivers = experiment.and(options.applicable_drivers);
     let (mut mixed, mut stopped, mut not_enrolled, mut not_applicable, mut not_recorded) =
         (0u64, 0u64, 0u64, 0u64, 0u64);
@@ -329,9 +334,8 @@ pub fn build_experiment_outcomes_with_options(
                 &cohorts[arm],
                 stage_scope,
                 reached_stage,
-                options.quota_calibration,
-                options.kiro,
                 experiment.is_some(),
+                options,
             )
         })
         .collect();
@@ -383,6 +387,17 @@ pub fn build_experiment_outcomes_with_options(
     );
     if experiment == Some(boss_feature_flags::flags::compact_build_output_v1::COMPACT_BUILD_OUTPUT_EXPERIMENT) {
         report_notes.extend(compact_build::notes(&cohorts));
+    }
+    if families.iter().any(|family| {
+        family
+            .runs
+            .iter()
+            .any(|run| run.driver.as_deref() == Some(boss_protocol::DRIVER_SLUG_KIRO) && run.provider_credits.is_some())
+    }) {
+        report_notes.push(format!(
+            "Kiro provider credits are valued in estimated USD as a derived view (credits at ${}/credit, credits × rate; not token list prices or billing); credits stay stored separately and are never converted into tokens or added to token totals.",
+            kiro_usd_per_credit
+        ));
     }
     for ((reason, arm, driver), count) in excluded {
         report_notes.push(format!(
@@ -728,16 +743,21 @@ fn arm_outcomes(
     cohort: &[&FamilyOutcomeRecord],
     stage_scope: Option<StageScope<'_>>,
     reached_stage: bool,
-    calibration: Option<&QuotaCalibrationReport>,
-    kiro: Option<&KiroAllowance>,
     experiment_read: bool,
+    options: &ExperimentOutcomesOptions<'_>,
 ) -> ArmOutcomes {
-    let (quota_share, kiro_quota_share) =
-        quota_share::for_arm(scoped_merged(cohort, stage_scope, reached_stage), calibration, kiro);
+    let kiro_usd_per_credit = options
+        .kiro_usd_per_credit
+        .unwrap_or(boss_cost_pricing::KIRO_USD_PER_CREDIT);
+    let (quota_share, kiro_quota_share) = quota_share::for_arm(
+        scoped_merged(cohort, stage_scope, reached_stage),
+        options.quota_calibration,
+        options.kiro,
+    );
     ArmOutcomes {
         arm: arm.to_owned(),
-        outcomes: metrics_scoped(cohort, stage_scope, reached_stage, experiment_read),
-        by_driver: by_driver_scoped(cohort, stage_scope, reached_stage, experiment_read),
+        outcomes: metrics_scoped(cohort, stage_scope, reached_stage, experiment_read, kiro_usd_per_credit),
+        by_driver: by_driver_scoped(cohort, stage_scope, reached_stage, experiment_read, kiro_usd_per_credit),
         quota_share,
         kiro_quota_share,
     }
@@ -761,7 +781,7 @@ fn scoped_merged<'a>(
 }
 
 pub(super) fn by_driver(cohort: &[&FamilyOutcomeRecord]) -> Vec<DriverOutcomes> {
-    by_driver_scoped(cohort, None, false, false)
+    by_driver_scoped(cohort, None, false, false, boss_cost_pricing::KIRO_USD_PER_CREDIT)
 }
 
 fn by_driver_scoped(
@@ -769,6 +789,7 @@ fn by_driver_scoped(
     stage_scope: Option<StageScope<'_>>,
     reached_stage: bool,
     experiment_read: bool,
+    kiro_usd_per_credit: f64,
 ) -> Vec<DriverOutcomes> {
     let mut grouped: BTreeMap<&str, Vec<&FamilyOutcomeRecord>> = BTreeMap::new();
     for family in cohort {
@@ -781,13 +802,26 @@ fn by_driver_scoped(
         .into_iter()
         .map(|(driver, families)| DriverOutcomes {
             driver: driver.to_owned(),
-            outcomes: metrics_scoped(&families, stage_scope, reached_stage, experiment_read),
+            outcomes: metrics_scoped(
+                &families,
+                stage_scope,
+                reached_stage,
+                experiment_read,
+                kiro_usd_per_credit,
+            ),
         })
         .collect()
 }
 
 pub(super) fn metrics(cohort: &[&FamilyOutcomeRecord]) -> FamilyOutcomeMetrics {
-    metrics_scoped(cohort, None, false, false)
+    metrics_scoped(cohort, None, false, false, boss_cost_pricing::KIRO_USD_PER_CREDIT)
+}
+
+pub(super) fn metrics_with_kiro_rate(
+    cohort: &[&FamilyOutcomeRecord],
+    kiro_usd_per_credit: f64,
+) -> FamilyOutcomeMetrics {
+    metrics_scoped(cohort, None, false, false, kiro_usd_per_credit)
 }
 
 fn metrics_scoped(
@@ -795,6 +829,7 @@ fn metrics_scoped(
     stage_scope: Option<StageScope<'_>>,
     reached_stage: bool,
     experiment_read: bool,
+    kiro_usd_per_credit: f64,
 ) -> FamilyOutcomeMetrics {
     let (enrolled_families, qualifying_families, affected_stage_runs, qualifying_storage);
     let cohort: &[&FamilyOutcomeRecord] = if let Some(scope) = stage_scope {
@@ -805,7 +840,7 @@ fn metrics_scoped(
             .collect();
         enrolled_families = Some(enrolled.len() as u64);
         qualifying_families = Some(qualifying.len() as u64);
-        affected_stage_runs = Some(cost::affected_stage_run_stats(&qualifying, scope));
+        affected_stage_runs = Some(cost::affected_stage_run_stats(&qualifying, scope, kiro_usd_per_credit));
         qualifying_storage = qualifying;
         if reached_stage { &qualifying_storage } else { enrolled }
     } else {
@@ -867,7 +902,7 @@ fn metrics_scoped(
     let mut family_stage_tokens: Vec<BTreeMap<&'static str, i64>> = Vec::new();
     for family in &merged {
         for run in &family.runs {
-            fold_record(&mut cost, run, false, &mut gaps);
+            fold_record(&mut cost, run, false, kiro_usd_per_credit, &mut gaps);
         }
         let measured = measure_family_or_gap(family);
         credit_billed_families += u64::from(matches!(measured, Err(FamilyTokenGap::CreditBilled)));
@@ -901,7 +936,7 @@ fn metrics_scoped(
             family_stage_tokens.push(stage_tokens);
         }
     }
-    let arm_cost = cost::fold_arm_cost(cohort, &merged);
+    let arm_cost = cost::fold_arm_cost(cohort, &merged, kiro_usd_per_credit);
     let stage_tokens = stage_token_rows(&family_stage_tokens, &arm_cost.family_stage_usd);
     let family_usd = arm_cost.family_usd;
     // Credit-billed families have no token classes; they are counted apart.
@@ -1142,7 +1177,7 @@ fn notes(
         "First-attempt CI is the first terminal CI result on the first head published after the family's first launch. Unobserved families are left out of the rate, with the denominator shown. CI-fix loops count launched CI-fix revisions and `ci_remediation` executions per family, merged or not.".into(),
         "Revisions per family, review batches and review findings are over every family, merged or not. Revisions per merged PR, post-merge follow-ups and median time to merge (first launch to merge) are over merged families only. Median time to ready (first launch to the first poll that saw the family ready for review: green CI on a head the family published, root in review, no open revision, no block, mergeable PR) is over every family that reached it, merged or not; the review-ready flag is derived on read and never stored, so the ledger re-evaluates it at each PR poll.".into(),
         format!(
-            "Estimated cost per merged family is an API-equivalent list-price estimate from the engine pricing table (as of {}), not billing. Each run is priced from its model and four token classes (input, output, cache creation, cache read). A run whose model has no table entry, or that recorded no single model version, is unpriced, never $0; a family with any unpriced run is left out of the cost mean. Kiro is billed in provider credits, which are never converted to dollars: its runs and the families that used it are counted as credit-billed, are in no dollar or token mean, and are outside the unpriced share. Runs that ended before an agent launched called no model and are counted as never launched. The whole-family cost delta is withheld when either arm's unpriced share of measured runs or unpriced share of token-billed merged families exceeds {:.0}%; affected-stage per-run cost deltas are gated independently on that stage's own priced/unpriced runs.",
+            "Estimated cost per merged family is an API-equivalent list-price estimate from the engine pricing table (as of {}), not billing. Each run is priced from its model and four token classes (input, output, cache creation, cache read). A run whose model has no table entry, or that recorded no single model version, is unpriced, never $0; a family with any unpriced run is left out of the cost mean. Kiro has no per-token price: its stored provider credits are valued in estimated USD at a configured per-credit rate (default $0.04/credit, from Kiro's published add-on credit price; a derived view, not billing truth or token list prices), so Kiro runs enter the cost mean while staying out of every token mean. A Kiro run with no recorded credit amount is counted as credit-billed and is outside the unpriced share. Runs that ended before an agent launched called no model and are counted as never launched. The whole-family cost delta is withheld when either arm's unpriced share of measured runs or unpriced share of token-billed merged families exceeds {:.0}%; affected-stage per-run cost deltas are gated independently on that stage's own priced/unpriced runs.",
             boss_cost_pricing::PRICING_TABLE_AS_OF,
             cost::MAX_UNPRICED_SHARE_FOR_COST_DELTA * 100.0,
         ),

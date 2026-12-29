@@ -299,6 +299,7 @@ mod tests {
             usd: 1.0,
             unsplit_cache_write: false,
             notes: Default::default(),
+            credit_derived: None,
         }
     }
 

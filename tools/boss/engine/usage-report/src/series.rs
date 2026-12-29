@@ -256,9 +256,11 @@ pub fn build_usage_series_report(
                 if let Some(credits) = &facts.rec.provider_credits {
                     excluded_credits.add(credits);
                 }
-            } else {
-                window_runs.push(facts);
             }
+            // Credit-billed runs stay in the cells so a requested dollar view
+            // includes their derived credit value; RunFold keeps them out of
+            // every token total and ratio denominator.
+            window_runs.push(facts);
         }
     }
     let excluded_credit_totals = excluded_credits.finish();
