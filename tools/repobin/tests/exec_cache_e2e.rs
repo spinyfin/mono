@@ -436,22 +436,7 @@ fn e2e_default_mode_checkout_advance_materializes_binary_and_rebuilds_loudly_whe
     // `build --remote_download_outputs=minimal` in `.bazelrc`.
     let remote = temp.path().join("mono-remote.git");
     let author_work = temp.path().join("mono-author");
-    assert!(
-        Command::new("git")
-            .args(["init", "-q", "--bare"])
-            .arg(&remote)
-            .status()
-            .unwrap()
-            .success()
-    );
-    assert!(
-        Command::new("git")
-            .args(["symbolic-ref", "HEAD", "refs/heads/main"])
-            .current_dir(&remote)
-            .status()
-            .unwrap()
-            .success()
-    );
+    test_git::init_bare_repo_with_branch(&remote, "main");
     assert!(
         Command::new("git")
             .args(["clone", "-q"])

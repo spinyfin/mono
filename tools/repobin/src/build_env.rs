@@ -1381,18 +1381,7 @@ mod tests {
         let nested_workspace = parent_repo.join("nested-non-git-workspace");
         fs::create_dir_all(&nested_workspace).unwrap();
 
-        let init = Command::new("git")
-            .arg("init")
-            .current_dir(&parent_repo)
-            .output()
-            .unwrap();
-        assert!(init.status.success(), "git init failed: {:?}", init);
-        let symref = Command::new("git")
-            .args(["symbolic-ref", "HEAD", "refs/heads/main"])
-            .current_dir(&parent_repo)
-            .output()
-            .unwrap();
-        assert!(symref.status.success(), "git symbolic-ref failed: {:?}", symref);
+        test_git::init_repo_with_branch(&parent_repo, "main");
         let commit = Command::new("git")
             .args(["-c", "user.email=t@t.com", "-c", "user.name=T"])
             .args(["commit", "--allow-empty", "-m", "initial"])

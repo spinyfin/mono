@@ -5,6 +5,7 @@ exports_files(["Cargo.toml"])
 
 rust_library(
     name = "test_git",
+    testonly = True,
     srcs = ["src/lib.rs"],
     crate_name = "test_git",
     edition = "2024",

@@ -82,7 +82,7 @@ rust_test(
     env = {
         "REPOBIN_E2E_BIN": "$(rootpath :repobin)",
     },
-    deps = all_crate_deps(
+    deps = ["//lib/rust/test_git"] + all_crate_deps(
         cargo_only = True,
         normal = True,
         normal_dev = True,
