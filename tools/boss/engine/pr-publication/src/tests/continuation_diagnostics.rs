@@ -1,7 +1,7 @@
 use super::continuation::now_epoch_secs;
 use super::*;
-use boss_work_db::test_support::TraceLog;
 use boss_work_db::{CiContinuationState, WorkerPrCompletionTarget};
+use boss_work_db_test_support::TraceLog;
 
 #[tokio::test]
 async fn a_green_hold_logs_each_refusal_once_and_recovers_when_the_writer_finishes() {
