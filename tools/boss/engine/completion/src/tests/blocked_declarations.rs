@@ -3,7 +3,7 @@
 //! event that already happened.
 
 use super::*;
-use boss_protocol::{ProposalKind, ProposalState};
+use boss_protocol::{ProposalKind, ProposalState, StopReason, WorkerEvent};
 
 const PR: &str = "https://github.com/spinyfin/mono/pull/5642";
 const BLOCKER_PR: &str = "https://github.com/spinyfin/mono/pull/5675";
@@ -356,9 +356,7 @@ async fn a_timed_out_escalation_says_what_was_asked_for() {
     assert!(handoff.original_payload_json.contains(expected), "{handoff:?}");
 }
 
-/// A primary run that flagged a problem, then published a branch-verified PR
-/// and stopped without `propose done`, must still finalize that PR. Settling
-/// the stale blocker would forget the staged URL and park the task failed.
+/// A published PR takes precedence over an open blocker from the same primary run.
 #[tokio::test]
 async fn a_stale_blocker_does_not_override_a_branch_verified_pr() {
     let workspace = tempdir().unwrap();
@@ -371,29 +369,66 @@ async fn a_stale_blocker_does_not_override_a_branch_verified_pr() {
         r#"{"reason":"the fix this needs is in another open PR"}"#,
         "blocked",
     );
+    propose(
+        &db,
+        &execution_id,
+        &chore_id,
+        ProposalKind::PrCreated,
+        &serde_json::json!({"pr_url": PR}).to_string(),
+        "pr-created",
+    );
     let staged = Arc::new(crate::pr_url_capture::StagedPrUrlCache::new());
     staged.record_if_unset(&execution_id, PR);
     staged.mark_branch_verified(&execution_id, PR);
-    // Inference (not the declaration-only protocol) is the Stop path this
-    // regression lives on: before settle ran first, a staged PR completed
-    // the run even though the blocker attention was still open.
-    let TestHarness { handler, cube, .. } = TestHarness::new(db.clone(), StubPrDetector::ok(None));
+    let live = Arc::new(crate::live_worker_state::LiveWorkerStateRegistry::new());
+    live.register_spawn(1, &execution_id, "agy", 0, None);
+    live.apply_event(
+        1,
+        &WorkerEvent::Stop {
+            session_id: "s".into(),
+            stop_reason: StopReason::Completed,
+            stop_hook_active: false,
+        },
+    );
+    let TestHarness { handler, cube, .. } = shipped_harness(&db, workspace.path());
     let handler = handler
         .with_staged_pr_urls(staged)
+        .with_live_worker_states(live)
+        .with_max_review_cycles(0)
         .with_branch_verifier(StubBranchVerifier::ok(&expected_branch_name(
             &execution_id,
             &BranchNaming::BossExecPrefix,
             None,
         )));
 
-    let outcome = handler.on_stop(&execution_id).await;
+    let stop = handler.on_stop(&execution_id).await;
+    assert!(
+        matches!(stop, StopOutcome::AwaitingRunDoneDeclaration { .. }),
+        "Stop must keep the published PR on the declaration backstop rather than settling the stale blocker; got {stop:?}"
+    );
+    let recheck = handler.recheck_background_nudge(&execution_id).await;
+    assert!(
+        !matches!(recheck, Some(StopOutcome::RunDoneDeclaredWithoutDelivery { .. })),
+        "recheck at a turn boundary must not settle the leftover blocker; got {recheck:?}"
+    );
+    assert_ne!(db.get_execution(&execution_id).unwrap().status, ExecutionStatus::Failed);
+    assert_ne!(chore(&db, &chore_id).status, TaskStatus::Blocked);
 
+    propose(
+        &db,
+        &execution_id,
+        &chore_id,
+        ProposalKind::RunDone,
+        r#"{"outcome":"delivered","summary":"Published."}"#,
+        "done",
+    );
+    let outcome = handler.on_stop(&execution_id).await;
     assert!(
         matches!(
             outcome,
             StopOutcome::ReviewerEnqueued { ref pr_url } | StopOutcome::PrDetected { ref pr_url } if pr_url == PR
         ),
-        "Stop must finalize the published PR rather than settling the stale blocker; got {outcome:?}"
+        "a delivered declaration must still finalize the published PR; got {outcome:?}"
     );
     let execution = db.get_execution(&execution_id).unwrap();
     assert_ne!(execution.status, ExecutionStatus::Failed);
@@ -401,6 +436,50 @@ async fn a_stale_blocker_does_not_override_a_branch_verified_pr() {
     assert_ne!(task.status, TaskStatus::Blocked);
     assert_eq!(task.pr_url.as_deref(), Some(PR));
     assert_eq!(cube.release_calls.lock().await.as_slice(), ["lease-1"]);
+}
+
+#[tokio::test]
+async fn an_unassociated_pr_created_url_does_not_override_a_blocker() {
+    let workspace = tempdir().unwrap();
+    let (_dir, db, _, chore_id, execution_id) = fixture(workspace.path());
+    propose(
+        &db,
+        &execution_id,
+        &chore_id,
+        ProposalKind::Blocked,
+        r#"{"reason":"cannot continue"}"#,
+        "blocked",
+    );
+    propose(
+        &db,
+        &execution_id,
+        &chore_id,
+        ProposalKind::PrCreated,
+        &serde_json::json!({"pr_url": PR}).to_string(),
+        "pr-created",
+    );
+    let live = Arc::new(crate::live_worker_state::LiveWorkerStateRegistry::new());
+    live.register_spawn(1, &execution_id, "agy", 0, None);
+    live.apply_event(
+        1,
+        &WorkerEvent::Stop {
+            session_id: "s".into(),
+            stop_reason: StopReason::Completed,
+            stop_hook_active: false,
+        },
+    );
+    let TestHarness { handler, .. } = shipped_harness(&db, workspace.path());
+    let handler = handler
+        .with_live_worker_states(live)
+        .with_branch_verifier(StubBranchVerifier::ok("someone-elses-branch"));
+
+    let outcome = handler.on_stop(&execution_id).await;
+    assert!(
+        matches!(outcome, StopOutcome::RunDoneDeclaredWithoutDelivery { .. }),
+        "a URL the finalizer would reject must not suppress blocker settlement; got {outcome:?}"
+    );
+    assert_eq!(db.get_execution(&execution_id).unwrap().status, ExecutionStatus::Failed);
+    assert_eq!(chore(&db, &chore_id).status, TaskStatus::Blocked);
 }
 
 #[tokio::test]

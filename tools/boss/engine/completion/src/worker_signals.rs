@@ -561,6 +561,9 @@ impl WorkerCompletionHandler {
     /// is never allowed to close this hold. [`Self::settle_worker_signal`]
     /// bounds only the worker-blocker and escalation holds. The
     /// baseline-missing hold lasts until a person resolves its attention item.
+    /// A leftover worker blocker on a primary run that already has delivery
+    /// the PR finalizer would accept is not this hold: it must not veto
+    /// completion authority, the declaration ask, or unanswered-ask close.
     pub(super) fn unresolved_worker_signal_reason(&self, execution: &crate::work::WorkExecution) -> Option<String> {
         self.try_unresolved_worker_signal_reason(execution).ok().flatten()
     }
@@ -582,6 +585,13 @@ impl WorkerCompletionHandler {
             .map(|i| i.kind.as_str())
             .collect();
         if open.is_empty() {
+            return Ok(None);
+        }
+        if open
+            .iter()
+            .all(|kind| *kind == worker_escalation::WORKER_BLOCKED_ATTENTION_KIND)
+            && self.stale_blocker_yields_to_primary_delivery(execution)
+        {
             return Ok(None);
         }
         Ok(Some(format!(

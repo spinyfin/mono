@@ -2,8 +2,11 @@
 //!
 //! `boss propose blocked` does not end a run: the worker may carry on. Once its
 //! turn ends with the blocker still open, though, nothing else will move the
-//! run, so it is recorded as blocked. An attention-only escalation holds the
-//! slot longer, for its acknowledgement, and then ends the same way.
+//! run, so it is recorded as blocked — unless this primary run already has
+//! delivery the PR finalizer would accept, in which case the leftover blocker
+//! must not fail the run at Stop or on a later recheck. An attention-only
+//! escalation holds the slot longer, for its acknowledgement, and then ends
+//! the same way.
 
 use super::*;
 
@@ -19,7 +22,7 @@ impl WorkerCompletionHandler {
         execution: &crate::work::WorkExecution,
         at_stop: bool,
     ) -> Option<StopOutcome> {
-        let why = self.due_worker_signal(execution, at_stop)?;
+        let why = self.due_worker_signal(execution, at_stop).await?;
         let coordinator = self.feature_flags.is_enabled("background_coordinator");
         let owner = if coordinator {
             "the background coordinator"
@@ -48,7 +51,7 @@ impl WorkerCompletionHandler {
     }
 
     /// Why `execution`'s open worker signal is due to be acted on now.
-    fn due_worker_signal(&self, execution: &crate::work::WorkExecution, at_stop: bool) -> Option<String> {
+    async fn due_worker_signal(&self, execution: &crate::work::WorkExecution, at_stop: bool) -> Option<String> {
         if !self
             .feature_flags
             .is_enabled(boss_feature_flags::HONOR_BLOCKED_DECLARATIONS_FLAG)
@@ -72,6 +75,7 @@ impl WorkerCompletionHandler {
         };
         let open = |kind: &str| items.iter().any(|item| item.kind == kind && item.status != "resolved");
         let blocker = open(worker_escalation::WORKER_BLOCKED_ATTENTION_KIND);
+        let escalation = open(worker_escalation::WORKER_ESCALATION_ATTENTION_KIND);
         // The hold starts when the oldest open signal was raised: a durable
         // stamp, so an engine restart does not restart the limit.
         let raised_at = items
@@ -84,12 +88,13 @@ impl WorkerCompletionHandler {
             .filter_map(|item| item.created_at.parse::<i64>().ok())
             .min()?;
         let now = boss_engine_utils::epoch_time::now_epoch_secs();
-        // A `propose blocked` that the worker later got past must not beat the
-        // Stop finalizer to the punch. Recheck still enforces the hold limit.
-        if at_stop && self.stop_would_accept_primary_delivery(execution) {
+        // A leftover `propose blocked` must not fail a primary run that already
+        // has delivery the PR finalizer would accept, at Stop or on a later
+        // recheck. An open escalation still owns this hold.
+        if !escalation && self.stop_would_accept_primary_delivery(execution).await {
             tracing::info!(
                 execution_id = %execution.id,
-                "signal hold: Stop has delivery evidence the PR finalizer would accept; not settling as blocked"
+                "signal hold: delivery evidence the PR finalizer would accept; not settling as blocked"
             );
             return None;
         }
@@ -158,25 +163,32 @@ impl WorkerCompletionHandler {
     }
 
     /// Delivery the Stop PR finalizer would itself accept for a primary run:
-    /// an applied `pr_created` proposal, or a branch-verified PR this run
-    /// published. Revisions — including unverified merge-queue repairs — keep
-    /// their own contribution and queue-CI gates; a staged parent URL is not
-    /// this evidence.
-    fn stop_would_accept_primary_delivery(&self, execution: &crate::work::WorkExecution) -> bool {
-        if matches!(
-            execution.kind,
-            ExecutionKind::RevisionImplementation | ExecutionKind::ConflictResolution | ExecutionKind::CiRemediation
-        ) {
+    /// an applied, association-verified `pr_created` proposal, or a
+    /// branch-verified, finalization-armed PR this run published. Revisions —
+    /// including unverified merge-queue repairs — keep their own contribution
+    /// and queue-CI gates; a staged parent URL is not this evidence.
+    async fn stop_would_accept_primary_delivery(&self, execution: &crate::work::WorkExecution) -> bool {
+        if self.primary_has_staged_delivery(execution) {
+            return true;
+        }
+        if !Self::primary_delivery_kind(execution) {
             return false;
         }
-        if self.feature_flags.worker_terminal_policy().pr_created
-            && self
-                .applied_pr_created_report(execution)
-                .ok()
-                .and_then(|(url, _)| url)
-                .is_some()
-        {
-            return true;
+        self.feature_flags.worker_terminal_policy().pr_created
+            && self.pr_created_from_proposal(execution).await.0.is_some()
+    }
+
+    /// Sync counterpart used by the unresolved-signal hold: a leftover
+    /// worker blocker yields when this primary run already has delivery
+    /// evidence. Association for a `pr_created` URL is the Stop/recheck
+    /// settle path's job; an unassociated URL still settles as blocked.
+    pub(super) fn stale_blocker_yields_to_primary_delivery(&self, execution: &crate::work::WorkExecution) -> bool {
+        self.primary_has_staged_delivery(execution) || self.primary_has_applied_pr_created(execution)
+    }
+
+    fn primary_has_staged_delivery(&self, execution: &crate::work::WorkExecution) -> bool {
+        if !Self::primary_delivery_kind(execution) {
+            return false;
         }
         self.staged_pr_urls.get_entry(&execution.id).is_some_and(|entry| {
             entry.branch_verified
@@ -184,5 +196,24 @@ impl WorkerCompletionHandler {
                 && (!self.feature_flags.worker_terminal_policy().proposal_only_pr_reports
                     || entry.origin_for(&entry.pr_url) == crate::pr_url_capture::StagedPrUrlOrigin::Hook)
         })
+    }
+
+    fn primary_has_applied_pr_created(&self, execution: &crate::work::WorkExecution) -> bool {
+        if !Self::primary_delivery_kind(execution) {
+            return false;
+        }
+        self.feature_flags.worker_terminal_policy().pr_created
+            && self
+                .applied_pr_created_report(execution)
+                .ok()
+                .and_then(|(url, _)| url)
+                .is_some()
+    }
+
+    fn primary_delivery_kind(execution: &crate::work::WorkExecution) -> bool {
+        !matches!(
+            execution.kind,
+            ExecutionKind::RevisionImplementation | ExecutionKind::ConflictResolution | ExecutionKind::CiRemediation
+        )
     }
 }
