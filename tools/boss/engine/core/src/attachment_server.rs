@@ -281,7 +281,7 @@ mod tests {
         // 2. The image the page embeds — byte-for-byte what was rendered.
         let (head, bytes) = fetch(port, &image_path).await;
         assert!(head.starts_with("HTTP/1.1 200 OK"), "{head}");
-        assert!(head.contains("Content-Type: image/png"), "{head}");
+        assert!(head.to_ascii_lowercase().contains("content-type: image/png"), "{head}");
         assert_eq!(bytes, png, "the reviewer sees exactly the bytes the worker rendered");
         let (before_head, before_bytes) = fetch(port, &before_image_path).await;
         assert!(before_head.starts_with("HTTP/1.1 200 OK"), "{before_head}");

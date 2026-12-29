@@ -249,6 +249,7 @@ anyhow = "1.0.97"
 # GitHub schema (tools/boss/github-graphql-schema). Test-only.
 apollo-compiler = "1"
 async-trait = "0.1.92"
+axum = { version = "0.7.9", default-features = false, features = ["http1", "tokio"] }
 base64 = "0.22"
 bon = "3.9.1"
 # chrono / chrono-tz: IANA-timezone-aware occurrence math for the
