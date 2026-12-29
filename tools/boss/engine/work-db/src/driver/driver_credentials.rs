@@ -159,7 +159,8 @@ impl WorkDb {
 
     /// Mark the driver unavailable before releasing the failed launch's lease.
     /// No item status, retry counter, or recovery budget is changed here.
-    pub(crate) fn record_driver_credential_failure(&self, failure: &DriverCredentialsUnavailable) -> Result<()> {
+    #[doc(hidden)]
+    pub fn record_driver_credential_failure(&self, failure: &DriverCredentialsUnavailable) -> Result<()> {
         let mut conn = self.connect()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         record(&tx, failure, None)?;

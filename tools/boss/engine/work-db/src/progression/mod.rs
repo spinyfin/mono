@@ -12,7 +12,9 @@ pub(crate) mod progression_scope;
 pub(crate) mod progression_verbs;
 
 pub use progression_brief_reads::{ExecutionDiagnosis, ProductPrCiSnapshot, ProgressionCreateBudget, StatusAuditRow};
-pub use progression_candidates::{ProgressionCandidate, ProgressionClauses, ProgressionLaunchBackoff, ProgressionMint};
+pub use progression_candidates::{
+    ProgressionCandidate, ProgressionClauses, ProgressionLaunchBackoff, ProgressionMint, drop_views, migrate_views,
+};
 pub use progression_ladder::{
     ARCHIVE_IT, KEEP_TRYING, LADDER_ATTEMPT_CAP, LadderQuestion, LadderReason, LadderRun, LadderState,
     NO_ACTION_STREAK_CAP, PARK_IT, QUESTION_TEXT, compute_stuck_fingerprint,

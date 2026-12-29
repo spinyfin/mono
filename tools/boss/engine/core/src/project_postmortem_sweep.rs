@@ -536,7 +536,7 @@ mod tests {
         // wall-clock ordering, which would make the "since last postmortem"
         // cutoff comparison racy (see `force_completed_at_for_test`'s doc
         // comment).
-        db.force_completed_at_for_test(&task1.id, 1_000).unwrap();
+        boss_work_db::test_support::force_completed_at_for_test(&db, &task1.id, 1_000).unwrap();
 
         let db = Arc::new(db);
         let outcome = run_one_pass(db.as_ref()).await;
@@ -553,7 +553,7 @@ mod tests {
             },
         )
         .unwrap();
-        db.force_completed_at_for_test(&first_pm.id, 2_000).unwrap();
+        boss_work_db::test_support::force_completed_at_for_test(&db, &first_pm.id, 2_000).unwrap();
 
         // No new work: must not re-fire.
         let outcome = run_one_pass(db.as_ref()).await;
@@ -561,7 +561,7 @@ mod tests {
 
         // A fresh wave lands and drains, strictly after the postmortem.
         let task2 = create_done_project_task(&db, &product_id, &project.id, "impl 2", "https://github.com/o/r/pull/3");
-        db.force_completed_at_for_test(&task2.id, 3_000).unwrap();
+        boss_work_db::test_support::force_completed_at_for_test(&db, &task2.id, 3_000).unwrap();
         let outcome = run_one_pass(db.as_ref()).await;
         assert_eq!(
             outcome.postmortems_created, 1,
@@ -640,7 +640,7 @@ mod tests {
                 &format!("impl {i}"),
                 &format!("https://github.com/o/r/pull/{i}"),
             );
-            db.force_completed_at_for_test(&task.id, 1_000 + i).unwrap();
+            boss_work_db::test_support::force_completed_at_for_test(&db, &task.id, 1_000 + i).unwrap();
             db.update_work_item(
                 &project.id,
                 WorkItemPatch {
@@ -682,7 +682,7 @@ mod tests {
             "ancient impl",
             "https://github.com/o/r/pull/1",
         );
-        db.force_completed_at_for_test(&old_task.id, 1_000).unwrap();
+        boss_work_db::test_support::force_completed_at_for_test(&db, &old_task.id, 1_000).unwrap();
         // Model history from before completion signals were installed.
         db.connect()
             .unwrap()
@@ -714,7 +714,7 @@ mod tests {
             "new impl",
             "https://github.com/o/r/pull/2",
         );
-        db.force_completed_at_for_test(&new_task.id, watermark + 10).unwrap();
+        boss_work_db::test_support::force_completed_at_for_test(&db, &new_task.id, watermark + 10).unwrap();
 
         let outcome = run_one_pass(db.as_ref()).await;
         assert_eq!(
@@ -740,7 +740,7 @@ mod tests {
         set_design_doc(&db, &project.id);
         seed_watermark(&db, 0);
         let task = create_done_project_task(&db, &product_id, &project.id, "impl", "https://github.com/o/r/pull/1");
-        db.force_completed_at_for_test(&task.id, 1_000).unwrap();
+        boss_work_db::test_support::force_completed_at_for_test(&db, &task.id, 1_000).unwrap();
 
         let db = Arc::new(db);
         let outcome = run_one_pass(db.as_ref()).await;
@@ -768,7 +768,7 @@ mod tests {
         set_design_doc(&db, &project.id);
         seed_watermark(&db, 0);
         let task1 = create_done_project_task(&db, &product_id, &project.id, "impl 1", "https://github.com/o/r/pull/1");
-        db.force_completed_at_for_test(&task1.id, 1_000).unwrap();
+        boss_work_db::test_support::force_completed_at_for_test(&db, &task1.id, 1_000).unwrap();
 
         let db = Arc::new(db);
         let outcome = run_one_pass(db.as_ref()).await;
@@ -778,7 +778,7 @@ mod tests {
 
         let cutoff: i64 = first_pm.created_at.parse().unwrap();
         let task2 = create_done_project_task(&db, &product_id, &project.id, "impl 2", "https://github.com/o/r/pull/2");
-        db.force_completed_at_for_test(&task2.id, cutoff + 10).unwrap();
+        boss_work_db::test_support::force_completed_at_for_test(&db, &task2.id, cutoff + 10).unwrap();
 
         let outcome = run_one_pass(db.as_ref()).await;
         assert_eq!(
@@ -807,7 +807,7 @@ mod tests {
         set_design_doc(&db, &project.id);
         seed_watermark(&db, 0);
         let task = create_done_project_task(&db, &product_id, &project.id, "impl", "https://github.com/o/r/pull/1");
-        db.force_completed_at_for_test(&task.id, 1_000).unwrap();
+        boss_work_db::test_support::force_completed_at_for_test(&db, &task.id, 1_000).unwrap();
         let db = Arc::new(db);
 
         let flags_dir = tempfile::TempDir::new().unwrap();

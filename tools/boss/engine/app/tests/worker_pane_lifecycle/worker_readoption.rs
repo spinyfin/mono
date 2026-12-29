@@ -198,10 +198,7 @@ async fn readoption_stops_the_orphan_sweep_from_redispatching() {
         stranded_live_worker(&server_state, i64::from(std::process::id()), "presumed dead");
     // Age the item past ORPHAN_MIN_AGE_SECS so it is a genuine sweep candidate.
     let old_epoch = boss_engine_utils::epoch_time::now_epoch_secs() - 600;
-    server_state
-        .work_db
-        .force_updated_at_for_test(&work_item_id, old_epoch)
-        .unwrap();
+    boss_work_db::test_support::force_updated_at_for_test(&server_state.work_db, &work_item_id, old_epoch).unwrap();
 
     app::worker_events::converge_terminal_execution_contradiction(&server_state, &execution_id, "stop").await;
 

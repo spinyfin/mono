@@ -1815,7 +1815,7 @@ mod test_support {
         }
 
         #[doc(hidden)]
-        pub(crate) fn test_tombstone_orphaned_remediation(&self, task_id: &str) -> Result<()> {
+        pub fn test_tombstone_orphaned_remediation(&self, task_id: &str) -> Result<()> {
             let mut conn = self.connect()?;
             let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
             tombstone_orphaned_remediation_in_tx(&tx, task_id, &now_string())?;

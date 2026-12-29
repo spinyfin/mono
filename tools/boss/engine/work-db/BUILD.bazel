@@ -12,7 +12,13 @@ exports_files(["Cargo.toml"])
 
 rust_library(
     name = "work-db",
-    srcs = glob(["src/**/*.rs"]),
+    srcs = glob(
+        ["src/**/*.rs"],
+        exclude = [
+            "src/test_support.rs",
+            "src/test_support/**",
+        ],
+    ),
     crate_name = "boss_work_db",
     crate_root = "src/lib.rs",
     edition = "2024",
@@ -99,15 +105,21 @@ rust_library(
     ),
 )
 
+# Downstream tests alias this as `boss_work_db` so `WorkDb` stays the
+# production type and `boss_work_db::test_support` is the test-only helper
+# crate. The production library does not compile those helpers.
 alias(
     name = "work_db_test_support",
     testonly = True,
-    actual = ":work-db",
+    actual = "//tools/boss/engine/work-db-test-support",
     visibility = [
         "//tools/boss/engine/app:__pkg__",
         "//tools/boss/engine/app-fixtures:__pkg__",
         "//tools/boss/engine/app-test-fakes:__pkg__",
         "//tools/boss/engine/app-test-support:__pkg__",
+        "//tools/boss/engine/client-auth:__pkg__",
+        "//tools/boss/engine/client-grpc:__pkg__",
+        "//tools/boss/engine/client-operator:__pkg__",
         "//tools/boss/engine/completion:__pkg__",
         "//tools/boss/engine/coordinator-fixtures:__pkg__",
         "//tools/boss/engine/coordinator-thread-lifecycle:__pkg__",
@@ -119,6 +131,7 @@ alias(
         "//tools/boss/engine/engine-test-support:__pkg__",
         "//tools/boss/engine/execution-runner:__pkg__",
         "//tools/boss/engine/live-worker-state:__pkg__",
+        "//tools/boss/engine/merge-freshness:__pkg__",
         "//tools/boss/engine/merge-poller:__pkg__",
         "//tools/boss/engine/observation-contracts:__pkg__",
         "//tools/boss/engine/pane-summary:__pkg__",
@@ -203,6 +216,7 @@ rust_test(
         "//tools/boss/engine/task-scope",
         "//tools/boss/engine/usage-report",
         "//tools/boss/engine/utils",
+        "//tools/boss/engine/work-db-test-support",
         "//tools/boss/engine/work-navigator",
         "//tools/boss/engine/worker-bin",
         "//tools/boss/engine/write-batch",
@@ -269,6 +283,7 @@ rust_library(
     name = "storage_behavior_fixture",
     testonly = True,
     srcs = ["tests/storage_behavior_fixture.rs"],
+    aliases = {":work_db_test_support": "boss_work_db"},
     crate_root = "tests/storage_behavior_fixture.rs",
     edition = "2024",
     visibility = ["//visibility:private"],

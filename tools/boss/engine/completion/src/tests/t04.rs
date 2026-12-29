@@ -120,8 +120,7 @@ async fn detector_uses_branch_naming_from_execution_row() {
 
     // Patch the execution's branch_naming to OpaqueHash so we can verify
     // the detector is called with the opaque-hash branch form.
-    db.force_branch_naming_for_test(&execution_id, &BranchNaming::OpaqueHash)
-        .unwrap();
+    boss_work_db::test_support::force_branch_naming_for_test(&db, &execution_id, &BranchNaming::OpaqueHash).unwrap();
 
     let expected_hash_branch = expected_branch_name(&execution_id, &BranchNaming::OpaqueHash, None);
     let detector = StubPrDetector::ok(Some("https://github.com/spinyfin/mono/pull/77"));

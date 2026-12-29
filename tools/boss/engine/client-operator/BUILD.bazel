@@ -35,6 +35,10 @@ rust_test(
         "tests/hosts.rs",
         "tests/work_catalog_test.rs",
     ],
+    aliases = {
+        "//tools/boss/engine/work-db:work-db": "boss_work_db_production",
+        "//tools/boss/engine/work-db:work_db_test_support": "boss_work_db",
+    },
     crate_root = "tests/work_catalog_test.rs",
     data = ["//tools/boss/protocol-client:client_operator_v1_proto"],
     edition = "2024",
@@ -42,6 +46,7 @@ rust_test(
     deps = [
         ":client-operator",
         "//tools/boss/engine/client-auth",
+        "//tools/boss/engine/work-db:work_db_test_support",
         "//tools/boss/protocol-client",
     ] + DEPS + all_crate_deps(
         cargo_only = True,

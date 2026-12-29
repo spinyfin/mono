@@ -1824,7 +1824,7 @@ mod tests {
         let execution_id = create_old_execution(db, &work_item_id);
         db.start_execution_run(&execution_id, "agent", "repo", "lease", "ws", "/tmp/ws")
             .unwrap();
-        db.force_execution_status_for_test(&work_item_id, ExecutionStatus::WaitingHuman)
+        boss_work_db::test_support::force_execution_status_for_test(db, &work_item_id, ExecutionStatus::WaitingHuman)
             .unwrap();
         // `start_execution_run` re-stamps `started_at` to now; push it back
         // outside the grace window again.
@@ -2130,7 +2130,7 @@ mod tests {
         let coordinator = make_coordinator(db.clone(), 1);
         coordinator.worker_pool().claim_worker(&execution_id, None).await;
         assert!(live_states.mark_terminated(&execution_id));
-        db.force_execution_status_for_test(&work_item_id, ExecutionStatus::Completed)
+        boss_work_db::test_support::force_execution_status_for_test(&db, &work_item_id, ExecutionStatus::Completed)
             .unwrap();
 
         let sink = Arc::new(RecordingDispatchEventSink::new());

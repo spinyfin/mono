@@ -54,21 +54,19 @@ chrono = { workspace = true }
 fastrand = { workspace = true }
 fs4 = { workspace = true }
 git-utils = { path = "../../../../lib/rust/git_utils" }
-libc = { workspace = true }
 regex = { workspace = true }
 rusqlite = { workspace = true, features = ["backup"] }
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }
 sha2 = { workspace = true }
-tempfile = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true, features = ["full"] }
 tracing = { workspace = true }
-tracing-subscriber = { workspace = true, features = ["env-filter", "json"] }
 unicode-segmentation = { workspace = true }
 
 [dev-dependencies]
 boss-work-db-fixtures = { path = "../work-db-fixtures" }
+boss-work-db-test-support = { path = "../work-db-test-support" }
 boss-metrics = { path = "../metrics", features = ["test-support"] }
 boss-prose-vocabulary = { path = "../prose-vocabulary" }
 libc = { workspace = true }

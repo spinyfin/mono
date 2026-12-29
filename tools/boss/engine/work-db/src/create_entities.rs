@@ -135,7 +135,8 @@ impl WorkDb {
     }
 
     /// Keep connection setup identical for cold startup and copied test schemas.
-    pub(crate) fn empty_in_memory() -> Result<Self> {
+    #[doc(hidden)]
+    pub fn empty_in_memory() -> Result<Self> {
         let id = NEXT_MEM_DB_ID.fetch_add(1, Ordering::Relaxed);
         let uri = format!("file:boss_mem_{id}?mode=memory&cache=shared");
         let anchor = InMemoryAnchor { uri };

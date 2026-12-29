@@ -690,7 +690,7 @@ mod tests {
         // flakes depending on which side of the second boundary each lands
         // on.
         let one_second_ago = boss_engine_utils::epoch_time::now_epoch_secs().saturating_sub(1);
-        db.force_updated_at_for_test(&wi, one_second_ago).unwrap();
+        boss_work_db::test_support::force_updated_at_for_test(&db, &wi, one_second_ago).unwrap();
 
         // The freed work item is now an orphan-active redispatch candidate
         // (min-age 0 for the test — the sweep uses ORPHAN_MIN_AGE_SECS).
@@ -746,7 +746,7 @@ mod tests {
         // (not a min-age-0 test bypass) picks it up as a candidate.
         let old_epoch = boss_engine_utils::epoch_time::now_epoch_secs()
             .saturating_sub(crate::orphan_sweep::ORPHAN_MIN_AGE_SECS + 60);
-        db.force_updated_at_for_test(&wi, old_epoch).unwrap();
+        boss_work_db::test_support::force_updated_at_for_test(&db, &wi, old_epoch).unwrap();
 
         db.set_host_enabled("anaplian", false).unwrap();
 
@@ -809,14 +809,20 @@ mod tests {
 
         let old_epoch = boss_engine_utils::epoch_time::now_epoch_secs()
             .saturating_sub(crate::orphan_sweep::ORPHAN_MIN_AGE_SECS + 60);
-        db.force_updated_at_for_test(&wi, old_epoch).unwrap();
+        boss_work_db::test_support::force_updated_at_for_test(&db, &wi, old_epoch).unwrap();
 
         // Simulate prior phantom reaps during the incident: enough recent
         // terminal executions to be one away from tripping the guard.
         let now_epoch = boss_engine_utils::epoch_time::now_epoch_secs();
         for i in 0..(crate::work::ORPHAN_REDISPATCH_CHURN_GUARD_THRESHOLD - 1) {
-            db.insert_terminal_execution_for_test(&wi, "chore_implementation", "orphaned", now_epoch - i)
-                .unwrap();
+            boss_work_db::test_support::insert_terminal_execution_for_test(
+                &db,
+                &wi,
+                "chore_implementation",
+                "orphaned",
+                now_epoch - i,
+            )
+            .unwrap();
         }
 
         db.set_host_enabled("anaplian", false).unwrap();

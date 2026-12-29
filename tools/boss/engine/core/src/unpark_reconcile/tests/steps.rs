@@ -536,8 +536,14 @@ async fn the_churn_guard_counts_only_executions_since_the_unpark() {
     // Three dead runs inside the window and in an unbroken streak: enough to
     // trip the guard on the next redispatch if they still counted.
     for age in [600, 500, 400] {
-        f.db.insert_terminal_execution_for_test(&chore, "chore_implementation", "abandoned", now - age)
-            .unwrap();
+        boss_work_db::test_support::insert_terminal_execution_for_test(
+            &f.db,
+            &chore,
+            "chore_implementation",
+            "abandoned",
+            now - age,
+        )
+        .unwrap();
     }
     f.park(&chore);
 
@@ -561,8 +567,14 @@ async fn the_churn_guard_still_trips_on_executions_that_die_after_the_unpark() {
     f.unpark(&chore);
     let now = boss_engine_utils::epoch_time::now_epoch_secs();
     for age in [0, 1, 2] {
-        f.db.insert_terminal_execution_for_test(&chore, "chore_implementation", "abandoned", now + 2 - age)
-            .unwrap();
+        boss_work_db::test_support::insert_terminal_execution_for_test(
+            &f.db,
+            &chore,
+            "chore_implementation",
+            "abandoned",
+            now + 2 - age,
+        )
+        .unwrap();
     }
 
     let outcome = reconcile_unparked_item(&f.env, &chore, GithubAccess::Allowed).await;

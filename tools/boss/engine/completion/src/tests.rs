@@ -977,7 +977,7 @@ pub fn harness_feature_flags(path: std::path::PathBuf) -> crate::feature_flags::
     )
 }
 
-pub use boss_work_db_test_support::report_pr_created;
+pub use boss_work_db::report_pr_created;
 
 pub fn fixture(workspace_path: &Path) -> (TempDir, Arc<WorkDb>, String, String, String) {
     let dir = tempdir().unwrap();

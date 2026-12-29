@@ -49,8 +49,7 @@ fn stamp_pending_review_hold(db: &WorkDb, work_item_id: &str, pr_url: &str) {
         },
     )
     .unwrap();
-    db.force_execution_status_for_test(work_item_id, ExecutionStatus::Completed)
-        .unwrap();
+    boss_work_db::test_support::force_execution_status_for_test(db, work_item_id, ExecutionStatus::Completed).unwrap();
 }
 
 /// Insert an informative `pr_review_verdicts` row under `verdict_source_id`

@@ -1076,7 +1076,7 @@ fn map_capture(row: &Row<'_>, artifact_root: &Path) -> rusqlite::Result<PrReview
 }
 
 #[doc(hidden)]
-pub(crate) use test_support::set_before_packet_read_hook;
+pub use test_support::set_before_packet_read_hook;
 #[doc(hidden)]
 mod test_support {
     use super::*;
@@ -1086,7 +1086,7 @@ mod test_support {
     }
 
     /// Install a one-shot hook on this thread. Production never installs one.
-    pub(crate) fn set_before_packet_read_hook(hook: Box<dyn FnOnce()>) {
+    pub fn set_before_packet_read_hook(hook: Box<dyn FnOnce()>) {
         BEFORE_PACKET_READ.with(|slot| *slot.borrow_mut() = Some(hook));
     }
 

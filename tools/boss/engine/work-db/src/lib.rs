@@ -1226,6 +1226,7 @@ pub(crate) use query_ensure::{parse_epoch_opt, read_metadata_epoch};
 
 // ---- test support and unit tests ----
 
+#[cfg(test)]
 #[doc(hidden)]
 pub mod test_support;
 #[cfg(test)]

@@ -370,8 +370,7 @@ async fn parked_waiting_review_remote_execution_is_not_reaped() {
     let chore = create_chore(&db);
     db.add_host("anaplian", "user@anaplian", 4, &[]).unwrap();
     let exec_id = start_remote_run(&db, &chore, "anaplian", "lease-WR", Some(4242));
-    db.force_execution_status_for_test(&chore, ExecutionStatus::WaitingReview)
-        .unwrap();
+    boss_work_db::test_support::force_execution_status_for_test(&db, &chore, ExecutionStatus::WaitingReview).unwrap();
     assert_eq!(
         db.get_execution(&exec_id).unwrap().status,
         ExecutionStatus::WaitingReview
