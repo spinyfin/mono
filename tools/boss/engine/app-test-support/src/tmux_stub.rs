@@ -123,6 +123,8 @@ pub const TEST_SPAWN_TOKEN: &str = "tok-test";
 #[derive(Clone)]
 enum CaptureBehavior {
     AfterInterrupt(&'static str),
+    /// Computed from (text writes so far, interrupt keys so far).
+    Computed(Arc<dyn Fn(usize, usize) -> String + Send + Sync>),
     /// Each entry is what the pane shows once that many interrupt keys have
     /// been sent; the last entry holds from then on.
     ByInterruptCount(&'static [&'static str]),
@@ -246,6 +248,14 @@ impl RecordingPaneRunner {
     /// A pane whose screen changes with each interrupt key it receives.
     pub fn capture_by_interrupt_count(mut self, screens: &'static [&'static str]) -> Self {
         self.state.capture = CaptureBehavior::ByInterruptCount(screens);
+        self
+    }
+
+    /// A pane whose screen is derived from how many text writes and interrupt
+    /// keys have gone out, for scenarios where a replacement turn changes what
+    /// a fixed screen would say.
+    pub fn capture_with(mut self, screen: impl Fn(usize, usize) -> String + Send + Sync + 'static) -> Self {
+        self.state.capture = CaptureBehavior::Computed(Arc::new(screen));
         self
     }
 
@@ -417,6 +427,16 @@ impl RecordingPaneRunner {
                 }
                 CaptureBehavior::ByInterruptCount(screens) => {
                     Self::success(screens[self.escape_presses().min(screens.len() - 1)])
+                }
+                CaptureBehavior::Computed(screen) => {
+                    let text_writes = self
+                        .calls
+                        .lock()
+                        .unwrap()
+                        .iter()
+                        .filter(|call| call.iter().any(|arg| arg == "load-buffer"))
+                        .count();
+                    Self::success(screen(text_writes, self.escape_presses()))
                 }
                 CaptureBehavior::Empty | CaptureBehavior::Paused(_) | CaptureBehavior::PausedKey(_) => {
                     Self::success("")

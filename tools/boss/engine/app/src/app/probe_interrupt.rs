@@ -82,6 +82,13 @@ const PANE_TEXT_POLL_INTERVAL: Duration = Duration::from_secs(1);
 /// presses Return again, or settles the write Unconfirmed.
 const POST_INTERRUPT_VERIFY_TIMEOUT: Duration = Duration::from_secs(6);
 
+/// How long the post-interrupt write may spend recovering a probe that Grok
+/// queued behind an earlier mid-turn notice. Bounded inside the enclosing
+/// post-interrupt write budget; a recovery that cannot make the probe the
+/// next prompt settles it as a delivery failure instead of leaving it in the
+/// worker's own queue.
+const QUEUED_PROBE_RECOVERY_TIMEOUT: Duration = Duration::from_secs(10);
+
 /// Dedicated bounded budget for writing and verifying the prompt once Escape
 /// has already cut the worker's turn short, so a tight acceptance deadline
 /// cannot cancel delivery after interrupting and leave the worker with no
@@ -1071,7 +1078,7 @@ async fn inject_after_interrupt(
     } else {
         outcome
     };
-    let clear_boundary_pending = matches!(outcome, PaneInjectOutcome::Confirmed | PaneInjectOutcome::Buffered);
+    let mut clear_boundary_pending = matches!(outcome, PaneInjectOutcome::Confirmed | PaneInjectOutcome::Buffered);
     let delivery = match outcome {
         PaneInjectOutcome::Confirmed => {
             server_state.settle_awaiting_probe(run_id, &probe_id, true, DETAIL_SUBMITTED_RESUMED_CONFIRMED.to_owned());
@@ -1120,7 +1127,7 @@ async fn inject_after_interrupt(
                 slot_id,
                 probe_id = %probe_id,
                 "probe written after an interrupt but the worker was mid-turn again by then; \
-                 recorded buffered",
+                 recovering it from the worker's own queue",
             );
             server_state.set_probe_lifecycle_detail(
                 &probe_id,
@@ -1128,11 +1135,25 @@ async fn inject_after_interrupt(
                 Some(DETAIL_WRITTEN_BUT_MID_TURN_AGAIN.to_owned()),
             );
             server_state.set_probe_submission(&probe_id, false, None);
-            InterruptingDelivery {
-                state: ProbeDeliveryState::Buffered,
-                interrupt,
-                attempts,
-                detail: server_state.probe_record(&probe_id).and_then(|record| record.detail),
+            if !server_state.pane_shows_queued_input(run_id).await {
+                // Ordinary mid-turn buffering: the text is in the driver's
+                // composer and will be handed over in this turn or at its
+                // end. There is no replacement turn to cancel.
+                finish_buffered_without_recovery(server_state, &probe_id, interrupt, attempts)
+            } else {
+                let recovered = recover_probe_queued_behind_replacement_turn(
+                    server_state,
+                    run_id,
+                    slot_id,
+                    &probe,
+                    interrupt,
+                    attempts,
+                )
+                .await;
+                if recovered.state.is_delivered() {
+                    clear_boundary_pending = true;
+                }
+                recovered
             }
         }
         PaneInjectOutcome::Unconfirmed => {
@@ -1231,6 +1252,143 @@ async fn inject_after_interrupt(
         Box::pin(server.replay_confirmed_probe_boundary(run_id, &probe_id)).await;
     }
     delivery
+}
+
+fn finish_buffered_without_recovery(
+    server_state: &ServerState,
+    probe_id: &str,
+    interrupt: ProbeInterruptOutcome,
+    attempts: u8,
+) -> InterruptingDelivery {
+    tracing::info!(
+        probe_id,
+        "probe written after an interrupt but the worker was mid-turn again by then; recorded buffered",
+    );
+    InterruptingDelivery {
+        state: ProbeDeliveryState::Buffered,
+        interrupt,
+        attempts,
+        detail: server_state.probe_record(probe_id).and_then(|record| record.detail),
+    }
+}
+
+/// Recover a probe that Grok queued behind an earlier mid-turn notice.
+///
+/// Cancelling the turn the probe interrupted lets the queued notice start a
+/// replacement turn, and the probe typed next lands behind it in Grok's own
+/// queue. Left alone it waits for that replacement turn to finish naturally,
+/// which is not the "interrupt, confirm, then deliver" contract. Cancel the
+/// replacement turn once, without re-writing the probe text, and wait for
+/// Grok to admit the queued probe as its next prompt. The text is written
+/// exactly once; only the turn in front of it is removed.
+async fn recover_probe_queued_behind_replacement_turn(
+    server_state: &ServerState,
+    run_id: &str,
+    slot_id: u8,
+    probe: &PendingProbe,
+    interrupt: ProbeInterruptOutcome,
+    attempts: u8,
+) -> InterruptingDelivery {
+    let probe_id = probe.probe_id.clone();
+    let deadline = tokio::time::Instant::now() + QUEUED_PROBE_RECOVERY_TIMEOUT;
+
+    // Do not send Ctrl+C into a parked prompt: with no draft it only shows a
+    // hint, and two quick presses at idle quit Grok. Wait for the replacement
+    // turn to actually be running first.
+    loop {
+        if server_state
+            .probe_lifecycle_state(&probe_id)
+            .is_some_and(ProbeDeliveryState::is_delivered)
+        {
+            return interrupting_delivery_from_record(server_state, &probe_id, interrupt, attempts);
+        }
+        if server_state.pane_typed_input_activity(slot_id) == Some(WorkerActivity::Working) {
+            break;
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return fail_queued_probe_recovery(server_state, run_id, &probe_id, interrupt, attempts).await;
+        }
+        tokio::time::sleep(ACTIVITY_POLL_INTERVAL).await;
+    }
+
+    let Some(plan) = server_state.interrupt_plan_for_run(run_id) else {
+        return fail_queued_probe_recovery(server_state, run_id, &probe_id, interrupt, attempts).await;
+    };
+    if let Err(error) = server_state.deliver_interrupt_gesture(run_id, Some(&plan)).await {
+        tracing::warn!(
+            run_id,
+            slot_id,
+            probe_id = %probe_id,
+            %error,
+            "could not interrupt the replacement turn holding a queued probe",
+        );
+        return fail_queued_probe_recovery(server_state, run_id, &probe_id, interrupt, attempts).await;
+    }
+
+    // The probe text is already in Grok's queue; never write it again. Wait
+    // for its own prompt submission to prove it became the next prompt.
+    loop {
+        if let Some(state) = server_state.probe_lifecycle_state(&probe_id) {
+            if state.is_delivered() {
+                return interrupting_delivery_from_record(server_state, &probe_id, interrupt, attempts);
+            }
+            if state.is_terminal() {
+                return InterruptingDelivery {
+                    state,
+                    interrupt,
+                    attempts,
+                    detail: server_state.probe_record(&probe_id).and_then(|record| record.detail),
+                };
+            }
+        }
+        if tokio::time::Instant::now() >= deadline {
+            break;
+        }
+        tokio::time::sleep(ACTIVITY_POLL_INTERVAL).await;
+    }
+    fail_queued_probe_recovery(server_state, run_id, &probe_id, interrupt, attempts).await
+}
+
+fn interrupting_delivery_from_record(
+    server_state: &ServerState,
+    probe_id: &str,
+    interrupt: ProbeInterruptOutcome,
+    attempts: u8,
+) -> InterruptingDelivery {
+    let state = server_state
+        .probe_lifecycle_state(probe_id)
+        .unwrap_or(ProbeDeliveryState::Consumed);
+    InterruptingDelivery {
+        state,
+        interrupt,
+        attempts,
+        detail: server_state.probe_record(probe_id).and_then(|record| record.detail),
+    }
+}
+
+/// The probe text reached the worker's queue but could not be made its next
+/// prompt. Its bytes may still arrive, so this is `Undeliverable`, not a
+/// retryable pre-write failure.
+async fn fail_queued_probe_recovery(
+    server_state: &ServerState,
+    run_id: &str,
+    probe_id: &str,
+    interrupt: ProbeInterruptOutcome,
+    attempts: u8,
+) -> InterruptingDelivery {
+    let state = server_state.expire_probe_after_operation(run_id, probe_id).await;
+    tracing::warn!(
+        run_id,
+        probe_id,
+        state = state.as_str(),
+        "probe left in the worker's own queue could not be recovered within the interrupting-delivery budget",
+    );
+    InterruptingDelivery {
+        state,
+        interrupt,
+        attempts,
+        detail: server_state.probe_record(probe_id).and_then(|record| record.detail),
+    }
 }
 
 /// Record a post-interrupt write that reached the pane without prompt or
@@ -1356,7 +1514,7 @@ pub(super) async fn requeue_after_write_declined(
 async fn settle_interrupt_failure(
     server_state: &ServerState,
     run_id: &str,
-    probe: PendingProbe,
+    mut probe: PendingProbe,
     failure: InterruptFailure,
 ) -> InterruptingDelivery {
     let probe_id = probe.probe_id.clone();
@@ -1367,6 +1525,10 @@ async fn settle_interrupt_failure(
             detail = %failure.detail,
             "driver could not be interrupted; the probe waits for the next turn boundary",
         );
+        // The caller was told this probe waits for a turn boundary, so the
+        // dispatcher must not hand it straight back to a mid-turn PostToolUse.
+        // Without this, every tool call re-attempts the same doomed interrupt.
+        probe.requires_turn_boundary = true;
         return requeue_after_write_declined(
             server_state,
             run_id,

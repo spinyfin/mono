@@ -24,8 +24,6 @@ use boss_protocol::{StopReason, WorkerEvent};
 
 use super::ServerState;
 
-const OBSERVED_CONFIRMATION_FLAG: &str = "observed_turn_end_confirmation";
-
 /// Runs whose slot was last parked by a synthesized `Stop`.
 #[derive(Debug, Default)]
 pub(super) struct UnprovenTurnEnds(Mutex<HashSet<String>>);
@@ -47,18 +45,34 @@ impl UnprovenTurnEnds {
         self.lock().contains(run_id)
     }
 
-    /// Any event the driver itself produced replaces the guess. The
-    /// synthesized `Stop` travels the same path and must not clear the mark
-    /// it was dispatched with; a notification says nothing about the turn.
-    pub(super) fn observe_event(&self, run_id: &str, event: &WorkerEvent) {
-        let synthesized_shape = matches!(
+    /// A real, current main-session event replaces the guess.
+    ///
+    /// Only an event the live-state reducer actually applied counts. A stale
+    /// hook describes a state the worker already left, and a subagent's hook
+    /// says nothing about the main session's turn. `ToolPoll` and
+    /// `ModelProgress` are progress-only: they leave activity untouched, so
+    /// treating them as proof would let a still-running worker's own output
+    /// turn a synthesized idle into a confirmed turn end. The synthesized
+    /// `Stop` travels the same path and must not clear the mark it was
+    /// dispatched with; a notification says nothing about the turn.
+    pub(super) fn observe_event(&self, run_id: &str, event: &WorkerEvent, applied: bool, from_subagent: bool) {
+        if !applied || from_subagent {
+            return;
+        }
+        let real_turn_evidence = matches!(
             event,
-            WorkerEvent::Stop {
-                stop_reason: StopReason::Interrupted,
-                ..
-            } | WorkerEvent::Notification { .. }
+            WorkerEvent::SessionStart { .. }
+                | WorkerEvent::UserPromptSubmit { .. }
+                | WorkerEvent::PreToolUse { .. }
+                | WorkerEvent::PostToolUse { .. }
+                | WorkerEvent::PostToolBatch { .. }
+                | WorkerEvent::Stop {
+                    stop_reason: StopReason::Completed | StopReason::AwaitingInput | StopReason::Other,
+                    ..
+                }
+                | WorkerEvent::SessionEnd { .. }
         );
-        if !synthesized_shape {
+        if real_turn_evidence {
             self.forget(run_id);
         }
     }
@@ -82,7 +96,9 @@ impl ServerState {
         self.pane_typed_input_activity(slot_id)
             .is_some_and(boss_protocol::WorkerActivity::accepts_typed_input)
             && (!self.unproven_turn_ends.contains(run_id)
-                || !self.feature_flags.is_enabled(OBSERVED_CONFIRMATION_FLAG)
+                || !self
+                    .feature_flags
+                    .is_enabled(boss_feature_flags::OBSERVED_TURN_END_CONFIRMATION_FLAG)
                 || self.pane_text_shows_turn_ended(run_id).await)
     }
 
@@ -91,9 +107,21 @@ impl ServerState {
     pub(super) async fn admit_recovered_turn_end(&self, run_id: &str, outcome: InterruptRecoveryOutcome) -> bool {
         let observed = match outcome {
             InterruptRecoveryOutcome::Observed => true,
-            _ if !self.feature_flags.is_enabled(OBSERVED_CONFIRMATION_FLAG) => return true,
+            _ if !self
+                .feature_flags
+                .is_enabled(boss_feature_flags::OBSERVED_TURN_END_CONFIRMATION_FLAG) =>
+            {
+                return true;
+            }
             _ => match self.pane_turn(run_id).await {
-                PaneTurn::Running => return false,
+                // Keep the mark while the post-veto observer watches for a
+                // late cancellation. It has no effect on `slot_turn_ended`
+                // while the slot is Working, and a real driver event clears
+                // it through `observe_event`.
+                PaneTurn::Running => {
+                    self.unproven_turn_ends.mark(run_id);
+                    return false;
+                }
                 PaneTurn::Ended => true,
                 PaneTurn::Unknown => false,
             },
@@ -104,6 +132,17 @@ impl ServerState {
             self.unproven_turn_ends.mark(run_id);
         }
         true
+    }
+
+    /// Whether a post-veto recovery observer should keep watching `run_id`.
+    ///
+    /// A real driver event clears the unproven mark, and teardown forgets it.
+    /// Either means this observer no longer owns the run's turn-end verdict,
+    /// so it must not later dispatch a synthesized `Stop` over that evidence.
+    pub(super) fn interrupt_recovery_should_continue(&self, run_id: &str) -> bool {
+        self.worker_registry.slot_for_run(run_id).is_some()
+            && !self.execution_is_terminal(run_id)
+            && self.unproven_turn_ends.contains(run_id)
     }
 
     /// Whether the worker pane for `run_id` positively shows that its turn
@@ -191,11 +230,44 @@ mod tests {
     fn a_synthesized_stop_keeps_its_own_mark_and_a_real_boundary_clears_it() {
         let ends = UnprovenTurnEnds::default();
         ends.mark("run");
-        ends.observe_event("run", &stop(StopReason::Interrupted));
+        ends.observe_event("run", &stop(StopReason::Interrupted), true, false);
         assert!(ends.contains("run"));
-        ends.observe_event("other", &stop(StopReason::Completed));
+        ends.observe_event("other", &stop(StopReason::Completed), true, false);
         assert!(ends.contains("run"), "another run's boundary proves nothing here");
-        ends.observe_event("run", &stop(StopReason::Completed));
+        ends.observe_event("run", &stop(StopReason::Completed), true, false);
         assert!(!ends.contains("run"));
+    }
+
+    #[test]
+    fn only_applied_current_main_session_events_clear_the_mark() {
+        let ends = UnprovenTurnEnds::default();
+        let progress = |ends: &UnprovenTurnEnds, event: &WorkerEvent| {
+            ends.mark("run");
+            ends.observe_event("run", event, true, false);
+            assert!(ends.contains("run"), "{event:?} is not turn-end evidence");
+        };
+        progress(
+            &ends,
+            &WorkerEvent::ToolPoll {
+                session_id: "s".into(),
+                awaiting_model: true,
+            },
+        );
+        progress(&ends, &WorkerEvent::ModelProgress { session_id: "s".into() });
+        progress(
+            &ends,
+            &WorkerEvent::Notification {
+                session_id: "s".into(),
+                message: "idle".into(),
+            },
+        );
+        ends.mark("run");
+        ends.observe_event("run", &stop(StopReason::Completed), false, false);
+        assert!(ends.contains("run"), "a stale or unapplied event proves nothing");
+        ends.observe_event("run", &stop(StopReason::Completed), true, true);
+        assert!(
+            ends.contains("run"),
+            "a subagent event proves nothing about the main session"
+        );
     }
 }

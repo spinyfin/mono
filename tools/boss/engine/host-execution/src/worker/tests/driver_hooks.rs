@@ -3,8 +3,8 @@ use boss_engine_driver::github_repo_admin_guard::FEATURE_FLAGS_TOML_ENV;
 
 /// A store for a host that reports observation paths, as the spoke daemon does.
 #[derive(Default)]
-struct ObservingStore {
-    inner: MemoryStore,
+pub(super) struct ObservingStore {
+    pub(super) inner: MemoryStore,
     root: PathBuf,
 }
 
@@ -23,7 +23,7 @@ impl ExecutionStore for ObservingStore {
     }
 }
 
-async fn observing_supervisor(root: &Path, fake: Arc<FakeTmux>) -> Supervisor<ListingCube, ObservingStore> {
+pub(super) async fn observing_supervisor(root: &Path, fake: Arc<FakeTmux>) -> Supervisor<ListingCube, ObservingStore> {
     let store = ObservingStore {
         root: root.into(),
         ..Default::default()
@@ -33,7 +33,10 @@ async fn observing_supervisor(root: &Path, fake: Arc<FakeTmux>) -> Supervisor<Li
 
 /// A supervisor whose private-home root is its own fresh directory, as the
 /// Grok driver requires.
-async fn grok_observing_supervisor(root: &Path, fake: Arc<FakeTmux>) -> Supervisor<ListingCube, ObservingStore> {
+pub(super) async fn grok_observing_supervisor(
+    root: &Path,
+    fake: Arc<FakeTmux>,
+) -> Supervisor<ListingCube, ObservingStore> {
     let mut supervisor = observing_supervisor(root, fake).await;
     supervisor.homes_root = homes::pin(&root.join("homes")).unwrap();
     supervisor
@@ -127,5 +130,47 @@ fn file_tail_drivers_are_not_refused_before_provisioning() {
         let driver = DriverRegistry::default().require_for_guard(driver_id).unwrap().clone();
         let refused = super::super::driver_hooks::refusal(driver_id, driver.as_ref(), &config, &BTreeMap::new());
         assert_eq!(refused, None, "{driver_id}");
+    }
+}
+
+#[tokio::test]
+async fn grok_interrupt_honors_the_live_replica_kill_switch() {
+    for (flags, expected_key) in [
+        ("", "C-c"),
+        (
+            "grok_mid_turn_delivery = true
+",
+            "C-c",
+        ),
+        (
+            "grok_mid_turn_delivery = false
+",
+            "Escape",
+        ),
+    ] {
+        let root = tempfile::tempdir().unwrap();
+        let fake = Arc::new(FakeTmux::default());
+        live(&fake);
+        let supervisor = observing_supervisor(root.path(), fake.clone()).await;
+        seed(&supervisor.store.inner, Phase::Alive);
+        let mut record = stored(&supervisor.store.inner);
+        record.driver_id = "grok".into();
+        supervisor
+            .store
+            .inner
+            .save("run-test", "token", &serde_json::to_vec(&record).unwrap())
+            .unwrap();
+        std::fs::write(root.path().join("events.feature-flags.toml"), flags).unwrap();
+
+        let result = supervisor
+            .execute(&deliver_command("interrupt", DeliveryKind::Interrupt, ""), false, 1)
+            .await;
+        assert_eq!(result.code, ResultCode::Ok as i32, "{flags:?}: {}", result.reason);
+        let sent = fake.sent.lock().unwrap();
+        assert_eq!(
+            sent.last().and_then(|args| args.last()).map(String::as_str),
+            Some(expected_key),
+            "{flags:?}: {sent:?}"
+        );
     }
 }

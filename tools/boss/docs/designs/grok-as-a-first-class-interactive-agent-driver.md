@@ -693,7 +693,7 @@ The engine fills it from a new `AgentDriver::pane_monitor_spec() -> Option<PaneM
 | Field                 | Value                                         |
 | --------------------- | --------------------------------------------- |
 | `agent_markers`       | `Shift+Tab:mode`, `always-approve`, `Grok 4`  |
-| `busy_markers`        | `Esc:cancel`, `[stop]`                        |
+| `busy_markers`        | `Esc:cancel`, `[stop]`, `Ctrl+c:cancel`       |
 | `starting_markers`    | `Starting session`                            |
 | `prompt_prefixes`     | `│ ❯` (boxed; bare `❯` collides with history) |
 | `idle_debounce_polls` | `2`                                           |

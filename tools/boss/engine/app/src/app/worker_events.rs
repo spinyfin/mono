@@ -126,6 +126,10 @@ impl boss_engine_runtime::stdout_progress::WorkerEventSink for ServerEventSink {
         self.0.admit_recovered_turn_end(run_id, outcome).await
     }
 
+    async fn interrupt_recovery_should_continue(&self, run_id: &str) -> bool {
+        self.0.interrupt_recovery_should_continue(run_id)
+    }
+
     /// Put the milestone on the run's dispatch timeline so `bossctl dispatch`
     /// can answer "did the engine ever attach to this worker's rollout, and
     /// how long did that take?" — the question the 2026-09-13 breaker
@@ -251,9 +255,6 @@ pub(super) async fn dispatch_staged_worker_event_fanout(
         && let Some(run_id) = incoming.run_id.as_deref()
     {
         server_state.restart_queued_project_plan_review_probe_deadlines(run_id);
-    }
-    if let Some(run_id) = incoming.run_id.as_deref() {
-        server_state.unproven_turn_ends.observe_event(run_id, &incoming.event);
     }
     let fanout_seq = server_state.next_fanout_seq();
     // Audit *before* the live-state fan-out
@@ -942,6 +943,18 @@ async fn dispatch_live_worker_state_outcome(
     persist_applied_semantic_progress(server_state, run_id, slot_id, incoming, &persistence_outcome);
     if applied.outcome == ApplyEventOutcome::ObservedDead {
         return false;
+    }
+    // Evidence is tied to an event the reducer actually applied, after the
+    // apply: a stale or progress-only event must not turn a synthesized idle
+    // into a confirmed turn end, and no later stage of this fan-out may see
+    // the mark cleared before the event that justifies it has landed.
+    if let Some(run_id) = incoming.run_id.as_deref() {
+        server_state.unproven_turn_ends.observe_event(
+            run_id,
+            &incoming.event,
+            matches!(applied.outcome, ApplyEventOutcome::Applied { .. }),
+            incoming.connection.from_subagent,
+        );
     }
     let stale_event = matches!(applied.outcome, ApplyEventOutcome::Stale { .. });
     if !stale_event

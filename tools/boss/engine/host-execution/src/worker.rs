@@ -910,10 +910,37 @@ impl<T: CubeJsonTransport, S: ExecutionStore> Supervisor<T, S> {
         }
     }
 
+    /// The hub's value for `flag` on this host's feature-flags replica.
+    ///
+    /// The spoke rewrites that replica on every `FeatureFlags` push, so this
+    /// reads the live kill-switch state rather than the snapshot the worker
+    /// was spawned with. Hosts that do not replicate flags (the in-process
+    /// local adapter) answer the registry default, matching the engine's
+    /// local path, which applies its own store directly.
+    fn feature_flag_enabled(&self, flag: &str) -> bool {
+        self.store.observation_paths().is_none_or(|(events_socket, _)| {
+            let path = boss_engine_driver::github_repo_admin_guard::replica_path(&events_socket);
+            boss_feature_flags::FeatureFlagsStore::new(path).peek_enabled(flag)
+        })
+    }
+
+    /// `driver`'s interrupt plan, or the plan its kill switch substitutes.
+    fn interrupt_plan_for(
+        &self,
+        driver: &dyn boss_engine_driver::AgentDriver,
+    ) -> Option<boss_engine_driver::InterruptPlan> {
+        match driver.pane_input_kill_switch() {
+            Some(switch) if !self.feature_flag_enabled(switch.flag) => switch.interrupt_plan,
+            _ => driver.interrupt_plan(),
+        }
+    }
+
     fn gesture(&self, record: &ExecutionRecord, deliver: &Deliver) -> Result<Gesture> {
         if deliver.kind == DeliveryKind::Interrupt as i32 {
             let driver = permissions::resolve_driver_for_guard(&record.driver_id)?;
-            let plan = driver.interrupt_plan().context("driver does not support interrupt")?;
+            let plan = self
+                .interrupt_plan_for(driver.as_ref())
+                .context("driver does not support interrupt")?;
             let gesture = plan
                 .gesture
                 .context("driver interrupt plan has no keystroke gesture; remote host execution only supports pane-key interrupts")?;
@@ -998,12 +1025,16 @@ impl<T: CubeJsonTransport, S: ExecutionStore> Supervisor<T, S> {
         // and owned by this execution's spawn token. Foreign, unreadable,
         // exited, or missing panes must never be sent interrupt keys or delayed.
         let grok_settle = if pane_life(&observed) == PaneLife::Alive {
+            let interrupt_plan = permissions::resolve_driver_for_guard(&record.driver_id)
+                .ok()
+                .and_then(|driver| self.interrupt_plan_for(driver.as_ref()));
             let outcome = grok_teardown::settle_open_grok_turn(
                 &self.tmux,
                 &record.session,
                 record.home.as_deref(),
                 &record.execution_id,
                 &record.driver_id,
+                interrupt_plan,
             )
             .await;
             observed = self.observe(&record).await;

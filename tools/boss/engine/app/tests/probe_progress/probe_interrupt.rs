@@ -2452,3 +2452,80 @@ async fn kiro_boundary_dispatch_keeps_the_native_interrupt_contract() {
 }
 
 pub(super) use boss_engine_app_test_support::probe_helpers::*;
+
+/// A probe whose driver cannot be interrupted is told to wait for a turn
+/// boundary. It must not be claimed again by every later tool call: the
+/// driver cannot interrupt then, either, so the only honest retry is Stop.
+#[tokio::test(start_paused = true)]
+async fn a_driver_that_cannot_interrupt_leaves_the_probe_for_stop_not_every_tool_call() {
+    let (server_state, _dir) = test_server_state();
+    let run_id = register_working_worker_with_driver(&server_state, 7, Some("grok"));
+    let runner = tmux_hosted(&server_state, &run_id, 7);
+    let set_driver = |driver: &str| {
+        server_state
+            .work_db
+            .connect()
+            .unwrap()
+            .execute(
+                "UPDATE work_executions SET driver = ?1 WHERE id = ?2",
+                rusqlite::params![driver, run_id],
+            )
+            .unwrap();
+    };
+    // The run's launched driver cannot be resolved, so the interrupt plan is
+    // unavailable and the caller is told the probe waits for a boundary.
+    set_driver("not-a-registered-driver");
+
+    let sink = make_session_sink();
+    executions::handle_probe_run(
+        dispatch_for(&server_state, &sink),
+        probe_request(&run_id, "course-correct now"),
+    )
+    .await;
+    match sole_response(&sink).await {
+        FrontendEvent::ProbeDelivered { state, interrupt, .. } => {
+            assert_eq!(state, ProbeDeliveryState::Queued);
+            assert_eq!(interrupt, ProbeInterruptOutcome::DriverCannotInterrupt);
+        }
+        other => panic!("expected ProbeDelivered, got {other:?}"),
+    }
+
+    let tool = boss_engine_runtime::events_socket::IncomingHookEvent::for_test(
+        WorkerEvent::PostToolUse {
+            session_id: "test-sess".into(),
+            tool_name: "Bash".into(),
+            tool_input: serde_json::json!({}),
+            tool_response: serde_json::json!({}),
+        },
+        Some(run_id.clone()),
+        None,
+    );
+    assert_eq!(
+        app::worker_events::dispatch_probe_on_post_tool_use(&server_state, &tool).await,
+        ProbeDispatchOutcome::NotADeliveryBoundary
+    );
+    assert!(!runner.wrote_text(), "the PostToolUse must not claim the probe");
+
+    // The launch record becomes resolvable again before the boundary; the
+    // probe must be delivered there rather than retried at a tool call.
+    set_driver("grok");
+    let stop = boss_engine_runtime::events_socket::IncomingHookEvent::for_test(
+        WorkerEvent::Stop {
+            session_id: "test-sess".into(),
+            stop_hook_active: false,
+            stop_reason: boss_protocol::StopReason::Completed,
+        },
+        Some(run_id.clone()),
+        None,
+    );
+    server_state.live_worker_states.apply_event(7, &stop.event);
+    let outcome = app::worker_events::dispatch_probe_on_stop(&server_state, &stop).await;
+    assert!(
+        matches!(outcome, ProbeDispatchOutcome::Dispatched(_)),
+        "outcome={outcome:?} lifecycle={:?} pending={} writes={:?}",
+        server_state.probe_lifecycle_state(&run_id),
+        server_state.pending_probe_count(&run_id),
+        runner.text_writes(),
+    );
+    assert_eq!(runner.text_writes().len(), 1, "the next Stop delivers the probe");
+}

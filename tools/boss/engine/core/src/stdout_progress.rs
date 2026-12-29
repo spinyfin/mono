@@ -97,6 +97,18 @@ pub trait WorkerEventSink: Send + Sync {
         true
     }
 
+    /// Whether [`crate::interrupt_recovery`] should keep watching after its
+    /// first synthesized turn end was vetoed because the pane still looked
+    /// busy.
+    ///
+    /// Defaults to `false`, which preserves the one-shot behaviour for sinks
+    /// that have no notion of a later real event. The production engine sink
+    /// returns `true` while the run is still live and no driver-originated
+    /// event has superseded the synthesized idle state.
+    async fn interrupt_recovery_should_continue(&self, _run_id: &str) -> bool {
+        false
+    }
+
     /// Record a file-ingress lifecycle milestone for `run_id` — the rollout
     /// was attached, or discovery is overdue / has failed. Telemetry only:
     /// nothing downstream may change behaviour on it. The production sink
