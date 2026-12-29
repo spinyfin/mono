@@ -1,4 +1,5 @@
 import Foundation
+import ProcessExitGuard
 import os.log
 #if canImport(AppKit)
 import AppKit
@@ -1387,6 +1388,7 @@ final class ChatViewModel: ObservableObject {
         // Placed here because this is the single chokepoint guaranteed to run before
         // `processController.start()`. See [[UpdateLifecycle]].
         if !allowStartupInTestContext, UpdateLifecycle.applyStartupSwapIfNeeded() {
+            boss_exit_guard_expect_current_thread()
             exit(0)
         }
 

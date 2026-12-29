@@ -1,4 +1,4 @@
-# Crash watchdog: why an abort now always kills Boss
+# Crash watchdog and unexpected-exit diagnostics
 
 If you are reading this because Boss printed
 
@@ -80,11 +80,11 @@ The bound is a **kernel timer plus a default signal disposition**, deliberately 
 
 Every call the handlers make (`sigaction`, `alarm`, `signal`, `pthread_sigmask`, `write`, `raise`, `_exit`) is on POSIX's async-signal-safe list, and all state they touch is allocated during `install()` and reached through raw pointers, so no Swift global initialiser, allocation, or exclusivity check runs on the crash path.
 
-`install()` is called from `GhosttyBootstrap` immediately after `ghostty_init`. The ordering is load-bearing: `ghostty_init` is what initialises Sentry, so installing before it would leave us _behind_ Breakpad in the chain, where an unbounded spin never reaches us.
+`install()` is called from `GhosttyBootstrap` after observing Breakpad's hardware exception ports. The ordering is load-bearing: `ghostty_init` starts Sentry on another thread and can return before its handlers exist. Breakpad installs SIGABRT before setting its task ports, so observing the changed ports is the readiness barrier. Installing the watchdog before that would let Breakpad replace it later.
 
 ### Scope
 
-Only signal-delivered faults. On macOS, Breakpad claims hardware faults (`EXC_BAD_ACCESS`, `EXC_BREAKPOINT`, …) through a Mach exception port and handles them on its own thread, so no POSIX signal is generated and this chain never sees them. `abort()` — the reported failure mode, and the terminal path of every uncaught `NSException` — delivers `SIGABRT` to the faulting thread and is fully covered.
+The watchdog covers signal-delivered faults. Boss now restores the task-level Mach exception ports from before Ghostty initialization (see below), so Breakpad no longer claims hardware faults through those ports. Hardware faults follow the pre-existing macOS/debugger routing instead. `abort()` — the reported failure mode, and the terminal path of every uncaught `NSException` — delivers `SIGABRT` to the faulting thread and remains covered.
 
 ## Tuning
 
@@ -96,3 +96,44 @@ Raising it is reasonable if a legitimate crash report is being cut short (you wo
 
 - `//tools/boss/app-macos/Tests/CrashWatchdog:crash_watchdog_livelock_test` is the reproduction. It injects sentry-native 0.7.8's spin loop as the prior `SIGABRT` handler in a real subprocess and asserts three things: unguarded, that process hangs (so a broken reproduction cannot silently turn the real assertion green); guarded, it dies by `SIGALRM` inside the grace, having still entered the prior handler; and with a well-behaved prior handler it dies immediately by `SIGABRT`, without the watchdog involved.
 - `//tools/boss/app-macos/Tests/CrashWatchdog:CrashWatchdogTests` covers the pure parts — grace clamping and the reserved-disposition filter.
+
+## Unexpected `exit()` calls
+
+On December 29, 2026, Boss 1.0.1711 disappeared with a background thread entering the system exit handler, without a crash report, Ghostty dump, or confirmed-quit update handoff. The trigger remains unknown. Disassembly of 1.0.1715 suggested Breakpad's `ExceptionHandler::WaitForMessage`: when `exc_server` rejects a Mach message, it calls `exit(1)`. A message not naming the current task bypasses minidump generation first. An ordinary child fault is not proof of this trigger: a valid exception message can decode successfully even when its callback returns `KERN_FAILURE`.
+
+The regression harness links Boss's pinned Ghostty archive and reproduces that exact route with an intentionally unknown MIG message id and a nonmatching task. It observes status 1 and a backtrace naming `WaitForMessage`. This confirms the bundled failure path, **not** the origin of the incident's message or the behavior of the older incident binary.
+
+### Durable records
+
+[`ProcessExitGuard`](../app-macos/Sources/ProcessExitGuard/ProcessExitGuard.c) installs an `atexit` callback at the app entry point, before app/model construction. Unexpected calls to `exit()` (including returning from main) write a unique, mode-0600 file in Boss's application support directory, under `diagnostics/unexpected-exits/exit-<launch-time>-<pid>.txt`. It contains exit time as Unix seconds/nanoseconds, pid, full app version, thread id, whether this is the main thread, and up to 64 stack frames from the exiting thread. Symbolized frames include image addresses/offsets; stripped symbols require the matching binary/dSYM for further symbolication. Saved return addresses are adjusted into the caller's instruction range so a non-returning call at a function boundary is not attributed to the next symbol.
+
+Installation opens the directory and copies metadata ahead of time. The callback uses C/POSIX APIs, no Swift/Foundation, logger, dispatch queue, or app lock. Before unwinding or I/O it arms a two-second kernel `SIGALRM` with default disposition and unblocks it on the exiting thread; an already shorter alarm is retained. This bounds even a stuck unwinder, symbolizer, filesystem call, or later exit handler. The deadline stays armed through exit. Completed records and their directory are flushed; a deadline or I/O failure can leave a partial or missing record. Failure to install is reported to the unified log under `exit-diagnostics`.
+
+Confirmed quit is marked only in `applicationWillTerminate`, and startup update swap only immediately before its committed `exit(0)`. The marker is a lock-free reference to the terminating thread: a simultaneous background exit is still unexpected. A requested or cancelled quit does not suppress records. Capture mode does not install the recorder; isolated app instances write beside their explicit socket instead of production support state. Forked children cannot write a record for their parent.
+
+This is an `exit()` diagnostic, not a replacement for crash reporting. `_exit`, `_Exit`, fatal signals, `SIGKILL`, and power loss do not run `atexit`. Nor can this callback observe an earlier exit handler that never reaches it; callbacks run in reverse registration order. Fatal-signal hangs remain the watchdog's responsibility. Files are small and unique per launch and retained for diagnosis; there is no automatic deletion.
+
+### Mach exception routing
+
+Immediately before `ghostty_init`, Boss snapshots the task ports for Breakpad's four hardware exception masks: bad access, bad instruction, arithmetic, and breakpoint. Ghostty initializes Sentry asynchronously; returning from `ghostty_init` does not mean Breakpad has installed its handlers. Boss queries the task ports until all four masks have valid replacement ports. The query releases every acquired send right and never takes Sentry's initialization lock. It sleeps one millisecond between queries and stops after five seconds so a failed backend cannot hang app startup.
+
+After that wait, Boss restores the saved masks, ports, behaviors and flavors, including null/default routing and any pre-existing debugger handler, and releases the snapshot's send rights. Other exception classes and thread-level ports are untouched. Save, readiness and restoration failures are logged with their Mach return codes. Setup is best effort on failure: a backend that installs after the five-second deadline can replace the restored ports or watchdog. Such a failure is explicitly reported, not treated as successful detachment.
+
+The startup race was observed in the subprocess regression: the pre-restoration lookup returned no Breakpad port even though `ghostty_init` had returned success. The pinned [Ghostty initialization code](https://github.com/ghostty-org/ghostty/blob/71c2d68eb40d4e51d30d94e46e7b0c305aa4407f/src/crash/sentry.zig) launches `sentry-init`; [Breakpad's installer](https://github.com/getsentry/breakpad/blob/eb28e7ed9c1c1e1a717fa34ce0178bf471a6311f/src/client/mac/handler/exception_handler.cc) installs SIGABRT and then the task ports. An immediate restore without this readiness check can be undone by the initializer later.
+
+New children therefore inherit the restored task ports, not Breakpad's receiver. Hardware faults follow macOS crash reporting (or an attached debugger) and **no longer produce Breakpad `.ghosttycrash` dumps through these task ports**. Breakpad's receiver is deliberately not destroyed: its SIGABRT path uses it for explicit minidump requests. The SIGABRT disposition is unchanged, and `CrashWatchdog.install()` still chains after Ghostty initialization. This removes routing to the receiver; it cannot revoke a send right already held elsewhere or fix Breakpad's decoder. Ghostty initialization runs before terminal children are created.
+
+### Subprocess regression coverage
+
+`bazel test //tools/boss/app-macos/Tests/ProcessExitGuard:process_exit_test` exercises real subprocesses for:
+
+- a background-thread `exit(23)` with a record identifying `background_exit_caller` and process/thread/version/time metadata;
+- confirmed quit, committed startup swap, and capture exclusion with no record, plus a background exit during main-thread confirmed quit that still records;
+- a stuck later exit callback terminated by the two-second alarm after recording;
+- the bundled Breakpad decoder's rejected-message exit before restoration;
+- restored default routing, inherited child routing, preservation of an existing exception port, and unchanged SIGABRT disposition. The same invalid message sent through the restored custom port cannot reach Breakpad.
+- deliberately delayed Ghostty initialization: readiness cannot succeed before the backend replaces the saved ports; an unchanged valid debugger port is insufficient;
+- a missing backend: the readiness deadline returns a timeout, preserves the saved snapshot for retry/restoration, and leaves default routing intact;
+- delivery of the invalid message from both the parent and a forked child to the restored custom receive port, proving routing without assuming port names are identical across tasks.
+
+The existing `crash_watchdog_livelock_test` separately verifies SIGABRT chaining and its bounded termination guarantee.

@@ -1,0 +1,16 @@
+load("@rules_cc//cc:objc_library.bzl", "objc_library")
+
+objc_library(
+    name = "ProcessExitGuard",
+    srcs = [
+        "ExceptionPorts.c",
+        "ProcessExitGuard.c",
+    ],
+    hdrs = ["include/ProcessExitGuard.h"],
+    enable_modules = True,
+    module_name = "ProcessExitGuard",
+    visibility = [
+        "//tools/boss/app-macos:__pkg__",
+        "//tools/boss/app-macos/Tests/ProcessExitGuard:__pkg__",
+    ],
+)

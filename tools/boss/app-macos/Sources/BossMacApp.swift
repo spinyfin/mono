@@ -1,4 +1,5 @@
 import AppKit
+import ProcessExitGuard
 import SwiftUI
 import UniformTypeIdentifiers
 import UpdateCore
@@ -13,6 +14,7 @@ private let appOpenLog = Logger(subsystem: "dev.spinyfin.bossmacapp", category: 
 public enum BossAppEntry {
     @MainActor
     public static func run() {
+        AppExitDiagnostics.install()
         BossMacApp.main()
     }
 }
@@ -614,6 +616,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// Otherwise fall back to the best-effort automatic swap-on-quit. Non-blocking; a
     /// failed swap leaves the current bundle untouched and the startup path retries.
     func applicationWillTerminate(_ notification: Notification) {
+        boss_exit_guard_expect_current_thread()
         UpdateLifecycle.recordStartup("will-terminate-entry", stage: "quit")
         defer { UpdateLifecycle.recordStartup("will-terminate-exit", stage: "quit") }
         endAppNapActivityForApplicationLifetime()

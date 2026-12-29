@@ -22,6 +22,7 @@ let package = Package(
             name: "GhosttyKit",
             path: "ThirdParty/GhosttyKit.xcframework"
         ),
+        .target(name: "ProcessExitGuard", path: "Sources/ProcessExitGuard"),
         .target(name: "DiagnosticIO", path: "Sources/DiagnosticIO"),
         .target(
             name: "UpdateCore",
@@ -51,12 +52,13 @@ let package = Package(
                 "UpdateCore",
                 "DiagnosticIO",
                 "CrashWatchdog",
+                "ProcessExitGuard",
                 "PaneLayout",
             ],
             path: "Sources",
             // RelaunchHelper holds a C source (exit-observer.c) built by Bazel; SwiftPM
             // rejects mixed-language targets, so keep it out of the Boss target.
-            exclude: ["DiagnosticIO", "UpdateCore", "CrashWatchdog", "PaneLayout", "Resources/RelaunchHelper"],
+            exclude: ["ProcessExitGuard", "DiagnosticIO", "UpdateCore", "CrashWatchdog", "PaneLayout", "Resources/RelaunchHelper"],
             resources: [
                 .copy("Resources/TrekIcons"),
             ],

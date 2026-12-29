@@ -2,6 +2,7 @@ import AppKit
 import CrashWatchdog
 import Foundation
 import GhosttyKit
+import ProcessExitGuard
 import os.log
 
 private let ghosttyBootstrapLog = Logger(
@@ -79,14 +80,24 @@ enum GhosttyBootstrap {
         // built separately and passed via `ghostty_surface_config_s.env_vars`.
         stripGhosttyEnvVars()
 
+        let savedPorts = boss_exception_ports_save()
         let result = ghostty_init(UInt(Swift.CommandLine.argc), Swift.CommandLine.unsafeArgv)
         guard result == GHOSTTY_SUCCESS else {
             fatalError("ghostty_init failed with status \(result)")
         }
 
-        // `ghostty_init` is what initializes Sentry (and, through it,
-        // Breakpad's SIGABRT handler). Chaining our bounded-termination
-        // watchdog in *after* that call is what puts it in front of them in
+        // ghostty_init launches sentry-init asynchronously. Wait for Breakpad's
+        // ports, which it installs after SIGABRT, before replacing either.
+        let ready = boss_exception_ports_wait_for_handler(5_000)
+        let restoredPorts = boss_exception_ports_restore()
+        if savedPorts != KERN_SUCCESS || ready != KERN_SUCCESS || restoredPorts != KERN_SUCCESS {
+            ghosttyBootstrapLog.error(
+                "pre-Ghostty exception routing: save=\(savedPorts) ready=\(ready) restore=\(restoredPorts)"
+            )
+        }
+
+        // Chaining our bounded-termination watchdog after Breakpad has actually
+        // installed its handlers is what puts it in front of them in
         // the handler chain — install it earlier and an unbounded spin inside
         // Sentry never reaches us. See [[CrashWatchdog]] for the 2026-07-29
         // livelock this closes.
