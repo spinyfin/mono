@@ -7,7 +7,7 @@ use boss_protocol::{
     CoordinatorChatHistoricalItem, CoordinatorChatHistoryPage, CoordinatorChatInProgressMessage, CoordinatorChatItem,
     CoordinatorChatItemKind, CoordinatorChatMessageDelta, CoordinatorChatMessageImage, CoordinatorChatMessageRole,
     CoordinatorChatNoticeKind, CoordinatorChatPermissionOptionKind, CoordinatorChatPermissionResolution,
-    CoordinatorChatReturnedDraft, CoordinatorChatSessionDivider, CoordinatorChatToolStatus,
+    CoordinatorChatReturnedDraft, CoordinatorChatSessionDivider, CoordinatorChatToolStatus, CoordinatorChatView,
 };
 use boss_protocol_client::v1::{
     ActivityKind, AgentLaunchMode, AgentRoster, ChatActivity, ChatImage, ChatItem, ChatMessage, ConversationPhase,
@@ -103,13 +103,22 @@ impl RunningAgentTracker {
 
     /// Clear chat hides finished agents from the roster while counts and
     /// running agents remain computed over the whole conversation.
-    pub fn hide_finished_from_roster(&mut self, visible_item_ids: &std::collections::HashSet<String>) {
-        self.roster_hidden.retain(|id| !visible_item_ids.contains(id));
+    ///
+    /// Visibility comes from [`CoordinatorChatView::shows`] over every tracked
+    /// agent. Resume fetch is a delta, so membership in the fetched items is
+    /// not a substitute for the view.
+    pub fn hide_finished_from_roster(&mut self, view: &CoordinatorChatView) {
+        self.roster_hidden.retain(|id| {
+            self.items
+                .values()
+                .find(|item| item.id == *id)
+                .is_none_or(|item| !view.shows(&item.id, item.ts_ms))
+        });
         for item in self.items.values() {
             let CoordinatorChatItemKind::Agent(agent) = &item.kind else {
                 continue;
             };
-            if agent.status != CoordinatorChatAgentStatus::Running && !visible_item_ids.contains(&item.id) {
+            if agent.status != CoordinatorChatAgentStatus::Running && !view.shows(&item.id, item.ts_ms) {
                 self.roster_hidden.insert(item.id.clone());
             }
         }
@@ -976,8 +985,15 @@ mod status_mapping_tests {
             Some(now_ms),
         );
 
+        let cleared = CoordinatorChatView {
+            point: Some(boss_protocol::CoordinatorChatClearPoint {
+                cleared_before_ms: 100,
+                kept: vec![],
+            }),
+            ..Default::default()
+        };
         let mut tracker = RunningAgentTracker::from_items(&[running.clone(), finished.clone()]);
-        tracker.hide_finished_from_roster(&std::collections::HashSet::new());
+        tracker.hide_finished_from_roster(&cleared);
         let mut state = ConversationState::default();
         tracker.stamp(&mut state, true);
         assert_eq!(state.running_background_agent_count, Some(1));
@@ -1004,7 +1020,7 @@ mod status_mapping_tests {
         assert!(state.agent_roster.unwrap().items.is_empty());
 
         let mut visible = RunningAgentTracker::from_items(&[running, finished]);
-        visible.hide_finished_from_roster(&std::collections::HashSet::from(["finished-item".to_string()]));
+        visible.hide_finished_from_roster(&CoordinatorChatView::default());
         let mut state = ConversationState::default();
         visible.stamp(&mut state, true);
         assert_eq!(

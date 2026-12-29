@@ -1018,8 +1018,7 @@ async fn catch_up_snapshot(
     view.retain(&mut fetch.items);
     // Counts and running agents cover the whole conversation, but a cleared
     // transcript must not leave finished agents in the roster.
-    let visible_item_ids: HashSet<String> = fetch.items.iter().map(|item| item.id.clone()).collect();
-    tracker.hide_finished_from_roster(&visible_item_ids);
+    tracker.hide_finished_from_roster(view);
     let (mut snapshot, watermark) = map::snapshot(*fetch, reset_reason);
     snapshot.state = snapshot.state.map(|mut state| {
         tracker.stamp(&mut state, roster_enabled);
@@ -1066,8 +1065,7 @@ async fn replay_frames(
     let in_progress = fetch.in_progress.clone();
     let mut items = order_items_for_replay(fetch.items);
     view.retain(&mut items);
-    let visible_item_ids: HashSet<String> = items.iter().map(|item| item.id.clone()).collect();
-    tracker.hide_finished_from_roster(&visible_item_ids);
+    tracker.hide_finished_from_roster(view);
     for item in items {
         watermark = watermark.max(item.updated_seq);
         if let Some(chat_item) = map::chat_item(item) {

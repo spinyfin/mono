@@ -5,6 +5,7 @@ use boss_client_grpc::{
     ClientServer, ClientServerStart, CoordinatorRuntime, EngineHealth, EngineStatus, RunningServer,
 };
 use boss_client_grpc_test_support::{TestRuntime, connect_unix};
+use boss_engine_coordinator_chat::Direction;
 use boss_feature_flags::{CLIENT_NETWORK_API_FLAG, FeatureFlagsStore, SECONDARY_IDLE_WATCH_FLAG};
 use boss_protocol::{
     CoordinatorChatItem, CoordinatorChatItemKind, CoordinatorChatMessageItem, CoordinatorChatMessageRole,
@@ -1690,6 +1691,50 @@ async fn wait_state_counts(stream: &mut tonic::Streaming<ConversationFrame>) -> 
     }
 }
 
+fn roster_item_ids(state: &ConversationState) -> Vec<String> {
+    state
+        .agent_roster
+        .as_ref()
+        .map(|roster| roster.items.iter().map(|item| item.id.clone()).collect())
+        .unwrap_or_default()
+}
+
+fn spawn_background_agent(session_id: &str, name: &str) -> serde_json::Value {
+    json!({
+        "jsonrpc": "2.0",
+        "method": "session/update",
+        "params": {
+            "sessionId": "sess-1",
+            "update": {
+                "sessionUpdate": "subagent_spawned",
+                "subagentSessionId": session_id,
+                "name": name,
+                "task": name,
+                "launchMode": "background",
+                "capabilities": {}
+            }
+        }
+    })
+}
+
+async fn wait_replay_state(stream: &mut tonic::Streaming<ConversationFrame>) -> ConversationState {
+    let mut state = None;
+    loop {
+        match next_frame(stream).await.body {
+            Some(conversation_frame::Body::State(next)) => state = Some(next),
+            Some(conversation_frame::Body::CaughtUp(_)) => {
+                return state.expect("resume replay includes a state frame");
+            }
+            Some(
+                conversation_frame::Body::Item(_)
+                | conversation_frame::Body::InProgress(_)
+                | conversation_frame::Body::Delta(_),
+            ) => {}
+            other => panic!("unexpected resume frame: {other:?}"),
+        }
+    }
+}
+
 #[tokio::test]
 async fn subagent_fields_and_running_counts_flow_across_live_resume_and_clear() {
     let mut fixture = Fixture::start().await;
@@ -1883,6 +1928,164 @@ async fn subagent_fields_and_running_counts_flow_across_live_resume_and_clear() 
     }));
     let (bg, unk, _) = wait_state_counts(&mut watch).await;
     assert_eq!((bg, unk), (Some(0), Some(0)));
+
+    fixture.server.shutdown().await;
+}
+
+#[tokio::test]
+async fn resume_keeps_a_finished_background_agent_until_clear_hides_it() {
+    let mut fixture = Fixture::start().await;
+    let host = fixture.runtime.host("main").await;
+    host.set_auto_reply(false);
+    host.announce_native_subagent_launch_mode();
+
+    let mut watch = open_watch(&mut fixture, None, 0).await;
+    next_snapshot(&mut watch).await;
+
+    host.emit_from_agent(spawn_background_agent("child-done", "CI watcher"));
+    let agent_item = wait_item(&mut watch).await;
+    let Some(chat_item::Body::Activity(spawned)) = &agent_item.body else {
+        panic!("expected agent activity");
+    };
+    assert_eq!(spawned.launch_mode, Some(AgentLaunchMode::Background as i32));
+    let (bg, unk, _) = wait_state_counts(&mut watch).await;
+    assert_eq!((bg, unk), (Some(1), Some(0)));
+
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64;
+    host.emit_wire_at(
+        Direction::FromAgent,
+        json!({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "sessionId": "sess-1",
+                "update": {
+                    "sessionUpdate": "subagent_state_update",
+                    "subagentSessionId": "child-done",
+                    "state": "completed"
+                }
+            }
+        }),
+        Some(now_ms),
+    );
+    loop {
+        let item = wait_item(&mut watch).await;
+        if let Some(chat_item::Body::Activity(activity)) = &item.body
+            && activity.kind == ActivityKind::Agent as i32
+            && activity.status == "completed"
+        {
+            break;
+        }
+    }
+    let (bg, unk, _) = wait_state_counts(&mut watch).await;
+    assert_eq!((bg, unk), (Some(0), Some(0)));
+
+    // Advance the cursor past the agent's last update so resume fetch is a
+    // delta that does not include that finished agent.
+    let sent = send(&mut fixture, "cm-after-finish", "later").await;
+    let later = loop {
+        let item = wait_item(&mut watch).await;
+        if item.id == sent.message_id {
+            break item;
+        }
+    };
+    let cursor = Cursor {
+        epoch_id: sent.generation_id.clone(),
+        seq: later.updated_seq,
+    };
+
+    let mut resumed = open_watch(&mut fixture, Some(cursor.clone()), 0).await;
+    let replayed = wait_replay_state(&mut resumed).await;
+    assert!(
+        roster_item_ids(&replayed).contains(&agent_item.id),
+        "finished background agent must stay in the roster across resume"
+    );
+
+    let cleared = set_cleared(&mut fixture, true).await;
+    let mut cleared_resume = open_watch(&mut fixture, Some(cursor), cleared.view_revision).await;
+    let hidden = wait_replay_state(&mut cleared_resume).await;
+    assert!(
+        !roster_item_ids(&hidden).contains(&agent_item.id),
+        "Clear chat must hide the finished agent from the resume roster"
+    );
+    assert_eq!(hidden.running_background_agent_count, Some(0));
+
+    fixture.server.shutdown().await;
+}
+
+#[tokio::test]
+async fn activity_only_tool_event_flushes_roster_state_without_count_or_status_change() {
+    let mut fixture = Fixture::start().await;
+    let host = fixture.runtime.host("main").await;
+    host.set_auto_reply(false);
+
+    let mut watch = open_watch(&mut fixture, None, 0).await;
+    next_snapshot(&mut watch).await;
+
+    host.emit_from_agent(json!({
+        "jsonrpc": "2.0",
+        "method": "session/update",
+        "params": {
+            "sessionId": "sess-1",
+            "update": {
+                "sessionUpdate": "subagent_spawned",
+                "subagentSessionId": "child-activity",
+                "name": "CI watcher",
+                "task": "Watch checks",
+                "launchMode": "background",
+                "capabilities": {}
+            }
+        }
+    }));
+    let agent_item = wait_item(&mut watch).await;
+    let (bg, unk, _) = wait_state_counts(&mut watch).await;
+    assert_eq!((bg, unk), (Some(0), Some(1)));
+
+    host.emit_from_agent(json!({
+        "jsonrpc": "2.0",
+        "method": "session/update",
+        "params": {
+            "sessionId": "child-activity",
+            "update": {
+                "sessionUpdate": "tool_call",
+                "toolCallId": "tool-activity-1",
+                "name": "Bash",
+                "title": "bazel test",
+                "status": "in_progress",
+                "kind": "execute"
+            }
+        }
+    }));
+
+    let state = loop {
+        let frame = next_frame(&mut watch).await;
+        match frame.body {
+            Some(conversation_frame::Body::State(state)) => break state,
+            Some(
+                conversation_frame::Body::Item(_)
+                | conversation_frame::Body::CaughtUp(_)
+                | conversation_frame::Body::InProgress(_)
+                | conversation_frame::Body::Delta(_),
+            ) => {}
+            other => panic!("unexpected frame while waiting for activity roster flush: {other:?}"),
+        }
+    };
+    assert_eq!(state.running_background_agent_count, bg);
+    assert_eq!(state.running_unknown_agent_count, unk);
+    let roster = state.agent_roster.expect("independent agent roster");
+    let listed = roster
+        .items
+        .iter()
+        .find(|item| item.id == agent_item.id)
+        .expect("running agent stays listed");
+    let Some(chat_item::Body::Activity(activity)) = &listed.body else {
+        panic!("expected agent activity");
+    };
+    assert_eq!(activity.status, "running");
+    assert_eq!(activity.text, "bazel test · running");
 
     fixture.server.shutdown().await;
 }
