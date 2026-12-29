@@ -133,7 +133,7 @@ mkdir -p "$comparison/bare" "$comparison/metadata"
 cp bazel-bin/tools/remote-execution/local_network_probe_bare "$comparison/bare/nativelink"
 cp bazel-bin/tools/remote-execution/local_network_probe_metadata "$comparison/metadata/nativelink"
 cp tools/remote-execution/nativelink/release/local_network.py tools/remote-execution/nativelink/release/macho_uuid.py tools/remote-execution/nativelink/release/identity_comparison.py "$comparison/"
-cp tools/boss/installer/sign-boss-app.sh tools/boss/installer/sign-standalone-tool.sh "$comparison/"
+cp tools/boss/installer/sign-boss-app.sh tools/boss/installer/sign-standalone-tool.sh tools/boss/installer/signing-keychain.sh "$comparison/"
 export BOSS_DEVELOPER_TEAM_ID=6ZYE3S7J62
 export BOSS_DEVELOPER_ID_APPLICATION='Developer ID Application: Brian Duff (6ZYE3S7J62)'
 for variant in bare metadata; do

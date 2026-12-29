@@ -38,6 +38,7 @@ case "${1:-}" in
         tools/remote-execution/nativelink tools/remote-execution/tests \
         tools/remote-execution/grafana/alerting/nativelink-hub.yaml \
         tools/boss/installer/sign-boss-app.sh tools/boss/installer/sign-standalone-tool.sh \
+        tools/boss/installer/signing-keychain.sh \
         .buildkite/steps/boss-signing-env.sh .buildkite/steps/nativelink-release.sh \
         .buildkite/pipeline-nativelink-release.yml .buildkite/pipeline.yml || changed=$?
       [[ "$changed" != 0 ]] || exit 0

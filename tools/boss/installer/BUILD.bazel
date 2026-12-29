@@ -98,6 +98,15 @@ exports_files(
     visibility = ["//tools/remote-execution:__pkg__"],
 )
 
+# Sourced by the signer, so whatever runs sign-boss-app.sh needs it too.
+exports_files(
+    ["signing-keychain.sh"],
+    visibility = [
+        "//.buildkite/steps/tests:__pkg__",
+        "//tools/remote-execution:__pkg__",
+    ],
+)
+
 filegroup(
     name = "signing_certs",
     srcs = [
@@ -136,6 +145,7 @@ sh_test(
         "entitlements/codex-cli.entitlements",
         "sign-boss-app.sh",
         "sign-standalone-tool.sh",
+        "signing-keychain.sh",
         "testdata/fake_apple_tools.sh",
         ":build_provenance_rs_placeholder",
     ],
@@ -157,6 +167,7 @@ sh_test(
     ],
     data = [
         "sign-boss-app.sh",
+        "signing-keychain.sh",
         "testdata/fake_apple_tools.sh",
         ":boss_pkg_payload",
     ],
@@ -438,6 +449,7 @@ sh_binary(
         "entitlements/codex-cli.entitlements",
         "sign-boss-app.sh",
         "sign-standalone-tool.sh",
+        "signing-keychain.sh",
         # Distribution XML for productbuild (per-user domain configuration).
         "distribution.xml",
         # Canonical engine binary name, so codesigning stays in sync with

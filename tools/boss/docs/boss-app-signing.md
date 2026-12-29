@@ -3,6 +3,7 @@
 Every published `Boss.app` is signed with a **Developer ID Application** certificate under the hardened runtime, notarized by Apple, and stapled. This document says why, how the release step does it, what the repo owner has to set up once, how to check a release, and how to rotate the certificate.
 
 - Signer: [`tools/boss/installer/sign-boss-app.sh`](../installer/sign-boss-app.sh)
+- Temporary keychain, certificate and identity checks, sourced by the signer: [`tools/boss/installer/signing-keychain.sh`](../installer/signing-keychain.sh)
 - Entitlements: [`tools/boss/installer/entitlements/app.entitlements`](../installer/entitlements/app.entitlements)
 - Apple Developer ID intermediates: [`tools/boss/installer/certs/DeveloperIDCA.cer`](../installer/certs/DeveloperIDCA.cer) (G1) and [`tools/boss/installer/certs/DeveloperIDG2CA.cer`](../installer/certs/DeveloperIDG2CA.cer) (G2)
 - Release step: [`.buildkite/steps/boss-release.sh`](../../../.buildkite/steps/boss-release.sh) — see [`buildkite-release-setup.md`](buildkite-release-setup.md) for the rest of the release

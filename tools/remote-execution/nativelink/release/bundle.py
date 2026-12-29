@@ -109,7 +109,7 @@ def pack(repo, binaries, output, version, platform):
         shutil.copy2(source / "worker_identity.py", root / "runtime" / "worker_identity.py")
         shutil.copy2(source / "release/hosts.json", root / "hosts.json")
         (root / "signer").mkdir()
-        for name in ("sign-boss-app.sh", "sign-standalone-tool.sh"):
+        for name in ("sign-boss-app.sh", "sign-standalone-tool.sh", "signing-keychain.sh"):
             shutil.copy2(repo / "tools/boss/installer" / name, root / "signer" / name)
         for host in fleet["hosts"]:
             if host["platform"] == platform:

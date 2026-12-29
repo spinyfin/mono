@@ -16,10 +16,11 @@
 # store it.
 #
 # Provides:
-#   _read_secret <NAME>     print a setting's value, or nothing
-#   load_signing_settings   read the settings; fail if the identity is not
-#                           provided the pool-wide way
-#   with_signing_env <cmd>  run a command with the settings exported
+#   _read_secret <NAME>            print a setting's value, or nothing
+#   load_secret_settings <NAME>... read the named settings
+#   load_signing_settings          read the Mac release's settings; fail if the
+#                                  identity is not provided the pool-wide way
+#   with_signing_env <cmd>         run a command with the settings exported
 
 # Secret sources, in priority order:
 #   1. An environment variable already set (Pipeline Settings → Environment
@@ -41,6 +42,8 @@ _read_secret() {
 # sign-boss-app.sh, so the identity, its password and the notary key never
 # reach the environment of `bazel build` or the `release` subcommands.
 SIGNING_SETTINGS=()
+# The requested names that have no value, each surrounded by spaces.
+SIGNING_UNSET=" "
 
 _signing_fail() {
   printf '%s\n' "ERROR: [boss-signing] $1" >&2
@@ -51,10 +54,26 @@ _signing_fail() {
   exit 1
 }
 
+# Read each named setting into SIGNING_SETTINGS and remove it from the
+# environment. Which of them are required is for the caller to check.
+load_secret_settings() {
+  local name value
+  SIGNING_SETTINGS=()
+  SIGNING_UNSET=" "
+  for name in "$@"; do
+    value="$(_read_secret "${name}")"
+    unset "${name}"
+    if [[ -n "${value}" ]]; then
+      SIGNING_SETTINGS+=("${name}=${value}")
+    else
+      SIGNING_UNSET+="${name} "
+    fi
+  done
+}
+
 load_signing_settings() {
   local name value
   local refused=() missing=()
-  SIGNING_SETTINGS=()
 
   # Each of these points at something that lives on one Mac. They stay
   # available to sign-boss-app.sh for a run by hand, but a job that honoured
@@ -75,19 +94,14 @@ load_signing_settings() {
       "Nothing was signed, tagged or published."
   fi
 
-  for name in \
+  load_secret_settings \
     BOSS_DEVELOPER_ID_APPLICATION BOSS_DEVELOPER_TEAM_ID \
     BOSS_DEVELOPER_ID_P12_BASE64 BOSS_DEVELOPER_ID_P12_PASSWORD \
     APP_STORE_CONNECT_KEY_ID APP_STORE_CONNECT_ISSUER_ID \
-    APP_STORE_CONNECT_PRIVATE_KEY; do
-    value="$(_read_secret "${name}")"
-    unset "${name}"
-    if [[ -n "${value}" ]]; then
-      SIGNING_SETTINGS+=("${name}=${value}")
-    else
-      case "${name}" in
-        BOSS_DEVELOPER_ID_P12_BASE64 | BOSS_DEVELOPER_ID_P12_PASSWORD) missing+=("${name}") ;;
-      esac
+    APP_STORE_CONNECT_PRIVATE_KEY
+  for name in BOSS_DEVELOPER_ID_P12_BASE64 BOSS_DEVELOPER_ID_P12_PASSWORD; do
+    if [[ "${SIGNING_UNSET}" == *" ${name} "* ]]; then
+      missing+=("${name}")
     fi
   done
 
