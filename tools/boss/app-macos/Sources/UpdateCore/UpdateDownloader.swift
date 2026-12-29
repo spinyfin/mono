@@ -260,8 +260,7 @@ struct BundleOperations: Sendable {
     )
 }
 
-/// Thin `Process` runner shared by the `.live` `BundleOperations`. Mirrors the
-/// continuation-on-a-background-queue shape of `GitHubContentFetcher.runGH`.
+/// Thin `Process` runner shared by the `.live` `BundleOperations`.
 enum ProcessTool {
     struct Output: Sendable {
         let status: Int32

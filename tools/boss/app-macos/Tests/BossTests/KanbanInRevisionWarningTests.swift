@@ -37,14 +37,14 @@ final class KanbanInRevisionWarningTests: XCTestCase {
         var task = makeTaskWithPR(prURL: "https://github.com/org/repo/pull/2")
         task.hasInProgressRevision = true
         XCTAssertTrue(task.hasInProgressRevision,
-                      "flag must be true — view layer should render PrInRevisionIndicator")
+                      "flag must be true — card must report the in-progress revision")
     }
 
     /// A task with `hasInProgressRevision = false` (the default) must not show the warning.
     func testWarningHiddenWhenFlagClear() {
         let task = makeTaskWithPR(prURL: "https://github.com/org/repo/pull/3")
         XCTAssertFalse(task.hasInProgressRevision,
-                       "flag must be false — view layer must NOT render PrInRevisionIndicator")
+                       "flag must be false — card must not report an in-progress revision")
     }
 
     /// A task without a PR URL has `hasInProgressRevision` irrelevant —
@@ -142,12 +142,6 @@ final class KanbanInRevisionWarningTests: XCTestCase {
         XCTAssertTrue(slice.hasInProgressRevision, "blocked-only parent must still show the badge")
         XCTAssertTrue(slice.inRevisionBlockedOnly)
 
-        let blocked = PrInRevisionIndicator(isBlocked: slice.inRevisionBlockedOnly)
-        let running = PrInRevisionIndicator(isBlocked: false)
-        XCTAssertEqual(blocked.label, "revision blocked")
-        XCTAssertEqual(running.label, "in revision")
-        XCTAssertNotEqual(blocked.helpText, running.helpText)
-        XCTAssertNotEqual(blocked.accessibilityText, running.accessibilityText)
     }
 
     /// `in_revision_blocked_only` round-trips through the wire parser, and an

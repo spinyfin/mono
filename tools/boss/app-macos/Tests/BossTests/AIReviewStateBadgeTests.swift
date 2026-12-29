@@ -43,11 +43,6 @@ final class AIReviewStateBadgeTests: XCTestCase {
     func testTooltipSaysNoFixTaskYetWithoutRevision() {
         let model = ChatViewModel(socketPath: "/tmp/boss-test-\(UUID().uuidString).sock")
         XCTAssertTrue(model.aiReviewFindingsTooltipNote(revisionID: nil).contains("No fix task yet"))
-        let badge = AIReviewStateBadge(
-            state: "reviewed_with_findings", presentation: presentation,
-            findingsTooltipNote: "No fix task yet."
-        )
-        XCTAssertTrue(badge.tooltip.hasSuffix("No fix task yet."))
     }
 
     @MainActor
@@ -72,11 +67,6 @@ final class AIReviewStateBadgeTests: XCTestCase {
         XCTAssertNil(model.pendingRevealScrollID)
         XCTAssertNil(model.revealHighlightID)
         XCTAssertNil(model.workErrorMessage)
-        let view = AIReviewStateBadge(
-            state: "reviewed_with_findings", presentation: badge,
-            findingsTooltipNote: model.aiReviewFindingsTooltipNote(revisionID: nil)
-        )
-        XCTAssertTrue(view.tooltip.hasSuffix("No fix task yet."))
     }
 
     @MainActor
@@ -133,14 +123,6 @@ final class AIReviewStateBadgeTests: XCTestCase {
         systemImage: "checkmark.seal.fill",
         tooltip: "Last reviewed abc1234 on 2026-10-08 13:00 UTC: clean."
     )
-
-    func testOnlyCurrentHeadAllClearRendersGreen() {
-        XCTAssertEqual(AIReviewStateBadge(state: "reviewed_all_clear", presentation: presentation).tint, .green)
-        for state in ["not_reviewed", "reviewed_clean_pending", "reviewed_with_findings",
-                      "reviewing", "review_queued", "review_not_required"] {
-            XCTAssertNotEqual(AIReviewStateBadge(state: state, presentation: presentation).tint, .green, state)
-        }
-    }
 
     func testEnginePresentationAvailableInEveryLaneForCardsWithPRs() {
         for kind in ["task", "chore", "project_task", "revision"] {

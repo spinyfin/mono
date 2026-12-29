@@ -612,7 +612,7 @@ struct WorkBoardCardView: View, @MainActor Equatable {
     /// Supplied for every findings badge; with no findings revision the
     /// click opens the task's PR instead and reveals nothing.
     var onRevealAIReviewFindings: (() -> Void)? = nil
-    /// Tooltip sentence for the findings badge; see `AIReviewStateBadge`.
+    /// Tooltip sentence for the findings status.
     var aiReviewFindingsTooltipNote: String? = nil
     /// Invoked with an attention item id when the popup's "Accept" button
     /// is tapped.

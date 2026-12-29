@@ -18,32 +18,6 @@ final class DesignDocPointerCodableTests: XCTestCase {
         return try decoder.decode(T.self, from: data)
     }
 
-    func testSetProjectDesignDocInputRoundtrip() throws {
-        let input = SetProjectDesignDocInput(
-            projectID: "proj_1",
-            designDocRepoRemoteURL: "https://github.com/foo/bar.git",
-            designDocBranch: "main",
-            designDocPath: "tools/boss/docs/designs/foo.md",
-            unset: false
-        )
-        let back = try roundtrip(input)
-        XCTAssertEqual(back, input)
-    }
-
-    func testSetProjectDesignDocInputUnsetClears() throws {
-        let input = SetProjectDesignDocInput(
-            projectID: "proj_1",
-            designDocRepoRemoteURL: nil,
-            designDocBranch: nil,
-            designDocPath: nil,
-            unset: true
-        )
-        let data = try encoder.encode(input)
-        let json = String(data: data, encoding: .utf8) ?? ""
-        XCTAssertTrue(json.contains("\"project_id\":\"proj_1\""))
-        XCTAssertTrue(json.contains("\"unset\":true"))
-    }
-
     func testResolvedDesignDocKindSameProductRoundtrip() throws {
         let kind = ResolvedDesignDocKind.sameProduct(productID: "prod_1")
         let data = try encoder.encode(kind)
