@@ -138,7 +138,7 @@ impl WorkDb {
         entries.retain(|driver, _| relevant.contains(driver));
         Ok(entries)
     }
-    /// Share-bearing drivers and drivers pinned by live work share one relevance query.
+    /// Share-bearing drivers, active trial candidates and live pins need probes.
     pub fn relevant_cli_admission_drivers(&self) -> Result<BTreeSet<String>> {
         let conn = self.connect()?;
         let split = crate::driver_allocation::load_driver_traffic_split_conn(&conn)?;
@@ -147,6 +147,18 @@ impl WorkDb {
             .filter(|driver| split.share_for(driver).unwrap_or(0) > 0)
             .map(str::to_owned)
             .collect();
+        for trial in boss_feature_flags::ROUTE_TRIAL_REGISTRY.iter() {
+            let enabled: Option<String> = conn
+                .query_row("SELECT value FROM metadata WHERE key=?1", [trial.key], |row| row.get(0))
+                .optional()?;
+            if enabled.as_deref() == Some("true") {
+                let (boss_feature_flags::TrialCandidate::Driver(driver)
+                | boss_feature_flags::TrialCandidate::Model { driver, .. }) = trial.candidate;
+                relevant.insert(driver.to_owned());
+                // The first enabled trial owns the routing lane.
+                break;
+            }
+        }
         let mut stmt = conn.prepare("SELECT DISTINCT COALESCE(t.driver, p.default_driver) FROM tasks t LEFT JOIN products p ON p.id=t.product_id WHERE t.deleted_at IS NULL AND t.status NOT IN ('done', 'archived')")?;
         for driver in stmt.query_map([], |row| row.get::<_, Option<String>>(0))? {
             if let Some(driver) = driver? {
@@ -265,20 +277,6 @@ mod tests {
         completion.await.unwrap();
         assert!(result.unwrap_err().is::<tokio::time::error::Elapsed>());
         assert_eq!(db.driver_cli_refusals().unwrap()["kiro"], "signed out");
-    }
-
-    #[tokio::test]
-    async fn old_harness_probe_cannot_restore_a_refusal_after_live_rollback() {
-        let _switch = boss_engine_driver::test_support::bedrock_opencode_override(true);
-        let (_dir, db) = open_db();
-        let probe = tokio::task::spawn_blocking(|| {
-            Err(boss_engine_driver::CliAdmissionRefusal("opencode missing".into()).into())
-        });
-        boss_engine_driver::set_bedrock_opencode_acp_enabled(false);
-        db.complete_cli_admission_probe("bedrock", boss_engine_driver::HARNESS_OPENCODE, probe)
-            .await
-            .unwrap();
-        assert!(!db.driver_cli_refusals().unwrap().contains_key("bedrock"));
     }
 
     #[test]

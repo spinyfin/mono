@@ -656,10 +656,6 @@ async fn preserves_unrelated_alerts_and_independently_enabled_paths_on_traffic_o
     let (trial_state, trial_dir) = test_server_state();
     trial_state
         .feature_flags
-        .set(boss_feature_flags::BEDROCK_OPENCODE_ACP_FLAG, true)
-        .unwrap();
-    trial_state
-        .feature_flags
         .set(boss_feature_flags::BEDROCK_OPENCODE_TRIAL_5PCT_FLAG, true)
         .unwrap();
     trial_state

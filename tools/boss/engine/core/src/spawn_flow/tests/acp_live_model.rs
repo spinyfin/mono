@@ -91,7 +91,6 @@ const SLOT: u8 = 3;
 
 fn driver(slug: &str) -> Arc<dyn AgentDriver> {
     DriverRegistry::default()
-        .with_bedrock_opencode_acp(true)
         .require(slug)
         .expect("ACP driver is registered")
 }

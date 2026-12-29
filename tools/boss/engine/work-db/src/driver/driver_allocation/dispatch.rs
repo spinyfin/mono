@@ -57,13 +57,16 @@ pub(crate) fn refresh_execution_driver_decision_conn(
                     // A repeated admission wait changes nothing, so it must not
                     // rewrite the audit row on every evaluation.
                     if parked || wait.admission.is_none() || previous.as_ref() != Some(&decision) {
-                        record_execution_driver_decision(
+                        let routing = stamp_trial(
+                            ProbeDriverRouting::new(decision, wait.drivers.clone()),
+                            err.downcast_ref::<TrialAssignment>().copied(),
+                        );
+                        record_execution_driver_decision_with_overflow(
                             conn,
                             execution_id,
                             &execution.work_item_id,
-                            &decision,
                             &now_string(),
-                            &wait.drivers,
+                            &routing,
                         )?;
                     }
                 }

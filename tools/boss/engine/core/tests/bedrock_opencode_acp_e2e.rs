@@ -2,7 +2,7 @@
 //! trial and the packaged ACP worker against a local mock ConverseStream peer.
 //!
 //! Routing (including trial-arm snapshots and ordinary-split Bedrock overflow),
-//! credential holds, live `bedrock_opencode_acp` rollback, and 4-class USD
+//! credential holds, and 4-class USD
 //! pricing run on every host. The ACP worker path (real `boss-agent-host` +
 //! packaged opencode 1.19.6) is macOS-only, matching the signed runtime.
 //!
@@ -25,7 +25,6 @@ use boss_engine::work::{
     REASON_TRIAL, WorkDb, experiment_bucket,
 };
 use boss_engine_driver::opencode::OpencodeProvisionOptions;
-use boss_engine_driver::{HARNESS_CODEX, HARNESS_OPENCODE};
 use boss_feature_flags::route_trial_spec;
 use boss_protocol::{
     CreateChoreInput, CreateExecutionInput, CreateProductInput, DriverTrafficSplit, ExecutionKind, ExecutionStatus,
@@ -137,7 +136,6 @@ async fn create_product(client: &mut BossClient) -> Result<String> {
 
 #[tokio::test]
 async fn isolated_engine_trial_routes_overflows_and_stays_inert_by_default() -> Result<()> {
-    let _switch = boss_engine_driver::test_support::bedrock_opencode_override(true);
     let engine = TestEngine::spawn_with(TestEngineOptions {
         on_disk_db: true,
         local_capabilities: Some(hosted_claude_and_bedrock_capabilities()),
@@ -219,7 +217,6 @@ async fn isolated_engine_trial_routes_overflows_and_stays_inert_by_default() -> 
 
 #[tokio::test]
 async fn isolated_engine_ordinary_split_overflows_capped_bedrock() -> Result<()> {
-    let _switch = boss_engine_driver::test_support::bedrock_opencode_override(true);
     let engine = TestEngine::spawn_with(TestEngineOptions {
         on_disk_db: true,
         local_capabilities: Some(hosted_claude_and_bedrock_capabilities()),
@@ -292,7 +289,6 @@ async fn isolated_engine_ordinary_split_overflows_capped_bedrock() -> Result<()>
 /// (`trial_key == Null`) and ordinary 50/50 split allocation excludes `"bedrock"`.
 #[tokio::test]
 async fn unhosted_or_cli_refused_local_probe_reproduces_routing_exclusions() -> Result<()> {
-    let _switch = boss_engine_driver::test_support::bedrock_opencode_override(true);
     let engine = TestEngine::spawn_with(TestEngineOptions {
         on_disk_db: true,
         local_capabilities: Some(vec!["drivers-probed=true".to_owned()]),
@@ -415,87 +411,6 @@ fn missing_bearer_token_fails_closed() {
         err.downcast_ref::<boss_engine_driver::DriverCredentialsUnavailable>()
             .is_some(),
         "{err:#}"
-    );
-}
-
-#[tokio::test]
-async fn isolated_engine_harness_flag_controls_trial_enrolment_across_restart() -> Result<()> {
-    let _switch = boss_engine_driver::test_support::bedrock_opencode_override(true);
-    let mut engine = TestEngine::spawn_with(TestEngineOptions {
-        on_disk_db: true,
-        local_capabilities: Some(hosted_claude_and_bedrock_capabilities()),
-        ..Default::default()
-    })
-    .await?;
-    let db = WorkDb::open(engine.db_path.clone())?;
-    // Flag changes refresh automatic capabilities using real host probes. Keep
-    // the fixture's hosted drivers available even when those CLIs are absent.
-    db.add_user_host_capability("local", "driver=claude")?;
-    db.add_user_host_capability("local", "driver=bedrock")?;
-    let flag = boss_feature_flags::BEDROCK_OPENCODE_ACP_FLAG;
-    assert_eq!(db.get_metadata(flag)?.as_deref(), Some("true"));
-    let mut client = BossClient::connect_socket(engine.socket_str()).await?;
-    let product_id = create_product(&mut client).await?;
-    set_flag(&mut client, BEDROCK_OPENCODE_TRIAL_5PCT_FLAG, true).await?;
-    let chore = enroll_trial_chore(&db, &product_id, "harness switch", true);
-    let execution = ready_chore(&db, &chore.id);
-    assert_eq!(decision_snapshot(&db, &execution.id)["trial_arm"], "treatment");
-
-    set_flag(&mut client, flag, false).await?;
-    assert_eq!(db.get_metadata(flag)?.as_deref(), Some("false"));
-    assert_ne!(decide_again(&db, &execution.id)?.reason, REASON_TRIAL);
-    assert!(decision_snapshot(&db, &execution.id)["trial_arm"].is_null());
-
-    // Startup must restore the persisted switch even if the mirror is stale.
-    db.set_metadata(flag, "true")?;
-    engine.restart().await?;
-    assert_eq!(db.get_metadata(flag)?.as_deref(), Some("false"));
-    assert_ne!(decide_again(&db, &execution.id)?.reason, REASON_TRIAL);
-    let mut client = BossClient::connect_socket(engine.socket_str()).await?;
-    let event = client
-        .send_request(&FrontendRequest::UnsetFeatureFlag {
-            name: flag.into(),
-            source: None,
-        })
-        .await?;
-    assert!(matches!(event, FrontendEvent::FeatureFlagSet { .. }), "{event:?}");
-    assert_eq!(db.get_metadata(flag)?.as_deref(), Some("true"));
-    assert_eq!(decide_again(&db, &execution.id)?.reason, REASON_TRIAL);
-    assert_eq!(decision_snapshot(&db, &execution.id)["trial_arm"], "treatment");
-    Ok(())
-}
-
-#[test]
-fn live_bedrock_opencode_acp_rollback_keeps_recorded_harness() {
-    let _switch = boss_engine_driver::test_support::bedrock_opencode_override(true);
-    let registry = boss_engine_driver::DriverRegistry::default();
-    let rolled_back = boss_engine_driver::DriverRegistry::default().with_bedrock_opencode_acp(false);
-    assert_eq!(
-        registry.require("bedrock").unwrap().descriptor().harness,
-        HARNESS_OPENCODE
-    );
-    assert_eq!(
-        rolled_back.require("bedrock").unwrap().descriptor().harness,
-        HARNESS_CODEX
-    );
-    let in_flight = boss_engine_driver::DriverRuntimeState::new(serde_json::json!({"harness": HARNESS_OPENCODE}));
-    boss_engine_driver::set_bedrock_opencode_acp_enabled(false);
-    assert_eq!(registry.require("bedrock").unwrap().descriptor().harness, HARNESS_CODEX);
-    assert_eq!(
-        registry
-            .require_for_runtime_state("bedrock", Some(&in_flight))
-            .unwrap()
-            .descriptor()
-            .harness,
-        HARNESS_OPENCODE
-    );
-    assert_eq!(
-        rolled_back
-            .require_for_runtime_state("bedrock", Some(&in_flight))
-            .unwrap()
-            .descriptor()
-            .harness,
-        HARNESS_OPENCODE
     );
 }
 

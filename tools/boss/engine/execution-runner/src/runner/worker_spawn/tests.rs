@@ -2161,7 +2161,6 @@ mod compose_worker_spawn_tests {
 
     #[test]
     fn refused_bedrock_task_pin_falls_through_to_codex_product_pin_over_allocated_claude() {
-        let _harness = boss_engine_driver::test_support::bedrock_opencode_override(true);
         let (task, product) = yield_pins_that_fail_capability_gate(
             "exec_progression",
             &ExecutionKind::Progression,

@@ -153,7 +153,6 @@ fn run_provider(provider: Provider, tmux: &Path) -> Result<()> {
     let _home = home_override(root);
     let _homes = opencode_homes_override(&root.join("homes"));
     let _store = transcript_store_thread_override(&root.join("transcripts"));
-    let _switch = bedrock_opencode_override(true);
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?

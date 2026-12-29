@@ -114,22 +114,13 @@ fn child_activity_cannot_end_or_replace_the_root_session() {
 }
 
 #[test]
-fn switch_changes_launch_and_capabilities_but_keeps_recorded_harnesses() {
-    let _switch = test_support::bedrock_opencode_override(true);
+fn launch_is_opencode_and_legacy_codex_bedrock_rows_still_resolve() {
     let registry = DriverRegistry::default();
     let launching = registry.require("bedrock").unwrap();
-    let state = DriverRuntimeState::new(json!({"harness": HARNESS_OPENCODE}));
-    let legacy = DriverRuntimeState::new(json!({"codex_home": "/old/home"}));
+    assert_eq!(launching.descriptor().harness, HARNESS_OPENCODE);
     assert!(launching.capabilities().provides(Capability::CommandOutcomeObservation));
-    set_bedrock_opencode_acp_enabled(false);
-    assert_eq!(registry.require("bedrock").unwrap().descriptor().harness, HARNESS_CODEX);
-    assert!(
-        !registry
-            .require("bedrock")
-            .unwrap()
-            .capabilities()
-            .provides(Capability::CommandOutcomeObservation)
-    );
+    assert_eq!(launching.probe(), ProbeDelivery::AcpPrompt);
+    let state = DriverRuntimeState::new(json!({"harness": HARNESS_OPENCODE}));
     assert_eq!(
         registry
             .require_for_runtime_state("bedrock", Some(&state))
@@ -137,19 +128,44 @@ fn switch_changes_launch_and_capabilities_but_keeps_recorded_harnesses() {
             .stop(),
         StopDelivery::AcpClose
     );
+    let legacy = DriverRuntimeState::new(json!({"codex_home": "/old/home"}));
     assert_eq!(
         registry
             .require_for_runtime_state("bedrock", Some(&legacy))
             .unwrap()
             .descriptor()
             .harness,
-        HARNESS_CODEX
-    );
-    assert_eq!(launching.probe(), ProbeDelivery::AcpPrompt);
-    set_bedrock_opencode_acp_enabled(true);
-    assert_eq!(
-        registry.require("bedrock").unwrap().descriptor().harness,
         HARNESS_OPENCODE
+    );
+    let unknown = DriverRuntimeState::new(json!({"harness": "unregistered"}));
+    assert!(registry.require_for_runtime_state("bedrock", Some(&unknown)).is_err());
+}
+
+#[test]
+fn teardown_removes_legacy_codex_bedrock_token_and_keeps_the_home() {
+    let tmp = tempfile::tempdir().unwrap();
+    let _homes = test_support::codex_homes_override(&tmp.path().join("homes"));
+    let _transcripts = test_support::transcript_store_override(&tmp.path().join("transcripts"));
+    let run_id = "legacy-bedrock";
+    let home = crate::codex::codex_home_for_run(run_id).unwrap();
+    std::fs::create_dir_all(&home).unwrap();
+    let token = home.join("bedrock-token");
+    std::fs::write(&token, "secret").unwrap();
+    std::fs::write(home.join("config.toml"), "retained").unwrap();
+    let state = DriverRuntimeState::new(json!({
+        "codex_home": home, "auth_source_path": "", "auth_fingerprint": "", "auth_policy": ""
+    }));
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(OpencodeBedrockDriver::default().teardown_workspace(None, run_id, Some(&state)))
+        .unwrap();
+    assert!(!token.exists(), "teardown must remove the bearer token");
+    assert_eq!(
+        std::fs::read_to_string(home.join("config.toml")).unwrap(),
+        "retained",
+        "retain the rest of the home"
     );
 }
 
@@ -513,7 +529,6 @@ fn private_provisioning_guards_and_teardown_preserve_the_durable_journal() {
     }
     let journal = "{\"durable\":true}\n";
     std::fs::write(&state.journal_path, journal).unwrap();
-    let _switch = test_support::bedrock_opencode_override(false);
     let driver = DriverRegistry::default()
         .require_for_runtime_state("bedrock", Some(&state.to_driver_runtime_state()))
         .unwrap();
@@ -618,7 +633,6 @@ fn guard_denies(guard: &Value, payload: &Value, workspace: &Path) -> bool {
 
 #[test]
 fn transcript_reader_handles_acp_and_codex_without_a_live_flag_store() {
-    let _switch = test_support::bedrock_opencode_override(false);
     let driver = DriverRegistry::default().require_for_transcript("bedrock").unwrap();
     let mut transcript = driver.transcript_session().unwrap();
     let prompt = record(
@@ -691,10 +705,9 @@ fn opencode_config_and_instructions_enable_progress_updates_without_changing_oth
             "opencode preamble must avoid per-tool-call chatter: {preamble}"
         );
 
-        let other_drivers: [(&str, Box<dyn AgentDriver>); 6] = [
+        let other_drivers: [(&str, Box<dyn AgentDriver>); 5] = [
             ("claude", Box::new(ClaudeDriver)),
             ("codex", Box::new(CodexDriver::default())),
-            ("codex-bedrock", Box::new(CodexDriver::new(CodexProvider::Bedrock))),
             ("grok", Box::new(GrokDriver::default())),
             ("agy", Box::new(AgyDriver::default())),
             ("kiro", Box::new(KiroDriver::default())),
@@ -716,7 +729,6 @@ fn only_the_opencode_preamble_carries_the_bazel_timeout_guidance() {
     assert!(opencode.contains("shell tool's `timeout` parameter"));
     assert!(opencode.contains("Let a running Bazel command finish"));
 
-    let _switch = test_support::bedrock_opencode_override(true);
     let registry = DriverRegistry::default();
     let mut checked = 0;
     for slug in registry.slugs() {
@@ -739,4 +751,26 @@ fn only_the_opencode_preamble_carries_the_bazel_timeout_guidance() {
         checked > 0,
         "expected at least one non-opencode driver in DriverRegistry"
     );
+}
+
+#[test]
+fn teardown_reports_unreadable_runtime_state() {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    for state in [
+        json!({"harness": HARNESS_OPENCODE}),
+        json!({"codex_home": "/old/home"}),
+        json!({}),
+    ] {
+        let error = runtime
+            .block_on(OpencodeBedrockDriver::default().teardown_workspace(
+                None,
+                "corrupt-state",
+                Some(&DriverRuntimeState::new(state)),
+            ))
+            .unwrap_err();
+        assert!(format!("{error:#}").contains("missing field"), "{error:#}");
+    }
 }

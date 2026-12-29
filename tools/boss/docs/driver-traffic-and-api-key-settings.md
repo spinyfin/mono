@@ -581,16 +581,17 @@ when the candidate overflows or is held, or `control`).
 **Disable.** `bossctl flags set bedrock_opencode_trial_5pct false` stops new
 trial enrollment immediately. Running workers keep their recorded driver.
 
-**Live OpenCode fallback.** `bedrock_opencode_acp` defaults **on**.
-`bossctl flags set bedrock_opencode_acp false` restores
-`CodexDriver(CodexProvider::Bedrock)` for **new** launches with no engine
-restart and **stops trial enrolment** so Codex-harness Bedrock runs are
-not recorded as `bedrock_opencode_trial_5pct` treatment. In-flight runs
-stay on the harness recorded in their runtime state (`opencode` or
-`codex`) for teardown, progress, controls, and transcripts. Turn the
-trial off as well if you want the 5% split itself to stop.
+If Bedrock through OpenCode is unavailable (missing CLI or credentials),
+pinned Bedrock work waits or is refused with a recorded reason. Trial treatment
+also waits on credential or CLI admission holds; disabling
+`bedrock_opencode_trial_5pct` releases those families to ordinary routing.
+There is no Codex-harness rollback. To stop ordinary and trial Bedrock
+allocations, turn off `bedrock_opencode_trial_5pct` and either set
+`bedrock_traffic_allocation` false or set `bedrock=0` in Settings.
+Explicit pins bypass both traffic settings and must be removed separately
+from unfinished work and product defaults to stop pinned allocations.
 
-### Graduation gates before retiring `CodexProvider::Bedrock`
+### Graduation gates before raising the Bedrock share
 
 There is **no trial readout, sample-ratio monitor, or automatic pause** for this
 route trial. `TrialGuardrails::DEFAULT` declares thresholds; it does not enforce
@@ -602,7 +603,7 @@ or the declared minimum of 15 mature families per arm.
 
 Evaluate at **≥ 20 completed Bedrock families**, with at least 15 mature control
 families and comparable first-launch cohorts, **before** raising
-`DriverTrafficSplit.bedrock` above 0% or deleting `CodexProvider::Bedrock`:
+`DriverTrafficSplit.bedrock` above 0%:
 
 1. **Throttling resilience:** 0% of launched Bedrock runs abort due to HTTP
    `429` throttling.
@@ -616,10 +617,8 @@ families and comparable first-launch cohorts, **before** raising
 4. **Boundary and secret integrity:** 0 credential leaks and 0 bypassed
    `PreToolUse` guard checks across root and `task` subagent transcripts.
 
-After those gates pass: turn the trial off, fund a steady-state Bedrock
-share (subject to the configured adaptive concurrency limit), and retire `CodexProvider::Bedrock` in
-the dedicated follow-on change. Until then, keep `bedrock_opencode_acp` as
-the instant new-launch rollback.
+After those gates pass: turn the trial off and fund a steady-state Bedrock
+share (subject to the configured adaptive concurrency limit).
 
 ## Bedrock bearer-token store (engine-readable contract)
 

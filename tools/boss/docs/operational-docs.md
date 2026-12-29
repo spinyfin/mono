@@ -128,8 +128,8 @@
   sign, the one-time setup, verifying a release, and rotating the certificate):
   [`tools/boss/docs/boss-app-signing.md`](boss-app-signing.md)
 - Driver traffic split, `agy-3p` enablement/observation/rollback, Codex Sol,
-  Amazon Bedrock OpenCode ACP (5% `bedrock_opencode_trial_5pct` procedure,
-  quantitative graduation gates, `bedrock_opencode_acp` fallback runbook),
+  Amazon Bedrock OpenCode ACP (5% `bedrock_opencode_trial_5pct` procedure
+  and quantitative graduation gates),
   and API key storage (how the shares renormalise under work-kind and
   quota restrictions, how to pin, fund, observe, and roll back `agy-3p` from
   0%, and where the Anthropic summary key lives):

@@ -222,10 +222,6 @@ async fn disabling_route_trial_after_off_withdraws_alert() {
         .unwrap();
     state
         .feature_flags
-        .set(boss_feature_flags::BEDROCK_OPENCODE_ACP_FLAG, true)
-        .unwrap();
-    state
-        .feature_flags
         .set(boss_feature_flags::BEDROCK_OPENCODE_TRIAL_5PCT_FLAG, true)
         .unwrap();
     let tracker = state.execution_coordinator.pre_start_streaks();

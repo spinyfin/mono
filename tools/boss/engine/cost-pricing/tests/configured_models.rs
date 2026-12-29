@@ -72,7 +72,7 @@ fn configured_models() -> BTreeSet<&'static str> {
     // Both states of the flags that swap a driver's menu.
     for flag in [false, true] {
         let _helium = agy_helium_default_override(flag);
-        let registry = DriverRegistry::default().with_bedrock_opencode_acp(flag);
+        let registry = DriverRegistry::default();
         for slug in registry.slugs() {
             let driver = registry.get(slug).expect("listed slug resolves");
             menu_models(&driver.descriptor().model_menu, &mut ids);

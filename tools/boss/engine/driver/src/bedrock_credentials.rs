@@ -83,6 +83,3 @@ pub fn probe_bedrock_credentials() -> anyhow::Result<()> {
         )),
     }
 }
-
-#[cfg(test)]
-pub(crate) use crate::scoped_home::SCOPED_HOME_ENV_TEST_LOCK as BEDROCK_TOKEN_ENV_TEST_LOCK;

@@ -373,30 +373,6 @@ pub(super) async fn handle_set_experiment_state(ctx: Dispatch, req: FrontendRequ
     }
 }
 
-async fn refresh_local_bedrock_capability(
-    server_state: &Arc<ServerState>,
-    enabled: bool,
-    sink: &Arc<SessionSink>,
-    request_id: &str,
-) -> bool {
-    let db = server_state.work_db.clone();
-    match tokio::task::spawn_blocking(move || {
-        boss_engine_runtime::host_registry::refresh_local_bedrock_capability(&db, enabled)
-    })
-    .await
-    {
-        Ok(Ok(_)) => true,
-        Ok(Err(err)) => {
-            send_work_error(sink, request_id, &err);
-            false
-        }
-        Err(err) => {
-            send_work_error(sink, request_id, anyhow::anyhow!(err));
-            false
-        }
-    }
-}
-
 pub(super) async fn handle_set_feature_flag(ctx: Dispatch, req: FrontendRequest) {
     let Dispatch {
         server_state,
@@ -428,25 +404,6 @@ pub(super) async fn handle_set_feature_flag(ctx: Dispatch, req: FrontendRequest)
                     .record_driver_cli_admission(boss_protocol::DRIVER_SLUG_OPENROUTER, None)
                 {
                     send_work_error(&sink, &request_id, &err);
-                    return;
-                }
-                server_state.execution_coordinator.kick();
-                server_state.publish_driver_availability_if_changed().await;
-            }
-            if name == boss_feature_flags::BEDROCK_OPENCODE_ACP_FLAG {
-                if let Err(err) = server_state.work_db.set_metadata(&name, &enabled.to_string()) {
-                    send_work_error(&sink, &request_id, &err);
-                    return;
-                }
-                boss_engine_driver::set_bedrock_opencode_acp_enabled(enabled);
-                if let Err(err) = server_state
-                    .work_db
-                    .record_driver_cli_admission(boss_protocol::DRIVER_SLUG_BEDROCK, None)
-                {
-                    send_work_error(&sink, &request_id, &err);
-                    return;
-                }
-                if !refresh_local_bedrock_capability(&server_state, enabled, &sink, &request_id).await {
                     return;
                 }
                 server_state.execution_coordinator.kick();
@@ -910,25 +867,6 @@ pub(super) async fn handle_unset_feature_flag(ctx: Dispatch, req: FrontendReques
                     .record_driver_cli_admission(boss_protocol::DRIVER_SLUG_OPENROUTER, None)
                 {
                     send_work_error(&sink, &request_id, &err);
-                    return;
-                }
-                server_state.execution_coordinator.kick();
-                server_state.publish_driver_availability_if_changed().await;
-            }
-            if name == boss_feature_flags::BEDROCK_OPENCODE_ACP_FLAG {
-                if let Err(err) = server_state.work_db.set_metadata(&name, &enabled.to_string()) {
-                    send_work_error(&sink, &request_id, &err);
-                    return;
-                }
-                boss_engine_driver::set_bedrock_opencode_acp_enabled(enabled);
-                if let Err(err) = server_state
-                    .work_db
-                    .record_driver_cli_admission(boss_protocol::DRIVER_SLUG_BEDROCK, None)
-                {
-                    send_work_error(&sink, &request_id, &err);
-                    return;
-                }
-                if !refresh_local_bedrock_capability(&server_state, enabled, &sink, &request_id).await {
                     return;
                 }
                 server_state.execution_coordinator.kick();

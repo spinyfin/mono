@@ -1442,11 +1442,6 @@ impl ServerState {
         boss_engine_driver::scoped_home::set_buildkite_cli_delegate_enabled(
             feature_flags.is_enabled(boss_feature_flags::SCOPED_HOME_BUILDKITE_CLI_FLAG),
         );
-        boss_engine_driver::set_bedrock_opencode_acp_enabled(
-            feature_flags
-                .get(boss_feature_flags::BEDROCK_OPENCODE_ACP_FLAG)
-                .unwrap_or(true),
-        );
         boss_engine_driver::opencode::set_runtime_flags(&feature_flags);
         boss_engine_driver::set_restricted_posture_gate_enabled(
             feature_flags.is_enabled(boss_feature_flags::RESTRICTED_POSTURE_DRIVER_GATE_FLAG),
@@ -1466,12 +1461,6 @@ impl ServerState {
                 .to_string(),
         )?;
         work_db.set_metadata(
-            boss_feature_flags::BEDROCK_OPENCODE_ACP_FLAG,
-            &feature_flags
-                .is_enabled(boss_feature_flags::BEDROCK_OPENCODE_ACP_FLAG)
-                .to_string(),
-        )?;
-        work_db.set_metadata(
             boss_feature_flags::BEDROCK_USAGE_CAPTURE_FLAG,
             &feature_flags
                 .is_enabled(boss_feature_flags::BEDROCK_USAGE_CAPTURE_FLAG)
@@ -1483,7 +1472,6 @@ impl ServerState {
                 .is_enabled(boss_feature_flags::RECONCILE_FINAL_COST_CAPTURE_FLAG)
                 .to_string(),
         )?;
-        work_db.record_driver_cli_admission(boss_protocol::DRIVER_SLUG_BEDROCK, None)?;
         work_db
             .set_review_driver_recovery(feature_flags.is_enabled(boss_feature_flags::REVIEW_DRIVER_RECOVERY_FLAG))?;
         work_db.set_metadata(

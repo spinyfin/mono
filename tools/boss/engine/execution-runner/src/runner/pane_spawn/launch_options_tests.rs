@@ -15,18 +15,17 @@ fn arms_for(key: &str, arm: ExperimentArm) -> ExperimentArmSet {
 
 #[test]
 fn launch_options_keep_the_resolved_harness_when_active_entry_changes() {
-    let _switch = crate::driver::test_support::bedrock_opencode_override(false);
     use crate::driver::test_support::{StubDriver, stub_descriptor};
     use crate::driver::{CapabilitySet, DriverRegistry};
     use std::sync::Arc;
 
     let registry = DriverRegistry::default();
-    let launching = registry.require("bedrock").unwrap();
+    let launching = registry.require("codex").unwrap();
     let registry = registry.with_driver(
-        "bedrock",
+        "codex",
         Arc::new(StubDriver::new(
             crate::driver::DriverDescriptor {
-                name: "bedrock",
+                name: "codex",
                 harness: "test-acp",
                 ..stub_descriptor()
             },
@@ -39,7 +38,7 @@ fn launch_options_keep_the_resolved_harness_when_active_entry_changes() {
         Some(crate::driver::CODEX_BLOCKING_WAITS_BACKGROUND_TERMINAL_TIMEOUT_MS),
     );
     assert_eq!(
-        worker_launch_options_in(registry.require("bedrock").unwrap().as_ref(), true, &arms)
+        worker_launch_options_in(registry.require("codex").unwrap().as_ref(), true, &arms)
             .codex_background_terminal_timeout_ms,
         None,
     );

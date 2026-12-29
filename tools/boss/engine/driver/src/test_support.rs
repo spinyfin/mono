@@ -28,7 +28,6 @@ use super::{
 
 thread_local! {
     pub(crate) static OPENCODE_HOMES_OVERRIDE: std::cell::RefCell<Option<std::path::PathBuf>> = const { std::cell::RefCell::new(None) };
-    pub(crate) static BEDROCK_OPENCODE_OVERRIDE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
     pub(crate) static BEDROCK_OPENCODE_SKIP_LOW_REASONING_EFFORT_OVERRIDE: std::cell::Cell<Option<bool>> =
         const { std::cell::Cell::new(None) };
     pub(crate) static AGY_HELIUM_DEFAULT_OVERRIDE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
@@ -52,26 +51,6 @@ pub fn opencode_homes_override(path: &Path) -> OpencodeHomesOverride {
 impl Drop for OpencodeHomesOverride {
     fn drop(&mut self) {
         OPENCODE_HOMES_OVERRIDE.with(|v| v.replace(self.prior.take()));
-    }
-}
-
-/// Thread-scoped switch for current-thread runtime tests. Set/unset RPCs update
-/// this override instead of racing unrelated tests' process-wide selection.
-pub struct BedrockOpencodeOverride {
-    prior: Option<bool>,
-    _thread: std::marker::PhantomData<std::rc::Rc<()>>,
-}
-
-pub fn bedrock_opencode_override(enabled: bool) -> BedrockOpencodeOverride {
-    BedrockOpencodeOverride {
-        prior: BEDROCK_OPENCODE_OVERRIDE.with(|value| value.replace(Some(enabled))),
-        _thread: std::marker::PhantomData,
-    }
-}
-
-impl Drop for BedrockOpencodeOverride {
-    fn drop(&mut self) {
-        BEDROCK_OPENCODE_OVERRIDE.with(|value| value.set(self.prior));
     }
 }
 

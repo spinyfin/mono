@@ -172,6 +172,37 @@ impl OpencodeBedrockDriver {
         crate::transcript_store::durable_sessions_dir(&store, self.profile.transcript_namespace, run)
     }
 
+    // Durable Codex sessions identify retired Bedrock runs even after home reclaim.
+    fn legacy_codex_root(&self, run: &str) -> Option<PathBuf> {
+        if self.profile.slug != boss_protocol::DRIVER_SLUG_BEDROCK {
+            return None;
+        }
+        let store = match &self.options {
+            Some(opts) => opts.transcripts_root.clone(),
+            None => crate::transcript_store::transcript_store_root().ok()?,
+        };
+        if crate::transcript_store::durable_sessions_dir(&store, self.profile.transcript_namespace, run)
+            .ok()?
+            .is_dir()
+        {
+            return None;
+        }
+        if let Some(opts) = &self.options {
+            return crate::transcript_store::durable_transcript_containment_root_in(
+                &opts.homes_root.join(run).join("sessions"),
+                &opts.transcripts_root,
+                HARNESS_CODEX,
+                run,
+            )
+            .ok()
+            .flatten();
+        }
+        crate::codex::CodexDriver::default()
+            .transcript_containment_root(run)
+            .ok()
+            .flatten()
+    }
+
     fn home_for_run(&self, run_id: &str) -> anyhow::Result<PathBuf> {
         match &self.options {
             Some(opts) => home::home_for_run_in(&opts.homes_root, run_id),
@@ -301,12 +332,15 @@ impl AgentDriver for OpencodeBedrockDriver {
         _: &str,
         state: Option<&DriverRuntimeState>,
     ) -> anyhow::Result<()> {
-        if let Some(state) = state {
-            home::teardown_with_for(
-                self.profile,
-                &OpencodeRuntimeState::from_driver_runtime_state(state)?,
-                self.options.as_ref(),
-            )?;
+        let Some(state) = state else {
+            return Ok(());
+        };
+        if DriverRegistry::harness_from_runtime_state(state) == Some(HARNESS_CODEX) {
+            let legacy = crate::codex::CodexRuntimeState::from_driver_runtime_state(state)?;
+            crate::codex::teardown_legacy_bedrock_token(&legacy.codex_home)?;
+        } else {
+            let runtime = OpencodeRuntimeState::from_driver_runtime_state(state)?;
+            home::teardown_with_for(self.profile, &runtime, self.options.as_ref())?;
         }
         Ok(())
     }
@@ -384,6 +418,9 @@ impl AgentDriver for OpencodeBedrockDriver {
         Some(Box::new(transcript::OpencodeTranscriptSession::default()))
     }
     fn transcript_containment_root(&self, run: &str) -> anyhow::Result<Option<PathBuf>> {
+        if let Some(root) = self.legacy_codex_root(run) {
+            return Ok(Some(root));
+        }
         let link = self.home_for_run(run)?.join("sessions");
         match &self.options {
             Some(opts) => crate::transcript_store::durable_transcript_containment_root_in(
@@ -419,6 +456,9 @@ impl AgentDriver for OpencodeBedrockDriver {
         vec![]
     }
     fn pane_conversation(&self, run: &str) -> Option<PaneConversation> {
+        if self.legacy_codex_root(run).is_some() {
+            return Some(PaneConversation::TerminalInterface);
+        }
         let directory = self.progress_directory(run).ok();
         Some(PaneConversation::ConversationFeed {
             journal: directory.as_ref().map(|directory| directory.join("acp-journal.jsonl")),

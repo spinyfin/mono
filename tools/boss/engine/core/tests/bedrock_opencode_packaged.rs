@@ -3,7 +3,7 @@ use boss_engine_acp_worker::{
     AcpControllerTuning, AcpStopReason, AcpTakeoverConfig, AcpWorkerController, AcpWorkerError,
 };
 use boss_engine_driver::opencode::OpencodeBedrockDriver;
-use boss_engine_driver::{AgentDriver, EnvDirective, SpawnRequest, WorkerErrorClass};
+use boss_engine_driver::{AgentDriver, EnvDirective, HARNESS_OPENCODE, SpawnRequest, WorkerErrorClass};
 use std::time::{Duration, Instant};
 
 mod fixture;

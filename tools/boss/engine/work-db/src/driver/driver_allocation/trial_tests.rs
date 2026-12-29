@@ -139,7 +139,7 @@ fn bedrock_opencode_trial_overflows_the_one_worker_cap() {
 }
 
 #[test]
-fn bedrock_opencode_trial_falls_back_when_bedrock_credentials_are_held() {
+fn bedrock_opencode_trial_waits_for_credentials_and_recovers() {
     let (_dir, db) = open_db();
     enable_bedrock_trial(&db);
     db.record_driver_credential_failure(&boss_engine_driver::DriverCredentialsUnavailable::new(
@@ -150,15 +150,63 @@ fn bedrock_opencode_trial_falls_back_when_bedrock_credentials_are_held() {
     let chore = enroll_trial_chore(&db, &product.id, "trial cred hold", true);
     let execution = create_ready_chore_execution(&db, &chore.id);
     let decision = db.get_execution_driver_decision(&execution.id).unwrap().unwrap();
-    assert_ne!(decision.reason, REASON_ALLOCATION_WAIT);
-    assert_ne!(decision.driver.as_deref(), Some("bedrock"));
-    assert!(decision.driver.is_some(), "{decision:?}");
-    let snapshot = decision_snapshot(&db, &execution.id);
-    assert_eq!(
-        snapshot["trial_key"],
-        serde_json::json!(BEDROCK_OPENCODE_TRIAL_5PCT_FLAG)
+    assert_eq!(decision.reason, REASON_ALLOCATION_WAIT);
+    assert!(decision.driver.is_none());
+    assert_eq!(decision_snapshot(&db, &execution.id)["trial_arm"], "treatment");
+    let error = db.refresh_execution_driver_decision(&execution.id).unwrap_err();
+    assert!(error.downcast_ref::<DriverAllocationWait>().unwrap().credentials);
+    assert!(
+        db.get_execution(&execution.id)
+            .unwrap()
+            .dispatch_wait_reason
+            .unwrap()
+            .contains("credentials")
     );
-    assert_eq!(snapshot["trial_arm"], serde_json::json!("treatment"));
+    assert!(format!("{error:#}").contains("bedrock"));
+    let failures = db.driver_credential_failures().unwrap();
+    db.clear_driver_credential_failure("bedrock", &failures["bedrock"].generation)
+        .unwrap();
+    let recovered = db.refresh_execution_driver_decision(&execution.id).unwrap().unwrap();
+    assert_eq!(recovered.driver.as_deref(), Some("bedrock"));
+    assert_eq!(recovered.reason, REASON_TRIAL);
+    assert_eq!(decision_snapshot(&db, &execution.id)["trial_arm"], "treatment");
+}
+
+#[test]
+fn bedrock_opencode_trial_waits_for_cli_admission_and_recovers() {
+    let (_dir, db) = open_db();
+    enable_bedrock_trial(&db);
+    db.record_driver_cli_admission("bedrock", Some("runtime missing"))
+        .unwrap();
+    assert!(db.relevant_cli_admission_drivers().unwrap().contains("bedrock"));
+    let product = create_test_product(&db);
+    let chore = enroll_trial_chore(&db, &product.id, "trial cli hold", true);
+    let execution = create_ready_chore_execution(&db, &chore.id);
+    let decision = db.get_execution_driver_decision(&execution.id).unwrap().unwrap();
+    assert_eq!(decision.reason, REASON_ALLOCATION_WAIT);
+    assert!(decision.driver.is_none());
+    assert_eq!(decision_snapshot(&db, &execution.id)["trial_arm"], "treatment");
+    let error = db.refresh_execution_driver_decision(&execution.id).unwrap_err();
+    assert!(format!("{error:#}").contains("runtime missing"));
+    assert!(
+        db.get_execution(&execution.id)
+            .unwrap()
+            .dispatch_wait_reason
+            .unwrap()
+            .contains("runtime missing")
+    );
+    db.record_driver_cli_admission("bedrock", None).unwrap();
+    let recovered = db.refresh_execution_driver_decision(&execution.id).unwrap().unwrap();
+    assert_eq!(recovered.driver.as_deref(), Some("bedrock"));
+    assert_eq!(recovered.reason, REASON_TRIAL);
+    assert_eq!(decision_snapshot(&db, &execution.id)["trial_arm"], "treatment");
+
+    db.record_driver_cli_admission("bedrock", Some("runtime missing"))
+        .unwrap();
+    db.set_metadata(BEDROCK_OPENCODE_TRIAL_5PCT_FLAG, "false").unwrap();
+    let released = db.refresh_execution_driver_decision(&execution.id).unwrap().unwrap();
+    assert!(released.driver.is_some());
+    assert_ne!(released.driver.as_deref(), Some("bedrock"));
 }
 
 #[test]
@@ -247,29 +295,6 @@ fn bedrock_opencode_trial_overflow_waits_when_every_fallback_is_blocked() {
     let err =
         decide_execution_driver(&db.connect().unwrap(), &second.id, ExecutionKind::ChoreImplementation).unwrap_err();
     assert!(err.downcast_ref::<DriverAllocationWait>().is_some(), "{err:#}");
-}
-
-#[test]
-fn bedrock_opencode_trial_does_not_enrol_when_the_opencode_harness_is_off() {
-    let (_dir, db) = open_db();
-    enable_bedrock_trial(&db);
-    db.set_metadata(boss_feature_flags::BEDROCK_OPENCODE_ACP_FLAG, "false")
-        .unwrap();
-    let product = create_test_product(&db);
-    let chore = enroll_trial_chore(&db, &product.id, "trial acp off", true);
-    let execution = create_ready_chore_execution(&db, &chore.id);
-    let decision = db.get_execution_driver_decision(&execution.id).unwrap().unwrap();
-    assert_ne!(decision.reason, REASON_TRIAL);
-    assert_ne!(decision.driver.as_deref(), Some("bedrock"));
-    if let Ok(snapshot) = db.connect().unwrap().query_row(
-        "SELECT split_at_decision FROM execution_driver_decisions WHERE execution_id=?1",
-        [&execution.id],
-        |row| row.get::<_, Option<String>>(0),
-    ) && let Some(raw) = snapshot
-    {
-        let parsed: serde_json::Value = serde_json::from_str(&raw).unwrap_or(serde_json::json!({}));
-        assert_ne!(parsed["trial_arm"], serde_json::json!("treatment"));
-    }
 }
 
 #[test]
