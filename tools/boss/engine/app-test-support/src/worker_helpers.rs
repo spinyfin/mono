@@ -12,18 +12,11 @@ use boss_engine_runtime::test_support::{
 /// until the first SessionStart/Stop; tests that only exercise the
 /// pane-write path skip that lifecycle and park the worker at Idle.
 pub fn register_idle_worker(server_state: &dyn WorkerFixture, run_id: &str, slot_id: u8) {
-    use boss_protocol::WorkerActivity;
-    server_state.worker_registry().register_run_slot(run_id, slot_id);
-    server_state
-        .live_worker_states()
-        .register_spawn(slot_id, run_id.to_owned(), "claude-opus-4-7", 0, None);
-    server_state
-        .live_worker_states()
-        .set_activity_for_test(slot_id, WorkerActivity::Idle);
-    assert_eq!(
-        server_state.live_worker_states().get(slot_id).unwrap().activity,
-        WorkerActivity::Idle,
-        "register_idle_worker precondition: slot must be Idle",
+    register_idle_worker_handles(
+        server_state.worker_registry(),
+        server_state.live_worker_states(),
+        run_id,
+        slot_id,
     );
 }
 
@@ -225,14 +218,7 @@ pub fn seed_semantic_worker(server_state: &dyn WorkerFixture, slot_id: u8) -> (S
     (execution.id, chore.id)
 }
 
-pub struct FixedPrDetector(pub boss_engine_completion::PrStatus);
-
-#[async_trait::async_trait]
-impl boss_engine_completion::PrDetector for FixedPrDetector {
-    async fn detect_pr(&self, _: &str, _: &str) -> anyhow::Result<boss_engine_completion::PrStatus> {
-        Ok(self.0.clone())
-    }
-}
+pub use crate::proposal_fakes::FixedPrDetector;
 
 pub fn register_idle_worker_handles(
     worker_registry: &boss_engine_runtime::worker_registry::WorkerRegistry,

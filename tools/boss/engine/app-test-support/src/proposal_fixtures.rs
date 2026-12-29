@@ -75,15 +75,7 @@ impl<S: ProposalServer> WorkerFixture<S> {
     }
 }
 
-/// Create a chore under a fresh product plus a `ready` execution for it,
-/// returning `(execution_id, work_item_id)`.
-pub fn new_execution(server_state: &dyn crate::worker_fixture::WorkerFixture, chore_name: &str) -> (String, String) {
-    new_execution_with_repo(
-        server_state.work_db(),
-        chore_name,
-        boss_engine_runtime::test_support::TEST_REPO_REMOTE_URL,
-    )
-}
+pub use crate::database_fixtures::new_execution_state as new_execution;
 
 /// Drive one proposal verb through its handler and return the reply.
 /// Uses the production request router, including peer attribution.
