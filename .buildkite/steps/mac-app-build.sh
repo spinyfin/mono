@@ -99,8 +99,14 @@ done <<<"${selection}"
 # --build_tests_only prevents the wildcard from also building Boss.app. The
 # wildcard picks up both //tools/boss/app-macos:BossTests and
 # //tools/boss/app-macos/Tests/UpdateCore:UpdateTests.
+#
+# The selection is listed label by label, and Bazel aborts on a listed target
+# that cannot build on this host, where a wildcard would skip it. A test can be
+# that for a reason only the host knows: the tmux bundle guard is incompatible
+# on a Mac with no tmux to bundle, which an external repository rule decides.
+# --skip_incompatible_explicit_targets reports such a test as SKIPPED instead.
 echo "--- :test_tube: [mac-app-build] testing macOS app and macOS-only tests"
-bazel_verify_only test --build_tests_only --test_output=errors //tools/boss/app-macos/... //tools/boss/app-ios/... //lib/swift/... //tools/capture-service/macos/... "${macos_only_tests[@]}"
+bazel_verify_only test --skip_incompatible_explicit_targets --build_tests_only --test_output=errors //tools/boss/app-macos/... //tools/boss/app-ios/... //lib/swift/... //tools/capture-service/macos/... "${macos_only_tests[@]}"
 
 # Gate the bundled-engine layout: boss_pkg_payload_contains_engine_binary_test
 # asserts the packaged .pkg payload actually contains the engine binary at the

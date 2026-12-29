@@ -1236,7 +1236,7 @@ MERGE_QUEUE_BUILD = {'BUILDKITE_BRANCH': 'gh-readonly-queue/main/pr-4082',
 
 class AssemblySelectionTest(unittest.TestCase):
     def commands(self, script_name="mac-app-build.sh", fail_phase="", fail_target="", graph=None,
-                 query_status=0, **metadata):
+                 query_status=0, host_incompatible="", **metadata):
         """The bazel commands the step ran, or CalledProcessError carrying them."""
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -1250,7 +1250,11 @@ class AssemblySelectionTest(unittest.TestCase):
             (root / 'ci-env.sh').write_text(
                 'bazel_verify_only() { printf "%s\\t" "$@" >> "$COMMANDS"; '
                 'printf "\\n" >> "$COMMANDS"; [[ "$1" != "$FAIL_PHASE" ]] && '
-                '[[ -z "$FAIL_TARGET" || " $* " != *" $FAIL_TARGET "* ]]; }\n')
+                '[[ -z "$FAIL_TARGET" || " $* " != *" $FAIL_TARGET "* ]] && '
+                # Bazel aborts on a listed target the host cannot build,
+                # unless it is told to skip those.
+                '[[ -z "$HOST_INCOMPATIBLE" || " $* " != *" $HOST_INCOMPATIBLE "* || '
+                '" $* " == *" --skip_incompatible_explicit_targets "* ]]; }\n')
             stub = root / 'tools/boss/app-macos/scripts/stub-ghosttykit-xcframework.sh'
             stub.parent.mkdir(parents=True)
             stub.write_text('#!/bin/bash\nexit 0\n')
@@ -1267,6 +1271,7 @@ class AssemblySelectionTest(unittest.TestCase):
                    if not key.startswith('BUILDKITE_')}
             env.update(metadata, COMMANDS=str(log), CI_REAL_BAZEL=str(query_bazel),
                        FAIL_PHASE=fail_phase, FAIL_TARGET=fail_target,
+                       HOST_INCOMPATIBLE=host_incompatible,
                        GRAPH=str(root / 'graph.jsonl'), QUERY_STATUS=str(query_status))
             result = subprocess.run(['bash', str(root / script.name)], cwd=root,
                                     env=env, capture_output=True, text=True)
@@ -1351,6 +1356,20 @@ class AssemblySelectionTest(unittest.TestCase):
                 self.assertEqual([command[0] for command in failure.exception.commands],
                                  ['build', 'test'])
                 self.assertIn(target, failure.exception.commands[-1])
+
+    def test_selected_test_the_host_cannot_run_does_not_abort_the_step(self):
+        # Compatible by the graph, but an external repository rule makes a
+        # dependency incompatible on a host that lacks a tool.
+        target = '//tools/test-sandbox:host_tmux_bundle_guard_test'
+        rules = dict(RULES)
+        rules[target] = dict(kind='sh_test', compatible=MACOS_ONLY,
+                             inputs=['@host_tmux//:macos_bundle'])
+        for metadata in [PR_BUILD, MERGE_QUEUE_BUILD]:
+            with self.subTest(metadata=metadata):
+                commands = self.commands(graph=graph_lines(rules), host_incompatible=target,
+                                         **metadata)
+                self.assertEqual([command[0] for command in commands], ['build', 'test', 'test'])
+                self.assertIn(target, commands[1])
 
     def test_failed_or_empty_selection_fails_the_step(self):
         linux_only_graph = graph_lines(

@@ -207,6 +207,8 @@ In a pull request's branch build, `flaky_test_gate.py` then fails the step if on
 
 Nothing lists them. `macos_only_tests.py` takes them from Bazel's graph: every test without the `manual` tag that is incompatible with Linux x86_64 and compatible with macOS, except those the Apple patterns already run (a test in one of those directories, or one a `test_suite` there lists). A new macOS-only test is therefore covered without editing CI. The step prints the selection in its log under `selecting macOS-only tests`, and fails if the query fails or selects nothing. `bazel query` follows every branch of a `select()`, so the script evaluates the platform conditions itself, and it fails on a compatibility condition it cannot evaluate (one that is not a `@platforms` OS or CPU constraint).
 
+A selected test can still be impossible to run on the Mac that took the job, when an external repository rule finds that the host lacks something the graph cannot show. The step passes `--skip_incompatible_explicit_targets`, so Bazel lists such a test as `SKIPPED` instead of aborting. Today that is `//tools/test-sandbox:host_tmux_bundle_guard_test`, which has nothing to inspect on a Mac with no tmux installed.
+
 To see the current selection:
 
 ```sh
