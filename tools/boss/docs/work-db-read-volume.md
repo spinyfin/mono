@@ -140,7 +140,7 @@ Measured on the same fixture after migration `20261122_0630_work_db_periodic_swe
 | Driver home retention: `list_executions_with_driver_runtime_state` (`executions_runs.rs`) | 3600 s |          7,836 |
 | Backup snapshot (`VACUUM INTO`)                                                           | 3600 s | the whole file |
 
-Both read the full stock by design: `list_executions_with_driver_runtime_state` is called by each of the Codex, Agy and Grok home retention sweeps (`codex_home_retention_sweep.rs`, `agy_home_retention_sweep.rs`, `grok_home_retention_sweep.rs`), so it is paid three times an hour (3 x 7,836 pages on the fixture). Each sweep needs every execution's driver runtime state to decide whether a home directory is still live or terminal, so the whole stock is classified rather than a live subset. It live vs terminal `driver_runtime_state` blobs across executions (budgeted at `10,000` pages in `sweep_read_budget_tests`), and the backup copies the whole file through `WorkDb::connect_new_for_snapshot()` (`Scope::WholeFile`).
+Both read the full stock by design. `list_executions_with_driver_runtime_state` is read by the single `home_retention_sweep` scan, which classifies every harness's homes from one result set. A scan needs every execution's driver runtime state to decide whether a home directory is still live or terminal, so the whole stock is classified rather than a live subset (budgeted at `10,000` pages in `sweep_read_budget_tests`). The scan runs on its own hourly loop and again as the pre-prune step of the hourly `execution_retention_sweep`, so it is paid twice an hour (2 x 7,836 pages on the fixture). The backup copies the whole file through `WorkDb::connect_new_for_snapshot()` (`Scope::WholeFile`).
 
 ## Size of the file
 
