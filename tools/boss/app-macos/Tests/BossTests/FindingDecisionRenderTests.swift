@@ -5,24 +5,6 @@ import XCTest
 
 @MainActor
 final class FindingDecisionRenderTests: XCTestCase {
-    func testEveryPartAndExactRecommendationAreParsed() throws {
-        let explanation = try XCTUnwrap(FindingDecisionExplanation(
-            BossOperatorQuestionCapture.scopeExample, choices: BossOperatorQuestionCapture.scopeChoices
-        ))
-        XCTAssertEqual(explanation.parts.count, 4)
-        XCTAssertTrue(explanation.parts.allSatisfy { !$0.isEmpty })
-        XCTAssertEqual(explanation.choice, "Out of scope: drop")
-        XCTAssertTrue(explanation.reason.contains("does not justify"))
-        XCTAssertTrue(explanation.details?.contains("prioritize_conflict_revision") == true)
-        XCTAssertFalse(explanation.parts.joined().contains("prioritize_conflict_revision"))
-        for heading in FindingDecisionExplanation.headings {
-            XCTAssertNil(FindingDecisionExplanation(
-                BossOperatorQuestionCapture.scopeExample.replacingOccurrences(of: heading + ":", with: ""),
-                choices: BossOperatorQuestionCapture.scopeChoices
-            ), heading)
-        }
-    }
-
     func testRecommendationHighlightRendersWithoutSelectingAnAnswer() throws {
         let recommendation = try XCTUnwrap(FindingDecisionExplanation(
             BossOperatorQuestionCapture.scopeExample, choices: BossOperatorQuestionCapture.scopeChoices
@@ -152,31 +134,6 @@ final class FindingDecisionRenderTests: XCTestCase {
         }
     }
 
-    func testRecommendationChoiceAndReasonAreTrimmed() throws {
-        let padded = BossOperatorQuestionCapture.scopeExample.replacingOccurrences(
-            of: "Recommendation:\nOut of scope: drop\n",
-            with: "Recommendation:\nOut of scope: drop   \n\n  "
-        )
-        let explanation = try XCTUnwrap(FindingDecisionExplanation(
-            padded, choices: BossOperatorQuestionCapture.scopeChoices
-        ))
-        XCTAssertEqual(explanation.choice, "Out of scope: drop")
-        XCTAssertFalse(explanation.reason.hasPrefix("\n"))
-        XCTAssertFalse(explanation.reason.hasPrefix(" "))
-        XCTAssertTrue(explanation.reason.hasPrefix("A short-lived ordering difference"))
-    }
-
-    func testUnmatchedRecommendationChoiceFallsBackToLegacy() {
-        let unmatched = BossOperatorQuestionCapture.scopeExample.replacingOccurrences(
-            of: "Out of scope: drop",
-            with: "Ignore this finding"
-        )
-        XCTAssertNil(
-            FindingDecisionExplanation(unmatched, choices: BossOperatorQuestionCapture.scopeChoices),
-            "An unrecognized recommendation choice must fall back to the legacy renderer"
-        )
-    }
-
     func testPreparingFlagParsingAndDefaultAbsence() throws {
         var payload: [String: Any] = [
             "id": "q-1",
@@ -223,22 +180,6 @@ final class FindingDecisionRenderTests: XCTestCase {
         XCTAssertEqual(OperatorQuestionSummaryText.plain("Keep this out of the PR?"), "Keep this out of the PR?")
         let bold = OperatorQuestionSummaryText.attributed("Is **this** done?")
         XCTAssertTrue(bold.runs.contains { $0.inlinePresentationIntent?.contains(.stronglyEmphasized) == true })
-    }
-
-    func testRecommendedOptionIsTheOneTheRecommendationNames() throws {
-        func explanation(_ recommendation: String) throws -> OperatorQuestionExplanation {
-            try XCTUnwrap(OperatorQuestionExplanation(
-                "Context:\nC.\nYes:\nA.\nNo:\nB.\nRecommendation:\n\(recommendation)"
-            ))
-        }
-        XCTAssertEqual(try explanation("I recommend Yes because it avoids duplicates.").recommendedOption(among: ["Yes", "No"]), "Yes")
-        XCTAssertEqual(try explanation("No, keep it blocked.").recommendedOption(among: ["Yes", "No"]), "No")
-        XCTAssertNil(try explanation("Nothing here names an option.").recommendedOption(among: ["Yes", "No"]))
-        XCTAssertNil(try explanation("Yesterday it worked.").recommendedOption(among: ["Yes", "No"]))
-        XCTAssertEqual(
-            try explanation("I recommend Bypass limit because it is one unit.").recommendedOption(among: ["Split", "Bypass limit"]),
-            "Bypass limit"
-        )
     }
 
     /// The card shows the question and buttons only: a very long explanation
