@@ -4,6 +4,7 @@
 //! `WorkDb` or hub-custody dependencies; persistence, custody checks, and
 //! path discovery stay in `boss_engine_runtime::run_cost_adapter`.
 
+mod openrouter_requests;
 mod run_cost;
 
 pub use run_cost::{

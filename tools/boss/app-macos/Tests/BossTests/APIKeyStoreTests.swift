@@ -10,6 +10,7 @@ import XCTest
 final class APIKeyStoreTests: XCTestCase {
     private var keyPath: String!
     private var bedrockPath: String!
+    private var openRouterPath: String!
 
     override func setUp() {
         super.setUp()
@@ -22,13 +23,16 @@ final class APIKeyStoreTests: XCTestCase {
             + "boss-apikeystore-tests-\(UUID().uuidString)/nested"
         keyPath = dir + "/anthropic-api-key"
         bedrockPath = dir + "/bedrock-bearer-token"
+        openRouterPath = dir + "/openrouter-api-key"
         setenv(APIKeyStore.fileOverrideEnvVar, keyPath, 1)
         setenv(APIKeyStore.bedrockFileOverrideEnvVar, bedrockPath, 1)
+        setenv(APIKeyStore.openRouterFileOverrideEnvVar, openRouterPath, 1)
     }
 
     override func tearDown() {
         unsetenv(APIKeyStore.fileOverrideEnvVar)
         unsetenv(APIKeyStore.bedrockFileOverrideEnvVar)
+        unsetenv(APIKeyStore.openRouterFileOverrideEnvVar)
         if let keyPath {
             // Remove the whole temp tree, not just the file.
             let root = URL(fileURLWithPath: keyPath)
@@ -38,6 +42,7 @@ final class APIKeyStoreTests: XCTestCase {
         }
         keyPath = nil
         bedrockPath = nil
+        openRouterPath = nil
         super.tearDown()
     }
 
@@ -180,5 +185,92 @@ final class APIKeyStoreTests: XCTestCase {
         XCTAssertEqual(APIKeyStore.readBedrockBearerToken(), "bedrock-test-token")
         XCTAssertTrue(FileManager.default.fileExists(atPath: bedrockPath))
         XCTAssertFalse(FileManager.default.fileExists(atPath: keyPath))
+    }
+
+    func testOpenRouterKeyCanBeSavedReplacedAndCleared() throws {
+        XCTAssertNil(APIKeyStore.readOpenRouterApiKey())
+        try APIKeyStore.saveOpenRouterApiKey("  openrouter-test-first\n")
+        XCTAssertEqual(APIKeyStore.readOpenRouterApiKey(), "openrouter-test-first")
+        try APIKeyStore.saveOpenRouterApiKey("openrouter-test-second")
+        XCTAssertEqual(APIKeyStore.readOpenRouterApiKey(), "openrouter-test-second")
+        try APIKeyStore.clearOpenRouterApiKey()
+        XCTAssertNil(APIKeyStore.readOpenRouterApiKey())
+        XCTAssertFalse(FileManager.default.fileExists(atPath: openRouterPath))
+        XCTAssertNoThrow(try APIKeyStore.clearOpenRouterApiKey())
+    }
+
+    func testOpenRouterSavedFileIsOwnerReadWriteOnly() throws {
+        try APIKeyStore.saveOpenRouterApiKey("openrouter-test-key")
+        let attrs = try FileManager.default.attributesOfItem(atPath: openRouterPath)
+        let perms = (attrs[.posixPermissions] as? NSNumber)?.intValue
+        XCTAssertEqual(perms.map { $0 & 0o777 }, 0o600)
+    }
+
+    func testOpenRouterEmptyErrorNamesOpenRouterKey() {
+        XCTAssertThrowsError(try APIKeyStore.saveOpenRouterApiKey("   \n")) { error in
+            XCTAssertEqual(
+                (error as? LocalizedError)?.errorDescription,
+                "OpenRouter API key cannot be empty."
+            )
+        }
+        XCTAssertFalse(FileManager.default.fileExists(atPath: openRouterPath))
+    }
+
+    /// With no override set, the key lands where the engine looks for it.
+    func testOpenRouterDefaultFileIsTheEngineReadablePath() throws {
+        let home = URL(fileURLWithPath: openRouterPath).deletingLastPathComponent().path + "/home"
+        let originalHome = ProcessInfo.processInfo.environment["HOME"]
+        unsetenv(APIKeyStore.openRouterFileOverrideEnvVar)
+        setenv("HOME", home, 1)
+        defer {
+            if let originalHome {
+                setenv("HOME", originalHome, 1)
+            } else {
+                unsetenv("HOME")
+            }
+        }
+        try APIKeyStore.saveOpenRouterApiKey("openrouter-test-key")
+        XCTAssertEqual(
+            try String(
+                contentsOfFile: home + "/Library/Application Support/Boss/openrouter-api-key",
+                encoding: .utf8),
+            "openrouter-test-key"
+        )
+    }
+
+    /// Clearing any one account must leave every other account's secret and
+    /// file alone.
+    func testNoAccountSharesAnotherAccountsFile() throws {
+        let stores: [APIKeyStoreAccount: (
+            save: (String) throws -> Void, read: () -> String?, clear: () throws -> Void
+        )] = Dictionary(uniqueKeysWithValues: APIKeyStoreAccount.allCases.map { account in
+            switch account {
+            case .anthropicApiKey:
+                return (account, (APIKeyStore.saveAnthropicApiKey,
+                                  APIKeyStore.readAnthropicApiKey,
+                                  APIKeyStore.clearAnthropicApiKey))
+            case .bedrockBearerToken:
+                return (account, (APIKeyStore.saveBedrockBearerToken,
+                                  APIKeyStore.readBedrockBearerToken,
+                                  APIKeyStore.clearBedrockBearerToken))
+            case .openRouterApiKey:
+                return (account, (APIKeyStore.saveOpenRouterApiKey,
+                                  APIKeyStore.readOpenRouterApiKey,
+                                  APIKeyStore.clearOpenRouterApiKey))
+            }
+        })
+        for cleared in APIKeyStoreAccount.allCases {
+            for account in APIKeyStoreAccount.allCases {
+                try stores[account]?.save("secret-for-\(account.rawValue)")
+            }
+            try stores[cleared]?.clear()
+            for account in APIKeyStoreAccount.allCases {
+                XCTAssertEqual(
+                    stores[account]?.read(),
+                    account == cleared ? nil : "secret-for-\(account.rawValue)",
+                    "cleared \(cleared.rawValue), read \(account.rawValue)"
+                )
+            }
+        }
     }
 }

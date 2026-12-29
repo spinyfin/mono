@@ -589,6 +589,84 @@ async fn bedrock_sidecar_replays_into_exact_metered_cost_and_live_capture_can_st
 }
 
 #[tokio::test]
+async fn openrouter_sidecars_record_tokens_and_per_provider_requests_once() {
+    const MODEL: &str = "deepseek/deepseek-v4.1-flash-1214";
+    let (dir, db) = open_db();
+    let product = create_product(&db);
+    let task = create_test_chore(&db, &product, "OpenRouter usage");
+    let execution = create_ready_chore_execution(&db, &task.id);
+    db.record_execution_launch_config(&execution.id, "openrouter", MODEL, None)
+        .unwrap();
+    db.create_run(
+        boss_protocol::CreateRunInput::builder()
+            .execution_id(&execution.id)
+            .agent_id("worker")
+            .status("completed")
+            .build(),
+    )
+    .unwrap();
+    // OpenRouter runs are not Bedrock runs: that switch must not drop them.
+    db.set_metadata("bedrock_usage_capture", "false").unwrap();
+    let journal = dir.path().join("acp-journal.jsonl");
+    let usage = json!({"session_id":"root", "message_id":"message", "part_id":"first", "model":MODEL,
+        "input_tokens":40, "cache_write_tokens":0, "cache_read_tokens":60, "output_tokens":10,
+        "reasoning_tokens":10, "is_subagent":false, "is_compaction":false, "finish_reason":"stop"});
+    std::fs::write(dir.path().join("usage.jsonl"), format!("{usage}\n")).unwrap();
+    let throttled = json!({"status":429, "error_class":"rate_limited", "serving_provider":null});
+    let succeeded = json!({"status":200, "error_class":null, "serving_provider":"Morph",
+        "reported_cost_nanos":123450, "prompt_tokens":100, "cached_tokens":60,
+        "cache_write_tokens":0, "completion_tokens":20});
+    let log = dir.path().join("openrouter-requests.jsonl");
+    std::fs::write(&log, format!("{throttled}\n{succeeded}\n")).unwrap();
+
+    let capture = RunCostCapture::new();
+    let requests = |db: &WorkDb| {
+        db.provider_requests_for_execution(&execution.id)
+            .unwrap()
+            .into_iter()
+            .map(|(_, row)| {
+                (
+                    row.serving_provider,
+                    row.requests,
+                    row.throttled,
+                    row.reported_cost_nanos,
+                )
+            })
+            .collect::<Vec<_>>()
+    };
+    let expected = vec![(String::new(), 1, 1, 0), ("Morph".to_owned(), 1, 0, 123_450)];
+    for restart in [false, false, true] {
+        if restart {
+            capture.forget(&execution.id);
+        }
+        capture
+            .capture_and_persist(&db, &execution.id, &journal, Some(dir.path()))
+            .await
+            .unwrap();
+        let records = db.cost_records_for_window(0, i64::MAX).unwrap();
+        assert_eq!(records[0].input_tokens, Some(100), "stored input is gross");
+        let report = cost_report::build_window_cost_report(0, i64::MAX, &records, true, 0);
+        assert_eq!(report.overall.input_tokens, Some(40));
+        assert_eq!(report.overall.cache_read_tokens, Some(60));
+        assert_eq!(report.overall.output_tokens, Some(20), "output includes reasoning");
+        assert_eq!(report.overall.total_tokens, 120);
+        assert_eq!(report.by_driver[0].label, "openrouter");
+        assert_eq!(requests(&db), expected);
+    }
+
+    // The driver's own switch stops recording, and keeps what is stored.
+    let _off = boss_engine_driver::test_support::openrouter::enabled(false);
+    std::fs::write(&log, format!("{throttled}\n{succeeded}\n{succeeded}\n")).unwrap();
+    assert!(
+        !capture
+            .capture_and_persist(&db, &execution.id, &journal, Some(dir.path()))
+            .await
+            .unwrap()
+    );
+    assert_eq!(requests(&db), expected);
+}
+
+#[tokio::test]
 async fn completed_native_runs_are_durable_and_reported_by_driver() {
     let (dir, db) = open_db();
     let product = create_product(&db);

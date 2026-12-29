@@ -270,7 +270,10 @@ fn bedrock(value: &Value) -> Option<(String, RunCostSnapshot, NativeRecordOrigin
         RunCostSnapshot {
             model: clean_model_name(value.get("model").and_then(Value::as_str)),
             input_tokens: count(value, "input_tokens"),
-            output_tokens: count(value, "output_tokens"),
+            // OpenRouter's harness counts reasoning apart from output and its
+            // plugin writes it as a field of its own; a Bedrock row has none.
+            output_tokens: count(value, "output_tokens")
+                .map(|output| output.saturating_add(count(value, "reasoning_tokens").unwrap_or(0))),
             cache_creation_tokens: count(value, "cache_write_tokens"),
             cache_read_tokens: count(value, "cache_read_tokens"),
             rounds: Some(1),

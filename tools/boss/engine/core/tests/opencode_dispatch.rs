@@ -1,4 +1,4 @@
-//! Production local dispatch through private tmux, real OpenCode and a fake Bedrock peer.
+//! Production local dispatch through private tmux, real OpenCode and fake Bedrock and OpenRouter peers.
 
 use anyhow::{Context, Result, bail, ensure};
 use boss_client::BossClient;
@@ -25,6 +25,44 @@ mod opencode_dispatch {
 }
 use opencode_dispatch::{assertions::*, cube::TemporaryWorkspace};
 
+/// The provider behind the OpenCode harness that one dispatch drives.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Provider {
+    Bedrock,
+    OpenRouter,
+}
+
+impl Provider {
+    fn driver(self) -> &'static str {
+        match self {
+            Self::Bedrock => "bedrock",
+            Self::OpenRouter => "openrouter",
+        }
+    }
+
+    fn mock_binary_env(self) -> &'static str {
+        match self {
+            Self::Bedrock => "BOSS_MOCK_BEDROCK_BIN",
+            Self::OpenRouter => "BOSS_MOCK_OPENROUTER_BIN",
+        }
+    }
+
+    /// The fake credential the peer expects.
+    fn secret(self) -> &'static str {
+        match self {
+            Self::Bedrock => "FAKE_CONTRACT_SECRET",
+            Self::OpenRouter => "FAKE_OPENROUTER_SECRET",
+        }
+    }
+
+    fn model(self) -> &'static str {
+        match self {
+            Self::Bedrock => "global.amazon.ergo-1.0",
+            Self::OpenRouter => boss_engine_driver::opencode::openrouter_models::MODEL,
+        }
+    }
+}
+
 struct Process(Child);
 impl Drop for Process {
     fn drop(&mut self) {
@@ -50,20 +88,10 @@ fn binary(name: &str) -> Result<PathBuf> {
     fs::canonicalize(std::env::var(name)?).with_context(|| format!("resolve {name}"))
 }
 
-/// Only test in this binary: environment is configured before the async runtime starts.
+/// Only test in this binary: environment is configured before the first async runtime starts.
 #[test]
 fn fresh_opencode_dispatch_reports_progress_and_completes_turn() -> Result<()> {
-    let temp = tempfile::tempdir()?;
-    let root = temp.path();
-    let workspace = root.join("workspace");
-    fs::create_dir(&workspace)?;
-    let jj = binary("BOSS_JJ_BIN")?;
-    let initialized = Command::new(&jj).args(["git", "init"]).arg(&workspace).output()?;
-    ensure!(
-        initialized.status.success(),
-        "jj init: {}",
-        String::from_utf8_lossy(&initialized.stderr)
-    );
+    let shared = tempfile::tempdir()?;
     for key in [
         "BOSS_JJ_BIN",
         "BOSS_EVENT_BIN",
@@ -77,7 +105,7 @@ fn fresh_opencode_dispatch_reports_progress_and_completes_turn() -> Result<()> {
         }
     }
     let tmux = binary("TEST_TMUX_BIN")?;
-    let tmux_bin_dir = root.join("tmux-bin");
+    let tmux_bin_dir = shared.path().join("tmux-bin");
     fs::create_dir(&tmux_bin_dir)?;
     std::os::unix::fs::symlink(&tmux, tmux_bin_dir.join("tmux"))?;
     let mut paths = vec![tmux_bin_dir];
@@ -93,16 +121,35 @@ fn fresh_opencode_dispatch_reports_progress_and_completes_turn() -> Result<()> {
     unsafe {
         std::env::remove_var("BOSS_EVENTS_SOCKET");
     }
+    for provider in [Provider::Bedrock, Provider::OpenRouter] {
+        run_provider(provider, &tmux).with_context(|| format!("{} dispatch", provider.driver()))?;
+    }
+    Ok(())
+}
+
+/// One dispatch in its own state, homes and runtime, so nothing carries over between providers.
+fn run_provider(provider: Provider, tmux: &Path) -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let root = temp.path();
+    let workspace = root.join("workspace");
+    fs::create_dir(&workspace)?;
+    let jj = binary("BOSS_JJ_BIN")?;
+    let initialized = Command::new(&jj).args(["git", "init"]).arg(&workspace).output()?;
+    ensure!(
+        initialized.status.success(),
+        "jj init: {}",
+        String::from_utf8_lossy(&initialized.stderr)
+    );
     let mock_state = root.join("mock.json");
     let _mock = Process(
-        Command::new(binary("BOSS_MOCK_BEDROCK_BIN")?)
+        Command::new(binary(provider.mock_binary_env())?)
             .args(["--scenario", "brief", "--state-file"])
             .arg(&mock_state)
             .stdin(Stdio::null())
             .spawn()?,
     );
     let token = root.join("token");
-    fs::write(&token, "FAKE_CONTRACT_SECRET")?;
+    fs::write(&token, provider.secret())?;
     let _home = home_override(root);
     let _homes = opencode_homes_override(&root.join("homes"));
     let _store = transcript_store_thread_override(&root.join("transcripts"));
@@ -118,12 +165,20 @@ fn fresh_opencode_dispatch_reports_progress_and_completes_turn() -> Result<()> {
             }
             let peer: serde_json::Value = serde_json::from_slice(&fs::read(&mock_state)?)?;
             let endpoint = peer["endpoint"].as_str().context("mock endpoint")?;
-            let _inputs = bedrock_inputs_override(&token, Some(endpoint));
-            dispatch(root, &workspace, &mock_state, &tmux).await
+            let _bedrock = (provider == Provider::Bedrock).then(|| bedrock_inputs_override(&token, Some(endpoint)));
+            let _openrouter = (provider == Provider::OpenRouter)
+                .then(|| openrouter::openrouter_inputs_override(&token, Some(endpoint)));
+            dispatch(provider, root, &workspace, &mock_state, tmux).await
         })
 }
 
-async fn dispatch(root: &Path, workspace: &Path, mock_state: &Path, tmux_binary: &Path) -> Result<()> {
+async fn dispatch(
+    provider: Provider,
+    root: &Path,
+    workspace: &Path,
+    mock_state: &Path,
+    tmux_binary: &Path,
+) -> Result<()> {
     let tmux_socket = root.join("tmux.sock");
     let preflight = boss_engine::tmux_preflight::TmuxPreflight::probe_with_socket(&tmux_socket).await;
     ensure!(
@@ -151,7 +206,10 @@ async fn dispatch(root: &Path, workspace: &Path, mock_state: &Path, tmux_binary:
             .cube_client(
                 Arc::new(TemporaryWorkspace(workspace.to_owned())) as Arc<dyn boss_execution_contracts::CubeClient>
             )
-            .local_capabilities(vec!["drivers-probed=true".into(), "driver=bedrock".into()])
+            .local_capabilities(vec![
+                "drivers-probed=true".into(),
+                format!("driver={}", provider.driver()),
+            ])
             .build();
     let engine = tokio::spawn(serve_with_overrides(
         cfg,
@@ -168,7 +226,7 @@ async fn dispatch(root: &Path, workspace: &Path, mock_state: &Path, tmux_binary:
             },
         },
     ));
-    let result = exercise(&socket, &db_path, root, mock_state).await;
+    let result = exercise(provider, &socket, &db_path, root, mock_state).await;
     engine.abort();
     let _ = engine.await;
     drop(tmux_guard);
@@ -189,16 +247,19 @@ fn cleanup_homes(root: &Path) -> Result<()> {
     Ok(())
 }
 
-async fn exercise(socket: &Path, db_path: &Path, root: &Path, mock_state: &Path) -> Result<()> {
+async fn exercise(provider: Provider, socket: &Path, db_path: &Path, root: &Path, mock_state: &Path) -> Result<()> {
     ensure!(
         boss_client::wait_for_socket(socket.to_str().context("socket")?, Duration::from_secs(30)).await,
         "engine did not bind"
     );
     let db = WorkDb::open(db_path.to_owned())?;
-    db.set_driver_traffic_split(DriverTrafficSplit {
-        bedrock: 100,
-        ..DriverTrafficSplit::new(0, 0, 0, 0)
-    })?;
+    // Bedrock is reached through the traffic split; OpenRouter only by pinning a task to it.
+    if provider == Provider::Bedrock {
+        db.set_driver_traffic_split(DriverTrafficSplit {
+            bedrock: 100,
+            ..DriverTrafficSplit::new(0, 0, 0, 0)
+        })?;
+    }
     let product = db.create_product(
         CreateProductInput::builder()
             .name("OpenCode fixture")
@@ -210,6 +271,7 @@ async fn exercise(socket: &Path, db_path: &Path, root: &Path, mock_state: &Path)
             .product_id(&product.id)
             .name("Reply with contract complete")
             .autostart(false)
+            .maybe_driver((provider == Provider::OpenRouter).then(|| provider.driver()))
             .build(),
     )?;
     let mut client = BossClient::connect_socket(socket.to_str().context("socket")?).await?;
@@ -252,7 +314,10 @@ async fn exercise(socket: &Path, db_path: &Path, root: &Path, mock_state: &Path)
         fs::symlink_metadata(home.join("sessions"))?.file_type().is_symlink(),
         "real provisioning must create the sessions link"
     );
-    assert_model_request(mock_state)?;
+    match provider {
+        Provider::Bedrock => assert_model_request(mock_state)?,
+        Provider::OpenRouter => assert_openrouter_request(mock_state)?,
+    }
     let transcript = db
         .transcript_path_for_execution(&execution.id)?
         .context("engine recorded transcript")?;
@@ -268,15 +333,26 @@ async fn exercise(socket: &Path, db_path: &Path, root: &Path, mock_state: &Path)
     }
     assert_successful_prompt(Path::new(&transcript))?;
     let launched = db.get_execution(&execution.id)?;
-    ensure!(launched.driver.as_deref() == Some("bedrock"), "{launched:?}");
-    ensure!(
-        launched.model.as_deref() == Some("global.amazon.ergo-1.0"),
-        "{launched:?}"
-    );
+    ensure!(launched.driver.as_deref() == Some(provider.driver()), "{launched:?}");
+    ensure!(launched.model.as_deref() == Some(provider.model()), "{launched:?}");
     ensure!(
         db.get_run_progress_session_identity(&execution.id)?.is_some(),
         "engine did not observe SessionStart"
     );
+    if provider == Provider::OpenRouter {
+        // Capture runs behind the turn boundary, so wait for it to catch up.
+        while let Err(mismatch) = assert_recorded_openrouter_run(&db, &execution.id, mock_state) {
+            ensure!(tokio::time::Instant::now() < deadline, "{mismatch:#}");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        // Only the key source and the private staged copy may hold the key, and
+        // the homes are still in place here.
+        assert_secret_only_in(
+            root,
+            provider.secret(),
+            &[root.join("token"), home.join("openrouter-key")],
+        )?;
+    }
     let projected = client
         .send_request(&FrontendRequest::ExecutionTranscript {
             execution_id: execution.id,
@@ -293,8 +369,13 @@ async fn exercise(socket: &Path, db_path: &Path, root: &Path, mock_state: &Path)
                 && segment.markdown.contains("contract complete")),
         "engine did not project response: {segments:?}"
     );
-    println!("real OpenCode dispatched; model request, engine transcript, response and end_turn observed");
-    verify_live_rollback(&mut client, root).await?;
+    println!(
+        "real OpenCode dispatched to {}; model request, engine transcript, response and end_turn observed",
+        provider.driver()
+    );
+    if provider == Provider::Bedrock {
+        verify_live_rollback(&mut client, root).await?;
+    }
     Ok(())
 }
 

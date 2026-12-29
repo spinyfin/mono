@@ -840,6 +840,11 @@ fn input_convention_is_net_for_every_known_driver_once_codex_is_normalised() {
         InputConvention::Net,
         "Bedrock uses the Codex harness token convention"
     );
+    assert_eq!(
+        input_convention(Some("openrouter")),
+        InputConvention::Net,
+        "OpenRouter shares Bedrock's journal and stores gross input"
+    );
     assert_eq!(input_convention(Some("someday")), InputConvention::Unknown);
     assert_eq!(input_convention(None), InputConvention::Unknown);
 }
@@ -872,6 +877,31 @@ fn legacy_bedrock_normalises_gross_input_but_cannot_price_missing_cache_writes()
     assert_eq!(r.total_tokens, Some(105_000));
     // Legacy Codex records lack a billed class and must remain unpriced.
     assert_eq!(r.unpriceable_cause.as_deref(), Some(cause::TOKENS_INCOMPLETE));
+}
+
+#[test]
+fn openrouter_gross_input_counts_cache_reads_once() {
+    let mut rec = with_model(
+        with_driver(run("r_openrouter", "e1", "t1", BASE_EPOCH_S), Some("openrouter")),
+        "deepseek/deepseek-v4.1-flash-1214",
+    );
+    rec.input_tokens = Some(100_000);
+    rec.output_tokens = Some(5_000);
+    rec.cache_creation_tokens = Some(0);
+    rec.cache_read_tokens = Some(80_000);
+
+    let report = build_usage_rows_report(
+        &window(),
+        &records(vec![rec], vec![task("t1", "t1", 1)]),
+        Some(&priced_only_claude),
+    );
+    let tokens = only_run(&report)
+        .tokens
+        .as_ref()
+        .expect("openrouter tokens should be reported");
+    assert_eq!(tokens.input, Some(20_000));
+    assert_eq!(tokens.cache_read, Some(80_000));
+    assert_eq!(only_run(&report).total_tokens, Some(105_000));
 }
 
 #[test]

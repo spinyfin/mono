@@ -12,14 +12,25 @@ enum BossSettingsCapture {
     /// file-backend value, never a real credential, and is never shown in
     /// the UI after save.
     nonisolated static func parseBedrockState(from arguments: [String]) -> String? {
+        value(of: "--capture-bedrock-state", in: arguments)
+    }
+
+    /// `--capture-openrouter-state=stored|empty` does the same for the
+    /// OpenRouter section.
+    nonisolated static func parseOpenRouterState(from arguments: [String]) -> String? {
+        value(of: "--capture-openrouter-state", in: arguments)
+    }
+
+    /// The value of `flag`, given as `flag value` or `flag=value`.
+    private nonisolated static func value(of flag: String, in arguments: [String]) -> String? {
         var i = 1
         while i < arguments.count {
             let arg = arguments[i]
-            if arg == "--capture-bedrock-state", i + 1 < arguments.count {
+            if arg == flag, i + 1 < arguments.count {
                 return arguments[i + 1]
             }
-            if arg.hasPrefix("--capture-bedrock-state=") {
-                return String(arg.dropFirst("--capture-bedrock-state=".count))
+            if arg.hasPrefix(flag + "=") {
+                return String(arg.dropFirst(flag.count + 1))
             }
             i += 1
         }
@@ -58,6 +69,7 @@ enum BossSettingsCapture {
         }
         let model = ChatViewModel(paths: BossEnginePaths.production())
         seedBedrockCaptureState()
+        seedOpenRouterCaptureState()
         model.startIfNeeded()
         let controller = delegate.settingsWindow(chatModel: model)
         let tab = parseTab(from: CommandLine.arguments) ?? .flags
@@ -79,6 +91,7 @@ enum BossSettingsCapture {
                 // Re-apply after refreshEngineHealth so an isolated capture
                 // without a live engine keeps the fixture store state.
                 seedBedrockCaptureState()
+                seedOpenRouterCaptureState()
             }
             window.contentView?.layoutSubtreeIfNeeded()
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) {
@@ -110,6 +123,17 @@ enum BossSettingsCapture {
         try? FileManager.default.removeItem(atPath: path)
         if state == "stored" {
             try? APIKeyStore.saveBedrockBearerToken("test-token-not-real")
+        }
+    }
+
+    /// The OpenRouter counterpart of `seedBedrockCaptureState()`.
+    private static func seedOpenRouterCaptureState() {
+        guard let state = parseOpenRouterState(from: CommandLine.arguments) else { return }
+        let path = NSTemporaryDirectory() + "boss-capture-openrouter-key-\(UUID().uuidString)"
+        setenv(APIKeyStore.openRouterFileOverrideEnvVar, path, 1)
+        try? FileManager.default.removeItem(atPath: path)
+        if state == "stored" {
+            try? APIKeyStore.saveOpenRouterApiKey("test-key-not-real")
         }
     }
 }

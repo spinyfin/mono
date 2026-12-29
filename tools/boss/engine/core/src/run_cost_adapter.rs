@@ -43,7 +43,12 @@ struct WorkDbRunCostPersistence<'a> {
 }
 
 impl boss_run_cost_capture::RunCostPersistence for WorkDbRunCostPersistence<'_> {
-    fn bedrock_usage_capture_enabled(&self) -> Result<bool, CaptureError> {
+    fn opencode_usage_capture_enabled(&self, execution_id: &str) -> Result<bool, CaptureError> {
+        let is_openrouter = crate::driver_transcript::driver_for_spawned_execution(self.work_db, execution_id)
+            .is_some_and(|driver| driver.descriptor().name == boss_protocol::DRIVER_SLUG_OPENROUTER);
+        if is_openrouter {
+            return Ok(boss_engine_driver::opencode::openrouter::enabled());
+        }
         let value = self
             .work_db
             .get_metadata(boss_feature_flags::BEDROCK_USAGE_CAPTURE_FLAG)
@@ -96,6 +101,16 @@ impl boss_run_cost_capture::RunCostPersistence for WorkDbRunCostPersistence<'_> 
     ) -> Result<bool, CaptureError> {
         self.work_db
             .sync_run_turn_timings(execution_id, records, subagents_incomplete, full_replacement)
+            .map_err(|error| CaptureError::Transient(error.to_string()))
+    }
+
+    fn sync_provider_requests(
+        &self,
+        execution_id: &str,
+        records: &[boss_engine_storage_values::provider_requests::ProviderRequestRecord],
+    ) -> Result<bool, CaptureError> {
+        self.work_db
+            .sync_provider_requests(execution_id, records)
             .map_err(|error| CaptureError::Transient(error.to_string()))
     }
 }

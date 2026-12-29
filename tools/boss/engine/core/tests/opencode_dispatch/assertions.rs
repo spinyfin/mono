@@ -1,6 +1,10 @@
 use anyhow::{Context, Result, ensure};
+use boss_engine::work::WorkDb;
 use serde_json::Value;
-use std::{fs, path::Path};
+use std::{
+    fs,
+    path::{Path, PathBuf},
+};
 
 pub fn assert_model_request(state: &Path) -> Result<()> {
     let peer: Value = serde_json::from_slice(&fs::read(state)?)?;
@@ -49,4 +53,102 @@ pub fn assert_successful_prompt(journal: &Path) -> Result<()> {
         }
     }
     anyhow::bail!("no successful reply to the initial prompt in {}", journal.display())
+}
+
+pub fn assert_openrouter_request(state: &Path) -> Result<()> {
+    let peer: Value = serde_json::from_slice(&fs::read(state)?)?;
+    // The peer records an error for a wrong path, key, model or provider policy.
+    ensure!(peer["errors"] == serde_json::json!([]), "{peer}");
+    ensure!(
+        peer["requests"]
+            .as_array()
+            .context("request bodies")?
+            .iter()
+            .any(|request| request["messages"]
+                .as_array()
+                .is_some_and(|messages| messages.iter().any(|message| message["role"] == "user"
+                    && message["content"].to_string().contains("Reply with contract complete")))),
+        "dispatched brief did not reach the model: {peer}"
+    );
+    Ok(())
+}
+
+/// The recorded telemetry and token columns must agree with what the peer served:
+/// one rate limit, then successes that each report the mock's default usage.
+pub fn assert_recorded_openrouter_run(db: &WorkDb, execution_id: &str, state: &Path) -> Result<()> {
+    let peer: Value = serde_json::from_slice(&fs::read(state)?)?;
+    let served = i64::try_from(peer["requests"].as_array().context("request bodies")?.len())?;
+    let succeeded = served - 1;
+    ensure!(succeeded >= 1, "no successful request: {peer}");
+
+    let rows = db.provider_requests_for_execution(execution_id)?;
+    let recorded: Vec<_> = rows
+        .iter()
+        .map(|(_, row)| {
+            (
+                row.serving_provider.as_str(),
+                [row.requests, row.throttled, row.failed, row.uncosted],
+                [
+                    row.prompt_tokens,
+                    row.cached_tokens,
+                    row.cache_write_tokens,
+                    row.completion_tokens,
+                ],
+                row.reported_cost_nanos,
+            )
+        })
+        .collect();
+    let expected = vec![
+        ("", [1, 1, 1, 0], [0, 0, 0, 0], 0),
+        (
+            "Morph",
+            [succeeded, 0, 0, 0],
+            [100 * succeeded, 60 * succeeded, 0, 20 * succeeded],
+            123_450 * succeeded,
+        ),
+    ];
+    ensure!(recorded == expected, "provider requests {recorded:?} != {expected:?}");
+    ensure!(rows.iter().all(|(_, row)| row.gateway == "openrouter"), "{rows:?}");
+
+    let runs = db.cost_records_for_window(0, i64::MAX)?;
+    let run = runs
+        .iter()
+        .find(|run| run.execution_id == execution_id)
+        .context("recorded run")?;
+    // Stored input is gross (it includes the cache read) and output includes reasoning.
+    let tokens = [
+        run.input_tokens,
+        run.cache_read_tokens,
+        run.cache_creation_tokens,
+        run.output_tokens,
+    ];
+    let expected = [100, 60, 0, 20].map(|per_request| Some(per_request * succeeded));
+    ensure!(tokens == expected, "run tokens {tokens:?} != {expected:?}");
+    Ok(())
+}
+
+/// Fail when the key appears in any file under `root` other than the allowed ones.
+pub fn assert_secret_only_in(root: &Path, secret: &str, allowed: &[PathBuf]) -> Result<()> {
+    let mut pending = vec![root.to_path_buf()];
+    let mut searched = 0;
+    while let Some(directory) = pending.pop() {
+        for entry in fs::read_dir(&directory)? {
+            let entry = entry?;
+            let kind = entry.file_type()?;
+            let path = entry.path();
+            if kind.is_dir() {
+                pending.push(path);
+            } else if kind.is_file() && !allowed.contains(&path) {
+                let contents = fs::read(&path)?;
+                ensure!(
+                    !contents.windows(secret.len()).any(|window| window == secret.as_bytes()),
+                    "the key leaked into {}",
+                    path.display()
+                );
+                searched += 1;
+            }
+        }
+    }
+    ensure!(searched > 0, "nothing searched under {}", root.display());
+    Ok(())
 }

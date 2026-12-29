@@ -654,6 +654,30 @@ access group — app and engine signed with the same team and group — and
 must not silently fall back to the old file. There is no automatic
 migration between the two backends.
 
+## OpenRouter API key and recorded run data
+
+The OpenRouter key has its own `APIKeyStore` account
+(`APIKeyStore.openRouterApiKeyAccount`, `BOSS_OPENROUTER_API_KEY`) and follows
+the Bedrock token's contract above: saved, replaced and cleared in **Settings →
+Engine → OpenRouter**, never injected into the engine environment, no engine
+restart, and read by the engine on each OpenRouter launch from
+`$HOME/Library/Application Support/Boss/openrouter-api-key`
+(`BOSS_OPENROUTER_KEY_FILE` overrides the path for tests and screenshot
+captures). Settings shows only whether a key is stored.
+
+Each OpenRouter run records its tokens like any other run, plus one
+`run_provider_requests` row per `(run_id, gateway, serving_provider)`:
+`requests`, `throttled`, `failed` (includes throttled), `uncosted` (successful
+responses with no reported cost), the four token sums and `reported_cost_nanos`
+(billionths of a dollar). Responses that named no provider use an empty
+`serving_provider`. The reported cost excludes OpenRouter's 5.5% card-purchase
+fee. Recording is gated by the `openrouter_opencode_acp` flag, not by
+`bedrock_usage_capture`.
+
+Nothing is sent to OpenRouter until a key is stored and a task is pinned to
+`openrouter`. Before the first pin, set the OpenRouter account to "ZDR only" and
+run the [live check](designs/openrouter-trial-deepseek-v4-1-flash-workers-on-the-opencode-driver.md#live-check-opt-in-run-by-the-repo-owner).
+
 ## Kiro setup and zero-allocation rollout
 
 Kiro is registered but ships with **zero allocated traffic**. Existing saved settings decode a missing `kiro` share as zero; existing percentages and selection buckets remain unchanged. Production allocation remains off until end-to-end acceptance and explicit enablement by the repo owner. An explicit pin can select Kiro at 0%; remote hosts remain ineligible even with a pin or a positive share. The live gate, isolated-engine observations, and failed live items are recorded in the [Kiro acceptance ledger](designs/kiro-driver-acceptance-ledger.md).
