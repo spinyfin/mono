@@ -1,0 +1,298 @@
+//! Typed host operations; the engine owns registry writes and provisioning.
+
+use crate::OperatorRuntime;
+use crate::host_lifecycle::{apply_provision_outcome, get_host, host_error, require_host};
+use boss_client_grpc::auth_interceptor::CallerIdentity;
+use boss_client_grpc::{AuthMode, LocalAccess, MethodPolicy, disabled_by_flag_status};
+use boss_feature_flags::{CLIENT_OPERATOR_API_FLAG, OPERATOR_HOST_PROVISIONING_FLAG};
+use boss_protocol::{CoordinatorAccess, FrontendRequest, WrapperPushOutcome};
+use boss_protocol_client_convert::{host_to_proto, wrapper_push_to_proto};
+use boss_protocol_client_operator::v1::{self as proto, settings_service_server::SettingsService};
+use std::sync::Arc;
+use tonic::{Request, Response, Status};
+
+pub const POLICIES: &[MethodPolicy] = &[
+    MethodPolicy {
+        path: "/boss.client.v1.SettingsService/ListHosts",
+        auth_mode: AuthMode::Standard,
+        device_allowed: false,
+        local_access: LocalAccess::CoordinatorPolicy {
+            access: CoordinatorAccess::Allow,
+            is_read: true,
+        },
+        kill_switch: Some(CLIENT_OPERATOR_API_FLAG),
+    },
+    MethodPolicy {
+        path: "/boss.client.v1.SettingsService/GetHost",
+        auth_mode: AuthMode::Standard,
+        device_allowed: false,
+        local_access: LocalAccess::CoordinatorPolicy {
+            access: CoordinatorAccess::Allow,
+            is_read: true,
+        },
+        kill_switch: Some(CLIENT_OPERATOR_API_FLAG),
+    },
+    MethodPolicy {
+        path: "/boss.client.v1.SettingsService/AddHost",
+        auth_mode: AuthMode::Standard,
+        device_allowed: false,
+        local_access: LocalAccess::CoordinatorPolicy {
+            access: CoordinatorAccess::Allow,
+            is_read: false,
+        },
+        kill_switch: Some(CLIENT_OPERATOR_API_FLAG),
+    },
+    MethodPolicy {
+        path: "/boss.client.v1.SettingsService/ProbeHost",
+        auth_mode: AuthMode::Standard,
+        device_allowed: false,
+        local_access: LocalAccess::CoordinatorPolicy {
+            access: CoordinatorAccess::Allow,
+            is_read: false,
+        },
+        kill_switch: Some(CLIENT_OPERATOR_API_FLAG),
+    },
+    MethodPolicy {
+        path: "/boss.client.v1.SettingsService/RemoveHost",
+        auth_mode: AuthMode::Standard,
+        device_allowed: false,
+        local_access: LocalAccess::CoordinatorPolicy {
+            access: CoordinatorAccess::Allow,
+            is_read: false,
+        },
+        kill_switch: Some(CLIENT_OPERATOR_API_FLAG),
+    },
+    MethodPolicy {
+        path: "/boss.client.v1.SettingsService/SetHostEnabled",
+        auth_mode: AuthMode::Standard,
+        device_allowed: false,
+        local_access: LocalAccess::CoordinatorPolicy {
+            access: CoordinatorAccess::Allow,
+            is_read: false,
+        },
+        kill_switch: Some(CLIENT_OPERATOR_API_FLAG),
+    },
+    MethodPolicy {
+        path: "/boss.client.v1.SettingsService/UpdateHostTags",
+        auth_mode: AuthMode::Standard,
+        device_allowed: false,
+        local_access: LocalAccess::CoordinatorPolicy {
+            access: CoordinatorAccess::Allow,
+            is_read: false,
+        },
+        kill_switch: Some(CLIENT_OPERATOR_API_FLAG),
+    },
+];
+
+#[derive(Clone)]
+pub struct SettingsServiceImpl {
+    runtime: Arc<dyn OperatorRuntime>,
+}
+
+impl SettingsServiceImpl {
+    pub fn new(runtime: Arc<dyn OperatorRuntime>) -> Self {
+        Self { runtime }
+    }
+
+    fn admit<T>(&self, request: &Request<T>, legacy: FrontendRequest) -> Result<(), Status> {
+        let pid = match request.extensions().get::<CallerIdentity>() {
+            Some(CallerIdentity::LocalUnix { credentials, .. }) => credentials.pid,
+            _ => return Err(Status::permission_denied("local operator connection required")),
+        };
+        self.runtime.admit_local_request(pid, &legacy).map_err(|error| *error)
+    }
+
+    fn require_provisioning(&self) -> Result<(), Status> {
+        if self.runtime.host_provisioning_enabled() {
+            Ok(())
+        } else {
+            Err(disabled_by_flag_status(OPERATOR_HOST_PROVISIONING_FLAG))
+        }
+    }
+}
+
+#[tonic::async_trait]
+impl SettingsService for SettingsServiceImpl {
+    async fn list_hosts(
+        &self,
+        request: Request<proto::ListHostsRequest>,
+    ) -> Result<Response<proto::ListHostsResponse>, Status> {
+        self.admit(&request, FrontendRequest::ListHosts)?;
+        let db = self.runtime.read_db().map_err(|e| *e)?;
+        let hosts = crate::host_lifecycle::list_hosts(&db, request.get_ref().only_enabled)
+            .map_err(|e| *e)?
+            .iter()
+            .map(host_to_proto)
+            .collect();
+        Ok(Response::new(proto::ListHostsResponse { hosts }))
+    }
+
+    async fn get_host(
+        &self,
+        request: Request<proto::GetHostRequest>,
+    ) -> Result<Response<proto::GetHostResponse>, Status> {
+        self.admit(
+            &request,
+            FrontendRequest::GetHost {
+                id: request.get_ref().id.clone(),
+            },
+        )?;
+        let db = self.runtime.read_db().map_err(|e| *e)?;
+        let host = get_host(&db, &request.get_ref().id).map_err(|e| *e)?;
+        Ok(Response::new(proto::GetHostResponse {
+            host: host.as_ref().map(host_to_proto),
+        }))
+    }
+
+    async fn add_host(
+        &self,
+        request: Request<proto::AddHostRequest>,
+    ) -> Result<Response<proto::AddHostResponse>, Status> {
+        let body = request.get_ref();
+        self.admit(
+            &request,
+            FrontendRequest::AddHost {
+                id: body.id.clone(),
+                ssh_target: body.ssh_target.clone(),
+                pool_size: body.pool_size,
+                tags: body.tags.clone(),
+            },
+        )?;
+        self.require_provisioning()?;
+        let body = request.into_inner();
+        let runtime = self.runtime.clone();
+        // Once accepted, finish recording the provisioning result even if the caller disconnects.
+        let result = tokio::spawn(async move {
+            let db = runtime.host_db();
+            let provisioning = if body.skip_wrapper_push {
+                None
+            } else {
+                Some(runtime.provision_host(&body.id, &body.ssh_target))
+            };
+            let (host, outcome) = crate::host_lifecycle::add_host(
+                &db,
+                &body.id,
+                &body.ssh_target,
+                body.pool_size,
+                &body.tags,
+                provisioning,
+            )
+            .await?;
+            let wrapper_push = outcome.as_ref().map(wrapper_push_to_proto);
+            Ok::<_, Box<Status>>(proto::AddHostResponse {
+                host: Some(host_to_proto(&host)),
+                wrapper_push,
+            })
+        })
+        .await
+        .map_err(|e| Status::internal(e.to_string()))?
+        .map_err(|e| *e)?;
+        Ok(Response::new(result))
+    }
+
+    async fn probe_host(
+        &self,
+        request: Request<proto::ProbeHostRequest>,
+    ) -> Result<Response<proto::ProbeHostResponse>, Status> {
+        self.require_provisioning()?;
+        let id = request.into_inner().id;
+        let runtime = self.runtime.clone();
+        let result = tokio::spawn(async move {
+            let db = runtime.host_db();
+            let host = get_host(&db, &id)?.ok_or_else(|| Box::new(Status::not_found("host not found")))?;
+            let target = host.ssh_target.ok_or_else(|| {
+                Box::new(Status::failed_precondition(
+                    "the built-in local host does not need remote probing",
+                ))
+            })?;
+            let outcome = runtime.provision_host(&id, &target).await;
+            apply_provision_outcome(&db, &id, &outcome);
+            if matches!(outcome, WrapperPushOutcome::Ok { .. }) {
+                db.set_host_enabled(&id, true).map_err(host_error)?;
+            }
+            let host = require_host(&db, &id)?;
+            Ok::<_, Box<Status>>(proto::ProbeHostResponse {
+                host: Some(host_to_proto(&host)),
+                wrapper_push: Some(wrapper_push_to_proto(&outcome)),
+            })
+        })
+        .await
+        .map_err(|e| Status::internal(e.to_string()))?
+        .map_err(|e| *e)?;
+        Ok(Response::new(result))
+    }
+
+    async fn remove_host(
+        &self,
+        request: Request<proto::RemoveHostRequest>,
+    ) -> Result<Response<proto::RemoveHostResponse>, Status> {
+        self.admit(
+            &request,
+            FrontendRequest::RemoveHost {
+                id: request.get_ref().id.clone(),
+            },
+        )?;
+        let id = request.into_inner().id;
+        self.runtime.host_db().remove_host(&id).map_err(|e| *host_error(e))?;
+        Ok(Response::new(proto::RemoveHostResponse { id }))
+    }
+
+    async fn set_host_enabled(
+        &self,
+        request: Request<proto::SetHostEnabledRequest>,
+    ) -> Result<Response<proto::SetHostEnabledResponse>, Status> {
+        let body = request.get_ref();
+        self.admit(
+            &request,
+            FrontendRequest::SetHostEnabled {
+                id: body.id.clone(),
+                enabled: body.enabled,
+            },
+        )?;
+        let db = self.runtime.host_db();
+        db.set_host_enabled(&body.id, body.enabled)
+            .map_err(|e| *host_error(e))?;
+        let host = require_host(&db, &body.id).map_err(|e| *e)?;
+        Ok(Response::new(proto::SetHostEnabledResponse {
+            host: Some(host_to_proto(&host)),
+        }))
+    }
+
+    async fn update_host_tags(
+        &self,
+        request: Request<proto::UpdateHostTagsRequest>,
+    ) -> Result<Response<proto::UpdateHostTagsResponse>, Status> {
+        let body = request.get_ref();
+        // Admit every carried request before performing any writes.
+        for tag in &body.add {
+            self.admit(
+                &request,
+                FrontendRequest::AddHostTag {
+                    host_id: body.id.clone(),
+                    tag: tag.clone(),
+                },
+            )?;
+        }
+        for tag in &body.remove {
+            self.admit(
+                &request,
+                FrontendRequest::RemoveHostTag {
+                    host_id: body.id.clone(),
+                    tag: tag.clone(),
+                },
+            )?;
+        }
+        let db = self.runtime.host_db();
+        for tag in &body.add {
+            db.add_user_host_capability(&body.id, tag).map_err(|e| *host_error(e))?;
+        }
+        for tag in &body.remove {
+            db.remove_user_host_capability(&body.id, tag)
+                .map_err(|e| *host_error(e))?;
+        }
+        let host = require_host(&db, &body.id).map_err(|e| *e)?;
+        Ok(Response::new(proto::UpdateHostTagsResponse {
+            host: Some(host_to_proto(&host)),
+        }))
+    }
+}

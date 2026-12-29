@@ -2,11 +2,15 @@
 //! client router. Kept separate from `client-grpc` so operator handlers evolve
 //! without recompiling transport, TLS, or mobile stream code.
 
+pub mod host_lifecycle;
+pub mod settings_hosts;
 pub mod work_catalog_service;
 
 use std::sync::Arc;
 
 use boss_client_grpc::{ExtraServices, MethodPolicy};
+use boss_protocol::{FrontendRequest, WrapperPushOutcome};
+use boss_protocol_client_operator::v1::settings_service_server::SettingsServiceServer;
 use boss_protocol_client_operator::v1::work_catalog_service_server::WorkCatalogServiceServer;
 use boss_work_db::WorkDb;
 use tonic::Status;
@@ -21,6 +25,15 @@ pub trait OperatorRuntime: Send + Sync {
     /// Open a read connection for database-backed queries that do not queue
     /// behind the ordered request lane.
     fn read_db(&self) -> Result<WorkDb, Box<Status>>;
+
+    /// Apply the legacy frontend socket's admission decision for an operator
+    /// RPC carrying an internal [`FrontendRequest`].
+    fn admit_local_request(&self, peer_pid: Option<i32>, request: &FrontendRequest) -> Result<(), Box<Status>>;
+
+    /// The engine-owned writer, retaining its event bus and connection pool.
+    fn host_db(&self) -> WorkDb;
+    fn host_provisioning_enabled(&self) -> bool;
+    async fn provision_host(&self, id: &str, ssh_target: &str) -> WrapperPushOutcome;
 }
 
 /// Operator services and their composed caller policies.
@@ -37,6 +50,7 @@ impl OperatorServices {
     pub fn all_policies() -> Vec<MethodPolicy> {
         let mut policies = Vec::new();
         policies.extend_from_slice(work_catalog_service::POLICIES);
+        policies.extend_from_slice(settings_hosts::POLICIES);
         policies
     }
 }
@@ -54,5 +68,12 @@ impl ExtraServices for OperatorServices {
                 .max_encoding_message_size(limit);
         }
         builder.add_service(work_catalog);
+        let mut settings = SettingsServiceServer::new(settings_hosts::SettingsServiceImpl::new(self.runtime.clone()));
+        if let Some(limit) = max_frame_bytes {
+            settings = settings
+                .max_decoding_message_size(limit)
+                .max_encoding_message_size(limit);
+        }
+        builder.add_service(settings);
     }
 }

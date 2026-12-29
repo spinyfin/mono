@@ -209,10 +209,42 @@ impl ApiClient {
         F: FnMut() -> Fut,
         Fut: Future<Output = Result<T, Status>>,
     {
+        self.call_outcome_with_error_text(method_path, call, false).await
+    }
+
+    /// Preserve an existing command's domain-error text while retaining the
+    /// shared transport, permission, retry, and disabled-by-flag handling.
+    pub(crate) async fn call_domain_outcome<T, F, Fut>(&self, method_path: &str, call: F) -> Result<ApiCallOutcome<T>>
+    where
+        F: FnMut() -> Fut,
+        Fut: Future<Output = Result<T, Status>>,
+    {
+        self.call_outcome_with_error_text(method_path, call, true).await
+    }
+
+    async fn call_outcome_with_error_text<T, F, Fut>(
+        &self,
+        method_path: &str,
+        call: F,
+        preserve_domain_text: bool,
+    ) -> Result<ApiCallOutcome<T>>
+    where
+        F: FnMut() -> Fut,
+        Fut: Future<Output = Result<T, Status>>,
+    {
         let level = method_idempotency(method_path);
-        self.invoke_outcome(level, call)
-            .await
-            .map_err(|status| self.explain_for_method(method_path, level, *status))
+        self.invoke_outcome(level, call).await.map_err(|status| {
+            if preserve_domain_text
+                && matches!(
+                    status.code(),
+                    Code::InvalidArgument | Code::NotFound | Code::AlreadyExists | Code::FailedPrecondition
+                )
+            {
+                anyhow!(status.message().to_owned())
+            } else {
+                self.explain_for_method(method_path, level, *status)
+            }
+        })
     }
 
     /// Like [`Self::call_outcome`], but returns a non-disabled engine status

@@ -36,6 +36,7 @@ mod focus;
 mod homes;
 mod host_load;
 mod hosts;
+mod hosts_api;
 mod live_status_display;
 mod merge_clicks;
 mod pause;
@@ -1595,37 +1596,51 @@ async fn dispatch(cli: Cli) -> Result<()> {
                     skip_wrapper_push,
                     state_root,
                 },
-        } => hosts::hosts_add(cli.json, state_root, id, ssh_target, pool_size, tags, skip_wrapper_push).await,
+        } => {
+            hosts::hosts_add(
+                &cli.socket_path,
+                cli.json,
+                state_root,
+                boss_protocol_client_operator::v1::AddHostRequest {
+                    id,
+                    ssh_target,
+                    pool_size,
+                    tags,
+                    skip_wrapper_push,
+                },
+            )
+            .await
+        }
         Command::Hosts {
             action: hosts::HostsAction::List { enabled, state_root },
-        } => hosts::hosts_list(cli.json, state_root, enabled),
+        } => hosts::hosts_list(&cli.socket_path, cli.json, state_root, enabled).await,
         Command::Hosts {
             action: hosts::HostsAction::Show { id, state_root },
-        } => hosts::hosts_show(cli.json, state_root, id),
+        } => hosts::hosts_show(&cli.socket_path, cli.json, state_root, id).await,
         Command::Hosts {
             action: hosts::HostsAction::Probe { id, state_root },
-        } => hosts::hosts_probe(cli.json, state_root, id).await,
+        } => hosts::hosts_probe(&cli.socket_path, cli.json, state_root, id).await,
         Command::Hosts {
             action:
                 hosts::HostsAction::Tag {
                     action: hosts::HostsTagAction::Add { id, tags, state_root },
                 },
-        } => hosts::hosts_tag_add(cli.json, state_root, id, tags),
+        } => hosts::hosts_tag_add(&cli.socket_path, cli.json, state_root, id, tags).await,
         Command::Hosts {
             action:
                 hosts::HostsAction::Tag {
                     action: hosts::HostsTagAction::Remove { id, tags, state_root },
                 },
-        } => hosts::hosts_tag_remove(cli.json, state_root, id, tags),
+        } => hosts::hosts_tag_remove(&cli.socket_path, cli.json, state_root, id, tags).await,
         Command::Hosts {
             action: hosts::HostsAction::Enable { id, state_root },
-        } => hosts::hosts_set_enabled(cli.json, state_root, id, true),
+        } => hosts::hosts_set_enabled(&cli.socket_path, cli.json, state_root, id, true).await,
         Command::Hosts {
             action: hosts::HostsAction::Disable { id, state_root },
-        } => hosts::hosts_set_enabled(cli.json, state_root, id, false),
+        } => hosts::hosts_set_enabled(&cli.socket_path, cli.json, state_root, id, false).await,
         Command::Hosts {
             action: hosts::HostsAction::Remove { id, state_root },
-        } => hosts::hosts_remove(cli.json, state_root, id),
+        } => hosts::hosts_remove(&cli.socket_path, cli.json, state_root, id).await,
         Command::Executions {
             action:
                 ExecutionsAction::Cancel {

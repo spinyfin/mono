@@ -1,5 +1,14 @@
 use serde::{Deserialize, Serialize};
 
+/// Result of installing the remote wrapper and discovering host capabilities.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum WrapperPushOutcome {
+    Ok { version: String, capabilities: Vec<String> },
+    Skipped { reason: String },
+    Failed { kind: String, detail: String },
+}
+
 /// One registered host plus all its current capabilities.
 /// Wire type for [`FrontendEvent::HostsList`], [`FrontendEvent::HostResult`],
 /// and [`FrontendEvent::HostUpdated`].

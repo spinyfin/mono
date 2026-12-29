@@ -4,7 +4,7 @@ exports_files(["Cargo.toml"])
 
 rust_library(
     name = "protocol-client-convert",
-    srcs = ["src/lib.rs"],
+    srcs = glob(["src/**/*.rs"]),
     crate_name = "boss_protocol_client_convert",
     crate_root = "src/lib.rs",
     edition = "2024",
