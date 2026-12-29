@@ -44,7 +44,7 @@ final class MergingTabTests: XCTestCase {
 
     func testTransitionsKeepLiveDetailIdentityAndExactlyOneList() async throws {
         let (frames, continuation) = AsyncStream<Boss_Client_V1_NavigatorFrame>.makeStream()
-        let board = WorkBoardViewModel(transport: MergingTransport(frames: frames))
+        let board = WorkBoardViewModel(selectionStore: MemoryProductSelectionStore(), transport: MergingTransport(frames: frames))
         board.selectProduct("alpha")
         board.activate()
         defer { continuation.finish(); board.stop() }
@@ -93,7 +93,7 @@ final class MergingTabTests: XCTestCase {
 
     func testMergingSortsAcrossSectionsAndNoDataFallsBack() async throws {
         let (frames, continuation) = AsyncStream<Boss_Client_V1_NavigatorFrame>.makeStream()
-        let board = WorkBoardViewModel(transport: MergingTransport(frames: frames))
+        let board = WorkBoardViewModel(selectionStore: MemoryProductSelectionStore(), transport: MergingTransport(frames: frames))
         board.selectProduct("alpha")
         board.activate()
         defer { continuation.finish(); board.stop() }
@@ -129,7 +129,7 @@ final class MergingTabTests: XCTestCase {
     func testEmptyProductDistinguishesMergeSupport() async throws {
         for supported in [false, true] {
             let (frames, continuation) = AsyncStream<Boss_Client_V1_NavigatorFrame>.makeStream()
-            let board = WorkBoardViewModel(transport: MergingTransport(frames: frames, supportsMerge: supported))
+            let board = WorkBoardViewModel(selectionStore: MemoryProductSelectionStore(), transport: MergingTransport(frames: frames, supportsMerge: supported))
             board.selectProduct("empty")
             board.activate()
             var frame = Boss_Client_V1_NavigatorFrame()
