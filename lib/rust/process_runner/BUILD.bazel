@@ -15,6 +15,7 @@ rust_library(
         "//tools/changelog:__pkg__",
         "//tools/cube:__pkg__",
         "//tools/release:__pkg__",
+        "//tools/testflight:__pkg__",
     ],
     deps = all_crate_deps(
         cargo_only = True,

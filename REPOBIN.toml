@@ -29,3 +29,6 @@ target = "//tools/hood:hood"
 
 [tools.release]
 target = "//tools/release:release"
+
+[tools.testflight]
+target = "//tools/testflight:testflight"
