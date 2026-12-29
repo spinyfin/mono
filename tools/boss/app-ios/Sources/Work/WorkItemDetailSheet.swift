@@ -18,6 +18,7 @@ struct WorkItemDetailSheet: View {
     @State private var guideLoader: ReviewGuideLoader
     @State private var mergeController: MergeWhenReadyController
     @State private var secondaryGuideExpanded = false
+    @State private var captureScrollTarget: String?
 
     init(
         card: Boss_Client_V1_NavigatorCard,
@@ -33,49 +34,69 @@ struct WorkItemDetailSheet: View {
 
     var body: some View {
         NavigationStack {
-            List {
-                if isLoading && workItem == nil && displayCard.section == .ready {
-                    compactHeaderSection
-                    Section {
-                        HStack(spacing: 8) {
-                            ProgressView().controlSize(.small)
-                            Text("Loading…")
-                                .font(.subheadline)
-                                .foregroundStyle(.secondary)
+            ScrollViewReader { proxy in
+                List {
+                    if isLoading && workItem == nil && displayCard.section == .ready {
+                        compactHeaderSection
+                        Section {
+                            HStack(spacing: 8) {
+                                ProgressView().controlSize(.small)
+                                Text("Loading…")
+                                    .font(.subheadline)
+                                    .foregroundStyle(.secondary)
+                            }
+                            .padding(.vertical, 4)
                         }
-                        .padding(.vertical, 4)
+                    } else if leadsWithGuide {
+                        compactHeaderSection
+                        mergeDetailSection
+                        if WorkPresentation.isGuideWriting(summary) {
+                            generatingSection
+                        }
+                        guideSection
+                        collapsedBriefSection
+                    } else {
+                        headerSection
+                        mergeDetailSection
+                        statusSection
+                        if !displayActivities.isEmpty {
+                            activitiesSection
+                        }
+                        if WorkPresentation.isGuideWriting(summary) {
+                            generatingSection
+                        }
+                        if WorkPresentation.isGuideFailedWithoutVersion(summary) {
+                            failedSection
+                        }
+                        briefSection
+                        if offersSecondaryGuide {
+                            secondaryGuideSection
+                        }
                     }
-                } else if leadsWithGuide {
-                    compactHeaderSection
-                    mergeSection
-                    if WorkPresentation.isGuideWriting(summary) {
-                        generatingSection
-                    }
-                    guideSection
-                    collapsedBriefSection
-                } else {
-                    headerSection
-                    mergeSection
-                    statusSection
-                    if !displayActivities.isEmpty {
-                        activitiesSection
-                    }
-                    if WorkPresentation.isGuideWriting(summary) {
-                        generatingSection
-                    }
-                    if WorkPresentation.isGuideFailedWithoutVersion(summary) {
-                        failedSection
-                    }
-                    briefSection
-                    if offersSecondaryGuide {
-                        secondaryGuideSection
+                    actionsSection
+                }
+#if os(iOS)
+                .listStyle(.insetGrouped)
+#endif
+                .onChange(of: captureScrollTarget) { _, target in
+                    guard let target else { return }
+                    proxy.scrollTo(target, anchor: target == "work-detail-actions" ? .bottom : .center)
+                }
+                .onScrollGeometryChange(for: CGSize.self) { geometry in
+                    geometry.contentSize
+                } action: { _, _ in
+                    // Expanded markdown can finish layout after the first scroll.
+                    guard let target = captureScrollTarget else { return }
+                    proxy.scrollTo(target, anchor: target == "work-detail-actions" ? .bottom : .center)
+                }
+            }
+            .safeAreaInset(edge: .bottom, spacing: 0) {
+                if case let .visible(viewState) = mergeController.presentation {
+                    MergeWhenReadyBottomBarView(viewState: viewState) {
+                        mergeController.requestConfirmation()
                     }
                 }
-                actionsSection
             }
-#if os(iOS)
-            .listStyle(.insetGrouped)
-#endif
             .navigationTitle(navigationTitle)
 #if os(iOS)
             .navigationBarTitleDisplayMode(.inline)
@@ -107,6 +128,23 @@ struct WorkItemDetailSheet: View {
         .onChange(of: board.status) { _, _ in
             mergeController.observeStreamState()
         }
+        .onChange(of: mergeController.closeRequest) { _, request in
+            guard let request,
+                request.presentationID == mergeController.presentationID,
+                request.rootID == card.rootID
+            else { return }
+#if os(iOS)
+            UINotificationFeedbackGenerator().notificationOccurred(.success)
+            UIAccessibility.post(notification: .announcement, argument: NSAttributedString(
+                string: request.announcement,
+                attributes: [.accessibilitySpeechQueueAnnouncement: true]
+            ))
+#endif
+            dismiss()
+        }
+        .onDisappear {
+            mergeController.invalidatePresentation()
+        }
         .task(id: card.rootID) {
             await load()
         }
@@ -122,11 +160,9 @@ struct WorkItemDetailSheet: View {
         return card
     }
 
-    @ViewBuilder private var mergeSection: some View {
+    @ViewBuilder private var mergeDetailSection: some View {
         if case let .visible(viewState) = mergeController.presentation {
-            MergeWhenReadySectionView(viewState: viewState) {
-                mergeController.requestConfirmation()
-            }
+            MergeWhenReadyDetailSectionView(viewState: viewState)
         }
     }
 
@@ -307,6 +343,7 @@ struct WorkItemDetailSheet: View {
                 briefContent
             }
         }
+        .id("work-detail-brief")
     }
 
     @ViewBuilder private var briefContent: some View {
@@ -409,6 +446,7 @@ struct WorkItemDetailSheet: View {
                 text: displayedGuideMarkdown(guide, findings: guideLoader.findings),
                 replaceUnservedImages: true)
                 .padding(.vertical, 4)
+                .id("work-detail-guide-text")
         }
     }
 
@@ -440,6 +478,7 @@ struct WorkItemDetailSheet: View {
                     .frame(maxWidth: .infinity, alignment: .center)
             }
         }
+        .id("work-detail-actions")
     }
 
     private func labeledRow(_ label: String, _ value: String) -> some View {
@@ -479,6 +518,27 @@ struct WorkItemDetailSheet: View {
         if captureFlags.presentMergeConfirmation {
             try? await Task.sleep(for: .milliseconds(150))
             mergeController.requestConfirmation()
+        }
+        if captureFlags.triggerMergeSubmission {
+            mergeController.requestConfirmation()
+            if let pending = mergeController.pendingConfirmation {
+                mergeController.isShowingConfirmation = false
+                Task { await mergeController.confirmMerge(pending) }
+            }
+        }
+        if captureFlags.initialScrollPosition != nil, offersSecondaryGuide {
+            secondaryGuideExpanded = true
+            await guideLoader.load()
+        }
+        switch captureFlags.initialScrollPosition {
+        case .middle:
+            try? await Task.sleep(for: .milliseconds(150))
+            captureScrollTarget = "work-detail-guide-text"
+        case .end:
+            try? await Task.sleep(for: .milliseconds(150))
+            captureScrollTarget = "work-detail-actions"
+        case nil:
+            break
         }
     }
 }
