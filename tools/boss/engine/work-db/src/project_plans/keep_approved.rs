@@ -12,10 +12,12 @@
 
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 
-use super::{format_project_plan_decision_reason, load_project_plan_in_tx};
+use super::{active_project_plan_review_event_in_tx, format_project_plan_decision_reason, load_project_plan_in_tx};
 use crate::proposal_apply;
 use anyhow::Result;
-use boss_protocol::{ProjectPlan, ProjectPlanRecord, ProjectPlanReviewStatus, ProjectPlanValidationContext};
+use boss_protocol::{
+    ProjectPlan, ProjectPlanMergeDisclosures, ProjectPlanRecord, ProjectPlanReviewStatus, ProjectPlanValidationContext,
+};
 
 pub(crate) const PROJECT_PLAN_KEEP_APPROVED_ENTRIES_METADATA_KEY: &str = "project_plan_keep_approved_entries";
 
@@ -50,35 +52,84 @@ pub(super) struct Resubmission<'a> {
     pub now: &'a str,
 }
 
-/// If `previous` is approved and `submission` carries the same entries, keep
-/// the approval: rebind the stored plan to the new proposal, execution and PR
-/// head, supersede the older proposal envelope, and return the applied
-/// decision. The stored plan, review round, verdict and history are untouched,
-/// and no review event or owner card is created. Returns `None` when the
-/// normal submission path must run.
-pub(super) fn keep_approved_plan_in_tx(
+/// If `submission` carries the same entries as `previous`, keep the stored
+/// review state: rebind proposal, execution and PR head, and do not open a
+/// new series or queue a new review. Escalated plans are left to the caller.
+/// Approved rows also require the keep-approved kill switch. Non-approved
+/// unchanged rows require `delivery_fix_enabled` (the same-head shortcuts
+/// this generalizes). Returns `None` when the normal submission path must run.
+pub(super) fn rebind_if_unchanged_plan_in_tx(
     tx: &Transaction<'_>,
     previous: &ProjectPlanRecord,
     submission: &Resubmission<'_>,
+    delivery_fix_enabled: bool,
 ) -> Result<Option<proposal_apply::ApplyDecision>> {
-    if previous.review.status != ProjectPlanReviewStatus::Approved
-        || !same_plan_entries(&previous.plan, submission.plan)
-        || !keep_approved_entries_enabled(tx)?
-    {
+    if !same_plan_entries(&previous.plan, submission.plan) {
         return Ok(None);
     }
-    Ok(Some(rebind_approved_plan_in_tx(
-        tx,
-        previous,
-        submission,
-        "replaced by a resubmission of the same approved project plan entries",
-        "entries unchanged from the approved plan — approval kept, no new editorial review queued",
-    )?))
+    match previous.review.status {
+        ProjectPlanReviewStatus::Escalated => Ok(None),
+        ProjectPlanReviewStatus::Approved => {
+            let same_head = previous.pr_head_sha == submission.context.pr_head_sha;
+            if !keep_approved_entries_enabled(tx)? && !(delivery_fix_enabled && same_head) {
+                return Ok(None);
+            }
+            let (superseded_note, decision_note) = if same_head {
+                (
+                    "replaced by an identical project plan resubmission on the same PR head",
+                    "unchanged from approved plan on current PR head — no new editorial review queued",
+                )
+            } else {
+                (
+                    "replaced by a resubmission of the same approved project plan entries",
+                    "entries unchanged from the approved plan — approval kept, no new editorial review queued",
+                )
+            };
+            Ok(Some(rebind_current_review_in_tx(
+                tx,
+                previous,
+                submission,
+                superseded_note,
+                decision_note,
+            )?))
+        }
+        ProjectPlanReviewStatus::AwaitingMergeApproval
+        | ProjectPlanReviewStatus::Pending
+        | ProjectPlanReviewStatus::ChangesRequested => {
+            if !delivery_fix_enabled {
+                return Ok(None);
+            }
+            let (superseded_note, decision_note) = match previous.review.status {
+                ProjectPlanReviewStatus::AwaitingMergeApproval => (
+                    "replaced by a resubmission of the same reviewed project plan entries",
+                    "unchanged from reviewed plan — disclosures preserved for Merge signoff",
+                ),
+                ProjectPlanReviewStatus::Pending => (
+                    "replaced by an identical project plan resubmission",
+                    "unchanged from pending submission — existing editorial review remains active",
+                ),
+                ProjectPlanReviewStatus::ChangesRequested
+                | ProjectPlanReviewStatus::Approved
+                | ProjectPlanReviewStatus::Escalated => (
+                    "replaced by a resubmission of the same project plan entries",
+                    "unchanged plan entries — existing findings stand, no new editorial review queued",
+                ),
+            };
+            Ok(Some(rebind_current_review_in_tx(
+                tx,
+                previous,
+                submission,
+                superseded_note,
+                decision_note,
+            )?))
+        }
+    }
 }
 
-/// Rebind an approved plan without changing its review state or history.
-/// Both same-head deduplication and unchanged-entry submissions use this path.
-pub(super) fn rebind_approved_plan_in_tx(
+/// Rebind the stored plan without changing its review state, history, or
+/// series opener. Unchanged resubmissions (including a moved PR head) use
+/// this path so they cannot spend a person-requested revision's reset.
+pub(super) fn rebind_current_review_in_tx(
     tx: &Transaction<'_>,
     previous: &ProjectPlanRecord,
     submission: &Resubmission<'_>,
@@ -97,12 +148,34 @@ pub(super) fn rebind_approved_plan_in_tx(
            AND state = 'applied' AND id != ?2",
         params![design_task_id, submission.proposal_id, submission.now, superseded_note],
     )?;
+    let mut disclosures: Option<ProjectPlanMergeDisclosures> = previous.review.merge_disclosures.clone();
+    if let Some(disclosures) = disclosures.as_mut() {
+        disclosures.proposal_id = submission.proposal_id.to_owned();
+        if let Some(url) = submission.context.pr_url.as_ref() {
+            disclosures.reviewed_pr_url = url.clone();
+        }
+        if let Some(head) = submission.context.pr_head_sha.as_ref() {
+            disclosures.reviewed_pr_head_sha = head.clone();
+        }
+    }
+    let disclosures_json = disclosures.as_ref().map(serde_json::to_string).transpose()?;
+    let active_event_id = if previous.review.status == ProjectPlanReviewStatus::Pending {
+        active_project_plan_review_event_in_tx(tx, design_task_id)?
+    } else {
+        None
+    };
     tx.execute(
         "UPDATE project_plan_proposals
          SET proposal_id = ?2,
              submitted_execution_id = ?3,
              pr_url = ?4,
              pr_head_sha = ?5,
+             merge_disclosures_json = COALESCE(?7, merge_disclosures_json),
+             merge_approval_json = CASE
+                 WHEN ?8 = 'awaiting_merge_approval' THEN NULL
+                 ELSE merge_approval_json
+             END,
+             review_event_id = COALESCE(?9, review_event_id),
              updated_at = ?6
          WHERE design_task_id = ?1",
         params![
@@ -112,8 +185,20 @@ pub(super) fn rebind_approved_plan_in_tx(
             submission.context.pr_url,
             submission.context.pr_head_sha,
             submission.now,
+            disclosures_json,
+            previous.review.status.as_str(),
+            active_event_id.as_deref(),
         ],
     )?;
+    if let Some(event_id) = active_event_id.as_deref() {
+        tx.execute(
+            "UPDATE gatekeeper_events
+             SET proposal_id = ?2,
+                 execution_id = ?3
+             WHERE id = ?1",
+            params![event_id, submission.proposal_id, submission.execution_id],
+        )?;
+    }
     let updated = load_project_plan_in_tx(tx, design_task_id)?.unwrap_or_else(|| previous.clone());
     let reason = format_project_plan_decision_reason(&updated, Some(decision_note));
     Ok(proposal_apply::ApplyDecision::Applied(

@@ -40,6 +40,7 @@ use boss_protocol::{
     ProjectPlanReviewStatus, ProjectPlanReviewVerdict, ProjectPlanValidationContext,
 };
 
+pub(super) const REVIEW_SERIES_WORK_ITEM_MIGRATION_ID: &str = "20261229_1800_project_plan_review_series_work_item";
 pub(crate) const PROJECT_PLAN_REVIEW_DELIVERY_METADATA_KEY: &str = "project_plan_review_delivery";
 pub(crate) const PROJECT_PLAN_HUMAN_REVISION_REVIEW_ROUNDS_METADATA_KEY: &str =
     review_rounds::PROJECT_PLAN_HUMAN_REVISION_REVIEW_ROUNDS_METADATA_KEY;
@@ -136,6 +137,29 @@ pub(super) fn migrate_review_attempts(conn: &Connection) -> Result<()> {
             conn.execute_batch(&format!("ALTER TABLE project_plan_proposals ADD COLUMN {ddl}"))?;
         }
     }
+    Ok(())
+}
+
+/// Persist which work item opened the current editorial-review series so an
+/// unchanged resubmission can rebind `submitted_execution_id` without spending
+/// that revision's fresh round count.
+pub(super) fn migrate_review_series_work_item(conn: &Connection) -> Result<()> {
+    migrate_review_attempts(conn)?;
+    if !crate::schema_init::table_has_column(conn, "project_plan_proposals", "review_series_work_item_id")? {
+        conn.execute_batch(
+            "ALTER TABLE project_plan_proposals ADD COLUMN review_series_work_item_id TEXT
+             REFERENCES tasks(id) ON DELETE SET NULL",
+        )?;
+    }
+    conn.execute_batch(
+        "UPDATE project_plan_proposals
+         SET review_series_work_item_id = (
+             SELECT we.work_item_id FROM work_executions we
+             WHERE we.id = project_plan_proposals.submitted_execution_id
+         )
+         WHERE review_series_work_item_id IS NULL
+           AND review_status IN ('pending', 'changes_requested')",
+    )?;
     Ok(())
 }
 
@@ -377,7 +401,10 @@ fn load_project_plan_in_tx(conn: &Connection, design_task_id: &str) -> Result<Op
         .map_err(Into::into)
 }
 
-fn active_project_plan_review_event_in_tx(conn: &Connection, design_task_id: &str) -> Result<Option<String>> {
+pub(super) fn active_project_plan_review_event_in_tx(
+    conn: &Connection,
+    design_task_id: &str,
+) -> Result<Option<String>> {
     conn.query_row(
         "SELECT id
          FROM gatekeeper_events
@@ -675,6 +702,7 @@ fn mark_plan_escalated_in_tx(
             .reviewed_at(now)
             .reviewed_by(ACTOR)
             .escalated(true)
+            .maybe_series(Some(review_rounds::review_series_of_history(&stored.review.history)))
             .build(),
     );
     let history_json = serde_json::to_string(&history)?;
@@ -1574,6 +1602,33 @@ pub(crate) fn is_open_plan_escalation_question(tx: &Connection, question_id: &st
     .map_err(Into::into)
 }
 
+/// Close an escalated plan's owner card without recording an answer. Used when
+/// a distinct person-requested revision submits a changed plan.
+fn withdraw_escalation_card_as_superseded_in_tx(tx: &Connection, question_id: &str) -> Result<()> {
+    let work_item_id: Option<String> = tx
+        .query_row(
+            "SELECT work_item_id FROM operator_questions WHERE id = ?1",
+            [question_id],
+            |row| row.get(0),
+        )
+        .optional()?;
+    tx.execute(
+        "UPDATE operator_questions
+         SET status = 'withdrawn', withdrawn_reason = 'superseded_by_newer_plan'
+         WHERE id = ?1 AND status IN ('open', 'pending_gatekeeper')",
+        [question_id],
+    )?;
+    if let Some(work_item_id) = work_item_id {
+        tx.execute(
+            "UPDATE operator_question_links
+             SET status = 'withdrawn', withdrawn_reason = 'superseded_by_newer_plan'
+             WHERE (work_item_id = ?1 OR canonical_question_id = ?2) AND status = 'open'",
+            params![work_item_id, question_id],
+        )?;
+    }
+    Ok(())
+}
+
 /// Apply a valid project-plan proposal inside the submission transaction.
 /// Re-runs the authoritative validator against current DB state so a direct
 /// storage-layer caller cannot persist a plan the worker-facing path would
@@ -1637,15 +1692,30 @@ pub(super) fn apply_project_plan(
     }
 
     let previous = load_project_plan_in_tx(tx, &context.design_task_id)?;
+    let delivery_fix_enabled = project_plan_review_delivery_enabled(tx)?;
+    let series_work_item_id = review_rounds::review_series_work_item_id_in_tx(tx, &context.design_task_id)?;
     if flags.background_coordinator
         && let Some(ref prev) = previous
         && prev.review.status == ProjectPlanReviewStatus::Escalated
     {
-        let instruction = plan_wait_instruction(execution_receives_plan_decision_in_tx(tx, execution_id, prev)?);
-        return Ok(proposal_apply::ApplyDecision::Rejected(format!(
-            "The current project plan is escalated for an owner decision; \
-             wait for the owner's decision before submitting a replacement plan. {instruction}"
-        )));
+        let accept_person_requested_revision = delivery_fix_enabled
+            && review_rounds::human_revision_review_rounds_enabled(tx)?
+            && !keep_approved::same_plan_entries(&prev.plan, &payload.plan)
+            && review_rounds::person_requested_revision_starts_new_series(
+                tx,
+                execution_id,
+                series_work_item_id.as_deref(),
+            )?;
+        if !accept_person_requested_revision {
+            let instruction = plan_wait_instruction(execution_receives_plan_decision_in_tx(tx, execution_id, prev)?);
+            return Ok(proposal_apply::ApplyDecision::Rejected(format!(
+                "The current project plan is escalated for an owner decision; \
+                 wait for the owner's decision before submitting a replacement plan. {instruction}"
+            )));
+        }
+        if let Some(question_id) = prev.review.escalation_question_id.as_deref() {
+            withdraw_escalation_card_as_superseded_in_tx(tx, question_id)?;
+        }
     }
 
     if gated
@@ -1659,133 +1729,12 @@ pub(super) fn apply_project_plan(
         return Ok(proposal_apply::ApplyDecision::Rejected(reason));
     }
 
-    let delivery_fix_enabled = project_plan_review_delivery_enabled(tx)?;
-    if flags.background_coordinator
-        && delivery_fix_enabled
-        && let Some(ref prev) = previous
-        && prev.plan == payload.plan
-        && prev.pr_head_sha == context.pr_head_sha
-    {
-        if prev.review.status == ProjectPlanReviewStatus::Approved {
-            return keep_approved::rebind_approved_plan_in_tx(
-                tx,
-                prev,
-                &keep_approved::Resubmission {
-                    plan: &payload.plan,
-                    context: &context,
-                    execution_id,
-                    proposal_id,
-                    now,
-                },
-                "replaced by an identical project plan resubmission on the same PR head",
-                "unchanged from approved plan on current PR head — no new editorial review queued",
-            );
-        }
-        if prev.review.status == ProjectPlanReviewStatus::AwaitingMergeApproval
-            && project_plan_merge_approval_enabled(tx)?
-            && let Some(mut disclosures) = prev.review.merge_disclosures.clone()
-        {
-            disclosures.proposal_id = proposal_id.to_owned();
-            let disclosures_json = serde_json::to_string(&disclosures)?;
-            tx.execute(
-                "UPDATE worker_proposals
-                 SET state = 'superseded', decided_by = 'policy',
-                     decision_reason = 'replaced by an identical project plan resubmission on the same PR head',
-                     decided_at = ?3
-                 WHERE kind = 'project_plan' AND id IN (
-                     SELECT proposal_id FROM project_plan_proposals WHERE design_task_id = ?1
-                 )
-                   AND state = 'applied' AND id != ?2",
-                params![context.design_task_id, proposal_id, now],
-            )?;
-            tx.execute(
-                "UPDATE project_plan_proposals
-                 SET proposal_id = ?2,
-                     submitted_execution_id = ?3,
-                     pr_url = ?4,
-                     merge_disclosures_json = ?5,
-                     merge_approval_json = NULL,
-                     updated_at = ?6
-                 WHERE design_task_id = ?1",
-                params![
-                    context.design_task_id,
-                    proposal_id,
-                    execution_id,
-                    context.pr_url,
-                    disclosures_json,
-                    now
-                ],
-            )?;
-            let updated = load_project_plan_in_tx(tx, &context.design_task_id)?.unwrap_or_else(|| prev.clone());
-            let reason = format_project_plan_decision_reason(
-                &updated,
-                Some("unchanged from reviewed plan on current PR head — disclosures preserved for Merge signoff"),
-            );
-            return Ok(proposal_apply::ApplyDecision::Applied(
-                proposal_apply::ApplyOutcome::builder()
-                    .applied_ref(context.design_task_id)
-                    .decision_reason(reason)
-                    .build(),
-            ));
-        }
-        if prev.review.status == ProjectPlanReviewStatus::Pending
-            && let Some(active_event_id) = active_project_plan_review_event_in_tx(tx, &context.design_task_id)?
-        {
-            tx.execute(
-                "UPDATE worker_proposals
-                 SET state = 'superseded', decided_by = 'policy',
-                     decision_reason = 'replaced by an identical project plan resubmission on the same PR head',
-                     decided_at = ?3
-                 WHERE kind = 'project_plan' AND id IN (
-                     SELECT proposal_id FROM project_plan_proposals WHERE design_task_id = ?1
-                 )
-                   AND state = 'applied' AND id != ?2",
-                params![context.design_task_id, proposal_id, now],
-            )?;
-            tx.execute(
-                "UPDATE project_plan_proposals
-                 SET proposal_id = ?2,
-                     submitted_execution_id = ?3,
-                     pr_url = ?4,
-                     review_event_id = ?5,
-                     updated_at = ?6
-                 WHERE design_task_id = ?1",
-                params![
-                    context.design_task_id,
-                    proposal_id,
-                    execution_id,
-                    context.pr_url,
-                    active_event_id,
-                    now
-                ],
-            )?;
-            tx.execute(
-                "UPDATE gatekeeper_events
-                 SET proposal_id = ?2,
-                     execution_id = ?3
-                 WHERE id = ?1",
-                params![active_event_id, proposal_id, execution_id],
-            )?;
-            let updated = load_project_plan_in_tx(tx, &context.design_task_id)?.unwrap_or_else(|| prev.clone());
-            let reason = format_project_plan_decision_reason(
-                &updated,
-                Some("unchanged from pending submission on current PR head — existing editorial review remains active"),
-            );
-            return Ok(proposal_apply::ApplyDecision::Applied(
-                proposal_apply::ApplyOutcome::builder()
-                    .applied_ref(context.design_task_id)
-                    .decision_reason(reason)
-                    .build(),
-            ));
-        }
-    }
-
-    // An approval covers the plan's entries, not the PR head or the review
-    // rules in force when it was granted: an identical resubmission from a
-    // doc-only revision keeps it.
+    // Same entries, edges and merge-order hints are not a changed plan: a
+    // doc-only revision that only moves the PR head must not open a new
+    // series or spend a person-requested revision's reset.
     if flags.background_coordinator
         && let Some(ref prev) = previous
-        && let Some(decision) = keep_approved::keep_approved_plan_in_tx(
+        && let Some(decision) = keep_approved::rebind_if_unchanged_plan_in_tx(
             tx,
             prev,
             &keep_approved::Resubmission {
@@ -1795,6 +1744,7 @@ pub(super) fn apply_project_plan(
                 proposal_id,
                 now,
             },
+            delivery_fix_enabled,
         )?
     {
         return Ok(decision);
@@ -1806,10 +1756,11 @@ pub(super) fn apply_project_plan(
             let person_requested_reset = flags.background_coordinator
                 && delivery_fix_enabled
                 && review_rounds::human_revision_review_rounds_enabled(tx)?
+                && !keep_approved::same_plan_entries(&prev.plan, &payload.plan)
                 && review_rounds::person_requested_revision_starts_new_series(
                     tx,
                     execution_id,
-                    &prev.submitted_execution_id,
+                    series_work_item_id.as_deref(),
                 )?;
             let round = if !flags.background_coordinator {
                 0
@@ -1831,6 +1782,15 @@ pub(super) fn apply_project_plan(
                 }
             };
             (round, prev.review.history, person_requested_reset)
+        }
+    };
+
+    let series_opener = if person_requested_reset {
+        review_rounds::work_item_id_for_execution_in_tx(tx, execution_id)?
+    } else {
+        match series_work_item_id {
+            Some(id) => Some(id),
+            None => review_rounds::work_item_id_for_execution_in_tx(tx, execution_id)?,
         }
     };
 
@@ -1870,8 +1830,8 @@ pub(super) fn apply_project_plan(
               pr_head_sha, plan_json, created_at, updated_at,
               review_status, review_round, review_event_id, review_verdict,
               review_findings_json, review_summary, reviewed_at, reviewed_by,
-              escalation_question_id, review_history_json)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?7, 'pending', ?8, NULL, NULL, '[]', NULL, NULL, NULL, NULL, ?9)
+              escalation_question_id, review_history_json, review_series_work_item_id)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?7, 'pending', ?8, NULL, NULL, '[]', NULL, NULL, NULL, NULL, ?9, ?10)
          ON CONFLICT(design_task_id) DO UPDATE SET
              proposal_id = excluded.proposal_id,
              submitted_execution_id = excluded.submitted_execution_id,
@@ -1891,6 +1851,7 @@ pub(super) fn apply_project_plan(
              merge_disclosures_json = NULL,
              merge_approval_json = NULL,
              review_history_json = excluded.review_history_json,
+             review_series_work_item_id = excluded.review_series_work_item_id,
              review_attempts = 0,
              review_last_attempt_at = NULL",
         params![
@@ -1903,6 +1864,7 @@ pub(super) fn apply_project_plan(
             now,
             i64::from(next_round),
             history_json,
+            series_opener,
         ],
     )?;
 
@@ -2402,6 +2364,10 @@ pub(crate) fn resolve_project_plan_review_in_tx(
             .escalated(escalate)
             .plan_size(boss_plan_review::plan_size(&stored.plan))
             .maybe_convergence(assessment.cloned())
+            .maybe_series(Some(review_rounds::review_series_for_round(
+                &stored.review.history,
+                review_round,
+            )))
             .build(),
     );
     let history_json = serde_json::to_string(&history)?;
@@ -2673,6 +2639,7 @@ pub(crate) fn answer_escalation_in_tx(
             .reviewed_at(now)
             .reviewed_by(actor)
             .escalated(false)
+            .maybe_series(Some(review_rounds::review_series_of_history(&stored.review.history)))
             .build(),
     );
     let history_json = serde_json::to_string(&history)?;
@@ -2865,6 +2832,7 @@ pub(crate) fn dismiss_escalation_in_tx(
             .reviewed_at(now)
             .reviewed_by(actor)
             .escalated(false)
+            .maybe_series(Some(review_rounds::review_series_of_history(&stored.review.history)))
             .build(),
     );
     let history_json = serde_json::to_string(&history)?;

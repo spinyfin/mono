@@ -447,6 +447,10 @@ pub struct ProjectPlanReviewRound {
     pub plan_size: Option<ProjectPlanSize>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub convergence: Option<ProjectPlanConvergence>,
+    /// 1-based editorial-review series. Absent on rows written before this
+    /// field existed; callers infer it from history when needed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub series: Option<u32>,
 }
 
 /// Editorial review verdict, findings, and round tracking stored alongside a

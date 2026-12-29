@@ -113,7 +113,7 @@ fn unchanged_resubmission_is_refused_with_the_findings_and_not_counted() {
 }
 
 #[test]
-fn a_changed_plan_or_document_head_counts_as_a_new_round() {
+fn a_changed_plan_counts_as_a_new_round() {
     let (_dir, db, design, execution) = fixture();
     submit_flagged(&db, &design, &execution, &plan("A"), "head-1", gated());
     request_changes(&db, &design, &["Split the transport."]);
@@ -123,11 +123,14 @@ fn a_changed_plan_or_document_head_counts_as_a_new_round() {
     assert_eq!(stored(&db, &design).review.round, 2);
     request_changes(&db, &design, &["Split the transport."]);
 
-    // The head in the submission is the live one; the task column still says head-1.
+    // A moved document head with the same entries, edges and merge-order hints
+    // is not a changed plan: it keeps the current round and does not queue a
+    // new editorial review.
     let pushed_doc = submit_flagged(&db, &design, &execution, &plan("B"), "head-2", gated());
     assert_eq!(pushed_doc.state, ProposalState::Applied);
     let record = stored(&db, &design);
-    assert_eq!(record.review.round, 3);
+    assert_eq!(record.review.round, 2);
+    assert_eq!(record.review.status, ProjectPlanReviewStatus::ChangesRequested);
     assert_eq!(record.pr_head_sha.as_deref(), Some("head-2"));
 }
 
@@ -143,7 +146,9 @@ fn switching_the_gate_off_restores_review_of_both_submissions() {
 
     let unchanged = submit_flagged(&db, &design, &execution, &plan("A"), "head-1", off);
     assert_eq!(unchanged.state, ProposalState::Applied);
-    assert_eq!(stored(&db, &design).review.round, 2);
+    let record = stored(&db, &design);
+    assert_eq!(record.review.round, 1);
+    assert_eq!(record.review.status, ProjectPlanReviewStatus::ChangesRequested);
 }
 
 /// Quoting internal ids, section headings and line breaks must not stop the

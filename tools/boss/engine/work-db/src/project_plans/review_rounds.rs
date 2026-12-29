@@ -11,8 +11,9 @@ use rusqlite::{Connection, OptionalExtension};
 
 use anyhow::Result;
 use boss_protocol::{
-    AUTOMATIC_REVISION_PREFIXES, CREATED_VIA_BG_COORDINATOR, CREATED_VIA_ENGINE_AUTO,
-    CREATED_VIA_ENGINE_REVISION_RECONCILE, ProjectPlanReviewRound, ProjectPlanReviewStatus, TaskKind,
+    AUTOMATIC_REVISION_PREFIXES, CREATED_VIA_BG_COORDINATOR, CREATED_VIA_CONFLICT_RECOVERY_PREFIX,
+    CREATED_VIA_ENGINE_AUTO, CREATED_VIA_ENGINE_REVISION_RECONCILE, ProjectPlanReviewRound, ProjectPlanReviewStatus,
+    TaskKind,
 };
 
 pub(crate) const PROJECT_PLAN_HUMAN_REVISION_REVIEW_ROUNDS_METADATA_KEY: &str =
@@ -30,13 +31,31 @@ pub(crate) fn human_revision_review_rounds_enabled(conn: &Connection) -> Result<
     Ok(!matches!(raw.as_deref(), Some("false" | "0" | "off")))
 }
 
+/// Work item that opened the stored plan's current editorial-review series.
+/// Unchanged resubmissions rebind `submitted_execution_id` without writing
+/// this column, so a later changed plan from the same revision still starts
+/// at round 1.
+pub(crate) fn review_series_work_item_id_in_tx(tx: &Connection, design_task_id: &str) -> Result<Option<String>> {
+    tx.query_row(
+        "SELECT review_series_work_item_id FROM project_plan_proposals WHERE design_task_id = ?1",
+        [design_task_id],
+        |row| row.get(0),
+    )
+    .optional()
+    .map_err(Into::into)
+}
+
+pub(crate) fn work_item_id_for_execution_in_tx(tx: &Connection, execution_id: &str) -> Result<Option<String>> {
+    Ok(submitter_origin_in_tx(tx, execution_id)?.map(|origin| origin.work_item_id))
+}
+
 /// True when this submission should start a new editorial-review series at
-/// round 1: the submitting work item is a person-requested revision, and it
-/// is not the same revision that submitted the stored plan.
+/// round 1: the submitting work item is a person-requested revision that has
+/// not already opened a series on this design.
 pub(crate) fn person_requested_revision_starts_new_series(
     tx: &Connection,
     execution_id: &str,
-    previous_execution_id: &str,
+    series_work_item_id: Option<&str>,
 ) -> Result<bool> {
     let Some(current) = submitter_origin_in_tx(tx, execution_id)? else {
         return Ok(false);
@@ -44,25 +63,52 @@ pub(crate) fn person_requested_revision_starts_new_series(
     if !is_person_requested_revision(&current.kind, &current.created_via) {
         return Ok(false);
     }
-    let previous = submitter_origin_in_tx(tx, previous_execution_id)?;
-    Ok(previous.is_none_or(|prev| prev.work_item_id != current.work_item_id))
+    Ok(series_work_item_id != Some(current.work_item_id.as_str()))
 }
 
-/// 1-based series index so history stays readable when round numbers restart.
-/// A new series begins each time a pending round 1 follows a completed round.
-pub(crate) fn review_series_for_round(history: &[ProjectPlanReviewRound], next_round: u32) -> u32 {
+/// Series already recorded on history, ignoring owner-decision / merge-signoff
+/// rows that repeat the current round number.
+pub(crate) fn review_series_of_history(history: &[ProjectPlanReviewRound]) -> u32 {
     let mut series = 1u32;
     let mut last = 0u32;
-    for round in history {
-        if round.round == 1 && last >= 1 {
+    for round in history.iter().filter(|round| counts_as_editorial_round(round)) {
+        if let Some(stored) = round.series {
+            series = stored;
+        } else if round.round == 1 && last >= 1 {
             series = series.saturating_add(1);
         }
         last = round.round;
     }
-    if next_round == 1 && last >= 1 {
-        series = series.saturating_add(1);
-    }
     series
+}
+
+/// 1-based series index so history stays readable when round numbers restart.
+/// A new series begins each time a pending round 1 follows a completed
+/// editorial round, except an in-series owner decision after a round-1
+/// escalation (history ends `[1, owner-1]`).
+pub(crate) fn review_series_for_round(history: &[ProjectPlanReviewRound], next_round: u32) -> u32 {
+    let series = review_series_of_history(history);
+    let last = last_editorial_round(history);
+    let last_is_round_one_owner_decision =
+        last == 1 && history.last().is_some_and(|round| !counts_as_editorial_round(round));
+    if next_round == 1 && last >= 1 && !last_is_round_one_owner_decision {
+        series.saturating_add(1)
+    } else {
+        series
+    }
+}
+
+fn counts_as_editorial_round(round: &ProjectPlanReviewRound) -> bool {
+    round.event_id.is_some() || round.escalated
+}
+
+fn last_editorial_round(history: &[ProjectPlanReviewRound]) -> u32 {
+    history
+        .iter()
+        .rev()
+        .find(|round| counts_as_editorial_round(round))
+        .map(|round| round.round)
+        .unwrap_or(0)
 }
 
 pub(crate) fn review_series_note(series: u32, person_requested_reset: bool) -> Option<&'static str> {
@@ -131,15 +177,16 @@ fn is_engine_created_revision_origin(created_via: &str) -> bool {
         || created_via == CREATED_VIA_ENGINE_AUTO
         || created_via == CREATED_VIA_ENGINE_REVISION_RECONCILE
         || created_via.starts_with(CREATED_VIA_BG_COORDINATOR)
+        || created_via.starts_with(CREATED_VIA_CONFLICT_RECOVERY_PREFIX)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use boss_protocol::{
-        CREATED_VIA_CI_FIX_PREFIX, CREATED_VIA_DOC_COMMENT_PREFIX, CREATED_VIA_MAC_APP,
-        CREATED_VIA_MERGE_CONFLICT_PREFIX, CREATED_VIA_PR_REVIEW_PREFIX, CREATED_VIA_PROGRESSION_PREFIX,
-        ProjectPlanReviewVerdict,
+        CREATED_VIA_CI_FIX_PREFIX, CREATED_VIA_CONFLICT_RECOVERY_PREFIX, CREATED_VIA_DOC_COMMENT_PREFIX,
+        CREATED_VIA_MAC_APP, CREATED_VIA_MERGE_CONFLICT_PREFIX, CREATED_VIA_PR_REVIEW_PREFIX,
+        CREATED_VIA_PROGRESSION_PREFIX, LAST_STATUS_ACTOR_HUMAN, ProjectPlanReviewVerdict,
     };
 
     fn round(n: u32) -> ProjectPlanReviewRound {
@@ -149,6 +196,18 @@ mod tests {
             .summary("finding")
             .reviewed_at("now")
             .reviewed_by("bg_coordinator")
+            .event_id(format!("evt-{n}"))
+            .build()
+    }
+
+    fn owner_decision(n: u32) -> ProjectPlanReviewRound {
+        ProjectPlanReviewRound::builder()
+            .round(n)
+            .verdict(ProjectPlanReviewVerdict::Approve)
+            .summary("Owner approved the stored project plan as-is.")
+            .reviewed_at("now")
+            .reviewed_by(LAST_STATUS_ACTOR_HUMAN)
+            .escalated(false)
             .build()
     }
 
@@ -178,6 +237,10 @@ mod tests {
             &format!("{CREATED_VIA_PROGRESSION_PREFIX}exec_1")
         ));
         assert!(!is_person_requested_revision("revision", CREATED_VIA_ENGINE_AUTO));
+        assert!(!is_person_requested_revision(
+            "revision",
+            &format!("{CREATED_VIA_CONFLICT_RECOVERY_PREFIX}task_conflict")
+        ));
     }
 
     #[test]
@@ -186,5 +249,13 @@ mod tests {
         assert_eq!(review_series_for_round(&[round(1), round(2)], 3), 1);
         assert_eq!(review_series_for_round(&[round(1), round(2), round(3)], 1), 2);
         assert_eq!(review_series_for_round(&[round(1), round(2), round(3), round(1)], 2), 2);
+    }
+
+    #[test]
+    fn series_does_not_restart_after_round_one_escalation_owner_decision() {
+        let history = [round(1), owner_decision(1)];
+        assert_eq!(review_series_of_history(&history), 1);
+        assert_eq!(review_series_for_round(&history, 1), 1);
+        assert_eq!(review_series_for_round(&history, 2), 1);
     }
 }

@@ -169,6 +169,7 @@ message ProjectPlanReviewRound {
   bool escalated = 9;
   optional ProjectPlanSize plan_size = 10;
   optional ProjectPlanConvergence convergence = 11;
+  optional uint32 series = 12;
 }
 
 message ProjectPlanEditorialReview {
