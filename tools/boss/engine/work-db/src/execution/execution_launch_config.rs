@@ -2,60 +2,11 @@ use std::collections::BTreeMap;
 
 use crate::*;
 
-pub(crate) const RUN_EXPERIMENT_MATCHES_MIGRATION_ID: &str = "20261203_0653_run_experiment_matches";
 pub(crate) const EXECUTION_AND_COORDINATOR_EFFORT_MIGRATION_ID: &str = "20261209_2358_execution_and_coordinator_effort";
 /// Metadata key recording that the one-time dispatch-event effort backfill
 /// completed. Its value is the effort migration id, so a future backfill with
 /// different evidence can use a new key rather than rescanning forever.
 const EXECUTION_EFFORT_BACKFILL_COMPLETION_KEY: &str = "execution_effort_backfill_completed_20261209_2358";
-
-pub(crate) fn migrate_run_experiment_matches(conn: &Connection) -> Result<()> {
-    if !crate::schema_init::table_has_column(conn, "work_runs", "experiment_matches")? {
-        conn.execute_batch("ALTER TABLE work_runs ADD COLUMN experiment_matches TEXT")?;
-    }
-    Ok(())
-}
-
-pub(crate) fn migrate_execution_and_coordinator_effort(conn: &Connection) -> Result<()> {
-    for (table, column) in [
-        ("work_executions", "effort_value"),
-        ("work_executions", "effort_source"),
-        ("coordinator_usage_slices", "effort_value"),
-        ("coordinator_usage_slices", "effort_source"),
-        ("coordinator_usage_capture_state", "effort_value"),
-        ("coordinator_usage_capture_state", "effort_source"),
-    ] {
-        if !crate::schema_init::table_has_column(conn, table, column)? {
-            conn.execute_batch(&format!("ALTER TABLE {table} ADD COLUMN {column} TEXT"))?;
-        }
-    }
-    // Backfill historical pr_review_guide executions from durable
-    // pr_review_guide_attempts.effort_value (exact recorded spawn config).
-    conn.execute_batch(
-        "UPDATE work_executions
-         SET effort_value = (
-                 SELECT TRIM(a.effort_value)
-                 FROM pr_review_guide_attempts a
-                 WHERE a.execution_id = work_executions.id
-                   AND a.effort_value IS NOT NULL
-                   AND TRIM(a.effort_value) != ''
-                 ORDER BY a.ordinal DESC, a.id DESC
-                 LIMIT 1
-             ),
-             effort_source = 'review_guide_profile'
-         WHERE kind = 'pr_review_guide'
-           AND effort_value IS NULL
-           AND effort_source IS NULL
-           AND EXISTS (
-               SELECT 1
-               FROM pr_review_guide_attempts a
-               WHERE a.execution_id = work_executions.id
-                 AND a.effort_value IS NOT NULL
-                 AND TRIM(a.effort_value) != ''
-           );",
-    )?;
-    Ok(())
-}
 
 /// Read matched keys and `investigation_routing_qualifies` from the
 /// qualification envelope or a legacy JSON array in one JSON pass.

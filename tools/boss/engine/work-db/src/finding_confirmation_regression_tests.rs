@@ -62,76 +62,6 @@ pub(super) fn dispose_citing(db: &WorkDb, task: &str, execution: &str, finding_i
 }
 
 #[test]
-fn upgrade_recovers_answers_for_legacy_duplicate_proposals_without_crossing_prs() {
-    let review = medium_findings(1);
-    let (db, task, execution, _) = fixture_for_review("upgrade-answers", &review);
-    dispose(&db, &task, &execution, "f_1", FindingDisposition::AlreadyHandled).unwrap();
-    let conn = db.connect().unwrap();
-    conn.execute("UPDATE pr_review_finding_dispositions SET owner_answer = 'confirmed', owner_answered_at = '100', confirmation_question_id = 'original-question'", []).unwrap();
-    for (id, pr) in [
-        ("duplicate", "https://github.com/org/repo/pull/42"),
-        ("other_pr", "https://github.com/org/repo/pull/43"),
-    ] {
-        conn.execute("INSERT INTO pr_review_finding_dispositions (id, proposal_id, work_item_id, pr_url, review_round, finding_id, severity, disposition, evidence, triggered_confirmation, created_at, updated_at)
-            SELECT ?1, ?1, work_item_id, ?2, review_round, finding_id, severity, disposition, evidence, 1, created_at, updated_at FROM pr_review_finding_dispositions WHERE proposal_id != 'duplicate' AND proposal_id != 'other_pr'", params![id, pr]).unwrap();
-    }
-    // Reconstruct the pre-migration schema, then exercise the real migration.
-    conn.execute("INSERT INTO operator_questions (id, work_item_id, execution_id, proposal_id, question_json, status, created_at)
-        VALUES ('duplicate-question', ?1, ?2, 'duplicate-proposal', '{}', 'open', '101')", params![task, execution]).unwrap();
-    conn.execute("UPDATE pr_review_finding_dispositions SET confirmation_question_id = 'duplicate-question' WHERE id = 'duplicate'", []).unwrap();
-    conn.execute(
-        "UPDATE tasks SET status = 'blocked', blocked_reason = 'awaiting_operator_answer', autostart = 0 WHERE id = ?1",
-        [&task],
-    )
-    .unwrap();
-    conn.execute_batch("DROP INDEX pr_review_finding_identity_idx; ALTER TABLE pr_review_finding_dispositions DROP COLUMN finding_snapshot;").unwrap();
-    crate::finding_identity::migrate(&conn).unwrap();
-    crate::finding_identity::migrate(&conn).unwrap();
-    let answer = |id: &str| {
-        conn.query_row(
-            "SELECT owner_answer FROM pr_review_finding_dispositions WHERE id = ?1",
-            [id],
-            |r| r.get::<_, Option<String>>(0),
-        )
-        .unwrap()
-    };
-    assert_eq!(answer("duplicate").as_deref(), Some(ANSWER_CONFIRMED));
-    assert_eq!(answer("other_pr"), None);
-    let question_status: String = conn
-        .query_row(
-            "SELECT status FROM operator_questions WHERE id = 'duplicate-question'",
-            [],
-            |r| r.get(0),
-        )
-        .unwrap();
-    assert_eq!(
-        question_status, "withdrawn",
-        "retire duplicate questions without fabricating an answer"
-    );
-    assert_eq!(query_task(&conn, &task).unwrap().unwrap().status, TaskStatus::Todo);
-    let identity: String = conn
-        .query_row(
-            "SELECT finding_snapshot FROM pr_review_finding_dispositions WHERE id = 'duplicate'",
-            [],
-            |r| r.get(0),
-        )
-        .unwrap();
-    conn.execute("UPDATE tasks SET description = replace(description, 'Detail.', 'New evidence: different behavior') WHERE id = ?1", [&task]).unwrap();
-    crate::finding_identity::migrate(&conn).unwrap();
-    let retained: String = conn
-        .query_row(
-            "SELECT finding_snapshot FROM pr_review_finding_dispositions WHERE id = 'duplicate'",
-            [],
-            |r| r.get(0),
-        )
-        .unwrap();
-    assert_eq!(
-        identity, retained,
-        "an upgrade must never rebind an existing answer to changed content"
-    );
-}
-
-#[test]
 fn answered_scope_and_mixed_findings_survive_redispatch_and_repeated_proposals() {
     // One scope finding, and the two-scope/four-rejection review shape.
     for count in [1, 6] {
@@ -596,27 +526,6 @@ fn owner_decisions_refuse_overturned_and_different_dispositions_on_retry() {
             }
         }
     }
-}
-
-#[test]
-fn upgrade_does_not_bind_an_ambiguous_legacy_finding() {
-    let (db, task, execution, _) = fixture_for_review("ambiguous-upgrade", &medium_findings(1));
-    dispose(&db, &task, &execution, "f_1", FindingDisposition::AlreadyHandled).unwrap();
-    let conn = db.connect().unwrap();
-    conn.execute(
-        "UPDATE tasks SET description = description || char(10) || description WHERE id = ?1",
-        [&task],
-    )
-    .unwrap();
-    conn.execute("UPDATE pr_review_finding_dispositions SET finding_snapshot = NULL", [])
-        .unwrap();
-    crate::finding_identity::migrate(&conn).unwrap();
-    let snapshot: Option<String> = conn
-        .query_row("SELECT finding_snapshot FROM pr_review_finding_dispositions", [], |r| {
-            r.get(0)
-        })
-        .unwrap();
-    assert_eq!(snapshot, None, "ambiguous content cannot identify the owner's finding");
 }
 
 fn presented_choices(question: &OperatorQuestionView) -> Vec<String> {

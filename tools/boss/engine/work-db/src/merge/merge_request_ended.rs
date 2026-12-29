@@ -3,32 +3,6 @@
 use crate::*;
 use boss_protocol::{MergeIntent, MergeRequestEndReason, MergeRequestEnded};
 
-pub(crate) const MIGRATION_ID: &str = "20261214_2120_merge_request_ended";
-
-pub(crate) fn migrate(conn: &Connection) -> Result<()> {
-    conn.execute_batch(
-        "CREATE TABLE IF NOT EXISTS merge_request_endings (
-            intent_id TEXT PRIMARY KEY REFERENCES merge_intents(id),
-            explanation TEXT NOT NULL,
-            comparison_attempted_at INTEGER
-         );
-         CREATE INDEX IF NOT EXISTS merge_repair_owner_questions ON merge_intent_review_attempts(intent_id, head_sha)
-            WHERE error_class = 'owner_judgement_required';
-         CREATE TRIGGER IF NOT EXISTS merge_repair_note_clear_on_head
-         AFTER UPDATE OF pr_head_sha ON tasks
-         WHEN NULLIF(TRIM(NEW.pr_head_sha), '') IS NOT NULL
-         BEGIN
-            UPDATE merge_intents SET on_card = 0
-            WHERE work_item_id = NEW.id AND status = 'needs_review' AND on_card = 1
-              AND decided_head_sha != TRIM(NEW.pr_head_sha)
-              AND id IN (SELECT intent_id FROM merge_request_endings);
-         END;",
-    )?;
-    // Data recovery runs through the live kill switch, including questions
-    // written while it was disabled. No irreversible flag-blind startup sweep.
-    Ok(())
-}
-
 fn end_in_tx(
     conn: &Connection,
     pending: &mut PendingEvents,

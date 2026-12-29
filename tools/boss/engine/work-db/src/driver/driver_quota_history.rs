@@ -17,16 +17,6 @@ use boss_protocol::{
 
 use crate::*;
 
-/// Ledger id of the migration that creates `driver_quota_snapshots`.
-pub(crate) const MIGRATION_ID: &str = "20261127_2052_driver_quota_snapshots";
-
-/// Ledger id of the migration that creates `driver_quota_snapshot_windows`.
-pub(crate) const WINDOWS_MIGRATION_ID: &str = "20261210_0240_driver_quota_snapshot_windows";
-
-/// Ledger id of the migration that records the provider-selected summary
-/// window on each stored allowance.
-pub(crate) const SUMMARY_MIGRATION_ID: &str = "20261212_0236_driver_quota_window_summary";
-
 /// How long retained snapshots are kept. The background sampler prunes
 /// older rows on every tick, including when the sample flag is off, so
 /// app-driven probes cannot grow the table without bound.
@@ -37,87 +27,6 @@ pub const DRIVER_QUOTA_RETENTION_DAYS: i64 = 30;
 /// decoupled from the Preferences cache TTL so retuning cache freshness does
 /// not alter history granularity or request rate.
 pub const DRIVER_QUOTA_SAMPLE_INTERVAL: Duration = Duration::from_secs(15 * 60);
-
-/// Idempotent: a database restored from a backup that already carries the
-/// table replays this step safely.
-pub(crate) fn migrate(conn: &Connection) -> Result<()> {
-    conn.execute_batch(
-        "CREATE TABLE IF NOT EXISTS driver_quota_snapshots (
-             id                   INTEGER PRIMARY KEY AUTOINCREMENT,
-             driver               TEXT    NOT NULL,
-             observed_at_epoch_s  INTEGER NOT NULL,
-             state                TEXT    NOT NULL,
-             used_percent         REAL,
-             window_kind          TEXT,
-             window_minutes       INTEGER,
-             resets_at_epoch_s    INTEGER,
-             resets_at_text       TEXT,
-             source               TEXT,
-             failure_kind         TEXT,
-             failure_reason       TEXT
-         );
-         CREATE INDEX IF NOT EXISTS idx_driver_quota_snapshots_observed_driver
-             ON driver_quota_snapshots (observed_at_epoch_s, driver);
-         CREATE INDEX IF NOT EXISTS idx_driver_quota_snapshots_driver_id
-             ON driver_quota_snapshots (driver, id);",
-    )?;
-    Ok(())
-}
-
-/// Idempotent: creates the per-allowance child table keyed by snapshot id.
-pub(crate) fn migrate_windows(conn: &Connection) -> Result<()> {
-    conn.execute_batch(
-        "CREATE TABLE IF NOT EXISTS driver_quota_snapshot_windows (
-             sample_id           INTEGER NOT NULL REFERENCES driver_quota_snapshots(id) ON DELETE CASCADE,
-             ordinal             INTEGER NOT NULL,
-             limit_id            TEXT    NOT NULL,
-             label               TEXT    NOT NULL,
-             model_group         TEXT,
-             applies_to_dispatch INTEGER NOT NULL,
-             used_percent        REAL    NOT NULL,
-             window_kind         TEXT    NOT NULL,
-             window_minutes      INTEGER,
-             resets_at_epoch_s   INTEGER,
-             resets_at_text      TEXT,
-             source              TEXT    NOT NULL,
-             PRIMARY KEY (sample_id, ordinal)
-         ) WITHOUT ROWID;",
-    )?;
-    Ok(())
-}
-
-/// Idempotent: existing snapshots gain the column with every stored window
-/// left unmarked; only readings taken after this migration carry the
-/// provider-selected summary window.
-pub(crate) fn migrate_window_summary(conn: &Connection) -> Result<()> {
-    if !crate::schema_init::table_has_column(conn, "driver_quota_snapshot_windows", "is_summary")? {
-        conn.execute_batch(
-            "ALTER TABLE driver_quota_snapshot_windows
-             ADD COLUMN is_summary INTEGER NOT NULL DEFAULT 0",
-        )?;
-    }
-    Ok(())
-}
-
-/// Older snapshots remain unmarked rather than guessing scope from the summary.
-pub(crate) fn migrate_window_model_scope(conn: &Connection) -> Result<()> {
-    if !crate::schema_init::table_has_column(conn, "driver_quota_snapshot_windows", "covers_all_models")? {
-        conn.execute_batch(
-            "ALTER TABLE driver_quota_snapshot_windows ADD COLUMN covers_all_models INTEGER NOT NULL DEFAULT 0",
-        )?;
-    }
-    Ok(())
-}
-
-/// Independent upgrade: old readings retain unknown credit state.
-pub(crate) const CREDITS_MIGRATION_ID: &str = "20261215_1827_driver_quota_credit_state";
-
-pub(crate) fn migrate_credits(conn: &Connection) -> Result<()> {
-    if !crate::schema_init::table_has_column(conn, "driver_quota_snapshots", "credit_state")? {
-        conn.execute_batch("ALTER TABLE driver_quota_snapshots ADD COLUMN credit_state TEXT")?;
-    }
-    Ok(())
-}
 
 /// Independent upgrade: old window rows retain unknown plan amounts.
 pub(crate) const WINDOW_AMOUNTS_MIGRATION_ID: &str = "20261222_1319_driver_quota_window_amounts";
@@ -473,52 +382,15 @@ mod tests {
     }
 
     #[test]
-    fn model_scope_upgrade_preserves_existing_summary_without_guessing_scope() {
-        let conn = Connection::open_in_memory().unwrap();
-        migrate(&conn).unwrap();
-        migrate_windows(&conn).unwrap();
-        migrate_window_summary(&conn).unwrap();
-        conn.execute_batch("INSERT INTO driver_quota_snapshots (id, driver, observed_at_epoch_s, state) VALUES (1, 'codex', 0, 'reading');
-            INSERT INTO driver_quota_snapshot_windows
-            (sample_id, ordinal, limit_id, label, applies_to_dispatch, used_percent, window_kind, source, is_summary)
-            VALUES (1, 0, 'codex:primary', 'primary', 1, 5, 'other', 'test', 1)").unwrap();
-        migrate_window_model_scope(&conn).unwrap();
-        migrate_window_model_scope(&conn).unwrap();
-        let flags: (bool, bool) = conn
-            .query_row(
-                "SELECT is_summary, covers_all_models FROM driver_quota_snapshot_windows",
-                [],
-                |row| Ok((row.get(0)?, row.get(1)?)),
-            )
+    fn credit_readings_roundtrip_unknowns_and_zero() {
+        let db = WorkDb::open_in_memory().unwrap();
+        db.connect()
+            .unwrap()
+            .execute_batch("INSERT INTO driver_quota_snapshots (driver, observed_at_epoch_s, state, used_percent) VALUES ('agy', 1, 'reading', 12)")
             .unwrap();
-        assert_eq!(flags, (true, false));
-    }
-
-    #[test]
-    fn migrate_is_idempotent() {
-        let conn = Connection::open_in_memory().unwrap();
-        migrate(&conn).unwrap();
-        conn.execute(
-            "INSERT INTO driver_quota_snapshots (driver, observed_at_epoch_s, state)
-             VALUES ('claude', 1, 'reading')",
-            [],
-        )
-        .unwrap();
-        migrate(&conn).unwrap();
-        let rows: i64 = conn
-            .query_row("SELECT COUNT(*) FROM driver_quota_snapshots", [], |row| row.get(0))
-            .unwrap();
-        assert_eq!(rows, 1, "a replayed migration must keep existing snapshots");
-    }
-
-    #[test]
-    fn credit_upgrade_preserves_old_readings_and_roundtrips_unknowns_and_zero() {
-        let conn = Connection::open_in_memory().unwrap();
-        migrate(&conn).unwrap();
-        conn.execute_batch("INSERT INTO driver_quota_snapshots (driver, observed_at_epoch_s, state, used_percent) VALUES ('agy', 1, 'reading', 12)").unwrap();
-        migrate_credits(&conn).unwrap();
-        migrate_credits(&conn).unwrap();
-        let legacy = conn
+        let legacy = db
+            .connect()
+            .unwrap()
             .query_row(
                 &format!("SELECT id, {COLUMNS} FROM driver_quota_snapshots"),
                 [],
@@ -531,7 +403,6 @@ mod tests {
         assert_eq!(legacy.credits, None);
         assert_eq!(legacy.used_percent, 12.0);
 
-        let db = WorkDb::open_in_memory().unwrap();
         for driver in ["agy", "agy-3p"] {
             for enabled in [None, Some(false), Some(true)] {
                 for remaining_credits in [None, Some(0), Some(20_000), Some(u64::MAX)] {
@@ -567,11 +438,8 @@ mod tests {
 
     #[test]
     fn amount_upgrade_preserves_old_windows_and_roundtrips_kiro_plan_amounts() {
-        let conn = Connection::open_in_memory().unwrap();
-        migrate(&conn).unwrap();
-        migrate_windows(&conn).unwrap();
-        migrate_window_summary(&conn).unwrap();
-        migrate_window_model_scope(&conn).unwrap();
+        let db = WorkDb::open_in_memory().unwrap();
+        let conn = db.connect().unwrap();
         conn.execute_batch(
             "INSERT INTO driver_quota_snapshots (id, driver, observed_at_epoch_s, state, used_percent)
              VALUES (1, 'kiro', 1, 'reading', 0.2);
@@ -594,8 +462,7 @@ mod tests {
             (None, None),
             "pre-migration rows stay unknown, never parsed from the label"
         );
-
-        let db = WorkDb::open_in_memory().unwrap();
+        drop(conn);
         let first = kiro_plan("kiro", 1_000, 20.07, 9326.0, 0.2, "2027-01-01");
         let later = kiro_plan("kiro", 1_001, 2597.52, 9326.0, 27.9, "2027-02-01");
         let missing = DriverQuotaEntry {

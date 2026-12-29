@@ -14,37 +14,6 @@ use boss_engine_host_load::{HostSample, SampleStore};
 
 use super::*;
 
-/// Ledger id of the migration that creates `host_load_samples`.
-pub(super) const MIGRATION_ID: &str = "20261009_1445_host_load_samples";
-
-/// Idempotent: a database restored from a backup that already carries the
-/// table replays this step safely.
-pub(super) fn migrate(conn: &Connection) -> Result<()> {
-    conn.execute_batch(
-        "CREATE TABLE IF NOT EXISTS host_load_samples (
-             -- Epoch MILLISECONDS (integer), UTC.
-             ts_ms                  INTEGER PRIMARY KEY,
-             logical_cpus           INTEGER,
-             load_avg_1m            REAL,
-             load_avg_5m            REAL,
-             load_avg_15m           REAL,
-             cpu_busy_pct           REAL,
-             cpu_user_pct           REAL,
-             cpu_system_pct         REAL,
-             cpu_idle_pct           REAL,
-             mem_total_bytes        INTEGER,
-             mem_used_bytes         INTEGER,
-             mem_compressor_bytes   INTEGER,
-             mem_free_bytes         INTEGER,
-             mem_available_bytes    INTEGER,
-             mem_pressure_level_pct INTEGER,
-             swap_total_bytes       INTEGER,
-             swap_used_bytes        INTEGER
-         )",
-    )?;
-    Ok(())
-}
-
 const COLUMNS: &str = "ts_ms, logical_cpus, load_avg_1m, load_avg_5m, load_avg_15m, \
      cpu_busy_pct, cpu_user_pct, cpu_system_pct, cpu_idle_pct, \
      mem_total_bytes, mem_used_bytes, mem_compressor_bytes, mem_free_bytes, mem_available_bytes, \
@@ -157,19 +126,6 @@ mod tests {
             load_avg_1m: Some(load),
             ..HostSample::default()
         }
-    }
-
-    #[test]
-    fn migrate_is_idempotent() {
-        let conn = Connection::open_in_memory().unwrap();
-        migrate(&conn).unwrap();
-        conn.execute("INSERT INTO host_load_samples (ts_ms) VALUES (1)", [])
-            .unwrap();
-        migrate(&conn).unwrap();
-        let rows: i64 = conn
-            .query_row("SELECT COUNT(*) FROM host_load_samples", [], |row| row.get(0))
-            .unwrap();
-        assert_eq!(rows, 1, "a replayed migration must keep existing samples");
     }
 
     #[test]

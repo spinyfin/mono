@@ -33,28 +33,6 @@ fn open_session(db: &WorkDb, sample: HostClockSample) -> BeginEngineHostSessionO
 }
 
 #[test]
-fn migrate_is_idempotent() {
-    let conn = Connection::open_in_memory().unwrap();
-    conn.execute_batch("CREATE TABLE metadata (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
-        .unwrap();
-    migrate(&conn).unwrap();
-    conn.execute(
-        "INSERT INTO engine_host_sessions (
-             id, host_id, boot_id, clock_pair, started_at_wall_unix_ms,
-             last_observed_wall_unix_ms, last_observed_continuous_ns,
-             last_observed_awake_ns, last_observed_read_uncertainty_ns, exit_kind
-         ) VALUES ('s1', 'local', 'boot', 'synthetic', 1, 1, 0, 0, 0, 'live')",
-        [],
-    )
-    .unwrap();
-    migrate(&conn).unwrap();
-    let rows: i64 = conn
-        .query_row("SELECT COUNT(*) FROM engine_host_sessions", [], |row| row.get(0))
-        .unwrap();
-    assert_eq!(rows, 1);
-}
-
-#[test]
 fn fresh_db_stamps_coverage_start_and_has_empty_ledger() {
     let db = WorkDb::open_in_memory().unwrap();
     let since = db

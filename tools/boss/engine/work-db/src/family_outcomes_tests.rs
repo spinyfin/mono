@@ -1190,45 +1190,6 @@ fn first_green_reaches_the_family_outcome_record() {
 }
 
 #[test]
-fn the_first_green_migration_is_idempotent_and_keeps_existing_rows() {
-    let (_dir, db) = open_db();
-    let product = create_product(&db);
-    let root = create_test_chore(&db, &product, "root");
-    let execution = create_ready_chore_execution(&db, &root.id);
-    launch(&db, &execution, "claude", None);
-    let conn = db.connect().unwrap();
-    migrate_first_green_at(&conn).unwrap();
-    migrate_first_green_at(&conn).unwrap();
-    assert!(table_has_column(&conn, "pr_family_outcomes", "first_green_at").unwrap());
-    drop(conn);
-    assert!(ledger(&db, &root.id).is_some());
-}
-
-#[test]
-fn the_first_green_migration_leaves_a_pre_column_row_untracked() {
-    let conn = Connection::open_in_memory().unwrap();
-    migrate(&conn).unwrap();
-    conn.execute(
-        "INSERT INTO pr_family_outcomes (work_item_id, opened_at, baseline_head) VALUES ('old', '1', 'h0')",
-        [],
-    )
-    .unwrap();
-    migrate_first_green_at(&conn).unwrap();
-    let (green, tracked): (Option<String>, i64) = conn
-        .query_row(
-            "SELECT first_green_at, green_tracked FROM pr_family_outcomes WHERE work_item_id = 'old'",
-            [],
-            |row| Ok((row.get(0)?, row.get(1)?)),
-        )
-        .unwrap();
-    assert_eq!(
-        (green, tracked),
-        (None, 0),
-        "a family opened before the column is left unmeasured"
-    );
-}
-
-#[test]
 fn experiment_read_loads_open_family_runs_and_recorded_experiment_matches() {
     let (_dir, db) = open_db();
     let product = create_product(&db);

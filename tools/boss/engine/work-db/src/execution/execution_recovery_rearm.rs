@@ -135,25 +135,6 @@ pub(crate) fn migrate(conn: &Connection, recognizes: fn(&str) -> bool) -> Result
     Ok(rearmed)
 }
 
-/// All recovery checks now have an archive-and-start-fresh fallback. Re-arm
-/// legacy recovery blockers without touching human decisions or other failures.
-pub(crate) fn migrate_fresh_start(conn: &Connection) -> Result<()> {
-    conn.execute(
-        "UPDATE tasks SET blocked_detail = 'Recovery could not be established'
-         WHERE status = 'blocked' AND blocked_reason = 'execution_recovery_failed'
-         AND blocked_detail IS NULL AND deleted_at IS NULL",
-        [],
-    )?;
-    migrate(conn, |_| true)?;
-    conn.execute(
-        "UPDATE work_attention_items SET status = 'resolved', resolved_at = ?1
-         WHERE status = 'open' AND kind IN
-         ('revision_chain_recovery_blocked', 'execution_bookmark_recovery_retired')",
-        [now_string()],
-    )?;
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

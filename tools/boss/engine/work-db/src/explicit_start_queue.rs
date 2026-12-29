@@ -10,18 +10,9 @@
 //! already places the row inside any focus set. The wait reason is
 //! `explicit_start_queued` ("waiting for a worker slot").
 use anyhow::Result;
-use rusqlite::{Connection, TransactionBehavior, params};
+use rusqlite::{TransactionBehavior, params};
 
 use super::*;
-
-pub(super) const MIGRATION_ID: &str = "20261201_2300_explicit_start_queue";
-
-pub(super) fn migrate(conn: &Connection) -> Result<()> {
-    if !super::schema_init::table_has_column(conn, "work_executions", "explicit_start_queued")? {
-        conn.execute_batch("ALTER TABLE work_executions ADD COLUMN explicit_start_queued INTEGER NOT NULL DEFAULT 0")?;
-    }
-    Ok(())
-}
 
 #[work_db_boundary::instrument]
 impl WorkDb {

@@ -160,29 +160,6 @@ fn persist_observed_github_arm(
     Ok(())
 }
 
-/// Table holding the open revisions the person confirmed when asking to merge.
-/// One row per merge request (`request_id`), bound to the PR it was taken for.
-/// `intent_id` links it to the GitHub merge intent once GitHub accepts the
-/// request. Rows are dropped only when the request they belong to ends
-/// (refused, stopped, cancelled or retired), never by another request's end.
-pub(crate) const CONFIRMED_REVISIONS_MIGRATION_ID: &str = "20261118_1200_merge_confirmed_revisions";
-
-pub(crate) fn migrate_confirmed_revisions(conn: &Connection) -> Result<()> {
-    conn.execute_batch(
-        "CREATE TABLE IF NOT EXISTS merge_confirmed_revisions (
-            request_id   TEXT PRIMARY KEY,
-            work_item_id TEXT NOT NULL,
-            pr_url       TEXT NOT NULL,
-            revision_ids TEXT NOT NULL,
-            intent_id    TEXT,
-            created_at   TEXT NOT NULL
-         );
-         CREATE INDEX IF NOT EXISTS idx_merge_confirmed_revisions_work_item
-            ON merge_confirmed_revisions(work_item_id);",
-    )?;
-    Ok(())
-}
-
 fn remember_confirmed_merge_revisions_in_tx(
     conn: &Connection,
     id: &str,

@@ -32,8 +32,6 @@ use boss_protocol::{
     RunDoneOutcome, ScopeDeferralRecord, ScopeDeferralStatus,
 };
 
-pub(crate) const MIGRATION_ID: &str = "20261130_1900_finding_disposition_confirmation_question";
-
 /// The rejection choices, in the order the card shows them. Running revisions
 /// resume with the recorded answer; confirming a recovered delivered revision
 /// restores it to review.
@@ -76,18 +74,6 @@ pub(crate) const RECOVERED_REVIEW_PROPOSAL: &str = "engine:finding_confirmation:
 /// What the owner's answer is stored as on the rejections.
 pub const ANSWER_CONFIRMED: &str = "confirmed";
 pub const ANSWER_OVERTURNED: &str = "overturned";
-
-/// Add the link from a rejection to the decision that covers it.
-pub(crate) fn migrate(conn: &Connection) -> Result<()> {
-    if !super::schema_init::table_has_column(conn, "pr_review_finding_dispositions", "confirmation_question_id")? {
-        conn.execute_batch("ALTER TABLE pr_review_finding_dispositions ADD COLUMN confirmation_question_id TEXT;")?;
-    }
-    conn.execute_batch(
-        "CREATE INDEX IF NOT EXISTS pr_review_finding_dispositions_question_idx
-             ON pr_review_finding_dispositions(confirmation_question_id);",
-    )?;
-    Ok(())
-}
 
 /// Whether a disposition on a finding of this severity is, by itself, enough
 /// to need the owner.

@@ -114,21 +114,11 @@ fn ended_merge_without_running_revision_stays_actionable() {
 
 #[test]
 fn work_tree_names_running_review_revision_and_keeps_conflict_case() {
-    exercise_ended_revision_card(false);
-    exercise_ended_revision_card(true);
+    exercise_ended_revision_card();
 }
 
-fn exercise_ended_revision_card(legacy_ending: bool) {
+fn exercise_ended_revision_card() {
     let db = test_db();
-    if legacy_ending {
-        crate::merge_intent::migrate_rearm(&db.connect().unwrap()).unwrap();
-    } else {
-        // Upgrading a shipped trigger and replaying the new migration are safe.
-        let conn = db.connect().unwrap();
-        crate::merge_intent::migrate_rearm(&conn).unwrap();
-        crate::merge_intent::migrate_revision_cause(&conn).unwrap();
-        crate::merge_intent::migrate_revision_cause(&conn).unwrap();
-    }
     let product = create_test_product_named(&db, "Ended-revision-card");
     let chore = create_test_chore_manual(&db, product.id.clone(), "Fix board");
     db.update_work_item(
@@ -390,8 +380,6 @@ fn cleared_blocker_ends_failure_presentation_but_keeps_request_again_action() {
 #[test]
 fn legacy_ending_attribution_survives_second_boundary_without_misattributing_neighbours() {
     let db = test_db();
-    crate::merge_intent::migrate_rearm(&db.connect().unwrap()).unwrap();
-
     let product = create_test_product_named(&db, "Second-boundary-legacy-ending");
     let chore = create_test_chore_manual(&db, product.id.clone(), "Fix board");
     db.update_work_item(

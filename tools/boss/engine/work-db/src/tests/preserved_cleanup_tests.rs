@@ -341,44 +341,6 @@ fn finishing_a_cleanup_clears_the_tip_and_resolves_only_the_named_attention() {
 }
 
 #[test]
-fn retiring_the_prune_state_drops_its_columns_and_resolves_its_open_items() {
-    let conn = rusqlite::Connection::open_in_memory().unwrap();
-    conn.execute_batch(
-        "CREATE TABLE execution_bookmarks (
-             execution_id TEXT PRIMARY KEY, repo_path TEXT NOT NULL, host_id TEXT NOT NULL,
-             prune_checked_at INTEGER, prune_outcome TEXT, has_recovery_head INTEGER);
-         INSERT INTO execution_bookmarks VALUES ('e', '/repo', 'local', 1, 'unproven', 1);
-         CREATE TABLE work_attention_items (id TEXT PRIMARY KEY, kind TEXT NOT NULL, status TEXT NOT NULL, resolved_at TEXT);
-         INSERT INTO work_attention_items VALUES ('open', 'execution_bookmark_prune_unproven', 'open', NULL);
-         INSERT INTO work_attention_items VALUES ('other', 'preserved_work_archived', 'open', NULL);",
-    )
-    .unwrap();
-    for _ in 0..2 {
-        crate::execution_bookmarks::migrate_retire_prune_state(&conn).unwrap();
-    }
-    let columns: Vec<String> = conn
-        .prepare("SELECT name FROM pragma_table_info('execution_bookmarks')")
-        .unwrap()
-        .query_map([], |row| row.get(0))
-        .unwrap()
-        .collect::<rusqlite::Result<_>>()
-        .unwrap();
-    assert_eq!(columns, ["execution_id", "repo_path", "host_id"]);
-    let status = |id: &str| -> (String, Option<String>) {
-        conn.query_row(
-            "SELECT status, resolved_at FROM work_attention_items WHERE id = ?1",
-            [id],
-            |row| Ok((row.get(0)?, row.get(1)?)),
-        )
-        .unwrap()
-    };
-    let (resolved, at) = status("open");
-    assert_eq!(resolved, "resolved");
-    assert!(at.is_some());
-    assert_eq!(status("other"), ("open".to_owned(), None));
-}
-
-#[test]
 fn a_metadata_only_successor_keeps_its_predecessors_tip() {
     let db = crate::test_support::open_with_cached_schema(temp_db_path("metadata-only-preserved")).unwrap();
     let product = create_test_product(&db);

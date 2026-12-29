@@ -14,24 +14,6 @@ use rusqlite::{Connection, OptionalExtension, params, params_from_iter};
 use crate::Result;
 use crate::schema_init::table_exists;
 
-pub(crate) const MIGRATION_ID: &str = "20261206_1730_file_count_small_overage_allowances";
-
-pub(super) fn migrate(conn: &Connection) -> Result<()> {
-    conn.execute_batch(
-        "CREATE TABLE IF NOT EXISTS work_item_file_count_allowances (
-             id INTEGER PRIMARY KEY AUTOINCREMENT,
-             work_item_id TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
-             files INTEGER NOT NULL,
-             file_limit INTEGER NOT NULL,
-             execution_id TEXT NOT NULL,
-             recorded_at TEXT NOT NULL
-         );
-         CREATE INDEX IF NOT EXISTS idx_work_item_file_count_allowances_work_item_id_id
-             ON work_item_file_count_allowances (work_item_id, id DESC);",
-    )?;
-    install_journal_triggers(conn)
-}
-
 /// Item-scoped `board_changes` triggers for `work_item_file_count_allowances`.
 /// Named `board_changes_*` so `board_projection_schema::refine_triggers`
 /// recreates them.

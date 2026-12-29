@@ -38,72 +38,8 @@ use crate::schema_init::{table_exists, table_has_column};
 use crate::trunk_merge_intents::{TRUNK_INTENT_SUBMIT_FAILED, TRUNK_INTENT_SUPERSEDED_BY_CONFLICT};
 use crate::{Result, collect_rows};
 
-pub(crate) const MIGRATION_ID: &str = "20261202_1800_merge_blocking_board_journal";
-pub(crate) const QUEUE_DEPARTURES_MIGRATION_ID: &str = "20261202_2200_github_queue_departures";
-pub(crate) const CI_REMEDIATIONS_BOARD_JOURNAL_MIGRATION_ID: &str = "20261204_1845_ci_remediations_board_journal";
-
-/// GitHub merge-queue dequeue cause stored independently of a Boss merge request.
 const GITHUB_DEQUEUE_FAILED_CHECKS: &str = "failed_checks";
 const GITHUB_DEQUEUE_MERGE_CONFLICT: &str = "merge_conflict";
-
-pub(crate) fn migrate(conn: &Connection) -> Result<()> {
-    if table_exists(conn, "merge_intents")? && !table_has_column(conn, "merge_intents", "last_dequeue_reason")? {
-        conn.execute_batch("ALTER TABLE merge_intents ADD COLUMN last_dequeue_reason TEXT")?;
-    }
-    install_journal_triggers(conn)
-}
-
-/// Observed GitHub dequeue cause stored on the task row so it survives
-/// without a Boss merge request. A later enqueue, submission, or merge
-/// clears the columns. Columns on `tasks` reuse that table's board journal.
-pub(crate) fn migrate_github_queue_departures(conn: &Connection) -> Result<()> {
-    if table_exists(conn, "tasks")? && !table_has_column(conn, "tasks", "github_dequeue_reason")? {
-        conn.execute_batch(
-            "ALTER TABLE tasks ADD COLUMN github_dequeue_reason TEXT;
-             ALTER TABLE tasks ADD COLUMN github_dequeue_pr_url TEXT;
-             ALTER TABLE tasks ADD COLUMN github_dequeue_at INTEGER;",
-        )?;
-    }
-    if table_has_column(conn, "tasks", "github_dequeue_reason")?
-        && table_exists(conn, "merge_intents")?
-        && table_has_column(conn, "merge_intents", "last_dequeue_reason")?
-    {
-        conn.execute_batch(
-            "UPDATE tasks
-             SET github_dequeue_reason = (
-                    SELECT lower(last_dequeue_reason) FROM merge_intents
-                    WHERE work_item_id = tasks.id AND status = 'active'
-                      AND last_dequeue_reason IS NOT NULL
-                    LIMIT 1
-                 ),
-                 github_dequeue_pr_url = (
-                    SELECT pr_url FROM merge_intents
-                    WHERE work_item_id = tasks.id AND status = 'active'
-                      AND last_dequeue_reason IS NOT NULL
-                    LIMIT 1
-                 ),
-                 github_dequeue_at = (
-                    SELECT COALESCE(last_dequeue_at, 0) FROM merge_intents
-                    WHERE work_item_id = tasks.id AND status = 'active'
-                      AND last_dequeue_reason IS NOT NULL
-                    LIMIT 1
-                 )
-             WHERE github_dequeue_reason IS NULL
-               AND EXISTS (
-                    SELECT 1 FROM merge_intents
-                    WHERE work_item_id = tasks.id AND status = 'active'
-                      AND last_dequeue_reason IS NOT NULL
-               )",
-        )?;
-    }
-    Ok(())
-}
-
-/// Journal `ci_remediations` into `board_changes` so incremental board
-/// projections stay fresh when CI repair state changes.
-pub(crate) fn migrate_ci_remediations_board_journal(conn: &Connection) -> Result<()> {
-    install_journal_triggers(conn)
-}
 
 /// Record a GitHub merge-queue departure for this PR. Newer events replace
 /// older ones; an older replay is ignored.

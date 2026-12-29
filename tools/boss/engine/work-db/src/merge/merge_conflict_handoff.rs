@@ -229,27 +229,6 @@ fn start_resolution_inner(
     })
 }
 
-pub(crate) const OWED_FIX_MIGRATION_ID: &str = "20261215_0930_merge_conflict_owed_fixes";
-
-/// Idempotent: creates `merge_conflict_owed_fixes`, one row per merge request
-/// holding the latest conflict a queue or a refused merge reported for it.
-///
-/// Whether the fix is still owed is derived (see [`OPEN_OWED_FIX_SQL`]), so a
-/// row needs no cleanup: it stops counting once the request ends, the head
-/// moves, or a resolution succeeds.
-pub(crate) fn migrate_owed_fixes(conn: &Connection) -> Result<()> {
-    conn.execute_batch(
-        "CREATE TABLE IF NOT EXISTS merge_conflict_owed_fixes (
-             merge_intent_id TEXT    PRIMARY KEY NOT NULL REFERENCES merge_intents(id) ON DELETE CASCADE,
-             source          TEXT    NOT NULL,
-             head_sha        TEXT,
-             observed_at     INTEGER NOT NULL,
-             declined_reason TEXT
-         );",
-    )?;
-    crate::merge_blocking::install_journal_triggers(conn)
-}
-
 /// Metadata key mirroring the `merge_conflict_engine_owned` kill switch, so
 /// SQL readers and every crate that holds a [`WorkDb`] see one value.
 const ENGINE_OWNED_METADATA_KEY: &str = "merge_conflict_engine_owned";

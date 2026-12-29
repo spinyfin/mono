@@ -2,13 +2,6 @@
 use crate::*;
 use boss_protocol::{MergeHeadBounce, MergeIntent};
 
-pub(crate) fn migrate(conn: &Connection) -> Result<()> {
-    if !crate::schema_init::table_has_column(conn, "merge_intents", "head_bounce")? {
-        conn.execute_batch("ALTER TABLE merge_intents ADD COLUMN head_bounce TEXT")?;
-    }
-    crate::merge_intent::migrate_retry_display(conn)
-}
-
 fn automatic_chain(conn: &Connection, intent: &MergeIntent, head: &str) -> Result<bool> {
     let Some(approved) = intent.approved_head_sha.as_deref() else {
         return Ok(false);
