@@ -19,8 +19,13 @@ final class ScreenshotTrackingTransport: BoardTransport, @unchecked Sendable {
 
     private let heldFetch = Mutex<HeldFetchState>(HeldFetchState())
     var dataByID: [String: Data] = [:]
+    var dataErrors: [String: RPCError] = [:]
     var dataProvider: ((String) -> Data)?
     var delay: Duration?
+    var capabilities: Set<String> = [BoardCapabilities.workItemScreenshots]
+    var listResponse: Boss_Client_V1_ListWorkItemScreenshotsResponse?
+    var listError: RPCError?
+    var listCallCount = 0
 
     func holdNextDataFetch() {
         heldFetch.withLock { $0.holdNextFetch = true }
@@ -64,11 +69,13 @@ final class ScreenshotTrackingTransport: BoardTransport, @unchecked Sendable {
     }
 
     func hasCapability(_ name: String) async -> Bool {
-        name == BoardCapabilities.workItemScreenshots
+        capabilities.contains(name)
     }
 
     func listWorkItemScreenshots(workItemID: String) async throws -> Boss_Client_V1_ListWorkItemScreenshotsResponse {
-        Boss_Client_V1_ListWorkItemScreenshotsResponse()
+        listCallCount += 1
+        if let listError { throw listError }
+        return listResponse ?? Boss_Client_V1_ListWorkItemScreenshotsResponse()
     }
 
     func workItemScreenshotData(workItemID: String, screenshotID: String) async throws -> Data {
@@ -94,6 +101,7 @@ final class ScreenshotTrackingTransport: BoardTransport, @unchecked Sendable {
             }
         }
         if let delay { try await Task.sleep(for: delay) }
+        if let error = dataErrors[screenshotID] { throw error }
         guard let data = dataByID[screenshotID] ?? dataProvider?(screenshotID) else {
             throw RPCError(code: .notFound, message: "missing")
         }
@@ -383,16 +391,88 @@ final class WorkScreenshotTests: XCTestCase {
         XCTAssertEqual(try whole.image(), Data("abcdef".utf8))
     }
 
-    func testOlderEngineWithoutScreenshotCapabilityDisablesTheFeature() async {
-        let transport = FixtureBoardTransport(
-            capabilities: [BoardCapabilities.reviewGuide],
-            screenshotMode: .many
+    func testFailedPreconditionRefreshesAndShowsRemovedState() async throws {
+        let transport = ScreenshotTrackingTransport()
+        let retained = proto(
+            "retained",
+            caption: "Retained",
+            reclaimedAt: "1767225600"
         )
-        let board = WorkBoardViewModel(selectionStore: MemoryProductSelectionStore(), transport: transport)
+        var list = Boss_Client_V1_ListWorkItemScreenshotsResponse()
+        list.rootID = "root"
+        list.screenshots = [retained]
+        transport.listResponse = list
+        transport.dataErrors["retained"] = RPCError(
+            code: .failedPrecondition,
+            message: "screenshot was removed by retention"
+        )
+        let board = WorkBoardViewModel(
+            selectionStore: MemoryProductSelectionStore(),
+            transport: transport
+        )
+        let model = WorkScreenshotImageModel(
+            screenshot: screenshot("retained", caption: "Retained"),
+            board: board
+        )
+
+        model.start()
+        try await waitUntil {
+            if case .removed("1767225600") = model.state { return true }
+            return false
+        }
+        XCTAssertEqual(transport.listCallCount, 1)
+    }
+
+    func testFailedPreconditionWithoutTombstoneStaysRetryableFailure() async throws {
+        let transport = ScreenshotTrackingTransport()
+        transport.listResponse = Boss_Client_V1_ListWorkItemScreenshotsResponse()
+        transport.dataErrors["unconfirmed"] = RPCError(
+            code: .failedPrecondition,
+            message: "the board runtime is not configured"
+        )
+        let board = WorkBoardViewModel(
+            selectionStore: MemoryProductSelectionStore(),
+            transport: transport
+        )
+        let model = WorkScreenshotImageModel(
+            screenshot: screenshot("unconfirmed", caption: "Unconfirmed"),
+            board: board
+        )
+
+        model.start()
+        try await waitUntil {
+            if case .failed = model.state { return true }
+            return false
+        }
+        XCTAssertEqual(transport.listCallCount, 1)
+    }
+
+    func testOlderEngineWithoutScreenshotCapabilityDisablesTheFeature() async throws {
+        let transport = ScreenshotTrackingTransport()
+        transport.capabilities = [BoardCapabilities.reviewGuide]
+        transport.listResponse = Boss_Client_V1_ListWorkItemScreenshotsResponse()
+        let board = WorkBoardViewModel(
+            selectionStore: MemoryProductSelectionStore(),
+            transport: transport
+        )
 
         let available = await board.hasWorkItemScreenshotsCapability()
+        let list = try await board.loadScreenshotsIfAvailable(
+            workItemID: "root",
+            screenshotsAvailable: true,
+            hasCapability: available
+        )
 
         XCTAssertFalse(available)
+        XCTAssertNil(list)
+        XCTAssertEqual(transport.listCallCount, 0)
+        XCTAssertEqual(
+            WorkPresentation.screenshotLoadDecision(
+                hasCapability: available,
+                screenshotsAvailable: true
+            ),
+            .hidden
+        )
     }
 
     func testLargeImageCacheStaysWithinItsCostLimit() {

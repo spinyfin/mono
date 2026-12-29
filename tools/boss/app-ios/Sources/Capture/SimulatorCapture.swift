@@ -153,6 +153,8 @@ final class SimulatorCapture {
         switch scene {
         case .workDetailReadyGuideMiddle: scrollPosition = .middle
         case .workDetailReadyGuideEnd, .workDetailDetailsGuideEnd: scrollPosition = .end
+        case .workDetailManyScreenshots where dynamicTypeSize?.isAccessibilitySize == true:
+            scrollPosition = .screenshots
         default: scrollPosition = nil
         }
         self.flags = SimulatorCaptureFlags(

@@ -219,6 +219,23 @@ final class WorkBoardViewModel {
         )
     }
 
+    /// Lists screenshot metadata when both the engine capability and the
+    /// work item's own availability flag allow it. Older engines therefore
+    /// make no list call at all.
+    func loadScreenshotsIfAvailable(
+        workItemID: String,
+        screenshotsAvailable: Bool,
+        hasCapability: Bool
+    ) async throws -> WorkScreenshotList? {
+        guard WorkPresentation.screenshotLoadDecision(
+            hasCapability: hasCapability,
+            screenshotsAvailable: screenshotsAvailable
+        ) == .load else {
+            return nil
+        }
+        return try await loadWorkItemScreenshots(workItemID: workItemID)
+    }
+
     /// Fetches one image, reusing the bounded session cache.
     /// Rejects results if the cache was invalidated (e.g. unpair) while in flight.
     func loadScreenshotData(for screenshot: WorkScreenshot) async throws -> Data {

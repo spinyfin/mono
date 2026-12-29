@@ -1357,6 +1357,142 @@ fn attach_revision_projections_non_revision_tasks_unaffected() {
 }
 
 #[test]
+fn revision_family_projection_numbers_once_and_tracks_started_revisions() {
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("revision-family-projection")).unwrap();
+    let product_id = make_revision_product(&db, "family-projection");
+    let root_id = make_in_review_chore(&db, &product_id, "https://github.com/spinyfin/mono/pull/101");
+    let checker = FakePrStateChecker::always(PrOpenState::Open);
+    let r1 = db.create_revision(revision_input(&root_id), &checker).unwrap();
+    let r2 = db.create_revision(revision_input(&root_id), &checker).unwrap();
+    let r3 = db.create_revision(revision_input(&root_id), &checker).unwrap();
+
+    let initial = db.revision_family_projection(&root_id).unwrap();
+    assert_eq!(
+        initial.revision_seqs,
+        vec![(r1.id.clone(), 1), (r2.id.clone(), 2), (r3.id.clone(), 3)]
+    );
+    assert_eq!(initial.current_revision_seq, 0);
+    assert_eq!(initial.revision_seq(&r2.id), Some(2));
+
+    db.create_execution(
+        CreateExecutionInput::builder()
+            .work_item_id(r1.id.clone())
+            .kind(ExecutionKind::RevisionImplementation)
+            .status(ExecutionStatus::Running)
+            .started_at("1")
+            .build(),
+    )
+    .unwrap();
+    db.create_execution(
+        CreateExecutionInput::builder()
+            .work_item_id(r2.id.clone())
+            .kind(ExecutionKind::RevisionImplementation)
+            .status(ExecutionStatus::Cancelled)
+            .build(),
+    )
+    .unwrap();
+
+    let after_run = db.revision_family_projection(&root_id).unwrap();
+    assert_eq!(after_run.current_revision_seq, 1);
+    assert_eq!(after_run.revision_seq(&r3.id), Some(3));
+
+    let conn = db.connect().unwrap();
+    conn.execute(
+        "UPDATE tasks SET status = 'archived' WHERE id = ?1",
+        rusqlite::params![r2.id],
+    )
+    .unwrap();
+    drop(conn);
+    let after_archive = db.revision_family_projection(&root_id).unwrap();
+    assert_eq!(
+        after_archive.revision_seqs,
+        vec![(r1.id.clone(), 1), (r3.id.clone(), 2)],
+        "archived revisions neither keep nor consume an R-number"
+    );
+    assert_eq!(after_archive.current_revision_seq, 1);
+}
+
+#[test]
+fn equal_timestamp_revisions_number_alike_when_the_older_sibling_is_hidden() {
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("revision-seq-tie")).unwrap();
+    let product_id = make_revision_product(&db, "seq-tie");
+    let root_id = make_in_review_chore(&db, &product_id, "https://github.com/spinyfin/mono/pull/102");
+    let checker = FakePrStateChecker::always(PrOpenState::Open);
+    let older = db.create_revision(revision_input(&root_id), &checker).unwrap();
+    let newer = db.create_revision(revision_input(&root_id), &checker).unwrap();
+    let conn = db.connect().unwrap();
+    conn.execute(
+        "UPDATE tasks SET created_at = '100' WHERE id IN (?1, ?2)",
+        rusqlite::params![older.id, newer.id],
+    )
+    .unwrap();
+    drop(conn);
+
+    let phone = db.revision_family_projection(&root_id).unwrap();
+    assert_eq!(phone.revision_seq(&older.id), Some(1));
+    assert_eq!(phone.revision_seq(&newer.id), Some(2));
+
+    let full = db.get_work_tree(&product_id).unwrap();
+    let full_task = |id: &str| full.tasks.iter().find(|task| task.id == id).unwrap();
+    assert_eq!(full_task(&older.id).revision_seq, Some(1));
+    assert_eq!(full_task(&newer.id).revision_seq, Some(2));
+
+    let mut visible = vec![full_task(&newer.id).clone()];
+    visible[0].revision_seq = None;
+    let conn = db.connect().unwrap();
+    let hidden =
+        crate::revision_helpers::load_revision_chain_context(&conn, &product_id, &visible, &full.chores).unwrap();
+    let subset = crate::revision_helpers::attach_revision_projections_with_context(visible, &full.chores, &hidden);
+    assert_eq!(subset[0].revision_seq, Some(2));
+}
+
+#[test]
+fn archived_revision_screenshots_are_not_part_of_the_live_family() {
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("archived-revision-shots")).unwrap();
+    let product_id = make_revision_product(&db, "archived-shots");
+    let root_id = make_in_review_chore(&db, &product_id, "https://github.com/spinyfin/mono/pull/103");
+    let checker = FakePrStateChecker::always(PrOpenState::Open);
+    let revision = db.create_revision(revision_input(&root_id), &checker).unwrap();
+    let execution = db
+        .create_execution(
+            CreateExecutionInput::builder()
+                .work_item_id(revision.id.clone())
+                .kind(ExecutionKind::RevisionImplementation)
+                .status(ExecutionStatus::Running)
+                .build(),
+        )
+        .unwrap();
+    db.submit_work_attachment(crate::SubmitAttachmentInput {
+        execution_id: &execution.id,
+        work_item_id: &revision.id,
+        image: &boss_engine_attachments::IngestedImage {
+            content_digest: "archived".to_owned(),
+            media_type: boss_protocol::AttachmentMediaType::Png,
+            pixel_width: 1,
+            pixel_height: 1,
+            size_bytes: 1,
+            source_name: "archived.png".to_owned(),
+        },
+        caption: "archived revision evidence",
+    })
+    .unwrap()
+    .unwrap();
+    assert!(db.has_work_attachments_for_live_family(&root_id).unwrap());
+    assert_eq!(db.list_work_attachments_for_live_family(&root_id).unwrap().len(), 1);
+
+    db.connect()
+        .unwrap()
+        .execute(
+            "UPDATE tasks SET status = 'archived' WHERE id = ?1",
+            rusqlite::params![revision.id],
+        )
+        .unwrap();
+
+    assert!(!db.has_work_attachments_for_live_family(&root_id).unwrap());
+    assert!(db.list_work_attachments_for_live_family(&root_id).unwrap().is_empty());
+}
+
+#[test]
 fn get_work_tree_includes_revision_seq_and_pr_url() {
     // End-to-end: get_work_tree must populate revision projections.
     let db = crate::test_support::open_with_cached_schema(temp_db_path("revision-projections-work-tree")).unwrap();

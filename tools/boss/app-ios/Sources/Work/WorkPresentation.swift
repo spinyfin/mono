@@ -202,6 +202,19 @@ enum WorkPresentation {
         return summary.hasReadableVersionID && !summary.readableVersionID.isEmpty
     }
 
+    /// Whether the detail sheet should show and fetch the screenshot section.
+    enum ScreenshotLoadDecision: Equatable, Sendable {
+        case hidden
+        case load
+    }
+
+    static func screenshotLoadDecision(
+        hasCapability: Bool,
+        screenshotsAvailable: Bool
+    ) -> ScreenshotLoadDecision {
+        hasCapability && screenshotsAvailable ? .load : .hidden
+    }
+
     /// When the sheet should fetch the guide body.
     enum GuideFetchMoment: Equatable, Sendable {
         case onAppear
