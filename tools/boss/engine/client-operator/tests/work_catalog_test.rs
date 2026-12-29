@@ -34,10 +34,14 @@ use tonic::{Code, Request, Status};
 
 mod hosts;
 
+type AdmitDenialCheck = Box<dyn Fn(&FrontendRequest) -> Option<String> + Send + Sync>;
+type SharedAdmitDenial = Arc<std::sync::Mutex<Option<AdmitDenialCheck>>>;
+
 struct TestRuntime {
     db: WorkDb,
     flags: Arc<FeatureFlagsStore>,
     provisioning: Arc<std::sync::Mutex<boss_protocol::WrapperPushOutcome>>,
+    admit_denial: SharedAdmitDenial,
 }
 
 #[async_trait::async_trait]
@@ -59,7 +63,12 @@ impl OperatorRuntime for TestRuntime {
             .map_err(|error| Box::new(Status::internal(error.to_string())))
     }
 
-    fn admit_local_request(&self, _peer_pid: Option<i32>, _request: &FrontendRequest) -> Result<(), Box<Status>> {
+    fn admit_local_request(&self, _peer_pid: Option<i32>, request: &FrontendRequest) -> Result<(), Box<Status>> {
+        if let Some(check) = self.admit_denial.lock().unwrap().as_ref()
+            && let Some(message) = check(request)
+        {
+            return Err(Box::new(Status::permission_denied(message)));
+        }
         Ok(())
     }
 }
@@ -89,6 +98,7 @@ struct TestClients {
     remote: WorkCatalogServiceClient<Channel>,
     hosts: boss_protocol_client_operator::v1::settings_service_client::SettingsServiceClient<Channel>,
     provisioning: Arc<std::sync::Mutex<boss_protocol::WrapperPushOutcome>>,
+    admit_denial: SharedAdmitDenial,
 }
 
 struct Fixture {
@@ -114,10 +124,12 @@ impl Fixture {
             version: "engine-wrapper-version".into(),
             capabilities: vec!["os=linux".into()],
         }));
+        let admit_denial: SharedAdmitDenial = Arc::new(std::sync::Mutex::new(None));
         let operator = Arc::new(OperatorServices::new(Arc::new(TestRuntime {
             db: db.clone(),
             flags: flags.clone(),
             provisioning: provisioning.clone(),
+            admit_denial: admit_denial.clone(),
         })));
         let server = ClientServer::start_with_coordinator(
             ClientServerStart::builder()
@@ -165,6 +177,7 @@ impl Fixture {
             },
             TestClients {
                 provisioning,
+                admit_denial,
                 hosts: boss_protocol_client_operator::v1::settings_service_client::SettingsServiceClient::new(
                     local.clone(),
                 ),

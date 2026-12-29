@@ -63,8 +63,42 @@ pub fn require_host(db: &WorkDb, id: &str) -> Result<HostSnapshot, Box<Status>> 
     get_host(db, id)?.ok_or_else(|| Box::new(Status::not_found(format!("host '{id}' not found"))))
 }
 
-pub fn host_error(error: impl std::fmt::Display) -> Box<Status> {
-    Box::new(Status::failed_precondition(error.to_string()))
+pub fn host_error(error: anyhow::Error) -> Box<Status> {
+    Box::new(Status::failed_precondition(format!("{error:#}")))
+}
+
+pub fn set_host_enabled(db: &WorkDb, id: &str, enabled: bool) -> Result<HostSnapshot, Box<Status>> {
+    db.set_host_enabled(id, enabled).map_err(host_error)?;
+    require_host(db, id)
+}
+
+pub fn remove_host(db: &WorkDb, id: &str) -> Result<(), Box<Status>> {
+    db.remove_host(id).map_err(host_error)
+}
+
+pub fn add_host_tag(db: &WorkDb, host_id: &str, tag: &str) -> Result<HostSnapshot, Box<Status>> {
+    db.add_user_host_capability(host_id, tag).map_err(host_error)?;
+    require_host(db, host_id)
+}
+
+pub fn remove_host_tag(db: &WorkDb, host_id: &str, tag: &str) -> Result<HostSnapshot, Box<Status>> {
+    db.remove_user_host_capability(host_id, tag).map_err(host_error)?;
+    require_host(db, host_id)
+}
+
+pub fn update_host_tags(
+    db: &WorkDb,
+    host_id: &str,
+    add: &[String],
+    remove: &[String],
+) -> Result<HostSnapshot, Box<Status>> {
+    for tag in add {
+        db.add_user_host_capability(host_id, tag).map_err(host_error)?;
+    }
+    for tag in remove {
+        db.remove_user_host_capability(host_id, tag).map_err(host_error)?;
+    }
+    require_host(db, host_id)
 }
 
 /// Preserve registration's existing best-effort contact/capability recording.

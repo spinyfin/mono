@@ -6,6 +6,13 @@ use boss_protocol::{HostSnapshot, WrapperPushOutcome};
 use boss_protocol_client_convert::{host_from_proto, wrapper_push_from_proto};
 use boss_protocol_client_operator::v1::{self as proto, settings_service_client::SettingsServiceClient};
 use std::path::Path;
+use std::time::Duration;
+
+/// Response budget for `AddHost` and `ProbeHost`, independent of `--no-retry`
+/// and `--engine-max-wait`. Covers sequential SSH provisioning steps: control
+/// master (10s), mkdir (30s), scp (20s), chmod+mv (30s), wrapper version (30s),
+/// `cube --help` (30s), `uname`, `gh auth status`, and driver probes (30s each).
+const HOST_PROVISIONING_TIMEOUT: Duration = Duration::from_secs(300);
 
 pub(crate) enum HostCommand {
     List(bool),
@@ -44,19 +51,36 @@ pub(crate) async fn call(
     command: HostCommand,
 ) -> Result<Option<HostReply>> {
     let api = ApiClient::connect_for_state(socket, state_root, PermissionHint::CoordinatorAllowed).await?;
+    call_with_client(&api, command, HOST_PROVISIONING_TIMEOUT).await
+}
+
+async fn call_with_client(
+    api: &ApiClient,
+    command: HostCommand,
+    provisioning_timeout: Duration,
+) -> Result<Option<HostReply>> {
     let client = SettingsServiceClient::new(api.channel());
     let provisioning = matches!(command, HostCommand::Add(_) | HostCommand::Probe(_));
     macro_rules! rpc {
         ($name:literal, $method:ident, $body:expr, $convert:expr) => {{
             let body = $body;
-            match api
-                .call_domain_outcome(concat!("/boss.client.v1.SettingsService/", $name), || {
+            let method_path = concat!("/boss.client.v1.SettingsService/", $name);
+            let outcome = if provisioning {
+                api.call_domain_outcome_with_timeout(method_path, provisioning_timeout, || {
                     let mut client = client.clone();
                     let body = body.clone();
                     async move { client.$method(request(body)).await }
                 })
                 .await?
-            {
+            } else {
+                api.call_domain_outcome(method_path, || {
+                    let mut client = client.clone();
+                    let body = body.clone();
+                    async move { client.$method(request(body)).await }
+                })
+                .await?
+            };
+            match outcome {
                 ApiCallOutcome::Ok(response) => ($convert)(response.into_inner()).map(Some),
                 ApiCallOutcome::DisabledByFlag { flag, message } => {
                     if flag != "client_operator_api" && !(provisioning && flag == "operator_host_provisioning") {
@@ -113,5 +137,160 @@ pub(crate) async fn call(
             proto::UpdateHostTagsRequest { id, add, remove },
             |reply: proto::UpdateHostTagsResponse| HostReply::one(reply.host, None)
         ),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use boss_client::Discovery;
+    use boss_protocol_client_operator::v1::settings_service_server::{SettingsService, SettingsServiceServer};
+    use tokio_stream::wrappers::UnixListenerStream;
+    use tonic::{Request, Response, Status};
+
+    struct DelayedSettingsService {
+        delay: Duration,
+    }
+
+    impl DelayedSettingsService {
+        fn host(id: String) -> proto::Host {
+            proto::Host {
+                id,
+                ssh_target: Some("user@host".into()),
+                pool_size: 2,
+                enabled: true,
+                ..Default::default()
+            }
+        }
+    }
+
+    #[tonic::async_trait]
+    impl SettingsService for DelayedSettingsService {
+        async fn list_hosts(
+            &self,
+            _request: Request<proto::ListHostsRequest>,
+        ) -> Result<Response<proto::ListHostsResponse>, Status> {
+            tokio::time::sleep(self.delay).await;
+            Ok(Response::new(proto::ListHostsResponse { hosts: Vec::new() }))
+        }
+
+        async fn get_host(
+            &self,
+            request: Request<proto::GetHostRequest>,
+        ) -> Result<Response<proto::GetHostResponse>, Status> {
+            Ok(Response::new(proto::GetHostResponse {
+                host: Some(Self::host(request.into_inner().id)),
+            }))
+        }
+
+        async fn add_host(
+            &self,
+            request: Request<proto::AddHostRequest>,
+        ) -> Result<Response<proto::AddHostResponse>, Status> {
+            tokio::time::sleep(self.delay).await;
+            Ok(Response::new(proto::AddHostResponse {
+                host: Some(Self::host(request.into_inner().id)),
+                wrapper_push: None,
+            }))
+        }
+
+        async fn probe_host(
+            &self,
+            request: Request<proto::ProbeHostRequest>,
+        ) -> Result<Response<proto::ProbeHostResponse>, Status> {
+            tokio::time::sleep(self.delay).await;
+            Ok(Response::new(proto::ProbeHostResponse {
+                host: Some(Self::host(request.into_inner().id)),
+                wrapper_push: Some(boss_protocol_client_convert::wrapper_push_to_proto(
+                    &WrapperPushOutcome::Ok {
+                        version: "v1".into(),
+                        capabilities: vec!["os=linux".into()],
+                    },
+                )),
+            }))
+        }
+
+        async fn remove_host(
+            &self,
+            request: Request<proto::RemoveHostRequest>,
+        ) -> Result<Response<proto::RemoveHostResponse>, Status> {
+            Ok(Response::new(proto::RemoveHostResponse {
+                id: request.into_inner().id,
+            }))
+        }
+
+        async fn set_host_enabled(
+            &self,
+            request: Request<proto::SetHostEnabledRequest>,
+        ) -> Result<Response<proto::SetHostEnabledResponse>, Status> {
+            Ok(Response::new(proto::SetHostEnabledResponse {
+                host: Some(Self::host(request.into_inner().id)),
+            }))
+        }
+
+        async fn update_host_tags(
+            &self,
+            request: Request<proto::UpdateHostTagsRequest>,
+        ) -> Result<Response<proto::UpdateHostTagsResponse>, Status> {
+            Ok(Response::new(proto::UpdateHostTagsResponse {
+                host: Some(Self::host(request.into_inner().id)),
+            }))
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn add_and_probe_exceed_no_retry_timeout_without_failing() {
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("engine.grpc.sock");
+        let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+        let incoming = UnixListenerStream::new(listener);
+        let server = tokio::spawn(
+            tonic::transport::Server::builder()
+                .add_service(SettingsServiceServer::new(DelayedSettingsService {
+                    // Exceeds the generic 10s --no-retry attempt timeout.
+                    delay: Duration::from_secs(15),
+                }))
+                .serve_with_incoming(incoming),
+        );
+
+        let retry = Discovery::from_env(socket.to_str())
+            .unwrap()
+            .with_retry_overrides(true, None)
+            .retry
+            .with_notices(boss_client::NoticeSink::silent());
+        assert!(!retry.is_enabled());
+        let api = ApiClient::for_grpc_socket(socket, retry, PermissionHint::CoordinatorAllowed);
+
+        let add_reply = call_with_client(
+            &api,
+            HostCommand::Add(proto::AddHostRequest {
+                id: "remote".into(),
+                ssh_target: "user@host".into(),
+                pool_size: 2,
+                tags: Vec::new(),
+                skip_wrapper_push: false,
+            }),
+            HOST_PROVISIONING_TIMEOUT,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(add_reply.hosts[0].id, "remote");
+
+        let probe_reply = call_with_client(&api, HostCommand::Probe("remote".into()), HOST_PROVISIONING_TIMEOUT)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(probe_reply.hosts[0].id, "remote");
+
+        // Non-provisioning commands still use the generic --no-retry budget.
+        let list_err = call_with_client(&api, HostCommand::List(false), HOST_PROVISIONING_TIMEOUT)
+            .await
+            .map(|_| ())
+            .unwrap_err()
+            .to_string();
+        assert!(list_err.contains("did not respond"), "{list_err}");
+
+        server.abort();
     }
 }

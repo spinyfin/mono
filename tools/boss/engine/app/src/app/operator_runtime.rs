@@ -66,19 +66,8 @@ impl OperatorRuntime for AppOperatorRuntime {
     }
 
     async fn provision_host(&self, id: &str, ssh_target: &str) -> boss_protocol::WrapperPushOutcome {
-        use boss_engine_runtime::host_provisioning::{RemoteProvisionOutcome, provision_remote_host};
-        use boss_protocol::WrapperPushOutcome;
-        match provision_remote_host(id, ssh_target).await {
-            RemoteProvisionOutcome::Ok { capabilities } => WrapperPushOutcome::Ok {
-                version: boss_engine_runtime::remote_wrapper::expected_version(),
-                capabilities,
-            },
-            RemoteProvisionOutcome::Skipped { reason } => WrapperPushOutcome::Skipped { reason },
-            RemoteProvisionOutcome::Failed { kind, detail } => WrapperPushOutcome::Failed {
-                kind: kind.into(),
-                detail,
-            },
-        }
+        let outcome = boss_engine_runtime::host_provisioning::provision_remote_host(id, ssh_target).await;
+        super::hosts::wrapper_outcome_from_remote(outcome)
     }
 
     fn read_db(&self) -> Result<WorkDb, Box<Status>> {
