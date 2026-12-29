@@ -109,7 +109,9 @@ impl Validate for v1::WatchNavigatorRequest {
         required(&self.product_id, "product_id")?;
         for section in &self.sections {
             match v1::NavigatorSection::try_from(*section) {
-                Ok(v1::NavigatorSection::Ready | v1::NavigatorSection::Working) => {}
+                Ok(
+                    v1::NavigatorSection::Ready | v1::NavigatorSection::Working | v1::NavigatorSection::NeedsAttention,
+                ) => {}
                 Ok(v1::NavigatorSection::Unspecified) => return Err(ValidationError::Missing("sections")),
                 Err(_) => return Err(ValidationError::Unsupported("sections")),
             }

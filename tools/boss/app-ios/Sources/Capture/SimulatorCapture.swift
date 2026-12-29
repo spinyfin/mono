@@ -27,6 +27,19 @@ final class SimulatorCapture {
         case tabsChat = "tabs-chat"
         case tabsInProgress = "tabs-in-progress"
         case tabsReady = "tabs-ready"
+        case reviewBothSections = "review-both-sections"
+        case reviewReadyOnly = "review-ready-only"
+        case reviewQuestionsOnly = "review-questions-only"
+        case reviewEmpty = "review-empty"
+        case reviewNoCapability = "review-no-capability"
+        case questionYesNo = "question-yes-no"
+        case questionYesNoWait = "question-yes-no-wait"
+        case questionMultipleChoice = "question-multiple-choice"
+        case questionPerItemChoice = "question-per-item-choice"
+        case questionCreatePrereq = "question-create-prereq"
+        case questionLinkPrereq = "question-link-prereq"
+        case questionPreparing = "question-preparing"
+        case questionResolved = "question-resolved"
         case tabsMerging = "tabs-merging"
         case mergingSingle = "merging-single"
         case mergingEmpty = "merging-empty"
@@ -90,7 +103,11 @@ final class SimulatorCapture {
         switch scene {
         case .tabsInProgress, .workDetailDetailsGuideEnd: tab = .inProgress
         case .tabsMerging, .mergingSingle, .mergingEmpty, .mergingUnavailable: tab = .merging
-        case .tabsReady, .workDetailReadyGuide, .workDetailReadyGuideMiddle, .workDetailReadyGuideEnd,
+        case .tabsReady, .reviewBothSections, .reviewReadyOnly, .reviewQuestionsOnly,
+            .reviewEmpty, .reviewNoCapability,
+            .questionYesNo, .questionYesNoWait, .questionMultipleChoice, .questionPerItemChoice,
+            .questionCreatePrereq, .questionLinkPrereq, .questionPreparing, .questionResolved,
+            .workDetailReadyGuide, .workDetailReadyGuideMiddle, .workDetailReadyGuideEnd,
             .workDetailReadyNoMergeCapability, .workDetailOutdatedGuide, .workDetailNoGuide,
             .workDetailMergeConfirmation, .workDetailMergeSending, .workDetailMergeRefused,
             .workDetailMergeConnectionLost, .workDetailMergeInProgress,
@@ -122,6 +139,14 @@ final class SimulatorCapture {
         case .workDetailMergeInProgress: presentedRoot = FixtureBoardTransport.mergeInProgressRootID
         case .workDetailMergeBlocked: presentedRoot = FixtureBoardTransport.mergeBlockedRootID
         case .workDetailMergeDroppedOut: presentedRoot = FixtureBoardTransport.mergeDroppedOutRootID
+        case .questionYesNo: presentedRoot = FixtureBoardTransport.questionYesNoRootID
+        case .questionYesNoWait: presentedRoot = FixtureBoardTransport.questionYesNoWaitRootID
+        case .questionMultipleChoice: presentedRoot = FixtureBoardTransport.questionMultipleChoiceRootID
+        case .questionPerItemChoice: presentedRoot = FixtureBoardTransport.questionPerItemChoiceRootID
+        case .questionCreatePrereq: presentedRoot = FixtureBoardTransport.questionCreatePrereqRootID
+        case .questionLinkPrereq: presentedRoot = FixtureBoardTransport.questionLinkPrereqRootID
+        case .questionPreparing: presentedRoot = FixtureBoardTransport.questionPreparingRootID
+        case .questionResolved: presentedRoot = FixtureBoardTransport.questionResolvedRootID
         default: presentedRoot = nil
         }
         let scrollPosition: CaptureScrollPosition?
@@ -181,13 +206,28 @@ final class SimulatorCapture {
         if scene == .pairingLoadFailed {
             store.loadError = .keychain(-25308)
         }
-        let boardCapabilities: [String] = [.workDetailReadyNoMergeCapability, .mergingUnavailable].contains(scene)
-            ? [BoardCapabilities.reviewGuide, BoardCapabilities.workItemScreenshots]
-            : [
+        let boardCapabilities: [String]
+        switch scene {
+        case .workDetailReadyNoMergeCapability, .mergingUnavailable:
+            boardCapabilities = [
+                BoardCapabilities.reviewGuide,
+                BoardCapabilities.ownerQuestions,
+                BoardCapabilities.workItemScreenshots,
+            ]
+        case .reviewNoCapability:
+            boardCapabilities = [
                 BoardCapabilities.reviewGuide,
                 BoardCapabilities.mergeWhenReady,
                 BoardCapabilities.workItemScreenshots,
             ]
+        default:
+            boardCapabilities = [
+                BoardCapabilities.reviewGuide,
+                BoardCapabilities.mergeWhenReady,
+                BoardCapabilities.ownerQuestions,
+                BoardCapabilities.workItemScreenshots,
+            ]
+        }
         let mergeBehavior: FixtureBoardTransport.MergeBehavior
         switch scene {
         case .workDetailMergeSending: mergeBehavior = .hold
@@ -310,10 +350,19 @@ final class SimulatorCapture {
         if Self.isWorkDetailScene(scene) {
             let cardsDeadline = ContinuousClock.now + .seconds(2)
             while ContinuousClock.now < cardsDeadline {
-                if let board = model.board, !board.readyCards.isEmpty { break }
+                if let board = model.board,
+                    !board.readyCards.isEmpty || !board.needsAttentionCards.isEmpty
+                {
+                    break
+                }
                 try? await Task.sleep(for: .milliseconds(20))
             }
-            try? await Task.sleep(for: .milliseconds(scene == .workDetailMergeConfirmation ? 700 : 400))
+            let waitMs = switch scene {
+            case .workDetailMergeConfirmation: 700
+            case .questionResolved: 1200
+            default: 400
+            }
+            try? await Task.sleep(for: .milliseconds(waitMs))
         }
     }
 
@@ -329,7 +378,9 @@ final class SimulatorCapture {
             .workDetailScreenshotViewer, .workDetailScreenshotLoading,
             .workDetailScreenshotFailed, .workDetailScreenshotImageLoading,
             .workDetailScreenshotImageFailed, .workDetailScreenshotRemoved,
-            .workDetailFullSizeScroll:
+            .workDetailFullSizeScroll,
+            .questionYesNo, .questionYesNoWait, .questionMultipleChoice, .questionPerItemChoice,
+            .questionCreatePrereq, .questionLinkPrereq, .questionPreparing, .questionResolved:
             true
         default:
             false
@@ -338,7 +389,11 @@ final class SimulatorCapture {
 
     private var needsSavedPairing: Bool {
         switch scene {
-        case .pairingLoadFailed, .tabsChat, .tabsInProgress, .tabsReady, .tabsMerging, .mergingSingle, .mergingEmpty, .mergingUnavailable, .chatAttachments, .chatCleared,
+        case .pairingLoadFailed, .tabsChat, .tabsInProgress, .tabsReady,
+            .reviewBothSections, .reviewReadyOnly, .reviewQuestionsOnly, .reviewEmpty, .reviewNoCapability,
+            .questionYesNo, .questionYesNoWait, .questionMultipleChoice, .questionPerItemChoice,
+            .questionCreatePrereq, .questionLinkPrereq, .questionPreparing, .questionResolved,
+            .tabsMerging, .mergingSingle, .mergingEmpty, .mergingUnavailable, .chatAttachments, .chatCleared,
             .chatWorking, .chatStopping, .chatStopFailed, .chatAgentsNone, .chatAgentsOne,
             .chatAgentsSeveral, .chatAgentsExpanded, .chatAgentsList,
             .chatAgentsOutsideWindow, .chatAgentsPartialWindow, .chatAgentsLimitedRoster, .chatLargeMessages, .chatLargeMessageOpen,
@@ -362,7 +417,11 @@ final class SimulatorCapture {
 
     private var needsWatch: Bool {
         switch scene {
-        case .tabsChat, .tabsInProgress, .tabsReady, .tabsMerging, .mergingSingle, .mergingEmpty, .mergingUnavailable, .chatAttachments, .chatCleared,
+        case .tabsChat, .tabsInProgress, .tabsReady,
+            .reviewBothSections, .reviewReadyOnly, .reviewQuestionsOnly, .reviewEmpty, .reviewNoCapability,
+            .questionYesNo, .questionYesNoWait, .questionMultipleChoice, .questionPerItemChoice,
+            .questionCreatePrereq, .questionLinkPrereq, .questionPreparing, .questionResolved,
+            .tabsMerging, .mergingSingle, .mergingEmpty, .mergingUnavailable, .chatAttachments, .chatCleared,
             .chatWorking, .chatStopping, .chatStopFailed, .chatAgentsNone, .chatAgentsOne,
             .chatAgentsSeveral, .chatAgentsExpanded, .chatAgentsList,
             .chatAgentsOutsideWindow, .chatAgentsPartialWindow, .chatAgentsLimitedRoster, .chatLargeMessages, .chatLargeMessageOpen,
@@ -424,7 +483,11 @@ final class SimulatorCapture {
             model.connectionStatus == .connecting
         case .bannerUnavailable, .sessionUnavailable:
             if case .failed = model.connectionStatus { true } else { false }
-        case .tabsChat, .tabsInProgress, .tabsReady, .tabsMerging, .mergingSingle, .mergingEmpty, .mergingUnavailable, .chatAttachments, .chatCleared,
+        case .tabsChat, .tabsInProgress, .tabsReady,
+            .reviewBothSections, .reviewReadyOnly, .reviewQuestionsOnly, .reviewEmpty, .reviewNoCapability,
+            .questionYesNo, .questionYesNoWait, .questionMultipleChoice, .questionPerItemChoice,
+            .questionCreatePrereq, .questionLinkPrereq, .questionPreparing, .questionResolved,
+            .tabsMerging, .mergingSingle, .mergingEmpty, .mergingUnavailable, .chatAttachments, .chatCleared,
             .chatWorking, .chatStopping, .chatStopFailed, .chatAgentsNone, .chatAgentsOne,
             .chatAgentsSeveral, .chatAgentsExpanded, .chatAgentsList,
             .chatAgentsOutsideWindow, .chatAgentsPartialWindow, .chatAgentsLimitedRoster, .chatLargeMessages, .chatLargeMessageOpen,

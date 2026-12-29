@@ -7,6 +7,7 @@ pub mod coordinator_service;
 pub mod limits;
 pub mod merge_status;
 pub mod method_policy;
+pub mod owner_questions;
 mod pairing_invite;
 pub mod review_guide;
 pub mod session_service;

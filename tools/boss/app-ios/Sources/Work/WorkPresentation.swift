@@ -131,6 +131,7 @@ enum WorkPresentation {
         switch section {
         case .working: "In Progress"
         case .ready: "Ready to Merge"
+        case .needsAttention: "Needs Attention"
         case .unspecified, .UNRECOGNIZED: nil
         }
     }

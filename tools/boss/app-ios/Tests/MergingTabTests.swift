@@ -9,7 +9,9 @@ private struct MergingTransport: BoardTransport {
     let frames: AsyncStream<Boss_Client_V1_NavigatorFrame>
     var supportsMerge = false
 
-    func hasCapability(_ name: String) async -> Bool { supportsMerge }
+    func hasCapability(_ name: String) async -> Bool {
+        supportsMerge && name == BoardCapabilities.mergeWhenReady
+    }
 
     @MainActor func navigator(productID: String, sections: [Boss_Client_V1_NavigatorSection]) -> NavigatorStreamStore {
         NavigatorStreamStore(projection: NavigatorProjection()) { _, deliver in
@@ -26,7 +28,7 @@ private struct MergingTransport: BoardTransport {
 
 @MainActor
 final class MergingTabTests: XCTestCase {
-    func testEveryMergeStateTakesPrecedenceOverBothSections() {
+    func testEveryMergeStateTakesPrecedenceOverBothSectionsAndQuestionsWin() {
         for section: Boss_Client_V1_NavigatorSection in [.working, .ready] {
             for state in Boss_Client_V1_MergeState.allCases {
                 var card = card(section: section, state: state)
@@ -39,6 +41,15 @@ final class MergingTabTests: XCTestCase {
                 card.clearMerge()
                 XCTAssertEqual(WorkBoardViewModel.tab(for: card), section == .working ? .inProgress : .ready)
             }
+        }
+        // An open owner question wins over every merge state and places the card in Review.
+        for state in Boss_Client_V1_MergeState.allCases {
+            var card = card(section: .needsAttention, state: state)
+            var summary = Boss_Client_V1_OwnerQuestionSummary()
+            summary.questionID = "q-1"
+            summary.text = "Pause merge?"
+            card.ownerQuestions = [summary]
+            XCTAssertEqual(WorkBoardViewModel.tab(for: card), .ready)
         }
     }
 

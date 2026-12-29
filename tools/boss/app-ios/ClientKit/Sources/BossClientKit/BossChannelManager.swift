@@ -71,6 +71,7 @@ public actor BossChannelManager {
 
     private var connection: Connection?
     private var generation = 0
+    private var serverInfoObservers: [UUID: AsyncStream<ServerInfo>.Continuation] = [:]
 
     public init(credentials: EngineCredentials, identity: ClientIdentity) {
         self.credentials = credentials
@@ -79,10 +80,49 @@ public actor BossChannelManager {
 
     deinit {
         connection?.runner.cancel()
+        for continuation in serverInfoObservers.values {
+            continuation.finish()
+        }
     }
 
     /// The last successful handshake on the current connection.
     public var serverInfo: ServerInfo? { connection?.serverInfo }
+
+    /// Completes a handshake on the current connection if needed and returns
+    /// the engine's reported `ServerInfo`.
+    public func ensureServerInfo() async throws -> ServerInfo {
+        _ = try await handshakenClient()
+        guard let info = connection?.serverInfo else {
+            throw HandshakeError.invalidResponse
+        }
+        return info
+    }
+
+    /// Yields each accepted handshake's `ServerInfo` so capability-gated
+    /// streams can resubscribe when an engine restarts with changed flags.
+    public func serverInfoUpdates() -> AsyncStream<ServerInfo> {
+        let id = UUID()
+        let current = connection?.serverInfo
+        return AsyncStream { continuation in
+            serverInfoObservers[id] = continuation
+            if let current {
+                continuation.yield(current)
+            }
+            continuation.onTermination = { [weak self] _ in
+                Task { await self?.removeServerInfoObserver(id) }
+            }
+        }
+    }
+
+    private func removeServerInfoObserver(_ id: UUID) {
+        serverInfoObservers.removeValue(forKey: id)
+    }
+
+    private func broadcastServerInfo(_ info: ServerInfo) {
+        for continuation in serverInfoObservers.values {
+            continuation.yield(info)
+        }
+    }
 
     /// Runs a unary RPC, retrying `unavailable` and `resourceExhausted`.
     ///
@@ -134,7 +174,9 @@ public actor BossChannelManager {
         if current.serverInfo == nil {
             let response = try await Self.handshake(current.client, identity: identity)
             guard generation == self.generation else { throw ConnectionReplacedError() }
-            connection?.serverInfo = try ServerInfo(response)
+            let info = try ServerInfo(response)
+            connection?.serverInfo = info
+            broadcastServerInfo(info)
         }
         return current.client
     }

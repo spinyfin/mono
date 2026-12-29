@@ -6,7 +6,8 @@ enum ShellTab: Hashable, Sendable {
 }
 
 /// Tab shell shown after this iPhone is paired: coordinator chat, read-only
-/// In Progress and Ready to Merge work lists, banner and session sheet.
+/// In Progress, Review (Needs Attention + Ready to Merge), and Merging lists,
+/// banner and session sheet.
 struct RootShellView: View {
     @Bindable var model: AppModel
     @Environment(\.simulatorCaptureFlags) private var captureFlags
@@ -27,7 +28,7 @@ struct RootShellView: View {
                     .tag(ShellTab.inProgress)
 
                 readyTab
-                    .tabItem { Label("Ready", systemImage: "checkmark.circle") }
+                    .tabItem { Label("Review", systemImage: "checkmark.circle") }
                     .tag(ShellTab.ready)
 
                 mergingTab
@@ -60,7 +61,7 @@ struct RootShellView: View {
             let deadline = ContinuousClock.now + .seconds(2)
             while ContinuousClock.now < deadline {
                 if let board = model.board {
-                    let cards = board.readyCards + board.workingCards + board.mergingCards
+                    let cards = board.needsAttentionCards + board.readyCards + board.workingCards + board.mergingCards
                     if let card = cards.first(where: { $0.rootID == rootID }) {
                         captureWorkItem = card
                         return

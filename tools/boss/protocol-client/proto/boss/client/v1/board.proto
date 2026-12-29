@@ -55,6 +55,10 @@ enum NavigatorSection {
   NAVIGATOR_SECTION_UNSPECIFIED = 0;
   NAVIGATOR_SECTION_READY = 1;
   NAVIGATOR_SECTION_WORKING = 2;
+  // Families with at least one open owner question. Requested explicitly only
+  // after handshake advertises "owner-questions/1"; empty `sections` keeps
+  // selecting only READY and WORKING for older clients.
+  NAVIGATOR_SECTION_NEEDS_ATTENTION = 3;
 }
 message WatchNavigatorRequest {
   string product_id = 1;
@@ -97,6 +101,11 @@ message NavigatorCard {
   // Present when the engine advertises "merge-when-ready/1". Carries typed
   // merge progress and engine-decided merge eligibility for this root item.
   optional WorkItemMerge merge = 13;
+  // Compact summaries of open owner questions across this family when the
+  // engine advertises "owner-questions/1" and the subscriber requested
+  // NAVIGATOR_SECTION_NEEDS_ATTENTION. Ordered oldest asked_at first, then id.
+  // Long explanation/evidence text stays on WorkItem.owner_questions.
+  repeated OwnerQuestionSummary owner_questions = 14;
 }
 message NavigatorActivity {
   string execution_id = 1;
@@ -121,6 +130,9 @@ message WorkItem {
   // Present when the engine advertises "work-item-screenshots/1" and this
   // item's revision family has screenshot evidence.
   bool screenshots_available = 10;
+  // Full open owner questions across this item's family when the engine
+  // advertises "owner-questions/1". Ordered oldest asked_at first, then id.
+  repeated OwnerQuestion owner_questions = 11;
 }
 // Stored series lifecycle. `UNSPECIFIED` is the protobuf zero value and
 // also the mapping for an unrecognised stored string. `NONE` means the
@@ -326,4 +338,122 @@ message WorkItemScreenshotChunk {
   uint64 offset = 2;
   bytes data = 3;
   bool eof = 4;
+}
+// Answer shape for an open owner question.
+enum OwnerQuestionKind {
+  OWNER_QUESTION_KIND_UNSPECIFIED = 0;
+  OWNER_QUESTION_KIND_YES_NO = 1;
+  OWNER_QUESTION_KIND_YES_NO_WAIT = 2;
+  OWNER_QUESTION_KIND_MULTIPLE_CHOICE = 3;
+  OWNER_QUESTION_KIND_PER_ITEM_CHOICE = 4;
+  OWNER_QUESTION_KIND_CREATE_PREREQUISITE_TASK = 5;
+  OWNER_QUESTION_KIND_LINK_PREREQUISITE_TASK = 6;
+}
+// Provenance origin when a question passed through background review.
+enum OwnerQuestionProvenanceOrigin {
+  OWNER_QUESTION_PROVENANCE_ORIGIN_UNSPECIFIED = 0;
+  OWNER_QUESTION_PROVENANCE_ORIGIN_REWRITTEN = 1;
+  OWNER_QUESTION_PROVENANCE_ORIGIN_RAISED_BY_COORDINATOR = 2;
+  OWNER_QUESTION_PROVENANCE_ORIGIN_SUPERSEDED_BY_NEWER_EVENT = 3;
+  OWNER_QUESTION_PROVENANCE_ORIGIN_PASSTHROUGH_UNAVAILABLE = 4;
+  OWNER_QUESTION_PROVENANCE_ORIGIN_PASSTHROUGH_TIMEOUT = 5;
+  OWNER_QUESTION_PROVENANCE_ORIGIN_PASSTHROUGH_LOOP_CAP = 6;
+  OWNER_QUESTION_PROVENANCE_ORIGIN_PASSTHROUGH_RATE_LIMIT = 7;
+}
+// Compact stream summary for one open owner question. Omits explanation,
+// evidence, and provenance so WatchNavigator frames stay small.
+message OwnerQuestionSummary {
+  string question_id = 1;
+  string work_item_id = 2;
+  string text = 3;
+  OwnerQuestionKind kind = 4;
+  string asked_at = 5;
+  bool preparing = 6;
+  // Deterministic digest of the full question content. Changes whenever
+  // wording, explanation, options, or preparing state update in place under
+  // the same question_id so clients know to refresh GetWorkItem.
+  string content_version = 7;
+}
+message OwnerQuestionOptionLabels {
+  string yes = 1;
+  string no = 2;
+}
+message OwnerQuestionPrerequisiteTask {
+  string name = 1;
+  string brief = 2;
+  optional string pr_url = 3;
+  bool existing = 4;
+  bool confirmed_by_person = 5;
+}
+message OwnerQuestionSubject {
+  optional int64 pr_number = 1;
+  optional string pr_url = 2;
+  optional string work_item_id = 3;
+  optional string work_item_name = 4;
+}
+message OwnerQuestionScopeDeferralRecord {
+  string id = 1;
+  string work_item_id = 2;
+  string summary = 3;
+  optional string display_id = 4;
+  optional string status = 5;
+  optional string pr_url = 6;
+  optional string reason = 7;
+}
+message OwnerQuestionScopeDeferral {
+  bool claimed_tracking = 1;
+  bool required_by_original_brief = 2;
+  string gives_up = 3;
+  string confirm_effect = 4;
+  optional string reject_effect = 5;
+  repeated string archived_task_ids = 6;
+  repeated OwnerQuestionScopeDeferralRecord records = 7;
+}
+message OwnerQuestionChoiceItem {
+  string id = 1;
+  string label = 2;
+  optional string severity = 3;
+  optional string summary = 4;
+  optional string file = 5;
+  optional string detail = 6;
+  optional string evidence = 7;
+  optional string recommendation = 8;
+  optional string recommended_choice = 9;
+  optional string source_url = 10;
+  optional string source_label = 11;
+  optional OwnerQuestionScopeDeferral scope_deferral = 12;
+}
+message OwnerQuestionOriginalSnapshot {
+  string text = 1;
+  string explanation = 2;
+  optional string run_summary = 3;
+}
+message OwnerQuestionProvenance {
+  bool forwarded_rewrite = 1;
+  string gatekeeper_event_id = 2;
+  OwnerQuestionProvenanceOrigin origin = 3;
+  optional string decision_summary = 4;
+  optional OwnerQuestionOriginalSnapshot original_question = 5;
+}
+// Full open owner question carried on WorkItem.owner_questions.
+message OwnerQuestion {
+  string question_id = 1;
+  string work_item_id = 2;
+  string text = 3;
+  OwnerQuestionKind kind = 4;
+  string asked_at = 5;
+  bool preparing = 6;
+  string content_version = 7;
+  string explanation = 8;
+  optional string run_summary = 9;
+  optional OwnerQuestionPrerequisiteTask prerequisite_task = 10;
+  repeated string choices = 11;
+  repeated OwnerQuestionChoiceItem choice_items = 12;
+  repeated string bulk_labels = 13;
+  optional OwnerQuestionOptionLabels option_labels = 14;
+  optional OwnerQuestionSubject subject = 15;
+  optional OwnerQuestionScopeDeferral scope_deferral = 16;
+  optional OwnerQuestionProvenance provenance = 17;
+  optional string storage_kind = 18;
+  optional string execution_id = 19;
 }

@@ -4,17 +4,19 @@ import Foundation
 import GRPCCore
 import Observation
 
-/// State and actions for the In Progress, Ready and Merging tabs.
+/// State and actions for the In Progress, Review and Merging tabs.
 ///
-/// Follows one product's `BoardService.WatchNavigator` stream across both v1
-/// sections (`working` and `ready`) so cards moving between tabs update
-/// atomically from the same cursor.
+/// Follows one product's `BoardService.WatchNavigator` stream across `working`
+/// and `ready`, and adds `needsAttention` only after Handshake advertises
+/// `owner-questions/1` (resubscribing whenever that capability changes).
 @MainActor
 @Observable
 final class WorkBoardViewModel {
     private(set) var selectedProductID: String?
     private(set) var store: NavigatorStreamStore?
     private var mergeCapability = false
+    private(set) var ownerQuestionsCapability = false
+    private var subscribedWithOwnerQuestions = false
     private(set) var products: [Boss_Client_V1_ProductSummary] = []
 
     @ObservationIgnored private let transport: any BoardTransport
@@ -22,6 +24,7 @@ final class WorkBoardViewModel {
     @ObservationIgnored private let screenshotCache: ScreenshotImageCache
     @ObservationIgnored private var preferredProductID: String?
     @ObservationIgnored private var streamTask: Task<Void, Never>?
+    @ObservationIgnored private var capabilityTask: Task<Void, Never>?
     @ObservationIgnored private var isActive = false
 
     init(
@@ -35,14 +38,31 @@ final class WorkBoardViewModel {
         preferredProductID = selectionStore.load()
     }
 
-    /// Working cards without an active merge, preserving engine sort order.
+    /// Working cards without an open question or active merge, preserving engine sort order.
     var workingCards: [Boss_Client_V1_NavigatorCard] {
         cards(in: .inProgress)
     }
 
-    /// Ready cards without an active merge, preserving engine sort order.
+    /// Tasks with at least one open question, ordered by engine `sort_key`
+    /// (oldest question first, then id). Always empty when `owner-questions/1`
+    /// is disabled or absent, even if cached frames carried question data.
+    var needsAttentionCards: [Boss_Client_V1_NavigatorCard] {
+        guard ownerQuestionsCapability else { return [] }
+        return sortedCards(
+            (store?.projection.cards ?? []).filter {
+                Self.hasOpenOwnerQuestion($0)
+            }
+        )
+    }
+
+    /// Ready cards without an open question or active merge, preserving engine sort order.
     var readyCards: [Boss_Client_V1_NavigatorCard] {
-        cards(in: .ready)
+        sortedCards(
+            (store?.projection.cards ?? []).filter {
+                Self.tab(for: $0, ownerQuestionsEnabled: ownerQuestionsCapability) == .ready
+                    && !(ownerQuestionsCapability && Self.hasOpenOwnerQuestion($0))
+            }
+        )
     }
 
     var mergingCards: [Boss_Client_V1_NavigatorCard] {
@@ -54,8 +74,26 @@ final class WorkBoardViewModel {
         return cards.isEmpty ? mergeCapability : cards.contains { $0.hasMerge }
     }
 
-    /// Merge progress takes precedence over a running repair's Working section.
-    static func tab(for card: Boss_Client_V1_NavigatorCard) -> ShellTab? {
+    var hasOwnerQuestions: Bool {
+        ownerQuestionsCapability
+    }
+
+    /// True only for cards carrying at least one real open owner question.
+    /// Non-question `needsAttention` items (waiting input, parked, failed
+    /// recoveries, exhausted CI, follow-up groups) stay excluded.
+    static func hasOpenOwnerQuestion(_ card: Boss_Client_V1_NavigatorCard) -> Bool {
+        card.section == .needsAttention && !card.ownerQuestions.isEmpty
+    }
+
+    /// Open question wins over active merge; active merge wins over Working.
+    /// Mirrors `engine/board-gesture/src/lib.rs:107-110` and `app-macos/Sources/Models.swift:647`.
+    static func tab(
+        for card: Boss_Client_V1_NavigatorCard,
+        ownerQuestionsEnabled: Bool = true
+    ) -> ShellTab? {
+        if ownerQuestionsEnabled && hasOpenOwnerQuestion(card) {
+            return .ready
+        }
         if card.hasMerge {
             switch card.merge.state {
             case .requested, .waiting, .inQueue, .merged: return .merging
@@ -65,7 +103,7 @@ final class WorkBoardViewModel {
         switch card.section {
         case .working: return .inProgress
         case .ready: return .ready
-        default: return nil
+        case .needsAttention, .unspecified, .UNRECOGNIZED: return nil
         }
     }
 
@@ -114,28 +152,38 @@ final class WorkBoardViewModel {
     func activate() {
         guard !isActive else { return }
         isActive = true
+        observeCapabilityUpdates()
         if let selectedProductID {
-            subscribe(to: selectedProductID)
+            subscribe(to: productIDOrSelected(selectedProductID))
         }
     }
 
-    /// Catches up from the cursor after foregrounding or a network path change.
+    /// Catches up from the cursor after foregrounding or a network path change,
+    /// and re-checks capabilities so a restarted engine with changed flags
+    /// resubscribes with the matching section list.
     func resume() {
         guard isActive else { return }
+        observeCapabilityUpdates()
         guard let store else {
             if let selectedProductID { subscribe(to: selectedProductID) }
             return
         }
-        switch store.status {
-        case .idle, .failed, .upgradeRequired:
-            run(store)
-        case .connecting, .live, .unauthorized:
-            store.restart()
+        Task {
+            let changed = await refreshCapabilities()
+            if changed || !isActive { return }
+            switch store.status {
+            case .idle, .failed, .upgradeRequired:
+                run(store)
+            case .connecting, .live, .unauthorized:
+                store.restart()
+            }
         }
     }
 
     func stop() {
         isActive = false
+        capabilityTask?.cancel()
+        capabilityTask = nil
         tearDownStore()
     }
 
@@ -199,6 +247,11 @@ final class WorkBoardViewModel {
         await transport.hasCapability(BoardCapabilities.mergeWhenReady)
     }
 
+    /// Whether the current engine advertised `owner-questions/1` in Handshake.
+    func hasOwnerQuestionsCapability() async -> Bool {
+        await transport.hasCapability(BoardCapabilities.ownerQuestions)
+    }
+
     /// Requests "Merge When Ready" for `workItemID` pinned to `expectedHeadSHA`.
     func mergeWhenReady(
         workItemID: String,
@@ -212,13 +265,73 @@ final class WorkBoardViewModel {
         )
     }
 
-    /// Live card from the current stream projection across `working` and `ready`.
+    /// Live card from the current stream projection.
     func liveCard(rootID: String) -> Boss_Client_V1_NavigatorCard? {
         (store?.projection.cards ?? []).first { $0.rootID == rootID }
     }
 
+    /// Live owner-question summaries for `rootID`, checked per frame against
+    /// `ownerQuestionsCapability` so cached frames never expose disabled data.
+    func liveOwnerQuestions(rootID: String) -> [Boss_Client_V1_OwnerQuestionSummary] {
+        guard ownerQuestionsCapability else { return [] }
+        return liveCard(rootID: rootID)?.ownerQuestions ?? []
+    }
+
+    /// Changes whenever an open question arrives, resolves, finishes preparing,
+    /// or is reworded in place under the same id.
+    func ownerQuestionsSignature(rootID: String) -> String {
+        liveOwnerQuestions(rootID: rootID)
+            .map { "\($0.questionID):\($0.contentVersion):\($0.preparing):\($0.text)" }
+            .joined(separator: "|")
+    }
+
+    /// Re-checks server capabilities and resubscribes if `owner-questions/1`
+    /// changed. Returns `true` when a resubscription replaced the stream.
+    @discardableResult
+    func refreshCapabilities() async -> Bool {
+        let merge = await hasMergeWhenReadyCapability()
+        let questions = await hasOwnerQuestionsCapability()
+        guard !Task.isCancelled else { return false }
+        return applyCapabilities(merge: merge, ownerQuestions: questions)
+    }
+
+    private func productIDOrSelected(_ id: String) -> String { id }
+
+    @discardableResult
+    private func applyCapabilities(merge: Bool, ownerQuestions: Bool) -> Bool {
+        mergeCapability = merge
+        let changed = ownerQuestions != ownerQuestionsCapability
+        ownerQuestionsCapability = ownerQuestions
+        if isActive, let productID = selectedProductID, ownerQuestions != subscribedWithOwnerQuestions {
+            subscribe(to: productID)
+            return true
+        }
+        return changed && store == nil
+    }
+
+    private func observeCapabilityUpdates() {
+        guard capabilityTask == nil, let updates = transport.capabilityUpdates() else { return }
+        capabilityTask = Task { [weak self] in
+            for await capabilities in updates {
+                guard !Task.isCancelled, let self else { return }
+                self.applyCapabilities(
+                    merge: capabilities.contains(BoardCapabilities.mergeWhenReady),
+                    ownerQuestions: capabilities.contains(BoardCapabilities.ownerQuestions)
+                )
+            }
+        }
+    }
+
     private func cards(in tab: ShellTab) -> [Boss_Client_V1_NavigatorCard] {
-        (store?.projection.cards ?? []).filter { Self.tab(for: $0) == tab }.sorted {
+        sortedCards(
+            (store?.projection.cards ?? []).filter {
+                Self.tab(for: $0, ownerQuestionsEnabled: ownerQuestionsCapability) == tab
+            }
+        )
+    }
+
+    private func sortedCards(_ cards: [Boss_Client_V1_NavigatorCard]) -> [Boss_Client_V1_NavigatorCard] {
+        cards.sorted {
             if !$0.sortKey.utf8.elementsEqual($1.sortKey.utf8) {
                 return $0.sortKey.utf8.lexicographicallyPrecedes($1.sortKey.utf8)
             }
@@ -227,7 +340,11 @@ final class WorkBoardViewModel {
     }
 
     private func subscribe(to productID: String) {
-        let next = transport.navigator(productID: productID, sections: [.working, .ready])
+        let sections: [Boss_Client_V1_NavigatorSection] = ownerQuestionsCapability
+            ? [.working, .ready, .needsAttention]
+            : [.working, .ready]
+        subscribedWithOwnerQuestions = ownerQuestionsCapability
+        let next = transport.navigator(productID: productID, sections: sections)
         store = next
         run(next)
     }
@@ -235,9 +352,12 @@ final class WorkBoardViewModel {
     private func run(_ store: NavigatorStreamStore) {
         streamTask?.cancel()
         streamTask = Task {
-            let capability = await hasMergeWhenReadyCapability()
+            let merge = await hasMergeWhenReadyCapability()
+            let questions = await hasOwnerQuestionsCapability()
             guard !Task.isCancelled else { return }
-            mergeCapability = capability
+            if applyCapabilities(merge: merge, ownerQuestions: questions) {
+                return
+            }
             await store.run()
         }
     }
@@ -247,5 +367,7 @@ final class WorkBoardViewModel {
         streamTask = nil
         store = nil
         mergeCapability = false
+        ownerQuestionsCapability = false
+        subscribedWithOwnerQuestions = false
     }
 }

@@ -1,0 +1,626 @@
+//! Mapping, ordering, deduplication, and kill-switch stripping for open owner
+//! questions served over phone `BoardService`.
+//!
+//! Only `Task::operator_question` on non-archived family members qualifies,
+//! matching `review_section.rs::has_open_owner_question` and the macOS client's
+//! `ChatViewModel+SortHelpers.swift::hasOpenOwnerQuestion`. Non-question
+//! `NavigatorSection::NeedsAttention` entries (agents waiting for input, parked
+//! items, failed recoveries, exhausted CI repair, and follow-up groups) stay
+//! excluded, and `pending_gatekeeper` rows never reach `open_operator_questions`.
+
+use std::collections::BTreeSet;
+
+use boss_protocol::{
+    AnswerOptionLabels, OperatorAnswerType, OperatorChoiceItem, OperatorQuestionOriginalSnapshot,
+    OperatorQuestionProvenance, OperatorQuestionProvenanceOrigin, OperatorQuestionSubject, OperatorQuestionView,
+    ScopeDeferralRecord, ScopeDeferralStatus, Task, TaskStatus,
+};
+use boss_protocol_client::v1::{
+    NavigatorFrame, NavigatorSection, OwnerQuestion, OwnerQuestionChoiceItem, OwnerQuestionKind,
+    OwnerQuestionOptionLabels, OwnerQuestionOriginalSnapshot, OwnerQuestionPrerequisiteTask, OwnerQuestionProvenance,
+    OwnerQuestionProvenanceOrigin, OwnerQuestionScopeDeferral, OwnerQuestionScopeDeferralRecord, OwnerQuestionSubject,
+    OwnerQuestionSummary, WorkItem, navigator_frame,
+};
+
+/// Both full `WorkItem.owner_questions` and compact stream summaries for one
+/// family, deduplicated by `question_id` and sorted oldest `asked_at` first
+/// (missing/unparseable timestamps last), then `question_id` ascending.
+#[derive(Debug, Default, Clone, PartialEq)]
+pub struct FamilyOwnerQuestions {
+    pub full: Vec<OwnerQuestion>,
+    pub summaries: Vec<OwnerQuestionSummary>,
+}
+
+/// Collect open owner questions across a family's non-archived tasks.
+///
+/// If the same `question_id` appears via more than one route/member, it is
+/// emitted once.
+pub fn for_family<'a>(members: impl IntoIterator<Item = &'a Task>) -> FamilyOwnerQuestions {
+    let mut entries: Vec<(Option<i64>, &Task, &OperatorQuestionView)> = members
+        .into_iter()
+        .filter(|task| task.status != TaskStatus::Archived)
+        .filter_map(|task| {
+            let question = task.operator_question.as_ref()?;
+            Some((parse_asked_at_epoch_seconds(&question.asked_at), task, question))
+        })
+        .collect();
+    entries.sort_by(|left, right| {
+        compare_asked_at(left.0, right.0)
+            .then_with(|| left.2.id.cmp(&right.2.id))
+            .then_with(|| left.1.id.cmp(&right.1.id))
+    });
+    let mut seen_ids = BTreeSet::new();
+    let mut full = Vec::new();
+    let mut summaries = Vec::new();
+    for (_, task, question) in entries {
+        if !seen_ids.insert(question.id.clone()) {
+            continue;
+        }
+        let item = owner_question_from_view(&task.id, question);
+        summaries.push(summary_from_full(&item));
+        full.push(item);
+    }
+    FamilyOwnerQuestions { full, summaries }
+}
+
+/// Compact stream summaries for one family (same filtering, deduplication, and
+/// ordering as [`for_family`]).
+pub fn summaries_for_family<'a>(members: impl IntoIterator<Item = &'a Task>) -> Vec<OwnerQuestionSummary> {
+    for_family(members).summaries
+}
+
+/// Build the `NavigatorCard.sort_key` for a Needs Attention card so byte-wise
+/// ascending order matches `needsAttentionDateSort`: oldest question `asked_at`
+/// first, missing/unparseable timestamps last, then `root_id` ascending.
+pub fn sort_key(questions: &[OwnerQuestionSummary], root_id: &str) -> String {
+    let oldest = questions
+        .iter()
+        .map(|q| parse_asked_at_epoch_seconds(&q.asked_at))
+        .min_by(|left, right| compare_asked_at(*left, *right))
+        .flatten();
+    match oldest {
+        Some(ts) => format!("0|{}|{root_id}", ordered(ts)),
+        None => format!("1|{root_id}"),
+    }
+}
+
+/// Convert a compact summary view from a full [`OwnerQuestion`].
+pub fn summary_from_full(question: &OwnerQuestion) -> OwnerQuestionSummary {
+    OwnerQuestionSummary {
+        question_id: question.question_id.clone(),
+        work_item_id: question.work_item_id.clone(),
+        text: question.text.clone(),
+        kind: question.kind,
+        asked_at: question.asked_at.clone(),
+        preparing: question.preparing,
+        content_version: question.content_version.clone(),
+    }
+}
+
+/// Remove `NAVIGATOR_SECTION_NEEDS_ATTENTION` cards and clear
+/// `NavigatorCard.owner_questions` on a frame when the subscriber did not
+/// request Needs Attention or `client_owner_questions` is disabled.
+///
+/// Delta frames move stripped Needs Attention cards into `removed_root_ids`
+/// so clients immediately drop them if the kill switch flips off mid-stream.
+pub fn strip_owner_questions_from_frame(frame: &mut NavigatorFrame, include_needs_attention: bool) {
+    if include_needs_attention {
+        return;
+    }
+    match frame.body.as_mut() {
+        Some(navigator_frame::Body::Snapshot(snapshot)) => {
+            snapshot
+                .cards
+                .retain(|card| NavigatorSection::try_from(card.section) != Ok(NavigatorSection::NeedsAttention));
+            for card in &mut snapshot.cards {
+                card.owner_questions.clear();
+            }
+        }
+        Some(navigator_frame::Body::Delta(delta)) => {
+            let mut removed: BTreeSet<String> = delta.removed_root_ids.drain(..).collect();
+            let mut kept = Vec::with_capacity(delta.upserted_cards.len());
+            for mut card in delta.upserted_cards.drain(..) {
+                if NavigatorSection::try_from(card.section) == Ok(NavigatorSection::NeedsAttention) {
+                    removed.insert(card.root_id);
+                } else {
+                    card.owner_questions.clear();
+                    kept.push(card);
+                }
+            }
+            delta.upserted_cards = kept;
+            delta.removed_root_ids = removed.into_iter().collect();
+        }
+        Some(navigator_frame::Body::CaughtUp(_)) | None => {}
+    }
+}
+
+/// Clear all owner-question fields from a `WorkItem` response when
+/// `client_owner_questions` is disabled.
+pub fn strip_owner_questions_from_work_item(item: &mut WorkItem) {
+    item.owner_questions.clear();
+    if let Some(card) = item.card.as_mut() {
+        card.owner_questions.clear();
+        if NavigatorSection::try_from(card.section) == Ok(NavigatorSection::NeedsAttention) {
+            card.section = NavigatorSection::Unspecified as i32;
+        }
+    }
+}
+
+/// Map a projected `OperatorQuestionView` onto the full client proto message.
+pub fn owner_question_from_view(work_item_id: &str, question: &OperatorQuestionView) -> OwnerQuestion {
+    let mut prerequisite_task = None;
+    let mut choices = Vec::new();
+    let mut choice_items = Vec::new();
+    let mut bulk_labels = Vec::new();
+    let mut option_labels = None;
+    let mut subject = None;
+    let mut scope_deferral = None;
+
+    let kind = match &question.answer_type {
+        OperatorAnswerType::YesNo => OwnerQuestionKind::YesNo,
+        OperatorAnswerType::YesNoWait { name, brief } => {
+            prerequisite_task = Some(OwnerQuestionPrerequisiteTask {
+                name: name.clone(),
+                brief: brief.clone(),
+                pr_url: None,
+                existing: false,
+                confirmed_by_person: true,
+            });
+            OwnerQuestionKind::YesNoWait
+        }
+        OperatorAnswerType::CreatePrerequisiteTask {
+            name,
+            brief,
+            option_labels: labels,
+            ..
+        } => {
+            prerequisite_task = Some(OwnerQuestionPrerequisiteTask {
+                name: name.clone(),
+                brief: brief.clone(),
+                pr_url: None,
+                existing: false,
+                confirmed_by_person: false,
+            });
+            option_labels = labels.as_ref().map(map_option_labels);
+            OwnerQuestionKind::CreatePrerequisiteTask
+        }
+        OperatorAnswerType::LinkPrerequisiteTask { name, pr_url, .. } => {
+            prerequisite_task = Some(OwnerQuestionPrerequisiteTask {
+                name: name.clone(),
+                brief: String::new(),
+                pr_url: pr_url.clone(),
+                existing: true,
+                confirmed_by_person: false,
+            });
+            OwnerQuestionKind::LinkPrerequisiteTask
+        }
+        OperatorAnswerType::MultipleChoice {
+            choices: wire_choices,
+            scope_deferral: deferral,
+            ..
+        } => {
+            choices = wire_choices.clone();
+            scope_deferral = deferral.as_deref().map(map_scope_deferral);
+            OwnerQuestionKind::MultipleChoice
+        }
+        OperatorAnswerType::PerItemChoice {
+            items,
+            choices: wire_choices,
+            bulk_labels: wire_bulk,
+            subject: wire_subject,
+        } => {
+            choices = wire_choices.clone();
+            bulk_labels = wire_bulk.clone();
+            subject = wire_subject.as_ref().map(map_subject);
+            choice_items = items.iter().map(map_choice_item).collect();
+            OwnerQuestionKind::PerItemChoice
+        }
+    };
+
+    OwnerQuestion {
+        question_id: question.id.clone(),
+        work_item_id: work_item_id.to_owned(),
+        text: question.text.clone(),
+        kind: kind as i32,
+        asked_at: question.asked_at.clone(),
+        preparing: question.preparing,
+        content_version: content_version(work_item_id, question),
+        explanation: question.explanation.clone(),
+        run_summary: question.run_summary.clone(),
+        prerequisite_task,
+        choices,
+        choice_items,
+        bulk_labels,
+        option_labels,
+        subject,
+        scope_deferral,
+        provenance: question.provenance.as_deref().map(map_provenance),
+        storage_kind: question.question_kind.clone(),
+        execution_id: (!question.execution_id.is_empty()).then(|| question.execution_id.clone()),
+    }
+}
+
+/// Parse `asked_at` (decimal epoch seconds or lenient ISO 8601 / RFC 3339).
+/// Returns `None` when empty or unparseable so callers sort it last.
+pub(crate) fn parse_asked_at_epoch_seconds(raw: &str) -> Option<i64> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    trimmed
+        .parse::<i64>()
+        .ok()
+        .or_else(|| boss_engine_utils::iso8601::parse_iso8601_lenient(trimmed))
+}
+
+fn compare_asked_at(left: Option<i64>, right: Option<i64>) -> std::cmp::Ordering {
+    match (left, right) {
+        (Some(l), Some(r)) => l.cmp(&r),
+        (Some(_), None) => std::cmp::Ordering::Less,
+        (None, Some(_)) => std::cmp::Ordering::Greater,
+        (None, None) => std::cmp::Ordering::Equal,
+    }
+}
+
+fn ordered(value: i64) -> String {
+    format!("{:020}", (i128::from(value) - i128::from(i64::MIN)) as u128)
+}
+
+/// Deterministic non-cryptographic content version digest (two independent
+/// 64-bit FNV-1a lanes plus byte length) over the owning id and serialized
+/// question payload. Changes whenever wording, explanation, options,
+/// provenance, or `preparing` change in place under the same question id.
+fn content_version(work_item_id: &str, question: &OperatorQuestionView) -> String {
+    let bytes = serde_json::to_vec(&(work_item_id, question)).unwrap_or_default();
+    let lane_a = fnv1a_64(0xcbf2_9ce4_8422_2325, 0x0000_0100_0000_01b3, &bytes);
+    let lane_b = fnv1a_64(0x8422_2325_cbf2_9ce4, 0x0000_0100_0000_021d, &bytes);
+    format!("v1-{lane_a:016x}{lane_b:016x}-{}", bytes.len())
+}
+
+fn fnv1a_64(seed: u64, prime: u64, bytes: &[u8]) -> u64 {
+    let mut hash = seed;
+    for &byte in bytes {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(prime);
+    }
+    hash
+}
+
+fn map_option_labels(labels: &AnswerOptionLabels) -> OwnerQuestionOptionLabels {
+    OwnerQuestionOptionLabels {
+        yes: labels.yes.clone(),
+        no: labels.no.clone(),
+    }
+}
+
+fn map_subject(subject: &OperatorQuestionSubject) -> OwnerQuestionSubject {
+    OwnerQuestionSubject {
+        pr_number: subject.pr_number,
+        pr_url: subject.pr_url.clone(),
+        work_item_id: subject.work_item_id.clone(),
+        work_item_name: subject.work_item_name.clone(),
+    }
+}
+
+fn map_scope_deferral_record(record: &ScopeDeferralRecord) -> OwnerQuestionScopeDeferralRecord {
+    OwnerQuestionScopeDeferralRecord {
+        id: record.id.clone(),
+        work_item_id: record.work_item_id.clone(),
+        summary: record.summary.clone(),
+        display_id: record.display_id.clone(),
+        status: record.status.clone(),
+        pr_url: record.pr_url.clone(),
+        reason: record.reason.clone(),
+    }
+}
+
+fn map_scope_deferral(status: &ScopeDeferralStatus) -> OwnerQuestionScopeDeferral {
+    OwnerQuestionScopeDeferral {
+        claimed_tracking: status.claimed_tracking,
+        required_by_original_brief: status.required_by_original_brief,
+        gives_up: status.gives_up.clone(),
+        confirm_effect: status.confirm_effect.clone(),
+        reject_effect: status.reject_effect.clone(),
+        archived_task_ids: status.archived_task_ids.clone(),
+        records: status.records.iter().map(map_scope_deferral_record).collect(),
+    }
+}
+
+fn map_choice_item(item: &OperatorChoiceItem) -> OwnerQuestionChoiceItem {
+    OwnerQuestionChoiceItem {
+        id: item.id.clone(),
+        label: item.label.clone(),
+        severity: item.severity.clone(),
+        summary: item.summary.clone(),
+        file: item.file.clone(),
+        detail: item.detail.clone(),
+        evidence: item.evidence.clone(),
+        recommendation: item.recommendation.clone(),
+        recommended_choice: item.recommended_choice.clone(),
+        source_url: item.source_url.clone(),
+        source_label: item.source_label.clone(),
+        scope_deferral: item.scope_deferral.as_deref().map(map_scope_deferral),
+    }
+}
+
+fn map_provenance_origin(origin: OperatorQuestionProvenanceOrigin) -> OwnerQuestionProvenanceOrigin {
+    match origin {
+        OperatorQuestionProvenanceOrigin::Rewritten => OwnerQuestionProvenanceOrigin::Rewritten,
+        OperatorQuestionProvenanceOrigin::RaisedByCoordinator => OwnerQuestionProvenanceOrigin::RaisedByCoordinator,
+        OperatorQuestionProvenanceOrigin::SupersededByNewerEvent => {
+            OwnerQuestionProvenanceOrigin::SupersededByNewerEvent
+        }
+        OperatorQuestionProvenanceOrigin::PassthroughUnavailable => {
+            OwnerQuestionProvenanceOrigin::PassthroughUnavailable
+        }
+        OperatorQuestionProvenanceOrigin::PassthroughTimeout => OwnerQuestionProvenanceOrigin::PassthroughTimeout,
+        OperatorQuestionProvenanceOrigin::PassthroughLoopCap => OwnerQuestionProvenanceOrigin::PassthroughLoopCap,
+        OperatorQuestionProvenanceOrigin::PassthroughRateLimit => OwnerQuestionProvenanceOrigin::PassthroughRateLimit,
+    }
+}
+
+fn map_original_snapshot(snapshot: &OperatorQuestionOriginalSnapshot) -> OwnerQuestionOriginalSnapshot {
+    OwnerQuestionOriginalSnapshot {
+        text: snapshot.text.clone(),
+        explanation: snapshot.explanation.clone(),
+        run_summary: snapshot.run_summary.clone(),
+    }
+}
+
+fn map_provenance(provenance: &OperatorQuestionProvenance) -> OwnerQuestionProvenance {
+    OwnerQuestionProvenance {
+        forwarded_rewrite: provenance.forwarded_rewrite,
+        gatekeeper_event_id: provenance.gatekeeper_event_id.clone(),
+        origin: map_provenance_origin(provenance.origin) as i32,
+        decision_summary: provenance.decision_summary.clone(),
+        original_question: provenance.original_question.as_ref().map(map_original_snapshot),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use boss_protocol::{
+        MergeIntent, NavigatorProjection, NavigatorReason, NavigatorRevisionSummary, NavigatorRoot, TaskKind,
+    };
+    use boss_protocol_client::v1::{Cursor, NavigatorCard, NavigatorDelta, NavigatorSnapshot};
+
+    fn task_with_question(
+        id: &str,
+        status: TaskStatus,
+        kind: TaskKind,
+        question: Option<OperatorQuestionView>,
+    ) -> Task {
+        let mut task = Task::builder()
+            .id(id)
+            .product_id("prod-1")
+            .name(format!("Task {id}"))
+            .description("brief")
+            .created_at("1")
+            .updated_at("1")
+            .kind(kind)
+            .status(status)
+            .build();
+        task.operator_question = question;
+        task
+    }
+
+    fn question(id: &str, text: &str, asked_at: &str) -> OperatorQuestionView {
+        OperatorQuestionView::builder()
+            .id(id)
+            .text(text)
+            .answer_type(OperatorAnswerType::YesNo)
+            .explanation(
+                "Context:\nDetails about the decision.\nYes:\nProceed.\nNo:\nStop.\nRecommendation:\nYes, proceed.",
+            )
+            .asked_at(asked_at)
+            .execution_id("exec-1")
+            .build()
+    }
+
+    #[test]
+    fn collects_revision_questions_dedups_and_orders_oldest_first_then_id() {
+        let root = task_with_question("root", TaskStatus::InReview, TaskKind::Task, None);
+        let rev_new = task_with_question(
+            "rev-new",
+            TaskStatus::Blocked,
+            TaskKind::Revision,
+            Some(question("q-2", "Newer?", "200")),
+        );
+        let rev_old_b = task_with_question(
+            "rev-b",
+            TaskStatus::Blocked,
+            TaskKind::Revision,
+            Some(question("q-b", "Tie B?", "100")),
+        );
+        let rev_old_a = task_with_question(
+            "rev-a",
+            TaskStatus::Blocked,
+            TaskKind::Revision,
+            Some(question("q-a", "Tie A?", "100")),
+        );
+        let rev_dup = task_with_question(
+            "rev-dup",
+            TaskStatus::Blocked,
+            TaskKind::Revision,
+            Some(question("q-a", "Duplicate route", "100")),
+        );
+        let rev_bad_ts = task_with_question(
+            "rev-bad",
+            TaskStatus::Blocked,
+            TaskKind::Revision,
+            Some(question("q-z", "Unparseable time?", "not-a-timestamp")),
+        );
+        let rev_archived = task_with_question(
+            "rev-arch",
+            TaskStatus::Archived,
+            TaskKind::Revision,
+            Some(question("q-arch", "Archived should not appear", "50")),
+        );
+
+        let result = for_family([
+            &root,
+            &rev_new,
+            &rev_old_b,
+            &rev_old_a,
+            &rev_dup,
+            &rev_bad_ts,
+            &rev_archived,
+        ]);
+        let ids: Vec<&str> = result.summaries.iter().map(|q| q.question_id.as_str()).collect();
+        assert_eq!(ids, vec!["q-a", "q-b", "q-2", "q-z"]);
+        assert_eq!(result.full.len(), 4);
+        assert_eq!(result.summaries[0].work_item_id, "rev-a");
+        assert!(result.full[0].explanation.contains("Details about the decision"));
+    }
+
+    #[test]
+    fn sort_key_orders_oldest_first_missing_last_and_breaks_ties_by_root_id() {
+        let older = summary_from_full(&owner_question_from_view("r1", &question("q1", "Old?", "1700000000")));
+        let newer = summary_from_full(&owner_question_from_view(
+            "r2",
+            &question("q2", "New?", "2024-01-01T00:00:00Z"),
+        ));
+        let missing = summary_from_full(&owner_question_from_view("r3", &question("q3", "No date?", "")));
+
+        let k_old_a = sort_key(std::slice::from_ref(&older), "a");
+        let k_old_b = sort_key(&[older], "b");
+        let k_new = sort_key(&[newer], "0");
+        let k_missing = sort_key(&[missing], "0");
+
+        assert!(k_old_a < k_old_b);
+        assert!(k_old_b < k_new);
+        assert!(k_new < k_missing);
+    }
+
+    #[test]
+    fn content_version_changes_when_wording_or_preparing_updates_in_place() {
+        let base = question("q1", "Ship it?", "100");
+        let mut reworded = base.clone();
+        reworded.text = "Ship it now?".into();
+        let mut explained = base.clone();
+        explained.explanation = "Context:\nUpdated explanation.".into();
+        let mut preparing = base.clone();
+        preparing.preparing = true;
+
+        let v_base = owner_question_from_view("t1", &base).content_version;
+        assert_ne!(v_base, owner_question_from_view("t1", &reworded).content_version);
+        assert_ne!(v_base, owner_question_from_view("t1", &explained).content_version);
+        assert_ne!(v_base, owner_question_from_view("t1", &preparing).content_version);
+    }
+
+    #[test]
+    fn open_question_wins_over_active_merge_and_non_question_needs_attention_stays_excluded() {
+        let mut task = task_with_question("task-1", TaskStatus::InReview, TaskKind::Task, None);
+        task.pr_url = Some("https://github.com/spinyfin/mono/pull/1".into());
+        task.merge_queue_state = Some("queued".into());
+        task.merge_intent = Some(
+            MergeIntent::builder()
+                .id("mi-1")
+                .work_item_id("task-1")
+                .pr_url("https://github.com/spinyfin/mono/pull/1")
+                .status("active")
+                .requested_at("100")
+                .build(),
+        );
+        task.navigator = Some(Box::new(NavigatorProjection {
+            version: boss_protocol::NAVIGATOR_PROJECTION_VERSION,
+            root_task_id: "task-1".into(),
+            root: Some(
+                NavigatorRoot::builder()
+                    .default_detail(boss_protocol::NavigatorDetail::Attention)
+                    .reason(NavigatorReason::Human {
+                        action: boss_protocol::NavigatorHumanAction::Intervention,
+                    })
+                    .reason_label("Intervention")
+                    .revisions(NavigatorRevisionSummary::default())
+                    .section(boss_protocol::NavigatorSection::NeedsAttention)
+                    .sort_key("2|001|000")
+                    .build(),
+            ),
+        }));
+
+        // Without an open owner question, NeedsAttention is excluded.
+        assert!(crate::board_service::navigator_card_from_task(&task, true).is_none());
+
+        // With an open owner question, the card moves to NeedsAttention even with an active merge.
+        let summary = summary_from_full(&owner_question_from_view(
+            "rev-1",
+            &question("q-1", "Merge despite warning?", "100"),
+        ));
+        let facts = boss_work_db::BoardMergeFacts::default();
+        let card = crate::board_service::navigator_card_from_task_with_facts(
+            &task,
+            true,
+            Some(&facts),
+            std::slice::from_ref(&summary),
+        )
+        .expect("question card");
+        assert_eq!(card.section, NavigatorSection::NeedsAttention as i32);
+        assert_eq!(card.owner_questions, vec![summary.clone()]);
+        assert_eq!(card.sort_key, sort_key(&[summary], "task-1"));
+        assert!(card.merge.is_some());
+    }
+
+    #[test]
+    fn strip_removes_needs_attention_cards_and_clears_summaries() {
+        let summary = summary_from_full(&owner_question_from_view("t1", &question("q1", "Help?", "100")));
+        let q_card = NavigatorCard {
+            root_id: "q".into(),
+            product_id: "p".into(),
+            title: "Q".into(),
+            section: NavigatorSection::NeedsAttention as i32,
+            sort_key: "0".into(),
+            reason_label: "Question".into(),
+            activities: vec![],
+            pr_url: None,
+            ci_status: String::new(),
+            merge_readiness: String::new(),
+            merge_readiness_tone: String::new(),
+            short_id: None,
+            merge: None,
+            owner_questions: vec![summary.clone()],
+        };
+        let mut r_card = q_card.clone();
+        r_card.root_id = "r".into();
+        r_card.section = NavigatorSection::Ready as i32;
+
+        let mut snap = NavigatorFrame {
+            cursor: Some(Cursor {
+                epoch_id: "e".into(),
+                seq: 1,
+            }),
+            body: Some(navigator_frame::Body::Snapshot(NavigatorSnapshot {
+                cards: vec![q_card.clone(), r_card.clone()],
+                reset_reason: 0,
+            })),
+        };
+        strip_owner_questions_from_frame(&mut snap, false);
+        let Some(navigator_frame::Body::Snapshot(body)) = snap.body else {
+            panic!("snapshot");
+        };
+        assert_eq!(body.cards.len(), 1);
+        assert_eq!(body.cards[0].root_id, "r");
+        assert!(body.cards[0].owner_questions.is_empty());
+
+        let mut delta = NavigatorFrame {
+            cursor: Some(Cursor {
+                epoch_id: "e".into(),
+                seq: 2,
+            }),
+            body: Some(navigator_frame::Body::Delta(NavigatorDelta {
+                base_seq: 1,
+                upserted_cards: vec![q_card, r_card],
+                removed_root_ids: vec!["old".into()],
+            })),
+        };
+        strip_owner_questions_from_frame(&mut delta, false);
+        let Some(navigator_frame::Body::Delta(body)) = delta.body else {
+            panic!("delta");
+        };
+        assert_eq!(body.upserted_cards.len(), 1);
+        assert_eq!(body.upserted_cards[0].root_id, "r");
+        assert!(body.upserted_cards[0].owner_questions.is_empty());
+        assert_eq!(body.removed_root_ids, vec!["old", "q"]);
+    }
+}

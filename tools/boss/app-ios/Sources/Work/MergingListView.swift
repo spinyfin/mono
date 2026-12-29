@@ -15,7 +15,7 @@ struct MergingListView: View {
             emptySystemImage: "arrow.triangle.merge",
             emptyDescription: board.hasMergeStatus
                 ? "Pull requests on their way to landing will appear here."
-                : "This engine is not sending merge status. Check Ready for pull requests.",
+                : "This engine is not sending merge status. Check Review for pull requests.",
             products: products,
             onAskCoordinator: onAskCoordinator
         )

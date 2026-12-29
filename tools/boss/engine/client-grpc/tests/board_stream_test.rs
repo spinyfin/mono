@@ -9,8 +9,8 @@ use boss_client_grpc::{
 };
 use boss_client_grpc_test_support::connect_unix;
 use boss_feature_flags::{
-    CLIENT_MERGE_WHEN_READY_FLAG, CLIENT_NETWORK_API_FLAG, CLIENT_REVIEW_GUIDE_FLAG, CLIENT_WORK_ITEM_SCREENSHOTS_FLAG,
-    FeatureFlagsStore,
+    CLIENT_MERGE_WHEN_READY_FLAG, CLIENT_NETWORK_API_FLAG, CLIENT_OWNER_QUESTIONS_FLAG, CLIENT_REVIEW_GUIDE_FLAG,
+    CLIENT_WORK_ITEM_SCREENSHOTS_FLAG, FeatureFlagsStore,
 };
 use boss_protocol_client::v1::{
     board_service_client::BoardServiceClient, session_service_client::SessionServiceClient, *,
@@ -403,6 +403,7 @@ fn card(root_id: &str, section: NavigatorSection, sort_key: &str, title: &str) -
         reason_label: match section {
             NavigatorSection::Ready => "Ready to merge".into(),
             NavigatorSection::Working => "Implementing".into(),
+            NavigatorSection::NeedsAttention => "Question".into(),
             NavigatorSection::Unspecified => String::new(),
         },
         activities: vec![],
@@ -413,6 +414,7 @@ fn card(root_id: &str, section: NavigatorSection, sort_key: &str, title: &str) -
         merge_readiness_tone: "good".into(),
         short_id: Some(7),
         merge: None,
+        owner_questions: vec![],
     }
 }
 
@@ -1033,6 +1035,7 @@ async fn get_work_item_and_remote_auth_enforcement() {
         short_id: Some(7),
         review_guide: None,
         screenshots_available: false,
+        owner_questions: vec![],
     });
 
     let item = fixture
@@ -1569,6 +1572,7 @@ async fn merge_when_ready_validates_authorizes_and_honors_kill_switch() {
             refusal_reason: MergeRefusalReason::Unspecified.into(),
             refusal_detail: String::new(),
         }),
+        owner_questions: vec![],
     };
     fixture.runtime.set_board("prod-1", 1, vec![card_with_merge.clone()]);
     fixture.runtime.set_item(WorkItem {
@@ -1582,6 +1586,7 @@ async fn merge_when_ready_validates_authorizes_and_honors_kill_switch() {
         short_id: Some(1),
         review_guide: None,
         screenshots_available: false,
+        owner_questions: vec![],
     });
 
     // Unauthenticated remote device is rejected.
@@ -1900,4 +1905,152 @@ async fn dropping_screenshot_stream_stops_reading_and_releases_reader() {
     assert_eq!(listed.root_id, "task-1");
     assert_eq!(listed.current_revision_seq, Some(0));
     assert_eq!(listed.screenshots.len(), 1);
+}
+
+#[tokio::test]
+async fn needs_attention_section_respects_old_client_filter_and_kill_switch() {
+    let mut fixture = Fixture::start(None).await;
+    let summary = OwnerQuestionSummary {
+        question_id: "q-1".into(),
+        work_item_id: "rev-1".into(),
+        text: "Split this pull request?".into(),
+        kind: OwnerQuestionKind::YesNo.into(),
+        asked_at: "100".into(),
+        preparing: false,
+        content_version: "v1-abc".into(),
+    };
+    let full = OwnerQuestion {
+        question_id: "q-1".into(),
+        work_item_id: "rev-1".into(),
+        text: "Split this pull request?".into(),
+        kind: OwnerQuestionKind::YesNo.into(),
+        asked_at: "100".into(),
+        preparing: false,
+        content_version: "v1-abc".into(),
+        explanation: "Context:\nLarge explanation kept off the stream.".into(),
+        run_summary: None,
+        prerequisite_task: None,
+        choices: vec![],
+        choice_items: vec![],
+        bulk_labels: vec![],
+        option_labels: None,
+        subject: None,
+        scope_deferral: None,
+        provenance: None,
+        storage_kind: Some("worker".into()),
+        execution_id: None,
+    };
+    let ready = card("r-1", NavigatorSection::Ready, "0-a", "Ready task");
+    let mut asked = card("q-root", NavigatorSection::NeedsAttention, "0|100|q-root", "Asked task");
+    asked.owner_questions = vec![summary.clone()];
+
+    fixture
+        .runtime
+        .set_board("prod-1", 1, vec![ready.clone(), asked.clone()]);
+    fixture.runtime.set_item(WorkItem {
+        work_item_id: "q-root".into(),
+        root_id: "q-root".into(),
+        product_id: "prod-1".into(),
+        title: "Asked task".into(),
+        description_markdown: "Brief".into(),
+        status: "blocked".into(),
+        card: Some(asked.clone()),
+        short_id: Some(9),
+        review_guide: None,
+        screenshots_available: false,
+        owner_questions: vec![full.clone()],
+    });
+
+    // Old phone sending empty sections only receives Ready and Working.
+    let mut old_stream = fixture
+        .board
+        .watch_navigator(request(
+            WatchNavigatorRequest {
+                product_id: "prod-1".into(),
+                sections: vec![],
+                resume_cursor: None,
+            },
+            None,
+        ))
+        .await
+        .unwrap()
+        .into_inner();
+    let Some(navigator_frame::Body::Snapshot(old_snap)) = next_frame(&mut old_stream).await.body else {
+        panic!("expected snapshot");
+    };
+    assert_eq!(
+        old_snap.cards.iter().map(|c| c.root_id.as_str()).collect::<Vec<_>>(),
+        vec!["r-1"]
+    );
+    let _ = next_frame(&mut old_stream).await;
+
+    // New phone explicitly requesting NeedsAttention receives both cards and full WorkItem.
+    let mut new_stream = fixture
+        .board
+        .watch_navigator(request(
+            WatchNavigatorRequest {
+                product_id: "prod-1".into(),
+                sections: vec![
+                    NavigatorSection::Working.into(),
+                    NavigatorSection::Ready.into(),
+                    NavigatorSection::NeedsAttention.into(),
+                ],
+                resume_cursor: None,
+            },
+            None,
+        ))
+        .await
+        .unwrap()
+        .into_inner();
+    let Some(navigator_frame::Body::Snapshot(new_snap)) = next_frame(&mut new_stream).await.body else {
+        panic!("expected snapshot");
+    };
+    assert_eq!(
+        new_snap.cards.iter().map(|c| c.root_id.as_str()).collect::<Vec<_>>(),
+        vec!["r-1", "q-root"]
+    );
+    assert_eq!(new_snap.cards[1].owner_questions, vec![summary]);
+    let _ = next_frame(&mut new_stream).await;
+
+    let item = fixture
+        .board
+        .get_work_item(request(
+            GetWorkItemRequest {
+                work_item_id: "q-root".into(),
+            },
+            None,
+        ))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(item.owner_questions, vec![full]);
+
+    // Turning off client_owner_questions strips NeedsAttention cards from live
+    // deltas and strips owner_questions from GetWorkItem immediately.
+    fixture.flags.set(CLIENT_OWNER_QUESTIONS_FLAG, false).unwrap();
+    let mut updated_asked = asked.clone();
+    updated_asked.title = "Asked task updated".into();
+    fixture.runtime.set_board("prod-1", 2, vec![ready, updated_asked]);
+
+    let Some(navigator_frame::Body::Delta(delta)) = next_frame(&mut new_stream).await.body else {
+        panic!("expected delta");
+    };
+    assert!(delta.upserted_cards.is_empty());
+    assert_eq!(delta.removed_root_ids, vec!["q-root"]);
+
+    let disabled_item = fixture
+        .board
+        .get_work_item(request(
+            GetWorkItemRequest {
+                work_item_id: "q-root".into(),
+            },
+            None,
+        ))
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(disabled_item.owner_questions.is_empty());
+    let disabled_card = disabled_item.card.expect("card");
+    assert!(disabled_card.owner_questions.is_empty());
+    assert_eq!(disabled_card.section, NavigatorSection::Unspecified as i32);
 }

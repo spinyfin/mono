@@ -20,10 +20,14 @@ struct WorkItemDetailSheet: View {
     @State private var currentRevisionSeq: Int?
     @State private var screenshotsError: String?
     @State private var screenshotViewer: ScreenshotViewerPresentation?
+    @State private var hasOwnerQuestionsCapability = false
     @State private var guideLoader: ReviewGuideLoader
     @State private var mergeController: MergeWhenReadyController
     @State private var secondaryGuideExpanded = false
     @State private var captureScrollTarget: String?
+    @State private var seenQuestions: [String: String] = [:]
+    @State private var resolvedQuestions: [(id: String, title: String)] = []
+    @State private var refreshingQuestions = false
 
     init(
         card: Boss_Client_V1_NavigatorCard,
@@ -41,6 +45,12 @@ struct WorkItemDetailSheet: View {
         NavigationStack {
             ScrollViewReader { proxy in
                 List {
+                    if ownerQuestionsVisible && (!displayedOwnerQuestions.isEmpty || !displayedResolvedTitles.isEmpty) {
+                        OwnerQuestionsSectionsView(
+                            questions: displayedOwnerQuestions,
+                            resolvedTitles: displayedResolvedTitles
+                        )
+                    }
                     if isLoading && workItem == nil && displayCard.section == .ready {
                         compactHeaderSection
                         Section {
@@ -132,6 +142,16 @@ struct WorkItemDetailSheet: View {
         .onChange(of: board.liveCard(rootID: card.rootID)) { _, _ in
             mergeController.observeStreamState()
         }
+        .onChange(of: board.ownerQuestionsSignature(rootID: card.rootID)) { _, _ in
+            observeOwnerQuestionsUpdate()
+        }
+        .onChange(of: board.hasOwnerQuestions) { _, enabled in
+            hasOwnerQuestionsCapability = enabled
+            if !enabled {
+                seenQuestions = [:]
+                resolvedQuestions = []
+            }
+        }
         .onChange(of: board.status) { _, _ in
             mergeController.observeStreamState()
         }
@@ -161,6 +181,20 @@ struct WorkItemDetailSheet: View {
             screenshots: screenshots ?? [],
             board: board
         )
+    }
+
+    private var ownerQuestionsVisible: Bool {
+        hasOwnerQuestionsCapability && board.hasOwnerQuestions
+    }
+
+    private var displayedOwnerQuestions: [Boss_Client_V1_OwnerQuestion] {
+        guard ownerQuestionsVisible else { return [] }
+        return workItem?.ownerQuestions ?? []
+    }
+
+    private var displayedResolvedTitles: [String] {
+        guard ownerQuestionsVisible else { return [] }
+        return resolvedQuestions.map(\.title)
     }
 
     private var displayCard: Boss_Client_V1_NavigatorCard {
@@ -565,13 +599,16 @@ struct WorkItemDetailSheet: View {
         isLoading = true
         errorMessage = nil
         let mergeCapable = await board.hasMergeWhenReadyCapability()
+        hasOwnerQuestionsCapability = await board.hasOwnerQuestionsCapability()
         mergeController.applyLoaded(workItem: workItem, hasCapability: mergeCapable)
         mergeController.observeStreamState()
         do {
             let fetched = try await board.loadWorkItem(workItemID: card.rootID)
             workItem = fetched
+            reconcileOwnerQuestions(with: fetched.ownerQuestions)
             hasCapability = await board.hasReviewGuideCapability()
             screenshotCapability = await board.hasWorkItemScreenshotsCapability()
+            hasOwnerQuestionsCapability = await board.hasOwnerQuestionsCapability()
             mergeController.applyLoaded(workItem: fetched, hasCapability: mergeCapable)
             let shouldLoadScreenshots = fetched.screenshotsAvailable && screenshotCapability
             let shouldLoadGuide = WorkPresentation.guideFetchMoment(
@@ -621,5 +658,39 @@ struct WorkItemDetailSheet: View {
         case nil:
             break
         }
+    }
+
+    private func observeOwnerQuestionsUpdate() {
+        guard ownerQuestionsVisible, !refreshingQuestions else { return }
+        refreshingQuestions = true
+        Task {
+            defer { refreshingQuestions = false }
+            if let fetched = try? await board.loadWorkItem(workItemID: card.rootID) {
+                workItem = fetched
+                reconcileOwnerQuestions(with: fetched.ownerQuestions)
+            }
+        }
+    }
+
+    private func reconcileOwnerQuestions(with current: [Boss_Client_V1_OwnerQuestion]) {
+        guard ownerQuestionsVisible else {
+            seenQuestions = [:]
+            resolvedQuestions = []
+            return
+        }
+        let currentIDs = Set(current.map(\.questionID))
+        var stillSeen: [String: String] = [:]
+        for (id, title) in seenQuestions {
+            if currentIDs.contains(id) {
+                stillSeen[id] = title
+            } else if !resolvedQuestions.contains(where: { $0.id == id }) {
+                resolvedQuestions.append((id: id, title: title))
+            }
+        }
+        for question in current {
+            stillSeen[question.questionID] = question.text
+            resolvedQuestions.removeAll { $0.id == question.questionID }
+        }
+        seenQuestions = stillSeen
     }
 }

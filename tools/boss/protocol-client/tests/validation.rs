@@ -75,7 +75,11 @@ fn board_filters_reject_unknown_mutation_intent_without_rejecting_future_respons
         ..Default::default()
     };
     watch.validate().unwrap();
-    watch.sections = vec![v1::NavigatorSection::Ready as i32, v1::NavigatorSection::Working as i32];
+    watch.sections = vec![
+        v1::NavigatorSection::Ready as i32,
+        v1::NavigatorSection::Working as i32,
+        v1::NavigatorSection::NeedsAttention as i32,
+    ];
     watch.validate().unwrap();
     watch.sections.push(99);
     assert_eq!(watch.validate(), Err(ValidationError::Unsupported("sections")));
