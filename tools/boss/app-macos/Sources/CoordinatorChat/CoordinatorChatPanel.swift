@@ -177,10 +177,7 @@ struct CoordinatorChatPanel: View {
                     historyPrependVersion: model.historyPrependVersion,
                     contentVersion: model.scrollVersion,
                     tailTargetID: currentTailRowTargetID,
-                    hasPendingEntryJump: {
-                        if case .entry = model.pendingScrollJump { return true }
-                        return false
-                    }()
+                    pendingEntryJump: model.pendingScrollJump
                 ))
                 .background(CoordinatorChatSelectionQuoteCapture())
             }

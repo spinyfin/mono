@@ -367,6 +367,36 @@ final class CoordinatorChatThreadFilterTests: XCTestCase {
         XCTAssertEqual(order, ["scroll", "consumed"])
     }
 
+    func testConsumedJumpWaitsForRequestedRowMeasurementAndTracksLaterReflow() throws {
+        final class FlippedDocument: NSView { override var isFlipped: Bool { true } }
+        let follow = CoordinatorChatFollowState()
+        follow.pauseFollowing()
+        let scroll = NSScrollView(frame: NSRect(x: 0, y: 0, width: 283, height: 491))
+        let document = FlippedDocument(frame: NSRect(x: 0, y: 0, width: 283, height: 5088))
+        scroll.documentView = document
+        let observer = CoordinatorChatScrollLayoutCapture.Coordinator(follow: follow)
+        observer.attach(scroll)
+        defer { observer.attach(nil) }
+        observer.notePendingEntryJump(.entry(id: "requested", alignTop: true))
+        // Reproduce the estimated landing from the CI failure. The requested
+        // row deliberately has no measured frame until after consumption settles.
+        scroll.contentView.scroll(to: NSPoint(x: 0, y: 2447))
+        follow.noteRowFrame("estimated-landing", frame: CGRect(x: 0, y: 2430, width: 283, height: 67))
+        observer.notePendingEntryJump(nil)
+        RunLoop.current.run(until: Date().addingTimeInterval(0.16))
+        follow.noteRowFrame("requested", frame: CGRect(x: 0, y: 2623.5, width: 283, height: 67))
+        follow.prepareNativeDrawing?()
+        XCTAssertEqual(scroll.contentView.bounds.minY, 2623.5, accuracy: 0.5)
+        XCTAssertEqual(try XCTUnwrap(follow.savedReadingAnchor).rowID, "requested")
+        XCTAssertEqual(try XCTUnwrap(follow.savedReadingAnchor).offsetFromRowTop, 0, accuracy: 0.5)
+
+        // A later measurement above the row must preserve the requested top,
+        // even after the old fixed settle window has ended.
+        follow.noteRowFrame("requested", frame: CGRect(x: 0, y: 2800, width: 283, height: 67))
+        follow.prepareNativeDrawing?()
+        XCTAssertEqual(scroll.contentView.bounds.minY, 2800, accuracy: 0.5)
+    }
+
     // MARK: - Optimistic tagging isolation
 
     func testQueuedAndFailedFilteredSendsDoNotLeakOffFilterItemsOrPermissions() {

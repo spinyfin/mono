@@ -10,12 +10,17 @@ enum CoordinatorChatGrowingRowsComponentScene {
         name: "coordinator-chat-growing-rows",
         summary: "Working session with long markdown replies arriving at the tail",
         defaultSize: CGSize(width: 460, height: 640),
-        states: ["history", "streaming", "failure", "grown-tail", "grown-scrollback"],
+        states: ["history", "streaming", "failure", "grown-tail", "grown-scrollback", "restored-row"],
         prepareCapture: { host, context in
-            guard context.state == "streaming" || context.state?.hasPrefix("grown-") == true else { return }
+            guard context.state == "streaming" || context.state == "restored-row" || context.state?.hasPrefix("grown-") == true else { return }
             guard let driver = GrowingRowsDriver.find(in: host), let model = driver.model else {
                 throw NSError(domain: "CoordinatorChatGrowingRows", code: 1,
                               userInfo: [NSLocalizedDescriptionKey: "Streaming fixture is not mounted"])
+            }
+            if context.state == "restored-row" {
+                model.pendingScrollJump = .entry(id: "gen:fixture-gen-1:row-20", alignTop: true)
+                for _ in 0..<40 { RunLoop.current.run(until: Date().addingTimeInterval(0.02)) }
+                return
             }
             if context.state?.hasPrefix("grown-") == true {
                 CoordinatorChatGrowingRowsFixture.growTail(model)
@@ -57,7 +62,7 @@ enum CoordinatorChatGrowingRowsComponentScene {
             failureReason: context.state == "failure" ? "Coordinator connection interrupted" : nil
         )
         let probe = CoordinatorChatRenderProbe()
-        guard context.state == "streaming" || context.state?.hasPrefix("grown-") == true else {
+        guard context.state == "streaming" || context.state == "restored-row" || context.state?.hasPrefix("grown-") == true else {
             return AnyView(HostedCoordinatorChatPanel(model: model))
         }
         return AnyView(

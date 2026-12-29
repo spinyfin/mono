@@ -15,7 +15,7 @@ struct CoordinatorChatScrollLayoutCapture: NSViewRepresentable {
     var historyPrependVersion: UInt64 = 0
     var contentVersion: UInt64 = 0
     var tailTargetID: String? = nil
-    var hasPendingEntryJump = false
+    var pendingEntryJump: CoordinatorChatScrollJump?
 
     func makeCoordinator() -> Coordinator { Coordinator(follow: follow) }
 
@@ -30,7 +30,7 @@ struct CoordinatorChatScrollLayoutCapture: NSViewRepresentable {
 
     func updateNSView(_ view: Marker, context: Context) {
         context.coordinator.tailTargetID = tailTargetID
-        context.coordinator.notePendingEntryJump(hasPendingEntryJump)
+        context.coordinator.notePendingEntryJump(pendingEntryJump)
         context.coordinator.attach(view.enclosingScrollView)
         context.coordinator.noteContentVersion(contentVersion)
         context.coordinator.noteHistoryPrependVersion(historyPrependVersion)
@@ -96,6 +96,7 @@ struct CoordinatorChatScrollLayoutCapture: NSViewRepresentable {
         private var lastPresentationTrace: String?
         var tailTargetID: String?
         private(set) var hasPendingEntryJump = false
+        private var explicitEntryTarget: (id: String, alignTop: Bool)?
         private var isSettlingExplicitEntryJump = false
         private var explicitJumpSettleWorkItem: DispatchWorkItem?
         private var isSettlingRemountAnchor = false
@@ -153,7 +154,14 @@ struct CoordinatorChatScrollLayoutCapture: NSViewRepresentable {
             follow.positionReadingAnchorRow?(anchor.rowID, unitAnchor, offsetY)
         }
 
-        func notePendingEntryJump(_ pending: Bool) {
+        func notePendingEntryJump(_ jump: CoordinatorChatScrollJump?) {
+            let pending: Bool
+            if case let .entry(id, alignTop) = jump {
+                explicitEntryTarget = (id, alignTop)
+                pending = true
+            } else {
+                pending = false
+            }
             if pending {
                 // An explicit jump (thread-filter restore, Show in full chat)
                 // supersedes any earlier reading anchor.
@@ -173,16 +181,37 @@ struct CoordinatorChatScrollLayoutCapture: NSViewRepresentable {
                     MainActor.assumeIsolated {
                         guard let self else { return }
                         self.explicitJumpSettleWorkItem = nil
-                        self.isSettlingExplicitEntryJump = false
-                        if !self.follow.isFollowing, let geometry = self.currentGeometry {
-                            self.captureReadingAnchor(from: geometry)
-                        }
+                        self.finishExplicitEntryJumpIfMeasured()
                     }
                 }
                 explicitJumpSettleWorkItem = work
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.12, execute: work)
             }
             hasPendingEntryJump = pending
+        }
+
+        // ScrollPosition can consume a jump before lazy row measurements land.
+        // Preserve navigation intent instead of adopting the estimated landing.
+        private func finishExplicitEntryJumpIfMeasured() {
+            guard isSettlingExplicitEntryJump, !hasPendingEntryJump,
+                  explicitJumpSettleWorkItem == nil else { return }
+            guard !follow.isFollowing else {
+                isSettlingExplicitEntryJump = false
+                explicitEntryTarget = nil
+                return
+            }
+            guard let target = explicitEntryTarget,
+                  let frame = frameForReadingAnchor(target.id), frame.height > 0,
+                  let geometry = currentGeometry else { return }
+            let offset = target.alignTop ? frame.minY
+                : frame.midY - geometry.containerSize.height / 2
+            isSettlingExplicitEntryJump = false
+            explicitEntryTarget = nil
+            captureReadingAnchor(from: CoordinatorChatScrollGeometry(
+                offsetY: offset, contentSize: geometry.contentSize,
+                containerSize: geometry.containerSize, bottomInset: geometry.bottomInset
+            ), preservingRowID: target.id)
+            applyUnpinnedReadingAnchorIfNeeded()
         }
 
         init(follow: CoordinatorChatFollowState) {
@@ -202,6 +231,7 @@ struct CoordinatorChatScrollLayoutCapture: NSViewRepresentable {
             follow.prepareNativeDrawing = { [weak self] in self?.prepareForDrawing() }
             follow.nativeRowGeometryDidUpdate = { [weak self] rowID in
                 guard let self else { return }
+                self.finishExplicitEntryJumpIfMeasured()
                 if self.pendingCollapseRestore?.entryID == rowID { self.applyPendingCollapseRestoreIfNeeded() }
                 guard self.readingAnchor?.rowID == rowID else { return }
                 self.observeReadingAnchorGeometry()
@@ -212,6 +242,7 @@ struct CoordinatorChatScrollLayoutCapture: NSViewRepresentable {
             }
             follow.rowFrameDidReport = { [weak self] rowID in
                 guard let self else { return }
+                self.finishExplicitEntryJumpIfMeasured()
                 if self.pendingCollapseRestore?.entryID == rowID { self.applyPendingCollapseRestoreIfNeeded() }
                 if rowID == self.readingAnchor?.rowID || rowID == self.follow.savedReadingAnchor?.rowID {
                     self.reportedAnchorRowID = rowID
@@ -223,6 +254,10 @@ struct CoordinatorChatScrollLayoutCapture: NSViewRepresentable {
             follow.userScrollDidEnd = { [weak self] in
                 guard let self, !self.follow.isFollowing, let geometry = self.currentGeometry else { return }
                 self.cancelRemountAnchorSettle()
+                self.explicitJumpSettleWorkItem?.cancel()
+                self.explicitJumpSettleWorkItem = nil
+                self.isSettlingExplicitEntryJump = false
+                self.explicitEntryTarget = nil
                 self.pendingDetachedUnpinnedOffsetY = nil
                 self.captureReadingAnchor(from: geometry)
             }
@@ -558,6 +593,7 @@ struct CoordinatorChatScrollLayoutCapture: NSViewRepresentable {
         /// Reconcile actual row placement before AppKit draws it. This is a
         /// layout event, not a delayed scroll correcting a visible frame.
         private func prepareForDrawing() {
+            finishExplicitEntryJumpIfMeasured()
             defer {
                 if CoordinatorChatFollowState.traceEnabled, let geometry = currentGeometry {
                     let frame = readingAnchor.flatMap { frameForReadingAnchor($0.rowID) }
@@ -738,6 +774,7 @@ struct CoordinatorChatScrollLayoutCapture: NSViewRepresentable {
         }
 
         private func handleRowFramesUpdated() {
+            finishExplicitEntryJumpIfMeasured()
             if pendingCollapseRestore != nil {
                 applyPendingCollapseRestoreIfNeeded()
                 return
