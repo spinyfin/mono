@@ -1401,6 +1401,10 @@ final class ChatViewModel: ObservableObject {
         // unless a test explicitly opts in via `allowStartupInTestContext`.
         guard allowStartupInTestContext || !BossEnginePaths.isRunningInTestContext else { return }
 
+        // After the startup swap above, which exits: restoring consumes the
+        // saved composer text.
+        OperatorAppUpdateDriver.shared.attach(chat: self)
+
         let autostart = allowStartupInTestContext
             || ProcessInfo.processInfo.environment["BOSS_ENGINE_AUTOSTART"] != "0"
         if autostart {

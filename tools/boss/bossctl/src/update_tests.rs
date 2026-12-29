@@ -242,11 +242,21 @@ fn install_success_requires_matching_app_and_engine_versions() {
 }
 
 #[test]
+fn up_to_date_app_with_a_stale_engine_names_both_versions() {
+    let snapshot = UpdateSnapshot::from_proto(snap(AppUpdateStatus::UpToDate, "1.0.99", "1.0.98"));
+    let report = finish(false, snapshot);
+    let error = report.error.expect("a stale engine is a failure");
+    assert!(error.contains("1.0.99") && error.contains("1.0.98"), "{error}");
+    assert_eq!(report.snapshot.status, "failed");
+    assert_eq!(report.snapshot.reason, Some(error));
+}
+
+#[test]
 fn poll_classifies_restart_and_too_old() {
     assert_eq!(
         classify_poll(
             Code::FailedPrecondition,
-            "no Boss app session is registered — launch (or relaunch) the Boss app (`open -a Boss`) and try again"
+            &format!("{} — launch the Boss app", boss_protocol::NO_APP_SESSION_MESSAGE)
         ),
         PollClass::Restarting
     );

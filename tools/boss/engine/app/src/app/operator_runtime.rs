@@ -97,9 +97,10 @@ impl OperatorRuntime for AppOperatorRuntime {
     ) -> Result<EngineToAppResponse, Box<Status>> {
         match self.state.send_to_app(request, wait).await {
             Ok(response) => Ok(response),
-            Err(SendToAppError::NotRegistered) => Err(Box::new(Status::failed_precondition(
-                "no Boss app session is registered — launch (or relaunch) the Boss app (`open -a Boss`) and try again",
-            ))),
+            Err(SendToAppError::NotRegistered) => Err(Box::new(Status::failed_precondition(format!(
+                "{} — launch (or relaunch) the Boss app (`open -a Boss`) and try again",
+                boss_protocol::NO_APP_SESSION_MESSAGE
+            )))),
             Err(SendToAppError::Timeout) => Err(Box::new(Status::deadline_exceeded(
                 "the Boss app did not answer the update request; this build is too old to support `bossctl update`",
             ))),

@@ -362,7 +362,7 @@ public struct UpdateInstaller: Sendable {
         return best
     }
 
-    /// What an operator-driven install of exactly `target` may swap in.
+    /// What a `bossctl update` install of exactly `target` may swap in.
     public enum OperatorSwapCandidate: Sendable {
         case staged(ReadyUpdate)
         /// An earlier attempt already swapped `target` in; only the relaunch is left.

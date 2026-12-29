@@ -33,9 +33,25 @@ final class OperatorAppUpdateDriverTests: XCTestCase {
         XCTAssertFalse(exited, "must not exit(0) when the relaunch helper cannot be armed")
         XCTAssertEqual(composer.text, "unsent composer text")
         XCTAssertTrue(ideaFlushed)
-        XCTAssertTrue(model.showUpdateSheet, "operator update must not dismiss an attached sheet")
+        XCTAssertTrue(model.showUpdateSheet, "a requested update must not dismiss an attached sheet")
         XCTAssertEqual(driver.latest.status, .failed)
+        XCTAssertEqual(driver.latest.reason?.contains("1.0.99 is installed on disk"), true)
+        XCTAssertEqual(driver.latest.reason?.contains("next quit and reopened"), true)
         XCTAssertEqual(replies.first, .checking)
+    }
+
+    func testAttachingChatRestoresTheSavedComposerTextOnce() {
+        let file = Self.temporaryDirectory()
+            .appendingPathComponent("attach-\(UUID().uuidString)")
+            .appendingPathComponent("coordinator-chat-draft.json")
+        XCTAssertTrue(CoordinatorChatDraftStore.save(text: "carried over", to: file))
+        driver.draftFileURL = file
+        let chat = ChatViewModel(socketPath: "/tmp/boss-test-\(UUID().uuidString).sock")
+
+        driver.attach(chat: chat)
+
+        XCTAssertEqual(chat.coordinatorChat.composerDraft.text, "carried over")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: file.path))
     }
 
     func testSecondStartJoinsInFlightUpdate() async {

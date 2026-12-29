@@ -177,9 +177,10 @@ async fn app_not_registered_is_failed_precondition() {
     {
         let mut script = clients.hooks.app_update.lock().unwrap();
         script.next = Box::new(|_| {
-            Err(Box::new(Status::failed_precondition(
-                "no Boss app session is registered — launch (or relaunch) the Boss app (`open -a Boss`) and try again",
-            )))
+            Err(Box::new(Status::failed_precondition(format!(
+                "{} — launch (or relaunch) the Boss app (`open -a Boss`) and try again",
+                boss_protocol::NO_APP_SESSION_MESSAGE
+            ))))
         });
     }
     let mut client = clients.hosts;
