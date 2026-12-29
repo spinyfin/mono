@@ -204,6 +204,13 @@ pub struct TestServer {
 pub use boss_engine_app_test_support::credentials::MemoryCredentialStore;
 
 #[cfg(test)]
+mod proposal_fakes;
+#[cfg(test)]
+mod service_adapters;
+#[cfg(test)]
+pub mod session_adapter;
+
+#[cfg(test)]
 pub fn test_credentials() -> Credentials {
     Credentials {
         github: Arc::new(MemoryCredentialStore::default()),
@@ -217,10 +224,11 @@ pub(in crate::app) fn build_server_state(
     mut overrides: ServerStateOverrides,
     credentials: Credentials,
 ) -> (Arc<ServerState>, tempfile::TempDir) {
-    let (cfg, temp) = boss_engine_app_test_support::server_config::prepare_server(
-        &mut overrides.work_db,
-        &mut overrides.run_cost_capture,
-    );
+    let temp = boss_engine_app_test_support::server_config::prepare_server(&mut overrides.work_db);
+    overrides
+        .run_cost_capture
+        .get_or_insert_with(|| Arc::new(boss_engine_runtime::run_cost::RunCostCapture::new()));
+    let cfg = super::test_api::service_adapters::config_at(temp.path());
     let state = ServerState::new_arc_with_credentials(cfg, None, None, overrides, credentials).unwrap();
     (state, temp)
 }
@@ -329,7 +337,7 @@ impl TestServer {
 
     #[cfg(test)]
     pub fn with_fakes() -> (Self, tempfile::TempDir) {
-        Self::with_overrides(boss_engine_app_test_support::server_services::with_fakes().into())
+        Self::with_overrides(service_adapters::with_fakes())
     }
 
     /// Build over an already-configured [`RuntimeConfig`]. The caller keeps
@@ -805,7 +813,7 @@ pub(crate) fn source_collector_overrides(
     collector: boss_engine_completion::review_guide_capture::SourcePacketCollector,
     branch_verifier: Arc<dyn boss_engine_completion::BranchVerifier>,
 ) -> ServerStateOverrides {
-    boss_engine_app_test_support::server_services::with_source_collector(collector, branch_verifier).into()
+    service_adapters::with_source_collector(collector, branch_verifier)
 }
 
 #[cfg(test)]
@@ -822,12 +830,7 @@ pub(crate) fn fakes_pr_detector_overrides(
     workspace_diff_verifier: Option<Arc<dyn boss_engine_completion::WorkspaceDiffVerifier>>,
     branch_verifier: Option<Arc<dyn boss_engine_completion::BranchVerifier>>,
 ) -> ServerStateOverrides {
-    boss_engine_app_test_support::server_services::with_pr_detector(
-        pr_detector,
-        workspace_diff_verifier,
-        branch_verifier,
-    )
-    .into()
+    service_adapters::with_pr_detector(pr_detector, workspace_diff_verifier, branch_verifier)
 }
 
 #[cfg(test)]
@@ -853,6 +856,8 @@ pub fn test_server_state_with_fakes_pr_detector_and_verifier(
 
 #[cfg(test)]
 pub use boss_engine_app_test_support::session_fixtures::*;
+#[cfg(test)]
+pub use session_adapter::make_session_sink;
 
 pub async fn handle_frontend_connection(
     stream: UnixStream,

@@ -2456,4 +2456,4 @@ async fn kiro_boundary_dispatch_keeps_the_native_interrupt_contract() {
     assert_eq!(runner.text_writes().len(), 1);
 }
 
-pub(super) use boss_engine_app_test_support::probe_helpers::*;
+pub(super) use boss_engine_app_fixtures::probe_helpers::*;

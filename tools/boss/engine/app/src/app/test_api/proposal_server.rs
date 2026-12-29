@@ -111,9 +111,7 @@ pub fn test_server_state_with_fakes_pr_detector_and_verifier(
 }
 
 #[cfg(test)]
-pub use boss_engine_app_test_support::proposal_fakes::{
-    FixedPrDetector, PerPrHeadRefVerifier, SettableHeadRefVerifier,
-};
+pub use super::proposal_fakes::{FixedPrDetector, PerPrHeadRefVerifier, SettableHeadRefVerifier};
 
 #[cfg(test)]
 pub fn test_server_state_with_fakes_and_branch_verifier(
@@ -128,10 +126,10 @@ pub fn test_server_state_with_fakes_branch_verifier_and_pr_state(
     pr_state_checker: Option<Arc<dyn boss_work_db::PrStateChecker>>,
 ) -> (Arc<ServerState>, tempfile::TempDir) {
     let temp = tempfile::tempdir().unwrap();
-    let cfg = boss_engine_app_test_support::server_config::config_at(temp.path());
+    let cfg = super::service_adapters::config_at(temp.path());
     let state = ServerState::from_config(
         cfg,
-        boss_engine_app_test_support::server_services::with_branch_verifier(branch_verifier, pr_state_checker).into(),
+        super::service_adapters::with_branch_verifier(branch_verifier, pr_state_checker),
     );
     (Arc::new(state), temp)
 }

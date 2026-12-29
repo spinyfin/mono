@@ -8,21 +8,34 @@
 //! normal dependencies.
 
 mod fixtures;
+mod proposal_fakes;
 mod proposal_support;
+mod service_adapters;
+pub mod session_adapter;
 mod test_server;
 pub mod worker_prelude;
 
 pub use boss_engine_app::app::test_api::*;
 pub use boss_engine_app_test_support::credentials::MemoryCredentialStore;
 pub use boss_engine_app_test_support::session_fixtures::*;
+pub use session_adapter::make_session_sink;
+
+pub mod probe_helpers {
+    pub use boss_engine_app_test_support::probe_helpers::*;
+    pub async fn sole_response(
+        sink: &boss_rpc_session_queue::session_queue::SessionSink,
+    ) -> boss_protocol::FrontendEvent {
+        boss_engine_app_test_support::probe_helpers::sole_response(&crate::session_adapter::Session(sink)).await
+    }
+}
 pub use fixtures::*;
 pub use proposal_support::{proposal_fixtures, proposal_prelude, proposal_probes, proposal_server};
 pub use test_server::{
     TestServer, attach_coordinator_to_registered_app, coordinator_chat, coordinator_handoff, coordinator_history,
-    deliver_authorization, fakes_pr_detector_overrides, fixture_services_to_overrides, forward_chat_service_events,
-    handle_frontend_connection, maybe_rotate_coordinator_for_context_size_at, serve_frontend_connection, sessions,
-    source_collector_overrides, spawn_startup_history_import, test_credentials, test_server_state,
-    test_server_state_with_credentials, test_server_state_with_fakes, test_server_state_with_fakes_and_pr_detector,
+    deliver_authorization, fakes_pr_detector_overrides, forward_chat_service_events, handle_frontend_connection,
+    maybe_rotate_coordinator_for_context_size_at, serve_frontend_connection, sessions, source_collector_overrides,
+    spawn_startup_history_import, test_credentials, test_server_state, test_server_state_with_credentials,
+    test_server_state_with_fakes, test_server_state_with_fakes_and_pr_detector,
     test_server_state_with_fakes_pr_detector_and_verifier, test_server_state_with_flag_registries,
     test_server_state_with_overrides, test_server_state_with_pr_state_checker, test_server_state_with_source_collector,
 };
@@ -63,3 +76,6 @@ pub mod tmux_stub {
         boss_engine_app_test_support::tmux_stub::seed_teardown(server)
     }
 }
+
+pub use boss_execution_contracts::ExecutionPublisher;
+pub use boss_rpc_session_queue::session_queue::*;

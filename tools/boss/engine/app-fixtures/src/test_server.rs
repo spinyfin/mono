@@ -10,12 +10,10 @@ use boss_engine_app::app::test_api::{
     self, Credentials, ServerStateOverrides, SessionEndReason, TestServer as InnerTestServer,
 };
 use boss_engine_app_test_support::credentials::MemoryCredentialStore;
-use boss_engine_app_test_support::server_services::FixtureServices;
 use boss_engine_live_worker_state::LiveWorkerStateRegistry;
 use boss_engine_runtime::config::RuntimeConfig;
 use boss_engine_runtime::worker_registry::WorkerRegistry;
 use boss_protocol::{EngineToAppRequest, EngineToAppResponse, FrontendRequest};
-use boss_rpc_session_queue::session_queue::SessionSink;
 use boss_work_db::WorkDb;
 use tokio::net::UnixStream;
 
@@ -58,18 +56,17 @@ impl TestServer {
         mut overrides: ServerStateOverrides,
         credentials: Credentials,
     ) -> (Self, tempfile::TempDir) {
-        let (cfg, temp) = boss_engine_app_test_support::server_config::prepare_server(
-            &mut overrides.work_db,
-            &mut overrides.run_cost_capture,
-        );
+        let temp = boss_engine_app_test_support::server_config::prepare_server(&mut overrides.work_db);
+        overrides
+            .run_cost_capture
+            .get_or_insert_with(|| Arc::new(boss_engine_runtime::run_cost::RunCostCapture::new()));
+        let cfg = crate::service_adapters::config_at(temp.path());
         let inner = InnerTestServer::from_config_with_credentials(cfg, None, None, overrides, credentials).unwrap();
         (Self(inner), temp)
     }
 
     pub fn with_fakes() -> (Self, tempfile::TempDir) {
-        Self::with_overrides(fixture_services_to_overrides(
-            boss_engine_app_test_support::server_services::with_fakes(),
-        ))
+        Self::with_overrides(crate::service_adapters::with_fakes())
     }
 
     pub fn from_config(cfg: Arc<RuntimeConfig>, overrides: ServerStateOverrides) -> Self {
@@ -136,26 +133,11 @@ pub fn test_credentials() -> Credentials {
     }
 }
 
-pub fn fixture_services_to_overrides(services: FixtureServices) -> ServerStateOverrides {
-    let mut overrides = ServerStateOverrides::default();
-    overrides.cube_client = services.cube_client;
-    overrides.execution_runner = services.execution_runner;
-    overrides.branch_verifier = services.branch_verifier;
-    overrides.workspace_diff_verifier = services.workspace_diff_verifier;
-    overrides.source_packet_collector = services.source_packet_collector;
-    overrides.pr_detector = services.pr_detector;
-    overrides.pr_state_checker = services.pr_state_checker;
-    overrides
-}
-
 pub fn source_collector_overrides(
     collector: boss_engine_completion::review_guide_capture::SourcePacketCollector,
     branch_verifier: Arc<dyn boss_engine_completion::BranchVerifier>,
 ) -> ServerStateOverrides {
-    fixture_services_to_overrides(boss_engine_app_test_support::server_services::with_source_collector(
-        collector,
-        branch_verifier,
-    ))
+    crate::service_adapters::with_source_collector(collector, branch_verifier)
 }
 
 pub fn fakes_pr_detector_overrides(
@@ -163,11 +145,7 @@ pub fn fakes_pr_detector_overrides(
     workspace_diff_verifier: Option<Arc<dyn boss_engine_completion::WorkspaceDiffVerifier>>,
     branch_verifier: Option<Arc<dyn boss_engine_completion::BranchVerifier>>,
 ) -> ServerStateOverrides {
-    fixture_services_to_overrides(boss_engine_app_test_support::server_services::with_pr_detector(
-        pr_detector,
-        workspace_diff_verifier,
-        branch_verifier,
-    ))
+    crate::service_adapters::with_pr_detector(pr_detector, workspace_diff_verifier, branch_verifier)
 }
 
 pub fn test_server_state() -> (TestServer, tempfile::TempDir) {
@@ -227,9 +205,7 @@ pub fn test_server_state_with_fakes_pr_detector_and_verifier(
 pub fn test_server_state_with_pr_state_checker(
     checker: Arc<dyn boss_work_db::PrStateChecker>,
 ) -> (TestServer, tempfile::TempDir) {
-    TestServer::with_overrides(fixture_services_to_overrides(
-        boss_engine_app_test_support::server_services::with_pr_state_checker(checker),
-    ))
+    TestServer::with_overrides(crate::service_adapters::with_pr_state_checker(checker))
 }
 
 // By-value wrappers for opaque test_api functions that take `TestServer`.
@@ -319,12 +295,40 @@ impl boss_engine_app_test_support::worker_fixture::WorkerFixture for TestServer 
     fn work_db(&self) -> &Arc<WorkDb> {
         &self.0.work_db
     }
-    fn worker_registry(&self) -> &WorkerRegistry {
-        &self.0.worker_registry
+    fn register_worker(&self, pid: libc::pid_t, run: String) {
+        self.0.worker_registry.register(pid, run);
     }
-    fn live_worker_states(&self) -> &Arc<LiveWorkerStateRegistry> {
-        &self.0.live_worker_states
+    fn register_run_slot(&self, run: &str, slot: u8) {
+        self.0.worker_registry.register_run_slot(run, slot);
     }
+    fn register_tmux_run_slot(&self, run: &str, slot: u8, session: &str) {
+        self.0.worker_registry.register_tmux_run_slot(run, slot, session);
+    }
+    fn register_spawn(&self, slot: u8, run: String, model: &str, pid: i32) {
+        self.0.live_worker_states.register_spawn(slot, run, model, pid, None);
+    }
+    fn set_worker_activity(&self, slot: u8, activity: boss_protocol::WorkerActivity) {
+        self.0.live_worker_states.set_activity_for_test(slot, activity);
+    }
+    fn worker_activity(&self, slot: u8) -> Option<boss_protocol::WorkerActivity> {
+        self.0.live_worker_states.get(slot).map(|state| state.activity)
+    }
+    fn apply_worker_event(&self, slot: u8, event: &boss_protocol::WorkerEvent) {
+        self.0.live_worker_states.apply_event(slot, event);
+    }
+    fn worker_event_sender(&self) -> boss_engine_app_test_support::worker_fixture::WorkerEventSender {
+        let registry = self.0.live_worker_states.clone();
+        Arc::new(move |slot, event| {
+            registry.apply_event(slot, &event);
+        })
+    }
+    fn escalation_attention_kind(&self) -> &'static str {
+        boss_engine_completion::worker_escalation::WORKER_ESCALATION_ATTENTION_KIND
+    }
+    fn preserve_workspace(&self, execution: &str) {
+        boss_engine_runtime::test_support::preserve_test_workspace(&self.0.work_db, execution);
+    }
+
     fn set_tmux_override_for_test(&self, tmux: boss_tmux::Tmux) {
         self.0.set_tmux_override_for_test(tmux);
     }
@@ -341,8 +345,9 @@ impl boss_engine_app_test_support::worker_fixture::ProbeFixture for TestServer {
     fn clone_probe_fixture(&self) -> Arc<dyn boss_engine_app_test_support::worker_fixture::ProbeFixture> {
         Arc::new(self.clone())
     }
-    async fn dispatch_live_worker_state(&self, incoming: &boss_engine_runtime::events_socket::IncomingHookEvent) {
-        test_api::worker_routes::worker_events::dispatch_live_worker_state(&self.0, incoming).await;
+    async fn dispatch_live_worker_state(&self, event: boss_protocol::WorkerEvent, run: Option<String>) {
+        let incoming = boss_engine_runtime::events_socket::IncomingHookEvent::for_test(event, run, None);
+        test_api::worker_routes::worker_events::dispatch_live_worker_state(&self.0, &incoming).await;
     }
     fn probe_lifecycle_state(&self, probe_id: &str) -> Option<boss_protocol::ProbeDeliveryState> {
         self.0.probe_lifecycle_state(probe_id)
@@ -358,14 +363,28 @@ impl boss_engine_app_test_support::proposal_contract::ProposalServer for TestSer
         crate::proposal_support::proposal_server::test_server_state_with_pr_state_checker(checker)
     }
 
-    fn with_pr_detector(
-        detector: Arc<dyn boss_engine_completion::PrDetector>,
-        workspace: Option<Arc<dyn boss_engine_completion::WorkspaceDiffVerifier>>,
-        verifier: Option<Arc<dyn boss_engine_completion::BranchVerifier>>,
-    ) -> (Arc<Self>, tempfile::TempDir) {
-        crate::proposal_support::proposal_server::test_server_state_with_fakes_pr_detector_and_verifier(
-            detector, workspace, verifier,
-        )
+    type Session = crate::session_adapter::Session;
+    fn make_session() -> Self::Session {
+        crate::session_adapter::Session(crate::session_adapter::make_session_sink())
+    }
+    fn with_live_chore_services() -> (
+        Arc<Self>,
+        tempfile::TempDir,
+        Arc<boss_engine_app_test_support::proposal_fakes::HeadRef>,
+    ) {
+        let verifier = Arc::new(crate::proposal_fakes::SettableHeadRefVerifier::default());
+        let (state, dir) =
+            crate::proposal_support::proposal_server::test_server_state_with_fakes_pr_detector_and_verifier(
+                Arc::new(crate::proposal_fakes::FixedPrDetector(
+                    boss_engine_completion::PrStatus::None,
+                )),
+                Some(Arc::new(crate::proposal_fakes::EmptyProposalWorkspace)),
+                Some(verifier.clone()),
+            );
+        (state, dir, verifier.0.clone())
+    }
+    fn report_pr_created(&self, execution: &str, url: &str) {
+        boss_engine_completion::tests::report_pr_created(&self.work_db, execution, url);
     }
 
     fn set_fixture_flag(&self, name: &str, enabled: bool) -> anyhow::Result<()> {
@@ -374,11 +393,13 @@ impl boss_engine_app_test_support::proposal_contract::ProposalServer for TestSer
 
     async fn dispatch_fixture_request(
         &self,
-        sink: Arc<SessionSink>,
+        sink: &Self::Session,
         peer_pid: Option<libc::pid_t>,
         request: FrontendRequest,
     ) {
-        let ctx = self.0.dispatch_ctx_with_peer(&sink, "session-test", "req-1", peer_pid);
+        let ctx = self
+            .0
+            .dispatch_ctx_with_peer(&sink.0, "session-test", "req-1", peer_pid);
         test_api::dispatch_request(ctx, request, false).await;
     }
 }

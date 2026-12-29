@@ -1,7 +1,7 @@
 //! Shared worker registration and tmux identity fixtures.
 
 use crate::{tmux_stub, worker_fixture::WorkerFixture};
-use boss_engine_runtime::test_support::{
+use boss_work_db::test_support::{
     create_test_chore_manual, create_test_product_with_repo, finish_run_worker_pane_alive, request_manual_execution,
 };
 
@@ -12,11 +12,13 @@ use boss_engine_runtime::test_support::{
 /// until the first SessionStart/Stop; tests that only exercise the
 /// pane-write path skip that lifecycle and park the worker at Idle.
 pub fn register_idle_worker(server_state: &dyn WorkerFixture, run_id: &str, slot_id: u8) {
-    register_idle_worker_handles(
-        server_state.worker_registry(),
-        server_state.live_worker_states(),
-        run_id,
-        slot_id,
+    server_state.register_run_slot(run_id, slot_id);
+    server_state.register_spawn(slot_id, run_id.to_owned(), "claude-opus-4-7", 0);
+    server_state.set_worker_activity(slot_id, boss_protocol::WorkerActivity::Idle);
+    assert_eq!(
+        server_state.worker_activity(slot_id),
+        Some(boss_protocol::WorkerActivity::Idle),
+        "register_idle_worker precondition: slot must be Idle"
     );
 }
 
@@ -66,9 +68,7 @@ pub fn install_live_tmux_delivery(
     slot_id: u8,
     session_name: &str,
 ) -> std::sync::Arc<tmux_stub::RecordingPaneRunner> {
-    server_state
-        .worker_registry()
-        .register_tmux_run_slot(run_id, slot_id, session_name);
+    server_state.register_tmux_run_slot(run_id, slot_id, session_name);
     register_tmux_identity_for_test(server_state, run_id, session_name, tmux_stub::TEST_SPAWN_TOKEN);
     let runner = std::sync::Arc::new(tmux_stub::RecordingPaneRunner::new(session_name));
     server_state.set_delivery_tmux(tmux_stub::tmux_with_runner(runner.clone()));
@@ -81,11 +81,9 @@ pub fn install_live_tmux_delivery(
 /// mid-turn injection.
 pub fn register_working_worker(server_state: &dyn WorkerFixture, run_id: &str, slot_id: u8) {
     use boss_protocol::{WorkerActivity, WorkerEvent};
-    server_state.worker_registry().register_run_slot(run_id, slot_id);
-    server_state
-        .live_worker_states()
-        .register_spawn(slot_id, run_id.to_owned(), "claude-opus-4-7", 0, None);
-    server_state.live_worker_states().apply_event(
+    server_state.register_run_slot(run_id, slot_id);
+    server_state.register_spawn(slot_id, run_id.to_owned(), "claude-opus-4-7", 0);
+    server_state.apply_worker_event(
         slot_id,
         &WorkerEvent::PreToolUse {
             session_id: "test-sess".into(),
@@ -94,7 +92,7 @@ pub fn register_working_worker(server_state: &dyn WorkerFixture, run_id: &str, s
         },
     );
     assert_eq!(
-        server_state.live_worker_states().get(slot_id).unwrap().activity,
+        server_state.worker_activity(slot_id).unwrap(),
         WorkerActivity::Working,
         "register_working_worker precondition: slot must be Working",
     );
@@ -131,12 +129,10 @@ pub fn register_spawning_worker_with_driver(
     use boss_protocol::WorkerActivity;
 
     let execution_id = execution_id_with_driver(server_state, driver);
-    server_state.worker_registry().register_run_slot(&execution_id, slot_id);
-    server_state
-        .live_worker_states()
-        .register_spawn(slot_id, execution_id.clone(), "claude-opus-4-7", 0, None);
+    server_state.register_run_slot(&execution_id, slot_id);
+    server_state.register_spawn(slot_id, execution_id.clone(), "claude-opus-4-7", 0);
     assert_eq!(
-        server_state.live_worker_states().get(slot_id).unwrap().activity,
+        server_state.worker_activity(slot_id).unwrap(),
         WorkerActivity::Spawning,
         "register_spawning_worker_with_driver precondition: slot must be Spawning",
     );
@@ -147,13 +143,12 @@ pub fn register_spawning_worker_with_driver(
 /// (`None` leaves it unset so the engine default, `claude`, applies), and
 /// return the execution id.
 pub fn execution_id_with_driver(server_state: &dyn WorkerFixture, driver: Option<&str>) -> String {
-    let product = boss_engine_runtime::test_support::create_test_product_with_repo(
+    let product = boss_work_db::test_support::create_test_product_with_repo(
         server_state.work_db(),
         "probe-posture-product",
         Some("git@example.com:p.git"),
     );
-    let chore =
-        boss_engine_runtime::test_support::create_test_chore_manual(server_state.work_db(), product.id.clone(), "c");
+    let chore = boss_work_db::test_support::create_test_chore_manual(server_state.work_db(), product.id.clone(), "c");
     if let Some(driver) = driver {
         server_state
             .work_db()
@@ -187,7 +182,7 @@ pub fn execution_id_with_driver(server_state: &dyn WorkerFixture, driver: Option
 /// `PreToolUse` with no balancing `Stop`.
 pub fn resume_into_long_tool_call(server_state: &dyn WorkerFixture, slot_id: u8) {
     use boss_protocol::{WorkerActivity, WorkerEvent};
-    server_state.live_worker_states().apply_event(
+    server_state.apply_worker_event(
         slot_id,
         &WorkerEvent::PreToolUse {
             session_id: "test-sess".into(),
@@ -196,7 +191,7 @@ pub fn resume_into_long_tool_call(server_state: &dyn WorkerFixture, slot_id: u8)
         },
     );
     assert_eq!(
-        server_state.live_worker_states().get(slot_id).unwrap().activity,
+        server_state.worker_activity(slot_id).unwrap(),
         WorkerActivity::Working,
         "precondition: the slot must be mid-turn",
     );
@@ -211,28 +206,7 @@ pub fn seed_semantic_worker(server_state: &dyn WorkerFixture, slot_id: u8) -> (S
         .start_execution_run(&execution.id, "worker-1", "repo-1", "lease-1", "ws-1", "/tmp/ws")
         .unwrap();
     finish_run_worker_pane_alive(db, &execution.id, &run.id, Some("Spawned worker pane in slot 1."));
-    server_state
-        .live_worker_states()
-        .register_spawn(slot_id, execution.id.clone(), "claude-opus-4-7", 4242, None);
-    server_state.worker_registry().register_run_slot(&execution.id, slot_id);
+    server_state.register_spawn(slot_id, execution.id.clone(), "claude-opus-4-7", 4242);
+    server_state.register_run_slot(&execution.id, slot_id);
     (execution.id, chore.id)
-}
-
-pub use crate::proposal_fakes::FixedPrDetector;
-
-pub fn register_idle_worker_handles(
-    worker_registry: &boss_engine_runtime::worker_registry::WorkerRegistry,
-    live_worker_states: &boss_engine_live_worker_state::LiveWorkerStateRegistry,
-    run_id: &str,
-    slot_id: u8,
-) {
-    use boss_protocol::WorkerActivity;
-    worker_registry.register_run_slot(run_id, slot_id);
-    live_worker_states.register_spawn(slot_id, run_id.to_owned(), "claude-opus-4-7", 0, None);
-    live_worker_states.set_activity_for_test(slot_id, WorkerActivity::Idle);
-    assert_eq!(
-        live_worker_states.get(slot_id).unwrap().activity,
-        WorkerActivity::Idle,
-        "register_idle_worker precondition: slot must be Idle",
-    );
 }

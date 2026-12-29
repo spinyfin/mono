@@ -1,11 +1,9 @@
 //! Proposal fixture recipes, server constructors, probe helpers, and prelude.
 
 pub mod proposal_server {
+    pub use crate::proposal_fakes::{FixedPrDetector, PerPrHeadRefVerifier, SettableHeadRefVerifier};
     pub use crate::test_server::{TestServer as ServerState, TestServer, test_credentials};
     pub use boss_engine_app::app::test_api::{Credentials, ServerStateOverrides};
-    pub use boss_engine_app_test_support::proposal_fakes::{
-        FixedPrDetector, PerPrHeadRefVerifier, SettableHeadRefVerifier,
-    };
     use std::sync::Arc;
 
     pub fn test_server_state() -> (Arc<ServerState>, tempfile::TempDir) {
@@ -85,12 +83,10 @@ pub mod proposal_server {
         pr_state_checker: Option<Arc<dyn boss_work_db::PrStateChecker>>,
     ) -> (Arc<ServerState>, tempfile::TempDir) {
         let temp = tempfile::tempdir().unwrap();
-        let cfg = boss_engine_app_test_support::server_config::config_at(temp.path());
+        let cfg = crate::service_adapters::config_at(temp.path());
         let state = ServerState::from_config(
             cfg,
-            crate::test_server::fixture_services_to_overrides(
-                boss_engine_app_test_support::server_services::with_branch_verifier(branch_verifier, pr_state_checker),
-            ),
+            crate::service_adapters::with_branch_verifier(branch_verifier, pr_state_checker),
         );
         (Arc::new(state), temp)
     }
@@ -102,6 +98,7 @@ pub mod proposal_server {
 
 pub mod proposal_fixtures {
     use super::proposal_server::ServerState;
+    pub use crate::proposal_fakes::EmptyProposalWorkspace;
     use boss_engine_app::app::test_api::Dispatch;
     use boss_protocol::{FrontendEvent, FrontendRequest, ProposalKind};
     use boss_rpc_session_queue::session_queue::SessionSink;
@@ -110,7 +107,7 @@ pub mod proposal_fixtures {
 
     pub type WorkerFixture = boss_engine_app_test_support::proposal_fixtures::WorkerFixture<ServerState>;
     pub use boss_engine_app_test_support::proposal_fixtures::{
-        EmptyProposalWorkspace, FILE_COUNT_SPLIT_NAME, file_count_split_payload, file_count_split_payload_with, listed,
+        FILE_COUNT_SPLIT_NAME, file_count_split_payload, file_count_split_payload_with, listed,
         new_execution_with_repo, rejected, review_classification, review_report_payload, submit_request,
         submit_request_keyed, submitted, task_status,
     };
@@ -152,7 +149,21 @@ pub mod proposal_fixtures {
     pub fn live_chore_execution_with_pr_status(
         status: boss_engine_completion::PrStatus,
     ) -> (Arc<ServerState>, tempfile::TempDir, String, String) {
-        boss_engine_app_test_support::proposal_fixtures::live_chore_execution_with_pr_status::<ServerState>(status)
+        let report_url = match &status {
+            boss_engine_completion::PrStatus::Fresh { url } => Some(url.clone()),
+            _ => None,
+        };
+        let verifier = Arc::new(crate::proposal_fakes::SettableHeadRefVerifier::default());
+        let server = super::proposal_server::test_server_state_with_fakes_pr_detector_and_verifier(
+            Arc::new(crate::proposal_fakes::FixedPrDetector(status)),
+            Some(Arc::new(crate::proposal_fakes::EmptyProposalWorkspace)),
+            Some(verifier.clone()),
+        );
+        boss_engine_app_test_support::proposal_fixtures::live_chore_execution_with_server(
+            server,
+            &verifier.0,
+            report_url,
+        )
     }
 
     pub fn set_task_pr_url(server_state: &Arc<ServerState>, work_item_id: &str, pr_url: &str) {
@@ -205,13 +216,13 @@ pub mod proposal_prelude {
     pub use super::proposal_server::*;
     pub use crate::background_confinement;
     pub use crate::handle_frontend_connection;
+    pub use crate::session_adapter::make_session_sink;
     pub use crate::tmux_stub;
     pub use anyhow::Result;
     pub use boss_engine_app::app::test_api::{
         Dispatch, PeerClass, ServeDependencies, ServeOverrides, frontend_metrics, handle_request, serve_with_overrides,
         worker_events,
     };
-    pub use boss_engine_app_test_support::session_fixtures::make_session_sink;
     pub use boss_engine_runtime::config::RuntimeConfig;
     pub use boss_engine_runtime::events_socket::peer_pid;
     pub use boss_engine_runtime::test_support::*;

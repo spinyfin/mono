@@ -2,7 +2,7 @@
 
 pub use crate::TestServer as ServerState;
 pub use crate::TestServer;
-pub use crate::{MemoryCredentialStore, fixture_services_to_overrides, test_credentials, tmux_stub};
+pub use crate::{MemoryCredentialStore, test_credentials, tmux_stub};
 pub use boss_engine_app::app::test_api::dispatch;
 pub use boss_engine_app::app::test_api::worker_routes::process_signals::*;
 pub use boss_engine_app::app::test_api::worker_routes::worker_events::*;
@@ -18,9 +18,7 @@ pub use boss_engine_app::app::test_api::{
     read_error_is_peer_disconnect, send_response, serve_with_overrides, session_end,
 };
 pub use boss_engine_app_test_support::prelude::*;
-pub use boss_engine_app_test_support::session_fixtures::{
-    engine_request_envelope, make_session_sink, response_envelope, topic_envelope,
-};
+pub use boss_engine_app_test_support::session_fixtures::{engine_request_envelope, response_envelope, topic_envelope};
 pub use boss_engine_app_test_support::worker_helpers::*;
 pub use boss_engine_completion::{PaneReleaseOutcome, ProbeQueuer, WorkerPaneReleaser};
 pub use boss_engine_runtime::config::RuntimeConfig;
@@ -44,9 +42,7 @@ pub async fn handle_frontend_connection(
 pub fn test_server_state_with_pr_state_checker(
     checker: Arc<dyn boss_work_db::PrStateChecker>,
 ) -> (Arc<ServerState>, tempfile::TempDir) {
-    test_server_state_with_overrides(fixture_services_to_overrides(
-        boss_engine_app_test_support::server_services::with_pr_state_checker(checker),
-    ))
+    test_server_state_with_overrides(crate::service_adapters::with_pr_state_checker(checker))
 }
 
 pub fn test_server_state() -> (Arc<ServerState>, tempfile::TempDir) {
@@ -68,11 +64,18 @@ pub fn test_server_state_with_fakes_and_pr_detector(
     pr_detector: Arc<dyn boss_engine_completion::PrDetector>,
     workspace_diff_verifier: Option<Arc<dyn boss_engine_completion::WorkspaceDiffVerifier>>,
 ) -> (Arc<ServerState>, tempfile::TempDir) {
-    test_server_state_with_overrides(fixture_services_to_overrides(
-        boss_engine_app_test_support::server_services::with_pr_detector(pr_detector, workspace_diff_verifier, None),
+    test_server_state_with_overrides(crate::service_adapters::with_pr_detector(
+        pr_detector,
+        workspace_diff_verifier,
+        None,
     ))
 }
 
 pub fn dispatch_for(state: &Arc<ServerState>, sink: &Arc<SessionSink>) -> Dispatch {
     state.dispatch_ctx(sink, "session-test", "req-1")
 }
+
+pub use crate::proposal_fakes::FixedPrDetector;
+pub use crate::session_adapter::make_session_sink;
+pub use boss_execution_contracts::ExecutionPublisher;
+pub use boss_rpc_session_queue::session_queue::*;

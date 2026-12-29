@@ -5,7 +5,7 @@ pub use crate::database_fixtures::{
 };
 use crate::proposal_contract::ProposalServer;
 use crate::proposal_fakes::*;
-use crate::session_fixtures::make_session_sink;
+use crate::session_fixtures::FixtureSession;
 use crate::worker_helpers::register_working_worker;
 use boss_protocol::{FrontendEvent, FrontendRequest, ProposalKind, ProposalSubmissionError, WorkerProposal};
 use serde_json::{Value, json};
@@ -64,7 +64,7 @@ impl<S: ProposalServer> WorkerFixture<S> {
     pub fn with_state((server_state, dir): (Arc<S>, tempfile::TempDir)) -> Self {
         let (execution_id, work_item_id) = new_execution(&server_state, "Cleanup");
         let peer_pid = std::process::id() as libc::pid_t;
-        server_state.worker_registry().register(peer_pid, execution_id.clone());
+        server_state.register_worker(peer_pid, execution_id.clone());
         Self {
             server_state,
             _dir: dir,
@@ -79,13 +79,13 @@ pub use crate::database_fixtures::new_execution_state as new_execution;
 
 /// Drive one proposal verb through its handler and return the reply.
 /// Uses the production request router, including peer attribution.
-pub async fn call_with_peer(
-    state: &dyn ProposalServer,
+pub async fn call_with_peer<S: ProposalServer>(
+    state: &S,
     peer_pid: Option<libc::pid_t>,
     req: FrontendRequest,
 ) -> FrontendEvent {
-    let sink = make_session_sink();
-    let handler = state.dispatch_fixture_request(sink.clone(), peer_pid, req);
+    let sink = S::make_session();
+    let handler = state.dispatch_fixture_request(&sink, peer_pid, req);
     tokio::pin!(handler);
     let (response, handler_finished) = tokio::select! {
         response = sink.next() => (response.expect("handler must send a response"), false),
@@ -150,41 +150,28 @@ pub fn rejected(event: FrontendEvent) -> ProposalSubmissionError {
     }
 }
 
-pub use crate::database_fixtures::EmptyProposalWorkspace;
-
 /// Build one live (`running`) `chore_implementation` execution against a
 /// fake app runtime — the shape a `run_done` declaration is actually
 /// submitted against (unlike a review-batch leaf/supervisor, most kinds
 /// declaring `run_done` are plain implementation workers with no batch
 /// machinery at all).
 pub fn live_chore_execution<S: ProposalServer>() -> (Arc<S>, tempfile::TempDir, String, String) {
-    live_chore_execution_with_pr_status::<S>(boss_engine_completion::PrStatus::None)
+    let (state, dir, head) = S::with_live_chore_services();
+    live_chore_execution_with_server((state, dir), &head, None)
 }
 
 pub fn prepare_workspace_teardown(state: &dyn crate::worker_fixture::WorkerFixture, execution: &str) {
-    boss_engine_runtime::test_support::preserve_test_workspace(state.work_db(), execution);
+    state.preserve_workspace(execution);
     register_working_worker(state, execution, 1);
     super::tmux_stub::install_teardown(state, execution, 4_194_303);
 }
 
-pub fn live_chore_execution_with_pr_status<S: ProposalServer>(
-    status: boss_engine_completion::PrStatus,
+pub fn live_chore_execution_with_server<S: ProposalServer>(
+    (server_state, dir): (Arc<S>, tempfile::TempDir),
+    verifier: &HeadRef,
+    report_url: Option<String>,
 ) -> (Arc<S>, tempfile::TempDir, String, String) {
-    // Model a worker that reports its published PR before declaring delivery.
-    // Verify its execution branch without reaching GitHub from the sandbox.
-    // This fixture tests proposal lifecycle, not the jj subprocess. Supply
-    // the same explicit empty-workspace evidence as the completion fixtures.
-    let report_url = match &status {
-        boss_engine_completion::PrStatus::Fresh { url } => Some(url.clone()),
-        _ => None,
-    };
-    let verifier = Arc::new(SettableHeadRefVerifier::default());
-    let (server_state, dir) = S::with_pr_detector(
-        Arc::new(FixedPrDetector(status)),
-        Some(Arc::new(EmptyProposalWorkspace)),
-        Some(verifier.clone()),
-    );
-    let (execution_id, work_item_id) = seed_live_chore(server_state.as_ref(), dir.path(), &verifier, report_url);
+    let (execution_id, work_item_id) = seed_live_chore(server_state.as_ref(), dir.path(), verifier, report_url);
     (server_state, dir, execution_id, work_item_id)
 }
 
@@ -266,9 +253,9 @@ pub fn listed(event: FrontendEvent) -> (String, Vec<WorkerProposal>) {
 
 /// Seed the lifecycle after construction without compiling its recipe in the app.
 fn seed_live_chore(
-    state: &dyn ProposalServer,
+    state: &impl ProposalServer,
     workspace_path: &std::path::Path,
-    verifier: &SettableHeadRefVerifier,
+    verifier: &HeadRef,
     report_url: Option<String>,
 ) -> (String, String) {
     // Every test using this fixture exercises the `run_done` synchronous
@@ -292,10 +279,8 @@ fn seed_live_chore(
         )
         .unwrap();
     if let Some(url) = report_url {
-        boss_engine_completion::tests::report_pr_created(state.work_db(), &execution_id, &url);
+        state.report_pr_created(&execution_id, &url);
     }
-    state
-        .worker_registry()
-        .register(std::process::id() as libc::pid_t, execution_id.clone());
+    state.register_worker(std::process::id() as libc::pid_t, execution_id.clone());
     (execution_id, work_item_id)
 }
