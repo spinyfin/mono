@@ -56,13 +56,14 @@ impl LiveWorkerStateRegistry {
 
     /// The same bounded native-task evidence used by the parked activity also
     /// feeds the existing recurring completion-nudge checks. `None` means
-    /// indeterminate (flag off, no observation, stale observation, or a driver
-    /// without task scanning).
+    /// indeterminate (flag off, no observation, stale observation, a driver
+    /// without task scanning, or an open operator question). An open question
+    /// is not evidence that native background work is absent.
     pub fn has_native_background_work(&self, run_id: &str, now: i64) -> Option<bool> {
         let source = self.parked_activity_source()?;
         let evidence = source.evidence(run_id, now)?;
         if evidence.open_question {
-            return Some(false);
+            return None;
         }
         source.native_background_task_running(run_id, now)
     }
@@ -163,6 +164,11 @@ mod tests {
         });
         stop(&registry);
         assert_eq!(registry.get(1).unwrap().activity, WorkerActivity::WaitingForInput);
+        assert_eq!(
+            registry.has_native_background_work("run", 0),
+            None,
+            "an open question must not report zero native descendants"
+        );
         assert!(
             registry.has_blocking_prompt(1),
             "snapshot wait overlays must preserve an open question"

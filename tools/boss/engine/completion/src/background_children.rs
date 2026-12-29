@@ -147,6 +147,31 @@ mod registry_tests {
     }
 
     #[test]
+    fn registry_probe_stays_indeterminate_with_open_question_and_no_observation() {
+        use boss_engine_live_worker_state::{ParkedActivityEvidence, ParkedActivitySource};
+        struct OpenQuestionUnobserved;
+        impl ParkedActivitySource for OpenQuestionUnobserved {
+            fn evidence(&self, _: &str, _: i64) -> Option<ParkedActivityEvidence> {
+                Some(ParkedActivityEvidence {
+                    background_running: false,
+                    open_question: true,
+                })
+            }
+            fn native_background_task_running(&self, _: &str, _: i64) -> Option<bool> {
+                None
+            }
+        }
+        let registry = std::sync::Arc::new(boss_engine_live_worker_state::LiveWorkerStateRegistry::new());
+        registry.register_spawn(1, "exec_a", "opus", 4242, None);
+        registry.set_parked_activity_source(std::sync::Arc::new(OpenQuestionUnobserved));
+        let probe = RegistryBackgroundActivityProbe::new(registry);
+        assert!(
+            probe.live_delegated_descendant_count("exec_a").is_err(),
+            "an open question without a scan must stay indeterminate so recovery defers"
+        );
+    }
+
+    #[test]
     fn registry_probe_fails_for_unknown_execution() {
         let registry = std::sync::Arc::new(boss_engine_live_worker_state::LiveWorkerStateRegistry::new());
         let probe = RegistryBackgroundActivityProbe::new(registry);

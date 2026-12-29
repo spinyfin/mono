@@ -1,4 +1,5 @@
 use super::*;
+use crate::background_children::BackgroundActivityProbe;
 use crate::background_task::{BackgroundTaskLiveness, BackgroundTaskScanCache};
 use crate::parked_activity::{FLAG, NativeParkedActivity};
 use boss_engine_driver::background_tasks::BackgroundTaskHarness;
@@ -105,7 +106,40 @@ fn native_background_activity_keeps_a_real_open_question_visible() {
     );
     assert!(source.evidence(&run, now).unwrap().open_question);
     assert_eq!(registry.get(1).unwrap().activity, WorkerActivity::WaitingForInput);
-    assert_eq!(registry.has_native_background_work(&run, now), Some(false));
+    assert_eq!(
+        registry.has_native_background_work(&run, now),
+        None,
+        "an open question is not evidence that native background work is absent"
+    );
+}
+
+#[test]
+fn native_background_activity_open_question_without_observation_is_indeterminate() {
+    let workspace = tempdir().unwrap();
+    let (_dir, db, _, _, run) = fixture(workspace.path());
+    let question = boss_protocol::OperatorQuestion {
+        answer_type: boss_protocol::OperatorAnswerType::YesNo,
+        text: "Use the replacement service?".into(),
+        explanation: "The current service is unavailable.".into(),
+    };
+    crate::work::insert_question(&db.connect().unwrap(), &run, "proposal", &question).unwrap();
+    let flags = Arc::new(crate::feature_flags::FeatureFlagsStore::new(
+        workspace.path().join("flags.toml"),
+    ));
+    flags.load().unwrap();
+    let tasks = Arc::new(BackgroundTaskScanCache::new());
+    let source = Arc::new(NativeParkedActivity::new(db, flags, tasks));
+    let registry = Arc::new(LiveWorkerStateRegistry::new());
+    registry.register_spawn(1, &run, "opus", 42, None);
+    registry.set_parked_activity_source(source.clone());
+    let now = boss_engine_utils::epoch_time::now_epoch_secs();
+    assert!(source.evidence(&run, now).unwrap().open_question);
+    assert_eq!(registry.has_native_background_work(&run, now), None);
+    let probe = crate::background_children::RegistryBackgroundActivityProbe::new(registry);
+    assert!(
+        probe.live_delegated_descendant_count(&run).is_err(),
+        "open question with no scan must keep recovery indeterminate"
+    );
 }
 
 #[tokio::test]
