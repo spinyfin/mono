@@ -28,6 +28,17 @@ pub enum EffortEscalationFinalizeOutcome {
     DbError,
 }
 
+/// True when `item` is one of the unresolved worker-signal attention kinds
+/// that keep an execution parked awaiting coordinator/operator action.
+/// Shared by [`WorkerCompletionHandler::try_unresolved_worker_signal_reason`]
+/// and [`crate::parked_activity::NativeParkedActivity`] so the two cannot drift.
+pub(crate) fn is_unresolved_worker_signal(item: &boss_protocol::WorkAttentionItem) -> bool {
+    (item.kind == worker_escalation::WORKER_ESCALATION_ATTENTION_KIND
+        || item.kind == worker_escalation::WORKER_BLOCKED_ATTENTION_KIND
+        || item.kind == boss_engine_storage_values::attention_kinds::PR_METADATA_BASELINE_MISSING_ATTENTION_KIND)
+        && item.status != "resolved"
+}
+
 impl WorkerCompletionHandler {
     /// Stage a tool call that had no completion at its turn boundary, or
     /// return `None` for an agy call that cannot change files and under the
@@ -570,13 +581,7 @@ impl WorkerCompletionHandler {
         let items = self.work_db.list_attention_items(&execution.id)?;
         let open: Vec<&str> = items
             .iter()
-            .filter(|i| {
-                (i.kind == worker_escalation::WORKER_ESCALATION_ATTENTION_KIND
-                    || i.kind == worker_escalation::WORKER_BLOCKED_ATTENTION_KIND
-                    || i.kind
-                        == boss_engine_storage_values::attention_kinds::PR_METADATA_BASELINE_MISSING_ATTENTION_KIND)
-                    && i.status != "resolved"
-            })
+            .filter(|i| is_unresolved_worker_signal(i))
             .map(|i| i.kind.as_str())
             .collect();
         if open.is_empty() {
