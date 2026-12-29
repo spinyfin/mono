@@ -144,9 +144,9 @@ impl LiveWorkerStateRegistry {
     /// Whether a permission or other blocking prompt still requires the owner.
     pub fn has_blocking_prompt(&self, slot_id: u8) -> bool {
         let guard = self.inner.lock().expect("registry mutex poisoned");
-        guard
-            .get(&slot_id)
-            .is_some_and(|entry| entry.meta.blocking_prompt_pending)
+        guard.get(&slot_id).is_some_and(|entry| {
+            entry.meta.blocking_prompt_pending || entry.meta.parked_activity.is_some_and(|e| e.open_question)
+        })
     }
 
     /// [`Self::apply_sequenced_event`] with the hook's full provenance, and
@@ -189,6 +189,15 @@ impl LiveWorkerStateRegistry {
         // Resolved before `inner` is locked: the source has its own lock and
         // must never be taken while the slot map is held.
         let wait_source = self.wait_source();
+        let activity_evidence = matches!(event, WorkerEvent::Stop { .. } | WorkerEvent::Notification { .. })
+            .then(|| self.get(slot_id))
+            .flatten()
+            .map(|state| {
+                let evidence = self
+                    .parked_activity_source()
+                    .and_then(|source| source.evidence(&state.run_id, boss_engine_utils::epoch_time::now_epoch_secs()));
+                (state.run_id, evidence)
+            });
         let mut guard = self.inner.lock().expect("registry mutex poisoned");
         let now_secs = boss_engine_utils::epoch_time::now_epoch_secs();
         // The wire state and the per-slot bookkeeping this arm reads and
@@ -201,6 +210,11 @@ impl LiveWorkerStateRegistry {
                 repaired: false,
             };
         };
+        if let Some((run_id, evidence)) = activity_evidence
+            && run_id == state.run_id
+        {
+            meta.parked_activity = evidence;
+        }
         if meta.observed_dead {
             return HookApplied {
                 outcome: ApplyEventOutcome::ObservedDead,
@@ -394,6 +408,7 @@ impl LiveWorkerStateRegistry {
                 state.activity = WorkerActivity::Working;
                 state.current_tool = None;
                 meta.blocking_prompt_pending = false;
+                meta.blocking_prompt_call_id = None;
             }
             WorkerEvent::PreToolUse { .. } => {
                 state.activity = WorkerActivity::Working;
@@ -401,12 +416,25 @@ impl LiveWorkerStateRegistry {
                 meta.notification_pending = false;
                 meta.notification_pending_seq = None;
                 meta.blocking_prompt_pending = false;
+                meta.blocking_prompt_call_id = None;
             }
             WorkerEvent::PostToolUse { .. } | WorkerEvent::PostToolBatch { .. } => {
                 state.current_tool = meta.open_tools.current_tool();
                 state.last_tool_ended_at = state.last_event_at.clone();
                 if !origin.from_subagent {
                     meta.tool_completed_since_prompt = true;
+                    let clears_prompt = match (event, meta.blocking_prompt_call_id.as_deref()) {
+                        (WorkerEvent::PostToolUse { .. }, Some(target)) => call_id == Some(target),
+                        (WorkerEvent::PostToolUse { .. }, None) => !meta.open_tools.has_open_main_call(),
+                        (WorkerEvent::PostToolBatch { agent_id: None, .. }, _) => agent_id.is_none(),
+                        _ => false,
+                    };
+                    if meta.blocking_prompt_pending && clears_prompt {
+                        meta.blocking_prompt_pending = false;
+                        meta.blocking_prompt_call_id = None;
+                        meta.notification_pending = false;
+                        meta.notification_pending_seq = None;
+                    }
                 }
                 // Don't flip to Idle here — Stop is the authoritative
                 // turn boundary. Worker may chain multiple tools.
@@ -427,7 +455,10 @@ impl LiveWorkerStateRegistry {
                     state.current_tool = None;
                     meta.notification_pending = true;
                     meta.notification_pending_seq = ingress_seq;
-                    meta.blocking_prompt_pending |= blocking;
+                    if blocking {
+                        meta.blocking_prompt_pending = true;
+                        meta.blocking_prompt_call_id = meta.open_tools.latest_main_call_id();
+                    }
                     // A parked worker's own declared wait decides whether an
                     // idle prompt is a human's problem.
                     settle_slot(state, meta, WorkerActivity::WaitingForInput, snapshot);
@@ -446,7 +477,7 @@ impl LiveWorkerStateRegistry {
                 } else {
                     WorkerActivity::Idle
                 };
-                if meta.awaiting_input_capable {
+                if meta.awaiting_input_capable || meta.parked_activity.is_some() {
                     settle_slot(state, meta, raw, snapshot);
                 } else {
                     state.activity = raw;
@@ -480,6 +511,7 @@ impl LiveWorkerStateRegistry {
                 meta.notification_pending = false;
                 meta.notification_pending_seq = None;
                 meta.blocking_prompt_pending = false;
+                meta.blocking_prompt_call_id = None;
             }
         }
 
@@ -669,6 +701,7 @@ fn consume_late_notification(state: &mut LiveWorkerState, meta: &mut SlotMeta, s
         meta.notification_pending = false;
         meta.notification_pending_seq = None;
         meta.blocking_prompt_pending = false;
+        meta.blocking_prompt_call_id = None;
     }
     let Some(repair) = meta.notification_repair else {
         return false;
@@ -678,6 +711,7 @@ fn consume_late_notification(state: &mut LiveWorkerState, meta: &mut SlotMeta, s
     }
     meta.notification_repair = None;
     meta.blocking_prompt_pending = false;
+    meta.blocking_prompt_call_id = None;
     if state.activity == WorkerActivity::WaitingForInput && meta.last_applied_ingress_seq == Some(repair.stop_seq) {
         state.activity = WorkerActivity::Idle;
         return true;

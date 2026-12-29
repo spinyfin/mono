@@ -799,8 +799,8 @@ struct ServerState {
     /// run lacks the field. See [`TranscriptPathCache`] for why this
     /// is the structural fix for the 2026-05-12 incident.
     transcript_path_cache: Arc<TranscriptPathCache>,
-    #[builder(default = Arc::new(boss_engine_completion::agy_background_task::BackgroundTaskScanCache::new()))]
-    agy_background_tasks: Arc<boss_engine_completion::agy_background_task::BackgroundTaskScanCache>,
+    #[builder(default = Arc::new(boss_engine_completion::background_task::BackgroundTaskScanCache::new()))]
+    background_tasks: Arc<boss_engine_completion::background_task::BackgroundTaskScanCache>,
     /// Shared by periodic and on-demand liveness reconciliation.
     #[builder(default)]
     hung_workers: std::sync::Mutex<broadcasts::HungWorkerSnapshot>,
@@ -1921,6 +1921,14 @@ impl ServerState {
         // live-state registry reads the same registry `boss propose wait`
         // writes to.
         live_worker_states.set_wait_source(wait_registry.clone());
+        let background_tasks = Arc::new(boss_engine_completion::background_task::BackgroundTaskScanCache::new());
+        live_worker_states.set_parked_activity_source(Arc::new(
+            boss_engine_completion::parked_activity::NativeParkedActivity::new(
+                work_db.clone(),
+                feature_flags.clone(),
+                background_tasks.clone(),
+            ),
+        ));
         // ONE teardown registry shared by the completion handler (which
         // marks a teardown in flight before it terminalizes an execution)
         // and `terminal_work_sweep` (which must not reclaim a marked pane).
@@ -2192,6 +2200,7 @@ impl ServerState {
                 .live_worker_states(live_worker_states)
                 .hold_registry(hold_registry_for_state)
                 .wait_registry(wait_registry_for_state)
+                .background_tasks(background_tasks)
                 .teardown_registry(teardown_registry_for_state)
                 .spawn_health(Arc::new(
                     boss_engine_runtime::spawn_health::SpawnHealthTracker::new()
@@ -2634,7 +2643,7 @@ impl ServerState {
     pub(super) fn forget_run_caches(&self, run_id: &str) {
         self.transcript_path_cache.forget(run_id);
         self.run_cost_capture.forget(run_id);
-        self.agy_background_tasks.forget(run_id);
+        self.background_tasks.forget(run_id);
         self.wait_registry.forget(run_id);
         if self
             .work_db

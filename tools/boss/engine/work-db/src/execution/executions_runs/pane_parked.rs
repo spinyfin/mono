@@ -5,6 +5,24 @@ use super::*;
 
 #[work_db_boundary::instrument]
 impl WorkDb {
+    /// Human-actionable questions for this execution (matching `execution_id`
+    /// when set, and falling back to the work item when `execution_id` is
+    /// null), including a link to a canonical question. Gatekeeper-pending
+    /// questions are still engine work.
+    pub fn execution_has_open_operator_question(&self, execution_id: &str) -> Result<bool> {
+        let conn = self.connect()?;
+        let direct: bool = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM operator_questions q
+             JOIN work_executions e ON e.work_item_id = q.work_item_id
+             WHERE e.id = ?1
+               AND q.status = 'open'
+               AND (q.execution_id = e.id OR q.execution_id IS NULL))",
+            [execution_id],
+            |row| row.get(0),
+        )?;
+        Ok(direct || crate::question_dedup::open_linked_question_text_for_execution(&conn, execution_id)?.is_some())
+    }
+
     /// Unconditionally drive a pane-parked execution (`running` or
     /// `waiting_human`) to the `completed` terminal status, for a Stop-hook
     /// finalizer whose worker's real decision (a triage marker, an

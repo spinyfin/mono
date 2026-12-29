@@ -19,26 +19,10 @@
 //! genuinely ended and its process tree simply still contains live
 //! descendant processes doing delegated work.
 //!
-//! Process groups were initially used as a name-free discriminator, backed
-//! by a `libproc`-based process-tree walk. Live Codex and Claude trees
-//! disproved that premise: driver helpers and ordinary tool subprocesses may
-//! create their own process groups just like delegated work, so a process
-//! table cannot honestly distinguish those two kinds of child. The pgid walk
-//! was removed as a result — [`RegistryBackgroundActivityProbe`] now fails
-//! open unconditionally, reporting every Stop as indeterminate, until a
-//! driver/harness-owned delegated-work signal is available to replace it
-//! (see `[deferred-scope]` in the PR that landed this). The trait and
-//! horizon/recheck machinery below stay in place so that future signal has
-//! somewhere to plug in; the pgid-specific walk itself does not survive this
-//! revision — see git history (`count_with_process_table`) if it is ever
-//! needed as a reference.
-//!
-//! Once a real signal exists, a worker with delegated descendants is
-//! WAITING, not stalled — the same time-bounded suppression pattern
-//! build-wait uses ([`crate::build_wait_tracker::BuildWaitTracker`]) bounds
-//! how long that trust lasts, so a descendant that never exits (a genuinely
-//! wedged subagent) still eventually surfaces to the normal nudge/park flow
-//! rather than being trusted forever.
+//! Native task observations now supply the production probe. The activity
+//! classifier and completion nudges share the same bounded verdict. Process
+//! names and process groups remain insufficient evidence; with the runtime
+//! switch off the legacy probe still reports indeterminate.
 
 /// Default horizon a continuously-reported live-descendant sighting is
 /// trusted for, measured from the first reported sighting, before
@@ -79,6 +63,119 @@ pub struct NoopBackgroundActivityProbe;
 impl BackgroundActivityProbe for NoopBackgroundActivityProbe {
     fn live_delegated_descendant_count(&self, _execution_id: &str) -> Result<usize, String> {
         Ok(0)
+    }
+}
+
+/// Production probe using the same bounded native-task evidence as activity.
+/// With the runtime switch off, preserve the legacy indeterminate verdict.
+pub struct RegistryBackgroundActivityProbe {
+    live_worker_states: std::sync::Arc<boss_engine_live_worker_state::LiveWorkerStateRegistry>,
+}
+
+impl RegistryBackgroundActivityProbe {
+    pub fn new(live_worker_states: std::sync::Arc<boss_engine_live_worker_state::LiveWorkerStateRegistry>) -> Self {
+        Self { live_worker_states }
+    }
+}
+
+impl BackgroundActivityProbe for RegistryBackgroundActivityProbe {
+    fn live_delegated_descendant_count(&self, execution_id: &str) -> Result<usize, String> {
+        if let Some(running) = self
+            .live_worker_states
+            .has_native_background_work(execution_id, boss_engine_utils::epoch_time::now_epoch_secs())
+        {
+            return Ok(usize::from(running));
+        }
+        let Some(shell_pid) = self.live_worker_states.shell_pid_for_run(execution_id) else {
+            return Err(format!("no live shell pid registered for execution {execution_id}"));
+        };
+        if shell_pid <= 0 {
+            return Err(format!("invalid shell pid {shell_pid} for execution {execution_id}"));
+        }
+        // Do not classify descendants by pgid: Codex's code-mode host and
+        // Claude Bash tools both legitimately run in their own group, which
+        // is indistinguishable from a delegated child.
+        Err(format!(
+            "process-table descendants cannot distinguish driver helpers from delegated work (shell pid {shell_pid})"
+        ))
+    }
+
+    fn activity_watermark(&self, execution_id: &str) -> Option<String> {
+        self.live_worker_states.activity_watermark_for_run(execution_id)
+    }
+}
+
+#[cfg(test)]
+mod registry_tests {
+    use super::*;
+
+    #[test]
+    fn registry_probe_is_indeterminate_without_fresh_native_evidence() {
+        // Without a fresh native background-task observation (or when the
+        // runtime switch is off / driver has no task scanner), the probe must
+        // report indeterminate rather than zero descendants, keeping completion
+        // recovery deferred until positive evidence exists.
+        let registry = std::sync::Arc::new(boss_engine_live_worker_state::LiveWorkerStateRegistry::new());
+        registry.register_spawn(1, "exec_a", "opus", 4242, None);
+        let probe = RegistryBackgroundActivityProbe::new(registry);
+        assert!(probe.live_delegated_descendant_count("exec_a").is_err());
+    }
+
+    #[test]
+    fn registry_probe_stays_indeterminate_with_flag_on_and_no_observation() {
+        use boss_engine_live_worker_state::{ParkedActivityEvidence, ParkedActivitySource};
+        struct UnobservedSource;
+        impl ParkedActivitySource for UnobservedSource {
+            fn evidence(&self, _: &str, _: i64) -> Option<ParkedActivityEvidence> {
+                Some(ParkedActivityEvidence {
+                    background_running: false,
+                    open_question: false,
+                })
+            }
+            fn native_background_task_running(&self, _: &str, _: i64) -> Option<bool> {
+                None
+            }
+        }
+        let registry = std::sync::Arc::new(boss_engine_live_worker_state::LiveWorkerStateRegistry::new());
+        registry.register_spawn(1, "exec_a", "opus", 4242, None);
+        registry.set_parked_activity_source(std::sync::Arc::new(UnobservedSource));
+        let probe = RegistryBackgroundActivityProbe::new(registry);
+        assert!(
+            probe.live_delegated_descendant_count("exec_a").is_err(),
+            "missing native observation must stay indeterminate so recovery defers"
+        );
+    }
+
+    #[test]
+    fn registry_probe_stays_indeterminate_with_open_question_and_no_observation() {
+        use boss_engine_live_worker_state::{ParkedActivityEvidence, ParkedActivitySource};
+        struct OpenQuestionUnobserved;
+        impl ParkedActivitySource for OpenQuestionUnobserved {
+            fn evidence(&self, _: &str, _: i64) -> Option<ParkedActivityEvidence> {
+                Some(ParkedActivityEvidence {
+                    background_running: false,
+                    open_question: true,
+                })
+            }
+            fn native_background_task_running(&self, _: &str, _: i64) -> Option<bool> {
+                None
+            }
+        }
+        let registry = std::sync::Arc::new(boss_engine_live_worker_state::LiveWorkerStateRegistry::new());
+        registry.register_spawn(1, "exec_a", "opus", 4242, None);
+        registry.set_parked_activity_source(std::sync::Arc::new(OpenQuestionUnobserved));
+        let probe = RegistryBackgroundActivityProbe::new(registry);
+        assert!(
+            probe.live_delegated_descendant_count("exec_a").is_err(),
+            "an open question without a scan must stay indeterminate so recovery defers"
+        );
+    }
+
+    #[test]
+    fn registry_probe_fails_for_unknown_execution() {
+        let registry = std::sync::Arc::new(boss_engine_live_worker_state::LiveWorkerStateRegistry::new());
+        let probe = RegistryBackgroundActivityProbe::new(registry);
+        assert!(probe.live_delegated_descendant_count("exec_unknown").is_err());
     }
 }
 

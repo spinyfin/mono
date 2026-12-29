@@ -703,6 +703,10 @@ impl RolloutCallTracker {
         call.open_poll = Some(open_poll);
     }
 
+    pub(super) fn contains_call(&self, id: &str) -> bool {
+        self.calls.contains_key(id)
+    }
+
     /// Whether any call is still open.
     pub(super) fn has_open_calls(&self) -> bool {
         !self.calls.is_empty()
@@ -749,7 +753,7 @@ impl RolloutCallTracker {
 
 /// Command-status evidence on a non-cell tool output.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum CommandOutputKind {
+pub(super) enum CommandOutputKind {
     Terminal,
     Running,
     Unconfirmed,
@@ -761,7 +765,7 @@ enum CommandOutputKind {
 /// `text` field and would drop `exit_code` / `chunk_id`. Unified-exec prose
 /// is then read from the header *before* the first `Output:` line, so a
 /// still-running header is never overridden by an exit-looking stdout line.
-fn command_output_kind(output: &Value) -> CommandOutputKind {
+pub(super) fn command_output_kind(output: &Value) -> CommandOutputKind {
     if value_reports_exit_code(output) {
         return CommandOutputKind::Terminal;
     }

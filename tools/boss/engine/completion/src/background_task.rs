@@ -1,6 +1,6 @@
-//! Incremental `agy` background-task scan cache for hang detection.
+//! Incremental native background-task scan cache for hang detection.
 //!
-//! Feeds `boss_engine_driver::agy::BackgroundTaskCorrelation` from
+//! Feeds `boss_engine_driver::background_tasks::BackgroundTaskCorrelation` from
 //! `boss_transcript_tail::raw::read_contained_sync`, preserving the shared
 //! crate's descriptor-verified containment, partial-line framing, and
 //! same-inode truncate-and-regrow detection.
@@ -9,7 +9,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
-use boss_engine_driver::agy::BackgroundTaskCorrelation;
+use boss_engine_driver::background_tasks::{BackgroundTaskCorrelation, BackgroundTaskHarness};
 use boss_transcript_tail::raw;
 
 use crate::build_wait_tracker::DEFAULT_BUILD_WAIT_HORIZON_SECS;
@@ -18,7 +18,7 @@ use crate::build_wait_tracker::DEFAULT_BUILD_WAIT_HORIZON_SECS;
 /// poll continue from the updated cursor until EOF.
 const MAX_TRANSCRIPT_SCAN_BATCH_BYTES: usize = 64 * 1024 * 1024;
 
-/// Whether the `agy` worker process is still alive.
+/// Whether the worker process is still alive.
 ///
 /// Silence from a background task (an unwritten log, buffered output) is not
 /// evidence that it exited, so only a positive signal produces `Exited`.
@@ -63,7 +63,9 @@ pub struct BackgroundTaskScanCache {
 #[derive(Debug, Default)]
 struct Verdicts {
     live: HashSet<String>,
+    agy_live: HashSet<String>,
     warned: HashSet<String>,
+    observed: HashMap<String, (i64, bool)>,
 }
 
 impl BackgroundTaskScanCache {
@@ -74,6 +76,7 @@ impl BackgroundTaskScanCache {
     pub fn poll_with_probe<F>(
         &self,
         execution_id: &str,
+        harness: BackgroundTaskHarness,
         path: &Path,
         containment_root: Option<&Path>,
         now_epoch: i64,
@@ -85,56 +88,105 @@ impl BackgroundTaskScanCache {
         let scan = Arc::clone(
             self.scans
                 .lock()
-                .expect("agy background-task scan cache poisoned")
+                .expect("native background-task scan cache poisoned")
                 .entry(execution_id.to_owned())
                 .or_default(),
         );
-        let mut scan = scan.lock().expect("agy background-task scan poisoned");
-        poll_scan(
+        let mut scan = scan.lock().expect("native background-task scan poisoned");
+        if scan.correlation.harness() != harness {
+            scan.reset();
+            scan.correlation = BackgroundTaskCorrelation::new(harness);
+        }
+        match poll_scan(
             &mut scan,
             path,
             containment_root,
             now_epoch,
             MAX_TRANSCRIPT_SCAN_BATCH_BYTES,
             probe,
-        )
+        ) {
+            Some(live) => {
+                self.verdicts
+                    .lock()
+                    .expect("background verdicts poisoned")
+                    .observed
+                    .insert(execution_id.to_owned(), (now_epoch, live));
+                live
+            }
+            // Unreadable transcript or a path outside the containment root is
+            // not a fresh negative: recovery must stay indeterminate.
+            None => false,
+        }
     }
 
-    /// Whether the agy-only transcript poll has visited this run. Snapshot
-    /// readers use this cached harness evidence without querying the database.
+    /// Fresh native evidence only: a stopped or failed scanner cannot hide a
+    /// parked worker forever. The ordinary poll interval is ten seconds.
+    pub fn has_live_run(&self, execution_id: &str, now: i64) -> bool {
+        self.fresh_live_run(execution_id, now).unwrap_or(false)
+    }
+
+    /// Fresh native background-task verdict when a recent observation exists.
+    /// Returns `None` when the run has never been scanned or the last
+    /// observation is stale, so completion recovery treats missing evidence
+    /// as indeterminate rather than zero descendants.
+    pub fn fresh_live_run(&self, execution_id: &str, now: i64) -> Option<bool> {
+        self.verdicts
+            .lock()
+            .expect("background verdicts poisoned")
+            .observed
+            .get(execution_id)
+            .filter(|(observed, _)| now.saturating_sub(*observed) < 60)
+            .map(|(_, live)| *live)
+    }
+
     pub fn has_scanned_run(&self, execution_id: &str) -> bool {
         self.scans
             .lock()
-            .expect("agy background-task scan cache poisoned")
+            .expect("native background-task scan cache poisoned")
             .contains_key(execution_id)
     }
 
-    /// Unfinished background launches seen by the last poll of `execution_id`,
+    /// Unfinished Antigravity launches seen by the last poll of `execution_id`,
     /// oldest first, as (key, launch time, daemon). Includes daemons and tasks
     /// past the hang horizon.
     pub fn running_launches(&self, execution_id: &str) -> Vec<(String, i64, bool)> {
         let scan = self
             .scans
             .lock()
-            .expect("agy background-task scan cache poisoned")
+            .expect("native background-task scan cache poisoned")
             .get(execution_id)
             .cloned();
         let Some(scan) = scan else {
             return Vec::new();
         };
-        let scan = scan.lock().expect("agy background-task scan poisoned");
-        let mut launches: Vec<_> = scan.correlation.running_launches().collect();
+        let scan = scan.lock().expect("native background-task scan poisoned");
+        let mut launches: Vec<_> = scan.correlation.agy_running_launches().collect();
         launches.sort_by(|a, b| (a.1, &a.0).cmp(&(b.1, &b.0)));
         launches
     }
 
     /// Executions the last sweep found covered by a live background task.
     pub fn live_runs(&self) -> HashSet<String> {
-        self.verdicts.lock().expect("agy verdicts poisoned").live.clone()
+        self.verdicts.lock().expect("background verdicts poisoned").live.clone()
+    }
+
+    /// Antigravity executions the last sweep found covered by a live
+    /// background task. Only Antigravity uses this for `has_blocking_tool_poll`
+    /// hang suppression on working runs.
+    pub fn agy_live_runs(&self) -> HashSet<String> {
+        self.verdicts
+            .lock()
+            .expect("background verdicts poisoned")
+            .agy_live
+            .clone()
     }
 
     pub fn replace_live_runs(&self, live: HashSet<String>) {
-        self.verdicts.lock().expect("agy verdicts poisoned").live = live;
+        self.verdicts.lock().expect("background verdicts poisoned").live = live;
+    }
+
+    pub fn replace_agy_live_runs(&self, agy_live: HashSet<String>) {
+        self.verdicts.lock().expect("background verdicts poisoned").agy_live = agy_live;
     }
 
     /// True the first time `execution_id` is reported, so a persistent
@@ -142,7 +194,7 @@ impl BackgroundTaskScanCache {
     pub fn first_warning(&self, execution_id: &str) -> bool {
         self.verdicts
             .lock()
-            .expect("agy verdicts poisoned")
+            .expect("background verdicts poisoned")
             .warned
             .insert(execution_id.to_owned())
     }
@@ -150,14 +202,18 @@ impl BackgroundTaskScanCache {
     pub fn forget(&self, execution_id: &str) {
         self.scans
             .lock()
-            .expect("agy background-task scan cache poisoned")
+            .expect("native background-task scan cache poisoned")
             .remove(execution_id);
-        let mut verdicts = self.verdicts.lock().expect("agy verdicts poisoned");
+        let mut verdicts = self.verdicts.lock().expect("background verdicts poisoned");
         verdicts.live.remove(execution_id);
+        verdicts.agy_live.remove(execution_id);
+        verdicts.observed.remove(execution_id);
         verdicts.warned.remove(execution_id);
     }
 }
 
+/// `None` when transcript ingest failed. `Some(false)` is a successful scan
+/// that found no blocking task; `Some(true)` is a live blocking task.
 fn poll_scan<F>(
     scan: &mut BackgroundTaskScan,
     path: &Path,
@@ -165,23 +221,23 @@ fn poll_scan<F>(
     now_epoch: i64,
     max_batch_bytes: usize,
     probe: F,
-) -> bool
+) -> Option<bool>
 where
     F: FnOnce() -> BackgroundTaskLiveness,
 {
     if !ingest_transcript(scan, path, containment_root, max_batch_bytes, now_epoch) {
-        return false;
+        return None;
     }
     // Each task is aged out on its own: an orphaned old task (a daemon, or a
     // completion in a shape the parser does not know) neither extends nor
     // revokes the suppression owed to a task launched since.
     let cutoff = now_epoch.saturating_sub(DEFAULT_BUILD_WAIT_HORIZON_SECS);
     if !scan.correlation.has_blocking_task_since(cutoff) {
-        return false;
+        return Some(false);
     }
     match probe() {
-        BackgroundTaskLiveness::Exited => false,
-        BackgroundTaskLiveness::Alive | BackgroundTaskLiveness::Unknown => true,
+        BackgroundTaskLiveness::Exited => Some(false),
+        BackgroundTaskLiveness::Alive | BackgroundTaskLiveness::Unknown => Some(true),
     }
 }
 
@@ -254,23 +310,29 @@ mod tests {
         .unwrap();
         let now = 1_700_000_000;
         let mut live_scan = BackgroundTaskScan::default();
-        assert!(poll_scan(
-            &mut live_scan,
-            &path,
-            None,
-            now,
-            MAX_TRANSCRIPT_SCAN_BATCH_BYTES,
-            || BackgroundTaskLiveness::Alive,
-        ));
+        assert_eq!(
+            poll_scan(
+                &mut live_scan,
+                &path,
+                None,
+                now,
+                MAX_TRANSCRIPT_SCAN_BATCH_BYTES,
+                || BackgroundTaskLiveness::Alive,
+            ),
+            Some(true)
+        );
         let mut exited_scan = BackgroundTaskScan::default();
-        assert!(!poll_scan(
-            &mut exited_scan,
-            &path,
-            None,
-            now,
-            MAX_TRANSCRIPT_SCAN_BATCH_BYTES,
-            || BackgroundTaskLiveness::Exited,
-        ));
+        assert_eq!(
+            poll_scan(
+                &mut exited_scan,
+                &path,
+                None,
+                now,
+                MAX_TRANSCRIPT_SCAN_BATCH_BYTES,
+                || BackgroundTaskLiveness::Exited,
+            ),
+            Some(false)
+        );
     }
 
     #[test]
@@ -287,22 +349,23 @@ mod tests {
         .unwrap();
         let mut scan = BackgroundTaskScan::default();
         let start = boss_engine_utils::iso8601::parse_iso8601_to_epoch("2024-01-01T00:00:00Z").unwrap();
-        assert!(poll_scan(
-            &mut scan,
-            &path,
-            None,
-            start,
-            MAX_TRANSCRIPT_SCAN_BATCH_BYTES,
-            || BackgroundTaskLiveness::Alive,
-        ));
-        assert!(!poll_scan(
-            &mut scan,
-            &path,
-            None,
-            start + DEFAULT_BUILD_WAIT_HORIZON_SECS,
-            MAX_TRANSCRIPT_SCAN_BATCH_BYTES,
-            || BackgroundTaskLiveness::Alive,
-        ));
+        assert_eq!(
+            poll_scan(&mut scan, &path, None, start, MAX_TRANSCRIPT_SCAN_BATCH_BYTES, || {
+                BackgroundTaskLiveness::Alive
+            },),
+            Some(true)
+        );
+        assert_eq!(
+            poll_scan(
+                &mut scan,
+                &path,
+                None,
+                start + DEFAULT_BUILD_WAIT_HORIZON_SECS,
+                MAX_TRANSCRIPT_SCAN_BATCH_BYTES,
+                || BackgroundTaskLiveness::Alive,
+            ),
+            Some(false)
+        );
     }
 
     #[test]
@@ -323,15 +386,17 @@ mod tests {
         std::fs::write(&path, format!("{running}{padding}")).unwrap();
         let mut scan = BackgroundTaskScan::default();
         let now = 1_700_000_000;
-        assert!(poll_scan(&mut scan, &path, None, now, batch, || {
-            BackgroundTaskLiveness::Alive
-        }));
+        assert_eq!(
+            poll_scan(&mut scan, &path, None, now, batch, || { BackgroundTaskLiveness::Alive }),
+            Some(true)
+        );
         let mut file = std::fs::OpenOptions::new().append(true).open(&path).unwrap();
         file.write_all(completion.as_bytes()).unwrap();
         drop(file);
-        assert!(!poll_scan(&mut scan, &path, None, now, batch, || {
-            BackgroundTaskLiveness::Alive
-        }));
+        assert_eq!(
+            poll_scan(&mut scan, &path, None, now, batch, || { BackgroundTaskLiveness::Alive }),
+            Some(false)
+        );
     }
 
     #[test]
@@ -347,9 +412,12 @@ mod tests {
         assert!(padding.len() > batch);
         std::fs::write(&path, format!("{padding}{running}")).unwrap();
         let mut scan = BackgroundTaskScan::default();
-        assert!(poll_scan(&mut scan, &path, None, 1_700_000_000, batch, || {
-            BackgroundTaskLiveness::Alive
-        },));
+        assert_eq!(
+            poll_scan(&mut scan, &path, None, 1_700_000_000, batch, || {
+                BackgroundTaskLiveness::Alive
+            },),
+            Some(true)
+        );
     }
 
     #[test]
@@ -367,18 +435,30 @@ mod tests {
         )
         .unwrap();
         let cache = BackgroundTaskScanCache::new();
-        assert!(
-            !cache.poll_with_probe("exec-out", &outside, Some(&root), 1_700_000_000, || {
-                BackgroundTaskLiveness::Alive
-            })
+        assert!(!cache.poll_with_probe(
+            "exec-out",
+            BackgroundTaskHarness::Antigravity,
+            &outside,
+            Some(&root),
+            1_700_000_000,
+            || { BackgroundTaskLiveness::Alive }
+        ));
+        assert_eq!(
+            cache.fresh_live_run("exec-out", 1_700_000_000),
+            None,
+            "failed ingest must not publish a negative observation"
         );
         let inside = root.join("inside.jsonl");
         std::fs::copy(&outside, &inside).unwrap();
-        assert!(
-            cache.poll_with_probe("exec-in", &inside, Some(&root), 1_700_000_000, || {
-                BackgroundTaskLiveness::Alive
-            })
-        );
+        assert!(cache.poll_with_probe(
+            "exec-in",
+            BackgroundTaskHarness::Antigravity,
+            &inside,
+            Some(&root),
+            1_700_000_000,
+            || { BackgroundTaskLiveness::Alive }
+        ));
+        assert_eq!(cache.fresh_live_run("exec-in", 1_700_000_000), Some(true));
     }
 
     #[test]
@@ -392,14 +472,12 @@ mod tests {
         std::fs::write(&path, running).unwrap();
         let mut scan = BackgroundTaskScan::default();
         let now = 1_700_000_000;
-        assert!(poll_scan(
-            &mut scan,
-            &path,
-            None,
-            now,
-            MAX_TRANSCRIPT_SCAN_BATCH_BYTES,
-            || BackgroundTaskLiveness::Alive,
-        ));
+        assert_eq!(
+            poll_scan(&mut scan, &path, None, now, MAX_TRANSCRIPT_SCAN_BATCH_BYTES, || {
+                BackgroundTaskLiveness::Alive
+            },),
+            Some(true)
+        );
 
         // Rewrite in place (same inode) to a larger file with no RUNNING row.
         let replacement = concat!(
@@ -411,14 +489,12 @@ mod tests {
         assert!(replacement.len() >= running.len());
         std::fs::write(&path, replacement).unwrap();
 
-        assert!(!poll_scan(
-            &mut scan,
-            &path,
-            None,
-            now,
-            MAX_TRANSCRIPT_SCAN_BATCH_BYTES,
-            || BackgroundTaskLiveness::Alive,
-        ));
+        assert_eq!(
+            poll_scan(&mut scan, &path, None, now, MAX_TRANSCRIPT_SCAN_BATCH_BYTES, || {
+                BackgroundTaskLiveness::Alive
+            },),
+            Some(false)
+        );
     }
 
     #[test]
@@ -434,27 +510,23 @@ mod tests {
 
         let mut scan = BackgroundTaskScan::default();
         let now = 1_700_000_000;
-        assert!(!poll_scan(
-            &mut scan,
-            &path,
-            None,
-            now,
-            MAX_TRANSCRIPT_SCAN_BATCH_BYTES,
-            || BackgroundTaskLiveness::Alive,
-        ));
+        assert_eq!(
+            poll_scan(&mut scan, &path, None, now, MAX_TRANSCRIPT_SCAN_BATCH_BYTES, || {
+                BackgroundTaskLiveness::Alive
+            },),
+            Some(false)
+        );
 
         let mut file = std::fs::OpenOptions::new().append(true).open(&path).unwrap();
         file.write_all(&full_running.as_bytes()[split..]).unwrap();
         drop(file);
 
-        assert!(poll_scan(
-            &mut scan,
-            &path,
-            None,
-            now,
-            MAX_TRANSCRIPT_SCAN_BATCH_BYTES,
-            || BackgroundTaskLiveness::Alive,
-        ));
+        assert_eq!(
+            poll_scan(&mut scan, &path, None, now, MAX_TRANSCRIPT_SCAN_BATCH_BYTES, || {
+                BackgroundTaskLiveness::Alive
+            },),
+            Some(true)
+        );
     }
 
     #[test]
@@ -474,27 +546,23 @@ mod tests {
 
         let mut scan = BackgroundTaskScan::default();
         let now = 1_700_000_000;
-        assert!(poll_scan(
-            &mut scan,
-            &path,
-            None,
-            now,
-            MAX_TRANSCRIPT_SCAN_BATCH_BYTES,
-            || BackgroundTaskLiveness::Alive,
-        ));
+        assert_eq!(
+            poll_scan(&mut scan, &path, None, now, MAX_TRANSCRIPT_SCAN_BATCH_BYTES, || {
+                BackgroundTaskLiveness::Alive
+            },),
+            Some(true)
+        );
 
         let mut file = std::fs::OpenOptions::new().append(true).open(&path).unwrap();
         file.write_all(&completion.as_bytes()[split..]).unwrap();
         drop(file);
 
-        assert!(!poll_scan(
-            &mut scan,
-            &path,
-            None,
-            now,
-            MAX_TRANSCRIPT_SCAN_BATCH_BYTES,
-            || BackgroundTaskLiveness::Alive,
-        ));
+        assert_eq!(
+            poll_scan(&mut scan, &path, None, now, MAX_TRANSCRIPT_SCAN_BATCH_BYTES, || {
+                BackgroundTaskLiveness::Alive
+            },),
+            Some(false)
+        );
     }
 
     #[test]
@@ -521,14 +589,12 @@ mod tests {
         // Past old task's horizon (t0 + 2700), well within fresh task's horizon.
         let now = t0_epoch + DEFAULT_BUILD_WAIT_HORIZON_SECS + 60;
         assert!(now < t_fresh_epoch + DEFAULT_BUILD_WAIT_HORIZON_SECS);
-        assert!(poll_scan(
-            &mut scan,
-            &path,
-            None,
-            now,
-            MAX_TRANSCRIPT_SCAN_BATCH_BYTES,
-            || BackgroundTaskLiveness::Alive,
-        ));
+        assert_eq!(
+            poll_scan(&mut scan, &path, None, now, MAX_TRANSCRIPT_SCAN_BATCH_BYTES, || {
+                BackgroundTaskLiveness::Alive
+            },),
+            Some(true)
+        );
     }
 
     #[test]
@@ -554,22 +620,28 @@ mod tests {
         let mut scan = BackgroundTaskScan::default();
         let still_within_second = t0_epoch + DEFAULT_BUILD_WAIT_HORIZON_SECS + 60;
         assert!(still_within_second < t_second_epoch + DEFAULT_BUILD_WAIT_HORIZON_SECS);
-        assert!(poll_scan(
-            &mut scan,
-            &path,
-            None,
-            still_within_second,
-            MAX_TRANSCRIPT_SCAN_BATCH_BYTES,
-            || BackgroundTaskLiveness::Alive,
-        ));
-        assert!(!poll_scan(
-            &mut scan,
-            &path,
-            None,
-            t_second_epoch + DEFAULT_BUILD_WAIT_HORIZON_SECS,
-            MAX_TRANSCRIPT_SCAN_BATCH_BYTES,
-            || BackgroundTaskLiveness::Alive,
-        ));
+        assert_eq!(
+            poll_scan(
+                &mut scan,
+                &path,
+                None,
+                still_within_second,
+                MAX_TRANSCRIPT_SCAN_BATCH_BYTES,
+                || BackgroundTaskLiveness::Alive,
+            ),
+            Some(true)
+        );
+        assert_eq!(
+            poll_scan(
+                &mut scan,
+                &path,
+                None,
+                t_second_epoch + DEFAULT_BUILD_WAIT_HORIZON_SECS,
+                MAX_TRANSCRIPT_SCAN_BATCH_BYTES,
+                || BackgroundTaskLiveness::Alive,
+            ),
+            Some(false)
+        );
     }
 
     #[test]
@@ -585,23 +657,29 @@ mod tests {
         std::fs::write(&path, transcript).unwrap();
         let fresh = boss_engine_utils::iso8601::parse_iso8601_to_epoch("2024-01-01T03:00:00Z").unwrap();
         let mut scan = BackgroundTaskScan::default();
-        assert!(poll_scan(
-            &mut scan,
-            &path,
-            None,
-            fresh + 60,
-            MAX_TRANSCRIPT_SCAN_BATCH_BYTES,
-            || BackgroundTaskLiveness::Alive,
-        ));
+        assert_eq!(
+            poll_scan(
+                &mut scan,
+                &path,
+                None,
+                fresh + 60,
+                MAX_TRANSCRIPT_SCAN_BATCH_BYTES,
+                || BackgroundTaskLiveness::Alive,
+            ),
+            Some(true)
+        );
         // Once the fresh task also ages out, nothing is suppressed.
-        assert!(!poll_scan(
-            &mut scan,
-            &path,
-            None,
-            fresh + DEFAULT_BUILD_WAIT_HORIZON_SECS,
-            MAX_TRANSCRIPT_SCAN_BATCH_BYTES,
-            || BackgroundTaskLiveness::Alive,
-        ));
+        assert_eq!(
+            poll_scan(
+                &mut scan,
+                &path,
+                None,
+                fresh + DEFAULT_BUILD_WAIT_HORIZON_SECS,
+                MAX_TRANSCRIPT_SCAN_BATCH_BYTES,
+                || BackgroundTaskLiveness::Alive,
+            ),
+            Some(false)
+        );
     }
 
     #[test]
@@ -615,13 +693,44 @@ mod tests {
         );
         std::fs::write(&path, transcript).unwrap();
         let mut scan = BackgroundTaskScan::default();
-        assert!(!poll_scan(
-            &mut scan,
-            &path,
+        assert_eq!(
+            poll_scan(
+                &mut scan,
+                &path,
+                None,
+                1_700_000_000,
+                MAX_TRANSCRIPT_SCAN_BATCH_BYTES,
+                || BackgroundTaskLiveness::Alive,
+            ),
+            Some(false)
+        );
+    }
+
+    #[test]
+    fn failed_ingest_is_not_recorded_as_a_fresh_negative() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let missing = dir.path().join("missing.jsonl");
+        let mut scan = BackgroundTaskScan::default();
+        assert_eq!(
+            poll_scan(
+                &mut scan,
+                &missing,
+                None,
+                1_700_000_000,
+                MAX_TRANSCRIPT_SCAN_BATCH_BYTES,
+                || BackgroundTaskLiveness::Alive,
+            ),
+            None
+        );
+        let cache = BackgroundTaskScanCache::new();
+        assert!(!cache.poll_with_probe(
+            "exec-missing",
+            BackgroundTaskHarness::Claude,
+            &missing,
             None,
             1_700_000_000,
-            MAX_TRANSCRIPT_SCAN_BATCH_BYTES,
-            || BackgroundTaskLiveness::Alive,
+            || { BackgroundTaskLiveness::Alive }
         ));
+        assert_eq!(cache.fresh_live_run("exec-missing", 1_700_000_000), None);
     }
 }

@@ -2374,6 +2374,8 @@ mod review_guide_submission {
     }
 }
 #[cfg(test)]
+mod native_background_activity;
+#[cfg(test)]
 mod t01;
 #[cfg(test)]
 mod t02;

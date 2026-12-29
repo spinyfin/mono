@@ -37,8 +37,10 @@ pub use declaration_activity::DeclarationActivity;
 pub use driver_start::{DriverSignalKind, DriverStartExpectation, ReadoptionEvidence, UnverifiedDriverStart};
 pub use hook_events::{ApplyEventOutcome, HookApplied, HookOrigin, TurnBoundary};
 pub use spawn_routing::{LiveSpawnRouting, attributed_pool_label};
+mod parked_activity;
 pub mod semantic_progress;
 mod wait_park;
+pub use parked_activity::{ParkedActivityEvidence, ParkedActivitySource};
 mod wait_resume;
 pub use declared_wait::{DeclaredWait, DeclaredWaitIdentity, DeclaredWaitSource};
 use declared_wait::{SharedWaitSource, effective_wait, reconcile_parked};
@@ -165,6 +167,7 @@ pub struct LiveWorkerStateRegistry {
 /// and tools that have no use for it.
 #[derive(Default)]
 struct Collaborators {
+    parked_activity: Mutex<Option<std::sync::Arc<dyn ParkedActivitySource>>>,
     persona_store: Option<std::sync::Arc<boss_work_db::WorkDb>>,
     /// Where a parked worker's own declared wait is read from; unset reads as
     /// "no wait".
@@ -232,6 +235,8 @@ struct NotificationRepair {
 
 #[derive(bon::Builder)]
 struct SlotMeta {
+    #[builder(required, default = None)]
+    parked_activity: Option<ParkedActivityEvidence>,
     #[builder(default)]
     open_tools: open_tools::OpenTools,
     /// Last hook/driver activity other than Stop. A Stop makes delivery safe;
@@ -274,6 +279,9 @@ struct SlotMeta {
     /// live declared wait — see [`declared_wait`].
     #[builder(default = false)]
     blocking_prompt_pending: bool,
+    /// Provider call id of the newest open main-session call when a blocking
+    /// prompt notification arrived, if known.
+    blocking_prompt_call_id: Option<String>,
     /// Epoch-seconds timestamp recorded when `register_spawn` creates the
     /// entry. Used by `mark_stalled_spawns` to detect workers that have
     /// been stuck in `Spawning` without any hook event (the initial
@@ -934,22 +942,26 @@ impl LiveWorkerStateRegistry {
             .clone()
     }
 
-    /// Re-read every parked slot's declared wait and move it accordingly: a
-    /// wait declared (or renewed) after the worker parked makes it
-    /// `WaitingOnWork`; a wait that expired without a re-wake makes it
-    /// `WaitOverdue`. Hook events only fire while the worker is active, so
-    /// this periodic pass is what notices a deadline passing on a silent one.
+    /// Re-read every parked slot's declared wait and native background-task
+    /// evidence and move it accordingly: a live wait or running native
+    /// background command makes it `WaitingOnWork`; a wait that expired without
+    /// a re-wake makes it `WaitOverdue`; no remaining work with native evidence
+    /// returns it to `Idle`. Hook events only fire while the worker is active,
+    /// so this periodic pass is what notices a deadline passing or a background
+    /// task finishing on a silent worker.
     ///
     /// Returns `(slot, prior, new)` for every slot that changed, so callers
-    /// can broadcast and mirror a departure from `WaitingForInput` onto the
-    /// durable row (this pass is off the hook-dispatch path).
+    /// can broadcast and mirror `WaitingForInput` transitions onto the durable
+    /// row (this pass is off the hook-dispatch path).
     pub fn reconcile_declared_waits(&self, now_epoch_secs: i64) -> Vec<(u8, WorkerActivity, WorkerActivity)> {
         let Some(source) = self.wait_source() else {
             return Vec::new();
         };
+        let evidence = self.parked_evidence(now_epoch_secs);
         let mut guard = self.inner.lock().expect("registry mutex poisoned");
         let mut changed = Vec::new();
         for (slot_id, entry) in guard.iter_mut() {
+            entry.meta.parked_activity = evidence.get(&entry.state.run_id).copied().flatten();
             let snapshot = WaitSnapshot {
                 wait: source.declared_wait(&entry.state.run_id, now_epoch_secs),
                 identity: source.wait_identity(&entry.state.run_id),
@@ -959,10 +971,23 @@ impl LiveWorkerStateRegistry {
                 snapshot.wait,
                 lapsed_wait_consumed(&entry.meta, snapshot.identity.as_ref()),
             );
-            if let Some(next) = reconcile_parked(entry.state.activity, entry.meta.blocking_prompt_pending, wait) {
+            let parked = matches!(
+                entry.state.activity,
+                WorkerActivity::Idle
+                    | WorkerActivity::WaitingForInput
+                    | WorkerActivity::WaitingOnWork
+                    | WorkerActivity::WaitOverdue
+            );
+            let next = if parked {
+                parked_activity::classify(&entry.meta, wait)
+            } else {
+                None
+            }
+            .or_else(|| reconcile_parked(entry.state.activity, entry.meta.blocking_prompt_pending, wait));
+            if let Some(next) = next.filter(|next| *next != entry.state.activity) {
                 changed.push((*slot_id, entry.state.activity, next));
                 entry.state.activity = next;
-                note_wait_park(&mut entry.meta, next, snapshot.identity);
+                note_wait_park(&mut entry.meta, wait, snapshot.identity);
             }
         }
         changed
@@ -1205,9 +1230,12 @@ impl LiveWorkerStateRegistry {
     /// to make, not whether it may claim anything at all:
     ///
     /// - A driver that declares `Capability::AwaitingInputSignal` (Claude)
-    ///   gets the directory-trust-prompt promotion above: silence alone
-    ///   (`last_event_at == None`) is read as "blocked on the initial
-    ///   prompt" and promoted to `WaitingForInput`.
+    ///   gets the directory-trust-prompt promotion above when native
+    ///   background-activity evidence is disabled (legacy mode): silence alone
+    ///   (`last_event_at == None`) is read as "blocked on the initial prompt"
+    ///   and promoted to `WaitingForInput`. With native evidence enabled, a
+    ///   silent start without a driver signal stays `Spawning` until a real
+    ///   signal arrives.
     /// - A driver that omits it (Codex, Grok) never gets that promotion —
     ///   guessing "awaits a human" from silence is exactly the kind of
     ///   "no events for N seconds ⇒ assume blocked" leap `apply_event`
@@ -1259,6 +1287,7 @@ impl LiveWorkerStateRegistry {
     /// hook fires within seconds of spawn) always have `last_event_at`
     /// set before the threshold elapses; this method ignores them.
     pub fn mark_stalled_spawns(&self, now_epoch_secs: i64, threshold_secs: i64) -> Vec<u8> {
+        let evidence = self.parked_evidence(now_epoch_secs);
         let mut guard = self.inner.lock().expect("registry mutex poisoned");
         let cutoff = now_epoch_secs.saturating_sub(threshold_secs);
         let mut changed = Vec::new();
@@ -1285,7 +1314,8 @@ impl LiveWorkerStateRegistry {
                 // restored turn is not a directory-trust prompt.
                 continue;
             }
-            let promoted = if meta.awaiting_input_capable {
+            let native = evidence.get(&state.run_id).is_some_and(Option::is_some);
+            let promoted = if meta.awaiting_input_capable && !native {
                 WorkerActivity::WaitingForInput
             } else if meta.driver_signal_at.is_some() {
                 // No capability-backed basis to claim "awaits a human", but

@@ -128,6 +128,11 @@ impl RolloutToolCall {
         matches!(self.batch, Some(CallBatch::UnplannedCommands))
     }
 
+    pub(super) fn has_running_batch_sessions(&self) -> bool {
+        self.command_batch()
+            .is_some_and(|commands| !commands.batch.running_sessions().is_empty())
+    }
+
     pub(super) fn has_command_batch(&self) -> bool {
         matches!(self.batch, Some(CallBatch::Commands(_) | CallBatch::UnplannedCommands))
     }
@@ -151,6 +156,27 @@ enum PollTarget {
 }
 
 impl RolloutCallTracker {
+    pub(in crate::codex) fn has_running_batch_sessions(&self, call_id: &str) -> bool {
+        self.calls
+            .get(call_id)
+            .is_some_and(RolloutToolCall::has_running_batch_sessions)
+    }
+
+    pub(in crate::codex) fn poll_plan_for_output(
+        &self,
+        call_id: &str,
+    ) -> Option<(boss_engine_codex_rollout::batch::CellPlan, Option<String>, Vec<String>)> {
+        let origin = self
+            .waits
+            .get(call_id)
+            .map(|binding| binding.origin.as_str())
+            .unwrap_or(call_id);
+        let call = self.calls.get(origin)?;
+        let plan = call.poll_plan()?.clone();
+        let fallback = sole_polled_session(&call.tool_input);
+        Some((plan, fallback, call.poll_printed.clone()))
+    }
+
     /// Handle an output belonging to a multi-command cell or to a poll of one
     /// of its sessions. `None` for every other output.
     pub(super) fn observe_batch_output(
