@@ -116,7 +116,6 @@ mod tests {
         // Earlier worker_prompt experiments hold the lane when splitting.
         for holder in [
             BLOCKING_WAITS_EXPERIMENT,
-            CI_FIX_DETAILED_BRIEF_EXPERIMENT,
             crate::flags::ci_as_checkleft::KEY,
             CONTAINING_PROJECT_SLIM_EXPERIMENT,
         ] {

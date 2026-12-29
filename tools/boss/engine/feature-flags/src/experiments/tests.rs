@@ -917,10 +917,6 @@ fn the_routing_experiments_hold_no_lane_and_split() {
         CI_FIX_STANDARD_TIER_V2_AB_SPLIT_FLAG
     );
     assert_eq!(
-        ab_split_flag_name(CI_FIX_DETAILED_BRIEF_EXPERIMENT),
-        CI_FIX_DETAILED_BRIEF_AB_SPLIT_FLAG
-    );
-    assert_eq!(
         ab_split_flag_name(CODEX_REASONING_EFFORT_EXPERIMENT),
         CODEX_REASONING_EFFORT_AB_SPLIT_FLAG
     );

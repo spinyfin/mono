@@ -46,7 +46,6 @@ struct WorkerExperiments: Hashable {
         case "batched_search": return "batched search"
         case "blocking_waits": return "blocking waits"
         case "ci_as_build": return "CI as build"
-        case "ci_fix_detailed_brief": return "detailed CI-fix brief"
         case "ci_fix_standard_tier": return "CI-fix standard tier"
         case "ci_fix_standard_tier_v2": return "CI-fix standard tier v2"
         case "claude_lean_environment_v2": return "lean environment"

@@ -310,8 +310,8 @@ final class FeatureFlagFilterTests: XCTestCase {
         var refreshed = flags
         refreshed.append(
             FeatureFlag(
-                name: "ci_fix_detailed_brief",
-                description: "Richer CI-fix briefs.",
+                name: "ci_fix_example",
+                description: "Fixture CI-fix flag.",
                 category: "experiments",
                 defaultEnabled: false,
                 enabled: false,
@@ -322,7 +322,7 @@ final class FeatureFlagFilterTests: XCTestCase {
         XCTAssertEqual(first, ["ci_fix_standard_tier", "ci_fix_standard_tier_ab_split"])
         XCTAssertEqual(
             second,
-            ["ci_fix_standard_tier", "ci_fix_standard_tier_ab_split", "ci_fix_detailed_brief"]
+            ["ci_fix_standard_tier", "ci_fix_standard_tier_ab_split", "ci_fix_example"]
         )
     }
 
