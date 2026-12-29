@@ -11,7 +11,6 @@ pub(crate) enum AnswerAuthor {
     BackgroundCoordinator,
     InteractiveCoordinator,
     Engine,
-    Boothby,
     Progression,
     Unknown,
 }
@@ -23,7 +22,6 @@ impl AnswerAuthor {
             Ok(StatusActor::BgCoordinator) => Self::BackgroundCoordinator,
             Ok(StatusActor::Boss) => Self::InteractiveCoordinator,
             Ok(StatusActor::Engine) => Self::Engine,
-            Ok(StatusActor::Boothby) => Self::Boothby,
             Ok(StatusActor::Progression) => Self::Progression,
             Err(_) => Self::Unknown,
         }
@@ -38,13 +36,13 @@ impl AnswerAuthor {
             Self::Human => "Repo owner approval",
             Self::BackgroundCoordinator => "Background coordinator answer",
             Self::InteractiveCoordinator => "Interactive coordinator answer",
-            Self::Engine | Self::Boothby | Self::Progression | Self::Unknown => "Recorded answer",
+            Self::Engine | Self::Progression | Self::Unknown => "Recorded answer",
         }
     }
 
     pub(crate) fn recorded_heading(self) -> &'static str {
         match self {
-            Self::Human | Self::Engine | Self::Boothby | Self::Progression | Self::Unknown => "Recorded answer",
+            Self::Human | Self::Engine | Self::Progression | Self::Unknown => "Recorded answer",
             Self::BackgroundCoordinator => "Background coordinator answer",
             Self::InteractiveCoordinator => "Interactive coordinator answer",
         }
@@ -56,7 +54,6 @@ impl AnswerAuthor {
             Self::BackgroundCoordinator => "the background coordinator",
             Self::InteractiveCoordinator => "the interactive coordinator",
             Self::Engine => "the engine",
-            Self::Boothby => "Boothby",
             Self::Progression => "the progression service",
             Self::Unknown => "an unrecognised actor",
         }
@@ -68,7 +65,6 @@ impl AnswerAuthor {
             Self::BackgroundCoordinator => "The background coordinator",
             Self::InteractiveCoordinator => "The interactive coordinator",
             Self::Engine => "The engine",
-            Self::Boothby => "Boothby",
             Self::Progression => "The progression service",
             Self::Unknown => "An unrecognised actor",
         }
@@ -284,7 +280,10 @@ mod author_label_tests {
 
     #[test]
     fn service_and_unknown_authors_are_distinct_from_engine() {
-        assert_eq!(AnswerAuthor::from_actor("boothby").display_actor(), "Boothby");
+        assert_eq!(
+            AnswerAuthor::from_actor("bg_coordinator").display_actor(),
+            "the background coordinator"
+        );
         assert_eq!(
             AnswerAuthor::from_actor("progression").display_actor(),
             "the progression service"

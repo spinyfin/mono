@@ -15,7 +15,7 @@
 //!   human caller tier (`last_status_actor = 'human'`), the same tier
 //!   distinction `update_work_item_as_actor` already records. The
 //!   coordinator session's CLI tier (`'boss'`), engine sweeps
-//!   (`'engine'`), Boothby, and — at the RPC handler, where the worker
+//!   (`'engine'`), and — at the RPC handler, where the worker
 //!   registry classification is known — worker panes are refused with
 //!   [`critical_refusal`].
 //! - Engine-internal creates go through the plain `create_*` /
@@ -128,8 +128,8 @@ mod tests {
     use crate::WorkDbTestCreators;
     use crate::test_support::create_test_product;
     use boss_protocol::{
-        CreateChoreInput, CreateInvestigationInput, LAST_STATUS_ACTOR_BOOTHBY, LAST_STATUS_ACTOR_BOSS,
-        LAST_STATUS_ACTOR_ENGINE, Task, WorkItem, WorkItemPatch,
+        CreateChoreInput, CreateInvestigationInput, LAST_STATUS_ACTOR_BOSS, LAST_STATUS_ACTOR_ENGINE,
+        LAST_STATUS_ACTOR_PROGRESSION, Task, WorkItem, WorkItemPatch,
     };
 
     fn open_db() -> (tempfile::TempDir, WorkDb) {
@@ -167,7 +167,7 @@ mod tests {
         for actor in [
             LAST_STATUS_ACTOR_BOSS,
             LAST_STATUS_ACTOR_ENGINE,
-            LAST_STATUS_ACTOR_BOOTHBY,
+            LAST_STATUS_ACTOR_PROGRESSION,
         ] {
             let err = db
                 .update_work_item_as_actor(&chore.id, priority_patch("critical"), actor)

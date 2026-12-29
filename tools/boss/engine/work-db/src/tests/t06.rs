@@ -2478,7 +2478,7 @@ fn create_revision_explicit_priority_overrides_inherited_and_gates_critical() {
     for actor in [
         boss_protocol::LAST_STATUS_ACTOR_ENGINE,
         boss_protocol::LAST_STATUS_ACTOR_BOSS,
-        boss_protocol::LAST_STATUS_ACTOR_BOOTHBY,
+        boss_protocol::LAST_STATUS_ACTOR_PROGRESSION,
     ] {
         let err = db
             .create_revision_as_actor(

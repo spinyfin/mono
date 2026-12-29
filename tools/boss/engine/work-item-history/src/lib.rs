@@ -2009,9 +2009,6 @@ fn human_created_via_sentence(created_via: &str) -> String {
     if trimmed.starts_with("pr_review:") {
         return "Work item created from a review".to_owned();
     }
-    if trimmed.starts_with("boothby:") {
-        return "Work item created from Boothby".to_owned();
-    }
     if trimmed.starts_with("progression:") {
         return "Work item created by progression".to_owned();
     }

@@ -43,7 +43,7 @@
 //! work item's description) is the one exception to "everything happens in
 //! the transaction": appending it requires [`WorkDb::update_work_item`],
 //! which dispatches through product/project/task-specific update paths
-//! (event publication, Boothby capture, …) far too heavy to fold into this
+//! (event publication, audit capture, …) far too heavy to fold into this
 //! transaction, and doing so would try to re-lock `WorkDb`'s single shared
 //! connection from inside the transaction that already holds it — a
 //! guaranteed deadlock (see [`WorkDb::connect`]'s own docs). So that line is

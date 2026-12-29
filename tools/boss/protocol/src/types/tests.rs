@@ -697,12 +697,11 @@ fn status_actor_display_as_str_round_trip_for_all_variants() {
 #[test]
 fn status_actor_is_engine_cascade_true_only_for_engine() {
     // Encodes the dep-unblock ownership rule: only engine-owned cascades
-    // may be reversed by the engine's sweeps; Human/Boss/Boothby writes
+    // may be reversed by the engine's sweeps; human/boss/coordinator writes
     // are deliberate per-row decisions and must be left alone.
     assert!(StatusActor::Engine.is_engine_cascade());
     assert!(!StatusActor::Human.is_engine_cascade());
     assert!(!StatusActor::Boss.is_engine_cascade());
-    assert!(!StatusActor::Boothby.is_engine_cascade());
     assert!(!StatusActor::Progression.is_engine_cascade());
     assert!(!StatusActor::BgCoordinator.is_engine_cascade());
     assert_eq!(StatusActor::BgCoordinator.as_str(), "bg_coordinator");

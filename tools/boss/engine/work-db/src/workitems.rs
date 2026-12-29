@@ -999,29 +999,17 @@ impl WorkDb {
     }
 
     /// Like [`Self::delete_work_item`] but attributes the soft-delete to
-    /// `actor`. When that actor is Boothby the tombstone is captured as a
-    /// `boothby_actions` row (pre/post image of `deleted_at`) inside the
-    /// same transaction, so closing a stale task is undoable.
+    /// `actor`.
     ///
-    /// Only the parent's tombstone is audited, not the cascade-deleted
-    /// revisions: [`Self::restore_work_item`] restores that whole cascade
-    /// from the parent's `deleted_at` timestamp, so the parent's action
-    /// row is already sufficient to undo the entire operation. Emitting an
-    /// action per revision would imply each is separately undoable, which
-    /// is not how restore works.
+    /// Only the parent's tombstone is stamped with `actor`; cascade-deleted
+    /// revisions are restored together with the parent by
+    /// [`Self::restore_work_item`], keyed off the parent's `deleted_at`.
     pub fn delete_work_item_as_actor(&self, id: &str, actor: &str) -> Result<Vec<String>> {
         match classify_id(id)? {
             ItemKind::Task => {
                 let mut conn = self.connect()?;
                 let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
                 let now = now_string();
-                // Pre-image, before the tombstone lands. Only read when the
-                // actor is Boothby — every other caller pays nothing.
-                let before = if boothby::is_boothby_actor(actor) {
-                    query_task(&tx, id)?
-                } else {
-                    None
-                };
                 let rows = crate::task_status_audit::execute(
                     &tx,
                     "task_deleted",
@@ -1063,10 +1051,6 @@ impl WorkDb {
                 )?;
                 if crate::work_dependencies::cycle::any_member(&tx, &[id])? {
                     crate::work_dependencies::cycle::rebuild_members(&tx)?;
-                }
-                if let Some(before) = before {
-                    let after = query_task(&tx, id).require("task", id)?;
-                    boothby::capture_task_update(&tx, self, actor, &before, &after, &now)?;
                 }
                 let mut pending = PendingEvents::new();
                 pending.push(boss_event_bus::Event::DispatchPathChanged {
@@ -1117,9 +1101,8 @@ impl WorkDb {
     }
 
     /// Like [`Self::restore_work_item`] but attributes the restore to
-    /// `actor`, auditing it as a `boothby_actions` row when that actor is
-    /// Boothby. See [`Self::delete_work_item_as_actor`] for why only the
-    /// parent — not each cascade-restored revision — is audited.
+    /// `actor`. See [`Self::delete_work_item_as_actor`] for why only the
+    /// parent is stamped with it, not each cascade-restored revision.
     pub fn restore_work_item_as_actor(&self, id: &str, actor: &str) -> Result<WorkItem> {
         let mut conn = self.connect()?;
         let canonical = resolve_friendly_work_item_id_inner(&conn, id, true)?.unwrap_or_else(|| id.to_owned());
@@ -1151,13 +1134,6 @@ impl WorkDb {
                 let now = now_string();
                 {
                     let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-                    // Pre-image, while the tombstone is still on the row.
-                    // Only read for Boothby; every other caller pays nothing.
-                    let before = if boothby::is_boothby_actor(actor) {
-                        query_task(&tx, &canonical)?
-                    } else {
-                        None
-                    };
                     crate::task_status_audit::execute(
                         &tx,
                         "restore_task",
@@ -1198,10 +1174,6 @@ impl WorkDb {
                             }
                             frontier = next;
                         }
-                    }
-                    if let Some(before) = before {
-                        let after = query_task(&tx, &canonical).require("task", &canonical)?;
-                        boothby::capture_task_update(&tx, self, actor, &before, &after, &now)?;
                     }
                     tx.commit()?;
                 }

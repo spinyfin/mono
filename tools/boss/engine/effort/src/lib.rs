@@ -846,9 +846,8 @@ pub struct EffortClassificationProvenance {
 ///
 /// Prefers the first-class `effort_matched_rule` column; falls back to a
 /// legacy `[effort-classification]` tag in `description` for rows written
-/// before the columns existed. Used by `boss product audit-effort`
-/// (design doc `boothby.md`, action 8) to scope its drifted-row re-run to
-/// rows a human never hand-set.
+/// before the columns existed. Used by `boss product audit-effort` to
+/// scope its drifted-row re-run to rows a human never hand-set.
 pub fn effort_is_hand_set(description: &str, effort_matched_rule: Option<&str>) -> bool {
     if effort_matched_rule.is_some_and(|s| !s.is_empty()) {
         return false;

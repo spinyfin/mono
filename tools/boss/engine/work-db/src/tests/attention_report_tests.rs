@@ -4,8 +4,8 @@ use boss_engine_storage_values::attention_kinds::{
 };
 use boss_protocol::{
     AttentionReport, AttentionReportMetric, AttentionReportSection, AttentionReportValue, CREATED_VIA_BG_COORDINATOR,
-    CREATED_VIA_BG_FOLLOWUP_CARD_PREFIX, CREATED_VIA_BG_FOLLOWUP_PROPOSAL_PREFIX, CREATED_VIA_BOOTHBY_PREFIX,
-    CREATED_VIA_CLI, CREATED_VIA_DEFERRED_SCOPE_PREFIX, CREATED_VIA_ENGINE_AUTO, CREATED_VIA_EXTERNAL_TRACKER_SYNC,
+    CREATED_VIA_BG_FOLLOWUP_CARD_PREFIX, CREATED_VIA_BG_FOLLOWUP_PROPOSAL_PREFIX, CREATED_VIA_CLI,
+    CREATED_VIA_DEFERRED_SCOPE_PREFIX, CREATED_VIA_ENGINE_AUTO, CREATED_VIA_EXTERNAL_TRACKER_SYNC,
     CREATED_VIA_PR_REVIEW_POST_MERGE_PREFIX, GatekeeperDisposition, GatekeeperTriggerKind,
 };
 
@@ -1007,15 +1007,6 @@ fn automation_tasks_counts_unstarted_tasks_older_than_14d_across_automated_sourc
         None,
     );
     insert_task(
-        "t_boothby",
-        "chore",
-        "todo",
-        NOW - 18 * DAY,
-        &format!("{CREATED_VIA_BOOTHBY_PREFIX}pass_1"),
-        None,
-        None,
-    );
-    insert_task(
         "t_post_merge",
         "chore",
         "todo",
@@ -1115,13 +1106,12 @@ fn automation_tasks_counts_unstarted_tasks_older_than_14d_across_automated_sourc
 
     let report = db.attention_report_at(None, NOW).unwrap();
     let at = section(&report, "automation_tasks");
-    assert_eq!(count(at, "not_started_over_14d"), 8);
-    assert_eq!(count(at, "open_automation_tasks"), 10); // 8 + t_fresh + t_started
+    assert_eq!(count(at, "not_started_over_14d"), 7);
+    assert_eq!(count(at, "open_automation_tasks"), 9); // 7 + t_fresh + t_started
     assert_eq!(count(at, "not_started_over_14d_by_source.automation"), 1);
     assert_eq!(count(at, "not_started_over_14d_by_source.bg_coordinator"), 2);
     assert_eq!(count(at, "not_started_over_14d_by_source.engine_auto"), 1);
     assert_eq!(count(at, "not_started_over_14d_by_source.deferred_scope"), 1);
-    assert_eq!(count(at, "not_started_over_14d_by_source.boothby"), 1);
     assert_eq!(count(at, "not_started_over_14d_by_source.pr_review_post_merge"), 1);
     assert_eq!(count(at, "not_started_over_14d_by_source.external_tracker_sync"), 1);
 }

@@ -2,7 +2,7 @@
 
 `critical` is a fourth urgency level for tasks, chores and investigations, above `high`. It exists for one situation: the human owner has decided a fix must run _now_, and the ordinary queue would make it wait. On 2026-10-15 a fix the owner had declared critical sat `ready` for about 12 minutes behind the interactive concurrency cap while lower-priority work that had queued later kept the slots; setting `high` did not help, because `high` does not get ahead of the cap. `critical` does.
 
-Because it bypasses capacity limits, only the human owner can set it. Everything automated — the coordinator session's CLI tier, workers, engine sweeps, automations, Boothby — is refused by the engine, not merely by the UI.
+Because it bypasses capacity limits, only the human owner can set it. Everything automated — the coordinator session's CLI tier, workers, engine sweeps, automations — is refused by the engine, not merely by the UI.
 
 ## What it does
 
@@ -20,12 +20,12 @@ What it does not do: it does not clear unmet dependencies, chain holds, a blocke
 
 The engine resolves a caller tier for every work-item write from process ancestry — the same distinction it already records in `last_status_actor`:
 
-| Caller                                                              | Tier               | May set `critical`? |
-| ------------------------------------------------------------------- | ------------------ | ------------------- |
-| `boss` CLI from your own terminal, or the Boss app                  | `human`            | yes                 |
-| `boss` CLI run from the coordinator session (descends from its pid) | `boss`             | no                  |
-| `boss` CLI run from a worker pane (registered worker pid)           | worker             | no                  |
-| Engine sweeps, automations, follow-up minting, Boothby              | `engine`/`boothby` | no                  |
+| Caller                                                              | Tier     | May set `critical`? |
+| ------------------------------------------------------------------- | -------- | ------------------- |
+| `boss` CLI from your own terminal, or the Boss app                  | `human`  | yes                 |
+| `boss` CLI run from the coordinator session (descends from its pid) | `boss`   | no                  |
+| `boss` CLI run from a worker pane (registered worker pid)           | worker   | no                  |
+| Engine sweeps, automations, follow-up minting                       | `engine` | no                  |
 
 A refused write fails with an error naming the tier that tried it. Lowering from `critical` is an ordinary priority change, allowed for any caller that can change priority. Re-asserting `critical` on a row that is already critical is not a raise and is not refused.
 

@@ -5,7 +5,6 @@
 //! crate so that engine and clients link against the same types.
 
 mod board_population;
-mod boothby;
 mod capture;
 mod dispatch_focus;
 mod dispatch_halt;
@@ -35,7 +34,6 @@ pub mod worker_live_delta;
 mod worker_names;
 
 pub use board_population::*;
-pub use boothby::*;
 pub use capture::*;
 pub use dispatch_focus::*;
 pub use dispatch_halt::*;

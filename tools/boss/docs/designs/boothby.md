@@ -1,5 +1,7 @@
 # Boothby — Boss's autonomous groundskeeper ("the Final Boss")
 
+> **Status: abandoned.** Boothby was dropped and replaced by the background coordinator. The storage, mutation hooks and tables described here were removed; this document is kept for historical context only.
+
 Boothby (after the Starfleet Academy groundskeeper) is an autonomous, coordinator-privileged maintenance agent. He is "the Final Boss": full coordinator-level access plus elevated powers the ordinary coordinator lacks.
 
 ## What he does
