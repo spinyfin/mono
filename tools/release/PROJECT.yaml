@@ -1,3 +1,4 @@
 name: release
 paths:
   - tools/release/
+  - tools/testflight/

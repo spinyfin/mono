@@ -1,0 +1,50 @@
+load("@mono_crates_rs//testflight:data.bzl", "all_crate_deps")
+load("@rules_rust//rust:defs.bzl", "rust_binary", "rust_library", "rust_test")
+
+package(default_visibility = ["//visibility:private"])
+
+exports_files(["Cargo.toml"])
+
+rust_library(
+    name = "testflight_lib",
+    srcs = glob(
+        ["src/**/*.rs"],
+        exclude = ["src/main.rs"],
+    ),
+    crate_name = "testflight",
+    crate_root = "src/lib.rs",
+    edition = "2024",
+    visibility = ["//tools/testflight:__pkg__"],
+    deps = [
+        "//lib/rust/git_utils",
+        "//lib/rust/process_runner",
+        "//tools/changelog:git_changelog_lib",
+    ] + all_crate_deps(
+        cargo_only = True,
+        normal = True,
+    ),
+)
+
+rust_binary(
+    name = "testflight",
+    srcs = ["src/main.rs"],
+    crate_root = "src/main.rs",
+    edition = "2024",
+    deps = [
+        ":testflight_lib",
+    ] + all_crate_deps(
+        cargo_only = True,
+        normal = True,
+    ),
+)
+
+rust_test(
+    name = "testflight_lib_test",
+    size = "small",
+    crate = ":testflight_lib",
+    deps = all_crate_deps(
+        cargo_only = True,
+        normal = True,
+        normal_dev = True,
+    ),
+)

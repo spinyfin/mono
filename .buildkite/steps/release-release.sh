@@ -22,9 +22,9 @@ phase_prepare() {
   echo "[release-release] agent: $(uname -a)"
   # Deliberately runs in opt (inherited from CI_BAZEL_STEP_FLAGS) so this
   # gate shares the analysis cache and compiled crates with tool-install's
-  # bin/release build; release_lib_test does not rely on debug_assert!-only
+  # bin/release build; neither test target relies on debug_assert!-only
   # checks.
-  bazel test //tools/release:release_lib_test
+  bazel test //tools/release:release_lib_test //tools/testflight:testflight_lib_test
   local tag
   tag="$(bin/release prepare --config "${CONFIG}")"
   if [[ -z "${tag}" ]]; then
@@ -56,15 +56,17 @@ phase_linux() {
 phase_darwin() {
   echo "--- :rocket: [release-release] darwin"
   [[ "$(uname -s)" == "Darwin" ]] || die "darwin phase must run on macOS (got $(uname -s))"
-  local tag path
+  local tag path testflight_path
   release_tag || return
   tag="${RELEASE_TAG}"
   echo "--- :bazel: [release-release] building release assets"
-  bazel build --remote_download_outputs=toplevel -c opt "${TARGET}"
+  bazel build --remote_download_outputs=toplevel -c opt "${TARGET}" //tools/testflight:testflight
   path="$(binary_path "${TARGET}")"
+  testflight_path="$(binary_path "//tools/testflight:testflight")"
   echo "--- :arrow_up: [release-release] uploading release assets"
   bin/release upload --config "${CONFIG}" --tag "${tag}" \
-    --asset "release-aarch64-apple-darwin=${path}"
+    --asset "release-aarch64-apple-darwin=${path}" \
+    --asset "testflight-aarch64-apple-darwin=${testflight_path}"
 }
 
 phase_publish() {

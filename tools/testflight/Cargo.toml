@@ -1,0 +1,31 @@
+[package]
+name = "testflight"
+version = "0.1.0"
+edition.workspace = true
+workspace = "../.."
+description = "App Store Connect upload, validation, and TestFlight release notes"
+license = "Apache-2.0"
+repository = "https://github.com/spinyfin/mono"
+homepage = "https://github.com/spinyfin/mono"
+keywords = ["cli", "testflight", "ios", "app-store-connect"]
+categories = ["command-line-utilities", "development-tools"]
+
+[lib]
+path = "src/lib.rs"
+
+[[bin]]
+name = "testflight"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = { workspace = true }
+clap = { workspace = true, features = ["derive"] }
+git-utils = { path = "../../lib/rust/git_utils" }
+git_changelog = { path = "../changelog" }
+process-runner = { path = "../../lib/rust/process_runner" }
+serde = { workspace = true, features = ["derive"] }
+serde_json = { workspace = true }
+tempfile = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }

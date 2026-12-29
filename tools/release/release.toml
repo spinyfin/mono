@@ -3,12 +3,17 @@ tag_prefix = "release-v"
 title_prefix = "release"
 change_paths = [
   "tools/release/",
+  "tools/testflight/",
   "REPOBIN.toml",
   ".buildkite/steps/release-release.sh",
   ".buildkite/pipeline-release.yml",
   ".buildkite/pipeline-release-builds.yml",
 ]
-required_assets = ["release-x86_64-unknown-linux-gnu", "release-aarch64-apple-darwin"]
+required_assets = [
+  "release-x86_64-unknown-linux-gnu",
+  "release-aarch64-apple-darwin",
+  "testflight-aarch64-apple-darwin",
+]
 optional_assets = []
 
 [version]
