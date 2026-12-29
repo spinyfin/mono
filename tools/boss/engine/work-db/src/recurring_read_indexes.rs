@@ -225,3 +225,45 @@ pub(crate) fn apply_with_stat1_guard(conn: &Connection, indexes_sql: &str, analy
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn board_runtime_indexes_eliminate_temp_btrees() {
+        let (dir, db) = crate::test_support::open_db();
+        let conn = db.connect().unwrap();
+        let plan_of = |sql: &str| -> Vec<String> {
+            conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}"))
+                .unwrap()
+                .query_map(["probe"], |row| row.get::<_, String>(3))
+                .unwrap()
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .unwrap()
+        };
+
+        let live_plan = plan_of(crate::dispatch_helpers::QUERY_LIVE_EXECUTION_FOR_WORK_ITEM_SQL);
+        assert!(
+            live_plan
+                .iter()
+                .any(|step| step.contains("work_executions_live_work_item_idx")),
+            "{live_plan:#?}"
+        );
+        assert!(
+            live_plan.iter().all(|step| !step.contains("TEMP B-TREE")),
+            "{live_plan:#?}"
+        );
+
+        let run_plan = plan_of(crate::dispatch_helpers::QUERY_LATEST_RUN_SQL);
+        assert!(
+            run_plan
+                .iter()
+                .any(|step| step.contains("COVERING INDEX work_runs_execution_latest_idx")),
+            "{run_plan:#?}"
+        );
+        assert!(
+            run_plan.iter().all(|step| !step.contains("TEMP B-TREE")),
+            "{run_plan:#?}"
+        );
+        drop(dir);
+    }
+}

@@ -780,3 +780,26 @@ fn duration_follows_multi_run_resumed_unfinished_and_invalid_executions() {
     assert_eq!(duration.censored_age.median_ms, Some(600_000.0));
     assert_eq!(duration.wall.coverage.invalid, 1);
 }
+
+#[test]
+fn duration_window_query_seeks_expression_index() {
+    let (_dir, db) = open_db();
+    let sql = crate::cost_report_db::duration_window_sql();
+    let conn = db.connect().unwrap();
+    let mut stmt = conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap();
+    let plan = stmt
+        .query_map(params![1_000_i64, 2_000_i64], |row| row.get::<_, String>(3))
+        .unwrap()
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .unwrap()
+        .join("\n");
+    assert!(
+        plan.contains("work_executions_duration_window_idx"),
+        "duration_window_sql must seek work_executions_duration_window_idx; plan was:\n{plan}"
+    );
+    let scans = full_table_scans(&plan);
+    assert!(
+        scans.is_empty(),
+        "duration_window_sql must not full-scan a table: {scans:?}; plan was:\n{plan}"
+    );
+}

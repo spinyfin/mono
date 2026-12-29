@@ -111,7 +111,8 @@ impl WorkDb {
     pub(crate) fn init_with_floor_check(&self, enforce_floor_ids: bool) -> Result<()> {
         let mut conn = self.connect()?;
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        if !check_floor(&tx, enforce_floor_ids)? {
+        let baseline_installed = !check_floor(&tx, enforce_floor_ids)?;
+        if baseline_installed {
             tx.execute_batch(baseline::SQL)?;
             record_floor_ids(&tx)?;
             // Floor migrations used to insert these rows. Fresh databases
@@ -131,6 +132,10 @@ impl WorkDb {
             tx.execute(
                 "INSERT INTO metadata (key, value) VALUES (?1, ?2)",
                 rusqlite::params![TURN_TIMING_SINCE_METADATA_KEY, now_string()],
+            )?;
+            tx.execute(
+                "INSERT INTO metadata (key, value) VALUES ('post_start_reset_boundaries', 'true')",
+                [],
             )?;
             tx.execute_batch(
                 "INSERT OR IGNORE INTO auto_merge_control_epoch(singleton, epoch) VALUES (1, 0);
@@ -156,7 +161,7 @@ impl WorkDb {
         // every open so an existing database evaluates the predicate this
         // binary ships, not the CREATE VIEW text frozen at first migrate.
         super::progression_candidates::migrate_views(&tx)?;
-        refresh_query_planner_stats(&tx)?;
+        refresh_query_planner_stats(&tx, baseline_installed)?;
         tx.commit()?;
         Ok(())
     }
@@ -835,6 +840,40 @@ mod tests {
             "expected ANALYZE to populate sqlite_stat1 on a fresh database"
         );
     }
+
+    #[test]
+    fn fresh_writer_connection_reloads_planner_stats_after_tiny_table_cleanup() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = WorkDb::open(dir.path().join("fresh.db")).unwrap();
+        let conn = db.connect().unwrap();
+        let tiny_stats: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_stat1
+                 WHERE CAST(substr(stat, 1, instr(stat || ' ', ' ') - 1) AS INTEGER) < 8",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(tiny_stats, 0, "tiny-table stats must be removed on a fresh database");
+
+        let plan: Vec<String> = conn
+            .prepare(
+                "EXPLAIN QUERY PLAN
+                 SELECT t.id FROM tasks t WHERE t.id = 'task_probe' AND EXISTS (
+                     SELECT 1 FROM work_attention_items wa WHERE wa.status = 'open'
+                       AND (wa.work_item_id = t.id
+                            OR wa.execution_id IN (SELECT wx.id FROM work_executions wx WHERE wx.work_item_id = t.id)))",
+            )
+            .unwrap()
+            .query_map([], |row| row.get::<_, String>(3))
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap();
+        assert!(
+            plan.iter().all(|step| !step.starts_with("SCAN wa")),
+            "original writer connection must reload stats after deleting tiny-table estimates: {plan:#?}"
+        );
+    }
 }
 
 /// Whether `table` currently has a column named `column`. Used by the
@@ -853,7 +892,7 @@ pub(crate) fn table_has_column(conn: &Connection, table: &str, column: &str) -> 
 /// Populate `sqlite_stat1` when it is missing, otherwise let SQLite refresh
 /// stale stats. Cold `fetch_badge_histories` / `fetch_current_heads` otherwise
 /// plan `work_executions` as `status=?` on the ready index.
-fn refresh_query_planner_stats(conn: &Connection) -> Result<()> {
+fn refresh_query_planner_stats(conn: &Connection, baseline_installed: bool) -> Result<()> {
     let has_stats: bool = conn.query_row(
         "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name = 'sqlite_stat1')",
         [],
@@ -863,17 +902,23 @@ fn refresh_query_planner_stats(conn: &Connection) -> Result<()> {
         conn.execute_batch("PRAGMA optimize")?;
     } else {
         conn.execute_batch("ANALYZE")?;
-        // Fresh databases only contain startup seed rows. ANALYZE then
-        // records 0–1 row table stats, and later range deletes (the board
-        // change journal) and joins plan as table scans once those tables
-        // grow. Drop tiny-table stats so the planner uses defaults until a
-        // later ANALYZE sees real data. schema_migrations still keeps its
-        // hundreds of floor ids.
-        conn.execute(
-            "DELETE FROM sqlite_stat1
-             WHERE CAST(substr(stat, 1, instr(stat || ' ', ' ') - 1) AS INTEGER) < 8",
-            [],
-        )?;
+        if baseline_installed {
+            // Fresh databases only contain startup seed rows. ANALYZE then
+            // records 0–1 row table stats, and later range deletes (the board
+            // change journal) and joins plan as table scans once those tables
+            // grow. Drop tiny-table stats so the planner uses defaults until a
+            // later ANALYZE sees real data. schema_migrations still keeps its
+            // hundreds of floor ids.
+            conn.execute(
+                "DELETE FROM sqlite_stat1
+                 WHERE CAST(substr(stat, 1, instr(stat || ' ', ' ') - 1) AS INTEGER) < 8",
+                [],
+            )?;
+            // `ANALYZE` loaded the just-computed estimates into this
+            // connection; reload after the delete so the writer connection
+            // that created the database stops using the discarded estimates.
+            conn.execute_batch("ANALYZE sqlite_schema")?;
+        }
     }
     Ok(())
 }

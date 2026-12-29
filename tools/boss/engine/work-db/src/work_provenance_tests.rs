@@ -881,6 +881,64 @@ fn imported_chore_and_project_seed_return_final_provenance() {
 }
 
 #[test]
+fn provenance_metadata_triggers_journal_changes_and_lookups_use_indexes() {
+    let (_dir, db) = open_db();
+    let conn = db.connect().unwrap();
+    for sql in [
+        "INSERT INTO metadata(key, value) VALUES ('work_item_provenance', 'false')",
+        "UPDATE metadata SET value = 'true' WHERE key = 'work_item_provenance'",
+        "DELETE FROM metadata WHERE key = 'work_item_provenance'",
+    ] {
+        conn.execute("DELETE FROM board_changes", []).unwrap();
+        conn.execute(sql, []).unwrap();
+        let source: String = conn
+            .query_row("SELECT source FROM board_changes", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(source, "metadata");
+    }
+    for (table, column) in [
+        ("pr_review_batches", "final_verdict_proposal_id"),
+        ("pr_review_verdicts", "revision_task_id"),
+        ("followup_materializations", "task_id"),
+    ] {
+        let plan: Vec<String> = conn
+            .prepare(&format!(
+                "EXPLAIN QUERY PLAN SELECT * FROM {table} WHERE {column} IN (SELECT value FROM json_each(?1))"
+            ))
+            .unwrap()
+            .query_map(["[\"requested\"]"], |r| r.get(3))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert!(
+            plan.iter().any(|line| line.contains("SEARCH") && line.contains(column)),
+            "{plan:?}"
+        );
+        assert!(
+            !plan.iter().any(|line| line.contains(&format!("SCAN {table}"))),
+            "{plan:?}"
+        );
+    }
+    let plan: Vec<String> = conn
+        .prepare(
+            "EXPLAIN QUERY PLAN SELECT work_item_id, actor, basis, id FROM task_status_audit
+         WHERE work_item_id IN (SELECT value FROM json_each(?1))
+           AND property = 'status' AND old_value IS NULL
+           AND age_is_lower_bound = 0 AND basis != 'unknown_legacy'",
+        )
+        .unwrap()
+        .query_map(["[\"requested\"]"], |r| r.get(3))
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap();
+    assert!(
+        plan.iter()
+            .any(|line| line.contains("COVERING INDEX idx_task_status_audit_creation_provenance")),
+        "{plan:?}"
+    );
+}
+
+#[test]
 fn retained_projection_refreshes_provenance_when_sources_and_flag_change() {
     use crate::board_caches::BoardCaches;
     use boss_metrics::population_timing::PopulationTrace;

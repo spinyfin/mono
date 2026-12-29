@@ -180,3 +180,42 @@ fn startup_reset_clears_zero_share_streaks_only_when_enabled() {
         assert_eq!(fx.db.get_execution(&id).unwrap().status, ExecutionStatus::Failed);
     }
 }
+
+#[test]
+fn fresh_database_does_not_infer_legacy_reset_boundaries_on_traffic_edit() {
+    let fx = fx();
+    let item = fx.stuck_chore("Fresh boundary stamp");
+    let t0 = now() - HOUR;
+    for n in 0..3 {
+        fx.post_start_run(
+            &item,
+            ExecutionKind::TaskImplementation,
+            "bedrock",
+            "failed",
+            Some("failure island"),
+            t0 + n,
+        );
+    }
+    // Remove the pair row directly without recording a reset. Because a fresh
+    // database already carries `post_start_reset_boundaries = 'true'`, the
+    // traffic edit below must not run legacy boundary recovery.
+    fx.db
+        .connect()
+        .unwrap()
+        .execute("DELETE FROM post_start_pairs WHERE driver = 'bedrock'", [])
+        .unwrap();
+    fx.db
+        .set_driver_traffic_split(DriverTrafficSplit {
+            bedrock: 50,
+            codex: 50,
+            ..DriverTrafficSplit::new(0, 0, 0, 0)
+        })
+        .unwrap();
+    let resets: i64 = fx
+        .db
+        .connect()
+        .unwrap()
+        .query_row("SELECT COUNT(*) FROM post_start_resets", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(resets, 0);
+}
