@@ -212,6 +212,23 @@ impl WorkerCompletionHandler {
         if let Some(outcome) = self.hold_for_declared_wait(execution, Some(bound_pr_url)) {
             return outcome;
         }
+        // An unresolved worker signal already says why the run is not
+        // finishing, so asking would only be suppressed again on every pass.
+        if self
+            .feature_flags
+            .is_enabled(boss_feature_flags::HONOR_BLOCKED_DECLARATIONS_FLAG)
+        {
+            if let Some(outcome) = self.settle_worker_signal(execution, at_stop).await {
+                return outcome;
+            }
+            if let Some(reason) = self.unresolved_worker_signal_reason(execution) {
+                self.stuck_asks.forget(&execution.id);
+                self.run_done_silence_tracker.forget(&execution.id);
+                self.probe_queuer
+                    .clear_pending_declaration_probes(&execution.id, "awaiting a worker signal");
+                return StopOutcome::EscalationPending { reason };
+            }
+        }
         // A human may resolve the attention without a declaration. The
         // stamp and the declaration-ask consecutive count must not keep
         // the next Ask at the breaker cap, or the run re-parks without

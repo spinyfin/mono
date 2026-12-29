@@ -1021,7 +1021,10 @@ impl WorkDb {
             [execution_id],
             |row| row.get(0),
         )?;
-        if deliberately_blocked || raised_confirmation_question.is_some() {
+        let held_by_signal = basis == WorkerFailureBasis::DeclaredBlocked
+            && crate::blocked_handling::honored(&tx)?
+            && crate::blocked_handling::holds_worker_signal(&tx, execution_id)?;
+        if deliberately_blocked || held_by_signal || raised_confirmation_question.is_some() {
             exec_tail::preserve_execution_workspace_preference(&tx, execution_id)?;
         }
 

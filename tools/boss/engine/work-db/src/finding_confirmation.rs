@@ -1083,6 +1083,20 @@ pub(crate) fn refuse_unconfirmed_finish(
         }
         return Ok(None);
     }
+    // Giving up claims no success. A blocked stop with no question gets this
+    // decision raised by the engine when the run ends, and a wait on another
+    // pull request comes back to it.
+    if crate::blocked_handling::claims_no_success(outcome)
+        && question.is_none_or(|question| {
+            matches!(
+                question.answer_type,
+                OperatorAnswerType::LinkPrerequisiteTask { .. } | OperatorAnswerType::CreatePrerequisiteTask { .. }
+            )
+        })
+        && crate::blocked_handling::honored(conn)?
+    {
+        return Ok(None);
+    }
     let subject = resolve_question_subject(conn, &execution.work_item_id)?;
     let decision = resolve_scope_decision_question(
         conn,

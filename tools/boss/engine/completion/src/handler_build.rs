@@ -60,6 +60,8 @@ impl WorkerCompletionHandler {
             owed_nudge_deliveries: Default::default(),
             background_children_horizon_secs: crate::background_children::DEFAULT_BACKGROUND_CHILDREN_HORIZON_SECS,
             run_done_silence_tracker: Arc::new(BuildWaitTracker::new()),
+            signal_hold_tracker: Default::default(),
+            worker_signal_hold_limit_secs: crate::signal_hold::DEFAULT_WORKER_SIGNAL_HOLD_LIMIT_SECS,
             stuck_asks: Default::default(),
             hold_registry: Arc::new(crate::hold_registry::HoldRegistry::new()),
             wait_registry,
@@ -246,6 +248,13 @@ impl WorkerCompletionHandler {
     /// nudge/park flow deterministically; production uses the default.
     pub fn with_background_children_horizon_secs(mut self, horizon_secs: i64) -> Self {
         self.background_children_horizon_secs = horizon_secs;
+        self
+    }
+
+    /// Override how long a quiet run is held for an unresolved worker signal.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn with_worker_signal_hold_limit_secs(mut self, limit_secs: i64) -> Self {
+        self.worker_signal_hold_limit_secs = limit_secs;
         self
     }
 

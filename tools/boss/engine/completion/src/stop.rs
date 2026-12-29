@@ -991,6 +991,11 @@ impl WorkerCompletionHandler {
                 &format!("discarded at a Stop that suppressed nudging: {signal}"),
             );
         }
+        // The turn is over: a blocker the worker reported is now all that
+        // stands between this run and its slot.
+        if let Some(outcome) = on_heap(|| self.settle_worker_signal(&execution, true)).await {
+            return outcome;
+        }
 
         if let Some(outcome) = self.hold_for_expired_wait(execution_id) {
             return outcome;

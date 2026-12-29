@@ -285,7 +285,7 @@ fn run_done_directive(params: &RunDoneParams<'_>) -> String {
      \
      {gate_exception}\n\n\
      To flag a concern while continuing, {blocked_while_continuing} the blocker and pauses the \
-     nudge loop; it does NOT end the run. {terminal_done_sentence}\n\n\
+     nudge loop; it does NOT end the run, but stopping with it unresolved records the run as blocked. {terminal_done_sentence}\n\n\
      If you simply stop without declaring, you are not left alone: the engine holds the run open \
      while it can see you working, then asks you once whether you are finished, then fails the attempt \
      with a visible diagnostic. That is worse for you and for the human than \
@@ -412,7 +412,7 @@ fn run_done_directive_slim(params: &RunDoneParams<'_>) -> String {
          {file_count_pointer}\
          {gate_exception}\
          To flag a concern while continuing, {blocked_while_continuing} the blocker and pauses the \
-         nudge loop; it does NOT end the run. {terminal_done_sentence}\n\n\
+         nudge loop; it does NOT end the run, but stopping with it unresolved records the run as blocked. {terminal_done_sentence}\n\n\
          If you simply stop without declaring, you are not left alone: the engine holds the run open \
          while it can see you working, then asks you once whether you are finished, then fails the \
          attempt with a visible diagnostic. That is worse for you and for the human than one command.\n"

@@ -201,6 +201,7 @@ pub(crate) fn reconcile(
     }) else {
         return Ok(DependencyUnblockOutcome::Nothing);
     };
+    crate::blocked_handling::link_finished_prerequisites(conn, item, now)?;
     let satisfied_prerequisites: Vec<(String, String)> = {
         let mut stmt = conn.prepare(
             "SELECT p.id, p.status FROM work_item_dependencies d JOIN tasks p ON p.id = d.prerequisite_id

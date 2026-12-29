@@ -79,7 +79,9 @@ pub(crate) enum ProposeCommand {
     EffortEscalation(EffortEscalationArgs),
     /// Declare that you cannot proceed without a human/coordinator
     /// decision. Applied synchronously at submission: files a
-    /// worker-signal attention and pauses the auto-nudge loop.
+    /// worker-signal attention and pauses the auto-nudge loop. It is not a
+    /// done declaration: if the turn ends with the blocker unresolved, the
+    /// engine records the run as blocked and releases its slot.
     ///
     /// Example: `boss propose blocked --reason "bazel E0583 survives
     /// clean --expunge; need direction"`
@@ -2094,9 +2096,10 @@ fn proposal_next_action(kind: ProposalKind, mut error: CliError) -> CliError {
                  --summary \"<refused command, exit code, error output, and blocker>\"`; include the \
                  question flags when a human decision is needed. For a merge-queue job that no accepted \
                  evidence command covers, start the summary with `evidence-unavailable:` and omit \
-                 --queue-ci-evidence-file. Only if that blocked declaration cannot be accepted, run \
+                 --queue-ci-evidence-file. A blocked declaration needs no verification evidence. Only if \
+                 that blocked declaration cannot be accepted, run \
                  `\"$BOSS_BIN\" propose blocked --reason \"<the same detail>\"`, which records \
-                 attention and does not end the run. Never substitute a printed marker for a proposal.",
+                 attention and does not end the run by itself; stopping with it unresolved records the run as blocked. Never substitute a printed marker for a proposal.",
         );
     }
     error

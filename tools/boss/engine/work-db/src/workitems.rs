@@ -2344,9 +2344,11 @@ impl WorkDb {
     ///   - `blocked_reason = 'dependency'`  — set by `maybe_engine_block_dependent`
     ///   - an open decision with dependency edges — completion can invalidate its premise
     ///   - `blocked_reason IS NULL AND last_status_actor = 'engine'`  — pre-backfill rows
+    ///   - a request to wait on a task that has since finished (no edge yet)
     pub fn list_dependency_blocked_candidates(&self) -> Result<Vec<(String, i64)>> {
         let conn = self.connect()?;
-        let mut stmt = conn.prepare(
+        let awaiting_finished_link = crate::blocked_handling::AWAITING_FINISHED_LINK_SQL;
+        let mut stmt = conn.prepare(&format!(
             "SELECT id, CAST(updated_at AS INTEGER)
              FROM tasks
              WHERE status = 'blocked'
@@ -2357,9 +2359,10 @@ impl WorkDb {
                        AND EXISTS (SELECT 1 FROM work_item_dependencies d
                                    WHERE d.dependent_id = tasks.id AND d.relation = 'blocks'))
                    OR (blocked_reason IS NULL AND last_status_actor = 'engine')
+                   OR ({awaiting_finished_link})
                )
-             ORDER BY updated_at ASC, id ASC",
-        )?;
+             ORDER BY updated_at ASC, id ASC"
+        ))?;
         let rows = stmt.query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?)))?;
         let mut out = Vec::new();
         for row in rows {

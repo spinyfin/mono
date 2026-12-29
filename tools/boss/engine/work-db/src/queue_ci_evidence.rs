@@ -14,7 +14,7 @@ pub const EVIDENCE_UNAVAILABLE: &str = r#"
 Evidence-unavailable escalation: if an undeclared job has no accepted evidence command, declare the run `"$BOSS_BIN" propose done --outcome blocked --summary "evidence-unavailable: <job, refused command, exit code and error output>"` without `--queue-ci-evidence-file`. An accepted declaration records no CI verdict and parks the work for a human. Never substitute a printed marker for a proposal. This is not a delivery path: `delivered` and `engine ci mark-failed` still require verification evidence. If the blocked section of this run prompt gives only `propose blocked` (completion declarations are off), call that with the same detail and stop your turn instead.
 "#;
 
-pub const REQUIRED: &str = "Merge-queue CI verification required: fetch origin, rebase the PR onto current origin/main, and either deliver with engine-verified passing head CI or run every command in each failed job's captured verification contract (BOSS_CI_VERIFICATION.json). For jobs without a declaration, the engine accepts as evidence: a Bazel build/test of the job's targets (the full job invocation for whole-job failures), `checkleft run` for a lint job, or the job's own npm/pnpm/yarn invocation. Cargo, go, make, and other undocumented invocations are not evidence; if the job is none of those and has no declaration, declare the run `\"$BOSS_BIN\" propose done --outcome blocked --summary \"evidence-unavailable: <job, refused command, exit code and error output>\"` without --queue-ci-evidence-file. That records no CI verdict and parks the work for a human; it does not permit delivery or `engine ci mark-failed`, which still require evidence. Never substitute a printed marker for a proposal. Supply --queue-ci-evidence-file with main_sha, verified_head_sha, queue_sha, queue_base_sha and successful runs (check_name, source_url, command, exit_code, output, coverage). Workers hand both changed and unchanged heads to the engine whenever merge-request history exists, including withdrawn requests; no queue receipt is required for this handoff. Only legacy attempts without request history require queue_entry_id and queue_entry_enqueued_at from their enqueuePullRequest receipt. For delivered proposals, the engine can instead verify that every captured job passes on the pushed head containing current origin/main. Targeted Bazel runs covering failing targets and touched packages may accompany this CI proof instead of local //... sweeps; runs may be empty when CI covers every job. Old-head checks, worker claims of green CI and isolated un-rebased reruns are not evidence. This gate does not expire; continue verification before declaring failure.";
+pub const REQUIRED: &str = "Merge-queue CI verification required: fetch origin, rebase the PR onto current origin/main, and either deliver with engine-verified passing head CI or run every command in each failed job's captured verification contract (BOSS_CI_VERIFICATION.json). For jobs without a declaration, the engine accepts as evidence: a Bazel build/test of the job's targets (the full job invocation for whole-job failures), `checkleft run` for a lint job, or the job's own npm/pnpm/yarn invocation. Cargo, go, make, and other undocumented invocations are not evidence; if the job is none of those and has no declaration, declare the run `\"$BOSS_BIN\" propose done --outcome blocked --summary \"evidence-unavailable: <job, refused command, exit code and error output>\"` without --queue-ci-evidence-file. That records no CI verdict and parks the work for a human; it does not permit delivery or `engine ci mark-failed`, which still require evidence. Never substitute a printed marker for a proposal. Supply --queue-ci-evidence-file with main_sha, verified_head_sha, queue_sha, queue_base_sha and successful runs (check_name, source_url, command, exit_code, output, coverage). Workers hand both changed and unchanged heads to the engine whenever merge-request history exists, including withdrawn requests; no queue receipt is required for this handoff. Only legacy attempts without request history require queue_entry_id and queue_entry_enqueued_at from their enqueuePullRequest receipt. For delivered proposals, the engine can instead verify that every captured job passes on the pushed head containing current origin/main. Targeted Bazel runs covering failing targets and touched packages may accompany this CI proof instead of local //... sweeps; runs may be empty when CI covers every job. Old-head checks, worker claims of green CI and isolated un-rebased reruns are not evidence. This gate applies to claiming the repair and does not expire. If you cannot finish, `propose done --outcome blocked` is accepted without verification (add `--answer-type link-prerequisite-task --prerequisite-pr <PR>` when another PR must land first).";
 
 pub fn queue_ci_verification_required(attempt: &CiRemediation) -> bool {
     // A Trunk construction rejection with no failing build is a conflict or
@@ -423,6 +423,11 @@ pub(crate) fn validate_declaration(
     let Some(attempt) = attempt_for_execution(conn, execution_id)? else {
         return Ok(());
     };
+    // These gates stop an unverified claim of repair. A report that the run could
+    // not finish claims none, so it is never refused for lacking proof of one.
+    if crate::blocked_handling::claims_no_success(payload.outcome) && crate::blocked_handling::honored(conn)? {
+        return Ok(());
+    }
     if !queue_ci_verification_required(&attempt) {
         // Trunk empty capture: only a give-up is gated; supplied evidence is
         // always validated in full.
@@ -699,7 +704,7 @@ mod tests {
             .proposal
         };
         let mut payload = RunDoneProposalPayload {
-            outcome: RunDoneOutcome::Blocked,
+            outcome: RunDoneOutcome::Delivered,
             summary: "PR branch passes; infra".into(),
             question: None,
             queue_ci_evidence: None,
@@ -791,13 +796,16 @@ mod tests {
         lint_run.command = "checkleft run".into();
         complete.runs.push(lint_run);
         assert!(validate(&shared_url, Some(&complete)).is_ok());
+        payload.outcome = RunDoneOutcome::Blocked;
         payload.queue_ci_evidence = Some(proof.clone());
         assert_eq!(submit("verified-failure", &payload).state, ProposalState::Applied);
         // A prior mark-failed cannot erase the declaration guard.
         db.mark_ci_remediation_failed(&attempt.id, "verified external blocker")
             .unwrap();
         payload.queue_ci_evidence = None;
+        payload.outcome = RunDoneOutcome::Delivered;
         assert_eq!(submit("after-failure", &payload).state, ProposalState::Rejected);
+        payload.outcome = RunDoneOutcome::Blocked;
         // Giving up without a CI verdict is a terminal exit; delivery stays gated.
         // Checked below the submit path, which rate-limits one execution.
         let check = |outcome, summary: &str| {
@@ -810,9 +818,17 @@ mod tests {
         };
         let unavailable = "evidence-unavailable: go job; `go test ./...` is not accepted";
         assert!(check(RunDoneOutcome::Blocked, unavailable).is_ok());
-        assert!(check(RunDoneOutcome::Blocked, "evidence-unavailable:  ").is_err());
+        assert!(check(RunDoneOutcome::Blocked, "evidence-unavailable:  ").is_ok());
+        assert!(check(RunDoneOutcome::WaitingPrerequisites, "waiting").is_ok());
         assert!(check(RunDoneOutcome::Delivered, unavailable).is_err());
         assert!(check(RunDoneOutcome::NoChangesNeeded, unavailable).is_err());
+        db.set_metadata(boss_feature_flags::HONOR_BLOCKED_DECLARATIONS_FLAG, "false")
+            .unwrap();
+        assert!(check(RunDoneOutcome::Blocked, "stuck").is_err());
+        assert!(check(RunDoneOutcome::Blocked, "evidence-unavailable:  ").is_err());
+        assert!(check(RunDoneOutcome::Blocked, unavailable).is_ok());
+        db.set_metadata(boss_feature_flags::HONOR_BLOCKED_DECLARATIONS_FLAG, "true")
+            .unwrap();
         payload.outcome = RunDoneOutcome::Delivered;
         payload.queue_ci_evidence = Some(proof.clone());
         // A legacy attempt without standing-request history still needs its receipt.
@@ -1093,6 +1109,8 @@ mod tests {
             .proposal
             .state
         };
+        db.set_metadata(boss_feature_flags::HONOR_BLOCKED_DECLARATIONS_FLAG, "false")
+            .unwrap();
         let mut payload = RunDoneProposalPayload {
             outcome: RunDoneOutcome::Blocked,
             summary: String::new(),
@@ -1110,5 +1128,10 @@ mod tests {
         payload.queue_ci_evidence = None;
         payload.summary = "merge-conflict: rebased and resolved by the queue".into();
         assert_eq!(submit("blocked-no-build", &payload), ProposalState::Applied);
+        db.set_metadata(boss_feature_flags::HONOR_BLOCKED_DECLARATIONS_FLAG, "true")
+            .unwrap();
+        payload.summary = "flaky infra".into();
+        let check = validate_declaration(&db.connect().unwrap(), &execution.id, &payload, None);
+        assert!(check.is_ok(), "{check:?}");
     }
 }

@@ -124,17 +124,13 @@ impl WorkerCompletionHandler {
             return StopOutcome::Held { reason: record.reason };
         }
         // Unresolved blocker or attention-only effort proposals hold the
-        // slot: lease, pane, and `waiting_human` stay attached until a
-        // coordinator resolves the attention item. No time bound, and the
-        // circuit breaker is not consulted — that is the AGENTS.md
-        // mandated-stop keep-alive. A vague blocker can occupy the slot
-        // indefinitely; the attention item is the operator surface.
+        // slot and the circuit breaker is not consulted. The hold is bounded
+        // by [`Self::settle_worker_signal`], which owns ending it.
         if let Some(reason) = self.unresolved_worker_signal_reason(execution) {
-            tracing::info!(
+            tracing::debug!(
                 execution_id = %execution.id,
                 %reason,
-                "auto-nudge: suppressed — worker has an unresolved escalation/blocker awaiting \
-                 coordinator action; execution keeps its lease and pane until that item is resolved",
+                "auto-nudge: suppressed — worker has an unresolved escalation/blocker",
             );
             self.publisher
                 .publish(
@@ -669,6 +665,23 @@ impl WorkerCompletionHandler {
                 ids.push(id);
             }
         }
+        // Read from the database so the limit on a signal hold is enforced
+        // with no further Stop, including after an engine restart.
+        if self
+            .feature_flags
+            .is_enabled(boss_feature_flags::HONOR_BLOCKED_DECLARATIONS_FLAG)
+        {
+            match self.work_db.executions_held_by_worker_signal() {
+                Ok(held) => {
+                    for id in held {
+                        if !ids.contains(&id) {
+                            ids.push(id);
+                        }
+                    }
+                }
+                Err(err) => tracing::warn!(?err, "signal hold: could not list held executions"),
+            }
+        }
         ids
     }
 
@@ -679,6 +692,11 @@ impl WorkerCompletionHandler {
     pub(crate) async fn recheck_background_nudge(&self, execution_id: &str) -> Option<StopOutcome> {
         self.drop_disabled_recovery_intents();
         if let Some(outcome) = self.hold_for_expired_wait(execution_id) {
+            return Some(outcome);
+        }
+        if let Ok(execution) = self.work_db.get_execution(execution_id)
+            && let Some(outcome) = self.settle_worker_signal(&execution, false).await
+        {
             return Some(outcome);
         }
         if let ControlFlow::Break(outcome) = self.recheck_owed_nudge(execution_id) {
