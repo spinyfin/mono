@@ -216,6 +216,12 @@ macro_rules! stub_cube_client {
 #[macro_export]
 macro_rules! successful_execution_doubles {
     ($contracts:ident) => {
+        $crate::successful_execution_doubles!(@with $contracts [$crate::stub_cube_client] [[$contracts]]);
+    };
+    ($contracts:ident, $($stub:ident)::+) => {
+        $crate::successful_execution_doubles!(@with $contracts [$($stub)::+] []);
+    };
+    (@with $contracts:ident [$($stub:tt)*] [$($prefix:tt)*]) => {
         mod successful_execution_doubles {
 use std::path::{Path, PathBuf};
 
@@ -228,7 +234,7 @@ use boss_protocol::{WorkExecution, WorkItem};
 
 pub struct AlwaysSucceedsCube;
 pub struct AlwaysSucceedsRunner;
-$crate::stub_cube_client!([$contracts] AlwaysSucceedsCube {
+$($stub)*!($($prefix)* AlwaysSucceedsCube {
     async fn ensure_repo(&self, _origin: &str) -> Result<CubeRepoHandle> {
         Ok(CubeRepoHandle {
             repo_id: "test-repo".to_owned(),

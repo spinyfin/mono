@@ -89,7 +89,7 @@ impl ExecutionRunner for NoopRunner {
     }
 }
 
-boss_execution_fixture_recipes::successful_execution_doubles!(boss_execution_contracts);
+boss_execution_fixture_recipes::successful_execution_doubles!(boss_execution_contracts, crate::stub_cube_client);
 
 /// Construct an [`ExecutionCoordinator`] wired to a `pool_size`-worker
 /// [`WorkerPool`] and the [`NoopCube`]/[`NoopRunner`] test doubles.
