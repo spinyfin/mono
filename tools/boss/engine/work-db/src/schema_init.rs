@@ -245,7 +245,6 @@ impl WorkDb {
             path,
             memory: None,
             conn: Arc::new(Mutex::new(conn)),
-            boothby_action: Arc::default(),
             engine_rebase_holds: Arc::default(),
             event_bus: Arc::new(EventBus::new()),
             dispatch_events: super::default_dispatch_events(),
@@ -290,7 +289,6 @@ impl WorkDb {
             path,
             memory: None,
             conn: Arc::new(Mutex::new(conn)),
-            boothby_action: Arc::default(),
             engine_rebase_holds: Arc::default(),
             event_bus: Arc::new(EventBus::new()),
             dispatch_events: super::default_dispatch_events(),
@@ -427,14 +425,18 @@ mod tests {
 
         assert_all_migrations_applied(&conn);
 
-        let boothby_passes_exists: bool = conn
+        let dropped_tables: i64 = conn
             .query_row(
-                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'boothby_passes')",
+                "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table'
+                   AND (name LIKE 'boothby_%' OR name = 'magic_wand_dispatches')",
                 [],
                 |row| row.get(0),
             )
             .unwrap();
-        assert!(boothby_passes_exists, "expected boothby_passes table in the baseline");
+        assert_eq!(
+            dropped_tables, 0,
+            "the Boothby and magic-wand tables are dropped by migration"
+        );
 
         let dispatch_failed_reason_columns: i64 = conn
             .query_row(

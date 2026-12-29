@@ -28,9 +28,9 @@ use std::str::FromStr;
 use boss_engine_storage_values::attention_lifecycle::{ClearedBy, lifecycle_for};
 use boss_protocol::{
     AttentionReport, AttentionReportSection, AttentionReportValue, CREATED_VIA_BG_COORDINATOR,
-    CREATED_VIA_BG_FOLLOWUP_CARD_PREFIX, CREATED_VIA_BOOTHBY_PREFIX, CREATED_VIA_DEFERRED_SCOPE_PREFIX,
-    CREATED_VIA_ENGINE_AUTO, CREATED_VIA_EXTERNAL_TRACKER_SYNC, CREATED_VIA_PR_REVIEW_POST_MERGE_PREFIX,
-    GatekeeperDisposition, GatekeeperEventState, GatekeeperTriggerKind,
+    CREATED_VIA_BG_FOLLOWUP_CARD_PREFIX, CREATED_VIA_DEFERRED_SCOPE_PREFIX, CREATED_VIA_ENGINE_AUTO,
+    CREATED_VIA_EXTERNAL_TRACKER_SYNC, CREATED_VIA_PR_REVIEW_POST_MERGE_PREFIX, GatekeeperDisposition,
+    GatekeeperEventState, GatekeeperTriggerKind,
 };
 use rusqlite::{Connection, TransactionBehavior};
 
@@ -828,9 +828,6 @@ fn automation_task_source(source_automation_id: Option<&str>, created_via: &str)
     }
     if created_via.starts_with(CREATED_VIA_DEFERRED_SCOPE_PREFIX) {
         return Some("deferred_scope");
-    }
-    if created_via.starts_with(CREATED_VIA_BOOTHBY_PREFIX) {
-        return Some("boothby");
     }
     if created_via.starts_with(CREATED_VIA_PR_REVIEW_POST_MERGE_PREFIX) {
         return Some("pr_review_post_merge");

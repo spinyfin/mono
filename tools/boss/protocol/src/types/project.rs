@@ -111,15 +111,16 @@ pub struct Project {
     ///   where Claude Code runs as coordinator).
     /// - `'engine'` — the engine wrote the status itself (dependency
     ///   auto-block/unblock, merge poller, CI watch, etc.).
-    /// - `'boothby'` — the autonomous groundskeeper decided this row was
-    ///   stale / empty / wedged during a maintenance pass. Audited with
-    ///   pre/post images in `boothby_actions`, and undoable from there.
+    /// - `'bg_coordinator'` — the unattended background coordinator made a
+    ///   deliberate per-row decision while answering a worker question or
+    ///   maintaining the board.
     /// - `'progression'` — a scoped progression session unblocked or advanced
     ///   this row. A deliberate per-row decision, not an engine cascade.
     ///
     /// The auto-unblock path only flips a `blocked` row back to `todo`
-    /// when this is `'engine'` — manual, Boss-driven, Boothby and progression
-    /// blocks all stick, because each is a deliberate decision about this row
+    /// when this is `'engine'` — manual, Boss-driven, background-coordinator
+    /// and progression blocks all stick, because each is a deliberate decision
+    /// about this row
     /// rather than cascade bookkeeping the engine owns reversing. See
     /// [`StatusActor::is_engine_cascade`], which states that rule once.
     #[serde(default = "default_human_actor")]

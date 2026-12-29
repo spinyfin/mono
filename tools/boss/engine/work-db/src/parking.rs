@@ -128,7 +128,8 @@
 //! ## Who may park
 //!
 //! Only the `human` and `boss` caller tiers. Every other actor (a worker, a
-//! progression session, an engine sweep, Boothby) is refused at the write
+//! progression session, an engine sweep, the background coordinator) is
+//! refused at the write
 //! boundary with [`ParkingRefusal::CallerTier`], the way a raise to
 //! `critical` is: parking is the owner's decision.
 //!
@@ -1342,7 +1343,7 @@ mod tests {
         let (_dir, db, product) = fixture();
         let chore = create_test_chore_manual(&db, &product, "Owner only");
         let p = project(&db, &product, "Owner only project");
-        for actor in ["worker", "progression", "engine", "boothby", "unknown"] {
+        for actor in ["worker", "progression", "engine", "bg_coordinator", "unknown"] {
             for id in [&chore.id, &p] {
                 for parked in [true, false] {
                     let error = db.park_work_item_as_actor(id, parked, None, actor).unwrap_err();

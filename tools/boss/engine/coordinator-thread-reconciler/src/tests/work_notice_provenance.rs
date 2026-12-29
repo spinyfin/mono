@@ -210,22 +210,8 @@ fn actor_labels_and_punctuation_are_consistent_for_tasks_and_projects() {
     let (turns2, mut snapshot2) = history(&db2, "work", &p2, "Start");
     rpc(&db2, "work", &mut snapshot2, &task2, true, true);
     reconcile(&db2, "work", &snapshot2, &turns2, 200).unwrap();
-    db2.connect()
-        .unwrap()
-        .execute(
-            "INSERT INTO boothby_passes (id, trigger, started_at) VALUES ('bp_1', 'schedule', '2026-12-23T00:00:00Z')",
-            [],
-        )
-        .unwrap();
-    let _boothby_guard = db2
-        .arm_boothby_action(
-            boss_work_db::BoothbyActionContext::builder()
-                .verb("close_stale_task")
-                .rationale("Already superseded.")
-                .reversibility(boss_protocol::BOOTHBY_REVERSIBILITY_REVERSIBLE)
-                .build(),
-        )
-        .unwrap();
+    // Historical rows can still carry the retired Boothby actor; the
+    // coordinator labels them without Boothby's removed storage.
     db2.update_work_item_as_actor(
         &task2.id,
         WorkItemPatch::builder()
@@ -235,7 +221,6 @@ fn actor_labels_and_punctuation_are_consistent_for_tasks_and_projects() {
         "boothby",
     )
     .unwrap();
-    drop(_boothby_guard);
     reconcile_work(&db2, &[task2.id], 300).unwrap();
     let pending2 = db2.pending_coordinator_thread_notices().unwrap();
     assert_eq!(pending2.len(), 1);

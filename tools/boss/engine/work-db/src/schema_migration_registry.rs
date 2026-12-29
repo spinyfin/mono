@@ -684,6 +684,20 @@ pub(super) fn all() -> Vec<Migration> {
             apply: driver_quota_history::migrate_window_summary,
         },
         Migration {
+            id: "20261229_0455_drop_boothby_and_magic_wand_tables".into(),
+            legacy_version: None,
+            apply: |conn| {
+                conn.execute_batch(
+                    "DROP TABLE IF EXISTS boothby_actions;
+                     DROP TABLE IF EXISTS boothby_findings;
+                     DROP TABLE IF EXISTS boothby_cursors;
+                     DROP TABLE IF EXISTS boothby_passes;
+                     DROP TABLE IF EXISTS magic_wand_dispatches;",
+                )?;
+                Ok(())
+            },
+        },
+        Migration {
             id: task_status_audit::EXECUTION_ABANDON_MIGRATION_ID.into(),
             legacy_version: None,
             apply: task_status_audit::migrate_execution_abandon,
@@ -1764,6 +1778,33 @@ pub(super) fn all() -> Vec<Migration> {
 #[cfg(test)]
 mod tests {
     use crate::WorkDbTestCreators;
+    #[test]
+    fn drop_boothby_migration_removes_legacy_tables_and_is_repeatable() {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE boothby_passes (id TEXT PRIMARY KEY);
+             CREATE TABLE boothby_actions (id TEXT PRIMARY KEY, pass_id TEXT REFERENCES boothby_passes(id));
+             CREATE TABLE boothby_findings (id TEXT PRIMARY KEY);
+             CREATE TABLE boothby_cursors (source TEXT PRIMARY KEY);
+             CREATE TABLE magic_wand_dispatches (id TEXT PRIMARY KEY);",
+        )
+        .unwrap();
+        let migration = super::all()
+            .into_iter()
+            .find(|migration| migration.id == "20261229_0455_drop_boothby_and_magic_wand_tables")
+            .unwrap();
+        assert_eq!(migration.legacy_version, None);
+        for _ in 0..2 {
+            (migration.apply)(&conn).unwrap();
+            let remaining: i64 = conn
+                .query_row("SELECT COUNT(*) FROM sqlite_master WHERE type = 'table'", [], |row| {
+                    row.get(0)
+                })
+                .unwrap();
+            assert_eq!(remaining, 0);
+        }
+    }
+
     #[test]
     fn head_observation_generation_upgrades_and_counts_identical_observations() {
         let (_dir, db) = crate::test_support::open_db();
