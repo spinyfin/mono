@@ -294,6 +294,18 @@ build:local-fallback --remote_local_fallback
 # "Remote execution priority".
 build:requested --remote_execution_priority=40
 
+# Linux: pipelined compilation off. Metadata is ~90% of a full rustc, so
+# pipelining compiles most libraries twice while Linux CI already waits for
+# remote workers. Measured 2026-12-28 on Darwin arm64 remote workers with a
+# one-line engine/app edit: worker-seconds ~50% lower, idle elapsed ~1s
+# slower, 3-wide concurrent elapsed ~17% slower (critical path loses
+# metadata overlap). Re-measure on Linux CI and after a rustc or rules_rust
+# change that shortens the metadata pass. One-setting undo: change false to
+# true (and pass =true from bazel-step-flags.sh on Linux again). All Linux
+# steps that share Rust results must keep this value. macOS CI and workers
+# stay pipelined so they keep sharing darwin_arm64 cache keys.
+build:linux --@rules_rust//rust/settings:pipelined_compilation=false
+
 # Linux test actions must use the namespace-capable sandbox. Naming the
 # strategy explicitly prevents Bazel from silently falling back to
 # processwrapper-sandbox, which provides neither a mount boundary nor a network
@@ -384,15 +396,17 @@ import %workspace%/.ci.bazelrc
 # ==========================================
 # BOSS WORKER (AGENT) CONFIG
 # ==========================================
-# Quiet output for agent transcripts plus the exact Rust action-key settings CI
-# uses for PR verification (.buildkite/steps/bazel-step-flags.sh,
-# CI_BAZEL_VERIFY_ONLY=1: --config=ci-strip --compilation_mode=fastbuild
+# Quiet output for agent transcripts plus the exact Rust action-key settings
+# macOS CI uses for PR verification (.buildkite/steps/bazel-step-flags.sh,
+# CI_BAZEL_VERIFY_ONLY=1 on Darwin: --config=ci-strip --compilation_mode=fastbuild
 # --@rules_rust//rust/settings:pipelined_compilation=true; fastbuild is already
-# the default). Sharing those keys lets a worker reuse Rust compiles CI cached
-# remotely, and keeps one analysis configuration across build, test and Clippy
-# so switching between them does not discard the analysis cache. Do not also
-# pass --config=ci-strip on the command line: extra_rustc_flag is repeatable,
-# so selecting it twice is a different configuration.
+# the default). Workers run on macOS and compile darwin_arm64, so they reuse
+# macOS CI's remote-cache results, not Linux CI (which leaves pipelining off
+# via build:linux). Sharing those keys keeps one analysis configuration across
+# build, test and Clippy so switching between them does not discard the
+# analysis cache. Do not also pass --config=ci-strip on the command line:
+# extra_rustc_flag is repeatable, so selecting it twice is a different
+# configuration.
 #
 # --noshow_progress is safe because workers background long commands and end
 # the turn instead of polling them. Do not add --ui_event_filters=-info or

@@ -24,7 +24,7 @@ fail() {
 # STEP_FLAGS into each other. Each optional argument is a VAR=value assignment.
 resolve_with() {
   (
-    unset CI_BAZEL_VERIFY_ONLY CI_BAZEL_CHECKLEFT CI_BAZEL_STEP_FLAGS CI_BAZEL_REAL_BUILD_IDENTITY
+    unset CI_BAZEL_VERIFY_ONLY CI_BAZEL_CHECKLEFT CI_BAZEL_STEP_FLAGS CI_BAZEL_REAL_BUILD_IDENTITY OS_TYPE
     local assign
     for assign in "$@"; do
       export "${assign?}"
@@ -50,17 +50,26 @@ expect_resolve() {
 
 expect_resolve "--compilation_mode=fastbuild" "default (unspecified)"
 expect_resolve "--config=ci-strip --compilation_mode=fastbuild --@rules_rust//rust/settings:pipelined_compilation=true --//tools/boss/installer:placeholder_build_identity=true" \
-  "CI_BAZEL_VERIFY_ONLY=1 matches bazel_verify_only" \
-  "CI_BAZEL_VERIFY_ONLY=1"
+  "CI_BAZEL_VERIFY_ONLY=1 on Darwin matches bazel_verify_only" \
+  "CI_BAZEL_VERIFY_ONLY=1" "OS_TYPE=darwin"
+expect_resolve "--config=ci-strip --compilation_mode=fastbuild --//tools/boss/installer:placeholder_build_identity=true" \
+  "CI_BAZEL_VERIFY_ONLY=1 on Linux omits pipelined compilation" \
+  "CI_BAZEL_VERIFY_ONLY=1" "OS_TYPE=linux"
 # The off switch drops only the placeholder build identity and nothing else.
 expect_resolve "--config=ci-strip --compilation_mode=fastbuild --@rules_rust//rust/settings:pipelined_compilation=true" \
-  "CI_BAZEL_REAL_BUILD_IDENTITY=1 restores the real build identity" \
-  "CI_BAZEL_VERIFY_ONLY=1" "CI_BAZEL_REAL_BUILD_IDENTITY=1"
+  "CI_BAZEL_REAL_BUILD_IDENTITY=1 restores the real build identity on Darwin" \
+  "CI_BAZEL_VERIFY_ONLY=1" "CI_BAZEL_REAL_BUILD_IDENTITY=1" "OS_TYPE=darwin"
+expect_resolve "--config=ci-strip --compilation_mode=fastbuild" \
+  "CI_BAZEL_REAL_BUILD_IDENTITY=1 on Linux still omits pipelined compilation" \
+  "CI_BAZEL_VERIFY_ONLY=1" "CI_BAZEL_REAL_BUILD_IDENTITY=1" "OS_TYPE=linux"
 # Only verify-only steps get the placeholder: checkleft and release steps build
 # binaries that may ship, and an explicit step flag set is used as given.
 expect_resolve "--compilation_mode=fastbuild --@rules_rust//rust/settings:pipelined_compilation=true" \
-  "CI_BAZEL_CHECKLEFT=1 selects shared fastbuild + pipelined configuration" \
-  "CI_BAZEL_CHECKLEFT=1"
+  "CI_BAZEL_CHECKLEFT=1 on Darwin selects shared fastbuild + pipelined configuration" \
+  "CI_BAZEL_CHECKLEFT=1" "OS_TYPE=darwin"
+expect_resolve "--compilation_mode=fastbuild" \
+  "CI_BAZEL_CHECKLEFT=1 on Linux selects fastbuild without pipelined compilation" \
+  "CI_BAZEL_CHECKLEFT=1" "OS_TYPE=linux"
 expect_resolve "--compilation_mode=opt" \
   "explicit CI_BAZEL_STEP_FLAGS wins" \
   "CI_BAZEL_STEP_FLAGS=--compilation_mode=opt"
@@ -98,7 +107,8 @@ cp "$flags_sh" "${flag_fixture}/bazel-step-flags.sh"
 } > "${flag_fixture}/ci-env.sh"
 
 base_flags="--config=ci-linux --experimental_disk_cache_gc_max_size=137G"
-verify_step_flags="--config=ci-strip --compilation_mode=fastbuild --@rules_rust//rust/settings:pipelined_compilation=true --//tools/boss/installer:placeholder_build_identity=true"
+verify_step_flags_linux="--config=ci-strip --compilation_mode=fastbuild --//tools/boss/installer:placeholder_build_identity=true"
+verify_step_flags_darwin="--config=ci-strip --compilation_mode=fastbuild --@rules_rust//rust/settings:pipelined_compilation=true --//tools/boss/installer:placeholder_build_identity=true"
 default_step_flags="--compilation_mode=fastbuild"
 
 # env -i prevents inherited functions or flags from masking missing wiring.
@@ -153,12 +163,19 @@ expect_exports() {
 
 # VERIFY_ONLY appends ci-strip to the build flags; query-safe REPOBIN_BAZEL_FLAGS
 # keeps the pre-append set so `bazel query` does not see a build-only config.
-expect_exports "VERIFY_ONLY exports" \
-  "${base_flags} ${verify_step_flags}" \
+# export_with defaults OS_TYPE=linux, so Linux omits pipelined compilation.
+expect_exports "VERIFY_ONLY exports (Linux)" \
+  "${base_flags} ${verify_step_flags_linux}" \
   "$base_flags" \
-  "$verify_step_flags" \
-  "$verify_step_flags" \
+  "$verify_step_flags_linux" \
+  "$verify_step_flags_linux" \
   "CI_BAZEL_VERIFY_ONLY=1"
+expect_exports "VERIFY_ONLY exports (Darwin)" \
+  "--config=ci-darwin --experimental_disk_cache_gc_max_size=137G ${verify_step_flags_darwin}" \
+  "--config=ci-darwin --experimental_disk_cache_gc_max_size=137G" \
+  "$verify_step_flags_darwin" \
+  "$verify_step_flags_darwin" \
+  "OS_TYPE=darwin" "CI_BAZEL_VERIFY_ONLY=1"
 
 # Default (no opt-in) must not inject ci-strip: release steps share CI_BAZEL_FLAGS.
 expect_exports "default exports" \
@@ -238,9 +255,13 @@ done
 
 # Check the resolved mode; the ci-env.sh wiring assertions above verify which
 # consumers receive these flags.
-checkleft_step_flags="$(resolve_with "CI_BAZEL_CHECKLEFT=1")"
-if [[ "$checkleft_step_flags" != *"--compilation_mode=fastbuild"* || "$checkleft_step_flags" != *"--@rules_rust//rust/settings:pipelined_compilation=true"* ]]; then
-  fail "checkleft step flags must include fastbuild and pipelined_compilation=true; got '${checkleft_step_flags}'"
+checkleft_darwin="$(resolve_with "CI_BAZEL_CHECKLEFT=1" "OS_TYPE=darwin")"
+if [[ "$checkleft_darwin" != *"--compilation_mode=fastbuild"* || "$checkleft_darwin" != *"--@rules_rust//rust/settings:pipelined_compilation=true"* ]]; then
+  fail "checkleft Darwin flags must include fastbuild and pipelined_compilation=true; got '${checkleft_darwin}'"
+fi
+checkleft_linux="$(resolve_with "CI_BAZEL_CHECKLEFT=1" "OS_TYPE=linux")"
+if [[ "$checkleft_linux" != *"--compilation_mode=fastbuild"* || "$checkleft_linux" == *"--@rules_rust//rust/settings:pipelined_compilation="* ]]; then
+  fail "checkleft Linux flags must include fastbuild and omit pipelined_compilation; got '${checkleft_linux}'"
 fi
 
 # REPOBIN.toml must dispatch checkleft through the opt-transitioned wrapper so
