@@ -1,5 +1,5 @@
 //! App RPC handlers and engine startup/shutdown composition.
-//! Timing probe linux-on-recompile.
+//! Timing probe on-wave-1.
 
 pub mod app;
 pub mod metrics_init;
