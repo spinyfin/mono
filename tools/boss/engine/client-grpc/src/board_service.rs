@@ -1320,7 +1320,9 @@ pub fn work_item_from_task(task: &boss_protocol::Task, root_card: Option<Navigat
         card: root_card,
         short_id: task.short_id.and_then(|id| u64::try_from(id).ok()),
         review_guide: None,
-        screenshots_available: task.has_attachments,
+        // Set by the phone GetWorkItem path after checking the revision
+        // chain. The generic mapper has no attachment-store authority.
+        screenshots_available: false,
         owner_questions: Vec::new(),
     }
 }

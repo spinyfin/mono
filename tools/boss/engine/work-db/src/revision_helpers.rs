@@ -2,8 +2,99 @@ use super::board_review_cache::BoardReviewCache;
 use super::*;
 use boss_protocol::ReviewStage;
 
+/// Creation-order R-numbers and the newest revision that has actually run
+/// for one chain root. The root itself is R0 and is omitted from
+/// `revision_seqs`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RevisionFamilyProjection {
+    pub revision_seqs: Vec<(String, u64)>,
+    pub current_revision_seq: u64,
+}
+
+impl RevisionFamilyProjection {
+    pub fn revision_seq(&self, work_item_id: &str) -> Option<u64> {
+        self.revision_seqs
+            .iter()
+            .find(|(id, _)| id == work_item_id)
+            .map(|(_, seq)| *seq)
+    }
+}
+
+/// The one R-numbering rule, shared by board projection and phone
+/// screenshots. `rows` are `(work_item_id, created_at)`. Callers provide a
+/// deterministic creation order for equal timestamps; the stable sort keeps
+/// it.
+fn number_revisions<'a>(rows: impl IntoIterator<Item = (&'a str, &'a str)>) -> Vec<(String, u64)> {
+    let mut rows: Vec<(&str, &str)> = rows.into_iter().collect();
+    rows.sort_by(|a, b| a.1.cmp(b.1));
+    rows.into_iter()
+        .enumerate()
+        .map(|(index, (id, _))| (id.to_owned(), (index + 1) as u64))
+        .collect()
+}
+
 #[work_db_boundary::instrument]
 impl WorkDb {
+    /// Read a chain's R-number map and current revision in one query on one
+    /// connection. Revision rows use the same archived-row rule as board
+    /// projection: deleted and archived revisions do not consume an R-number.
+    pub fn revision_family_projection(&self, chain_root_id: &str) -> Result<RevisionFamilyProjection> {
+        let conn = self.connect()?;
+        let mut stmt = conn.prepare(
+            "WITH RECURSIVE revision_family(id, created_at, row_id, depth) AS (
+               SELECT id, created_at, rowid, 0
+                 FROM tasks
+                WHERE parent_task_id = ?1 AND kind = 'revision'
+                  AND deleted_at IS NULL AND status != 'archived'
+               UNION ALL
+               SELECT t.id, t.created_at, t.rowid, rf.depth + 1
+                 FROM tasks t
+                 JOIN revision_family rf ON t.parent_task_id = rf.id
+                WHERE t.kind = 'revision' AND t.deleted_at IS NULL
+                  AND t.status != 'archived' AND rf.depth < 20
+             )
+             SELECT rf.id, rf.created_at,
+                    EXISTS(
+                        SELECT 1 FROM work_executions we
+                         WHERE we.work_item_id = rf.id
+                           AND we.kind = 'revision_implementation'
+                           AND we.started_at IS NOT NULL
+                           AND we.status NOT IN ('queued', 'ready', 'waiting_dependency', 'claimed')
+                    ) AS has_run
+               FROM revision_family rf
+              ORDER BY rf.created_at ASC, rf.row_id ASC",
+        )?;
+        let rows = stmt.query_map(params![chain_root_id], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, bool>(2)?,
+            ))
+        })?;
+        let mut revisions = Vec::new();
+        let mut has_run = std::collections::HashMap::new();
+        for row in rows {
+            let (id, created_at, ran) = row?;
+            has_run.insert(id.clone(), ran);
+            revisions.push((id, created_at));
+        }
+        let revision_seqs = number_revisions(
+            revisions
+                .iter()
+                .map(|(id, created_at)| (id.as_str(), created_at.as_str())),
+        );
+        let current_revision_seq = revision_seqs
+            .iter()
+            .filter(|(id, _)| has_run.get(id).copied().unwrap_or(false))
+            .map(|(_, seq)| *seq)
+            .max()
+            .unwrap_or(0);
+        Ok(RevisionFamilyProjection {
+            revision_seqs,
+            current_revision_seq,
+        })
+    }
+
     /// Last diagnosed conflict paths on the PR owned by this revision's root.
     /// These are context, not a substitute for a fresh mergeability probe.
     pub fn revision_conflicting_files(&self, task_id: &str) -> Result<Vec<String>> {
@@ -540,19 +631,19 @@ pub(crate) fn attach_revision_projections_with_context(
         })
         .collect();
 
-    // Group revision indices by root_id, sorted by created_at.
-    // Key: root_id → Vec<(created_at, Option<index into tasks>)> sorted by created_at.
-    // `None` entries represent hidden sibling revisions from `extra_context` so
-    // visible revisions retain the exact same 1-based `revision_seq` as the full tree.
-    let mut by_root: std::collections::HashMap<String, Vec<(String, Option<usize>)>> = std::collections::HashMap::new();
+    // Group every family revision by root, including hidden siblings from
+    // `extra_context`, so visible rows keep the full-tree R-numbers.
+    let mut by_root: std::collections::HashMap<String, Vec<(String, String, Option<usize>)>> =
+        std::collections::HashMap::new();
     for (idx, t) in tasks.iter().enumerate() {
         if t.kind == TaskKind::Revision
+            && t.status != TaskStatus::Archived
             && let Some((root_id, _)) = &root_info[idx]
         {
             by_root
                 .entry(root_id.clone())
                 .or_default()
-                .push((t.created_at.clone(), Some(idx)));
+                .push((t.id.clone(), t.created_at.clone(), Some(idx)));
         }
     }
     for row in extra_context {
@@ -560,19 +651,28 @@ pub(crate) fn attach_revision_projections_with_context(
             && !visible_task_ids.contains(&row.id)
             && let Some((root_id, _)) = chain_root(&row.id, &lookup)
         {
-            by_root.entry(root_id).or_default().push((row.created_at.clone(), None));
+            by_root
+                .entry(root_id)
+                .or_default()
+                .push((row.id.clone(), row.created_at.clone(), None));
         }
     }
-    for entries in by_root.values_mut() {
-        entries.sort_by(|a, b| a.0.cmp(&b.0)); // stable sort by created_at
-    }
 
-    // Build seq map: task index → 1-based sequence number.
+    // Build seq map: task index → 1-based sequence number, using the same
+    // creation-order numbering as the phone screenshot family projection.
     let mut seq_map: std::collections::HashMap<usize, i64> = std::collections::HashMap::new();
     for entries in by_root.values() {
-        for (seq_0, (_, maybe_idx)) in entries.iter().enumerate() {
-            if let Some(idx) = maybe_idx {
-                seq_map.insert(*idx, (seq_0 + 1) as i64);
+        let visible: std::collections::HashMap<&str, usize> = entries
+            .iter()
+            .filter_map(|(id, _, index)| index.map(|index| (id.as_str(), index)))
+            .collect();
+        for (id, seq) in number_revisions(
+            entries
+                .iter()
+                .map(|(id, created_at, _)| (id.as_str(), created_at.as_str())),
+        ) {
+            if let Some(index) = visible.get(id.as_str()) {
+                seq_map.insert(*index, seq as i64);
             }
         }
     }

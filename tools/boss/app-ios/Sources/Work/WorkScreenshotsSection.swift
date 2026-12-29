@@ -53,12 +53,16 @@ struct WorkScreenshotsSection: View {
         } header: {
             Text("Screenshots (\(screenshots.count))")
         }
+        .id("work-screenshots")
     }
 }
 
 private struct WorkScreenshotPreview: View {
-    private static let slot = CGSize(width: 132, height: 150)
+    private static let baseSlot = CGSize(width: 132, height: 150)
+    private static let accessibilitySlot = CGSize(width: 220, height: 210)
     private static let maxPixelSize = 540
+
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
 
     let currentRevisionSeq: Int?
     let screenshot: WorkScreenshot
@@ -77,10 +81,18 @@ private struct WorkScreenshotPreview: View {
         _model = State(initialValue: WorkScreenshotImageModel(screenshot: screenshot, board: board))
     }
 
+    private var slot: CGSize {
+        dynamicTypeSize.isAccessibilitySize ? Self.accessibilitySlot : Self.baseSlot
+    }
+
+    private var isAccessibilitySize: Bool {
+        dynamicTypeSize.isAccessibilitySize
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 5) {
             thumbnail
-                .frame(width: Self.slot.width, height: Self.slot.height)
+                .frame(width: slot.width, height: slot.height)
                 .background(Color.secondary.opacity(0.10))
                 .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
                 .contentShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
@@ -89,14 +101,14 @@ private struct WorkScreenshotPreview: View {
                 Text(revision)
                     .font(.caption2)
                     .foregroundStyle(.secondary)
-                    .lineLimit(1)
+                    .lineLimit(isAccessibilitySize ? 3 : 1)
             }
             Text(screenshot.displayTitle)
                 .font(.caption)
-                .lineLimit(2)
-                .frame(width: Self.slot.width, alignment: .leading)
+                .lineLimit(isAccessibilitySize ? 4 : 2)
+                .frame(width: slot.width, alignment: .leading)
         }
-        .frame(width: Self.slot.width, alignment: .leading)
+        .frame(width: slot.width, alignment: .leading)
         .accessibilityElement(children: .ignore)
         .accessibilityLabel(screenshot.accessibilityLabel)
         .accessibilityValue(accessibilityValue)
@@ -152,7 +164,7 @@ private struct WorkScreenshotPreview: View {
                     Text(date)
                         .font(.caption2)
                         .foregroundStyle(.secondary)
-                        .lineLimit(1)
+                        .lineLimit(isAccessibilitySize ? 2 : 1)
                 }
             }
         case .failed:

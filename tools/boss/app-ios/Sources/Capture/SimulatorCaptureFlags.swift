@@ -3,6 +3,7 @@ import SwiftUI
 enum CaptureScrollPosition: Equatable, Sendable {
     case middle
     case end
+    case screenshots
 }
 
 /// Presentation overrides the views read. Only Simulator screenshot fixtures

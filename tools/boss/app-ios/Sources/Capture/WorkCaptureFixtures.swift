@@ -285,13 +285,19 @@ struct FixtureBoardTransport: BoardTransport {
             response.currentRevisionSeq = 1
             response.screenshots = (0..<96).map { index in
                 let fromRevision = index % 4 == 0
-                return Self.screenshot(
+                var shot = Self.screenshot(
                     "scroll-\(index)",
                     caption: "Evidence \(index + 1)",
                     workItemID: fromRevision ? "fixture-revision-1" : "fixture-root",
                     revisionSeq: fromRevision ? 1 : nil,
                     seed: Double(index % 12) / 12.0
                 )
+                shot.mediaType = "jpeg"
+                shot.pixelWidth = 10_000
+                shot.pixelHeight = 10_000
+                shot.byteLen = UInt64(Self.fullSizeScrollByteCount(index: index))
+                shot.sourceName = "scroll-\(index).jpg"
+                return shot
             }
         case .loading:
             try await Task.sleep(for: .seconds(3600))
@@ -344,12 +350,7 @@ struct FixtureBoardTransport: BoardTransport {
             return Self.screenshotPNG(seed: seed)
         case .scrolling:
             let index = Int(screenshotID.split(separator: "-").last ?? "") ?? 0
-            var data = Self.screenshotPNG(seed: Double(index % 12) / 12.0)
-            let fullSize = 8 * 1024 * 1024
-            if data.count < fullSize {
-                data.append(Data(repeating: 0, count: fullSize - data.count))
-            }
-            return data
+            return Self.fullSizeScrollData(index: index)
         case .loading, .imageLoading:
             try await Task.sleep(for: .seconds(3600))
             return Data()
@@ -384,6 +385,132 @@ struct FixtureBoardTransport: BoardTransport {
         if let reclaimedAt { screenshot.reclaimedAt = reclaimedAt }
         if let revisionSeq { screenshot.revisionSeq = revisionSeq }
         return screenshot
+    }
+
+    /// A real 10,000 × 10,000 JPEG whose compressed form is just under the
+    /// 8 MiB attachment cap. The template is rendered once; each fetch gets
+    /// its own mutable copy with a distinct JPEG comment so the cache cannot
+    /// accidentally share the compressed bytes.
+    private static let fullSizeScrollJPEG: Data = loadFullSizeScrollJPEG()
+
+    private static func loadFullSizeScrollJPEG() -> Data {
+        let cacheDirectory = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0]
+        let cacheURL = cacheDirectory.appendingPathComponent("work-scroll-fixture-10000x10000-q58.jpg")
+        if let cached = try? Data(contentsOf: cacheURL), !cached.isEmpty {
+            return cached
+        }
+        let generated = makeFullSizeScrollJPEG()
+        try? generated.write(to: cacheURL, options: .atomic)
+        return generated
+    }
+
+    private static func fullSizeScrollData(index: Int) -> Data {
+        guard fullSizeScrollJPEG.count >= 2 else { return fullSizeScrollJPEG }
+        let comment = fullSizeScrollComment(index: index)
+        var data = Data()
+        data.reserveCapacity(fullSizeScrollJPEG.count + comment.count)
+        data.append(fullSizeScrollJPEG)
+        data.insert(contentsOf: comment, at: data.count - 2)
+        return data
+    }
+
+    private static func fullSizeScrollByteCount(index: Int) -> Int {
+        fullSizeScrollJPEG.count + fullSizeScrollComment(index: index).count
+    }
+
+    private static func fullSizeScrollComment(index: Int) -> Data {
+        let text = "boss-scroll-\(index)"
+        let length = text.utf8.count + 2
+        var comment = Data([0xFF, 0xFE, UInt8((length >> 8) & 0xFF), UInt8(length & 0xFF)])
+        comment.append(contentsOf: text.utf8)
+        return comment
+    }
+
+    private static func makeFullSizeScrollJPEG() -> Data {
+        let width = 10_000
+        let height = 10_000
+        let noiseWidth = 1_750
+        let noiseHeight = 4_000
+        guard let context = CGContext(
+            data: nil,
+            width: width,
+            height: height,
+            bitsPerComponent: 8,
+            bytesPerRow: 0,
+            space: CGColorSpaceCreateDeviceRGB(),
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ) else {
+            return Data()
+        }
+
+        context.setFillColor(CGColor(red: 0.92, green: 0.93, blue: 0.96, alpha: 1))
+        context.fill(CGRect(x: 0, y: 0, width: width, height: height))
+
+        var randomState: UInt64 = 0x1234_5678_9ABC_DEF0
+        func nextRandom() -> UInt64 {
+            randomState ^= randomState << 13
+            randomState ^= randomState >> 7
+            randomState ^= randomState << 17
+            return randomState
+        }
+
+        var pixels = [UInt8](repeating: 255, count: noiseWidth * noiseHeight * 4)
+        for index in stride(from: 0, to: pixels.count, by: 4) {
+            let value = UInt8(truncatingIfNeeded: nextRandom())
+            pixels[index] = value
+            pixels[index + 1] = UInt8(truncatingIfNeeded: value &+ 31)
+            pixels[index + 2] = UInt8(truncatingIfNeeded: value &+ 67)
+        }
+        let pixelData = Data(pixels)
+        if let provider = CGDataProvider(data: pixelData as CFData),
+           let noise = CGImage(
+               width: noiseWidth,
+               height: noiseHeight,
+               bitsPerComponent: 8,
+               bitsPerPixel: 32,
+               bytesPerRow: noiseWidth * 4,
+               space: CGColorSpaceCreateDeviceRGB(),
+               bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedLast.rawValue),
+               provider: provider,
+               decode: nil,
+               shouldInterpolate: false,
+               intent: .defaultIntent
+           )
+        {
+            context.draw(noise, in: CGRect(x: 0, y: 0, width: noiseWidth, height: noiseHeight))
+        }
+
+        context.setFillColor(CGColor(red: 0.1, green: 0.2, blue: 0.4, alpha: 1))
+        for row in 0..<40 {
+            context.fill(CGRect(
+                x: noiseWidth + 100,
+                y: 100 + row * 220,
+                width: width - noiseWidth - 200,
+                height: 70
+            ))
+        }
+        guard let image = context.makeImage() else {
+            return Data()
+        }
+
+        let output = NSMutableData()
+        guard let destination = CGImageDestinationCreateWithData(
+            output,
+            UTType.jpeg.identifier as CFString,
+            1,
+            nil
+        ) else {
+            return Data()
+        }
+        CGImageDestinationAddImage(
+            destination,
+            image,
+            [kCGImageDestinationLossyCompressionQuality: 0.58] as CFDictionary
+        )
+        guard CGImageDestinationFinalize(destination) else {
+            return Data()
+        }
+        return output as Data
     }
 
     private static func screenshotPNG(seed: Double) -> Data {

@@ -52,12 +52,32 @@ final class WorkScreenshotImageModel {
                 apply(startGeneration) {
                     if !Task.isCancelled { $0.state = .offline }
                 }
+            } catch let error as RPCError where error.code == .failedPrecondition {
+                await refreshRemovedState(startGeneration, originalError: error)
             } catch {
                 apply(startGeneration) {
                     if !Task.isCancelled {
                         $0.state = .failed(WorkPresentation.describe(error))
                     }
                 }
+            }
+        }
+    }
+
+    /// A failed precondition can mean retention removed this image after the
+    /// list loaded, or that a kill switch disabled the RPC. Refresh the list
+    /// and only show the removed state when the row actually has a tombstone.
+    private func refreshRemovedState(_ startGeneration: UInt64, originalError: RPCError) async {
+        let refreshed = try? await board.loadWorkItemScreenshots(workItemID: screenshot.workItemID)
+        let reclaimedAt = refreshed?.screenshots
+            .first(where: { $0.id == screenshot.id })?
+            .reclaimedAt
+        apply(startGeneration) {
+            guard !Task.isCancelled else { return }
+            if let reclaimedAt {
+                $0.state = .removed(reclaimedAt)
+            } else {
+                $0.state = .failed(WorkPresentation.describe(originalError))
             }
         }
     }

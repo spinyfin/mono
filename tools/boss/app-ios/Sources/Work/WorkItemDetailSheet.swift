@@ -377,7 +377,10 @@ struct WorkItemDetailSheet: View {
     }
 
     @ViewBuilder private var screenshotsSection: some View {
-        if screenshotCapability, workItem?.screenshotsAvailable == true {
+        if WorkPresentation.screenshotLoadDecision(
+            hasCapability: screenshotCapability,
+            screenshotsAvailable: workItem?.screenshotsAvailable == true
+        ) == .load {
             if let screenshots {
                 if !screenshots.isEmpty {
                     WorkScreenshotsSection(
@@ -579,7 +582,16 @@ struct WorkItemDetailSheet: View {
     private func loadScreenshots() async {
         screenshotsError = nil
         do {
-            let list = try await board.loadWorkItemScreenshots(workItemID: card.rootID)
+            let list = try await board.loadScreenshotsIfAvailable(
+                workItemID: card.rootID,
+                screenshotsAvailable: workItem?.screenshotsAvailable == true,
+                hasCapability: screenshotCapability
+            )
+            guard let list else {
+                screenshots = []
+                currentRevisionSeq = nil
+                return
+            }
             let ordered = WorkScreenshotOrdering.arrange(list.screenshots)
             currentRevisionSeq = list.currentRevisionSeq
             screenshots = ordered
@@ -603,7 +615,10 @@ struct WorkItemDetailSheet: View {
             screenshotCapability = await board.hasWorkItemScreenshotsCapability()
             hasOwnerQuestionsCapability = await board.hasOwnerQuestionsCapability()
             mergeController.applyLoaded(workItem: fetched, hasCapability: mergeCapable)
-            let shouldLoadScreenshots = fetched.screenshotsAvailable && screenshotCapability
+            let shouldLoadScreenshots = WorkPresentation.screenshotLoadDecision(
+                hasCapability: screenshotCapability,
+                screenshotsAvailable: fetched.screenshotsAvailable
+            ) == .load
             let shouldLoadGuide = WorkPresentation.guideFetchMoment(
                 section: displayCard.section,
                 hasCapability: hasCapability,
@@ -645,6 +660,9 @@ struct WorkItemDetailSheet: View {
         case .end:
             try? await Task.sleep(for: .milliseconds(150))
             captureScrollTarget = "work-detail-actions"
+        case .screenshots:
+            try? await Task.sleep(for: .milliseconds(150))
+            captureScrollTarget = "work-screenshots"
         case nil:
             break
         }

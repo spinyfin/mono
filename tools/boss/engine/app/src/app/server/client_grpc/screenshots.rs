@@ -50,60 +50,14 @@ impl AppBoardRuntime {
         }
     }
 
-    /// Creation-order R-numbers for a family (root is omitted; first
-    /// revision is 1). Independent of board merge-folding on `get_work_item`.
-    fn family_revision_seqs(&self, root_id: &str) -> Vec<(String, u64)> {
-        let Ok(boss_protocol::WorkItem::Task(root) | boss_protocol::WorkItem::Chore(root)) =
-            self.state.work_db.get_work_item(root_id)
-        else {
-            return Vec::new();
-        };
-        let Ok(revisions) = self
-            .state
-            .work_db
-            .list_revisions(&root.product_id, None, false, Some(root_id))
-        else {
-            return Vec::new();
-        };
-        revisions
-            .into_iter()
-            .enumerate()
-            .map(|(index, revision)| (revision.id, (index + 1) as u64))
-            .collect()
-    }
-
-    fn revision_seq_for(&self, root_id: &str, work_item_id: &str) -> Option<u64> {
-        self.family_revision_seqs(root_id)
-            .into_iter()
-            .find(|(id, _)| id == work_item_id)
-            .map(|(_, seq)| seq)
-    }
-
-    /// True when this revision has actually run: a `revision_implementation`
-    /// execution that left the pre-run queue (ready / waiting-dependency /
-    /// claimed) and has a start timestamp. A queued second revision is born
-    /// with a `waiting_dependency` row and must not move `current_revision_seq`.
-    fn revision_has_run(&self, work_item_id: &str) -> bool {
-        self.state
-            .work_db
-            .list_executions(Some(work_item_id))
-            .ok()
-            .is_some_and(|executions| {
-                executions.iter().any(|execution| {
-                    execution.kind == boss_protocol::ExecutionKind::RevisionImplementation
-                        && execution.started_at.is_some()
-                        && !execution.status.is_pre_run()
-                })
-            })
-    }
-
-    fn current_revision_seq_for(&self, root_id: &str) -> u64 {
-        self.family_revision_seqs(root_id)
-            .into_iter()
-            .filter(|(id, _)| self.revision_has_run(id))
-            .map(|(_, seq)| seq)
-            .max()
-            .unwrap_or(0)
+    fn screenshot_revision_projection(
+        &self,
+        root_id: &str,
+    ) -> Result<boss_work_db::RevisionFamilyProjection, Box<boss_client_grpc::Status>> {
+        self.state.work_db.revision_family_projection(root_id).map_err(|error| {
+            tracing::error!(%error, root_id, "failed to project revision screenshot metadata");
+            Box::new(boss_client_grpc::Status::internal("revision metadata is unavailable"))
+        })
     }
 
     /// Whether `GetWorkItem` should report screenshot evidence for this
@@ -136,8 +90,9 @@ impl AppBoardRuntime {
         let work_item_id = work_item_id.to_owned();
         tokio::task::spawn_blocking(move || {
             let root_id = runtime.screenshot_family_root(&work_item_id)?;
-            let current_revision_seq = runtime.current_revision_seq_for(&root_id);
-            let family_seqs = runtime.family_revision_seqs(&root_id);
+            let projection = runtime.screenshot_revision_projection(&root_id)?;
+            let current_revision_seq = projection.current_revision_seq;
+            let revision_seqs: std::collections::HashMap<String, u64> = projection.revision_seqs.into_iter().collect();
             let attachments = runtime
                 .state
                 .work_db
@@ -146,7 +101,6 @@ impl AppBoardRuntime {
                     tracing::error!(%error, work_item_id, "failed to list screenshots for client gRPC");
                     Box::new(boss_client_grpc::Status::internal("screenshot storage is unavailable"))
                 })?;
-            let revision_seqs: std::collections::HashMap<String, u64> = family_seqs.into_iter().collect();
             let screenshots = attachments
                 .iter()
                 .map(|attachment| {
@@ -200,7 +154,9 @@ impl AppBoardRuntime {
                     "screenshot was removed by retention",
                 )));
             }
-            let revision_seq = runtime.revision_seq_for(&root_id, &attachment.work_item_id);
+            let revision_seq = runtime
+                .screenshot_revision_projection(&root_id)?
+                .revision_seq(&attachment.work_item_id);
             let metadata = runtime.screenshot_metadata(&attachment, revision_seq);
             let path = runtime
                 .state

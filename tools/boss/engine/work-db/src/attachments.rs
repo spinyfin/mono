@@ -306,6 +306,31 @@ impl WorkDb {
         rows.map(|r| r.map_err(Into::into)).collect()
     }
 
+    /// Whether a chain has any attachment row, without loading the rows.
+    /// Reclaimed tombstones count: the phone still shows them as removed
+    /// evidence, so the section must remain visible.
+    pub fn has_work_attachments_for_chain(&self, chain_root_id: &str) -> Result<bool> {
+        let conn = self.connect()?;
+        let exists: bool = conn.query_row(
+            "WITH RECURSIVE chain(id, depth) AS (
+               SELECT ?1, 0
+               UNION ALL
+               SELECT t.id, chain.depth + 1
+                 FROM tasks t
+                 JOIN chain ON t.parent_task_id = chain.id
+                WHERE t.kind = 'revision' AND t.deleted_at IS NULL
+                  AND chain.depth < 64
+             )
+             SELECT EXISTS(
+                 SELECT 1 FROM work_attachments
+                  WHERE work_item_id IN (SELECT id FROM chain)
+             )",
+            params![chain_root_id],
+            |row| row.get(0),
+        )?;
+        Ok(exists)
+    }
+
     /// Every attachment in the install, newest first. Backs
     /// `bossctl attachments list`, which reads `state.db` directly and must
     /// work when the engine is wedged.
@@ -499,6 +524,31 @@ mod tests {
         assert_eq!(listed[0].caption, "after the fix");
         assert!(listed.iter().all(|a| a.reclaimed_at.is_none()));
         assert!(listed.iter().all(|a| a.id.starts_with("atc_")));
+    }
+
+    #[test]
+    fn chain_attachment_existence_counts_tombstones_without_loading_rows() {
+        let (_dir, db) = open_db();
+        let (execution_id, work_item_id) = seed(&db);
+        assert!(!db.has_work_attachments_for_chain(&work_item_id).unwrap());
+
+        let stored = db
+            .submit_work_attachment(SubmitAttachmentInput {
+                execution_id: &execution_id,
+                work_item_id: &work_item_id,
+                image: &image("existence"),
+                caption: "evidence",
+            })
+            .unwrap()
+            .unwrap();
+        assert!(db.has_work_attachments_for_chain(&work_item_id).unwrap());
+
+        db.mark_attachments_reclaimed(std::slice::from_ref(&stored.attachment.id))
+            .unwrap();
+        assert!(
+            db.has_work_attachments_for_chain(&work_item_id).unwrap(),
+            "a reclaimed screenshot is still listable evidence"
+        );
     }
 
     #[test]

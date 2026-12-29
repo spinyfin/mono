@@ -1357,6 +1357,62 @@ fn attach_revision_projections_non_revision_tasks_unaffected() {
 }
 
 #[test]
+fn revision_family_projection_numbers_once_and_tracks_started_revisions() {
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("revision-family-projection")).unwrap();
+    let product_id = make_revision_product(&db, "family-projection");
+    let root_id = make_in_review_chore(&db, &product_id, "https://github.com/spinyfin/mono/pull/101");
+    let checker = FakePrStateChecker::always(PrOpenState::Open);
+    let r1 = db.create_revision(revision_input(&root_id), &checker).unwrap();
+    let r2 = db.create_revision(revision_input(&root_id), &checker).unwrap();
+    let r3 = db.create_revision(revision_input(&root_id), &checker).unwrap();
+
+    let initial = db.revision_family_projection(&root_id).unwrap();
+    assert_eq!(
+        initial.revision_seqs,
+        vec![(r1.id.clone(), 1), (r2.id.clone(), 2), (r3.id.clone(), 3)]
+    );
+    assert_eq!(initial.current_revision_seq, 0);
+    assert_eq!(initial.revision_seq(&r2.id), Some(2));
+
+    db.create_execution(
+        CreateExecutionInput::builder()
+            .work_item_id(r1.id.clone())
+            .kind(ExecutionKind::RevisionImplementation)
+            .status(ExecutionStatus::Running)
+            .started_at("1")
+            .build(),
+    )
+    .unwrap();
+    db.create_execution(
+        CreateExecutionInput::builder()
+            .work_item_id(r2.id.clone())
+            .kind(ExecutionKind::RevisionImplementation)
+            .status(ExecutionStatus::Cancelled)
+            .build(),
+    )
+    .unwrap();
+
+    let after_run = db.revision_family_projection(&root_id).unwrap();
+    assert_eq!(after_run.current_revision_seq, 1);
+    assert_eq!(after_run.revision_seq(&r3.id), Some(3));
+
+    let conn = db.connect().unwrap();
+    conn.execute(
+        "UPDATE tasks SET status = 'archived' WHERE id = ?1",
+        rusqlite::params![r2.id],
+    )
+    .unwrap();
+    drop(conn);
+    let after_archive = db.revision_family_projection(&root_id).unwrap();
+    assert_eq!(
+        after_archive.revision_seqs,
+        vec![(r1.id.clone(), 1), (r3.id.clone(), 2)],
+        "archived revisions neither keep nor consume an R-number"
+    );
+    assert_eq!(after_archive.current_revision_seq, 1);
+}
+
+#[test]
 fn get_work_tree_includes_revision_seq_and_pr_url() {
     // End-to-end: get_work_tree must populate revision projections.
     let db = crate::test_support::open_with_cached_schema(temp_db_path("revision-projections-work-tree")).unwrap();
