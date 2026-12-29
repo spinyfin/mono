@@ -1824,7 +1824,7 @@ mod tests {
         let execution_id = create_old_execution(db, &work_item_id);
         db.start_execution_run(&execution_id, "agent", "repo", "lease", "ws", "/tmp/ws")
             .unwrap();
-        boss_work_db::test_support::force_execution_status_for_test(&db, &work_item_id, ExecutionStatus::WaitingHuman)
+        boss_work_db::test_support::force_execution_status_for_test(db, &work_item_id, ExecutionStatus::WaitingHuman)
             .unwrap();
         // `start_execution_run` re-stamps `started_at` to now; push it back
         // outside the grace window again.
