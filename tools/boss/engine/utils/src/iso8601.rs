@@ -40,8 +40,7 @@ pub fn try_format_epoch_iso8601(epoch_secs: i64) -> Option<String> {
 /// in the future relative to `now_secs`.
 ///
 /// Covers all ages (minutes through years) so callers do not need a
-/// local-timezone absolute formatter — the workspace chrono dep is built
-/// without the `clock` feature, so `chrono::Local` is unavailable.
+/// local-timezone absolute formatter.
 pub fn format_elapsed_ago(epoch_secs: i64, now_secs: i64) -> Option<String> {
     let elapsed = now_secs.checked_sub(epoch_secs)?;
     if elapsed < 0 {
