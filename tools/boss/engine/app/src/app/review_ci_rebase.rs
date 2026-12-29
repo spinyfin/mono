@@ -369,7 +369,7 @@ pub(super) async fn handle_ci_failure_merge_rebase(ctx: CiFailureMergeRebaseCont
                         &sink,
                         &request_id,
                         &work_item_id,
-                        boss_client_grpc::ClientMergeRefusalReason::ConflictMaintenanceDisabled,
+                        boss_client_grpc::ClientMergeRefusalReason::RepairInProgress,
                         "Boss is resolving conflicts on this PR; click Merge again once it finishes.".to_owned(),
                     );
                 }
@@ -875,14 +875,30 @@ async fn arm_after_ci_rebase(args: ArmAfterCiRebaseArgs, after_rebase: AfterReba
 
 /// Create (or stamp) an active Trunk intent in `boss:superseded_by_conflict`
 /// so the existing cancel/resubmit path submits after the conflict fix lands.
+#[derive(Debug)]
+pub(super) enum TrunkConflictIntentError {
+    InvalidPr(String),
+    OtherActivePr(String),
+    Storage(String),
+}
+
+impl std::fmt::Display for TrunkConflictIntentError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::InvalidPr(message) | Self::Storage(message) => f.write_str(message),
+            Self::OtherActivePr(url) => write!(f, "merge_when_ready: a trunk merge intent is already active for {url}"),
+        }
+    }
+}
+
 pub(super) fn ensure_trunk_intent_superseded_by_conflict(
     work_db: &WorkDb,
     work_item_id: &str,
     pr_url: &str,
     target_branch: &str,
-) -> Result<(), String> {
+) -> Result<(), TrunkConflictIntentError> {
     let coords = boss_engine_merge_poller::trunk_merge::parse_trunk_pr_coordinates(pr_url)
-        .map_err(|err| format!("merge_when_ready: {err}"))?;
+        .map_err(|err| TrunkConflictIntentError::InvalidPr(format!("merge_when_ready: {err}")))?;
     let sentinel = boss_engine_merge_poller::trunk_merge::TRUNK_INTENT_SUPERSEDED_BY_CONFLICT;
     let insert_input = boss_work_db::TrunkMergeIntentInsertInput::builder()
         .work_item_id(work_item_id)
@@ -897,15 +913,18 @@ pub(super) fn ensure_trunk_intent_superseded_by_conflict(
         Ok(None) => {
             let active = work_db
                 .get_active_trunk_merge_intent(work_item_id)
-                .map_err(|err| format!("merge_when_ready: failed to load active trunk merge intent: {err}"))?
+                .map_err(|err| {
+                    TrunkConflictIntentError::Storage(format!(
+                        "merge_when_ready: failed to load active trunk merge intent: {err}"
+                    ))
+                })?
                 .ok_or_else(|| {
-                    "merge_when_ready: could not record a trunk merge intent for conflict continuation".to_owned()
+                    TrunkConflictIntentError::Storage(
+                        "merge_when_ready: could not record a trunk merge intent for conflict continuation".to_owned(),
+                    )
                 })?;
             if active.pr_url != pr_url {
-                return Err(format!(
-                    "merge_when_ready: a trunk merge intent is already active for {}",
-                    active.pr_url
-                ));
+                return Err(TrunkConflictIntentError::OtherActivePr(active.pr_url));
             }
             // A review hold already owns the cancel and the resubmit, and
             // settling it waits for the conflict to be resolved too.
@@ -927,7 +946,9 @@ pub(super) fn ensure_trunk_intent_superseded_by_conflict(
                 work_db
                     .record_trunk_merge_intent_state(&active.id, sentinel)
                     .map_err(|err| {
-                        format!("merge_when_ready: could not mark trunk merge intent superseded-by-conflict: {err}")
+                        TrunkConflictIntentError::Storage(format!(
+                            "merge_when_ready: could not mark trunk merge intent superseded-by-conflict: {err}"
+                        ))
                     })?;
             }
             let confirmed = work_db
@@ -936,14 +957,16 @@ pub(super) fn ensure_trunk_intent_superseded_by_conflict(
                 .flatten()
                 .is_some_and(|intent| intent.last_trunk_state.as_deref() == Some(sentinel));
             if !confirmed {
-                return Err(
+                return Err(TrunkConflictIntentError::Storage(
                     "merge_when_ready: could not mark trunk merge intent superseded-by-conflict for continuation"
                         .to_owned(),
-                );
+                ));
             }
             Ok(())
         }
-        Err(err) => Err(format!("merge_when_ready: failed to record trunk merge intent: {err}")),
+        Err(err) => Err(TrunkConflictIntentError::Storage(format!(
+            "merge_when_ready: failed to record trunk merge intent: {err}"
+        ))),
     }
 }
 

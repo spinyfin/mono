@@ -1310,6 +1310,7 @@ mod phone_merge_tests {
         calls: StdMutex<Vec<(String, Option<String>)>>,
         next_reply: StdMutex<Option<ScriptedDirectReply>>,
         hold_gate: Option<Arc<tokio::sync::Notify>>,
+        entered: Option<Arc<tokio::sync::Notify>>,
     }
 
     impl ScriptedDirectMergeExecutor {
@@ -1349,6 +1350,9 @@ mod phone_merge_tests {
                 .lock()
                 .unwrap()
                 .push((pr_url.to_owned(), expected_head_sha.map(str::to_owned)));
+            if let Some(entered) = &self.entered {
+                entered.notify_one();
+            }
             if let Some(gate) = &self.hold_gate {
                 gate.notified().await;
             }
@@ -1372,6 +1376,9 @@ mod phone_merge_tests {
     ) -> (Arc<ServerState>, Arc<AppBoardRuntime>, tempfile::TempDir) {
         let (state, dir) = test_server_state_with_overrides(ServerStateOverrides {
             direct_merge_executor: Some(executor),
+            merge_probe: Some(Arc::new(PhoneHeadProbe {
+                head: Some("sha-repair"),
+            })),
             ..Default::default()
         });
         let (changes_tx, _) = tokio::sync::broadcast::channel(BOARD_CHANGE_CHANNEL_CAPACITY);
@@ -1483,7 +1490,260 @@ mod phone_merge_tests {
             ClientMergeRefusalReason::QueueWithdrawalPending => Some("queue_withdrawal_pending"),
             ClientMergeRefusalReason::MergeMechanismUnavailable => Some("merge_mechanism_unavailable"),
             ClientMergeRefusalReason::GithubRefused => Some("github_refused"),
+            ClientMergeRefusalReason::RepairInProgress => Some("repair_in_progress"),
         }
+    }
+
+    struct PhoneHeadProbe {
+        head: Option<&'static str>,
+    }
+
+    #[async_trait::async_trait]
+    impl boss_engine_merge_poller::MergeProbe for PhoneHeadProbe {
+        async fn probe(&self, pr_url: &str) -> anyhow::Result<boss_engine_merge_poller::PrLifecycleProbe> {
+            use boss_engine_merge_poller::{PrLifecycleProbe, PrLifecycleState};
+            let head = self.head.ok_or_else(|| anyhow::anyhow!("probe unavailable"))?;
+            Ok(PrLifecycleProbe::builder()
+                .url(pr_url)
+                .state(PrLifecycleState::Open(boss_engine_merge_poller::OpenPrStatus::clean()))
+                .head_ref_oid(head)
+                .review(boss_engine_merge_poller::PrReviewState::Approved { reviewers: Vec::new() })
+                .labels(Vec::new())
+                .build())
+        }
+        async fn is_pr_behind_base(
+            &self,
+            _pr_url: &str,
+            _probe: &boss_engine_merge_poller::PrLifecycleProbe,
+        ) -> anyhow::Result<bool> {
+            Ok(true)
+        }
+    }
+
+    #[tokio::test]
+    async fn phone_merge_trunk_checks_live_head_before_recording_even_with_standing_intent() {
+        use wiremock::matchers::method;
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+        for (cached, live, standing, expected_reason) in [
+            (
+                "old-head",
+                Some("new-head"),
+                false,
+                ClientMergeRefusalReason::HeadChanged,
+            ),
+            (
+                "new-head",
+                Some("new-head"),
+                true,
+                ClientMergeRefusalReason::HeadChanged,
+            ),
+            (
+                "old-head",
+                Some("new-head"),
+                true,
+                ClientMergeRefusalReason::HeadChanged,
+            ),
+            ("old-head", None, false, ClientMergeRefusalReason::HeadUnknown),
+        ] {
+            let queue = MockServer::start().await;
+            Mock::given(method("POST"))
+                .respond_with(ResponseTemplate::new(200))
+                .expect(0)
+                .mount(&queue)
+                .await;
+            let trunk_client = boss_trunk_client::TrunkClient::new(
+                Arc::new(boss_trunk_client::StaticTokenProvider::new("fake-token")),
+                boss_trunk_client::CallConfig::new(std::time::Duration::from_secs(5)).with_base_url(queue.uri()),
+            );
+            let (state, _dir) = test_server_state_with_overrides(ServerStateOverrides {
+                trunk_client: Some(trunk_client),
+                merge_probe: Some(Arc::new(PhoneHeadProbe { head: live })),
+                ..Default::default()
+            });
+            let (changes_tx, _) = tokio::sync::broadcast::channel(BOARD_CHANGE_CHANNEL_CAPACITY);
+            let (watch_tx, _) = tokio::sync::mpsc::unbounded_channel();
+            let runtime = AppBoardRuntime {
+                auth: boss_client_auth::ClientAuthStore::open((*state.work_db).clone()).unwrap(),
+                state: state.clone(),
+                merge_idempotency: Arc::default(),
+                changes_tx,
+                watch_tx,
+            };
+            let product =
+                create_test_product_with_repo(&state.work_db, "trunk-head", Some("git@github.com:spinyfin/mono.git"));
+            state
+                .work_db
+                .set_product_merge_mechanism(&product.id, Some("trunk_queue"))
+                .unwrap();
+            let root = seed_ready_chore(&state.work_db, &product.id, 450, Some(cached));
+            let pr = "https://github.com/spinyfin/mono/pull/450";
+            state
+                .work_db
+                .record_draft_pr_intent_for_execution(&root, false, None, Some("feature"))
+                .unwrap();
+            if standing {
+                state.work_db.record_merge_intent(&root, pr, Some("old-head")).unwrap();
+            }
+            let response = runtime
+                .merge_when_ready(
+                    pair_ios_caller(&runtime),
+                    ClientMergeWhenReadyRequest {
+                        work_item_id: root.clone(),
+                        client_request_id: "trunk-head".into(),
+                        expected_head_sha: "old-head".into(),
+                    },
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.outcome, i32::from(ClientMergeOutcome::Refused));
+            assert_eq!(response.refusal_reason, i32::from(expected_reason));
+            assert!(state.work_db.get_active_trunk_merge_intent(&root).unwrap().is_none());
+            queue.verify().await;
+        }
+    }
+
+    #[tokio::test]
+    async fn phone_merge_continuation_adopted_head_is_still_the_same_request() {
+        let executor = ScriptedDirectMergeExecutor::new();
+        let (state, runtime, _dir) = setup_runtime_with_executor(executor.clone());
+        let product =
+            create_test_product_with_repo(&state.work_db, "adopted-head", Some("git@github.com:spinyfin/mono.git"));
+        let root = seed_ready_chore(&state.work_db, &product.id, 453, Some("adopted-head"));
+        let intent = state
+            .work_db
+            .record_merge_intent(
+                &root,
+                "https://github.com/spinyfin/mono/pull/453",
+                Some("approved-head"),
+            )
+            .unwrap();
+        state
+            .work_db
+            .record_merge_intent_rearm(&intent.id, "adopted-head")
+            .unwrap();
+        let response = runtime
+            .merge_when_ready(
+                pair_ios_caller(&runtime),
+                ClientMergeWhenReadyRequest {
+                    work_item_id: root,
+                    client_request_id: "adopted".into(),
+                    expected_head_sha: "adopted-head".into(),
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.outcome, i32::from(ClientMergeOutcome::AlreadyRequested));
+        assert_eq!(executor.call_count(), 0);
+    }
+
+    #[tokio::test]
+    async fn phone_merge_mac_repeats_rearm_and_stale_phone_intents_refuse() {
+        let executor = ScriptedDirectMergeExecutor::new();
+        let (state, runtime, _dir) = setup_runtime_with_executor(executor.clone());
+        let product =
+            create_test_product_with_repo(&state.work_db, "repeat-head", Some("git@github.com:spinyfin/mono.git"));
+        let root = seed_ready_chore(&state.work_db, &product.id, 451, Some("old-head"));
+        for _ in 0..2 {
+            assert!(matches!(
+                mac_merge(&state, &root).await,
+                FrontendEvent::MergeWhenReadyAccepted { .. }
+            ));
+        }
+        assert_eq!(executor.call_count(), 2);
+        seed_ready_head(&state, &root, "new-head");
+        let response = runtime
+            .merge_when_ready(
+                pair_ios_caller(&runtime),
+                ClientMergeWhenReadyRequest {
+                    work_item_id: root.clone(),
+                    client_request_id: "stale-head".into(),
+                    expected_head_sha: "old-head".into(),
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            response.refusal_reason,
+            i32::from(ClientMergeRefusalReason::HeadChanged)
+        );
+        assert_eq!(response.outcome, i32::from(ClientMergeOutcome::Refused));
+        assert_eq!(executor.call_count(), 2);
+        executor.set_next_failure(MergeFailure::HeadChanged);
+        let new_head_request = runtime
+            .merge_when_ready(
+                pair_ios_caller(&runtime),
+                ClientMergeWhenReadyRequest {
+                    work_item_id: root,
+                    client_request_id: "new-head".into(),
+                    expected_head_sha: "new-head".into(),
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(new_head_request.outcome, i32::from(ClientMergeOutcome::Refused));
+        assert_eq!(
+            new_head_request.refusal_reason,
+            i32::from(ClientMergeRefusalReason::HeadChanged)
+        );
+        assert_eq!(executor.call_count(), 3);
+    }
+
+    fn seed_ready_head(state: &ServerState, root: &str, head: &str) {
+        state
+            .work_db
+            .update_task_pr_poll_state(
+                root,
+                PrPollStateInput {
+                    caller: "phone_merge_test",
+                    ci_required_state: "success",
+                    review_required_state: "approved",
+                    pr_mergeable_state: "mergeable",
+                    pr_head_sha: Some(head),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn phone_merge_cancelled_rpc_retries_without_a_second_direct_execution() {
+        let gate = Arc::new(tokio::sync::Notify::new());
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let executor = Arc::new(ScriptedDirectMergeExecutor {
+            entered: Some(entered.clone()),
+            hold_gate: Some(gate.clone()),
+            ..Default::default()
+        });
+        let (state, runtime, _dir) = setup_runtime_with_executor(executor.clone());
+        let product = create_test_product_with_repo(
+            &state.work_db,
+            "cancelled-rpc",
+            Some("git@github.com:spinyfin/mono.git"),
+        );
+        let root = seed_ready_chore(&state.work_db, &product.id, 452, Some("head"));
+        let caller = pair_ios_caller(&runtime);
+        let request = ClientMergeWhenReadyRequest {
+            work_item_id: root,
+            client_request_id: "cancelled".into(),
+            expected_head_sha: "head".into(),
+        };
+        let first = {
+            let runtime = runtime.clone();
+            let caller = caller.clone();
+            let request = request.clone();
+            tokio::spawn(async move { runtime.merge_when_ready(caller, request).await })
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(5), entered.notified())
+            .await
+            .unwrap();
+        first.abort();
+        assert!(first.await.unwrap_err().is_cancelled());
+        gate.notify_one();
+        let retried = runtime.merge_when_ready(caller.clone(), request.clone()).await.unwrap();
+        let replayed = runtime.merge_when_ready(caller, request).await.unwrap();
+        assert_eq!(retried, replayed);
+        assert_eq!(retried.outcome, i32::from(ClientMergeOutcome::Accepted));
+        assert_eq!(executor.call_count(), 1);
     }
 
     #[tokio::test]
@@ -1921,6 +2181,34 @@ mod phone_merge_tests {
         let gh_refused = seed_ready_chore(&state.work_db, &product.id, 227, Some("sha-227"));
         executor.set_next_failure(MergeFailure::BranchRules);
         expect_refused(gh_refused, "sha-227", ClientMergeRefusalReason::GithubRefused).await;
+
+        // A separate running repair is different from disabled maintenance.
+        state.work_db.set_merge_conflict_engine_owned(false).unwrap();
+        let repairing = seed_ready_chore(&state.work_db, &product.id, 228, Some("sha-repair"));
+        state
+            .work_db
+            .connect()
+            .unwrap()
+            .execute(
+                "UPDATE tasks SET status = 'blocked', blocked_reason = 'ci_failure' WHERE id = ?1",
+                [&repairing],
+            )
+            .unwrap();
+        state
+            .work_db
+            .insert_conflict_resolution(boss_work_db::ConflictResolutionInsertInput {
+                product_id: product.id.clone(),
+                work_item_id: repairing.clone(),
+                pr_url: "https://github.com/spinyfin/mono/pull/228".into(),
+                pr_number: 228,
+                head_branch: "feature".into(),
+                base_branch: "main".into(),
+                base_sha_at_trigger: Some("base".into()),
+                head_sha_before: Some("sha-repair".into()),
+            })
+            .unwrap()
+            .unwrap();
+        expect_refused(repairing, "sha-repair", ClientMergeRefusalReason::RepairInProgress).await;
 
         // Verify every defined non-Unspecified enum number was exercised.
         let mut num = 1i32;

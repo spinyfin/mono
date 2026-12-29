@@ -43,9 +43,15 @@ pub fn retain_in_ready_section(task: &Task) -> bool {
 /// Compute the typed [`WorkItemMerge`] summary for `task`.
 pub fn work_item_merge_from_task(task: &Task, facts: &BoardMergeFacts) -> WorkItemMerge {
     let pr_head_sha = facts.pr_head_shas.get(&task.id).cloned();
+    let attempt_id = task
+        .merge_intent
+        .as_ref()
+        .map(|intent| intent.id.clone())
+        .unwrap_or_default();
 
     if is_merged(task) {
         return WorkItemMerge {
+            attempt_id,
             state: MergeState::Merged.into(),
             waiting_on: MergeWaitReason::Unspecified.into(),
             drop_reason: MergeDropReason::Unspecified.into(),
@@ -77,6 +83,7 @@ pub fn work_item_merge_from_task(task: &Task, facts: &BoardMergeFacts) -> WorkIt
             (false, MergeRefusalReason::Unspecified, String::new())
         };
         return WorkItemMerge {
+            attempt_id,
             state: state.into(),
             waiting_on: waiting_on.into(),
             drop_reason: MergeDropReason::Unspecified.into(),
@@ -98,6 +105,7 @@ pub fn work_item_merge_from_task(task: &Task, facts: &BoardMergeFacts) -> WorkIt
         let drop_reason = classify_drop_reason(task);
         let detail = clean_popover_text(task, "The previous merge request ended before merging.");
         return WorkItemMerge {
+            attempt_id,
             state: MergeState::DroppedOut.into(),
             waiting_on: MergeWaitReason::Unspecified.into(),
             drop_reason: drop_reason.into(),
@@ -110,6 +118,7 @@ pub fn work_item_merge_from_task(task: &Task, facts: &BoardMergeFacts) -> WorkIt
     }
 
     WorkItemMerge {
+        attempt_id,
         state: MergeState::None.into(),
         waiting_on: MergeWaitReason::Unspecified.into(),
         drop_reason: MergeDropReason::Unspecified.into(),
@@ -317,16 +326,6 @@ fn classify_drop_reason(task: &Task) -> MergeDropReason {
             .as_ref()
             .is_some_and(|p| p.ended_request.is_some() || p.repair_review.is_some())
         {
-            return MergeDropReason::PrChanged;
-        }
-        let detail = intent.detail.as_deref().unwrap_or("").to_ascii_lowercase();
-        if detail.contains("conflict") {
-            return MergeDropReason::Conflict;
-        }
-        if detail.contains("check") || detail.contains("ci") {
-            return MergeDropReason::ChecksFailed;
-        }
-        if detail.contains("changed") {
             return MergeDropReason::PrChanged;
         }
     }
@@ -597,6 +596,27 @@ mod tests {
         assert!(!merge.can_merge);
         assert_eq!(merge.refusal_reason, i32::from(MergeRefusalReason::HeadUnknown));
         assert!(!merge.refusal_detail.is_empty());
+    }
+
+    #[test]
+    fn dropout_copy_does_not_classify_reason_and_attempt_identity_survives() {
+        let mut task = base_ready_task();
+        task.merge_intent = Some(
+            MergeIntent::builder()
+                .id("attempt-stable")
+                .work_item_id("task_1")
+                .pr_url("https://github.com/spinyfin/mono/pull/42")
+                .status(MERGE_INTENT_LAPSED)
+                .reason("unknown-reason")
+                .detail("An owner decision changed conflict checks.")
+                .requested_at("1")
+                .ended_at("2")
+                .build(),
+        );
+        let facts = facts_with_head("sha-123");
+        let merge = work_item_merge_from_task(&task, &facts);
+        assert_eq!(merge.drop_reason, i32::from(MergeDropReason::RemovedFromQueue));
+        assert_eq!(merge.attempt_id, "attempt-stable");
     }
 
     #[test]

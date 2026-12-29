@@ -1,0 +1,9 @@
+[package]
+name = "boss-merge-request"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+boss-protocol-client = { path = "../../protocol-client" }
+tokio = { workspace = true }
+tonic = { workspace = true }

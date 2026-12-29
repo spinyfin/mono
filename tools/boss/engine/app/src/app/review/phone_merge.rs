@@ -1,7 +1,7 @@
 //! Shared typed reply bridge and caller-scoped idempotency for phone
 //! `BoardService.MergeWhenReady`, routing through [`super::execute_merge_when_ready`].
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
 
@@ -9,37 +9,13 @@ use boss_client_grpc::{
     BoardWriteCaller, ClientMergeOutcome, ClientMergeRefusalReason, ClientMergeWhenReadyRequest,
     ClientMergeWhenReadyResponse, Status as GrpcStatus,
 };
-use tokio::sync::{oneshot, watch};
+use tokio::sync::oneshot;
 
 use super::*;
 
 pub(super) const PHONE_MERGE_REQUEST_PREFIX: &str = "phone-merge:";
-const MAX_CACHED_IDEMPOTENCY_RESPONSES: usize = 4096;
 
-/// Typed outcome captured by the shared merge path before transport encoding.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum SharedMergeOutcome {
-    Accepted {
-        work_item_id: String,
-        detail: String,
-    },
-    AlreadyRequested {
-        work_item_id: String,
-        detail: String,
-    },
-    AlreadyMerged {
-        work_item_id: String,
-        detail: String,
-    },
-    Refused {
-        work_item_id: String,
-        reason: ClientMergeRefusalReason,
-        detail: String,
-    },
-    StorageError {
-        message: String,
-    },
-}
+pub(super) use boss_merge_request::SharedMergeOutcome;
 
 static NEXT_PHONE_MERGE_SEQ: AtomicU64 = AtomicU64::new(1);
 static PHONE_MERGE_REPLIES: LazyLock<Mutex<HashMap<String, oneshot::Sender<SharedMergeOutcome>>>> =
@@ -129,186 +105,6 @@ pub(super) fn classify_direct_merge_refusal_reason(
         Some(merge_when_ready::MergeFailure::ChangesRequested) => ClientMergeRefusalReason::ChangesRequested,
         Some(merge_when_ready::MergeFailure::FailedChecks) => ClientMergeRefusalReason::ChecksFailing,
         Some(_) | None => ClientMergeRefusalReason::GithubRefused,
-    }
-}
-
-#[derive(Clone, PartialEq, Eq)]
-struct RequestFingerprint {
-    work_item_id: String,
-    expected_head_sha: String,
-}
-
-type InFlightResult = Result<ClientMergeWhenReadyResponse, GrpcStatus>;
-
-enum IdempotencyEntry {
-    InFlight {
-        fingerprint: RequestFingerprint,
-        rx: watch::Receiver<Option<InFlightResult>>,
-    },
-    Completed {
-        fingerprint: RequestFingerprint,
-        response: ClientMergeWhenReadyResponse,
-    },
-}
-
-#[derive(Default)]
-struct IdempotencyState {
-    entries: HashMap<(String, String), IdempotencyEntry>,
-    completed_order: VecDeque<(String, String)>,
-}
-
-/// Caller-scoped idempotency store for `BoardService.MergeWhenReady`.
-///
-/// Coalesces concurrent identical retries onto one engine call, replays
-/// completed responses across lost replies, and returns `ALREADY_EXISTS` when a
-/// caller reuses `client_request_id` for a different item or expected head.
-#[derive(Default)]
-pub(crate) struct PhoneMergeIdempotencyStore {
-    inner: Mutex<IdempotencyState>,
-}
-
-struct InFlightCleanup<'a> {
-    store: &'a PhoneMergeIdempotencyStore,
-    key: Option<(String, String)>,
-}
-
-impl Drop for InFlightCleanup<'_> {
-    fn drop(&mut self) {
-        if let Some(key) = self.key.take() {
-            let mut guard = self.store.inner.lock().expect("phone merge idempotency lock");
-            if matches!(guard.entries.get(&key), Some(IdempotencyEntry::InFlight { .. })) {
-                guard.entries.remove(&key);
-            }
-        }
-    }
-}
-
-enum IdempotencyAction {
-    Replay(ClientMergeWhenReadyResponse),
-    Join(watch::Receiver<Option<InFlightResult>>),
-    Start(watch::Sender<Option<InFlightResult>>),
-}
-
-impl PhoneMergeIdempotencyStore {
-    fn lookup_or_begin(
-        &self,
-        key: &(String, String),
-        fingerprint: &RequestFingerprint,
-    ) -> Result<IdempotencyAction, Box<GrpcStatus>> {
-        let mut guard = self.inner.lock().expect("phone merge idempotency lock");
-        match guard.entries.get(key) {
-            Some(IdempotencyEntry::Completed {
-                fingerprint: existing,
-                response,
-            }) => {
-                if existing != fingerprint {
-                    return Err(Box::new(GrpcStatus::already_exists(
-                        "client_request_id was already used with different merge parameters",
-                    )));
-                }
-                Ok(IdempotencyAction::Replay(response.clone()))
-            }
-            Some(IdempotencyEntry::InFlight {
-                fingerprint: existing,
-                rx,
-            }) => {
-                if existing != fingerprint {
-                    return Err(Box::new(GrpcStatus::already_exists(
-                        "client_request_id is already in flight with different merge parameters",
-                    )));
-                }
-                Ok(IdempotencyAction::Join(rx.clone()))
-            }
-            None => {
-                let (tx, rx) = watch::channel(None);
-                guard.entries.insert(
-                    key.clone(),
-                    IdempotencyEntry::InFlight {
-                        fingerprint: fingerprint.clone(),
-                        rx,
-                    },
-                );
-                Ok(IdempotencyAction::Start(tx))
-            }
-        }
-    }
-
-    fn finish(
-        &self,
-        key: (String, String),
-        fingerprint: RequestFingerprint,
-        tx: watch::Sender<Option<InFlightResult>>,
-        result: &Result<ClientMergeWhenReadyResponse, Box<GrpcStatus>>,
-    ) {
-        match result {
-            Ok(response) => {
-                let mut guard = self.inner.lock().expect("phone merge idempotency lock");
-                guard.entries.insert(
-                    key.clone(),
-                    IdempotencyEntry::Completed {
-                        fingerprint,
-                        response: response.clone(),
-                    },
-                );
-                guard.completed_order.push_back(key);
-                while guard.completed_order.len() > MAX_CACHED_IDEMPOTENCY_RESPONSES {
-                    if let Some(oldest) = guard.completed_order.pop_front()
-                        && matches!(guard.entries.get(&oldest), Some(IdempotencyEntry::Completed { .. }))
-                    {
-                        guard.entries.remove(&oldest);
-                    }
-                }
-                let _ = tx.send(Some(Ok(response.clone())));
-            }
-            Err(status) => {
-                let mut guard = self.inner.lock().expect("phone merge idempotency lock");
-                guard.entries.remove(&key);
-                let _ = tx.send(Some(Err((**status).clone())));
-            }
-        }
-    }
-
-    pub(crate) async fn execute<F, Fut>(
-        &self,
-        caller_scope: String,
-        request: &ClientMergeWhenReadyRequest,
-        run: F,
-    ) -> Result<ClientMergeWhenReadyResponse, Box<GrpcStatus>>
-    where
-        F: FnOnce() -> Fut,
-        Fut: std::future::Future<Output = Result<ClientMergeWhenReadyResponse, Box<GrpcStatus>>>,
-    {
-        let key = (caller_scope, request.client_request_id.clone());
-        let fingerprint = RequestFingerprint {
-            work_item_id: request.work_item_id.clone(),
-            expected_head_sha: request.expected_head_sha.clone(),
-        };
-        let tx = match self.lookup_or_begin(&key, &fingerprint)? {
-            IdempotencyAction::Replay(response) => return Ok(response),
-            IdempotencyAction::Join(mut rx) => loop {
-                if let Some(done) = rx.borrow().as_ref() {
-                    return done.clone().map_err(Box::new);
-                }
-                if rx.changed().await.is_err() {
-                    if let Some(done) = rx.borrow().as_ref() {
-                        return done.clone().map_err(Box::new);
-                    }
-                    return Err(Box::new(GrpcStatus::unavailable(
-                        "in-flight merge request ended before completion",
-                    )));
-                }
-            },
-            IdempotencyAction::Start(tx) => tx,
-        };
-
-        let mut cleanup = InFlightCleanup {
-            store: self,
-            key: Some(key.clone()),
-        };
-        let result = run().await;
-        cleanup.key = None;
-        self.finish(key, fingerprint, tx, &result);
-        result
     }
 }
 

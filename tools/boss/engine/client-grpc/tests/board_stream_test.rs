@@ -1264,6 +1264,7 @@ async fn merge_when_ready_validates_authorizes_and_honors_kill_switch() {
         short_id: Some(1),
         merge_readiness_tone: "good".into(),
         merge: Some(WorkItemMerge {
+            attempt_id: String::new(),
             state: MergeState::None.into(),
             waiting_on: MergeWaitReason::Unspecified.into(),
             drop_reason: MergeDropReason::Unspecified.into(),

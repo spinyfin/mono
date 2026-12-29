@@ -18,7 +18,8 @@ use boss_engine_storage_values::merge_ledger::MergeLedgerEvent;
 mod phone_merge;
 mod waiting;
 
-pub(crate) use phone_merge::{PhoneMergeIdempotencyStore, execute_phone_merge_when_ready};
+pub(crate) use boss_merge_request::PhoneMergeIdempotencyStore;
+pub(crate) use phone_merge::execute_phone_merge_when_ready;
 
 /// Shown when a merge request could not be recorded, including when a
 /// conflict handoff could not start.
@@ -371,6 +372,12 @@ pub(super) async fn execute_merge_when_ready(input: MergeExecutionInput) {
         let ci_blocked_reason = if is_conflict_blocked {
             None
         } else if task_status == TaskStatus::InReview {
+            // A previous Merge click may have rebased the PR and pushed, then
+            // failed to arm (head-wait timeout, arming error). The pushed rebase
+            // abandons the CI remediations, so the next in-flight CI poll can
+            // move the card back to review. Keep routing such a click through
+            // the verified-head arming path until arming records the rebased
+            // head or a terminal outcome consumes the record.
             pr_url
                 .as_deref()
                 .filter(|s| !s.is_empty())
@@ -433,6 +440,9 @@ pub(super) async fn execute_merge_when_ready(input: MergeExecutionInput) {
         let is_known_conflict = task_status == TaskStatus::InReview
             && ci_blocked_reason.is_none()
             && pr_mergeable_state.as_deref() == Some("conflicting");
+        // When a merge press retries a parked conflict-fix revision, exclude
+        // that very revision from the "Merge anyway?" confirmation prompt so
+        // the owner is not asked to confirm merging past the fix being re-run.
         let retry_conflict_revision_id = if is_conflict_blocked || is_known_conflict {
             super::review_conflict_merge::parked_conflict_revision_to_retry(&work_db, &work_item_id)
                 .ok()
@@ -447,35 +457,29 @@ pub(super) async fn execute_merge_when_ready(input: MergeExecutionInput) {
             .and_then(|s| s.head_sha)
             .map(|s| s.trim().to_owned())
             .filter(|s| !s.is_empty());
-        let has_repeat_safe_active_request = !is_conflict_blocked
-            && !is_known_conflict
-            && (work_db
-                .get_active_github_merge_intent(&work_item_id, &pr_url)
-                .ok()
-                .flatten()
-                .is_some()
-                || work_db
-                    .active_merge_intent(&work_item_id, &pr_url)
+        // Only the phone coalesces repeat presses; Mac presses must reach the
+        // executor again so they can re-arm auto-merge disabled on GitHub.
+        let has_repeat_safe_active_request = expected_head_sha.as_ref().is_some_and(|expected| {
+            !is_conflict_blocked
+                && !is_known_conflict
+                && (work_db
+                    .get_active_github_merge_intent(&work_item_id, &pr_url)
                     .ok()
                     .flatten()
-                    .is_some_and(|intent| {
-                        intent.reason.as_deref() != Some(boss_protocol::MERGE_INTENT_REASON_AWAITING_OWNER_DECISION)
-                            && (expected_head_sha.is_some()
-                                || (observed_pr_head_sha.is_some() && intent.approved_head_sha == observed_pr_head_sha))
-                    })
-                || work_db
-                    .get_active_trunk_merge_intent(&work_item_id)
-                    .ok()
-                    .flatten()
-                    .is_some_and(|active| {
-                        active.pr_url == pr_url
-                            && !is_parked_for_conflict(&active, &pr_url)
-                            && active.last_trunk_state.as_deref()
-                                != Some(boss_engine_merge_poller::trunk_merge::TRUNK_INTENT_WITHDRAW)
-                    }));
-        if let Some(ref expected_head) = expected_head_sha
-            && !has_repeat_safe_active_request
-        {
+                    .is_some_and(|intent| intent.head_sha == *expected)
+                    || work_db
+                        .active_merge_intent(&work_item_id, &pr_url)
+                        .ok()
+                        .flatten()
+                        .is_some_and(|intent| {
+                            intent.reason.as_deref() != Some(boss_protocol::MERGE_INTENT_REASON_AWAITING_OWNER_DECISION)
+                                && (intent.approved_head_sha.as_ref() == Some(expected)
+                                    || (intent.decided_head_sha.as_ref() == Some(expected)
+                                        && (intent.automatic_merges > 0
+                                            || work_db.merge_intent_repaired_head(&intent, expected).unwrap_or(false))))
+                        }))
+        });
+        if let Some(ref expected_head) = expected_head_sha {
             match observed_pr_head_sha.as_deref() {
                 None => {
                     refuse_merge_when_ready_typed(
@@ -570,6 +574,9 @@ pub(super) async fn execute_merge_when_ready(input: MergeExecutionInput) {
                 Some(_) => {}
             }
         }
+        // The open revisions the person confirmed with this request. They are
+        // stored with the request only once it is about to reach GitHub, so
+        // every refusal before that point leaves nothing behind.
         let confirmed_now = match work_db.open_merge_revisions(&work_item_id) {
             Ok(mut revisions) => {
                 if let Some(ref retry_id) = retry_conflict_revision_id {
@@ -731,6 +738,11 @@ pub(super) async fn execute_merge_when_ready(input: MergeExecutionInput) {
             );
             return;
         }
+        // A press is the owner's explicit decision about the head as it
+        // stands, so it may bypass the AI review gate that automatic
+        // continuation of a standing request must honour. Leave an audit
+        // trail of that override whenever the pressed head has no completed
+        // current review; the behaviour itself is intentional, not a gap.
         let ai_review_unfinished = matches!(
             ai_review_state.as_deref(),
             Some(
@@ -847,6 +859,7 @@ pub(super) async fn execute_merge_when_ready(input: MergeExecutionInput) {
                         .kick_pr_reconciler(false)
                         .publish_reason("trunk_merge_submitted")
                         .maybe_pinned_design_plan_head_sha(pinned_design_plan_head_sha)
+                        .maybe_caller_expected_head_sha(expected_head_sha)
                         .build(),
                 )
                 .await;
@@ -1528,6 +1541,7 @@ pub(super) struct AfterRebaseRecord {
 #[derive(bon::Builder)]
 #[builder(on(String, into))]
 pub(super) struct TrunkQueueMergeRequest {
+    pub caller_expected_head_sha: Option<String>,
     pub product_id: String,
     pub work_item_id: String,
     pub pr_url: String,
@@ -1575,6 +1589,7 @@ pub(super) async fn handle_trunk_queue_merge(
     req: TrunkQueueMergeRequest,
 ) {
     let TrunkQueueMergeRequest {
+        caller_expected_head_sha,
         product_id,
         work_item_id,
         pr_url,
@@ -1630,6 +1645,46 @@ pub(super) async fn handle_trunk_queue_merge(
             return;
         }
     };
+    // A pending withdrawal is already a refusal; it needs no live head probe.
+    if caller_expected_head_sha.is_some()
+        && work_db
+            .get_active_trunk_merge_intent(&work_item_id)
+            .ok()
+            .flatten()
+            .is_some_and(|intent| {
+                intent.last_trunk_state.as_deref() == Some(boss_engine_merge_poller::trunk_merge::TRUNK_INTENT_WITHDRAW)
+            })
+    {
+        reply_or_surface_error(
+            ClientMergeRefusalReason::QueueWithdrawalPending,
+            "This PR is still leaving the merge queue; try again shortly.".to_owned(),
+        )
+        .await;
+        return;
+    }
+    if let Some(expected) = caller_expected_head_sha.as_deref() {
+        let refusal = match server_state.merge_probe.probe(&pr_url).await {
+            Ok(probe) => match probe.head_ref_oid.as_deref() {
+                Some(head) if head == expected => None,
+                Some(_) => Some((
+                    ClientMergeRefusalReason::HeadChanged,
+                    "This pull request changed since you opened it; review the latest commit and try again.",
+                )),
+                None => Some((
+                    ClientMergeRefusalReason::HeadUnknown,
+                    "The pull request's current commit could not be verified; try again.",
+                )),
+            },
+            Err(_) => Some((
+                ClientMergeRefusalReason::HeadUnknown,
+                "The pull request's current commit could not be verified; try again.",
+            )),
+        };
+        if let Some((reason, message)) = refusal {
+            reply_or_surface_error(reason, message.to_owned()).await;
+            return;
+        }
+    }
     let insert_input = boss_work_db::TrunkMergeIntentInsertInput::builder()
         .work_item_id(work_item_id.clone())
         .pr_url(pr_url.clone())
@@ -2010,10 +2065,21 @@ pub(super) async fn handle_trunk_queue_merge(
             .pr(boss_trunk_client::TrunkPrRef::new(coords.number))
             .target_branch(target_branch.clone())
             .build();
-        if let Some(pinned) = pinned_design_plan_head_sha.as_deref() {
+        if let Some(pinned) = caller_expected_head_sha
+            .as_deref()
+            .or(pinned_design_plan_head_sha.as_deref())
+        {
+            let mut refusal_reason = ClientMergeRefusalReason::PlanApprovalRequired;
             let refusal = match server_state_for_submit.merge_probe.probe(&pr_url).await {
                 Ok(probe) if probe.head_ref_oid.as_deref() == Some(pinned) => None,
                 Ok(probe) => {
+                    if caller_expected_head_sha.is_some() {
+                        refusal_reason = if probe.head_ref_oid.is_some() {
+                            ClientMergeRefusalReason::HeadChanged
+                        } else {
+                            ClientMergeRefusalReason::HeadUnknown
+                        };
+                    }
                     tracing::warn!(
                         %work_item_id,
                         %pr_url,
@@ -2021,18 +2087,23 @@ pub(super) async fn handle_trunk_queue_merge(
                         live_head = ?probe.head_ref_oid,
                         "merge_when_ready: refusing Trunk submit; live head moved after plan review"
                     );
-                    Some(
-                        "This design PR changed since its plan disclosures were reviewed; wait for plan review on the current commit before merging.",
-                    )
+                    Some(if caller_expected_head_sha.is_some() {
+                        "This pull request changed since you opened it; review the latest commit and try again."
+                    } else {
+                        "This design PR changed since its plan disclosures were reviewed; wait for plan review on the current commit before merging."
+                    })
                 }
                 Err(err) => {
+                    if caller_expected_head_sha.is_some() {
+                        refusal_reason = ClientMergeRefusalReason::HeadUnknown;
+                    }
                     tracing::warn!(
                         %work_item_id,
                         %pr_url,
                         ?err,
                         "merge_when_ready: live head probe failed before Trunk submit"
                     );
-                    Some("This design PR could not be verified against GitHub; try merging again.")
+                    Some("This pull request could not be verified against GitHub; try merging again.")
                 }
             };
             if let Some(message) = refusal {
@@ -2061,7 +2132,7 @@ pub(super) async fn handle_trunk_queue_merge(
                         &sink,
                         &request_id,
                         &work_item_id,
-                        ClientMergeRefusalReason::PlanApprovalRequired,
+                        refusal_reason,
                         message.to_owned(),
                     );
                 }

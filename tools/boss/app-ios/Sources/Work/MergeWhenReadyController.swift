@@ -67,6 +67,9 @@ final class MergeWhenReadyController {
     /// Preserved across an unknown-outcome network drop so retrying for the
     /// same PR head reuses the exact `client_request_id`.
     private var retryToken: (clientRequestID: String, expectedHeadSHA: String)?
+    private var preSubmissionMerge: Boss_Client_V1_WorkItemMerge?
+    private var observedSubmittedActive = false
+    private var latestMerge: Boss_Client_V1_WorkItemMerge?
     private var consumedConfirmationIDs: Set<UUID> = []
     private var sawLiveCardOnStream = false
     private var refreshingDisappearedCard = false
@@ -78,6 +81,7 @@ final class MergeWhenReadyController {
     }
 
     func applyLoaded(workItem: Boss_Client_V1_WorkItem?, hasCapability: Bool) {
+        self.latestMerge = workItem?.card.hasMerge == true ? workItem?.card.merge : nil
         self.loadedWorkItem = workItem
         self.hasCapability = hasCapability
         reconcileLocalStateWithEngine()
@@ -87,7 +91,8 @@ final class MergeWhenReadyController {
     /// stream (for example when it finishes merging and transitions to Done),
     /// refresh `GetWorkItem` once so the detail sheet reflects `MERGED`.
     func observeStreamState() {
-        if board.liveCard(rootID: rootID) != nil {
+        if let live = board.liveCard(rootID: rootID) {
+            latestMerge = live.hasMerge ? live.merge : nil
             sawLiveCardOnStream = true
             reconcileLocalStateWithEngine()
             return
@@ -173,6 +178,8 @@ final class MergeWhenReadyController {
         if pendingConfirmation?.id == confirmation.id {
             pendingConfirmation = nil
         }
+        preSubmissionMerge = effectiveMerge
+        observedSubmittedActive = false
         isSubmitting = true
         feedbackBanner = nil
 
@@ -392,6 +399,7 @@ final class MergeWhenReadyController {
     }
 
     private var effectiveMerge: Boss_Client_V1_WorkItemMerge? {
+        if let latestMerge { return latestMerge }
         let card = effectiveCard
         if card.hasMerge {
             return card.merge
@@ -449,15 +457,30 @@ final class MergeWhenReadyController {
         guard let merge = effectiveMerge else { return }
         switch merge.state {
         case .requested, .waiting, .inQueue:
+            retryToken = nil
+            observedSubmittedActive = true
             submittedPendingDetail = nil
             if case .unknownOutcome = feedbackBanner {
                 feedbackBanner = nil
             }
         case .merged:
+            retryToken = nil
             submittedPendingDetail = nil
             rpcConfirmedMergedDetail = nil
             feedbackBanner = nil
-        case .droppedOut, .none, .unspecified, .UNRECOGNIZED:
+        case .droppedOut:
+            // A prior ended request may still be in the stream while the RPC
+            // is running. Only a new attempt or a witnessed active request
+            // makes this dropout authoritative for the submitted attempt.
+            if observedSubmittedActive
+                || (!merge.attemptID.isEmpty && merge.attemptID != preSubmissionMerge?.attemptID)
+                || (preSubmissionMerge != nil && preSubmissionMerge?.state != .droppedOut)
+            {
+                submittedPendingDetail = nil
+                retryToken = nil
+                feedbackBanner = nil
+            }
+        case .none, .unspecified, .UNRECOGNIZED:
             break
         }
     }
@@ -466,6 +489,7 @@ final class MergeWhenReadyController {
         do {
             let latest = try await board.loadWorkItem(workItemID: rootID)
             loadedWorkItem = latest
+            latestMerge = latest.hasCard && latest.card.hasMerge ? latest.card.merge : nil
             reconcileLocalStateWithEngine()
         } catch {
             // Keep existing projected state; stream recovery continues in background.
@@ -477,6 +501,7 @@ final class MergeWhenReadyController {
         do {
             let latest = try await board.loadWorkItem(workItemID: rootID)
             loadedWorkItem = latest
+            latestMerge = latest.hasCard && latest.card.hasMerge ? latest.card.merge : nil
             reconcileLocalStateWithEngine()
             if feedbackBanner != nil, let state = effectiveMerge?.state,
                 state == .none || state == .droppedOut || state == .unspecified

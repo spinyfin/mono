@@ -222,6 +222,7 @@ enum MergeRefusalReason {
   MERGE_REFUSAL_REASON_QUEUE_WITHDRAWAL_PENDING = 16;
   MERGE_REFUSAL_REASON_MERGE_MECHANISM_UNAVAILABLE = 17;
   MERGE_REFUSAL_REASON_GITHUB_REFUSED = 18;
+  MERGE_REFUSAL_REASON_REPAIR_IN_PROGRESS = 19;
 }
 // Typed merge progress and eligibility carried on NavigatorCard.
 message WorkItemMerge {
@@ -240,6 +241,8 @@ message WorkItemMerge {
   MergeRefusalReason refusal_reason = 7;
   // Plain-language explanation for `refusal_reason`.
   string refusal_detail = 8;
+  // Stable identity of the latest standing request, including after it ends.
+  string attempt_id = 9;
 }
 // Result of `BoardService.MergeWhenReady`.
 enum MergeOutcome {

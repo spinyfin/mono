@@ -483,14 +483,15 @@ pub(super) async fn handle_known_conflict_merge(
                 &pr_url,
                 &target_branch,
             ) {
-                let reason = if err.contains("invalid") || err.contains("canonical") || err.contains("parse") {
-                    boss_client_grpc::ClientMergeRefusalReason::NoPullRequest
-                } else if err.contains("already active for") {
-                    boss_client_grpc::ClientMergeRefusalReason::QueueWithdrawalPending
-                } else {
-                    boss_client_grpc::ClientMergeRefusalReason::GithubRefused
+                use super::review_ci_rebase::TrunkConflictIntentError;
+                let reason = match &err {
+                    TrunkConflictIntentError::InvalidPr(_) => boss_client_grpc::ClientMergeRefusalReason::NoPullRequest,
+                    TrunkConflictIntentError::OtherActivePr(_) => {
+                        boss_client_grpc::ClientMergeRefusalReason::QueueWithdrawalPending
+                    }
+                    TrunkConflictIntentError::Storage(_) => boss_client_grpc::ClientMergeRefusalReason::GithubRefused,
                 };
-                super::review::refuse_merge_when_ready_typed(sink, request_id, &work_item_id, reason, err);
+                super::review::refuse_merge_when_ready_typed(sink, request_id, &work_item_id, reason, err.to_string());
                 return;
             }
             resume_trunk_conflict_resolution(

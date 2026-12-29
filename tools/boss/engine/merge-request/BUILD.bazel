@@ -1,0 +1,28 @@
+load("@mono_crates_rs//boss-merge-request:data.bzl", "all_crate_deps")
+load("@rules_rust//rust:defs.bzl", "rust_library", "rust_test")
+
+exports_files(["Cargo.toml"])
+
+rust_library(
+    name = "merge-request",
+    srcs = glob(["src/**/*.rs"]),
+    crate_name = "boss_merge_request",
+    crate_root = "src/lib.rs",
+    edition = "2024",
+    visibility = ["//tools/boss/engine/app:__pkg__"],
+    deps = ["//tools/boss/protocol-client"] + all_crate_deps(
+        cargo_only = True,
+        normal = True,
+    ),
+)
+
+rust_test(
+    name = "merge-request_test",
+    size = "small",
+    crate = ":merge-request",
+    edition = "2024",
+    deps = ["//tools/boss/protocol-client"] + all_crate_deps(
+        cargo_only = True,
+        normal = True,
+    ),
+)

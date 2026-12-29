@@ -989,6 +989,111 @@ final class MergeWhenReadyControllerTests: XCTestCase {
         }
     }
 
+    func testLostReplyObservedRequestedThenDroppedOutUsesNewRequestID() async throws {
+        let initial = makeReadyCardWithMerge(merge: makeMerge(sha: "same-head"))
+        var active = initial
+        active.merge.state = .requested
+        active.merge.attemptID = "received-request"
+        let activeSnapshot = active
+        let transport = StubBoardTransport(
+            getWorkItem: { _ in makeWorkItem(for: activeSnapshot) },
+            hasCapability: { _ in true },
+            mergeWhenReady: { _ in throw RPCError(code: .unavailable, message: "lost reply") }
+        )
+        let board = WorkBoardViewModel(transport: transport)
+        let controller = MergeWhenReadyController(card: initial, board: board)
+        controller.applyLoaded(workItem: makeWorkItem(for: initial), hasCapability: true)
+        controller.requestConfirmation()
+        await controller.confirmMerge()
+        var dropped = active
+        dropped.merge.state = .droppedOut
+        dropped.merge.canMerge = true
+        dropped.merge.detail = "Queue removed the request."
+        controller.applyLoaded(workItem: makeWorkItem(for: dropped), hasCapability: true)
+        controller.requestConfirmation()
+        XCTAssertNotNil(controller.pendingConfirmation)
+        await controller.confirmMerge()
+        XCTAssertEqual(transport.recordedMergeCalls.count, 2)
+        XCTAssertNotEqual(transport.recordedMergeCalls[0].clientRequestID, transport.recordedMergeCalls[1].clientRequestID)
+    }
+
+    func testAcceptedThenDirectDropoutFromRefreshShowsReasonAndRetry() async {
+        var previous = makeReadyCardWithMerge(merge: makeMerge(state: .droppedOut, sha: "head", dropReason: .removedFromQueue))
+        previous.merge.attemptID = "previous"
+        var dropped = previous
+        dropped.merge.attemptID = "submitted"
+        dropped.merge.detail = "Removed after checks failed."
+        let droppedSnapshot = dropped
+        let transport = StubBoardTransport(
+            getWorkItem: { _ in makeWorkItem(for: droppedSnapshot) },
+            hasCapability: { _ in true },
+            mergeWhenReady: { _ in
+                var response = Boss_Client_V1_MergeWhenReadyResponse()
+                response.outcome = .accepted
+                return response
+            }
+        )
+        let controller = MergeWhenReadyController(card: previous, board: WorkBoardViewModel(transport: transport))
+        controller.applyLoaded(workItem: makeWorkItem(for: previous), hasCapability: true)
+        controller.requestConfirmation()
+        await controller.confirmMerge()
+        guard case let .visible(view) = controller.presentation else { return XCTFail("missing view") }
+        XCTAssertEqual(view.statusBanner, .droppedOut(headline: "Removed from merge queue", detail: dropped.merge.detail))
+        XCTAssertEqual(view.button?.isEnabled, true)
+    }
+
+    func testAcceptedIgnoresStaleDropoutThenNewStreamAttemptShowsRetry() async throws {
+        var previous = makeReadyCardWithMerge(merge: makeMerge(state: .droppedOut, sha: "head", dropReason: .removedFromQueue))
+        previous.merge.attemptID = "previous"
+        let previousSnapshot = previous
+        var dropped = previous
+        dropped.merge.attemptID = "submitted"
+        dropped.merge.detail = "Queue removed the new request."
+        let droppedSnapshot = dropped
+        let advance = Mutex<CheckedContinuation<Void, Never>?>(nil)
+        let transport = StubBoardTransport(
+            subscribe: { _, deliver in
+                for frame in snapshotFrames(cards: [previousSnapshot]) {
+                    guard await deliver(frame) else { return }
+                }
+                await withCheckedContinuation { c in advance.withLock { $0 = c } }
+                guard await deliver(deltaFrame(baseSeq: 1, seq: 2, upserted: [droppedSnapshot])) else { return }
+                try await Task.sleep(for: .seconds(60))
+            },
+            getWorkItem: { _ in makeWorkItem(for: previousSnapshot) },
+            hasCapability: { _ in true },
+            mergeWhenReady: { _ in
+                var response = Boss_Client_V1_MergeWhenReadyResponse()
+                response.outcome = .accepted
+                return response
+            }
+        )
+        let board = WorkBoardViewModel(transport: transport)
+        board.syncProducts([makeProduct("prod-a", "Alpha")])
+        board.activate()
+        defer { board.stop() }
+        let deadline = ContinuousClock.now + .seconds(2)
+        while advance.withLock({ $0 == nil }), ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        let controller = MergeWhenReadyController(card: previous, board: board)
+        controller.applyLoaded(workItem: makeWorkItem(for: previous), hasCapability: true)
+        controller.requestConfirmation()
+        await controller.confirmMerge()
+        controller.observeStreamState()
+        guard case let .visible(stale) = controller.presentation else { return XCTFail("missing view") }
+        XCTAssertNil(stale.button)
+        advance.withLock { $0?.resume(); $0 = nil }
+        let updateDeadline = ContinuousClock.now + .seconds(2)
+        while board.liveCard(rootID: previous.rootID)?.merge.attemptID != "submitted", ContinuousClock.now < updateDeadline {
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        controller.observeStreamState()
+        guard case let .visible(view) = controller.presentation else { return XCTFail("missing view") }
+        XCTAssertEqual(view.button?.isEnabled, true)
+        XCTAssertEqual(view.statusBanner, .droppedOut(headline: "Removed from merge queue", detail: dropped.merge.detail))
+    }
+
     func testConfirmationNamesItemAndPRAndCancellingSendsNothing() async {
         let card = makeReadyCardWithMerge(
             shortID: 42,
