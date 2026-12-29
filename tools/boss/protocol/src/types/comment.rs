@@ -703,4 +703,26 @@ pub struct WorkComment {
     /// `Reopened` chip — the two read identically from `status` alone.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reopened_at: Option<String>,
+
+    /// When creating a revision for this comment failed (or when a
+    /// pre-existing `revision` comment was discovered with no revision
+    /// created). Cleared back to `NULL` once a revision claims the comment,
+    /// or when the comment is dismissed, resolved, or reclassified away from
+    /// `revision`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revise_failed_at: Option<String>,
+
+    /// Why a revision could not be created for this comment, set alongside
+    /// `revise_failed_at`. Shown inline on the comment card with a Retry
+    /// control so a `revision`-classified comment never reads as accepted
+    /// when no revision exists.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revise_error: Option<String>,
+
+    /// `true` when this comment was already stuck asking for a revision with
+    /// none created (backfilled on upgrade without auto-starting old
+    /// revisions). Cleared once retried, dismissed, resolved, or reclassified.
+    #[serde(default, skip_serializing_if = "is_false")]
+    #[builder(default)]
+    pub revise_needs_attention: bool,
 }

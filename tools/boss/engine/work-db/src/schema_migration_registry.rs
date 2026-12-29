@@ -318,6 +318,10 @@ pub(super) fn all() -> Vec<Migration> {
             apply: crate::merge::merge_preparation::migrate,
         },
         Migration {
+            id: comments::COMMENT_REVISION_FAILURES_MIGRATION_ID.into(),
+            apply: comments::migrate_comment_revision_failures,
+        },
+        Migration {
             id: coordinator_chat_clear::MIGRATION_ID.into(),
             apply: coordinator_chat_clear::migrate,
         },

@@ -240,24 +240,28 @@ final class GuideCommentTests: XCTestCase {
 
     func testAcknowledgeClearsDraftWhenPersistedExactIsNormalized() {
         let backend = GuideCommentBackend()
-        let listLayer = CommentLayer()
-        let listSource = "Embedded (built-in) checks — compiled into the binary"
-        listLayer.configure(source: listSource, baseURL: nil,
-                            artifact: .reviewGuide(seriesID: "series", versionID: "ack-list"), backend: backend)
-        listLayer.pendingQuotedText = "  • binary"
-        listLayer.saveGuideDraft(body: "Keep binary")
-        listLayer.addComment(quoted: "  • binary", body: "Keep binary")
-        XCTAssertEqual(listLayer.guideDrafts.count, 1)
-        let listAnchor = CommentLayer.captureAnchor(
-            quoted: "  • binary", occurrenceIndex: 0, in: CommentProjection.plainText(for: listSource))
-        XCTAssertEqual(listAnchor.exact, "binary")
+        let multilineLayer = CommentLayer()
+        let multilineSource = "- Embedded (built-in) checks — compiled into the binary"
+        multilineLayer.configure(source: multilineSource, baseURL: nil,
+                                 artifact: .reviewGuide(seriesID: "series", versionID: "ack-list"), backend: backend)
+        // Selection capture reads projection text directly (never drawn list
+        // markers), while `captureAnchor` still normalizes interior whitespace
+        // and line-break runs to the canonical projection span.
+        let rawQuote = "compiled   into\nthe binary"
+        multilineLayer.pendingQuotedText = rawQuote
+        multilineLayer.saveGuideDraft(body: "Keep binary")
+        multilineLayer.addComment(quoted: rawQuote, body: "Keep binary")
+        XCTAssertEqual(multilineLayer.guideDrafts.count, 1)
+        let normalizedAnchor = CommentLayer.captureAnchor(
+            quoted: rawQuote, occurrenceIndex: 0, in: CommentProjection.plainText(for: multilineSource))
+        XCTAssertEqual(normalizedAnchor.exact, "compiled into the binary")
         backend.guideCommentDrafts!.acknowledge(WorkComment(
-            id: "list", artifactId: "series", anchor: CommentAnchor(exact: listAnchor.exact),
+            id: "list", artifactId: "series", anchor: CommentAnchor(exact: normalizedAnchor.exact),
             artifactKind: WireArtifactKind.reviewGuide, author: "user:test", body: "Keep binary",
             createdAt: "1", guideContext: GuideCommentContext(versionId: "ack-list",
                 comparisonId: "comparison", packetHash: "hash", baseSha: "base",
                 mergeBaseSha: "merge", headSha: "head")))
-        XCTAssertNil(listLayer.guideDraft)
+        XCTAssertNil(multilineLayer.guideDraft)
 
         let wsLayer = CommentLayer()
         wsLayer.configure(source: "trailing quote", baseURL: nil,
@@ -361,5 +365,5 @@ private final class GuideCommentBackend: CommentBackend {
         revealedProduct = productID
     }
     func postFollowup(commentId: String, body: String) {}
-    func reviseDoc(artifactKind: String, artifactId: String) { didRevise = true }
+    func reviseDoc(artifactKind: String, artifactId: String, commentIds: [String]?) { didRevise = true }
 }

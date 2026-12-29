@@ -146,6 +146,8 @@ struct WorkNavigatorAttention: View {
             return "Recovery"
         case "workspace_positioning_refused":
             return "Workspace blocked"
+        case "comment_revision_uncreated":
+            return "Comment revision needed"
         default:
             return "Intervention"
         }

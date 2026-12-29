@@ -998,6 +998,7 @@ extension WorkAttentionItem {
         "execution_bookmark_recovery_retired",
         "conflict_remediation_stopped",
         "conflict_lockfile_regeneration_failed",
+        "comment_revision_uncreated",
     ]
 
     /// Whether this open item belongs in the card's attention disclosure.

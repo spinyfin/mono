@@ -83,6 +83,9 @@ final class CommentLayer: NSObject, ObservableObject {
 
     /// Occurrence index computed at selection time; consumed by addComment().
     var pendingOccurrenceIndex: Int = 0
+    /// Exact character offset range in the shown projection captured directly
+    /// from Textual's `TextSelectionModel` at selection time, when available.
+    var pendingShownRange: Range<Int>? = nil
     /// Text that precedes the selection in the Textual NSTextInteractionView path,
     /// captured at mouseUp. Used to count prior occurrences of the quoted text.
     private var anchorTextBeforeSelection: String? = nil
@@ -118,6 +121,8 @@ final class CommentLayer: NSObject, ObservableObject {
     /// rendered inline under the row's badges. Clears itself after a few
     /// seconds, or on the next pick.
     @Published private(set) var intentRefusals: [String: String] = [:]
+    /// Comment IDs with an in-flight per-comment revision retry request.
+    @Published private(set) var retryingRevisionCommentIDs: Set<String> = []
 
     // NSEvent monitor tokens; stored nonisolated(unsafe) because the opaque Any
     // tokens are installed/removed only on the main actor.
@@ -321,13 +326,13 @@ final class CommentLayer: NSObject, ObservableObject {
         anchorInteractionView = responder
         anchorLog.info("captureInteractionAnchor: stored screen anchor \(NSStringFromPoint(screenOrigin)) responder=\(NSStringFromClass(type(of: responder))) bounds=\(NSStringFromRect(responder.bounds))")
 
-        // Capture the text that precedes the selection so requestNewComment() can
-        // compute which occurrence of the quoted text the user has selected.
-        // NSTextInteractionView (Textual's first responder) conforms to NSTextInputClient,
-        // which exposes selectedRange() and attributedSubstring(forProposedRange:actualRange:).
-        // If the cast fails on a future AppKit version the fallback is occurrenceIndex=0.
+        // Capture the projection text preceding the selection so
+        // `computeOccurrenceIndex` has exact prior context even if selection is
+        // cleared before `requestNewComment()` runs.
         anchorTextBeforeSelection = nil
-        if let inputClient = responder as? NSTextInputClient {
+        if let textualHost = responder as? (any TextualSelectionHost) {
+            anchorTextBeforeSelection = textualHost.projectionTextBeforeSelection
+        } else if let inputClient = responder as? NSTextInputClient {
             let selRange = inputClient.selectedRange()
             if selRange.location != NSNotFound, selRange.length > 0 {
                 if selRange.location == 0 {
@@ -378,19 +383,27 @@ final class CommentLayer: NSObject, ObservableObject {
     /// parked draft on this version is not overwritten.
     private(set) var composerId = UUID()
 
+    struct CapturedSelection: Equatable {
+        let text: String
+        let shownRange: Range<Int>?
+        let occurrenceIndex: Int
+    }
+
     func requestNewComment(firstChar: Character? = nil) {
         guard isActive, !isReadOnly else { return }
         composerId = UUID()
         ownsGuideDraft = true
         // A live selection always starts a new comment, even when a draft
         // exists for this version. Resume is an explicit action.
-        if let live = captureCurrentSelection(), !live.isEmpty {
-            pendingQuotedText = live
-            pendingOccurrenceIndex = computeOccurrenceIndex(for: live)
+        if let live = captureStructuredSelection(), !live.text.isEmpty {
+            pendingQuotedText = live.text
+            pendingShownRange = live.shownRange
+            pendingOccurrenceIndex = live.occurrenceIndex
             pendingTypeahead = firstChar.map { String($0) } ?? ""
             pendingResumeDraft = false
         } else {
             pendingQuotedText = ""
+            pendingShownRange = nil
             pendingOccurrenceIndex = 0
             pendingTypeahead = firstChar.map { String($0) } ?? ""
             pendingResumeDraft = false
@@ -417,9 +430,10 @@ final class CommentLayer: NSObject, ObservableObject {
 
     private func applyGuideDraft(_ draft: GuideCommentDraft) {
         ownsGuideDraft = true
-        let live = draft.quote.isEmpty ? captureCurrentSelection() : nil
-        pendingQuotedText = live ?? draft.quote
-        pendingOccurrenceIndex = live.map { computeOccurrenceIndex(for: $0) } ?? draft.occurrenceIndex
+        let live = draft.quote.isEmpty ? captureStructuredSelection() : nil
+        pendingQuotedText = live?.text ?? draft.quote
+        pendingShownRange = live?.shownRange
+        pendingOccurrenceIndex = live?.occurrenceIndex ?? draft.occurrenceIndex
         pendingTypeahead = draft.body
         pendingResumeDraft = true
     }
@@ -578,6 +592,7 @@ final class CommentLayer: NSObject, ObservableObject {
         activePopover = nil
         isShowingPopover = false
         pendingQuotedText = ""
+        pendingShownRange = nil
         pendingOccurrenceIndex = 0
         pendingTypeahead = ""
         pendingResumeDraft = false
@@ -702,6 +717,10 @@ final class CommentLayer: NSObject, ObservableObject {
             c.resolvedAnchor = priorDisplayAnchors[c.id]
             return c
         }
+        retryingRevisionCommentIDs = retryingRevisionCommentIDs.filter { id in
+            guard let c = comments.first(where: { $0.id == id }) else { return false }
+            return c.status != .inRevision && c.status != .resolved && c.status != .dismissed
+        }
     }
 
     /// Apply a `comments_resolved` reply: stamp each comment's anchor-resolution
@@ -716,7 +735,7 @@ final class CommentLayer: NSObject, ObservableObject {
             comments[i].lastResolvedWith = ResolvedWith(rawValue: rc.resolution.kind) ?? .exact
             if guideVersionId != nil {
                 comments[i].resolvedAnchor = displayAnchor(for: rc.resolution)
-            } else if rc.resolution.isOrphan {
+            } else if rc.resolution.isOrphan, comments[i].status == .active {
                 comments[i].status = .orphaned
             }
         }
@@ -735,7 +754,31 @@ final class CommentLayer: NSObject, ObservableObject {
     /// what agents read.
     private(set) var localizesDates = false
 
+    private func currentShownProjection() -> String {
+        guard !source.isEmpty else { return "" }
+        if localizesDates,
+           let parsed = try? AttributedStringMarkdownParser.markdown(baseURL: baseURL)
+               .attributedString(for: source)
+        {
+            return String(LocalizedMarkdown(parsed).content.characters)
+        }
+        return currentProjection()
+    }
+
     private func captureAnchorFromSelection(quoted: String, projection: String) -> CommentAnchor {
+        if let shownRange = pendingShownRange, quoted == pendingQuotedText {
+            if localizesDates,
+               let parsed = try? AttributedStringMarkdownParser.markdown(baseURL: baseURL)
+                   .attributedString(for: source)
+            {
+                let mapped = LocalizedMarkdown(parsed).sourceRange(forShown: shownRange)
+                if let direct = Self.anchor(forCharacterRange: mapped, in: projection) {
+                    return direct
+                }
+            } else if let direct = Self.anchor(forCharacterRange: shownRange, in: projection) {
+                return direct
+            }
+        }
         if localizesDates,
            let parsed = try? AttributedStringMarkdownParser.markdown(baseURL: baseURL)
                .attributedString(for: source)
@@ -760,36 +803,15 @@ final class CommentLayer: NSObject, ObservableObject {
         let lower = shown.distance(from: shown.startIndex, to: range.lowerBound)
         let upper = lower + shown.distance(from: range.lowerBound, to: range.upperBound)
         let mapped = localized.sourceRange(forShown: lower..<upper)
-        guard mapped.upperBound <= source.count else { return CommentAnchor(exact: quoted) }
-        let start = source.index(source.startIndex, offsetBy: mapped.lowerBound)
-        let end = source.index(start, offsetBy: mapped.count)
-        return anchor(for: start..<end, in: source)
+        return anchor(forCharacterRange: mapped, in: source) ?? CommentAnchor(exact: quoted)
     }
 
     /// Build a W3C `{exact, prefix, suffix}` anchor for the `occurrenceIndex`-th
-    /// occurrence of `quoted` in the plain-text projection. `exact` is taken
-    /// verbatim from the projection (normalising the pasteboard whitespace), with
-    /// up to 64 chars of surrounding context. Falls back to a bare `exact` anchor
-    /// when the projection is empty or the occurrence can't be located.
-    ///
-    /// `quoted` comes from `captureCurrentSelection()`, which reads the pasteboard
-    /// after simulating "Copy". For a selection inside a list item, Textual's own
-    /// copy handler (`NSTextInteractionView.copy(_:)`) serialises the selected
-    /// `AttributedString` fragment through its `Formatter.plainText()` — which
-    /// (per the vendored `textual` package's `Formatter+PlainText.swift`)
-    /// reconstructs the item's block structure from presentation intents and
-    /// prepends a `"• "`/`"<n>. "` marker plus two-space-per-level indentation to
-    /// *every* line, even when only part of the item's text was selected. `plain`
-    /// (`CommentProjection.plainText`, built via `AttributedString(markdown:).characters`)
-    /// carries no such decoration — it's a bare flatten of inline text with no
-    /// per-block markers at all. So a selection anywhere inside a list item never
-    /// locates verbatim in `plain`, and used to silently fall back to a bare
-    /// `{exact: quoted}` anchor with no prefix/suffix — which the engine then
-    /// immediately orphaned on the very next resolve, since that decorated
-    /// `exact` string doesn't occur in the projection it resolves against
-    /// either. `stripCopyListDecoration` undoes exactly that known decoration
-    /// before the match is retried, so capture and re-anchor operate on the same
-    /// text space and prefix/suffix context is captured normally.
+    /// occurrence of `quoted` in the plain-text projection (`AttributedString.characters`).
+    /// Both selection capture (`TextualSelectionHost.selectedProjectionText`) and
+    /// matching operate directly on the unadorned projection form — the matcher
+    /// never strips number-like or bullet-like prefixes, because prose can
+    /// genuinely contain `"2. "` or `"• "`.
     static func captureAnchor(quoted: String, occurrenceIndex: Int, in plain: String) -> CommentAnchor {
         guard let range = matchRange(of: quoted, occurrenceIndex: occurrenceIndex, in: plain) else {
             return CommentAnchor(exact: quoted)
@@ -801,15 +823,16 @@ final class CommentLayer: NSObject, ObservableObject {
         of quoted: String, occurrenceIndex: Int, in plain: String
     ) -> Range<String.Index>? {
         guard !plain.isEmpty else { return nil }
-        var ranges = HighlightingMarkdownParser.flexibleMatchRanges(of: quoted, in: plain)
-        if occurrenceIndex >= ranges.count {
-            let normalized = stripCopyListDecoration(quoted)
-            if normalized != quoted {
-                ranges = HighlightingMarkdownParser.flexibleMatchRanges(of: normalized, in: plain)
-            }
-        }
+        let ranges = HighlightingMarkdownParser.flexibleMatchRanges(of: quoted, in: plain)
         guard occurrenceIndex >= 0, occurrenceIndex < ranges.count else { return nil }
         return ranges[occurrenceIndex]
+    }
+
+    private static func anchor(forCharacterRange range: Range<Int>, in plain: String) -> CommentAnchor? {
+        guard range.lowerBound >= 0, range.upperBound <= plain.count, !range.isEmpty else { return nil }
+        let start = plain.index(plain.startIndex, offsetBy: range.lowerBound)
+        let end = plain.index(start, offsetBy: range.count)
+        return anchor(for: start..<end, in: plain)
     }
 
     private static func anchor(for range: Range<String.Index>, in plain: String) -> CommentAnchor {
@@ -822,28 +845,6 @@ final class CommentLayer: NSObject, ObservableObject {
         let prefix = String(plain[prefixStart..<range.lowerBound])
         let suffix = String(plain[range.upperBound..<suffixEnd])
         return CommentAnchor(exact: exact, prefix: prefix, suffix: suffix)
-    }
-
-    /// Strips the per-line list-item decoration Textual's `Formatter.plainText()`
-    /// adds — a leading run of two-space indents (one per nesting level) followed
-    /// by an optional `"• "` (unordered) or `"<digits>. "` (ordered) marker — so
-    /// pasteboard-copied text from inside a list item recovers the bare inline
-    /// text the `AttributedString.characters`-based plain-text projection
-    /// actually contains. A no-op (returns the input unchanged) for text with no
-    /// such prefix, so it's always safe to try.
-    static func stripCopyListDecoration(_ text: String) -> String {
-        let markerPattern = #"^(?:  )*(?:•[ \t]+|\d+\.[ \t]+)?"#
-        guard let marker = try? NSRegularExpression(pattern: markerPattern) else { return text }
-        return text
-            .components(separatedBy: "\n")
-            .map { line -> String in
-                let range = NSRange(line.startIndex..<line.endIndex, in: line)
-                guard let match = marker.firstMatch(in: line, range: range),
-                      let matchedRange = Range(match.range, in: line)
-                else { return line }
-                return String(line[matchedRange.upperBound...])
-            }
-            .joined(separator: "\n")
     }
 
     // MARK: - Intent classification badge
@@ -870,12 +871,16 @@ final class CommentLayer: NSObject, ObservableObject {
         // a claimed, terminal, or anchor-less comment cannot be re-homed, so
         // the fallback refuses with the same kind of reason instead of
         // relabelling a comment that routes nowhere.
-        if let reason = Self.fallbackIntentRefusal(for: comments[index]) {
+        if let reason = Self.fallbackIntentRefusal(for: comments[index], requestedIntent: intent) {
             applyIntentRefusal(commentId: comment.id, reason: reason)
             return
         }
         comments[index].intent = intent
         comments[index].intentOverriddenByUser = true
+        comments[index].intentClassificationError = nil
+        comments[index].reviseError = nil
+        comments[index].reviseFailedAt = nil
+        comments[index].reviseNeedsAttention = false
 
         if intent == .revision {
             // Mirrors the engine's re-home (`override_comment_intent`): the
@@ -923,13 +928,18 @@ final class CommentLayer: NSObject, ObservableObject {
             pendingIntents[wire.id] = nil
             intentRefusals[wire.id] = nil
         }
+        retryingRevisionCommentIDs.remove(wire.id)
         guard let index = comments.firstIndex(where: { $0.id == wire.id }) else { return }
         comments[index].intent = wire.intent.flatMap(CommentIntent.init(rawValue:))
         comments[index].intentOverriddenByUser = wire.intentOverriddenBy != nil
+        comments[index].intentClassificationError = wire.intentClassificationError
         comments[index].status = CommentStatus(rawValue: wire.status) ?? comments[index].status
         comments[index].statusActor = wire.statusActor
         comments[index].reviseTaskId = wire.reviseTaskId
         comments[index].reopenedAt = wire.reopenedAt
+        comments[index].reviseFailedAt = wire.reviseFailedAt
+        comments[index].reviseError = wire.reviseError
+        comments[index].reviseNeedsAttention = wire.reviseNeedsAttention
     }
 
     func showIntentRetryNotice(commentId: String) {
@@ -950,7 +960,10 @@ final class CommentLayer: NSObject, ObservableObject {
 
     /// Why the artifact-less fallback cannot re-home `comment`, mirroring the
     /// engine's `refuse_comment_reclassification` case for case.
-    static func fallbackIntentRefusal(for comment: Comment) -> String? {
+    static func fallbackIntentRefusal(
+        for comment: Comment,
+        requestedIntent: CommentIntent = .question
+    ) -> String? {
         switch comment.status {
         case .inRevision:
             let task = comment.reviseTaskId.map { "revision \($0)" } ?? "a revision"
@@ -960,7 +973,8 @@ final class CommentLayer: NSObject, ObservableObject {
         case .dismissed:
             return "This comment was dismissed; its kind can no longer be changed."
         case .orphaned:
-            return "This comment's anchor was lost in the current document. It can't be routed until it re-anchors."
+            guard requestedIntent == .question else { return nil }
+            return "This comment's anchor was lost in the current document. A question can't be answered until it re-anchors."
         case .active, .answering, .answered, .answerFailed, .awaitingFollowup:
             return nil
         }
@@ -1066,10 +1080,42 @@ final class CommentLayer: NSObject, ObservableObject {
     var bannerState: CommentsBannerState {
         if let fetchedBannerState { return fetchedBannerState }
         let unresolvedCount = comments.filter {
-            $0.status == .active && $0.intent == .revision
+            ($0.status == .active || $0.status == .orphaned) && $0.intent == .revision
         }.count
         let inRevisionCount = comments.filter { $0.status == .inRevision }.count
         return CommentsBannerState(revisable: unresolvedCount > 0, unresolvedCount: unresolvedCount, inRevisionCount: inRevisionCount)
+    }
+
+    func isRetryingRevision(for comment: Comment) -> Bool {
+        retryingRevisionCommentIDs.contains(comment.id)
+    }
+
+    /// Retry creating a revision for a single comment whose revision creation
+    /// failed, was reopened, or was found stuck needing attention.
+    func retryRevision(for comment: Comment) {
+        guard !isReadOnly else { return }
+        if comment.intent == nil {
+            setIntent(.revision, for: comment)
+            return
+        }
+        if let backend, isEngineBacked {
+            guard backend.canAcceptUserSubmission(describing: "Retry revision") else { return }
+            retryingRevisionCommentIDs.insert(comment.id)
+            backend.reviseDoc(artifactKind: artifactKind, artifactId: artifactId, commentIds: [comment.id])
+            return
+        }
+        guard let index = comments.firstIndex(where: { $0.id == comment.id }),
+              comments[index].status == .active || comments[index].status == .orphaned
+        else { return }
+        revisionCounter += 1
+        let taskId = "rev-local-\(revisionCounter)"
+        comments[index].status = .inRevision
+        comments[index].reviseTaskId = taskId
+        comments[index].statusActor = "engine"
+        comments[index].reopenedAt = nil
+        comments[index].reviseError = nil
+        comments[index].reviseFailedAt = nil
+        comments[index].reviseNeedsAttention = false
     }
 
     /// The `[Revise]`-banner action: batch-address every unaddressed
@@ -1080,44 +1126,43 @@ final class CommentLayer: NSObject, ObservableObject {
     /// local mutation needed here; `applyReviseDocOutcome` handles the reply
     /// for the outcomes that don't already trigger a reload (nothing to
     /// address, or a race with another batch). Artifact-less fallback:
-    /// simulates the same guarded `active` → `in_revision` batch transition
-    /// locally, since there's no engine to persist it.
+    /// simulates the same guarded `active`/`orphaned` → `in_revision` batch
+    /// transition locally, since there's no engine to persist it.
     func reviseDoc() {
         guard !isReadOnly else { return }
         if let backend, isEngineBacked {
-            backend.reviseDoc(artifactKind: artifactKind, artifactId: artifactId)
+            guard backend.canAcceptUserSubmission(describing: "Revise document") else { return }
+            backend.reviseDoc(artifactKind: artifactKind, artifactId: artifactId, commentIds: nil)
             return
         }
         let indices = comments.indices.filter {
-            comments[$0].status == .active && comments[$0].intent == .revision
+            (comments[$0].status == .active || comments[$0].status == .orphaned)
+                && comments[$0].intent == .revision
         }
         guard !indices.isEmpty else { return }
         revisionCounter += 1
-        let taskId = "T-local-\(revisionCounter)"
+        let taskId = "rev-local-\(revisionCounter)"
         for i in indices {
             comments[i].status = .inRevision
             comments[i].reviseTaskId = taskId
             comments[i].statusActor = "engine"
+            comments[i].reopenedAt = nil
+            comments[i].reviseError = nil
+            comments[i].reviseFailedAt = nil
+            comments[i].reviseNeedsAttention = false
         }
     }
 
-    /// Applies the `CommentsReviseDoc` reply once it arrives. `Created` is
-    /// already reflected by the invalidation-triggered `reload()` (the real
-    /// `revise_task_id` comes from the wire), so it normally needs no message
-    /// — unless the batch left comments behind, which the operator has no
-    /// other way to notice: the sidebar badge renders `intent` alone, so a
-    /// comment excluded on `status` still reads "Larger Change" next to a
-    /// success toast that never mentions it. The other outcomes don't touch
-    /// any comment row, so they only need a transient message telling the
-    /// operator why nothing changed.
+    /// Applies the `CommentsReviseDoc` reply once it arrives.
     func applyReviseDocOutcome(_ outcome: ReviseDocOutcome) {
+        retryingRevisionCommentIDs.removeAll()
         switch outcome {
         case .created(_, _, let addressedCommentIds, let excludedCommentIds, _):
             guard !excludedCommentIds.isEmpty else { return }
             let addressed = "Addressing \(addressedCommentIds.count) comment\(addressedCommentIds.count == 1 ? "" : "s")"
             let excluded = excludedCommentIds.count == 1
-                ? "1 other comment was left out (already in a revision, still answering, or its anchor was lost)."
-                : "\(excludedCommentIds.count) other comments were left out (already in a revision, still answering, or their anchors were lost)."
+                ? "1 other comment was left out (already in a revision or still answering)."
+                : "\(excludedCommentIds.count) other comments were left out (already in a revision or still answering)."
             reviseDocMessage = "\(addressed). \(excluded)"
         case .noUnresolvedComments:
             reviseDocMessage = "No unresolved comments to revise."
@@ -1220,6 +1265,7 @@ final class CommentLayer: NSObject, ObservableObject {
     /// SwiftUI only ever invokes while this layer's own window is already key).
     func hasCurrentSelection() -> Bool {
         if let provider = liveSelectionProvider { return !(provider()?.isEmpty ?? true) }
+        if findActiveTextualSelectionHost() != nil { return true }
         guard let firstResponder = (hostWindow ?? NSApp.keyWindow)?.firstResponder else { return false }
         let copyItem = NSMenuItem(
             title: "Copy", action: #selector(NSText.copy(_:)), keyEquivalent: "c")
@@ -1295,22 +1341,173 @@ final class CommentLayer: NSObject, ObservableObject {
         return nil
     }
 
-    /// Reads the selection via pasteboard copy. Acceptable Phase 1 trade-off:
-    /// called only when the user explicitly opens the comment form.
-    func captureCurrentSelection() -> String? {
-        if let provided = liveSelectionProvider { return provided() }
+    /// Captures the live selection directly in projection space from Textual's
+    /// `TextualSelectionHost` (or `NSTextView`) without passing through
+    /// `Formatter.plainText()`'s synthetic list markers or block newlines.
+    func captureStructuredSelection() -> CapturedSelection? {
+        if let provider = liveSelectionProvider {
+            guard let text = provider(), !text.isEmpty else { return nil }
+            return CapturedSelection(
+                text: text,
+                shownRange: nil,
+                occurrenceIndex: computeOccurrenceIndex(for: text)
+            )
+        }
+
+        if let host = findActiveTextualSelectionHost(),
+           let rawSelected = host.selectedProjectionText,
+           let parts = Self.trimWhitespace(from: rawSelected)
+        {
+            let effectiveBefore = (host.projectionTextBeforeSelection ?? "") + parts.leading
+            let effectiveAfter = parts.trailing + (host.projectionTextAfterSelection ?? "")
+            let chunkText = effectiveBefore + parts.trimmed + effectiveAfter
+            let shownPlain = currentShownProjection()
+            if !shownPlain.isEmpty {
+                let chunkOccurrence = chunkOccurrenceIndex(of: host, matchingChunkText: chunkText)
+                if let chunkRange = Self.nthOccurrenceRange(of: chunkText, index: chunkOccurrence, in: shownPlain)
+                    ?? shownPlain.range(of: chunkText)
+                {
+                    let lower = shownPlain.distance(from: shownPlain.startIndex, to: chunkRange.lowerBound)
+                        + effectiveBefore.count
+                    let upper = lower + parts.trimmed.count
+                    if upper <= shownPlain.count {
+                        let selStart = shownPlain.index(shownPlain.startIndex, offsetBy: lower)
+                        let occ = countOccurrencesIn(prefix: String(shownPlain[..<selStart]), of: parts.trimmed)
+                        return CapturedSelection(
+                            text: parts.trimmed,
+                            shownRange: lower..<upper,
+                            occurrenceIndex: occ
+                        )
+                    }
+                }
+            }
+            let occ = countOccurrencesIn(prefix: effectiveBefore, of: parts.trimmed)
+            return CapturedSelection(text: parts.trimmed, shownRange: nil, occurrenceIndex: occ)
+        }
+
+        let targetWindow = hostWindow ?? NSApp.keyWindow
+        if let tv = (targetWindow?.firstResponder as? NSTextView) ?? anchorTextView,
+           hostWindow == nil || tv.window === hostWindow
+        {
+            let range = tv.selectedRange()
+            if range.location != NSNotFound, range.length > 0 {
+                let nsText = tv.string as NSString
+                if range.upperBound <= nsText.length {
+                    let raw = nsText.substring(with: range)
+                    if let parts = Self.trimWhitespace(from: raw) {
+                        let leadUTF16 = (parts.leading as NSString).length
+                        let occ = countPriorOccurrences(
+                            of: parts.trimmed,
+                            beforeNSOffset: range.location + leadUTF16,
+                            in: tv.string
+                        )
+                        return CapturedSelection(text: parts.trimmed, shownRange: nil, occurrenceIndex: occ)
+                    }
+                }
+            }
+        }
+
         let before = NSPasteboard.general.changeCount
-        // Selection detection is window-scoped; Copy must use the same responder
-        // chain even before this document window becomes the app key window.
         let action = #selector(NSText.copy(_:))
-        var responder = (hostWindow ?? NSApp.keyWindow)?.firstResponder
+        var responder = targetWindow?.firstResponder
         while let current = responder, !current.responds(to: action) {
             responder = current.nextResponder
         }
         guard let responder else { return nil }
         NSApp.sendAction(action, to: responder, from: nil)
-        guard NSPasteboard.general.changeCount != before else { return nil }
-        return NSPasteboard.general.string(forType: .string)
+        guard NSPasteboard.general.changeCount != before,
+              let text = NSPasteboard.general.string(forType: .string),
+              !text.isEmpty
+        else { return nil }
+        return CapturedSelection(
+            text: text,
+            shownRange: nil,
+            occurrenceIndex: computeOccurrenceIndex(for: text)
+        )
+    }
+
+    func captureCurrentSelection() -> String? {
+        captureStructuredSelection()?.text
+    }
+
+    private func findActiveTextualSelectionHost() -> (any TextualSelectionHost)? {
+        let targetWindow = hostWindow ?? NSApp.keyWindow
+        if let responder = targetWindow?.firstResponder as? (any TextualSelectionHost),
+           let selected = responder.selectedProjectionText,
+           Self.trimWhitespace(from: selected) != nil
+        {
+            if scopeView == nil || firstResponderIsInRegion(targetWindow) {
+                return responder
+            }
+        }
+        guard let root = scopeView ?? targetWindow?.contentView,
+              !root.isHiddenOrHasHiddenAncestor
+        else { return nil }
+        return Self.descendants(of: root, as: (any TextualSelectionHost).self)
+            .filter { host in
+                guard !host.isHiddenOrHasHiddenAncestor,
+                      let selected = host.selectedProjectionText
+                else { return false }
+                return Self.trimWhitespace(from: selected) != nil
+            }
+            .max(by: { $0.selectionOrder < $1.selectionOrder })
+    }
+
+    private func chunkOccurrenceIndex(
+        of targetHost: any TextualSelectionHost,
+        matchingChunkText chunkText: String
+    ) -> Int {
+        let targetWindow = hostWindow ?? NSApp.keyWindow
+        guard let root = scopeView ?? targetWindow?.contentView else { return 0 }
+        let matching = Self.descendants(of: root, as: (any TextualSelectionHost).self)
+            .filter { !$0.isHiddenOrHasHiddenAncestor && $0.fullProjectionText == chunkText }
+            .sorted { lhs, rhs in
+                let lhsTop = lhs.convert(NSPoint(x: 0, y: lhs.isFlipped ? 0 : lhs.bounds.maxY), to: root)
+                let rhsTop = rhs.convert(NSPoint(x: 0, y: rhs.isFlipped ? 0 : rhs.bounds.maxY), to: root)
+                return root.isFlipped ? (lhsTop.y < rhsTop.y) : (lhsTop.y > rhsTop.y)
+            }
+        return matching.firstIndex(where: { $0 === targetHost }) ?? 0
+    }
+
+    private static func nthOccurrenceRange(
+        of needle: String,
+        index: Int,
+        in haystack: String
+    ) -> Range<String.Index>? {
+        guard !needle.isEmpty, index >= 0 else { return nil }
+        var remaining = index
+        var searchStart = haystack.startIndex
+        while let found = haystack.range(of: needle, range: searchStart..<haystack.endIndex) {
+            if remaining == 0 { return found }
+            remaining -= 1
+            searchStart = found.upperBound
+        }
+        return nil
+    }
+
+    private static func trimWhitespace(
+        from text: String
+    ) -> (leading: String, trimmed: String, trailing: String)? {
+        guard let firstNonWS = text.firstIndex(where: { !$0.isWhitespace }),
+              let lastNonWS = text.lastIndex(where: { !$0.isWhitespace })
+        else { return nil }
+        let afterLast = text.index(after: lastNonWS)
+        return (
+            leading: String(text[..<firstNonWS]),
+            trimmed: String(text[firstNonWS..<afterLast]),
+            trailing: String(text[afterLast...])
+        )
+    }
+
+    private static func descendants<T>(of root: NSView, as _: T.Type) -> [T] {
+        var result: [T] = []
+        for subview in root.subviews {
+            if let match = subview as? T {
+                result.append(match)
+            }
+            result.append(contentsOf: descendants(of: subview, as: T.self))
+        }
+        return result
     }
 
     // MARK: - Event handling (called from monitor closures via MainActor.assumeIsolated)
@@ -1503,6 +1700,7 @@ extension CommentLayer: NSPopoverDelegate {
             self.isShowingPopover = false
             self.pendingTypeahead = ""
             self.pendingQuotedText = ""
+            self.pendingShownRange = nil
             self.pendingOccurrenceIndex = 0
             self.pendingResumeDraft = false
             self.needsCommentTextFocus = false

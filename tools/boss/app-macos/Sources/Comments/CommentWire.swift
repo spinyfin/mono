@@ -97,7 +97,12 @@ struct WorkComment: Codable, Equatable, Sendable {
     let intentClassifiedAt: String?
     let intentOverriddenBy: String?
     let reviseTaskId: String?
+    let intentClassificationFailedAt: String?
+    let intentClassificationError: String?
     let reopenedAt: String?
+    let reviseFailedAt: String?
+    let reviseError: String?
+    let reviseNeedsAttention: Bool
 
     enum CodingKeys: String, CodingKey {
         case guideContext = "guide_context"
@@ -120,7 +125,12 @@ struct WorkComment: Codable, Equatable, Sendable {
         case intentClassifiedAt = "intent_classified_at"
         case intentOverriddenBy = "intent_overridden_by"
         case reviseTaskId = "revise_task_id"
+        case intentClassificationFailedAt = "intent_classification_failed_at"
+        case intentClassificationError = "intent_classification_error"
         case reopenedAt = "reopened_at"
+        case reviseFailedAt = "revise_failed_at"
+        case reviseError = "revise_error"
+        case reviseNeedsAttention = "revise_needs_attention"
     }
 
     init(from decoder: Decoder) throws {
@@ -147,7 +157,12 @@ struct WorkComment: Codable, Equatable, Sendable {
         intentClassifiedAt = try c.decodeIfPresent(String.self, forKey: .intentClassifiedAt)
         intentOverriddenBy = try c.decodeIfPresent(String.self, forKey: .intentOverriddenBy)
         reviseTaskId = try c.decodeIfPresent(String.self, forKey: .reviseTaskId)
+        intentClassificationFailedAt = try c.decodeIfPresent(String.self, forKey: .intentClassificationFailedAt)
+        intentClassificationError = try c.decodeIfPresent(String.self, forKey: .intentClassificationError)
         reopenedAt = try c.decodeIfPresent(String.self, forKey: .reopenedAt)
+        reviseFailedAt = try c.decodeIfPresent(String.self, forKey: .reviseFailedAt)
+        reviseError = try c.decodeIfPresent(String.self, forKey: .reviseError)
+        reviseNeedsAttention = try c.decodeIfPresent(Bool.self, forKey: .reviseNeedsAttention) ?? false
     }
 
     /// Memberwise-style init for tests (the decoder is the production path).
@@ -171,7 +186,12 @@ struct WorkComment: Codable, Equatable, Sendable {
         intentClassifiedAt: String? = nil,
         intentOverriddenBy: String? = nil,
         reviseTaskId: String? = nil,
+        intentClassificationFailedAt: String? = nil,
+        intentClassificationError: String? = nil,
         reopenedAt: String? = nil,
+        reviseFailedAt: String? = nil,
+        reviseError: String? = nil,
+        reviseNeedsAttention: Bool = false,
         guideContext: GuideCommentContext? = nil
     ) {
         self.guideContext = guideContext
@@ -194,7 +214,12 @@ struct WorkComment: Codable, Equatable, Sendable {
         self.intentClassifiedAt = intentClassifiedAt
         self.intentOverriddenBy = intentOverriddenBy
         self.reviseTaskId = reviseTaskId
+        self.intentClassificationFailedAt = intentClassificationFailedAt
+        self.intentClassificationError = intentClassificationError
         self.reopenedAt = reopenedAt
+        self.reviseFailedAt = reviseFailedAt
+        self.reviseError = reviseError
+        self.reviseNeedsAttention = reviseNeedsAttention
     }
 }
 

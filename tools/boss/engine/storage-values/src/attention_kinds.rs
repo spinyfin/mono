@@ -153,6 +153,15 @@ declare_attention_kinds! {
         "Same audit-record reasoning as `codex_unobserved_command`, and the overflow variant additionally \
          records that further unobserved commands went uncounted — a gap no later run fills in.";
 
+    /// Filed when a comment asking for a revision has no revision created (a
+    /// failed creation attempt, or a pre-existing stuck comment discovered on
+    /// upgrade). Lowered once every uncreated revision comment on the target
+    /// is claimed by a revision, dismissed, resolved, or reclassified.
+    COMMENT_REVISION_UNCREATED_ATTENTION_KIND = "comment_revision_uncreated",
+        ClearedBy::ProducerReconciles,
+        "The comment lifecycle reconciles this attention item whenever a revision claims the comment, \
+         or the comment is dismissed, resolved, or reclassified away from `revision`.";
+
     /// A no-op completion contradicted by a PR still owned by the work item.
     COMPLETION_WITH_BOUND_PR_ATTENTION_KIND = "completion_with_bound_pr",
         ClearedBy::HumanDecision,

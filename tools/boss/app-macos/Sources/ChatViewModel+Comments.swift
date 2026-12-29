@@ -33,9 +33,9 @@ protocol CommentBackend: AnyObject {
     func approveEdit(entryID: String, instruction: String?)
     func dismissEdit(entryID: String)
     func revealRevision(_ id: String, productID: String?)
-    /// The `[Revise]`-banner action: batch-address every unaddressed
-    /// `revision` comment on the artifact.
-    func reviseDoc(artifactKind: String, artifactId: String)
+    /// The `[Revise]`-banner or per-comment Retry action: address unaddressed
+    /// `revision` comments (or `commentIds` when supplied) on the artifact.
+    func reviseDoc(artifactKind: String, artifactId: String, commentIds: [String]?)
     /// Whether a user-authored submission (`action` names it for the
     /// "not saved" notice) can be accepted now. Composers keep their draft
     /// when this returns false.
@@ -43,6 +43,9 @@ protocol CommentBackend: AnyObject {
 }
 
 extension CommentBackend {
+    func reviseDoc(artifactKind: String, artifactId: String) {
+        reviseDoc(artifactKind: artifactKind, artifactId: artifactId, commentIds: nil)
+    }
     func canAcceptUserSubmission(describing action: String) -> Bool { true }
     var guideCommentDrafts: GuideCommentDrafts? { nil }
 }
@@ -238,9 +241,9 @@ final class CommentEngineBridge: CommentBackend {
         engine.sendCommentsPostFollowup(commentId: commentId, body: body, author: author)
     }
 
-    func reviseDoc(artifactKind: String, artifactId: String) {
+    func reviseDoc(artifactKind: String, artifactId: String, commentIds: [String]? = nil) {
         pendingReviseDocArtifacts.append((artifactKind, artifactId))
-        engine.sendCommentsReviseDoc(artifactKind: artifactKind, artifactId: artifactId)
+        engine.sendCommentsReviseDoc(artifactKind: artifactKind, artifactId: artifactId, commentIds: commentIds)
     }
 
     // MARK: Event routing (called from ChatViewModel.handle)
