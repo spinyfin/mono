@@ -468,7 +468,7 @@ async fn stop_boundary_after_three_turn_mismatch_is_not_deferred_and_delivers_au
         "produce a PR or declare propose done".into(),
         app::probes::ProbeOrigin::AutoNudge,
     );
-    let stop = boss_engine_runtime::events_socket::IncomingHookEvent::for_test(
+    let stop = boss_engine_app_fixtures::hook_event(
         WorkerEvent::Stop {
             session_id: "parent".into(),
             stop_hook_active: false,
@@ -616,7 +616,7 @@ async fn queued_input_survives_pending_admission(spawning: bool) {
         .await
         .unwrap();
         fixture.append_row(&end(&turn, "end_turn"));
-        let stop = boss_engine_runtime::events_socket::IncomingHookEvent::for_test(
+        let stop = boss_engine_app_fixtures::hook_event(
             WorkerEvent::Stop {
                 session_id: "parent".into(),
                 stop_hook_active: false,

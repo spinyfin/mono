@@ -45,11 +45,11 @@ fn spawned_worker(server_state: &ServerState) -> String {
     execution.id
 }
 
-fn hook(event: WorkerEvent, execution_id: &str) -> boss_engine_runtime::events_socket::IncomingHookEvent {
-    boss_engine_runtime::events_socket::IncomingHookEvent::for_test(event, Some(execution_id.to_owned()), None)
+fn hook(event: WorkerEvent, execution_id: &str) -> boss_engine_app_fixtures::IncomingHookEvent {
+    boss_engine_app_fixtures::hook_event(event, Some(execution_id.to_owned()), None)
 }
 
-fn notification(execution_id: &str) -> boss_engine_runtime::events_socket::IncomingHookEvent {
+fn notification(execution_id: &str) -> boss_engine_app_fixtures::IncomingHookEvent {
     hook(
         WorkerEvent::Notification {
             session_id: "claude-sess-1".into(),
@@ -59,7 +59,7 @@ fn notification(execution_id: &str) -> boss_engine_runtime::events_socket::Incom
     )
 }
 
-fn pre_tool_use(execution_id: &str) -> boss_engine_runtime::events_socket::IncomingHookEvent {
+fn pre_tool_use(execution_id: &str) -> boss_engine_app_fixtures::IncomingHookEvent {
     hook(
         WorkerEvent::PreToolUse {
             session_id: "claude-sess-1".into(),

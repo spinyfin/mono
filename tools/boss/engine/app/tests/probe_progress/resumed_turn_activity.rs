@@ -40,12 +40,11 @@ fn spawned_worker(server_state: &ServerState) -> String {
     execution.id
 }
 
-fn hook(event: WorkerEvent, execution_id: &str, seq: u64) -> boss_engine_runtime::events_socket::IncomingHookEvent {
-    boss_engine_runtime::events_socket::IncomingHookEvent::for_test(event, Some(execution_id.to_owned()), None)
-        .with_ingress_seq(seq)
+fn hook(event: WorkerEvent, execution_id: &str, seq: u64) -> boss_engine_app_fixtures::IncomingHookEvent {
+    boss_engine_app_fixtures::hook_event(event, Some(execution_id.to_owned()), None).with_ingress_seq(seq)
 }
 
-fn pre_tool_use(execution_id: &str, tool: &str, seq: u64) -> boss_engine_runtime::events_socket::IncomingHookEvent {
+fn pre_tool_use(execution_id: &str, tool: &str, seq: u64) -> boss_engine_app_fixtures::IncomingHookEvent {
     hook(
         WorkerEvent::PreToolUse {
             session_id: "claude-sess-1".into(),
@@ -57,7 +56,7 @@ fn pre_tool_use(execution_id: &str, tool: &str, seq: u64) -> boss_engine_runtime
     )
 }
 
-fn post_tool_use(execution_id: &str, tool: &str, seq: u64) -> boss_engine_runtime::events_socket::IncomingHookEvent {
+fn post_tool_use(execution_id: &str, tool: &str, seq: u64) -> boss_engine_app_fixtures::IncomingHookEvent {
     hook(
         WorkerEvent::PostToolUse {
             session_id: "claude-sess-1".into(),
@@ -70,7 +69,7 @@ fn post_tool_use(execution_id: &str, tool: &str, seq: u64) -> boss_engine_runtim
     )
 }
 
-fn stop(execution_id: &str, seq: u64) -> boss_engine_runtime::events_socket::IncomingHookEvent {
+fn stop(execution_id: &str, seq: u64) -> boss_engine_app_fixtures::IncomingHookEvent {
     hook(
         WorkerEvent::Stop {
             session_id: "claude-sess-1".into(),
@@ -455,7 +454,7 @@ async fn three_status_replies_during_a_live_job_preserve_waits_and_breaker_count
     }
 }
 
-fn notification(execution_id: &str, seq: u64) -> boss_engine_runtime::events_socket::IncomingHookEvent {
+fn notification(execution_id: &str, seq: u64) -> boss_engine_app_fixtures::IncomingHookEvent {
     hook(
         WorkerEvent::Notification {
             session_id: "claude-sess-1".into(),
@@ -746,7 +745,7 @@ async fn late_notifications_preserve_non_hook_terminal_states() {
         let execution_id = spawned_worker(&server_state);
         declare_wait(&server_state, &execution_id);
         dispatch_worker_event_fanout(&server_state, &stop(&execution_id, 3)).await;
-        server_state.live_worker_states.set_activity_for_test(SLOT, activity);
+        server_state.set_worker_activity(SLOT, activity);
         dispatch_worker_event_fanout(&server_state, &notification(&execution_id, 2)).await;
         assert_eq!(snapshot(&server_state).activity, activity);
         assert_eq!(
@@ -795,9 +794,7 @@ async fn a_declared_wait_overrides_waiting_for_input_while_a_bare_prompt_keeps_i
     dispatch_worker_event_fanout(&server_state, &pre_tool_use(&execution_id, "Bash", 1)).await;
     dispatch_worker_event_fanout(&server_state, &post_tool_use(&execution_id, "Bash", 2)).await;
     // A pending prompt with no declared wait still needs the owner.
-    server_state
-        .live_worker_states
-        .set_activity_for_test(SLOT, WorkerActivity::WaitingForInput);
+    server_state.set_worker_activity(SLOT, WorkerActivity::WaitingForInput);
     let asking = snapshot(&server_state);
     assert_eq!(asking.activity, WorkerActivity::WaitingForInput);
     assert!(asking.wait_reason.is_none());
@@ -811,9 +808,7 @@ async fn a_declared_wait_overrides_waiting_for_input_while_a_bare_prompt_keeps_i
     // Mid-turn prompt: the declaring turn has not ended, so it still asks.
     assert_eq!(snapshot(&server_state).activity, WorkerActivity::WaitingForInput);
     dispatch_worker_event_fanout(&server_state, &stop(&execution_id, 3)).await;
-    server_state
-        .live_worker_states
-        .set_activity_for_test(SLOT, WorkerActivity::WaitingForInput);
+    server_state.set_worker_activity(SLOT, WorkerActivity::WaitingForInput);
     let waiting = snapshot(&server_state);
     assert_eq!(waiting.activity, WorkerActivity::WaitingOnWork);
     assert_eq!(waiting.wait_reason.as_deref(), Some(WAIT_REASON));
@@ -834,9 +829,7 @@ async fn a_stop_from_a_turn_before_the_wait_was_declared_keeps_waiting_for_input
     dispatch_worker_event_fanout(&server_state, &stop(&execution_id, 2)).await;
     dispatch_worker_event_fanout(&server_state, &pre_tool_use(&execution_id, "Bash", 3)).await;
     declare_wait(&server_state, &execution_id);
-    server_state
-        .live_worker_states
-        .set_activity_for_test(SLOT, WorkerActivity::WaitingForInput);
+    server_state.set_worker_activity(SLOT, WorkerActivity::WaitingForInput);
 
     let asking = snapshot(&server_state);
     assert_eq!(
@@ -862,9 +855,7 @@ async fn snapshot_normalizes_a_legacy_input_state_to_waiting_on_work() {
         .declare_after(&execution_id, WAIT_REASON.to_owned(), None, 60, now, Some(1))
         .expect("wait is within budget");
     dispatch_worker_event_fanout(&server_state, &stop(&execution_id, 2)).await;
-    server_state
-        .live_worker_states
-        .set_activity_for_test(SLOT, WorkerActivity::WaitingForInput);
+    server_state.set_worker_activity(SLOT, WorkerActivity::WaitingForInput);
     assert_eq!(snapshot(&server_state).activity, WorkerActivity::WaitingOnWork);
 
     // Once the deadline passes the registry no longer reports the wait, so

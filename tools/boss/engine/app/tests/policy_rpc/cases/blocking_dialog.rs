@@ -100,7 +100,7 @@ async fn normal_screen_allows_text_interrupt_and_recovery_return() {
                 );
                 dispatch_live_worker_state(
                     &state,
-                    &boss_engine_runtime::events_socket::IncomingHookEvent::for_test(
+                    &boss_engine_app_fixtures::hook_event(
                         boss_protocol::WorkerEvent::UserPromptSubmit {
                             session_id: "sess".into(),
                             prompt: if path == "answer" {

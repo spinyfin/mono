@@ -2,13 +2,24 @@
 use super::ServerStateOverrides;
 use boss_engine_completion::review_guide_capture::SourcePacketCollector;
 use boss_engine_completion::{BranchVerifier, PrDetector, WorkspaceDiffVerifier};
+use boss_execution_contracts::{CubeClient, ExecutionRunner};
 use boss_work_db::PrStateChecker;
 use std::sync::Arc;
 
+/// A cube client whose workspace operations all succeed.
+pub fn always_succeeds_cube() -> Arc<dyn CubeClient> {
+    Arc::new(boss_engine_runtime::test_support::AlwaysSucceedsCube)
+}
+
+/// A runner that reports every execution's worker pane as alive.
+pub fn always_succeeds_runner() -> Arc<dyn ExecutionRunner> {
+    Arc::new(boss_engine_runtime::test_support::AlwaysSucceedsRunner)
+}
+
 pub fn with_fakes() -> ServerStateOverrides {
     ServerStateOverrides::builder()
-        .cube_client(Arc::new(boss_engine_runtime::test_support::AlwaysSucceedsCube))
-        .execution_runner(Arc::new(boss_engine_runtime::test_support::AlwaysSucceedsRunner))
+        .cube_client(always_succeeds_cube())
+        .execution_runner(always_succeeds_runner())
         .build()
 }
 

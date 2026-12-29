@@ -68,8 +68,8 @@ impl Fixture {
                 cfg,
                 ServerStateOverrides::builder()
                     .work_db(db)
-                    .cube_client(Arc::new(boss_engine_runtime::test_support::AlwaysSucceedsCube))
-                    .execution_runner(Arc::new(boss_engine_runtime::test_support::AlwaysSucceedsRunner))
+                    .cube_client(boss_engine_app_fixtures::always_succeeds_cube())
+                    .execution_runner(boss_engine_app_fixtures::always_succeeds_runner())
                     .source_packet_collector(collector)
                     .branch_verifier(Arc::new(SettableHeadRefVerifier::default()))
                     .build(),

@@ -48,3 +48,34 @@ async fn fixture_response_acknowledgement_reaches_the_original_queue() {
     session.close();
     assert!(session.next().await.is_none());
 }
+
+#[tokio::test]
+async fn hook_event_carries_its_inputs_into_the_runtime() {
+    let event = boss_protocol::WorkerEvent::PostToolUse {
+        session_id: "session-1".into(),
+        tool_name: "Bash".into(),
+        tool_input: Default::default(),
+        tool_response: Default::default(),
+    };
+    let hook = boss_engine_app_fixtures::hook_event(event, Some("run-1".into()), Some("/tmp/transcript".into()));
+    assert_eq!(hook.run_id.as_deref(), Some("run-1"));
+    assert_eq!(hook.transcript_path.as_deref(), Some("/tmp/transcript"));
+    assert_eq!(hook.connection.peer_pid, None);
+    assert!(matches!(hook.event, boss_protocol::WorkerEvent::PostToolUse { .. }));
+}
+
+#[tokio::test]
+async fn worker_controls_change_the_server_under_test() {
+    let (server, _dir) = boss_engine_app_fixtures::test_server_state_with_fakes();
+    server
+        .live_worker_states
+        .register_spawn(1, "run-1".to_owned(), "model", 42, None);
+
+    // Only the backdated spawn time puts the slot past this threshold.
+    boss_engine_app_fixtures::set_worker_spawn_time(&server.live_worker_states, 1, 0);
+    assert_eq!(server.live_worker_states.mark_stalled_spawns(100, 10), vec![1]);
+
+    server.set_worker_activity(1, boss_protocol::WorkerActivity::Errored);
+    let state = server.live_worker_states.get(1).expect("registered slot");
+    assert_eq!(state.activity, boss_protocol::WorkerActivity::Errored);
+}

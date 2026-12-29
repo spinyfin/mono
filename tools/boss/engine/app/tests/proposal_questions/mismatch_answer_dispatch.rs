@@ -26,7 +26,7 @@ use std::sync::Mutex;
 
 const PR_URL: &str = "https://github.com/spinyfin/mono/pull/3405";
 
-/// Like [`boss_engine_runtime::test_support::AlwaysSucceedsCube`], and also
+/// Like [`boss_engine_app_fixtures::always_succeeds_cube`], and also
 /// implements `goto_workspace` so a conflict revision with a PR URL can
 /// finish `force_dispatch` without a live cube.
 struct AnswerDispatchCube;
@@ -288,12 +288,9 @@ async fn timed_drain(parked: &Parked) {
         latest_execution(&parked.state, &parked.revision_id).status,
         parked.runner.calls(),
     );
-    tokio::time::timeout(
-        std::time::Duration::from_secs(8),
-        parked.state.execution_coordinator.drain_ready_queue_for_test(),
-    )
-    .await
-    .unwrap_or_else(|_| panic!("drain hung; {snapshot}"));
+    tokio::time::timeout(std::time::Duration::from_secs(8), parked.state.drain_ready_queue())
+        .await
+        .unwrap_or_else(|_| panic!("drain hung; {snapshot}"));
 }
 
 async fn answer(parked: &Parked, choice: &str) -> FrontendEvent {
@@ -499,7 +496,7 @@ fn complete_writer(parked: &Parked, writer_id: &str, waiting_id: &str) {
 async fn force_answer_dispatches_through_the_pause_and_outside_the_focus_set() {
     let parked = parked_mismatch();
     hold_pause_and_focus(&parked);
-    parked.state.execution_coordinator.drain_ready_queue_for_test().await;
+    parked.state.drain_ready_queue().await;
     let response = answer(&parked, CONFLICT_MISMATCH_CHOICE_FORCE_MERGE).await;
     assert!(
         matches!(response, FrontendEvent::WorkItemUpdated { .. }),
@@ -538,7 +535,7 @@ async fn force_answer_keeps_admission_through_a_preflight_refusal_then_drains() 
     assert_forced_admission(&parked, &exec.id, true);
     assert_not_dispatched(&parked, &exec.id);
     parked.state.execution_coordinator.set_dispatch_preflight_block(None);
-    parked.state.execution_coordinator.drain_ready_queue_for_test().await;
+    parked.state.drain_ready_queue().await;
     wait_until_runner_saw_and_admission_consumed(&parked, &exec.id).await;
 }
 
@@ -556,7 +553,7 @@ async fn rewrite_answer_keeps_admission_through_a_preflight_refusal_then_drains(
     assert_forced_admission(&parked, &exec.id, true);
     assert_not_dispatched(&parked, &exec.id);
     parked.state.execution_coordinator.set_dispatch_preflight_block(None);
-    parked.state.execution_coordinator.drain_ready_queue_for_test().await;
+    parked.state.drain_ready_queue().await;
     wait_until_runner_saw_and_admission_consumed(&parked, &exec.id).await;
 }
 

@@ -465,8 +465,7 @@ async fn pane_release_preserves_execution_with_queued_or_in_flight_review() {
         let fx = design_fixture();
         fx.server_state.worker_registry.register_run_slot(&fx.execution_id, 7);
         fx.server_state
-            .live_worker_states
-            .set_activity_for_test(1, boss_protocol::WorkerActivity::Idle);
+            .set_worker_activity(1, boss_protocol::WorkerActivity::Idle);
         let probe = fx
             .server_state
             .queue_project_plan_review_probe(fx.execution_id.clone(), "review".into());
@@ -542,8 +541,7 @@ async fn consumed_review_interrupted_by_human_preserves_execution() {
     let fx = design_fixture();
     fx.server_state.worker_registry.register_run_slot(&fx.execution_id, 7);
     fx.server_state
-        .live_worker_states
-        .set_activity_for_test(1, boss_protocol::WorkerActivity::Idle);
+        .set_worker_activity(1, boss_protocol::WorkerActivity::Idle);
     let review = fx
         .server_state
         .queue_project_plan_review_probe(fx.execution_id.clone(), "review".into());
@@ -1319,7 +1317,7 @@ fn sweep_host(fx: &WorkerFixture) -> boss_engine_runtime::merge_poller_adapters:
     boss_engine_runtime::merge_poller_adapters::CoreSweepHost::new(
         fx.server_state.work_db.clone(),
         fx.server_state.publisher.clone(),
-        Arc::new(boss_engine_runtime::test_support::AlwaysSucceedsCube),
+        boss_engine_app_fixtures::always_succeeds_cube(),
     )
     .with_feature_flags(fx.server_state.feature_flags.clone())
 }
@@ -1801,9 +1799,8 @@ pub(super) fn design_hook(
     execution_id: &str,
     event: boss_protocol::WorkerEvent,
     seq: u64,
-) -> boss_engine_runtime::events_socket::IncomingHookEvent {
-    boss_engine_runtime::events_socket::IncomingHookEvent::for_test(event, Some(execution_id.to_owned()), None)
-        .with_ingress_seq(seq)
+) -> boss_engine_app_fixtures::IncomingHookEvent {
+    boss_engine_app_fixtures::hook_event(event, Some(execution_id.to_owned()), None).with_ingress_seq(seq)
 }
 
 pub(super) async fn wait_for_pane_paste(

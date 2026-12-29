@@ -117,9 +117,7 @@ async fn claimed_status_lookup_error_recovers_instead_of_treating_the_row_as_can
         state.work_db.get_execution(&execution).unwrap().status,
         ExecutionStatus::Claimed
     );
-    state
-        .execution_coordinator
-        .fail_next_claimed_status_lookup_for_test("injected claimed-status lookup failure");
+    state.fail_next_claimed_status_lookup("injected claimed-status lookup failure");
     for _ in 0..100 {
         if state.work_db.get_execution(&execution).unwrap().status != ExecutionStatus::Claimed {
             break;
@@ -406,8 +404,7 @@ async fn refusal_keeps_single_claim_owner_so_concurrent_drain_cannot_steal_or_lo
     // Inner refusal (pool at hard cap) must NOT release `claimed -> ready`.
     fill_pool_to_its_hard_cap(&state).await;
     let err = state
-        .execution_coordinator
-        .force_dispatch_at_claim_for_test(
+        .force_dispatch_at_claim(
             &exec_id,
             input,
             boss_engine_dispatch::coordinator::DispatchAdmission::Queued,
@@ -425,7 +422,7 @@ async fn refusal_keeps_single_claim_owner_so_concurrent_drain_cannot_steal_or_lo
     );
 
     // A concurrent drain between inner refusal and outer rollback cannot claim it.
-    let _ = state.execution_coordinator.drain_ready_queue_for_test().await;
+    let _ = state.drain_ready_queue().await;
     assert_eq!(
         state.work_db.get_execution(&exec_id).unwrap().status,
         ExecutionStatus::Claimed,

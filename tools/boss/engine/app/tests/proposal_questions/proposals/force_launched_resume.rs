@@ -78,10 +78,7 @@ async fn wait_for_starts(state: &ServerState, runner: &QuestionRunner, count: us
 
 async fn force_launched_question_holding_predecessor_lease()
 -> (Arc<ServerState>, tempfile::TempDir, String, String, Arc<QuestionRunner>) {
-    force_launched_question_holding_predecessor_lease_with(Arc::new(
-        boss_engine_runtime::test_support::AlwaysSucceedsCube,
-    ))
-    .await
+    force_launched_question_holding_predecessor_lease_with(boss_engine_app_fixtures::always_succeeds_cube()).await
 }
 
 async fn force_launched_question_holding_predecessor_lease_with(
@@ -155,7 +152,7 @@ async fn force_launched_question_holding_predecessor_lease_with(
 }
 
 async fn force_launched_question() -> (Arc<ServerState>, tempfile::TempDir, String, String, Arc<QuestionRunner>) {
-    force_launched_question_with(Arc::new(boss_engine_runtime::test_support::AlwaysSucceedsCube)).await
+    force_launched_question_with(boss_engine_app_fixtures::always_succeeds_cube()).await
 }
 
 pub(super) async fn force_launched_question_with(

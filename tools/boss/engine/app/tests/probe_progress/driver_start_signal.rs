@@ -44,7 +44,7 @@ async fn a_hook_at_the_ingress_records_the_driver_start_signal() {
         "precondition: no driver signal before the first hook",
     );
 
-    let event = boss_engine_runtime::events_socket::IncomingHookEvent::for_test(
+    let event = boss_engine_app_fixtures::hook_event(
         WorkerEvent::PostToolUse {
             session_id: "claude-sess-1".into(),
             tool_name: "Bash".into(),
@@ -105,7 +105,7 @@ async fn a_driver_signal_for_an_admitted_canary_clears_in_flight_and_resumes_bre
     assert!(server_state.spawn_health.is_probe_execution(&execution.id));
     assert!(server_state.execution_coordinator.is_dispatch_paused());
 
-    let event = boss_engine_runtime::events_socket::IncomingHookEvent::for_test(
+    let event = boss_engine_app_fixtures::hook_event(
         WorkerEvent::PostToolUse {
             session_id: "claude-sess-1".into(),
             tool_name: "Bash".into(),
@@ -147,9 +147,7 @@ async fn a_session_start_records_driver_start_but_only_a_turn_records_prompt_acc
         .register_spawn(1, execution.id.clone(), "claude-sonnet-5-5", 4242, None);
     server_state.worker_registry.register_run_slot(&execution.id, 1);
 
-    let hook = |event| {
-        boss_engine_runtime::events_socket::IncomingHookEvent::for_test(event, Some(execution.id.clone()), None)
-    };
+    let hook = |event| boss_engine_app_fixtures::hook_event(event, Some(execution.id.clone()), None);
     dispatch_live_worker_state(
         &server_state,
         &hook(WorkerEvent::SessionStart {

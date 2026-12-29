@@ -106,11 +106,11 @@ fn spawned_worker_for_item(server_state: &ServerState) -> (String, String) {
     seed_semantic_worker(server_state, SLOT)
 }
 
-fn hook(event: WorkerEvent, execution_id: &str) -> boss_engine_runtime::events_socket::IncomingHookEvent {
-    boss_engine_runtime::events_socket::IncomingHookEvent::for_test(event, Some(execution_id.to_owned()), None)
+fn hook(event: WorkerEvent, execution_id: &str) -> boss_engine_app_fixtures::IncomingHookEvent {
+    boss_engine_app_fixtures::hook_event(event, Some(execution_id.to_owned()), None)
 }
 
-fn pre_tool_use(execution_id: &str) -> boss_engine_runtime::events_socket::IncomingHookEvent {
+fn pre_tool_use(execution_id: &str) -> boss_engine_app_fixtures::IncomingHookEvent {
     hook(
         WorkerEvent::PreToolUse {
             session_id: SESSION.into(),
@@ -121,7 +121,7 @@ fn pre_tool_use(execution_id: &str) -> boss_engine_runtime::events_socket::Incom
     )
 }
 
-fn post_tool_use(execution_id: &str) -> boss_engine_runtime::events_socket::IncomingHookEvent {
+fn post_tool_use(execution_id: &str) -> boss_engine_app_fixtures::IncomingHookEvent {
     hook(
         WorkerEvent::PostToolUse {
             session_id: SESSION.into(),
@@ -133,7 +133,7 @@ fn post_tool_use(execution_id: &str) -> boss_engine_runtime::events_socket::Inco
     )
 }
 
-fn session_start(execution_id: &str) -> boss_engine_runtime::events_socket::IncomingHookEvent {
+fn session_start(execution_id: &str) -> boss_engine_app_fixtures::IncomingHookEvent {
     hook(
         WorkerEvent::SessionStart {
             session_id: SESSION.into(),
@@ -144,7 +144,7 @@ fn session_start(execution_id: &str) -> boss_engine_runtime::events_socket::Inco
     )
 }
 
-fn user_prompt_submit(execution_id: &str) -> boss_engine_runtime::events_socket::IncomingHookEvent {
+fn user_prompt_submit(execution_id: &str) -> boss_engine_app_fixtures::IncomingHookEvent {
     hook(
         WorkerEvent::UserPromptSubmit {
             session_id: SESSION.into(),
@@ -154,7 +154,7 @@ fn user_prompt_submit(execution_id: &str) -> boss_engine_runtime::events_socket:
     )
 }
 
-fn stop(execution_id: &str) -> boss_engine_runtime::events_socket::IncomingHookEvent {
+fn stop(execution_id: &str) -> boss_engine_app_fixtures::IncomingHookEvent {
     hook(
         WorkerEvent::Stop {
             session_id: SESSION.into(),
@@ -165,7 +165,7 @@ fn stop(execution_id: &str) -> boss_engine_runtime::events_socket::IncomingHookE
     )
 }
 
-fn notification(execution_id: &str) -> boss_engine_runtime::events_socket::IncomingHookEvent {
+fn notification(execution_id: &str) -> boss_engine_app_fixtures::IncomingHookEvent {
     hook(
         WorkerEvent::Notification {
             session_id: SESSION.into(),
@@ -325,7 +325,7 @@ fn mark_stalled_spawns_does_not_write_semantic_progress() {
     let reg = boss_engine_live_worker_state::LiveWorkerStateRegistry::new();
     reg.register_spawn(SLOT, "run-a", "claude-opus-4-7", 4242, None);
     let now = boss_engine_utils::epoch_time::now_epoch_secs();
-    reg.set_spawn_time_for_test(SLOT, now - (STALLED_SPAWN_THRESHOLD_SECS + 5));
+    boss_engine_app_fixtures::set_worker_spawn_time(&reg, SLOT, now - (STALLED_SPAWN_THRESHOLD_SECS + 5));
     assert_eq!(reg.mark_stalled_spawns(now, STALLED_SPAWN_THRESHOLD_SECS), vec![SLOT]);
     assert!(
         reg.get(SLOT).unwrap().last_event_at.is_some(),

@@ -126,6 +126,49 @@ impl TestServer {
     }
 }
 
+/// Scheduler, live-state and fault-injection controls.
+impl TestServer {
+    pub fn set_worker_activity(&self, slot_id: u8, activity: boss_protocol::WorkerActivity) {
+        self.0.live_worker_states.set_activity_for_test(slot_id, activity);
+    }
+
+    /// Hold run-cost persistence in its transient-failure path while `blocked`.
+    pub fn set_run_cost_persist_blocked(&self, blocked: bool) {
+        self.0.run_cost_capture.set_persist_blocked_for_test(blocked);
+    }
+
+    /// Run one pass over the ready queue. The result is the scheduler's
+    /// reason for stopping.
+    pub async fn drain_ready_queue(&self) -> impl Copy + Eq + std::fmt::Debug + use<> {
+        self.0.execution_coordinator.drain_ready_queue_for_test().await
+    }
+
+    /// Hold an in-flight dispatch for `execution` until the result is dropped.
+    #[must_use = "dropping the reservation releases it"]
+    pub fn reserve_board_dispatch(&self, execution: &boss_protocol::WorkExecution) -> impl Sized + use<> {
+        self.0.execution_coordinator.reserve_board_dispatch_for_test(execution)
+    }
+
+    /// Enter forced dispatch at the claim step, after the caller's preparation.
+    pub async fn force_dispatch_at_claim(
+        &self,
+        execution_id: &str,
+        input: boss_protocol::RequestExecutionInput,
+        admission: boss_execution_contracts::DispatchAdmission,
+    ) -> Result<()> {
+        self.0
+            .execution_coordinator
+            .force_dispatch_at_claim_for_test(execution_id, input, admission)
+            .await
+    }
+
+    pub fn fail_next_claimed_status_lookup(&self, error: impl Into<String>) {
+        self.0
+            .execution_coordinator
+            .fail_next_claimed_status_lookup_for_test(error);
+    }
+}
+
 pub fn test_credentials() -> Credentials {
     Credentials {
         github: Arc::new(MemoryCredentialStore::default()),
@@ -346,7 +389,7 @@ impl boss_engine_app_test_support::worker_fixture::ProbeFixture for TestServer {
         Arc::new(self.clone())
     }
     async fn dispatch_live_worker_state(&self, event: boss_protocol::WorkerEvent, run: Option<String>) {
-        let incoming = boss_engine_runtime::events_socket::IncomingHookEvent::for_test(event, run, None);
+        let incoming = crate::hook_event(event, run, None);
         test_api::worker_routes::worker_events::dispatch_live_worker_state(&self.0, &incoming).await;
     }
     fn probe_lifecycle_state(&self, probe_id: &str) -> Option<boss_protocol::ProbeDeliveryState> {

@@ -174,7 +174,7 @@ async fn send_input_to_tmux_worker_pastes_multiline_text_and_confirms_delivery()
     command_started.await;
     dispatch_live_worker_state(
         &server_state,
-        &boss_engine_runtime::events_socket::IncomingHookEvent::for_test(
+        &boss_engine_app_fixtures::hook_event(
             boss_protocol::WorkerEvent::UserPromptSubmit {
                 session_id: "tmux-sess-1".into(),
                 prompt: "first line\nsecond line".into(),
@@ -414,7 +414,6 @@ async fn send_input_refuses_a_tmux_pane_reported_dead() {
 /// the execution, pane mapping and live worker state must all survive.
 #[tokio::test(start_paused = true)]
 async fn mid_turn_probe_to_a_tmux_pane_running_a_foreground_child_is_not_orphaned() {
-    use boss_engine_runtime::events_socket::IncomingHookEvent;
     use boss_work_db::ExecutionStatus;
 
     let (server_state, _dir) = test_server_state();
@@ -427,7 +426,7 @@ async fn mid_turn_probe_to_a_tmux_pane_running_a_foreground_child_is_not_orphane
     *server_state.delivery_tmux_override().write().unwrap() = Some(tmux_with_runner(runner.clone()));
 
     let probe_id = server_state.queue_probe(run_id.clone(), "status update".into(), false);
-    let post_tool_use = IncomingHookEvent::for_test(
+    let post_tool_use = boss_engine_app_fixtures::hook_event(
         boss_protocol::WorkerEvent::PostToolUse {
             session_id: "tmux-sess-1".into(),
             tool_name: "Bash".into(),
@@ -897,7 +896,7 @@ fn confirm_nth_write(
                 let prompt = String::from_utf8_lossy(written).into_owned();
                 dispatch_live_worker_state(
                     &server_state,
-                    &boss_engine_runtime::events_socket::IncomingHookEvent::for_test(
+                    &boss_engine_app_fixtures::hook_event(
                         WorkerEvent::UserPromptSubmit {
                             session_id: "test-sess".into(),
                             prompt,
@@ -1169,14 +1168,14 @@ async fn declaration_ask_waits_for_stop_without_interrupting_a_tool_or_open_turn
         tool_response: serde_json::json!({}),
     };
     server_state.live_worker_states.apply_event(6, &post_tool);
-    let hook = boss_engine_runtime::events_socket::IncomingHookEvent::for_test(post_tool, Some(run_id.clone()), None);
+    let hook = boss_engine_app_fixtures::hook_event(post_tool, Some(run_id.clone()), None);
     dispatch_probe_on_post_tool_use(&server_state, &hook).await;
     assert_eq!(runner.escape_presses(), 0);
     assert!(!runner.wrote_text());
     assert_eq!(server_state.pending_probe_count(&run_id), 1);
     assert!(!server_state.has_in_flight_probe(&run_id));
     server_state.live_worker_states.apply_event(6, &stop);
-    let hook = boss_engine_runtime::events_socket::IncomingHookEvent::for_test(stop, Some(run_id.clone()), None);
+    let hook = boss_engine_app_fixtures::hook_event(stop, Some(run_id.clone()), None);
     dispatch_probe_on_stop(&server_state, &hook).await;
     assert_eq!(runner.escape_presses(), 0);
     assert!(runner.wrote_text());
@@ -1299,7 +1298,7 @@ async fn a_pending_declaration_ask_does_not_hold_back_a_human_probe_at_post_tool
         tool_response: serde_json::json!({}),
     };
     server_state.live_worker_states.apply_event(6, &post_tool);
-    let hook = boss_engine_runtime::events_socket::IncomingHookEvent::for_test(post_tool, Some(run_id.clone()), None);
+    let hook = boss_engine_app_fixtures::hook_event(post_tool, Some(run_id.clone()), None);
     let outcome = dispatch_probe_on_post_tool_use(&server_state, &hook).await;
     assert_eq!(outcome, ProbeDispatchOutcome::Dispatched(ProbeDeliveryState::Buffered));
     assert_eq!(
@@ -1370,7 +1369,7 @@ async fn no_boundary_declaration_asks_yield_confirmed_claims_but_refuse_unconfir
     assert!(runner.wrote_text(), "delivery={delivery:?}, calls={:?}", runner.calls());
     dispatch_live_worker_state(
         &server,
-        &boss_engine_runtime::events_socket::IncomingHookEvent::for_test(
+        &boss_engine_app_fixtures::hook_event(
             boss_protocol::WorkerEvent::UserPromptSubmit {
                 session_id: "test-sess".into(),
                 prompt: "declare completion".into(),

@@ -163,12 +163,12 @@ async fn suppressed_answer_continuation_follows_the_pause_and_dispatches_when_it
         .expect("a ready continuation");
     assert_eq!(statuses(&state, &task_id).len(), before.len() + 1);
 
-    state.execution_coordinator.drain_ready_queue_for_test().await;
+    state.drain_ready_queue().await;
     let held = state.work_db.get_execution(&continuation.id).unwrap();
     assert_eq!(held.status, ExecutionStatus::Ready, "the pause holds the continuation");
 
     state.execution_coordinator.resume_dispatch();
-    state.execution_coordinator.drain_ready_queue_for_test().await;
+    state.drain_ready_queue().await;
     let admitted = state.work_db.get_execution(&continuation.id).unwrap();
     assert_ne!(
         admitted.status,

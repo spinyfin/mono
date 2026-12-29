@@ -117,7 +117,7 @@ fn post_the_reply(server_state: &Arc<ServerState>, comment_id: &str, run_id: &st
 async fn stop_hook_through_the_events_socket(
     server_state: &Arc<ServerState>,
     execution_id: &str,
-) -> boss_engine_runtime::events_socket::IncomingHookEvent {
+) -> boss_engine_app_fixtures::IncomingHookEvent {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("events.sock");
     let listener = boss_engine_runtime::events_socket::bind_events_socket(&path).unwrap();
@@ -209,7 +209,7 @@ async fn an_agent_that_never_replied_still_completes_on_the_turn_boundary() {
     let slot_id = 8;
     let (comment_id, run_id, execution_id, _workspace) = seed_parked_answer_agent(&server_state, slot_id);
 
-    let stop = boss_engine_runtime::events_socket::IncomingHookEvent::for_test(
+    let stop = boss_engine_app_fixtures::hook_event(
         WorkerEvent::Stop {
             session_id: "answer-sess-1".into(),
             stop_hook_active: false,

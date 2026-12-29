@@ -163,7 +163,7 @@ impl boss_engine_runtime::stdout_progress::WorkerEventSink for NativeProgressSin
         Some(self.state.work_db.clone())
     }
 
-    async fn dispatch_worker_event(&self, incoming: boss_engine_runtime::events_socket::IncomingHookEvent) {
+    async fn dispatch_worker_event(&self, incoming: boss_engine_app_fixtures::IncomingHookEvent) {
         self.state.live_worker_states.apply_event(3, &incoming.event);
         self.events.lock().unwrap().push(incoming.event);
     }
@@ -413,8 +413,7 @@ async fn kiro_cancelled_turn_delivers_queued_input_after_boundary_flush_race() {
         }]
     ));
     state.live_worker_states.apply_event(3, &events[0]);
-    let stop =
-        boss_engine_runtime::events_socket::IncomingHookEvent::for_test(events[0].clone(), Some(run.clone()), None);
+    let stop = boss_engine_app_fixtures::hook_event(events[0].clone(), Some(run.clone()), None);
     app::worker_events::dispatch_probe_on_stop(&state, &stop).await;
     assert_eq!(state.probe_lifecycle_state(&queued), Some(ProbeDeliveryState::Queued));
     assert!(runner.try_last_paste().is_none());
@@ -1244,7 +1243,7 @@ async fn a_turn_boundary_does_not_steal_a_claim_whose_probe_has_not_been_written
 
     app::worker_events::dispatch_probe_reply_on_stop(
         &server_state,
-        &boss_engine_runtime::events_socket::IncomingHookEvent::for_test(
+        &boss_engine_app_fixtures::hook_event(
             WorkerEvent::Stop {
                 session_id: "test-sess".into(),
                 stop_hook_active: false,
@@ -1672,7 +1671,7 @@ async fn assert_preserved_reply(state: &Arc<ServerState>, run_id: &str, first: &
     .unwrap();
     dispatch_probe_reply_on_stop(
         state,
-        &boss_engine_runtime::events_socket::IncomingHookEvent::for_test(
+        &boss_engine_app_fixtures::hook_event(
             WorkerEvent::Stop {
                 session_id: "test-sess".into(),
                 stop_hook_active: false,
@@ -1712,7 +1711,7 @@ async fn natural_stop_dispatches_previous_reply_without_releasing_new_claim() {
     // The interrupt boundary can arrive before the transcript flushes a reply.
     dispatch_probe_reply_on_stop(
         &state,
-        &boss_engine_runtime::events_socket::IncomingHookEvent::for_test(
+        &boss_engine_app_fixtures::hook_event(
             WorkerEvent::Stop {
                 session_id: "test-sess".into(),
                 stop_hook_active: false,
@@ -1728,8 +1727,8 @@ async fn natural_stop_dispatches_previous_reply_without_releasing_new_claim() {
     assert_eq!(state.in_flight_probe_id(&run_id), Some(second));
 }
 
-fn interrupted_stop(run_id: &str) -> boss_engine_runtime::events_socket::IncomingHookEvent {
-    boss_engine_runtime::events_socket::IncomingHookEvent::for_test(
+fn interrupted_stop(run_id: &str) -> boss_engine_app_fixtures::IncomingHookEvent {
+    boss_engine_app_fixtures::hook_event(
         WorkerEvent::Stop {
             session_id: "test-sess".into(),
             stop_hook_active: false,

@@ -5,8 +5,8 @@ use super::*;
 use app::probes::ProbeOrigin;
 use boss_protocol::{ProbeResumeEvidence, WorkerEvent};
 
-fn tool_boundary(run: &str) -> boss_engine_runtime::events_socket::IncomingHookEvent {
-    boss_engine_runtime::events_socket::IncomingHookEvent::for_test(
+fn tool_boundary(run: &str) -> boss_engine_app_fixtures::IncomingHookEvent {
+    boss_engine_app_fixtures::hook_event(
         WorkerEvent::PostToolUse {
             session_id: "test-sess".into(),
             tool_name: "Bash".into(),
@@ -227,7 +227,7 @@ async fn agy_noninterrupting_probe_is_confirmed_only_after_the_next_prompt_start
     );
     assert_eq!(runner.escape_presses(), 0);
     assert_eq!(runner.return_presses(), 1);
-    let stop = boss_engine_runtime::events_socket::IncomingHookEvent::for_test(
+    let stop = boss_engine_app_fixtures::hook_event(
         WorkerEvent::Stop {
             session_id: "test-sess".into(),
             stop_hook_active: false,
@@ -441,7 +441,7 @@ async fn requested_interrupting_probe_displaces_buffered_notice_on_agy() {
                     // the urgent prompt: this must not confirm the urgent write.
                     dispatch_live_worker_state(
                         &server,
-                        &boss_engine_runtime::events_socket::IncomingHookEvent::for_test(
+                        &boss_engine_app_fixtures::hook_event(
                             WorkerEvent::UserPromptSubmit {
                                 session_id: "test-sess".into(),
                                 prompt: notice_text.clone(),
@@ -451,7 +451,7 @@ async fn requested_interrupting_probe_displaces_buffered_notice_on_agy() {
                         ),
                     )
                     .await;
-                    let notice_stop = boss_engine_runtime::events_socket::IncomingHookEvent::for_test(
+                    let notice_stop = boss_engine_app_fixtures::hook_event(
                         WorkerEvent::Stop {
                             session_id: "test-sess".into(),
                             stop_hook_active: false,
@@ -466,7 +466,7 @@ async fn requested_interrupting_probe_displaces_buffered_notice_on_agy() {
                     assert!(!server.probe_lifecycle_state(&urgent).unwrap().is_delivered());
                     dispatch_live_worker_state(
                         &server,
-                        &boss_engine_runtime::events_socket::IncomingHookEvent::for_test(
+                        &boss_engine_app_fixtures::hook_event(
                             WorkerEvent::UserPromptSubmit {
                                 session_id: "test-sess".into(),
                                 prompt: runner.last_paste(),
@@ -614,7 +614,7 @@ async fn tight_deadline_skips_escape_and_post_escape_write_gets_its_own_budget()
                 tokio::time::sleep(Duration::from_secs(1)).await;
                 dispatch_live_worker_state(
                     &server,
-                    &boss_engine_runtime::events_socket::IncomingHookEvent::for_test(
+                    &boss_engine_app_fixtures::hook_event(
                         WorkerEvent::UserPromptSubmit {
                             session_id: "test-sess".into(),
                             prompt: runner.last_paste(),
@@ -700,7 +700,7 @@ async fn non_interrupting_probe_survives_long_turn_on_boundary_driver_and_still_
         "non-interrupting probe must not expire during a 6-minute turn before any delivery opportunity"
     );
 
-    let stop = boss_engine_runtime::events_socket::IncomingHookEvent::for_test(
+    let stop = boss_engine_app_fixtures::hook_event(
         WorkerEvent::Stop {
             session_id: "test-sess".into(),
             stop_hook_active: false,
@@ -775,7 +775,7 @@ async fn buffered_predecessor_cannot_reply_from_the_original_turn() {
         .worker_try_reserve_specific_probe_for_delivery(&run, &urgent, None, 0)
         .unwrap();
     // Park between reservation and interruption, without receiving the notice.
-    let stop = boss_engine_runtime::events_socket::IncomingHookEvent::for_test(
+    let stop = boss_engine_app_fixtures::hook_event(
         WorkerEvent::Stop {
             session_id: "test-sess".into(),
             stop_hook_active: false,
@@ -837,7 +837,7 @@ async fn expired_nested_buffered_predecessor_releases_the_slot_for_a_later_probe
         server.probe_lifecycle_state(&notice),
         Some(ProbeDeliveryState::Undeliverable)
     );
-    let stop = boss_engine_runtime::events_socket::IncomingHookEvent::for_test(
+    let stop = boss_engine_app_fixtures::hook_event(
         WorkerEvent::Stop {
             session_id: "test-sess".into(),
             stop_hook_active: false,
@@ -886,7 +886,7 @@ async fn nested_buffered_notice_confirms_from_matching_prompt_evidence() {
         .unwrap();
     dispatch_live_worker_state(
         &server,
-        &boss_engine_runtime::events_socket::IncomingHookEvent::for_test(
+        &boss_engine_app_fixtures::hook_event(
             WorkerEvent::UserPromptSubmit {
                 session_id: "test-sess".into(),
                 prompt: "queued notice".into(),

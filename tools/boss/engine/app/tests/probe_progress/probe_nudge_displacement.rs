@@ -87,11 +87,11 @@ fn register_building_worker(server_state: &ServerState, run_id: &str, slot: u8, 
     );
 }
 
-fn hook(event: WorkerEvent, run_id: &str) -> boss_engine_runtime::events_socket::IncomingHookEvent {
-    boss_engine_runtime::events_socket::IncomingHookEvent::for_test(event, Some(run_id.to_owned()), None)
+fn hook(event: WorkerEvent, run_id: &str) -> boss_engine_app_fixtures::IncomingHookEvent {
+    boss_engine_app_fixtures::hook_event(event, Some(run_id.to_owned()), None)
 }
 
-fn completed_stop(run_id: &str) -> boss_engine_runtime::events_socket::IncomingHookEvent {
+fn completed_stop(run_id: &str) -> boss_engine_app_fixtures::IncomingHookEvent {
     hook(
         WorkerEvent::Stop {
             session_id: "codex-sess".into(),
@@ -102,7 +102,7 @@ fn completed_stop(run_id: &str) -> boss_engine_runtime::events_socket::IncomingH
     )
 }
 
-fn interrupted_stop(run_id: &str) -> boss_engine_runtime::events_socket::IncomingHookEvent {
+fn interrupted_stop(run_id: &str) -> boss_engine_app_fixtures::IncomingHookEvent {
     hook(
         WorkerEvent::Stop {
             session_id: "codex-sess".into(),
@@ -113,7 +113,7 @@ fn interrupted_stop(run_id: &str) -> boss_engine_runtime::events_socket::Incomin
     )
 }
 
-fn prompt_submit(run_id: &str, prompt: String) -> boss_engine_runtime::events_socket::IncomingHookEvent {
+fn prompt_submit(run_id: &str, prompt: String) -> boss_engine_app_fixtures::IncomingHookEvent {
     hook(
         WorkerEvent::UserPromptSubmit {
             session_id: "codex-sess".into(),
@@ -670,7 +670,7 @@ async fn delivery_failure_preserves_uncommitted_workspace_work_and_resumes_on_re
     let (server_state, _dir) = test_server_state_with_overrides(
         ServerStateOverrides::builder()
             .cube_client(cube.clone())
-            .execution_runner(Arc::new(boss_engine_runtime::test_support::AlwaysSucceedsRunner))
+            .execution_runner(boss_engine_app_fixtures::always_succeeds_runner())
             .pr_detector(no_pr_detector())
             .build(),
     );

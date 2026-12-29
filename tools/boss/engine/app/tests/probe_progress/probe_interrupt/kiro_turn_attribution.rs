@@ -152,7 +152,7 @@ async fn kiro_cancelled_turn_clears_the_hung_warning() {
             for event in events {
                 app::worker_events::dispatch_worker_event_fanout(
                     &state,
-                    &boss_engine_runtime::events_socket::IncomingHookEvent::for_test(event, Some(run.clone()), None),
+                    &boss_engine_app_fixtures::hook_event(event, Some(run.clone()), None),
                 )
                 .await;
             }

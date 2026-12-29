@@ -57,8 +57,8 @@ fn fixture(slug: &str) -> (WorkerFixture, Arc<SettableHeadRefVerifier>) {
     let verifier = Arc::new(SettableHeadRefVerifier::default());
     let fx = WorkerFixture::with_state(test_server_state_with_overrides(
         ServerStateOverrides::builder()
-            .cube_client(Arc::new(boss_engine_runtime::test_support::AlwaysSucceedsCube))
-            .execution_runner(Arc::new(boss_engine_runtime::test_support::AlwaysSucceedsRunner))
+            .cube_client(boss_engine_app_fixtures::always_succeeds_cube())
+            .execution_runner(boss_engine_app_fixtures::always_succeeds_runner())
             .branch_verifier(verifier.clone())
             .merge_probe(Arc::new(boss_engine_completion::tests::FixedStateProbe(
                 boss_observation_contracts::PrLifecycleState::Open(boss_observation_contracts::OpenPrStatus::clean()),
@@ -451,8 +451,8 @@ async fn rollback_keeps_done_durable_and_restored_policy_applies_it_once() {
         None,
         ServerStateOverrides::builder()
             .work_db(WorkDb::open_existing(path).unwrap())
-            .cube_client(Arc::new(boss_engine_runtime::test_support::AlwaysSucceedsCube))
-            .execution_runner(Arc::new(boss_engine_runtime::test_support::AlwaysSucceedsRunner))
+            .cube_client(boss_engine_app_fixtures::always_succeeds_cube())
+            .execution_runner(boss_engine_app_fixtures::always_succeeds_runner())
             .build(),
         test_credentials(),
     )
