@@ -307,21 +307,37 @@ The workers compile with the same host C toolchain the agents use (the C/C++ too
 
 ## Remote execution priority
 
-The remote workers serve every build, and when they are busy an action waits in the hub's queue. A slow merge queue build delays every pull request behind it, so its actions should get a worker first. `remote-execution.sh` can send a priority with each build, on Linux and macOS alike, as `--remote_execution_priority=<n>` in `CI_BAZEL_FLAGS`:
+The remote workers serve every build, and when they are busy an action waits in the hub's queue. A build someone is waiting for, or one that delays others, should get a worker first. These are all the levels:
 
-| Build type        | Priority | Which builds                                                                                   |
-| ----------------- | -------- | ---------------------------------------------------------------------------------------------- |
-| `merge-queue`     | 20       | `BUILDKITE_GITHUB_EVENT=merge_group`, or a branch under `gh-readonly-queue/` or `trunk-merge/` |
-| `main-or-release` | 10       | A tag, the default branch or a `release*` branch, with no pull request                         |
-| `pull-request`    | 0        | Everything else, including a branch whose pull request does not exist yet                      |
+| Priority | Build                                   | Sent by                                                                                                    |
+| -------- | --------------------------------------- | ---------------------------------------------------------------------------------------------------------- |
+| 40       | One the repo owner explicitly asked for | `--config=requested`, passed by hand (see below)                                                           |
+| 30       | A fix for a broken `main`               | Nothing yet. Reserved for the merge manager; `CI_REMOTE_PRIORITY_BROKEN_MAIN_FIX` in `remote-execution.sh` |
+| 20       | `merge-queue`                           | CI: `BUILDKITE_GITHUB_EVENT=merge_group`, or a branch under `gh-readonly-queue/` or `trunk-merge/`         |
+| 10       | `main-or-release`                       | CI: a tag, the default branch or a `release*` branch, with no pull request                                 |
+| 5        | `pull-request`                          | CI: everything else, including a branch whose pull request does not exist yet                              |
+| 0        | Anything that sends nothing             | A worker's or developer's own build                                                                        |
 
-**A higher number runs sooner.** The Remote Execution API text says the opposite; the hub's scheduler sorts the highest first. 0 is also what a build that sends nothing gets, so an old branch and a developer's build rank with the pull request builds. The priority is not part of an action's cache key, and nothing running is stopped for it.
+For the CI levels, `remote-execution.sh` sends `--remote_execution_priority=<n>` in `CI_BAZEL_FLAGS`, on Linux and macOS alike.
 
-**A pull request action is passed over for at most 240 s.** After that (`max_priority_bypass_s` in [`hub.json5`](../tools/remote-execution/nativelink/hub.json5), which has the measurements behind the value) it goes ahead of everything that has waited less, whatever its priority. It can still wait for a worker with room.
+**A higher number runs sooner.** The Remote Execution API text says the opposite; the hub's scheduler sorts the highest first. A pull request branch that predates the value 5 sends 0, so it ranks with workers' own builds until it is rebased. The priority is not part of an action's cache key, and nothing running is stopped for it.
+
+**An action is passed over for at most 240 s.** After that (`max_priority_bypass_s` in [`hub.json5`](../tools/remote-execution/nativelink/hub.json5), which has the measurements behind the value) it goes ahead of everything that has waited less, whatever its priority. This applies to level 40 too: an action that has waited longer than 240 s still goes ahead of newer requested work, so a requested build can wait behind it. It can also still wait for a worker with room.
+
+### A build the repo owner asked for: `--config=requested`
+
+Use it only for a build the repo owner explicitly asked for, for example "install the app on my phone". The repo owner may use it, and so may an agent carrying out that request, for that build only. Agents doing ordinary work, including building, testing or validating their own changes, must never use it. No rc file, script default or CI step may select it.
+
+```sh
+bazel build --config=requested //some:target
+tools/boss/app-ios/scripts/install-on-iphone.sh --requested --team ... --identity ... --profile ...
+```
+
+It has an effect only where actions execute remotely. The CI switch below does not affect it.
 
 ### The switch: `CI_REMOTE_EXECUTION_PRIORITY`
 
-It is **on** (`1`) by default: a merge queue build sends 20, a main or release build 10 and a pull request build 0. The live hub must run a NativeLink that has the `queued-priority` fork change ([spinyfin/nativelink#14](https://github.com/spinyfin/nativelink/pull/14), `6b724d41e9af` or later) with the wait limit set. An older hub would order the queue by priority too, but with no limit on how long pull request work waits, and a merge queue build that needs an action a pull request already queued would wait at the pull request's priority. Merging a change to the hub does not roll it out: that is the approval "Roll out NativeLink hub `<version>`?" on a release build ([hub rollout](../tools/remote-execution/nativelink/release/README.md#hub-zstd-cas-rollout)).
+It is **on** (`1`) by default: a merge queue build sends 20, a main or release build 10 and a pull request build 5. The live hub must run a NativeLink that has the `queued-priority` fork change ([spinyfin/nativelink#14](https://github.com/spinyfin/nativelink/pull/14), `6b724d41e9af` or later) with the wait limit set. An older hub would order the queue by priority too, but with no limit on how long pull request work waits, and a merge queue build that needs an action a pull request already queued would wait at the pull request's priority. Merging a change to the hub does not roll it out: that is the approval "Roll out NativeLink hub `<version>`?" on a release build ([hub rollout](../tools/remote-execution/nativelink/release/README.md#hub-zstd-cas-rollout)).
 
 Check it on the hub's host. This asks the running process, not a release bundle:
 
@@ -333,7 +349,7 @@ grep -n 'max_priority_bypass_s:' "$config"        # 240, not 0 and not missing
 ps -o lstart= -p "$pid"; stat -c %y "$config"     # the process started after the file was written
 ```
 
-- **On:** the default in `.buildkite/steps/remote-execution.sh` is `1`. Merge queue and main builds send their priority; a pull request build sends its 0, which makes no difference to its place in the queue.
+- **On:** the default in `.buildkite/steps/remote-execution.sh` is `1`. Each CI build sends the priority for its type.
 - **Off:** change that default back to `0` in a pull request. To turn it off without a merge, export `CI_REMOTE_EXECUTION_PRIORITY=0` in the agents' `environment` hooks: a value in the environment wins over the default, from each agent's next job. Actions already queued keep the priority they have.
 
 Only `1` is on. When it is, the step's `[ci-env] remote execution on` line ends with the priority and the build type.

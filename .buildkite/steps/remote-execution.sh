@@ -99,12 +99,20 @@ CI_REMOTE_EXECUTION_PRIORITY="${CI_REMOTE_EXECUTION_PRIORITY:-1}"
 
 # What each kind of build sends as --remote_execution_priority. The hub runs
 # the HIGHEST value first, the opposite of what the Remote Execution API text
-# says. 0 is also what a build that sends nothing gets, so a pull request
-# branch older than the switch, or a developer's build, ranks with the other
-# pull request builds.
+# says. A build that sends nothing gets 0: a worker's or developer's own build,
+# and a pull request branch that does not send its value yet.
+#
+# Above these, 40 is for a build the repo owner explicitly asked for. It is not
+# a CI value: `--config=requested` in .bazelrc sends it. All the levels are in
+# .buildkite/README.md, "Remote execution priority".
+#
+# 30 is reserved for a build that fixes a broken main, for the merge manager to
+# use later. Nothing sends it yet.
+# shellcheck disable=SC2034
+CI_REMOTE_PRIORITY_BROKEN_MAIN_FIX=30
 CI_REMOTE_PRIORITY_MERGE_QUEUE=20
 CI_REMOTE_PRIORITY_MAIN_OR_RELEASE=10
-CI_REMOTE_PRIORITY_PULL_REQUEST=0
+CI_REMOTE_PRIORITY_PULL_REQUEST=5
 
 # Parsing, TCP probe, /status, stuck classification: shared with the
 # developer watchdog. Relative to this file so both the checkout (CI) and

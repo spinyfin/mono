@@ -73,6 +73,8 @@ The script builds `//tools/boss/app-ios:BossIOS` for `arm64` with `--features=di
 
 If more than one device is connected, pass `--device <UDID-or-name>`. To sign without installing, pass `--skip-install`; the signed app is copied into a unique `boss-ios-signed.*` temporary directory, and the script prints its path.
 
+If the repo owner explicitly asked for this install, add `--requested` so its remote build goes ahead of other queued work ([Remote execution priority](../../../../.buildkite/README.md#remote-execution-priority)). Do not use it otherwise.
+
 The same values can be set as `BOSS_IOS_DEVELOPMENT_TEAM`, `BOSS_IOS_CODESIGN_IDENTITY`, `BOSS_IOS_PROVISIONING_PROFILE`, and `BOSS_IOS_DEVICE`.
 
 The first launch on a new iPhone may sit on a "Untrusted Developer" screen until you enable the developer app in Settings → General → VPN & Device Management.
