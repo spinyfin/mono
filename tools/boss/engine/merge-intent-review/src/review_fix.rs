@@ -39,7 +39,7 @@ pub const MAX_REVIEW_FIX_CHANGED_LINES: usize = 60;
 
 /// Context about the automatic review-finding revision(s) being evaluated
 /// against the head the human originally requested to merge.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct ReviewFixContext {
     /// Repository-relative file paths named by the review findings that
     /// triggered the revision(s). Must be non-empty; missing finding file

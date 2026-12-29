@@ -826,17 +826,6 @@ mod tests {
         assert_eq!(submit(&late).unwrap_err().code, ProposalErrorCode::NotAccepted);
         assert!(late.take_accepted().is_none());
 
-        // Thirty-five seconds into that 90-second run, 55 seconds remain, so
-        // an answer the old limit would have refused is accepted.
-        let thirty_five_seconds: ProposeRunTicket<()> = registry.register_until(
-            ProposalKind::MergeIntentReview,
-            "task",
-            Instant::now() + Duration::from_secs(90 - 35),
-            |_| Ok(()),
-        );
-        submit(&thirty_five_seconds).unwrap();
-        assert!(thirty_five_seconds.take_accepted().is_some());
-
         // It arrives in time, but validating it outlasts the deadline.
         let accept_until = Instant::now() + Duration::from_millis(200);
         let slow: ProposeRunTicket<()> =

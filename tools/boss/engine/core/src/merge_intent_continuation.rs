@@ -1,6 +1,6 @@
 use super::*;
 use boss_engine_merge_intent_review::{
-    Decision, RepairReview, RepairReviewContext, ReviewFixContext, TransientFailure,
+    AssessmentKind, Decision, RepairReview, RepairReviewContext, ReviewFixContext, TransientFailure,
 };
 use boss_protocol::{
     MERGE_INTENT_REASON_AWAITING_DELTA_REVIEW, MERGE_INTENT_REASON_AWAITING_OWNER_DECISION,
@@ -179,6 +179,15 @@ async fn assess_comparison(
         return Ok(Assessment::Unchanged);
     }
     let workspace_snapshots = review.workspace_snapshots_enabled();
+    let approved_for_pending = intent.approved_head_sha.as_deref().expect("approved head checked");
+    let assessment_kind = match kind {
+        ReviewKind::Repair if options.settle.repair_return_to_ready => AssessmentKind::Ready,
+        ReviewKind::Repair => AssessmentKind::Repair,
+        ReviewKind::ReviewFix => AssessmentKind::ReviewFix,
+    };
+    if review.review_pending(&intent.pr_url, approved_for_pending, head, assessment_kind) {
+        return Ok(Assessment::Unchanged);
+    }
     let Some((mut attempt, snapshot_retry)) = db.claim_merge_repair_review_with_snapshot_recovery(
         &intent.id,
         head,
@@ -266,6 +275,7 @@ async fn assess_comparison(
         }
     }
     match result {
+        Ok(Decision::ReviewPending) => Ok(Assessment::Unchanged),
         Ok(Decision::CannotVerifyRebase(detail)) => {
             db.hold_merge_intent_for_owner_judgement(
                 &intent.id,

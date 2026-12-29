@@ -416,14 +416,11 @@ pub(crate) const MIN_PASS_TIMEOUT: Duration = Duration::from_secs(120);
 /// Budget for a targeted [`reconcile_one`] — one PR. Much tighter than a
 /// full pass.
 ///
-/// A merge-intent review may use 90 seconds, then needs the 5-second
-/// subprocess teardown margin; the rest is the same 20 seconds the old
-/// 35-second budget left for the source fetch and everything else before the
-/// review. The review's own deadline therefore ends a slow run, never this
-/// outer one. One review consumes only this PR's budget: the batched budget
-/// below adds time per additional PR, and the independent full-sweep,
-/// adaptive, and event reconcilers keep servicing other PRs.
-pub const RECONCILE_ONE_TIMEOUT: Duration = Duration::from_secs(115);
+/// A merge-intent review never runs on this budget: the reconcile starts it
+/// on a bounded background task and a later pass applies the recorded result.
+/// That task has its own 90-second deadline, where the remaining 20 seconds
+/// cover the source fetch and everything else before the review.
+pub const RECONCILE_ONE_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// Extra budget a batched reconcile gets per PR beyond the first.
 ///
@@ -433,18 +430,16 @@ pub const RECONCILE_ONE_TIMEOUT: Duration = Duration::from_secs(115);
 /// So the budget grows with the batch while staying far below a full pass's.
 pub(crate) const RECONCILE_BATCH_TIMEOUT_PER_PR: Duration = Duration::from_secs(10);
 
-/// Ceiling for one batched adaptive reconcile. It is the same 180 seconds a
-/// full pass gets at the normal 60-second cadence, so a large due set cannot
-/// hold the wait loop longer than a full detection pass may. It is separate
-/// from [`MIN_PASS_TIMEOUT`] because a batch can contain one 90-second review
-/// plus ordinary work for several other PRs; capping at 120 seconds would let
-/// that one slow review consume the budget of every PR behind it.
-pub(crate) const MAX_RECONCILE_BATCH_TIMEOUT: Duration = Duration::from_secs(180);
+/// Ceiling for one batched adaptive reconcile. It matches the ordinary
+/// full-pass floor at the normal 60-second cadence, so a large due set cannot
+/// hold the wait loop longer than a full detection pass may. Merge-intent
+/// reviews run on their own bounded background tasks and do not consume this
+/// budget.
+pub(crate) const MAX_RECONCILE_BATCH_TIMEOUT: Duration = Duration::from_secs(120);
 
 /// Time budget for one batched adaptive reconcile of `pr_count` PRs, capped
-/// at [`MAX_RECONCILE_BATCH_TIMEOUT`]. The first PR's budget covers a full
-/// merge-intent review; each additional PR gets its own ordinary allowance,
-/// so one slow review does not use the time the rest of the batch needs.
+/// at [`MAX_RECONCILE_BATCH_TIMEOUT`]. Each PR gets the ordinary targeted
+/// allowance; slow merge-intent reviews do not run on this path.
 pub(crate) fn reconcile_batch_budget(pr_count: usize) -> Duration {
     let extra = RECONCILE_BATCH_TIMEOUT_PER_PR * (pr_count.saturating_sub(1)).min(u32::MAX as usize) as u32;
     (RECONCILE_ONE_TIMEOUT + extra).min(MAX_RECONCILE_BATCH_TIMEOUT)

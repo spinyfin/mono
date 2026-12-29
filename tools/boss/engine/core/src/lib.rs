@@ -140,6 +140,7 @@ pub use boss_work_db::merge_conflict_handoff;
 #[cfg(any(test, feature = "test-support"))]
 pub mod merge_flow_test_stubs;
 pub mod merge_intent;
+pub(crate) mod merge_intent_review_runner;
 pub use boss_engine_merge_intent_review as merge_intent_review;
 pub mod draft_merge_hold;
 pub mod merge_freshness_wiring;

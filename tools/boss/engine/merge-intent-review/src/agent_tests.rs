@@ -53,6 +53,35 @@ impl SourceFetcher for Fetcher {
     }
 }
 
+struct ReviewFixFetcher;
+
+#[async_trait]
+impl SourceFetcher for ReviewFixFetcher {
+    async fn metadata(&self, _pr_url: &str) -> Result<boss_github::pr_files::PrComparisonMetadata, SourceError> {
+        Ok(boss_github::pr_files::PrComparisonMetadata::builder()
+            .number(1)
+            .title("Review fix")
+            .base_repository("acme/widget")
+            .head_repository("acme/widget")
+            .head_ref_name("feature")
+            .base_sha("base-new")
+            .head_sha("repaired")
+            .changed_files(1u64)
+            .build())
+    }
+
+    async fn compare(&self, _repository: &str, _base: &str, head: &str) -> Result<Value, SourceError> {
+        let (base, patch) = if head == "repaired" {
+            ("base-new", "@@ -1 +1 @@\n-old\n+clarified")
+        } else {
+            ("base-old", "@@ -1 +1 @@\n-old\n+new")
+        };
+        Ok(json!({"merge_base_commit": {"sha": base}, "files": [{
+            "filename": "docs/a.txt", "status": "modified", "patch": patch, "additions": 1, "deletions": 1
+        }]}))
+    }
+}
+
 struct ExampleFetcher;
 
 #[async_trait]
@@ -248,4 +277,50 @@ async fn a_disabled_agent_is_not_run_and_the_structured_call_answers() {
     // What the structured call does without a key: hold for a person.
     assert!(!matches!(decision, Decision::Equivalent(_)), "got {decision:?}");
     assert!(agent.prompts.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn a_review_fix_uses_the_agent_path_for_one_pass_and_one_hold() {
+    let context = ReviewFixContext {
+        finding_files: vec!["docs/a.txt".into()],
+        finding_summaries: vec!["Clarify the retry wording".into()],
+    };
+    let review = |agent: &Arc<ScriptedAgent>| {
+        let agent = agent.clone();
+        let context = context.clone();
+        async move {
+            LiveRepairReview::new()
+                .with_workspace_snapshots_enabled(|| false)
+                .with_lockfile_verification_enabled(|| false)
+                .with_main_snapshot_recovery_enabled(|| false)
+                .with_main_aware_enabled(|| false)
+                .with_repair_review_agent(agent)
+                .assess_review_fix_with(&ReviewFixFetcher, PR_URL, "approved", "repaired", &context)
+                .await
+                .unwrap()
+        }
+    };
+
+    let passing = ScriptedAgent::new(vec![json!({"files": ["docs/a.txt"]})]);
+    let decision = review(&passing).await;
+    assert!(matches!(decision, Decision::Equivalent(_)), "got {decision:?}");
+    assert!(passing.refusals.lock().unwrap().is_empty());
+
+    let holding = ScriptedAgent::new(vec![json!({
+        "decision": "needs_review",
+        "verdict": "The retry wording change also alters behavior.",
+        "differences": [{
+            "file": "docs/a.txt",
+            "kind": "behavior_change",
+            "detail": "The clarification changes what the retry message promises"
+        }],
+        "primary_concern": "The wording change needs the owner's review.",
+        "files": ["docs/a.txt"],
+    })]);
+    let decision = review(&holding).await;
+    assert!(
+        matches!(decision, Decision::StructuredNeedsReview(_)),
+        "got {decision:?}"
+    );
+    assert!(holding.refusals.lock().unwrap().is_empty());
 }

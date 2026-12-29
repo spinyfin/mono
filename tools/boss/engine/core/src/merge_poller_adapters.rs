@@ -29,6 +29,7 @@ use crate::conflict_deferral;
 use crate::conflict_remediation::{ConflictRemediationQueue, LadderRemediationJob};
 use crate::conflict_watch::{self, ConflictRemediationMode, ConflictSignal};
 use crate::merge_conflict_handoff::ConflictSource;
+use crate::merge_intent_review_runner::{BackgroundRepairReview, BackgroundReviewRuntimeHandle};
 use crate::metrics::Registry;
 use crate::populator;
 use crate::speculative_conflict::{self, SpeculativeCheckSchedule};
@@ -71,6 +72,9 @@ struct MergeServices {
     #[builder(required, default = None)]
     repair_review_agent: Option<Arc<dyn boss_engine_merge_intent_review::RepairReviewAgent>>,
     custom_review: bool,
+    /// Production runs reviews on bounded background tasks. `None` keeps the
+    /// synchronous reviewer used by tests and one-shot tools.
+    background_review: Option<BackgroundReviewRuntimeHandle>,
     /// Where draft publication reads required checks and marks PRs ready.
     draft_github: Arc<dyn GhRunner>,
 }
@@ -113,7 +117,10 @@ impl MergeServices {
         }
         let live = Arc::new(live);
         self.live = Some(live.clone());
-        self.review = live;
+        self.review = match self.background_review.as_ref() {
+            Some(runtime) => Arc::new(BackgroundRepairReview::new(live, runtime.clone())),
+            None => live,
+        };
     }
 }
 
@@ -397,12 +404,13 @@ impl CoreSweepHost {
     /// background queue that drives the escalation ladder.
     pub fn new(work_db: Arc<WorkDb>, publisher: Arc<dyn ExecutionPublisher>, cube_client: Arc<dyn CubeClient>) -> Self {
         let verifier_cube = cube_client.clone();
-        let job = LadderRemediationJob::new(work_db, publisher, cube_client);
+        let job = LadderRemediationJob::new(work_db.clone(), publisher.clone(), cube_client);
         let slot = job.host_adapter_slot();
         let flags_slot = job.feature_flags_slot();
         let mut host = Self::with_remediation(Some(ConflictRemediationQueue::new(Arc::new(job))));
         host.host_adapters = Some(slot);
         host.remediation_feature_flags = Some(flags_slot);
+        host.merge.background_review = Some(BackgroundReviewRuntimeHandle::new(work_db, publisher));
         let verifier = Arc::new(CubeLockfileVerifier::new(verifier_cube));
         host.merge.lockfile_verifier = Some(verifier.clone());
         host.merge.main_snapshot_source = Some(verifier);
@@ -438,6 +446,7 @@ impl CoreSweepHost {
                 main_snapshot_source: None,
                 repair_review_agent: None,
                 custom_review: false,
+                background_review: None,
                 draft_github: Arc::new(CommandGhRunner),
             },
             feature_flags: None,
@@ -473,6 +482,7 @@ impl CoreSweepHost {
         self.merge.review = review;
         self.merge.live = None;
         self.merge.custom_review = true;
+        self.merge.background_review = None;
         self
     }
 

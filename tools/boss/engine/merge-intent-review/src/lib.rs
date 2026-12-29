@@ -80,7 +80,7 @@ const MALFORMED_REPLY_RETRIES: usize = 2;
 pub const MAX_COMPARISON_BYTES: usize = 1024 * 1024;
 
 /// Extra item-level context for a merge-intent repair check.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct RepairReviewContext {
     /// Recorded explicit owner decisions on this work item (answered operator
     /// questions, accepted/rejected scope decisions). Used only to detect when
@@ -92,7 +92,7 @@ pub struct RepairReviewContext {
 /// judgement rather than automated delta AI review (for example, it touches
 /// files outside the PR's original scope beyond what conflict resolution
 /// requires, or reverses an explicit owner decision recorded on the item).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct OwnerJudgementEscalation {
     pub ending: Option<Box<boss_protocol::MergeRequestEnded>>,
     /// One-line plain summary for the card and popover.
@@ -106,9 +106,13 @@ pub struct OwnerJudgementEscalation {
     pub review: Option<MergeRepairReview>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum Decision {
     Equivalent(String),
+    /// An asynchronous reviewer has accepted this exact assessment and is
+    /// running it off the caller's path. The caller must leave the merge
+    /// intent untouched; a later pass applies the recorded result.
+    ReviewPending,
     /// Main evidence is unavailable; keep the request and retry with backoff.
     AwaitingMainSnapshot(String),
     /// Permanent evidence failure. Preserve the request on an explicit decision hold.
@@ -128,8 +132,31 @@ pub enum Decision {
 
 /// A transport or rate-limit failure. Retrying can succeed; this never
 /// authorizes a merge and is not itself a review verdict.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct TransientFailure(pub String);
+
+/// Which assessment a [`RepairReview`] is being asked for. Used by background
+/// reviewers to deduplicate and key the result they record.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AssessmentKind {
+    /// Ordinary merge-intent repair review.
+    Repair,
+    /// Stricter repair review while returning unsafe repairs to Ready.
+    Ready,
+    /// Significance review of an automatic review-finding fix.
+    ReviewFix,
+}
+
+impl AssessmentKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            AssessmentKind::Repair => "repair",
+            AssessmentKind::Ready => "ready",
+            AssessmentKind::ReviewFix => "review_fix",
+        }
+    }
+}
 
 impl std::fmt::Display for TransientFailure {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -157,6 +184,14 @@ pub trait RepairReview: Send + Sync {
     }
 
     fn workspace_snapshots_enabled(&self) -> bool {
+        false
+    }
+
+    /// Whether an asynchronous review for this exact request is already
+    /// running. A background reviewer returns `true` so the caller can leave
+    /// the merge intent untouched without consuming a review attempt; a later
+    /// pass applies the recorded result.
+    fn review_pending(&self, _pr_url: &str, _approved: &str, _repaired: &str, _kind: AssessmentKind) -> bool {
         false
     }
 

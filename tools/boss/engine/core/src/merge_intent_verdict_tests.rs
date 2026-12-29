@@ -104,7 +104,7 @@ async fn semantic_review_ends_definitive_failures_and_remembers_exact_head_appro
                 assert!(held.detail.unwrap().contains(&escalation.summary));
                 assert_eq!(f.open_decision_chores().len(), 1);
             }
-            Decision::ComparisonUnavailable { .. } | Decision::CannotVerifyRebase(_) => {
+            Decision::ComparisonUnavailable { .. } | Decision::CannotVerifyRebase(_) | Decision::ReviewPending => {
                 unreachable!("not in this table")
             }
             Decision::NeedsReview(detail) => {
