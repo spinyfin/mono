@@ -176,35 +176,6 @@ fn delivery_state_reached_or_queued(state: boss_protocol::ProbeDeliveryState) ->
     )
 }
 
-#[cfg(test)]
-mod tests {
-    use super::delivery_state_reached_or_queued;
-    use boss_protocol::ProbeDeliveryState;
-
-    #[test]
-    fn restarts_allowance_only_for_reached_or_queued_states() {
-        for state in [
-            ProbeDeliveryState::Queued,
-            ProbeDeliveryState::Injected,
-            ProbeDeliveryState::Buffered,
-            ProbeDeliveryState::Consumed,
-            ProbeDeliveryState::Replied,
-            ProbeDeliveryState::Unconfirmed,
-        ] {
-            assert!(delivery_state_reached_or_queued(state), "{state:?}");
-        }
-        for state in [
-            ProbeDeliveryState::Dropped,
-            ProbeDeliveryState::Abandoned,
-            ProbeDeliveryState::Orphaned,
-            ProbeDeliveryState::InterruptFailed,
-            ProbeDeliveryState::Undeliverable,
-        ] {
-            assert!(!delivery_state_reached_or_queued(state), "{state:?}");
-        }
-    }
-}
-
 pub(super) async fn handle_interrupt_worker_pane(ctx: Dispatch, req: FrontendRequest) {
     let Dispatch {
         server_state,
@@ -593,6 +564,35 @@ pub(super) async fn handle_list_hosted_pane_statuses(ctx: Dispatch, req: Fronten
                     },
                 );
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::delivery_state_reached_or_queued;
+    use boss_protocol::ProbeDeliveryState;
+
+    #[test]
+    fn restarts_allowance_only_for_reached_or_queued_states() {
+        for state in [
+            ProbeDeliveryState::Queued,
+            ProbeDeliveryState::Injected,
+            ProbeDeliveryState::Buffered,
+            ProbeDeliveryState::Consumed,
+            ProbeDeliveryState::Replied,
+            ProbeDeliveryState::Unconfirmed,
+        ] {
+            assert!(delivery_state_reached_or_queued(state), "{state:?}");
+        }
+        for state in [
+            ProbeDeliveryState::Dropped,
+            ProbeDeliveryState::Abandoned,
+            ProbeDeliveryState::Orphaned,
+            ProbeDeliveryState::InterruptFailed,
+            ProbeDeliveryState::Undeliverable,
+        ] {
+            assert!(!delivery_state_reached_or_queued(state), "{state:?}");
         }
     }
 }
