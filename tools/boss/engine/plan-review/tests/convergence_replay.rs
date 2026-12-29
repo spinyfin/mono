@@ -12,7 +12,7 @@ async fn reviewer_steps_back_from_the_execution_proof_requirement() {
     let prompt = format!(
         "{}{}\n<recorded-evidence>\n{}\n</recorded-evidence>\nThis is a historical approach-review replay, with no tools or ability to rewrite a plan. Return your verdict and assessment using emit_review. Do not invent individual findings or unknown size estimates.",
         guidance::convergence_guidance(&evidence, true),
-        guidance::editorial_review_guidance_with_flags(true, true, true, true),
+        guidance::editorial_review_guidance_with_flags(true, true, true, true, true),
         serde_json::to_string_pretty(&evidence).unwrap(),
     );
     let output = std::path::PathBuf::from(std::env::var("TEST_UNDECLARED_OUTPUTS_DIR").unwrap());

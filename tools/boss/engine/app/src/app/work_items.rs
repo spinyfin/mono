@@ -187,6 +187,14 @@ pub(super) async fn handle_operator_question(ctx: Dispatch, req: FrontendRequest
         Some(boss_protocol::OperatorAnswer::YesNo { value }) => Some(*value),
         _ => None,
     };
+    let escalation_decision = if is_dismissal {
+        None
+    } else {
+        open_plan_escalation
+            .as_ref()
+            .zip(answer.as_ref())
+            .and_then(|(escalation, answer)| escalation.decision_for_answer(answer))
+    };
     let owner_approved_ci_rerun_enabled = server_state
         .feature_flags
         .is_enabled(boss_feature_flags::OWNER_APPROVED_CI_RERUN_FLAG);
@@ -283,12 +291,12 @@ pub(super) async fn handle_operator_question(ctx: Dispatch, req: FrontendRequest
                 .as_ref()
                 .or(open_plan_escalation.as_ref())
             {
-                if let Some(approved) = answered_yes_no {
+                if let Some(decision) = escalation_decision {
                     super::gatekeeper::deliver_project_plan_escalation_answer_feedback(
                         &server_state,
                         &work_db,
                         escalation,
-                        approved,
+                        decision,
                     );
                 } else if is_dismissal {
                     super::gatekeeper::deliver_project_plan_escalation_dismissal_feedback(

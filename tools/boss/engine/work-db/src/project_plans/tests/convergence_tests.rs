@@ -386,3 +386,41 @@ fn selecting_simpler_approach_restarts_a_stopped_design_once() {
     db.reconcile_product_executions(&task(&db, &design).product_id).unwrap();
     assert_eq!(owner_decision_tests::pending_runs(&db, &design), queued);
 }
+
+#[test]
+fn round_limit_accepts_yes_no_escalation_without_findings() {
+    let (_dir, db, design, execution) = fixture();
+    for round in 1..=2 {
+        submit_with_bg(
+            &db,
+            &design,
+            &execution,
+            &plan(&format!("Draft {round}")),
+            &format!("draft-{round}"),
+        );
+        send_findings(&db, &design);
+    }
+    submit_with_bg(&db, &design, &execution, &plan("Final draft"), "final");
+    let binding = claim_review_event(&db, &design);
+    db.resolve_structured_gatekeeper_event(
+        &binding,
+        &review_outcome("Need owner clarification on brief ambiguity."),
+        GatekeeperResolution::ProjectPlanReview {
+            verdict: ProjectPlanReviewVerdict::Escalate,
+            findings: vec![],
+            question: Some(Box::new(boss_protocol::OperatorQuestion {
+                text: "Should cleanup also include deprecated flags?".into(),
+                explanation:
+                    "Context:\nThe brief is ambiguous about deprecated flags.\nYes:\nInclude them.\nNo:\nExclude them.\nRecommendation:\nNo."
+                        .into(),
+                answer_type: boss_protocol::OperatorAnswerType::YesNo,
+            })),
+        },
+    )
+    .unwrap();
+    let record = current(&db, &design);
+    assert_eq!(record.review.status, ProjectPlanReviewStatus::Escalated);
+    let question = db.list_operator_questions(&design).unwrap().pop().unwrap().question;
+    assert_eq!(question.text, "Should cleanup also include deprecated flags?");
+    assert_eq!(question.answer_type, boss_protocol::OperatorAnswerType::YesNo);
+}

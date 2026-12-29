@@ -62,6 +62,13 @@ fn finished_design_card_does_not_promise_to_resume_a_merged_design() {
     let card = convergence_card(&assessment(), &["Rollback test missing.".into()], true);
     boss_protocol::validate_gatekeeper_card(&card).unwrap();
     assert!(card.answer_type.choice_option(SIMPLIFY).is_none());
+    assert!(card.text.contains("Approve as-is or send back?"));
+    assert!(!card.text.contains("Simpler approach:"));
+    assert!(!card.explanation.contains("Requirement to drop:"));
+    assert!(
+        card.explanation
+            .contains("cannot be applied from this card because the design is finished")
+    );
     assert!(card.explanation.contains("merged design cannot be resumed"));
     capture("closed", &card);
 }

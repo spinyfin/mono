@@ -16,6 +16,11 @@ impl WorkDb {
         self.set_metadata(FLAG, if enabled { "true" } else { "false" })
     }
 
+    pub fn project_plan_convergence_review_enabled(&self) -> Result<bool> {
+        let conn = self.connect()?;
+        enabled(&conn)
+    }
+
     pub fn project_plan_convergence_guidance(&self, event: &GatekeeperEvent) -> Result<String> {
         if event.trigger_kind != GatekeeperTriggerKind::ProjectPlanReview {
             return Ok(String::new());

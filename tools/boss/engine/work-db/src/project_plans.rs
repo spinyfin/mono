@@ -1021,13 +1021,43 @@ fn restore_plan_approval_from_pr_state_in_tx(
 /// Snapshot of an open escalated project-plan card, used by the RPC answer
 /// handler to notify a still-live worker or trigger population once the owner
 /// answers.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, bon::Builder)]
+#[builder(on(String, into))]
 pub struct OpenProjectPlanEscalation {
     pub design_task_id: String,
     pub work_item_id: String,
     pub submitted_execution_id: String,
     pub findings: Vec<String>,
     pub summary: Option<String>,
+    pub simpler_direction: Option<String>,
+}
+
+/// Owner decision mapped from an answer to an escalated project-plan card.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ProjectPlanEscalationDecision {
+    Approve,
+    SendBack,
+    UseSimplerApproach(String),
+}
+
+impl OpenProjectPlanEscalation {
+    pub fn decision_for_answer(&self, answer: &boss_protocol::OperatorAnswer) -> Option<ProjectPlanEscalationDecision> {
+        match answer {
+            boss_protocol::OperatorAnswer::YesNo { value: true } => Some(ProjectPlanEscalationDecision::Approve),
+            boss_protocol::OperatorAnswer::YesNo { value: false } => Some(ProjectPlanEscalationDecision::SendBack),
+            boss_protocol::OperatorAnswer::MultipleChoice { value } if value == boss_plan_review::APPROVE => {
+                Some(ProjectPlanEscalationDecision::Approve)
+            }
+            boss_protocol::OperatorAnswer::MultipleChoice { value } if value == boss_plan_review::SEND_BACK => {
+                Some(ProjectPlanEscalationDecision::SendBack)
+            }
+            boss_protocol::OperatorAnswer::MultipleChoice { value } if value == boss_plan_review::SIMPLIFY => self
+                .simpler_direction
+                .clone()
+                .map(ProjectPlanEscalationDecision::UseSimplerApproach),
+            _ => None,
+        }
+    }
 }
 
 fn submitting_work_item_id_in_tx(tx: &Connection, stored: &ProjectPlanRecord) -> Result<String> {
@@ -2291,10 +2321,8 @@ pub(crate) fn resolve_project_plan_review_in_tx(
     let review_round = stored.review.round.max(1);
     let cap_hit = verdict == ProjectPlanReviewVerdict::RequestChanges && review_round >= max_rounds;
     if review_round >= max_rounds
-        && matches!(
-            verdict,
-            ProjectPlanReviewVerdict::RequestChanges | ProjectPlanReviewVerdict::Escalate
-        )
+        && (verdict == ProjectPlanReviewVerdict::RequestChanges
+            || (verdict == ProjectPlanReviewVerdict::Escalate && !findings.is_empty()))
         && assessment.is_none()
         && convergence::enabled(tx)?
     {
@@ -2814,10 +2842,10 @@ pub(crate) fn open_project_plan_escalation_for_target_in_tx(
     conn: &Connection,
     id: &str,
 ) -> Result<Option<OpenProjectPlanEscalation>> {
-    let row: Option<(String, String, String, String, Option<String>)> = conn
+    let row: Option<(String, String, String, String, Option<String>, String)> = conn
         .query_row(
             "SELECT p.design_task_id, q.work_item_id, p.submitted_execution_id,
-                        p.review_findings_json, p.review_summary
+                        p.review_findings_json, p.review_summary, q.question_json
                  FROM project_plan_proposals p
                  JOIN operator_questions q ON q.id = p.escalation_question_id
                  WHERE (q.id = ?1 OR q.work_item_id = ?1)
@@ -2825,18 +2853,39 @@ pub(crate) fn open_project_plan_escalation_for_target_in_tx(
                    AND p.review_status = 'escalated'
                  LIMIT 1",
             [id],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?)),
+            |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                    row.get(5)?,
+                ))
+            },
         )
         .optional()?;
-    let Some((design_task_id, work_item_id, submitted_execution_id, findings_json, summary)) = row else {
+    let Some((design_task_id, work_item_id, submitted_execution_id, findings_json, summary, question_json)) = row
+    else {
         return Ok(None);
     };
     let findings: Vec<String> = serde_json::from_str(&findings_json).unwrap_or_default();
-    Ok(Some(OpenProjectPlanEscalation {
-        design_task_id,
-        work_item_id,
-        submitted_execution_id,
-        findings,
-        summary,
-    }))
+    let simpler_direction = serde_json::from_str::<boss_protocol::OperatorQuestion>(&question_json)
+        .ok()
+        .and_then(|question| {
+            question
+                .answer_type
+                .choice_option(boss_plan_review::SIMPLIFY)
+                .and_then(|option| option.addendum.clone())
+        });
+    Ok(Some(
+        OpenProjectPlanEscalation::builder()
+            .design_task_id(design_task_id)
+            .work_item_id(work_item_id)
+            .submitted_execution_id(submitted_execution_id)
+            .findings(findings)
+            .maybe_summary(summary)
+            .maybe_simpler_direction(simpler_direction)
+            .build(),
+    ))
 }

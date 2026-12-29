@@ -733,15 +733,18 @@ fn queue_and_dispatch_project_plan_probe(
     true
 }
 
-/// Notify a still-live design (or design-revision) worker of the owner's Yes/No
-/// answer to an escalated project-plan card, or ensure clean re-dispatch /
-/// post-merge population when no live worker is running.
+/// Notify a still-live design (or design-revision) worker of the owner's
+/// answer to an escalated project-plan card (Yes/No or convergence choice), or
+/// ensure clean re-dispatch / post-merge population when no live worker is
+/// running.
 pub(super) fn deliver_project_plan_escalation_answer_feedback(
     server_state: &Arc<ServerState>,
     work_db: &boss_work_db::WorkDb,
     escalation: &boss_work_db::project_plans::OpenProjectPlanEscalation,
-    approved: bool,
+    decision: boss_work_db::project_plans::ProjectPlanEscalationDecision,
 ) {
+    use boss_work_db::project_plans::ProjectPlanEscalationDecision;
+
     let delivery_fix_enabled = server_state
         .feature_flags
         .is_enabled(boss_feature_flags::PROJECT_PLAN_REVIEW_DELIVERY_FLAG);
@@ -752,37 +755,48 @@ pub(super) fn deliver_project_plan_escalation_answer_feedback(
             &escalation.work_item_id,
         );
     }
-    let message = if approved {
-        "[project-plan-review] The repo owner approved your escalated project plan as-is. You may proceed with declaring delivery."
-            .to_owned()
-    } else if !escalation.findings.is_empty() {
-        let bullets = escalation
-            .findings
-            .iter()
-            .map(|item| format!("- {item}"))
-            .collect::<Vec<_>>()
-            .join("\n");
-        format!(
-            "[project-plan-review] The repo owner declined the escalated project plan and returned these findings for revision:\n\
-             {bullets}\n\
-             Address every finding, update the plan JSON and rendered design-doc breakdown, and resubmit via `boss propose project-plan --file <path>` before declaring delivery."
-        )
-    } else if let Some(prior) = escalation.summary.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-        format!(
-            "[project-plan-review] The repo owner declined the escalated project plan and returned it for revision.\n\
-             Summary: {prior}\n\
-             Revise the plan JSON and rendered design-doc breakdown, and resubmit via `boss propose project-plan --file <path>` before declaring delivery."
-        )
-    } else {
-        "[project-plan-review] The repo owner declined the escalated project plan and returned it for revision. Revise the plan and resubmit via `boss propose project-plan --file <path>` before declaring delivery."
-            .to_owned()
+    let approved = matches!(decision, ProjectPlanEscalationDecision::Approve);
+    let (message, log_context) = match decision {
+        ProjectPlanEscalationDecision::Approve => (
+            "[project-plan-review] The repo owner approved your escalated project plan as-is. You may proceed with declaring delivery."
+                .to_owned(),
+            "escalation_owner_approved",
+        ),
+        ProjectPlanEscalationDecision::UseSimplerApproach(direction) => (
+            format!(
+                "[project-plan-review] The repo owner chose a simpler approach for your escalated project plan.\n\
+                 {direction}\n\
+                 Update the plan JSON and rendered design-doc breakdown, and resubmit via `boss propose project-plan --file <path>` before declaring delivery."
+            ),
+            "escalation_owner_simplified",
+        ),
+        ProjectPlanEscalationDecision::SendBack => {
+            let message = if !escalation.findings.is_empty() {
+                let bullets = escalation
+                    .findings
+                    .iter()
+                    .map(|item| format!("- {item}"))
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                format!(
+                    "[project-plan-review] The repo owner declined the escalated project plan and returned these findings for revision:\n\
+                     {bullets}\n\
+                     Address every finding, update the plan JSON and rendered design-doc breakdown, and resubmit via `boss propose project-plan --file <path>` before declaring delivery."
+                )
+            } else if let Some(prior) = escalation.summary.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                format!(
+                    "[project-plan-review] The repo owner declined the escalated project plan and returned it for revision.\n\
+                     Summary: {prior}\n\
+                     Revise the plan JSON and rendered design-doc breakdown, and resubmit via `boss propose project-plan --file <path>` before declaring delivery."
+                )
+            } else {
+                "[project-plan-review] The repo owner declined the escalated project plan and returned it for revision. Revise the plan and resubmit via `boss propose project-plan --file <path>` before declaring delivery."
+                    .to_owned()
+            };
+            (message, "escalation_owner_returned")
+        }
     };
 
-    let log_context = if approved {
-        "escalation_owner_approved"
-    } else {
-        "escalation_owner_returned"
-    };
     let probed = queue_and_dispatch_project_plan_probe(
         server_state,
         Some(&escalation.submitted_execution_id),

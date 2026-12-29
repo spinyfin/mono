@@ -701,6 +701,7 @@ async fn waiting_design_worker_wakes_on_plan_review_resolution_and_sees_live_ver
     }
 }
 
+mod convergence_delivery;
 mod delivery;
 mod design_doc_read;
 mod escalation_dismissal;

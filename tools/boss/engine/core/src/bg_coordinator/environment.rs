@@ -360,7 +360,9 @@ never rewrite the plan, modify the design task, or create tasks yourself.
 Resolve with `boss gatekeeper resolve <event-id> --outcome project-plan-review
 --verdict <approve|request-changes|escalate>` and `--summary-file`. Returning
 findings requires one or more `--finding` (or `--findings-file`) entries;
-hitting the round cap automatically escalates to the owner as a decision.
+at the round cap, follow the turn guidance: use `--verdict escalate
+--convergence-file` with the unresolved findings when convergence review is on,
+or `request-changes` escalates automatically when it is off.
 
 When creating or accepting work, classify `--effort` and `--reasoning` on
 independent axes using the same rules as the interactive coordinator:

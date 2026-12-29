@@ -1965,7 +1965,7 @@ fn merge_observed_without_head_sha_clears_approval_and_falls_back_to_owner_card(
 fn project_plan_merge_approval_kill_switch_restores_legacy_behavior_and_converts_in_flight_rows() {
     let (_dir, db, design, execution) = fixture();
     assert!(db.project_plan_merge_approval_enabled().unwrap());
-    assert!(editorial_review_guidance_with_flags(true, true, true, true).contains("--verdict merge-signoff"));
+    assert!(editorial_review_guidance_with_flags(true, true, true, true, true).contains("--verdict merge-signoff"));
 
     submit_with_bg(&db, &design, &execution, &plan("In-flight signoff"), "ks-1");
     let binding = claim_review_event(&db, &design);
@@ -1995,7 +1995,7 @@ fn project_plan_merge_approval_kill_switch_restores_legacy_behavior_and_converts
     // back into an Escalated owner Yes/No decision card and blocks the design until answered.
     db.set_project_plan_merge_approval(false).unwrap();
     assert!(!db.project_plan_merge_approval_enabled().unwrap());
-    let legacy_guidance = editorial_review_guidance_with_flags(true, true, false, true);
+    let legacy_guidance = editorial_review_guidance_with_flags(true, true, false, true, true);
     assert!(!legacy_guidance.contains("--verdict merge-signoff"));
     assert!(legacy_guidance.contains("use `--verdict escalate` with a yes/no question"));
     assert!(legacy_guidance.contains("**raise them to the owner** as a card using `--verdict escalate`"));
@@ -2072,9 +2072,9 @@ fn merge_gates_follow_kill_switches_for_unapproved_plans() {
 
 #[test]
 fn editorial_escalation_examples_follow_merge_approval_mode() {
-    let current = editorial_review_guidance_with_flags(true, true, true, true);
+    let current = editorial_review_guidance_with_flags(true, true, true, true, true);
     assert!(current.contains("unresolved non-size/scope blocker"));
-    let legacy = editorial_review_guidance_with_flags(true, true, false, true);
+    let legacy = editorial_review_guidance_with_flags(true, true, false, true, true);
     assert!(legacy.contains("such as plan size, scope decisions, or an ambiguous brief"));
     assert!(!legacy.contains("non-size/scope blocker"));
 }
@@ -2372,7 +2372,7 @@ fn design_revision_that_did_not_submit_pending_plan_is_not_held_and_is_not_promi
 
 #[test]
 fn unrequested_scope_review_guidance_covers_open_questions_removals_and_kill_switch() {
-    let on = editorial_review_guidance_with_flags(true, true, true, true);
+    let on = editorial_review_guidance_with_flags(true, true, true, true, true);
     assert!(on.contains("A question in the brief (\"whether X\", \"should we X\") is not a request for X"));
     assert!(on.contains("option not taken"));
     assert!(on.contains("including one introduced to answer an open question in the brief or placed in its own PR"));
@@ -2393,7 +2393,7 @@ fn unrequested_scope_review_guidance_covers_open_questions_removals_and_kill_swi
     assert!(on.contains(EDITORIAL_REVIEW_UNREQUESTED_SCOPE_APPROVE_CLAUSE));
     assert!(!on.contains(EDITORIAL_REVIEW_SCOPE_APPROVE_CLAUSE));
 
-    let off = editorial_review_guidance_with_flags(true, true, true, false);
+    let off = editorial_review_guidance_with_flags(true, true, true, false, true);
     assert!(off.contains("Also check `## Scope vs. the ask` against the project goal or design brief:"));
     assert!(off.contains(EDITORIAL_REVIEW_SCOPE_APPROVE_CLAUSE));
     assert!(!off.contains(EDITORIAL_REVIEW_UNREQUESTED_SCOPE_APPROVE_CLAUSE));
@@ -2401,12 +2401,12 @@ fn unrequested_scope_review_guidance_covers_open_questions_removals_and_kill_swi
     assert!(!off.contains("Something the user asked for later"));
     assert!(!off.contains("removing something nobody asked for"));
 
-    let on_no_merge = editorial_review_guidance_with_flags(true, true, false, true);
+    let on_no_merge = editorial_review_guidance_with_flags(true, true, false, true, true);
     assert!(on_no_merge.contains("do not pass it to the owner via `--verdict escalate`"));
     assert!(!on_no_merge.contains("--verdict merge-signoff"));
     assert!(on_no_merge.contains("use `--verdict escalate`"));
 
-    let scope_off = editorial_review_guidance_with_flags(true, false, true, true);
+    let scope_off = editorial_review_guidance_with_flags(true, false, true, true, true);
     assert!(!scope_off.contains("Also check `## Scope vs. the ask`"));
     assert!(!scope_off.contains(EDITORIAL_REVIEW_UNREQUESTED_SCOPE_APPROVE_CLAUSE));
 }

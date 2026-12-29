@@ -35,6 +35,7 @@ The convergence JSON has these fields (plain language in all fields): {"trend":"
 /// `project_plan_merge_approval` kill switch; `unrequested_scope_review` is the
 /// `project_plan_unrequested_scope_review` kill switch. Off restores the
 /// previous scope guidance while leaving `project_plan_scope_review` active.
+/// `convergence_review` is the `project_plan_convergence_review` kill switch.
 /// The coordinator reviews only; it never rewrites the plan or generates tasks
 /// itself. Pass every kill switch from the live metadata so a caller cannot
 /// silently ignore one.
@@ -43,6 +44,7 @@ pub fn editorial_review_guidance_with_flags(
     scope_review: bool,
     merge_approval: bool,
     unrequested_scope_review: bool,
+    convergence_review: bool,
 ) -> String {
     let value_checks = if value_review {
         editorial_review_value_checks(merge_approval)
@@ -83,7 +85,7 @@ pub fn editorial_review_guidance_with_flags(
     } else {
         "such as plan size, scope decisions, or an ambiguous brief"
     };
-    let verdicts_after_approve = editorial_review_verdicts_after_approve(escalation_examples);
+    let verdicts_after_approve = editorial_review_verdicts_after_approve(escalation_examples, convergence_review);
     format!(
         "{EDITORIAL_REVIEW_SHAPE_CHECKS_BEFORE_VERDICTS}{doc_read_verdicts}{EDITORIAL_REVIEW_SHAPE_CHECKS_AFTER_VERDICTS}{value_checks}{scope_checks}\n\
          {EDITORIAL_REVIEW_VERDICTS_BEFORE_APPROVE}{value_approve}{scope_approve}{merge_signoff_verdict}{verdicts_after_approve}"
@@ -199,10 +201,15 @@ const EDITORIAL_REVIEW_VERDICTS_BEFORE_APPROVE: &str = r#"Review only: NEVER rew
 Choose one verdict and resolve via `boss gatekeeper resolve <event-id> --outcome project-plan-review`:
 - `--verdict approve --summary-file scratch/outcome.json` when the plan satisfies every editorial criterion"#;
 
-fn editorial_review_verdicts_after_approve(escalation_examples: &str) -> String {
+fn editorial_review_verdicts_after_approve(escalation_examples: &str, convergence_review: bool) -> String {
+    let round_limit_clause = if convergence_review {
+        "At the round limit, returning findings via `request-changes` is refused: use `--verdict escalate --convergence-file scratch/convergence.json` with the unresolved findings."
+    } else {
+        "When the review round cap is reached, returning findings automatically escalates to the owner as a decision."
+    };
     format!(
         r#".
-- `--verdict request-changes --finding "<specific finding>" [--finding "..."] --summary-file scratch/outcome.json` (or `--findings-file scratch/findings.txt`, one finding per line) to return specific, actionable findings to the design worker so it revises and resubmits. When the review round cap is reached, returning findings automatically escalates to the owner as a decision.
+- `--verdict request-changes --finding "<specific finding>" [--finding "..."] --summary-file scratch/outcome.json` (or `--findings-file scratch/findings.txt`, one finding per line) to return specific, actionable findings to the design worker so it revises and resubmits. {round_limit_clause}
 - `--verdict escalate --question "<yes/no decision>" --explanation-file scratch/explanation.txt [--finding "..."] --summary-file scratch/outcome.json` only when an owner judgment call ({escalation_examples}) is required before the plan can proceed.
 "#
     )
