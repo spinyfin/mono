@@ -223,6 +223,33 @@ impl CompileGraph {
         Ok(CompileClosure { parents, visited })
     }
 
+    /// Inputs whose packages must be loaded to finish the roots compile graph.
+    /// Unrelated rules returned alongside a root in a package are not roots.
+    pub(crate) fn missing_compile_inputs(&self, roots: &[String]) -> BTreeSet<String> {
+        let mut missing = BTreeSet::new();
+        let mut visited = HashSet::new();
+        let mut queue: VecDeque<_> = roots.iter().map(String::as_str).collect();
+        while let Some(label) = queue.pop_front() {
+            let Some(key) = self.resolve_rule_key(label) else {
+                continue;
+            };
+            if !visited.insert(key) {
+                continue;
+            }
+            for edge in &self.rules[key] {
+                if !edge.starts_with("//") && !edge.starts_with('@') {
+                    continue;
+                }
+                if self.has_target(edge) {
+                    queue.push_back(edge);
+                } else {
+                    missing.insert(edge.clone());
+                }
+            }
+        }
+        missing
+    }
+
     fn resolve_rule_key(&self, label: &str) -> Option<&str> {
         for form in label_forms(label) {
             if let Some(key) = self.rule_aliases.get(&form) {

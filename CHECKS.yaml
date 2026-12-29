@@ -424,12 +424,12 @@ checks:
           message: "Do not enable remote_download_all in repository bazelrc files."
           remediation: "Remove --remote_download_all. The repository default is --remote_download_outputs=minimal; pass --remote_download_outputs=toplevel only on commands that need outputs on disk."
 
-  # Transitive compile-input dependency boundaries evaluated via a single
-  # `bazel query` whenever a graph-affecting file in `include` changes.
+  # Transitive compile-input dependency boundaries evaluated via batched
+  # compile-input queries whenever a graph-affecting file in `include` changes.
   # Editing this check entry also runs it: checkleft expands coverage to
   # every tracked file under the configuration directory, then `include`
   # keeps the BUILD / MODULE / Cargo / rc files. `checkleft run --all`
-  # (integrity CI) runs the query once over the whole repository. The same
+  # (integrity CI) evaluates every rule over its full compile-input graph. The same
   # check runs on push, in pull-request CI, and in the merge queue.
   - id: bazel-forbidden-deps
     check: bazel-forbidden-deps
