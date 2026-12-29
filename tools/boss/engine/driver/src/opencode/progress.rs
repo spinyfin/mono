@@ -13,6 +13,38 @@ use serde_json::{Value, json};
 
 use crate::{ProgressSessionConfig, ProgressSessionNormalizer};
 
+/// Live worker display when launch/execution data has no model.
+const UNKNOWN_LIVE_MODEL: &str = "unknown";
+
+fn trimmed_model(value: Option<&str>) -> Option<String> {
+    value
+        .map(str::trim)
+        .filter(|model| !model.is_empty())
+        .map(str::to_owned)
+}
+
+/// Model frozen on the run's launch / execution row.
+fn resolve_launched_model(config: &ProgressSessionConfig) -> Option<String> {
+    let (Some(store), Some(run_id)) = (&config.identity_store, config.run_id.as_deref()) else {
+        return None;
+    };
+    match store.launched_model(run_id) {
+        Ok(model) => trimmed_model(model.as_deref()),
+        Err(err) => {
+            tracing::warn!(
+                run_id,
+                error = %err,
+                "ACP progress: failed to read launched model from identity store"
+            );
+            None
+        }
+    }
+}
+
+fn session_start_model(launched_model: Option<&str>) -> String {
+    trimmed_model(launched_model).unwrap_or_else(|| UNKNOWN_LIVE_MODEL.to_owned())
+}
+
 #[derive(Default, Serialize, Deserialize)]
 pub(super) struct JournalState {
     pub root: Option<String>,
@@ -73,7 +105,7 @@ fn tool_name(update: &Value) -> &str {
 }
 
 impl JournalState {
-    pub fn decode(&mut self, raw: &Value) -> Result<Vec<WorkerEvent>, NormalizeError> {
+    pub fn decode(&mut self, raw: &Value, launched_model: Option<&str>) -> Result<Vec<WorkerEvent>, NormalizeError> {
         let frame = frame(raw)?;
         let dir = record(raw)?.dir;
         let method = frame["method"].as_str().unwrap_or_default();
@@ -110,7 +142,7 @@ impl JournalState {
                 return Ok(vec![WorkerEvent::SessionStart {
                     session_id: root.to_owned(),
                     source: SessionStartSource::Startup,
-                    model: Some(super::config::MODEL.to_owned()),
+                    model: Some(session_start_model(launched_model)),
                 }]);
             }
             if request["method"] == "session/prompt"
@@ -212,12 +244,14 @@ pub struct OpencodeProgress {
     state: JournalState,
     config: ProgressSessionConfig,
     subagent: bool,
+    launched_model: Option<String>,
 }
 
 impl OpencodeProgress {
     pub fn new(config: &ProgressSessionConfig) -> Self {
         Self {
             state: JournalState::default(),
+            launched_model: resolve_launched_model(config),
             config: config.clone(),
             subagent: false,
         }
@@ -237,7 +271,21 @@ impl ProgressSessionNormalizer for OpencodeProgress {
             .and_then(|f| f["params"]["sessionId"].as_str().map(str::to_owned))
             .is_some_and(|id| self.state.root.as_ref().is_some_and(|root| root != &id));
         let before = serde_json::to_value(&self.state).expect("journal state serialization");
-        let events = self.state.decode(raw)?;
+        let events = self.state.decode(raw, self.launched_model.as_deref())?;
+        if events.iter().any(|event| {
+            matches!(
+                event,
+                WorkerEvent::SessionStart {
+                    model: Some(model),
+                    ..
+                } if model == UNKNOWN_LIVE_MODEL
+            )
+        }) {
+            tracing::warn!(
+                run_id = self.config.run_id.as_deref(),
+                "ACP SessionStart: launched model unavailable; reporting unknown"
+            );
+        }
         if events.iter().any(|e| matches!(e, WorkerEvent::SessionStart { .. }))
             && let (Some(store), Some(run), Some(root)) =
                 (&self.config.identity_store, &self.config.run_id, &self.state.root)
@@ -301,7 +349,7 @@ impl crate::ProgressFileBinding for JournalBinding {
                 Ok(v) => v,
                 Err(_) => break,
             };
-            let _ = state.decode(&raw)?;
+            let _ = state.decode(&raw, None)?;
             if state.root.is_some() {
                 return Ok(state.root);
             }

@@ -1,4 +1,6 @@
 use super::*;
+use std::sync::{Arc, Mutex};
+
 use boss_acp_client::journal::{Direction, WireRecord};
 use serde_json::json;
 
@@ -29,6 +31,96 @@ fn start(session: &mut dyn ProgressSessionNormalizer) {
             .unwrap()[0],
         WorkerEvent::SessionStart { .. }
     ));
+}
+
+fn session_start_model(config: ProgressSessionConfig) -> Option<String> {
+    let mut session = progress::OpencodeProgress::new(&config);
+    session
+        .normalize_progress_events(&record(
+            Direction::ToAgent,
+            json!({"id": 1, "method": "session/new", "params": {"cwd": "/workspace"}}),
+        ))
+        .unwrap();
+    match &session
+        .normalize_progress_events(&record(
+            Direction::FromAgent,
+            json!({"id": 1, "result": {"sessionId": "root"}}),
+        ))
+        .unwrap()[0]
+    {
+        WorkerEvent::SessionStart { model, .. } => model.clone(),
+        other => panic!("expected SessionStart, got {other:?}"),
+    }
+}
+
+struct LaunchModelStore {
+    model: Mutex<Result<Option<String>, String>>,
+}
+
+impl LaunchModelStore {
+    fn ok(model: Option<&str>) -> Arc<Self> {
+        Arc::new(Self {
+            model: Mutex::new(Ok(model.map(str::to_owned))),
+        })
+    }
+}
+
+impl ProgressIdentityStore for LaunchModelStore {
+    fn claim_progress_identity_if_absent(&self, _run_id: &str, session_id: &str) -> Result<(String, bool), String> {
+        Ok((session_id.to_owned(), false))
+    }
+
+    fn claim_progress_identity(&self, _run_id: &str, _session_id: &str) -> Result<bool, String> {
+        Ok(false)
+    }
+
+    fn claimed_progress_identity(&self, _run_id: &str) -> Result<Option<String>, String> {
+        Ok(None)
+    }
+
+    fn progress_run_is_non_terminal(&self, _run_id: &str) -> Result<bool, String> {
+        Ok(true)
+    }
+
+    fn launched_model(&self, _run_id: &str) -> Result<Option<String>, String> {
+        self.model.lock().expect("launch model store lock").clone()
+    }
+}
+
+fn config_with_store(run_id: &str, model: Option<&str>) -> ProgressSessionConfig {
+    ProgressSessionConfig {
+        run_id: Some(run_id.into()),
+        identity_store: Some(LaunchModelStore::ok(model)),
+        ..ProgressSessionConfig::default()
+    }
+}
+
+#[test]
+fn session_start_reports_openrouter_launched_model() {
+    assert_eq!(
+        session_start_model(config_with_store("exec_openrouter", Some(openrouter_models::MODEL))).as_deref(),
+        Some(openrouter_models::MODEL),
+    );
+}
+
+#[test]
+fn session_start_reports_bedrock_launched_model() {
+    assert_eq!(
+        session_start_model(config_with_store("exec_bedrock", Some(config::MODEL))).as_deref(),
+        Some(config::MODEL),
+    );
+}
+
+#[test]
+fn session_start_reports_unknown_when_launched_model_is_missing() {
+    assert_eq!(
+        session_start_model(ProgressSessionConfig::default()).as_deref(),
+        Some("unknown"),
+    );
+    assert_eq!(
+        session_start_model(config_with_store("exec_missing", None)).as_deref(),
+        Some("unknown"),
+    );
 }
 
 #[test]

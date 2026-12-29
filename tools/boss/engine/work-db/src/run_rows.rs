@@ -1912,6 +1912,17 @@ impl boss_engine_driver::ProgressIdentityStore for WorkDb {
         .map(|status| status.is_some_and(|status| !status.is_terminal()))
         .map_err(|err| format!("{err:#}"))
     }
+
+    fn launched_model(&self, run_id: &str) -> Result<Option<String>, String> {
+        self.find_execution(run_id)
+            .map(|execution| {
+                execution
+                    .and_then(|row| row.model)
+                    .map(|model| model.trim().to_owned())
+                    .filter(|model| !model.is_empty())
+            })
+            .map_err(|err| format!("{err:#}"))
+    }
 }
 
 #[doc(hidden)]
