@@ -809,6 +809,10 @@ final class ChatViewModel: ObservableObject {
     /// The Activity window's feed, filters and paging.
     @Published var activityFeed = ActivityFeedState()
     var activityFeedVisible = false
+    /// True while the feed's end-of-list footer is on screen, so an older-page
+    /// load the footer could not start (a request was in flight, or the engine
+    /// was unreachable) is started again once that clears.
+    var activityFeedFooterVisible = false
     var activityFeedRefreshTask: Task<Void, Never>?
     /// Reopen/wake asked for a head refresh while another page was in flight.
     var activityFeedCatchUpPending = false

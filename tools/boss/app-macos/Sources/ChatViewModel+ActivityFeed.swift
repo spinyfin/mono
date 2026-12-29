@@ -137,7 +137,7 @@ extension ChatViewModel {
     }
 
     private func continueActivityFeedAfterReply() {
-        if activityFeedVisible, activityFeed.needsOlderPageToFill {
+        if activityFeedVisible, activityFeed.needsOlderPageToFill || activityFeedFooterVisible {
             loadOlderActivity()
             return
         }

@@ -46,13 +46,14 @@ final class ActivityFeedTests: XCTestCase {
         XCTAssertEqual(wire["importance"] as? String, "key")
         XCTAssertEqual(wire["limit"] as? Int, 50)
         XCTAssertEqual(
-            Set(wire["kinds"] as? [String] ?? []),
-            Set(ActivityEventType.merge.kinds + ActivityEventType.failed.kinds))
+            Set(wire["categories"] as? [String] ?? []),
+            ["merge", "failed"])
         XCTAssertEqual((wire["cursor"] as? [String: Any])?["seq"] as? Int64, 9)
 
         filters.scope = .allProducts
         let plain = ActivityFeedFilters().requestKey(selectedProductID: nil).wire(limit: 50, cursor: nil)
         XCTAssertNil(plain["product"])
+        XCTAssertNil(plain["categories"])
         XCTAssertNil(plain["kinds"])
         XCTAssertNil(plain["importance"])
         XCTAssertNil(plain["cursor"])
@@ -336,15 +337,6 @@ final class ActivityFeedTests: XCTestCase {
         XCTAssertEqual(state.headRevision, revision)
     }
 
-    func testAttentionEventTypeIncludesQuestionsDecisionsAndCIResult() {
-        var filters = ActivityFeedFilters()
-        filters.types = [.attention]
-        let wire = filters.requestKey(selectedProductID: boss.id).wire(limit: 50, cursor: nil)
-        XCTAssertEqual(
-            Set(wire["kinds"] as? [String] ?? []),
-            Set(["attention_raised", "decision_recorded", "ci_result"]))
-    }
-
     func testWindowLaysOutTenThousandEventsPromptly() {
         let model = ComponentCaptureContext.makeDisconnectedModel()
         model.isConnected = true
@@ -497,7 +489,7 @@ final class ActivityFeedTests: XCTestCase {
         model.setActivityFeedFilters(filters)
         XCTAssertEqual(sent().count, 2)
         XCTAssertEqual(sent()[1]["importance"] as? String, "key")
-        XCTAssertEqual(sent()[1]["kinds"] as? [String], ActivityEventType.merge.kinds)
+        XCTAssertEqual(sent()[1]["categories"] as? [String], ["merge"])
         XCTAssertTrue(model.activityFeed.isEmpty, "rows read with other filters are not shown")
 
         filters.scope = .allProducts
@@ -807,6 +799,24 @@ final class ActivityFeedTests: XCTestCase {
         state.receive(ActivityFeedPage(events: page), requestID: "o1")
         seen.formUnion(state.events.map(\.id))
         XCTAssertEqual(seen, Set(all.prefix(1_050).map(\.id)))
+    }
+
+    func testAnEventAnchoredAtAnEarlierLedgerRowStillCountsAsNew() {
+        let all = ActivityFeedFixtures.many(100)
+        let head = Array(all.prefix(50))
+        var state = ActivityFeedFixtures.loaded(Array(head.dropFirst(5)))
+        // A refresh already showed newer rows; then an event anchored at an
+        // earlier ledger row than the newest one seen is first emitted.
+        state.begin(requestID: "r1", purpose: .refresh, key: state.key!)
+        state.receive(ActivityFeedPage(events: head), requestID: "r1")
+        XCTAssertEqual(state.events.map(\.id), head.map(\.id))
+        // A ledger row below the newest one seen, but never shown.
+        let lateEvent = ActivityFeedFixtures.event(
+            ledger: head[0].ledgerId - 200, kind: "merge_requested", title: "Merge requested",
+            item: ActivityFeedFixtures.Item(id: "task_late", shortID: 1, name: "Late"), at: 1)
+        state.begin(requestID: "r2", purpose: .refresh, key: state.key!)
+        state.receive(ActivityFeedPage(events: [head[0], lateEvent] + Array(head.dropFirst(1).prefix(10))), requestID: "r2")
+        XCTAssertTrue(state.events.contains { $0.id == lateEvent.id })
     }
 
     func testSlidingTheWindowKeepsTheRowBeingReadInPlace() throws {

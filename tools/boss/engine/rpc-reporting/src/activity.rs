@@ -8,6 +8,7 @@ pub async fn handle_get_activity_feed(ctx: Dispatch, req: rpc::GetActivityFeed) 
     let rpc::GetActivityFeed {
         product,
         kinds,
+        categories,
         importance,
         limit,
         cursor,
@@ -40,12 +41,26 @@ pub async fn handle_get_activity_feed(ctx: Dispatch, req: rpc::GetActivityFeed) 
     )?;
     let query = boss_protocol::ActivityFeedQuery {
         product_id,
-        kinds,
+        kinds: expand_categories(kinds, &categories),
         importance,
         limit: limit.unwrap_or(50) as usize,
     };
     let feed = boss_work_item_history::build_activity_feed(&snapshot, &query);
     Ok(replies::ActivityFeed { feed: Box::new(feed) })
+}
+
+/// The feed's kind filter: the listed kinds plus every kind of the listed
+/// categories. Empty on both sides means no kind restriction.
+fn expand_categories(
+    mut kinds: Vec<boss_protocol::WorkItemHistoryEventKind>,
+    categories: &[boss_protocol::ActivityCategory],
+) -> Vec<boss_protocol::WorkItemHistoryEventKind> {
+    for kind in categories.iter().flat_map(|category| category.kinds()) {
+        if !kinds.contains(kind) {
+            kinds.push(*kind);
+        }
+    }
+    kinds
 }
 
 #[cfg(test)]
@@ -92,6 +107,7 @@ mod tests {
             FrontendRequest::GetActivityFeed {
                 product: Some("mono".to_owned()),
                 kinds: Vec::new(),
+                categories: Vec::new(),
                 importance: None,
                 limit: None,
                 cursor: None,
@@ -136,6 +152,7 @@ mod tests {
             FrontendRequest::GetActivityFeed {
                 product: Some("Mono".to_owned()),
                 kinds: Vec::new(),
+                categories: Vec::new(),
                 importance: None,
                 limit: None,
                 cursor: None,
@@ -153,6 +170,55 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn filters_the_feed_by_category() {
+        let (state, _dir) = test_services();
+        state
+            .work_db
+            .connect()
+            .unwrap()
+            .execute_batch(
+                "INSERT INTO products (id, name, slug, status, created_at, updated_at)
+                   VALUES ('p1', 'Mono', 'mono', 'active', '1790000000', '1790000000');
+                 INSERT INTO tasks (id, product_id, kind, name, status, created_at, updated_at)
+                   VALUES ('root', 'p1', 'chore', 'Activity target', 'todo',
+                           '1790000000', '1790000000');
+                 INSERT INTO task_status_audit
+                   (id, work_item_id, property, old_value, new_value, actor, changed_at, basis)
+                   VALUES (100, 'root', 'pr_url', NULL,
+                           'https://github.com/example/repo/pull/1', 'engine',
+                           '1790000100', 'test');",
+            )
+            .unwrap();
+        let request = |categories| FrontendRequest::GetActivityFeed {
+            product: None,
+            kinds: Vec::new(),
+            categories,
+            importance: None,
+            limit: None,
+            cursor: None,
+        };
+        let FrontendEvent::ActivityFeed { feed } =
+            run_activity_request(&state, request(vec![boss_protocol::ActivityCategory::PullRequest])).await
+        else {
+            panic!("expected ActivityFeed");
+        };
+        assert!(
+            feed.events
+                .iter()
+                .any(|event| event.event.kind == boss_protocol::WorkItemHistoryEventKind::PrOpened)
+        );
+        let FrontendEvent::ActivityFeed { feed } =
+            run_activity_request(&state, request(vec![boss_protocol::ActivityCategory::Merge])).await
+        else {
+            panic!("expected ActivityFeed");
+        };
+        assert!(
+            feed.events.is_empty(),
+            "a merge-only filter must exclude PR-opened events"
+        );
+    }
+
+    #[tokio::test]
     async fn kill_switch_disables_activity_rpc() {
         let (state, _dir) = test_services();
         state
@@ -164,6 +230,7 @@ mod tests {
             FrontendRequest::GetActivityFeed {
                 product: None,
                 kinds: Vec::new(),
+                categories: Vec::new(),
                 importance: None,
                 limit: None,
                 cursor: None,

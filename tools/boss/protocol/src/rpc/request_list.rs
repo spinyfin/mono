@@ -495,6 +495,10 @@ GetActivityFeed {
     /// Keep only these event kinds. Empty means every kind.
     #[serde(default)]
     kinds: Vec<crate::WorkItemHistoryEventKind>,
+    /// Keep only events in these categories (combined with `kinds` as a
+    /// union). Empty adds no restriction.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    categories: Vec<crate::ActivityCategory>,
     /// Keep only `key` or `normal` events.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     importance: Option<crate::ActivityImportance>,

@@ -195,6 +195,50 @@ pub enum ActivityImportance {
     Normal,
 }
 
+/// A named group of Activity-feed event kinds. The engine owns the grouping so
+/// every client offers the same filters and none has to copy the table.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ActivityCategory {
+    Created,
+    Started,
+    Failed,
+    Attention,
+    PullRequest,
+    Review,
+    Merge,
+    Removed,
+}
+
+impl ActivityCategory {
+    /// Every category, in the order clients should offer them.
+    pub const ALL: &'static [Self] = &[
+        Self::Created,
+        Self::Started,
+        Self::Failed,
+        Self::Attention,
+        Self::PullRequest,
+        Self::Review,
+        Self::Merge,
+        Self::Removed,
+    ];
+
+    /// The event kinds the Activity feed can emit for this category.
+    pub fn kinds(self) -> &'static [WorkItemHistoryEventKind] {
+        use WorkItemHistoryEventKind as K;
+        match self {
+            Self::Created => &[K::WorkItemCreated],
+            Self::Started => &[K::WorkItemStarted, K::WorkItemResumed],
+            Self::Failed => &[K::WorkItemFailed],
+            Self::Attention => &[K::AttentionRaised, K::DecisionRecorded, K::CiResult],
+            Self::PullRequest => &[K::PrOpened, K::PrDrafted, K::PrPublished, K::PrReturnedToDraft],
+            Self::Review => &[K::ReviewStarted, K::ReviewCompleted],
+            Self::Merge => &[K::MergeRequested, K::MergeCancelled, K::MergeDequeued, K::PrMerged],
+            Self::Removed => &[K::WorkItemArchived, K::WorkItemDeleted, K::WorkItemRestored],
+        }
+    }
+}
+
 /// The product an Activity-feed event belongs to.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ActivityProduct {
