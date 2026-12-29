@@ -1156,16 +1156,15 @@ async fn dispatch_live_worker_state_outcome(
                             server_state.settings.is_enabled("default_pr_draft_mode"),
                         );
                         if let Some(sha) = published
-                            && !pr_status::publication_pushed_nothing(&feed.output_text)
-                            && server_state
-                                .feature_flags
-                                .is_enabled(boss_feature_flags::WORK_ITEM_HISTORY_PLAIN_TIMELINE_FLAG)
-                            && let Err(err) = server_state
-                                .work_db
-                                .get_execution(execution_id)
-                                .and_then(|e| server_state.work_db.record_pr_head_published(&e.work_item_id, &sha))
+                            .as_deref()
+                            .filter(|_| !pr_status::publication_pushed_nothing(&feed.output_text))
                         {
-                            tracing::warn!(execution_id, ?err, "could not record PR head publication time");
+                            pr_status::first_ci_watch::record_publication(
+                                server_state,
+                                execution_id,
+                                sha,
+                                pr_status::published_pr_url(&feed.output_text, &candidates).as_deref(),
+                            );
                         }
                         let finalization_armed =
                             boss_engine_completion::pr_url_capture::is_pr_url_finalization_command_str(&feed.command);

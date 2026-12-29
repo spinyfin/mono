@@ -317,6 +317,14 @@ impl MergeProbe for CommandMergeProbe {
             .with_context(|| format!("unexpected `.behind_by` from `gh api {endpoint}`: {:?}", stdout.trim()))?;
         Ok(behind_by > 0)
     }
+
+    async fn probe_commit_ci(
+        &self,
+        pr_url: &str,
+        sha: &str,
+    ) -> Result<Option<boss_observation_contracts::ci_observations::CiChecks>> {
+        self.fetch_commit_ci(pr_url, sha).await
+    }
 }
 
 /// How much of a PR a batched probe asks GitHub for.
@@ -441,6 +449,9 @@ macro_rules! rollup_context_node_fields {
         )
     };
 }
+
+/// The rollup context selection shared with commit-addressed lookups.
+pub(crate) const ROLLUP_CONTEXT_NODE_FIELDS: &str = rollup_context_node_fields!();
 
 /// Stands in for the aliased PR's number in a per-PR selection set (see
 /// [`rollup_context_node_fields`]); [`build_batch_query`] replaces it.

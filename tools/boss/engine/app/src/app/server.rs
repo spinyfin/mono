@@ -2312,6 +2312,10 @@ async fn serve_scoped(
     let (_abandoned_branch_pr_sweep_handle, _pr_binding_repair_sweep_handle) =
         pr_recovery_sweeps::spawn_pr_recovery_sweeps(&server_state);
 
+    // Re-arm first-CI watchers a restart interrupted, so a family's first head
+    // is still resolved after the engine comes back.
+    super::pr_status::first_ci_watch::rearm(&server_state);
+
     // One-shot cleanup of the per-execution bookmarks earlier engines left in
     // the shared jj stores. It starts a minute after boot, never delays
     // dispatch, and ends once every store is clean.

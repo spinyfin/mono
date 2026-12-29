@@ -36,6 +36,14 @@ impl MergeProbe for CiObservationProbe {
     async fn is_pr_behind_base(&self, pr_url: &str, probe: &PrLifecycleProbe) -> Result<bool> {
         self.upstream.is_pr_behind_base(pr_url, probe).await
     }
+
+    async fn probe_commit_ci(
+        &self,
+        pr_url: &str,
+        sha: &str,
+    ) -> Result<Option<boss_observation_contracts::ci_observations::CiChecks>> {
+        self.upstream.probe_commit_ci(pr_url, sha).await
+    }
 }
 
 pub(crate) fn interested_urls(probe: &dyn MergeProbe) -> Vec<String> {

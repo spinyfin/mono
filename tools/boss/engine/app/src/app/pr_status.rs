@@ -17,6 +17,8 @@
 //! Design: `tools/boss/docs/designs/worker-proposal-api-replace-fragile-worker-to-engine-seams.md`
 //! §"Read-only model access and the exposure boundary".
 
+pub(super) mod first_ci_watch;
+
 use super::context::own_task;
 use super::proposals::{attribute_caller, send_rejection};
 use super::*;
@@ -735,6 +737,20 @@ pub fn parse_published_announcement(output: &str) -> Option<PublishedAnnouncemen
     Some(PublishedAnnouncement { sha, pr_url })
 }
 
+/// The PR a publication's output names, among the URLs captured for the run: the
+/// one the output binds to the head, or the only candidate.
+pub(super) fn published_pr_url(output: &str, candidate_urls: &[String]) -> Option<String> {
+    let published = parse_published_announcement(output)?;
+    match published.pr_url.as_deref() {
+        Some(url) => candidate_urls
+            .iter()
+            .find(|candidate| candidate.as_str() == url)
+            .cloned(),
+        None if candidate_urls.len() == 1 => candidate_urls.first().cloned(),
+        None => None,
+    }
+}
+
 /// Whether a `cube pr` command reported a head without pushing anything, so
 /// its time is not when that head was published.
 pub fn publication_pushed_nothing(output: &str) -> bool {
@@ -1021,6 +1037,12 @@ pub(super) async fn handle_get_pr_checks(ctx: Dispatch, req: FrontendRequest) {
                     } else {
                         let view = view_from_observation(&pr_url, &observation);
                         last_view = Some(view.clone());
+                        if let Ok(checks) = &observation.result
+                            && let Some(state) = first_ci_watch::first_ci_state(checks)
+                            && let Err(err) = work_db.record_family_ci_observation(&caller.work_item_id, head, state)
+                        {
+                            tracing::warn!(?err, "get_pr_checks: could not record family first CI");
+                        }
                         if matches!(view.outcome, PrChecksOutcome::Pass | PrChecksOutcome::Fail) {
                             let announced_now = expected_head();
                             if announced_now != announced {
