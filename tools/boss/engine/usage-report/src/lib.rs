@@ -47,7 +47,7 @@ pub use duration::build_execution_duration_report;
 pub use end_reason::{EndReason, EndReasonInput, classify_end_reason, code as end_reason_code};
 pub use fold::{
     CallFold, CreditUsd, RunCalls, RunFold, RunSample, RunTokens, ToolCallFold, UsdOutcome, credit_usd_derivation,
-    median, recorded_credit_total, trimmed_mean,
+    credit_usd_outcome, median, recorded_credit_total, trimmed_mean,
 };
 pub use measurement::{
     ClassState, LaunchEvidence, TOKEN_CAPTURE_START_EPOCH_S, class_state, driver_provides_class, never_launched,

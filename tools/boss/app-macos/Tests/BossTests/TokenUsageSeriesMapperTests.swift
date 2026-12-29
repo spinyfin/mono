@@ -1004,6 +1004,10 @@ final class TokenUsageSeriesMapperTests: XCTestCase {
         XCTAssertEqual(mapper.hoverUsd(0, normalizer: .perRun).rows.first?.value, "est. $5.00 / run (includes derived Kiro dollars)")
         XCTAssertEqual(mapper.hoverUsd(0, normalizer: .perActiveHour).rows.first?.value, "est. $4.00 / active hour")
         XCTAssertTrue(mapper.usdCaption(.perActiveHour).contains("included in dollars"))
+        XCTAssertTrue(mapper.usdCaption(.perRun).contains("Kiro runs with recorded credits"))
+        XCTAssertFalse(mapper.usdCaption(.perRun).contains("measured or credit-billed"))
+        XCTAssertTrue(mapper.usdCaption(.perActiveHour).contains("Kiro runs with recorded credits"))
+        XCTAssertFalse(mapper.usdCaption(.perActiveHour).contains("measured or credit-billed"))
         XCTAssertTrue(mapper.usdCaption(.perActiveHour).contains("runs without active time are excluded from both sides"))
     }
 

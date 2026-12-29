@@ -369,31 +369,20 @@ pub fn build_usage_series_report(
         .bucket
         .unwrap_or_else(|| choose_bucket_width(query.since_epoch_s, query.until_epoch_s));
     let mut width = initial_width;
-    let mut grid = bucket_facts(
-        width,
-        query.time_zone.as_deref(),
-        query.group_by,
-        &window_runs,
-        &finished_execs,
-        &credit_finished_execs,
-        &completed_tasks,
-        &credit_completed_tasks,
-    );
+    let bucket_inputs = SeriesBucketInputs {
+        window_runs: &window_runs,
+        finished_execs: &finished_execs,
+        credit_finished_execs: &credit_finished_execs,
+        completed_tasks: &completed_tasks,
+        credit_completed_tasks: &credit_completed_tasks,
+    };
+    let mut grid = bucket_facts(width, query.time_zone.as_deref(), query.group_by, bucket_inputs);
     while grid.cell_count() > query.cell_cap {
         let Some(next) = width.coarser() else {
             break;
         };
         width = next;
-        grid = bucket_facts(
-            width,
-            query.time_zone.as_deref(),
-            query.group_by,
-            &window_runs,
-            &finished_execs,
-            &credit_finished_execs,
-            &completed_tasks,
-            &credit_completed_tasks,
-        );
+        grid = bucket_facts(width, query.time_zone.as_deref(), query.group_by, bucket_inputs);
     }
     let cell_count = grid.cell_count();
     let over_cell_cap = cell_count > query.cell_cap;
@@ -758,7 +747,11 @@ struct CellAcc<'a> {
 impl<'a> CellAcc<'a> {
     fn add_run(&mut self, facts: &'a RunFacts<'a>) {
         let is_coord = is_coordinator_usage_kind(&facts.rec.execution_kind);
-        let usd_applicable = facts.coverage != RunCoverage::Unmeasured || facts.is_credit_billed();
+        let usd_applicable = if facts.is_credit_billed() {
+            facts.has_usd_estimate()
+        } else {
+            facts.coverage != RunCoverage::Unmeasured
+        };
         self.measurement.add(&facts.sample());
         if !is_coord {
             self.worker_cost.add(&facts.sample());
@@ -798,6 +791,9 @@ impl<'a> CellAcc<'a> {
     }
 
     fn add_credit_execution(&mut self, exec: &ExecFact<'a>) {
+        if !exec.runs.iter().any(|facts| facts.has_usd_estimate()) {
+            return;
+        }
         if exec.is_completed {
             self.executions_completed_usd += 1;
         }
@@ -819,6 +815,9 @@ impl<'a> CellAcc<'a> {
     }
 
     fn add_credit_completed_task(&mut self, task: &CompletedTaskFact<'a>) {
+        if !task.chain_runs.iter().any(|facts| facts.has_usd_estimate()) {
+            return;
+        }
         self.tasks_completed_usd += 1;
         for facts in task.chain_runs {
             if !facts.contributes_token_coverage() {
@@ -890,17 +889,28 @@ impl BucketGrid<'_> {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+#[derive(Clone, Copy)]
+struct SeriesBucketInputs<'a> {
+    window_runs: &'a [&'a RunFacts<'a>],
+    finished_execs: &'a [ExecFact<'a>],
+    credit_finished_execs: &'a [ExecFact<'a>],
+    completed_tasks: &'a [CompletedTaskFact<'a>],
+    credit_completed_tasks: &'a [CompletedTaskFact<'a>],
+}
+
 fn bucket_facts<'a>(
     width: UsageBucketWidth,
     time_zone: Option<&str>,
     group_by: Option<UsageDimension>,
-    window_runs: &[&'a RunFacts<'a>],
-    finished_execs: &[ExecFact<'a>],
-    credit_finished_execs: &[ExecFact<'a>],
-    completed_tasks: &[CompletedTaskFact<'a>],
-    credit_completed_tasks: &[CompletedTaskFact<'a>],
+    inputs: SeriesBucketInputs<'a>,
 ) -> BucketGrid<'a> {
+    let SeriesBucketInputs {
+        window_runs,
+        finished_execs,
+        credit_finished_execs,
+        completed_tasks,
+        credit_completed_tasks,
+    } = inputs;
     let bucket_start = |epoch_s| bucket_start_epoch_s_in_zone(epoch_s, width, time_zone);
     let mut grid = BucketGrid {
         buckets: BTreeMap::new(),
@@ -1458,5 +1468,134 @@ mod kiro_ratio_tests {
             assert_eq!(kcell.ratios.tokens_per_completed_task, None);
             assert_eq!(kcell.ratios.tokens_per_pr, None);
         }
+    }
+
+    #[test]
+    fn series_dollar_ratios_ignore_unvalued_kiro_next_to_priced_claude() {
+        const CAPTURE_START: i64 = 1_785_144_180;
+        const DAY: i64 = 86_400;
+        const DAY0: i64 = (1_790_000_000 / DAY) * DAY;
+        const RETENTION: i64 = 14 * DAY;
+
+        struct ClaudePricer;
+        impl UsdEstimator for ClaudePricer {
+            fn estimate_usd(&self, model: &str, _tokens: PricedTokens) -> Option<f64> {
+                model.starts_with("claude").then_some(2.0)
+            }
+            fn credit_usd_per_unit(&self, unit: &str) -> Option<f64> {
+                (unit == PROVIDER_CREDIT_UNIT_KIRO).then_some(0.04)
+            }
+        }
+
+        let claude_run = UsageRunRecord::builder()
+            .run_id("r_c")
+            .run_status("completed")
+            .run_created_at_epoch_s(DAY0 + 60)
+            .run_host_id("local")
+            .execution_id("e_c")
+            .work_item_id("t_c")
+            .execution_kind("task_implementation")
+            .execution_status("completed")
+            .execution_created_at_epoch_s(DAY0 + 60)
+            .driver(RecordedDriver::LaunchTuple("claude".into()))
+            .run_model("claude-sonnet-5")
+            .input_tokens(1_000)
+            .output_tokens(200)
+            .cache_creation_tokens(0)
+            .cache_read_tokens(0)
+            .agent_active_ms(3_600_000)
+            .build();
+        // Still running / failed launch / capture miss: credit-billed by driver,
+        // no recorded credits, so no derived dollars.
+        let kiro_run = UsageRunRecord::builder()
+            .run_id("r_k")
+            .run_status("running")
+            .run_created_at_epoch_s(DAY0 + 120)
+            .run_host_id("local")
+            .execution_id("e_k")
+            .work_item_id("t_k")
+            .execution_kind("task_implementation")
+            .execution_status("running")
+            .execution_created_at_epoch_s(DAY0 + 120)
+            .driver(RecordedDriver::LaunchTuple(DRIVER_SLUG_KIRO.into()))
+            .run_model("claude-sonnet-5")
+            .agent_active_ms(3_600_000)
+            .build();
+
+        let series_query = UsageSeriesQuery::builder()
+            .since_epoch_s(DAY0)
+            .until_epoch_s(DAY0 + DAY)
+            .generated_at_epoch_s(DAY0 + DAY)
+            .capture_start_epoch_s(CAPTURE_START)
+            .completed_at_start_epoch_s(CAPTURE_START)
+            .retention_max_age_secs(RETENTION)
+            .bucket(UsageBucketWidth::Day)
+            .build();
+        let mixed = build_usage_series_report(
+            &series_query,
+            &UsageSeriesRecords {
+                runs: vec![claude_run, kiro_run],
+                finished_executions: vec![
+                    UsageExecutionRecord::builder()
+                        .execution_id("e_c")
+                        .work_item_id("t_c")
+                        .execution_kind("task_implementation")
+                        .execution_status("completed")
+                        .execution_created_at_epoch_s(DAY0 + 60)
+                        .execution_finished_at_epoch_s(DAY0 + 240)
+                        .execution_pr_url("https://example/pr/1")
+                        .driver(RecordedDriver::LaunchTuple("claude".into()))
+                        .build(),
+                    UsageExecutionRecord::builder()
+                        .execution_id("e_k")
+                        .work_item_id("t_k")
+                        .execution_kind("task_implementation")
+                        .execution_status("completed")
+                        .execution_created_at_epoch_s(DAY0 + 60)
+                        .execution_finished_at_epoch_s(DAY0 + 240)
+                        .execution_pr_url("https://example/pr/2")
+                        .driver(RecordedDriver::LaunchTuple(DRIVER_SLUG_KIRO.into()))
+                        .build(),
+                ],
+                tasks: vec![
+                    UsageTaskRecord::builder()
+                        .task_id("t_c")
+                        .name("task t_c")
+                        .kind("task")
+                        .status("done")
+                        .product_id("prod_a")
+                        .product_name("Product A")
+                        .chain_root_id("t_c")
+                        .run_count_all_time(1)
+                        .completed_at_epoch_s(DAY0 + 300)
+                        .build(),
+                    UsageTaskRecord::builder()
+                        .task_id("t_k")
+                        .name("task t_k")
+                        .kind("task")
+                        .status("done")
+                        .product_id("prod_a")
+                        .product_name("Product A")
+                        .chain_root_id("t_k")
+                        .run_count_all_time(1)
+                        .completed_at_epoch_s(DAY0 + 360)
+                        .build(),
+                ],
+            },
+            Some(&ClaudePricer),
+        );
+        let cell = &mixed.buckets[0].cells[0];
+        assert_eq!(cell.worker_usd_runs, Some(1));
+        assert_eq!(cell.executions_completed_usd, Some(1));
+        assert_eq!(cell.distinct_prs_usd, Some(1));
+        assert_eq!(cell.tasks_completed_usd, Some(1));
+        assert_eq!(cell.active_usd_ms, Some(3_600_000));
+        assert_eq!(cell.measurement.runs_excluded_credit_billed, 1);
+        assert!(!cell.measurement.estimated_usd_partial);
+        assert_eq!(cell.ratios.usd_per_run, Some(2.0));
+        assert_eq!(cell.ratios.usd_per_completed_execution, Some(2.0));
+        assert_eq!(cell.ratios.usd_per_active_hour, Some(2.0));
+        assert_eq!(cell.ratios.usd_per_completed_task, Some(2.0));
+        assert_eq!(cell.ratios.usd_per_pr, Some(2.0));
     }
 }

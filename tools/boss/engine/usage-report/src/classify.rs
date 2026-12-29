@@ -256,6 +256,12 @@ impl RunFacts<'_> {
         is_credit_billed_run(self.driver, run_tokens(self.rec), self.rec.provider_credits.is_some())
     }
 
+    /// Whether this run carries a dollar figure (token list price or derived
+    /// from recorded credits). Unpriced credit-billed runs are not estimates.
+    pub(crate) fn has_usd_estimate(&self) -> bool {
+        matches!(self.usd, UsdOutcome::Estimate { .. })
+    }
+
     /// This run as the shared accumulator sees it.
     pub(crate) fn sample(&self) -> RunSample<'_> {
         let credit_billed = self.is_credit_billed();
@@ -706,23 +712,11 @@ pub(crate) fn price_run(rec: &UsageRunRecord, driver: Option<&str>, pricer: Opti
         // Kiro has no per-token price: its recorded credits are valued directly
         // at the configured per-credit rate, labelled as a derived view. An
         // unknown credit amount or unknown rate stays unpriced, never zero.
-        let derivation = rec.provider_credits.as_ref().and_then(|credits| {
-            let rate = pricer.credit_usd_per_unit(&credits.unit)?;
-            crate::credit_usd_derivation(credits, rate)
-        });
-        return match derivation {
-            Some(credit_derived) => UsdOutcome::Estimate {
-                usd: credit_derived.usd,
-                unsplit_cache_write: false,
-                notes: PricingNotes::default(),
-                credit_derived: Some(crate::CreditUsd {
-                    credits: credit_derived.credits,
-                    usd_per_credit: credit_derived.usd_per_credit,
-                    usd: credit_derived.usd,
-                }),
-            },
-            None => UsdOutcome::Unpriceable(cause::CREDIT_BILLED_UNPRICED),
-        };
+        let credits = rec.provider_credits.as_ref();
+        let rate = credits
+            .and_then(|credits| pricer.credit_usd_per_unit(&credits.unit))
+            .unwrap_or(f64::NAN);
+        return crate::credit_usd_outcome(credits, rate);
     }
     let usd = price_run_tokens(
         driver,

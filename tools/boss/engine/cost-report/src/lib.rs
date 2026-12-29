@@ -22,10 +22,9 @@ use boss_protocol::{
 };
 
 use boss_usage_report::{
-    CaveatInput, CreditUsd, DriverCoverageFold, DriverRun, LaunchEvidence, PricingNotes, RunFold, RunSample, RunTokens,
-    UsdOutcome, cause,
+    CaveatInput, DriverCoverageFold, DriverRun, LaunchEvidence, RunFold, RunSample, RunTokens, UsdOutcome, cause,
     classify::{effective_usage_unavailable, is_credit_billed_run, is_driver_unpriced_cause},
-    credit_usd_derivation, effective_run_model,
+    credit_usd_outcome, effective_run_model,
     fold::CreditFold,
     input_convention, never_launched, normalise_run_tokens, price_run_tokens, priceable_run_model, pricing_gap_label,
     refine_model_cause, run_caveats, tool_class_breakdown,
@@ -455,22 +454,9 @@ fn record_usd(record: &CostRunRecord, want_usd: bool, kiro_usd_per_credit: f64) 
         // Kiro has no per-token price: value its stored credits at the
         // configured per-credit rate as a labelled derived view. A run with no
         // recorded credit amount (or an invalid rate) stays unpriced, never $0.
-        let derivation = wire_credits(record)
-            .filter(|credits| credits.unit == boss_usage_report::PROVIDER_CREDIT_UNIT_KIRO)
-            .and_then(|credits| credit_usd_derivation(&credits, kiro_usd_per_credit));
-        return match derivation {
-            Some(credit_derived) => UsdOutcome::Estimate {
-                usd: credit_derived.usd,
-                unsplit_cache_write: false,
-                notes: PricingNotes::default(),
-                credit_derived: Some(CreditUsd {
-                    credits: credit_derived.credits,
-                    usd_per_credit: credit_derived.usd_per_credit,
-                    usd: credit_derived.usd,
-                }),
-            },
-            None => UsdOutcome::Unpriceable(cause::CREDIT_BILLED_UNPRICED),
-        };
+        let credits =
+            wire_credits(record).filter(|credits| credits.unit == boss_usage_report::PROVIDER_CREDIT_UNIT_KIRO);
+        return credit_usd_outcome(credits.as_ref(), kiro_usd_per_credit);
     }
     if !run_tokens(record).is_measured() {
         return UsdOutcome::Unpriceable(cause::UNMEASURED);

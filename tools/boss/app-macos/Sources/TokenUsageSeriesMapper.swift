@@ -93,9 +93,9 @@ enum UsageUsdNormalizer: String, CaseIterable, Identifiable, Sendable {
         let rule: String
         switch self {
         case .total: rule = "All-in bucket spend, including coordinator slices."
-        case .perRun: rule = "Worker estimated USD divided by measured or credit-billed worker runs; coordinator slices are excluded."
+        case .perRun: rule = "Worker estimated USD divided by measured worker runs and Kiro runs with recorded credits; coordinator slices are excluded."
         case .perCompletedExecution: rule = "Worker estimated USD divided by executions completed in the bucket."
-        case .perActiveHour: rule = "Estimated USD of measured or credit-billed runs with recorded active time divided by those active hours; runs without active time are excluded from both sides."
+        case .perActiveHour: rule = "Estimated USD of measured runs and Kiro runs with recorded credits that have recorded active time divided by those active hours; runs without active time are excluded from both sides."
         case .perCompletedTask: rule = "Full inclusive chain USD of tasks finished in the bucket, including earlier runs, divided by those tasks."
         case .perPr: rule = "All-in bucket estimated USD, including Coordinator and Background Coordinator spend, divided by distinct PRs of executions that finished in it. Unlike tokens per PR, coordinator spend is included."
         }

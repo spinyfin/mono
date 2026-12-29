@@ -84,6 +84,25 @@ pub fn credit_usd_derivation(
     })
 }
 
+/// Map recorded credits and a per-credit rate onto a [`UsdOutcome`]. The
+/// usage series and `boss cost` both call this so a missing amount or invalid
+/// rate cannot be `$0` in one view and unpriced in the other.
+pub fn credit_usd_outcome(credits: Option<&RunProviderCredits>, usd_per_credit: f64) -> UsdOutcome {
+    match credits.and_then(|credits| credit_usd_derivation(credits, usd_per_credit)) {
+        Some(derived) => UsdOutcome::Estimate {
+            usd: derived.usd,
+            unsplit_cache_write: false,
+            notes: crate::PricingNotes::default(),
+            credit_derived: Some(CreditUsd {
+                credits: derived.credits,
+                usd_per_credit: derived.usd_per_credit,
+                usd: derived.usd,
+            }),
+        },
+        None => UsdOutcome::Unpriceable(crate::cause::CREDIT_BILLED_UNPRICED),
+    }
+}
+
 /// The four token classes that decide a run's measurement state. Cache-creation
 /// TTL splits are detail of `cache_creation` and never decide state.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -613,6 +632,35 @@ impl ToolCallFold {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn credit_usd_outcome_maps_recorded_credits_and_falls_back_unpriced() {
+        let credits = RunProviderCredits::builder().unit("kiro_credit").main(4.0).build();
+        let UsdOutcome::Estimate {
+            usd,
+            unsplit_cache_write,
+            notes,
+            credit_derived,
+        } = credit_usd_outcome(Some(&credits), 0.04)
+        else {
+            panic!("expected estimate");
+        };
+        assert!((usd - 0.16).abs() < 1e-12);
+        assert!(!unsplit_cache_write);
+        assert_eq!(notes, crate::PricingNotes::default());
+        let derived = credit_derived.expect("credit derived");
+        assert_eq!(derived.credits, 4.0);
+        assert_eq!(derived.usd_per_credit, 0.04);
+        assert!((derived.usd - 0.16).abs() < 1e-12);
+        assert_eq!(
+            credit_usd_outcome(None, 0.04),
+            UsdOutcome::Unpriceable(crate::cause::CREDIT_BILLED_UNPRICED)
+        );
+        assert_eq!(
+            credit_usd_outcome(Some(&credits), f64::NAN),
+            UsdOutcome::Unpriceable(crate::cause::CREDIT_BILLED_UNPRICED)
+        );
+    }
 
     fn sample(tokens: RunTokens, usd: UsdOutcome) -> RunSample<'static> {
         RunSample {
