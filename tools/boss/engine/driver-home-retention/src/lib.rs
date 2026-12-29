@@ -57,13 +57,23 @@ pub struct OwnedHome {
 }
 
 /// Result of [`plan_reclaim`]: which roots to delete plus counters.
-#[derive(Debug, Default, Clone)]
+#[derive(Debug, Default, Clone, bon::Builder)]
+#[builder(on(String, into))]
 pub struct ReclaimPlan {
+    #[builder(default)]
     pub to_delete: Vec<PathBuf>,
+    #[builder(default)]
     pub scanned: usize,
+    #[builder(default)]
     pub skipped_live: usize,
+    #[builder(default)]
     pub kept_in_policy: usize,
+    #[builder(default)]
     pub deleted_bytes: u64,
+    #[builder(default)]
+    pub kept_for_transcripts: usize,
+    #[builder(default)]
+    pub kept_for_transcripts_bytes: u64,
 }
 
 /// Result of [`execute_reclaim`]: what actually happened on disk.
@@ -82,6 +92,10 @@ pub struct ReclaimReport {
     pub skipped_live: usize,
     #[builder(default)]
     pub kept_in_policy: usize,
+    #[builder(default)]
+    pub kept_for_transcripts: usize,
+    #[builder(default)]
+    pub kept_for_transcripts_bytes: u64,
     #[builder(default)]
     pub dry_run: bool,
     /// Per-path failures. Best-effort: one failure does not abort the rest.
@@ -164,8 +178,53 @@ pub fn plan_reclaim(homes: &[OwnedHome], now_epoch: i64, policy: &RetentionPolic
         skipped_live,
         to_delete,
         deleted_bytes,
+        kept_for_transcripts: 0,
+        kept_for_transcripts_bytes: 0,
     }
 }
+
+/// Partition fully-terminal paths that must be retained for uncopied
+/// transcript evidence. Live paths are never probed or separated from their
+/// terminal siblings so the shared path-level live guard stays intact.
+fn partition_transcript_homes(homes: &[OwnedHome], probe: &dyn Fn(&Path) -> bool) -> (Vec<OwnedHome>, usize, u64) {
+    let mut paths = std::collections::BTreeMap::<_, Vec<&OwnedHome>>::new();
+    for home in homes {
+        paths.entry(&home.path).or_default().push(home);
+    }
+    let mut eligible = Vec::new();
+    let mut kept = 0usize;
+    let mut kept_bytes = 0u64;
+    for (path, owners) in paths {
+        if owners.iter().any(|home| home.is_live) || !probe(path) {
+            eligible.extend(owners.into_iter().cloned());
+        } else {
+            kept += 1;
+            kept_bytes = kept_bytes.saturating_add(owners.iter().map(|home| home.size_bytes).max().unwrap_or(0));
+        }
+    }
+    (eligible, kept, kept_bytes)
+}
+
+/// Plan retention while protecting paths where `protect` returns `true`.
+pub fn plan_reclaim_with(
+    homes: &[OwnedHome],
+    now_epoch: i64,
+    policy: &RetentionPolicy,
+    protect: Option<&dyn Fn(&Path) -> bool>,
+) -> ReclaimPlan {
+    let Some(probe) = protect else {
+        return plan_reclaim(homes, now_epoch, policy);
+    };
+    let (eligible, kept_for_transcripts, kept_for_transcripts_bytes) = partition_transcript_homes(homes, probe);
+    let mut plan = plan_reclaim(&eligible, now_epoch, policy);
+    plan.scanned += homes.len() - eligible.len();
+    plan.kept_for_transcripts = kept_for_transcripts;
+    plan.kept_for_transcripts_bytes = kept_for_transcripts_bytes;
+    plan
+}
+
+/// Callback validating or removing a single recorded home directory path.
+pub type PathHook<'a> = dyn Fn(&Path) -> anyhow::Result<()> + 'a;
 
 /// Apply a [`ReclaimPlan`] (or recompute from `homes`) and delete roots.
 ///
@@ -182,9 +241,25 @@ pub fn execute_reclaim(
     now_epoch: i64,
     policy: &RetentionPolicy,
     dry_run: bool,
-    safety: &dyn Fn(&Path) -> anyhow::Result<()>,
+    safety: &PathHook<'_>,
 ) -> anyhow::Result<ReclaimReport> {
-    let plan = plan_reclaim(homes, now_epoch, policy);
+    execute_reclaim_with(homes, now_epoch, policy, dry_run, safety, None, None)
+}
+
+/// Apply retention with optional transcript protection and a custom removal
+/// hook (used by harnesses that need pre-delete teardown or permission resets
+/// before removing the directory). The hook also runs for selected missing
+/// homes, allowing cleanup of external artifacts; these remain already absent.
+pub fn execute_reclaim_with(
+    homes: &[OwnedHome],
+    now_epoch: i64,
+    policy: &RetentionPolicy,
+    dry_run: bool,
+    safety: &PathHook<'_>,
+    protect: Option<&dyn Fn(&Path) -> bool>,
+    remove: Option<&PathHook<'_>>,
+) -> anyhow::Result<ReclaimReport> {
+    let plan = plan_reclaim_with(homes, now_epoch, policy, protect);
     let mut deleted = Vec::new();
     let mut errors = Vec::new();
     let mut already_absent = Vec::new();
@@ -197,17 +272,23 @@ pub fn execute_reclaim(
                 errors.push(format!("{}: safety refused: {err:#}", path.display()));
                 continue;
             }
-            if !path.exists() {
-                // Already gone; this pass removed no bytes.
-                already_absent.push(path.clone());
-                continue;
-            }
-            match std::fs::remove_dir_all(path) {
+            let existed = path.exists();
+            let result = match remove {
+                Some(remove_fn) => remove_fn(path),
+                None if existed => std::fs::remove_dir_all(path).map_err(anyhow::Error::from),
+                None => Ok(()),
+            };
+            match result {
+                Ok(()) if !existed => already_absent.push(path.clone()),
                 Ok(()) => deleted.push(path.clone()),
-                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                Err(err)
+                    if err
+                        .downcast_ref::<std::io::Error>()
+                        .is_some_and(|e| e.kind() == std::io::ErrorKind::NotFound) =>
+                {
                     already_absent.push(path.clone());
                 }
-                Err(err) => errors.push(format!("{}: {err}", path.display())),
+                Err(err) => errors.push(format!("{}: {err:#}", path.display())),
             }
         }
     }
@@ -228,6 +309,8 @@ pub fn execute_reclaim(
         deleted_bytes,
         skipped_live: plan.skipped_live,
         kept_in_policy: plan.kept_in_policy,
+        kept_for_transcripts: plan.kept_for_transcripts,
+        kept_for_transcripts_bytes: plan.kept_for_transcripts_bytes,
         dry_run,
         errors,
     })
@@ -610,5 +693,86 @@ mod tests {
             std::env::remove_var(MAX_AGE_DAYS_ENV);
             std::env::remove_var(MAX_TOTAL_BYTES_ENV);
         }
+    }
+
+    #[test]
+    fn changing_transcripts_cannot_split_live_and_terminal_owners() {
+        use std::cell::Cell;
+        for live_first in [false, true] {
+            let terminal = home("/unused/live-container", "terminal", false, 0, 42);
+            let live = home("/unused/live-container", "live", true, 0, 42);
+            let homes = if live_first {
+                vec![live, terminal]
+            } else {
+                vec![terminal, live]
+            };
+            for policy in [
+                RetentionPolicy::new(Duration::ZERO, u64::MAX),
+                RetentionPolicy::new(Duration::MAX, 0),
+            ] {
+                let calls = Cell::new(0);
+                let probe = |_: &Path| {
+                    let previous = calls.replace(calls.get() + 1);
+                    previous > 0
+                };
+                let plan = plan_reclaim_with(&homes, 100, &policy, Some(&probe));
+                assert!(plan.to_delete.is_empty());
+                assert_eq!(plan.skipped_live, 1);
+                for dry_run in [true, false] {
+                    let report = execute_reclaim_with(
+                        &homes,
+                        100,
+                        &policy,
+                        dry_run,
+                        &|_| panic!("live path reached deletion"),
+                        Some(&probe),
+                        None,
+                    )
+                    .unwrap();
+                    assert!(report.deleted.is_empty());
+                    assert_eq!(report.skipped_live, 1);
+                }
+                assert_eq!(
+                    calls.get(),
+                    0,
+                    "live paths must never be partitioned by transcript presence"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn duplicate_terminal_paths_are_probed_and_counted_once() {
+        use std::cell::Cell;
+        let entry = home("/unused/terminal-container", "terminal", false, 0, 42);
+        let homes = [entry.clone(), entry];
+        let calls = Cell::new(0);
+        let probe = |_: &Path| {
+            let previous = calls.replace(calls.get() + 1);
+            previous == 0
+        };
+        let policy = RetentionPolicy::new(Duration::ZERO, 0);
+        let plan = plan_reclaim_with(&homes, 100, &policy, Some(&probe));
+        assert_eq!(calls.get(), 1);
+        assert!(plan.to_delete.is_empty());
+        assert_eq!(plan.scanned, 2);
+        assert_eq!(plan.kept_in_policy, 0);
+        assert_eq!(plan.kept_for_transcripts, 1);
+        assert_eq!(plan.kept_for_transcripts_bytes, 42);
+        calls.set(0);
+        let report = execute_reclaim_with(
+            &homes,
+            100,
+            &policy,
+            false,
+            &|_| panic!("protected path reached deletion"),
+            Some(&probe),
+            None,
+        )
+        .unwrap();
+        assert_eq!(calls.get(), 1);
+        assert!(report.deleted.is_empty());
+        assert_eq!(report.kept_for_transcripts, 1);
+        assert_eq!(report.kept_for_transcripts_bytes, 42);
     }
 }

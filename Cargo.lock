@@ -1058,14 +1058,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "boss-engine-agy-home-retention"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "boss-engine-driver-home-retention",
-]
-
-[[package]]
 name = "boss-engine-app"
 version = "0.1.0"
 dependencies = [
@@ -1289,17 +1281,6 @@ version = "0.1.0"
 dependencies = [
  "serde",
  "serde_json",
-]
-
-[[package]]
-name = "boss-engine-codex-rollout-retention"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "boss-engine-driver-home-retention",
- "serde_json",
- "tempfile",
- "walkdir",
 ]
 
 [[package]]
@@ -1584,14 +1565,6 @@ dependencies = [
  "anyhow",
  "boss-github",
  "regex",
-]
-
-[[package]]
-name = "boss-engine-grok-home-retention"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "boss-engine-driver-home-retention",
 ]
 
 [[package]]
@@ -1982,12 +1955,10 @@ dependencies = [
  "boss-dispatch-reader",
  "boss-editorial",
  "boss-engine-acp-worker",
- "boss-engine-agy-home-retention",
  "boss-engine-attachments",
  "boss-engine-automation-schedule",
  "boss-engine-codex-hook-trust",
  "boss-engine-codex-rollout",
- "boss-engine-codex-rollout-retention",
  "boss-engine-comment-classifier",
  "boss-engine-completion",
  "boss-engine-coordinator-chat",
@@ -2000,7 +1971,6 @@ dependencies = [
  "boss-engine-driver-quota",
  "boss-engine-effort",
  "boss-engine-gh-invocation",
- "boss-engine-grok-home-retention",
  "boss-engine-host-load",
  "boss-engine-live-status-redact",
  "boss-engine-live-status-runtime",
