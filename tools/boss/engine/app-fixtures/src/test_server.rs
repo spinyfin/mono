@@ -439,7 +439,7 @@ impl boss_engine_app_test_support::proposal_contract::ProposalServer for TestSer
         (state, dir, verifier.0.clone())
     }
     fn report_pr_created(&self, execution: &str, url: &str) {
-        boss_work_db_test_support::report_pr_created(&self.work_db, execution, url);
+        boss_work_db::report_pr_created(&self.work_db, execution, url);
     }
 
     fn set_fixture_flag(&self, name: &str, enabled: bool) -> anyhow::Result<()> {

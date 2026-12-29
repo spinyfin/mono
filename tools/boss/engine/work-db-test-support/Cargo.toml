@@ -13,7 +13,6 @@ boss-work-db = { path = "../work-db" }
 boss-work-db-fixtures = { path = "../work-db-fixtures" }
 libc = { workspace = true }
 rusqlite = { workspace = true, features = ["backup"] }
-serde_json = { workspace = true }
 tempfile = { workspace = true }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }

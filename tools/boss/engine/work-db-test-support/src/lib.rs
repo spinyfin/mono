@@ -64,8 +64,6 @@ pub mod test_support {
 }
 
 use boss_protocol::{ProposalKind, ProposalState};
-use boss_work_db::{SubmitWorkerProposalInput, WorkDb};
-
 /// Submit and assert an applied `PrCreated` proposal against a production [`WorkDb`].
 pub fn report_pr_created(db: &WorkDb, execution_id: &str, pr_url: &str) {
     let execution = db.get_execution(execution_id).unwrap();
