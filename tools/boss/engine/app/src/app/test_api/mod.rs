@@ -2,8 +2,10 @@
 //!
 //! [`TestServer`] wraps private [`super::ServerState`] and exposes clones of
 //! shared `Arc` service handles under matching field names. Public signatures
-//! never mention `ServerState`. Compiled under `cfg(any(test, feature = "test-support"))`
-//! for the app fixture rlib and remaining in-crate `app_test`.
+//! never mention `ServerState`. Compiled on the production app library behind
+//! `#[doc(hidden)]` and enforced test-only caller access
+//! (`fixture_control_boundary_test`); fake credentials, tempfile constructors,
+//! recipe forwarding, and helper-trait implementations stay under `cfg(test)`.
 //!
 //! Visibility convention for exposing items from private `crate::app::*` modules:
 //! - Functions stay `pub(super)` in their production module and are exposed

@@ -126,7 +126,6 @@ pub(super) fn start_summary_slot(state: &Arc<ServerState>, slot_id: u8, run_id: 
 pub struct SpokeSlotResolver(Arc<ServerState>);
 
 impl SpokeSlotResolver {
-    #[cfg(any(test, feature = "test-support"))]
     pub(in crate::app) fn new(state: Arc<ServerState>) -> Self {
         Self(state)
     }

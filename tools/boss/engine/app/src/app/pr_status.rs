@@ -664,7 +664,6 @@ pub struct PublishedAnnouncement {
 /// Parse a `cube pr create|update|ensure|push` publication for the verified
 /// GitHub head SHA. Accepts the JSON payload (`--json`) and the default
 /// two-line output (`<pr-url>\nhead <sha>`).
-#[cfg(any(test, feature = "test-support"))]
 pub fn parse_published_head(output: &str) -> Option<String> {
     parse_published_announcement(output).map(|published| published.sha)
 }

@@ -1152,7 +1152,6 @@ dependencies = [
  "boss-trunk-client",
  "boss-usage-report",
  "boss-work-db",
- "boss-worker-processes",
  "chrono",
  "fs4",
  "libc",

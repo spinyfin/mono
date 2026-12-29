@@ -8,7 +8,6 @@ boss-merge-request = { path = "../merge-request" }
 boss-client-auth = { path = "../client-auth" }
 boss-client-grpc = { path = "../client-grpc" }
 boss-client-operator = { path = "../client-operator" }
-boss-worker-processes = { path = "../../worker-processes", optional = true }
 boss-rpc-handler-context = { path = "../rpc-handler-context" }
 boss-rpc-read-admission = { path = "../rpc-read-admission" }
 boss-rpc-reporting = { path = "../rpc-reporting" }
@@ -102,7 +101,6 @@ sha2 = { workspace = true }
 
 [features]
 test-support = [
-  "dep:boss-worker-processes",
   "boss-engine-completion/test-support",
   "boss-engine-live-worker-state/test-support",
   "boss-engine-runtime/test-support",
@@ -123,7 +121,6 @@ rcgen = { workspace = true }
 prost = { workspace = true }
 tokio-stream = { workspace = true }
 tonic = { workspace = true }
-boss-worker-processes = { path = "../../worker-processes" }
 boss-engine-runtime = { path = "../core/runtime", features = ["test-support"] }
 boss-engine-completion = { path = "../completion", features = ["test-support"] }
 boss-engine-live-status-runtime = { path = "../live-status-runtime", features = ["test-support"] }

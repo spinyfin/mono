@@ -214,7 +214,13 @@ mod spoke_projection;
 mod subscriptions;
 mod task_update_notice;
 mod terminal_preparation;
-#[cfg(any(test, feature = "test-support"))]
+/// Internal test-only fixture API for opaque app state access.
+///
+/// Compiled on the production library so shared fixture helpers can operate
+/// against production types without a duplicate `app_test_support` crate.
+/// Shipped production callers must never import or call this module; access is
+/// enforced by `fixture_control_boundary_test`.
+#[doc(hidden)]
 pub mod test_api;
 #[cfg(test)]
 mod tests;
@@ -743,39 +749,32 @@ struct ServerState {
     live_status_manager: Arc<LiveStatusManager>,
     /// Test-only override for Grok's pre-reap `turn_completed` settle window.
     /// Production leaves this `None` and uses `GROK_TEARDOWN_SETTLE_WINDOW`.
-    #[cfg(any(test, feature = "test-support"))]
     #[builder(default)]
     grok_teardown_settle_window_override: std::sync::Mutex<Option<Duration>>,
     /// Test-only separate budget for Grok's `spawn_blocking` driver lookup.
     /// When set, lookup runs under this budget and the settle window starts
     /// after lookup completes so short-window tests do not race `spawn_blocking`.
-    /// Production leaves this uncompiled and uses a single deadline covering
-    /// lookup, poll, interrupt, and ingest.
-    #[cfg(any(test, feature = "test-support"))]
+    /// When unset (production), a single deadline covers lookup, poll,
+    /// interrupt, and ingest.
     #[builder(default)]
     grok_teardown_lookup_budget_override: std::sync::Mutex<Option<Duration>>,
     /// Test-only separate budget for Grok's initial transcript poll.
     /// When set, the first poll runs under this budget and the short settle
     /// window starts after the first poll completes.
-    #[cfg(any(test, feature = "test-support"))]
     #[builder(default)]
     grok_teardown_first_poll_budget_override: std::sync::Mutex<Option<Duration>>,
     /// Test-only handshake so Grok driver lookup can be paused deterministically.
-    #[cfg(any(test, feature = "test-support"))]
     #[builder(default)]
     grok_lookup_gate: std::sync::Mutex<Option<(std::sync::mpsc::SyncSender<()>, std::sync::mpsc::Receiver<()>)>>,
     /// Test-only handshake so Grok's initial transcript poll can be paused deterministically.
-    #[cfg(any(test, feature = "test-support"))]
     #[builder(default)]
     grok_first_poll_gate: std::sync::Mutex<Option<(std::sync::mpsc::SyncSender<()>, std::sync::mpsc::Receiver<()>)>>,
     /// Test-only diagnostic snapshot of the most recent Grok pre-reap settle.
-    #[cfg(any(test, feature = "test-support"))]
     #[builder(default)]
     grok_teardown_settle_diag: std::sync::Mutex<Option<tmux_teardown::GrokTeardownSettleDiag>>,
     /// Test-only handshake so Grok ingest can be stalled after driver lookup.
     /// `started` fires when the detached ingest task begins; ingest then waits
     /// on `proceed` so the test can take an exclusive DB lock first.
-    #[cfg(any(test, feature = "test-support"))]
     #[builder(default)]
     grok_ingest_gate: std::sync::Mutex<Option<(std::sync::mpsc::SyncSender<()>, std::sync::mpsc::Receiver<()>)>>,
     /// One prepared/active run-correlated JSONL file source per execution.

@@ -104,9 +104,7 @@ APP_DEPS = [
 
 _APP_PRODUCTION_SWAPS = APP_TEST_SWAPS + ["//tools/boss/engine/core:runtime"]
 
-APP_FIXTURE_LIB_DEPS = [d for d in APP_DEPS if d not in _APP_PRODUCTION_SWAPS] + APP_TEST_DEPS + [
-    "//tools/boss/worker-processes",
-]
+APP_FIXTURE_LIB_DEPS = [d for d in APP_DEPS if d not in _APP_PRODUCTION_SWAPS] + APP_TEST_DEPS
 
 rust_library(
     name = "app",
@@ -502,7 +500,6 @@ rust_test(
         "//tools/boss/engine/task-scope",
         "//tools/boss/engine/test-git",
         "//tools/boss/protocol-spoke",
-        "//tools/boss/worker-processes",
     ] + all_crate_deps(
         cargo_only = True,
         normal = True,
@@ -641,6 +638,27 @@ rust_test(
         normal = True,
         normal_dev = True,
     ),
+)
+
+rust_test(
+    name = "production_fixture_controls_test",
+    size = "small",
+    srcs = ["tests/production_fixture_controls.rs"],
+    crate_root = "tests/production_fixture_controls.rs",
+    edition = "2024",
+    env = {"HOME": "/tmp"},
+    visibility = ["//visibility:private"],
+    deps = [
+        ":app",
+        "//tools/boss/command-runner",
+        "//tools/boss/credential-store",
+        "//tools/boss/engine/core:runtime",
+        "//tools/boss/engine/work-db",
+        "//tools/boss/tmux",
+        "@mono_crates_rs//async-trait",
+        "@mono_crates_rs//tempfile",
+        "@mono_crates_rs//tokio",
+    ],
 )
 
 # Compile one recipe against the production queue and the existing app fixture

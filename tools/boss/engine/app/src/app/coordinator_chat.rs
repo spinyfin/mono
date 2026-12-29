@@ -77,17 +77,14 @@ pub struct CoordinatorChatSlot {
     /// to the terminal backend.
     pub failure_reason: Option<String>,
     /// Test-only overrides merged into `coordinator_chat_launch_context`.
-    #[cfg(any(test, feature = "test-support"))]
     pub test_launch_overrides: Option<ChatLaunchContext>,
     /// Test-only Claude config home override for memory-symlink tests.
-    #[cfg(any(test, feature = "test-support"))]
     pub test_claude_home_override: Option<PathBuf>,
     /// Product selected in the app at `CoordinatorChatOperation::Send` time,
     /// keyed by `client_message_id`, for live history attribution.
     #[builder(skip)]
     pub(crate) send_products: super::coordinator_history::SendAttributionTracker,
     /// Test-only transcript source overrides for startup history import tests.
-    #[cfg(any(test, feature = "test-support"))]
     pub test_history_import_override: Option<super::coordinator_history::HistoryImportSourceOverrides>,
 }
 
@@ -373,21 +370,13 @@ impl ServerState {
     ) -> anyhow::Result<boss_engine_runtime::coordinator_tmux::CoordinatorLifecycleOutcome> {
         self.require_active_paired_device(instance_id)?;
         let chat_ctx = self.coordinator_chat_launch_context_for_instance(id_str, guard, paths);
-        let claude_home_override = {
-            #[cfg(any(test, feature = "test-support"))]
-            {
-                self.coordinator
-                    .chat
-                    .lock()
-                    .expect("coordinator_chat lock")
-                    .slot(id_str)
-                    .and_then(|slot| slot.test_claude_home_override.clone())
-            }
-            #[cfg(not(any(test, feature = "test-support")))]
-            {
-                None::<PathBuf>
-            }
-        };
+        let claude_home_override = self
+            .coordinator
+            .chat
+            .lock()
+            .expect("coordinator_chat lock")
+            .slot(id_str)
+            .and_then(|slot| slot.test_claude_home_override.clone());
         let launch_experiments = crate::app::sessions::coordinator_launch_experiments(&self.feature_flags);
         let desired_model = self.effective_coordinator_model();
         let desired_effort = self.effective_coordinator_effort();
@@ -718,19 +707,16 @@ impl ServerState {
     }
 
     pub(super) fn coordinator_chat_store_root_for_instance(&self, instance_id: &str) -> Option<PathBuf> {
-        #[cfg(any(test, feature = "test-support"))]
+        if let Some(root) = self
+            .coordinator
+            .chat
+            .lock()
+            .expect("coordinator_chat lock")
+            .slot(instance_id)
+            .and_then(|slot| slot.test_launch_overrides.as_ref())
+            .and_then(|overrides| overrides.generation_store_root_override.clone())
         {
-            if let Some(root) = self
-                .coordinator
-                .chat
-                .lock()
-                .expect("coordinator_chat lock")
-                .slot(instance_id)
-                .and_then(|slot| slot.test_launch_overrides.as_ref())
-                .and_then(|overrides| overrides.generation_store_root_override.clone())
-            {
-                return Some(root);
-            }
+            return Some(root);
         }
         if instance_id != MAIN_COORDINATOR_INSTANCE_ID {
             let parsed = CoordinatorInstanceId::parse(instance_id).ok()?;
@@ -758,7 +744,6 @@ impl ServerState {
     }
 
     /// Makes `backend` the chat service the `CoordinatorChat` RPC talks to.
-    #[cfg(any(test, feature = "test-support"))]
     pub(super) fn set_coordinator_chat(&self, backend: Option<Arc<dyn ChatBackend>>) {
         let mut registry = self.coordinator.chat.lock().expect("coordinator_chat lock");
         let slot = registry.main_mut();
@@ -772,12 +757,10 @@ impl ServerState {
 
     /// Installs a live [`ChatService`] directly for reset/handoff tests without
     /// spawning the topic forwarder.
-    #[cfg(any(test, feature = "test-support"))]
     pub(super) fn set_live_coordinator_chat_service(&self, service: Option<ChatService>) {
         self.set_live_coordinator_chat_service_for_instance(MAIN_COORDINATOR_INSTANCE_ID, service);
     }
 
-    #[cfg(any(test, feature = "test-support"))]
     pub(super) fn set_live_coordinator_chat_service_for_instance(
         &self,
         instance_id: &str,
@@ -794,7 +777,6 @@ impl ServerState {
 
     /// Per-instance form of [`Self::set_test_chat_launch_overrides`], which also
     /// pins the Claude config home used for the shared-memory symlink.
-    #[cfg(any(test, feature = "test-support"))]
     pub(super) fn set_test_instance_launch_overrides(
         &self,
         instance_id: &str,
@@ -809,7 +791,6 @@ impl ServerState {
 
     /// Overrides chat launch settings (preflight, host socket, generation store)
     /// for in-process chat lifecycle tests.
-    #[cfg(any(test, feature = "test-support"))]
     pub(super) fn set_test_chat_launch_overrides(&self, overrides: Option<ChatLaunchContext>) {
         self.coordinator
             .chat
@@ -867,10 +848,7 @@ impl ServerState {
         let (live_service, test_overrides) = {
             let registry = self.coordinator.chat.lock().expect("coordinator_chat lock");
             let slot = registry.slot(instance_id);
-            #[cfg(any(test, feature = "test-support"))]
             let overrides = slot.and_then(|s| s.test_launch_overrides.clone());
-            #[cfg(not(any(test, feature = "test-support")))]
-            let overrides: Option<ChatLaunchContext> = None;
             (slot.and_then(|s| s.live_service.clone()), overrides)
         };
         let pending_auth = self.coordinator.authorization_delivery_pending.clone();
@@ -1211,7 +1189,6 @@ impl ServerState {
     }
 }
 
-#[cfg(any(test, feature = "test-support"))]
 pub(super) async fn forward_chat_service_events(
     server_state: Arc<ServerState>,
     service: ChatService,

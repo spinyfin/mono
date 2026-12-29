@@ -293,7 +293,6 @@ pub(super) async fn maybe_trigger_idle_auto_upgrade(
 
 /// Testable synchronous-await entrypoint that evaluates idleness at `now` with
 /// `threshold` and, if due, runs the auto-upgrade reset to completion.
-#[cfg(any(test, feature = "test-support"))]
 pub(super) async fn run_idle_auto_upgrade_if_due(
     server_state: &Arc<ServerState>,
     tmux: &boss_tmux::Tmux,

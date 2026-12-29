@@ -23,11 +23,8 @@ use boss_work_db::TmuxIdentity;
 
 mod active_time;
 mod grok;
-#[cfg(any(test, feature = "test-support"))]
 pub(crate) use boss_engine_driver::grok::GROK_TEARDOWN_USAGE_UNAVAILABLE_REASON;
-#[cfg(any(test, feature = "test-support"))]
 pub(crate) use grok::GROK_TEARDOWN_INGEST_FAILED_REASON;
-#[cfg(any(test, feature = "test-support"))]
 pub use grok::GrokTeardownSettleDiag;
 
 /// `WorkerPaneReleaser` implementation backed by a `Weak<ServerState>`.
@@ -118,7 +115,6 @@ impl ServerState {
                 return TmuxTeardownOutcome::Refused;
             }
         };
-        #[cfg(any(test, feature = "test-support"))]
         {
             let override_tmux = self.tmux.test_override.lock().unwrap().clone();
             if let Some(tmux) = override_tmux {
@@ -161,7 +157,6 @@ impl ServerState {
     /// `detach_untracked_worker_viewer`) end-to-end against a scripted
     /// `CommandRunner`, the same way [`Self::reap_tmux_worker_with`]'s own
     /// direct-call tests do.
-    #[cfg(any(test, feature = "test-support"))]
     pub(crate) fn set_tmux_override_for_test(&self, tmux: Tmux) {
         *self.tmux.test_override.lock().unwrap() = Some(tmux);
     }
