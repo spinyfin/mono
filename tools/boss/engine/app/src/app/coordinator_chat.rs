@@ -28,6 +28,19 @@ use std::path::PathBuf;
 
 pub(super) mod clear;
 
+/// Values a `CoordinatorSpawn` borrows that are computed per launch.
+#[derive(bon::Builder)]
+#[builder(on(String, into))]
+struct CoordinatorSpawnInputs {
+    chat_ctx: ChatLaunchContext,
+    claude_home_override: Option<PathBuf>,
+    launch_experiments: crate::app::sessions::CoordinatorLaunchExperiments,
+    desired_model: String,
+    desired_effort: String,
+    backend: CoordinatorBackend,
+    engine_prompt_render: bool,
+}
+
 /// Answer while there is no chat service and no recorded startup/runtime error.
 const NOT_RUNNING: &str = "the chat backend is not running";
 
@@ -368,41 +381,68 @@ impl ServerState {
     ) -> anyhow::Result<PathBuf> {
         let id_str = instance_id.as_id_string().to_owned();
         let paths = self.coordinator_instance_paths(instance_id)?;
-        let chat_ctx = self.coordinator_chat_launch_context_for_instance(&id_str, guard, &paths);
-        let claude_home_override = self.coordinator_claude_home_override(&id_str);
-        let launch_experiments = crate::app::sessions::coordinator_launch_experiments(&self.feature_flags);
-        let desired_model = self.effective_coordinator_model();
-        let desired_effort = self.effective_coordinator_effort();
-        let backend = self.coordinator_backend_for_instance(instance_id);
-        let engine_prompt_render = self.coordinator_engine_prompt_render(instance_id);
-        let spawn = boss_engine_runtime::coordinator_tmux::CoordinatorSpawn::builder()
+        let inputs = self.coordinator_spawn_inputs(instance_id, &id_str, &paths, guard);
+        self.coordinator_spawn(&inputs, &id_str, tmux, &paths)
+            .ensure_session_directory()?;
+        Ok(paths.working_directory)
+    }
+
+    fn coordinator_spawn_inputs(
+        self: &Arc<Self>,
+        instance_id: &CoordinatorInstanceId,
+        id_str: &str,
+        paths: &CoordinatorInstancePaths,
+        guard: &tokio::sync::MutexGuard<'_, ()>,
+    ) -> CoordinatorSpawnInputs {
+        CoordinatorSpawnInputs::builder()
+            .chat_ctx(self.coordinator_chat_launch_context_for_instance(id_str, guard, paths))
+            .maybe_claude_home_override(self.coordinator_claude_home_override(id_str))
+            .launch_experiments(crate::app::sessions::coordinator_launch_experiments(
+                &self.feature_flags,
+            ))
+            .desired_model(self.effective_coordinator_model())
+            .desired_effort(self.effective_coordinator_effort())
+            .backend(self.coordinator_backend_for_instance(instance_id))
+            .engine_prompt_render(self.coordinator_engine_prompt_render(instance_id))
+            .build()
+    }
+
+    /// The one place an instance's [`CoordinatorSpawn`] is assembled.
+    ///
+    /// [`CoordinatorSpawn`]: boss_engine_runtime::coordinator_tmux::CoordinatorSpawn
+    fn coordinator_spawn<'a>(
+        &'a self,
+        inputs: &'a CoordinatorSpawnInputs,
+        id_str: &'a str,
+        tmux: &'a boss_tmux::Tmux,
+        paths: &'a CoordinatorInstancePaths,
+    ) -> boss_engine_runtime::coordinator_tmux::CoordinatorSpawn<'a> {
+        boss_engine_runtime::coordinator_tmux::CoordinatorSpawn::builder()
             .work_db(self.work_db.as_ref())
             .tmux(tmux)
             .create_tmux(tmux)
-            .instance_id(&id_str)
+            .instance_id(id_str)
             .session_name(&paths.session_name)
-            .model(&desired_model)
-            .effort(&desired_effort)
+            .model(&inputs.desired_model)
+            .effort(&inputs.desired_effort)
             .working_directory(&paths.working_directory)
             .main_working_directory(&paths.main_working_directory)
-            .maybe_claude_home_override(claude_home_override.as_deref())
+            .maybe_claude_home_override(inputs.claude_home_override.as_deref())
             .version_probe(&boss_engine_runtime::coordinator_tmux::RealClaudeVersionProbe)
             .design_docs(&self.design_docs)
             .maybe_engine_socket_path(self.coordinator_engine_socket())
             .maybe_app_pid(self.current_app_pid())
-            .experiment_arms(launch_experiments.experiment_arms.as_str())
-            .maybe_auto_compact_window(launch_experiments.auto_compact_window)
-            .backend(backend)
-            .chat(&chat_ctx)
-            .engine_prompt_render(engine_prompt_render)
+            .experiment_arms(inputs.launch_experiments.experiment_arms.as_str())
+            .maybe_auto_compact_window(inputs.launch_experiments.auto_compact_window)
+            .backend(inputs.backend)
+            .chat(&inputs.chat_ctx)
+            .engine_prompt_render(inputs.engine_prompt_render)
             .direct_developer_mode(self.settings.is_enabled("coordinator.direct_developer_mode"))
             .structured_handoff_enabled(
                 self.feature_flags
                     .is_enabled(boss_feature_flags::COORDINATOR_STRUCTURED_HANDOFF_FLAG),
             )
-            .build();
-        spawn.ensure_session_directory()?;
-        Ok(paths.working_directory)
+            .build()
     }
 
     fn coordinator_claude_home_override(&self, id_str: &str) -> Option<PathBuf> {
@@ -441,39 +481,8 @@ impl ServerState {
         guard: &tokio::sync::MutexGuard<'_, ()>,
     ) -> anyhow::Result<boss_engine_runtime::coordinator_tmux::CoordinatorLifecycleOutcome> {
         self.require_active_paired_device(instance_id)?;
-        let chat_ctx = self.coordinator_chat_launch_context_for_instance(id_str, guard, paths);
-        let claude_home_override = self.coordinator_claude_home_override(id_str);
-        let launch_experiments = crate::app::sessions::coordinator_launch_experiments(&self.feature_flags);
-        let desired_model = self.effective_coordinator_model();
-        let desired_effort = self.effective_coordinator_effort();
-        let backend = self.coordinator_backend_for_instance(instance_id);
-        let engine_prompt_render = self.coordinator_engine_prompt_render(instance_id);
-        let spawn = boss_engine_runtime::coordinator_tmux::CoordinatorSpawn::builder()
-            .work_db(self.work_db.as_ref())
-            .tmux(tmux)
-            .create_tmux(tmux)
-            .instance_id(id_str)
-            .session_name(&paths.session_name)
-            .model(&desired_model)
-            .effort(&desired_effort)
-            .working_directory(&paths.working_directory)
-            .main_working_directory(&paths.main_working_directory)
-            .maybe_claude_home_override(claude_home_override.as_deref())
-            .version_probe(&boss_engine_runtime::coordinator_tmux::RealClaudeVersionProbe)
-            .design_docs(&self.design_docs)
-            .maybe_engine_socket_path(self.coordinator_engine_socket())
-            .maybe_app_pid(self.current_app_pid())
-            .experiment_arms(launch_experiments.experiment_arms.as_str())
-            .maybe_auto_compact_window(launch_experiments.auto_compact_window)
-            .backend(backend)
-            .chat(&chat_ctx)
-            .engine_prompt_render(engine_prompt_render)
-            .direct_developer_mode(self.settings.is_enabled("coordinator.direct_developer_mode"))
-            .structured_handoff_enabled(
-                self.feature_flags
-                    .is_enabled(boss_feature_flags::COORDINATOR_STRUCTURED_HANDOFF_FLAG),
-            )
-            .build();
+        let inputs = self.coordinator_spawn_inputs(instance_id, id_str, paths, guard);
+        let spawn = self.coordinator_spawn(&inputs, id_str, tmux, paths);
         let outcome = match &lifecycle {
             CoordinatorInstanceLifecycle::Ensure => {
                 boss_engine_runtime::coordinator_tmux::ensure_for_attach_with_chat(&spawn).await
@@ -514,7 +523,7 @@ impl ServerState {
                 Ok(outcome)
             }
             Err(error) => {
-                if backend == CoordinatorBackend::Chat {
+                if inputs.backend == CoordinatorBackend::Chat {
                     self.record_coordinator_chat_failure_for_instance(
                         id_str,
                         format!("{error:#}"),
