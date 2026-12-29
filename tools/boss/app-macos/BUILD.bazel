@@ -932,6 +932,31 @@ macos_unit_test(
     deps = [":pr_diff_native_tests_lib"],
 )
 
+# This rendering suite also consumes a substantial part of the catch-all action.
+_COORDINATOR_LARGE_MESSAGE_TEST_SRCS = ["Tests/BossTests/CoordinatorChatLargeMessageTests.swift"]
+
+swift_library(
+    name = "coordinator_large_message_tests_lib",
+    testonly = True,
+    srcs = _COORDINATOR_LARGE_MESSAGE_TEST_SRCS + _BOSS_TESTS_PRINCIPAL_SRCS,
+    copts = ["-DTEXTUAL_ENABLE_TEXT_SELECTION"],
+    linkopts = _COVERAGE_LINKOPTS,
+    module_name = "CoordinatorLargeMessageTests",
+    visibility = ["//visibility:private"],
+    deps = [":boss_mac_app_lib"],
+)
+
+macos_unit_test(
+    name = "CoordinatorLargeMessageTests",
+    size = "small",
+    env = XCODE_TEST_ENV,
+    infoplists = _BOSS_TESTS_INFOPLISTS,
+    minimum_os_version = "15.0",
+    runner = "//tools/test-sandbox:macos_direct_test_runner",
+    visibility = ["//visibility:private"],
+    deps = [":coordinator_large_message_tests_lib"],
+)
+
 app_test_shards(
     srcs = glob(
         ["Tests/BossTests/**/*.swift"],
@@ -939,7 +964,7 @@ app_test_shards(
     ),
     linkopts = _COVERAGE_LINKOPTS,
     principal_srcs = _BOSS_TESTS_PRINCIPAL_SRCS,
-    standalone_srcs = _PR_DIFF_NATIVE_TEST_SRCS,
+    standalone_srcs = _PR_DIFF_NATIVE_TEST_SRCS + _COORDINATOR_LARGE_MESSAGE_TEST_SRCS,
 )
 
 # Version keys for Info.plist. Unstamped (mac-app-build, developer builds)
