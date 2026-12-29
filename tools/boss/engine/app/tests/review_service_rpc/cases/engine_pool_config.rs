@@ -176,19 +176,27 @@ async fn set_setting_validates_persists_pushes_pool_config_and_never_restarts_in
                     .any(|s| s.key == "coordinator.driver" && s.value == "claude")
             );
             assert_eq!(int_settings.len(), boss_engine_runtime::settings::INT_REGISTRY.len());
+            let inactivity_spec = boss_engine_runtime::settings::INT_REGISTRY
+                .iter()
+                .find(|spec| spec.key == boss_engine_runtime::settings::COORDINATOR_THREAD_INACTIVITY_HOURS_SETTING)
+                .expect("inactivity spec");
             assert!(int_settings.iter().any(|s| {
-                s.key == boss_engine_runtime::settings::COORDINATOR_THREAD_INACTIVITY_HOURS_SETTING
-                    && s.default_value == 72
-                    && s.value == 72
-                    && s.min == 1
-                    && s.max == 720
+                s.key == inactivity_spec.key
+                    && s.default_value == inactivity_spec.default
+                    && s.value == inactivity_spec.default
+                    && s.min == inactivity_spec.min
+                    && s.max == inactivity_spec.max
             }));
+            let retention_spec = boss_engine_runtime::settings::INT_REGISTRY
+                .iter()
+                .find(|spec| spec.key == boss_engine_runtime::settings::COORDINATOR_HISTORY_RETENTION_DAYS_SETTING)
+                .expect("retention spec");
             assert!(int_settings.iter().any(|s| {
-                s.key == boss_engine_runtime::settings::COORDINATOR_HISTORY_RETENTION_DAYS_SETTING
-                    && s.default_value == 0
-                    && s.value == 0
-                    && s.min == 0
-                    && s.max == 3650
+                s.key == retention_spec.key
+                    && s.default_value == retention_spec.default
+                    && s.value == retention_spec.default
+                    && s.min == retention_spec.min
+                    && s.max == retention_spec.max
             }));
             let coords = coordinators.expect("coordinators snapshot");
             assert_eq!(coords.interactive.model, "sonnet");
@@ -233,7 +241,11 @@ async fn set_setting_int_validates_persists_and_rejects_mismatched_payloads() {
     assert_eq!(state.settings.get_int(key), Some(48));
 
     // 2. Out-of-range integer value returns WorkError and leaves state unchanged.
-    for bad in [0, 721] {
+    let inactivity_spec = boss_engine_runtime::settings::INT_REGISTRY
+        .iter()
+        .find(|spec| spec.key == key)
+        .expect("inactivity spec");
+    for bad in [inactivity_spec.min - 1, inactivity_spec.max + 1] {
         let err_sink = make_session_sink();
         handle_set_setting(
             state.dispatch_ctx(&err_sink, "session-app", "req-int-bad"),

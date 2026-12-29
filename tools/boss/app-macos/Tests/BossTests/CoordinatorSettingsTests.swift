@@ -653,4 +653,34 @@ final class CoordinatorSettingsTests: XCTestCase {
             "0 = Keep forever. Default: 0 (Keep forever) (0–3650)."
         )
     }
+
+    func testHistoryRetentionChangeRequiresConfirmationWhenShortening() {
+        XCTAssertTrue(
+            CoordinatorSettingsPresentation.historyRetentionChangeRequiresConfirmation(saved: 0, proposed: 90),
+            "perpetual (0) to a finite window must confirm"
+        )
+        XCTAssertTrue(
+            CoordinatorSettingsPresentation.historyRetentionChangeRequiresConfirmation(saved: 90, proposed: 9),
+            "a shorter finite window must confirm"
+        )
+        XCTAssertFalse(
+            CoordinatorSettingsPresentation.historyRetentionChangeRequiresConfirmation(saved: 9, proposed: 90),
+            "lengthening a finite window must not confirm"
+        )
+        XCTAssertFalse(
+            CoordinatorSettingsPresentation.historyRetentionChangeRequiresConfirmation(saved: 90, proposed: 0),
+            "returning to perpetual (0) must not confirm"
+        )
+        XCTAssertFalse(
+            CoordinatorSettingsPresentation.historyRetentionChangeRequiresConfirmation(saved: 0, proposed: 0)
+        )
+        XCTAssertEqual(
+            CoordinatorSettingsPresentation.historyRetentionConfirmMessage(days: 9),
+            "Keep only 9 days of coordinator chat history? Older turns, search rows, thread tags, and unreferenced images will be permanently deleted. Replay cannot restore them."
+        )
+        XCTAssertEqual(
+            CoordinatorSettingsPresentation.historyRetentionConfirmMessage(days: 1),
+            "Keep only 1 day of coordinator chat history? Older turns, search rows, thread tags, and unreferenced images will be permanently deleted. Replay cannot restore them."
+        )
+    }
 }

@@ -110,6 +110,23 @@ enum CoordinatorSettingsPresentation {
         value == 1 ? singular : plural
     }
 
+    /// True when applying `proposed` would start deleting history that is
+    /// currently kept: any non-zero retention while the saved value is
+    /// perpetual (`0`) or strictly longer than `proposed`. Lengthening
+    /// retention or returning to `0` (keep forever) does not confirm.
+    static func historyRetentionChangeRequiresConfirmation(saved: Int64, proposed: Int64) -> Bool {
+        proposed != 0 && (saved == 0 || saved > proposed)
+    }
+
+    static let historyRetentionConfirmTitle = "Shorten history retention?"
+
+    static let historyRetentionConfirmButtonTitle = "Delete older history"
+
+    static func historyRetentionConfirmMessage(days: Int64) -> String {
+        let unit = intSettingUnitLabel(days, singular: "day", plural: "days")
+        return "Keep only \(days) \(unit) of coordinator chat history? Older turns, search rows, thread tags, and unreferenced images will be permanently deleted. Replay cannot restore them."
+    }
+
     static func intSettingRangeHint(
         _ setting: EngineIntSetting,
         singularUnit: String,

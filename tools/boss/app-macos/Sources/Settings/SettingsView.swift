@@ -631,6 +631,7 @@ struct WorkerSettingsPane: View {
     @EnvironmentObject private var chatModel: ChatViewModel
     @State private var showCoordinatorResetConfirm = false
     @State private var pendingInteractiveApplyConfirmation: CoordinatorModelRecreateConfirmation?
+    @State private var pendingHistoryRetentionDays: Int64?
 
     private var prSettings: [EngineSetting] {
         chatModel.engineSettings.filter { $0.key == "default_pr_draft_mode" }
@@ -847,7 +848,14 @@ struct WorkerSettingsPane: View {
                             isSaving: chatModel.pendingIntSettingKeys.contains(setting.key),
                             errorMessage: chatModel.intSettingErrors[setting.key],
                             onApply: { value in
-                                chatModel.setEngineIntSetting(key: setting.key, value: value)
+                                if CoordinatorSettingsPresentation.historyRetentionChangeRequiresConfirmation(
+                                    saved: setting.value,
+                                    proposed: value
+                                ) {
+                                    pendingHistoryRetentionDays = value
+                                } else {
+                                    chatModel.setEngineIntSetting(key: setting.key, value: value)
+                                }
                             },
                             onClearError: {
                                 chatModel.clearIntSettingError(for: setting.key)
@@ -925,6 +933,35 @@ struct WorkerSettingsPane: View {
             Button("Cancel", role: .cancel) {}
         } message: {
             Text(CoordinatorResetCopy.message)
+        }
+        .confirmationDialog(
+            CoordinatorSettingsPresentation.historyRetentionConfirmTitle,
+            isPresented: Binding(
+                get: { pendingHistoryRetentionDays != nil },
+                set: { isPresented in
+                    if !isPresented {
+                        pendingHistoryRetentionDays = nil
+                    }
+                }
+            ),
+            titleVisibility: .visible
+        ) {
+            Button(CoordinatorSettingsPresentation.historyRetentionConfirmButtonTitle, role: .destructive) {
+                if let days = pendingHistoryRetentionDays {
+                    pendingHistoryRetentionDays = nil
+                    chatModel.setEngineIntSetting(
+                        key: CoordinatorSettingKey.historyRetentionDays,
+                        value: days
+                    )
+                }
+            }
+            Button("Cancel", role: .cancel) {
+                pendingHistoryRetentionDays = nil
+            }
+        } message: {
+            if let days = pendingHistoryRetentionDays {
+                Text(CoordinatorSettingsPresentation.historyRetentionConfirmMessage(days: days))
+            }
         }
         .confirmationDialog(
             pendingInteractiveApplyConfirmation?.dialogTitle ?? "Restart Picard with new settings?",
