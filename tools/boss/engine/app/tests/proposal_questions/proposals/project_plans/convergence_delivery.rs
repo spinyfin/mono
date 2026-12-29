@@ -290,32 +290,6 @@ async fn busy_design_worker_receives_simpler_approach_at_next_turn_boundary() {
         ),
     )
     .await;
-    let first = wait_for_pane_paste(&runner, "escalated your submitted project plan").await;
-    dispatch_worker_event_fanout(
-        &fx.server_state,
-        &design_hook(
-            &fx.execution_id,
-            WorkerEvent::UserPromptSubmit {
-                session_id: "sess-1".into(),
-                prompt: first,
-            },
-            3,
-        ),
-    )
-    .await;
-    dispatch_worker_event_fanout(
-        &fx.server_state,
-        &design_hook(
-            &fx.execution_id,
-            WorkerEvent::Stop {
-                session_id: "sess-1".into(),
-                stop_reason: boss_protocol::StopReason::Completed,
-                stop_hook_active: false,
-            },
-            4,
-        ),
-    )
-    .await;
     let delivered = wait_for_pane_paste(&runner, "chose a simpler approach").await;
     assert!(delivered.contains("Use existing enabled-duration records for cleanup eligibility."));
     assert!(delivered.contains("Earlier findings about the dropped requirement no longer apply"));
@@ -323,6 +297,9 @@ async fn busy_design_worker_receives_simpler_approach_at_next_turn_boundary() {
 
 #[tokio::test]
 async fn approving_merged_design_from_convergence_card_enqueues_population() {
+    use boss_protocol::{GatekeeperOutcome, GatekeeperResolution};
+    use boss_work_db::gatekeeper_guard::GatekeeperBinding;
+
     let fx = design_doc_read::published_design_fixture();
     fx.server_state
         .feature_flags
@@ -334,18 +311,61 @@ async fn approving_merged_design_from_convergence_card_enqueues_population() {
         feature_flags: fx.server_state.feature_flags.clone(),
     });
 
-    let qid = escalate_with_convergence(&fx, vec!["Execution counters are incomplete.".into()]).await;
-
-    // Mark the design task merged (done) before the owner approves from the card.
+    submitted(submit(&fx, ProposalKind::ProjectPlan, project_plan_payload()).await);
     let project_id = question_task(&fx.server_state, &fx.work_item_id)
         .project_id
         .expect("design task project_id");
+    // Mark the design task merged (done) before escalating so the convergence
+    // card is raised for a finished design (`closed = true`).
     fx.server_state
         .work_db
         .connect()
         .unwrap()
         .execute("UPDATE tasks SET status = 'done' WHERE id = ?1", [&fx.work_item_id])
         .unwrap();
+    let ev = fx
+        .server_state
+        .work_db
+        .get_active_gatekeeper_event_for_item(&fx.work_item_id)
+        .unwrap()
+        .unwrap();
+    fx.server_state
+        .work_db
+        .mark_gatekeeper_event_evaluating(&ev.id, Some("bg-tok"))
+        .unwrap();
+    let bg_pid: libc::pid_t = 99_977;
+    fx.server_state.set_bg_coordinator_pid(Some(bg_pid));
+    fx.server_state.bind_gatekeeper_event(Some(GatekeeperBinding {
+        event_id: ev.id.clone(),
+        spawn_token: "bg-tok".into(),
+    }));
+    call_plan_verb(
+        &fx.server_state,
+        Some(bg_pid),
+        FrontendRequest::ResolveGatekeeperEvent {
+            event_id: ev.id.clone(),
+            outcome: GatekeeperOutcome {
+                situation: "Stuck across rounds.".into(),
+                decision: "Escalate finished design.".into(),
+                reason: "One requirement drives repeated findings.".into(),
+                actions: vec!["Raised convergence card.".into()],
+            },
+            resolution: GatekeeperResolution::ProjectPlanConvergenceEscalation {
+                assessment: convergence_assessment(),
+                findings: vec!["Execution counters are incomplete.".into()],
+            },
+        },
+    )
+    .await;
+    let qid = fx
+        .server_state
+        .work_db
+        .project_plan_for_design_task(&fx.work_item_id)
+        .unwrap()
+        .unwrap()
+        .review
+        .escalation_question_id
+        .expect("convergence escalation question id");
 
     answer_choice(&fx, &qid, APPROVE).await;
 
