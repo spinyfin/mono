@@ -6,7 +6,7 @@ use super::*;
 
 impl Fixture {
     /// A card whose running worker delivered head "a" before its CI finished.
-    fn delivered_ahead_of_ci(target: WorkerPrCompletionTarget) -> Self {
+    pub(super) fn delivered_ahead_of_ci(target: WorkerPrCompletionTarget) -> Self {
         let f = bound_task();
         f.set_status("active", "engine");
         let execution = f.execution(ExecutionKind::ChoreImplementation, ExecutionStatus::Running);
@@ -46,11 +46,11 @@ impl Fixture {
         }
     }
 
-    fn hold(&self) -> Option<CiContinuationState> {
+    pub(super) fn hold(&self) -> Option<CiContinuationState> {
         self.db.ci_continuation(URL).unwrap().map(|row| row.state)
     }
 
-    async fn observe(&self, probe: Option<PrLifecycleProbe>, now: i64) -> ContinuationReport {
+    pub(super) async fn observe(&self, probe: Option<PrLifecycleProbe>, now: i64) -> ContinuationReport {
         if let Some(head) = probe.as_ref().and_then(|probe| probe.head_ref_oid.clone()) {
             *self.github.head.lock().unwrap() = head;
         }
@@ -75,7 +75,7 @@ fn no_checks(head: &str) -> PrLifecycleProbe {
     probe_with(head, checks(CiCompleteness::Complete, Vec::new()))
 }
 
-fn now_epoch_secs() -> i64 {
+pub(super) fn now_epoch_secs() -> i64 {
     std::time::UNIX_EPOCH.elapsed().unwrap().as_secs() as i64
 }
 

@@ -32,3 +32,11 @@ stateDiagram-v2
 - **Nothing settles for two hours and no run is working on the PR** (CI never started, checks missing, probes failing): an attention item of kind `pr_ci_continuation_stalled` asks a person to look. It clears by itself once the head or its state changes.
 - **A person moves or closes the card:** the hold is dropped.
 - **The card is parked:** the hold is left as it is until the card is un-parked. A merged or closed PR is still recorded.
+
+## Diagnosing a passing head that remains held
+
+`CI continuation held` records the PR URL, observed and accepted heads, owning card, delivering revision and run, check completeness, individual check results, required contexts, and the release decision. The card's passing CI indicator alone does not prove that the publication evaluator had a complete probe and the full required context set.
+
+The reason distinguishes absent or failed probes, missing node identity, incomplete checks, a changed head during the required-context lookup, failed or timed-out reads, and a cancelled evaluation. When the required checks pass, the transactional refusal identifies an inactive card, an unfinished writer, or a later writer that has not delivered the observed head. Missing or already-released holds are identified too. `draft publication waiting reason changed` records the separate draft-publication gate and its producer history when its stored reason changes.
+
+Continuation diagnostics emit once per live head and reason, shared across full and targeted passes. An engine restart emits fresh evidence; memory for finished holds and superseded heads is discarded. These diagnostics do not release a hold, change the stall deadline, or replace the review owed after CI passes.

@@ -132,6 +132,44 @@ pub enum CiContinuationState {
     Released,
 }
 
+/// Why passing checks could not release a hold, read in the release transaction.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CiContinuationBlocker {
+    MissingHold,
+    Released,
+    MissingCard,
+    CardNotActive(TaskStatus),
+    WriterActive,
+    LaterWriter,
+}
+
+pub(crate) type DiagnosticKeys = std::collections::HashMap<(String, String), std::collections::HashSet<String>>;
+
+impl WorkDb {
+    /// Keep diagnostic memory bounded by the accepted and observed heads of
+    /// open holds. This state is shared across clones, and starts fresh after
+    /// an engine restart so the new log contains the current reason too.
+    pub fn retain_ci_continuation_diagnostics(&self, rows: &[CiContinuation]) {
+        self.ci_continuation_diagnostics
+            .lock()
+            .unwrap()
+            .retain(|(url, head), _| {
+                rows.iter()
+                    .any(|row| &row.pr_url == url && (head == &row.head || head == &row.accepted_head))
+            });
+    }
+
+    /// Whether this is the first report of this head and reason.
+    pub fn first_ci_continuation_diagnostic(&self, pr_url: &str, head: &str, reason: &str) -> bool {
+        self.ci_continuation_diagnostics
+            .lock()
+            .unwrap()
+            .entry((pr_url.to_owned(), head.to_owned()))
+            .or_default()
+            .insert(reason.to_owned())
+    }
+}
+
 impl CiContinuationState {
     pub fn as_str(self) -> &'static str {
         match self {
@@ -539,27 +577,39 @@ impl WorkDb {
     /// `in_review` here; otherwise the hold rests `satisfied` until the caller
     /// has admitted the review and calls [`Self::finish_ci_continuation`].
     pub fn satisfy_ci_continuation(&self, pr_url: &str, head: &str) -> Result<Option<CiContinuation>> {
+        Ok(self.satisfy_ci_continuation_with_reason(pr_url, head)?.ok())
+    }
+
+    /// Like [`Self::satisfy_ci_continuation`], retaining the exact refusal for diagnostics.
+    pub fn satisfy_ci_continuation_with_reason(
+        &self,
+        pr_url: &str,
+        head: &str,
+    ) -> Result<std::result::Result<CiContinuation, CiContinuationBlocker>> {
         let mut conn = self.connect()?;
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let Some(mut row) = load(&tx, pr_url)? else {
-            return Ok(None);
+            return Ok(Err(CiContinuationBlocker::MissingHold));
         };
         if row.state == CiContinuationState::Released {
-            return Ok(None);
+            return Ok(Err(CiContinuationBlocker::Released));
         }
         let Some(card) = query_task(&tx, &row.work_item_id)? else {
-            return Ok(None);
+            return Ok(Err(CiContinuationBlocker::MissingCard));
         };
         let already_satisfied_in_review =
             row.state == CiContinuationState::Satisfied && head == row.head && card.status == TaskStatus::InReview;
         if already_satisfied_in_review {
-            return Ok(Some(row));
+            return Ok(Ok(row));
         }
-        if card.status != TaskStatus::Active
-            || has_writer(&tx, &row)?
-            || (head != row.accepted_head && has_later_writer(&tx, &row)?)
-        {
-            return Ok(None);
+        if card.status != TaskStatus::Active {
+            return Ok(Err(CiContinuationBlocker::CardNotActive(card.status)));
+        }
+        if has_writer(&tx, &row)? {
+            return Ok(Err(CiContinuationBlocker::WriterActive));
+        }
+        if head != row.accepted_head && has_later_writer(&tx, &row)? {
+            return Ok(Err(CiContinuationBlocker::LaterWriter));
         }
         row.head = head.to_owned();
         row.state = if row.review_pending {
@@ -593,7 +643,7 @@ impl WorkDb {
             }
         }
         commit_and_publish(tx, pending, &self.event_bus)?;
-        Ok(Some(row))
+        Ok(Ok(row))
     }
 
     pub fn finish_ci_continuation(&self, pr_url: &str) -> Result<()> {

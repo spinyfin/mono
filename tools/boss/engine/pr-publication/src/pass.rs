@@ -122,6 +122,14 @@ impl DraftPrPublisher<'_> {
         let outcome = self
             .reconcile_for(probe, watch.head_generation, declarations_required, now)
             .await?;
+        if let PublicationOutcome::Waiting(reason)
+        | PublicationOutcome::RetryLater(reason)
+        | PublicationOutcome::Stopped(reason) = &outcome
+            && previous.as_deref() != Some(reason.as_str())
+        {
+            tracing::info!(pr_url = url, ?head, reason, ?producers,
+                work_item_id = %watch.work_item_id, "draft publication waiting reason changed");
+        }
         if outcome == PublicationOutcome::Published {
             report.published.push(url.to_owned());
         }
