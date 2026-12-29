@@ -43,8 +43,8 @@ fn below_floor_error() -> anyhow::Error {
     )
 }
 
-fn check_floor_ids(tx: &rusqlite::Transaction<'_>) -> Result<()> {
-    let applied = migrations::applied(tx)?;
+fn check_floor_ids(conn: &Connection) -> Result<()> {
+    let applied = migrations::applied(conn)?;
     anyhow::ensure!(
         floor::MIGRATION_IDS.iter().all(|id| applied.contains(*id)),
         "{}",
@@ -53,25 +53,55 @@ fn check_floor_ids(tx: &rusqlite::Transaction<'_>) -> Result<()> {
     Ok(())
 }
 
+/// Validate an existing database against the compatibility floor.
+/// Returns `Ok(true)` if a `schema_migrations` ledger is present (and passed
+/// floor-id verification when `enforce_floor_ids` is enabled), `Ok(false)` for
+/// an empty database that should install the baseline, or an error when refused.
+fn check_floor(conn: &Connection, enforce_floor_ids: bool) -> Result<bool> {
+    let has_schema: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name NOT LIKE 'sqlite_%')",
+        [],
+        |row| row.get(0),
+    )?;
+    if table_exists(conn, "schema_migrations")? {
+        if enforce_floor_ids {
+            check_floor_ids(conn)?;
+        }
+        Ok(true)
+    } else if has_schema {
+        Err(below_floor_error())
+    } else {
+        Ok(false)
+    }
+}
+
 #[work_db_boundary::instrument]
 impl WorkDb {
+    /// Inspect an existing database file read-only against the compatibility
+    /// floor before opening a writer connection or changing journal mode.
+    pub(crate) fn preflight_floor(path: &Path, enforce_floor_ids: bool) -> Result<()> {
+        if !path.exists() {
+            return Ok(());
+        }
+        let conn = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .with_context(|| format!("failed to open work db {} for floor check", path.display()))?;
+        conn.busy_timeout(super::SQLITE_BUSY_TIMEOUT)?;
+        check_floor(&conn, enforce_floor_ids)?;
+        Ok(())
+    }
+
     /// Install the 1.0.707 baseline on empty databases, then run every later
     /// migration. Existing databases must already contain every 1.0.1250
     /// migration id before any data or schema changes are attempted.
     /// Schema changes and their ledger entries commit atomically.
     pub fn init(&self) -> Result<()> {
+        self.init_with_floor_check(true)
+    }
+
+    pub(crate) fn init_with_floor_check(&self, enforce_floor_ids: bool) -> Result<()> {
         let mut conn = self.connect()?;
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        let has_schema: bool = tx.query_row(
-            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name NOT LIKE 'sqlite_%')",
-            [],
-            |row| row.get(0),
-        )?;
-        if table_exists(&tx, "schema_migrations")? {
-            check_floor_ids(&tx)?;
-        } else if has_schema {
-            return Err(below_floor_error());
-        } else {
+        if !check_floor(&tx, enforce_floor_ids)? {
             tx.execute_batch(baseline::SQL)?;
             tx.execute_batch(migrations::CREATE_LEDGER)?;
             tx.execute(
@@ -896,7 +926,7 @@ mod floor_tests {
         }
     }
 
-    fn assert_refused_unchanged(path: &std::path::Path, conn: &Connection, before: Vec<SchemaObject>) {
+    fn assert_refused_unchanged(path: &std::path::Path, before_bytes: &[u8]) {
         let error = crate::test_support::open_with_cached_schema(path.to_path_buf())
             .err()
             .expect("unsupported database must fail");
@@ -905,11 +935,8 @@ mod floor_tests {
             message.contains(floor::FLOOR_RELEASE) && message.contains("install that release first"),
             "{message}"
         );
-        assert_eq!(capture(conn), before);
-        let value: String = conn
-            .query_row("SELECT value FROM sentinel", [], |row| row.get(0))
-            .unwrap();
-        assert_eq!(value, "keep me");
+        let after_bytes = std::fs::read(path).unwrap();
+        assert_eq!(after_bytes, before_bytes, "refused database file must be unchanged");
     }
 
     #[test]
@@ -926,8 +953,9 @@ mod floor_tests {
                 conn.execute("INSERT INTO metadata VALUES ('schema_version', ?1)", [version])
                     .unwrap();
             }
-            let before = capture(&conn);
-            assert_refused_unchanged(&path, &conn, before);
+            drop(conn);
+            let before_bytes = std::fs::read(&path).unwrap();
+            assert_refused_unchanged(&path, &before_bytes);
         }
     }
 
@@ -944,8 +972,9 @@ mod floor_tests {
             [floor::MIGRATION_IDS[floor::MIGRATION_IDS.len() - 1]],
         )
         .unwrap();
-        let before = capture(&conn);
-        assert_refused_unchanged(&path, &conn, before);
+        drop(conn);
+        let before_bytes = std::fs::read(&path).unwrap();
+        assert_refused_unchanged(&path, &before_bytes);
 
         let empty = dir.path().join("empty-ledger.db");
         let conn = Connection::open(&empty).unwrap();
@@ -957,8 +986,56 @@ mod floor_tests {
             [],
         )
         .unwrap();
-        let before = capture(&conn);
-        assert_refused_unchanged(&empty, &conn, before);
+        drop(conn);
+        let before_bytes = std::fs::read(&empty).unwrap();
+        assert_refused_unchanged(&empty, &before_bytes);
+    }
+
+    #[test]
+    fn floor_check_flag_gates_missing_id_refusal() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("partial-flag.db");
+        copy_floor_schema(&path);
+        let missing_id = floor::MIGRATION_IDS[floor::MIGRATION_IDS.len() - 1];
+        let conn = Connection::open(&path).unwrap();
+        conn.execute_batch("CREATE TABLE sentinel (value TEXT); INSERT INTO sentinel VALUES ('keep me');")
+            .unwrap();
+        conn.execute("DELETE FROM schema_migrations WHERE id = ?1", [missing_id])
+            .unwrap();
+        drop(conn);
+
+        let before_bytes = std::fs::read(&path).unwrap();
+        let err = WorkDb::open_with_floor_check(path.clone(), true)
+            .err()
+            .expect("flag on must refuse database missing a floor id");
+        assert!(format!("{err:#}").contains(floor::FLOOR_RELEASE), "{err:#}");
+        assert_eq!(std::fs::read(&path).unwrap(), before_bytes);
+
+        let db =
+            WorkDb::open_with_floor_check(path.clone(), false).expect("flag off must allow pending migrations to run");
+        let conn = db.connect().unwrap();
+        assert_all_migrations_applied(&conn);
+        let value: String = conn
+            .query_row("SELECT value FROM sentinel", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(value, "keep me");
+    }
+
+    #[test]
+    fn ledgerless_database_stays_refused_when_floor_check_flag_is_off() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("no-ledger-flag-off.db");
+        let conn = Connection::open(&path).unwrap();
+        conn.execute_batch("CREATE TABLE sentinel (value TEXT); INSERT INTO sentinel VALUES ('keep me');")
+            .unwrap();
+        drop(conn);
+
+        let before_bytes = std::fs::read(&path).unwrap();
+        let err = WorkDb::open_with_floor_check(path.clone(), false)
+            .err()
+            .expect("ledgerless database must stay refused even when flag is off");
+        assert!(format!("{err:#}").contains(floor::FLOOR_RELEASE), "{err:#}");
+        assert_eq!(std::fs::read(&path).unwrap(), before_bytes);
     }
 
     #[test]

@@ -56,6 +56,10 @@ pub(crate) fn create_project_in_tx(
 #[work_db_boundary::instrument]
 impl WorkDb {
     pub fn open(path: PathBuf) -> Result<Self> {
+        Self::open_with_floor_check(path, true)
+    }
+
+    pub fn open_with_floor_check(path: PathBuf, enforce_floor_ids: bool) -> Result<Self> {
         if path == Path::new(":memory:") {
             return Self::open_in_memory();
         }
@@ -65,23 +69,30 @@ impl WorkDb {
                 .with_context(|| format!("failed to create work db directory {}", parent.display()))?;
         }
 
-        Self::open_and_migrate(path)
+        Self::open_and_migrate_with_floor_check(path, enforce_floor_ids)
     }
 
     /// Startup proper: open the writer connection, then bring the schema up
     /// to date. [`Self::open`] is this for every database file in a
     /// production build.
     pub(crate) fn open_and_migrate(path: PathBuf) -> Result<Self> {
+        Self::open_and_migrate_with_floor_check(path, true)
+    }
+
+    pub(crate) fn open_and_migrate_with_floor_check(path: PathBuf, enforce_floor_ids: bool) -> Result<Self> {
         // Timed in two halves so "opening the connection" (file open, WAL
         // recovery, PRAGMAs) is separable from "bringing the schema up to
         // date" (`init`) in the startup ledger — the two have different
         // fixes when slow.
         let started = std::time::Instant::now();
         tracing::info!(path = %path.display(), "work db: opening");
+        // Verify existing files read-only before opening a writer connection so
+        // refused databases are never switched to WAL mode or otherwise written.
+        Self::preflight_floor(&path, enforce_floor_ids)?;
         let db = Self::open_writer(path)?;
         let connect_elapsed = started.elapsed();
         let init_started = std::time::Instant::now();
-        db.init()?;
+        db.init_with_floor_check(enforce_floor_ids)?;
         tracing::info!(
             path = %db.path.display(),
             connect_ms = connect_elapsed.as_millis() as u64,

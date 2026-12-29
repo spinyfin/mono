@@ -1250,9 +1250,38 @@ impl ServerState {
         // Arc<ServerState> is in hand so a duplicate registration panics
         // during this boot path instead of inside the first increment.
         let metrics_registry = Arc::new(boss_metrics::Registry::new());
+        // Resolve the Boss state root and load feature flags before opening
+        // `work_db` so the compatibility floor kill switch is consulted before
+        // any migration or startup refusal. A missing or unreadable file is
+        // logged but does not block startup: flags fall back to registry defaults,
+        // as on a fresh install. Persist failures in `set` are caught by the RPC handler.
+        let state_root: PathBuf = cfg
+            .work
+            .db_path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| cfg.work.cwd.clone());
+        let flags_path = boss_feature_flags::FeatureFlagsStore::default_path(&state_root);
+        let feature_flags = Arc::new(match feature_flag_registries_override {
+            Some((flags, experiments)) => {
+                boss_feature_flags::FeatureFlagsStore::with_registries(flags_path, flags, experiments)
+            }
+            None => boss_feature_flags::FeatureFlagsStore::new(flags_path),
+        });
+        if let Err(err) = feature_flags.load() {
+            tracing::warn!(
+                ?err,
+                path = %feature_flags.path().display(),
+                "feature-flags: load failed; falling back to registry defaults",
+            );
+        }
         let work_db = match work_db_override {
             Some(db) => db,
-            None => WorkDb::open(cfg.work.db_path.clone())?,
+            None => WorkDb::open_with_floor_check(
+                cfg.work.db_path.clone(),
+                feature_flags.is_enabled(boss_feature_flags::DB_SCHEMA_FLOOR_CHECK_FLAG),
+            )?,
         };
         let work_db = Arc::new(
             work_db
@@ -1367,37 +1396,6 @@ impl ServerState {
         let probe_queuer = Arc::new(ServerStateProbeQueuer::default());
         let background = BackgroundState::new();
 
-        // Resolve the Boss state root early — both the feature-flags
-        // store (loaded below, before the completion handler is
-        // built) and the dispatch-event sink (set up further down)
-        // land next to `state.db` under the same root. Empty parent
-        // (test configs with `:memory:` for the DB path) falls back
-        // to `cwd` so test artifacts stay co-located.
-        let state_root: PathBuf = cfg
-            .work
-            .db_path
-            .parent()
-            .filter(|p| !p.as_os_str().is_empty())
-            .map(Path::to_path_buf)
-            .unwrap_or_else(|| cfg.work.cwd.clone());
-
-        // Load the feature-flags store from disk. A missing or unreadable file is
-        // logged but does not block startup: flags fall back to registry defaults,
-        // as on a fresh install. Persist failures in `set` are caught by the RPC handler.
-        let flags_path = boss_feature_flags::FeatureFlagsStore::default_path(&state_root);
-        let feature_flags = Arc::new(match feature_flag_registries_override {
-            Some((flags, experiments)) => {
-                boss_feature_flags::FeatureFlagsStore::with_registries(flags_path, flags, experiments)
-            }
-            None => boss_feature_flags::FeatureFlagsStore::new(flags_path),
-        });
-        if let Err(err) = feature_flags.load() {
-            tracing::warn!(
-                ?err,
-                path = %feature_flags.path().display(),
-                "feature-flags: load failed; falling back to registry defaults",
-            );
-        }
         // Resolve the engine's own inference provider once, here. Every call
         // it resolves is recorded in the utility-call usage ledger, which is
         // why this waits for the feature flags. Process-wide installation

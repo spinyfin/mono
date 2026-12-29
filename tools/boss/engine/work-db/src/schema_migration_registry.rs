@@ -1,4 +1,4 @@
-//! Add independent entries with UTC YYYYMMDD_HHMM_name ids and no legacy version.
+//! Add independent entries with UTC YYYYMMDD_HHMM_name ids.
 //! Never allocate another integer or edit existing ids. See docs/database-migrations.md.
 use super::*;
 use migrations::Migration;
