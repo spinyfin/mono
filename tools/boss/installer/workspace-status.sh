@@ -129,7 +129,9 @@ fi
 # the values to engine_lib at startup), so a changed sha relinks the engine
 # binary and nothing else. Keep it that way: if engine_lib linked the crate,
 # every commit would recompile engine_lib and re-execute its tests.
-# //tools/boss/engine/core:stamped_provenance_isolation_test guards the edge.
+# The bazel-forbidden-deps checkleft rules
+# stamped-leaves-not-in-libraries-or-tests and
+# engine-binary-links-stamped-leaves guard the edge.
 echo "STABLE_BOSS_VERSION $BOSS_VERSION"
 echo "STABLE_BOSS_BASE_VERSION $BOSS_BASE_VERSION"
 echo "STABLE_BOSS_GIT_SHA $SHA"

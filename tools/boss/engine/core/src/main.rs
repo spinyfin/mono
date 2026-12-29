@@ -166,8 +166,10 @@ async fn run_engine() -> Result<()> {
     // reads it. The stamped `boss_build_provenance` crate is linked only
     // here, in the leaf binary — never into engine_lib — so a new commit
     // sha relinks this binary without recompiling the library or
-    // re-executing its tests (see `build_info`'s module docs and
-    // `stamped_provenance_isolation_test`).
+    // re-executing its tests (see `build_info`'s module docs,
+    // `stamped_provenance_isolation_test`, and the `bazel-forbidden-deps`
+    // rules `stamped-leaves-not-in-libraries-or-tests` and
+    // `engine-binary-links-stamped-leaves`).
     install_stamped_provenance();
 
     // Handle --version before the full startup so we print

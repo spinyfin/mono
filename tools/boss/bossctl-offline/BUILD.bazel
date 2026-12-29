@@ -1,6 +1,5 @@
 load("@mono_crates_rs//bossctl-offline:data.bzl", "all_crate_deps")
 load("@rules_rust//rust:defs.bzl", "rust_binary", "rust_library", "rust_test")
-load("@rules_shell//shell:sh_test.bzl", "sh_test")
 
 exports_files(["Cargo.toml"])
 
@@ -13,6 +12,10 @@ rust_library(
     crate_name = "bossctl_offline",
     crate_root = "src/lib.rs",
     edition = "2024",
+    # Offline diagnostics read logs and the work database without talking to
+    # the engine. The bazel-forbidden-deps checkleft rules
+    # `bossctl-offline-lib-no-engine` and `bossctl-offline-bin-no-engine`
+    # keep engine_lib, the runtime, app, and client out.
     deps = [
         "//tools/boss/bossctl-offline-args",
         "//tools/boss/bossctl-render",
@@ -78,52 +81,4 @@ filegroup(
     name = "srcs",
     srcs = glob(["src/**/*.rs"]),
     visibility = ["//tools/boss/engine/core:__pkg__"],
-)
-
-_BOUNDARY_ROOTS = [
-    "//tools/boss/bossctl-offline:bossctl_offline_lib",
-    "//tools/boss/bossctl-offline:bossctl-offline",
-]
-
-_BOUNDARY_QUERY_BASE_OPTS = [
-    "--output=streamed_jsonproto",
-    "--proto:locations=false",
-    "--proto:rule_inputs_and_outputs=false",
-    "--proto:default_values=false",
-    "--proto:include_starlark_rule_env=false",
-    "--proto:flatten_selects=false",
-]
-
-genquery(
-    name = "dependency_boundary_graph",
-    expression = 'kind("rule", deps(set(%s)))' % " ".join(_BOUNDARY_ROOTS),
-    opts = _BOUNDARY_QUERY_BASE_OPTS + [
-        "--proto:output_rule_attrs=deps,proc_macro_deps,compile_data,crate,crate_root,actual",
-    ],
-    scope = _BOUNDARY_ROOTS,
-)
-
-genquery(
-    name = "dependency_boundary_srcs",
-    expression = 'let all = deps(set(%s)) in kind("rule", rdeps($all, filter("^@?@?//", $all)))' % " ".join(_BOUNDARY_ROOTS),
-    opts = _BOUNDARY_QUERY_BASE_OPTS + [
-        "--proto:output_rule_attrs=srcs",
-    ],
-    scope = _BOUNDARY_ROOTS,
-)
-
-sh_test(
-    name = "dependency_boundary_test",
-    size = "small",
-    srcs = ["tests/dependency_boundary_test.sh"],
-    args = [
-        "$(location :dependency_boundary_graph)",
-        "$(location :dependency_boundary_srcs)",
-    ],
-    data = [
-        "tests/dependency_boundary_test.py",
-        ":dependency_boundary_graph",
-        ":dependency_boundary_srcs",
-        "//tools/boss/engine/compile-query-graph:compile_query_graph.py",
-    ],
 )

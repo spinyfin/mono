@@ -2,6 +2,114 @@
 
 This page documents the built-in check implementations currently registered in the checks binary.
 
+## `bazel-forbidden-deps`
+
+Purpose:
+
+- Enforces transitive Bazel compile-input dependency boundaries with a single
+  `bazel query` per check run.
+
+Why not Bazel `visibility`?
+
+- Visibility only restricts direct edges. With `a -> helper -> forbidden`, both
+  edges can be allowed while `a` still compiles against `forbidden`.
+- Visibility is granted to packages, not individual targets. A binary and its
+  tests often share a package where only the tests may depend on a target.
+- Widening visibility is a routine edit. A named rule with a required reason
+  makes removing an intentional boundary explicit in review.
+
+Visibility remains the right mechanism for keeping implementation targets
+package-internal.
+
+Config keys:
+
+- `rules` (required array)
+- `severity` (optional default for rules, default `error`)
+
+Per-rule keys:
+
+- `name` (required unique string)
+- `reason` (required non-empty string explaining the boundary)
+- `from` (required non-empty array of exact target labels to walk from)
+- `forbid` (optional array of matchers that `from` targets must not reach)
+- `require` (optional array of matchers that every `from` target must reach)
+- `severity` (optional `error|warning|info`)
+
+At least one of `forbid` or `require` must be non-empty.
+
+Matcher forms for `forbid` and `require`:
+
+- Exact label string (e.g. `"//pkg:target"`, `"//pkg"`, or source file
+  `"//pkg:src/lib.rs"`): matches both `//pkg` and `//pkg:pkg` forms and folds
+  `@@//` / `@//` main-repo prefixes. Must exist in the queried graph.
+- Single-package wildcard string (`"//pkg:*"`): matches `//pkg` and any target
+  in `//pkg`, not subpackages. Must match at least one target.
+- External crate pattern object (`{ external_pattern: "name", allow_unmatched: false }`):
+  substring match against external labels (`@repo//...` or `++crate+`).
+  Unmatched patterns fail unless `allow_unmatched: true` is set explicitly
+  (allowed on `forbid` only).
+
+Traversal and failure semantics:
+
+- Runs one `bazel query` (`--output=streamed_jsonproto`, `--keep_going` off)
+  covering all rules, including exact `forbid`/`require` labels and `//pkg:*`
+  packages so renamed or mistyped targets fail the query loudly.
+- Follows compile inputs only: `deps`, `proc_macro_deps`, `srcs`,
+  `compile_data`, `crate`, `crate_root`, and alias `actual`, across every
+  `select()` branch and through external aliases. `data` edges are ignored.
+- Uses BFS so violations report one shortest path from `from` to the forbidden
+  target, alongside the rule name and reason.
+- Never passes vacuously: an empty graph, missing `from` target, unmatched
+  forbidden/required label or package, unmatched external pattern (unless
+  `allow_unmatched: true`), or failed/unavailable `bazel query` fails the check.
+- Scope the check entry with `include` in `CHECKS.yaml` to files that can alter
+  the dependency graph (`BUILD`, `BUILD.bazel`, `*.bzl`, `MODULE.bazel`,
+  `MODULE.bazel.lock`, `.bazelrc` files, Cargo manifests/lockfiles). When none
+  of those files change, the check is skipped with no Bazel invocation. Editing
+  the `CHECKS.yaml` / `CHECKS.toml` entry that configures the rules still runs
+  it: `checkleft run` expands coverage below a changed configuration file, then
+  `include` keeps the graph-affecting files. Under `checkleft run --all`, every
+  tracked graph-affecting file is in scope and the check runs one query for the
+  whole repository. Push, pull-request CI, and the merge queue all use
+  `checkleft run` with this same configuration.
+
+Example:
+
+```yaml
+checks:
+  - id: bazel-forbidden-deps
+    check: bazel-forbidden-deps
+    scope: files-including-removed
+    include:
+      - "BUILD"
+      - "BUILD.bazel"
+      - "**/BUILD"
+      - "**/BUILD.bazel"
+      - "**/*.bzl"
+      - "MODULE.bazel"
+      - "MODULE.bazel.lock"
+      - ".bazelrc"
+      - ".*.bazelrc"
+      - "*.bazelrc"
+      - "**/*.bazelrc"
+      - "Cargo.toml"
+      - "**/Cargo.toml"
+      - "Cargo.lock"
+      - "**/Cargo.lock"
+    config:
+      rules:
+        - name: cli-no-engine
+          reason: "The CLI communicates with the engine over RPC."
+          from:
+            - "//tools/cli:cli"
+          forbid:
+            - "//tools/engine:engine"
+            - external_pattern: "keyring"
+              allow_unmatched: true
+          require:
+            - "//tools/client:client"
+```
+
 ## `bazel-policies`
 
 Purpose:

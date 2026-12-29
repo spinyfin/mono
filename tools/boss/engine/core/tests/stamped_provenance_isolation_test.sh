@@ -13,6 +13,12 @@
 # the version leaf, by `boss` / `bossctl`), which hand provenance to
 # `build_info::install_provenance` at startup.
 #
+# Compile-input isolation is also enforced by the `bazel-forbidden-deps`
+# checkleft rules (`stamped-leaves-not-in-libraries-or-tests` and
+# `engine-binary-links-stamped-leaves`). Because that check ignores `data`
+# runfiles, these full-`deps()` genqueries stay here so a `data` edge from
+# a test target to a stamped leaf still fails.
+#
 # Inputs are two `genquery` outputs evaluated against the real dependency
 # graph at build time (see BUILD.bazel):
 #   $1 — stamped targets found in deps(engine_lib_test / engine_lib /

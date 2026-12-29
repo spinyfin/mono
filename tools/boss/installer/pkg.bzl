@@ -334,7 +334,9 @@ def _build_provenance_rs_impl(ctx):
     # churn out of engine_lib's Bazel action cache: the output here changes
     # every commit, so everything downstream of it rebuilds every commit, and
     # the downstream set is deliberately just the two engine binaries
-    # (guarded by //tools/boss/engine/core:stamped_provenance_isolation_test).
+    # (guarded by the bazel-forbidden-deps checkleft rules
+    # stamped-leaves-not-in-libraries-or-tests and
+    # engine-binary-links-stamped-leaves).
     # See the `LiveStatusDebugReport.engine_build_sha` doc comment for how
     # the values appear in the live-status debug report.
     #

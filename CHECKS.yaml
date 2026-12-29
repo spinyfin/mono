@@ -423,3 +423,195 @@ checks:
           flag: remote_download_all
           message: "Do not enable remote_download_all in repository bazelrc files."
           remediation: "Remove --remote_download_all. The repository default is --remote_download_outputs=minimal; pass --remote_download_outputs=toplevel only on commands that need outputs on disk."
+
+  # Transitive compile-input dependency boundaries evaluated via a single
+  # `bazel query` whenever a graph-affecting file in `include` changes.
+  # Editing this check entry also runs it: checkleft expands coverage to
+  # every tracked file under the configuration directory, then `include`
+  # keeps the BUILD / MODULE / Cargo / rc files. `checkleft run --all`
+  # (integrity CI) runs the query once over the whole repository. The same
+  # check runs on push, in pull-request CI, and in the merge queue.
+  - id: bazel-forbidden-deps
+    check: bazel-forbidden-deps
+    scope: files-including-removed
+    include:
+      - "BUILD"
+      - "BUILD.bazel"
+      - "**/BUILD"
+      - "**/BUILD.bazel"
+      - "**/*.bzl"
+      - "MODULE.bazel"
+      - "MODULE.bazel.lock"
+      - ".bazelrc"
+      - ".*.bazelrc"
+      - "*.bazelrc"
+      - "**/*.bazelrc"
+      - "Cargo.toml"
+      - "**/Cargo.toml"
+      - "Cargo.lock"
+      - "**/Cargo.lock"
+    policy:
+      severity: error
+    config:
+      rules:
+        - name: live-status-runtime-production-no-upward-deps
+          reason: "live-status-runtime injects runtime-owned liveness probes, broadcast, and path resolution through traits; depending on core:runtime, core:engine_lib, or app breaks the crate layering."
+          from:
+            - "//tools/boss/engine/live-status-runtime:live-status-runtime"
+          forbid:
+            - "//tools/boss/engine/core:runtime"
+            - "//tools/boss/engine/core:runtime_test_support"
+            - "//tools/boss/engine/core:engine_lib"
+            - "//tools/boss/engine/core:engine_lib_test"
+            - "//tools/boss/engine/app:app"
+            - "//tools/boss/engine/app:app_test"
+          require:
+            - "//tools/boss/engine/live-status-runtime:src/lib.rs"
+            - "//tools/boss/engine/live-worker-state"
+
+        - name: live-status-runtime-tests-no-upward-deps
+          reason: "live-status-runtime fixture and private test targets must stay free of upward dependencies on core:runtime, core:engine_lib, or app while keeping the test-support swap."
+          from:
+            - "//tools/boss/engine/live-status-runtime:live_status_runtime_test_support"
+            - "//tools/boss/engine/live-status-runtime:live_status_runtime_test"
+          forbid:
+            - "//tools/boss/engine/core:runtime"
+            - "//tools/boss/engine/core:runtime_test_support"
+            - "//tools/boss/engine/core:engine_lib"
+            - "//tools/boss/engine/core:engine_lib_test"
+            - "//tools/boss/engine/app:app"
+            - "//tools/boss/engine/app:app_test"
+          require:
+            - "//tools/boss/engine/live-status-runtime:src/lib.rs"
+            - "//tools/boss/engine/live-worker-state:live_worker_state_test_support"
+
+        - name: boss-cli-lib-no-engine
+          reason: "boss_lib talks to the engine over its socket via boss-client and boss-protocol; linking the engine core, app, or work-db forces almost every engine change to rebuild boss."
+          from:
+            - "//tools/boss/cli:boss_lib"
+          forbid:
+            - "//tools/boss/engine/core:engine_lib"
+            - "//tools/boss/engine/core:engine_lib_test"
+            - "//tools/boss/engine/core:runtime"
+            - "//tools/boss/engine/core:runtime_test_support"
+            - "//tools/boss/engine/app:app"
+            - "//tools/boss/engine/app:app_test_support"
+            - "//tools/boss/engine/work-db:work-db"
+            - "//tools/boss/engine/work-db:work_db_test_support"
+          require:
+            - "//tools/boss/cli:src/lib.rs"
+            - "//tools/boss/client"
+
+        - name: boss-cli-bin-no-engine
+          reason: "The boss binary talks to the engine over its socket via boss-client and boss-protocol; linking the engine core, app, or work-db forces almost every engine change to rebuild boss. Test targets such as boss_test may still depend on the engine."
+          from:
+            - "//tools/boss/cli:boss"
+          forbid:
+            - "//tools/boss/engine/core:engine_lib"
+            - "//tools/boss/engine/core:engine_lib_test"
+            - "//tools/boss/engine/core:runtime"
+            - "//tools/boss/engine/core:runtime_test_support"
+            - "//tools/boss/engine/app:app"
+            - "//tools/boss/engine/app:app_test_support"
+            - "//tools/boss/engine/work-db:work-db"
+            - "//tools/boss/engine/work-db:work_db_test_support"
+          require:
+            - "//tools/boss/cli:src/main.rs"
+            - "//tools/boss/client"
+
+        - name: credential-compile-boundary
+          reason: "Runtime, app, GitHub tracker, and Trunk auth compile against the credential-store contract only, never the native keychain package, bootstrap.rs, or keyring registry crates. Runfiles data dependencies remain allowed."
+          from:
+            - "//tools/boss/engine/core:runtime"
+            - "//tools/boss/engine/core:runtime_test_support"
+            - "//tools/boss/engine/core:engine_lib_test"
+            - "//tools/boss/engine/engine-test-support:engine-test-support"
+            - "//tools/boss/engine/core:coordinator_admission_test"
+            - "//tools/boss/engine/core:coordinator_recovery_test"
+            - "//tools/boss/engine/core:coordinator_launch_test"
+            - "//tools/boss/engine/core:completion_merge_test"
+            - "//tools/boss/github_tracker:github_tracker"
+            - "//tools/boss/github_tracker:github_tracker_test"
+            - "//tools/boss/engine/app:app"
+            - "//tools/boss/engine/app:app_test"
+            - "//tools/boss/engine/app:app_test_support"
+            - "//tools/boss/engine/app:frontend_session_test"
+            - "//tools/boss/engine/app:coordinator_conversation_test"
+            - "//tools/boss/engine/app:review_service_rpc_test"
+            - "//tools/boss/engine/app:policy_rpc_test"
+            - "//tools/boss/engine/app:worker_pane_lifecycle_test"
+            - "//tools/boss/engine/app:probe_progress_test"
+            - "//tools/boss/engine/app-test-support:app-test-support"
+            - "//tools/boss/trunk_auth:trunk_auth"
+            - "//tools/boss/trunk_auth:trunk_auth_test"
+          forbid:
+            - "//tools/boss/keychain:*"
+            - "//tools/boss/engine/core:bootstrap.rs"
+            - external_pattern: "keyring"
+          require:
+            - "//tools/boss/credential-store:credential-store"
+            - "//tools/boss/credential-store:src/lib.rs"
+
+        - name: credential-facade-retains-native
+          reason: "The thin engine_lib facade must retain native credential composition (keychain and bootstrap.rs) so native persistence stays wired rather than silently dropped."
+          from:
+            - "//tools/boss/engine/core:engine_lib"
+          require:
+            - "//tools/boss/keychain:keychain"
+            - "//tools/boss/engine/core:bootstrap.rs"
+
+        - name: stamped-leaves-not-in-libraries-or-tests
+          reason: "build-provenance embeds the commit sha and build-info embeds the release tag version; compiling either into engine_lib, boss, bossctl, or app_test invalidates their caches on every commit or release tag."
+          from:
+            - "//tools/boss/engine/core:engine_lib_test"
+            - "//tools/boss/engine/core:engine_lib"
+            - "//tools/boss/cli:boss_lib"
+            - "//tools/boss/cli:boss_test"
+            - "//tools/boss/bossctl:bossctl_lib"
+            - "//tools/boss/bossctl:bossctl_test"
+            - "//tools/boss/engine/app:app_test"
+          forbid:
+            - "//tools/boss/build-provenance:*"
+            - "//tools/boss/build-info:*"
+            - "//tools/boss/installer:build_provenance_rs"
+            - "//tools/boss/installer:build_info_rs"
+
+        - name: engine-binary-links-stamped-leaves
+          reason: "The engine binary must link both build-provenance and build-info so main.rs installs the real build identity and prints --version."
+          from:
+            - "//tools/boss/engine/core:engine"
+          require:
+            - "//tools/boss/build-provenance:build-provenance"
+            - "//tools/boss/build-info:build-info"
+
+        - name: bossctl-offline-lib-no-engine
+          reason: "bossctl_offline_lib reads logs and the work database without talking to the engine; linking engine_lib, the runtime, app, or client would pull the helper into the engine rebuild graph."
+          from:
+            - "//tools/boss/bossctl-offline:bossctl_offline_lib"
+          forbid:
+            - "//tools/boss/engine/core:engine_lib"
+            - "//tools/boss/engine/core:engine_lib_test"
+            - "//tools/boss/engine/core:runtime"
+            - "//tools/boss/engine/core:runtime_test_support"
+            - "//tools/boss/engine/app:app"
+            - "//tools/boss/engine/app:app_test_support"
+            - "//tools/boss/client:client"
+          require:
+            - "//tools/boss/bossctl-offline:src/lib.rs"
+            - "//tools/boss/engine/work-db"
+
+        - name: bossctl-offline-bin-no-engine
+          reason: "The bossctl-offline helper reads logs and the work database without talking to the engine; linking engine_lib, the runtime, app, or client would pull the helper into the engine rebuild graph."
+          from:
+            - "//tools/boss/bossctl-offline:bossctl-offline"
+          forbid:
+            - "//tools/boss/engine/core:engine_lib"
+            - "//tools/boss/engine/core:engine_lib_test"
+            - "//tools/boss/engine/core:runtime"
+            - "//tools/boss/engine/core:runtime_test_support"
+            - "//tools/boss/engine/app:app"
+            - "//tools/boss/engine/app:app_test_support"
+            - "//tools/boss/client:client"
+          require:
+            - "//tools/boss/bossctl-offline:src/main.rs"
+            - "//tools/boss/engine/work-db"

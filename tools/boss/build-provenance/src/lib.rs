@@ -13,8 +13,11 @@
 //! values to `boss_engine::build_info::install_provenance` at startup, and
 //! `engine_lib` (which `boss`, `bossctl` and every
 //! `rust_test(crate = ":engine_lib")` share) never sees this crate.
-//! `//tools/boss/engine/core:stamped_provenance_isolation_test` guards
-//! that edge; the history is in
+//! `//tools/boss/engine/core:stamped_provenance_isolation_test` (full
+//! `deps()`, including `data` runfiles) and the `bazel-forbidden-deps`
+//! checkleft rules (`stamped-leaves-not-in-libraries-or-tests` and
+//! `engine-binary-links-stamped-leaves`, compile inputs) guard that edge;
+//! the history is in
 //! `tools/boss/docs/investigations/docs-only-pr-reexecutes-engine-tests-2026-10-21.md`.
 //!
 //! CI verification builds pass

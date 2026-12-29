@@ -1,3 +1,6 @@
+#[cfg(test)]
+pub(crate) use bazel::BazelForbiddenDepsCheck;
+
 mod bazel;
 mod code_patterns;
 mod config_normalize;
@@ -19,6 +22,7 @@ use anyhow::Result;
 use crate::check::CheckRegistry;
 
 pub fn register_builtin_checks(registry: &mut CheckRegistry) -> Result<()> {
+    registry.register(bazel::BazelForbiddenDepsCheck::default())?;
     registry.register(bazel::BazelPoliciesCheck)?;
     registry.register(bazel::BazelrcPoliciesCheck)?;
     registry.register(bazel::BazelversionPoliciesCheck)?;
