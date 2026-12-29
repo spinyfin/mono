@@ -131,7 +131,7 @@ pub(crate) async fn stop_live_review_guides(
     }
     // Batch members are retired (and their panes torn down by the terminal
     // event) in the same transaction that fails the batch.
-    match work_db.fail_pre_merge_review_batches_for_ended_pr(chain_root_id, pr_url) {
+    match work_db.fail_pre_merge_review_batches_for_ended_pr_with_reason(chain_root_id, pr_url, Some(reason)) {
         Ok(batch_ids) if !batch_ids.is_empty() => tracing::info!(
             chain_root_id,
             pr_url,

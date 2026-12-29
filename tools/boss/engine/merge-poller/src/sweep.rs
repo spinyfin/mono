@@ -248,6 +248,8 @@ pub(crate) async fn reconcile_batch_unlocked(
     let stranded_blocked = &lists.stranded_blocked;
     let ci_waiting = &lists.ci_waiting;
     let held_active = &lists.held_active;
+    let blocked_positioning_refused = &lists.blocked_positioning_refused;
+    let blocked_merge_watch = &lists.blocked_merge_watch;
     let orphaned_chains = &lists.orphaned_chains;
 
     // Probe only the requested URLs that still have a live candidate row.
@@ -263,6 +265,8 @@ pub(crate) async fn reconcile_batch_unlocked(
         .chain(stranded_blocked.iter())
         .chain(ci_waiting.iter())
         .chain(held_active.iter())
+        .chain(blocked_positioning_refused.iter())
+        .chain(blocked_merge_watch.iter())
         .map(|candidate| candidate.pr_url.clone())
         .chain(orphaned_chains.iter().map(|chain| chain.pr_url.clone()))
         .chain(
@@ -334,7 +338,9 @@ pub(crate) async fn reconcile_batch_unlocked(
             .chain(blocked_ci.iter())
             .chain(blocked_other.iter())
             .chain(ci_waiting.iter())
-            .chain(held_active.iter()),
+            .chain(held_active.iter())
+            .chain(blocked_positioning_refused.iter())
+            .chain(blocked_merge_watch.iter()),
     );
     let probe_results = crate::shared_ci::probe_full_batch_with_lifecycle(probe, &probe_urls, &lifecycle_urls).await;
     if let Some(state) = pass_state {
@@ -392,13 +398,41 @@ pub(crate) async fn reconcile_batch_unlocked(
         )
         .await;
     }
-    for candidate in held_active {
+    for candidate in held_active.iter().chain(blocked_positioning_refused.iter()) {
         // No open-PR upkeep for a held row: only a merge or a close is acted on.
         let terminal = matches!(
             probe_results.get(&candidate.pr_url),
             Some(Ok(probe)) if !matches!(probe.state, PrLifecycleState::Open(_))
         );
-        if !terminal || !seen.insert(candidate.work_item_id.clone()) {
+        if !terminal || skipped_backed_off.contains(&candidate.pr_url) || !seen.insert(candidate.work_item_id.clone()) {
+            continue;
+        }
+        sweep_one(
+            work_db,
+            &probe_results,
+            ProbeObservationContext {
+                source_observation_sequences: &source_observation_sequences,
+                head_observation_generations: &head_observation_generations,
+            },
+            (publisher, caller),
+            SweepHandlers {
+                cube_client,
+                completion_handler,
+                host,
+                parked_ids: None,
+            },
+            candidate,
+            &mut outcome,
+        )
+        .await;
+    }
+    for candidate in blocked_merge_watch {
+        // Unlisted blocked rows finish when their PR merges, keeping open/closed handling unchanged.
+        let merged = matches!(
+            probe_results.get(&candidate.pr_url),
+            Some(Ok(probe)) if matches!(probe.state, PrLifecycleState::Merged)
+        );
+        if !merged || skipped_backed_off.contains(&candidate.pr_url) || !seen.insert(candidate.work_item_id.clone()) {
             continue;
         }
         sweep_one(
@@ -595,6 +629,8 @@ async fn reconcile_pr_on_demand_inner(
     let [in_review, blocked_conflict, blocked_ci, blocked_other] = &lists.merge;
     let stranded_blocked = &lists.stranded_blocked;
     let held_active = &lists.held_active;
+    let blocked_positioning_refused = &lists.blocked_positioning_refused;
+    let blocked_merge_watch = &lists.blocked_merge_watch;
     let orphaned_chains = &lists.orphaned_chains;
 
     let mut seen = std::collections::HashSet::new();
@@ -630,12 +666,42 @@ async fn reconcile_pr_on_demand_inner(
         )
         .await;
     }
-    for row in held_active {
+    for row in held_active.iter().chain(blocked_positioning_refused.iter()) {
         let terminal = matches!(
             probe_results.get(&row.pr_url),
             Some(Ok(probe)) if !matches!(probe.state, PrLifecycleState::Open(_))
         );
         if !terminal || !seen.insert(row.work_item_id.clone()) {
+            continue;
+        }
+        if row.work_item_id == candidate.work_item_id {
+            swept_target = true;
+        }
+        sweep_one(
+            work_db,
+            &probe_results,
+            ProbeObservationContext {
+                source_observation_sequences: &source_observation_sequences,
+                head_observation_generations: &head_observation_generations,
+            },
+            (publisher, "requested_pr_recheck"),
+            SweepHandlers {
+                cube_client: None,
+                completion_handler: None,
+                host: None,
+                parked_ids: None,
+            },
+            row,
+            &mut outcome,
+        )
+        .await;
+    }
+    for row in blocked_merge_watch {
+        let merged = matches!(
+            probe_results.get(&row.pr_url),
+            Some(Ok(probe)) if matches!(probe.state, PrLifecycleState::Merged)
+        );
+        if !merged || !seen.insert(row.work_item_id.clone()) {
             continue;
         }
         if row.work_item_id == candidate.work_item_id {
@@ -711,12 +777,15 @@ async fn reconcile_pr_on_demand_inner(
     Ok(outcome)
 }
 
+#[derive(bon::Builder)]
 struct ReconcileLists {
     /// in_review, blocked_conflict, blocked_ci, blocked_other
     merge: [Vec<PendingMergeCheck>; 4],
     stranded_blocked: Vec<PendingMergeCheck>,
     ci_waiting: Vec<PendingMergeCheck>,
     held_active: Vec<PendingMergeCheck>,
+    blocked_positioning_refused: Vec<PendingMergeCheck>,
+    blocked_merge_watch: Vec<PendingMergeCheck>,
     orphaned_chains: Vec<crate::work::OrphanedRevisionChain>,
 }
 
@@ -734,18 +803,35 @@ fn load_reconcile_lists(work_db: &WorkDb, wanted: &std::collections::HashSet<&st
             Vec::new()
         }
     };
-    ReconcileLists {
-        merge: [
+    ReconcileLists::builder()
+        .merge([
             candidates_for_pr_urls(work_db.list_chores_pending_merge_check(), wanted),
             candidates_for_pr_urls(work_db.list_chores_blocked_on_merge_conflict(), wanted),
             candidates_for_pr_urls(work_db.list_chores_blocked_on_ci_failure(), wanted),
             candidates_for_pr_urls(work_db.list_chores_blocked_other_with_pr(), wanted),
-        ],
-        stranded_blocked: candidates_for_pr_urls(work_db.list_chores_stranded_blocked_remediation(), wanted),
-        ci_waiting: candidates_for_pr_urls(work_db.list_ci_continuation_candidates(), wanted),
-        held_active: candidates_for_pr_urls(work_db.list_chores_held_active_with_pr(), wanted),
-        orphaned_chains,
-    }
+        ])
+        .stranded_blocked(candidates_for_pr_urls(
+            work_db.list_chores_stranded_blocked_remediation(),
+            wanted,
+        ))
+        .ci_waiting(candidates_for_pr_urls(
+            work_db.list_ci_continuation_candidates(),
+            wanted,
+        ))
+        .held_active(candidates_for_pr_urls(
+            work_db.list_chores_held_active_with_pr(),
+            wanted,
+        ))
+        .blocked_positioning_refused(candidates_for_pr_urls(
+            work_db.list_chores_blocked_on_positioning_refusal(),
+            wanted,
+        ))
+        .blocked_merge_watch(candidates_for_pr_urls(
+            work_db.list_chores_blocked_pending_merge_watch(),
+            wanted,
+        ))
+        .orphaned_chains(orphaned_chains)
+        .build()
 }
 
 /// Filter a candidate-list query result down to rows whose PR is in
@@ -2820,126 +2906,8 @@ async fn refuse_unlanded_base(
     true
 }
 
-pub(crate) async fn mark_merged(
-    work_db: &WorkDb,
-    publisher: &dyn ExecutionPublisher,
-    host: Option<&dyn SweepHost>,
-    candidate: &PendingMergeCheck,
-    probe: &PrLifecycleProbe,
-) -> bool {
-    // Every merge-completion caller shares this guard: a merge into a branch
-    // other than the default does not land the work.
-    if probe.base_branch_error.is_some() {
-        if let Some(open) = open_base_refusals(work_db, candidate) {
-            refuse_unlanded_base(work_db, publisher, candidate, probe, &open).await;
-        }
-        return false;
-    }
-    let observation = match work_db.observe_chore_pr_merged_with_plan_gate_at_head(
-        &candidate.work_item_id,
-        &candidate.pr_url,
-        probe.head_ref_oid.as_deref(),
-        publisher.feature_flag_enabled("background_coordinator"),
-    ) {
-        Ok(observation) => observation,
-        Err(err) => {
-            tracing::warn!(
-                work_item_id = %candidate.work_item_id,
-                pr_url = %candidate.pr_url,
-                ?err,
-                "merge poller: failed to mark work item merged",
-            );
-            return false;
-        }
-    };
-    if let Some(prior) = observation.cleared_queue_state.as_deref() {
-        tracing::info!(
-            work_item_id = %candidate.work_item_id,
-            pr_url = %candidate.pr_url,
-            prior_merge_queue_state = prior,
-            new_merge_queue_state = Option::<&str>::None,
-            in_merge_queue = probe.in_merge_queue,
-            auto_merge_enabled = probe.auto_merge_enabled,
-            "merge poller: card Merging lane state changed",
-        );
-    }
-    let Some(updated) = observation.completed_task else {
-        if observation.changed {
-            publisher
-                .publish_work_item_changed(&candidate.product_id, &candidate.work_item_id, "pr_merge_observed")
-                .await;
-        }
-        return false;
-    };
-    publisher
-        .publish_work_item_changed(&candidate.product_id, &updated.id, "pr_merged")
-        .await;
-    // Kick the scheduler so any auto-unblocked dependents (whose
-    // executions were just promoted to `ready` by the dep cascade)
-    // are dispatched promptly rather than waiting for the next
-    // external event or reconciler tick.
-    publisher.kick_scheduler();
-    tracing::info!(
-        work_item_id = %updated.id,
-        kind = %updated.kind,
-        pr_url = %candidate.pr_url,
-        "merge poller: PR merged; work item moved to done",
-    );
-    // Auto-populate the per-task doc pointer on merge for every kind.
-    // The project-level design-doc pointer is a separate mechanism
-    // (the `kind=design` + project_id arm below). Errors are logged
-    // inside the detector.
-    let Some(host) = host else {
-        return true;
-    };
-    host.on_task_doc_pr_merged(
-        work_db,
-        &updated.id,
-        &candidate.product_id,
-        &candidate.pr_url,
-        probe.base_ref_name.as_deref(),
-    )
-    .await;
-    if matches!(updated.kind, TaskKind::Design | TaskKind::DesignPostmortem)
-        && let Some(ref project_id) = updated.project_id
-    {
-        host.on_design_pr_merged(
-            work_db,
-            &updated.id,
-            &candidate.product_id,
-            project_id,
-            &candidate.pr_url,
-            probe.base_ref_name.as_deref(),
-        )
-        .await;
-
-        // Materialise the worker-submitted plan after recording the merged
-        // design-doc pointer. The background pass validates the stored plan
-        // and stages tasks; missing or invalid plans create no implementation
-        // work. No model or document-fetch call is made here.
-        //
-        // Only the initial `design` task triggers this: a postmortem's PR
-        // updates the *existing* doc to reflect what already shipped, not a
-        // fresh "Proposed implementation task breakdown" the Populator
-        // should materialise into new work — re-running it here would spawn
-        // a duplicate task batch off a doc that was never meant to seed one.
-        if updated.kind == TaskKind::Design {
-            host.enqueue_from_merge(
-                work_db,
-                PopulationRequest {
-                    project_id: project_id.clone(),
-                    product_id: candidate.product_id.clone(),
-                    design_task_id: updated.id.clone(),
-                    pr_url: candidate.pr_url.clone(),
-                },
-            );
-        }
-    }
-    true
-}
-
 mod terminal;
-pub(crate) use terminal::{mark_closed_unmerged, settle_orphaned_revision_chain};
+pub(crate) use terminal::{mark_closed_unmerged, mark_merged, settle_orphaned_revision_chain};
 
 /// Extract the PR number from a GitHub PR URL as an `i64` for DB storage.
 ///

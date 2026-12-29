@@ -1682,7 +1682,12 @@ impl WorkerCompletionHandler {
         // surface enumerating the removed merged-parent surfaces and stop — no
         // revision is created (deletion of merged code is an operator decision,
         // not an auto-remediation the pipeline should quietly attempt).
-        if !deletion_signoff.is_empty() {
+        let already_terminal_item = matches!(
+            &completion.work_item,
+            WorkItem::Task(task) | WorkItem::Chore(task)
+                if matches!(task.status, boss_protocol::TaskStatus::Done | boss_protocol::TaskStatus::Archived)
+        );
+        if !deletion_signoff.is_empty() && !already_terminal_item {
             let _ = self.work_db.create_attention_item(CreateAttentionItemInput {
                 work_item_id: Some(work_item_id.clone()),
                 kind: crate::merge_parent_deletion::SIGNOFF_ATTENTION_KIND.to_owned(),

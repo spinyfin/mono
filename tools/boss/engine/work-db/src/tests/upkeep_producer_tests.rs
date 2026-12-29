@@ -304,6 +304,25 @@ fn seed_blocked_other_with_pr(db: &WorkDb, product: &str) -> String {
     id
 }
 
+fn seed_blocked_positioning_refused_with_pr(db: &WorkDb, product: &str) -> String {
+    let id = chore(db, product, "positioning refused with PR");
+    set_blocking_state(
+        db,
+        &id,
+        "blocked",
+        Some(WORKSPACE_POSITIONING_REFUSED),
+        Some(&fresh_pr()),
+        "100",
+    );
+    id
+}
+
+fn seed_blocked_merge_watch_with_pr(db: &WorkDb, product: &str) -> String {
+    let id = chore(db, product, "worker failed with PR");
+    set_blocking_state(db, &id, "blocked", Some("worker_failed"), Some(&fresh_pr()), "100");
+    id
+}
+
 fn seed_pending_merge_disarm(db: &WorkDb, product: &str) -> String {
     let id = chore(db, product, "pending disarm");
     let pr = fresh_pr();
@@ -592,6 +611,30 @@ const PRODUCERS: &[Producer] = &[
         seed: seed_blocked_other_with_pr,
         nominated: |db| {
             ids(db.list_chores_blocked_other_with_pr().unwrap(), |c| {
+                c.work_item_id.clone()
+            })
+        },
+    },
+    Producer {
+        name: "merge poller, blocked on positioning refusal (list_chores_blocked_on_positioning_refusal)",
+        stance: Stance::KeepsParked {
+            why: "a positioning-refused PR can merge or close; watched only for terminal facts, never open-PR upkeep",
+        },
+        seed: seed_blocked_positioning_refused_with_pr,
+        nominated: |db| {
+            ids(db.list_chores_blocked_on_positioning_refusal().unwrap(), |c| {
+                c.work_item_id.clone()
+            })
+        },
+    },
+    Producer {
+        name: "merge poller, blocked merge watch (list_chores_blocked_pending_merge_watch)",
+        stance: Stance::KeepsParked {
+            why: "an unlisted blocked PR can still merge; watched solely to record a merge",
+        },
+        seed: seed_blocked_merge_watch_with_pr,
+        nominated: |db| {
+            ids(db.list_chores_blocked_pending_merge_watch().unwrap(), |c| {
                 c.work_item_id.clone()
             })
         },

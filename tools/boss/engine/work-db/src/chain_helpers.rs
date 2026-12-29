@@ -266,6 +266,7 @@ pub fn flip_in_review_revisions_to_done(conn: &Connection, chain_root_id: &str, 
                  updated_at        = ?2,
                  last_status_actor = 'engine',
                  blocked_reason    = NULL,
+                 blocked_detail    = NULL,
                  blocked_attempt_id = NULL,
                  completed_at      = COALESCE(completed_at, ?2)
              WHERE id = ?1
@@ -586,24 +587,29 @@ pub fn resolve_revision_on_parent_close(
     }
 
     let is_wip = rev.status == TaskStatus::Active;
+    let held_by_positioning_refusal =
+        rev.status == TaskStatus::Blocked && rev.blocked_reason.as_deref() == Some(WORKSPACE_POSITIONING_REFUSED);
     let is_pr_review = rev.created_via.starts_with(CREATED_VIA_PR_REVIEW_PREFIX);
 
     // A revision implementation that already completed has delivered its
     // findings fix to the chain root's PR. While its re-review runs the task
-    // deliberately remains `active`; if the PR merges in that window, the
+    // deliberately remains `active` (or could have been parked in
+    // `blocked: workspace_positioning_refused` by a late pre-merge review); if
+    // the PR merges in that window, the
     // generic WIP conversion below would mistake the reviewer for unfinished
     // implementation work and mint the same findings again as a followup.
     // Treat completed implementation evidence exactly like `in_review`: the
     // commit rode the parent PR to merge, so the existing row is done.
     //
     // This must be scoped tightly to the exact state it documents — `active`
+    // (or `blocked: workspace_positioning_refused`)
     // with a completed implementation as its latest implementation. A
     // revision can be redispatched after its first implementation completed
     // (retry, recheck, stale-worker redispatch); a later implementation means
     // this branch must NOT fire, even if the parent-close sweep just abandoned
     // it. The generic WIP conversion below then carries the findings forward
     // as a followup instead of silently dropping them.
-    if is_pr_review && is_wip {
+    if is_pr_review && (is_wip || held_by_positioning_refusal) {
         let latest_implementation_completed: bool = conn.query_row(
             "SELECT EXISTS(
                  SELECT 1
@@ -633,6 +639,7 @@ pub fn resolve_revision_on_parent_close(
                      updated_at         = ?2,
                      last_status_actor  = 'engine',
                      blocked_reason     = NULL,
+                     blocked_detail     = NULL,
                      blocked_attempt_id = NULL,
                      merge_queue_state  = NULL,
                      merge_queue_detail = NULL,
@@ -642,6 +649,7 @@ pub fn resolve_revision_on_parent_close(
                    AND deleted_at IS NULL",
                 params![rev.id, now],
             )?;
+            resolve_attention_kind_in_tx(conn, &rev.id, WORKSPACE_POSITIONING_REFUSED)?;
             attentions::lifecycle::dismiss_open_question_groups_for_task_in_tx(
                 conn,
                 &rev.id,

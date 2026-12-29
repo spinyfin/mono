@@ -276,6 +276,17 @@ fn recurring_reads() -> Vec<Read> {
             db.list_chores_held_active_with_pr().unwrap();
         }),
         (
+            "merge poller: blocked on positioning refusal",
+            "60 s",
+            READ_BUDGET_PAGES,
+            |db| {
+                db.list_chores_blocked_on_positioning_refusal().unwrap();
+            },
+        ),
+        ("merge poller: blocked merge watch", "60 s", READ_BUDGET_PAGES, |db| {
+            db.list_chores_blocked_pending_merge_watch().unwrap();
+        }),
+        (
             "merge poller: orphaned revision chains",
             "60 s",
             READ_BUDGET_PAGES,

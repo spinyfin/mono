@@ -243,6 +243,7 @@ fn goto_missing_bookmark_errors_clearly() {
     let err = run_goto(&runner, Some(branch), None).expect_err("missing bookmark");
     runner.assert_exhausted();
     assert!(matches!(err, CubeError::PositioningRefused(_)));
+    assert!(err.json_error().get("pr_state").is_none());
     let msg = format!("{err}");
     assert!(msg.contains(branch), "names the branch: {msg}");
     assert!(msg.contains("was not found on remote"), "{msg}");
@@ -321,6 +322,10 @@ fn goto_closed_pr_is_a_structured_refusal_without_mutating_bookmarks() {
         assert!(matches!(error, CubeError::PositioningRefused(_)));
         assert_eq!(error.json_error()["error_kind"], "workspace_positioning_refused");
         assert_eq!(error.json_error()["retryable"], false);
+        assert_eq!(
+            error.json_error()["pr_state"],
+            if state == "merged" { "MERGED" } else { "CLOSED" }
+        );
         assert!(error.to_string().contains("cannot position"));
     }
 }

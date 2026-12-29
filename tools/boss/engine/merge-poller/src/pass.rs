@@ -453,12 +453,11 @@ pub async fn run_one_pass_observed(
 /// lists are read one after another, so a row released to `in_review` between
 /// two reads can be on both; it then keeps the upkeep its new status calls for.
 fn terminal_watch_only_ids<'a>(
-    held_active: &'a [PendingMergeCheck],
+    terminal_watched: impl Iterator<Item = &'a PendingMergeCheck>,
     upkeep: impl Iterator<Item = &'a PendingMergeCheck>,
 ) -> std::collections::HashSet<&'a str> {
     let upkeep: std::collections::HashSet<&str> = upkeep.map(|candidate| candidate.work_item_id.as_str()).collect();
-    held_active
-        .iter()
+    terminal_watched
         .map(|candidate| candidate.work_item_id.as_str())
         .filter(|id| !upkeep.contains(id))
         .collect()
@@ -470,6 +469,14 @@ fn probed_terminal(results: &HashMap<String, std::result::Result<PrLifecycleProb
     matches!(
         results.get(pr_url),
         Some(Ok(probe)) if !matches!(probe.state, PrLifecycleState::Open(_))
+    )
+}
+
+/// Whether the snapshot reports `pr_url` merged.
+fn probed_merged(results: &HashMap<String, std::result::Result<PrLifecycleProbe, String>>, pr_url: &str) -> bool {
+    matches!(
+        results.get(pr_url),
+        Some(Ok(probe)) if matches!(probe.state, PrLifecycleState::Merged)
     )
 }
 
@@ -644,6 +651,23 @@ pub async fn run_one_pass_tracked(
             Vec::new()
         }
     };
+    let blocked_positioning_refused = match work_db.list_chores_blocked_on_positioning_refusal() {
+        Ok(items) => items,
+        Err(err) => {
+            tracing::warn!(
+                ?err,
+                "merge poller: failed to list rows blocked on workspace_positioning_refused"
+            );
+            Vec::new()
+        }
+    };
+    let blocked_merge_watch = match work_db.list_chores_blocked_pending_merge_watch() {
+        Ok(items) => items,
+        Err(err) => {
+            tracing::warn!(?err, "merge poller: failed to list blocked rows watched for merge");
+            Vec::new()
+        }
+    };
     // Delivered ahead of CI: `active`, but owed the same upkeep as a PR in
     // review, so conflicts, failures and passes are all seen.
     let ci_waiting = work_db.list_ci_continuation_candidates().unwrap_or_else(|err| {
@@ -727,6 +751,8 @@ pub async fn run_one_pass_tracked(
         + blocked_ci.len()
         + blocked_other.len()
         + held_active.len()
+        + blocked_positioning_refused.len()
+        + blocked_merge_watch.len()
         + ci_waiting.len()
         + orphaned_chains.len()
         + pending_pr_recheck.len()
@@ -745,16 +771,32 @@ pub async fn run_one_pass_tracked(
         .chain(blocked_other.iter())
         .chain(ci_waiting.iter())
         .chain(held_active.iter())
+        .chain(blocked_positioning_refused.iter())
+        .chain(blocked_merge_watch.iter())
         .filter(|candidate| seen.insert(candidate.work_item_id.as_str()))
         .collect();
     let terminal_watch_only = terminal_watch_only_ids(
-        &held_active,
+        held_active
+            .iter()
+            .chain(blocked_positioning_refused.iter())
+            .chain(blocked_merge_watch.iter()),
         in_review
             .iter()
             .chain(blocked_conflict.iter())
             .chain(blocked_ci.iter())
             .chain(blocked_other.iter())
             .chain(ci_waiting.iter()),
+    );
+    let merge_watch_only = terminal_watch_only_ids(
+        blocked_merge_watch.iter(),
+        in_review
+            .iter()
+            .chain(blocked_conflict.iter())
+            .chain(blocked_ci.iter())
+            .chain(blocked_other.iter())
+            .chain(ci_waiting.iter())
+            .chain(held_active.iter())
+            .chain(blocked_positioning_refused.iter()),
     );
     {
         // Keep the rotation memory the size of the live candidate set.
@@ -802,6 +844,8 @@ pub async fn run_one_pass_tracked(
         blocked_ci = blocked_ci.len(),
         blocked_other = blocked_other.len(),
         held_active = held_active.len(),
+        blocked_positioning_refused = blocked_positioning_refused.len(),
+        blocked_merge_watch = blocked_merge_watch.len(),
         orphaned_revision_chains = orphaned_chains.len(),
         pending_pr_recheck = pending_pr_recheck.len(),
         pending_background_nudges = pending_background_nudges.len(),
@@ -825,6 +869,8 @@ pub async fn run_one_pass_tracked(
         .chain(stranded_blocked.iter())
         .chain(ci_waiting.iter())
         .chain(held_active.iter())
+        .chain(blocked_positioning_refused.iter())
+        .chain(blocked_merge_watch.iter())
         .map(|candidate| candidate.pr_url.clone())
         .chain(orphaned_chains.iter().map(|chain| chain.pr_url.clone()))
         .chain(ci_interests.iter().cloned())
@@ -861,7 +907,9 @@ pub async fn run_one_pass_tracked(
             .chain(blocked_other.iter())
             .chain(stranded_blocked.iter())
             .chain(ci_waiting.iter())
-            .chain(held_active.iter()),
+            .chain(held_active.iter())
+            .chain(blocked_positioning_refused.iter())
+            .chain(blocked_merge_watch.iter()),
     );
     let crate::probe_tier::TieredProbe {
         results,
@@ -883,6 +931,8 @@ pub async fn run_one_pass_tracked(
                 .terminal_watch(
                     held_active
                         .iter()
+                        .chain(blocked_positioning_refused.iter())
+                        .chain(blocked_merge_watch.iter())
                         .map(|candidate| candidate.pr_url.as_str())
                         .chain(orphaned_chains.iter().map(|chain| chain.pr_url.as_str()))
                         .collect(),
@@ -907,8 +957,14 @@ pub async fn run_one_pass_tracked(
         .into_iter()
         .filter(|candidate| !unwalked.contains(&candidate.pr_url))
         .filter(|candidate| {
-            probed_terminal(&snapshot.results, &candidate.pr_url)
-                || !terminal_watch_only.contains(candidate.work_item_id.as_str())
+            let id = candidate.work_item_id.as_str();
+            if merge_watch_only.contains(id) {
+                probed_merged(&snapshot.results, &candidate.pr_url)
+            } else if terminal_watch_only.contains(id) {
+                probed_terminal(&snapshot.results, &candidate.pr_url)
+            } else {
+                true
+            }
         })
         .partition(|candidate| probed_terminal(&snapshot.results, &candidate.pr_url));
     // Taken from the first probe: a merge or a close does not go stale, and

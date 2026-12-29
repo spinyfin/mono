@@ -617,16 +617,27 @@ pub(super) fn workspace_goto(
             .map_err(|e| CubeError::InvalidArgument(format!("failed to resolve PR {n} in {owner_repo}: {e}")))?;
         let state = gh_pr::state(&pr_info);
         if state == "MERGED" || state == "CLOSED" {
-            return Err(CubeError::PositioningRefused(format!(
-                "PR {n} ({owner_repo}) is {state} — cannot position on a non-open PR. \
-                 Use `cube workspace lease` for a fresh task (don't run `cube workspace goto`), or verify the PR number."
-            )));
+            let pr_state = if state == "MERGED" {
+                super::errors::NonOpenPrState::Merged
+            } else {
+                super::errors::NonOpenPrState::Closed
+            };
+            return Err(CubeError::positioning_refused_non_open_pr(
+                pr_state,
+                format!(
+                    "PR {n} ({owner_repo}) is {state} — cannot position on a non-open PR. \
+                     Use `cube workspace lease` for a fresh task (don't run `cube workspace goto`), or verify the PR number."
+                ),
+            ));
         }
         let branch = gh_pr::head_ref(&pr_info)
             .ok_or_else(|| {
-                CubeError::PositioningRefused(format!(
-                    "PR {n} ({owner_repo}) returned no head.ref from GitHub; verify the PR head before launching again"
-                ))
+                CubeError::PositioningRefused(
+                    format!(
+                        "PR {n} ({owner_repo}) returned no head.ref from GitHub; verify the PR head before launching again"
+                    )
+                    .into(),
+                )
             })?
             .to_string();
         // GitHub's `head.sha` is the PR head. The branch name only labels it:
@@ -669,11 +680,14 @@ pub(super) fn workspace_goto(
                 ),
             )?;
             if found.trim().is_empty() {
-                return Err(CubeError::PositioningRefused(format!(
-                    "branch `{branch}` was not found on remote `{github_remote}` \
-                     (looked for `{remote_ref}`). Confirm the bookmark exists and is pushed, \
-                     or pass `--pr <n>` to let cube resolve the head from GitHub."
-                )));
+                return Err(CubeError::PositioningRefused(
+                    format!(
+                        "branch `{branch}` was not found on remote `{github_remote}` \
+                         (looked for `{remote_ref}`). Confirm the bookmark exists and is pushed, \
+                         or pass `--pr <n>` to let cube resolve the head from GitHub."
+                    )
+                    .into(),
+                ));
             }
             remote_ref
         }

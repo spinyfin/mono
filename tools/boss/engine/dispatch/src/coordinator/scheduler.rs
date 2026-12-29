@@ -2772,13 +2772,23 @@ impl ExecutionCoordinator {
                     );
                 }
                 Err(err) => {
-                    tracing::error!(
-                        ?err,
-                        execution_id = %execution.id,
-                        work_item_id = %execution.work_item_id,
-                        worker_id = %worker_id,
-                        "spawn_attempt status=ready -> failed reason=schedule_execution_error"
-                    );
+                    if err.is::<super::execution::ReviewRetiredBeforeStart>() {
+                        tracing::info!(
+                            reason = %err,
+                            execution_id = %execution.id,
+                            work_item_id = %execution.work_item_id,
+                            worker_id = %worker_id,
+                            "spawn_attempt status=ready -> retired reason=review_retired_before_start"
+                        );
+                    } else {
+                        tracing::error!(
+                            ?err,
+                            execution_id = %execution.id,
+                            work_item_id = %execution.work_item_id,
+                            worker_id = %worker_id,
+                            "spawn_attempt status=ready -> failed reason=schedule_execution_error"
+                        );
+                    }
                     coordinator
                         .pool_for_worker_id(&worker_id)
                         .release_worker_if_execution(

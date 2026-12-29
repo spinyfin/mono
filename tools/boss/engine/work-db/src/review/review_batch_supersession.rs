@@ -57,10 +57,13 @@ impl WorkDb {
         )
         .await?;
         if observation.open_state != crate::PrOpenState::Open {
-            self.fail_pre_merge_review_batches_for_ended_pr(&batch.cycle_root_id, &batch.pr_url)?;
-            return Ok(ReviewHeadCheck::Retired {
-                reason: "review PR is no longer open".into(),
-            });
+            let reason = ended_pr_review_reason(observation.open_state);
+            self.fail_pre_merge_review_batches_for_ended_pr_with_reason(
+                &batch.cycle_root_id,
+                &batch.pr_url,
+                Some(reason),
+            )?;
+            return Ok(ReviewHeadCheck::Retired { reason: reason.into() });
         }
         let head = observation
             .head_sha
@@ -85,6 +88,195 @@ impl WorkDb {
             });
         }
         Ok(ReviewHeadCheck::Proceed)
+    }
+
+    /// Bounded live inspection of `pr_url`'s open/merged/closed state using the
+    /// configured [`crate::PrStateChecker`].
+    pub async fn inspect_review_pr_open_state(&self, pr_url: &str) -> Result<crate::PrOpenState> {
+        let observation =
+            crate::pr_state::bounded_inspect(self.pr_state_checker.clone(), pr_url, crate::pr_state::PR_QUERY_TIMEOUT)
+                .await?;
+        Ok(observation.open_state)
+    }
+
+    /// Local-only pre-start check for a pre-merge `pr_review`: when the review
+    /// execution/batch is already terminal, or its owning work item / cycle
+    /// root has already finished (`done`, `archived`, or deleted), retire the
+    /// review quietly without network calls, attention items, or card blocks.
+    ///
+    /// Returns `Ok(Some((pr_url, reason)))` when retired, `Ok(None)` when live.
+    pub fn retire_pre_merge_pr_review_if_already_ended(
+        &self,
+        execution_id: &str,
+    ) -> Result<Option<(Option<String>, String)>> {
+        let execution = self.get_execution(execution_id)?;
+        if execution.kind != boss_protocol::ExecutionKind::PrReview {
+            return Ok(None);
+        }
+        if let Some(member) = self.review_batch_member_for_execution(execution_id)? {
+            let Some(batch) = self.review_batch(&member.batch_id)? else {
+                return Ok(None);
+            };
+            if batch.phase != ReviewBatchPhase::PreMerge {
+                return Ok(None);
+            }
+            if execution.status.is_terminal()
+                || matches!(batch.status, ReviewBatchStatus::Completed | ReviewBatchStatus::Failed)
+            {
+                let reason = "review batch or member is already terminal";
+                self.abandon_review_member_if_unfinished(execution_id, &batch.cycle_root_id, reason)?;
+                return Ok(Some((Some(batch.pr_url), reason.to_owned())));
+            }
+            let root = {
+                let conn = self.connect()?;
+                crate::query_task(&conn, &batch.cycle_root_id)?
+            };
+            let root_ended = root.as_ref().is_none_or(|task| {
+                task.deleted_at.is_some()
+                    || matches!(
+                        task.status,
+                        boss_protocol::TaskStatus::Done | boss_protocol::TaskStatus::Archived
+                    )
+            });
+            if !root_ended {
+                return Ok(None);
+            }
+            let reason = if self.get_merge_evidence(&batch.cycle_root_id)?.is_some() {
+                "parent PR merged"
+            } else {
+                "PR closed unmerged"
+            };
+            self.fail_pre_merge_review_batches_for_ended_pr_with_reason(
+                &batch.cycle_root_id,
+                &batch.pr_url,
+                Some(reason),
+            )?;
+            self.abandon_review_member_if_unfinished(execution_id, &batch.cycle_root_id, reason)?;
+            return Ok(Some((Some(batch.pr_url), reason.to_owned())));
+        }
+
+        if execution.status.is_terminal() {
+            return Ok(Some((execution.pr_url, "review execution is already terminal".into())));
+        }
+        let chain_root_id = self.review_cycle_root_id(&execution.work_item_id);
+        let (producing, root) = {
+            let conn = self.connect()?;
+            (
+                crate::query_task(&conn, &execution.work_item_id)?,
+                crate::query_task(&conn, &chain_root_id)?,
+            )
+        };
+        let ended = producing.as_ref().is_none_or(|task| task.deleted_at.is_some())
+            || root.as_ref().is_none_or(|task| {
+                task.deleted_at.is_some()
+                    || matches!(
+                        task.status,
+                        boss_protocol::TaskStatus::Done | boss_protocol::TaskStatus::Archived
+                    )
+            });
+        if !ended {
+            return Ok(None);
+        }
+        let pr_url = execution
+            .pr_url
+            .filter(|url| !url.trim().is_empty())
+            .or_else(|| {
+                producing
+                    .and_then(|task| task.pr_url)
+                    .filter(|url| !url.trim().is_empty())
+            })
+            .or_else(|| root.and_then(|task| task.pr_url).filter(|url| !url.trim().is_empty()));
+        let reason = if self.get_merge_evidence(&chain_root_id)?.is_some() {
+            "parent PR merged"
+        } else {
+            "PR closed unmerged"
+        };
+        if let Some(ref url) = pr_url {
+            self.cancel_single_pr_reviews_for_chain(&chain_root_id, url, reason)?;
+        }
+        self.cancel_single_review_if_unfinished(execution_id, reason)?;
+        Ok(Some((pr_url, reason.to_owned())))
+    }
+
+    /// Retire a pre-merge `pr_review` (batch member or single-reviewer) quietly
+    /// when positioning or pre-start inspection observes that its pull request
+    /// has already merged or closed. Records the reason without blocking the
+    /// owning card or filing an attention item.
+    pub fn retire_pre_merge_pr_review_for_ended_pr(
+        &self,
+        execution_id: &str,
+        pr_url: &str,
+        open_state: crate::PrOpenState,
+    ) -> Result<Option<String>> {
+        if open_state == crate::PrOpenState::Open {
+            return Ok(None);
+        }
+        let reason = ended_pr_review_reason(open_state);
+        if let Some(member) = self.review_batch_member_for_execution(execution_id)? {
+            let Some(batch) = self.review_batch(&member.batch_id)? else {
+                return Ok(None);
+            };
+            if batch.phase != ReviewBatchPhase::PreMerge {
+                return Ok(None);
+            }
+            self.fail_pre_merge_review_batches_for_ended_pr_with_reason(
+                &batch.cycle_root_id,
+                &batch.pr_url,
+                Some(reason),
+            )?;
+            self.abandon_review_member_if_unfinished(execution_id, &batch.cycle_root_id, reason)?;
+            return Ok(Some(reason.to_owned()));
+        }
+        let execution = self.get_execution(execution_id)?;
+        if execution.kind != boss_protocol::ExecutionKind::PrReview {
+            return Ok(None);
+        }
+        let chain_root_id = self.review_cycle_root_id(&execution.work_item_id);
+        if !pr_url.trim().is_empty() {
+            self.cancel_single_pr_reviews_for_chain(&chain_root_id, pr_url, reason)?;
+        }
+        self.cancel_single_review_if_unfinished(execution_id, reason)?;
+        Ok(Some(reason.to_owned()))
+    }
+
+    fn abandon_review_member_if_unfinished(&self, execution_id: &str, cycle_root_id: &str, reason: &str) -> Result<()> {
+        if self.get_execution(execution_id)?.status.is_terminal() {
+            return Ok(());
+        }
+        let mut conn = self.connect()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let now = now_string();
+        let mut pending = PendingEvents::new();
+        let changed = crate::task_status_audit::abandon(
+            &tx,
+            crate::task_status_audit::abandon_cause::REVIEW_BATCH_PR_ENDED,
+            "UPDATE work_executions
+             SET status = 'abandoned',
+                 finished_at = ?2,
+                 last_error = COALESCE(last_error, ?3)
+             WHERE id = ?1
+               AND status NOT IN ('completed', 'abandoned', 'failed', 'cancelled', 'orphaned')",
+            params![execution_id, now, reason],
+        )?;
+        if changed > 0 {
+            stage_execution_terminal(&mut pending, &tx, execution_id, cycle_root_id)?;
+        }
+        commit_and_publish(tx, pending, self.event_bus())?;
+        Ok(())
+    }
+
+    fn cancel_single_review_if_unfinished(&self, execution_id: &str, reason: &str) -> Result<()> {
+        if self.get_execution(execution_id)?.status.is_terminal() {
+            return Ok(());
+        }
+        let _ = self.cancel_execution_with(
+            execution_id,
+            crate::CancelExecutionOpts::builder()
+                .reason(reason)
+                .record_failure_reason(true)
+                .build(),
+        )?;
+        Ok(())
     }
 
     /// Cancel stale members, including running ones, and queue durable admission
@@ -324,4 +516,12 @@ pub(crate) fn record_awaited_review_head_in_tx(
         crate::held_revision_release::resolve_unplaceable_attention_in_tx(tx, revision_id)?;
     }
     Ok(())
+}
+
+fn ended_pr_review_reason(open_state: crate::PrOpenState) -> &'static str {
+    match open_state {
+        crate::PrOpenState::Merged => "parent PR merged",
+        crate::PrOpenState::ClosedUnmerged => "PR closed unmerged",
+        crate::PrOpenState::Open => "review PR is open",
+    }
 }

@@ -156,6 +156,7 @@ pub fn convert_revision_to_review_findings_followup(
              origin_task_short_id = ?7,
              origin_pr_number     = ?8,
              blocked_reason       = NULL,
+             blocked_detail       = NULL,
              blocked_attempt_id   = NULL,
              archived_by          = NULL,
              archived_at          = NULL,
@@ -181,6 +182,7 @@ pub fn convert_revision_to_review_findings_followup(
     // Removing the revision-parent link also changes projected root edges.
     // Recompute in the caller's transaction so readers see the repaired graph.
     if rows_changed > 0 {
+        crate::resolve_attention_kind_in_tx(conn, &rev.id, crate::WORKSPACE_POSITIONING_REFUSED)?;
         crate::work_dependencies::drop_stale_blocks_edges(conn, &rev.id)?;
         if crate::work_dependencies::cycle::any_member(conn, &[rev.id.as_str()])? {
             crate::work_dependencies::cycle::rebuild_members(conn)?;

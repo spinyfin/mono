@@ -143,6 +143,10 @@ pub struct FakeCubeClient {
     pub fail_goto: bool,
     #[builder(default)]
     pub positioning_refused: AtomicBool,
+    pub refused_pr_state: Option<boss_host_execution::cube::RefusedPrState>,
+    /// Runs after a successful `goto_workspace`, before dispatch runs pre-start
+    /// head freshness checks or starts the worker run.
+    pub on_goto: Option<LeaseHook>,
     pub goto_cube_error: Option<String>,
     /// Exit code for [`Self::goto_cube_error`]. Cube's unclassified PR
     /// lookup and head-fetch failures exit 2; defaults to 1.
@@ -421,6 +425,27 @@ boss_execution_contracts::stub_cube_client! { FakeCubeClient {
             calls.push((workspace_path.display().to_string(), pr));
             calls.len() - 1
         };
+        if let Some(pr_state) = self.refused_pr_state {
+            let state_str = match pr_state {
+                boss_host_execution::cube::RefusedPrState::Merged => "MERGED",
+                boss_host_execution::cube::RefusedPrState::Closed => "CLOSED",
+            };
+            return Err(boss_host_execution::cube::CubeCliError {
+                host: "local".into(),
+                exit_code: Some(2),
+                stderr: serde_json::json!({
+                    "error_kind": "workspace_positioning_refused",
+                    "retryable": false,
+                    "pr_state": state_str,
+                    "error": format!(
+                        "PR {pr} (spinyfin/mono) is {state_str} — cannot position on a non-open PR."
+                    ),
+                })
+                .to_string(),
+                stdout: String::new(),
+            }
+            .into());
+        }
         if self.positioning_refused.load(Ordering::SeqCst) {
             return Err(boss_host_execution::cube::CubeCliError {
                 host: "local".into(),
@@ -447,6 +472,9 @@ boss_execution_contracts::stub_cube_client! { FakeCubeClient {
         }
         if let Some(bookmark) = &self.goto_reset_bookmark {
             boss_engine_test_git::jj::JjRepo::run(workspace_path, &["bookmark", "set", bookmark, "-r", &format!("pr/{pr}"), "--allow-backwards"]);
+        }
+        if let Some(hook) = &self.on_goto {
+            hook();
         }
         Ok(())
     }
