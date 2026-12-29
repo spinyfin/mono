@@ -119,6 +119,10 @@ pub fn redact_credential_values(value: &mut Value) {
 }
 
 /// Case-insensitive credential key-name fragment, without anchors or flags.
+///
+/// Bump [`CREDENTIAL_RULES_VERSION`] whenever this pattern changes so
+/// incremental coordinator history imports re-read and re-redact
+/// already-stored sources.
 pub const CREDENTIAL_KEY_PATTERN: &str =
     r"(?:[a-z0-9_-]*(?:password|passwd|secret|token|api[_-]?key|cookie)|pwd|authorization|aws_[a-z_]*key[a-z_]*)";
 
@@ -128,7 +132,14 @@ fn credential_key(key: &str) -> bool {
         .is_match(key)
 }
 
+/// Bump whenever [`credential_patterns`] or [`CREDENTIAL_KEY_PATTERN`]
+/// changes so incremental coordinator history imports re-read and re-redact
+/// already-stored sources on the next start.
+pub const CREDENTIAL_RULES_VERSION: u32 = 1;
+
 /// Shared credential patterns for transcript and summarizer redaction.
+///
+/// Bump [`CREDENTIAL_RULES_VERSION`] whenever these patterns change.
 fn credential_patterns() -> &'static [Regex] {
     static PATTERNS: OnceLock<Vec<Regex>> = OnceLock::new();
     PATTERNS.get_or_init(|| {
@@ -374,7 +385,8 @@ fn bash_command_is_sensitive(cmd: &str) -> bool {
 
 /// Summarizer-only email, hex, blob, and path patterns that intentionally
 /// over-redact. Add credential patterns to `credential_patterns` so transcript
-/// redaction also uses them.
+/// redaction also uses them, and bump [`CREDENTIAL_RULES_VERSION`] so
+/// incremental coordinator history imports re-redact stored sources.
 fn secret_patterns() -> &'static [Regex] {
     static PATTERNS: OnceLock<Vec<Regex>> = OnceLock::new();
     PATTERNS.get_or_init(|| {

@@ -21,6 +21,7 @@
 mod accepted_sends;
 pub mod conversation;
 pub mod history_import;
+mod history_inventory;
 mod images;
 pub use images::{
     ImageSource, MAX_ATTACHMENTS, MAX_BYTES, MAX_TOTAL_BYTES, StoreUploadError, is_safe_image_id, opaque_image_id,
@@ -52,8 +53,8 @@ mod turns_tests;
 
 pub use boss_agent_host::journal::{Direction, WireRecord, read_records};
 pub use conversation::{
-    AUTHORIZATION_MARKER_PREFIX, ConversationError, ConversationQuery, ConversationRedactor,
-    DEFAULT_CONVERSATION_LIMIT, DEFAULT_CONVERSATION_MAX_BYTES, DEFAULT_CONVERSATION_WINDOW_SECS,
+    AUTHORIZATION_MARKER_PREFIX, CONVERSATION_REDACTION_RULES_VERSION, ConversationError, ConversationQuery,
+    ConversationRedactor, DEFAULT_CONVERSATION_LIMIT, DEFAULT_CONVERSATION_MAX_BYTES, DEFAULT_CONVERSATION_WINDOW_SECS,
     DefaultConversationRedactor, GenerationItems, MAX_CONVERSATION_LIMIT, MAX_CONVERSATION_MAX_BYTES,
     MAX_SINGLE_ENTRY_BYTES, RESET_REQUEST_MARKER_PREFIX, RedactionError, build_conversation_page,
     load_archived_generations_since,
@@ -61,11 +62,12 @@ pub use conversation::{
 pub use history_import::{
     ExtractedTurnReferences, HistoryImportError, ImportedHistoryItem, ImportedHistorySession, ImportedHistoryTurn,
     MAX_TURN_EXCERPT_CHARS, SOURCE_KIND_CHAT_GENERATION, SOURCE_KIND_CLAUDE_TRANSCRIPT, SOURCE_KIND_CODEX_TRANSCRIPT,
-    build_archived_turns_from_items, claude_projects_dir, deterministic_session_id,
-    discover_and_import_chat_generations, discover_and_import_claude_transcripts,
-    discover_and_import_codex_transcripts, encode_claude_project_dir_name, extract_text_references,
-    extract_turn_references, import_chat_generation, import_claude_transcript, import_codex_transcript,
-    parse_iso8601_to_epoch_ms, redact_item_for_history,
+    build_archived_turns_from_items, claude_projects_dir, deterministic_session_id, encode_claude_project_dir_name,
+    extract_text_references, extract_turn_references, import_chat_generation, import_claude_transcript,
+    import_codex_transcript, parse_iso8601_to_epoch_ms, redact_item_for_history,
+};
+pub use history_inventory::{
+    GenerationSource, HISTORY_IMPORT_VERSION, HistoryInventory, SourceMarker, TranscriptSource,
 };
 pub use intent::{
     IntentLog, IntentRecord, IntentRecordKind, REPLAY_READ_BUFFER_BYTES, WithdrawReason, read_intent_file,

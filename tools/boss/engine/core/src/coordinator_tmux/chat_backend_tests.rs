@@ -5,7 +5,8 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use boss_engine_coordinator_chat::{
-    ChatService, Direction, GenerationStore, HostEndpoint, ServiceTuning, WireRecord, read_intent_file_if_exists,
+    ChatService, Direction, GenerationStore, HostEndpoint, RetentionPolicy, ServiceTuning, WireRecord,
+    read_intent_file_if_exists,
 };
 use boss_protocol::{
     CoordinatorBackend, CoordinatorChatAuthState, CoordinatorChatConnectionPhase, CoordinatorRecreateReason,
@@ -23,8 +24,8 @@ use super::{
     ChatHealth, ChatLaunchContext, ChatPreflightProbe, ChatPreflightResult, ChatReplacementCause,
     ChatReplacementObserver, build_agent_host_launch_command, build_initialize_request, build_session_new_request,
     chat_generation_store_root, chat_host_socket_path, initialize_acp_session, inspect_chat_health, parse_semver,
-    private_initial_prompt_path, reject_claude_temp_session_dir, validate_initialize_result,
-    validate_session_new_result,
+    private_initial_prompt_path, prune_generations_after_with_policy, reject_claude_temp_session_dir,
+    validate_initialize_result, validate_session_new_result,
 };
 use crate::work::{CoordinatorDriver, WorkDb};
 
@@ -1529,4 +1530,50 @@ async fn restart_adoption_with_codex_keeps_healthy_host() {
     assert_eq!(inspect_chat_health(&adopted).await, ChatHealth::Healthy);
     assert_host_not_closed_or_killed(&host);
     adopted.shutdown().await;
+}
+
+#[tokio::test]
+async fn queued_prune_spares_a_later_retry_generation_under_size_pressure() {
+    let dir = tempfile::tempdir().unwrap();
+    let store_root = dir.path().join("generations");
+    let store = GenerationStore::new(&store_root);
+    let old = store.create().unwrap();
+    std::fs::write(old.wire_path(), vec![b'a'; 128]).unwrap();
+
+    let barrier = Arc::new(tokio::sync::Mutex::new(()));
+    let held = barrier.clone().lock_owned().await;
+
+    let initial = store.create().unwrap();
+    std::fs::write(initial.wire_path(), vec![b'b'; 128]).unwrap();
+    let policy = RetentionPolicy {
+        max_age: Duration::from_secs(3600),
+        max_total_bytes: 64,
+    };
+    let initial_prune =
+        prune_generations_after_with_policy(barrier.clone(), store_root.clone(), initial.id().to_owned(), policy);
+
+    let retry = store.create().unwrap();
+    let retry_payload = vec![b'c'; 256];
+    std::fs::write(retry.wire_path(), &retry_payload).unwrap();
+    let retry_prune =
+        prune_generations_after_with_policy(barrier.clone(), store_root.clone(), retry.id().to_owned(), policy);
+
+    drop(held);
+    initial_prune.await.unwrap();
+    retry_prune.await.unwrap();
+
+    assert!(!old.dir().exists(), "old generation before initial should be pruned");
+    assert!(
+        !initial.dir().exists(),
+        "initial generation before retry should be pruned by retry's prune"
+    );
+    assert!(
+        retry.dir().exists(),
+        "later retry generation must survive all queued prunes"
+    );
+    assert_eq!(
+        std::fs::read(retry.wire_path()).unwrap(),
+        retry_payload,
+        "retry generation history file must survive intact"
+    );
 }

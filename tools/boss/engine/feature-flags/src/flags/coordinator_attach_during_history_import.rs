@@ -7,7 +7,7 @@ pub const SPEC: FeatureFlagSpec = FeatureFlagSpec {
     name: COORDINATOR_ATTACH_DURING_HISTORY_IMPORT_FLAG,
     description: "Attach an existing coordinator while startup history imports run. DEFAULT ON. \
         Turn off to make subsequent app attachments wait for archival again. \
-        Creating chat generations always waits so retention cannot delete unarchived journals. \
+        Retention of old chat generations waits separately so it cannot delete unarchived journals. \
         Replacing or clearing a chat service still waits for its archive worker during import.",
     category: "coordinator",
     default_enabled: true,

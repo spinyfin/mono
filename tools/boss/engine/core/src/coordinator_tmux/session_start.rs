@@ -242,6 +242,9 @@ pub(super) async fn start_new(
         }
         bail!("coordinator session was created but its metadata intent was replaced");
     }
+    if instance_id == boss_protocol::MAIN_COORDINATOR_INSTANCE_ID {
+        crate::startup_timing::finish_engine_to_coordinator("engine_start_to_launch");
+    }
     seed_prompt_nudge_baseline_for_instance(work_db, instance_id, working_directory);
     let persisted = work_db.coordinator_tmux_record_for_instance(instance_id).ok().flatten();
     let default_src = effort.map_or("driver_default", |_| "coordinator_setting");

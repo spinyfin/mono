@@ -554,6 +554,11 @@ pub(super) fn all() -> Vec<Migration> {
             apply: schema_coordinator_history::migrate,
         },
         Migration {
+            id: schema_coordinator_history_import_markers::MIGRATION_ID.into(),
+            legacy_version: None,
+            apply: schema_coordinator_history_import_markers::migrate,
+        },
+        Migration {
             id: schema_coordinator_history_instance::MIGRATION_ID.into(),
             legacy_version: None,
             apply: schema_coordinator_history_instance::migrate,

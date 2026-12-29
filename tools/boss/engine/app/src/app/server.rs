@@ -8,6 +8,7 @@ use super::*;
 mod client_grpc;
 
 pub async fn run(cli: Cli, credentials: Credentials) -> Result<()> {
+    boss_engine_runtime::startup_timing::begin_engine_to_coordinator();
     let socket_path = cli
         .socket_path
         .as_deref()

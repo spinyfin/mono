@@ -903,6 +903,10 @@ impl ServerState {
             .maybe_generation_store_root_override(instance_paths.generation_store_root.clone())
             .maybe_live_service(live_service)
             .history_import_barrier(self.coordinator.history_import_lock.clone())
+            .launch_ahead_of_history_import(
+                self.feature_flags
+                    .is_enabled(boss_feature_flags::COORDINATOR_LAUNCH_AHEAD_OF_HISTORY_IMPORT_FLAG),
+            )
             .replacement_observer(Arc::new(AppChatReplacementObserver {
                 state: Arc::downgrade(self),
                 instance_id: instance_id.to_owned(),

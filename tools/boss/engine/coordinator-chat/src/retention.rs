@@ -275,6 +275,23 @@ impl GenerationStore {
     /// `live_id`, and never anything in the root that is not a generation
     /// directory.
     pub fn prune(&self, live_id: &str, policy: &RetentionPolicy, now: SystemTime) -> io::Result<PruneReport> {
+        self.prune_matching(policy, now, |id| id != live_id)
+    }
+
+    /// Removes the generations created before `live_id` that `policy` says to.
+    /// Never removes `live_id` or any generation created after it (such as a
+    /// retry generation started while a deferred prune was waiting), and never
+    /// anything in the root that is not a generation directory.
+    pub fn prune_before(&self, live_id: &str, policy: &RetentionPolicy, now: SystemTime) -> io::Result<PruneReport> {
+        self.prune_matching(policy, now, |id| id < live_id)
+    }
+
+    fn prune_matching(
+        &self,
+        policy: &RetentionPolicy,
+        now: SystemTime,
+        eligible: impl Fn(&str) -> bool,
+    ) -> io::Result<PruneReport> {
         let entries = match fs::read_dir(&self.root) {
             Ok(entries) => entries,
             Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(PruneReport::default()),
@@ -287,7 +304,7 @@ impl GenerationStore {
             let Some(id) = entry.file_name().to_str().map(str::to_owned) else {
                 continue;
             };
-            if id == live_id || !is_generation_id(&id) || !entry.file_type()?.is_dir() {
+            if !eligible(&id) || !is_generation_id(&id) || !entry.file_type()?.is_dir() {
                 continue;
             }
             let footprint = match footprint(&entry.path()) {

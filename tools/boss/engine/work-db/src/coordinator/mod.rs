@@ -4,6 +4,7 @@ pub(crate) mod coordinator_chat_clear;
 pub(crate) mod coordinator_guidance_cache;
 pub(crate) mod coordinator_handoff_store;
 pub(crate) mod coordinator_history;
+pub(crate) mod coordinator_history_import_markers;
 pub(crate) mod coordinator_history_retention;
 pub(crate) mod coordinator_threads;
 pub(crate) mod coordinator_tmux;
