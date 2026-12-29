@@ -247,6 +247,7 @@ def collect_one(repo, config, state):
             git_dir, commit, config["scc"], repo["exclude"], policy_commit=commit,
         )
         languages = count_lib.with_zero_languages(languages, entry.get("languages"))
+        previous_counted_at = entry.get("counted_at")
         entry.update({
             "ok": True,
             "error": None,
@@ -255,7 +256,7 @@ def collect_one(repo, config, state):
             "languages": languages,
             "attempted_at": now,
         })
-        entry.setdefault("first_counted_at", now)
+        entry.setdefault("first_counted_at", previous_counted_at or now)
     except REPO_ERRORS as error:
         message = redact(str(error), repo)
         if not message.startswith(repo["name"] + ":"):
@@ -286,14 +287,10 @@ def escape_label(value):
     return value.replace("\\", "\\\\").replace("\n", "\\n").replace('"', '\\"')
 
 
-def metrics_text(state, now=None, allowed_repos=None):
+def metrics_text(state, now=None):
     """Prometheus text for the last successful counts, including failed repos."""
     now = int(time.time() if now is None else now)
-    repos = sorted(
-        (name, entry)
-        for name, entry in state.get("repos", {}).items()
-        if allowed_repos is None or name in allowed_repos
-    )
+    repos = sorted(state.get("repos", {}).items())
     lines = [
         "# HELP repo_code_lines Lines of code excluding comments and blanks.",
         "# TYPE repo_code_lines gauge",
@@ -358,8 +355,7 @@ def make_server(config):
 
         def snapshot(self):
             with lock:
-                allowed = {repo["name"] for repo in config["repositories"]}
-                return metrics_text(load_state(config), allowed_repos=allowed)
+                return metrics_text(load_state(config))
 
     return Server((host, port), MetricsHandler)
 

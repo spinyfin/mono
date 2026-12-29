@@ -209,13 +209,13 @@
           "type": "prometheus",
           "uid": "repo-metrics"
         },
-        "definition": "label_values(repo_code_up, repo)",
+        "definition": "label_values({__name__=~\"repo_code_(lines|up)\"}, repo)",
         "hide": 2,
         "includeAll": true,
         "multi": true,
         "name": "repo",
         "query": {
-          "query": "label_values(repo_code_up, repo)",
+          "query": "label_values({__name__=~\"repo_code_(lines|up)\"}, repo)",
           "refId": "repo"
         },
         "refresh": 1,

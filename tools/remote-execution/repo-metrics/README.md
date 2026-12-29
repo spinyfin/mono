@@ -40,7 +40,7 @@ Gauges:
 - `repo_code_commit_info{repo,commit}` `1`
 - `repo_code_up{repo}` `0` or `1`
 
-Adding a repository is a config change: the dashboard repeats over `label_values(repo_code_up, repo)`.
+Adding a repository is a config change: the dashboard repeats over `label_values({__name__=~"repo_code_(lines|up)"}, repo)`.
 
 ## Counting
 
@@ -153,6 +153,7 @@ systemd-run --user --scope -p CPUWeight=1 -p IOWeight=1 \
   nice -n 19 ionice -c 3 \
   python3 ~/repo-metrics/repo_metrics.py --config ~/repo-metrics/repos.json backfill
 curl -X POST http://127.0.0.1:9091/-/reload
+systemctl --user start repo-metrics-collect.service
 ```
 
 `--metrics-only` counts and records progress without calling promtool.
@@ -177,6 +178,7 @@ systemd-run --user --scope -p CPUWeight=1 -p IOWeight=1 \
   nice -n 19 ionice -c 3 \
   python3 ~/repo-metrics/repo_metrics.py --config ~/repo-metrics/repos.json backfill
 curl -X POST http://127.0.0.1:9091/-/reload
+systemctl --user start repo-metrics-collect.service
 ```
 
 ## Dashboard

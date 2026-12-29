@@ -8,6 +8,7 @@ from urllib.request import urlopen
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import socket
 import subprocess
@@ -295,17 +296,6 @@ class MetricsTextTest(unittest.TestCase):
         self.assertIn('repo_code_commit_info{repo="alpha",commit="abc"} 1', text)
         self.assertIn('repo_code_up{repo="alpha"} 0', text)
 
-    def test_filters_out_unconfigured_repositories(self):
-        state = {
-            "repos": {
-                "alpha": {"ok": True, "commit": "abc", "counted_at": 1700000000, "languages": {"Python": 4}},
-                "removed": {"ok": True, "commit": "def", "counted_at": 1700000000, "languages": {"Rust": 9}},
-            }
-        }
-        text = repo_metrics.metrics_text(state, now=1700000100, allowed_repos={"alpha"})
-        self.assertIn('repo="alpha"', text)
-        self.assertNotIn('repo="removed"', text)
-
     def test_backfill_samples_use_scrape_labels(self):
         lines = repo_metrics.openmetrics_samples("alpha", {"Python": 4}, 1700000000)
         self.assertEqual(len(lines), 1)
@@ -468,6 +458,37 @@ class CollectTest(unittest.TestCase):
         self.assertEqual(set(state["repos"]), {"alpha"})
         persisted = repo_metrics.load_state(config)
         self.assertEqual(set(persisted["repos"]), {"alpha"})
+
+    def test_running_server_exports_added_and_renamed_repos_without_restart(self):
+        other = self.home / "other"
+        other.mkdir()
+        init_repo(other, {"src/lib.rs": "fn main() {}\n"})
+        config = self.config_for([
+            {"name": "alpha", "url": str(self.src), "branch": "main"},
+        ])
+        repo_metrics.collect(config)
+        server = repo_metrics.make_server(config)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        port = server.server_address[1]
+
+        def scrape():
+            return urlopen(f"http://127.0.0.1:{port}/metrics", timeout=10).read().decode()
+
+        initial = scrape()
+        self.assertIn('repo="alpha"', initial)
+
+        updated = self.config_for([
+            {"name": "alpha-renamed", "url": str(self.src), "branch": "main"},
+            {"name": "beta", "url": str(other), "branch": "main"},
+        ])
+        repo_metrics.collect(updated)
+        after = scrape()
+        self.assertIn('repo="alpha-renamed"', after)
+        self.assertIn('repo="beta"', after)
+        self.assertNotIn('repo="alpha"', after)
 
 
 @unittest.skipUnless(SCC and PROMTOOL, "scc or promtool missing")
@@ -671,6 +692,36 @@ class BackfillTest(unittest.TestCase):
         imported_days = set(imported["repos"]["alpha"].keys())
         self.assertTrue(imported_days)
         self.assertTrue(all(day < first_day for day in imported_days))
+
+    def test_collect_preserves_legacy_counted_at_as_first_counted_at(self):
+        legacy_dt = datetime.now(timezone.utc).replace(
+            hour=12, minute=0, second=0, microsecond=0,
+        ) - timedelta(days=4)
+        later_dt = legacy_dt + timedelta(days=2)
+        legacy_ts = int(legacy_dt.timestamp())
+        later_ts = int(later_dt.timestamp())
+        repo_metrics.save_state(self.config, {
+            "repos": {
+                "alpha": {
+                    "ok": True,
+                    "commit": "initial",
+                    "counted_at": legacy_ts,
+                    "languages": {"Python": 1},
+                }
+            }
+        })
+        with patch.object(repo_metrics.time, "time", return_value=later_ts):
+            repo_metrics.collect(self.config)
+        state_entry = repo_metrics.load_state(self.config)["repos"]["alpha"]
+        self.assertEqual(state_entry["first_counted_at"], legacy_ts)
+        self.assertEqual(state_entry["counted_at"], later_ts)
+        repo_metrics.backfill(self.config, load_blocks=True)
+        imported = repo_metrics.load_imported(self.config)
+        self.assertEqual(imported["meta"]["alpha"]["cutoff"], legacy_ts)
+        legacy_day = legacy_dt.date().isoformat()
+        imported_days = set(imported["repos"]["alpha"].keys())
+        self.assertTrue(imported_days)
+        self.assertTrue(all(day < legacy_day for day in imported_days))
 
     def test_failed_backfill_continues_exits_nonzero_and_logs_redacted_stderr(self):
         other = self.home / "other"
@@ -998,16 +1049,22 @@ class InstallerTest(unittest.TestCase):
         self.assertEqual('{"repos":{"mono":{"ok":true}}}\n', state.read_text())
         self.assertTrue((self.directory / "repo_metrics.py").is_file())
         self.assertTrue((self.directory / "scc").is_file())
-        unit = (self.home / ".config/systemd/user/repo-metrics.service").read_text()
-        self.assertIn("%h/repo-metrics/repo_metrics.py", unit)
-        self.assertIn("%h/repo-metrics/repos.json", unit)
-        collect = (self.home / ".config/systemd/user/repo-metrics-collect.service").read_text()
-        self.assertIn("%h/repo-metrics/repo_metrics.py", collect)
-        self.assertIn("%h/repo-metrics/repos.json", collect)
-        prometheus = (self.home / ".config/systemd/user/repo-metrics-prometheus.service").read_text()
-        self.assertIn("%h/repo-metrics/prometheus.yml", prometheus)
-        self.assertIn("%h/repo-metrics/prometheus-data", prometheus)
-        self.assertTrue((self.home / ".config/systemd/user/repo-metrics-collect.timer").is_file())
+        unit_dir = self.home / ".config/systemd/user"
+        config = repo_metrics.load_config(self.directory / "repos.json")
+        tsdb_paths = set()
+        found_refs = 0
+        for unit_path in sorted(unit_dir.glob("repo-metrics*.service")):
+            text = unit_path.read_text()
+            for match in re.finditer(r"(--storage\.tsdb\.path=)?%h/(repo-metrics/[^\s\"']+)", text):
+                found_refs += 1
+                resolved = self.home / match.group(2)
+                if match.group(1):
+                    tsdb_paths.add(resolved.resolve())
+                else:
+                    self.assertTrue(resolved.is_file(), f"{unit_path.name}: missing {resolved}")
+        self.assertGreater(found_refs, 0)
+        self.assertEqual({config["prometheus_data"].resolve()}, tsdb_paths)
+        self.assertTrue((unit_dir / "repo-metrics-collect.timer").is_file())
         shipped = (self.directory / "prometheus.yml").read_text()
         self.assertNotIn("job_name: prometheus", shipped)
 

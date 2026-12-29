@@ -351,13 +351,14 @@ class DashboardsTest(unittest.TestCase):
         self.assertIsNotNone(listen_match)
         self.assertEqual(f"http://{listen_match.group(1)}", ds_url)
 
-        variables = dash["templating"]["list"]
-        self.assertEqual(1, len(variables))
-        var = variables[0]
-        self.assertEqual("query", var["type"])
-        self.assertIn("label_values(repo_code_up, repo)", str(var["query"]))
         row = next(p for p in dash["panels"] if p["type"] == "row")
-        self.assertEqual(var["name"], row["repeat"])
+        variables = {v["name"]: v for v in dash["templating"]["list"]}
+        self.assertIn(row["repeat"], variables)
+        var = variables[row["repeat"]]
+        self.assertEqual("query", var["type"])
+        expected_query = 'label_values({__name__=~"repo_code_(lines|up)"}, repo)'
+        self.assertEqual(expected_query, var["definition"])
+        self.assertEqual(expected_query, var["query"]["query"])
         metric_uids = {
             (p.get("datasource") or {}).get("uid")
             for p in dash["panels"]
