@@ -5,13 +5,10 @@ edition = "2024"
 
 [dependencies]
 boss-merge-request = { path = "../merge-request" }
-boss-engine-test-support = { path = "../engine-test-support", optional = true }
 boss-client-auth = { path = "../client-auth" }
 boss-client-grpc = { path = "../client-grpc" }
 boss-client-operator = { path = "../client-operator" }
 boss-worker-processes = { path = "../../worker-processes", optional = true }
-boss-engine-app-test-support = { path = "../app-test-support", optional = true }
-tempfile = { workspace = true, optional = true }
 boss-rpc-handler-context = { path = "../rpc-handler-context" }
 boss-rpc-read-admission = { path = "../rpc-read-admission" }
 boss-rpc-reporting = { path = "../rpc-reporting" }
@@ -104,9 +101,6 @@ sha2 = { workspace = true }
 
 [features]
 test-support = [
-  "dep:boss-engine-app-test-support",
-  "dep:boss-engine-test-support",
-  "dep:tempfile",
   "dep:boss-worker-processes",
   "boss-engine-completion/test-support",
   "boss-engine-live-worker-state/test-support",

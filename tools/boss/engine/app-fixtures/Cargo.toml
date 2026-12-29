@@ -1,0 +1,28 @@
+[package]
+name = "boss-engine-app-fixtures"
+version.workspace = true
+edition.workspace = true
+workspace = "../../../.."
+
+[dependencies]
+anyhow = { workspace = true }
+async-trait = { workspace = true }
+boss-engine-app = { path = "../app", features = ["test-support"] }
+boss-engine-app-test-support = { path = "../app-test-support" }
+boss-engine-completion = { path = "../completion", features = ["test-support"] }
+boss-engine-coordinator-chat = { path = "../coordinator-chat" }
+boss-engine-driver = { path = "../driver" }
+boss-engine-live-worker-state = { path = "../live-worker-state", features = ["test-support"] }
+boss-engine-runtime = { path = "../core/runtime", features = ["test-support"] }
+boss-engine-test-support = { path = "../engine-test-support" }
+boss-event-bus = { path = "../event-bus" }
+boss-execution-contracts = { path = "../execution-contracts", features = ["test-support"] }
+boss-feature-flags = { path = "../feature-flags" }
+boss-protocol = { path = "../../protocol" }
+boss-rpc-session-queue = { path = "../rpc-session-queue", features = ["test-support"] }
+boss-tmux = { path = "../../tmux" }
+boss-work-db = { path = "../work-db", features = ["test-support"] }
+libc = { workspace = true }
+serde_json = { workspace = true }
+tempfile = { workspace = true }
+tokio = { workspace = true, features = ["full"] }

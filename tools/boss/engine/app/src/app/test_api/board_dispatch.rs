@@ -11,6 +11,7 @@ impl TestServer {
         super::super::dispatch_focus::restore_persisted_dispatch_focus(&self.inner);
     }
 
+    #[cfg(test)]
     pub fn try_from_config(cfg: Arc<RuntimeConfig>) -> Result<Self> {
         let inner = ServerState::new_arc_with_credentials(
             cfg,
@@ -52,6 +53,7 @@ impl TestServer {
     }
 }
 
+#[cfg(test)]
 pub fn test_server_state_with_pr_state_checker(
     checker: Arc<dyn boss_work_db::PrStateChecker>,
 ) -> (TestServer, tempfile::TempDir) {
@@ -62,4 +64,5 @@ pub fn restore_persisted_dispatch_pause(db: &WorkDb, coordinator: &ExecutionCoor
     super::super::handler_helpers::restore_persisted_dispatch_pause(db, coordinator)
 }
 
+#[cfg(test)]
 pub use boss_engine_app_test_support::worker_helpers::register_idle_worker_handles;
