@@ -106,7 +106,7 @@ enum OwnerQuestionFormatting {
 }
 
 /// Top section(s) of `WorkItemDetailSheet` showing resolved-while-open notices
-/// and one full read-only block per open question.
+/// and one full block per open question.
 struct OwnerQuestionsSectionsView: View {
     let questions: [Boss_Client_V1_OwnerQuestion]
     let resolvedTitles: [String]
@@ -161,7 +161,7 @@ private struct OwnerQuestionResolvedBannerView: View {
     }
 }
 
-/// Full read-only question block mirroring `OperatorQuestionFullView` and
+/// Full question block mirroring `OperatorQuestionFullView` and
 /// `OperatorQuestionContent` (`tools/boss/app-macos/Sources/WorkBoardCardOperatorQuestion.swift`).
 struct OwnerQuestionBlockView: View {
     let question: Boss_Client_V1_OwnerQuestion
@@ -432,8 +432,12 @@ struct OwnerQuestionBlockView: View {
                     Button("Try again") { controller.retry(question) }
                         .font(.footnote.weight(.semibold))
                 }
-            case .alreadyAnswered:
-                Label("This was already answered on another device.", systemImage: "checkmark.circle")
+            case .alreadyAnswered(let recorded):
+                Label(
+                    recorded.map { "This question was already answered. Recorded answer: \($0)" }
+                        ?? "This was already answered on another device.",
+                    systemImage: "checkmark.circle"
+                )
                     .font(.footnote)
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)

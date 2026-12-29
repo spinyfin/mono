@@ -18,6 +18,9 @@ private final class DynamicQuestionTransport: BoardTransport, Sendable {
     private let answerOutcome = Mutex(Boss_Client_V1_OwnerQuestionAnswerOutcome.accepted)
     private let answerError = Mutex<RPCError?>(nil)
     private let holdAnswer = Mutex(false)
+    private let answers = Mutex<[Boss_Client_V1_OwnerQuestionAnswer]>([])
+    private let recordedAnswer = Mutex<Boss_Client_V1_OwnerQuestionAnswer?>(nil)
+    private let workItem = Mutex<Boss_Client_V1_WorkItem?>(nil)
 
     init(
         initialCapabilities: Set<String> = [],
@@ -37,6 +40,28 @@ private final class DynamicQuestionTransport: BoardTransport, Sendable {
 
     var recordedAnswerQuestionIDs: [String] {
         answerCalls.withLock { $0 }
+    }
+
+    var sentAnswers: [Boss_Client_V1_OwnerQuestionAnswer] {
+        answers.withLock { $0 }
+    }
+
+    func setRecordedAnswer(_ answer: Boss_Client_V1_OwnerQuestionAnswer?) {
+        recordedAnswer.withLock { $0 = answer }
+    }
+
+    func setWorkItemOpenQuestions(_ questionIDs: [String]?) {
+        workItem.withLock { stored in
+            stored = questionIDs.map { ids in
+                var item = Boss_Client_V1_WorkItem()
+                item.ownerQuestions = ids.map { id in
+                    var question = Boss_Client_V1_OwnerQuestion()
+                    question.questionID = id
+                    return question
+                }
+                return item
+            }
+        }
     }
 
     func setAnswerOutcome(_ outcome: Boss_Client_V1_OwnerQuestionAnswerOutcome) {
@@ -91,6 +116,9 @@ private final class DynamicQuestionTransport: BoardTransport, Sendable {
     }
 
     func getWorkItem(workItemID: String) async throws -> Boss_Client_V1_WorkItem {
+        if let item = workItem.withLock({ $0 }) {
+            return item
+        }
         throw RPCError(code: .notFound, message: "missing \(workItemID)")
     }
 
@@ -98,7 +126,7 @@ private final class DynamicQuestionTransport: BoardTransport, Sendable {
         questionID: String,
         answer: Boss_Client_V1_OwnerQuestionAnswer
     ) async throws -> Boss_Client_V1_AnswerOwnerQuestionResponse {
-        let _ = answer
+        answers.withLock { $0.append(answer) }
         answerCalls.withLock { $0.append(questionID) }
         if let error = answerError.withLock({ $0 }) {
             throw error
@@ -109,6 +137,9 @@ private final class DynamicQuestionTransport: BoardTransport, Sendable {
         var response = Boss_Client_V1_AnswerOwnerQuestionResponse()
         response.questionID = questionID
         response.outcome = answerOutcome.withLock { $0 }
+        if let recorded = recordedAnswer.withLock({ $0 }) {
+            response.recordedAnswer = recorded
+        }
         return response
     }
 }
@@ -487,7 +518,7 @@ final class OwnerQuestionsTests: XCTestCase {
         transport.setAnswerOutcome(.alreadyAnswered)
         controller.applyCapturePhase(.idle, questionID: "oq-1")
         controller.choose(question, label: "Yes")
-        try await waitUntil { controller.phase(for: "oq-1") == .alreadyAnswered }
+        try await waitUntil { controller.phase(for: "oq-1") == .alreadyAnswered(recorded: nil) }
 
         transport.setAnswerOutcome(.noLongerOpen)
         controller.applyCapturePhase(.idle, questionID: "oq-1")
@@ -509,6 +540,153 @@ final class OwnerQuestionsTests: XCTestCase {
     }
 
     @MainActor
+    private func makeAnswerController(
+        _ transport: DynamicQuestionTransport
+    ) -> AnswerOwnerQuestionController {
+        let board = WorkBoardViewModel(selectionStore: MemoryProductSelectionStore(), transport: transport)
+        let controller = AnswerOwnerQuestionController(rootID: "rev-1", board: board)
+        controller.applyCapability(true)
+        return controller
+    }
+
+    private func yesNoQuestion(confirms: Bool = false) -> Boss_Client_V1_OwnerQuestion {
+        var question = Boss_Client_V1_OwnerQuestion()
+        question.questionID = "oq-1"
+        question.kind = .yesNo
+        var yes = Boss_Client_V1_OwnerQuestionAnswerChoice()
+        yes.label = "Yes"
+        yes.needsConfirmation = confirms
+        yes.confirmationEffect = confirms ? "This merges the pull request." : ""
+        question.answerChoices = [yes]
+        return question
+    }
+
+    private func perItemQuestion() -> Boss_Client_V1_OwnerQuestion {
+        var question = Boss_Client_V1_OwnerQuestion()
+        question.questionID = "oq-1"
+        question.kind = .perItemChoice
+        question.choices = ["Fix", "Accept"]
+        question.bulkLabels = ["Fix all", "Accept all"]
+        question.choiceItems = ["a", "b"].map { id in
+            var item = Boss_Client_V1_OwnerQuestionChoiceItem()
+            item.id = id
+            item.label = id.uppercased()
+            return item
+        }
+        return question
+    }
+
+    func testDismissingTheDialogBeforeConfirmStillSendsExactlyOnce() async throws {
+        let transport = DynamicQuestionTransport()
+        let controller = makeAnswerController(transport)
+        controller.choose(yesNoQuestion(confirms: true), label: "Yes")
+        let pending = try XCTUnwrap(controller.pendingConfirmation)
+
+        controller.isShowingConfirmation = false
+        await controller.confirm(pending)
+        await controller.confirm(pending)
+
+        XCTAssertEqual(transport.recordedAnswerQuestionIDs, ["oq-1"])
+        XCTAssertEqual(controller.phase(for: "oq-1"), .sent)
+    }
+
+    func testLostReplyWithQuestionStillOpenReportsNotSaved() async throws {
+        let transport = DynamicQuestionTransport()
+        let controller = makeAnswerController(transport)
+        transport.setAnswerError(RPCError(code: .unavailable, message: "gone"))
+        controller.choose(yesNoQuestion(), label: "Yes")
+        try await waitUntil { controller.phase(for: "oq-1") == .connectionLost }
+
+        transport.setWorkItemOpenQuestions(["oq-1"])
+        await controller.reconcileAfterUnknownOutcome()
+
+        XCTAssertEqual(
+            controller.phase(for: "oq-1"),
+            .failed(AnswerOwnerQuestionController.notSavedMessage)
+        )
+        XCTAssertTrue(controller.buttonsEnabled(for: "oq-1"))
+    }
+
+    func testLostReplyWithQuestionGoneDoesNotClaimItWasSent() async throws {
+        let transport = DynamicQuestionTransport()
+        let controller = makeAnswerController(transport)
+        transport.setAnswerError(RPCError(code: .unavailable, message: "gone"))
+        transport.setWorkItemOpenQuestions([])
+        controller.choose(yesNoQuestion(), label: "Yes")
+
+        try await waitUntil { controller.phase(for: "oq-1") == .noLongerOpen }
+    }
+
+    func testQuestionLeavingTheStreamAfterLostReplyIsNotMarkedSent() async throws {
+        let transport = DynamicQuestionTransport()
+        let controller = makeAnswerController(transport)
+        transport.setAnswerError(RPCError(code: .unavailable, message: "gone"))
+        controller.choose(yesNoQuestion(), label: "Yes")
+        try await waitUntil { controller.phase(for: "oq-1") == .connectionLost }
+
+        controller.observeLiveQuestions([], streamCaughtUp: true)
+
+        XCTAssertEqual(controller.phase(for: "oq-1"), .noLongerOpen)
+    }
+
+    func testRetryResendsTheSameAnswerAndAMatchingRecordedAnswerCountsAsSent() async throws {
+        let transport = DynamicQuestionTransport()
+        let controller = makeAnswerController(transport)
+        let question = yesNoQuestion()
+        transport.setAnswerError(RPCError(code: .unavailable, message: "gone"))
+        controller.choose(question, label: "Yes")
+        try await waitUntil { controller.phase(for: "oq-1") == .connectionLost }
+
+        let first = try XCTUnwrap(transport.sentAnswers.first)
+        transport.setAnswerError(nil)
+        transport.setAnswerOutcome(.alreadyAnswered)
+        transport.setRecordedAnswer(first)
+        controller.retry(question)
+
+        try await waitUntil { controller.phase(for: "oq-1") == .sent }
+        XCTAssertEqual(transport.sentAnswers, [first, first])
+    }
+
+    func testADifferentRecordedAnswerIsNamed() async throws {
+        let transport = DynamicQuestionTransport()
+        let controller = makeAnswerController(transport)
+        var recorded = Boss_Client_V1_OwnerQuestionAnswer()
+        recorded.yesNo = false
+        transport.setAnswerOutcome(.alreadyAnswered)
+        transport.setRecordedAnswer(recorded)
+        controller.choose(yesNoQuestion(), label: "Yes")
+
+        try await waitUntil { controller.phase(for: "oq-1") == .alreadyAnswered(recorded: "No") }
+    }
+
+    func testSubmitFindingsStaysDisabledUntilEveryFindingHasAChoice() async throws {
+        let transport = DynamicQuestionTransport()
+        let controller = makeAnswerController(transport)
+        let question = perItemQuestion()
+
+        XCTAssertFalse(controller.canSubmitFindings(question))
+        controller.setFindingChoice(questionID: "oq-1", itemID: "a", choice: "Fix")
+        XCTAssertFalse(controller.canSubmitFindings(question))
+        controller.submitFindings(question)
+        XCTAssertEqual(controller.phase(for: "oq-1"), .idle)
+        controller.setFindingChoice(questionID: "oq-1", itemID: "b", choice: "Accept")
+        XCTAssertTrue(controller.canSubmitFindings(question))
+        controller.submitFindings(question)
+
+        try await waitUntil { controller.phase(for: "oq-1") == .sent }
+        XCTAssertEqual(transport.sentAnswers.map(\.perItem.choices), [["a": "Fix", "b": "Accept"]])
+    }
+
+    func testBulkButtonSendsItsChoiceForEveryFinding() async throws {
+        let transport = DynamicQuestionTransport()
+        let controller = makeAnswerController(transport)
+
+        controller.chooseBulk(perItemQuestion(), bulkLabel: "Accept all")
+
+        try await waitUntil { controller.phase(for: "oq-1") == .sent }
+        XCTAssertEqual(transport.sentAnswers.map(\.perItem.choices), [["a": "Accept", "b": "Accept"]])
+    }
+
     func testAnswerControllerConfirmsOnlyWhenEngineMarksTheChoice() async throws {
         let transport = DynamicQuestionTransport(
             initialCapabilities: [BoardCapabilities.answerOwnerQuestions]

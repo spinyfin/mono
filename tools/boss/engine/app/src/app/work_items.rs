@@ -209,7 +209,10 @@ pub(super) async fn handle_operator_question(ctx: Dispatch, req: FrontendRequest
             Err(super::operator_question_answer::OperatorQuestionAnswerError::Protocol(error)) => {
                 send_response(&sink, &request_id, FrontendEvent::OperatorQuestionError { error });
             }
-            Err(super::operator_question_answer::OperatorQuestionAnswerError::Work(err)) => {
+            Err(
+                super::operator_question_answer::OperatorQuestionAnswerError::Work(err)
+                | super::operator_question_answer::OperatorQuestionAnswerError::CiRerunProvider(err),
+            ) => {
                 send_work_error(&sink, &request_id, &err);
             }
         }

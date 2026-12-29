@@ -730,8 +730,11 @@ private struct WorkItemDetailLifecycleModifier: ViewModifier {
                     streamCaughtUp: board.isStreamLiveAndCaughtUp
                 )
             }
-            .onChange(of: board.isStreamLiveAndCaughtUp) { _, _ in
+            .onChange(of: board.isStreamLiveAndCaughtUp) { _, caughtUp in
                 detailModel.reconcileWithLiveStream()
+                if caughtUp {
+                    Task { await answerController.reconcileAfterUnknownOutcome() }
+                }
             }
             .onChange(of: board.hasOwnerQuestions) { _, enabled in
                 hasOwnerQuestionsCapability = enabled

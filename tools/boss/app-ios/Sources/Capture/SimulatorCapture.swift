@@ -184,7 +184,7 @@ final class SimulatorCapture {
             triggerAnswerSubmission: [.questionSending, .questionFailed, .questionConnectionLost].contains(scene),
             answerCapturePhase: {
                 switch scene {
-                case .questionAlreadyAnswered: return .alreadyAnswered
+                case .questionAlreadyAnswered: return .alreadyAnswered(recorded: nil)
                 case .questionNoLongerOpen: return .noLongerOpen
                 case .questionSending: return .sending
                 case .questionFailed: return .failed("That answer is not valid for this question.")

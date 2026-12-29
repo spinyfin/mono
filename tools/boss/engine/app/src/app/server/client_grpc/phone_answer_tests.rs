@@ -14,7 +14,7 @@ use boss_protocol::{
     OperatorAnswer, OperatorAnswerType, OperatorChoiceItem, OperatorChoiceOption, OperatorQuestion,
     OperatorQuestionStatus,
 };
-use boss_work_db::{FakePrStateChecker, PrOpenState};
+use boss_work_db::{FakePrStateChecker, PrOpenState, SCOPE_ACCEPT, SCOPE_FIX};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -340,7 +340,7 @@ async fn phone_answers_every_question_kind() {
                         source_label: None,
                     },
                 ],
-                choices: vec!["Fix".into(), "Accept".into()],
+                choices: vec![SCOPE_FIX.into(), SCOPE_ACCEPT.into()],
                 bulk_labels: vec!["Fix all".into(), "Accept all".into()],
                 subject: None,
             },
@@ -350,7 +350,7 @@ async fn phone_answers_every_question_kind() {
         &runtime,
         caller.clone(),
         &per_item.question_id,
-        per_item_proto(&[("F1", "Fix"), ("F2", "Accept")]),
+        per_item_proto(&[("F1", SCOPE_FIX), ("F2", SCOPE_ACCEPT)]),
     )
     .await;
     assert_eq!(response.outcome, i32::from(ClientOwnerQuestionAnswerOutcome::Accepted));
@@ -631,6 +631,32 @@ async fn dropped_connection_still_records_the_answer_and_starts_follow_on() {
     }
     let task = task_of(&state, &seeded.work_item_id);
     assert_eq!(task.last_status_actor, boss_protocol::LAST_STATUS_ACTOR_HUMAN);
+    // The follow-on run is created after the answer commits, by the same task
+    // the caller walked away from.
+    let executions = state.work_db.list_executions(Some(&seeded.work_item_id)).unwrap();
+    assert!(
+        executions.iter().any(|execution| execution.id != seeded.execution_id),
+        "no follow-on execution after the caller was dropped: {executions:?}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_work_item_id_is_not_accepted_as_a_question_id() {
+    let _serial = begin_phone_answer_test().await;
+    let (state, runtime, _dir) = setup_runtime();
+    let caller = pair_ios_caller(&runtime);
+    let seeded = park_with_question(&state, "Item id", yes_no_question("Ship it?"));
+
+    let response = answer(&runtime, caller, &seeded.work_item_id, yes_no_proto(true)).await;
+
+    assert_eq!(
+        response.outcome,
+        i32::from(ClientOwnerQuestionAnswerOutcome::NoLongerOpen)
+    );
+    assert_eq!(
+        record(&state, &seeded.work_item_id).status,
+        OperatorQuestionStatus::Open
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -724,11 +750,9 @@ async fn flag_off_returns_unimplemented_and_leaves_mac_and_questions_unaffected(
     );
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn get_work_item_overlays_bound_action_confirmation() {
-    let _serial = begin_phone_answer_test().await;
-    let (state, runtime, _dir) = setup_runtime();
-    let seeded = park_with_question(&state, "Bound stop", yes_no_question("Stop the worker?"));
+/// Store `payload` as the declaration that asked a `park_with_question` card,
+/// whose proposal id is "proposal".
+fn insert_asking_declaration(state: &ServerState, seeded: &SeededQuestion, payload: &str) {
     state
         .work_db
         .connect()
@@ -736,27 +760,63 @@ async fn get_work_item_overlays_bound_action_confirmation() {
         .execute(
             "INSERT INTO worker_proposals
              (id, execution_id, work_item_id, kind, payload_json, idempotency_key, state, created_at)
-             VALUES ('prop-stop', ?1, ?2, 'run_done', ?3, 'k-stop', 'applied', strftime('%s','now'))",
-            rusqlite::params![
-                seeded.execution_id,
-                seeded.work_item_id,
-                r#"{"answer_actions":[{"answer":"yes","action":{"kind":"stop_worker","item":"item-1"}}]}"#,
-            ],
+             VALUES ('proposal', ?1, ?2, 'run_done', ?3, 'k-stop', 'applied', strftime('%s','now'))",
+            rusqlite::params![seeded.execution_id, seeded.work_item_id, payload],
         )
         .unwrap();
+}
+
+async fn served_choices(runtime: &AppBoardRuntime, seeded: &SeededQuestion) -> Vec<(String, bool, String)> {
     let item = runtime.get_work_item(&seeded.work_item_id).await.unwrap();
-    let question = item
-        .owner_questions
+    item.owner_questions
         .iter()
         .find(|question| question.question_id == seeded.question_id)
-        .expect("open question on GetWorkItem");
-    let yes = question
+        .expect("open question on GetWorkItem")
         .answer_choices
         .iter()
-        .find(|choice| choice.label == "Yes")
-        .expect("Yes choice");
-    assert!(yes.needs_confirmation);
-    assert_eq!(yes.confirmation_effect, "This stops the worker.");
+        .map(|choice| {
+            (
+                choice.label.clone(),
+                choice.needs_confirmation,
+                choice.confirmation_effect.clone(),
+            )
+        })
+        .collect()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn get_work_item_overlays_bound_action_confirmation() {
+    let _serial = begin_phone_answer_test().await;
+    let (state, runtime, _dir) = setup_runtime();
+    let seeded = park_with_question(&state, "Bound stop", yes_no_question("Stop the worker?"));
+    insert_asking_declaration(
+        &state,
+        &seeded,
+        r#"{"answer_actions":[{"answer":"yes","action":{"kind":"stop_worker","item":"item-1"}}]}"#,
+    );
+
+    assert_eq!(
+        served_choices(&runtime, &seeded).await,
+        [
+            ("Yes".to_owned(), true, "This stops the worker.".to_owned()),
+            ("No".to_owned(), false, String::new()),
+        ]
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn unreadable_bound_actions_require_confirmation_for_every_answer() {
+    let _serial = begin_phone_answer_test().await;
+    let (state, runtime, _dir) = setup_runtime();
+    let seeded = park_with_question(&state, "Unreadable", yes_no_question("Stop the worker?"));
+    insert_asking_declaration(&state, &seeded, r#"{"answer_actions":"not a list"}"#);
+
+    let choices = served_choices(&runtime, &seeded).await;
+    assert_eq!(choices.len(), 2);
+    for (label, needs_confirmation, effect) in choices {
+        assert!(needs_confirmation, "{label} must not send on one tap");
+        assert_eq!(effect, "Boss could not check what this answer does.");
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

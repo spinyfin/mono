@@ -11,7 +11,7 @@
 use std::collections::BTreeSet;
 
 use boss_protocol::{
-    AnswerAction, AnswerOptionLabels, ChoiceDisposition, OperatorAnswerType, OperatorChoiceItem,
+    AnswerAction, AnswerCardKind, AnswerOptionLabels, ChoiceDisposition, OperatorAnswerType, OperatorChoiceItem,
     OperatorQuestionOriginalSnapshot, OperatorQuestionProvenance, OperatorQuestionProvenanceOrigin,
     OperatorQuestionSubject, OperatorQuestionView, OwnerAction, ScopeDeferralRecord, ScopeDeferralStatus, Task,
     TaskStatus,
@@ -271,10 +271,20 @@ pub fn owner_question_from_view(work_item_id: &str, question: &OperatorQuestionV
     }
 }
 
-pub(crate) const EFFECT_ARCHIVE: &str = "This archives the work.";
+/// The "no" button on a wait question. The apps compare this with the label
+/// they recommend, so the two must read the same.
+const NO_WAIT_LABEL: &str = "No, wait";
+const EFFECT_ARCHIVE: &str = "This archives the work.";
 pub(crate) const EFFECT_PARK: &str = "This parks the work.";
 pub(crate) const EFFECT_ARCHIVE_REVISION: &str = "This archives the revision.";
 pub(crate) const EFFECT_MERGE: &str = "This requests a merge.";
+const EFFECT_MERGE_PR: &str = "This approves the pull request and merges it once checks pass.";
+const EFFECT_LEAVE_IN_REVIEW: &str = "This leaves the pull request in review and does not merge it.";
+const EFFECT_FORCE_MERGE: &str = "This runs the conflict fix again, resolving the conflicts in place.";
+const EFFECT_REWRITE_ONTO_BASE: &str = "This archives the parked conflict fix and starts a rewrite on the new base.";
+const EFFECT_DECLINE_FOLLOWUP: &str = "This declines the follow-up and archives its task.";
+const EFFECT_DECLINE_DESIGN_FOLLOWUP: &str = "This declines the follow-up and archives its whole project.";
+const EFFECT_UNKNOWN: &str = "Boss could not check what this answer does.";
 pub(crate) const EFFECT_STOP_WORKER: &str = "This stops the worker.";
 pub(crate) const EFFECT_FILE_COUNT: &str = "This grants an exception to the file-count limit.";
 pub(crate) const EFFECT_PREREQUISITE: &str = "This parks this work until the other task is done.";
@@ -285,7 +295,9 @@ pub(crate) const EFFECT_PREREQUISITE: &str = "This parks this work until the oth
 pub fn answer_choices_from_view(question: &OperatorQuestionView) -> Vec<OwnerQuestionAnswerChoice> {
     match &question.answer_type {
         OperatorAnswerType::YesNo => yes_no_choices(None, None, None),
-        OperatorAnswerType::YesNoWait { .. } => yes_no_choices(None, None, Some(EFFECT_PREREQUISITE)),
+        OperatorAnswerType::YesNoWait { .. } => {
+            vec![choice("Yes", None), choice(NO_WAIT_LABEL, Some(EFFECT_PREREQUISITE))]
+        }
         OperatorAnswerType::CreatePrerequisiteTask {
             name,
             brief,
@@ -318,6 +330,42 @@ pub fn answer_choices_from_view(question: &OperatorQuestionView) -> Vec<OwnerQue
             }
         }
         OperatorAnswerType::PerItemChoice { choices, .. } => choices.iter().map(|label| choice(label, None)).collect(),
+    }
+}
+
+/// Overlay the effects that follow from which decision card this is, on top
+/// of the marks its option dispositions already gave.
+pub fn apply_card_confirmations(question: &mut OwnerQuestion, card: &AnswerCardKind) {
+    match card {
+        AnswerCardKind::Plain => {}
+        AnswerCardKind::MergeDecision {
+            merge_label,
+            leave_label,
+        } => {
+            upsert_choice(question, merge_label, EFFECT_MERGE_PR);
+            upsert_choice(question, leave_label, EFFECT_LEAVE_IN_REVIEW);
+        }
+        AnswerCardKind::ForwardedFollowup { design_project } => {
+            let effect = if *design_project {
+                EFFECT_DECLINE_DESIGN_FOLLOWUP
+            } else {
+                EFFECT_DECLINE_FOLLOWUP
+            };
+            for label in labels_for_bound_answer(question, "no") {
+                upsert_choice(question, &label, effect);
+            }
+        }
+    }
+}
+
+/// Require confirmation for every answer: used when the card behind the
+/// question could not be read, so no answer is known to be harmless.
+pub fn mark_answer_effects_unknown(question: &mut OwnerQuestion) {
+    for choice in &mut question.answer_choices {
+        if !choice.needs_confirmation {
+            choice.needs_confirmation = true;
+            choice.confirmation_effect = EFFECT_UNKNOWN.to_owned();
+        }
     }
 }
 
@@ -363,8 +411,12 @@ fn confirmation_for_disposition(disposition: ChoiceDisposition) -> Option<&'stat
         ChoiceDisposition::Archive => Some(EFFECT_ARCHIVE),
         ChoiceDisposition::Park => Some(EFFECT_PARK),
         ChoiceDisposition::ArchiveRevision => Some(EFFECT_ARCHIVE_REVISION),
-        ChoiceDisposition::ForceMerge => Some(EFFECT_MERGE),
-        _ => None,
+        ChoiceDisposition::ForceMerge => Some(EFFECT_FORCE_MERGE),
+        ChoiceDisposition::RewriteOntoBase => Some(EFFECT_REWRITE_ONTO_BASE),
+        ChoiceDisposition::Resume
+        | ChoiceDisposition::RemoveDependency
+        | ChoiceDisposition::Restart
+        | ChoiceDisposition::RetryCi => None,
     }
 }
 
@@ -373,7 +425,7 @@ fn confirmation_for_owner_action(action: &OwnerAction) -> Option<&'static str> {
         OwnerAction::ArchiveRevision { .. } => Some(EFFECT_ARCHIVE_REVISION),
         OwnerAction::StopWorker { .. } => Some(EFFECT_STOP_WORKER),
         OwnerAction::Merge { .. } => Some(EFFECT_MERGE),
-        _ => None,
+        OwnerAction::Start { .. } | OwnerAction::Undepend { .. } | OwnerAction::SetPriority { .. } => None,
     }
 }
 
@@ -390,7 +442,11 @@ fn labels_for_bound_answer(question: &OwnerQuestion, answer: &str) -> Vec<String
         .as_ref()
         .map(|labels| labels.no.as_str())
         .filter(|label| !label.is_empty())
-        .unwrap_or("No");
+        .unwrap_or(if question.kind == OwnerQuestionKind::YesNoWait as i32 {
+            NO_WAIT_LABEL
+        } else {
+            "No"
+        });
     if token.eq_ignore_ascii_case("yes") {
         vec![yes.to_owned()]
     } else if token.eq_ignore_ascii_case("no") {
@@ -923,6 +979,7 @@ mod tests {
         assert!(!wait.answer_choices[0].needs_confirmation);
         assert!(wait.answer_choices[1].needs_confirmation);
         assert_eq!(wait.answer_choices[1].confirmation_effect, EFFECT_PREREQUISITE);
+        assert_eq!(wait.answer_choices[1].label, "No, wait");
 
         let mut archive = question("q3", "What next?", "100");
         archive.answer_type = OperatorAnswerType::MultipleChoice {
@@ -972,5 +1029,69 @@ mod tests {
         assert_eq!(mapped.answer_choices[0].confirmation_effect, EFFECT_STOP_WORKER);
         assert_eq!(mapped.answer_choices[1].confirmation_effect, EFFECT_MERGE);
         assert!(mapped.answer_choices.iter().all(|c| c.needs_confirmation));
+    }
+
+    fn marks(question: &OwnerQuestion) -> Vec<(&str, &str)> {
+        assert!(
+            question
+                .answer_choices
+                .iter()
+                .all(|c| c.needs_confirmation == !c.confirmation_effect.is_empty())
+        );
+        question
+            .answer_choices
+            .iter()
+            .map(|c| (c.label.as_str(), c.confirmation_effect.as_str()))
+            .collect()
+    }
+
+    fn card_with_options(options: Vec<boss_protocol::OperatorChoiceOption>) -> OwnerQuestion {
+        let mut view = question("q1", "What next?", "100");
+        view.answer_type = OperatorAnswerType::MultipleChoice {
+            choices: options.iter().map(|option| option.label.clone()).collect(),
+            options,
+            scope_deferral: None,
+        };
+        owner_question_from_view("t", &view)
+    }
+
+    #[test]
+    fn merge_decision_card_confirms_the_merge_and_says_leaving_keeps_the_pr_in_review() {
+        let mut card = card_with_options(vec![
+            boss_protocol::OperatorChoiceOption::resume("Merge"),
+            boss_protocol::OperatorChoiceOption::archive("Leave"),
+        ]);
+        apply_card_confirmations(
+            &mut card,
+            &AnswerCardKind::MergeDecision {
+                merge_label: "Merge",
+                leave_label: "Leave",
+            },
+        );
+        assert_eq!(
+            marks(&card),
+            [("Merge", EFFECT_MERGE_PR), ("Leave", EFFECT_LEAVE_IN_REVIEW)]
+        );
+    }
+
+    #[test]
+    fn declining_a_forwarded_follow_up_needs_confirmation() {
+        for (design_project, effect) in [(false, EFFECT_DECLINE_FOLLOWUP), (true, EFFECT_DECLINE_DESIGN_FOLLOWUP)] {
+            let mut card = owner_question_from_view("t", &question("q1", "Accept it?", "100"));
+            apply_card_confirmations(&mut card, &AnswerCardKind::ForwardedFollowup { design_project });
+            assert_eq!(marks(&card), [("Yes", ""), ("No", effect)]);
+        }
+    }
+
+    #[test]
+    fn conflict_mismatch_card_confirms_both_choices_with_their_own_effects() {
+        let card = card_with_options(vec![
+            boss_protocol::OperatorChoiceOption::new("Rewrite", ChoiceDisposition::RewriteOntoBase),
+            boss_protocol::OperatorChoiceOption::new("Force", ChoiceDisposition::ForceMerge),
+        ]);
+        assert_eq!(
+            marks(&card),
+            [("Rewrite", EFFECT_REWRITE_ONTO_BASE), ("Force", EFFECT_FORCE_MERGE)]
+        );
     }
 }

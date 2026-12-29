@@ -22,7 +22,7 @@ mod waiting;
 pub(crate) use boss_merge_request::PhoneMergeIdempotencyStore;
 #[cfg(test)]
 pub(crate) use phone_answer::{PHONE_ANSWER_INNER_SPAWN, PHONE_ANSWER_TEST_HOOKS, PhoneAnswerTestHooks};
-pub(crate) use phone_answer::{execute_phone_answer_owner_question, overlay_bound_action_confirmations};
+pub(crate) use phone_answer::{execute_phone_answer_owner_question, overlay_answer_confirmations};
 pub(crate) use phone_merge::execute_phone_merge_when_ready;
 
 /// Shown when a merge request could not be recorded, including when a

@@ -216,7 +216,7 @@ impl BoardRuntime for AppBoardRuntime {
                 .is_enabled(CLIENT_ANSWER_OWNER_QUESTIONS_FLAG)
             {
                 for question in &mut full_owner_questions {
-                    crate::app::review::overlay_bound_action_confirmations(&runtime.state.work_db, question);
+                    crate::app::review::overlay_answer_confirmations(&runtime.state.work_db, question);
                 }
             } else {
                 for question in &mut full_owner_questions {

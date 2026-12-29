@@ -5,19 +5,24 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
+use boss_client_grpc::owner_questions::{
+    apply_bound_action_confirmations, apply_card_confirmations, mark_answer_effects_unknown,
+};
 use boss_client_grpc::{
     BoardWriteCaller, ClientAnswerOwnerQuestionRequest, ClientAnswerOwnerQuestionResponse, ClientOwnerQuestion,
     ClientOwnerQuestionAnswer, ClientOwnerQuestionAnswerOutcome, ClientOwnerQuestionPerItemAnswer,
     Status as GrpcStatus, client_owner_question_answer,
 };
 use boss_protocol::{OperatorAnswer, OperatorQuestionError};
-use rusqlite::OptionalExtension;
 use tokio::sync::oneshot;
 
 use super::*;
 use crate::app::operator_question_answer::{
     OperatorQuestionAnswerError, OperatorQuestionAnswerRequest, OperatorQuestionAnswerResult, answer_operator_question,
 };
+
+const ANSWER_NOT_SAVED: &str = "Boss could not save this answer. Try again.";
+const CI_RERUN_NOT_STARTED: &str = "Boss could not re-run the CI check, so your answer was not saved. Try again.";
 
 static NEXT_PHONE_ANSWER_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -36,32 +41,24 @@ pub(crate) static PHONE_ANSWER_TEST_HOOKS: std::sync::Mutex<Option<PhoneAnswerTe
 pub(crate) static PHONE_ANSWER_INNER_SPAWN: std::sync::Mutex<Option<tokio::task::JoinHandle<()>>> =
     std::sync::Mutex::new(None);
 
-/// Overlay bound-action confirmation marks from the asking run's payload.
-pub(crate) fn overlay_bound_action_confirmations(work_db: &boss_work_db::WorkDb, question: &mut ClientOwnerQuestion) {
-    let Some(execution_id) = question.execution_id.as_deref().filter(|value| !value.is_empty()) else {
-        return;
-    };
-    let payload = match work_db.connect() {
-        Ok(conn) => conn
-            .query_row(
-                "SELECT payload_json FROM worker_proposals
-                 WHERE execution_id = ?1 AND kind = 'run_done'
-                 ORDER BY created_at DESC LIMIT 1",
-                [execution_id],
-                |row| row.get::<_, String>(0),
-            )
-            .optional()
-            .ok()
-            .flatten(),
-        Err(_) => None,
-    };
-    let Some(payload) = payload else {
-        return;
-    };
-    let Ok(actions) = boss_protocol::run_done_answer_actions(&payload) else {
-        return;
-    };
-    boss_client_grpc::owner_questions::apply_bound_action_confirmations(question, &actions);
+/// Mark the answers whose effect the choices alone do not show: the card's own
+/// effects and the board changes bound to them. If the card cannot be read,
+/// every answer is marked so none is sent on a single tap.
+pub(crate) fn overlay_answer_confirmations(work_db: &boss_work_db::WorkDb, question: &mut ClientOwnerQuestion) {
+    match work_db.answer_card(&question.question_id) {
+        Ok(card) => {
+            apply_card_confirmations(question, &card.kind);
+            apply_bound_action_confirmations(question, &card.actions);
+        }
+        Err(err) => {
+            tracing::warn!(
+                question_id = %question.question_id,
+                error = ?err,
+                "could not read what answering this question does; requiring confirmation for every answer"
+            );
+            mark_answer_effects_unknown(question);
+        }
+    }
 }
 
 /// Execute `BoardService.AnswerOwnerQuestion` on a spawned task so a dropped
@@ -77,6 +74,18 @@ pub(crate) async fn execute_phone_answer_owner_question(
     };
     let answer = proto_to_operator_answer(&proto_answer)
         .ok_or_else(|| Box::new(GrpcStatus::invalid_argument("missing answer")))?;
+
+    // The shared answer path also accepts a work item id and answers whatever
+    // is open on it. The phone confirmed one specific question, so only that
+    // question may receive the answer.
+    match server_state.work_db.operator_question_exists(&question_id) {
+        Ok(true) => {}
+        Ok(false) => return Ok(no_longer_open(&question_id)),
+        Err(err) => {
+            tracing::error!(error = %format!("{err:#}"), "phone answer could not look up its question");
+            return Err(Box::new(GrpcStatus::internal(ANSWER_NOT_SAVED)));
+        }
+    }
 
     let (actor, provenance) = match &caller {
         BoardWriteCaller::PairedDevice { device_id } => (
@@ -171,14 +180,7 @@ fn map_error(
     error: OperatorQuestionAnswerError,
 ) -> Result<ClientAnswerOwnerQuestionResponse, Box<GrpcStatus>> {
     match error {
-        OperatorQuestionAnswerError::Protocol(OperatorQuestionError::NotFound) => {
-            Ok(ClientAnswerOwnerQuestionResponse {
-                question_id: question_id.to_owned(),
-                outcome: i32::from(ClientOwnerQuestionAnswerOutcome::NoLongerOpen),
-                recorded_answer: None,
-                detail: "This question is no longer open.".to_owned(),
-            })
-        }
+        OperatorQuestionAnswerError::Protocol(OperatorQuestionError::NotFound) => Ok(no_longer_open(question_id)),
         OperatorQuestionAnswerError::Protocol(OperatorQuestionError::Conflict { state, answer }) => {
             if state == "answered" {
                 Ok(ClientAnswerOwnerQuestionResponse {
@@ -188,12 +190,7 @@ fn map_error(
                     detail: String::new(),
                 })
             } else {
-                Ok(ClientAnswerOwnerQuestionResponse {
-                    question_id: question_id.to_owned(),
-                    outcome: i32::from(ClientOwnerQuestionAnswerOutcome::NoLongerOpen),
-                    recorded_answer: None,
-                    detail: "This question is no longer open.".to_owned(),
-                })
+                Ok(no_longer_open(question_id))
             }
         }
         OperatorQuestionAnswerError::Protocol(OperatorQuestionError::ValidationFailed { message }) => {
@@ -204,20 +201,23 @@ fn map_error(
                 detail: message,
             })
         }
+        OperatorQuestionAnswerError::CiRerunProvider(err) => {
+            tracing::error!(error = %format!("{err:#}"), "phone answer could not re-run CI");
+            Err(Box::new(GrpcStatus::internal(CI_RERUN_NOT_STARTED)))
+        }
         OperatorQuestionAnswerError::Work(err) => {
             tracing::error!(error = %format!("{err:#}"), "phone answer owner question failed");
-            let message = {
-                #[cfg(test)]
-                {
-                    format!("work item storage is unavailable: {err:#}")
-                }
-                #[cfg(not(test))]
-                {
-                    "work item storage is unavailable".to_owned()
-                }
-            };
-            Err(Box::new(GrpcStatus::internal(message)))
+            Err(Box::new(GrpcStatus::internal(ANSWER_NOT_SAVED)))
         }
+    }
+}
+
+fn no_longer_open(question_id: &str) -> ClientAnswerOwnerQuestionResponse {
+    ClientAnswerOwnerQuestionResponse {
+        question_id: question_id.to_owned(),
+        outcome: i32::from(ClientOwnerQuestionAnswerOutcome::NoLongerOpen),
+        recorded_answer: None,
+        detail: "This question is no longer open.".to_owned(),
     }
 }
 

@@ -681,3 +681,56 @@ fn attention_file_count_guard_and_context_preserve_author() {
         );
     }
 }
+
+#[test]
+fn answer_card_names_the_merge_decision_and_forwarded_follow_up_cards() {
+    let (_dir, db) = open_db();
+    let product = create_test_product(&db);
+    let chore = create_test_chore(&db, product.id, "Decision card");
+    let execution = start_chore_execution(&db, &chore.id);
+    let question = sample_question("Accept this follow-up proposal?");
+    submit_run_done_question(&db, &execution, &chore.id, &question, false, "answer-card-kind");
+    db.record_worker_awaiting_operator_answer(&execution, "blocked", &question)
+        .unwrap()
+        .unwrap();
+    let id = db.list_operator_questions(&chore.id).unwrap().remove(0).question.id;
+    assert!(db.operator_question_exists(&id).unwrap());
+    assert!(!db.operator_question_exists(&chore.id).unwrap());
+    assert_eq!(db.answer_card(&id).unwrap().kind, boss_protocol::AnswerCardKind::Plain);
+
+    let (member, _) = db
+        .create_attention(
+            CreateAttentionInput::builder()
+                .kind("followup")
+                .association_task_id(&chore.id)
+                .source_kind("task_transcript")
+                .source_task_id(&chore.id)
+                .proposed_name("Follow-up")
+                .proposed_description("Apply the follow-up.")
+                .build(),
+        )
+        .unwrap();
+    db.connect()
+        .unwrap()
+        .execute(
+            "INSERT INTO followup_materializations (attention_id, task_id, question_id) VALUES (?1, ?2, ?3)",
+            params![member.id, chore.id, id],
+        )
+        .unwrap();
+    assert_eq!(
+        db.answer_card(&id).unwrap().kind,
+        boss_protocol::AnswerCardKind::ForwardedFollowup { design_project: false }
+    );
+
+    db.connect()
+        .unwrap()
+        .execute(
+            "UPDATE tasks SET created_via = 'merge_intent:decision:t:i:h' WHERE id = ?1",
+            params![chore.id],
+        )
+        .unwrap();
+    assert!(matches!(
+        db.answer_card(&id).unwrap().kind,
+        boss_protocol::AnswerCardKind::MergeDecision { .. }
+    ));
+}

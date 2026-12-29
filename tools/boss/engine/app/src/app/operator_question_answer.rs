@@ -41,6 +41,8 @@ pub(crate) struct OperatorQuestionAnswerResult {
 pub(crate) enum OperatorQuestionAnswerError {
     Protocol(OperatorQuestionError),
     Work(anyhow::Error),
+    /// The CI provider could not run the check the owner approved re-running.
+    CiRerunProvider(anyhow::Error),
 }
 
 /// Record an answer, start follow-on work, and publish the board invalidation.
@@ -113,7 +115,7 @@ pub(crate) async fn answer_operator_question(
                         ));
                     }
                     Err(super::ci_jobs::OwnerCiRerunError::Provider(err)) => {
-                        return Err(OperatorQuestionAnswerError::Work(err));
+                        return Err(OperatorQuestionAnswerError::CiRerunProvider(err));
                     }
                 }
             }
@@ -214,6 +216,9 @@ pub(crate) async fn answer_operator_question(
                         ),
                     }
                 });
+                // First poll takes the dispatch reservation on this task so
+                // the invalidation kick cannot defer the row as pool-exhausted
+                // first. Cube lease and pane spawn stay off the handler.
                 let finished = std::future::poll_fn(|cx| match launch.as_mut().poll(cx) {
                     std::task::Poll::Ready(()) => std::task::Poll::Ready(true),
                     std::task::Poll::Pending => std::task::Poll::Ready(false),

@@ -16,7 +16,8 @@ final class AnswerOwnerQuestionController {
         case sent
         case failed(String)
         case connectionLost
-        case alreadyAnswered
+        /// `recorded` names the saved answer when it differs from ours.
+        case alreadyAnswered(recorded: String?)
         case noLongerOpen
     }
 
@@ -28,6 +29,8 @@ final class AnswerOwnerQuestionController {
         let answer: Boss_Client_V1_OwnerQuestionAnswer
     }
 
+    static let notSavedMessage = "Boss did not save your answer. Try again."
+
     let rootID: String
     private let board: WorkBoardViewModel
     private(set) var hasCapability = false
@@ -35,7 +38,9 @@ final class AnswerOwnerQuestionController {
     private(set) var perItemSelections: [String: [String: String]] = [:]
     private(set) var pendingConfirmation: PendingConfirmation?
     private var inFlight: Set<String> = []
+    private var consumedConfirmationIDs: Set<UUID> = []
     private var lastSubmitted: [String: Boss_Client_V1_OwnerQuestionAnswer] = [:]
+    private var sentQuestions: [String: Boss_Client_V1_OwnerQuestion] = [:]
 
     init(rootID: String, board: WorkBoardViewModel) {
         self.rootID = rootID
@@ -85,6 +90,7 @@ final class AnswerOwnerQuestionController {
 
     func choose(_ question: Boss_Client_V1_OwnerQuestion, label: String) {
         guard buttonsEnabled(for: question.questionID) else { return }
+        sentQuestions[question.questionID] = question
         let answer = protoAnswer(for: question, label: label)
         if let effect = confirmationEffect(for: question, label: label) {
             pendingConfirmation = PendingConfirmation(
@@ -101,6 +107,7 @@ final class AnswerOwnerQuestionController {
 
     func submitFindings(_ question: Boss_Client_V1_OwnerQuestion) {
         guard canSubmitFindings(question) else { return }
+        sentQuestions[question.questionID] = question
         let selected = perItemSelections[question.questionID] ?? [:]
         var answer = Boss_Client_V1_OwnerQuestionAnswer()
         var perItem = Boss_Client_V1_OwnerQuestionPerItemAnswer()
@@ -121,6 +128,7 @@ final class AnswerOwnerQuestionController {
 
     func chooseBulk(_ question: Boss_Client_V1_OwnerQuestion, bulkLabel: String) {
         guard buttonsEnabled(for: question.questionID) else { return }
+        sentQuestions[question.questionID] = question
         guard let index = question.bulkLabels.firstIndex(of: bulkLabel),
             question.choices.indices.contains(index)
         else { return }
@@ -149,9 +157,14 @@ final class AnswerOwnerQuestionController {
         Task { await send(questionID: question.questionID, answer: answer) }
     }
 
+    /// Sends the captured confirmation. Dismissing the dialog clears
+    /// `pendingConfirmation` before the button action runs, so the argument is
+    /// authoritative and the consumed set guards against a double send.
     func confirm(_ pending: PendingConfirmation) async {
-        guard pendingConfirmation?.id == pending.id else { return }
-        pendingConfirmation = nil
+        guard consumedConfirmationIDs.insert(pending.id).inserted else { return }
+        if pendingConfirmation?.id == pending.id {
+            pendingConfirmation = nil
+        }
         await send(questionID: pending.questionID, answer: pending.answer)
     }
 
@@ -164,14 +177,25 @@ final class AnswerOwnerQuestionController {
         Task { await send(questionID: question.questionID, answer: answer) }
     }
 
-    /// When the live stream drops a question after a lost reply, treat it as settled.
+    /// A question that left the live stream while its reply was lost can no
+    /// longer be answered. That does not show which answer closed it.
     func observeLiveQuestions(_ liveIDs: Set<String>, streamCaughtUp: Bool) {
         guard streamCaughtUp else { return }
-        for (questionID, phase) in phases {
-            guard phase == .connectionLost || phase == .sending else { continue }
-            if !liveIDs.contains(questionID) {
-                phases[questionID] = .sent
-            }
+        for (questionID, phase) in phases where phase == .connectionLost && !liveIDs.contains(questionID) {
+            phases[questionID] = .noLongerOpen
+        }
+    }
+
+    /// Reloads the item after a lost reply and reports whether each affected
+    /// question is still open. Leaves the phase unchanged if the load fails, so
+    /// a later reconnect tries again.
+    func reconcileAfterUnknownOutcome() async {
+        let unknown = phases.filter { $0.value == .connectionLost }.map(\.key)
+        guard !unknown.isEmpty else { return }
+        guard let item = try? await board.loadWorkItem(workItemID: rootID) else { return }
+        let openIDs = Set(item.ownerQuestions.map(\.questionID))
+        for questionID in unknown where phases[questionID] == .connectionLost {
+            phases[questionID] = openIDs.contains(questionID) ? .failed(Self.notSavedMessage) : .noLongerOpen
         }
     }
 
@@ -203,7 +227,15 @@ final class AnswerOwnerQuestionController {
             case .accepted:
                 phases[questionID] = .sent
             case .alreadyAnswered:
-                phases[questionID] = .alreadyAnswered
+                // A retry after a lost reply lands here when the first attempt
+                // was saved.
+                if response.hasRecordedAnswer && response.recordedAnswer == answer {
+                    phases[questionID] = .sent
+                } else {
+                    phases[questionID] = .alreadyAnswered(
+                        recorded: response.hasRecordedAnswer ? describe(response.recordedAnswer, questionID: questionID) : nil
+                    )
+                }
             case .noLongerOpen:
                 phases[questionID] = .noLongerOpen
             case .refused:
@@ -216,6 +248,7 @@ final class AnswerOwnerQuestionController {
             case .unavailable, .cancelled, .deadlineExceeded, .unknown, .aborted:
                 phases[questionID] = .connectionLost
                 board.resume()
+                Task { await reconcileAfterUnknownOutcome() }
             default:
                 phases[questionID] = .failed(error.message)
             }
@@ -244,6 +277,28 @@ final class AnswerOwnerQuestionController {
             answer.choice = label
         }
         return answer
+    }
+
+    private func describe(_ answer: Boss_Client_V1_OwnerQuestionAnswer, questionID: String) -> String? {
+        let question = sentQuestions[questionID]
+        switch answer.kind {
+        case .yesNo(let yes):
+            guard let question else { return yes ? "Yes" : "No" }
+            let labels = OwnerQuestionFormatting.yesNoLabels(for: question)
+            return yes ? labels.yes : labels.no
+        case .choice(let choice):
+            return choice
+        case .perItem(let perItem):
+            let findingNames = Dictionary(
+                (question?.choiceItems ?? []).map { ($0.id, $0.label) },
+                uniquingKeysWith: { first, _ in first }
+            )
+            return perItem.choices.sorted { $0.key < $1.key }
+                .map { "\(findingNames[$0.key] ?? $0.key): \($0.value)" }
+                .joined(separator: ", ")
+        case nil:
+            return nil
+        }
     }
 
     private func confirmationEffect(for question: Boss_Client_V1_OwnerQuestion, label: String) -> String? {

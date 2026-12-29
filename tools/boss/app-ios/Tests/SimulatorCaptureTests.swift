@@ -143,7 +143,7 @@ final class SimulatorCaptureTests: XCTestCase {
         XCTAssertEqual(answerLost?.flags.answerCapturePhase, .connectionLost)
 
         let already = SimulatorCapture.parse(["Boss", "--capture-scene", "question-already-answered"])
-        XCTAssertEqual(already?.flags.answerCapturePhase, .alreadyAnswered)
+        XCTAssertEqual(already?.flags.answerCapturePhase, .alreadyAnswered(recorded: nil))
 
         let closed = SimulatorCapture.parse(["Boss", "--capture-scene", "question-no-longer-open"])
         XCTAssertEqual(closed?.flags.answerCapturePhase, .noLongerOpen)

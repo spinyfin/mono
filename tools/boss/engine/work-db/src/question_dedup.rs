@@ -865,6 +865,21 @@ impl ItemAnswerEffect {
     }
 }
 
+/// Whether `question_id` is the decision card a follow-up proposal was
+/// forwarded to the owner on, so that "No" declines the proposal and archives
+/// its work.
+pub(crate) fn is_forwarded_followup_card(conn: &Connection, work_item_id: &str, question_id: &str) -> Result<bool> {
+    Ok(conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM followup_materializations m
+         JOIN attentions a ON a.id = m.attention_id
+         LEFT JOIN worker_proposals p ON p.id = a.source_proposal_id
+         WHERE m.task_id = ?1 AND m.question_id = ?2
+           AND (a.source_proposal_id IS NULL OR p.kind = 'followup_task'))",
+        params![work_item_id, question_id],
+        |row| row.get(0),
+    )?)
+}
+
 /// Apply the owner's answer to a single work item inside the answer
 /// transaction: decision dispatch, bound `--on-answer` action, archive
 /// disposition, and progression-grace waiver.
@@ -894,16 +909,7 @@ pub(super) fn apply_item_answer_in_tx(
     {
         return Ok(ItemAnswerEffect::default());
     }
-    let forwarded_followup_card: bool = ctx.is_canonical
-        && tx.query_row(
-            "SELECT EXISTS(SELECT 1 FROM followup_materializations m
-         JOIN attentions a ON a.id = m.attention_id
-         LEFT JOIN worker_proposals p ON p.id = a.source_proposal_id
-         WHERE m.task_id = ?1 AND m.question_id = ?2
-           AND (a.source_proposal_id IS NULL OR p.kind = 'followup_task'))",
-            params![task.id, question.question.id],
-            |row| row.get(0),
-        )?;
+    let forwarded_followup_card = ctx.is_canonical && is_forwarded_followup_card(tx, &task.id, &question.question.id)?;
     let mut effect = ItemAnswerEffect::default();
     let mut archive_reason = None;
     let ladder_question = ctx.is_canonical && crate::progression_ladder::is_ladder_question(tx, &question.question.id)?;
@@ -1581,28 +1587,6 @@ pub(super) fn apply_item_answer_in_tx(
         }
         (OperatorAnswer::YesNo { value: false }, _) => {
             let block = declined_block(&question.question, &timestamp, ctx.actor);
-            let restart = restart_after_answer_from(
-                pending,
-                tx,
-                task,
-                &question.question,
-                &block,
-                RestartOptions::new(ctx.now, suppress_start).with_background_admission(ctx.background_admission),
-                attribution,
-            )?;
-            effect.minted_execution = restart.minted;
-            effect.dispatch_work_item_id = restart.dispatch_work_item_id;
-        }
-        (OperatorAnswer::PerItemChoice { choices }, OperatorAnswerType::PerItemChoice { .. }) => {
-            if ctx.is_canonical {
-                crate::finding_confirmation::record_per_item_answer(tx, &question.question.id, choices, ctx.now)?;
-            }
-            let chosen = choices
-                .iter()
-                .map(|(id, value)| format!("{id} → {value}"))
-                .collect::<Vec<_>>()
-                .join("; ");
-            let block = choice_block(&question.question, &chosen, &timestamp, ctx.actor);
             let restart = restart_after_answer_from(
                 pending,
                 tx,
