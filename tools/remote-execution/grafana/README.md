@@ -66,7 +66,24 @@ Files are replaced atomically, individually, after validating the whole bundle. 
 **Publishing is inactive until a host administrator installs the helper and enables the dedicated queue.** Publishing never runs from a developer laptop: `publish.sh` runs only in a main-branch Buildkite job on the `nativelink-grafana` queue on headcrash. Bootstrap only the publisher machinery on headcrash; the first successful main Buildkite job installs the dashboards and provider.
 
 1. Create a dedicated unprivileged account, `nativelink-publisher`, with a Buildkite agent tagged `queue=nativelink-grafana`. Restrict that queue through Buildkite to the mono pipeline's trusted main publications; do not run PR builds or general jobs on it. It needs Python 3, Bash, Git, the agent binary, read access to the mono repository, and network access for Git/Buildkite. No Grafana token or SSH credential is needed. The agents uploading the pipeline need Buildkite agent 3.103.0 or newer for the explicit change-filter flags.
-2. From a reviewed mono checkout **on headcrash**, install `install.py` (`0755`), `validate.py` (`0644`), and `../root_fs.py` (`0644`) into `/usr/local/libexec/nativelink-grafana/`. The directory and its ancestors must be root-owned and not writable by the publishing account. Set the directory to `0755`, all owned by `root:root`. The helper's isolated Python shebang ignores caller-supplied Python environment settings. Updates to these trusted helper files require the host administrator to review and reinstall them; the pipeline cannot upgrade its own privilege boundary.
+2. From a reviewed mono checkout **on headcrash**, install `install.py` (`0755`), `validate.py` (`0644`), and `../root_fs.py` (`0644`) into `/usr/local/libexec/nativelink-grafana/`:
+
+   ```sh
+   sudo install -d -m 755 /usr/local/libexec/nativelink-grafana
+   sudo install -m 755 tools/remote-execution/grafana/install.py \
+     /usr/local/libexec/nativelink-grafana/install.py
+   sudo install -m 644 tools/remote-execution/grafana/validate.py \
+     /usr/local/libexec/nativelink-grafana/validate.py
+   sudo install -m 644 tools/remote-execution/root_fs.py \
+     /usr/local/libexec/nativelink-grafana/root_fs.py
+   ```
+
+   The directory and its ancestors must be root-owned and not writable by the publishing account. Set the directory to `0755`, all owned by `root:root`. The helper's isolated Python shebang ignores caller-supplied Python environment settings. Updates to these trusted helper files require the host administrator to review and reinstall them; the pipeline cannot upgrade its own privilege boundary. After this reinstall, trigger a catch-up publish so Repositories is written:
+
+   ```sh
+   bk build create -p mono -b main -e NATIVELINK_GRAFANA_PUBLISH=1
+   ```
+
 3. Confirm `/etc/grafana`, `/etc/grafana/provisioning`, and `/etc/grafana/provisioning/dashboards` are root-owned and not group/world writable. The installer checks all ancestor directories and refuses symlinked destinations. The `grafana` account and `/usr/bin/systemctl` must exist.
 4. Use `visudo` to install exactly this sudoers rule (the empty argument string forbids arguments):
 

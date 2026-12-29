@@ -2,6 +2,7 @@
 Description=Count code lines in configured git repositories
 [Service]
 Type=oneshot
+TimeoutStartSec=1h
 Nice=19
 CPUWeight=1
 IOSchedulingClass=idle

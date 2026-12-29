@@ -4,7 +4,9 @@
 from __future__ import annotations
 
 import argparse
-from datetime import datetime, timezone
+from contextlib import contextmanager
+from datetime import date, datetime, timedelta, timezone
+import fcntl
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
@@ -15,6 +17,7 @@ import shutil
 import stat
 import subprocess
 import sys
+import tarfile
 import tempfile
 import threading
 import time
@@ -26,7 +29,25 @@ REPO_NAME = re.compile(r"^[A-Za-z0-9_.-]+$")
 STATE_NAME = "state.json"
 COUNTS_NAME = "backfill-counts.json"
 IMPORTED_NAME = "backfill-imported.json"
+PENDING_NAME = "backfill-import-pending.json"
+LOCK_NAME = "backfill.lock"
 METRICS_CONTENT_TYPE = "text/plain; version=0.0.4; charset=utf-8"
+# Must match prometheus.yml's repo-metrics scrape job so backfilled and live
+# samples are one series.
+SCRAPE_JOB = "repo-metrics"
+SCRAPE_INSTANCE = "127.0.0.1:9113"
+GIT_TIMEOUT_SEC = 600
+PROMTOOL_TIMEOUT_SEC = 120
+SAVE_EVERY = 25
+REPO_ERRORS = (
+    OSError,
+    RuntimeError,
+    ValueError,
+    json.JSONDecodeError,
+    subprocess.CalledProcessError,
+    subprocess.TimeoutExpired,
+    tarfile.TarError,
+)
 
 
 def eprint(*args):
@@ -99,26 +120,34 @@ def load_config(path):
     }
 
 
-def require_deploy_keys(config, *, for_install=False):
-    """Refuse if a private-repo key is missing, empty, or not mode 0600.
+def check_deploy_key(repo):
+    """Raise if this repository's deploy key is missing, empty, or not mode 0600."""
+    key = repo["deploy_key"]
+    if key is None:
+        return
+    try:
+        info = key.stat()
+    except OSError as error:
+        raise ValueError(f"{repo['name']}: missing deploy key at {key}") from error
+    if not key.is_file() or info.st_size == 0:
+        raise ValueError(f"{repo['name']}: missing deploy key at {key}")
+    if stat.S_IMODE(info.st_mode) != 0o600:
+        raise ValueError(f"{repo['name']}: deploy key at {key} must be mode 0600")
 
+
+def require_deploy_keys(config, *, for_install=False):
+    """Refuse if any private-repo key is missing, empty, or not mode 0600.
+
+    Used by the installer only. Collect and backfill check each repository in
+    their per-repository error path so one bad key cannot stop the others.
     Does not read key bytes. Paths in errors are the configured locations.
     """
     missing = []
     for repo in config["repositories"]:
-        key = repo["deploy_key"]
-        if key is None:
-            continue
         try:
-            info = key.stat()
-        except OSError:
-            missing.append(f"{repo['name']}: missing deploy key at {key}")
-            continue
-        if not key.is_file() or info.st_size == 0:
-            missing.append(f"{repo['name']}: missing deploy key at {key}")
-            continue
-        if stat.S_IMODE(info.st_mode) != 0o600:
-            missing.append(f"{repo['name']}: deploy key at {key} must be mode 0600")
+            check_deploy_key(repo)
+        except ValueError as error:
+            missing.append(str(error))
     if missing:
         prefix = "installer" if for_install else "collector"
         raise ValueError(prefix + " refused: " + "; ".join(missing) + "; see README.md")
@@ -148,13 +177,19 @@ def git(repo, config, args, git_dir=None):
     if git_dir is not None:
         command.extend(["--git-dir", str(git_dir)])
     command.extend(args)
-    result = subprocess.run(
-        command,
-        env=git_env(repo, config["known_hosts"]),
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        check=False,
-    )
+    try:
+        result = subprocess.run(
+            command,
+            env=git_env(repo, config["known_hosts"]),
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            check=False,
+            timeout=GIT_TIMEOUT_SEC,
+        )
+    except subprocess.TimeoutExpired as error:
+        raise RuntimeError(
+            f"{repo['name']}: git {' '.join(args[:2])} timed out after {GIT_TIMEOUT_SEC}s"
+        ) from error
     if result.returncode:
         err = redact(result.stderr.decode(errors="replace").strip() or f"exit {result.returncode}", repo)
         raise RuntimeError(f"{repo['name']}: git {' '.join(args[:2])} failed: {err}")
@@ -177,6 +212,7 @@ def resolve_commit(git_dir, branch):
         check=True,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
+        timeout=GIT_TIMEOUT_SEC,
     )
     return result.stdout.decode().strip()
 
@@ -194,9 +230,13 @@ def collect_one(repo, config, state):
     now = int(time.time())
     entry = dict(state["repos"].get(repo["name"]) or {})
     try:
+        check_deploy_key(repo)
         git_dir = update_clone(repo, config)
         commit = resolve_commit(git_dir, repo["branch"])
-        languages = count_lib.count_commit(git_dir, commit, config["scc"], repo["exclude"])
+        languages = count_lib.count_commit(
+            git_dir, commit, config["scc"], repo["exclude"], policy_commit=commit,
+        )
+        languages = count_lib.with_zero_languages(languages, entry.get("languages"))
         entry.update({
             "ok": True,
             "error": None,
@@ -205,7 +245,7 @@ def collect_one(repo, config, state):
             "languages": languages,
             "attempted_at": now,
         })
-    except (OSError, RuntimeError, ValueError, json.JSONDecodeError, subprocess.CalledProcessError) as error:
+    except REPO_ERRORS as error:
         message = redact(str(error), repo)
         if not message.startswith(repo["name"] + ":"):
             message = f"{repo['name']}: {message}"
@@ -218,7 +258,6 @@ def collect_one(repo, config, state):
 
 
 def collect(config):
-    require_deploy_keys(config)
     if not config["scc"].is_file():
         raise ValueError(f"scc binary missing: {config['scc']}")
     state = load_state(config)
@@ -289,7 +328,7 @@ class MetricsHandler(BaseHTTPRequestHandler):
         return
 
 
-def serve(config):
+def make_server(config):
     host, port_text = config["listen"].rsplit(":", 1)
     port = int(port_text)
     lock = threading.Lock()
@@ -301,7 +340,11 @@ def serve(config):
             with lock:
                 return metrics_text(load_state(config))
 
-    server = Server((host, port), MetricsHandler)
+    return Server((host, port), MetricsHandler)
+
+
+def serve(config):
+    server = make_server(config)
     eprint(f"serving repo metrics on {config['listen']}")
     try:
         server.serve_forever()
@@ -325,6 +368,7 @@ def first_parent_commits(git_dir, branch):
         check=True,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
+        timeout=GIT_TIMEOUT_SEC,
     )
     rows = []
     for line in output.stdout.decode().splitlines():
@@ -333,21 +377,72 @@ def first_parent_commits(git_dir, branch):
     return rows
 
 
+def utc_day(ts):
+    return datetime.fromtimestamp(ts, tz=timezone.utc).date()
+
+
+def noon_utc(day):
+    if isinstance(day, str):
+        day = date.fromisoformat(day)
+    return int(datetime(day.year, day.month, day.day, 12, 0, 0, tzinfo=timezone.utc).timestamp())
+
+
 def last_commit_each_utc_day(commits):
     """The last first-parent commit on each UTC day, oldest day first."""
     by_day = {}
     for sha, ts in commits:
-        day = datetime.fromtimestamp(ts, tz=timezone.utc).date().isoformat()
+        day = utc_day(ts).isoformat()
         by_day[day] = (sha, ts)
     return [(day, *by_day[day]) for day in sorted(by_day)]
 
 
+def daily_series(commits, until_ts):
+    """One (day, sha, sample_ts, carried) per UTC day from the first commit through until_ts.
+
+    Days without a commit reuse the previous day's commit. Samples with
+    timestamp >= until_ts are omitted so later backfills do not overlap live
+    collection.
+    """
+    by_day = {}
+    for sha, ts in commits:
+        by_day[utc_day(ts).isoformat()] = (sha, ts)
+    if not by_day:
+        return []
+    first = date.fromisoformat(min(by_day))
+    last_day = utc_day(until_ts)
+    last_sha, last_commit_ts = by_day[first.isoformat()]
+    rows = []
+    cursor = first
+    while cursor <= last_day:
+        key = cursor.isoformat()
+        if key in by_day:
+            last_sha, last_commit_ts = by_day[key]
+            sample_ts = last_commit_ts
+            carried = False
+        else:
+            sample_ts = noon_utc(cursor)
+            carried = True
+        if sample_ts >= until_ts:
+            break
+        rows.append((key, last_sha, sample_ts, carried))
+        cursor += timedelta(days=1)
+    return rows
+
+
+def live_cutoff(repo, state):
+    """Unix time of the first live sample; backfill must stay strictly before it."""
+    entry = (state.get("repos") or {}).get(repo["name"]) or {}
+    counted = entry.get("counted_at")
+    return int(counted) if counted else int(time.time())
+
+
 def openmetrics_samples(repo_name, languages, timestamp):
+    """OpenMetrics lines with the same labels Prometheus adds on scrape."""
     lines = []
     for language, code in sorted(languages.items()):
         lines.append(
-            f'repo_code_lines{{repo="{escape_label(repo_name)}",language="{escape_label(language)}"}} '
-            f"{int(code)} {int(timestamp)}"
+            f'repo_code_lines{{repo="{escape_label(repo_name)}",language="{escape_label(language)}",'
+            f'job="{SCRAPE_JOB}",instance="{SCRAPE_INSTANCE}"}} {int(code)} {int(timestamp)}'
         )
     return lines
 
@@ -368,88 +463,239 @@ def save_imported(config, imported):
     write_json_atomic(config["state_dir"] / IMPORTED_NAME, imported)
 
 
+def repo_count_meta(counts, name):
+    """Return {policy, days} for a repository, migrating the old day-keyed shape."""
+    raw = counts["repos"].get(name)
+    if not isinstance(raw, dict):
+        raw = {}
+        counts["repos"][name] = raw
+    if "days" in raw:
+        raw.setdefault("policy", None)
+        return raw
+    days = {key: value for key, value in raw.items() if key not in {"policy", "days"}}
+    raw.clear()
+    raw["policy"] = None
+    raw["days"] = days
+    return raw
+
+
+def prometheus_has_blocks(config):
+    data = config["prometheus_data"]
+    if not data.is_dir():
+        return False
+    return any(path.is_dir() and not path.name.startswith(".") for path in data.iterdir())
+
+
+@contextmanager
+def exclusive_lock(path):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("a+") as handle:
+        fcntl.flock(handle, fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(handle, fcntl.LOCK_UN)
+
+
+def pending_path(config):
+    return config["state_dir"] / PENDING_NAME
+
+
+def reconcile_pending_import(config, imported):
+    """Finish or discard a partially installed OpenMetrics import.
+
+    Returns "complete" if pending days are now recorded, "incomplete" if partial
+    blocks were removed so the caller can recreate them, or "none".
+    """
+    path = pending_path(config)
+    pending = load_json(path, None)
+    if not pending:
+        return "none"
+    data = config["prometheus_data"]
+    data.mkdir(parents=True, exist_ok=True)
+    blocks = pending.get("blocks") or []
+    present = [ulid for ulid in blocks if (data / ulid).is_dir()]
+    missing = [ulid for ulid in blocks if not (data / ulid).is_dir()]
+    if not missing:
+        for repo_name, days in (pending.get("imported") or {}).items():
+            imported["repos"].setdefault(repo_name, {}).update(days)
+        save_imported(config, imported)
+        path.unlink()
+        return "complete"
+    for ulid in present:
+        shutil.rmtree(data / ulid, ignore_errors=True)
+    path.unlink()
+    return "incomplete"
+
+
 def backfill_repo(repo, config, counts, imported, times, load_blocks):
+    check_deploy_key(repo)
     git_dir = update_clone(repo, config)
-    days = last_commit_each_utc_day(first_parent_commits(git_dir, repo["branch"]))
-    cached = counts["repos"].setdefault(repo["name"], {})
+    policy_commit = resolve_commit(git_dir, repo["branch"])
+    policy = count_lib.counting_policy(git_dir, policy_commit, repo["exclude"], config["scc"])
+    meta = repo_count_meta(counts, repo["name"])
     already = imported["repos"].setdefault(repo["name"], {})
-    to_count = []
-    for day, sha, ts in days:
+    policy_changed = meta.get("policy") != policy
+    if policy_changed:
+        eprint(f"{repo['name']}: counting policy changed; discarding cached and imported days")
+        meta["days"] = {}
+        already.clear()
+        meta["policy"] = policy
+        save_counts(config, counts)
+        save_imported(config, imported)
+    cached = meta["days"]
+    cutoff = live_cutoff(repo, load_state(config))
+    series = daily_series(first_parent_commits(git_dir, repo["branch"]), cutoff)
+    sha_languages = {}
+    for record in cached.values():
+        sha = record.get("sha")
+        languages = record.get("languages")
+        if sha and languages is not None and sha not in sha_languages:
+            sha_languages[sha] = languages
+    needed = []
+    seen = set()
+    for day, sha, ts, carried in series:
         if already.get(day) == sha:
             continue
         record = cached.get(day)
-        if not record or record.get("sha") != sha:
-            to_count.append((day, sha, ts))
+        if record and record.get("sha") == sha and "languages" in record:
+            continue
+        if sha in sha_languages:
+            cached[day] = {
+                "carried": carried,
+                "languages": sha_languages[sha],
+                "sha": sha,
+                "ts": ts,
+            }
+            continue
+        if sha in seen:
+            continue
+        seen.add(sha)
+        needed.append(sha)
     started = time.monotonic()
     counted = 0
     try:
-        for day, sha, ts in to_count:
-            languages = count_lib.count_commit(git_dir, sha, config["scc"], repo["exclude"])
-            cached[day] = {"sha": sha, "ts": ts, "languages": languages}
+        for sha in needed:
+            languages = count_lib.count_commit(
+                git_dir, sha, config["scc"], repo["exclude"], policy_commit=policy_commit,
+            )
+            sha_languages[sha] = languages
+            for day, sample_sha, ts, carried in series:
+                if sample_sha == sha:
+                    cached[day] = {
+                        "carried": carried,
+                        "languages": languages,
+                        "sha": sha,
+                        "ts": ts,
+                    }
             counted += 1
-            if counted == 1 or counted % 25 == 0:
+            if counted == 1 or counted % SAVE_EVERY == 0:
+                save_counts(config, counts)
                 elapsed = time.monotonic() - started
-                eprint(f"{repo['name']}: counted {counted}/{len(to_count)} days, {elapsed / counted:.2f}s/commit")
+                eprint(
+                    f"{repo['name']}: counted {counted}/{len(needed)} commits, "
+                    f"{elapsed / counted:.2f}s/commit"
+                )
     finally:
         save_counts(config, counts)
     samples = []
-    pending_days = []
-    for day, sha, ts in days:
+    pending_days = {}
+    previous = {}
+    for day, sha, ts, carried in series:
+        record = cached.get(day)
+        if not record or record.get("sha") != sha or "languages" not in record:
+            continue
+        languages = count_lib.with_zero_languages(record["languages"], previous)
+        previous = languages
         if already.get(day) == sha:
             continue
-        record = cached.get(day)
-        if not record or record.get("sha") != sha:
-            continue
-        samples.extend(openmetrics_samples(repo["name"], record["languages"], record["ts"]))
-        pending_days.append(day)
+        samples.extend(openmetrics_samples(repo["name"], languages, record["ts"]))
+        pending_days[day] = sha
     if counted:
         elapsed = time.monotonic() - started
         times.append(elapsed / counted)
-        eprint(f"{repo['name']}: {counted} days in {elapsed:.1f}s ({elapsed / counted:.2f}s/commit)")
+        eprint(f"{repo['name']}: {counted} commits in {elapsed:.1f}s ({elapsed / counted:.2f}s/commit)")
     if not pending_days:
-        eprint(f"{repo['name']}: backfill already complete ({len(days)} days)")
-        return counted
+        eprint(f"{repo['name']}: backfill already complete ({len(series)} days)")
+        return counted, policy_changed
     if load_blocks:
-        load_openmetrics(config, samples)
-        for day in pending_days:
-            already[day] = cached[day]["sha"]
-        save_imported(config, imported)
-    return counted
+        if policy_changed and prometheus_has_blocks(config):
+            eprint(
+                f"{repo['name']}: counting policy changed while prometheus-data still has blocks. "
+                "Delete prometheus-data, backfill-counts.json and backfill-imported.json, "
+                "then re-run backfill. See README.md (rebuild after a rule change)."
+            )
+            return counted, policy_changed
+        load_openmetrics(config, samples, imported, {repo["name"]: pending_days})
+    return counted, policy_changed
 
 
-def load_openmetrics(config, samples):
-    """Create TSDB blocks from OpenMetrics samples and move them into prometheus_data."""
-    data = config["prometheus_data"]
-    data.mkdir(parents=True, exist_ok=True)
-    with tempfile.TemporaryDirectory(prefix="repo-metrics-om-", dir=config["state_dir"]) as tmp:
-        tmp = Path(tmp)
-        metrics = tmp / "samples.om"
-        staging = tmp / "blocks"
-        staging.mkdir()
-        metrics.write_text(
-            "# TYPE repo_code_lines gauge\n" + "\n".join(samples) + "\n# EOF\n"
-        )
-        subprocess.run(
-            [
-                str(config["promtool"]),
-                "tsdb",
-                "create-blocks-from",
-                "openmetrics",
-                "--max-block-duration=8760h",
-                str(metrics),
-                str(staging),
-            ],
-            check=True,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-        )
-        for block in staging.iterdir():
-            if block.name.startswith(".") or not block.is_dir():
-                continue
-            dest = data / block.name
-            if dest.exists():
-                continue
-            shutil.move(str(block), str(dest))
+def load_openmetrics(config, samples, imported=None, imported_days=None):
+    """Create TSDB blocks from OpenMetrics samples and move them into prometheus_data.
+
+    An exclusive lock plus a pending manifest make retry after an interrupted
+    block move leave one copy of the samples.
+    """
+    with exclusive_lock(config["state_dir"] / LOCK_NAME):
+        if imported is not None:
+            status = reconcile_pending_import(config, imported)
+            if status == "complete" and imported_days:
+                done = True
+                for repo_name, days in imported_days.items():
+                    have = imported["repos"].get(repo_name) or {}
+                    if any(have.get(day) != sha for day, sha in days.items()):
+                        done = False
+                        break
+                if done:
+                    return
+        data = config["prometheus_data"]
+        data.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(prefix="repo-metrics-om-", dir=config["state_dir"]) as tmp:
+            tmp = Path(tmp)
+            metrics = tmp / "samples.om"
+            staging = tmp / "blocks"
+            staging.mkdir()
+            metrics.write_text(
+                "# TYPE repo_code_lines gauge\n" + "\n".join(samples) + "\n# EOF\n"
+            )
+            subprocess.run(
+                [
+                    str(config["promtool"]),
+                    "tsdb",
+                    "create-blocks-from",
+                    "openmetrics",
+                    "--max-block-duration=8760h",
+                    str(metrics),
+                    str(staging),
+                ],
+                check=True,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                timeout=PROMTOOL_TIMEOUT_SEC,
+            )
+            blocks = [
+                path.name
+                for path in sorted(staging.iterdir())
+                if path.is_dir() and not path.name.startswith(".")
+            ]
+            write_json_atomic(
+                pending_path(config),
+                {"blocks": blocks, "imported": imported_days or {}},
+            )
+            for block in staging.iterdir():
+                if block.name.startswith(".") or not block.is_dir():
+                    continue
+                dest = data / block.name
+                if dest.exists():
+                    continue
+                shutil.move(str(block), str(dest))
+            if imported is not None and imported_days:
+                for repo_name, days in imported_days.items():
+                    imported["repos"].setdefault(repo_name, {}).update(days)
+                save_imported(config, imported)
+            pending = pending_path(config)
+            if pending.exists():
+                pending.unlink()
 
 
 def backfill(config, load_blocks=True):
@@ -457,15 +703,15 @@ def backfill(config, load_blocks=True):
         os.nice(19)
     except OSError:
         pass
-    require_deploy_keys(config)
     counts = load_counts(config)
     imported = load_imported(config)
     times = []
     for repo in config["repositories"]:
         try:
             backfill_repo(repo, config, counts, imported, times, load_blocks)
-        except (OSError, RuntimeError, ValueError, subprocess.CalledProcessError) as error:
+        except REPO_ERRORS as error:
             eprint(f"{repo['name']}: backfill stopped: {redact(str(error), repo)}")
+            save_counts(config, counts)
     if times:
         eprint(f"measured time per commit: {sum(times) / len(times):.2f}s (mean of per-repo averages)")
 

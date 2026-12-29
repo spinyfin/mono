@@ -1,15 +1,15 @@
 #!/usr/bin/env python3
 """Install the collector for the current user; activation is a separate step."""
 
-import os
 from pathlib import Path
 import platform
-import shutil
 import subprocess
 import sys
-import tempfile
 
 HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE.parent))
+from replace_file import replace_file
+
 TARGET = "//tools/remote-execution/repo-metrics:scc_linux_amd64_bin"
 UNITS = (
     "repo-metrics.service",
@@ -18,19 +18,6 @@ UNITS = (
     "repo-metrics-prometheus.service",
 )
 SCRIPTS = ("repo_metrics.py", "count.py")
-
-
-def replace_file(source, destination, mode):
-    """Replace via rename, including when the old binary is still running."""
-    fd, temporary = tempfile.mkstemp(prefix=".install-", dir=destination.parent)
-    try:
-        with os.fdopen(fd, "wb") as output, source.open("rb") as contents:
-            shutil.copyfileobj(contents, output)
-            os.fchmod(output.fileno(), mode)
-        os.replace(temporary, destination)
-    finally:
-        if os.path.exists(temporary):
-            os.unlink(temporary)
 
 
 def install(home):

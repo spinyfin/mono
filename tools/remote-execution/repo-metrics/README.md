@@ -28,7 +28,7 @@ Units in `~/.config/systemd/user/`:
 
 - `repo-metrics.service` — persistent `/metrics` on `127.0.0.1:9113`
 - `repo-metrics-collect.service` — oneshot collect, nice 19, idle I/O, CPUWeight 1
-- `repo-metrics-collect.timer` — 06:15 UTC plus up to 15 minutes jitter
+- `repo-metrics-collect.timer` — 06:15 UTC (`OnCalendar=*-*-* 06:15:00 UTC`) plus up to 15 minutes jitter
 - `repo-metrics-prometheus.service` — `/usr/local/bin/prometheus` on `127.0.0.1:9091`, `--storage.tsdb.retention.time=10y --storage.tsdb.retention.size=2GB --query.lookback-delta=48h` so daily backfill samples form a continuous line
 
 A timer-only process would leave scrape gaps, so the exporter stays up and re-reads `state.json` on each scrape. Collect updates that snapshot. Failure for one repository keeps its last languages, commit, and counted-at, and sets `repo_code_up{repo}` to 0 so staleness is visible. Other repositories continue.
@@ -46,13 +46,13 @@ Adding a repository is a config change: the dashboard repeats over `label_values
 
 scc v4.1.0 is the counter. Do not add a hand-rolled line counter. Each count exports the commit with `git archive`, deletes excluded paths, then runs scc with gitignore disabled so only these rules apply.
 
-| Rule                            | What it drops                                                                                                                                                                                                                                                                                                                                              |
-| ------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| scc `Code` field                | Comments and blank lines (they are never stored)                                                                                                                                                                                                                                                                                                           |
-| Language filter in `count.py`   | Data, prose, and config: JSON (and JSON5/JSONC/JSONL/Jsonnet), YAML, TOML, XML, SVG, Markdown, ReStructuredText, AsciiDoc, Text, CSV/TSV, License, gitignore, INI, Properties, HCL, Jupyter notebooks, GraphQL                                                                                                                                             |
-| Default path patterns           | Lock files (`*.lock`, `Cargo.lock`, `MODULE.bazel.lock`, `package-lock.json`, `yarn.lock`, `pnpm-lock.yaml`, `poetry.lock`, `uv.lock`, `Gemfile.lock`, `composer.lock`, `Pipfile.lock`, `bun.lock`/`bun.lockb`, `flake.lock`, `go.sum`); directories named `testdata`, `fixtures`, `__snapshots__`, `transcripts`, `recorded`; `*.snap` and `*.transcript` |
-| `.gitattributes` at that commit | Paths with `linguist-generated` or `linguist-vendored` set or true                                                                                                                                                                                                                                                                                         |
-| `exclude` in `repos.json`       | Extra path patterns per repository. The example drops `third_party` for `mono` (Bazel-vendored third-party trees)                                                                                                                                                                                                                                          |
+| Rule                          | What it drops                                                                                                                                                                                                                                                                                                                                                                                                                                                |
+| ----------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| scc `Code` field              | Comments and blank lines (they are never stored)                                                                                                                                                                                                                                                                                                                                                                                                             |
+| Language filter in `count.py` | Data, prose, and config using scc v4.1.0 names: JSON (and JSON5/JSONC/JSONL/Jsonnet), YAML, TOML, XML, XML Schema, SVG, Markdown, MDX, ReStructuredText, AsciiDoc, Textile, Plain Text, CSV, License, gitignore, ignore, Docker ignore, INI, Properties File, HCL, Terraform, Jupyter, GraphQL, Patch, Systemd, Avro, Document Type Definition, Rich Text Format, CloudFormation (JSON/YAML)                                                                 |
+| Default path patterns         | Lock files (`*.lock`, `Cargo.lock`, `MODULE.bazel.lock`, `package-lock.json`, `yarn.lock`, `pnpm-lock.yaml`, `poetry.lock`, `uv.lock`, `Gemfile.lock`, `composer.lock`, `Pipfile.lock`, `bun.lock`/`bun.lockb`, `flake.lock`, `go.sum`); directories named `testdata`, `fixtures`, `__snapshots__`, `transcripts`, `recorded`; `*.snap` and `*.transcript`. A pattern with a slash matches that path and everything below it (`vendor/`, `tools/generated`). |
+| Today's `.gitattributes`      | Paths matching `linguist-generated` or `linguist-vendored` in the current branch tip, applied to every historical tree                                                                                                                                                                                                                                                                                                                                       |
+| `exclude` in `repos.json`     | Extra path patterns per repository. The example drops `third_party` for `mono` (Bazel-vendored third-party trees)                                                                                                                                                                                                                                                                                                                                            |
 
 Counted: programming languages including Python, Rust, Swift, Shell, SQL, Starlark/Bazel, HTML, and CSS. Tests count as code.
 
@@ -60,7 +60,7 @@ Counted: programming languages including Python, Rust, Swift, Shell, SQL, Starla
 
 `mono` is public HTTPS. `flunge` and `appoint` are private SSH. Use **one read-only deploy key per private repository**, stored outside the checkout.
 
-The installer and collector refuse to run if a configured key is missing, empty, or not mode `0600`. They never print key bytes and never put credentials in URLs. Git uses `GIT_SSH_COMMAND` with `IdentitiesOnly=yes`, `UserKnownHostsFile` pointing at the pinned GitHub host keys, and `StrictHostKeyChecking=yes`.
+The installer refuses to run if a configured key is missing, empty, or not mode `0600`. Collect and backfill check each repository on its own: a missing key marks that repository `repo_code_up 0`, keeps its last values, and continues with the others. They never print key bytes and never put credentials in URLs. Git uses `GIT_SSH_COMMAND` with `IdentitiesOnly=yes`, `UserKnownHostsFile` pointing at the pinned GitHub host keys, and `StrictHostKeyChecking=yes`.
 
 Do not generate keys from this repository. On GitHub, as the owner of each private repository:
 
@@ -102,7 +102,25 @@ sudo systemctl restart grafana-server.service
 
 The file is a second Prometheus datasource with uid `repo-metrics` at `http://127.0.0.1:9091`. Grafana loads datasources at startup.
 
-Reinstall the Grafana helper so it will accept the fifth dashboard (see [grafana/README.md](../grafana/README.md)). Until that reinstall, `publish.sh` still publishes the original four dashboards (`validate.py --bundle`) and treats `--bundle-all` as best-effort: an old helper rejects the five-dashboard bundle without writing.
+Reinstall the Grafana helper so it will accept the fifth dashboard. From a checkout of this change on headcrash, as root:
+
+```sh
+sudo install -d -m 755 /usr/local/libexec/nativelink-grafana
+sudo install -m 755 /absolute/path/to/mono/tools/remote-execution/grafana/install.py \
+  /usr/local/libexec/nativelink-grafana/install.py
+sudo install -m 644 /absolute/path/to/mono/tools/remote-execution/grafana/validate.py \
+  /usr/local/libexec/nativelink-grafana/validate.py
+sudo install -m 644 /absolute/path/to/mono/tools/remote-execution/root_fs.py \
+  /usr/local/libexec/nativelink-grafana/root_fs.py
+```
+
+Until that reinstall, `publish.sh` still publishes the original four dashboards (`validate.py --bundle`). An old helper rejecting the five-dashboard bundle is ignored; any other `--bundle-all` failure fails the job. After the reinstall, trigger a catch-up publish so Repositories is written:
+
+```sh
+bk build create -p mono -b main -e NATIVELINK_GRAFANA_PUBLISH=1
+```
+
+See [grafana/README.md](../grafana/README.md) for helper ownership and sudoers.
 
 ## Activate
 
@@ -124,9 +142,11 @@ curl --fail http://127.0.0.1:9091/-/ready
 
 ## Backfill
 
-One sample per UTC day: the last first-parent commit on `main` that day, counted with **today's** exclusion rules, written as OpenMetrics, loaded with `promtool tsdb create-blocks-from openmetrics --max-block-duration=8760h`.
+One sample per UTC day: the last first-parent commit on `main` that day, counted with **today's** exclusion rules (current tip `.gitattributes`, language filter, path excludes, pinned scc). Days without a commit reuse the previous day's counts, stamped at 12:00 UTC, so the graph is an unbroken daily line. Backfill samples carry the same `job` and `instance` labels as the live scrape (`repo-metrics`, `127.0.0.1:9113`). Days at or after the first live `counted_at` for that repository are omitted so a later backfill does not overlap scrapes.
 
-The process nices itself to 19. Counting progress is `backfill-counts.json` (saved after each batch, including on interrupt). Import progress is `backfill-imported.json`, written only after promtool succeeds. Repeat is a no-op for days already imported at the same SHA. Do not delete `backfill-imported.json` unless you also empty `prometheus-data` (otherwise days look imported and blocks are missing). If you wipe `prometheus-data`, delete `backfill-imported.json` and run backfill again.
+Samples are written as OpenMetrics and loaded with `promtool tsdb create-blocks-from openmetrics --max-block-duration=8760h`. An exclusive lock and a pending-import manifest make an interrupted block move safe to retry.
+
+The process nices itself to 19. Counting progress is `backfill-counts.json`, saved after the first commit and every 25 commits, including mid-loop (not only when the repository finishes). Import progress is `backfill-imported.json`, written only after blocks are in `prometheus-data`. Repeat is a no-op for days already imported at the same SHA. Do not delete `backfill-imported.json` unless you also empty `prometheus-data` (otherwise days look imported and blocks are missing). If you wipe `prometheus-data`, delete `backfill-imported.json` and run backfill again.
 
 ```sh
 python3 ~/repo-metrics/repo_metrics.py --config ~/repo-metrics/repos.json backfill
@@ -135,15 +155,30 @@ curl -X POST http://127.0.0.1:9091/-/reload
 
 `--metrics-only` counts and records progress without calling promtool.
 
-The collector prints `measured time per commit` (mean of per-repository averages) when it counts anything. The Bazel fixture (a handful of files) measured 0.02–0.08 s/commit. On a large tree expect several seconds. Run backfill when the hub is idle if the printed rate is high.
+The collector prints `measured time per commit` (mean of per-repository averages) when it counts anything. The Bazel fixture (a handful of files) measured 0.02–0.08 s/commit. Five first-parent commits of public `spinyfin/mono`, counted on an Apple silicon Mac (arm64) with the same export, `third_party` exclude, today's `.gitattributes`, and pinned scc v4.1.0 path as production, measured **3.01–3.17 s/commit** (mean 3.08 s). That is wall time per commit, not a line count. Run backfill when the hub is idle if the printed rate is high.
 
-After backfill, a range query `sum(repo_code_lines{repo="mono"})` over the repository's lifetime should be one series: daily backfill samples plus later scrapes of the live exporter.
+After backfill, a range query `sum(last_over_time(repo_code_lines{repo="mono"}[2d]))` over the repository's lifetime should be one series: daily backfill samples plus later scrapes of the live exporter.
+
+### Rebuild after a rule change
+
+Changing exclusion patterns, `.gitattributes` policy, the language filter, or the pinned scc version invalidates cached and imported days. Old TSDB blocks still hold the previous values, so wipe history and recount:
+
+```sh
+systemctl --user stop repo-metrics-prometheus.service
+rm -rf ~/repo-metrics/prometheus-data \
+       ~/repo-metrics/backfill-counts.json \
+       ~/repo-metrics/backfill-imported.json \
+       ~/repo-metrics/backfill-import-pending.json
+systemctl --user start repo-metrics-prometheus.service
+python3 ~/repo-metrics/repo_metrics.py --config ~/repo-metrics/repos.json backfill
+curl -X POST http://127.0.0.1:9091/-/reload
+```
 
 ## Dashboard
 
-`grafana/dashboards/repositories.json`, uid `repositories`, default range one year. One repeating row per `repo` label: a timeseries of `sum(repo_code_lines{repo=~"${repo}"})` (own Y axis), current total, and change over the selected range (`delta`). Adding a repository to `repos.json` and collecting it is enough; do not edit the dashboard.
+`grafana/dashboards/repositories.json`, uid `repositories`, default range one year. One repeating row per `repo` label: a timeseries of `sum(last_over_time(repo_code_lines{repo=~"${repo}"}[2d]))` (own Y axis), current total, change over the selected range (the stat panel's `diff` reducer on that query), and a last-counted age (`time() - repo_code_counted_timestamp_seconds`) that turns orange after two days. Adding a repository to `repos.json` and collecting it is enough; do not edit the dashboard.
 
-The dashboard is empty until the tiny Prometheus has samples **and** the helper has been reinstalled so `publish.sh --bundle-all` writes `repositories.json`.
+The dashboard is empty until the tiny Prometheus has samples **and** the helper has been reinstalled and a catch-up publish has written `repositories.json`.
 
 ## Removal
 
@@ -164,7 +199,7 @@ The dashboard JSON remains in the repo until a later change drops it from the he
 
 ## Validation
 
-`bazel test //tools/remote-execution/repo-metrics:repo_metrics_test` counts a fixture repository (several languages, comments, blanks, generated, vendored, and data files), checks exact code-line totals, one-repository failure, first run, no new commits, interrupted and repeated backfill, and a Prometheus range query that returns backfilled plus live samples as one series. Tests never contact GitHub and never use private repository paths or line counts.
+`bazel test //tools/remote-execution/repo-metrics:repo_metrics_test` counts a fixture repository (several languages, comments, blanks, generated, vendored, data files, `.gitignore`, notebook, properties, and patch), checks the whole language dictionary against scc's real names, one-repository key/timeout/tar failure, first run, no new commits, carried-forward idle days, interrupted and repeated backfill, mid-loop progress save, and a Prometheus scrape of the live exporter with the shipped job/instance labels that returns the expected total at every daily step through the backfill-to-live join. Tests never contact GitHub and never use private repository paths or line counts.
 
 To screenshot the dashboard with a year of made-up data:
 

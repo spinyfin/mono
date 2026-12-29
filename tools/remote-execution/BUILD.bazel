@@ -172,6 +172,14 @@ exports_files(
     ],
 )
 
+exports_files(
+    ["replace_file.py"],
+    visibility = [
+        "//tools/remote-execution/buildkite-metrics:__pkg__",
+        "//tools/remote-execution/repo-metrics:__pkg__",
+    ],
+)
+
 sh_test(
     name = "worker_disk_budget_test",
     size = "small",

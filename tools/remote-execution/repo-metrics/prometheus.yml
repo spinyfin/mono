@@ -1,13 +1,11 @@
 # Tiny Prometheus for repository code-line history only. Listens on loopback.
-# Retention is 10 years (set on the systemd unit). Do not scrape the hub's
+# Retention is 10 years (set on the systemd unit). Scrapes only the collector.
+# Do not scrape this process's own /metrics, and do not scrape the hub's
 # high-cardinality jobs from this instance.
 global:
   scrape_interval: 1m
   evaluation_interval: 1m
 scrape_configs:
-  - job_name: prometheus
-    static_configs:
-      - targets: ["127.0.0.1:9091"]
   - job_name: repo-metrics
     scrape_interval: 1m
     scrape_timeout: 10s

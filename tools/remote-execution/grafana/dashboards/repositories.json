@@ -67,7 +67,7 @@
         }
       },
       "gridPos": {
-        "h": 5,
+        "h": 3,
         "w": 8,
         "x": 16,
         "y": 1
@@ -108,10 +108,10 @@
         }
       },
       "gridPos": {
-        "h": 5,
+        "h": 3,
         "w": 8,
         "x": 16,
-        "y": 6
+        "y": 4
       },
       "id": 4,
       "options": {
@@ -135,6 +135,63 @@
         }
       ],
       "title": "Change",
+      "type": "stat"
+    },
+    {
+      "datasource": {
+        "type": "prometheus",
+        "uid": "repo-metrics"
+      },
+      "description": "Age of the last successful count. Turns orange after two days so a failed repository is not a healthy-looking flat line.",
+      "fieldConfig": {
+        "defaults": {
+          "color": {
+            "mode": "thresholds"
+          },
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "green",
+                "value": null
+              },
+              {
+                "color": "orange",
+                "value": 172800
+              }
+            ]
+          },
+          "unit": "s"
+        }
+      },
+      "gridPos": {
+        "h": 4,
+        "w": 8,
+        "x": 16,
+        "y": 7
+      },
+      "id": 5,
+      "options": {
+        "colorMode": "value",
+        "graphMode": "none",
+        "justifyMode": "auto",
+        "orientation": "auto",
+        "reduceOptions": {
+          "calcs": ["lastNotNull"],
+          "values": false
+        },
+        "textMode": "auto"
+      },
+      "targets": [
+        {
+          "expr": "time() - repo_code_counted_timestamp_seconds{repo=~\"${repo}\"}",
+          "instant": true,
+          "legendFormat": "age",
+          "range": false,
+          "refId": "A"
+        }
+      ],
+      "title": "Last counted",
       "type": "stat"
     }
   ],

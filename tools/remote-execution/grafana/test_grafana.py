@@ -347,7 +347,13 @@ class DashboardsTest(unittest.TestCase):
         self.assertEqual(2, variables[0]["hide"])
         self.assertTrue(variables[0]["includeAll"])
         self.assertIn("label_values(repo_code_lines, repo)", str(variables[0]["query"]))
-        exprs = [t["expr"] for p in dash["panels"] for t in p.get("targets") or []]
+        line_titles = {"Code lines", "Current", "Change"}
+        exprs = [
+            t["expr"]
+            for p in dash["panels"]
+            if p.get("title") in line_titles
+            for t in p.get("targets") or []
+        ]
         self.assertTrue(exprs)
         for expr in exprs:
             self.assertIn("last_over_time", expr)
@@ -364,8 +370,14 @@ class DashboardsTest(unittest.TestCase):
         self.assertIn("Code lines", titles)
         self.assertIn("Current", titles)
         self.assertIn("Change", titles)
+        self.assertIn("Last counted", titles)
         change = next(p for p in dash["panels"] if p.get("title") == "Change")
         self.assertEqual(["diff"], change["options"]["reduceOptions"]["calcs"])
+        age = next(p for p in dash["panels"] if p.get("title") == "Last counted")
+        self.assertIn("repo_code_counted_timestamp_seconds", age["targets"][0]["expr"])
+        self.assertEqual("s", age["fieldConfig"]["defaults"]["unit"])
+        steps = age["fieldConfig"]["defaults"]["thresholds"]["steps"]
+        self.assertEqual(172800, steps[-1]["value"])
         yaml_text = (HERE / "provisioning/datasources/repo-metrics.yaml").read_text()
         self.assertIn("uid: repo-metrics", yaml_text)
         self.assertIn("url: http://127.0.0.1:9091", yaml_text)
@@ -714,12 +726,29 @@ echo "$n" > {count}
 cat >/dev/null
 echo "sudo called $n"
 if [ "$n" -eq 1 ]; then exit 0; fi
-exit 17
+echo "ValueError: publication must contain exactly the provisioned dashboards and provider" >&2
+exit 1
 """)
         result = run({})
         self.assertEqual(0, result.returncode, result.stderr)
         self.assertIn("sudo called 1", result.stdout)
         self.assertIn("rejected the full dashboard bundle", result.stderr)
+
+        count.write_text("0\n")
+        stub("sudo", f"""
+n=$(cat {count} 2>/dev/null || echo 0)
+n=$((n+1))
+echo "$n" > {count}
+cat >/dev/null
+echo "sudo called $n"
+if [ "$n" -eq 1 ]; then exit 0; fi
+echo "OSError: disk full" >&2
+exit 1
+""")
+        result = run({})
+        self.assertNotEqual(0, result.returncode)
+        self.assertIn("disk full", result.stderr)
+        self.assertNotIn("rejected the full dashboard bundle", result.stderr)
 
 
 if __name__ == "__main__":

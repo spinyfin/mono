@@ -1,7 +1,7 @@
 [Unit]
 Description=Daily repository code-line count
 [Timer]
-OnCalendar=*-*-* 06:15:00
+OnCalendar=*-*-* 06:15:00 UTC
 Persistent=true
 RandomizedDelaySec=15min
 [Install]

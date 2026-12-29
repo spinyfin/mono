@@ -55,6 +55,7 @@ sh_test(
         "repos.example.json",
         "test_repo_metrics.py",
         ":scc_host",
+        "//tools/remote-execution:replace_file.py",
         "//tools/remote-execution/prometheus",
         "//tools/remote-execution/prometheus:promtool",
     ],
