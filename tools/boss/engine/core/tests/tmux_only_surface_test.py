@@ -31,7 +31,7 @@ REMOVED = (
 REMOVED_PATTERN = re.compile("|".join(map(re.escape, REMOVED)))
 OPTIONAL_HOST = re.compile(r"Option\s*<\s*(?:Arc\s*<\s*)?TmuxWorkerHost\b")
 # App-facing RPCs that do not host or feed workers. `AppUpdate` is the
-# operator-driven self-update (`bossctl update`); the app still does not
+# app self-update behind `bossctl update`; the app still does not
 # own worker lifecycle or input.
 VIEWER_REQUESTS = {
     "AppUpdate", "AttachCoordinatorPane", "AttachWorkerPane", "DetachWorkerPane",

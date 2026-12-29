@@ -236,7 +236,7 @@ fn classify_poll(code: Code, message: &str) -> PollClass {
     match code {
         // A slow reply is normal while the app restarts; the deadline decides.
         Code::Unavailable | Code::DeadlineExceeded => PollClass::Restarting,
-        Code::FailedPrecondition if message.contains("no Boss app session is registered") => PollClass::Restarting,
+        Code::FailedPrecondition if message.contains(boss_protocol::NO_APP_SESSION_MESSAGE) => PollClass::Restarting,
         Code::Unimplemented => PollClass::TooOld,
         _ => PollClass::Failed,
     }
@@ -311,6 +311,18 @@ fn finish(check_only: bool, mut snapshot: UpdateSnapshot) -> Report {
         }
         install_succeeded(&snapshot)
     };
+    // The app has nothing to install, so only the engine can be out of step.
+    if !ok && snapshot.status == "up_to_date" {
+        let engine = match snapshot.engine_version.as_str() {
+            "" => "unknown",
+            version => version,
+        };
+        let message = format!(
+            "the Boss app is up to date ({}) but the engine is {engine}; quit and reopen Boss, then try again",
+            snapshot.app_version
+        );
+        return fail(Some(snapshot), message);
+    }
     let error = (!ok).then(|| {
         snapshot
             .reason

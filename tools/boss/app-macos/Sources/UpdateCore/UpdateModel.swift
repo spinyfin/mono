@@ -759,7 +759,7 @@ public final class UpdateModel: ObservableObject {
         return trimmed.isEmpty ? "Download or verification failed" : trimmed
     }
 
-    /// Await the in-flight staging task, if any. Operator update uses this
+    /// Await the in-flight staging task, if any. `bossctl update` uses this
     /// after kicking off a user-initiated stage; tests use it to wait for
     /// the background download to settle before asserting on ``downloadState``.
     public func awaitStaging() async {

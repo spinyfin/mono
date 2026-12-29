@@ -2,7 +2,7 @@
 
 use crate::FeatureFlagSpec;
 
-/// Key of the operator-driven macOS app update kill switch.
+/// Key of the `bossctl update` kill switch for the macOS app.
 pub const OPERATOR_APP_UPDATE_FLAG: &str = "operator_app_update";
 
 /// Position in the debug pane; lower sorts first, ties break by name.

@@ -293,7 +293,7 @@ enum UpdateLifecycle {
         }
     }
 
-    /// Outcome of an operator-driven install (`bossctl update`). Unlike
+    /// Outcome of a `bossctl update` install. Unlike
     /// ``installStagedAndRelaunch``, this arms the relaunch helper immediately
     /// and never calls `NSApplication.terminate` — so an attached sheet cannot
     /// veto the exit.
@@ -308,9 +308,8 @@ enum UpdateLifecycle {
 
     /// Swap the staged `target` into the live bundle and arm the relaunch helper
     /// in-process, the same sequence startup uses. Installs only that version,
-    /// and never clears a blocklist entry. `armHelper` is injectable so tests
-    /// can refuse arming without spawning a process.
-    static func applyOperatorSwap(target: VersionTuple, armHelper: (() -> Bool)? = nil) -> OperatorSwapOutcome {
+    /// and never clears a blocklist entry.
+    static func applyOperatorSwap(target: VersionTuple) -> OperatorSwapOutcome {
         guard !isDevBuild else {
             return .notApplied(reason: "development build; updates are not installed into a dev binary")
         }
@@ -343,8 +342,7 @@ enum UpdateLifecycle {
                 return .notApplied(reason: "version \(target) is not newer than the running \(running)")
             }
         }
-        let armed = armHelper?() ?? armRelaunchHelper(for: plan)
-        if armed {
+        if armRelaunchHelper(for: plan) {
             log?.record(stage: "relaunch", event: "operator-helper-armed", attempt: plan.attemptID,
                         from: plan.fromVersion, to: plan.version, detail: ["pid": String(getpid())])
             return .armed(attempt: plan.attemptID)

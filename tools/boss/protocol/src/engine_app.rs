@@ -262,7 +262,11 @@ pub enum AppUpdateOp {
     Status,
 }
 
-/// Progress of an operator-driven app update. `available` is terminal for
+/// Start of the engine's error when no app session is registered. `bossctl
+/// update` matches it to recognise an app that is restarting.
+pub const NO_APP_SESSION_MESSAGE: &str = "no Boss app session is registered";
+
+/// Progress of a `bossctl update` app update. `available` is terminal for
 /// `--check` and in-progress for a full start (download follows).
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -277,23 +281,6 @@ pub enum AppUpdatePhase {
     Failed,
     RolledBack,
     Refused,
-}
-
-impl AppUpdatePhase {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Idle => "idle",
-            Self::Checking => "checking",
-            Self::Available => "available",
-            Self::Downloading => "downloading",
-            Self::Installing => "installing",
-            Self::Restarting => "restarting",
-            Self::UpToDate => "up_to_date",
-            Self::Failed => "failed",
-            Self::RolledBack => "rolled_back",
-            Self::Refused => "refused",
-        }
-    }
 }
 
 /// App's reply to [`EngineToAppRequest::AppUpdate`]. The engine fills

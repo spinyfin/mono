@@ -1,10 +1,10 @@
 import Foundation
 
-/// On-disk copy of unsent coordinator composer text so an operator-driven
-/// `exit(0)` (the `bossctl update` restart) does not drop it.
+/// On-disk copy of unsent coordinator composer text so the
+/// `exit(0)` of a `bossctl update` restart does not drop it.
 ///
 /// Attachments are omitted: they are in-memory image data and may not fit
-/// the crash-floor JSON. Restore runs once at attach and consumes the file.
+/// the crash-floor JSON. Restore runs once at startup and consumes the file.
 struct CoordinatorChatDraftRecord: Codable, Equatable {
     var text: String
     var savedAt: Date

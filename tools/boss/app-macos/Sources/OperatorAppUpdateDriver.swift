@@ -1,4 +1,5 @@
 import Foundation
+import ProcessExitGuard
 import UpdateCore
 #if canImport(AppKit)
 import AppKit
@@ -43,8 +44,6 @@ final class OperatorAppUpdateDriver {
     private(set) weak var updateModel: UpdateModel?
     private(set) weak var chat: ChatViewModel?
 
-    /// Injectable for tests: return `false` to simulate a helper that cannot arm.
-    var armHelper: (() -> Bool)?
     /// Injectable for tests: skip the real bundle swap.
     var applySwapOverride: ((VersionTuple) -> UpdateLifecycle.OperatorSwapOutcome)?
     /// Injectable for tests: stand in for download + verify, returning the state it ends in.
@@ -55,9 +54,7 @@ final class OperatorAppUpdateDriver {
     var rollbackLookupOverride: ((VersionTuple) -> RollbackRecord?)?
     /// Injectable for tests: hold the check until the test releases it.
     var beforeCheckForTesting: (() async -> Void)?
-    var exitProcess: () -> Void = {
-        exit(0)
-    }
+    var exitProcess: () -> Void = OperatorAppUpdateDriver.liveExitProcess
     var draftFileURL: URL?
     var flushIdeaDraftsOverride: (() -> Void)?
     var composerDraftForTesting: CoordinatorChatDraft?
@@ -69,11 +66,17 @@ final class OperatorAppUpdateDriver {
     private var installRequested = false
     private(set) var latest = EngineAppUpdateSnapshot.idle("")
 
-    func attach(updateModel: UpdateModel, chat: ChatViewModel) {
+    /// Called from `applicationDidFinishLaunching`, which runs on every launch.
+    func attach(updateModel: UpdateModel) {
         self.updateModel = updateModel
+        latest = EngineAppUpdateSnapshot.idle(updateModel.runningVersion.description)
+    }
+
+    /// Called once from `ChatViewModel.startIfNeeded()`. Restores, and consumes,
+    /// the composer text saved before a `bossctl update` restart.
+    func attach(chat: ChatViewModel) {
         self.chat = chat
         CoordinatorChatDraftStore.restore(into: chat.coordinatorChat.composerDraft, from: draftFileURL)
-        latest = EngineAppUpdateSnapshot.idle(updateModel.runningVersion.description)
     }
 
     func attachForTesting(updateModel: UpdateModel, composerDraft: CoordinatorChatDraft) {
@@ -104,9 +107,8 @@ final class OperatorAppUpdateDriver {
         latest = EngineAppUpdateSnapshot.idle("")
         updateModel = nil
         chat = nil
-        armHelper = nil
         applySwapOverride = nil
-        exitProcess = { exit(0) }
+        exitProcess = OperatorAppUpdateDriver.liveExitProcess
         draftFileURL = nil
         flushIdeaDraftsOverride = nil
         composerDraftForTesting = nil
@@ -279,14 +281,18 @@ final class OperatorAppUpdateDriver {
         }
 
         let swap = applySwapOverride?(target)
-            ?? UpdateLifecycle.applyOperatorSwap(target: target, armHelper: armHelper)
+            ?? UpdateLifecycle.applyOperatorSwap(target: target)
         switch swap {
         case .notApplied(let reason):
             discardHandoff(draftURL: draftURL)
             fail(reason)
         case .helperNotArmed:
             discardHandoff(draftURL: draftURL)
-            fail("relaunch helper could not be armed; the app was left running")
+            fail(
+                "version \(target) is installed on disk but Boss could not be relaunched; "
+                    + "version \(model.runningVersion) is still running and \(target) takes effect "
+                    + "when Boss is next quit and reopened"
+            )
         case .armed(let attempt):
             record.attempt = attempt
             // The first write succeeded; if this rewrite fails that record stands.
@@ -357,6 +363,12 @@ final class OperatorAppUpdateDriver {
             snapshot.reason = "Boss relaunched as \(running), not \(record.to); see the update log"
         }
         return snapshot
+    }
+
+    /// Marks the exit as deliberate so `ProcessExitGuard` does not record it.
+    private static let liveExitProcess: () -> Void = {
+        boss_exit_guard_expect_current_thread()
+        exit(0)
     }
 
     private static func liveInstallLocation() -> (path: String, writable: Bool) {
