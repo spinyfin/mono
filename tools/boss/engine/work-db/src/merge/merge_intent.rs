@@ -297,21 +297,6 @@ pub(crate) fn prepare_merge_intent_for_review_revision_in_tx(
     Ok(true)
 }
 
-/// A card that leaves review, changes PR, is parked, is asked for changes or
-/// is blocked on something else no longer carries the request it was given.
-/// The second statement takes any intent off a card it no longer describes.
-/// Frozen body of shipped migration 20261120_0657; do not edit.
-/// Replaced by `migrate_rearm`.
-/// A revision that is neither a CI fix nor a conflict resolution changes the
-/// PR for a reason the request never covered: review feedback, a comment, a
-/// person asking for more. Revisions always parent to the chain root, which
-/// is the row an intent is recorded against.
-///
-/// The automatic review asking for changes is the commonest case and the one
-/// a person is least likely to have seen happen, so its sentence names it.
-/// An intent that had already ended keeps its sentence on the card.
-/// Frozen body of shipped migration 20261118_2035; do not edit.
-/// Dropped by `migrate_rearm`.
 /// Board assembly reads `card_merge_intents`, so every write to the table is
 /// a board input change. `board_projection_schema::migrate` re-installs
 /// these whenever it rebuilds the journal triggers.

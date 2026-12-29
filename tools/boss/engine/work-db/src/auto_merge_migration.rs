@@ -1,5 +1,4 @@
-//! Trigger SQL and detail text for automatic merge decisions and merge-intent
-//! origin.
+//! Detail text and the active-status list for automatic merge decisions.
 
 pub(crate) const HEAD_MOVE_DETAIL: &str =
     "Automatic merge ended: the PR head changed. The new head must qualify again.";

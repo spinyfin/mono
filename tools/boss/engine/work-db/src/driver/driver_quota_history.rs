@@ -441,7 +441,9 @@ mod tests {
         let db = WorkDb::open_in_memory().unwrap();
         let conn = db.connect().unwrap();
         conn.execute_batch(
-            "INSERT INTO driver_quota_snapshots (id, driver, observed_at_epoch_s, state, used_percent)
+            "ALTER TABLE driver_quota_snapshot_windows DROP COLUMN used_amount;
+             ALTER TABLE driver_quota_snapshot_windows DROP COLUMN limit_amount;
+             INSERT INTO driver_quota_snapshots (id, driver, observed_at_epoch_s, state, used_percent)
              VALUES (1, 'kiro', 1, 'reading', 0.2);
              INSERT INTO driver_quota_snapshot_windows
              (sample_id, ordinal, limit_id, label, applies_to_dispatch, used_percent, window_kind, source, is_summary, covers_all_models)

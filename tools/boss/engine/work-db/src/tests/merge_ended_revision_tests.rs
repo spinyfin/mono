@@ -114,10 +114,11 @@ fn ended_merge_without_running_revision_stays_actionable() {
 
 #[test]
 fn work_tree_names_running_review_revision_and_keeps_conflict_case() {
-    exercise_ended_revision_card();
+    exercise_ended_revision_card(false);
+    exercise_ended_revision_card(true);
 }
 
-fn exercise_ended_revision_card() {
+fn exercise_ended_revision_card(legacy_ending: bool) {
     let db = test_db();
     let product = create_test_product_named(&db, "Ended-revision-card");
     let chore = create_test_chore_manual(&db, product.id.clone(), "Fix board");
@@ -150,6 +151,16 @@ fn exercise_ended_revision_card() {
             &FakePrStateChecker::always(PrOpenState::Open),
         )
         .unwrap();
+    if legacy_ending {
+        // A request ended before the sentence named the revision.
+        db.connect()
+            .unwrap()
+            .execute(
+                "UPDATE merge_intents SET detail = ?2 WHERE work_item_id = ?1",
+                rusqlite::params![chore.id, REVIEW_ENDED],
+            )
+            .unwrap();
+    }
     db.connect()
         .unwrap()
         .execute("UPDATE tasks SET status = 'active' WHERE id = ?1", [&revision.id])
@@ -442,9 +453,11 @@ fn legacy_ending_attribution_survives_second_boundary_without_misattributing_nei
     // revisions before `merge_intents.created_at` and after `ended_at`.
     {
         let conn = db.connect().unwrap();
+        // The nameless sentence makes attribution come from the lookup.
         conn.execute(
-            "UPDATE merge_intents SET created_at = '1700000100', ended_at = '1700000106' WHERE work_item_id = ?1",
-            [&chore.id],
+            "UPDATE merge_intents SET created_at = '1700000100', ended_at = '1700000106', detail = ?2
+             WHERE work_item_id = ?1",
+            rusqlite::params![chore.id, REVIEW_ENDED],
         )
         .unwrap();
         conn.execute(

@@ -312,6 +312,35 @@ fn trigger_ended_merge_request_clears_conflict_dequeue_without_new_head() {
 }
 
 #[test]
+fn reconcile_clears_orphan_intent_dequeue_reason() {
+    // The intent still names a conflict that the task no longer records.
+    let db = test_db();
+    let (product, id) = seed_review_chore(&db, "orphan-intent-reason");
+    rejected(&db, &id, Some("original"));
+    db.connect()
+        .unwrap()
+        .execute(
+            "UPDATE tasks SET github_dequeue_reason = NULL, github_dequeue_pr_url = NULL,
+                              github_dequeue_at = NULL, github_dequeue_head_sha = NULL
+             WHERE id = ?1",
+            [&id],
+        )
+        .unwrap();
+    poll(&db, &id, "success", "replacement");
+    let intent_reason: Option<String> = db
+        .connect()
+        .unwrap()
+        .query_row(
+            "SELECT last_dequeue_reason FROM merge_intents WHERE work_item_id = ?1",
+            [&id],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(intent_reason, None);
+    assert!(get_chore(&db, &product, &id).merge_blocking_state.is_none());
+}
+
+#[test]
 fn deferred_conflict_with_lapsed_or_invalidated_intent_agrees_between_subtitle_and_popover() {
     for status in [
         boss_protocol::MERGE_INTENT_LAPSED,
