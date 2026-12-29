@@ -920,11 +920,13 @@ async fn already_stuck_card_recovers_without_manual_repair_and_closes_attention(
     let (_product_id, chore_id, _batch_id, review_exec) =
         seed_active_chore_with_pre_merge_review_batch(&db, ReviewProfile::Light);
 
-    // Reproduce a card already stuck after `goto --pr` refused a merged PR:
+    // Reproduce a card already stuck after `goto --pr` refused a merged PR
+    // *before* the structured `refused_pr_state:` marker existed:
     // `record_workspace_positioning_refusal` moved the `active` card to
     // `blocked: workspace_positioning_refused` and opened the
-    // `workspace_positioning_refused` attention item, while `fail_review_batch_for_dispatch_failure`
-    // also opened the ended-PR `pr_review_quorum_failed` item.
+    // `workspace_positioning_refused` attention item, while
+    // `fail_review_batch_for_dispatch_failure` opened the ended-PR
+    // `pr_review_quorum_failed` item with only cube's MERGED body text.
     db.connect()
         .unwrap()
         .execute(
@@ -962,6 +964,41 @@ async fn already_stuck_card_recovers_without_manual_repair_and_closes_attention(
     assert!(recovered.blocked_detail.is_none());
     assert_no_open_attentions(&db, &chore_id);
     assert!(db.list_positioning_holds().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn already_stuck_card_with_ended_pr_state_marker_closes_attention() {
+    let dir = tempdir().unwrap();
+    let checker = DynamicPrChecker::new(PrOpenState::Merged, HEAD_SHA);
+    let db = open_db_with_checker(dir.path().join("boss.db"), checker);
+    let (_product_id, chore_id, _batch_id, review_exec) =
+        seed_active_chore_with_pre_merge_review_batch(&db, ReviewProfile::Light);
+
+    db.connect()
+        .unwrap()
+        .execute(
+            "UPDATE work_executions SET status = 'claimed' WHERE id = ?1",
+            [&review_exec.id],
+        )
+        .unwrap();
+    let refusal_msg = "PR 5737 (spinyfin/mono) is MERGED — cannot position on a non-open PR.";
+    let error_text = format!("Cube command failed: {refusal_msg}");
+    db.record_workspace_positioning_refusal(&review_exec.id, "review-worker-25", None, &error_text, refusal_msg)
+        .unwrap();
+    db.fail_review_batch_for_dispatch_failure_with_pr_state(
+        &review_exec.id,
+        "workspace_positioning_refused",
+        &error_text,
+        Some(PrOpenState::Merged),
+    )
+    .unwrap();
+    assert_eq!(task_row(&db, &chore_id).status, TaskStatus::Blocked);
+
+    let publisher = recovery_publisher();
+    let outcome = run_one_pass(&db, merged_probe().as_ref(), &publisher, None, None, None).await;
+    assert_eq!(outcome.merged, 1);
+    assert_eq!(task_row(&db, &chore_id).status, TaskStatus::Done);
+    assert_no_open_attentions(&db, &chore_id);
 }
 
 #[tokio::test]

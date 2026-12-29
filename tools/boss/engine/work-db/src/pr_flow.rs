@@ -2202,11 +2202,6 @@ impl WorkDb {
         // can see the row; once the PR has merged the hold has no remaining
         // purpose and must not stay open on the Done card.
         super::pr_terminal_watch::resolve_ended_pr_positioning_attentions_in_tx(&tx, &task.id)?;
-        resolve_attention_kind_in_tx(
-            &tx,
-            &task.id,
-            boss_engine_storage_values::attention_kinds::MERGED_PARENT_DELETION_SIGNOFF_ATTENTION_KIND,
-        )?;
         // A row held for review can merge before the review was admitted.
         super::pr_terminal_watch::resolve_review_admission_markers_in_tx(&tx, &task.id)?;
         if matches!(task.kind, TaskKind::Design | TaskKind::DesignPostmortem) {

@@ -138,11 +138,14 @@ impl ExecutionCoordinator {
 
         self.notify_review_guide_pre_start_failure(&execution);
 
+        let ended_pr_state = super::execution::ended_pr_state_from_error(error);
         let skip_owner_stamp = if execution.kind == ExecutionKind::PrReview {
-            match self
-                .work_db
-                .fail_review_batch_for_dispatch_failure(&execution.id, attention_kind, error_text)
-            {
+            match self.work_db.fail_review_batch_for_dispatch_failure_with_pr_state(
+                &execution.id,
+                attention_kind,
+                error_text,
+                ended_pr_state,
+            ) {
                 Ok(ReviewBatchDispatchFailure::MemberMarked) => true,
                 Ok(_) => false,
                 Err(batch_err) => {

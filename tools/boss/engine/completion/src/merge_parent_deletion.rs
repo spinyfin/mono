@@ -183,6 +183,36 @@ pub use boss_engine_storage_values::attention_kinds::MERGED_PARENT_DELETION_SIGN
 // their existing paths.
 pub use boss_engine_storage_values::merge_parent_signoff::{SIGNOFF_ATTENTION_TITLE, render_signoff_attention_body};
 
+/// What the pr_review finalize pass should do after computing merge-parent
+/// deletions. The attention is filed whenever the tripwire fired; the pass
+/// stops only for a live item. Done/Archived items file the warning and
+/// continue so revision-failure recording, the below-bar comment, and the
+/// PR reconcile request still run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DeletionSignoffPostCompletion {
+    pub file_attention: bool,
+    pub stop_pass: bool,
+}
+
+/// Post-completion filing and return decision for a merge-parent deletion
+/// tripwire. `already_terminal_item` is true when the producing card is
+/// already Done or Archived (the blocking step is skipped in that case).
+pub fn deletion_signoff_post_completion(
+    has_deletions: bool,
+    already_terminal_item: bool,
+) -> DeletionSignoffPostCompletion {
+    if !has_deletions {
+        return DeletionSignoffPostCompletion {
+            file_attention: false,
+            stop_pass: false,
+        };
+    }
+    DeletionSignoffPostCompletion {
+        file_attention: true,
+        stop_pass: !already_terminal_item,
+    }
+}
+
 /// Fetch a PR's current head commit sha via the shared REST head reader.
 /// Used by the escalation ladder's rung 0/1 result-gate (see
 /// `CubeClient::verify_deletion_tripwire` in `coordinator.rs`) to learn
@@ -318,6 +348,31 @@ mod tests {
         assert!(compute_merged_parent_deletions_blocking("org/repo", "", "base", "head").is_empty());
         assert!(compute_merged_parent_deletions_blocking("org/repo", "before", "", "head").is_empty());
         assert!(compute_merged_parent_deletions_blocking("org/repo", "before", "base", "").is_empty());
+    }
+
+    #[test]
+    fn done_item_with_deletions_files_signoff_and_continues_the_finalize_pass() {
+        let action = deletion_signoff_post_completion(true, true);
+        assert!(action.file_attention, "the operator sign-off must still be filed");
+        assert!(
+            !action.stop_pass,
+            "a Done/Archived item must continue through revision-failure recording, \
+             the below-bar comment, and PR reconcile"
+        );
+    }
+
+    #[test]
+    fn live_item_with_deletions_files_signoff_and_stops_the_finalize_pass() {
+        let action = deletion_signoff_post_completion(true, false);
+        assert!(action.file_attention);
+        assert!(action.stop_pass, "a live item must not auto-revise deleted merged code");
+    }
+
+    #[test]
+    fn no_deletions_skips_signoff_and_continues() {
+        let action = deletion_signoff_post_completion(false, false);
+        assert!(!action.file_attention);
+        assert!(!action.stop_pass);
     }
 
     #[test]

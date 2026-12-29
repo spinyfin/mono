@@ -121,6 +121,32 @@ fn delivered_revision_held_for_review_sql(alias: &str) -> String {
     )
 }
 
+/// Shared title for `pr_review_quorum_failed` attention items emitted when a
+/// review batch fails to dispatch.
+pub(crate) fn review_batch_dispatch_failed_title(reason: &str) -> String {
+    format!("Automated reviewer: dispatch failed ({reason})")
+}
+
+/// Shared prefix written by `work-db` into `pr_review_quorum_failed` bodies
+/// when cube's structured refusal reports that the target PR is no longer open.
+pub(crate) const ENDED_PR_POSITIONING_REFUSAL_MARKER_PREFIX: &str = "refused_pr_state: ";
+
+pub(crate) fn ended_pr_positioning_refusal_marker(state: PrOpenState) -> String {
+    let label = match state {
+        PrOpenState::Merged => "MERGED",
+        PrOpenState::ClosedUnmerged => "CLOSED",
+        PrOpenState::Open => "OPEN",
+    };
+    format!("{ENDED_PR_POSITIONING_REFUSAL_MARKER_PREFIX}{label}")
+}
+
+/// Cube's pre-marker refusal body for a merged PR. Rows written before
+/// [`ENDED_PR_POSITIONING_REFUSAL_MARKER_PREFIX`] still contain this phrase
+/// and never change, so matching it here is stable even if cube rewords later.
+const LEGACY_ENDED_PR_MERGED_BODY_LIKE: &str = "%is MERGED%cannot position on a non-open PR%";
+/// Same as [`LEGACY_ENDED_PR_MERGED_BODY_LIKE`] for an unmerged close.
+const LEGACY_ENDED_PR_CLOSED_BODY_LIKE: &str = "%is CLOSED%cannot position on a non-open PR%";
+
 /// Resolve open `workspace_positioning_refused` attention items on
 /// `work_item_id`, plus any `pr_review_quorum_failed` attention item that was
 /// filed solely because `cube workspace goto --pr` refused a merged or closed
@@ -129,16 +155,31 @@ fn delivered_revision_held_for_review_sql(alias: &str) -> String {
 pub(crate) fn resolve_ended_pr_positioning_attentions_in_tx(conn: &Connection, work_item_id: &str) -> Result<()> {
     resolve_attention_kind_in_tx(conn, work_item_id, WORKSPACE_POSITIONING_REFUSED)?;
     let now = now_string();
+    let title = review_batch_dispatch_failed_title(WORKSPACE_POSITIONING_REFUSED);
+    let merged_marker = format!("%{}%", ended_pr_positioning_refusal_marker(PrOpenState::Merged));
+    let closed_marker = format!("%{}%", ended_pr_positioning_refusal_marker(PrOpenState::ClosedUnmerged));
     conn.execute(
         "UPDATE work_attention_items
          SET status = 'resolved',
              resolved_at = COALESCE(resolved_at, ?2)
          WHERE work_item_id = ?1
            AND status = 'open'
-           AND kind = 'pr_review_quorum_failed'
-           AND title = 'Automated reviewer: dispatch failed (workspace_positioning_refused)'
-           AND body_markdown LIKE '%cannot position on a non-open PR%'",
-        params![work_item_id, now],
+           AND kind = ?3
+           AND title = ?4
+           AND (body_markdown LIKE ?5
+                OR body_markdown LIKE ?6
+                OR body_markdown LIKE ?7
+                OR body_markdown LIKE ?8)",
+        params![
+            work_item_id,
+            now,
+            boss_engine_storage_values::attention_kinds::PR_REVIEW_QUORUM_FAILED_ATTENTION_KIND,
+            title,
+            merged_marker,
+            closed_marker,
+            LEGACY_ENDED_PR_MERGED_BODY_LIKE,
+            LEGACY_ENDED_PR_CLOSED_BODY_LIKE,
+        ],
     )?;
     Ok(())
 }
@@ -844,5 +885,82 @@ mod tests {
                 .is_some()
         );
         assert_eq!(status(&db, &held_row.id), "done");
+    }
+
+    fn file_quorum_failed(db: &WorkDb, work_item_id: &str, body: &str) {
+        db.create_attention_item(CreateAttentionItemInput {
+            work_item_id: Some(work_item_id.to_owned()),
+            execution_id: None,
+            kind: boss_engine_storage_values::attention_kinds::PR_REVIEW_QUORUM_FAILED_ATTENTION_KIND.to_owned(),
+            title: review_batch_dispatch_failed_title(WORKSPACE_POSITIONING_REFUSED),
+            body_markdown: body.to_owned(),
+            status: None,
+            resolved_at: None,
+        })
+        .unwrap();
+    }
+
+    fn open_quorum_bodies(db: &WorkDb, work_item_id: &str) -> Vec<String> {
+        db.list_attention_items_for_work_item(work_item_id)
+            .unwrap()
+            .into_iter()
+            .filter(|item| {
+                item.status == "open"
+                    && item.kind == boss_engine_storage_values::attention_kinds::PR_REVIEW_QUORUM_FAILED_ATTENTION_KIND
+            })
+            .map(|item| item.body_markdown)
+            .collect()
+    }
+
+    /// Pre-marker ended-PR bodies, structured markers, and genuine open-PR
+    /// quorum failures must not share a matcher: only the first two close.
+    #[test]
+    fn ended_pr_positioning_resolver_closes_legacy_and_marked_bodies_only() {
+        let (_dir, db) = open_db();
+        let product = create_test_product(&db);
+        let item = create_test_chore_manual(&db, product.id, "ended-pr attentions");
+        set_task(&db, &item.id, "done", Some(PR));
+        file_quorum_failed(
+            &db,
+            &item.id,
+            "Review batch `batch_legacy` failed to dispatch (`workspace_positioning_refused`): \
+             Cube command failed: PR 3750 (acme/widget) is MERGED — cannot position on a non-open PR.",
+        );
+        file_quorum_failed(
+            &db,
+            &item.id,
+            &format!(
+                "Review batch `batch_marked` failed to dispatch (`workspace_positioning_refused`): \
+                 Cube command failed: PR 3750 is MERGED\n\n{}",
+                ended_pr_positioning_refusal_marker(PrOpenState::Merged)
+            ),
+        );
+        file_quorum_failed(
+            &db,
+            &item.id,
+            "Review batch `batch_closed` failed to dispatch (`workspace_positioning_refused`): \
+             Cube command failed: PR 3750 (acme/widget) is CLOSED — cannot position on a non-open PR.",
+        );
+        file_quorum_failed(
+            &db,
+            &item.id,
+            "Review batch `batch_open` failed to dispatch (`workspace_positioning_refused`): \
+             Cube command failed: Cannot position abc123 onto def456: unpublished content.",
+        );
+
+        let conn = db.connect().unwrap();
+        resolve_ended_pr_positioning_attentions_in_tx(&conn, &item.id).unwrap();
+        drop(conn);
+
+        let remaining = open_quorum_bodies(&db, &item.id);
+        assert_eq!(
+            remaining.len(),
+            1,
+            "only the genuine open-PR failure stays open: {remaining:?}"
+        );
+        assert!(
+            remaining[0].contains("unpublished content"),
+            "the remaining body must be the open-PR refusal, got {remaining:?}"
+        );
     }
 }

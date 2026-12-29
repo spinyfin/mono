@@ -1678,7 +1678,8 @@ impl WorkerCompletionHandler {
         let work_item_id = work_item_id(&completion.work_item);
 
         // incident-002 postmortem gate: the deletion tripwire fired, so the task is now
-        // held in `blocked: deletion_signoff`. File the operator sign-off
+        // held in `blocked: deletion_signoff` (unless it is already Done/Archived, in
+        // which case only the blocking step is skipped). File the operator sign-off
         // surface enumerating the removed merged-parent surfaces and stop — no
         // revision is created (deletion of merged code is an operator decision,
         // not an auto-remediation the pipeline should quietly attempt).
@@ -1687,7 +1688,11 @@ impl WorkerCompletionHandler {
             WorkItem::Task(task) | WorkItem::Chore(task)
                 if matches!(task.status, boss_protocol::TaskStatus::Done | boss_protocol::TaskStatus::Archived)
         );
-        if !deletion_signoff.is_empty() && !already_terminal_item {
+        let deletion_signoff_action = crate::merge_parent_deletion::deletion_signoff_post_completion(
+            !deletion_signoff.is_empty(),
+            already_terminal_item,
+        );
+        if deletion_signoff_action.file_attention {
             let _ = self.work_db.create_attention_item(CreateAttentionItemInput {
                 work_item_id: Some(work_item_id.clone()),
                 kind: crate::merge_parent_deletion::SIGNOFF_ATTENTION_KIND.to_owned(),
@@ -1697,22 +1702,36 @@ impl WorkerCompletionHandler {
                 status: None,
                 resolved_at: None,
             });
-            tracing::warn!(
-                execution_id = %execution.id,
-                producing_task_id,
-                pr_url = %pr_url,
-                removed = deletion_signoff.len(),
-                trigger,
-                "pr_review finalize: merge-parent deletion tripwire fired; task held \
-                 in blocked:deletion_signoff pending operator sign-off",
-            );
+            if already_terminal_item {
+                tracing::warn!(
+                    execution_id = %execution.id,
+                    producing_task_id,
+                    pr_url = %pr_url,
+                    removed = deletion_signoff.len(),
+                    trigger,
+                    "pr_review finalize: merge-parent deletion tripwire fired on already-terminal \
+                     item; filed operator sign-off attention without blocking",
+                );
+            } else {
+                tracing::warn!(
+                    execution_id = %execution.id,
+                    producing_task_id,
+                    pr_url = %pr_url,
+                    removed = deletion_signoff.len(),
+                    trigger,
+                    "pr_review finalize: merge-parent deletion tripwire fired; task held \
+                     in blocked:deletion_signoff pending operator sign-off",
+                );
+            }
             self.publisher
                 .publish(&execution.id, &work_item_id, "completed", "pr_review_deletion_signoff")
                 .await;
             self.publisher
                 .publish_work_item_changed(&product_id, &work_item_id, "pr_review_deletion_signoff")
                 .await;
-            return StopOutcome::ReviewPassCompleted { pr_url };
+            if deletion_signoff_action.stop_pass {
+                return StopOutcome::ReviewPassCompleted { pr_url };
+            }
         }
 
         // If the severity gate passed, create a revision on the

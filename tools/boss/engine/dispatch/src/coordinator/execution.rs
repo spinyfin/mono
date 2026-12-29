@@ -2764,6 +2764,7 @@ impl ExecutionCoordinator {
 }
 
 mod start_failure;
+pub(crate) use start_failure::ended_pr_state_from_error;
 mod synthetic_work_items;
 
 #[cfg(test)]
