@@ -942,7 +942,6 @@ dependencies = [
  "anyhow",
  "async-trait",
  "bon",
- "boss-engine-jsonl-append",
  "boss-engine-utils",
  "boss-log-files",
  "serde",
@@ -998,7 +997,6 @@ dependencies = [
  "boss-engine-app",
  "boss-engine-attachments",
  "boss-engine-driver",
- "boss-engine-log-rotation",
  "boss-engine-planner-validation",
  "boss-engine-recovery",
  "boss-engine-runtime",
@@ -1440,20 +1438,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "boss-engine-day-rotated-log"
-version = "0.1.0"
-dependencies = [
- "boss-engine-utils",
- "boss-task-scope",
- "chrono",
- "serde",
- "serde_json",
- "tempfile",
- "tokio",
- "tracing",
-]
-
-[[package]]
 name = "boss-engine-design-docs"
 version = "0.1.0"
 dependencies = [
@@ -1630,16 +1614,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "boss-engine-jsonl-append"
-version = "0.1.0"
-dependencies = [
- "serde",
- "serde_json",
- "tempfile",
- "tokio",
-]
-
-[[package]]
 name = "boss-engine-live-status-redact"
 version = "0.1.0"
 dependencies = [
@@ -1687,16 +1661,6 @@ dependencies = [
  "boss-work-db-test-support",
  "serde_json",
  "tracing",
-]
-
-[[package]]
-name = "boss-engine-log-rotation"
-version = "0.1.0"
-dependencies = [
- "bon",
- "boss-engine-utils",
- "boss-log-files",
- "tempfile",
 ]
 
 [[package]]
@@ -2021,7 +1985,6 @@ dependencies = [
  "boss-engine-coordinator-chat",
  "boss-engine-coordinator-instances",
  "boss-engine-coordinator-prompt",
- "boss-engine-day-rotated-log",
  "boss-engine-design-docs",
  "boss-engine-dispatch",
  "boss-engine-driver",
@@ -2608,9 +2571,13 @@ dependencies = [
  "anyhow",
  "bon",
  "boss-engine-utils",
+ "boss-task-scope",
  "chrono",
+ "serde",
  "serde_json",
  "tempfile",
+ "tokio",
+ "tracing",
 ]
 
 [[package]]
@@ -2628,9 +2595,9 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "bon",
- "boss-engine-day-rotated-log",
  "boss-engine-metrics-registry",
  "boss-engine-utils",
+ "boss-log-files",
  "boss-protocol",
  "boss-task-scope",
  "serde",

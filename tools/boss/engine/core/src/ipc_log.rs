@@ -39,7 +39,7 @@
 //! day's file and a join could not tell which app-side record answers
 //! which engine-side one.
 //!
-//! Built on the generic day-rotated writer in [`boss_engine_day_rotated_log`],
+//! Built on the generic day-rotated writer in [`boss_log_files::day_rotated_log`],
 //! shared with `crate::population_timing`.
 
 use std::path::PathBuf;
@@ -48,7 +48,7 @@ use serde::Serialize;
 use serde_json::Value;
 
 use crate::protocol::{EngineToAppRequest, EngineToAppResponse};
-use boss_engine_day_rotated_log::{DayRotatedLogger, TimestampedRecord};
+use boss_log_files::day_rotated_log::{DayRotatedLogger, TimestampedRecord};
 
 const FILE_PREFIX: &str = "engine-ipc-";
 
@@ -91,7 +91,7 @@ impl IpcLogger {
     /// Log an outbound request (engine → app).
     pub fn log_request(&self, request_id: &str, request: &EngineToAppRequest) {
         self.send(IpcLogEntry {
-            ts_epoch_ms: boss_engine_day_rotated_log::now_ms(),
+            ts_epoch_ms: boss_log_files::day_rotated_log::now_ms(),
             direction: "engine→app",
             request_id: request_id.to_owned(),
             kind: request_kind(request),
@@ -102,7 +102,7 @@ impl IpcLogger {
     /// Log an inbound response (app → engine).
     pub fn log_response(&self, request_id: &str, response: &EngineToAppResponse) {
         self.send(IpcLogEntry {
-            ts_epoch_ms: boss_engine_day_rotated_log::now_ms(),
+            ts_epoch_ms: boss_log_files::day_rotated_log::now_ms(),
             direction: "app→engine",
             request_id: request_id.to_owned(),
             kind: response_kind(response),

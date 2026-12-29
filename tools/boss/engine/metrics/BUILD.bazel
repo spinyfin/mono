@@ -20,10 +20,10 @@ rust_library(
         "//tools/boss/engine/work-db:__pkg__",
     ],
     deps = [
-        "//tools/boss/engine/day-rotated-log",
         "//tools/boss/engine/metrics-registry:metrics_registry",
         "//tools/boss/engine/task-scope",
         "//tools/boss/engine/utils",
+        "//tools/boss/log-files",
         "//tools/boss/protocol",
     ] + all_crate_deps(
         cargo_only = True,
@@ -43,10 +43,10 @@ rust_library(
         "//tools/boss/engine/work-db:__pkg__",
     ],
     deps = [
-        "//tools/boss/engine/day-rotated-log",
         "//tools/boss/engine/metrics-registry:metrics_registry",
         "//tools/boss/engine/task-scope",
         "//tools/boss/engine/utils",
+        "//tools/boss/log-files",
         "//tools/boss/protocol",
     ] + all_crate_deps(
         cargo_only = True,
@@ -60,10 +60,10 @@ rust_test(
     crate = ":metrics",
     edition = "2024",
     deps = [
-        "//tools/boss/engine/day-rotated-log",
         "//tools/boss/engine/metrics-registry:metrics_registry",
         "//tools/boss/engine/task-scope",
         "//tools/boss/engine/utils",
+        "//tools/boss/log-files",
         "//tools/boss/protocol",
     ] + all_crate_deps(
         cargo_only = True,

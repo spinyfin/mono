@@ -37,10 +37,10 @@ use std::fs::File;
 use std::io::{self, Write};
 use std::path::Path;
 
-use crate::rotating_file::{self, RotatingFileWriter};
-use boss_log_files::next_rotated_path;
+use crate::next_rotated_path;
 #[cfg(test)]
-use boss_log_files::rotated_segments;
+use crate::rotated_segments;
+use crate::rotating_file::{self, RotatingFileWriter};
 
 pub const TRACE_MAX_BYTES_ENV: &str = "BOSS_ENGINE_TRACE_MAX_BYTES";
 pub const TRACE_MAX_FILES_ENV: &str = "BOSS_ENGINE_TRACE_MAX_FILES";
@@ -207,11 +207,7 @@ mod tests {
         let max_files = 5;
         let segment_timestamps: Vec<u64> = (1_000_u64..1_000 + max_files as u64).collect();
         for &ts in &segment_timestamps {
-            fs::write(
-                boss_log_files::rotated_segment_path(&path, ts),
-                format!("history-{ts}\n"),
-            )
-            .unwrap();
+            fs::write(crate::rotated_segment_path(&path, ts), format!("history-{ts}\n")).unwrap();
         }
         // Seed an under-threshold active file, then grow it by append
         // across restarts (truncate would not model real restarts).
@@ -243,7 +239,7 @@ mod tests {
             "all pre-created rotated segments must still exist (zero eviction)"
         );
         for &ts in &segment_timestamps {
-            let segment = boss_log_files::rotated_segment_path(&path, ts);
+            let segment = crate::rotated_segment_path(&path, ts);
             assert!(
                 segment.exists(),
                 "pre-created segment {ts} must not be pruned by under-threshold restarts"
@@ -263,11 +259,7 @@ mod tests {
         let max_files = 5;
         let preexisting: Vec<u64> = (1_000_u64..1_000 + max_files as u64).collect();
         for &ts in &preexisting {
-            fs::write(
-                boss_log_files::rotated_segment_path(&path, ts),
-                format!("history-{ts}\n"),
-            )
-            .unwrap();
+            fs::write(crate::rotated_segment_path(&path, ts), format!("history-{ts}\n")).unwrap();
         }
         fs::write(&path, b"seed\n").unwrap();
         for i in 0..13 {
@@ -288,7 +280,7 @@ mod tests {
             "prune must still enforce max_files after always-rotate restarts"
         );
         for &ts in &preexisting {
-            let segment = boss_log_files::rotated_segment_path(&path, ts);
+            let segment = crate::rotated_segment_path(&path, ts);
             assert!(
                 !segment.exists(),
                 "pre-existing segment {ts} should be pruned when every restart rotates"
@@ -310,7 +302,7 @@ mod tests {
         let path = tmp_trace(&dir);
         // Create 8 fake rotated files with ascending timestamps.
         for i in 1_000_u64..=1_007 {
-            fs::write(boss_log_files::rotated_segment_path(&path, i), b"data").unwrap();
+            fs::write(crate::rotated_segment_path(&path, i), b"data").unwrap();
         }
 
         prune_old_rotated(&path, 5);
@@ -337,7 +329,7 @@ mod tests {
         let dir = TempDir::new().unwrap();
         let path = tmp_trace(&dir);
         for i in 0_u64..3 {
-            fs::write(boss_log_files::rotated_segment_path(&path, i), b"data").unwrap();
+            fs::write(crate::rotated_segment_path(&path, i), b"data").unwrap();
         }
         prune_old_rotated(&path, 5);
         assert_eq!(rotated_segments(&path).len(), 3);
@@ -368,7 +360,7 @@ mod tests {
         let path = tmp_trace(&dir);
         // Pre-populate 3 old rotated files.
         for i in 1_000_u64..=1_002 {
-            fs::write(boss_log_files::rotated_segment_path(&path, i), b"old").unwrap();
+            fs::write(crate::rotated_segment_path(&path, i), b"old").unwrap();
         }
         let file = open_trace_file(&path).unwrap();
         let state = Arc::new(Mutex::new(Some(RotatingState::new(file))));

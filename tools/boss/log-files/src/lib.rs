@@ -18,9 +18,16 @@
 //!   filters (target / level / key=value), capped tails, and explicit
 //!   truncation reporting — so a truncated result is never silent.
 //!
+//! - **Day-rotated background writer** ([`day_rotated_log`]): non-blocking
+//!   UTC-day-rotated JSONL writer shared by `ipc_log` and `population_timing`.
+//! - **Serialized JSONL append** ([`jsonl_append`]): process-wide mutex-guarded
+//!   single-`write_all` JSONL appender.
+//! - **Size-based rotation** ([`rotating_file`], [`trace_rotation`]): bounded
+//!   size-rotated writers and retention pruning for engine text and trace logs.
+//!
 //! Before this crate existed, the format lived in two places that had to be
 //! kept in lockstep by hand: the engine writer/pruner in
-//! `boss-engine-log-rotation`'s `trace_rotation` (which *creates* `<base>.<unix_seconds>`
+//! [`trace_rotation`] (which *creates* `<base>.<unix_seconds>`
 //! files) and the `bossctl` reader added in PR #1197 (which *consumes* them).
 //! They had already drifted on the sort key — the writer sorted segment
 //! filenames lexicographically (correct only because the suffix is a
@@ -35,10 +42,14 @@
 //! [`segments::rotated_segment_path`] reproduces that exact format. Do not
 //! change it without a migration for files already on disk.
 
+pub mod day_rotated_log;
+pub mod jsonl_append;
 mod paths;
 mod query;
 mod reader;
+pub mod rotating_file;
 mod segments;
+pub mod trace_rotation;
 
 pub use paths::{
     APP_POPULATION_TIMING_PREFIX, AUDIT_PATH_ENV, CONTROL_TOKEN_FILENAME, DIAGNOSTICS_DIR, DISPATCH_EVENTS_DIR,
