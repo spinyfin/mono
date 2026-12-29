@@ -160,8 +160,8 @@ steps:
   # boss-release-decide admits by uploading pipeline-verify.yml. In every
   # other build mac-app-build-decide (the next step, whose `if` is the
   # opposite of the branch/tag half of this one) uploads it when a changed
-  # file is an input of the macOS app or the installer, and otherwise uploads
-  # a step that reports the same check as skipped. See "Deciding whether
+  # file is an input of the macOS app, the installer or a macOS-only test, and
+  # otherwise uploads a step that reports the same check as skipped. See "Deciding whether
   # mac-app-build runs" in README.md. A copy of this step without the `if`,
   # under the key mac-app-build-branch, is in pipeline-mac-app-build.yml;
   # another copy under mac-app-build-release is in pipeline-verify.yml;

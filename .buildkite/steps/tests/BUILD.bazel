@@ -9,6 +9,7 @@ sh_test(
         "//.buildkite:pipeline_ymls",
         "//.buildkite/steps:exec_with_timeout.py",
         "//.buildkite/steps:mac_app_build_decision.py",
+        "//.buildkite/steps:macos_only_tests.py",
         "//.buildkite/steps:nativelink-release.sh",
         "//.buildkite/steps:nativelink_pipeline.py",
         "//.buildkite/steps:nativelink_verify_source.py",
@@ -25,6 +26,7 @@ sh_test(
         "//.buildkite/steps:exec_with_timeout.py",
         "//.buildkite/steps:github_commit_status.py",
         "//.buildkite/steps:mac_app_build_decision.py",
+        "//.buildkite/steps:macos_only_tests.py",
         "//.buildkite/steps:nativelink_grafana_publish.py",
     ],
 )
@@ -69,6 +71,7 @@ sh_test(
         "//.buildkite/steps:clippy-manual-targets.sh",
         "//.buildkite/steps:integrity-bazel.sh",
         "//.buildkite/steps:mac-app-build.sh",
+        "//.buildkite/steps:macos_only_tests.py",
     ],
 )
 
@@ -88,6 +91,7 @@ sh_test(
         "//.buildkite/steps:flaky_test_gate.py",
         "//.buildkite/steps:github_commit_status.py",
         "//.buildkite/steps:mac_app_build_decision.py",
+        "//.buildkite/steps:macos_only_tests.py",
         "//.buildkite/steps:nativelink_grafana_publish.py",
         "//.buildkite/steps:report-flaky-tests.py",
     ],
@@ -207,6 +211,18 @@ sh_test(
     ],
 )
 
+# Which tests the macOS-only selection, shared by mac-app-build.sh and its
+# decision, takes from a Bazel graph.
+sh_test(
+    name = "macos_only_tests_test",
+    size = "small",
+    srcs = ["macos_only_tests_test.sh"],
+    data = [
+        "macos_only_tests_test.py",
+        "//.buildkite/steps:macos_only_tests.py",
+    ],
+)
+
 # Unit test for the rule that decides whether a branch build runs
 # mac-app-build, on changed-file sets against a recorded dependency graph: a
 # change to the app, to the engine it bundles, or to Bazel or CI configuration
@@ -229,6 +245,7 @@ sh_test(
         "//.buildkite/steps:mac-app-build.sh",
         "//.buildkite/steps:mac-app-build-decide.sh",
         "//.buildkite/steps:mac_app_build_decision.py",
+        "//.buildkite/steps:macos_only_tests.py",
         "//tools/boss/installer:BUILD.bazel",
     ],
 )
@@ -249,6 +266,7 @@ sh_test(
         "//.buildkite/steps:exec_with_timeout.py",
         "//.buildkite/steps:mac-app-build-decide.sh",
         "//.buildkite/steps:mac_app_build_decision.py",
+        "//.buildkite/steps:macos_only_tests.py",
     ],
 )
 

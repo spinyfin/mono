@@ -4,7 +4,8 @@
 # Also builds the installer/pkg targets whose boss_pkg_payload rule transitively
 # depends on //tools/boss/app-macos:Boss and therefore requires macOS.
 # After that build it Clippy-lints the same unscoped `manual` rust_* set as
-# integrity-bazel.sh (compile + Clippy only; those tests are not executed).
+# integrity-bazel.sh (compile + Clippy only; those tests are not executed), and
+# tests every non-`manual` test that only runs on macOS (macos_only_tests.py).
 set -euo pipefail
 
 # This step may execute its bazel actions on the remote macOS workers; ci-env.sh
@@ -75,16 +76,37 @@ if ! clippy_manual_targets; then
   exit 1
 fi
 
+# Outside the directories tested below, some tests only run on macOS.
+# bazel-build-test skips them whenever it lands on a Linux agent, and passes, so
+# this step is where they have to run. macos_only_tests.py derives the set from
+# the Bazel graph; mac_app_build_decision.py uses the same file to decide which
+# changes run this step. An empty or failed selection fails the step.
+echo "--- :bazel: [mac-app-build] selecting macOS-only tests"
+if ! selection=$(python3 "$(dirname "${BASH_SOURCE[0]}")/macos_only_tests.py"); then
+  echo "^^^ +++"
+  echo "[mac-app-build] selecting the macOS-only tests FAILED"
+  exit 1
+fi
+echo "${selection}"
+macos_only_tests=()
+while IFS= read -r label; do
+  macos_only_tests+=("${label}")
+done <<<"${selection}"
+
 # Run every macOS Swift test target, not just BossTests, so the UpdateCore
 # module's tests (UpdateChecker / UpdateDownloader — the self-update download,
 # verification, quarantine-strip, and staging logic) gate merges too.
 # --build_tests_only prevents the wildcard from also building Boss.app. The
 # wildcard picks up both //tools/boss/app-macos:BossTests and
 # //tools/boss/app-macos/Tests/UpdateCore:UpdateTests.
-echo "--- :test_tube: [mac-app-build] testing macOS app"
-# The pinned OpenCode runtime is macOS-only. Exercise fresh local dispatch,
-# including ingress validation and the real worker, against a loopback Bedrock peer.
-bazel_verify_only test --build_tests_only --test_output=errors //tools/boss/app-macos/... //tools/boss/app-ios/... //lib/swift/... //tools/capture-service/macos/... //tools/boss/engine/core:opencode_dispatch_test
+#
+# The selection is listed label by label, and Bazel aborts on a listed target
+# that cannot build on this host, where a wildcard would skip it. A test can be
+# that for a reason only the host knows: the tmux bundle guard is incompatible
+# on a Mac with no tmux to bundle, which an external repository rule decides.
+# --skip_incompatible_explicit_targets reports such a test as SKIPPED instead.
+echo "--- :test_tube: [mac-app-build] testing macOS app and macOS-only tests"
+bazel_verify_only test --skip_incompatible_explicit_targets --build_tests_only --test_output=errors //tools/boss/app-macos/... //tools/boss/app-ios/... //lib/swift/... //tools/capture-service/macos/... "${macos_only_tests[@]}"
 
 # Gate the bundled-engine layout: boss_pkg_payload_contains_engine_binary_test
 # asserts the packaged .pkg payload actually contains the engine binary at the

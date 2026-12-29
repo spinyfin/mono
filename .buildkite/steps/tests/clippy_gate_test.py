@@ -1,5 +1,6 @@
 """Exercise both CI build gates with Bazel and agent setup stubbed."""
 import itertools
+import json
 import os
 from pathlib import Path
 import shutil
@@ -8,6 +9,13 @@ import subprocess
 import tempfile
 import unittest
 
+
+# What `bazel query` tells macos_only_tests.py: one test only a Mac can run.
+MACOS_ONLY_TEST = '//fixture:macos_only_test'
+MACOS_ONLY_GRAPH = json.dumps({'type': 'RULE', 'rule': {
+    'name': MACOS_ONLY_TEST, 'ruleClass': 'sh_test', 'attribute': [{
+        'name': 'target_compatible_with', 'type': 'LABEL_LIST',
+        'stringListValue': ['@platforms//os:macos']}]}})
 
 REAL_BAZEL_STUB = r'''#!/bin/bash
 # Models the real binary: query rejects build-only configs; cquery accepts them.
@@ -53,6 +61,10 @@ if [[ "$cmd" == cquery ]]; then
     exit 1
   fi
 fi
+if [[ "$cmd" == query && "$*" == *--output=streamed_jsonproto* ]]; then
+  echo "$GRAPH"
+  exit 0
+fi
 echo //tools/boss/engine/core:tmux_recovery_integration_test
 echo //fixture:incompatible_manual_test
 echo 'not-a-label progress line'
@@ -80,7 +92,7 @@ class ClippyGateTest(unittest.TestCase):
             with self.subTest(step=name, event=event, branch=branch, failure=failure):
                 with tempfile.TemporaryDirectory() as temp:
                     root = Path(temp)
-                    for filename in (name, 'clippy-manual-targets.sh'):
+                    for filename in (name, 'clippy-manual-targets.sh', 'macos_only_tests.py'):
                         shutil.copyfile(steps / filename, root / filename)
                     (root / 'ci-env.sh').write_text('''ci_set_exit_trap() { trap "$1" EXIT; }
 bazel_verify_only() {
@@ -93,6 +105,7 @@ bazel_verify_only() {
                     query = root / 'query'
                     query.write_text(
                         '#!/bin/bash\n'
+                        'if [[ " $* " == *" query "* ]]; then echo "$GRAPH"; exit; fi\n'
                         'echo //tools/boss/engine/core:coordinator_codex_live_test\n'
                         'echo //fixture:manual_rust_test\n')
                     query.chmod(0o755)
@@ -111,7 +124,8 @@ bazel_verify_only() {
                            if not key.startswith('BUILDKITE_')}
                     env.update(BUILDKITE_BRANCH=branch, BUILDKITE_PULL_REQUEST=pr,
                                BUILDKITE_SOURCE=source, CALLS=str(calls), REPORT=str(report),
-                               FAILURE=failure, CI_REAL_BAZEL=str(query))
+                               FAILURE=failure, CI_REAL_BAZEL=str(query),
+                               GRAPH=MACOS_ONLY_GRAPH)
                     if event:
                         env['BUILDKITE_GITHUB_EVENT'] = event
                     result = subprocess.run(['bash', str(root / name)], cwd=root,
@@ -156,6 +170,8 @@ bazel_verify_only() {
                         self.assertIn('//tools/boss/engine/core:coordinator_codex_live_test',
                                       manual)
                         self.assertEqual(manual[0], 'build')
+                    if not rust and 'test' in expected:
+                        self.assertIn(MACOS_ONLY_TEST, commands[2])
                     self.assertEqual(report.exists(), rust and 'test' in expected)
 
     def test_build_and_test_targets_and_failure_propagation(self):
@@ -368,9 +384,9 @@ bazel_verify_only() {
         steps = workspace / '.buildkite/steps'
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
-            shutil.copyfile(steps / 'mac-app-build.sh', root / 'mac-app-build.sh')
-            shutil.copyfile(steps / 'clippy-manual-targets.sh',
-                            root / 'clippy-manual-targets.sh')
+            for filename in ('mac-app-build.sh', 'clippy-manual-targets.sh',
+                             'macos_only_tests.py'):
+                shutil.copyfile(steps / filename, root / filename)
             real_bazel = root / 'real-bazel'
             real_bazel.write_text(REAL_BAZEL_STUB)
             real_bazel.chmod(real_bazel.stat().st_mode | stat.S_IEXEC)
@@ -399,6 +415,7 @@ bazel_verify_only() {
                 BUILDKITE_GITHUB_EVENT='merge_group',
                 BUILDKITE_BRANCH='gh-readonly-queue/main/pr-4408',
                 BUILDKITE_PULL_REQUEST='false',
+                GRAPH=MACOS_ONLY_GRAPH,
             )
             result = subprocess.run(['bash', str(root / 'mac-app-build.sh')], cwd=root,
                                     env=env, capture_output=True, text=True)

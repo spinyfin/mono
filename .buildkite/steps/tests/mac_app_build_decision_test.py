@@ -99,6 +99,9 @@ FILES = {
     'tools/boss/engine/core/testdata/fixtures/a.json': '',
     'tools/boss/engine/core/tests/coordinator_acceptance_scenarios.rs': '',
     'tools/boss/engine/core/tests/coordinator_codex_live.rs': '',
+    'tools/boss/engine/app/BUILD.bazel': '',
+    'tools/boss/engine/app/src/app.rs': '',
+    'tools/boss/engine/app/src/app/tests/codex_handoff_transport.rs': '',
     'tools/boss/protocol/BUILD.bazel': '',
     'tools/boss/protocol/src/lib.rs': '',
     'tools/boss/docs/BUILD.bazel': '',
@@ -110,11 +113,21 @@ FILES = {
 
 # What `bazel query //... --output=streamed_jsonproto` prints: every rule with
 # its direct inputs. The app bundles the engine binary, as the real one does.
+MACOS_ONLY = ['@platforms//os:macos']
 RULES = {
-    '//tools/boss/engine/core:opencode_dispatch_test': dict(inputs=[
-        '//tools/boss/engine/core:tests/opencode_dispatch.rs',
-        '//tools/boss/engine/core:engine',
+    # The tests no line of CI names: the graph says only a Mac can run them.
+    '//tools/boss/engine/core:opencode_dispatch_test': dict(
+        kind='rust_test', compatible=['@platforms//os:osx'], inputs=[
+            '//tools/boss/engine/core:tests/opencode_dispatch.rs',
+            '//tools/boss/engine/core:engine',
+        ]),
+    '//tools/boss/engine/core:codex_handoff_transport_test': dict(
+        kind='twin_test', compatible=MACOS_ONLY, inputs=['//tools/boss/engine/app:app_test']),
+    '//tools/boss/engine/app:app_test': dict(kind='rust_test', inputs=[
+        '//tools/boss/engine/app:src/app/tests/codex_handoff_transport.rs',
+        '//tools/boss/engine/app:app',
     ]),
+    '//tools/boss/engine/app:app': dict(inputs=['//tools/boss/engine/app:src/app.rs']),
     '//lib/swift/diff-viewer:DiffModel': dict(inputs=['//lib/swift/diff-viewer:Model.swift']),
     '//tools/capture-service/macos:capture-helper': dict(
         inputs=['//tools/capture-service/macos:Helper.swift']),
@@ -178,7 +191,10 @@ BASE = 'b' * 40
 def graph_lines(rules=None):
     lines = []
     for name, rule in (RULES if rules is None else rules).items():
-        body = dict(name=name, ruleClass='rule', ruleInput=rule['inputs'])
+        body = dict(name=name, ruleClass=rule.get('kind', 'rule'), ruleInput=rule['inputs'])
+        if rule.get('compatible'):
+            body['attribute'] = [dict(name='target_compatible_with', type='LABEL_LIST',
+                                      stringListValue=rule['compatible'])]
         if rule.get('outputs'):
             body['ruleOutput'] = rule['outputs']
         lines.append(json.dumps(dict(type='RULE', rule=body)))
@@ -297,7 +313,7 @@ class DecisionTest(unittest.TestCase):
         result = self.assert_runs([('M', 'tools/boss/engine/core/src/main.rs')],
                                   "tools/boss/engine/core/src/main.rs is an input of the step's targets")
         self.assertEqual(result.summary,
-                         'runs in full: 1 of 1 changed files can affect the macOS app or installer')
+                         'runs in full: 1 of 1 changed files can affect what mac-app-build runs')
 
     def test_transitive_dependency_change_runs(self):
         # Protocol is an input of the app-bundled engine and of the macOS-only
@@ -308,6 +324,36 @@ class DecisionTest(unittest.TestCase):
         self.assert_runs(
             [('M', 'tools/boss/engine/core/tests/coordinator_acceptance_scenarios.rs')],
             'is an input of the step\'s targets')
+
+    def test_transitive_dependency_of_a_macos_only_test_selects_the_step(self):
+        # Two hops below codex_handoff_transport_test, through the test binary
+        # of another package, and an input of nothing the patterns build.
+        change = [('M', 'tools/boss/engine/app/src/app.rs')]
+        self.assert_runs(change, 'tools/boss/engine/app/src/app.rs is an input')
+        for branch in ['gh-readonly-queue/main/pr-4082', 'gh-readonly-queue/main/pr-4083']:
+            result = self.decide(change, branch=branch)
+            self.assertEqual((result.verdict, result.summary),
+                             ('run', 'runs in full: this is a merge-queue build'))
+
+    def test_new_macos_only_test_selects_the_step_without_being_named(self):
+        self.write('tools/new/BUILD.bazel')
+        self.write('tools/new/check.sh')
+        rules = dict(RULES)
+        rules['//tools/new:check_test'] = dict(
+            kind='sh_test', compatible=MACOS_ONLY, inputs=['//tools/new:check.sh'])
+        self.assert_runs([('M', 'tools/new/check.sh')], 'tools/new/check.sh is an input',
+                         graph=graph_lines(rules))
+
+    def test_change_to_a_test_that_also_runs_on_linux_skips(self):
+        rules = dict(RULES)
+        rules['//tools/checkleft:test'] = dict(
+            kind='rust_test', inputs=['//tools/checkleft:src/main.rs'])
+        self.assert_skips([('M', 'tools/checkleft/src/main.rs')], graph=graph_lines(rules))
+
+    def test_graph_without_a_macos_only_test_cannot_be_decided(self):
+        rules = {name: rule for name, rule in RULES.items() if not rule.get('compatible')}
+        self.assert_undecided([('M', 'docs/guide.md')], 'selecting the macOS-only tests: no macOS-only test',
+                              graph=graph_lines(rules))
 
     def test_manual_rust_query_matches_integrity_helper(self):
         script = (BUILDKITE / 'steps' / 'clippy-manual-targets.sh').read_text()
@@ -1183,8 +1229,15 @@ class PipelineTest(unittest.TestCase):
         self.assertEqual(built, set(decision.ROOT_PATTERNS))
 
 
+PR_BUILD = {'BUILDKITE_BRANCH': 'feature', 'BUILDKITE_PULL_REQUEST': '4082'}
+MERGE_QUEUE_BUILD = {'BUILDKITE_BRANCH': 'gh-readonly-queue/main/pr-4082',
+                     'BUILDKITE_PULL_REQUEST': 'false', 'BUILDKITE_GITHUB_EVENT': 'merge_group'}
+
+
 class AssemblySelectionTest(unittest.TestCase):
-    def commands(self, script_name="mac-app-build.sh", fail_phase="", **metadata):
+    def commands(self, script_name="mac-app-build.sh", fail_phase="", fail_target="", graph=None,
+                 query_status=0, host_incompatible="", **metadata):
+        """The bazel commands the step ran, or CalledProcessError carrying them."""
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             script = BUILDKITE / 'steps' / script_name
@@ -1192,24 +1245,44 @@ class AssemblySelectionTest(unittest.TestCase):
             (root / 'upload-failed-test-logs.py').write_text('')
             shutil.copyfile(BUILDKITE / 'steps' / 'clippy-manual-targets.sh',
                             root / 'clippy-manual-targets.sh')
+            shutil.copyfile(BUILDKITE / 'steps' / 'macos_only_tests.py',
+                            root / 'macos_only_tests.py')
             (root / 'ci-env.sh').write_text(
                 'bazel_verify_only() { printf "%s\\t" "$@" >> "$COMMANDS"; '
-                'printf "\\n" >> "$COMMANDS"; [[ "$1" != "$FAIL_PHASE" ]]; }\n')
+                'printf "\\n" >> "$COMMANDS"; [[ "$1" != "$FAIL_PHASE" ]] && '
+                '[[ -z "$FAIL_TARGET" || " $* " != *" $FAIL_TARGET "* ]] && '
+                # Bazel aborts on a listed target the host cannot build,
+                # unless it is told to skip those.
+                '[[ -z "$HOST_INCOMPATIBLE" || " $* " != *" $HOST_INCOMPATIBLE "* || '
+                '" $* " == *" --skip_incompatible_explicit_targets "* ]]; }\n')
             stub = root / 'tools/boss/app-macos/scripts/stub-ghosttykit-xcframework.sh'
             stub.parent.mkdir(parents=True)
             stub.write_text('#!/bin/bash\nexit 0\n')
             stub.chmod(0o755)
             query_bazel = root / 'real-bazel'
-            query_bazel.write_text('#!/bin/bash\nexit 0\n')
+            query_bazel.write_text('#!/bin/bash\n'
+                                   'if [[ " $* " == *" query "* ]]; then\n'
+                                   '  cat "$GRAPH"; exit "$QUERY_STATUS"\n'
+                                   'fi\n')
+            (root / 'graph.jsonl').write_text(graph_lines() if graph is None else graph)
             query_bazel.chmod(0o755)
             log = root / 'commands'
             env = {key: value for key, value in os.environ.items()
                    if not key.startswith('BUILDKITE_')}
             env.update(metadata, COMMANDS=str(log), CI_REAL_BAZEL=str(query_bazel),
-                       FAIL_PHASE=fail_phase)
-            subprocess.run(['bash', str(root / script.name)], cwd=root,
-                           env=env, check=True, capture_output=True, text=True)
-            return [line.rstrip('\t').split('\t') for line in log.read_text().splitlines()]
+                       FAIL_PHASE=fail_phase, FAIL_TARGET=fail_target,
+                       HOST_INCOMPATIBLE=host_incompatible,
+                       GRAPH=str(root / 'graph.jsonl'), QUERY_STATUS=str(query_status))
+            result = subprocess.run(['bash', str(root / script.name)], cwd=root,
+                                    env=env, capture_output=True, text=True)
+            ran = [line.rstrip('\t').split('\t')
+                   for line in (log.read_text().splitlines() if log.exists() else [])]
+            if result.returncode:
+                error = subprocess.CalledProcessError(result.returncode, result.args,
+                                                      result.stdout, result.stderr)
+                error.commands = ran
+                raise error
+            return ran
 
     def assert_selection(self, assemble, **metadata):
         commands = self.commands(**metadata)
@@ -1223,6 +1296,7 @@ class AssemblySelectionTest(unittest.TestCase):
         self.assertIn('//tools/boss/app-ios/...', commands[0])
         self.assertIn('//tools/boss/app-ios/...', commands[1])
         self.assertIn('//tools/boss/engine/core:opencode_dispatch_test', commands[1])
+        self.assertIn('//tools/boss/engine/core:codex_handoff_transport_test', commands[1])
         self.assertIn('//tools/boss/installer/...', commands[2])
         excluded = {word[1:] for word in commands[0] if word.startswith('-//')}
         assembly = {'//tools/boss/app-macos:Boss',
@@ -1263,6 +1337,55 @@ class AssemblySelectionTest(unittest.TestCase):
         for target in graph.keys() - excluded:
             self.assertFalse(reaches_app(target, set()), target)
         self.assertIn(prefix + 'build_info_stamp_test', graph.keys() - excluded)
+
+    def test_step_tests_a_macos_only_test_it_does_not_name(self):
+        rules = dict(RULES)
+        rules['//tools/new:check_test'] = dict(kind='sh_test', compatible=MACOS_ONLY, inputs=[])
+        for metadata in [PR_BUILD, MERGE_QUEUE_BUILD]:
+            with self.subTest(metadata=metadata):
+                commands = self.commands(graph=graph_lines(rules), **metadata)
+                self.assertEqual(commands[1][0], 'test')
+                self.assertIn('//tools/new:check_test', commands[1])
+
+    def test_failing_macos_only_test_fails_the_step(self):
+        target = '//tools/boss/engine/core:codex_handoff_transport_test'
+        for metadata in [PR_BUILD, MERGE_QUEUE_BUILD]:
+            with self.subTest(metadata=metadata):
+                with self.assertRaises(subprocess.CalledProcessError) as failure:
+                    self.commands(fail_target=target, **metadata)
+                self.assertEqual([command[0] for command in failure.exception.commands],
+                                 ['build', 'test'])
+                self.assertIn(target, failure.exception.commands[-1])
+
+    def test_selected_test_the_host_cannot_run_does_not_abort_the_step(self):
+        # Compatible by the graph, but an external repository rule makes a
+        # dependency incompatible on a host that lacks a tool.
+        target = '//tools/test-sandbox:host_tmux_bundle_guard_test'
+        rules = dict(RULES)
+        rules[target] = dict(kind='sh_test', compatible=MACOS_ONLY,
+                             inputs=['@host_tmux//:macos_bundle'])
+        for metadata in [PR_BUILD, MERGE_QUEUE_BUILD]:
+            with self.subTest(metadata=metadata):
+                commands = self.commands(graph=graph_lines(rules), host_incompatible=target,
+                                         **metadata)
+                self.assertEqual([command[0] for command in commands], ['build', 'test', 'test'])
+                self.assertIn(target, commands[1])
+
+    def test_failed_or_empty_selection_fails_the_step(self):
+        linux_only_graph = graph_lines(
+            {name: rule for name, rule in RULES.items() if not rule.get('compatible')})
+        for metadata in [PR_BUILD, MERGE_QUEUE_BUILD]:
+            for name, kwargs, because in [
+                ('failed', dict(query_status=7), 'bazel query FAILED (exit 7)'),
+                ('no output', dict(graph=''), 'no macOS-only test among the 0 test rules'),
+                ('nothing selected', dict(graph=linux_only_graph), 'no macOS-only test among'),
+            ]:
+                with self.subTest(name, metadata=metadata):
+                    with self.assertRaises(subprocess.CalledProcessError) as failure:
+                        self.commands(**kwargs, **metadata)
+                    self.assertIn(because, failure.exception.stderr)
+                    self.assertIn('selecting the macOS-only tests FAILED', failure.exception.stdout)
+                    self.assertEqual([command[0] for command in failure.exception.commands], ['build'])
 
     def test_integrity_pipeline_dry_run_keeps_full_assembly(self):
         commands = self.commands(script_name='integrity-bazel.sh',
