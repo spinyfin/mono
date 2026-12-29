@@ -28,13 +28,16 @@ use std::sync::Arc;
 
 use axum::Router;
 use axum::body::Body;
-use axum::extract::{DefaultBodyLimit, Path, Request, State};
+use axum::extract::{Path, Request, State};
 use axum::http::{HeaderValue, Method, StatusCode, header};
 use axum::middleware::{self, Next};
 use axum::response::{Html, IntoResponse, Response};
 use axum::routing::get;
 use boss_engine_utils::format_local::{format_local_exact, format_local_friendly};
 use boss_protocol::{WorkAttachment, attachment_gallery_path, attachment_image_path};
+use hyper::server::conn::http1;
+use hyper_util::rt::TokioIo;
+use hyper_util::service::TowerToHyperService;
 use tokio::net::TcpListener;
 
 use crate::store::AttachmentStore;
@@ -115,7 +118,6 @@ fn router(catalog: Arc<dyn EvidenceCatalog>, store: AttachmentStore) -> Router {
         .route("/w/:work_item_id", get(gallery_handler))
         .route("/a/:attachment_id", get(image_handler))
         .fallback(not_found)
-        .layer(DefaultBodyLimit::max(0))
         .layer(middleware::from_fn(guard_and_headers))
         .with_state(AppState { catalog, store })
 }
@@ -134,16 +136,6 @@ fn host_is_loopback(host: Option<&str>) -> bool {
     matches!(hostname, "127.0.0.1" | "localhost" | "::1")
 }
 
-fn request_head_bytes(req: &Request) -> usize {
-    req.method().as_str().len()
-        + req.uri().to_string().len()
-        + req
-            .headers()
-            .iter()
-            .map(|(name, value)| name.as_str().len() + value.as_bytes().len() + 4)
-            .sum::<usize>()
-}
-
 async fn guard_and_headers(req: Request, next: Next) -> Response {
     let mut response = if !matches!(*req.method(), Method::GET | Method::HEAD) {
         html_response(
@@ -158,12 +150,6 @@ async fn guard_and_headers(req: Request, next: Next) -> Response {
             "<p>Boss evidence is served to loopback only. Open the link as \
              <code>127.0.0.1</code>.</p>"
                 .to_owned(),
-        )
-    } else if request_head_bytes(&req) > MAX_REQUEST_HEAD_BYTES {
-        html_response(
-            StatusCode::REQUEST_HEADER_FIELDS_TOO_LARGE,
-            "Request header too large",
-            "<p>Request headers exceed the allowed size.</p>".to_owned(),
         )
     } else {
         next.run(req).await
@@ -431,8 +417,26 @@ pub async fn bind(port: u16) -> std::io::Result<TcpListener> {
 
 /// Accept and answer requests on loopback until the listener closes.
 pub async fn serve(listener: TcpListener, catalog: Arc<dyn EvidenceCatalog>, store: AttachmentStore) {
-    if let Err(err) = axum::serve(listener, router(catalog, store)).await {
-        tracing::warn!(error = %err, "evidence server: exited with error");
+    let app = router(catalog, store);
+    loop {
+        let (stream, _) = match listener.accept().await {
+            Ok(accepted) => accepted,
+            Err(err) => {
+                tracing::warn!(error = %err, "evidence server: accept failed");
+                continue;
+            }
+        };
+        let service = TowerToHyperService::new(app.clone());
+        boss_task_scope::spawn(async move {
+            let io = TokioIo::new(stream);
+            if let Err(err) = http1::Builder::new()
+                .max_buf_size(MAX_REQUEST_HEAD_BYTES)
+                .serve_connection(io, service)
+                .await
+            {
+                tracing::debug!(error = %err, "evidence server: connection error");
+            }
+        });
     }
 }
 
@@ -606,10 +610,7 @@ mod tests {
         );
 
         let (hostless, _) = send(port, "GET", "/a/atc_new", None).await;
-        assert!(
-            hostless.starts_with("HTTP/1.1 400 Bad Request") || hostless.starts_with("HTTP/1.1 403 Forbidden"),
-            "{hostless}"
-        );
+        assert!(hostless.starts_with("HTTP/1.1 403 Forbidden"), "{hostless}");
     }
 
     #[tokio::test]
@@ -681,6 +682,102 @@ mod tests {
             "{head}"
         );
         assert!(body.is_empty(), "HEAD must not include a body");
+    }
+
+    #[tokio::test]
+    async fn scope_shutdown_cancels_partial_request_connection_and_releases_catalog() {
+        let (_tmp, store, catalog, _digest) = fixture();
+        let catalog: Arc<dyn EvidenceCatalog> = Arc::new(catalog);
+        let weak_catalog = Arc::downgrade(&catalog);
+        let listener = bind(0).await.expect("loopback bind");
+        let port = listener.local_addr().unwrap().port();
+
+        boss_task_scope::run(async move {
+            boss_task_scope::spawn(serve(listener, catalog, store));
+
+            let mut stream = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+            stream
+                .write_all(b"GET /a/atc_new HTTP/1.1\r\nHost: 127.0.0.1")
+                .await
+                .unwrap();
+
+            // Wait until the accept loop has spawned the connection task,
+            // which holds a cloned Router (and therefore a strong Arc to the catalog).
+            tokio::time::timeout(std::time::Duration::from_secs(2), async {
+                while weak_catalog.strong_count() < 2 {
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect("accepted connection should hold a catalog reference");
+
+            boss_task_scope::shutdown().await;
+
+            assert!(
+                weak_catalog.upgrade().is_none(),
+                "scope shutdown must cancel and drain open connections and release the catalog"
+            );
+
+            let mut buf = [0u8; 64];
+            let read = tokio::time::timeout(std::time::Duration::from_secs(2), stream.read(&mut buf))
+                .await
+                .expect("client read should finish promptly after scope shutdown");
+            match read {
+                Ok(0) => {}
+                Err(err) if err.kind() == std::io::ErrorKind::ConnectionReset => {}
+                other => panic!("expected connection close (EOF or reset) on scope shutdown, got {other:?}"),
+            }
+        })
+        .await;
+    }
+
+    async fn read_response_lossy(port: u16, request: &str) -> String {
+        let mut stream = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+        let _ = stream.write_all(request.as_bytes()).await;
+        let mut response = Vec::new();
+        let mut buf = [0u8; 1024];
+        loop {
+            match stream.read(&mut buf).await {
+                Ok(0) => break,
+                Ok(n) => response.extend_from_slice(&buf[..n]),
+                Err(err) if err.kind() == std::io::ErrorKind::ConnectionReset => break,
+                Err(err) => panic!("unexpected read error: {err}"),
+            }
+        }
+        String::from_utf8_lossy(&response).into_owned()
+    }
+
+    #[tokio::test]
+    async fn enforces_request_head_size_limit_at_transport() {
+        let (_tmp, store, catalog, _digest) = fixture();
+        let port = spawn_server(catalog, store).await;
+        let host = format!("127.0.0.1:{port}");
+
+        // Ordinary request within the limit still succeeds.
+        let (ok, _) = get(port, "/a/atc_new").await;
+        assert!(ok.starts_with("HTTP/1.1 200 OK"), "{ok}");
+
+        // Incomplete oversized head (no trailing CRLFCRLF).
+        let incomplete = format!(
+            "GET /a/atc_new HTTP/1.1\r\nHost: {host}\r\nX-Pad: {}",
+            "a".repeat(MAX_REQUEST_HEAD_BYTES)
+        );
+        let incomplete_head = read_response_lossy(port, &incomplete).await;
+        assert!(
+            incomplete_head.starts_with("HTTP/1.1 431"),
+            "oversized incomplete head should be rejected: {incomplete_head}"
+        );
+
+        // Complete oversized head padded with header optional whitespace.
+        let ws_padded = format!(
+            "GET /a/atc_new HTTP/1.1\r\nHost: {host}\r\nX-Pad:{}v\r\n\r\n",
+            " ".repeat(MAX_REQUEST_HEAD_BYTES)
+        );
+        let ws_head = read_response_lossy(port, &ws_padded).await;
+        assert!(
+            ws_head.starts_with("HTTP/1.1 431"),
+            "whitespace-padded oversized head should be rejected: {ws_head}"
+        );
     }
 
     #[test]

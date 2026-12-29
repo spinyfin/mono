@@ -1218,6 +1218,8 @@ dependencies = [
  "boss-engine-utils",
  "boss-protocol",
  "boss-task-scope",
+ "hyper 1.10.1",
+ "hyper-util",
  "sha2",
  "tempfile",
  "tokio",

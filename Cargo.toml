@@ -235,6 +235,7 @@ edition = "2024"
 [workspace.dependencies]
 time = { version = "0.3", default-features = false }
 async-stream = "0.3.6"
+hyper = { version = "1.10.1", default-features = false, features = ["http1", "server"] }
 hyper-util = "0.1.20"
 tower = "0.4.13"
 pulldown-cmark = { version = "0.13", default-features = false }

@@ -11,10 +11,12 @@ boss-engine-utils = { path = "../utils" }
 anyhow = { workspace = true }
 bon = { workspace = true }
 boss-protocol = { path = "../../protocol" }
+hyper = { workspace = true }
+hyper-util = { workspace = true, features = ["service", "tokio"] }
 sha2 = { workspace = true }
 tokio = { workspace = true, features = ["net", "rt", "macros"] }
 tracing = { workspace = true }
 
 [dev-dependencies]
 tempfile = { workspace = true }
-tokio = { workspace = true, features = ["io-util"] }
+tokio = { workspace = true, features = ["io-util", "time"] }
