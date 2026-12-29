@@ -5,6 +5,9 @@ load("@rules_rust//rust:defs.bzl", "rust_library", "rust_test")
 exports_files(["Cargo.toml"])
 
 _PROD_DEPS = [
+    "//tools/boss/engine/execution-fixture-recipes",
+    "//tools/boss/engine/app-test-support",
+    "//tools/boss/engine/work-db-test-support",
     "//tools/boss/engine/core:runtime",
     "//tools/boss/engine/dispatch",
     "//tools/boss/engine/driver",
@@ -49,11 +52,14 @@ rust_test(
     env = {"HOME": "/tmp"},
     deps = [
         ":service-fixture-adapters",
+        "//tools/boss/engine/app-test-support",
         "//tools/boss/engine/core:runtime",
         "//tools/boss/engine/dispatch",
         "//tools/boss/engine/execution-contracts",
+        "//tools/boss/engine/execution-fixture-recipes",
         "//tools/boss/engine/live-worker-state",
         "//tools/boss/engine/metrics",
+        "//tools/boss/engine/recovery",
         "//tools/boss/engine/rpc-session-queue",
         "//tools/boss/engine/work-db",
         "//tools/boss/engine/work-db-test-support",
@@ -72,8 +78,11 @@ py_test(
     srcs = ["tests/fixture_control_boundary_test.py"],
     data = [
         "//tools/boss/engine/app:srcs",
-        "//tools/boss/engine/core:run_cost_adapter_src",
+        "//tools/boss/engine/completion:fixture_boundary_srcs",
+        "//tools/boss/engine/core:fixture_boundary_srcs",
         "//tools/boss/engine/dispatch:srcs",
+        "//tools/boss/engine/execution-runner:fixture_boundary_srcs",
+        "//tools/boss/engine/live-status-runtime:fixture_boundary_srcs",
         "//tools/boss/engine/live-worker-state:srcs",
         "//tools/boss/engine/worker-settings:srcs",
     ],

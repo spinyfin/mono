@@ -1195,6 +1195,7 @@ dependencies = [
  "boss-rpc-session-queue",
  "boss-tmux",
  "boss-work-db",
+ "boss-work-db-test-support",
  "libc",
  "serde_json",
  "tempfile",
@@ -1378,6 +1379,7 @@ dependencies = [
  "boss-transcript-markdown",
  "boss-transcript-tail",
  "boss-work-db",
+ "boss-work-db-test-support",
  "chrono",
  "git-utils",
  "libc",
@@ -2038,6 +2040,7 @@ dependencies = [
  "boss-engine-worker-bin",
  "boss-event-bus",
  "boss-execution-contracts",
+ "boss-execution-fixture-recipes",
  "boss-execution-runner",
  "boss-feature-flags",
  "boss-gh-telemetry",
@@ -2328,12 +2331,17 @@ dependencies = [
  "boss-engine-recovery",
  "boss-engine-storage-values",
  "boss-engine-structured-output",
+ "boss-execution-fixture-recipes",
  "boss-host-execution",
  "boss-protocol",
  "thiserror 1.0.69",
  "tokio",
  "tracing",
 ]
+
+[[package]]
+name = "boss-execution-fixture-recipes"
+version = "0.1.0"
 
 [[package]]
 name = "boss-execution-runner"
@@ -2968,6 +2976,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "async-trait",
+ "boss-engine-app-test-support",
  "boss-engine-dispatch",
  "boss-engine-driver",
  "boss-engine-effort",
@@ -2975,6 +2984,7 @@ dependencies = [
  "boss-engine-recovery",
  "boss-engine-runtime",
  "boss-execution-contracts",
+ "boss-execution-fixture-recipes",
  "boss-host-execution",
  "boss-metrics",
  "boss-protocol",
@@ -3477,6 +3487,7 @@ dependencies = [
  "boss-work-db",
  "boss-work-db-fixtures",
  "rusqlite",
+ "serde_json",
  "tempfile",
  "tracing",
  "tracing-subscriber",

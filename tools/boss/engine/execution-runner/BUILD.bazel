@@ -121,3 +121,9 @@ filegroup(
         "//tools/boss/engine/core:__pkg__",
     ],
 )
+
+filegroup(
+    name = "fixture_boundary_srcs",
+    srcs = glob(["src/**/*.rs"]),
+    visibility = ["//tools/boss/engine/service-fixture-adapters:__pkg__"],
+)

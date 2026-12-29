@@ -85,6 +85,7 @@ CORE_TEST_SWAPS = TEST_SWAPS + [
 ]
 
 CORE_TEST_DEPS = TEST_DEPS + [
+    "//tools/boss/engine/execution-fixture-recipes",
     "//tools/boss/engine/coordinator-thread-lifecycle:lifecycle_test_support",
     "//tools/boss/engine/coordinator-usage:coordinator_usage_test_support",
     "//tools/boss/engine/worker-settings:worker_settings_test_support",

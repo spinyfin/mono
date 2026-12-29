@@ -153,13 +153,6 @@ impl RunCostCapture {
         RunCostFixtureControl { capture: self }
     }
 
-    /// Hold [`Self::capture_and_persist`] in the transient-failure path so a
-    /// later drain can replay the same transcript chunk.
-    #[cfg(any(test, feature = "test-support"))]
-    pub fn set_persist_blocked_for_test(&self, blocked: bool) {
-        self.__fixture_control().set_persist_blocked(blocked);
-    }
-
     /// Hold [`Self::capture_and_persist`] in the transient-failure path *after*
     /// polling the transcript (advancing the tail generation) and right before
     /// `sync_provider_credits` commits, so tests can verify pending credit

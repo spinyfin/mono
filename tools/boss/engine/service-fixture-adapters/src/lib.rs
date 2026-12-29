@@ -19,13 +19,9 @@ use boss_engine_live_worker_state::LiveWorkerStateRegistry;
 use boss_engine_runtime::events_socket::IncomingHookEvent;
 use boss_engine_runtime::run_cost::RunCostCapture;
 use boss_execution_contracts::DispatchAdmission;
-use boss_protocol::{
-    FrontendEventEnvelope, ProposalKind, ProposalState, RequestExecutionInput, WorkExecution, WorkerActivity,
-    WorkerEvent,
-};
+use boss_protocol::{FrontendEventEnvelope, RequestExecutionInput, WorkExecution, WorkerActivity, WorkerEvent};
 use boss_rpc_session_queue::frontend_metrics;
 use boss_rpc_session_queue::session_queue::SessionSink;
-use boss_work_db::{SubmitWorkerProposalInput, WorkDb};
 
 pub use execution_doubles::{AlwaysSucceedsCube, AlwaysSucceedsRunner, always_succeeds_cube, always_succeeds_runner};
 
@@ -95,26 +91,7 @@ pub fn hook_event(event: WorkerEvent, run_id: Option<String>, transcript_path: O
     IncomingHookEvent::resolve(driver.as_ref(), event, run_id, transcript_path, None)
 }
 
-/// Submit and assert an applied `PrCreated` proposal against a production [`WorkDb`].
-pub fn report_pr_created(db: &WorkDb, execution_id: &str, pr_url: &str) {
-    let execution = db.get_execution(execution_id).unwrap();
-    let report = db
-        .submit_worker_proposal(SubmitWorkerProposalInput {
-            execution_id,
-            work_item_id: &execution.work_item_id,
-            kind: ProposalKind::PrCreated,
-            payload_json: &serde_json::json!({"pr_url": pr_url}).to_string(),
-            idempotency_key: "published-pr",
-        })
-        .unwrap()
-        .unwrap();
-    assert_eq!(
-        report.proposal.state,
-        ProposalState::Applied,
-        "{:?}",
-        report.proposal.decision_reason
-    );
-}
+pub use boss_work_db_test_support::report_pr_created;
 
 /// Construct a production [`SessionSink`] with freshly registered frontend metrics.
 pub fn make_session_sink() -> Arc<SessionSink> {
@@ -139,5 +116,20 @@ impl<S: std::ops::Deref<Target = SessionSink> + Send + Sync> ProductionSession<S
 
     pub fn complete_response_delivery(&self, request: Option<&str>, delivered: bool) {
         self.0.complete_response_delivery(request, delivered);
+    }
+}
+
+#[async_trait::async_trait]
+impl<S: std::ops::Deref<Target = SessionSink> + Send + Sync>
+    boss_engine_app_test_support::session_fixtures::FixtureSession for ProductionSession<S>
+{
+    async fn next(&self) -> Option<FrontendEventEnvelope> {
+        ProductionSession::next(self).await
+    }
+    fn close(&self) {
+        ProductionSession::close(self);
+    }
+    fn complete_response_delivery(&self, request: Option<&str>, delivered: bool) {
+        ProductionSession::complete_response_delivery(self, request, delivered);
     }
 }

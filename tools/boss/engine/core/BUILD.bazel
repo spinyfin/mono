@@ -19,12 +19,6 @@ load(
 load(":tests/attention_sources.bzl", "attention_sources")
 
 filegroup(
-    name = "run_cost_adapter_src",
-    srcs = ["src/run_cost_adapter.rs"],
-    visibility = ["//tools/boss/engine/service-fixture-adapters:__pkg__"],
-)
-
-filegroup(
     name = "handoff_reset_prompt_source",
     srcs = ["src/coordinator_tmux/reset_handoff.rs"],
     visibility = ["//tools/boss/cli:__pkg__"],
@@ -1855,4 +1849,10 @@ twin_test(
         "BOSS_HANDOFF_QUALIFIED_CODEX": "$(rootpath //tools/boss/codex-agent-acp:codex_cli)",
     },
     target_compatible_with = ["@platforms//os:macos"],
+)
+
+filegroup(
+    name = "fixture_boundary_srcs",
+    srcs = glob(["src/**/*.rs"]),
+    visibility = ["//tools/boss/engine/service-fixture-adapters:__pkg__"],
 )

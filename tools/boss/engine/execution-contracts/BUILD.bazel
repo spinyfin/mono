@@ -64,6 +64,7 @@ rust_library(
     deps = [
         "//tools/boss/engine/dispatch-events",
         "//tools/boss/engine/effort",
+        "//tools/boss/engine/execution-fixture-recipes",
         "//tools/boss/engine/host-execution",
         "//tools/boss/engine/metrics-registry:metrics_registry",
         "//tools/boss/engine/recovery",

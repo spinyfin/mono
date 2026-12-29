@@ -226,16 +226,6 @@ impl ExecutionCoordinator {
         self.heartbeat_beats.load(Ordering::Acquire)
     }
 
-    /// Make the next claimed-status lookup in a forced-dispatch wait fail with
-    /// `error` while the execution row is still `claimed`.
-    #[cfg(any(test, feature = "test-support"))]
-    pub fn fail_next_claimed_status_lookup_for_test(&self, error: impl Into<String>) {
-        *self
-            .forced_execution_lookup_error
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner()) = Some(error.into());
-    }
-
     /// Count a heartbeat loop iteration; a no-op outside test builds.
     pub(super) fn note_heartbeat_beat(&self) {
         #[cfg(any(test, feature = "test-support"))]

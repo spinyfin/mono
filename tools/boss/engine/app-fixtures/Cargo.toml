@@ -5,6 +5,7 @@ edition.workspace = true
 workspace = "../../../.."
 
 [dependencies]
+boss-work-db-test-support = { path = "../work-db-test-support" }
 anyhow = { workspace = true }
 async-trait = { workspace = true }
 boss-engine-app = { path = "../app", features = ["test-support"] }

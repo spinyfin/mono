@@ -1,0 +1,17 @@
+load("@rules_rust//rust:defs.bzl", "rust_library")
+
+exports_files(["Cargo.toml"])
+
+rust_library(
+    name = "execution-fixture-recipes",
+    testonly = True,
+    srcs = glob(["src/**/*.rs"]),
+    crate_name = "boss_execution_fixture_recipes",
+    crate_root = "src/lib.rs",
+    edition = "2024",
+    visibility = [
+        "//tools/boss/engine/core:__pkg__",
+        "//tools/boss/engine/execution-contracts:__pkg__",
+        "//tools/boss/engine/service-fixture-adapters:__pkg__",
+    ],
+)

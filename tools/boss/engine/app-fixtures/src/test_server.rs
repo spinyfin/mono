@@ -439,24 +439,7 @@ impl boss_engine_app_test_support::proposal_contract::ProposalServer for TestSer
         (state, dir, verifier.0.clone())
     }
     fn report_pr_created(&self, execution: &str, url: &str) {
-        let row = self.work_db.get_execution(execution).unwrap();
-        let report = self
-            .work_db
-            .submit_worker_proposal(boss_work_db::SubmitWorkerProposalInput {
-                execution_id: execution,
-                work_item_id: &row.work_item_id,
-                kind: boss_protocol::ProposalKind::PrCreated,
-                payload_json: &serde_json::json!({"pr_url": url}).to_string(),
-                idempotency_key: "published-pr",
-            })
-            .unwrap()
-            .unwrap();
-        assert_eq!(
-            report.proposal.state,
-            boss_protocol::ProposalState::Applied,
-            "{:?}",
-            report.proposal.decision_reason
-        );
+        boss_work_db_test_support::report_pr_created(&self.work_db, execution, url);
     }
 
     fn set_fixture_flag(&self, name: &str, enabled: bool) -> anyhow::Result<()> {
