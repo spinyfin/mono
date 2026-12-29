@@ -1,9 +1,11 @@
 //! Session sinks and wire envelopes for isolated app tests.
 use crate::prelude::*;
-use boss_rpc_session_queue::frontend_metrics;
-pub fn make_session_sink() -> Arc<SessionSink> {
-    let (shutdown_tx, _shutdown_rx) = oneshot::channel::<()>();
-    Arc::new(SessionSink::new(shutdown_tx, frontend_metrics::test_registry()))
+/// Only the queue operations needed by response and hosted-pane recipes.
+#[async_trait::async_trait]
+pub trait FixtureSession: Send + Sync {
+    async fn next(&self) -> Option<FrontendEventEnvelope>;
+    fn close(&self);
+    fn complete_response_delivery(&self, request: Option<&str>, delivered: bool);
 }
 
 pub fn topic_envelope(topic: &str, revision: u64) -> FrontendEventEnvelope {

@@ -1,9 +1,10 @@
 //! Fixtures shared with remaining private app cases.
 use crate::prelude::*;
+use crate::session_fixtures::FixtureSession;
 
 pub async fn answer_list_hosted_panes(
     server_state: &dyn crate::worker_fixture::WorkerFixture,
-    sink: &SessionSink,
+    sink: &dyn FixtureSession,
     hosted: Vec<(String, u8)>,
 ) {
     let envelope = tokio::time::timeout(Duration::from_secs(10), sink.next())
@@ -46,7 +47,7 @@ pub fn open_worker_escalation_attention(
         .work_db()
         .create_attention_item(boss_work_db::CreateAttentionItemInput {
             body_markdown: "worker declared an effort escalation".to_owned(),
-            kind: boss_engine_completion::worker_escalation::WORKER_ESCALATION_ATTENTION_KIND.to_owned(),
+            kind: server_state.escalation_attention_kind().to_owned(),
             title: "effort escalation".to_owned(),
             execution_id: Some(run_id.to_owned()),
             resolved_at: None,

@@ -8,12 +8,27 @@ impl ProposalServer for TestServer {
         proposal_server::test_server_state_with_pr_state_checker(checker)
     }
 
-    fn with_pr_detector(
-        detector: Arc<dyn boss_engine_completion::PrDetector>,
-        workspace: Option<Arc<dyn boss_engine_completion::WorkspaceDiffVerifier>>,
-        verifier: Option<Arc<dyn boss_engine_completion::BranchVerifier>>,
-    ) -> (Arc<Self>, tempfile::TempDir) {
-        proposal_server::test_server_state_with_fakes_pr_detector_and_verifier(detector, workspace, verifier)
+    type Session = super::session_adapter::Session;
+    fn make_session() -> Self::Session {
+        super::session_adapter::Session(super::session_adapter::make_session_sink())
+    }
+    fn with_live_chore_services() -> (
+        Arc<Self>,
+        tempfile::TempDir,
+        Arc<boss_engine_app_test_support::proposal_fakes::HeadRef>,
+    ) {
+        let verifier = Arc::new(super::proposal_fakes::SettableHeadRefVerifier::default());
+        let (state, dir) = proposal_server::test_server_state_with_fakes_pr_detector_and_verifier(
+            Arc::new(super::proposal_fakes::FixedPrDetector(
+                boss_engine_completion::PrStatus::None,
+            )),
+            Some(Arc::new(super::proposal_fakes::EmptyProposalWorkspace)),
+            Some(verifier.clone()),
+        );
+        (state, dir, verifier.0.clone())
+    }
+    fn report_pr_created(&self, execution: &str, url: &str) {
+        boss_engine_completion::tests::report_pr_created(&self.work_db, execution, url);
     }
 
     fn set_fixture_flag(&self, name: &str, enabled: bool) -> anyhow::Result<()> {
@@ -22,26 +37,11 @@ impl ProposalServer for TestServer {
 
     async fn dispatch_fixture_request(
         &self,
-        sink: Arc<SessionSink>,
+        sink: &Self::Session,
         peer_pid: Option<libc::pid_t>,
         request: FrontendRequest,
     ) {
-        let ctx = self.dispatch_ctx_with_peer(&sink, "session-test", "req-1", peer_pid);
+        let ctx = self.dispatch_ctx_with_peer(&sink.0, "session-test", "req-1", peer_pid);
         dispatch_request(ctx, request, false).await;
-    }
-}
-
-impl From<boss_engine_app_test_support::server_services::FixtureServices> for ServerStateOverrides {
-    fn from(services: boss_engine_app_test_support::server_services::FixtureServices) -> Self {
-        Self {
-            cube_client: services.cube_client,
-            execution_runner: services.execution_runner,
-            branch_verifier: services.branch_verifier,
-            workspace_diff_verifier: services.workspace_diff_verifier,
-            source_packet_collector: services.source_packet_collector,
-            pr_detector: services.pr_detector,
-            pr_state_checker: services.pr_state_checker,
-            ..Default::default()
-        }
     }
 }

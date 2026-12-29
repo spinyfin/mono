@@ -6,11 +6,23 @@ use crate::{TestServer, tmux_stub};
 use boss_engine_app_test_support::{probe_helpers, worker_helpers, worker_shared};
 use boss_rpc_session_queue::session_queue::SessionSink;
 
-pub use boss_engine_app_test_support::database_fixtures::{
-    EmptyProposalWorkspace, review_classification, review_report_payload,
-};
-pub use boss_engine_app_test_support::proposal_fakes::{FixedPrDetector, SettableHeadRefVerifier};
-pub use boss_engine_app_test_support::worker_helpers::register_idle_worker_handles;
+pub use crate::proposal_fakes::{FixedPrDetector, SettableHeadRefVerifier};
+pub use boss_engine_app_test_support::database_fixtures::{review_classification, review_report_payload};
+pub fn register_idle_worker_handles(
+    registry: &boss_engine_runtime::worker_registry::WorkerRegistry,
+    states: &boss_engine_live_worker_state::LiveWorkerStateRegistry,
+    run: &str,
+    slot: u8,
+) {
+    registry.register_run_slot(run, slot);
+    states.register_spawn(slot, run.to_owned(), "claude-opus-4-7", 0, None);
+    states.set_activity_for_test(slot, boss_protocol::WorkerActivity::Idle);
+    assert_eq!(
+        states.get(slot).unwrap().activity,
+        boss_protocol::WorkerActivity::Idle,
+        "register_idle_worker precondition: slot must be Idle"
+    );
+}
 
 pub fn register_idle_worker(server: &TestServer, run_id: &str, slot_id: u8) {
     register_idle_worker_handles(&server.worker_registry, &server.live_worker_states, run_id, slot_id);
@@ -62,7 +74,7 @@ pub fn park_once_interrupted(
 }
 
 pub async fn answer_list_hosted_panes(server: &TestServer, sink: &SessionSink, hosted: Vec<(String, u8)>) {
-    worker_shared::answer_list_hosted_panes(server, sink, hosted).await;
+    worker_shared::answer_list_hosted_panes(server, &crate::session_adapter::Session(sink), hosted).await;
 }
 
 pub fn new_execution(server: &TestServer, chore_name: &str) -> (String, String) {
@@ -76,3 +88,5 @@ pub fn new_execution_with_repo(server: &TestServer, chore_name: &str, repo: &str
 pub fn task_status(server: &TestServer, work_item_id: &str) -> boss_protocol::TaskStatus {
     boss_engine_app_test_support::database_fixtures::task_status_state(server, work_item_id)
 }
+
+pub use crate::proposal_fakes::EmptyProposalWorkspace;

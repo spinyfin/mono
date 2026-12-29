@@ -1,5 +1,6 @@
 //! Shared recording-pane probe delivery fixtures.
 use crate::prelude::*;
+use crate::session_fixtures::FixtureSession;
 use crate::tmux_stub::RecordingPaneRunner;
 use crate::worker_fixture::{ProbeFixture, WorkerFixture};
 use crate::worker_helpers::register_tmux_identity_for_test;
@@ -12,9 +13,7 @@ pub fn tmux_hosted(server_state: &dyn WorkerFixture, run_id: &str, slot_id: u8) 
     const SPAWN_TOKEN: &str = "probe-interrupt-test-token";
     let session_name = "boss-probe-interrupt";
     let runner = Arc::new(RecordingPaneRunner::with_identity(session_name, SPAWN_TOKEN));
-    server_state
-        .worker_registry()
-        .register_tmux_run_slot(run_id, slot_id, session_name);
+    server_state.register_tmux_run_slot(run_id, slot_id, session_name);
     if server_state.work_db().get_execution(run_id).is_ok() {
         register_tmux_identity_for_test(server_state, run_id, session_name, SPAWN_TOKEN);
     }
@@ -22,7 +21,7 @@ pub fn tmux_hosted(server_state: &dyn WorkerFixture, run_id: &str, slot_id: u8) 
     runner
 }
 
-pub async fn sole_response(sink: &SessionSink) -> FrontendEvent {
+pub async fn sole_response(sink: &dyn FixtureSession) -> FrontendEvent {
     sink.close();
     let response = sink.next().await.expect("handler must send a response").payload;
     assert!(
@@ -44,13 +43,13 @@ pub fn probe_request(run_id: &str, text: &str) -> FrontendRequest {
 /// Park `slot_id` at its prompt, as the driver's turn-boundary signal would
 /// once the interrupted turn actually unwinds.
 pub fn park_slot(server: &dyn crate::worker_fixture::WorkerFixture, slot_id: u8) {
-    park_registry(server.live_worker_states(), slot_id);
+    park_registry(&*server.worker_event_sender(), slot_id);
 }
 
-fn park_registry(registry: &boss_engine_live_worker_state::LiveWorkerStateRegistry, slot_id: u8) {
-    registry.apply_event(
+fn park_registry(send: &(dyn Fn(u8, WorkerEvent) + Send + Sync), slot_id: u8) {
+    send(
         slot_id,
-        &WorkerEvent::Stop {
+        WorkerEvent::Stop {
             session_id: "test-sess".into(),
             stop_hook_active: false,
             stop_reason: boss_protocol::StopReason::Interrupted,
@@ -72,12 +71,12 @@ pub fn park_once_interrupted(
     runner: &Arc<RecordingTmux>,
     slot_id: u8,
 ) -> tokio::task::JoinHandle<()> {
-    let registry = server_state.live_worker_states().clone();
+    let registry = server_state.worker_event_sender();
     let runner = runner.clone();
     tokio::spawn(async move {
         for _ in 0..2000 {
             if runner.escape_presses() > 0 {
-                park_registry(&registry, slot_id);
+                park_registry(&*registry, slot_id);
                 return;
             }
             tokio::time::sleep(Duration::from_millis(2)).await;
@@ -103,14 +102,13 @@ pub fn confirm_write_when_it_lands(
             if let Some(written) = runner.stdin().first() {
                 let prompt = String::from_utf8_lossy(written).into_owned();
                 server_state
-                    .dispatch_live_worker_state(&boss_engine_runtime::events_socket::IncomingHookEvent::for_test(
+                    .dispatch_live_worker_state(
                         WorkerEvent::UserPromptSubmit {
                             session_id: "test-sess".into(),
                             prompt,
                         },
                         Some(run_id.clone()),
-                        None,
-                    ))
+                    )
                     .await;
                 return;
             }
@@ -124,14 +122,13 @@ pub async fn confirm_after_return(server: &dyn ProbeFixture, runner: &RecordingP
     for _ in 0..4000 {
         if runner.return_presses() > 0 {
             server
-                .dispatch_live_worker_state(&boss_engine_runtime::events_socket::IncomingHookEvent::for_test(
+                .dispatch_live_worker_state(
                     WorkerEvent::UserPromptSubmit {
                         session_id: "test-sess".into(),
                         prompt: runner.last_paste(),
                     },
                     Some(run.into()),
-                    None,
-                ))
+                )
                 .await;
         }
         if server.probe_lifecycle_state(probe) == Some(ProbeDeliveryState::Consumed) {

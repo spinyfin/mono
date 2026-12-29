@@ -140,21 +140,19 @@ pub(in crate::app) async fn answer_list_hosted_panes_state(
     sink: &SessionSink,
     hosted: Vec<(String, u8)>,
 ) {
-    worker_shared::answer_list_hosted_panes(server_state, sink, hosted).await;
+    worker_shared::answer_list_hosted_panes(server_state, &super::session_adapter::Session(sink), hosted).await;
 }
 
 pub async fn answer_list_hosted_panes(server: &TestServer, sink: &SessionSink, hosted: Vec<(String, u8)>) {
     answer_list_hosted_panes_state(&server.inner, sink, hosted).await;
 }
 
-pub use boss_engine_app_test_support::proposal_fakes::{FixedPrDetector, SettableHeadRefVerifier};
+pub use super::proposal_fakes::{FixedPrDetector, SettableHeadRefVerifier};
 
-pub use boss_engine_app_test_support::database_fixtures::{
-    EmptyProposalWorkspace, review_classification, review_report_payload,
-};
 pub(in crate::app) use boss_engine_app_test_support::database_fixtures::{
     new_execution_state, new_execution_with_repo_state, task_status_state,
 };
+pub use boss_engine_app_test_support::database_fixtures::{review_classification, review_report_payload};
 
 pub fn new_execution(server: &TestServer, chore_name: &str) -> (String, String) {
     new_execution_state(server, chore_name)
@@ -165,3 +163,5 @@ pub fn new_execution_with_repo(server: &TestServer, chore_name: &str, repo: &str
 pub fn task_status(server: &TestServer, work_item_id: &str) -> boss_protocol::TaskStatus {
     task_status_state(server, work_item_id)
 }
+
+pub use super::proposal_fakes::EmptyProposalWorkspace;

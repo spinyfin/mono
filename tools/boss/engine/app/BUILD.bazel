@@ -637,3 +637,23 @@ rust_test(
         normal_dev = True,
     ),
 )
+
+# Compile one recipe against the production queue and the existing app fixture
+# adapter together; neither library is rebuilt with another fixture variant.
+rust_test(
+    name = "fixture_boundaries_test",
+    size = "small",
+    srcs = ["tests/fixture_boundaries.rs"],
+    crate_root = "tests/fixture_boundaries.rs",
+    edition = "2024",
+    visibility = ["//visibility:private"],
+    deps = [
+        "//tools/boss/engine/app-fixtures",
+        "//tools/boss/engine/app-test-support",
+        "//tools/boss/engine/metrics",
+        "//tools/boss/engine/rpc-session-queue",
+        "//tools/boss/protocol",
+        "@mono_crates_rs//async-trait",
+        "@mono_crates_rs//tokio",
+    ],
+)

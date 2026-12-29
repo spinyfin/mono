@@ -829,4 +829,4 @@ async fn app_requested_attach_recovers_slot_busy_through_connection_reader() {
     handler.await.unwrap().unwrap();
 }
 
-pub(super) use boss_engine_app_test_support::worker_shared::answer_list_hosted_panes;
+pub(super) use boss_engine_app_fixtures::answer_list_hosted_panes;
