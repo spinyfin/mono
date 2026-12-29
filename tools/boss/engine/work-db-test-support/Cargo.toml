@@ -7,6 +7,7 @@ workspace = "../../../.."
 [dependencies]
 serde_json = { workspace = true }
 anyhow = { workspace = true }
+boss-engine-utils = { path = "../utils" }
 boss-pr-review-sources = { path = "../pr-review-sources" }
 boss-protocol = { path = "../../protocol" }
 boss-work-db = { path = "../work-db" }
