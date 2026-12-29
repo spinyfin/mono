@@ -372,6 +372,35 @@ impl std::str::FromStr for ProjectPlanReviewVerdict {
     }
 }
 
+/// Snapshot of the in-scope plan footprint at a completed review.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProjectPlanSize {
+    pub rows: usize,
+    pub deferred_rows: usize,
+    pub estimated_changed_files: usize,
+    pub estimated_changed_lines: usize,
+}
+
+/// A proposal only: the reviewer cannot authorize removing a requirement.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProjectPlanSimplerApproach {
+    pub description: String,
+    pub gives_up: String,
+    pub dropped_requirement: String,
+}
+
+/// Causal explanation of stalled review, including the owner's alternative.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProjectPlanConvergence {
+    pub trend: String,
+    pub cause: String,
+    pub cost_assessment: String,
+    pub simpler_approach: Option<ProjectPlanSimplerApproach>,
+    pub no_simpler_approach: Option<String>,
+}
+
 /// One completed editorial review round preserved in the stored plan's audit
 /// history.
 #[derive(bon::Builder, Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -392,6 +421,10 @@ pub struct ProjectPlanReviewRound {
     #[serde(default)]
     #[builder(default)]
     pub escalated: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plan_size: Option<ProjectPlanSize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub convergence: Option<ProjectPlanConvergence>,
 }
 
 /// Editorial review verdict, findings, and round tracking stored alongside a

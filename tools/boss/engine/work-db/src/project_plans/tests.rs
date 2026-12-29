@@ -537,6 +537,7 @@ fn editorial_review_findings_returned_and_resubmission_re_reviewed() {
 #[test]
 fn editorial_review_round_cap_escalates_to_owner_and_answers_resolve_it() {
     let (_dir, db, design, execution) = fixture();
+    db.set_project_plan_convergence_review(false).unwrap();
     for round in 1..=DEFAULT_MAX_PROJECT_PLAN_REVIEW_ROUNDS {
         submit_with_bg(
             &db,
@@ -623,6 +624,7 @@ fn editorial_review_round_cap_escalates_to_owner_and_answers_resolve_it() {
 #[test]
 fn editorial_review_owner_no_resets_round_cap_and_returns_findings() {
     let (_dir, db, design, execution) = fixture();
+    db.set_project_plan_convergence_review(false).unwrap();
     for round in 1..=DEFAULT_MAX_PROJECT_PLAN_REVIEW_ROUNDS {
         submit_with_bg(
             &db,
@@ -1002,6 +1004,7 @@ mod keep_approved_tests;
 
 mod submission_gate_tests;
 
+mod convergence_tests;
 mod owner_decision_tests;
 
 mod repository_tests;

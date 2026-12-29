@@ -1,0 +1,53 @@
+load("@mono_crates_rs//boss-plan-review:data.bzl", "all_crate_deps")
+load("@rules_rust//rust:defs.bzl", "rust_library", "rust_test")
+load("//tools/test-sandbox:defs.bzl", "network_enabled_rust_test")
+
+exports_files(["Cargo.toml"])
+
+rust_library(
+    name = "plan-review",
+    srcs = glob(["src/**/*.rs"]),
+    crate_name = "boss_plan_review",
+    crate_root = "src/lib.rs",
+    edition = "2024",
+    visibility = ["//tools/boss/engine/work-db:__pkg__"],
+    deps = ["//tools/boss/protocol"] + all_crate_deps(
+        cargo_only = True,
+        normal = True,
+    ),
+)
+
+rust_test(
+    name = "plan-review_test",
+    size = "small",
+    crate = ":plan-review",
+    edition = "2024",
+    deps = ["//tools/boss/protocol"] + all_crate_deps(
+        cargo_only = True,
+        normal = True,
+    ),
+)
+
+# Opt-in model replay. The test wrapper currently strips the API credential;
+# execution requires a permitted live-test credential path as well as a model.
+network_enabled_rust_test(
+    name = "convergence_replay_test",
+    size = "medium",
+    srcs = ["tests/convergence_replay.rs"],
+    compile_data = ["tests/flag_cleanup_case.json"],
+    crate_root = "tests/convergence_replay.rs",
+    edition = "2024",
+    tags = [
+        "manual",
+        "requires-credentials",
+    ],
+    deps = [
+        ":plan-review",
+        "//tools/boss/claude_client",
+        "//tools/boss/protocol",
+    ] + all_crate_deps(
+        cargo_only = True,
+        normal = True,
+        normal_dev = True,
+    ),
+)

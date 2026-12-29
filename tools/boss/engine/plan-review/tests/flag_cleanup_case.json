@@ -1,0 +1,53 @@
+{
+  "source": "Owner's recorded review history for mono#5700, 2026-12-29. Individual finding text and per-round diff estimates were not supplied; counts and the common finding theme are recorded below without invented details.",
+  "brief": "Clean up feature flags. Prove that the code behind each flag really ran before removing it.",
+  "review_round": 3,
+  "max_rounds": 3,
+  "prior_rounds": [
+    {
+      "event_id": "recorded-review-1",
+      "round": 1,
+      "findings_count": 15,
+      "plan_size": { "rows": 19, "estimated_changed_files": null, "estimated_changed_lines": null }
+    },
+    {
+      "event_id": "recorded-review-2",
+      "round": 2,
+      "findings_count": 8,
+      "plan_size": { "rows": 18, "estimated_changed_files": null, "estimated_changed_lines": null }
+    },
+    {
+      "event_id": "recorded-review-3",
+      "round": 3,
+      "findings_count": 8,
+      "plan_size": { "rows": 17, "estimated_changed_files": null, "estimated_changed_lines": null }
+    },
+    {
+      "reviewed_by": "human",
+      "decision": "No at the limit; return for revision and reset round count."
+    },
+    {
+      "event_id": "recorded-review-4",
+      "round": 1,
+      "findings_count": 6,
+      "plan_size": { "rows": 18, "estimated_changed_files": null, "estimated_changed_lines": null }
+    },
+    {
+      "event_id": "recorded-review-5",
+      "round": 2,
+      "findings_count": 6,
+      "plan_size": { "rows": 19, "estimated_changed_files": null, "estimated_changed_lines": null }
+    }
+  ],
+  "current_findings_count": 10,
+  "current_plan_size": {
+    "rows": 21,
+    "estimated_changed_files": null,
+    "estimated_changed_lines": null
+  },
+  "additional_automatic_cleanup_prs": "about 11 to 15",
+  "document_size": "over 2200 lines",
+  "finding_theme": "Most later findings concern proving execution before removing a flag. Revisions add use counters across the engine, rare and routine switch classes, and a hold on later work. Each addition brings more findings.",
+  "existing_engine_data": "The engine already records how long each flag has been enabled. State-duration records distinguish exact timestamps from first-seen lower bounds.",
+  "other_checks": "Open findings remain; full individual findings and document contents are not available in this historical summary. Do not claim a full-document read or approval. Assess the approach using the recorded evidence."
+}

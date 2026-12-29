@@ -235,6 +235,13 @@ pub enum GatekeeperResolution {
         #[serde(default)]
         question: Option<Box<super::proposal::OperatorQuestion>>,
     },
+    /// Escalate a causal convergence assessment, including any open findings.
+    /// The engine creates an ordinary structured owner-choice card.
+    ProjectPlanConvergenceEscalation {
+        assessment: crate::ProjectPlanConvergence,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        findings: Vec<String>,
+    },
     /// Structured size and/or `## Scope vs. the ask` disclosures on an
     /// otherwise clean project plan, advancing the design PR to Review so the
     /// owner approves it once via Merge.

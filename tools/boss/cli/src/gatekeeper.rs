@@ -368,6 +368,9 @@ pub(crate) struct ResolveArgs {
     /// Repository file-count limit (`--outcome split`, defaults to mono's limit when `--file-count` is used).
     #[arg(long = "file-count-limit")]
     file_count_limit: Option<u32>,
+    /// JSON causal convergence assessment for an early or round-limit plan escalation.
+    #[arg(long)]
+    convergence_file: Option<std::path::PathBuf>,
     /// Record structured plan-size signoff for `--outcome project-plan-review --verdict merge-signoff`.
     #[arg(long = "size-signoff")]
     size_signoff: bool,
@@ -424,6 +427,11 @@ impl ResolveArgs {
             || self.size_reason.is_some()
             || !self.scope_decisions.is_empty()
             || self.scope_decisions_file.is_some();
+        if self.convergence_file.is_some() && !matches!(self.outcome, Outcome::ProjectPlanReview) {
+            return Err(CliError::usage(
+                "--convergence-file requires --outcome project-plan-review.",
+            ));
+        }
         if has_merge_signoff_flags && !matches!(self.outcome, Outcome::ProjectPlanReview) {
             return Err(CliError::usage(
                 "--size-signoff, --size-reason, --scope-decision, and --scope-decisions-file are only valid with --outcome project-plan-review --verdict merge-signoff.",
@@ -529,7 +537,21 @@ impl ResolveArgs {
                     }
                 }
                 findings.retain(|item| !item.trim().is_empty());
-                if verdict == ProjectPlanReviewVerdict::MergeSignoff {
+                if let Some(path) = self.convergence_file {
+                    if verdict != ProjectPlanReviewVerdict::Escalate
+                        || has_merge_signoff_flags
+                        || self.question.is_some()
+                        || self.explanation_file.is_some()
+                        || self.answer_type_file.is_some()
+                    {
+                        return Err(CliError::usage(
+                            "--convergence-file requires --verdict escalate and builds its own structured card; omit question, explanation, answer-type, and merge-signoff flags.",
+                        ));
+                    }
+                    let assessment = serde_json::from_str(&read_file(&path)?)
+                        .map_err(|error| CliError::usage(format!("Invalid convergence assessment: {error}")))?;
+                    GatekeeperResolution::ProjectPlanConvergenceEscalation { assessment, findings }
+                } else if verdict == ProjectPlanReviewVerdict::MergeSignoff {
                     if !findings.is_empty() {
                         return Err(CliError::usage(
                             "A merge-signoff verdict must not include --finding; return request-changes when defects exist.",
@@ -1735,6 +1757,41 @@ mod tests {
             panic!("ci-extra-attempt missing focus")
         };
         assert!(missing_focus.request().unwrap_err().to_string().contains("--focus"));
+    }
+
+    #[test]
+    fn convergence_escalation_reads_assessment_and_preserves_other_findings() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("convergence.json");
+        std::fs::write(&file, r#"{"trend":"Growing","cause":"Execution proof requires counters","cost_assessment":"Existing duration data is enough","simpler_approach":{"description":"Use enabled duration","gives_up":"Execution proof","dropped_requirement":"Prove every path ran"},"no_simpler_approach":null}"#).unwrap();
+        for verdict in ["escalate", "request-changes"] {
+            let GatekeeperCommand::Resolve(args) = parse(&[
+                "boss",
+                "gatekeeper",
+                "resolve",
+                "gk_plan",
+                "--outcome",
+                "project-plan-review",
+                "--verdict",
+                verdict,
+                "--convergence-file",
+                file.to_str().unwrap(),
+                "--finding",
+                "Rollback tests missing",
+                "--summary",
+                OUTCOME_JSON,
+            ]) else {
+                panic!("expected resolve")
+            };
+            let request = args.request();
+            if verdict == "escalate" {
+                assert!(matches!(request.unwrap(), FrontendRequest::ResolveGatekeeperEvent {
+                    resolution: GatekeeperResolution::ProjectPlanConvergenceEscalation { findings, assessment }, ..
+                } if findings == ["Rollback tests missing"] && assessment.cause.contains("Execution proof")));
+            } else {
+                assert!(request.unwrap_err().to_string().contains("requires --verdict escalate"));
+            }
+        }
     }
 
     #[test]

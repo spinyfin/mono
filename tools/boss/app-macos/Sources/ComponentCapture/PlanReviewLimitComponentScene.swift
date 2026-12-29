@@ -24,19 +24,19 @@ enum PlanReviewLimitComponentScene {
         }
     )
 
-    private struct Fixture: Decodable {
-        let text: String
-        let explanation: String
-    }
-
     private static func presentation(fixtureFile: String?) throws -> OperatorQuestionPresentation {
         guard let fixtureFile else { throw CocoaError(.fileNoSuchFile) }
-        let fixture = try JSONDecoder().decode(Fixture.self, from: Data(contentsOf: URL(fileURLWithPath: fixtureFile)))
+        let data = try Data(contentsOf: URL(fileURLWithPath: fixtureFile))
+        guard var payload = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            throw CocoaError(.fileReadCorruptFile)
+        }
+        payload["id"] = "fixture"
+        payload["asked_at"] = ""
+        payload["execution_id"] = "fixture"
+        if payload["answer_type"] == nil { payload["answer_type"] = ["kind": "yes_no"] }
+        guard let question = OperatorQuestion.parse(payload) else { throw CocoaError(.fileReadCorruptFile) }
         return OperatorQuestionPresentation(
-            questionID: "fixture",
-            text: fixture.text,
-            explanation: fixture.explanation,
-            askedAt: "",
+            question: question,
             answerInFlight: false,
             errorMessage: nil
         )

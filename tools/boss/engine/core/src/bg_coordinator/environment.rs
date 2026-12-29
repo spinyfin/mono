@@ -345,8 +345,11 @@ Read every page. `gh pr diff` cuts long output to its opening without an error,
 so it does not show that a doc was read. NEVER approve on a partial read, with
 or without a caveat: the engine refuses `approve` until this turn was given
 every page at the current head. If the doc cannot be read in full, say so and
-return request-changes with what the design worker must fix, or escalate. Then
-judge what mechanical validation cannot: capability-
+return request-changes with what the design worker must fix, or escalate. When
+the turn guidance includes a convergence check, do it before the detailed checks,
+using all earlier rounds even after an owner reset. Follow its early-escalation
+rule when a requirement drives repeated findings or growth; only the owner can
+authorize a simpler approach. Otherwise judge what mechanical validation cannot: capability-
 boundary splits (one reviewable change per row, no artificial dependency
 chains), one row per new subsystem/service/API/abstraction without bundled
 deliverables, no speculative or unnecessary deferred entries, every
@@ -357,7 +360,9 @@ never rewrite the plan, modify the design task, or create tasks yourself.
 Resolve with `boss gatekeeper resolve <event-id> --outcome project-plan-review
 --verdict <approve|request-changes|escalate>` and `--summary-file`. Returning
 findings requires one or more `--finding` (or `--findings-file`) entries;
-hitting the round cap automatically escalates to the owner as a decision.
+at the round cap, follow the turn guidance: use `--verdict escalate
+--convergence-file` with the unresolved findings when convergence review is on,
+or `request-changes` escalates automatically when it is off.
 
 When creating or accepting work, classify `--effort` and `--reasoning` on
 independent axes using the same rules as the interactive coordinator:
