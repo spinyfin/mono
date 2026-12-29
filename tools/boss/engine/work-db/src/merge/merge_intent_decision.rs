@@ -357,7 +357,14 @@ pub(crate) fn reconcile_head_move_in_tx(
 
     // Restore the original question without re-judging or forgetting the hold.
     // In particular, an owed CI fix may already have been cleared when held.
-    let awaiting_intents: Vec<(String, Option<String>, String, Option<String>, String)> = {
+    struct HeldDecision {
+        intent_id: String,
+        decided_head: Option<String>,
+        pr_url: String,
+        approved_head: Option<String>,
+        detail: String,
+    }
+    let awaiting_intents: Vec<HeldDecision> = {
         let mut stmt = conn.prepare(
             "SELECT id, decided_head_sha, pr_url, approved_head_sha, COALESCE(detail, '')
              FROM merge_intents WHERE work_item_id = ?1 AND status = ?2 AND reason = ?3",
@@ -368,10 +375,25 @@ pub(crate) fn reconcile_head_move_in_tx(
                 MERGE_INTENT_ACTIVE,
                 MERGE_INTENT_REASON_AWAITING_OWNER_DECISION
             ],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?)),
+            |row| {
+                Ok(HeldDecision {
+                    intent_id: row.get(0)?,
+                    decided_head: row.get(1)?,
+                    pr_url: row.get(2)?,
+                    approved_head: row.get(3)?,
+                    detail: row.get(4)?,
+                })
+            },
         )?)?
     };
-    for (intent_id, decided_head, pr_url, approved_head, detail) in awaiting_intents {
+    for HeldDecision {
+        intent_id,
+        decided_head,
+        pr_url,
+        approved_head,
+        detail,
+    } in awaiting_intents
+    {
         let created_via = created_via_for_decision(work_item_id, &intent_id, decided_head.as_deref());
         if live_decision_chore_id(conn, &created_via)?.is_none()
             && let Some(owner) = query_task(conn, work_item_id)?
