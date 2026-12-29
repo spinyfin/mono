@@ -1,7 +1,7 @@
 //! Shared test-support helpers for the `boss` CLI integration tests.
 //!
 //! This is its own `rust_library` (testonly), depended on by every
-//! integration test under `tools/boss/cli/tests/*.rs` and used via
+//! integration test under `tools/boss/cli/tests/*.rs` and `tools/boss/cli/tests/cli_integration/*.rs`, and used via
 //! `use common::...`. It holds the helpers that only drive the compiled
 //! `boss` binary as a subprocess: locating it, and running it in JSON /
 //! human mode or expecting failure. These need nothing from the engine
