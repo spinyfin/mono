@@ -458,7 +458,7 @@ final class DriverTrafficSplitTests: XCTestCase {
         XCTAssertEqual(start.adjusting(.claude, to: 0), DriverTrafficSplit(grok: 40, claude: 0, codex: 60, agy: 0))
     }
 
-    /// A driver can be taken to 100, zeroing the other six in one edit.
+    /// A driver can be taken to 100, zeroing the other seven in one edit.
     func testRaisingToOneHundredZeroesTheOthers() {
         for driver in DriverSlug.allCases {
             let split = DriverTrafficSplit(grok: 33, claude: 33, codex: 34, agy: 0).adjusting(driver, to: 100)
@@ -515,7 +515,7 @@ final class DriverTrafficSplitTests: XCTestCase {
 
     /// The bar and stepper list render in the engine's bucket-line order.
     func testDriverOrderMatchesTheEngineBucketLine() {
-        XCTAssertEqual(DriverSlug.allCases, [.codex, .claude, .grok, .agy, .agy3p, .kiro, .bedrock])
+        XCTAssertEqual(DriverSlug.allCases, [.codex, .claude, .grok, .agy, .agy3p, .kiro, .bedrock, .openrouter])
     }
 
     func testAntigravityOnlyReceivesTrafficWhenExplicitlyRaised() {

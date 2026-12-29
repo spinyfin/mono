@@ -719,6 +719,9 @@ final class ChatViewModel: ObservableObject {
     /// `driver_traffic_split_result`. Empty on older engines. Work-kind
     /// capabilities and explicit pins can restrict routing further.
     @Published var driverEffectiveRouting: DriverEffectiveRouting = .empty
+    /// Whether the OpenRouter section found a saved API key. Nil until it has
+    /// looked, so nothing claims a key is missing before then.
+    @Published var openRouterKeyStored: Bool?
     /// Additive levels status from the same event. Empty until the engine
     /// answers; missing `levels` means an older engine and the stepper control.
     @Published var driverTrafficLevels: DriverTrafficLevelsStatus = .empty

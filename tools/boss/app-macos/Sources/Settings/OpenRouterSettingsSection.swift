@@ -1,6 +1,8 @@
 import SwiftUI
 
 struct OpenRouterSettingsSection: View {
+    @EnvironmentObject private var chatModel: ChatViewModel
+
     var body: some View {
         StoredSecretSettingsSection(
             title: "OpenRouter",
@@ -12,7 +14,8 @@ struct OpenRouterSettingsSection: View {
             clearedStatus: "Cleared. OpenRouter work will wait until a key is saved.",
             readSecret: APIKeyStore.readOpenRouterApiKey,
             saveSecret: APIKeyStore.saveOpenRouterApiKey,
-            clearSecret: APIKeyStore.clearOpenRouterApiKey
+            clearSecret: APIKeyStore.clearOpenRouterApiKey,
+            onStoredChange: { chatModel.openRouterKeyStored = $0 }
         )
     }
 }

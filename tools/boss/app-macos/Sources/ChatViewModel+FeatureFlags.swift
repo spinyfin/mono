@@ -80,6 +80,16 @@ extension ChatViewModel {
         return driverTrafficLevels.levels != nil
     }
 
+    /// Default-on emergency switch for OpenRouter's share of automatic routing.
+    var isOpenRouterTrafficAllocationEnabled: Bool {
+        featureFlags.first { $0.name == "openrouter_traffic_allocation" }?.enabled ?? true
+    }
+
+    /// Default-on emergency switch for enforcing OpenRouter's weekly limit.
+    var isOpenRouterWeeklyBudgetEnabled: Bool {
+        featureFlags.first { $0.name == "openrouter_weekly_budget" }?.enabled ?? true
+    }
+
     /// Default-on emergency switch, observed by every open diff surface.
     /// SwiftPM does not link the standalone viewer and always uses the legacy view.
     var isNativeDiffViewerEnabled: Bool {

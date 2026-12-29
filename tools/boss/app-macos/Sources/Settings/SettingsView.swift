@@ -165,6 +165,7 @@ private struct EngineConfigPane: View {
                     DriverTrafficSplitRow()
                 }
                 BedrockMonthlyBudgetControl()
+                OpenRouterControls()
                 Stepper(value: Binding(
                     get: { chatModel.codexSolPercentage },
                     set: { chatModel.setCodexSolPercentage($0) }
@@ -363,6 +364,7 @@ struct DriverTrafficSplitRow: View {
                 }
                 .accessibilityLabel(accessibilityLabel(for: driver))
             }
+            OpenRouterShareNote()
             BedrockConcurrencyControls()
         }
         .padding(.vertical, 2)
@@ -508,7 +510,7 @@ struct BedrockMonthlyBudgetControl: View {
 }
 
 /// The split rendered as one 100%-wide bar, segments in the same
-/// `codex | claude | grok | agy | agy-3p | kiro | bedrock` order the engine lays its bucket line out in, so
+/// `codex | claude | grok | agy | agy-3p | kiro | bedrock | openrouter` order the engine lays its bucket line out in, so
 /// the picture matches the mechanism. A driver at 0 has a zero-width segment
 /// — visibly absent, which is the point.
 struct DriverTrafficSplitBar: View {
@@ -549,6 +551,7 @@ extension DriverSlug {
         case .agy3p: return .teal
         case .kiro: return .brown
         case .bedrock: return .pink
+        case .openrouter: return .indigo
         }
     }
 }

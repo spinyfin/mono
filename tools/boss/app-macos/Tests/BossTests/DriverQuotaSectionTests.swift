@@ -354,7 +354,7 @@ final class DriverQuotaSectionTests: XCTestCase {
         let roster = DriverQuotaSection.roster(from: .empty)
         XCTAssertEqual(roster.map(\.driver), DriverSlug.allCases.map(\.rawValue).sorted())
         for entry in roster {
-            if entry.driver == "bedrock" {
+            if ["bedrock", "openrouter"].contains(entry.driver) {
                 XCTAssertEqual(entry.outcome, .notTracked)
                 XCTAssertEqual(entry.outcome.headline(checking: false), "Not tracked")
                 XCTAssertEqual(entry.outcome.headline(checking: true), "Not tracked")

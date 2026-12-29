@@ -138,7 +138,8 @@ enum DriverQuotaOutcome: Equatable, Sendable {
     /// The engine has not completed a probe cycle in this process yet.
     /// Distinct from `.unavailable(.probeFailed, …)`: nothing has failed.
     case pending
-    /// This driver has no provider quota probe; AWS enforces its budget.
+    /// This driver has no provider quota probe; Boss's own dollar limit bounds
+    /// its spend.
     case notTracked
 }
 
@@ -549,14 +550,14 @@ struct DriverQuotaSection: View {
     /// having produced no result. Silently dropping it would be exactly the
     /// "quietly skip a driver that failed" behaviour this pane exists to
     /// prevent — the roster is the app's own guarantee that the reader sees
-    /// seven drivers or is told why they do not.
+    /// eight drivers or is told why they do not.
     static func roster(from snapshot: DriverQuotaSnapshot) -> [DriverQuotaEntry] {
         let known = Dictionary(uniqueKeysWithValues: snapshot.entries.map { ($0.driver, $0) })
         return DriverSlug.allCases
             .map(\.rawValue)
             .sorted()
             .map { slug in
-                if slug == DriverSlug.bedrock.rawValue {
+                if slug == DriverSlug.bedrock.rawValue || slug == DriverSlug.openrouter.rawValue {
                     return DriverQuotaEntry(driver: slug, observedAtEpochS: 0, outcome: .notTracked)
                 }
                 if let known = known[slug] {
@@ -765,7 +766,9 @@ struct DriverQuotaRow: View {
                     .fixedSize(horizontal: false, vertical: true)
             }
             if case .notTracked = entry.outcome {
-                Text("No provider quota probe is available; Boss enforces a local monthly dollar limit (estimate at list price, not the AWS bill).")
+                Text(entry.driver == DriverSlug.openrouter.rawValue
+                    ? "No provider quota probe is available; Boss enforces a local weekly dollar limit on OpenRouter's reported usage."
+                    : "No provider quota probe is available; Boss enforces a local monthly dollar limit (estimate at list price, not the AWS bill).")
                     .font(.caption).foregroundStyle(.secondary)
             }
             DisclosureGroup("Details") {

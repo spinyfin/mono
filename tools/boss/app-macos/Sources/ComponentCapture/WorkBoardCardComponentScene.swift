@@ -4,6 +4,7 @@ import SwiftUI
 /// Review and a Done card carrying recorded provenance, and for Review cards
 /// whose failing checks Boss is fixing with and without a queue rejection, and
 /// for a project task whose PR is doc-only, without and with the doc link,
+/// for a queued card held by the OpenRouter weekly limit,
 /// and for a follow-up with an origin PR (blocked on a question, or with
 /// its own PR).
 @MainActor
@@ -17,6 +18,7 @@ enum WorkBoardCardComponentScene {
             "doc-only-no-link", "doc-only-doc-link",
             "followup-blocked-question", "followup-own-pr",
             "followup-popover-blocked", "followup-popover-own-pr",
+            "openrouter-held",
         ],
         makeView: { context in AnyView(makeView(state: context.state)) }
     )
@@ -42,7 +44,39 @@ enum WorkBoardCardComponentScene {
         if state == "followup-blocked-question" || state == "followup-own-pr" {
             return AnyView(makeFollowupView(state: state))
         }
+        if state == "openrouter-held" {
+            return AnyView(makeOpenRouterHeldView())
+        }
         return AnyView(makeStandardView(state: state))
+    }
+
+    /// The engine writes the whole hold sentence, with an RFC 3339 reset
+    /// time that the card localizes.
+    private static func makeOpenRouterHeldView() -> some View {
+        var task = WorkTask(
+            id: "held-fixture", productID: "fixture", projectID: nil,
+            kind: "chore", name: "Improve keyboard routing", description: "",
+            status: "active", priority: "medium", ordinal: 0, prURL: nil, deletedAt: nil,
+            createdAt: "2026-12-29T12:00:00Z", updatedAt: "2026-12-29T12:00:00Z"
+        )
+        task.shortID = 42
+        let reason = "OpenRouter weekly dollar limit reached "
+            + "($10.40 / $10.00 in OpenRouter-reported usage; resets 2027-01-04T08:00:00Z)."
+        var runtime = WorkTaskRuntime(
+            workItemID: task.id, executionStatus: "ready", runStatus: nil, executionID: "execution",
+            dispatchRetryAt: nil, dispatchWaitReason: "openrouter_budget", dispatchWaitSince: nil,
+            dispatchWaitLabel: reason
+        )
+        runtime.queuedDisplay = QueuedDisplay(["text": "Queued — \(reason)"])
+        var context = WorkCardSnapshotContext(column: .doing, projectName: "Boss")
+        context.runtime = runtime
+        context.liveStatus = WorkCardLiveStatus.resolve(task: task, column: .doing, runtime: runtime, liveState: nil)
+        return WorkBoardCardItem(
+            task: task, column: .doing, snapshot: WorkCardSnapshot.build(task: task, context: context),
+            model: ComponentCaptureContext.makeDisconnectedModel(),
+            revisionHighlight: WorkBoardRevisionHighlightState(taskID: task.id, isHighlighted: false)
+        )
+        .padding(20)
     }
 
     private static func makeFollowupTask(blocked: Bool) -> WorkTask {

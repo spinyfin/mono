@@ -52,12 +52,25 @@ extension ChatViewModel {
         engine.sendSetBedrockMaxWorkers(maxWorkers)
     }
 
+    /// Ask the engine to change OpenRouter's maximum workers. The engine owns the
+    /// value; its reply updates `driverEffectiveRouting`.
+    func setOpenRouterMaxWorkers(_ maxWorkers: Int) {
+        engine.sendSetOpenRouterMaxWorkers(maxWorkers)
+    }
+
     func setCodexSolPercentage(_ percentage: Int) {
         engine.sendSetCodexSolPercentage(percentage)
     }
 
     func setBedrockMonthlyBudget(limitUsd: Int) {
         engine.sendSetBedrockMonthlyBudget(limitUsd: max(0, limitUsd))
+    }
+
+    /// Ask the engine to change the weekly OpenRouter dollar limit (whole US
+    /// dollars; `0` blocks all new OpenRouter launches). Its reply updates
+    /// `driverEffectiveRouting`.
+    func setOpenRouterWeeklyBudget(limitUsd: Int) {
+        engine.sendSetOpenRouterWeeklyBudget(limitUsd: max(0, limitUsd))
     }
 
     /// Ask the engine for the configured pre-merge reviewer pair and eligible

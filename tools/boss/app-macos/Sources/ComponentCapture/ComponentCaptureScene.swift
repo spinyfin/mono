@@ -151,6 +151,7 @@ enum ComponentCaptureRegistry {
         WorkSwitcherChromeComponentScene.scene,
         BedrockConcurrencyComponentScene.scene,
         DriverTrafficLevelsComponentScene.scene,
+        OpenRouterSettingsComponentScene.scene,
         CoordinatorAgentModesComponentScene.scene,
         CoordinatorThreadNoticeComponentScene.scene,
         CoordinatorThreadsPaneComponentScene.scene,
