@@ -72,8 +72,12 @@ async fn worker_controls_change_the_server_under_test() {
         .register_spawn(1, "run-1".to_owned(), "model", 42, None);
 
     // Only the backdated spawn time puts the slot past this threshold.
+    assert!(server.live_worker_states.unverified_driver_starts(100, 10).is_empty());
     boss_engine_app_fixtures::set_worker_spawn_time(&server.live_worker_states, 1, 0);
-    assert_eq!(server.live_worker_states.mark_stalled_spawns(100, 10), vec![1]);
+    let unverified = server.live_worker_states.unverified_driver_starts(100, 10);
+    assert_eq!(unverified.len(), 1);
+    assert_eq!(unverified[0].slot_id, 1);
+    assert_eq!(unverified[0].silent_secs, 100);
 
     server.set_worker_activity(1, boss_protocol::WorkerActivity::Errored);
     let state = server.live_worker_states.get(1).expect("registered slot");
