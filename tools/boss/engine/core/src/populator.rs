@@ -753,8 +753,9 @@ impl Populator {
             repository_note.push_str(&format!(
                 " Held with a repository mismatch because their plan entry names a repository their product \
                  does not work in: {}. To resolve a hold, file the work in the product that owns the \
-                 repository (a coordinator's misfiled-item repair creates the replacement there) and \
-                 archive the held task; moving it on the board does not change its product.",
+                 repository, re-create the held task's blocking edges (both its prerequisites and its \
+                 dependents) on the replacement, and only then archive the held task; moving it on the \
+                 board does not change its product.",
                 result.repository_held.join(", ")
             ));
         }

@@ -275,7 +275,7 @@ async fn reapplying_a_cross_repository_entry_leaves_started_tasks_unchanged() {
         [&in_review],
     )
     .unwrap();
-    // The operator's explicit declaration on the in-review task must survive.
+    // An explicit declaration already on the in-review task must survive.
     conn.execute(
         "INSERT INTO work_item_target_repo (work_item_id, repo_remote_url, declared_by, declared_at)
          VALUES (?1, 'operator/chosen', 'operator', '2026-01-01T00:00:00Z')",
