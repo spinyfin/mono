@@ -28,27 +28,34 @@ enum CoordinatorChatDraftStore {
         return appSupport.appendingPathComponent("Boss/coordinator-chat-draft.json")
     }
 
+    /// `false` when the draft on disk does not reflect `text`.
+    @discardableResult
     static func save(
         text: String,
         to url: URL? = nil,
         now: Date = Date(),
         fileManager: FileManager = .default
-    ) {
+    ) -> Bool {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         let destination = url ?? fileURL()
         if trimmed.isEmpty {
-            try? fileManager.removeItem(at: destination)
-            return
+            guard fileManager.fileExists(atPath: destination.path) else { return true }
+            return (try? fileManager.removeItem(at: destination)) != nil
         }
         let record = CoordinatorChatDraftRecord(text: trimmed, savedAt: now)
         let encoder = JSONEncoder()
         encoder.dateEncodingStrategy = .iso8601
-        guard let data = try? encoder.encode(record) else { return }
-        try? fileManager.createDirectory(
-            at: destination.deletingLastPathComponent(),
-            withIntermediateDirectories: true
-        )
-        try? data.write(to: destination, options: .atomic)
+        do {
+            let data = try encoder.encode(record)
+            try fileManager.createDirectory(
+                at: destination.deletingLastPathComponent(),
+                withIntermediateDirectories: true
+            )
+            try data.write(to: destination, options: .atomic)
+            return true
+        } catch {
+            return false
+        }
     }
 
     /// Load and delete the persisted draft. Empty or missing files are a no-op.

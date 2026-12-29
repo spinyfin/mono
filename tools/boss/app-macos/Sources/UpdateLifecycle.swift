@@ -298,32 +298,60 @@ enum UpdateLifecycle {
     /// and never calls `NSApplication.terminate` — so an attached sheet cannot
     /// veto the exit.
     enum OperatorSwapOutcome: Equatable {
-        /// Live bundle unchanged (nothing staged, not writable, dev build, or swap rolled back).
-        case notApplied
-        /// Swap applied and the relaunch helper is running.
-        case armed
+        /// Live bundle unchanged; `reason` says why.
+        case notApplied(reason: String)
+        /// Swap applied and the relaunch helper is running for `attempt`.
+        case armed(attempt: String)
         /// Swap applied but the helper could not be spawned. Do not exit.
         case helperNotArmed
     }
 
-    /// Swap the staged update into the live bundle and arm the relaunch helper
-    /// in-process, the same sequence startup uses. `armHelper` is injectable
-    /// so tests can refuse arming without spawning a process.
-    static func applyOperatorSwap(armHelper: (() -> Bool)? = nil) -> OperatorSwapOutcome {
-        switch performSwap(relaunch: true, userInitiated: true) {
-        case .notApplied:
-            return .notApplied
-        case .applied(let plan):
-            let armed = armHelper?() ?? armRelaunchHelper(for: plan)
-            if armed {
-                log?.record(stage: "relaunch", event: "operator-helper-armed", attempt: plan.attemptID,
-                            from: plan.fromVersion, to: plan.version, detail: ["pid": String(getpid())])
-                return .armed
-            }
-            log?.record(stage: "relaunch", event: "operator-helper-not-armed", level: "error",
-                        attempt: plan.attemptID, from: plan.fromVersion, to: plan.version)
-            return .helperNotArmed
+    /// Swap the staged `target` into the live bundle and arm the relaunch helper
+    /// in-process, the same sequence startup uses. Installs only that version,
+    /// and never clears a blocklist entry. `armHelper` is injectable so tests
+    /// can refuse arming without spawning a process.
+    static func applyOperatorSwap(target: VersionTuple, armHelper: (() -> Bool)? = nil) -> OperatorSwapOutcome {
+        guard !isDevBuild else {
+            return .notApplied(reason: "development build; updates are not installed into a dev binary")
         }
+        guard let running = runningVersion else {
+            return .notApplied(reason: "could not determine the running version from the app bundle")
+        }
+        let installer = installer()
+        let plan: SwapPlan
+        switch installer.operatorSwapCandidate(target: target, currentVersion: running) {
+        case .refused(let reason):
+            return .notApplied(reason: reason)
+        case .alreadyApplied(let applied):
+            plan = applied
+        case .staged(let ready):
+            switch installer.planSwap(for: ready, currentVersion: running, relaunch: true) {
+            case .swap(let planned):
+                installer.log?.record(stage: "swap", event: "requested", attempt: planned.attemptID,
+                                      from: running, to: planned.version, detail: ["operator": "true"])
+                do {
+                    try installer.applySwap(planned)
+                } catch {
+                    return .notApplied(reason: "the swap failed and was rolled back: \(error)")
+                }
+                plan = planned
+            case .notWritable(let installURL, _):
+                return .notApplied(reason: "\(installURL.path) cannot be replaced: its parent directory is not writable")
+            case .blocked(let version):
+                return .notApplied(reason: "version \(version) is blocklisted after a failed launch")
+            case .upToDate:
+                return .notApplied(reason: "version \(target) is not newer than the running \(running)")
+            }
+        }
+        let armed = armHelper?() ?? armRelaunchHelper(for: plan)
+        if armed {
+            log?.record(stage: "relaunch", event: "operator-helper-armed", attempt: plan.attemptID,
+                        from: plan.fromVersion, to: plan.version, detail: ["pid": String(getpid())])
+            return .armed(attempt: plan.attemptID)
+        }
+        log?.record(stage: "relaunch", event: "operator-helper-not-armed", level: "error",
+                    attempt: plan.attemptID, from: plan.fromVersion, to: plan.version)
+        return .helperNotArmed
     }
 
     // MARK: - Implementation

@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use anyhow::{Result, bail};
 use serde::Serialize;
-use tokio::time::{Instant, sleep};
+use tokio::time::{Instant, sleep, timeout_at};
 use tonic::Code;
 
 use crate::api_client::{ApiCallOutcome, ApiClient, PermissionHint, request};
@@ -70,59 +70,101 @@ impl UpdateSnapshot {
 }
 
 pub(crate) async fn run(socket_path: &Option<String>, json: bool, check_only: bool) -> Result<()> {
-    // `--no-retry` is honoured by `ApiClient::connect` on the initial Start.
-    // After that, polls use `try_connect_no_autostart` until this deadline.
-    let deadline = crate::retry_overrides()
+    let limit = crate::retry_overrides()
         .1
         .map(Duration::from_secs)
         .unwrap_or(DEFAULT_DEADLINE);
-    let started = Instant::now();
-
-    let api = ApiClient::connect(socket_path, PermissionHint::CoordinatorAllowed).await?;
-    let snapshot = match start(&api, check_only).await {
-        Ok(snapshot) => snapshot,
-        Err(error) => {
-            return fail(json, error);
-        }
-    };
-    progress(&snapshot);
-    if is_terminal(&snapshot, check_only) {
-        return finish(json, check_only, snapshot);
+    let report = drive(socket_path, check_only, Instant::now() + limit).await;
+    emit(json, &report.snapshot, check_only);
+    match report.error {
+        None => Ok(()),
+        Some(reason) => bail!("{reason}"),
     }
+}
 
-    let mut last = snapshot;
-    loop {
-        let remaining = deadline.saturating_sub(started.elapsed());
-        if remaining.is_zero() {
+/// How `bossctl update` ended: what to print, and why it failed if it did.
+struct Report {
+    snapshot: UpdateSnapshot,
+    error: Option<String>,
+}
+
+/// Start the update and wait for its outcome, across the engine and app
+/// restart. No await here outlives `deadline`.
+async fn drive(socket_path: &Option<String>, check_only: bool, deadline: Instant) -> Report {
+    // `--no-retry` is honoured by `ApiClient::connect` on the initial Start.
+    // After that, polls use `try_connect_no_autostart` until the deadline.
+    let connecting = ApiClient::connect(socket_path, PermissionHint::CoordinatorAllowed);
+    let api = match timeout_at(deadline, connecting).await {
+        Ok(Ok(api)) => api,
+        Ok(Err(error)) => {
             return fail(
-                json,
-                format!(
-                    "timed out waiting for Boss to finish updating (last status: {})",
-                    last.status
-                ),
+                None,
+                format!("{error:#} — if the Boss app is not running, launch it (`open -a Boss`) and try again"),
             );
         }
-        sleep(POLL_INTERVAL.min(remaining)).await;
-        match poll(socket_path).await {
-            Poll::Snapshot(snapshot) => {
+        Err(_) => return fail(None, "timed out connecting to the Boss engine".into()),
+    };
+    let mut last = match timeout_at(deadline, start(&api, check_only)).await {
+        Ok(Ok(snapshot)) => snapshot,
+        Ok(Err(error)) => return fail(None, error),
+        Err(_) => return fail(None, "timed out asking Boss to start the update".into()),
+    };
+    progress(&last);
+    let mut restarted = false;
+    loop {
+        if is_settled(&last, check_only, restarted) {
+            return finish(check_only, last);
+        }
+        if Instant::now() >= deadline {
+            break;
+        }
+        sleep(POLL_INTERVAL.min(deadline - Instant::now())).await;
+        let Ok(polled) = timeout_at(deadline, poll(socket_path)).await else {
+            break;
+        };
+        match polled {
+            Poll::Snapshot(mut snapshot) => {
+                carry_identity(&last, &mut snapshot);
                 if snapshot.status != last.status {
                     progress(&snapshot);
                 }
+                restarted |= snapshot.status == "restarting";
                 last = snapshot;
-                if is_terminal(&last, check_only) {
-                    return finish(json, check_only, last);
-                }
             }
             Poll::Restarting => {
+                restarted = true;
                 if last.status != "restarting" {
                     last.status = "restarting".into();
                     progress(&last);
                 }
             }
-            Poll::TooOld(message) => return fail(json, message),
-            Poll::Failed(message) => return fail(json, message),
+            Poll::TooOld(message) | Poll::Failed(message) => return fail(Some(last), message),
         }
     }
+    let mut message = format!(
+        "timed out waiting for Boss to finish updating (last status: {})",
+        last.status
+    );
+    if restarted && !last.app_version.is_empty() && !engine_matches_app(&last) {
+        message.push_str(&format!(
+            "; the app is {} but the engine is {}",
+            last.app_version, last.engine_version
+        ));
+    }
+    fail(Some(last), message)
+}
+
+/// The relaunched app may not know which update it came from, so the first
+/// `from`, `to` and `attempt` seen are kept for the rest of the wait.
+fn carry_identity(previous: &UpdateSnapshot, next: &mut UpdateSnapshot) {
+    let keep = |old: &Option<String>, new: &mut Option<String>| {
+        if let Some(old) = old.as_ref().filter(|value| !value.is_empty()) {
+            *new = Some(old.clone());
+        }
+    };
+    keep(&previous.from, &mut next.from);
+    keep(&previous.to, &mut next.to);
+    keep(&previous.attempt, &mut next.attempt);
 }
 
 async fn start(api: &ApiClient, check_only: bool) -> Result<UpdateSnapshot, String> {
@@ -192,9 +234,10 @@ enum PollClass {
 
 fn classify_poll(code: Code, message: &str) -> PollClass {
     match code {
-        Code::Unavailable => PollClass::Restarting,
+        // A slow reply is normal while the app restarts; the deadline decides.
+        Code::Unavailable | Code::DeadlineExceeded => PollClass::Restarting,
         Code::FailedPrecondition if message.contains("no Boss app session is registered") => PollClass::Restarting,
-        Code::DeadlineExceeded | Code::Unimplemented => PollClass::TooOld,
+        Code::Unimplemented => PollClass::TooOld,
         _ => PollClass::Failed,
     }
 }
@@ -218,62 +261,82 @@ fn explain_start(status: tonic::Status) -> String {
     }
 }
 
-fn is_terminal(snapshot: &UpdateSnapshot, check_only: bool) -> bool {
-    matches!(
-        snapshot.status.as_str(),
-        "up_to_date" | "failed" | "rolled_back" | "refused" | "available"
-    ) && (check_only || snapshot.status != "available")
+fn is_settled(snapshot: &UpdateSnapshot, check_only: bool, restarted: bool) -> bool {
+    match snapshot.status.as_str() {
+        "failed" | "rolled_back" | "refused" => true,
+        status if check_only => matches!(status, "up_to_date" | "available"),
+        // With a target, only the new app and a matching engine settle it. A
+        // freshly launched app may report `idle`.
+        "idle" | "up_to_date" if snapshot.to.is_some() => runs_target(snapshot),
+        // The new app can register before the old engine is replaced.
+        "up_to_date" => !restarted || engine_matches_app(snapshot),
+        _ => false,
+    }
 }
 
 pub(crate) fn version_prefix(value: &str) -> &str {
     value.split('-').next().unwrap_or(value)
 }
 
-pub(crate) fn install_succeeded(snapshot: &UpdateSnapshot) -> bool {
-    if snapshot.status != "up_to_date" {
-        return false;
-    }
-    if let Some(to) = snapshot.to.as_deref()
-        && version_prefix(&snapshot.app_version) != version_prefix(to)
-    {
-        return false;
-    }
-    if snapshot.engine_version.is_empty() || snapshot.engine_version == "unknown" {
-        return false;
-    }
-    version_prefix(&snapshot.engine_version) == version_prefix(&snapshot.app_version)
+fn engine_matches_app(snapshot: &UpdateSnapshot) -> bool {
+    !snapshot.engine_version.is_empty()
+        && snapshot.engine_version != "unknown"
+        && version_prefix(&snapshot.engine_version) == version_prefix(&snapshot.app_version)
 }
 
-fn finish(json: bool, check_only: bool, snapshot: UpdateSnapshot) -> Result<()> {
+fn runs_target(snapshot: &UpdateSnapshot) -> bool {
+    snapshot
+        .to
+        .as_deref()
+        .is_some_and(|to| version_prefix(&snapshot.app_version) == version_prefix(to))
+        && engine_matches_app(snapshot)
+}
+
+pub(crate) fn install_succeeded(snapshot: &UpdateSnapshot) -> bool {
+    snapshot.status == "up_to_date"
+        && if snapshot.to.is_some() {
+            runs_target(snapshot)
+        } else {
+            engine_matches_app(snapshot)
+        }
+}
+
+fn finish(check_only: bool, mut snapshot: UpdateSnapshot) -> Report {
     let ok = if check_only {
         matches!(snapshot.status.as_str(), "up_to_date" | "available")
     } else {
+        // `idle` only settles once the target is running.
+        if snapshot.status == "idle" {
+            snapshot.status = "up_to_date".into();
+        }
         install_succeeded(&snapshot)
     };
-    emit(json, &snapshot, check_only);
-    if ok {
-        Ok(())
-    } else {
-        let reason = snapshot
+    let error = (!ok).then(|| {
+        snapshot
             .reason
             .clone()
-            .unwrap_or_else(|| format!("update ended as {}", snapshot.status));
-        bail!("{reason}");
-    }
+            .unwrap_or_else(|| format!("update ended as {}", snapshot.status))
+    });
+    Report { snapshot, error }
 }
 
-fn fail(json: bool, message: String) -> Result<()> {
-    let snapshot = UpdateSnapshot {
-        status: "failed".into(),
+/// A failed report that keeps what `last` already said about the update.
+fn fail(last: Option<UpdateSnapshot>, message: String) -> Report {
+    let mut snapshot = last.unwrap_or_else(|| UpdateSnapshot {
+        status: String::new(),
         from: None,
         to: None,
         attempt: None,
-        reason: Some(message.clone()),
+        reason: None,
         app_version: String::new(),
         engine_version: String::new(),
-    };
-    emit(json, &snapshot, false);
-    bail!("{message}")
+    });
+    snapshot.status = "failed".into();
+    snapshot.reason = Some(message.clone());
+    Report {
+        snapshot,
+        error: Some(message),
+    }
 }
 
 fn emit(json: bool, snapshot: &UpdateSnapshot, check_only: bool) {
@@ -325,86 +388,5 @@ fn status_name(status: i32) -> &'static str {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn snap(status: &str, app: &str, engine: &str, to: Option<&str>) -> UpdateSnapshot {
-        UpdateSnapshot {
-            status: status.into(),
-            from: Some("1.0.1690".into()),
-            to: to.map(str::to_owned),
-            attempt: Some("att_1".into()),
-            reason: None,
-            app_version: app.into(),
-            engine_version: engine.into(),
-        }
-    }
-
-    #[test]
-    fn check_treats_available_as_terminal_success() {
-        let snapshot = snap("available", "1.0.1690", "1.0.1690", Some("1.0.1711"));
-        assert!(is_terminal(&snapshot, true));
-        assert!(!is_terminal(&snapshot, false));
-    }
-
-    #[test]
-    fn install_success_requires_matching_app_and_engine_versions() {
-        assert!(install_succeeded(&snap(
-            "up_to_date",
-            "1.0.1711",
-            "1.0.1711-dev-abc",
-            Some("1.0.1711")
-        )));
-        assert!(!install_succeeded(&snap(
-            "up_to_date",
-            "1.0.1711",
-            "unknown",
-            Some("1.0.1711")
-        )));
-        assert!(!install_succeeded(&snap(
-            "up_to_date",
-            "1.0.1690",
-            "1.0.1711",
-            Some("1.0.1711")
-        )));
-        assert!(!install_succeeded(&snap(
-            "rolled_back",
-            "1.0.1690",
-            "1.0.1690",
-            Some("1.0.1711")
-        )));
-    }
-
-    #[test]
-    fn poll_classifies_restart_and_too_old() {
-        assert_eq!(
-            classify_poll(
-                Code::FailedPrecondition,
-                "no Boss app session is registered — launch (or relaunch) the Boss app (`open -a Boss`) and try again"
-            ),
-            PollClass::Restarting
-        );
-        assert_eq!(
-            classify_poll(Code::Unavailable, "connection refused"),
-            PollClass::Restarting
-        );
-        assert_eq!(classify_poll(Code::DeadlineExceeded, "app too old"), PollClass::TooOld);
-        assert_eq!(classify_poll(Code::Unimplemented, "unknown method"), PollClass::TooOld);
-        assert_eq!(classify_poll(Code::Internal, "boom"), PollClass::Failed);
-    }
-
-    #[test]
-    fn engine_replaced_then_rollback_is_failure() {
-        let snapshot = UpdateSnapshot {
-            status: "rolled_back".into(),
-            from: Some("1.0.1711".into()),
-            to: Some("1.0.1690".into()),
-            attempt: Some("att_rb".into()),
-            reason: Some("first launch failed".into()),
-            app_version: "1.0.1690".into(),
-            engine_version: "1.0.1690".into(),
-        };
-        assert!(is_terminal(&snapshot, false));
-        assert!(!install_succeeded(&snapshot));
-    }
-}
+#[path = "update_tests.rs"]
+mod tests;

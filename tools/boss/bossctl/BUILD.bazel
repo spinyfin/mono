@@ -36,6 +36,7 @@ rust_library(
         "src/tests.rs",
         "src/traffic_split.rs",
         "src/update.rs",
+        "src/update_tests.rs",
         "src/work_executions.rs",
         "src/work_wait.rs",
         "src/work_wait_tests.rs",
