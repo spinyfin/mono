@@ -296,11 +296,17 @@ fn sample(
             }
             HeadlineMetric::StagePerRun(stage) => {
                 debug_assert_eq!(run_scope.unwrap().primary_stage, stage);
+                // Pre-merge credit billing excludes the whole family. Post-merge
+                // credit billing matters only when the measured stage includes it.
+                let credit_billed = family_has_credit_billed_run(family)
+                    || contributing
+                        .iter()
+                        .any(|run| !crate::is_never_launched(run) && crate::is_credit_billed(run));
                 let settled_runs: Vec<_> = contributing
                     .into_iter()
                     .filter(|run| (options.legacy_live_verdict || settled(run)) && !crate::is_never_launched(run))
                     .collect();
-                if !family_has_credit_billed_run(family) {
+                if !credit_billed {
                     let (mut tokens, mut runs) = (0i64, 0u64);
                     for run in &settled_runs {
                         match measure_run(run) {

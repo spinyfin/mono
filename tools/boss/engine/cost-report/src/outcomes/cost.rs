@@ -53,9 +53,13 @@ fn launched_runs(family: &FamilyOutcomeRecord) -> impl Iterator<Item = &CostRunR
         .filter(|run| !crate::is_never_launched(run))
 }
 
-/// True when any launched run of the family is billed in provider credits.
+/// True when any launched pre-merge run is billed in provider credits.
 pub(super) fn family_has_credit_billed_run(family: &FamilyOutcomeRecord) -> bool {
-    launched_runs(family).any(crate::is_credit_billed)
+    family
+        .runs
+        .iter()
+        .filter(|run| !crate::is_never_launched(run))
+        .any(crate::is_credit_billed)
 }
 
 /// True when the family first launched on Kiro and has no token-billed run.

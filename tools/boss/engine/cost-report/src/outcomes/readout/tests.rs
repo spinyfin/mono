@@ -391,3 +391,25 @@ fn adding_merged_kiro_only_and_mixed_families_leaves_the_token_readout_unchanged
     assert_eq!(kiro_tokens.treatment_n, base_tokens.treatment_n);
     assert_eq!(kiro_tokens.control_n, base_tokens.control_n);
 }
+
+#[test]
+fn post_merge_kiro_review_keeps_pre_merge_token_readout_samples() {
+    let mut families = arm(TREATMENT, GATE, GATE, 100);
+    families.extend(arm(CONTROL, GATE, GATE, 10_000));
+    let mut options = options();
+    options.enrol_kiro = false;
+    let (baseline, _) = read(&families, &options);
+    for family in &mut families {
+        family.first_driver = Some("claude".into());
+        let mut review = family.runs[0].clone();
+        review.driver = Some("kiro".into());
+        review.pipeline_stage = Some("post_merge_review".into());
+        review.input_tokens = None;
+        family.post_merge_runs.push(review);
+    }
+    let (with_reviews, _) = read(&families, &options);
+    let tokens = metric(&with_reviews, "tokens_per_merged_family");
+    assert_eq!(tokens.treatment_n, GATE as u64);
+    assert_eq!(tokens.control_n, GATE as u64);
+    assert_eq!(tokens, metric(&baseline, "tokens_per_merged_family"));
+}
