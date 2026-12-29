@@ -81,10 +81,7 @@ pub fn set_agy_helium_default_enabled(enabled: bool) {
     }
 }
 
-use super::{
-    AgentDriver, AgyDriver, CapabilityResolver, ClaudeDriver, CodexDriver, GrokDriver, KiroDriver, ProgressIngressKind,
-    WorkerProcessLifetime,
-};
+use super::{AgentDriver, AgyDriver, CapabilityResolver, ClaudeDriver, CodexDriver, GrokDriver, KiroDriver};
 
 /// A driver slug the current binary's [`DriverRegistry`] does not recognise.
 ///
@@ -158,8 +155,6 @@ impl Default for DriverRegistry {
                 "driver '{slug}' is registered in both `drivers` and `guard_only_drivers`; remove the guard-only entry"
             );
             refuse_empty_harness(slug, driver.as_ref());
-            refuse_stdout_jsonl_ingress(slug, driver.as_ref());
-            refuse_one_turn_per_process(slug, driver.as_ref());
             refuse_inconsistent_interrupt_declaration(slug, driver.as_ref());
         }
         Self {
@@ -177,58 +172,6 @@ fn refuse_empty_harness(slug: &str, driver: &dyn AgentDriver) {
         !driver.descriptor().harness.is_empty(),
         "driver '{slug}' declared an empty harness in its DriverDescriptor; every registered \
          driver must declare the CLI harness it runs on",
-    );
-}
-
-/// Registration-time guard for the discontinued engine-spawned
-/// stdout-JSONL topology: `codex-as-a-first-class-agent-driver.md` recorded,
-/// then reversed, a plan to keep `ProgressIngress::StdoutJsonl` for an
-/// engine-owns-the-pipe Codex topology. That topology was never pursued, and
-/// production ingress activation (`ServerState::prepare_progress_ingress`)
-/// only wires up `AgentJsonlFile` — a built-in driver that declared
-/// `StdoutJsonl` would register successfully but its run would silently
-/// stall in `Spawning` forever, since nothing would ever read the stream it
-/// named. Panicking here at registration turns that into a loud failure at
-/// startup instead of a silent hang discovered only via the staleness sweep.
-///
-/// Deliberately probes only the built-in slugs constructed above, not
-/// [`DriverRegistry::with_driver`] generally: the shared JSONL reader crate
-/// (`boss-engine-stdout-progress`) legitimately registers synthetic
-/// `StdoutJsonl`-declaring test drivers to exercise that still-supported
-/// generic ingress kind in isolation from any real driver.
-fn refuse_stdout_jsonl_ingress(slug: &str, driver: &dyn AgentDriver) {
-    assert!(
-        driver.progress_ingress_kind() != ProgressIngressKind::StdoutJsonl,
-        "driver '{slug}' declared ProgressIngress::StdoutJsonl at registration; the engine-spawned \
-         stdout-JSONL topology was intentionally discontinued and production ingress activation does \
-         not wire it up — see tools/boss/docs/designs/codex-as-a-first-class-agent-driver.md"
-    );
-}
-
-/// Registration-time guard for [`WorkerProcessLifetime::OneTurnPerProcess`]:
-/// the classification/drain machinery that let the engine's process-liveness
-/// reapers tell a one-turn-per-process driver's expected exit apart from a
-/// death was removed once Codex (the last driver that declared it) moved to
-/// a persistent interactive session — see
-/// `docs/investigations/codex-tui-pivot-pricing-2026-07-30.md`. A driver that
-/// declares this variant today would silently get the *old*, wrong
-/// treatment back (every exit read as a death, mid-turn or not) with nothing
-/// to catch the contradiction, which is exactly the misclassification that
-/// machinery existed to prevent. Panicking here at registration turns a
-/// driver author's untested assumption into a loud startup failure instead
-/// of a redispatch storm discovered in production.
-///
-/// Deliberately probes only the built-in slugs constructed above, not
-/// [`DriverRegistry::with_driver`] generally, mirroring
-/// [`refuse_stdout_jsonl_ingress`].
-fn refuse_one_turn_per_process(slug: &str, driver: &dyn AgentDriver) {
-    assert!(
-        driver.worker_process_lifetime() != WorkerProcessLifetime::OneTurnPerProcess,
-        "driver '{slug}' declared WorkerProcessLifetime::OneTurnPerProcess at registration; the \
-         classification/drain machinery that distinguished a one-shot driver's expected exit from \
-         a death was removed once no driver needed it any more — rebuild that machinery before a \
-         driver can declare this lifetime — see \
-         tools/boss/docs/investigations/codex-tui-pivot-pricing-2026-07-30.md"
     );
 }
 
@@ -258,8 +201,7 @@ fn refuse_one_turn_per_process(slug: &str, driver: &dyn AgentDriver) {
 /// does not exist yet legitimately answers `None`; that is why this checks
 /// the declaration pair rather than the probe's result.)
 ///
-/// Deliberately probes only the built-in slugs constructed above, mirroring
-/// [`refuse_stdout_jsonl_ingress`] and [`refuse_one_turn_per_process`].
+/// Deliberately probes only the built-in slugs constructed above.
 pub(crate) fn refuse_inconsistent_interrupt_declaration(slug: &str, driver: &dyn AgentDriver) {
     let transport = driver.interrupt();
     let plan = driver.interrupt_plan();
@@ -358,8 +300,6 @@ impl DriverRegistry {
     /// Production alternates must satisfy the same invariants as built-in drivers.
     pub fn with_alternate_harness(mut self, slug: &'static str, driver: Arc<dyn AgentDriver>) -> Self {
         refuse_empty_harness(slug, driver.as_ref());
-        refuse_stdout_jsonl_ingress(slug, driver.as_ref());
-        refuse_one_turn_per_process(slug, driver.as_ref());
         refuse_inconsistent_interrupt_declaration(slug, driver.as_ref());
         self.alternate_harnesses
             .entry(slug)
@@ -1203,31 +1143,6 @@ mod tests {
         let driver = StubDriver::new(stub_descriptor(), CapabilitySet::new([Capability::Spawn]));
         let reg = default_registry().with_driver("stub", Arc::new(driver));
         assert_eq!(reg.require("stub").unwrap().descriptor().name, "stub");
-    }
-
-    /// A driver that declares `OneTurnPerProcess` is refused rather than
-    /// silently getting the pre-classification-machinery treatment back —
-    /// see `refuse_one_turn_per_process`'s doc for why.
-    #[test]
-    fn refuse_one_turn_per_process_panics_on_a_one_shot_declaration() {
-        let driver = StubDriver::new(stub_descriptor(), CapabilitySet::new([Capability::Spawn]))
-            .with_worker_process_lifetime(WorkerProcessLifetime::OneTurnPerProcess);
-        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            refuse_one_turn_per_process("stub", &driver);
-        }));
-        assert!(
-            result.is_err(),
-            "registering a OneTurnPerProcess-declaring driver must panic",
-        );
-    }
-
-    /// The same guard must not fire for a driver that declares the default
-    /// (`Persistent`) lifetime — every built-in driver, and the common case
-    /// for a new one.
-    #[test]
-    fn refuse_one_turn_per_process_allows_persistent() {
-        let driver = StubDriver::new(stub_descriptor(), CapabilitySet::new([Capability::Spawn]));
-        refuse_one_turn_per_process("stub", &driver);
     }
 
     #[test]

@@ -254,7 +254,7 @@ fn write_workspace_files_uses_resolved_non_claude_driver() {
         "non-Claude workers must not receive Claude compact instructions"
     );
 
-    // StdoutJsonl ingress → no Claude boss-event lifecycle hooks. An empty
+    // DriverOwned empty hooks → no Claude boss-event lifecycle hooks. An empty
     // PreToolUse array may still be present (interception layer inserts the
     // key before extending); the seven Claude lifecycle events must not be.
     let settings: serde_json::Value =
@@ -274,7 +274,7 @@ fn write_workspace_files_uses_resolved_non_claude_driver() {
     ] {
         assert!(
             !hooks.contains_key(claude_lifecycle),
-            "stub StdoutJsonl driver must not emit Claude lifecycle hook {claude_lifecycle}, got: {hooks:?}",
+            "stub driver must not emit Claude lifecycle hook {claude_lifecycle}, got: {hooks:?}",
         );
     }
 }

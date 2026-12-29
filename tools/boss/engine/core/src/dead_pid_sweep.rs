@@ -110,10 +110,8 @@
 //! `docs/investigations/codex-tui-pivot-pricing-2026-07-30.md`), and the
 //! classification/drain machinery that distinguished a one-shot driver's
 //! expected exit from a death was removed along with the last driver that
-//! needed it — [`crate::driver::DriverRegistry`] now refuses to register a
-//! driver that declares `WorkerProcessLifetime::OneTurnPerProcess` at all. A
-//! future one-shot driver must rebuild that machinery, not rely on anything
-//! left here.
+//! needed it. A future one-shot driver must rebuild that machinery, not rely
+//! on anything left here.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -1924,8 +1922,7 @@ mod tests {
     /// The periodic sweep reads the same evidence as [`reap_driver_exit_at_pane_input`]:
     /// now that Codex is `Persistent`, a dead pid on a Codex run that
     /// delivered its turn boundary is a genuine orphan, not a finished
-    /// one-shot worker — no driver in the registry declares
-    /// `OneTurnPerProcess` any more.
+    /// one-shot worker.
     #[tokio::test]
     async fn periodic_sweep_now_reaps_a_finished_persistent_codex_worker() {
         let (_dir, db) = open_db();

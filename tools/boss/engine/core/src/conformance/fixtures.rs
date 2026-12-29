@@ -515,10 +515,10 @@ impl AgentDriver for CodexShapedDriver {
     }
 
     fn progress_ingress_kind(&self) -> boss_engine_driver::ProgressIngressKind {
-        boss_engine_driver::ProgressIngressKind::StdoutJsonl
+        boss_engine_driver::ProgressIngressKind::AgentJsonlFile
     }
     fn progress_observation_wiring(&self, _: &ProgressObservationConfig) -> ProgressIngress {
-        ProgressIngress::StdoutJsonl
+        unimplemented!("conformance fixture — not exercised")
     }
 
     fn normalize_progress_event(&self, raw: &serde_json::Value) -> Result<WorkerEvent, NormalizeError> {

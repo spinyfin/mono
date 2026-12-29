@@ -261,7 +261,7 @@ pub fn render_remote_settings_json_with_options(
 /// ([`merges_hooks_into_worker_settings`]) so a caller can find out
 /// *before* shipping a settings file whether that file will carry any
 /// observability at all. A driver whose ingress is a byte stream
-/// ([`ProgressIngress::StdoutJsonl`] / [`ProgressIngress::AgentJsonlFile`])
+/// ([`ProgressIngress::AgentJsonlFile`])
 /// renders an empty `hooks` map by design — correct locally, where the
 /// engine reads that stream directly, and catastrophic on the REMOTE path,
 /// whose only channel back is the hooks-over-forwarded-socket one.
@@ -287,8 +287,8 @@ fn settings_value(
     options: &crate::driver::LaunchOptions,
 ) -> serde_json::Value {
     // Rich-tier ProgressObservation (design §1.5): the resolved driver wires
-    // every hook event to the `boss-event` forwarder (or declares a
-    // StdoutJsonl ingress with no hooks), producing the `WorkerEvent` stream
+    // every hook event to the `boss-event` forwarder (or declares an
+    // AgentJsonlFile ingress with no hooks), producing the `WorkerEvent` stream
     // that drives the activity machine. The env-prefix rationale
     // (`BOSS_RUN_ID` correlation, `BOSS_WORKSPACE` buffering) and the shim
     // command live in the driver's `progress_observation_wiring`.
@@ -320,10 +320,10 @@ fn settings_value(
         // ToolUseInterception (design §1.5): delegate guard wiring to the driver.
         // All interception guards are appended to the forwarder hook the driver
         // wired, which stays the first `PreToolUse` entry so the live-status
-        // machine sees every tool call before any guard can block it. A
-        // `StdoutJsonl` driver's ingress carries no hooks at all (`hooks` is
-        // empty — the documented, supported no-hooks case), so `PreToolUse` may
-        // not exist yet; `pre_tool_use_array` inserts it fresh rather than
+        // machine sees every tool call before any guard can block it. An
+        // `AgentJsonlFile` driver's ingress carries no hooks at all (`hooks`
+        // is empty — the documented, supported no-hooks case), so `PreToolUse`
+        // may not exist yet; `pre_tool_use_array` inserts it fresh rather than
         // assuming a `HookCallback` driver already populated it.
         let pre_tool_use_hooks = pre_tool_use_array(&mut hooks);
 
@@ -419,42 +419,41 @@ fn settings_value(
 /// into the worker settings file for this ingress.
 ///
 /// True for [`ProgressIngress::HookCallback`] only when the driver declared
-/// [`HookWiringDestination::WorkerSettingsFile`]. Byte-stream ingresses
-/// (`StdoutJsonl`, `AgentJsonlFile`) have no settings-file hook wiring —
+/// [`HookWiringDestination::WorkerSettingsFile`]. File-tail ingresses
+/// (`AgentJsonlFile`) have no settings-file hook wiring —
 /// their interception path (when any) lives elsewhere (e.g. Codex arms
 /// PreToolUse guards inside `write_permission_config`). Returning false for
-/// those arms keeps an empty `hooks` map in the settings file rather than
+/// that arm keeps an empty `hooks` map in the settings file rather than
 /// inventing a `PreToolUse` array the agent never reads.
 fn merges_hooks_into_worker_settings(ingress: &ProgressIngress) -> bool {
     match ingress {
         ProgressIngress::HookCallback(wiring) => wiring.destination == HookWiringDestination::WorkerSettingsFile,
-        ProgressIngress::StdoutJsonl | ProgressIngress::AgentJsonlFile(_) => false,
+        ProgressIngress::AgentJsonlFile(_) => false,
     }
 }
 
 /// Resolve a driver's [`ProgressIngress`] into the settings-file `hooks`
 /// map. Only a [`ProgressIngress::HookCallback`] whose destination is
 /// [`HookWiringDestination::WorkerSettingsFile`] contributes hooks; a
-/// DriverOwned hook-callback and both byte-stream arms return an empty map
+/// DriverOwned hook-callback and `AgentJsonlFile` return an empty map
 /// so the engine does not write wiring into a file the agent never opens.
 fn hooks_map_for_ingress(ingress: ProgressIngress) -> serde_json::Map<String, serde_json::Value> {
     match ingress {
         ProgressIngress::HookCallback(wiring) if wiring.destination == HookWiringDestination::WorkerSettingsFile => {
             wiring.hooks
         }
-        ProgressIngress::HookCallback(_) | ProgressIngress::StdoutJsonl | ProgressIngress::AgentJsonlFile(_) => {
-            serde_json::Map::new()
-        }
+        ProgressIngress::HookCallback(_) | ProgressIngress::AgentJsonlFile(_) => serde_json::Map::new(),
     }
 }
 
 /// Get (or insert) the `PreToolUse` array in `hooks`, ready for
 /// [`AgentDriver::tool_use_interception_wiring`] entries to be appended.
 ///
-/// `hooks` may be empty (a `StdoutJsonl` driver's ingress) or may already
-/// carry a `PreToolUse` entry (a `HookCallback` driver's forwarder hook) —
-/// either way this returns a mutable array to extend, inserting an empty one
-/// first when absent instead of panicking on the documented no-hooks case.
+/// `hooks` may be empty (e.g. a `DriverOwned` or `AgentJsonlFile` ingress) or
+/// may already carry a `PreToolUse` entry (a `HookCallback` driver's forwarder
+/// hook) — either way this returns a mutable array to extend, inserting an
+/// empty one first when absent instead of panicking on the documented
+/// no-hooks case.
 fn pre_tool_use_array(hooks: &mut serde_json::Map<String, serde_json::Value>) -> &mut Vec<serde_json::Value> {
     hooks
         .entry("PreToolUse".to_owned())

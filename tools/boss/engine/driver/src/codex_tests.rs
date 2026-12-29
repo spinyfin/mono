@@ -912,8 +912,8 @@ fn codex_progress_ingress_is_run_correlated_rollout_jsonl() {
             assert_eq!(file.filename_prefix, "rollout-");
             assert_eq!(file.filename_suffix, ".jsonl");
         }
-        ProgressIngress::StdoutJsonl | ProgressIngress::HookCallback(_) => {
-            panic!("Codex progress must use the rollout file, not pane stdout or hooks")
+        ProgressIngress::HookCallback(_) => {
+            panic!("Codex progress must use the rollout file, not hooks")
         }
     }
     assert_eq!(driver.progress_fidelity(), ProgressFidelity::Rich);
@@ -938,8 +938,8 @@ fn bedrock_progress_ingress_watches_the_codex_harness_transcript_leaf() {
                 durable_sessions_dir(&transcript_store_root().unwrap(), crate::HARNESS_CODEX, "run-bedrock").unwrap()
             );
         }
-        ProgressIngress::StdoutJsonl | ProgressIngress::HookCallback(_) => {
-            panic!("Bedrock progress must use the rollout file, not pane stdout or hooks")
+        ProgressIngress::HookCallback(_) => {
+            panic!("Bedrock progress must use the rollout file, not hooks")
         }
     }
 }
@@ -1823,16 +1823,6 @@ fn codex_control_verbs_match_existing_engine_paths() {
     assert_eq!(driver.interrupt(), InterruptDelivery::PaneEsc);
     assert_eq!(driver.stop(), StopDelivery::ProcessOnly);
     assert_eq!(driver.reap(), ReapDelivery::ProcessGroup);
-}
-
-/// The declaration the engine's process-liveness reapers key off. Codex
-/// is now Persistent like Claude and Grok, so its foreground process
-/// exiting is always a death — no exemption for a delivered turn
-/// boundary, unlike the retired `codex exec` shape.
-#[test]
-fn codex_declares_persistent_lifetime() {
-    let driver = CodexDriver::default();
-    assert_eq!(driver.worker_process_lifetime(), WorkerProcessLifetime::Persistent);
 }
 
 /// The exact transcript captured live in

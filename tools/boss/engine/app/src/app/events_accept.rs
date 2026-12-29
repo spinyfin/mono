@@ -53,8 +53,8 @@ pub(super) async fn run_events_accept_loop(listener: UnixListener, server_state:
         boss_engine_runtime::audit::record_accept_loop_started("events", p);
     }
     // This socket only ever hears from a `ProgressIngress::HookCallback`
-    // driver's `boss-event` shim (a `StdoutJsonl` driver never connects to
-    // it), but different connections carry different workers' drivers
+    // driver's `boss-event` shim (an `AgentJsonlFile` driver never connects
+    // to it), but different connections carry different workers' drivers
     // (Claude, Codex, Grok, …) — so the driver is resolved per connection
     // inside `handle_connection`, from the payload's `_boss_run_id` via
     // `WorkDb::get_execution_driver_slug`, rather than once here for every

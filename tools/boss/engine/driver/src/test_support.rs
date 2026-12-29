@@ -578,8 +578,6 @@ pub struct StubDriver {
     pub descriptor: DriverDescriptor,
     pub caps: CapabilitySet,
     pub post_hoc_interception_fn: Option<PostHocInterceptionFn>,
-    #[builder(default = WorkerProcessLifetime::Persistent)]
-    pub worker_process_lifetime: WorkerProcessLifetime,
     #[builder(default = ProgressFidelity::Minimal)]
     pub progress_fidelity: ProgressFidelity,
     #[builder(default)]
@@ -594,7 +592,6 @@ impl StubDriver {
             descriptor,
             caps,
             post_hoc_interception_fn: None,
-            worker_process_lifetime: WorkerProcessLifetime::Persistent,
             // Minimal: call-site cutover tests that seed live state from a
             // stub don't need a Claude-shaped cadence.
             progress_fidelity: ProgressFidelity::Minimal,
@@ -606,15 +603,6 @@ impl StubDriver {
     /// Chainable: register the fixture's [`PostHocInterceptionFn`].
     pub fn with_post_hoc_interception(mut self, f: PostHocInterceptionFn) -> Self {
         self.post_hoc_interception_fn = Some(f);
-        self
-    }
-
-    /// Chainable: override the fixture's declared [`WorkerProcessLifetime`]
-    /// (defaults to `Persistent`, same as the trait default) — e.g. to
-    /// exercise [`crate::registry::DriverRegistry`]'s admission guard against
-    /// a driver that declares `OneTurnPerProcess`.
-    pub fn with_worker_process_lifetime(mut self, lifetime: WorkerProcessLifetime) -> Self {
-        self.worker_process_lifetime = lifetime;
         self
     }
 
@@ -635,7 +623,7 @@ impl StubDriver {
 
     /// Chainable: wire progress hooks into the worker settings file so the
     /// remote observability gate treats the stub like Claude. Defaults to
-    /// `false` (byte-stream ingress).
+    /// `false` (`DriverOwned` hook wiring).
     pub fn with_hooks_in_worker_settings(mut self, hooks: bool) -> Self {
         self.hooks_in_worker_settings = hooks;
         self
@@ -681,23 +669,18 @@ impl AgentDriver for StubDriver {
         self.progress_fidelity
     }
     fn progress_ingress_kind(&self) -> crate::ProgressIngressKind {
-        if self.hooks_in_worker_settings {
-            ProgressIngressKind::HookCallback
-        } else {
-            ProgressIngressKind::StdoutJsonl
-        }
+        ProgressIngressKind::HookCallback
     }
     fn progress_observation_wiring(&self, _: &ProgressObservationConfig) -> ProgressIngress {
-        if self.hooks_in_worker_settings {
-            ProgressIngress::HookCallback(ProgressObservationWiring {
-                hooks: serde_json::Map::new(),
-                destination: HookWiringDestination::WorkerSettingsFile,
-            })
+        let destination = if self.hooks_in_worker_settings {
+            HookWiringDestination::WorkerSettingsFile
         } else {
-            // No hooks: a StdoutJsonl-shaped ingress. `write_workspace_files`
-            // / settings rendering tolerate an empty hooks map.
-            ProgressIngress::StdoutJsonl
-        }
+            HookWiringDestination::DriverOwned
+        };
+        ProgressIngress::HookCallback(ProgressObservationWiring {
+            hooks: serde_json::Map::new(),
+            destination,
+        })
     }
     fn remote_spawn_host_independent(&self) -> bool {
         self.remote_spawn_host_independent
@@ -736,9 +719,6 @@ impl AgentDriver for StubDriver {
     }
     fn structured_output_fallback(&self, _: StructuredOutputKind, _: &str) -> Vec<FallbackCandidate> {
         Vec::new()
-    }
-    fn worker_process_lifetime(&self) -> WorkerProcessLifetime {
-        self.worker_process_lifetime
     }
 }
 

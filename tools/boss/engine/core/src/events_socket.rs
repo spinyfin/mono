@@ -494,7 +494,7 @@ pub fn peer_pid(stream: &UnixStream) -> io::Result<libc::pid_t> {
 /// returned with `run_id: None`.
 ///
 /// This socket is inherently a [`crate::driver::ProgressIngress::HookCallback`]
-/// ingress — a `StdoutJsonl` driver never connects to it — but every
+/// ingress — an `AgentJsonlFile` driver never connects to it — but every
 /// connection can carry a different worker's driver (Claude, Codex, Grok, …),
 /// so the driver is resolved per connection rather than fixed once for the
 /// whole accept loop. `registry` and `work_db` are injected rather than a
@@ -1527,13 +1527,16 @@ mod tests {
             crate::driver::ProgressFidelity::Minimal
         }
         fn progress_ingress_kind(&self) -> boss_engine_driver::ProgressIngressKind {
-            boss_engine_driver::ProgressIngressKind::StdoutJsonl
+            boss_engine_driver::ProgressIngressKind::HookCallback
         }
         fn progress_observation_wiring(
             &self,
             _config: &crate::driver::ProgressObservationConfig,
         ) -> crate::driver::ProgressIngress {
-            crate::driver::ProgressIngress::StdoutJsonl
+            crate::driver::ProgressIngress::HookCallback(crate::driver::ProgressObservationWiring {
+                hooks: serde_json::Map::new(),
+                destination: crate::driver::HookWiringDestination::DriverOwned,
+            })
         }
         fn normalize_progress_event(&self, raw: &serde_json::Value) -> Result<WorkerEvent, NormalizeError> {
             let obj = raw

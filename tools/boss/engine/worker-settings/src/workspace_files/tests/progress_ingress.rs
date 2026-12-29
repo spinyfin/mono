@@ -1,5 +1,5 @@
 //! Regression tests for `hooks_map_for_ingress` / `pre_tool_use_array` /
-//! destination-conditional merge: a `ProgressIngress::StdoutJsonl` driver's
+//! destination-conditional merge: a no-settings-file-hooks ingress's
 //! empty hooks map (the documented, supported no-hooks case) must not panic
 //! when the spawn path builds the `PreToolUse` array — see the removed
 //! `.expect("Claude ProgressObservation wiring always includes PreToolUse")`.
@@ -36,15 +36,6 @@ fn hooks_map_for_ingress_hook_callback_driver_owned_returns_empty_map() {
 }
 
 #[test]
-fn hooks_map_for_ingress_stdout_jsonl_returns_empty_map() {
-    let hooks = hooks_map_for_ingress(ProgressIngress::StdoutJsonl);
-    assert!(
-        hooks.is_empty(),
-        "a StdoutJsonl driver has no settings-file hook wiring"
-    );
-}
-
-#[test]
 fn merges_hooks_into_worker_settings_only_for_declared_destination() {
     let mut hooks = serde_json::Map::new();
     hooks.insert("Stop".to_owned(), serde_json::json!([]));
@@ -60,13 +51,12 @@ fn merges_hooks_into_worker_settings_only_for_declared_destination() {
             destination: HookWiringDestination::DriverOwned,
         }
     )));
-    assert!(!merges_hooks_into_worker_settings(&ProgressIngress::StdoutJsonl));
 }
 
 #[test]
 fn pre_tool_use_array_inserts_missing_key_without_panicking() {
-    // A StdoutJsonl driver's empty hooks map has no `PreToolUse` key at
-    // all; this must insert one rather than panicking.
+    // An empty hooks map has no `PreToolUse` key at all; this must insert one
+    // rather than panicking.
     let mut hooks = serde_json::Map::new();
     let arr = pre_tool_use_array(&mut hooks);
     assert!(arr.is_empty());

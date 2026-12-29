@@ -144,16 +144,6 @@ fn hook_wiring_destination_defaults_to_worker_settings_file() {
     assert!(wiring.hooks.is_empty());
 }
 
-/// The trait default must reproduce the behaviour every process-liveness
-/// reaper had before this property existed: a vanished process is a dead
-/// worker. A driver only escapes that by declaring one-turn-per-process
-/// deliberately — silence must never buy an exemption from being reaped.
-#[test]
-fn worker_process_lifetime_defaults_to_persistent() {
-    let stub = test_support::StubDriver::new(test_support::stub_descriptor(), CapabilitySet::new([]));
-    assert_eq!(stub.worker_process_lifetime(), WorkerProcessLifetime::Persistent);
-}
-
 /// All three document-producing / design-family kinds (`Design`,
 /// `Investigation`, `DesignPostmortem` — Codex-eligibility Phase 2) escalate
 /// the same pair to required-strict, not just `Design`.

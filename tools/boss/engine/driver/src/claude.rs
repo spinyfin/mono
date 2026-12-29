@@ -1821,12 +1821,11 @@ mod tests {
     }
 
     /// Unwrap a [`ProgressIngress`] as the [`ProgressIngress::HookCallback`]
-    /// wiring it must be for `ClaudeDriver`, panicking with a clear message
-    /// if the driver ever regresses to `StdoutJsonl`.
+    /// wiring it must be for `ClaudeDriver`.
     fn expect_hook_callback(ingress: ProgressIngress) -> ProgressObservationWiring {
         match ingress {
             ProgressIngress::HookCallback(wiring) => wiring,
-            ProgressIngress::StdoutJsonl | ProgressIngress::AgentJsonlFile(_) => {
+            ProgressIngress::AgentJsonlFile(_) => {
                 panic!("ClaudeDriver must produce HookCallback wiring")
             }
         }
@@ -2768,19 +2767,5 @@ mod tests {
     fn claude_hook_wiring_destination_is_worker_settings_file() {
         let wiring = expect_hook_callback(ClaudeDriver.progress_observation_wiring(&sample_config()));
         assert_eq!(wiring.destination, HookWiringDestination::WorkerSettingsFile);
-    }
-
-    /// Claude's process outlives every turn, so its exit is *always* a death
-    /// and every process-liveness reaper must keep firing on it unchanged.
-    /// Pinned here rather than left implicit in the trait default: the
-    /// one-turn-per-process exemption exists for `codex exec`, and Claude must
-    /// never drift into it.
-    #[test]
-    fn claude_worker_process_is_persistent() {
-        use super::super::WorkerProcessLifetime;
-        assert_eq!(
-            ClaudeDriver.worker_process_lifetime(),
-            WorkerProcessLifetime::Persistent
-        );
     }
 }

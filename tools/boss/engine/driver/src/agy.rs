@@ -626,9 +626,7 @@ impl AgentDriver for AgyDriver {
         // Destination is DriverOwned: hooks are discovered from
         // `$HOME/.gemini/config/hooks.json`, never from the Claude worker
         // settings file. The map is the six-event forwarder wiring with
-        // PreToolUse replaced by the authorization adapter. Must not return
-        // StdoutJsonl — the registry refuses that topology for built-in
-        // drivers.
+        // PreToolUse replaced by the authorization adapter.
         // Declarative only: the installed command, which carries the
         // feature-flags path, is written by `install_authorization`.
         let hooks = hooks::authorization_hooks_map(config, None).unwrap_or_else(|error| {

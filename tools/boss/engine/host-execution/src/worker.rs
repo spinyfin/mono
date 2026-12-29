@@ -573,7 +573,6 @@ impl<T: CubeJsonTransport, S: ExecutionStore> Supervisor<T, S> {
                 spawn.settings_json = serde_json::to_vec(&settings)?;
                 None
             }
-            ProgressIngress::StdoutJsonl => anyhow::bail!("pane driver cannot use stdout ingress"),
         };
         std::fs::DirBuilder::new().mode(0o700).create(&pending)?;
         record.observation = Some(ObservationConfig {

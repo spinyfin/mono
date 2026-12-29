@@ -1925,8 +1925,8 @@ async fn remote_home_dir(transport: &SshTransport) -> Result<String> {
 /// The remote worker's ENTIRE lifecycle — activity, transcript path,
 /// completion, PR capture — is driven by `boss-event` hook deliveries over
 /// the reverse events socket, wired through the `--settings` file this
-/// adapter ships. A driver whose ingress is a byte stream (`StdoutJsonl` /
-/// `AgentJsonlFile`) declares no such hooks, and the engine has no reader
+/// adapter ships. A driver whose ingress is a byte stream (`AgentJsonlFile`)
+/// declares no such hooks, and the engine has no reader
 /// for its stream on another machine. The wrapper executes the resolved
 /// driver's rendered command, so this gate is specifically about whether
 /// that driver's settings wire an engine-visible progress channel.
