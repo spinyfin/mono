@@ -2,8 +2,24 @@
 #if targetEnvironment(simulator) || os(macOS)
 import BossClientKit
 import BossClientProtocol
+import CoreGraphics
 import Foundation
 import GRPCCore
+import ImageIO
+import UniformTypeIdentifiers
+
+enum FixtureScreenshotMode: Equatable {
+    case none
+    case one
+    case pair
+    case many
+    case scrolling
+    case loading
+    case failed
+    case imageLoading
+    case imageFailed
+    case removed
+}
 
 /// Canned read-only board data for Simulator screenshots: no network calls.
 struct FixtureBoardTransport: BoardTransport {
@@ -16,6 +32,7 @@ struct FixtureBoardTransport: BoardTransport {
 
     var capabilities: [String] = [BoardCapabilities.reviewGuide, BoardCapabilities.mergeWhenReady]
     var mergeBehavior: MergeBehavior = .unimplemented
+    var screenshotMode: FixtureScreenshotMode = .none
 
     func mergeWhenReady(
         workItemID: String,
@@ -144,6 +161,7 @@ struct FixtureBoardTransport: BoardTransport {
         if let summary = Self.summary(for: workItemID) {
             item.reviewGuide = summary
         }
+        item.screenshotsAvailable = screenshotMode != .none
         return item
     }
 
@@ -166,6 +184,162 @@ struct FixtureBoardTransport: BoardTransport {
             response.findings = findings
         }
         return response
+    }
+
+    func listWorkItemScreenshots(workItemID: String) async throws -> Boss_Client_V1_ListWorkItemScreenshotsResponse {
+        var response = Boss_Client_V1_ListWorkItemScreenshotsResponse()
+        response.rootID = workItemID
+        response.currentRevisionSeq = 0
+        switch screenshotMode {
+        case .none:
+            response.screenshots = []
+        case .one:
+            response.screenshots = [Self.screenshot("one-shot", caption: "Settings appearance", seed: 0.1)]
+        case .pair:
+            // Engine order is intentionally after-then-before; both apps must
+            // arrange the explicit pair before-then-after.
+            response.screenshots = [
+                Self.screenshot("pair-after", caption: "Settings, after the fix", seed: 0.62),
+                Self.screenshot("pair-before", caption: "Settings, before the fix", seed: 0.12),
+            ]
+        case .many:
+            response.currentRevisionSeq = 2
+            response.screenshots = [
+                Self.screenshot("many-wide-after", caption: "Wide layout, after the fix", workItemID: "fixture-revision-2", revisionSeq: 2, seed: 0.65),
+                Self.screenshot("many-empty", caption: "Empty state", workItemID: "fixture-revision-2", revisionSeq: 2, seed: 0.3),
+                Self.screenshot("many-wide-before", caption: "Wide layout, before the fix", seed: 0.15),
+                Self.screenshot("many-narrow-after", caption: "Narrow layout, after the fix", workItemID: "fixture-revision-2", revisionSeq: 2, seed: 0.75),
+                Self.screenshot("many-narrow-before", caption: "Narrow layout, before the fix", seed: 0.2),
+                Self.screenshot("many-dark", caption: "Dark appearance", workItemID: "fixture-revision-2", revisionSeq: 2, seed: 0.45),
+                Self.screenshot("many-large-text", caption: "Large text", workItemID: "fixture-revision-1", revisionSeq: 1, seed: 0.55),
+                Self.screenshot("many-detail", caption: "Detail row", workItemID: "fixture-revision-2", revisionSeq: 2, seed: 0.85),
+            ]
+        case .scrolling:
+            response.currentRevisionSeq = 1
+            response.screenshots = (0..<96).map { index in
+                let fromRevision = index % 4 == 0
+                return Self.screenshot(
+                    "scroll-\(index)",
+                    caption: "Evidence \(index + 1)",
+                    workItemID: fromRevision ? "fixture-revision-1" : "fixture-root",
+                    revisionSeq: fromRevision ? 1 : nil,
+                    seed: Double(index % 12) / 12.0
+                )
+            }
+        case .loading:
+            try await Task.sleep(for: .seconds(3600))
+            response.screenshots = []
+        case .failed:
+            throw RPCError(code: .unavailable, message: "Screenshot fixture is offline.")
+        case .imageLoading:
+            response.screenshots = [
+                Self.screenshot("img-loading-1", caption: "Settings preview", seed: 0.2),
+                Self.screenshot("img-loading-2", caption: "Detail row", seed: 0.6),
+            ]
+        case .imageFailed:
+            response.screenshots = [
+                Self.screenshot("img-failed-1", caption: "Settings preview", seed: 0.2),
+                Self.screenshot("img-failed-2", caption: "Detail row", seed: 0.6),
+            ]
+        case .removed:
+            response.screenshots = [
+                Self.screenshot(
+                    "removed-shot",
+                    caption: "Old settings render",
+                    reclaimedAt: "1767225600",
+                    seed: 0.1
+                )
+            ]
+        }
+        for index in response.screenshots.indices where response.screenshots[index].workItemID == "fixture-root" {
+            response.screenshots[index].workItemID = workItemID
+        }
+        return response
+    }
+
+    func workItemScreenshotData(workItemID: String, screenshotID: String) async throws -> Data {
+        switch screenshotMode {
+        case .none:
+            throw RPCError(code: .notFound, message: "No screenshot fixture.")
+        case .one:
+            return Self.screenshotPNG(seed: 0.1)
+        case .pair:
+            return Self.screenshotPNG(seed: screenshotID == "pair-before" ? 0.12 : 0.62)
+        case .many:
+            let seeds = [
+                "many-wide-after": 0.65, "many-empty": 0.3, "many-wide-before": 0.15,
+                "many-narrow-after": 0.75, "many-narrow-before": 0.2, "many-dark": 0.45,
+                "many-large-text": 0.55, "many-detail": 0.85,
+            ]
+            guard let seed = seeds[screenshotID] else {
+                throw RPCError(code: .notFound, message: "No screenshot fixture.")
+            }
+            return Self.screenshotPNG(seed: seed)
+        case .scrolling:
+            let index = Int(screenshotID.split(separator: "-").last ?? "") ?? 0
+            var data = Self.screenshotPNG(seed: Double(index % 12) / 12.0)
+            let fullSize = 8 * 1024 * 1024
+            if data.count < fullSize {
+                data.append(Data(repeating: 0, count: fullSize - data.count))
+            }
+            return data
+        case .loading, .imageLoading:
+            try await Task.sleep(for: .seconds(3600))
+            return Data()
+        case .failed:
+            throw RPCError(code: .unavailable, message: "Screenshot fixture is offline.")
+        case .imageFailed:
+            throw RPCError(code: .internalError, message: "Could not read screenshot bytes.")
+        case .removed:
+            throw RPCError(code: .failedPrecondition, message: "This screenshot was removed by retention.")
+        }
+    }
+
+    private static func screenshot(
+        _ id: String,
+        caption: String,
+        workItemID: String = "fixture-root",
+        revisionSeq: UInt64? = nil,
+        reclaimedAt: String? = nil,
+        seed: Double
+    ) -> Boss_Client_V1_WorkItemScreenshot {
+        var screenshot = Boss_Client_V1_WorkItemScreenshot()
+        screenshot.screenshotID = id
+        screenshot.executionID = "fixture-execution"
+        screenshot.workItemID = workItemID
+        screenshot.caption = caption
+        screenshot.mediaType = "png"
+        screenshot.pixelWidth = 900
+        screenshot.pixelHeight = 1600
+        screenshot.byteLen = 120_000
+        screenshot.sourceName = "\(id).png"
+        screenshot.createdAt = "1767225600"
+        if let reclaimedAt { screenshot.reclaimedAt = reclaimedAt }
+        if let revisionSeq { screenshot.revisionSeq = revisionSeq }
+        return screenshot
+    }
+
+    private static func screenshotPNG(seed: Double) -> Data {
+        let width = 900
+        let height = 1600
+        let data = NSMutableData()
+        guard
+            let context = CGContext(
+                data: nil, width: width, height: height, bitsPerComponent: 8, bytesPerRow: 0,
+                space: CGColorSpaceCreateDeviceRGB(),
+                bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue),
+            let destination = CGImageDestinationCreateWithData(
+                data, UTType.png.identifier as CFString, 1, nil)
+        else { return Data() }
+        context.setFillColor(CGColor(red: seed, green: 0.28, blue: 0.72, alpha: 1))
+        context.fill(CGRect(x: 0, y: 0, width: width, height: height))
+        context.setFillColor(CGColor(red: 0.96, green: 0.96, blue: 0.98, alpha: 1))
+        context.fill(CGRect(x: width / 10, y: height / 3, width: width * 4 / 5, height: height / 2))
+        context.setFillColor(CGColor(red: 0.12, green: 0.12 + seed / 4, blue: 0.2, alpha: 1))
+        context.fill(CGRect(x: width / 8, y: height / 2, width: width * 3 / 4, height: height / 8))
+        guard let image = context.makeImage() else { return Data() }
+        CGImageDestinationAddImage(destination, image, nil)
+        return CGImageDestinationFinalize(destination) ? data as Data : Data()
     }
 
     static func fixtureCards(productID: String) -> [Boss_Client_V1_NavigatorCard] {

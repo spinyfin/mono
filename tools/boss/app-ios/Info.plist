@@ -24,6 +24,8 @@
     <true/>
     <key>NSCameraUsageDescription</key>
     <string>Boss uses the camera to scan the pairing QR code shown by bossctl devices pair on your Mac.</string>
+    <key>NSPhotoLibraryAddUsageDescription</key>
+    <string>Boss saves a screenshot to your photo library when you choose Save Image.</string>
     <key>UILaunchScreen</key>
     <dict/>
     <key>UISupportedInterfaceOrientations</key>

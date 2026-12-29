@@ -169,6 +169,7 @@ final class AppModel {
         statusStore = nil
         chat?.stop()
         chat = nil
+        board?.clearScreenshotCache()
         board?.stop()
         board = nil
         try? store.delete()
@@ -267,6 +268,7 @@ final class AppModel {
         chat = CoordinatorChatViewModel(
             deviceID: credentials.deviceID,
             transport: chatTransport ?? LiveCoordinatorChatTransport(channel: channel))
+        board?.clearScreenshotCache()
         board?.stop()
         board = WorkBoardViewModel(
             selectionStore: productSelectionStore,

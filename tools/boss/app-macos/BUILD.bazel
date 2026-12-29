@@ -152,6 +152,7 @@ swift_library(
         "//lib/swift/flow-layout",
         "//lib/swift/friendly-date",
         "//lib/swift/question-explanation",
+        "//lib/swift/screenshot-ordering",
         "//lib/swift/table-layout",
         "//tools/boss/app-macos/Sources/CrashWatchdog",
         "//tools/boss/app-macos/Sources/DiagnosticIO",

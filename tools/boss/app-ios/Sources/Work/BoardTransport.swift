@@ -9,6 +9,36 @@ import GRPCCore
 enum BoardCapabilities {
     static let reviewGuide = "review-guide/1"
     static let mergeWhenReady = "merge-when-ready/1"
+    static let workItemScreenshots = "work-item-screenshots/1"
+}
+
+/// The screenshot stream ended early, skipped bytes, or did not add up.
+struct IncompleteWorkItemScreenshot: Error {}
+
+/// Joins a `GetWorkItemScreenshot` stream, refusing anything but the whole image.
+struct WorkItemScreenshotAssembly {
+    private var assembly = ImageStreamAssembly()
+
+    mutating func append(_ chunk: Boss_Client_V1_WorkItemScreenshotChunk) throws {
+        do {
+            try assembly.append(
+                offset: chunk.offset,
+                data: chunk.data,
+                declaredLength: chunk.hasScreenshot ? chunk.screenshot.byteLen : nil,
+                eof: chunk.eof
+            )
+        } catch is IncompleteImageStream {
+            throw IncompleteWorkItemScreenshot()
+        }
+    }
+
+    func image() throws -> Data {
+        do {
+            return try assembly.image()
+        } catch is IncompleteImageStream {
+            throw IncompleteWorkItemScreenshot()
+        }
+    }
 }
 
 /// The review-guide stream ended early, skipped bytes, or did not add up.
@@ -59,6 +89,8 @@ protocol BoardTransport: Sendable {
     func getWorkItem(workItemID: String) async throws -> Boss_Client_V1_WorkItem
     func hasCapability(_ name: String) async -> Bool
     func getReviewGuide(workItemID: String, onOpen: Bool) async throws -> Boss_Client_V1_GetReviewGuideResponse
+    func listWorkItemScreenshots(workItemID: String) async throws -> Boss_Client_V1_ListWorkItemScreenshotsResponse
+    func workItemScreenshotData(workItemID: String, screenshotID: String) async throws -> Data
     func mergeWhenReady(
         workItemID: String,
         clientRequestID: String,
@@ -75,6 +107,16 @@ extension BoardTransport {
     func getReviewGuide(workItemID: String, onOpen: Bool) async throws -> Boss_Client_V1_GetReviewGuideResponse {
         let _ = (workItemID, onOpen)
         throw RPCError(code: .unimplemented, message: "review-guide/1 is not available")
+    }
+
+    func listWorkItemScreenshots(workItemID: String) async throws -> Boss_Client_V1_ListWorkItemScreenshotsResponse {
+        let _ = workItemID
+        throw RPCError(code: .unimplemented, message: "work-item-screenshots/1 is not available")
+    }
+
+    func workItemScreenshotData(workItemID: String, screenshotID: String) async throws -> Data {
+        let _ = (workItemID, screenshotID)
+        throw RPCError(code: .unimplemented, message: "work-item-screenshots/1 is not available")
     }
 
     func mergeWhenReady(
@@ -126,6 +168,31 @@ struct LiveBoardTransport: BoardTransport {
             } catch let error as RPCError where error.code == .unimplemented {
                 return try await board.getReviewGuide(request)
             }
+        }
+    }
+
+    func listWorkItemScreenshots(workItemID: String) async throws -> Boss_Client_V1_ListWorkItemScreenshotsResponse {
+        var request = Boss_Client_V1_ListWorkItemScreenshotsRequest()
+        request.workItemID = workItemID
+        return try await channel.call(retry: .interactive) { [request] client in
+            try await Boss_Client_V1_BoardService.Client(wrapping: client)
+                .listWorkItemScreenshots(request)
+        }
+    }
+
+    func workItemScreenshotData(workItemID: String, screenshotID: String) async throws -> Data {
+        var request = Boss_Client_V1_GetWorkItemScreenshotRequest()
+        request.workItemID = workItemID
+        request.screenshotID = screenshotID
+        return try await channel.call(retry: .interactive) { [request] client in
+            try await Boss_Client_V1_BoardService.Client(wrapping: client)
+                .getWorkItemScreenshot(request) { response in
+                    var assembly = WorkItemScreenshotAssembly()
+                    for try await chunk in response.messages {
+                        try assembly.append(chunk)
+                    }
+                    return try assembly.image()
+                }
         }
     }
 

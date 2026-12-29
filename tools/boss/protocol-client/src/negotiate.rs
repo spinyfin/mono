@@ -15,6 +15,11 @@ pub const CHAT_CLEAR_CAPABILITY: &str = "chat-clear/1";
 /// `NavigatorCard.merge`. Older engines omit it; older clients ignore it.
 pub const MERGE_WHEN_READY_CAPABILITY: &str = "merge-when-ready/1";
 
+/// Handshake capability for `BoardService.ListWorkItemScreenshots` /
+/// `GetWorkItemScreenshot` and `WorkItem.screenshots_available`. Older engines omit
+/// it; older clients ignore it.
+pub const WORK_ITEM_SCREENSHOTS_CAPABILITY: &str = "work-item-screenshots/1";
+
 /// Negotiate this release's epoch. Capabilities come from the implemented server,
 /// never from a static promise that every schema RPC is already implemented.
 /// An incompatible peer gets a readable rejection before version-specific checks.

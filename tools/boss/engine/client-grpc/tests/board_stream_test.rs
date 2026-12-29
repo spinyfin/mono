@@ -4,18 +4,20 @@ use boss_client_grpc::limits::{ClientApiLimits, NAVIGATOR_DELTA_RING_CAPACITY};
 use boss_client_grpc::session_service::now_epoch_s;
 use boss_client_grpc::{
     BoardChange, BoardRuntime, BoardWriteCaller, ClientServer, ClientServerStart, EngineHealth, EngineStatus,
-    NavigatorHub, NavigatorProductSnapshot, RunningServer,
+    NavigatorHub, NavigatorProductSnapshot, RunningServer, ScreenshotContent, ScreenshotMetadata,
+    WorkItemScreenshotsList,
 };
 use boss_client_grpc_test_support::connect_unix;
 use boss_feature_flags::{
-    CLIENT_MERGE_WHEN_READY_FLAG, CLIENT_NETWORK_API_FLAG, CLIENT_REVIEW_GUIDE_FLAG, FeatureFlagsStore,
+    CLIENT_MERGE_WHEN_READY_FLAG, CLIENT_NETWORK_API_FLAG, CLIENT_REVIEW_GUIDE_FLAG, CLIENT_WORK_ITEM_SCREENSHOTS_FLAG,
+    FeatureFlagsStore,
 };
 use boss_protocol_client::v1::{
     board_service_client::BoardServiceClient, session_service_client::SessionServiceClient, *,
 };
 use futures::StreamExt;
 use std::collections::{HashMap, HashSet};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::{broadcast, watch};
@@ -52,9 +54,40 @@ struct LoadProbe {
     merges: Mutex<Vec<(BoardWriteCaller, MergeWhenReadyRequest)>>,
 }
 
+#[derive(Default)]
+struct ScreenshotReaderProbe {
+    reads: AtomicUsize,
+    dropped: AtomicBool,
+    dropped_notify: tokio::sync::Notify,
+}
+
+struct InstrumentedReader {
+    data: std::io::Cursor<Vec<u8>>,
+    probe: Arc<ScreenshotReaderProbe>,
+}
+
+impl std::io::Read for InstrumentedReader {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        self.probe.reads.fetch_add(1, Ordering::SeqCst);
+        self.data.read(buf)
+    }
+}
+
+impl Drop for InstrumentedReader {
+    fn drop(&mut self) {
+        self.probe.dropped.store(true, Ordering::SeqCst);
+        self.probe.dropped_notify.notify_waiters();
+    }
+}
+
+#[derive(bon::Builder)]
+#[builder(on(String, into))]
 struct TestBoardRuntime {
     boards: Mutex<HashMap<String, ProductBoard>>,
     items: Mutex<HashMap<String, WorkItem>>,
+    screenshots: Mutex<HashMap<String, Vec<ScreenshotMetadata>>>,
+    screenshot_bytes: Mutex<HashMap<String, Vec<u8>>>,
+    screenshot_probe: Mutex<Option<Arc<ScreenshotReaderProbe>>>,
     changes: broadcast::Sender<BoardChange>,
     watches: Mutex<WatchState>,
     loading: LoadProbe,
@@ -66,6 +99,9 @@ impl TestBoardRuntime {
         Arc::new(Self {
             boards: Mutex::new(HashMap::new()),
             items: Mutex::new(HashMap::new()),
+            screenshots: Mutex::new(HashMap::new()),
+            screenshot_bytes: Mutex::new(HashMap::new()),
+            screenshot_probe: Mutex::new(None),
             changes,
             watches: Mutex::new(WatchState::default()),
             loading: LoadProbe::default(),
@@ -101,6 +137,19 @@ impl TestBoardRuntime {
 
     fn set_item(&self, item: WorkItem) {
         self.items.lock().unwrap().insert(item.work_item_id.clone(), item);
+    }
+
+    fn set_screenshots(&self, work_item_id: &str, screenshots: Vec<(ScreenshotMetadata, Vec<u8>)>) {
+        let mut metadata = Vec::new();
+        let mut bytes = self.screenshot_bytes.lock().unwrap();
+        for (shot, data) in screenshots {
+            bytes.insert(format!("{work_item_id}/{}", shot.screenshot_id), data);
+            metadata.push(shot);
+        }
+        self.screenshots
+            .lock()
+            .unwrap()
+            .insert(work_item_id.to_owned(), metadata);
     }
 
     fn set_guide(&self, work_item_id: &str, guide: GetReviewGuideResponse) {
@@ -166,6 +215,57 @@ impl BoardRuntime for TestBoardRuntime {
             .get(work_item_id)
             .cloned()
             .ok_or_else(|| Status::not_found(format!("unknown review guide: {work_item_id}")).into())
+    }
+
+    async fn list_work_item_screenshots(&self, work_item_id: &str) -> Result<WorkItemScreenshotsList, Box<Status>> {
+        let screenshots = self
+            .screenshots
+            .lock()
+            .unwrap()
+            .get(work_item_id)
+            .cloned()
+            .ok_or_else(|| Status::not_found(format!("unknown work item: {work_item_id}")))?;
+        let current_revision_seq = screenshots
+            .iter()
+            .filter_map(|shot| shot.revision_seq)
+            .max()
+            .or(Some(0));
+        Ok(WorkItemScreenshotsList {
+            root_id: work_item_id.to_owned(),
+            current_revision_seq,
+            screenshots,
+        })
+    }
+
+    async fn get_work_item_screenshot(
+        &self,
+        work_item_id: &str,
+        screenshot_id: &str,
+    ) -> Result<ScreenshotContent, Box<Status>> {
+        let screenshot = self
+            .screenshots
+            .lock()
+            .unwrap()
+            .get(work_item_id)
+            .and_then(|shots| shots.iter().find(|shot| shot.screenshot_id == screenshot_id))
+            .cloned()
+            .ok_or_else(|| Status::not_found("screenshot not found for this work item"))?;
+        let bytes = self
+            .screenshot_bytes
+            .lock()
+            .unwrap()
+            .get(&format!("{work_item_id}/{screenshot_id}"))
+            .cloned()
+            .ok_or_else(|| Status::not_found("screenshot bytes are missing"))?;
+        let reader: Box<dyn std::io::Read + Send> = if let Some(probe) = self.screenshot_probe.lock().unwrap().take() {
+            Box::new(InstrumentedReader {
+                data: std::io::Cursor::new(bytes),
+                probe,
+            })
+        } else {
+            Box::new(std::io::Cursor::new(bytes))
+        };
+        Ok(ScreenshotContent { screenshot, reader })
     }
 
     async fn merge_when_ready(
@@ -724,6 +824,200 @@ async fn reconnect_serves_deltas_within_n_ring_and_snapshots_on_expiry_or_epoch_
 }
 
 #[tokio::test]
+async fn screenshot_rpcs_stream_in_chunks_and_enforce_family_auth_and_flag() {
+    let mut fixture = Fixture::start(None).await;
+    let byte_len = boss_protocol::ATTACHMENT_MAX_BYTES as usize;
+    let metadata = ScreenshotMetadata {
+        screenshot_id: "atc_1".into(),
+        execution_id: "exec-1".into(),
+        work_item_id: "task-1".into(),
+        caption: "Before the change".into(),
+        media_type: "png".into(),
+        pixel_width: 900,
+        pixel_height: 1600,
+        byte_len: byte_len as u64,
+        source_name: "before.png".into(),
+        created_at: "1767225600".into(),
+        reclaimed_at: None,
+        revision_seq: None,
+    };
+    let bytes = vec![7u8; byte_len];
+    fixture
+        .runtime
+        .set_screenshots("task-1", vec![(metadata, bytes.clone())]);
+
+    // No pairing credential is refused on both list and fetch.
+    let unauthenticated = fixture
+        .remote_board
+        .list_work_item_screenshots(request(
+            ListWorkItemScreenshotsRequest {
+                work_item_id: "task-1".into(),
+            },
+            None,
+        ))
+        .await
+        .unwrap_err();
+    assert_eq!(unauthenticated.code(), Code::Unauthenticated);
+    let unauthenticated_fetch = fixture
+        .remote_board
+        .get_work_item_screenshot(request(
+            GetWorkItemScreenshotRequest {
+                work_item_id: "task-1".into(),
+                screenshot_id: "atc_1".into(),
+            },
+            None,
+        ))
+        .await
+        .unwrap_err();
+    assert_eq!(unauthenticated_fetch.code(), Code::Unauthenticated);
+
+    let paired = fixture.pair().await;
+    let listed = fixture
+        .remote_board
+        .list_work_item_screenshots(request(
+            ListWorkItemScreenshotsRequest {
+                work_item_id: "task-1".into(),
+            },
+            Some(&paired.bearer_token),
+        ))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(listed.root_id, "task-1");
+    assert_eq!(listed.current_revision_seq, Some(0));
+    assert_eq!(listed.screenshots.len(), 1);
+    assert_eq!(listed.screenshots[0].caption, "Before the change");
+    assert_eq!(listed.screenshots[0].byte_len, bytes.len() as u64);
+
+    // A different work item cannot fetch the row.
+    let wrong_family = fixture
+        .remote_board
+        .get_work_item_screenshot(request(
+            GetWorkItemScreenshotRequest {
+                work_item_id: "task-2".into(),
+                screenshot_id: "atc_1".into(),
+            },
+            Some(&paired.bearer_token),
+        ))
+        .await
+        .unwrap_err();
+    assert_eq!(wrong_family.code(), Code::NotFound);
+
+    let mut stream = fixture
+        .remote_board
+        .get_work_item_screenshot(request(
+            GetWorkItemScreenshotRequest {
+                work_item_id: "task-1".into(),
+                screenshot_id: "atc_1".into(),
+            },
+            Some(&paired.bearer_token),
+        ))
+        .await
+        .unwrap()
+        .into_inner();
+    let mut assembled = Vec::new();
+    let mut chunks = 0usize;
+    let mut saw_metadata = false;
+    while let Some(chunk) = stream.message().await.unwrap() {
+        assert_eq!(chunk.offset, assembled.len() as u64);
+        if chunks == 0 {
+            let metadata = chunk.screenshot.expect("metadata on first chunk");
+            assert_eq!(metadata.screenshot_id, "atc_1");
+            assert_eq!(metadata.execution_id, "exec-1");
+            assert_eq!(metadata.source_name, "before.png");
+            saw_metadata = true;
+        } else {
+            assert!(chunk.screenshot.is_none());
+        }
+        assembled.extend_from_slice(&chunk.data);
+        chunks += 1;
+        if chunk.eof {
+            break;
+        }
+    }
+    assert!(saw_metadata);
+    assert!(chunks >= 128, "64 KiB chunks must stream the largest image");
+    assert_eq!(assembled, bytes);
+
+    // Revocation cuts off both calls.
+    fixture.store.revoke_device(&paired.device_id, now_epoch_s()).unwrap();
+    let revoked = fixture
+        .remote_board
+        .list_work_item_screenshots(request(
+            ListWorkItemScreenshotsRequest {
+                work_item_id: "task-1".into(),
+            },
+            Some(&paired.bearer_token),
+        ))
+        .await
+        .unwrap_err();
+    assert_eq!(revoked.code(), Code::Unauthenticated);
+    let revoked_fetch = fixture
+        .remote_board
+        .get_work_item_screenshot(request(
+            GetWorkItemScreenshotRequest {
+                work_item_id: "task-1".into(),
+                screenshot_id: "atc_1".into(),
+            },
+            Some(&paired.bearer_token),
+        ))
+        .await
+        .unwrap_err();
+    assert_eq!(revoked_fetch.code(), Code::Unauthenticated);
+
+    // The kill switch removes the capability and refuses both calls.
+    let second = fixture.pair().await;
+    fixture.flags.set(CLIENT_WORK_ITEM_SCREENSHOTS_FLAG, false).unwrap();
+    let disabled = fixture
+        .remote_board
+        .list_work_item_screenshots(request(
+            ListWorkItemScreenshotsRequest {
+                work_item_id: "task-1".into(),
+            },
+            Some(&second.bearer_token),
+        ))
+        .await
+        .unwrap_err();
+    assert_eq!(disabled.code(), Code::FailedPrecondition);
+    let disabled_fetch = fixture
+        .remote_board
+        .get_work_item_screenshot(request(
+            GetWorkItemScreenshotRequest {
+                work_item_id: "task-1".into(),
+                screenshot_id: "atc_1".into(),
+            },
+            Some(&second.bearer_token),
+        ))
+        .await
+        .unwrap_err();
+    assert_eq!(disabled_fetch.code(), Code::FailedPrecondition);
+    let handshake = fixture
+        .remote_session
+        .handshake(request(
+            HandshakeRequest {
+                min_wire_epoch: 1,
+                max_wire_epoch: 1,
+                client_platform: "ios".into(),
+                client_version: "1".into(),
+                client_capabilities: vec![],
+            },
+            Some(&second.bearer_token),
+        ))
+        .await
+        .unwrap()
+        .into_inner();
+    let Some(handshake_response::Outcome::Accepted(accepted)) = handshake.outcome else {
+        panic!("handshake must be accepted");
+    };
+    assert!(
+        !accepted
+            .server_capabilities
+            .iter()
+            .any(|capability| capability == "work-item-screenshots/1")
+    );
+}
+
+#[tokio::test]
 async fn get_work_item_and_remote_auth_enforcement() {
     let mut fixture = Fixture::start(None).await;
     let item_card = card("task-1", NavigatorSection::Ready, "0-a", "Ship board service");
@@ -738,6 +1032,7 @@ async fn get_work_item_and_remote_auth_enforcement() {
         card: Some(item_card),
         short_id: Some(7),
         review_guide: None,
+        screenshots_available: false,
     });
 
     let item = fixture
@@ -1286,6 +1581,7 @@ async fn merge_when_ready_validates_authorizes_and_honors_kill_switch() {
         card: Some(card_with_merge.clone()),
         short_id: Some(1),
         review_guide: None,
+        screenshots_available: false,
     });
 
     // Unauthenticated remote device is rejected.
@@ -1452,6 +1748,27 @@ async fn merge_when_ready_denies_local_worker_peer_and_revoked_device() {
         .unwrap_err();
     assert_eq!(denied.code(), Code::PermissionDenied);
     assert!(runtime.merges().is_empty());
+    let worker_screenshots = worker_board
+        .list_work_item_screenshots(request(
+            ListWorkItemScreenshotsRequest {
+                work_item_id: "task-1".into(),
+            },
+            None,
+        ))
+        .await
+        .unwrap_err();
+    assert_eq!(worker_screenshots.code(), Code::PermissionDenied);
+    let worker_screenshot_fetch = worker_board
+        .get_work_item_screenshot(request(
+            GetWorkItemScreenshotRequest {
+                work_item_id: "task-1".into(),
+                screenshot_id: "atc_1".into(),
+            },
+            None,
+        ))
+        .await
+        .unwrap_err();
+    assert_eq!(worker_screenshot_fetch.code(), Code::PermissionDenied);
 
     let ca = std::fs::read(tls.join("ca.pem")).unwrap();
     let remote = Endpoint::from_shared(format!("https://{}", server.remote_address.unwrap()))
@@ -1488,4 +1805,99 @@ async fn merge_when_ready_denies_local_worker_peer_and_revoked_device() {
         .unwrap_err();
     assert_eq!(revoked.code(), Code::Unauthenticated);
     assert!(runtime.merges().is_empty());
+    let revoked_screenshots = remote_board
+        .list_work_item_screenshots(request(
+            ListWorkItemScreenshotsRequest {
+                work_item_id: "task-1".into(),
+            },
+            Some(&paired.bearer_token),
+        ))
+        .await
+        .unwrap_err();
+    assert_eq!(revoked_screenshots.code(), Code::Unauthenticated);
+    let revoked_screenshot_fetch = remote_board
+        .get_work_item_screenshot(request(
+            GetWorkItemScreenshotRequest {
+                work_item_id: "task-1".into(),
+                screenshot_id: "atc_1".into(),
+            },
+            Some(&paired.bearer_token),
+        ))
+        .await
+        .unwrap_err();
+    assert_eq!(revoked_screenshot_fetch.code(), Code::Unauthenticated);
+}
+
+#[tokio::test]
+async fn dropping_screenshot_stream_stops_reading_and_releases_reader() {
+    let mut fixture = Fixture::start(None).await;
+    let byte_len = boss_protocol::ATTACHMENT_MAX_BYTES as usize;
+    let metadata = ScreenshotMetadata {
+        screenshot_id: "atc_drop".into(),
+        execution_id: "exec-1".into(),
+        work_item_id: "task-1".into(),
+        caption: "Large capture".into(),
+        media_type: "png".into(),
+        pixel_width: 900,
+        pixel_height: 1600,
+        byte_len: byte_len as u64,
+        source_name: "drop.png".into(),
+        created_at: "1767225600".into(),
+        reclaimed_at: None,
+        revision_seq: None,
+    };
+    fixture
+        .runtime
+        .set_screenshots("task-1", vec![(metadata, vec![5u8; byte_len])]);
+    let probe = Arc::new(ScreenshotReaderProbe::default());
+    *fixture.runtime.screenshot_probe.lock().unwrap() = Some(Arc::clone(&probe));
+
+    let paired = fixture.pair().await;
+    let mut stream = fixture
+        .remote_board
+        .get_work_item_screenshot(request(
+            GetWorkItemScreenshotRequest {
+                work_item_id: "task-1".into(),
+                screenshot_id: "atc_drop".into(),
+            },
+            Some(&paired.bearer_token),
+        ))
+        .await
+        .unwrap()
+        .into_inner();
+    let first = stream.message().await.unwrap().expect("first chunk");
+    assert_eq!(first.offset, 0);
+    assert!(first.screenshot.is_some());
+    assert!(!first.eof);
+    drop(stream);
+
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !probe.dropped.load(Ordering::SeqCst) {
+            probe.dropped_notify.notified().await;
+        }
+    })
+    .await
+    .expect("reader must be dropped after stream cancellation");
+    let reads_at_drop = probe.reads.load(Ordering::SeqCst);
+    assert!(reads_at_drop >= 1);
+    assert!(
+        reads_at_drop < 128,
+        "reader must stop well before EOF (reads={reads_at_drop})"
+    );
+
+    // Server continues serving subsequent requests normally.
+    let listed = fixture
+        .remote_board
+        .list_work_item_screenshots(request(
+            ListWorkItemScreenshotsRequest {
+                work_item_id: "task-1".into(),
+            },
+            Some(&paired.bearer_token),
+        ))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(listed.root_id, "task-1");
+    assert_eq!(listed.current_revision_seq, Some(0));
+    assert_eq!(listed.screenshots.len(), 1);
 }

@@ -40,7 +40,10 @@ use tokio::{
 };
 use tonic::transport::Server;
 
-pub use board_service::{BoardChange, BoardRuntime, BoardWriteCaller, NavigatorHub, NavigatorProductSnapshot};
+pub use board_service::{
+    BoardChange, BoardRuntime, BoardWriteCaller, NavigatorHub, NavigatorProductSnapshot, ScreenshotContent,
+    ScreenshotMetadata, WorkItemScreenshotsList,
+};
 pub use boss_client_auth::ClientApiConfig as ApiConfig;
 pub use boss_protocol_client::v1::{
     EngineHealth, EngineStatus, GetReviewGuideResponse as ClientReviewGuide, MergeOutcome as ClientMergeOutcome,

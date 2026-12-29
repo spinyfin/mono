@@ -3,8 +3,13 @@
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use boss_client_auth::{InviteSecret, RedeemInviteInput, RedeemInviteResult};
-use boss_feature_flags::{CLIENT_MERGE_WHEN_READY_FLAG, CLIENT_REVIEW_GUIDE_FLAG, COORDINATOR_CHAT_CLEAR_FLAG};
-use boss_protocol_client::negotiate::{CHAT_CLEAR_CAPABILITY, MERGE_WHEN_READY_CAPABILITY, REVIEW_GUIDE_CAPABILITY};
+use boss_feature_flags::{
+    CLIENT_MERGE_WHEN_READY_FLAG, CLIENT_REVIEW_GUIDE_FLAG, CLIENT_WORK_ITEM_SCREENSHOTS_FLAG,
+    COORDINATOR_CHAT_CLEAR_FLAG,
+};
+use boss_protocol_client::negotiate::{
+    CHAT_CLEAR_CAPABILITY, MERGE_WHEN_READY_CAPABILITY, REVIEW_GUIDE_CAPABILITY, WORK_ITEM_SCREENSHOTS_CAPABILITY,
+};
 use boss_protocol_client::{Validate, negotiate, v1::*};
 use boss_work_db::RevokePairedClientOutcome;
 use futures::stream::BoxStream;
@@ -87,6 +92,9 @@ pub(crate) fn advertised_server_capabilities(flags: &boss_feature_flags::Feature
     }
     if flags.is_enabled(CLIENT_MERGE_WHEN_READY_FLAG) {
         capabilities.push(MERGE_WHEN_READY_CAPABILITY.to_owned());
+    }
+    if flags.is_enabled(CLIENT_WORK_ITEM_SCREENSHOTS_FLAG) {
+        capabilities.push(WORK_ITEM_SCREENSHOTS_CAPABILITY.to_owned());
     }
     capabilities
 }

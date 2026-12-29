@@ -8,10 +8,12 @@ use boss_client_grpc::{
     ClientServer, ClientServerStart, EngineHealth, EngineStatus, NavigatorProductSnapshot, ProductSummary,
     RunningServer, board_service, review_guide as client_review_guide,
 };
-use boss_feature_flags::{CLIENT_MERGE_WHEN_READY_FLAG, CLIENT_REVIEW_GUIDE_FLAG};
+use boss_feature_flags::{CLIENT_MERGE_WHEN_READY_FLAG, CLIENT_REVIEW_GUIDE_FLAG, CLIENT_WORK_ITEM_SCREENSHOTS_FLAG};
 use boss_work_db::MAIN_COORDINATOR_INSTANCE_ID;
 
 const BOARD_CHANGE_CHANNEL_CAPACITY: usize = 1024;
+
+mod screenshots;
 
 #[derive(Clone)]
 struct AppBoardRuntime {
@@ -176,6 +178,25 @@ impl BoardRuntime for AppBoardRuntime {
                     })
             });
             let mut item = board_service::work_item_from_task(&task, root_card);
+            item.screenshots_available = if runtime
+                .state
+                .feature_flags
+                .is_enabled(CLIENT_WORK_ITEM_SCREENSHOTS_FLAG)
+            {
+                let root_id = runtime
+                    .state
+                    .work_db
+                    .get_revision_chain_root_task_id(&task.id)
+                    .unwrap_or_else(|| task.id.clone());
+                runtime
+                    .state
+                    .work_db
+                    .list_work_attachments_for_chain(&root_id)
+                    .map(|attachments| !attachments.is_empty())
+                    .unwrap_or(false)
+            } else {
+                false
+            };
             if runtime.state.feature_flags.is_enabled(CLIENT_REVIEW_GUIDE_FLAG) {
                 let root_id = item.root_id.clone();
                 match runtime.state.work_db.lookup_review_guide_summary(&root_id, None) {
@@ -234,6 +255,21 @@ impl BoardRuntime for AppBoardRuntime {
         })
         .await
         .map_err(|error| Box::new(boss_client_grpc::Status::internal(error.to_string())))?
+    }
+
+    async fn list_work_item_screenshots(
+        &self,
+        work_item_id: &str,
+    ) -> Result<board_service::WorkItemScreenshotsList, Box<boss_client_grpc::Status>> {
+        self.list_screenshots(work_item_id).await
+    }
+
+    async fn get_work_item_screenshot(
+        &self,
+        work_item_id: &str,
+        screenshot_id: &str,
+    ) -> Result<board_service::ScreenshotContent, Box<boss_client_grpc::Status>> {
+        self.get_screenshot(work_item_id, screenshot_id).await
     }
 
     async fn merge_when_ready(
@@ -816,6 +852,43 @@ mod board_runtime_tests {
         (runtime, changes_tx, watch_rx)
     }
 
+    fn store_screenshot(
+        state: &Arc<ServerState>,
+        work_item_id: &str,
+        caption: &str,
+        bytes: &[u8],
+        write_blob: bool,
+    ) -> boss_protocol::WorkAttachment {
+        use boss_engine_attachments::IngestedImage;
+        use boss_protocol::AttachmentMediaType;
+        let content_digest = boss_engine_attachments::store::digest_hex(bytes);
+        if write_blob {
+            state
+                .attachment_store
+                .write_blob(&content_digest, AttachmentMediaType::Png, bytes)
+                .unwrap();
+        }
+        let image = IngestedImage {
+            content_digest,
+            media_type: AttachmentMediaType::Png,
+            pixel_width: 900,
+            pixel_height: 1600,
+            size_bytes: bytes.len() as u64,
+            source_name: "evidence.png".to_owned(),
+        };
+        state
+            .work_db
+            .submit_work_attachment(boss_work_db::SubmitAttachmentInput {
+                execution_id: "exec-screenshot-test",
+                work_item_id,
+                image: &image,
+                caption,
+            })
+            .unwrap()
+            .unwrap()
+            .attachment
+    }
+
     async fn publish_product_invalidation(state: &Arc<ServerState>, product_id: &str, revision: u64) {
         let topic = work_product_topic(product_id);
         let event = FrontendEvent::TopicEvent {
@@ -1281,6 +1354,282 @@ mod board_runtime_tests {
         let summary = item.review_guide.expect("WorkItem summary");
         assert!(!summary.current);
         assert_eq!(Some(guide.version_id.as_str()), summary.readable_version_id.as_deref());
+    }
+    #[tokio::test]
+    async fn screenshot_list_and_fetch_cover_revision_family_and_refuse_outside_images() {
+        use std::io::Read;
+
+        use boss_work_db::{CreateRevisionInput, FakePrStateChecker, PrOpenState, WorkItemPatch};
+
+        let (state, _dir) = test_server_state();
+        let (runtime, _changes_tx, _watch_rx) = test_runtime(&state);
+        let product_id = boss_work_db::test_support::create_product(&state.work_db);
+        let root = boss_work_db::test_support::create_active_chore(&state.work_db, &product_id, "root");
+        state
+            .work_db
+            .update_work_item(
+                &root,
+                WorkItemPatch {
+                    status: Some("in_review".into()),
+                    pr_url: Some("https://github.com/spinyfin/mono/pull/4999".into()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let revision = state
+            .work_db
+            .create_revision(
+                CreateRevisionInput::builder()
+                    .parent_task_id(&root)
+                    .description("screenshot revision")
+                    .build(),
+                &FakePrStateChecker::always(PrOpenState::Open),
+            )
+            .unwrap();
+        let other = boss_work_db::test_support::create_active_chore(&state.work_db, &product_id, "other");
+        let empty = boss_work_db::test_support::create_active_chore(&state.work_db, &product_id, "empty");
+
+        let empty_list = runtime.list_work_item_screenshots(&empty).await.unwrap();
+        assert_eq!(empty_list.root_id, empty);
+        assert_eq!(empty_list.current_revision_seq, Some(0));
+        assert!(empty_list.screenshots.is_empty());
+        assert!(!runtime.get_work_item(&empty).await.unwrap().screenshots_available);
+
+        let root_bytes = b"root screenshot bytes";
+        let revision_bytes = b"revision screenshot bytes";
+        let root_attachment = store_screenshot(&state, &root, "Before", root_bytes, true);
+        let revision_attachment = store_screenshot(&state, &revision.id, "After", revision_bytes, true);
+        let other_attachment = store_screenshot(&state, &other, "Other task", b"other", true);
+        let missing_attachment = store_screenshot(&state, &root, "Missing", b"missing", false);
+
+        let list = runtime.list_work_item_screenshots(&root).await.unwrap();
+        assert_eq!(list.root_id, root);
+        // Revision has not run yet (todo), so current revision is still the root (0).
+        assert_eq!(list.current_revision_seq, Some(0));
+        let screenshots = list.screenshots;
+        let listed: std::collections::HashMap<_, _> = screenshots
+            .iter()
+            .map(|shot| (shot.screenshot_id.as_str(), shot))
+            .collect();
+        assert_eq!(listed.len(), 3);
+        assert_eq!(listed[root_attachment.id.as_str()].work_item_id, root);
+        assert_eq!(listed[revision_attachment.id.as_str()].work_item_id, revision.id);
+        assert_eq!(listed[revision_attachment.id.as_str()].revision_seq, Some(1));
+
+        // A revision id resolves the same family and order.
+        let from_revision_list = runtime.list_work_item_screenshots(&revision.id).await.unwrap();
+        assert_eq!(from_revision_list.root_id, root);
+        assert_eq!(from_revision_list.current_revision_seq, Some(0));
+        let from_revision = from_revision_list.screenshots;
+        assert_eq!(
+            from_revision
+                .iter()
+                .map(|shot| shot.screenshot_id.as_str())
+                .collect::<Vec<_>>(),
+            screenshots
+                .iter()
+                .map(|shot| shot.screenshot_id.as_str())
+                .collect::<Vec<_>>()
+        );
+
+        // The root may fetch a revision's bytes, but not another task's row.
+        let content = runtime
+            .get_work_item_screenshot(&root, &revision_attachment.id)
+            .await
+            .unwrap();
+        assert_eq!(content.screenshot.work_item_id, revision.id);
+        let mut bytes = Vec::new();
+        content.reader.take(u64::MAX).read_to_end(&mut bytes).unwrap();
+        assert_eq!(bytes, revision_bytes);
+
+        let wrong_family = runtime
+            .get_work_item_screenshot(&root, &other_attachment.id)
+            .await
+            .unwrap_err();
+        assert_eq!(wrong_family.code(), tonic::Code::NotFound);
+        let unknown = runtime
+            .get_work_item_screenshot(&root, "atc_unknown")
+            .await
+            .unwrap_err();
+        assert_eq!(unknown.code(), tonic::Code::NotFound);
+        let missing = runtime
+            .get_work_item_screenshot(&root, &missing_attachment.id)
+            .await
+            .unwrap_err();
+        assert_eq!(missing.code(), tonic::Code::NotFound);
+
+        // Retention tombstones stay listable and carry their actual date.
+        state
+            .work_db
+            .mark_attachments_reclaimed(std::slice::from_ref(&revision_attachment.id))
+            .unwrap();
+        let after_reclaim = runtime.list_work_item_screenshots(&root).await.unwrap().screenshots;
+        let reclaimed = after_reclaim
+            .iter()
+            .find(|shot| shot.screenshot_id == revision_attachment.id)
+            .unwrap();
+        assert!(reclaimed.reclaimed_at.is_some());
+        let removed = runtime
+            .get_work_item_screenshot(&root, &revision_attachment.id)
+            .await
+            .unwrap_err();
+        assert_eq!(removed.code(), tonic::Code::FailedPrecondition);
+
+        let item = runtime.get_work_item(&root).await.unwrap();
+        assert!(item.screenshots_available);
+    }
+
+    #[tokio::test]
+    async fn screenshot_current_revision_seq_counts_only_revisions_that_have_run() {
+        use boss_protocol::{CreateExecutionInput, ExecutionKind, ExecutionStatus};
+        use boss_work_db::{CreateRevisionInput, FakePrStateChecker, PrOpenState, WorkItemPatch};
+
+        let (state, _dir) = test_server_state();
+        let (runtime, _changes_tx, _watch_rx) = test_runtime(&state);
+        let product_id = boss_work_db::test_support::create_product(&state.work_db);
+        let root = boss_work_db::test_support::create_active_chore(&state.work_db, &product_id, "root");
+        state
+            .work_db
+            .update_work_item(
+                &root,
+                WorkItemPatch {
+                    status: Some("in_review".into()),
+                    pr_url: Some("https://github.com/spinyfin/mono/pull/4998".into()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+
+        let r1 = state
+            .work_db
+            .create_revision(
+                CreateRevisionInput::builder()
+                    .parent_task_id(&root)
+                    .description("first revision")
+                    .build(),
+                &FakePrStateChecker::always(PrOpenState::Open),
+            )
+            .unwrap();
+        assert_eq!(
+            runtime
+                .list_work_item_screenshots(&root)
+                .await
+                .unwrap()
+                .current_revision_seq,
+            Some(0),
+            "a revision that has not run must not raise current_revision_seq"
+        );
+
+        state
+            .work_db
+            .create_execution(
+                CreateExecutionInput::builder()
+                    .work_item_id(r1.id.clone())
+                    .kind(ExecutionKind::RevisionImplementation)
+                    .status(ExecutionStatus::Running)
+                    .started_at("1")
+                    .build(),
+            )
+            .unwrap();
+
+        let r2 = state
+            .work_db
+            .create_revision(
+                CreateRevisionInput::builder()
+                    .parent_task_id(&root)
+                    .description("queued behind first")
+                    .build(),
+                &FakePrStateChecker::always(PrOpenState::Open),
+            )
+            .unwrap();
+        assert_eq!(r2.status, boss_protocol::TaskStatus::Blocked);
+        assert_eq!(
+            runtime
+                .list_work_item_screenshots(&root)
+                .await
+                .unwrap()
+                .current_revision_seq,
+            Some(1),
+            "R1 has run and R2 is only queued, so current_revision_seq is 1"
+        );
+
+        let r3 = state
+            .work_db
+            .create_revision(
+                CreateRevisionInput::builder()
+                    .parent_task_id(&root)
+                    .description("cancelled without running")
+                    .build(),
+                &FakePrStateChecker::always(PrOpenState::Open),
+            )
+            .unwrap();
+        state
+            .work_db
+            .create_execution(
+                CreateExecutionInput::builder()
+                    .work_item_id(r3.id.clone())
+                    .kind(ExecutionKind::RevisionImplementation)
+                    .status(ExecutionStatus::Cancelled)
+                    .build(),
+            )
+            .unwrap();
+        assert_eq!(
+            runtime
+                .list_work_item_screenshots(&root)
+                .await
+                .unwrap()
+                .current_revision_seq,
+            Some(1),
+            "a cancelled never-run revision must not raise current_revision_seq"
+        );
+
+        state
+            .work_db
+            .update_work_item(
+                &r1.id,
+                WorkItemPatch {
+                    status: Some("blocked".into()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            runtime
+                .list_work_item_screenshots(&root)
+                .await
+                .unwrap()
+                .current_revision_seq,
+            Some(1),
+            "a revision that ran and is now blocked still counts"
+        );
+    }
+
+    #[tokio::test]
+    async fn screenshots_are_hidden_and_refused_when_the_flag_is_off() {
+        let (state, _dir) = test_server_state();
+        let (runtime, _changes_tx, _watch_rx) = test_runtime(&state);
+        let product_id = boss_work_db::test_support::create_product(&state.work_db);
+        let root = boss_work_db::test_support::create_active_chore(&state.work_db, &product_id, "root");
+        let attachment = store_screenshot(&state, &root, "Before", b"bytes", true);
+        state
+            .feature_flags
+            .set(boss_feature_flags::CLIENT_WORK_ITEM_SCREENSHOTS_FLAG, false)
+            .unwrap();
+
+        let item = runtime.get_work_item(&root).await.unwrap();
+        assert!(!item.screenshots_available);
+        assert_eq!(
+            runtime.list_work_item_screenshots(&root).await.unwrap_err().code(),
+            tonic::Code::Unimplemented
+        );
+        assert_eq!(
+            runtime
+                .get_work_item_screenshot(&root, &attachment.id)
+                .await
+                .unwrap_err()
+                .code(),
+            tonic::Code::Unimplemented
+        );
     }
 }
 

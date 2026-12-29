@@ -52,36 +52,16 @@ struct ChatImagePreview: Identifiable {
 struct ChatImagePreviewSheet: View {
     let preview: ChatImagePreview
     @Environment(\.dismiss) private var dismiss
-    @State private var scale: CGFloat = 1
-    @GestureState private var pinch: CGFloat = 1
 
     var body: some View {
         NavigationStack {
-            GeometryReader { geometry in
-                ScrollView([.horizontal, .vertical]) {
-                    DecodedImage(data: preview.data, maxPixelSize: 4096)
-                        .frame(
-                            width: geometry.size.width * Self.clamped(scale * pinch),
-                            height: geometry.size.height * Self.clamped(scale * pinch)
-                        )
-                        .onTapGesture(count: 2) { scale = scale > 1 ? 1 : 2.5 }
+            ZoomableImageView(data: preview.data)
+                .toolbar {
+                    ToolbarItem(placement: .confirmationAction) {
+                        Button("Done") { dismiss() }
+                    }
                 }
-                .gesture(
-                    MagnifyGesture()
-                        .updating($pinch) { value, state, _ in state = value.magnification }
-                        .onEnded { value in scale = Self.clamped(scale * value.magnification) }
-                )
-            }
-            .toolbar {
-                ToolbarItem(placement: .confirmationAction) {
-                    Button("Done") { dismiss() }
-                }
-            }
         }
-    }
-
-    private static func clamped(_ scale: CGFloat) -> CGFloat {
-        min(max(scale, 1), 5)
     }
 }
 
