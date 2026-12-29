@@ -15,12 +15,32 @@ struct TokenUsageStageCoverageNote: Equatable {
 }
 
 enum TokenUsageStageFormatter {
+    static func hasCreditDerivedUsd(_ report: TokenUsageStageBreakdownReport) -> Bool {
+        !report.overall.creditDerivedUsd.isEmpty
+            || report.buckets.contains { !$0.measurement.creditDerivedUsd.isEmpty }
+            || report.stages.contains {
+                !$0.measurement.creditDerivedUsd.isEmpty
+                    || $0.drivers.contains { !$0.measurement.creditDerivedUsd.isEmpty }
+            }
+            || (report.waste.map(wasteHasCreditDerivedUsd) ?? false)
+    }
+
+    static func wasteHasCreditDerivedUsd(_ waste: UsageWasteBreakdown) -> Bool {
+        !waste.total.creditDerivedUsd.isEmpty
+            || waste.categories.contains {
+                !$0.measurement.creditDerivedUsd.isEmpty
+                    || $0.endReasons.contains { !$0.measurement.creditDerivedUsd.isEmpty }
+                    || $0.items.contains { !$0.measurement.creditDerivedUsd.isEmpty }
+            }
+    }
+
     static func coverageNote(
         _ report: TokenUsageStageBreakdownReport,
         estimateRequested: Bool
     ) -> TokenUsageStageCoverageNote {
         let unmeasured = report.coverage.runsUnmeasured
         let credit = report.coverage.runsExcludedCreditBilled
+        let hasDerived = hasCreditDerivedUsd(report)
         var reasons: [String] = []
         if report.truncated {
             reasons.append("The engine stopped aggregating before the end of this range, so more runs exist than are counted here.")
@@ -37,10 +57,15 @@ enum TokenUsageStageFormatter {
         if report.overall.tokensPartial {
             reasons.append("Some runs recorded only some token classes, so their totals are floors.")
         }
-        let exclusions = "Excluded from every figure: \(countPhrase(unmeasured, "unmeasured run")) (no recorded tokens) and \(countPhrase(credit, "credit-billed (Kiro) run")) (billed in credits, not tokens)."
+        let exclusions = hasDerived
+            ? "Excluded from every figure: \(countPhrase(unmeasured, "unmeasured run")) (no recorded tokens). \(countPhrase(credit, "credit-billed (Kiro) run")) (billed in credits, not tokens): excluded from tokens. Kiro runs with recorded credits are included in dollars as a derived value; runs without recorded credits are not priced."
+            : "Excluded from every figure: \(countPhrase(unmeasured, "unmeasured run")) (no recorded tokens) and \(countPhrase(credit, "credit-billed (Kiro) run")) (billed in credits, not tokens)."
         var footnotes: [String] = []
         if estimateRequested {
             footnotes.append("USD figures are estimates from a rate table, not billing.")
+            if hasDerived {
+                footnotes.append("Kiro credits are valued at a configured per-credit rate as a derived view, not billing truth or token list pricing.")
+            }
             // The per-model notice says this in more detail when it can.
             if !report.pricingGaps.isEmpty && TokenUsageUnpricedNotice.lines(report.coverage.byDriver).isEmpty {
                 footnotes.append("USD estimate leaves out runs on: \(report.pricingGaps.joined(separator: ", ")) (no complete price).")
@@ -75,7 +100,11 @@ enum TokenUsageStageFormatter {
             guard measurement.estimatedUsdPartial else { return "—" }
             return share.map { "not priced (\($0))" } ?? "not priced"
         }
-        let amount = TokenUsageFormatter.usdAmount(estimated)
+        let amount = TokenUsageFormatter.applyCreditDerivedLabel(
+            base: TokenUsageFormatter.usdAmount(estimated),
+            estimated: estimated,
+            creditDerived: measurement.creditDerivedUsd
+        )
         guard measurement.estimatedUsdPartial else { return amount }
         let unit = spelledOut ? " of tokens" : ""
         return share.map { "≥ \(amount) (excl. \($0)\(unit))" } ?? "≥ \(amount)"
@@ -128,7 +157,10 @@ struct TokenUsageByStageView: View {
     }
 
     private var usdWidth: CGFloat {
-        report?.overall.estimatedUsdPartial == true ? Column.usdMinimum : Column.usd
+        if let report, TokenUsageStageFormatter.hasCreditDerivedUsd(report) {
+            return Column.usdDerived
+        }
+        return report?.overall.estimatedUsdPartial == true ? Column.usdMinimum : Column.usd
     }
 
     private enum Column {
@@ -138,6 +170,8 @@ struct TokenUsageByStageView: View {
         static let usd: CGFloat = 112
         /// Room for the "≥" mark and the excluded share.
         static let usdMinimum: CGFloat = 196
+        /// Room for derived Kiro credit-to-dollar labels alongside estimates.
+        static let usdDerived: CGFloat = 320
     }
 
     var body: some View {

@@ -2051,6 +2051,37 @@ final class TokenUsageByStageTests: XCTestCase {
         XCTAssertEqual(report.coverage.runsUnmeasured, 1)
         XCTAssertFalse(report.truncated)
     }
+
+    func testByStageDerivedKiroUsdLabelsPartialMarkerAndCoverageNote() {
+        // Without creditDerivedUsd, today's wording is preserved.
+        let absentReport = TokenUsageByStageFixtures.report(.partial)
+        let absentNote = TokenUsageStageFormatter.coverageNote(absentReport, estimateRequested: true)
+        XCTAssertTrue(absentNote.exclusions.hasPrefix("Excluded from every figure:"))
+        XCTAssertTrue(absentNote.exclusions.contains("and 12 credit-billed (Kiro) runs (billed in credits, not tokens)."))
+
+        let derived = CreditUsdDerivation(unit: "kiro_credit", credits: 4, usdPerCredit: 0.04, usd: 0.16)
+        var kiroOnly = TokenUsageByStageFixtures.measurement(tokens: 0, runs: 0, creditBilled: 1)
+        kiroOnly.estimatedUsd = 0.16
+        kiroOnly.creditDerivedUsd = [derived]
+        XCTAssertEqual(TokenUsageStageFormatter.usdText(kiroOnly), "≈ $0.16 (4 credits at $0.04/credit)")
+
+        kiroOnly.estimatedUsdPartial = true
+        XCTAssertEqual(TokenUsageStageFormatter.usdText(kiroOnly), "≥ ≈ $0.16 (4 credits at $0.04/credit)")
+
+        var mixed = TokenUsageByStageFixtures.measurement(tokens: 1_000_000, runs: 2, creditBilled: 1)
+        mixed.estimatedUsd = 3.36
+        mixed.creditDerivedUsd = [derived]
+        XCTAssertEqual(
+            TokenUsageStageFormatter.usdText(mixed),
+            "est. $3.36 (includes derived: ≈ $0.16 (4 credits at $0.04/credit))"
+        )
+
+        var derivedReport = TokenUsageByStageFixtures.report(.partial)
+        derivedReport.overall.creditDerivedUsd = [derived]
+        let derivedNote = TokenUsageStageFormatter.coverageNote(derivedReport, estimateRequested: true)
+        XCTAssertTrue(derivedNote.exclusions.contains("Kiro runs with recorded credits are included in dollars as a derived value; runs without recorded credits are not priced."))
+        XCTAssertTrue(derivedNote.footnotes.contains { $0.contains("configured per-credit rate as a derived view") })
+    }
 }
 
 // Paged replies. Here rather than in their own file for the same shard reason.
@@ -2422,5 +2453,30 @@ extension TokenUsageTreeBuilderTests {
         state.paging.receive(try page(node, 500, 100, 700), requestId: "rest")
         XCTAssertEqual(state.paging.loaded[node]?.count, 600)
         XCTAssertNil(state.paging.followUp(for: node))
+    }
+
+    func testBreakdownTreePropagatesCreditDerivedUsdForRunsAndMeasurements() throws {
+        let derived = CreditUsdDerivation(unit: "kiro_credit", credits: 4, usdPerCredit: 0.04, usd: 0.16)
+        var task = sampleChainRoot()
+        task.revisions = []
+        task.direct.estimatedUsd = 2.16
+        task.direct.creditDerivedUsd = [derived]
+        task.executions[0].measurement.estimatedUsd = 0.16
+        task.executions[0].measurement.creditDerivedUsd = [derived]
+        task.executions[0].runs[0].estimatedUsd = 0.16
+        task.executions[0].runs[0].creditDerivedUsd = derived
+        let nodes = TokenUsageTree.build(sampleReport(tasks: [task]))
+        let taskNode = try XCTUnwrap(nodes.first)
+        XCTAssertEqual(taskNode.creditDerivedUsd, [derived])
+        XCTAssertEqual(
+            TokenUsageFormatter.usd(node: taskNode)?.display,
+            "est. $2.16 (includes derived: ≈ $0.16 (4 credits at $0.04/credit))"
+        )
+        let runNode = try XCTUnwrap(taskNode.children?.first?.children?.first)
+        XCTAssertEqual(runNode.creditDerivedUsd, [derived])
+        XCTAssertEqual(
+            TokenUsageFormatter.usd(node: runNode)?.display,
+            "≈ $0.16 (4 credits at $0.04/credit)"
+        )
     }
 }

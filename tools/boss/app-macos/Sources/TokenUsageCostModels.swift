@@ -152,6 +152,8 @@ struct CostCreditTopRow: Codable, Equatable, Hashable, Sendable, Identifiable {
     var startedAtEpochS: Int64?
     var providerCredits: RunProviderCredits?
     var unpriceableCause: String?
+    /// USD derived from this run's recorded credits at the configured rate.
+    var creditDerivedUsd: CreditUsdDerivation? = nil
     var caveats: [UsageCaveat]
 
     var id: String { runId }
@@ -170,6 +172,7 @@ struct CostCreditTopRow: Codable, Equatable, Hashable, Sendable, Identifiable {
         startedAtEpochS: Int64? = nil,
         providerCredits: RunProviderCredits? = nil,
         unpriceableCause: String? = nil,
+        creditDerivedUsd: CreditUsdDerivation? = nil,
         caveats: [UsageCaveat] = []
     ) {
         self.executionId = executionId
@@ -185,6 +188,7 @@ struct CostCreditTopRow: Codable, Equatable, Hashable, Sendable, Identifiable {
         self.startedAtEpochS = startedAtEpochS
         self.providerCredits = providerCredits
         self.unpriceableCause = unpriceableCause
+        self.creditDerivedUsd = creditDerivedUsd
         self.caveats = caveats
     }
 
@@ -203,6 +207,7 @@ struct CostCreditTopRow: Codable, Equatable, Hashable, Sendable, Identifiable {
         startedAtEpochS = try c.decodeIfPresent(Int64.self, forKey: .startedAtEpochS)
         providerCredits = try c.decodeIfPresent(RunProviderCredits.self, forKey: .providerCredits)
         unpriceableCause = try c.decodeIfPresent(String.self, forKey: .unpriceableCause)
+        creditDerivedUsd = try c.decodeIfPresent(CreditUsdDerivation.self, forKey: .creditDerivedUsd)
         caveats = try c.decodeIfPresent([UsageCaveat].self, forKey: .caveats) ?? []
     }
 }

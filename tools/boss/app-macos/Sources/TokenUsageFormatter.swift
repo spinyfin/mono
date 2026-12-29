@@ -293,7 +293,8 @@ enum TokenUsageFormatter {
             unpricedCauses: node.unpricedCauses,
             unpricedShare: node.unpricedTokenShare,
             subscriptionEstimated: node.measurement?.subscriptionEstimatedUsd
-                ?? (node.caveats.contains { $0.code == "subscription_estimate" } ? node.estimatedUsd : nil)
+                ?? (node.caveats.contains { $0.code == "subscription_estimate" } ? node.estimatedUsd : nil),
+            creditDerived: node.creditDerivedUsd
         )
     }
 
@@ -304,8 +305,26 @@ enum TokenUsageFormatter {
             unpriceableCause: nil,
             unpricedCauses: measurement.unpricedCauses,
             unpricedShare: measurement.unpricedTokenShare,
-            subscriptionEstimated: measurement.subscriptionEstimatedUsd
+            subscriptionEstimated: measurement.subscriptionEstimatedUsd,
+            creditDerived: measurement.creditDerivedUsd
         )
+    }
+
+    /// Replace `base` with the derived label when the whole dollar figure comes
+    /// from credit conversion, otherwise append `(includes derived: ...)`.
+    static func applyCreditDerivedLabel(
+        base: String,
+        estimated: Double,
+        creditDerived: [CreditUsdDerivation],
+        unit: String = ""
+    ) -> String {
+        guard !creditDerived.isEmpty else { return base + unit }
+        let labels = creditDerived.map(\.label).joined(separator: "; ")
+        let derivedUsd = creditDerived.reduce(0.0) { $0 + $1.usd }
+        if abs(estimated - derivedUsd) <= 1e-9 {
+            return labels + unit
+        }
+        return base + unit + " (includes derived: \(labels))"
     }
 
     static func usd(
@@ -315,10 +334,16 @@ enum TokenUsageFormatter {
         unpricedCauses: [UnpricedCauseCount] = [],
         unpricedShare: Double? = nil,
         subscriptionEstimated: Double? = nil,
+        creditDerived: [CreditUsdDerivation] = [],
         unit: String = ""
     ) -> Figure? {
         if let estimated {
-            var text = usdAmount(estimated) + unit
+            var text = applyCreditDerivedLabel(
+                base: usdAmount(estimated),
+                estimated: estimated,
+                creditDerived: creditDerived,
+                unit: unit
+            )
             if let subscriptionEstimated {
                 if unit.isEmpty {
                     text += String(

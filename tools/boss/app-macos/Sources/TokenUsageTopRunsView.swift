@@ -41,6 +41,15 @@ struct TokenUsageTopRunsView: View {
     /// Asked to fetch a ranked run the Breakdown has not loaded.
     var onSelectRun: ((String) -> Void)? = nil
 
+    static func creditUsdColumnWidth(rows: [CostCreditTopRow], estimateUsd: Bool) -> (min: CGFloat, ideal: CGFloat) {
+        guard estimateUsd else { return (1, 1) }
+        return rows.contains { $0.creditDerivedUsd != nil } ? (220, 280) : (90, 160)
+    }
+
+    private var creditUsdColumnWidth: (min: CGFloat, ideal: CGFloat) {
+        Self.creditUsdColumnWidth(rows: report?.creditRows ?? [], estimateUsd: estimateUsd)
+    }
+
     @State private var selection: Set<String> = []
 
     var body: some View {
@@ -178,7 +187,7 @@ struct TokenUsageTopRunsView: View {
                 EmptyView()
             }
         }
-        .width(min: estimateUsd ? 90 : 1, ideal: estimateUsd ? 160 : 1)
+        .width(min: creditUsdColumnWidth.min, ideal: creditUsdColumnWidth.ideal)
     }
 
     // The columns that answer "what was it and what did it cost" come first, so
@@ -386,8 +395,14 @@ struct TokenUsageTopRunsView: View {
                     .font(.caption)
                     .foregroundStyle(.orange)
             }
-            if estimateUsd, report.rows.contains(where: { $0.estimatedUsd != nil }) {
+            let hasDerivedCredits = report.creditRows.contains { $0.creditDerivedUsd != nil }
+            if estimateUsd, report.rows.contains(where: { $0.estimatedUsd != nil }) || hasDerivedCredits {
                 Text("USD figures are estimates from a rate table, not billing.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+            if estimateUsd, hasDerivedCredits {
+                Text("Kiro credits are valued at a configured per-credit rate as a derived view, not billing truth or token list pricing.")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }

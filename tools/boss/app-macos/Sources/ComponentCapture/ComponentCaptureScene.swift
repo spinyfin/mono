@@ -137,6 +137,7 @@ enum ComponentCaptureRegistry {
         CoordinatorChatSelectionQuoteComponentScene.scene,
         TokenUsageComponentScene.scene,
         TokenUsageBreakdownComponentScene.scene,
+        TokenUsageKiroDerivedComponentScene.scene,
         OperatorQuestionKindsComponentScene.scene,
         HumanGateQuestionComponentScene.scene,
         CoordinatorChatGrowingRowsComponentScene.scene,

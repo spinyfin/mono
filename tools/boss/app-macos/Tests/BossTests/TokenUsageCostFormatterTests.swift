@@ -15,6 +15,36 @@ final class TokenUsageCostFormatterTests: XCTestCase {
         XCTAssertEqual(TokenUsageFormatter.caveatLabel(code: "metered_usage", detail: nil), "metered tokens")
     }
 
+    @MainActor
+    func testLegacySubscriptionInspectorKeepsItsOriginalDollarText() {
+        var subscription = measurement(usd: 2.4)
+        subscription.subscriptionEstimatedUsd = 2.4
+        XCTAssertEqual(TokenUsageInspector.usdFigure(subscription)?.display, "est. $2.40")
+        subscription.creditDerivedUsd = [CreditUsdDerivation(unit: "kiro_credit", credits: 4, usdPerCredit: 0.04, usd: 0.16)]
+        subscription.estimatedUsd = 2.56
+        XCTAssertEqual(TokenUsageInspector.usdFigure(subscription)?.display, "est. $2.56 (includes derived: ≈ $0.16 (4 credits at $0.04/credit))")
+    }
+
+    @MainActor
+    func testCreditDollarColumnOnlyWidensForDerivedRows() {
+        let legacy = CostCreditTopRow(
+            executionId: "execution", runId: "run", workItemId: "work", shortId: nil,
+            kind: "implementation", name: "Credit run", status: "completed", driver: "kiro",
+            providerCredits: RunProviderCredits(unit: "kiro_credit", main: nil, auxiliary: nil, delegated: nil, basis: nil)
+        )
+        let narrow = TokenUsageTopRunsView.creditUsdColumnWidth(rows: [legacy], estimateUsd: true)
+        XCTAssertEqual(narrow.min, 90)
+        XCTAssertEqual(narrow.ideal, 160)
+        var derived = legacy
+        derived.creditDerivedUsd = CreditUsdDerivation(unit: "kiro_credit", credits: 4, usdPerCredit: 0.04, usd: 0.16)
+        let wide = TokenUsageTopRunsView.creditUsdColumnWidth(rows: [legacy, derived], estimateUsd: true)
+        XCTAssertEqual(wide.min, 220)
+        XCTAssertEqual(wide.ideal, 280)
+        let hidden = TokenUsageTopRunsView.creditUsdColumnWidth(rows: [derived], estimateUsd: false)
+        XCTAssertEqual(hidden.min, 1)
+        XCTAssertEqual(hidden.ideal, 1)
+    }
+
     // MARK: - Fixtures
 
     private func topRow(
@@ -926,6 +956,76 @@ final class TokenUsageCostFormatterTests: XCTestCase {
         claudePlusGrok.unpricedCauses = [UnpricedCauseCount(cause: "subscription_unpriced", runs: 1)]
         let mixedDrivers = TokenUsageFormatter.workItemCostSummary(report(overall: claudePlusGrok), estimateUsd: true)
         XCTAssertEqual(mixedDrivers.usd?.display, "est. $1.25")
+    }
+
+    func testTopCreditRunAndWorkItemCostShowDerivedKiroDollars() throws {
+        let derived = CreditUsdDerivation(unit: "kiro_credit", credits: 4, usdPerCredit: 0.04, usd: 0.16)
+        let rowJson: [String: Any] = [
+            "execution_id": "exec_k",
+            "run_id": "run_k",
+            "work_item_id": "task_k",
+            "kind": "chore_implementation",
+            "name": "Kiro run",
+            "status": "completed",
+            "driver": "kiro",
+            "provider_credits": ["unit": "kiro_credit", "main": 4.0],
+            "credit_derived_usd": [
+                "unit": "kiro_credit",
+                "credits": 4.0,
+                "usd_per_credit": 0.04,
+                "usd": 0.16,
+            ],
+        ]
+        let decoder = JSONDecoder()
+        decoder.keyDecodingStrategy = .convertFromSnakeCase
+        let row = try decoder.decode(CostCreditTopRow.self, from: JSONSerialization.data(withJSONObject: rowJson))
+        XCTAssertEqual(
+            TokenUsageFormatter.topCreditRunUsd(row, requested: true)?.display,
+            "≈ $0.16 (4 credits at $0.04/credit)"
+        )
+        XCTAssertNil(TokenUsageFormatter.topCreditRunUsd(row, requested: false))
+
+        // Absent field still renders existing unpriced label.
+        let legacyRow = CostCreditTopRow(
+            executionId: "exec_old",
+            runId: "run_old",
+            workItemId: "task_old",
+            kind: "chore_implementation",
+            name: "Old engine row",
+            status: "completed",
+            driver: "kiro",
+            unpriceableCause: "credit_billed_unpriced"
+        )
+        XCTAssertNil(legacyRow.creditDerivedUsd)
+        XCTAssertEqual(
+            TokenUsageFormatter.topCreditRunUsd(legacyRow, requested: true)?.display,
+            "— unpriced (billed in credits)"
+        )
+
+        // Kiro-only work item (with partial flag).
+        var kiroOnly = measurement(
+            input: nil, output: nil, cacheWrite: nil, cacheRead: nil,
+            total: 0, measured: 0, runsTotal: 1, usd: 0.16, usdPartial: true
+        )
+        kiroOnly.runsExcludedCreditBilled = 1
+        kiroOnly.creditDerivedUsd = [derived]
+        let kiroSummary = TokenUsageFormatter.workItemCostSummary(report(overall: kiroOnly), estimateUsd: true)
+        XCTAssertEqual(
+            kiroSummary.usd?.display,
+            "≥ ≈ $0.16 (4 credits at $0.04/credit) (some usage not priced)"
+        )
+        XCTAssertTrue(kiroSummary.notes.contains { $0.contains("configured per-credit rate as a derived view") })
+
+        // Mixed work item.
+        var mixed = measurement(usd: 2.16, usdPartial: false)
+        mixed.runsTotal = 3
+        mixed.runsExcludedCreditBilled = 1
+        mixed.creditDerivedUsd = [derived]
+        let mixedSummary = TokenUsageFormatter.workItemCostSummary(report(overall: mixed), estimateUsd: true)
+        XCTAssertEqual(
+            mixedSummary.usd?.display,
+            "est. $2.16 (includes derived: ≈ $0.16 (4 credits at $0.04/credit))"
+        )
     }
 
     private func focusJumpQuery() -> TokenUsageQuery {

@@ -63,4 +63,20 @@ final class TokenUsageWasteTests: XCTestCase {
         XCTAssertEqual(TokenUsageWasteFormatter.tokensText(none), "0")
         XCTAssertEqual(TokenUsageWasteFormatter.tokensText(unmeasured), "—")
     }
+
+    func testExclusionsNoteReflectsCreditDerivedUsd() {
+        let coverage = UsageCoverage(
+            runsComplete: 10, runsPartial: 0, runsTotal: 14,
+            runsUnmeasured: 2, runsZero: 0, byCaveat: [], notes: [],
+            runsPriceable: 10, runsExcludedCreditBilled: 2
+        )
+        XCTAssertEqual(
+            TokenUsageWasteFormatter.exclusions(coverage),
+            "Left out of tokens, shares and USD, though counted under Runs: unmeasured runs (no recorded tokens): 2; credit-billed (Kiro) runs: 2."
+        )
+        XCTAssertEqual(
+            TokenUsageWasteFormatter.exclusions(coverage, creditDerivedUsd: true),
+            "Left out of tokens and shares, though counted under Runs: unmeasured runs (no recorded tokens): 2 (also left out of USD); credit-billed (Kiro) runs: 2 (excluded from tokens and shares). Kiro runs with recorded credits are included in dollars as a derived value; runs without recorded credits are not priced."
+        )
+    }
 }

@@ -30,7 +30,10 @@ struct TokenUsageWasteView: View {
     }
 
     private var usdWidth: CGFloat {
-        report?.overall.estimatedUsdPartial == true ? Column.usdMinimum : Column.usd
+        if let report, TokenUsageStageFormatter.hasCreditDerivedUsd(report) {
+            return Column.usdDerived
+        }
+        return report?.overall.estimatedUsdPartial == true ? Column.usdMinimum : Column.usd
     }
 
     private enum Column {
@@ -40,6 +43,8 @@ struct TokenUsageWasteView: View {
         static let usd: CGFloat = 112
         /// Room for the "≥" mark and the excluded share.
         static let usdMinimum: CGFloat = 196
+        /// Room for derived Kiro credit-to-dollar labels alongside estimates.
+        static let usdDerived: CGFloat = 320
     }
 
     var body: some View {
@@ -55,7 +60,7 @@ struct TokenUsageWasteView: View {
                     content(report, waste: waste)
                 }
                 Divider()
-                footer(note, coverage: report.coverage, waste: waste)
+                footer(note, report: report, waste: waste)
             } else {
                 placeholder
             }
@@ -290,16 +295,19 @@ struct TokenUsageWasteView: View {
 
     private func footer(
         _ note: TokenUsageStageCoverageNote,
-        coverage: UsageCoverage,
+        report: TokenUsageStageBreakdownReport,
         waste: UsageWasteBreakdown
     ) -> some View {
         VStack(alignment: .leading, spacing: 4) {
             if estimateUsd {
-                TokenUsageUnpricedNotice(drivers: coverage.byDriver)
+                TokenUsageUnpricedNotice(drivers: report.coverage.byDriver)
             }
             Text("Each run is counted in at most one category, taking the first that applies from the top.")
                 .font(.caption)
-            Text(TokenUsageWasteFormatter.exclusions(coverage))
+            Text(TokenUsageWasteFormatter.exclusions(
+                report.coverage,
+                creditDerivedUsd: TokenUsageStageFormatter.hasCreditDerivedUsd(report)
+            ))
                 .font(.caption)
             ForEach(waste.notes.map(\.detail) + note.footnotes, id: \.self) { line in
                 Text(line)
@@ -355,8 +363,11 @@ enum TokenUsageWasteFormatter {
 
     /// Run counts include the runs that carry no token figure, so say which
     /// columns leave them out.
-    static func exclusions(_ coverage: UsageCoverage) -> String {
-        "Left out of tokens, shares and USD, though counted under Runs: unmeasured runs (no recorded tokens): \(coverage.runsUnmeasured); credit-billed (Kiro) runs: \(coverage.runsExcludedCreditBilled)."
+    static func exclusions(_ coverage: UsageCoverage, creditDerivedUsd: Bool = false) -> String {
+        if creditDerivedUsd {
+            return "Left out of tokens and shares, though counted under Runs: unmeasured runs (no recorded tokens): \(coverage.runsUnmeasured) (also left out of USD); credit-billed (Kiro) runs: \(coverage.runsExcludedCreditBilled) (excluded from tokens and shares). Kiro runs with recorded credits are included in dollars as a derived value; runs without recorded credits are not priced."
+        }
+        return "Left out of tokens, shares and USD, though counted under Runs: unmeasured runs (no recorded tokens): \(coverage.runsUnmeasured); credit-billed (Kiro) runs: \(coverage.runsExcludedCreditBilled)."
     }
 }
 
