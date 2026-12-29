@@ -671,61 +671,6 @@ fn board_projection_snapshot_preserves_cached_runtime_expiry() {
 }
 
 #[test]
-fn board_projection_upgrade_replaces_broad_triggers_and_preserves_watermark() {
-    let (_dir, path) = disk_db_path("projection-trigger-upgrade");
-    let db = crate::test_support::open_with_cached_schema(path.clone()).unwrap();
-    let product = make_revision_product(&db, "upgrade");
-    let root = create_test_chore_manual(&db, product, "root").id;
-    let conn = db.connect().unwrap();
-    conn.execute_batch(
-        "DROP TRIGGER board_changes_tasks_UPDATE;
-        CREATE TRIGGER board_changes_tasks_UPDATE AFTER UPDATE ON tasks BEGIN
-            INSERT INTO board_changes(source) VALUES ('tasks');
-        END;
-        DROP TRIGGER board_changes_pr_review_guide_revision_heads_INSERT;
-        DROP TABLE dispatch_start_failures;
-        DROP TRIGGER review_driver_execution_wait_epoch; ALTER TABLE work_executions DROP COLUMN dispatch_not_before_source;
-        DROP TABLE schema_migrations;
-        INSERT OR REPLACE INTO metadata VALUES ('schema_version', '57');",
-    )
-    .unwrap();
-    let before: u64 = conn
-        .query_row("SELECT MAX(sequence) FROM board_changes", [], |row| row.get(0))
-        .unwrap();
-    drop(conn);
-    drop(db);
-    let db = crate::test_support::open_with_cached_schema(path.clone()).unwrap();
-    let conn = db.connect().unwrap();
-    let after: u64 = conn
-        .query_row("SELECT MAX(sequence) FROM board_changes", [], |row| row.get(0))
-        .unwrap();
-    assert_eq!(before, after);
-    conn.execute("UPDATE tasks SET name = 'changed' WHERE id = ?1", [&root])
-        .unwrap();
-    let item: String = conn
-        .query_row(
-            "SELECT item_id FROM board_changes WHERE sequence > ?1",
-            [before],
-            |row| row.get(0),
-        )
-        .unwrap();
-    assert_eq!(item, root);
-    conn.execute(
-        "INSERT INTO pr_review_guide_revision_heads VALUES (?1, 'pr', 'head', 'revision', 1)",
-        [&root],
-    )
-    .unwrap();
-    let item: String = conn
-        .query_row(
-            "SELECT item_id FROM board_changes ORDER BY sequence DESC LIMIT 1",
-            [],
-            |row| row.get(0),
-        )
-        .unwrap();
-    assert_eq!(item, root);
-}
-
-#[test]
 fn wait_inputs_refresh_the_board_after_attention_pause_parking_and_batch_writes() {
     let db = crate::test_support::open_with_cached_schema(temp_db_path("projection-waits")).unwrap();
     let product = make_revision_product(&db, "waits");

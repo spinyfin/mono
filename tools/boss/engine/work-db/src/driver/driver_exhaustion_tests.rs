@@ -589,28 +589,6 @@ fn short_rate_limit_delays_without_exhaustion_or_retry_charge() {
 }
 
 #[test]
-fn provider_cause_migration_upgrades_existing_database() {
-    let (_dir, db) = open_db();
-    let path = db.path().to_path_buf();
-    {
-        let conn = db.connect().unwrap();
-        conn.execute_batch(
-            "DROP TRIGGER post_start_terminal_insert;
-            DROP TRIGGER post_start_execution_classification;
-            ALTER TABLE work_executions DROP COLUMN terminal_cause;
-            ALTER TABLE work_executions DROP COLUMN provider_resume_id;
-            DELETE FROM schema_migrations WHERE id='20261202_0600_execution_provider_limit_cause';",
-        )
-        .unwrap();
-    }
-    drop(db);
-    let db = crate::test_support::open_with_cached_schema(path).unwrap();
-    let conn = db.connect().unwrap();
-    assert!(table_has_column(&conn, "work_executions", "terminal_cause").unwrap());
-    assert!(table_has_column(&conn, "work_executions", "provider_resume_id").unwrap());
-}
-
-#[test]
 fn duplicate_provider_reports_adopt_one_successor() {
     let (_dir, db) = open_db();
     let product = create_test_product(&db);

@@ -49,53 +49,6 @@ mod tests {
     use crate::test_support::{create_ready_chore_execution, create_test_chore, create_test_product, open_db};
     use boss_protocol::DriverTrafficSplit;
 
-    fn mark_pending(db: &WorkDb) {
-        db.connect()
-            .unwrap()
-            .execute("DELETE FROM schema_migrations WHERE id = ?1", [MIGRATION_ID])
-            .unwrap();
-    }
-
-    #[test]
-    fn startup_preserves_three_way_settings_and_historical_decisions() {
-        let (_dir, db) = open_db();
-        let product = create_test_product(&db);
-        let chore = create_test_chore(&db, &product.id, "allocated before upgrade");
-        let execution = create_ready_chore_execution(&db, &chore.id);
-        let before = db.get_execution_driver_decision(&execution.id).unwrap().unwrap();
-        for (grok, claude, codex) in [(10, 60, 30), (100, 0, 0), (0, 0, 100), (0, 100, 0)] {
-            let raw = format!(r#"{{"grok":{grok},"claude":{claude},"codex":{codex}}}"#);
-            db.set_metadata("driver_traffic_split", &raw).unwrap();
-            db.connect()
-                .unwrap()
-                .execute(
-                    "UPDATE execution_driver_decisions SET split_at_decision = ?1 WHERE execution_id = ?2",
-                    params![raw, execution.id],
-                )
-                .unwrap();
-            mark_pending(&db);
-            db.init().unwrap();
-            let expected = DriverTrafficSplit::new(grok, claude, codex, 0);
-            assert_eq!(db.get_driver_traffic_split().unwrap(), expected);
-            let decision = db.get_execution_driver_decision(&execution.id).unwrap().unwrap();
-            assert_eq!(decision.split_at_decision, Some(expected));
-            assert_eq!(decision.driver, before.driver);
-            assert_eq!(decision.reason, before.reason);
-            for bucket in 0..100 {
-                let legacy_driver = if bucket < codex {
-                    "codex"
-                } else if bucket < codex + claude {
-                    "claude"
-                } else {
-                    "grok"
-                };
-                assert_eq!(expected.driver_for_bucket(bucket), legacy_driver);
-            }
-            db.init().unwrap();
-            assert_eq!(db.get_driver_traffic_split().unwrap(), expected);
-        }
-    }
-
     #[test]
     fn fresh_database_keeps_the_zero_share_default_without_storing_a_setting() {
         let (_dir, db) = open_db();
@@ -112,35 +65,6 @@ mod tests {
             )
             .unwrap();
         assert!(applied);
-    }
-
-    #[test]
-    fn existing_four_way_values_and_invalid_data_are_not_overwritten() {
-        let (_dir, db) = open_db();
-        for raw in [
-            r#"{"grok":10,"claude":20,"codex":30,"agy":40}"#,
-            r#"{"grok":0,"claude":100,"codex":0,"agy":null}"#,
-            "not json",
-            "null",
-            "[]",
-            "42",
-        ] {
-            db.set_metadata("driver_traffic_split", raw).unwrap();
-            mark_pending(&db);
-            db.init().unwrap();
-            assert_eq!(db.get_metadata("driver_traffic_split").unwrap().as_deref(), Some(raw));
-        }
-        for raw in [r#"{"grok":50,"claude":50,"codex":50}"#, r#"{"grok":0}"#] {
-            db.set_metadata("driver_traffic_split", raw).unwrap();
-            mark_pending(&db);
-            db.init().unwrap();
-            assert!(
-                db.get_driver_traffic_split()
-                    .unwrap_err()
-                    .to_string()
-                    .contains("persisted split")
-            );
-        }
     }
 
     #[test]

@@ -9,8 +9,13 @@ fn repeated_failures_surface_once_per_store_including_after_restart_and_dismissa
     let chore = create_test_chore_manual(&db, product.id, "Store maintenance");
     recorded_execution(&db, &chore.id, "remote", "/stores/mono", "mono");
     recorded_execution(&db, &chore.id, "remote", "/stores/mono", "mono");
+    sql(
+        &db,
+        "INSERT OR IGNORE INTO legacy_store_cleanups (host_id, repo_path) VALUES ('remote', '/stores/mono')",
+        [],
+    );
     drop(db);
-    let db = reapply_migration(&path);
+    let db = crate::test_support::open_with_cached_schema(path.clone()).unwrap();
     let repo = Path::new("/stores/mono");
     let kind = boss_engine_storage_values::attention_kinds::LEGACY_STORE_CLEANUP_FAILED_ATTENTION_KIND;
     for attempt in 1..=3 {
@@ -72,21 +77,6 @@ fn recorded_execution(db: &WorkDb, work_item_id: &str, host_id: &str, repo_path:
     execution.id
 }
 
-/// Forget the migration ran, as an engine that predates it would have left the
-/// database, then open it again so the upgrade runs.
-fn reapply_migration(path: &Path) -> WorkDb {
-    {
-        let conn = rusqlite::Connection::open(path).unwrap();
-        conn.execute_batch("DROP TABLE legacy_store_cleanups").unwrap();
-        conn.execute(
-            "DELETE FROM schema_migrations WHERE id LIKE '%legacy_store_cleanup'",
-            [],
-        )
-        .unwrap();
-    }
-    crate::test_support::open_with_cached_schema(path.to_path_buf()).unwrap()
-}
-
 fn report(archived: &[&str], forgotten: usize, kept: usize) -> LegacyCleanupReport {
     LegacyCleanupReport {
         found: forgotten + kept,
@@ -103,48 +93,6 @@ fn report(archived: &[&str], forgotten: usize, kept: usize) -> LegacyCleanupRepo
         kept: vec!["boss/exec_live".to_owned(); kept],
         operations: 2,
     }
-}
-
-#[test]
-fn the_upgrade_lists_each_store_the_engine_ever_used_once() {
-    let (_dir, path) = disk_db_path("legacy-store-cleanup-seed");
-    let db = crate::test_support::open_with_cached_schema(path.clone()).unwrap();
-    assert!(db.pending_legacy_store_cleanups(0).unwrap().is_empty(), "fresh install");
-    let product = create_test_product(&db);
-    let chore = create_test_chore_manual(&db, product.id, "dispatched twice");
-    recorded_execution(&db, &chore.id, "local", "/stores/mono", "mono");
-    recorded_execution(&db, &chore.id, "local", "/stores/mono", "mono");
-    recorded_execution(&db, &chore.id, "remote", "/stores/mono", "mono-remote");
-    recorded_execution(&db, &chore.id, "local", "/stores/other", "other");
-    drop(db);
-
-    let db = reapply_migration(&path);
-    let pending = db.pending_legacy_store_cleanups(0).unwrap();
-    let listed: Vec<_> = pending
-        .iter()
-        .map(|store| {
-            (
-                store.host_id.as_str(),
-                store.repo_path.to_str().unwrap(),
-                store.cube_repo_id.as_deref(),
-            )
-        })
-        .collect();
-    assert_eq!(
-        listed,
-        vec![
-            ("local", "/stores/mono", Some("mono")),
-            ("local", "/stores/other", Some("other")),
-            ("remote", "/stores/mono", Some("mono-remote")),
-        ]
-    );
-
-    // A store the engine starts using afterwards holds none of these names and
-    // is never listed.
-    recorded_execution(&db, &chore.id, "local", "/stores/new", "new");
-    drop(db);
-    let db = crate::test_support::open_with_cached_schema(path).unwrap();
-    assert_eq!(db.pending_legacy_store_cleanups(0).unwrap().len(), 3);
 }
 
 #[test]

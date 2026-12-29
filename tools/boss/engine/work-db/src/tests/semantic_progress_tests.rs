@@ -199,22 +199,3 @@ fn confirmation_success_is_durable_and_cannot_be_rearmed_by_a_spawn_retry() {
     assert!(!db.prompt_confirmation_pending(&execution).unwrap());
     assert!(db.prompt_acceptance_recorded(&execution).unwrap());
 }
-
-#[test]
-fn upgrading_existing_runs_does_not_arm_prompt_confirmation() {
-    let (_dir, path) = disk_db_path("prompt-confirmation-upgrade");
-    let db = crate::test_support::open_with_cached_schema(path.clone()).unwrap();
-    let execution = started_execution(&db);
-    db.record_semantic_progress(&execution, &session_start()).unwrap();
-    db.connect()
-        .unwrap()
-        .execute_batch(
-            "ALTER TABLE work_runs DROP COLUMN prompt_confirmed;
-         DELETE FROM schema_migrations WHERE id = '20261110_2300_prompt_confirmation';",
-        )
-        .unwrap();
-    drop(db);
-    let db = crate::test_support::open_with_cached_schema(path.clone()).unwrap();
-    assert!(!db.prompt_confirmation_pending(&execution).unwrap());
-    assert!(!db.prompt_acceptance_recorded(&execution).unwrap());
-}

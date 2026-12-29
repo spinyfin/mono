@@ -288,23 +288,6 @@ fn mixed_verdict_files_ordinary_revision_and_one_scope_decision() {
             .iter()
             .all(|snapshot| snapshot.work_item_id != decision_id)
     );
-    raw(&db)
-        .execute(
-            "DELETE FROM schema_migrations WHERE id = '20261202_0929_review_scope_unbind_chores'",
-            [],
-        )
-        .unwrap();
-    let upgraded = crate::work::test_support::open_with_cached_schema(db.path().to_path_buf()).unwrap();
-    assert_eq!(read_task(&upgraded, &decision_id).pr_url, None);
-    assert_eq!(read_task(&upgraded, &root_id).pr_url.as_deref(), Some(super::PR_URL));
-    assert!(read_task(&upgraded, &decision_id).operator_question.is_some());
-    assert!(
-        upgraded
-            .list_product_pr_ci_snapshots(&owner.product_id, &root_id)
-            .unwrap()
-            .iter()
-            .all(|snapshot| snapshot.work_item_id != decision_id)
-    );
     assert_eq!(
         decision.origin_task_short_id, owner.short_id,
         "the decision task row records the owning work item"

@@ -6,8 +6,6 @@ use rusqlite::{Connection, Transaction};
 
 pub(super) struct Migration {
     pub id: String,
-    // Only the frozen integer history has a version. New entries use None.
-    pub legacy_version: Option<u32>,
     pub apply: fn(&Connection) -> Result<()>,
 }
 
@@ -32,8 +30,9 @@ fn record(conn: &Connection, id: &str) -> Result<()> {
 }
 
 /// The caller commits only after all migrations and startup data succeed.
-/// Bootstrap is permitted only when no ledger exists, never on ordinary opens.
-pub(super) fn apply(tx: &Transaction<'_>, migrations: &[Migration], legacy: Option<u32>) -> Result<()> {
+/// The opener records a fresh ledger or refuses a database below the floor;
+/// this never seeds from an integer schema version.
+pub(super) fn apply(tx: &Transaction<'_>, migrations: &[Migration]) -> Result<()> {
     let mut known = BTreeMap::new();
     for migration in migrations {
         ensure!(
@@ -41,22 +40,6 @@ pub(super) fn apply(tx: &Transaction<'_>, migrations: &[Migration], legacy: Opti
             "duplicate database migration id: {}",
             migration.id
         );
-    }
-    if let Some(version) = legacy {
-        let last = migrations.iter().filter_map(|m| m.legacy_version).max().unwrap_or(0);
-        ensure!(
-            version <= last,
-            "database schema version {version} is newer than this engine's last known integer version {last}; upgrade the engine"
-        );
-        tx.execute_batch(CREATE_LEDGER)?;
-        for migration in known.values() {
-            if migration.legacy_version.is_some_and(|v| v <= version) {
-                record(tx, &migration.id)?;
-            }
-        }
-        // A pre-ledger binary must reject this DB as unversioned rather than
-        // accepting a stale integer and writing against an unfamiliar schema.
-        tx.execute("DELETE FROM metadata WHERE key = 'schema_version'", [])?;
     }
     let applied = applied(tx)?;
     let unknown: Vec<_> = applied.iter().filter(|id| !known.contains_key(id.as_str())).collect();

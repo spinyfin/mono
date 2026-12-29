@@ -523,13 +523,3 @@ pub(super) fn migrate_followup_materializations(conn: &Connection) -> Result<()>
     )?;
     install_followup_proposals_trigger(conn, true)
 }
-
-#[cfg(test)]
-pub(crate) fn restore_pre_audit_triggers_for_upgrade_test(conn: &Connection) {
-    conn.execute_batch(TASK_OVERRIDE_TRIGGERS_SQL).unwrap();
-    conn.execute(
-        "DELETE FROM schema_migrations WHERE id = '20261204_2310_preserve_gatekeeper_questions'",
-        [],
-    )
-    .unwrap();
-}

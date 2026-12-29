@@ -1586,47 +1586,6 @@ fn the_views_classify_a_stuck_state_the_way_the_stuck_report_does() {
 }
 
 #[test]
-fn the_migrations_are_idempotent_and_repair_a_database_that_lacks_them() {
-    let (_dir, path) = disk_db_path("progression-upgrade");
-    let db = crate::test_support::open_with_cached_schema(path.clone()).unwrap();
-    let product = create_test_product_named(&db, "Upgrade");
-    let id = create_test_chore_manual(&db, &product.id, "Stuck").id;
-    db.connect()
-        .unwrap()
-        .execute_batch(&format!(
-            "UPDATE tasks SET status = 'blocked', blocked_reason = 'merge_conflict' WHERE id = '{id}';
-             UPDATE task_status_audit SET changed_at = changed_at - 36000 WHERE work_item_id = '{id}';
-             DROP VIEW progression_candidates;
-             DROP VIEW progression_candidate_clauses;
-             DROP VIEW progression_candidate_base;
-             DROP VIEW progression_run_state;
-             DROP VIEW progression_ladder_families;
-             DROP VIEW progression_live_families;
-             DROP VIEW progression_family_keys;
-             DROP VIEW progression_chain_roots;
-             ALTER TABLE tasks DROP COLUMN progression_grace_waived_at;
-             ALTER TABLE work_executions DROP COLUMN created_via;
-             DELETE FROM schema_migrations WHERE id IN (
-                '20261106_1200_progression_grace_waived_at',
-                '20261106_1205_execution_created_via',
-                '20261106_1210_progression_candidate_views');"
-        ))
-        .unwrap();
-    drop(db);
-    for _ in 0..2 {
-        let db = crate::test_support::open_with_cached_schema(path.clone()).unwrap();
-        let candidates = db.list_progression_candidates(None).unwrap();
-        assert_eq!(candidates.len(), 1);
-        assert_eq!(candidates[0].work_item_id, id);
-        assert!(db.mint_progression_execution(&id).unwrap().is_some());
-        db.connect()
-            .unwrap()
-            .execute("UPDATE work_executions SET status = 'cancelled'", [])
-            .unwrap();
-    }
-}
-
-#[test]
 fn dropping_the_views_without_rolling_back_the_migration_is_repaired_on_open() {
     let (_dir, path) = disk_db_path("progression-views-refresh");
     let db = crate::test_support::open_with_cached_schema(path.clone()).unwrap();

@@ -253,69 +253,6 @@ fn resolve_legacy_pr_base_refused_only_clears_cannot_bind_rows() {
     assert!(open_item_of_kind(&db, &chore, PR_BASE_REFUSED).is_none());
 }
 
-/// Upgrade test: legacy unclearable rows are resolved, others are untouched.
-#[test]
-fn unclearable_pr_base_attention_migration_resolves_legacy_rows() {
-    use boss_engine_storage_values::attention_kinds::{ATTENTION_KIND_PR_BINDING_REPAIR, PR_BASE_REFUSED};
-    let (_dir, path) = disk_db_path("legacy-migration");
-    let db = crate::test_support::open_with_cached_schema(path.clone()).unwrap();
-    let product = create_test_product_named(&db, "legacy-migration").id;
-    let chore = create_test_chore(&db, product.clone(), "Do the thing").id;
-    let sibling = create_test_chore(&db, product.clone(), "Sibling").id;
-    db.upsert_work_item_attention(&chore, PR_BASE_REFUSED, "t", "Cannot bind https://x/pull/1: stale")
-        .unwrap();
-    db.upsert_work_item_attention(&chore, ATTENTION_KIND_PR_BINDING_REPAIR, "t", "legacy")
-        .unwrap();
-    db.upsert_work_item_attention(&sibling, PR_BASE_REFUSED, "t", "https://x/pull/2: PR targets `feature`")
-        .unwrap();
-    // Negative cases: an execution-scoped row whose body merely starts with
-    // `Cannot bind`, and a `pr_binding_repair` row on a task that still holds a PR.
-    let scoped_execution = seed_execution_for_chore(&db, &product, "scoped");
-    db.connect()
-        .unwrap()
-        .execute(
-            "INSERT INTO work_attention_items (id, execution_id, work_item_id, kind, status, title, body_markdown, created_at, last_raised_at)
-             VALUES ('attn_scoped', ?1, NULL, ?2, 'open', 't', 'Cannot bind https://x/pull/3: scoped', '1', '1')",
-            rusqlite::params![scoped_execution, PR_BASE_REFUSED],
-        )
-        .unwrap();
-    let holder = create_test_chore(&db, product, "Holder").id;
-    db.update_work_item(
-        &holder,
-        WorkItemPatch {
-            pr_url: Some("https://x/pull/4".into()),
-            ..Default::default()
-        },
-    )
-    .unwrap();
-    db.upsert_work_item_attention(&holder, ATTENTION_KIND_PR_BINDING_REPAIR, "t", "still bound")
-        .unwrap();
-    db.connect()
-        .unwrap()
-        .execute(
-            "DELETE FROM schema_migrations WHERE id = '20261201_0200_resolve_unclearable_pr_base_attention'",
-            [],
-        )
-        .unwrap();
-    drop(db);
-    let db = crate::test_support::open_with_cached_schema(path).unwrap();
-    assert!(open_item_of_kind(&db, &chore, PR_BASE_REFUSED).is_none());
-    assert!(open_item_of_kind(&db, &chore, ATTENTION_KIND_PR_BINDING_REPAIR).is_none());
-    assert!(
-        open_item_of_kind(&db, &sibling, PR_BASE_REFUSED).is_some(),
-        "a late-recovery row must survive the migration"
-    );
-    assert_eq!(
-        status_of(&db, "attn_scoped"),
-        "open",
-        "an execution-scoped `Cannot bind` row must survive the migration"
-    );
-    assert!(
-        open_item_of_kind(&db, &holder, ATTENTION_KIND_PR_BINDING_REPAIR).is_some(),
-        "a repair row on a task that still holds a PR must survive the migration"
-    );
-}
-
 /// A merged-base row filed while the work item already holds a different PR is
 /// not cleared by that pre-existing binding; only a later, different binding is
 /// the evidence a human took over.
