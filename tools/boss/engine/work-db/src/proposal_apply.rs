@@ -1019,13 +1019,18 @@ fn apply_blocked(
 ) -> Result<ApplyOutcome> {
     let payload: BlockedProposalPayload =
         serde_json::from_str(payload_json).context("blocked proposal payload_json did not deserialize")?;
+    let bounded = if crate::blocked_handling::honored(tx)? {
+        " If the worker's turn ends with it unresolved, the run is recorded as blocked and its slot is released."
+    } else {
+        ""
+    };
     let body = format!(
         "Worker reported a blocker.\n\n\
          - execution: `{execution_id}`\n\n\
          Reason:\n\n{reason}\n\n\
          The auto-nudge \"produce a PR\" loop is paused for this execution while this item is \
          unresolved. Acking the worker (e.g. `bossctl probe`) resolves it and resumes normal \
-         nudging.",
+         nudging.{bounded}",
         reason = payload.reason,
     );
     let outcome = create_attention_item_row(
@@ -1806,7 +1811,9 @@ fn apply_run_done(
 
     let skip_review_outcomes = flags.post_merge_pr_metadata_followup_completion
         && super::pr_metadata_followup_baseline::is_description_only_pr_metadata_followup(tx, execution_id)?;
-    if payload.outcome != boss_protocol::RunDoneOutcome::Blocked
+    let gives_up = payload.outcome == boss_protocol::RunDoneOutcome::Blocked
+        || (super::blocked_handling::claims_no_success(payload.outcome) && super::blocked_handling::honored(tx)?);
+    if !gives_up
         && !skip_review_outcomes
         && let Err(err) = super::review_outcomes::require_complete(tx, execution_id)
     {

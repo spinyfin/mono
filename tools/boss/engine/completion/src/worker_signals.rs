@@ -556,12 +556,9 @@ impl WorkerCompletionHandler {
     /// "produce a PR" auto-nudge loop. `None` when there is none (never
     /// filed, or filed-and-resolved).
     ///
-    /// Unbounded by design: kind and unresolved status are the only
-    /// predicates. A standalone `boss propose blocked` (no terminal
-    /// `done`) therefore keeps the execution live across an arbitrary
-    /// number of Stops until a coordinator resolves the attention item.
-    /// That is the AGENTS.md mandated-stop keep-alive, not a circuit the
-    /// nudge breaker is allowed to close.
+    /// Kind and unresolved status are the only predicates: the nudge breaker
+    /// is never allowed to close this hold. [`Self::settle_worker_signal`]
+    /// bounds it instead.
     pub(super) fn unresolved_worker_signal_reason(&self, execution: &crate::work::WorkExecution) -> Option<String> {
         self.try_unresolved_worker_signal_reason(execution).ok().flatten()
     }

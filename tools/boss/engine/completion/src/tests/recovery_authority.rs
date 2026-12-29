@@ -851,6 +851,12 @@ async fn restarted_wait_and_worker_signal_block_direct_and_automatic_completion(
                 .with_feature_flags(recovery_flags(workspace.path()))
                 .with_wait_registry(Arc::new(crate::wait_registry::WaitRegistry::with_work_db(db.clone())))
                 .with_recovery_liveness(Arc::new(FixedLiveness(RecoveryWorkerLiveness::Dead)));
+            // With the flag on, an open blocker is recorded as blocked here
+            // instead of held; `blocked_declarations` covers that.
+            handler
+                .feature_flags
+                .set(boss_feature_flags::HONOR_BLOCKED_DECLARATIONS_FLAG, false)
+                .unwrap();
             assert!(handler.wait_registry.active(&execution_id, now).is_none());
             let outcome = if automatic {
                 handler

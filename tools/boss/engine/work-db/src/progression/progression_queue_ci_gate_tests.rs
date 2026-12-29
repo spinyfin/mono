@@ -134,7 +134,7 @@ fn a_code_pushing_worker_on_the_same_item_is_still_refused_without_evidence() {
     queue_ci_failure(&fx, &item);
     let worker = worker_run(&fx, &item);
 
-    for outcome in ["delivered", "no_changes_needed", "blocked"] {
+    for outcome in ["delivered", "no_changes_needed"] {
         let refused = done(
             &fx,
             &worker,
@@ -148,6 +148,20 @@ fn a_code_pushing_worker_on_the_same_item_is_still_refused_without_evidence() {
         );
     }
     assert_eq!(fx.db.execution_run_done_outcome(&worker).unwrap(), None);
+
+    // Reporting that it cannot finish claims no repair, so it needs no evidence.
+    let blocked = done(
+        &fx,
+        &worker,
+        json!({"outcome": "blocked", "summary": "Waiting on another change."}),
+        "worker-blocked",
+    );
+    assert_eq!(
+        blocked.proposal.state,
+        ProposalState::Applied,
+        "{:?}",
+        blocked.proposal.decision_reason
+    );
 }
 
 #[test]

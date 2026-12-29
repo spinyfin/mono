@@ -792,6 +792,7 @@ mod bedrock_budget;
 pub mod bg_coordinator;
 mod bg_cross_product_target;
 mod bg_repair_misfiled;
+mod blocked_handling;
 mod blocked_workspace;
 mod blocking;
 pub mod board_caches;

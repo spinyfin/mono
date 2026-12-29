@@ -347,18 +347,8 @@ async fn expired_idle_wait_preserves_operator_hold_and_blocker_precedence() {
             }
             "worker_blocker" => {
                 assert!(
-                    matches!(outcome, StopOutcome::EscalationPending { .. }),
-                    "{mode}: got {outcome:?}"
-                );
-                assert!(
-                    harness
-                        .publisher
-                        .publish_calls
-                        .lock()
-                        .await
-                        .iter()
-                        .any(|event| event.3 == "worker_escalation_pending"),
-                    "worker blocker must publish worker_escalation_pending"
+                    matches!(outcome, StopOutcome::RunDoneDeclaredWithoutDelivery { .. }),
+                    "{mode}: the blocker outranks the expired wait; got {outcome:?}"
                 );
             }
             _ => unreachable!(),

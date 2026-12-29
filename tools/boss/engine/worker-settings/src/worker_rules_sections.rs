@@ -325,7 +325,7 @@ pub(crate) fn revision_blocked_sentence(boss: &str, run_done_seam_enabled: bool)
         )
     } else {
         format!(
-            "use `{boss} propose blocked --reason \"<specific question>\"` and stop your turn (this records attention; it does not end the run)"
+            "use `{boss} propose blocked --reason \"<specific question>\"` and stop your turn (this does not end the run by itself; stopping with it unresolved records the run as blocked)"
         )
     };
     format!(

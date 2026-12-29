@@ -323,9 +323,28 @@ fn threshold_crossed_then_worker_ends_without_done_raises_engine_decision_and_re
 }
 
 #[test]
+fn a_bare_blocked_declaration_is_accepted_while_rejections_are_owed() {
+    let (db, revision_id, execution_id, _) = fixture_with_revision("accept-bare-blocked");
+    reject(&db, &revision_id, &execution_id, "f_1");
+
+    run_done_with_key(
+        &db,
+        &revision_id,
+        &execution_id,
+        RunDoneOutcome::Blocked,
+        None,
+        "blocked-bare",
+    )
+    .expect("saying the run cannot finish claims nothing about the rejections");
+}
+
+#[test]
 fn unrelated_blocked_declaration_and_mismatched_choice_labels_are_refused() {
     let (db, revision_id, execution_id, _) = fixture_with_revision("refuse-bad-blocked");
     reject(&db, &revision_id, &execution_id, "f_1");
+    // With the flag off, an unfinished report is held to the same rule as success.
+    db.set_metadata(boss_feature_flags::HONOR_BLOCKED_DECLARATIONS_FLAG, "false")
+        .unwrap();
 
     // Bare `blocked` with no question is refused.
     let bare = run_done_with_key(

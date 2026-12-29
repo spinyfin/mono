@@ -2,13 +2,17 @@
 
 A worker must fix recoverable build, test, and merge failures and deliver validated work. An unrelated failure is not automatically a reason to stop: fix mechanical issues inline and describe that classification in the PR. Never publish known-red code or relax a repository check to manufacture a deliverable.
 
-When a required credential, external dependency, or mandated approval genuinely prevents completion, report the exact cause with `boss propose blocked --reason "..."`, then end the attempt with `boss propose done --outcome blocked --summary "..."`. The summary must stand on its own. The first command alone is diagnostic, not a completed failure report. Do not leave a live worker waiting for a human.
+When a required credential, external dependency, or mandated approval genuinely prevents completion, report the exact cause with `boss propose blocked --reason "..."`, then end the attempt with `boss propose done --outcome blocked --summary "..."`. The summary must stand on its own. The first command alone is not a done declaration, and a worker may carry on after it. Do not leave a live worker waiting for a human.
 
 For example, if a check can only be satisfied by adding an exclusion, the repository's approval requirement still applies. Do not add the exclusion. Record the failing command and the proposed policy decision, then fail the attempt. The coordinator can inspect the failure and decide whether an authorized retry is appropriate. This does not authorize workers to grant themselves exceptions.
 
 The engine atomically marks the execution and latest run failed and writes `status = blocked`, `blocked_reason = worker_failed`, and the explanation into the task's `blocked_detail`. Both the declaration summary and companion blocker reason are included, along with the execution identifier. The existing task-show response and board blocked-detail surface expose that explanation. The failure is not described as a dispatch/startup failure.
 
 Only after that transaction commits does teardown release the pane, worker slot, and cube lease. Automatic dispatch and orphan recovery do not mint replacements for this non-active task. This exclusion does not depend on attention delivery, `autostart`, or consuming the churn allowance. An explicit authorized restart can reuse the preserved workspace from a declared-blocked attempt. The nudge breaker uses the same failure transaction, as does an unverifiable delivery declaration without a resolvable PR.
+
+## A blocker reported without a done declaration
+
+`boss propose blocked` (and an attention-only effort escalation) pauses nudges while the signal is open. That hold is bounded. A reported blocker settles the run when its turn ends with the blocker still open and no background agent running. An escalation, or a blocker whose turn boundary never arrives, settles after 30 minutes of quiet. Settling is the same transaction as a bare `blocked` declaration: the card shows the reason, the slot and lease are released with the workspace preserved, and the background coordinator receives the blocker when `background_coordinator` is on (otherwise it is the repo owner's). A tool call in flight, a declared wait, an operator hold or a pending plan decision defers it. The `honor_blocked_declarations` flag (default on) turns this off, restoring the unbounded hold.
 
 ## Compatibility and history
 

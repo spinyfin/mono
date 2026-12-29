@@ -1295,7 +1295,7 @@ impl WorkerCompletionHandler {
     /// `main_sha` ancestry), off the termination path like the delivery audit.
     /// A no-op for a declaration without queue-CI evidence. The PR is the
     /// attempt's own, since a blocked run resolves none.
-    fn spawn_blocked_queue_ci_audit(&self, execution: &crate::work::WorkExecution) {
+    pub(super) fn spawn_blocked_queue_ci_audit(&self, execution: &crate::work::WorkExecution) {
         let branch_verifier = self.branch_verifier.clone();
         let work_db = self.work_db.clone();
         let publisher = self.publisher.clone();

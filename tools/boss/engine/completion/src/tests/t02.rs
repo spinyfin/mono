@@ -1053,7 +1053,7 @@ async fn blocked_proposal_files_attention_and_suppresses_nudge() {
 
     let outcome = handler.on_stop(&execution_id).await;
     assert!(
-        matches!(outcome, StopOutcome::EscalationPending { .. }),
+        matches!(outcome, StopOutcome::RunDoneDeclaredWithoutDelivery { .. }),
         "got {outcome:?}"
     );
     assert!(probes.snapshot().is_empty());
@@ -1143,8 +1143,8 @@ async fn blocked_proposal_files_attention_even_while_execution_still_running() {
 
     let outcome = handler.on_stop(&execution.id).await;
     assert!(
-        matches!(outcome, StopOutcome::EscalationPending { .. }),
-        "the unresolved blocked proposal must suppress nudging for this live worker; got {outcome:?}",
+        matches!(outcome, StopOutcome::RunDoneDeclaredWithoutDelivery { .. }),
+        "a turn that ends on an unresolved blocker records the run as blocked; got {outcome:?}",
     );
     assert!(
         probes.snapshot().is_empty(),
@@ -1179,7 +1179,7 @@ async fn blocked_proposal_on_first_stop_clears_any_stale_queued_probe() {
 
     let outcome = handler.on_stop(&execution_id).await;
     assert!(
-        matches!(outcome, StopOutcome::EscalationPending { .. }),
+        matches!(outcome, StopOutcome::RunDoneDeclaredWithoutDelivery { .. }),
         "got {outcome:?}"
     );
     assert!(
@@ -1256,7 +1256,7 @@ async fn leftover_transcript_marker_with_a_distinct_reason_is_not_filed() {
 
     let outcome = handler.on_stop(&execution_id).await;
     assert!(
-        matches!(outcome, StopOutcome::EscalationPending { .. }),
+        matches!(outcome, StopOutcome::RunDoneDeclaredWithoutDelivery { .. }),
         "got {outcome:?}"
     );
     assert!(probes.snapshot().is_empty());
@@ -1422,14 +1422,14 @@ async fn repeated_stops_do_not_duplicate_the_deferred_scope_record() {
 }
 
 #[tokio::test]
-async fn blocked_worker_is_never_reaped_across_repeated_stops() {
+async fn escalated_worker_is_held_across_repeated_stops() {
     let workspace = tempdir().unwrap();
     let (_dir, db, _product_id, chore_id, execution_id) = fixture(workspace.path());
     db.submit_worker_proposal(crate::work::SubmitWorkerProposalInput {
         execution_id: &execution_id,
         work_item_id: &chore_id,
-        kind: ProposalKind::Blocked,
-        payload_json: r#"{"reason":"need a decision on approach A vs B before I can continue"}"#,
+        kind: ProposalKind::EffortEscalation,
+        payload_json: r#"{"requested_level":"large","reason":"multi-subsystem race"}"#,
         idempotency_key: "key-1",
     })
     .unwrap()
@@ -1448,28 +1448,28 @@ async fn blocked_worker_is_never_reaped_across_repeated_stops() {
         let outcome = handler.on_stop(&execution_id).await;
         assert!(
             matches!(outcome, StopOutcome::EscalationPending { .. }),
-            "every Stop while blocked is unresolved must be EscalationPending; got {outcome:?}",
+            "every Stop inside the hold limit must be EscalationPending; got {outcome:?}",
         );
     }
 
     assert!(
         probes.snapshot().is_empty(),
-        "a genuinely blocked worker must never be nudged; got {:?}",
+        "an escalated worker must never be nudged; got {:?}",
         probes.snapshot(),
     );
     assert!(
         cube.release_calls.lock().await.is_empty(),
-        "a genuinely blocked worker's lease must never be released",
+        "an escalated worker's lease is held inside the limit",
     );
     assert!(
         pane.calls.lock().await.is_empty(),
-        "a genuinely blocked worker's pane must never be torn down",
+        "an escalated worker's pane is held inside the limit",
     );
     let execution = db.get_execution(&execution_id).unwrap();
     assert_eq!(
         execution.status,
         ExecutionStatus::Running,
-        "a genuinely blocked worker must stay live, not be finalized",
+        "an escalated worker stays live inside the limit",
     );
     assert!(execution.cube_lease_id.is_some(), "lease must remain attached");
     match db.get_work_item(&chore_id).unwrap() {
@@ -1490,8 +1490,8 @@ async fn coordinator_resolution_resumes_normal_nudging() {
     db.submit_worker_proposal(crate::work::SubmitWorkerProposalInput {
         execution_id: &execution_id,
         work_item_id: &chore_id,
-        kind: ProposalKind::Blocked,
-        payload_json: r#"{"reason":"need a decision on approach A vs B"}"#,
+        kind: ProposalKind::EffortEscalation,
+        payload_json: r#"{"requested_level":"large","reason":"multi-subsystem race"}"#,
         idempotency_key: "key-1",
     })
     .unwrap()
@@ -1531,7 +1531,7 @@ async fn coordinator_resolution_resumes_normal_nudging() {
     assert_eq!(
         items
             .iter()
-            .filter(|i| i.kind == worker_escalation::WORKER_BLOCKED_ATTENTION_KIND)
+            .filter(|i| i.kind == worker_escalation::WORKER_ESCALATION_ATTENTION_KIND)
             .count(),
         1,
         "resolution must not re-file a fresh attention item; got {items:?}",
@@ -1539,7 +1539,7 @@ async fn coordinator_resolution_resumes_normal_nudging() {
     assert_eq!(
         items
             .iter()
-            .find(|i| i.kind == worker_escalation::WORKER_BLOCKED_ATTENTION_KIND)
+            .find(|i| i.kind == worker_escalation::WORKER_ESCALATION_ATTENTION_KIND)
             .unwrap()
             .status,
         "resolved",
