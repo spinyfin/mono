@@ -172,6 +172,16 @@ def redact(text, repo):
     return text
 
 
+def format_error(error, repo):
+    message = str(error)
+    if isinstance(error, subprocess.CalledProcessError) and error.stderr:
+        stderr = error.stderr.decode(errors="replace") if isinstance(error.stderr, bytes) else error.stderr
+        stderr = stderr.strip()
+        if stderr:
+            message = f"{message}: {stderr}"
+    return redact(message, repo)
+
+
 def git(repo, config, args, git_dir=None):
     command = ["git"]
     if git_dir is not None:
@@ -237,6 +247,7 @@ def collect_one(repo, config, state):
             git_dir, commit, config["scc"], repo["exclude"], policy_commit=commit,
         )
         languages = count_lib.with_zero_languages(languages, entry.get("languages"))
+        previous_counted_at = entry.get("counted_at")
         entry.update({
             "ok": True,
             "error": None,
@@ -245,6 +256,7 @@ def collect_one(repo, config, state):
             "languages": languages,
             "attempted_at": now,
         })
+        entry.setdefault("first_counted_at", previous_counted_at or now)
     except REPO_ERRORS as error:
         message = redact(str(error), repo)
         if not message.startswith(repo["name"] + ":"):
@@ -261,6 +273,10 @@ def collect(config):
     if not config["scc"].is_file():
         raise ValueError(f"scc binary missing: {config['scc']}")
     state = load_state(config)
+    configured = {repo["name"] for repo in config["repositories"]}
+    state["repos"] = {
+        name: entry for name, entry in state.get("repos", {}).items() if name in configured
+    }
     for repo in config["repositories"]:
         collect_one(repo, config, state)
         save_state(config, state)
@@ -274,11 +290,12 @@ def escape_label(value):
 def metrics_text(state, now=None):
     """Prometheus text for the last successful counts, including failed repos."""
     now = int(time.time() if now is None else now)
+    repos = sorted(state.get("repos", {}).items())
     lines = [
         "# HELP repo_code_lines Lines of code excluding comments and blanks.",
         "# TYPE repo_code_lines gauge",
     ]
-    for name, entry in sorted(state.get("repos", {}).items()):
+    for name, entry in repos:
         for language, code in sorted((entry.get("languages") or {}).items()):
             lines.append(
                 f'repo_code_lines{{repo="{escape_label(name)}",language="{escape_label(language)}"}} {int(code)}'
@@ -287,7 +304,7 @@ def metrics_text(state, now=None):
         "# HELP repo_code_counted_timestamp_seconds Unix time of the last successful count.",
         "# TYPE repo_code_counted_timestamp_seconds gauge",
     ])
-    for name, entry in sorted(state.get("repos", {}).items()):
+    for name, entry in repos:
         counted = entry.get("counted_at")
         if counted:
             lines.append(f'repo_code_counted_timestamp_seconds{{repo="{escape_label(name)}"}} {int(counted)}')
@@ -295,7 +312,7 @@ def metrics_text(state, now=None):
         "# HELP repo_code_commit_info Commit of the last successful count.",
         "# TYPE repo_code_commit_info gauge",
     ])
-    for name, entry in sorted(state.get("repos", {}).items()):
+    for name, entry in repos:
         commit = entry.get("commit")
         if commit:
             lines.append(
@@ -305,7 +322,7 @@ def metrics_text(state, now=None):
         "# HELP repo_code_up 1 if the last collection for this repository succeeded.",
         "# TYPE repo_code_up gauge",
     ])
-    for name, entry in sorted(state.get("repos", {}).items()):
+    for name, entry in repos:
         lines.append(f'repo_code_up{{repo="{escape_label(name)}"}} {1 if entry.get("ok") else 0}')
     lines.append(f"# collected_at {now}")
     lines.append("")
@@ -424,16 +441,17 @@ def live_cutoff(repo, state, imported=None):
     """Unix time bounding backfill strictly before live collection.
 
     Reuses the cutoff persisted in backfill-imported.json at the repository's
-    first successful load. Before that load, uses the live snapshot's
-    counted_at if present, or the current time.
+    first successful load. Before that load, uses the repository's first
+    successful collection timestamp (falling back to counted_at for older
+    state files), or the current time.
     """
     if imported is not None:
         persisted = ((imported.get("meta") or {}).get(repo["name"]) or {}).get("cutoff")
         if persisted is not None:
             return int(persisted)
     entry = (state.get("repos") or {}).get(repo["name"]) or {}
-    counted = entry.get("counted_at")
-    return int(counted) if counted else int(time.time())
+    first_counted = entry.get("first_counted_at") or entry.get("counted_at")
+    return int(first_counted) if first_counted else int(time.time())
 
 
 def openmetrics_samples(repo_name, languages, timestamp):
@@ -464,18 +482,13 @@ def save_imported(config, imported):
 
 
 def repo_count_meta(counts, name):
-    """Return {policy, days} for a repository, migrating the old day-keyed shape."""
+    """Return {policy, days} for a repository, initializing missing entries."""
     raw = counts["repos"].get(name)
     if not isinstance(raw, dict):
-        raw = {}
+        raw = {"policy": None, "days": {}}
         counts["repos"][name] = raw
-    if "days" in raw:
-        raw.setdefault("policy", None)
-        return raw
-    days = {key: value for key, value in raw.items() if key not in {"policy", "days"}}
-    raw.clear()
-    raw["policy"] = None
-    raw["days"] = days
+    raw.setdefault("policy", None)
+    raw.setdefault("days", {})
     return raw
 
 
@@ -648,7 +661,7 @@ def backfill_repo(repo, config, counts, imported, times, load_blocks):
         eprint(f"{repo['name']}: {counted} commits in {elapsed:.1f}s ({elapsed / counted:.2f}s/commit)")
     if not pending_days:
         eprint(f"{repo['name']}: backfill already complete ({len(series)} days)")
-        return counted, policy_changed
+        return counted, False
     if load_blocks:
         pending_meta = {
             repo["name"]: {
@@ -663,7 +676,7 @@ def backfill_repo(repo, config, counts, imported, times, load_blocks):
             {repo["name"]: pending_days},
             import_meta=pending_meta,
         )
-    return counted, policy_changed
+    return counted, False
 
 
 def load_openmetrics(config, samples, imported=None, imported_days=None, import_meta=None):
@@ -746,14 +759,20 @@ def backfill(config, load_blocks=True):
         if load_blocks:
             reconcile_pending_import(config, imported)
         times = []
+        failed = []
         for repo in config["repositories"]:
             try:
-                backfill_repo(repo, config, counts, imported, times, load_blocks)
+                _, refused = backfill_repo(repo, config, counts, imported, times, load_blocks)
+                if refused:
+                    failed.append(repo["name"])
             except REPO_ERRORS as error:
-                eprint(f"{repo['name']}: backfill stopped: {redact(str(error), repo)}")
+                eprint(f"{repo['name']}: backfill stopped: {format_error(error, repo)}")
                 save_counts(config, counts)
+                failed.append(repo["name"])
         if times:
             eprint(f"measured time per commit: {sum(times) / len(times):.2f}s (mean of per-repo averages)")
+        if failed:
+            raise RuntimeError(f"backfill failed for: {', '.join(failed)}")
 
 
 def parse_args(argv):

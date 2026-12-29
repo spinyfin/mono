@@ -134,12 +134,26 @@ class FixtureTest(unittest.TestCase):
         self.assertEqual({row["instance"] for row in rows}, {"box"})
         self.assertEqual({row["execution_worker_id"] for row in rows}, {"w1", "w2"})
 
+    def test_history_exceeding_72h_keeps_dense_recent_samples(self):
+        board = dashboard(("increase(a_total[$__range])", ""))
+        board["time"] = {"from": "now-72h", "to": "now"}
+        history = capture_fixtures.history_seconds(board)
+        self.assertGreater(history, 72 * 3600)
+        offsets = capture_fixtures.sample_offsets(history, capture_fixtures.dashboard_range(board))
+        recent = [o for o in offsets if o >= -72 * 3600]
+        self.assertTrue(recent)
+        self.assertLessEqual(recent[0], -72 * 3600 + 120)
+        gaps = [b - a for a, b in zip(recent, recent[1:])]
+        self.assertTrue(gaps)
+        self.assertLessEqual(max(gaps), 120)
+        self.assertEqual(recent[-1], 0)
+
     def test_year_range_uses_sparse_offsets_and_made_up_repo_totals(self):
         board = dashboard(("sum(repo_code_lines{repo=~\".*\"})", ""))
         board["time"] = {"from": "now-1y", "to": "now"}
         series = samples(board)
         values = next(iter(series.values()))
-        self.assertLess(len(values), 2000)
+        self.assertLess(len(values), 5000)
         self.assertGreater(len(values), 300)
         first, last = values[0][0], values[-1][0]
         self.assertLessEqual(first, ANCHOR - 360 * 86400)

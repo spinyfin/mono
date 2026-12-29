@@ -40,7 +40,7 @@ Gauges:
 - `repo_code_commit_info{repo,commit}` `1`
 - `repo_code_up{repo}` `0` or `1`
 
-Adding a repository is a config change: the dashboard repeats over `label_values(repo_code_lines, repo)`.
+Adding a repository is a config change: the dashboard repeats over `label_values({__name__=~"repo_code_(lines|up)"}, repo)`.
 
 ## Counting
 
@@ -142,15 +142,18 @@ curl --fail http://127.0.0.1:9091/-/ready
 
 ## Backfill
 
-One sample per UTC day: the last first-parent commit on `main` that day, counted with **today's** exclusion rules (current tip `.gitattributes`, language filter, path excludes, pinned scc). Days without a commit reuse the previous day's counts, stamped at 12:00 UTC, so the graph is an unbroken daily line. Backfill samples carry the same `job` and `instance` labels as the live scrape (`repo-metrics`, `127.0.0.1:9113`). Backfill persists each repository's cutoff timestamp in `backfill-imported.json` at its first successful load (the live `counted_at` if already collected, otherwise the backfill time) and omits days at or after that cutoff on later runs so backfills do not overlap scrapes.
+One sample per UTC day: the last first-parent commit on `main` that day, counted with **today's** exclusion rules (current tip `.gitattributes`, language filter, path excludes, pinned scc). Days without a commit reuse the previous day's counts, stamped at 12:00 UTC, so the graph is an unbroken daily line. Backfill samples carry the same `job` and `instance` labels as the live scrape (`repo-metrics`, `127.0.0.1:9113`). Backfill persists each repository's cutoff timestamp in `backfill-imported.json` at its first successful load (the repository's `first_counted_at` from `state.json` if already collected, otherwise the backfill time) and omits days at or after that cutoff on later runs so backfills do not overlap scrapes.
 
 Samples are written as OpenMetrics and loaded with `promtool tsdb create-blocks-from openmetrics --max-block-duration=8760h`. An exclusive lock and a pending-import manifest make an interrupted block move safe to retry.
 
-The process nices itself to 19. Counting progress is `backfill-counts.json`, saved after the first commit and every 25 commits, including mid-loop (not only when the repository finishes). Import progress is `backfill-imported.json`, written only after blocks are in `prometheus-data`. Repeat is a no-op for days already imported at the same SHA. Do not delete `backfill-imported.json` unless you also empty `prometheus-data` (otherwise days look imported and blocks are missing). If you wipe `prometheus-data`, delete `backfill-imported.json` and run backfill again.
+The process nices itself to 19; run it under `systemd-run --user --scope` and `ionice -c 3` as below to match the collect unit's low CPU and I/O priority on the hub. Counting progress is `backfill-counts.json`, saved after the first commit and every 25 commits, including mid-loop (not only when the repository finishes). Import progress is `backfill-imported.json`, written only after blocks are in `prometheus-data`. Repeat is a no-op for days already imported at the same SHA. Do not delete `backfill-imported.json` unless you also empty `prometheus-data` (otherwise days look imported and blocks are missing). If you wipe `prometheus-data`, delete `backfill-imported.json` and run backfill again.
 
 ```sh
-python3 ~/repo-metrics/repo_metrics.py --config ~/repo-metrics/repos.json backfill
+systemd-run --user --scope -p CPUWeight=1 -p IOWeight=1 \
+  nice -n 19 ionice -c 3 \
+  python3 ~/repo-metrics/repo_metrics.py --config ~/repo-metrics/repos.json backfill
 curl -X POST http://127.0.0.1:9091/-/reload
+systemctl --user start repo-metrics-collect.service
 ```
 
 `--metrics-only` counts and records progress without calling promtool.
@@ -161,17 +164,21 @@ After backfill, a range query `sum(last_over_time(repo_code_lines{repo="mono"}[2
 
 ### Rebuild after a rule change
 
-Changing exclusion patterns, `.gitattributes` policy, the language filter, or the pinned scc version invalidates cached and imported days. Old TSDB blocks still hold the previous values, so wipe history and recount:
+Changing exclusion patterns, `.gitattributes` policy, the language filter, or the pinned scc version invalidates cached and imported days. Old TSDB blocks still hold the previous values, so wipe history (including `state.json` so `first_counted_at` resets and the previously scraped period is backfilled too) and recount:
 
 ```sh
 systemctl --user stop repo-metrics-prometheus.service
 rm -rf ~/repo-metrics/prometheus-data \
+       ~/repo-metrics/state.json \
        ~/repo-metrics/backfill-counts.json \
        ~/repo-metrics/backfill-imported.json \
        ~/repo-metrics/backfill-import-pending.json
 systemctl --user start repo-metrics-prometheus.service
-python3 ~/repo-metrics/repo_metrics.py --config ~/repo-metrics/repos.json backfill
+systemd-run --user --scope -p CPUWeight=1 -p IOWeight=1 \
+  nice -n 19 ionice -c 3 \
+  python3 ~/repo-metrics/repo_metrics.py --config ~/repo-metrics/repos.json backfill
 curl -X POST http://127.0.0.1:9091/-/reload
+systemctl --user start repo-metrics-collect.service
 ```
 
 ## Dashboard
