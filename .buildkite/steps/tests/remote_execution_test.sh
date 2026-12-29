@@ -494,13 +494,12 @@ expect_priority 10 BUILDKITE_BRANCH=release-1.2 BUILDKITE_PULL_REQUEST=false
 expect_priority 10 BUILDKITE_BRANCH=v1.2 BUILDKITE_TAG=v1.2 BUILDKITE_PULL_REQUEST=false
 
 # Then pull requests: also one from a branch called main, and a branch whose
-# pull request does not exist yet. A build that says nothing about itself gets
-# no head start either.
-expect_priority 0 BUILDKITE_GITHUB_EVENT=pull_request BUILDKITE_BRANCH=my-feature BUILDKITE_PULL_REQUEST=7
-expect_priority 0 BUILDKITE_BRANCH=main BUILDKITE_PULL_REQUEST=7
-expect_priority 0 BUILDKITE_BRANCH=release-next BUILDKITE_PULL_REQUEST=7
-expect_priority 0 BUILDKITE_BRANCH=my-feature BUILDKITE_PULL_REQUEST=false
-expect_priority 0
+# pull request does not exist yet, or a build that says nothing about itself.
+expect_priority 5 BUILDKITE_GITHUB_EVENT=pull_request BUILDKITE_BRANCH=my-feature BUILDKITE_PULL_REQUEST=7
+expect_priority 5 BUILDKITE_BRANCH=main BUILDKITE_PULL_REQUEST=7
+expect_priority 5 BUILDKITE_BRANCH=release-next BUILDKITE_PULL_REQUEST=7
+expect_priority 5 BUILDKITE_BRANCH=my-feature BUILDKITE_PULL_REQUEST=false
+expect_priority 5
 
 # The cases above assign the switch after the script was sourced. These set it,
 # or leave it unset, before sourcing, as an agent's environment would.
@@ -532,16 +531,37 @@ merge_queue_build=(BUILDKITE_GITHUB_EVENT=merge_group BUILDKITE_BRANCH=any-name 
 expect_sourced_priority 20 unset "${merge_queue_build[@]}"
 expect_sourced_priority 10 unset BUILDKITE_BRANCH=main BUILDKITE_PULL_REQUEST=false
 expect_sourced_priority 10 unset BUILDKITE_BRANCH=release-1.2 BUILDKITE_PULL_REQUEST=false
-expect_sourced_priority 0 unset BUILDKITE_BRANCH=my-feature BUILDKITE_PULL_REQUEST=7
+expect_sourced_priority 5 unset BUILDKITE_BRANCH=my-feature BUILDKITE_PULL_REQUEST=7
 
 # 0 in the environment turns it off.
 expect_sourced_priority "" 0 "${merge_queue_build[@]}"
+expect_sourced_priority "" 0 BUILDKITE_BRANCH=main BUILDKITE_PULL_REQUEST=false
+expect_sourced_priority "" 0 BUILDKITE_BRANCH=my-feature BUILDKITE_PULL_REQUEST=7
 
 # The switch does not send anything for a step that stays on the agent.
 CI_REMOTE_EXECUTION_PRIORITY=1
 decide linux 0 "$endpoint" 0 || fail "priority on, not opted in: decide failed"
 expect_local "priority on, not opted in"
 CI_REMOTE_EXECUTION_PRIORITY=0
+
+# A requested build. The rc files alone decide what a developer's or agent's
+# command sends: nothing, unless it passes --config=requested.
+rc_lines() {
+  grep -hvE '^[[:space:]]*#' "${workspace}/.bazelrc" "${workspace}/.ci.bazelrc" | grep -E -- "$1" || true
+}
+priority_lines="$(rc_lines '--remote_execution_priority')"
+expect_equal "build:requested --remote_execution_priority=40" "$priority_lines" \
+  "the only rc line that sends a priority"
+expect_equal "" "$(rc_lines '--config[= ]requested([[:space:]]|$)')" "rc lines that select the requested config"
+
+# 30 stays free for a broken-main fix, between a requested build and every
+# level CI sends; a pull request build still beats one that sends nothing.
+requested_priority="${priority_lines##*=}"
+((requested_priority > CI_REMOTE_PRIORITY_BROKEN_MAIN_FIX &&
+  CI_REMOTE_PRIORITY_BROKEN_MAIN_FIX > CI_REMOTE_PRIORITY_MERGE_QUEUE &&
+  CI_REMOTE_PRIORITY_MERGE_QUEUE > CI_REMOTE_PRIORITY_MAIN_OR_RELEASE &&
+  CI_REMOTE_PRIORITY_MAIN_OR_RELEASE > CI_REMOTE_PRIORITY_PULL_REQUEST &&
+  CI_REMOTE_PRIORITY_PULL_REQUEST > 0)) || fail "the priority levels are out of order"
 
 # ---------------------------------------------------------------------------
 # ci_remote_failure_reason: telling an executor that failed from an action

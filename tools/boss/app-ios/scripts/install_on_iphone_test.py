@@ -26,7 +26,8 @@ root = Path(os.environ["FIXTURE_ROOT"])
 with (root / "commands.jsonl").open("a") as log:
     log.write(json.dumps([name, *args]) + "\n")
 if name == "bazel":
-    pass
+    if args[0] == "cquery":
+        print((root / "cquery-output").read_text(), end="")
 elif name == "security":
     sys.stdout.buffer.write((root / "profile.plist").read_bytes())
 elif name == "plutil":
@@ -129,6 +130,31 @@ class InstallOnIPhoneTests(unittest.TestCase):
                 self.signed("--device", wanted)
                 last = json.loads((self.root / "commands.jsonl").read_text().splitlines()[-1])
                 self.assertEqual(last[last.index("--device") + 1], "phone-1")
+
+    def bazel_commands(self):
+        commands = [json.loads(line) for line in
+                    (self.root / "commands.jsonl").read_text().splitlines()]
+        (self.root / "commands.jsonl").unlink()
+        return [command for command in commands if command[0] == "bazel"]
+
+    def test_requested_applies_to_every_bazel_command_only_when_asked(self):
+        # Without the ipa at its usual path the script also runs cquery.
+        ipa = self.root / "bazel-bin/tools/boss/app-ios/BossIOS.ipa"
+        moved = self.root / "BossIOS.ipa"
+        ipa.rename(moved)
+        (self.root / "cquery-output").write_text(str(moved) + "\n")
+        for extra in ((), ("--requested",)):
+            with self.subTest(extra=extra):
+                self.signed("--skip-install", *extra)
+                commands = self.bazel_commands()
+                self.assertEqual([command[1] for command in commands], ["build", "cquery"])
+                for command in commands:
+                    self.assertEqual("--config=requested" in command, bool(extra))
+
+    def test_help_documents_requested(self):
+        result = self.run_script("--help")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("--config=requested", result.stdout)
 
     def test_skip_install_keeps_separate_staged_apps(self):
         self.signed("--skip-install")

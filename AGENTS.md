@@ -166,6 +166,10 @@ production. Point a client at the same `--socket-path` to drive it.
 
 `bazel build` and `bazel test` are unaffected.
 
+## Requested builds: `--config=requested`
+
+`--config=requested` (and `install-on-iphone.sh --requested`) puts a build's remote actions ahead of all other queued work. **Use it only for a build the repo owner explicitly asked for, and only for that build.** Agents doing ordinary work, including building, testing or validating their own changes, must never use it, and must never set `--remote_execution_priority` by hand. See [Remote execution priority](.buildkite/README.md#remote-execution-priority).
+
 ## Diagrams in documentation
 
 Diagrams are optional. When a diagram helps explain architecture, data flow, a sequence, or a state machine, use a fenced `mermaid` code block rather than ASCII art or images. Keep diagrams small and labelled; they render in the Boss app and on GitHub.

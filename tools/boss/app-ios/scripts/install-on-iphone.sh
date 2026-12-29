@@ -12,7 +12,13 @@
 #     --identity "Apple Development: Name (TEAMID)" \
 #     --profile /path/to/BossIOS.mobileprovision \
 #     [--device UDID-or-name] \
-#     [--skip-install]
+#     [--skip-install] \
+#     [--requested]
+#
+# --requested runs every Bazel command here with --config=requested, so its
+# remote actions go ahead of other queued builds. Use it only when the repo
+# owner explicitly asked for this build; never for ordinary agent work. See
+# .buildkite/README.md, "Remote execution priority".
 #
 # Environment (overridden by flags):
 #   BOSS_IOS_DEVELOPMENT_TEAM
@@ -29,9 +35,10 @@ IDENTITY="${BOSS_IOS_CODESIGN_IDENTITY:-}"
 PROFILE="${BOSS_IOS_PROVISIONING_PROFILE:-}"
 DEVICE="${BOSS_IOS_DEVICE:-}"
 SKIP_INSTALL=0
+REQUESTED=0
 
 usage() {
-  sed -n '2,24p' "$0" | sed 's/^# \?//'
+  sed -n '2,/^set -euo/{/^set /!p;}' "$0" | sed 's/^# \?//'
 }
 
 while [[ $# -gt 0 ]]; do
@@ -41,6 +48,7 @@ while [[ $# -gt 0 ]]; do
     --profile) [[ $# -ge 2 && -n $2 && $2 != --* ]] || die "$1 requires a value"; PROFILE="$2"; shift 2 ;;
     --device) [[ $# -ge 2 && -n $2 && $2 != --* ]] || die "$1 requires a value"; DEVICE="$2"; shift 2 ;;
     --skip-install) SKIP_INSTALL=1; shift ;;
+    --requested) REQUESTED=1; shift ;;
     -h|--help) usage; exit 0 ;;
     *) die "unknown argument: $1 (see --help)" ;;
   esac
@@ -67,6 +75,9 @@ build_flags=(
   --features=disable_legacy_signing
   --remote_download_outputs=toplevel
 )
+if ((REQUESTED)); then
+  build_flags+=(--config=requested)
+fi
 
 log "building //tools/boss/app-ios:BossIOS (arm64 device slice)"
 (

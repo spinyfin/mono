@@ -286,6 +286,14 @@ test:dev-local --test_env==MONO_TEST_REMOTE_EXECUTION
 # endpoint. Pass it on the command line, after the automatic macOS config.
 build:local-fallback --remote_local_fallback
 
+# `--config=requested`: run this command's remote actions ahead of all other
+# queued work. ONLY for a build the repo owner explicitly asked for; agents
+# doing ordinary work must never pass it. Never select it from an rc file or a
+# CI step. It changes only the order of the hub's queue: not an action's cache
+# key, so nothing rebuilds. The levels are listed in .buildkite/README.md,
+# "Remote execution priority".
+build:requested --remote_execution_priority=40
+
 # Linux test actions must use the namespace-capable sandbox. Naming the
 # strategy explicitly prevents Bazel from silently falling back to
 # processwrapper-sandbox, which provides neither a mount boundary nor a network
