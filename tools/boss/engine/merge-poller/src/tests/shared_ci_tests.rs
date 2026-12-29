@@ -166,6 +166,146 @@ async fn long_running_checks_back_off_with_a_bound_and_progress_resets_cadence()
     assert_eq!(service.next_due().unwrap(), tokio::time::Instant::now());
 }
 
+/// Worst-case CI detection when the full sweep is not contributing (a
+/// shallow-tier PR, for example in a non-active product, or with a
+/// throttled sweep): `CiObservations` has already doubled to
+/// [`MAX_CI_INTERVAL`], then CI completes. The next poll must observe
+/// settlement within that bound.
+#[tokio::test(start_paused = true)]
+async fn shallow_tier_ci_settles_within_max_interval_after_backoff_has_grown() {
+    let (_dir, db) = open_db();
+    let archive = create_test_product_with_repo(&db, "Archive", Some("git@github.com:foo/archive.git"));
+    let url = "https://github.com/foo/archive/pull/7";
+    let _row = chore_in_review_for_product(&db, &archive.id, "Shallow CI", url);
+
+    let upstream = TierProbe::new();
+    upstream.stub.set_probe(url, observed_at(url, "head", ""));
+    let state = PassState::default();
+    state.set_active_products(Some(std::collections::HashSet::from([
+        "a-different-active-product".to_owned()
+    ])));
+    let publisher = RecordingPublisher::default();
+
+    // No CI subscriber yet: this proves the row really is planned shallow
+    // because its product is outside the active set.
+    run_one_pass_tracked(
+        &db,
+        upstream.as_ref(),
+        &publisher,
+        SweepHandlers {
+            cube_client: None,
+            completion_handler: None,
+            host: None,
+            parked_ids: None,
+        },
+        &state,
+        Duration::MAX,
+    )
+    .await;
+    let (full, shallow) = upstream.take();
+    assert!(full.is_empty(), "a non-active product must not be full-probed");
+    assert_eq!(shallow, std::collections::HashSet::from([url.to_owned()]));
+
+    let service = CiObservations::default();
+    let interest = service.subscribe(url);
+    let probe = CiObservationProbe::new(upstream.clone(), service.clone());
+
+    // The subscription wakes through the same keyed reconcile path the
+    // poller's CiObservations timer drives. Its unchanged in-flight result
+    // doubles the interval until it reaches the 240s ceiling.
+    for expected_interval in [30, 60, 120, 240] {
+        let due_at = service.next_due().expect("a live CI interest has a timer");
+        tokio::time::advance(due_at.saturating_duration_since(tokio::time::Instant::now())).await;
+        let due = service.due_urls();
+        assert_eq!(due, vec![url.to_owned()], "the timer must wake this PR");
+        crate::sweep::reconcile_batch_with_state(
+            &db,
+            &probe,
+            &publisher,
+            SweepHandlers {
+                cube_client: None,
+                completion_handler: None,
+                host: None,
+                parked_ids: None,
+            },
+            Some(&state),
+            &due,
+        )
+        .await;
+        assert_eq!(
+            service.next_due().unwrap() - tokio::time::Instant::now(),
+            Duration::from_secs(expected_interval),
+            "unchanged CI must back off to the next interval"
+        );
+        let (full, _) = upstream.take();
+        assert_eq!(
+            full,
+            std::collections::HashSet::from([url.to_owned()]),
+            "the timer wake must observe the shallow-tier PR"
+        );
+    }
+    assert!(
+        !read(&interest, "head").result.as_ref().unwrap().settled(),
+        "the fixture must reach MAX_CI_INTERVAL while CI is still running"
+    );
+
+    // CI completes immediately after the poll that reached the ceiling.
+    upstream.stub.set_probe(url, observed_at(url, "head", "SUCCESS"));
+    let completed_at = tokio::time::Instant::now();
+
+    // An ordinary full sweep before the CI timer expires must not full-probe
+    // the row: it is still shallow, and neither timer is due.
+    tokio::time::advance(Duration::from_secs(30)).await;
+    run_one_pass_tracked(
+        &db,
+        &probe,
+        &publisher,
+        SweepHandlers {
+            cube_client: None,
+            completion_handler: None,
+            host: None,
+            parked_ids: None,
+        },
+        &state,
+        Duration::MAX,
+    )
+    .await;
+    let (full, shallow) = upstream.take();
+    assert!(
+        full.is_empty(),
+        "an intermediate pass must not full-probe the shallow row"
+    );
+    assert!(shallow.is_empty(), "neither the shallow nor CI timer is due yet");
+
+    // The poller's own CiObservations timer is what performs the next wake.
+    let due_at = service.next_due().expect("the CI interest remains subscribed");
+    tokio::time::advance(due_at.saturating_duration_since(tokio::time::Instant::now())).await;
+    let due = service.due_urls();
+    assert_eq!(due, vec![url.to_owned()], "the MAX-interval timer must wake the PR");
+    crate::sweep::reconcile_batch_with_state(
+        &db,
+        &probe,
+        &publisher,
+        SweepHandlers {
+            cube_client: None,
+            completion_handler: None,
+            host: None,
+            parked_ids: None,
+        },
+        Some(&state),
+        &due,
+    )
+    .await;
+
+    assert!(read(&interest, "head").result.as_ref().unwrap().settled());
+    let latency = tokio::time::Instant::now() - completed_at;
+    assert!(
+        latency <= MAX_CI_INTERVAL,
+        "worst-case shared-CI detection on a shallow-tier PR must stay within MAX_CI_INTERVAL, got {latency:?}"
+    );
+    assert_eq!(latency, MAX_CI_INTERVAL, "the fixture must reach the full bound");
+}
+
 #[tokio::test(start_paused = true)]
 async fn freshness_errors_missing_data_and_cancelled_fetches_never_replay_green() {
     let service = CiObservations::default();
@@ -619,6 +759,77 @@ async fn stranded_blocked_terminal_prs_retire_to_done_instead_of_polling_forever
     );
 }
 
+struct RestoreErrorBackoff(bool);
+
+impl RestoreErrorBackoff {
+    fn off() -> Self {
+        let previous = crate::error_backoff_enabled();
+        crate::set_error_backoff_enabled(false);
+        Self(previous)
+    }
+}
+
+impl Drop for RestoreErrorBackoff {
+    fn drop(&mut self) {
+        crate::set_error_backoff_enabled(self.0);
+    }
+}
+
+#[tokio::test]
+async fn stranded_blocked_terminal_rows_stay_listed_when_error_backoff_is_off() {
+    let _restore = RestoreErrorBackoff::off();
+
+    let (_dir, db) = open_db();
+    let product = create_test_product_with_repo(&db, "Stranded terminal off", Some("git@github.com:foo/bar.git"));
+    let merged_url = "https://github.com/foo/bar/pull/911";
+    let merged_chore = chore_in_review_for_product(&db, &product.id, "Merged stranded off", merged_url);
+    db.update_work_item(
+        &merged_chore,
+        crate::work::WorkItemPatch {
+            status: Some("blocked".into()),
+            blocked_reason: Some(String::new()),
+            ..crate::work::WorkItemPatch::default()
+        },
+    )
+    .unwrap();
+    {
+        let conn = db.connect().unwrap();
+        conn.execute_batch("PRAGMA foreign_keys = OFF").unwrap();
+        conn.execute(
+            "INSERT INTO conflict_resolutions
+                 (id, product_id, work_item_id, pr_url, pr_number, head_branch, base_branch, status,
+                  revision_task_id, created_at)
+             VALUES ('cr-term-flag-off', ?1, ?2, ?3, 911, 'feature', 'main', 'pending', ?2, '0')",
+            rusqlite::params![&product.id, &merged_chore, merged_url],
+        )
+        .unwrap();
+    }
+
+    let probe = StubProbe::new();
+    probe.set_with_base_head(merged_url, PrLifecycleState::Merged, "base-1", "head-1");
+    let publisher = RecordingPublisher::default();
+    let state = PassState::default();
+    let (outcome, _) = run_one_pass_tracked(
+        &db,
+        probe.as_ref(),
+        &publisher,
+        SweepHandlers {
+            cube_client: None,
+            completion_handler: None,
+            host: None,
+            parked_ids: None,
+        },
+        &state,
+        Duration::MAX,
+    )
+    .await;
+    assert_eq!(outcome.merged, 0, "flag off: stranded-blocked terminal must not retire");
+    match db.get_work_item(&merged_chore).unwrap() {
+        WorkItem::Chore(task) => assert_eq!(task.status, TaskStatus::Blocked),
+        other => panic!("expected chore, got {other:?}"),
+    }
+}
+
 #[test]
 fn subscribed_ci_only_in_flight_prs_do_not_hold_duplicate_40s_adaptive_slots() {
     let service = CiObservations::default();
@@ -681,6 +892,66 @@ fn subscribed_ci_only_in_flight_prs_do_not_hold_duplicate_40s_adaptive_slots() {
     assert!(due.contains(&unsub_ci_url.to_owned()));
     assert!(due.contains(&conflict_sub_url.to_owned()));
     assert!(due.contains(&merging_sub_url.to_owned()));
+}
+
+#[test]
+fn unread_merge_state_does_not_demote_subscribed_ci_prs() {
+    let service = CiObservations::default();
+    let url = "https://github.com/foo/bar/pull/301";
+    let _sub = service.subscribe(url);
+    let probe = CiObservationProbe::new(StubProbe::new(), service);
+    let results = HashMap::from([(
+        url.to_owned(),
+        Ok(PrLifecycleProbe::builder()
+            .url(url)
+            .state(PrLifecycleState::Open(OpenPrStatus {
+                mergeability: OpenPrMergeability::Clean,
+                ci: OpenPrCiStatus::InFlight,
+            }))
+            .labels(Vec::new())
+            .review(PrReviewState::Unknown)
+            .build()),
+    )]);
+    let observations = crate::pass::poll_observations_with_ci(&[url.to_owned()], &results, &probe, None);
+    let mut schedule = crate::schedule::PrPollSchedule::default();
+    let now = Instant::now();
+    schedule.apply_sweep_observations(&observations, now, Duration::from_secs(60));
+    let due = schedule.drain_due_within(now + Duration::from_secs(45), Duration::ZERO);
+    assert!(
+        due.contains(&url.to_owned()),
+        "unreadable merge-in-flight must treat every PR as merging and keep the Hot slot"
+    );
+}
+
+#[test]
+fn error_backoff_flag_off_keeps_subscribed_ci_prs_on_hot() {
+    let _restore = RestoreErrorBackoff::off();
+    let service = CiObservations::default();
+    let url = "https://github.com/foo/bar/pull/302";
+    let _sub = service.subscribe(url);
+    let probe = CiObservationProbe::new(StubProbe::new(), service);
+    let results = HashMap::from([(
+        url.to_owned(),
+        Ok(PrLifecycleProbe::builder()
+            .url(url)
+            .state(PrLifecycleState::Open(OpenPrStatus {
+                mergeability: OpenPrMergeability::Clean,
+                ci: OpenPrCiStatus::InFlight,
+            }))
+            .labels(Vec::new())
+            .review(PrReviewState::Unknown)
+            .build()),
+    )]);
+    let none: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let observations = crate::pass::poll_observations_with_ci(&[url.to_owned()], &results, &probe, Some(&none));
+    let mut schedule = crate::schedule::PrPollSchedule::default();
+    let now = Instant::now();
+    schedule.apply_sweep_observations(&observations, now, Duration::from_secs(60));
+    let due = schedule.drain_due_within(now + Duration::from_secs(45), Duration::ZERO);
+    assert!(
+        due.contains(&url.to_owned()),
+        "flag off: CI-only Hot-to-Cold demotion must not apply"
+    );
 }
 
 #[tokio::test(start_paused = true)]
@@ -1165,9 +1436,9 @@ async fn representative_85_pr_hour_load_records_cost_and_detection_latency() {
         })
         .await;
 
-    // The simulation below measures this PR's behaviour only. It deliberately has
-    // no pre-PR baseline: running the base implementation requires executing
-    // that revision, and hand-written arithmetic is not a measurement.
+    // Reports the current implementation's call volume, GraphQL cost and
+    // detection latency on this fixture; it is not a comparison against
+    // another implementation.
     let stats = after_stats.lock().unwrap().clone();
     let sweep = stats
         .get(&(boss_gh_telemetry::callers::MERGE_POLLER_SWEEP, "graphql"))
@@ -1203,7 +1474,7 @@ async fn representative_85_pr_hour_load_records_cost_and_detection_latency() {
 
     let total_units = sweep.units + adaptive.units + mq.units;
     eprintln!(
-        "\n=== 85-PR Representative 1-Hour Load (this PR only; no pre-PR baseline) ===\n\
+        "\n=== 85-PR Representative 1-Hour Load ===\n\
          - merge_poller.sweep (graphql): calls={}, units/hr={}, errors={} ({:.2}%)\n\
          - merge_poller.sweep (cli):     calls={}, units/hr=0, errors={} ({:.2}%)\n\
          - merge_poller.adaptive (gql):  calls={}, units/hr={}, errors={} ({:.2}%)\n\
@@ -1412,4 +1683,72 @@ async fn shared_ci_interest_caps_transient_backoff_at_max_ci_interval() {
         5,
         "a CI-subscribed PR must be probed again at the 240s cap, not the 480s transient delay"
     );
+}
+
+#[tokio::test(start_paused = true)]
+async fn queued_subscription_only_pr_does_not_earn_transient_backoff() {
+    let (_dir, db) = open_db();
+    let url = "https://github.com/foo/bar/pull/812";
+
+    // A successful full observation establishes the PR as queued in
+    // `ProbeMemory`. There is deliberately no lifecycle candidate row, so
+    // only the CI subscription puts this URL in `probe_urls`.
+    let service = CiObservations::default();
+    let _interest = service.subscribe(url);
+    let upstream = TierProbe::new();
+    let mut queued = observed_at(url, "head", "");
+    queued.in_merge_queue = true;
+    upstream.stub.set_probe(url, queued);
+    let probe = CiObservationProbe::new(upstream.clone(), service.clone());
+    let publisher = RecordingPublisher::default();
+    let state = PassState::default();
+    let due = service.due_urls();
+    crate::sweep::reconcile_batch_with_state(
+        &db,
+        &probe,
+        &publisher,
+        SweepHandlers {
+            cube_client: None,
+            completion_handler: None,
+            host: None,
+            parked_ids: None,
+        },
+        Some(&state),
+        &due,
+    )
+    .await;
+    assert_eq!(upstream.stub.call_count(url), 1);
+    assert!(state.tiering().memory.is_queued(url));
+
+    // The same transient error repeats. Without treating this queued URL as
+    // merging, the second error arms 120s of backoff and the third timer wake
+    // is skipped. The CI subscription's own 30s -> 60s -> 120s cadence must
+    // drive all three probes.
+    upstream.stub.set_err(url, "HTTP 502 Bad Gateway");
+    for expected_calls in 2..=4 {
+        let due_at = service.next_due().expect("the CI subscription stays live");
+        tokio::time::advance(due_at.saturating_duration_since(tokio::time::Instant::now())).await;
+        let due = service.due_urls();
+        assert_eq!(due, vec![url.to_owned()]);
+        crate::sweep::reconcile_batch_with_state(
+            &db,
+            &probe,
+            &publisher,
+            SweepHandlers {
+                cube_client: None,
+                completion_handler: None,
+                host: None,
+                parked_ids: None,
+            },
+            Some(&state),
+            &due,
+        )
+        .await;
+        assert_eq!(
+            upstream.stub.call_count(url),
+            expected_calls,
+            "a queued subscription-only PR must not be suppressed by transient backoff"
+        );
+        assert!(state.tiering().memory.is_queued(url));
+    }
 }

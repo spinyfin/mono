@@ -104,6 +104,72 @@ impl StubProbe {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Tier {
+    Full,
+    Shallow,
+}
+
+/// A probe that answers from a [`StubProbe`] and records, per call, which
+/// tier asked and for which PRs.
+pub struct TierProbe {
+    pub stub: Arc<StubProbe>,
+    pub calls: std::sync::Mutex<Vec<(Tier, Vec<String>)>>,
+}
+
+impl TierProbe {
+    pub fn new() -> Arc<Self> {
+        Arc::new(Self {
+            stub: StubProbe::new(),
+            calls: std::sync::Mutex::new(Vec::new()),
+        })
+    }
+
+    /// The PRs each tier was asked about since the last call.
+    pub fn take(&self) -> (std::collections::HashSet<String>, std::collections::HashSet<String>) {
+        let mut full = std::collections::HashSet::new();
+        let mut shallow = std::collections::HashSet::new();
+        for (tier, urls) in std::mem::take(&mut *self.calls.lock().unwrap()) {
+            match tier {
+                Tier::Full => full.extend(urls),
+                Tier::Shallow => shallow.extend(urls),
+            }
+        }
+        (full, shallow)
+    }
+}
+
+#[async_trait]
+impl MergeProbe for TierProbe {
+    async fn probe(&self, url: &str) -> Result<PrLifecycleProbe> {
+        self.stub.probe(url).await
+    }
+
+    async fn probe_batch(&self, urls: &[String]) -> HashMap<String, std::result::Result<PrLifecycleProbe, String>> {
+        self.calls.lock().unwrap().push((Tier::Full, urls.to_vec()));
+        let mut out = HashMap::new();
+        for url in urls {
+            out.insert(url.clone(), self.stub.probe(url).await.map_err(|err| err.to_string()));
+        }
+        out
+    }
+
+    async fn probe_shallow_batch(&self, urls: &[String]) -> HashMap<String, std::result::Result<ShallowProbe, String>> {
+        self.calls.lock().unwrap().push((Tier::Shallow, urls.to_vec()));
+        let mut out = HashMap::new();
+        for url in urls {
+            let result = self
+                .stub
+                .probe(url)
+                .await
+                .map(ShallowProbe::from_full)
+                .map_err(|err| err.to_string());
+            out.insert(url.clone(), result);
+        }
+        out
+    }
+}
+
 /// Sweep host that records `disarm_stopped_merge` and no-ops everything else.
 #[derive(Default)]
 pub struct NoopSweepHost {

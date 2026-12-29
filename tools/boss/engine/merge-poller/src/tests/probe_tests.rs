@@ -1945,6 +1945,160 @@ async fn whole_response_forbidden_without_data_skips_bisection_and_cli_fallback(
     }
 }
 
+#[tokio::test]
+async fn scoped_forbidden_without_data_marks_only_that_repo_and_reprobes_the_rest() {
+    use std::os::unix::process::ExitStatusExt;
+
+    let graphql_calls = Arc::new(AtomicUsize::new(0));
+    let graphql_ref = graphql_calls.clone();
+    let mut probe = CommandMergeProbe::new();
+    probe.test_runner = Some(Arc::new(move |args| {
+        let is_cli = args.first().map(String::as_str) == Some("pr");
+        let is_queue_cap = args.iter().any(|a| a.contains("mergeQueue(branch:"));
+        if !is_cli && !is_queue_cap {
+            graphql_ref.fetch_add(1, Ordering::SeqCst);
+        }
+        let query = args.to_vec().join(" ");
+        let first_chunk = query.contains("locked-org");
+        Box::pin(async move {
+            if is_queue_cap {
+                return Ok(std::process::Output {
+                    status: std::process::ExitStatus::from_raw(0),
+                    stdout: serde_json::json!({
+                        "data": {
+                            "rateLimit": { "cost": 1, "limit": 5000, "remaining": 4990, "used": 10, "resetAt": "2026-12-13T22:00:00Z" },
+                            "repository": { "mergeQueue": { "id": "MQ_1" } }
+                        }
+                    })
+                    .to_string()
+                    .into_bytes(),
+                    stderr: Vec::new(),
+                });
+            }
+            if is_cli {
+                return Ok(std::process::Output {
+                    status: std::process::ExitStatus::from_raw(0),
+                    stdout: serde_json::json!({
+                        "state": "OPEN",
+                        "mergedAt": null,
+                        "closedAt": null,
+                        "mergeable": "MERGEABLE",
+                        "mergeStateStatus": "CLEAN",
+                        "baseRefOid": "base-1",
+                        "headRefOid": "head-1",
+                        "headRefName": "feat",
+                        "baseRefName": "main",
+                        "labels": [],
+                        "reviewDecision": "APPROVED",
+                        "reviews": [],
+                        "autoMergeRequest": null,
+                        "mergeCommit": null,
+                        "updatedAt": "2026-12-13T20:00:00Z",
+                        "statusCheckRollup": [],
+                        "defaultBranch": "main"
+                    })
+                    .to_string()
+                    .into_bytes(),
+                    stderr: Vec::new(),
+                });
+            }
+            if first_chunk {
+                // BTreeMap: acme/widgets = repo0, locked-org/secret = repo1.
+                return Ok(std::process::Output {
+                    status: std::process::ExitStatus::from_raw(1 << 8),
+                    stdout: serde_json::json!({
+                        "errors": [{
+                            "type": "FORBIDDEN",
+                            "path": ["repo1"],
+                            "message": "Resource protected by organization SAML enforcement."
+                        }]
+                    })
+                    .to_string()
+                    .into_bytes(),
+                    stderr: b"gh: Resource protected by organization SAML enforcement.\n".to_vec(),
+                });
+            }
+            let commits = serde_json::json!({ "nodes": [{ "commit": {
+                "oid": "head-1",
+                "statusCheckRollup": { "contexts": {
+                    "totalCount": 1,
+                    "pageInfo": { "hasNextPage": false, "endCursor": null },
+                    "nodes": [{
+                        "__typename": "CheckRun",
+                        "name": "ci/build",
+                        "isRequired": true,
+                        "status": "COMPLETED",
+                        "conclusion": "SUCCESS"
+                    }]
+                }}
+            }}]});
+            let pr0 = serde_json::json!({
+                "repository": { "defaultBranchRef": { "name": "main" } },
+                "baseRef": { "target": { "oid": "base-1" } },
+                "state": "OPEN",
+                "mergedAt": null,
+                "closedAt": null,
+                "mergeable": "MERGEABLE",
+                "mergeStateStatus": "CLEAN",
+                "baseRefOid": "base-1",
+                "headRefOid": "head-1",
+                "headRefName": "feat",
+                "baseRefName": "main",
+                "labels": { "nodes": [] },
+                "reviewDecision": "APPROVED",
+                "reviews": { "nodes": [] },
+                "mergeQueueEntry": null,
+                "autoMergeRequest": null,
+                "mergeCommit": null,
+                "updatedAt": "2026-12-13T20:00:00Z",
+                "commits": commits
+            });
+            Ok(std::process::Output {
+                status: std::process::ExitStatus::from_raw(0),
+                stdout: serde_json::json!({
+                    "data": {
+                        "rateLimit": { "cost": 1, "limit": 5000, "remaining": 4991, "used": 9, "resetAt": "2026-12-13T22:00:00Z" },
+                        "repo0": { "pr0": pr0 }
+                    }
+                })
+                .to_string()
+                .into_bytes(),
+                stderr: Vec::new(),
+            })
+        })
+    }));
+
+    let healthy_a = "https://github.com/acme/widgets/pull/1".to_owned();
+    let healthy_b = "https://github.com/acme/widgets/pull/2".to_owned();
+    let locked = "https://github.com/locked-org/secret/pull/3".to_owned();
+    let results = probe
+        .probe_batch_via_graphql(&[healthy_a.clone(), healthy_b.clone(), locked.clone()])
+        .await;
+
+    assert!(
+        graphql_calls.load(Ordering::SeqCst) >= 2,
+        "the healthy repo must be re-probed after the scoped FORBIDDEN, got {} graphql calls",
+        graphql_calls.load(Ordering::SeqCst)
+    );
+    assert!(
+        results[&locked]
+            .as_ref()
+            .is_err_and(|e| crate::probe::is_inaccessible_probe_error(e)),
+        "locked-org must be Inaccessible, got {:?}",
+        results[&locked]
+    );
+    assert!(
+        results[&healthy_a].as_ref().is_ok(),
+        "acme/widgets PR 1 must not inherit the other repo's FORBIDDEN, got {:?}",
+        results[&healthy_a]
+    );
+    assert!(
+        results[&healthy_b].as_ref().is_ok(),
+        "acme/widgets PR 2 must not inherit the other repo's FORBIDDEN, got {:?}",
+        results[&healthy_b]
+    );
+}
+
 #[test]
 fn whole_batch_inaccessible_ignores_scoped_forbidden_when_a_pathless_error_is_present() {
     let body = serde_json::json!({
@@ -1973,18 +2127,19 @@ fn whole_batch_inaccessible_ignores_scoped_forbidden_when_a_pathless_error_is_pr
 }
 
 #[test]
-fn whole_batch_inaccessible_requires_absent_data_or_an_unscoped_inaccessible_error() {
-    let no_data = serde_json::json!({
+fn whole_batch_inaccessible_requires_a_pathless_inaccessible_error() {
+    let no_data_scoped = serde_json::json!({
         "errors": [{
             "type": "FORBIDDEN",
             "path": ["repo1"],
             "message": "Resource protected by organization SAML enforcement."
         }]
     });
-    assert!(matches!(
-        classify_whole_batch_inaccessible("", Some(&no_data), &two_repo_alias_map()),
-        Some(WholeBatchInaccessible::Inaccessible(_))
-    ));
+    assert_eq!(
+        classify_whole_batch_inaccessible("", Some(&no_data_scoped), &two_repo_alias_map()),
+        None,
+        "a repo-scoped FORBIDDEN with no data object must not condemn the rest of the chunk"
+    );
 
     let pathless = serde_json::json!({
         "data": { "repo0": { "pr0": { "state": "OPEN" } } },
@@ -1998,6 +2153,17 @@ fn whole_batch_inaccessible_requires_absent_data_or_an_unscoped_inaccessible_err
         Some(WholeBatchInaccessible::Inaccessible(_))
     ));
 
+    let no_data_pathless = serde_json::json!({
+        "errors": [{
+            "type": "FORBIDDEN",
+            "message": "Resource protected by organization SAML enforcement."
+        }]
+    });
+    assert!(matches!(
+        classify_whole_batch_inaccessible("", Some(&no_data_pathless), &two_repo_alias_map()),
+        Some(WholeBatchInaccessible::Inaccessible(_))
+    ));
+
     let insufficient_scopes = serde_json::json!({
         "errors": [{
             "type": "INSUFFICIENT_SCOPES",
@@ -2008,6 +2174,56 @@ fn whole_batch_inaccessible_requires_absent_data_or_an_unscoped_inaccessible_err
         classify_whole_batch_inaccessible("", Some(&insufficient_scopes), &two_repo_alias_map()),
         Some(WholeBatchInaccessible::PassLevel(_))
     ));
+}
+
+#[test]
+fn stderr_only_insufficient_scopes_is_a_pass_level_auth_failure() {
+    let stderr =
+        "GraphQL: INSUFFICIENT_SCOPES: Your token has not been granted the required scopes to execute this query.";
+    assert!(
+        crate::probe::is_auth_failure_text(stderr),
+        "scope markers must match stderr as well as GraphQL messages"
+    );
+    assert!(matches!(
+        classify_whole_batch_inaccessible(stderr, None, &two_repo_alias_map()),
+        Some(WholeBatchInaccessible::PassLevel(_))
+    ));
+    assert!(crate::probe::is_pass_level_probe_error(stderr));
+}
+
+#[test]
+fn auth_failure_markers_agree_across_stderr_message_and_pass_level_paths() {
+    for marker in crate::probe::AUTH_FAILURE_MARKERS {
+        assert!(
+            crate::probe::is_auth_failure_text(marker),
+            "{marker} must be an auth-failure marker"
+        );
+        assert!(
+            crate::probe::is_pass_level_probe_error(marker),
+            "{marker} must be pass-level on the error string"
+        );
+        assert!(
+            matches!(
+                classify_whole_batch_inaccessible(marker, None, &two_repo_alias_map()),
+                Some(WholeBatchInaccessible::PassLevel(_))
+            ),
+            "{marker} must classify the stderr-only path as pass-level"
+        );
+
+        let graphql = serde_json::json!({
+            "errors": [{
+                "type": "FORBIDDEN",
+                "message": marker,
+            }]
+        });
+        assert!(
+            matches!(
+                classify_whole_batch_inaccessible("", Some(&graphql), &two_repo_alias_map()),
+                Some(WholeBatchInaccessible::PassLevel(_))
+            ),
+            "{marker} must classify the GraphQL response-message path as pass-level"
+        );
+    }
 }
 
 #[tokio::test]
@@ -2142,5 +2358,140 @@ async fn field_level_forbidden_on_non_null_pr_node_routes_to_cli_fallback_not_in
     assert!(
         !crate::probe::is_inaccessible_probe_error(err),
         "a nested field-level FORBIDDEN must not produce a permanent inaccessible error, got {err}"
+    );
+}
+
+struct RestoreErrorBackoff(bool);
+
+impl RestoreErrorBackoff {
+    fn off() -> Self {
+        let previous = crate::error_backoff_enabled();
+        crate::set_error_backoff_enabled(false);
+        Self(previous)
+    }
+}
+
+impl Drop for RestoreErrorBackoff {
+    fn drop(&mut self) {
+        crate::set_error_backoff_enabled(self.0);
+    }
+}
+
+/// With the kill switch off, a request-level auth failure must not stop later
+/// chunks: the old bisection path reaches the CLI fallback, then the remaining
+/// chunks still run. With it on, the pass-level prefix would be propagated and
+/// no later chunk would be queried.
+#[tokio::test]
+async fn error_backoff_flag_off_does_not_abort_later_chunks_on_auth_failure() {
+    use std::os::unix::process::ExitStatusExt;
+
+    let _restore = RestoreErrorBackoff::off();
+    let graphql_calls = Arc::new(AtomicUsize::new(0));
+    let cli_calls = Arc::new(AtomicUsize::new(0));
+    let mut probe = CommandMergeProbe::new();
+    probe.test_runner = Some(Arc::new({
+        let graphql_calls = graphql_calls.clone();
+        let cli_calls = cli_calls.clone();
+        move |args| {
+            if args.first().map(String::as_str) == Some("api") {
+                graphql_calls.fetch_add(1, Ordering::SeqCst);
+            } else {
+                cli_calls.fetch_add(1, Ordering::SeqCst);
+            }
+            Box::pin(async move {
+                Ok(std::process::Output {
+                    status: std::process::ExitStatus::from_raw(1 << 8),
+                    stdout: Vec::new(),
+                    stderr: b"HTTP 401: Bad credentials\n".to_vec(),
+                })
+            })
+        }
+    }));
+
+    let urls: Vec<String> = (1..=60)
+        .map(|n| format!("https://github.com/acme/repo/pull/{n}"))
+        .collect();
+    let results = probe.probe_batch_via_graphql(&urls).await;
+
+    assert_eq!(results.len(), urls.len());
+    assert!(
+        graphql_calls.load(Ordering::SeqCst) >= 3,
+        "all three 25-PR chunks must still be attempted"
+    );
+    assert_eq!(
+        cli_calls.load(Ordering::SeqCst),
+        urls.len(),
+        "each singleton bisection leaf must use the old CLI fallback"
+    );
+    for url in &urls {
+        let err = results[url].as_ref().unwrap_err();
+        assert!(
+            !err.starts_with(crate::probe::PASS_LEVEL_PROBE_ERROR_PREFIX),
+            "flag off must not synthesize a pass-level abort for {url}: {err}"
+        );
+    }
+}
+
+/// A scoped inaccessible error with no `data` object used to be resolved
+/// directly from the GraphQL error (no CLI fallback). With the flag off it
+/// must follow the old singleton-leaf CLI path.
+#[tokio::test]
+async fn error_backoff_flag_off_falls_back_to_cli_for_scoped_inaccessible_errors() {
+    use std::os::unix::process::ExitStatusExt;
+
+    let _restore = RestoreErrorBackoff::off();
+    let cli_calls = Arc::new(AtomicUsize::new(0));
+    let mut probe = CommandMergeProbe::new();
+    probe.test_runner = Some(Arc::new({
+        let cli_calls = cli_calls.clone();
+        move |args| {
+            let is_graphql = args.first().map(String::as_str) == Some("api");
+            if !is_graphql {
+                cli_calls.fetch_add(1, Ordering::SeqCst);
+            }
+            Box::pin(async move {
+                Ok(std::process::Output {
+                    status: std::process::ExitStatus::from_raw(1 << 8),
+                    stdout: if is_graphql {
+                        serde_json::json!({
+                            "errors": [{
+                                "type": "FORBIDDEN",
+                                "path": ["repo0"],
+                                "message": "Resource protected by organization SAML enforcement."
+                            }]
+                        })
+                        .to_string()
+                        .into_bytes()
+                    } else {
+                        Vec::new()
+                    },
+                    stderr: if is_graphql {
+                        Vec::new()
+                    } else {
+                        b"HTTP 401: Bad credentials\n".to_vec()
+                    },
+                })
+            })
+        }
+    }));
+
+    let url = "https://github.com/acme/repo/pull/1".to_owned();
+    let results = probe
+        .probe_batch_with_deadline(
+            std::slice::from_ref(&url),
+            tokio::time::Instant::now() + Duration::from_secs(30),
+            ProbeDepth::Full,
+        )
+        .await;
+
+    assert_eq!(
+        cli_calls.load(Ordering::SeqCst),
+        1,
+        "flag off must use the CLI fallback for the scoped error"
+    );
+    let err = results[&url].as_ref().unwrap_err();
+    assert!(
+        !crate::probe::is_inaccessible_probe_error(err),
+        "flag off must not resolve the scoped error directly as inaccessible: {err}"
     );
 }
