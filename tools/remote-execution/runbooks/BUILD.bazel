@@ -45,6 +45,16 @@ py_library(
 )
 
 py_test(
+    name = "heredoc_syntax_test",
+    size = "small",
+    srcs = ["heredoc_syntax_test.py"],
+    data = ["ci-worker-runbook.md"],
+    imports = ["."],
+    main = "heredoc_syntax_test.py",
+    deps = [":runbook_snippets"],
+)
+
+py_test(
     name = "azure_spot_vm_lifecycle_test",
     size = "medium",
     srcs = ["azure_spot_vm_lifecycle_test.py"],

@@ -7,8 +7,10 @@ import re
 
 import serve
 
+# Inside a single-quoted `ssh host '...'` argument the delimiter is written
+# <<'\''PY'\''; every '\'' in such a body reaches the host as a plain quote.
 _HEREDOC_PY_RE = re.compile(
-    r"<<'PY'\n(.*?)\n[ \t]*PY(?:\"|'|\s|$)",
+    r"<<(?P<quote>'(?:\\'')?)PY(?P=quote)\n(?P<body>.*?)\n[ \t]*PY(?:\"|'|\s|$)",
     re.DOTALL,
 )
 
@@ -26,7 +28,10 @@ def python_heredocs(codes: Iterable[str]) -> list[str]:
     snippets: list[str] = []
     for code in codes:
         for match in _HEREDOC_PY_RE.finditer(code):
-            lines = match.group(1).splitlines()
+            body = match.group("body")
+            if match.group("quote") != "'":
+                body = body.replace("'\\''", "'")
+            lines = body.splitlines()
             non_empty = [line for line in lines if line.strip()]
             indent = min((len(line) - len(line.lstrip(" "))) for line in non_empty) if non_empty else 0
             snippets.append("\n".join(line[indent:] if line.strip() else "" for line in lines) + "\n")

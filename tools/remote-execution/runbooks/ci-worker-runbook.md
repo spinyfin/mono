@@ -4698,6 +4698,8 @@ The same applies if a later E10 start fails for lack of capacity: wait, or run N
 
 On the three 245.1 GB M6 minis (`arbitrary`, `determinist`, `rascal`), `/Volumes/ssd` is a 40 GB quota-limited APFS volume inside the internal container `disk3` (not an external drive), while `/Volumes/build-storage` is each machine's 2.0 TB external case-insensitive PCIe APFS SSD. `release/hosts.json` sets `data: "/Volumes/build-storage/nativelink/v1.8"`, `previous_data: "/Users/brianduff/nativelink/v1.8"`, and `canary_hosts: ["arbitrary"]`, so merging uploads two manual Buildkite block gates (`nativelink-canary-approve` for `arbitrary` alone, followed by `nativelink-remaining-approve` for `determinist`, `rascal`, and the rest of the fleet). Do not unblock a host's gate until steps 1–3 below are done on that host.
 
+**What refuses a bad external volume, and what does not.** The rollout (`install.py` preflight and start) refuses a missing, unmounted or unwritable `/Volumes/build-storage`. Boot, login and launchd `KeepAlive` restarts run `nativelink` directly and do **not** repeat that check: a writable leftover directory at the mount point on the internal disk would be used without complaint, and an unwritable volume that already holds the worker directories may still register. After a restart or an enclosure fault, confirm `mount | grep ' on /Volumes/build-storage ('` on the host ([N5](#n5-check-external-disks-after-a-mac-restarts-macos)) before trusting the worker.
+
 1. **One-time macOS Full Disk Access grant on the Mac (Screen Sharing + SSH check).**
    Read-only `TCC.db` inspection on 2026-12-29 showed `/Users/brianduff/nativelink/nativelink` holds `kTCCServiceDeveloperTool` (`auth_value=2`) on all three hosts, **but does not yet hold `kTCCServiceSystemPolicyAllFiles` (Full Disk Access)**. Open Screen Sharing (`open vnc://<host>.local`):
    1. System Settings › Privacy & Security › **Full Disk Access** › click **+**.
@@ -4765,8 +4767,9 @@ On the three 245.1 GB M6 minis (`arbitrary`, `determinist`, `rascal`), `/Volumes
            src.unlink()
            dst.unlink()
        meta_s = time.monotonic() - t2
+       container = vinfo["APFSContainerReference"]
        print(
-           f"{os.uname().nodename}: container={vinfo[\"APFSContainerReference\"]} "
+           f"{os.uname().nodename}: container={container} "
            f"seq_write={size_mib / write_s:.1f} MiB/s ({write_s:.2f}s) "
            f"seq_read={size_mib / read_s:.1f} MiB/s ({read_s:.2f}s) "
            f"500x_create_clone_unlink={meta_s:.2f}s ({500 / meta_s:.0f} ops/s)"
@@ -4794,7 +4797,8 @@ On the three 245.1 GB M6 minis (`arbitrary`, `determinist`, `rascal`), `/Volumes
        workers = json.loads(opener.open(base + "/workers", timeout=10).read())
        w, = [x for x in workers if (x.get("platform_properties") or {}).get("worker-host") == host]
        wid = w["id"]
-       opener.open(urllib.request.Request(f"{base}/set_drain_worker/{urllib.parse.quote(wid, safe=\"\")}/1", data=b"", method="POST"), timeout=10).read()
+       quoted = urllib.parse.quote(wid, safe="")
+       opener.open(urllib.request.Request(f"{base}/set_drain_worker/{quoted}/1", data=b"", method="POST"), timeout=10).read()
        while True:
            cur, = [x for x in json.loads(opener.open(base + "/workers", timeout=10).read()) if x["id"] == wid]
            if cur["running_actions"] == 0:
@@ -4813,7 +4817,7 @@ On the three 245.1 GB M6 minis (`arbitrary`, `determinist`, `rascal`), `/Volumes
        ```
 
 4. **Roll out and verify `arbitrary` first, then `determinist` and `rascal`.**
-   1. Complete steps 1–2 on **`arbitrary`**, then click **Unblock** on **"Roll out NativeLink `<version>` to arbitrary?"** (`nativelink-canary-approve`) in the `main` Buildkite release build. `nativelink-deploy-canary` deploys only `arbitrary` (`controller.py deploy --hosts arbitrary`), updates `arbitrary`'s `volume-health.json` to monitor `/Volumes/build-storage` and `/Volumes/build-storage/nativelink/v1.8`, verifies `POST http://127.0.0.1:9111/check`, and runs `release-probe` plus the Developer Tools check while leaving `determinist` and `rascal` untouched.
+   1. Complete steps 1–2 on **`arbitrary`**, then click **Unblock** on **"Roll out NativeLink `<version>` to arbitrary?"** (`nativelink-canary-approve`) in the `main` Buildkite release build. `nativelink-deploy-canary` deploys only `arbitrary` (`controller.py deploy --hosts arbitrary`), updates `arbitrary`'s `volume-health.json` to monitor `/Volumes/build-storage` and `/Volumes/build-storage/nativelink/v1.8`, verifies `POST http://127.0.0.1:9111/check`, and runs `release-probe` plus the Developer Tools check while leaving `determinist` and `rascal` untouched. The deploy fails if the volume probe is not installed on the host (run `install-volume-probe.py` there first). If the job fails after the release is already installed (for example a missing Developer Tools grant or a lost agent), fix the cause and retry the same job: when every named host is at exactly this release, the retry verifies them instead of skipping, and passing it opens the next gate. If the controller reports an interrupted rollout, roll that host back first.
    2. Also refresh Beszel's `EXTRA_FILESYSTEMS` on `arbitrary` (K1 ran before `/Volumes/build-storage` existed, so Beszel currently charts only `/Volumes/ssd`):
 
       ```sh
@@ -4865,7 +4869,7 @@ On the three 245.1 GB M6 minis (`arbitrary`, `determinist`, `rascal`), `/Volumes
      --identity <deploy-key> --known-hosts <pinned-known-hosts> --team 6ZYE3S7J62
    ```
 
-   Note that a subsequent `main` NativeLink release would re-apply `hosts.json`; to stay on the internal path across future releases, revert `<host>`'s `data` (and `previous_data`) in `tools/remote-execution/nativelink/release/hosts.json` and merge.
+   Rollback restores the most recent `previous` snapshot, so it returns to the internal path only until another release is deployed on that host. Note that a subsequent `main` NativeLink release would re-apply `hosts.json`; to stay on the internal path across future releases, revert `<host>`'s `data` (and `previous_data`) in `tools/remote-execution/nativelink/release/hosts.json` and merge.
 
 6. **When and how it is safe to delete `/Users/brianduff/nativelink/v1.8` (and old `~/.cache/repobin`).**
    Delete the old internal directory on `<host>` only after:

@@ -627,7 +627,7 @@ class Installation:
         if self.active_binary() != (expected_binary or self.root / "nativelink"):
             raise RuntimeError("Service override prevented activating the installed worker")
 
-    def _check_volume_probe(self, port=9111):
+    def _check_volume_probe(self, required_paths, port=9111):
         request = urllib.request.Request(f"http://127.0.0.1:{port}/check", data=b"")
         for attempt in range(LAUNCHD_BOOTSTRAP_ATTEMPTS):
             try:
@@ -640,20 +640,40 @@ class Installation:
                         f"Volume probe on {self.host['name']} did not answer /check: {error}"
                     ) from error
                 time.sleep(LAUNCHD_POLL_SECONDS)
-        if not health.get("ok"):
+        if health.get("ok"):
+            return
+        # Only the data path being activated decides the outcome. A stalled
+        # drive being migrated away from, or a missing cache directory, must
+        # not fail a rollout or block a restore.
+        rows = health.get("paths") or []
+        up = {row.get("path") for row in rows if row.get("up")}
+        down = sorted(set(required_paths) - up)
+        if not health.get("fresh") or down:
             raise RuntimeError(
-                f"Volume probe reported unhealthy paths on {self.host['name']}: {health}"
+                f"Volume probe on {self.host['name']} did not report "
+                f"{', '.join(down or sorted(required_paths))} healthy: {health}"
             )
+        others = sorted(str(row.get("path")) for row in rows if not row.get("up"))
+        print(f"WARNING: volume probe on {self.host['name']} reports other unhealthy paths: "
+              f"{', '.join(others) or health}", file=sys.stderr, flush=True)
 
-    def _sync_volume_probe(self, old_data, new_data):
+    def _sync_volume_probe(self, old_data, new_data, *, recovering=False):
         if not self.mac:
             return
         home = Path(self.host["home"])
         config_path = home / ".local/lib/nativelink-volume/volume-health.json"
         plist_path = home / f"Library/LaunchAgents/{VOLUME_PROBE_LABEL}.plist"
-        if not config_path.is_file() or config_path.is_symlink():
-            return
-        if not plist_path.is_file() or plist_path.is_symlink():
+        external = bool(new_data) and Path(new_data).is_relative_to(self.volumes_root)
+        missing = [str(path) for path in (config_path, plist_path)
+                   if not path.is_file() or path.is_symlink()]
+        if missing:
+            message = (f"Volume probe on {self.host['name']} is not installed: "
+                       f"{', '.join(missing)} is missing or a symlink; "
+                       "run install-volume-probe.py on the host")
+            if recovering:
+                print(f"WARNING: {message}", file=sys.stderr, flush=True)
+            elif external:
+                raise RuntimeError(message)
             return
         probe_cfg = json.loads(config_path.read_text())
         current_paths = list(probe_cfg.get("paths") or [])
@@ -667,7 +687,13 @@ class Installation:
         target = f"{self._macos_domain()}/{VOLUME_PROBE_LABEL}"
         self._stop_macos_service(target)
         self._start_macos_service(target, plist_path)
-        self._check_volume_probe(int(probe_cfg.get("port", 9111)))
+        required = [new_data]
+        # A restore needs only the data path itself; activating an external
+        # path also needs its volume root.
+        if external and not recovering:
+            depth = len(self.volumes_root.parts) + 1
+            required.append(str(Path(*Path(new_data).parts[:depth])))
+        self._check_volume_probe(required, int(probe_cfg.get("port", 9111)))
 
     def snapshot(self, bootstrap=False):
         directory = self.root / "release-snapshots" / str(time.time_ns())
@@ -822,7 +848,7 @@ class Installation:
         self.stop()
         self.write_installation(directory, verify_signature=not is_bootstrap)
         self.start()
-        self._sync_volume_probe(prior_live_data, restored_data)
+        self._sync_volume_probe(prior_live_data, restored_data, recovering=True)
         self.scheduler.healthy(
             self.host, self.recovery_probe(probe_release), old_id,
             expected_slots=restored_slots)

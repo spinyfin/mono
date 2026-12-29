@@ -17,6 +17,14 @@ When `hosts.json` declares a top-level `"canary_hosts"` list (a strict non-empty
 1. **`nativelink-canary-approve` → `nativelink-deploy-canary` (`controller.py deploy --hosts <csv>`):** holds deployment behind a Buildkite block step until the owner completes any host-side pre-checks or macOS privacy grants on the canary host(s). When unblocked, `controller.py` still checks `pending.json` / `hub-pending.json`, verifies no host in the fleet runs a newer release, and runs `fleet_ready` across **all** static workers so capacity is never drained during a degraded fleet, while staging, preflighting, and deploying only the named `--hosts`.
 2. **`nativelink-remaining-approve` → `nativelink-deploy` (`controller.py deploy`):** remains blocked until the canary host has soaked under live traffic. When unblocked, `install.py deploy` sees the canary host already matches the target release byte-for-byte (verifying health and volume-probe coverage without draining or restarting it again) and rolls out the remaining hosts one at a time.
 
+A `--hosts` step can fail after its release has committed on the host (a missing Developer Tools grant, a lost agent). Retry the same job after fixing the cause: when every named host is at exactly the requested release, the controller does not skip it but verifies those hosts again (health and Developer Tools check) without restarting them. If the agent was lost during the install itself, the controller reports an interrupted rollout and that host must be rolled back first.
+
+### Worker data on an external volume
+
+For a Mac whose `data` is under `/Volumes`, `install.py` preflight and start refuse a missing, unmounted, read-only or unwritable volume, a volume sharing the internal disk's APFS container, and case-sensitive APFS. **This protection covers rollouts and rollbacks only.** The LaunchAgent runs the signed `nativelink` binary directly, so boot, login and `KeepAlive` restarts do not repeat it: a writable leftover directory at the mount point would be used, and an unwritable volume that already holds the worker directories may still register.
+
+`deploy` also requires the volume probe (`install-volume-probe.py`) to be installed and to report the new data path and its volume root healthy. A restore requires only the restored data path; other unhealthy or missing probe state is printed as a warning.
+
 Remove `"canary_hosts"` from `hosts.json` once the staged migration finishes to return future worker releases to single-step automatic rollout.
 
 ### Planned `data` path migrations and external-volume fail-closed checks

@@ -615,17 +615,36 @@ class WorkerPolicyTests(unittest.TestCase):
         checked_hosts = {c.args[0]["name"] for c in scheduler.worker.call_args_list}
         self.assertEqual(checked_hosts, {h["name"] for h in fleet["hosts"]})
 
-        # Mark arbitrary at version(2): retrying --hosts arbitrary reports already at release 2.
+        # A retry after a post-commit failure verifies the canary again instead of skipping it.
         installed_versions["arbitrary"] = version(2)
         transport.stage.reset_mock()
         transport.install.reset_mock()
         with (patch.object(controller, "controller_state_dir", return_value=self.root),
               patch.object(controller, "Transport", return_value=transport),
+              patch.object(controller, "inventory", return_value=fleet),
+              patch.object(controller, "unpack"),
+              patch.object(controller, "verify", side_effect=lambda root: {
+                  "version": version(2), "platform": root.name}),
+              patch.object(controller, "Scheduler", return_value=scheduler),
+              patch.dict(os.environ, {"NATIVELINK_WORKER_AUTO_ROLLOUT": "0"})):
+            controller.main([*self.deploy_args(), "--hosts", "arbitrary"])
+        self.assertEqual(
+            [(c.args[0]["name"], c.args[1]) for c in transport.install.call_args_list],
+            [("arbitrary", "preflight"), ("arbitrary", "deploy")],
+        )
+
+        # A named host already past the requested release is still a skip.
+        installed_versions["arbitrary"] = version(3)
+        transport.stage.reset_mock()
+        with (patch.object(controller, "controller_state_dir", return_value=self.root),
+              patch.object(controller, "Transport", return_value=transport),
+              patch.object(controller, "inventory", return_value=fleet),
               patch.dict(os.environ, {"NATIVELINK_WORKER_AUTO_ROLLOUT": "0"})):
             with self.assertRaises(SystemExit) as skipped:
                 controller.main([*self.deploy_args(), "--hosts", "arbitrary"])
         self.assertEqual(skipped.exception.code, policy.SKIPPED)
         transport.stage.assert_not_called()
+        installed_versions["arbitrary"] = version(2)
 
         # If another host in the fleet is already at version(3), --hosts determinist refuses downgrade.
         installed_versions["anaplian"] = version(3)

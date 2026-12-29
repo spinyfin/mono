@@ -2379,7 +2379,7 @@ class ReleaseTests(LogReleaseMixin, unittest.TestCase):
             json.loads(probe_cfg_path.read_text())["paths"],
             expected_migrated_probe_paths,
         )
-        succeeding._check_volume_probe.assert_called_with(19111)
+        succeeding._check_volume_probe.assert_called_with([new_data, str(ext_vol)], 19111)
 
         # Once committed, hand-editing the live plist back to old_data is rejected as drift
         # even while previous_data remains declared in hosts.json.
@@ -2416,6 +2416,72 @@ class ReleaseTests(LogReleaseMixin, unittest.TestCase):
         rb._is_mount = lambda p: Path(p) == ext_vol
         rb.cleanup_store(str(retired_ext))
         self.assertFalse(retired_ext.exists())
+
+    def _volume_probe_fixture(self, *, install_probe=True):
+        """An installation whose /check answer is `self.probe_health`."""
+        root = self.root / "probe"
+        volumes_root = root / "Volumes"
+        new_data = str(volumes_root / "build-storage/nativelink/v1.8")
+        old_data = str(root / "internal/v1.8")
+        home = root / "home"
+        config = home / ".local/lib/nativelink-volume/volume-health.json"
+        plist = home / f"Library/LaunchAgents/{install.VOLUME_PROBE_LABEL}.plist"
+        if install_probe:
+            config.parent.mkdir(parents=True, exist_ok=True)
+            plist.parent.mkdir(parents=True, exist_ok=True)
+            install.save(config, {"paths": [old_data], "port": 19111})
+            plist.write_bytes(plistlib.dumps({"Label": install.VOLUME_PROBE_LABEL}))
+        inst = install.Installation.__new__(install.Installation)
+        inst.mac = True
+        inst.host = {"name": "anaplian", "home": str(home)}
+        inst.volumes_root = volumes_root
+        inst._macos_domain = Mock(return_value="gui/501")
+        inst._stop_macos_service = Mock()
+        inst._start_macos_service = Mock()
+        return inst, old_data, new_data
+
+    def _sync_with_health(self, inst, old, new, up, down, **kwargs):
+        rows = ([{"path": p, "up": True, "kind": "ok"} for p in up]
+                + [{"path": p, "up": False, "kind": "timeout"} for p in down])
+        health = {"ok": not down, "fresh": True, "paths": rows}
+        stderr = io.StringIO()
+        with patch.object(install.urllib.request, "urlopen",
+                          return_value=io.BytesIO(json.dumps(health).encode())), \
+                contextlib.redirect_stderr(stderr):
+            inst._sync_volume_probe(old, new, **kwargs)
+        return stderr.getvalue()
+
+    def test_volume_probe_judges_only_the_data_path_being_activated(self):
+        inst, internal, external = self._volume_probe_fixture()
+        volume = str(inst.volumes_root / "build-storage")
+        cache = "/Volumes/ssd/bazel/disk_cache"
+
+        warning = self._sync_with_health(
+            inst, internal, external, [external, volume], [cache])
+        self.assertIn(cache, warning)
+
+        # Restoring the internal path succeeds although the abandoned drive times out.
+        warning = self._sync_with_health(
+            inst, external, internal, [internal], [external, volume], recovering=True)
+        self.assertIn(external, warning)
+
+        for up, down in (([volume], [external]), ([external], [volume])):
+            with self.subTest(down=down):
+                config = Path(inst.host["home"]) / ".local/lib/nativelink-volume/volume-health.json"
+                install.save(config, {"paths": [internal], "port": 19111})
+                with self.assertRaisesRegex(RuntimeError, "did not report"):
+                    self._sync_with_health(inst, internal, external, up, down)
+
+    def test_missing_volume_probe_blocks_external_activation_but_not_a_restore(self):
+        inst, internal, external = self._volume_probe_fixture(install_probe=False)
+        with self.assertRaisesRegex(RuntimeError, "volume-health.json.*install-volume-probe.py"):
+            inst._sync_volume_probe(internal, external)
+        for old, new in ((external, internal), (internal, external)):
+            stderr = io.StringIO()
+            with contextlib.redirect_stderr(stderr):
+                inst._sync_volume_probe(old, new, recovering=True)
+            self.assertIn("install-volume-probe.py", stderr.getvalue())
+        inst._start_macos_service.assert_not_called()
 
     def test_unrecorded_release_accepts_previous_data_and_rejects_third_path(self):
         base = self.transaction()

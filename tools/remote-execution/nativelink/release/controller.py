@@ -657,6 +657,12 @@ def main(argv=None):
                     f"or below requested release {target_number}; refusing to downgrade"
                 )
             reason = skip_reason(args.artifacts.name, target_versions)
+            # A --hosts step can fail after its release committed (a missing
+            # grant, a lost agent). Retrying it verifies those hosts instead of
+            # skipping, so the step can pass and unblock the remaining workers.
+            if selected_names is not None and all(
+                    v == args.artifacts.name for v in target_versions):
+                reason = None
             if reason:
                 automatic = parse_auto_rollout(os.environ.get("NATIVELINK_WORKER_AUTO_ROLLOUT", "1"))
                 if automatic:
