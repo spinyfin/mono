@@ -1175,7 +1175,8 @@ rust_library(
 # Like the host-tmux drills, hosts lacking this optional executable fail loudly
 # when the target is selected rather than getting it on every test's PATH.
 rust_test(
-    name = "coordinator_inbox_live_test",
+    # The isolated-state-root guard requires an executable ending in _test.
+    name = "coordinator_inbox_live_binary_test",
     size = "medium",
     timeout = "moderate",
     srcs = [
@@ -1184,16 +1185,16 @@ rust_test(
         "tests/coordinator_inbox_tui.rs",
     ],
     crate_root = "tests/coordinator_inbox_live.rs",
-    data = [
-        "@host_claude//:claude",
-        "@host_tmux//:tmux",
-    ],
     edition = "2024",
-    # Host Claude is a client binary, not a remote execution toolchain.
+    # Compile host only: this binary lacks the host claude/tmux runfiles, so
+    # running it directly fails. `requires-credentials` keeps it out of worker
+    # pre-push affected-test selections; the wrapper below supplies the runtime
+    # tools and stays selectable. Clippy still covers it via manual-target lint.
     tags = [
         "manual",
-        "no-remote-exec",
+        "requires-credentials",
     ],
+    visibility = ["//visibility:private"],
     deps = [
         ":engine_lib",
         ":tmux_fixture",
@@ -1202,6 +1203,24 @@ rust_test(
         normal = True,
         normal_dev = True,
     ),
+)
+
+# Keep the host-only constraint on execution: applying it to rust_test also
+# forces rustc and Clippy to download the engine dependency graph and run locally.
+# Reuse the standard twin wrapper so filtering and sandboxing stay unchanged.
+twin_test(
+    name = "coordinator_inbox_live_test",
+    size = "medium",
+    timeout = "moderate",
+    binary = ":coordinator_inbox_live_binary_test",
+    data = [
+        "@host_claude//:claude",
+        "@host_tmux//:tmux",
+    ],
+    tags = [
+        "manual",
+        "no-remote-exec",
+    ],
 )
 
 # Opt-in real-model behavior check. `hermetic_test_wrapper.sh` intentionally
