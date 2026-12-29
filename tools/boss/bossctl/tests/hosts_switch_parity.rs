@@ -107,7 +107,9 @@ async fn every_host_command_matches_with_operator_switch_on_and_off() {
                     .iter()
                     .map(|host| db.list_host_capabilities(&host.id).unwrap())
                     .collect();
-                states.push(serde_json::json!({ "hosts": hosts, "caps": caps }));
+                // Derived Debug includes every storage field without requiring
+                // serialization on the database's internal value types.
+                states.push(format!("{hosts:?} {caps:?}"));
             }
             assert_eq!(outputs[0], outputs[1], "{command:?}, json={json}");
             assert_eq!(states[0], states[1], "persisted state: {command:?}");

@@ -56,7 +56,7 @@ fn admit_local_operation(
 #[async_trait::async_trait]
 impl OperatorRuntime for AppOperatorRuntime {
     fn host_db(&self) -> WorkDb {
-        self.state.work_db.clone()
+        self.state.work_db.as_ref().clone()
     }
 
     fn host_provisioning_enabled(&self) -> bool {
