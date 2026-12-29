@@ -1,4 +1,5 @@
 load("@rules_python//python:defs.bzl", "py_test")
+load("@rules_shell//shell:sh_test.bzl", "sh_test")
 
 package(default_visibility = ["//visibility:private"])
 
@@ -7,6 +8,23 @@ py_test(
     size = "small",
     srcs = ["install_on_iphone_test.py"],
     args = ["$(rootpath install-on-iphone.sh)"],
-    data = ["install-on-iphone.sh"],
+    data = [
+        "install-on-iphone.sh",
+        "ipa-signing.sh",
+    ],
     main = "install_on_iphone_test.py",
+)
+
+sh_test(
+    name = "sign_boss_ios_test",
+    size = "medium",
+    srcs = ["tests/sign_boss_ios_test.sh"],
+    data = [
+        "ipa-signing.sh",
+        "sign-boss-ios.sh",
+        "//tools/boss/app-ios:entitlements/BossIOS.entitlements",
+        "//tools/boss/installer:ios_signing_certs",
+        "//tools/boss/installer:signing-keychain.sh",
+        "//tools/boss/installer:signing_test_tools",
+    ],
 )

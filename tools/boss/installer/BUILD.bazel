@@ -103,6 +103,7 @@ exports_files(
     ["signing-keychain.sh"],
     visibility = [
         "//.buildkite/steps/tests:__pkg__",
+        "//tools/boss/app-ios/scripts:__pkg__",
         "//tools/remote-execution:__pkg__",
     ],
 )
@@ -117,10 +118,22 @@ filegroup(
 )
 
 filegroup(
+    name = "ios_signing_certs",
+    srcs = [
+        "certs/AppleWWDRCAG3.cer",
+        "certs/AppleWWDRCAG6.cer",
+    ],
+    visibility = ["//tools/boss/app-ios/scripts:__pkg__"],
+)
+
+filegroup(
     name = "signing_test_tools",
     testonly = True,
     srcs = ["testdata/fake_apple_tools.sh"],
-    visibility = ["//tools/remote-execution:__pkg__"],
+    visibility = [
+        "//tools/boss/app-ios/scripts:__pkg__",
+        "//tools/remote-execution:__pkg__",
+    ],
 )
 
 # Drives sign-boss-app.sh against stand-ins for codesign, security, notarytool,

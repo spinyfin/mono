@@ -34,6 +34,7 @@ exports_files(
         "bazel-step-flags.sh",
         "bep_test_events.py",
         "boss-head-release-tag.sh",
+        "boss-ios-release.sh",
         "boss-release.sh",
         "boss-release-mirror.sh",
         "boss-release-r2-env.sh",

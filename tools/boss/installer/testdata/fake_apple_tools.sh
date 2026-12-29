@@ -78,7 +78,9 @@ read_plist_key() {
   python3 -c '
 import plistlib, sys
 with open(sys.argv[2], "rb") as handle:
-    value = plistlib.load(handle)[sys.argv[1]]
+    value = plistlib.load(handle)
+for key in sys.argv[1].split("."):
+    value = value[int(key)] if isinstance(value, list) else value[key]
 sys.stdout.write(str(value) + "\n")
 ' "$1" "$2"
 }
@@ -311,6 +313,11 @@ format_record_spec() {
       issuer_ou="Testing"
       issuer_o="Example Org"
       ;;
+    wwdr3 | wwdr6)
+      issuer_cn="Apple Worldwide Developer Relations Certification Authority"
+      issuer_ou="G${issuer_tag#wwdr}"
+      issuer_o="Apple Inc."
+      ;;
     *)
       issuer_cn="Apple Worldwide Developer Relations Certification Authority"
       issuer_ou="G3"
@@ -528,7 +535,7 @@ fake_codesign() {
   local mode="" identity="" identifier="" options="" timestamp="absent" entitlements="" target="" keychain=""
   while [[ $# -gt 0 ]]; do
     case "$1" in
-      -s)
+      -s | --sign)
         mode="sign"
         identity="$2"
         shift
@@ -619,7 +626,9 @@ fake_codesign() {
       fi
       if [[ -z "${identifier}" ]]; then
         if [[ -d "${target}" ]]; then
-          identifier="$(read_plist_key CFBundleIdentifier "${target}/Contents/Info.plist")"
+          local info_plist="${target}/Contents/Info.plist"
+          [[ -f "${info_plist}" ]] || info_plist="${target}/Info.plist"
+          identifier="$(read_plist_key CFBundleIdentifier "${info_plist}")"
         else
           identifier="$(basename "${target}")"
         fi
@@ -646,6 +655,10 @@ fake_codesign() {
         "seal=${seal}" >"${sig}"
       ;;
     display | requirement)
+      if [[ "${entitlements}" == ':-' ]]; then
+        cat "$(signature_value "${sig}" entitlements)"
+        return 0
+      fi
       local signed_identity="-" signed_name="" team="" id runtime="no" stamp="absent"
       id="$(basename "${target}")"
       if [[ -f "${sig}" ]]; then
@@ -699,7 +712,11 @@ fake_codesign() {
         else
           echo "Authority=${signed_name}"
           if [[ -z "${FAKE_OMIT_INTERMEDIATE_AUTHORITY:-}" ]]; then
-            echo "Authority=Developer ID Certification Authority"
+            if [[ "${signed_name}" == "Apple Distribution: "* ]]; then
+              echo "Authority=Apple Worldwide Developer Relations Certification Authority"
+            else
+              echo "Authority=Developer ID Certification Authority"
+            fi
           fi
           echo "Authority=Apple Root CA"
           if [[ "${stamp}" == "secure" ]]; then
@@ -756,6 +773,9 @@ fake_security() {
     last="${!#}"
   fi
   case "${action}" in
+    cms)
+      cat "${last}"
+      ;;
     find-identity)
       local valid_only=false target_kc=""
       while [[ $# -gt 0 ]]; do
@@ -842,6 +862,11 @@ fake_security() {
           exit 1
         fi
         case "${actual_sha256}" in
+          dcf21878c77f4198e4b4614f03d696d89c66c66008d4244e1b99161aac91601f | bdd4ed6e74691f0c2bfd01be0296197af1379e0418e2d300efa9c3bef642ca30)
+            local generation=wwdr3
+            [[ ${cer} != *G6.cer ]] || generation=wwdr6
+            printf 'record\tsha1=%s\tsha256=%s\tcn=Apple Worldwide Developer Relations Certification Authority\tou=%s\tissuer_tag=apple_root\tstatus=valid\thas_key=no\tca_gen=%s\n' "${actual_sha256:0:40}" "${actual_sha256}" "${generation#wwdr}" "${generation}" >>"${resolved_kc}"
+            ;;
           "${G2_SHA256}") format_record_spec "intermediate g2" >>"${resolved_kc}" ;;
           "${G1_SHA256}") format_record_spec "intermediate g1" >>"${resolved_kc}" ;;
           *)
@@ -1266,6 +1291,18 @@ fake_ditto() {
 }
 
 fake_plutil() {
+  if [[ "${1:-}" == "-replace" ]]; then
+    python3 -c '
+import plistlib, sys
+path, key, value = sys.argv[1:]
+with open(path, "rb") as source:
+    data = plistlib.load(source)
+data[key] = value
+with open(path, "wb") as output:
+    plistlib.dump(data, output)
+' "${5}" "${2}" "${4}"
+    return 0
+  fi
   if [[ "${1:-}" == "-extract" && "${3:-}" == "raw" ]]; then
     local key="$2" plist=""
     for arg in "$@"; do
