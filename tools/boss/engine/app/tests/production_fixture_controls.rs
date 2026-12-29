@@ -26,7 +26,7 @@ use boss_protocol::{
 use boss_tmux::Tmux;
 use boss_work_db::{MAIN_COORDINATOR_INSTANCE_ID, WorkDb};
 
-static ENV_LOCK: Mutex<()> = Mutex::new(());
+static ENV_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 #[derive(Default)]
 struct IsolatedCredentialStore(Mutex<Option<String>>);
@@ -447,7 +447,7 @@ async fn coordinator_history_import_override_and_isolated_default_homes() {
     );
 
     let (default_server, default_dir) = fresh_production_server();
-    let _env = ENV_LOCK.lock().expect("env lock");
+    let _env = ENV_LOCK.lock().await;
     let session_dir = default_server
         .coordinator_session_directory()
         .expect("coordinator session directory");
