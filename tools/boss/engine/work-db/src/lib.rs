@@ -1168,6 +1168,7 @@ pub use products_design::{
 pub use progression::*;
 pub use project_plan_recovery::ProjectPlanRecovery;
 pub use project_plans::ProjectPlanMissing;
+pub use project_plans::repositories::{PlanRepositoryOutcome, apply_plan_repository_in_tx};
 pub use proposal_apply::*;
 pub use proposals::AppliedEffortEscalation;
 pub use proposals::ProposalApplyFlags;

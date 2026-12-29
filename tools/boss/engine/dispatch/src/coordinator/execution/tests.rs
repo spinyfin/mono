@@ -232,6 +232,7 @@ fn a_returned_design_positions_on_the_pr_it_already_opened() {
         pr_head_sha: Some("head-1".to_owned()),
         plan: ProjectPlan {
             entries: vec![ProjectPlanEntry {
+                target_repo_remote_url: None,
                 handle: None,
                 title: "Capability".to_owned(),
                 kind: TaskKind::ProjectTask,

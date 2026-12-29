@@ -1279,6 +1279,7 @@ fn design_revision_worker_proposals_list_surfaces_parent_design_plan_verdict() {
 fn large_plan_with_entries(count: usize, files_each: usize, extra_first: usize) -> ProjectPlan {
     let entries = (0..count)
         .map(|idx| ProjectPlanEntry {
+            target_repo_remote_url: None,
             handle: Some(format!("unit-{}", idx + 1)),
             title: format!("Capability slice {}", idx + 1),
             kind: TaskKind::ProjectTask,

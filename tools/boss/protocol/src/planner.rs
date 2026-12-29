@@ -45,6 +45,10 @@ impl Confidence {
 #[builder(on(String, into))]
 #[serde(deny_unknown_fields)]
 pub struct ProjectPlanEntry {
+    /// Explicit target repository (GitHub slug, SSH remote, or HTTPS URL).
+    /// Omitted entries inherit the design project's repository.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_repo_remote_url: Option<String>,
     /// Optional proposal-local edge identifier. Edges may use this or `title`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub handle: Option<String>,
@@ -197,6 +201,9 @@ impl ProjectPlan {
             if !entry.description.trim().is_empty() {
                 out.push_str(entry.description.trim());
                 out.push_str("\n\n");
+            }
+            if let Some(repo) = &entry.target_repo_remote_url {
+                out.push_str(&format!("Target repository: `{}`\n\n", repo.trim()));
             }
             out.push_str(&format!("Task kind: {}\n\n", entry.kind));
             out.push_str(&entry.render_footprint_markdown());
@@ -487,6 +494,10 @@ impl std::fmt::Display for Confidence {
 #[derive(bon::Builder, Debug, Clone, Serialize, Deserialize)]
 #[builder(on(String, into))]
 pub struct ProposedTask {
+    /// Explicit target repository (GitHub slug, SSH remote, or HTTPS URL).
+    /// Omitted entries inherit the design project's repository.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_repo_remote_url: Option<String>,
     /// Proposal-local identifier; referenced by [`ProposedEdge`].
     pub handle: String,
     pub name: String,
@@ -582,7 +593,7 @@ pub struct PlannerOutput {
 
 /// Result returned by `Materializer::apply` after a successful (or partially
 /// deduped) application of a [`PlannerOutput`] proposal.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, bon::Builder)]
 pub struct ApplyResult {
     /// IDs of tasks created in this run (already existed rows are in `skipped`).
     pub created: Vec<String>,
@@ -596,7 +607,19 @@ pub struct ApplyResult {
     /// `#[serde(default)]` so an [`ApplyResult`] serialized before this field
     /// existed still deserialises.
     #[serde(default)]
+    #[builder(default)]
     pub merge_order_edges_created: usize,
+    /// Names of tasks held with a visible repository mismatch because their
+    /// plan entry declares a repository their product does not work in.
+    #[serde(default)]
+    #[builder(default)]
+    pub repository_held: Vec<String>,
+    /// Names of existing tasks whose plan entry declares a different
+    /// repository but which were left untouched because they had already
+    /// started or carry their own repository declaration.
+    #[serde(default)]
+    #[builder(default)]
+    pub repository_disagreements: Vec<String>,
 }
 
 #[cfg(test)]
@@ -607,6 +630,7 @@ mod tests {
     fn planner_output_round_trips() {
         let output = PlannerOutput {
             tasks: vec![ProposedTask {
+                target_repo_remote_url: None,
                 handle: "schema".into(),
                 name: "Add schema".into(),
                 description: "Add the schema types.".into(),
@@ -640,12 +664,12 @@ mod tests {
 
     #[test]
     fn apply_result_round_trips() {
-        let result = ApplyResult {
-            created: vec!["task_abc".into(), "task_def".into()],
-            skipped: vec!["Existing task".into()],
-            edges_created: 1,
-            merge_order_edges_created: 2,
-        };
+        let result = ApplyResult::builder()
+            .created(vec!["task_abc".into(), "task_def".into()])
+            .skipped(vec!["Existing task".into()])
+            .edges_created(1)
+            .merge_order_edges_created(2)
+            .build();
 
         let json = serde_json::to_string(&result).expect("serialises");
         let back: ApplyResult = serde_json::from_str(&json).expect("deserialises");
@@ -727,6 +751,7 @@ mod tests {
         let plan = ProjectPlan {
             entries: vec![
                 ProjectPlanEntry {
+                    target_repo_remote_url: None,
                     handle: Some("storage".into()),
                     title: "Add storage".into(),
                     kind: TaskKind::ProjectTask,
@@ -742,6 +767,7 @@ mod tests {
                     deferred: false,
                 },
                 ProjectPlanEntry {
+                    target_repo_remote_url: None,
                     handle: None,
                     title: "Wire the CLI".into(),
                     kind: TaskKind::Investigation,

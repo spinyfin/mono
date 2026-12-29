@@ -15,6 +15,7 @@ mod cards;
 mod keep_approved;
 pub(crate) mod merge_signoff;
 mod owner_decision;
+pub(crate) mod repositories;
 mod submission_gate;
 
 use self::cards::{
@@ -1742,6 +1743,11 @@ pub(super) fn apply_project_plan(
             .map(|error| format!("{}: {}", error.field, error.message))
             .collect::<Vec<_>>()
             .join("; ");
+        return Ok(proposal_apply::ApplyDecision::Rejected(reason));
+    }
+    // Check declared repositories while the design worker can still correct
+    // them; the materializer repeats the check as the backstop.
+    if let Some(reason) = repositories::unowned_repository_reason(tx, &payload.plan)? {
         return Ok(proposal_apply::ApplyDecision::Rejected(reason));
     }
 

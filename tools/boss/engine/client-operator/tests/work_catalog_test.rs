@@ -223,6 +223,7 @@ impl Fixture {
             .unwrap();
         let plan = ProjectPlan {
             entries: vec![ProjectPlanEntry {
+                target_repo_remote_url: None,
                 handle: Some("foundation".into()),
                 title: "Foundation".into(),
                 kind: TaskKind::ProjectTask,

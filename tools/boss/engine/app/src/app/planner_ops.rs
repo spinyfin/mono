@@ -586,6 +586,7 @@ mod tests {
 
     fn ptask(handle: &str) -> ProposedTask {
         ProposedTask {
+            target_repo_remote_url: None,
             handle: handle.to_owned(),
             name: format!("task {handle}"),
             description: "do the thing".to_owned(),
