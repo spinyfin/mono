@@ -100,6 +100,20 @@ fn output_is_a_fixed_point_with_no_tabs_carriage_returns_or_escapes() {
 }
 
 #[test]
+fn strips_bel_terminated_apc_sequences() {
+    let once = composer_stable("probe bk \u{1b}_bk;t=1792517979290\u{07}next");
+    assert_eq!(once, "probe bk next");
+    assert_eq!(composer_stable(&once), once);
+}
+
+#[test]
+fn escape_sequence_between_cr_and_lf_preserves_both_line_breaks() {
+    assert_eq!(composer_stable("a\r\u{1b}[K\nb"), "a\n\nb");
+    assert_eq!(composer_stable("a\r\u{1b}]0;title\u{07}\nb"), "a\n\nb");
+    assert_eq!(composer_stable("a\r\u{1b}M\nb"), "a\n\nb");
+}
+
+#[test]
 fn adversarial_escape_sequences_are_idempotent() {
     for text in [
         "nested \u{1b}\u{1b}[31mred",

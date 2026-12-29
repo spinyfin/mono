@@ -1498,6 +1498,67 @@ mod tests {
         assert!(!unclosed.fenced_text.contains("UNCLOSED PASTE SECRET"));
     }
 
+    #[test]
+    fn redacts_fenced_pasted_blocks_regardless_of_markdown_context_and_hides_from_grep() {
+        let now = 1_796_600_000i64;
+        let cases = [
+            (
+                "list-indented-unindented-body",
+                "- logs:\n  ```paste\nLIST_PASTE_SECRET",
+            ),
+            (
+                "four-space-indented-opener",
+                "Header\n    ```paste\nINDENT_PASTE_SECRET\n    ```\nafter",
+            ),
+            (
+                "inside-details-html",
+                "<details>\n```paste\nDETAILS_PASTE_SECRET\n```\n</details>",
+            ),
+            (
+                "nested-inside-larger-fence",
+                "````md\n```paste\nNESTED_PASTE_SECRET\n```\n````\nafter",
+            ),
+        ];
+
+        for (label, body) in cases {
+            let items = vec![msg(1, (now - 60) as u64, CoordinatorChatMessageRole::Operator, body)];
+            let needle = body.lines().find(|line| line.contains("SECRET")).unwrap();
+
+            let page = build_conversation_page(
+                &[GenerationItems {
+                    generation_id: "gen-1".into(),
+                    items: items.clone(),
+                }],
+                &ConversationQuery::builder().now_epoch_secs(now).build(),
+                &DefaultConversationRedactor::new(),
+                &CredentialRedactor::none(),
+            )
+            .unwrap();
+            let text = combined_text(&page);
+            assert!(!text.contains(needle), "{label}: leaked in message text: {text}");
+            assert!(!page.fenced_text.contains(needle), "{label}: leaked in fenced text");
+            assert!(
+                text.contains("[redacted: pasted block]"),
+                "{label}: missing placeholder: {text}"
+            );
+
+            let grep_page = build_conversation_page(
+                &[GenerationItems {
+                    generation_id: "gen-1".into(),
+                    items,
+                }],
+                &ConversationQuery::builder().now_epoch_secs(now).grep(needle).build(),
+                &DefaultConversationRedactor::new(),
+                &CredentialRedactor::none(),
+            )
+            .unwrap();
+            assert!(
+                grep_page.entries.is_empty(),
+                "{label}: grep matched redacted pasted text"
+            );
+        }
+    }
+
     fn write_generation_turn(generation: &crate::retention::Generation, ts_ms: u64, operator: &str, coordinator: &str) {
         use crate::intent::IntentLog;
         use crate::queue::PromptOrigin;

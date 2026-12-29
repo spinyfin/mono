@@ -195,6 +195,101 @@ pub struct HeadingToken {
     pub start: usize,
 }
 
+/// Byte ranges of fenced CommonMark code blocks, including the opening and
+/// closing fence lines. Unclosed fences extend to the end of `text`.
+///
+/// Uses the same `pulldown-cmark` parse as [`parse_all_headings`], so
+/// four-backtick fences and list-indented fences match heading skipping.
+pub fn fenced_code_block_ranges(text: &str) -> Vec<std::ops::Range<usize>> {
+    use pulldown_cmark::{CodeBlockKind, Event, Parser, Tag, TagEnd};
+
+    let mut ranges = Vec::new();
+    let mut start = None;
+    for (event, range) in Parser::new(text).into_offset_iter() {
+        match event {
+            Event::Start(Tag::CodeBlock(CodeBlockKind::Fenced(_))) => start = Some(range.start),
+            Event::End(TagEnd::CodeBlock) => {
+                if let Some(start) = start.take() {
+                    ranges.push(start..range.end);
+                }
+            }
+            _ => {}
+        }
+    }
+    ranges
+}
+
+/// Like [`fenced_code_block_ranges`], but omits a fence that never closes so
+/// an unpaired opener cannot hide later lines.
+pub fn closed_fenced_code_block_ranges(text: &str) -> Vec<std::ops::Range<usize>> {
+    use pulldown_cmark::{CodeBlockKind, Event, Parser, Tag, TagEnd};
+
+    let mut ranges = Vec::new();
+    let mut open: Option<(usize, Option<usize>)> = None;
+    for (event, range) in Parser::new(text).into_offset_iter() {
+        match event {
+            Event::Start(Tag::CodeBlock(CodeBlockKind::Fenced(_))) => {
+                open = Some((range.start, None));
+            }
+            Event::Text(_) => {
+                if let Some((_, last_text_end)) = open.as_mut() {
+                    *last_text_end = Some(range.end);
+                }
+            }
+            Event::End(TagEnd::CodeBlock) => {
+                if let Some((start, last_text_end)) = open.take()
+                    && fence_is_closed(text, start..range.end, last_text_end)
+                {
+                    ranges.push(start..range.end);
+                }
+            }
+            _ => {}
+        }
+    }
+    ranges
+}
+
+fn strip_container_prefix(line: &str) -> &str {
+    let mut rest = line;
+    loop {
+        let trimmed = rest.trim_start_matches([' ', '\t']);
+        if let Some(after_quote) = trimmed.strip_prefix('>') {
+            rest = after_quote.strip_prefix(' ').unwrap_or(after_quote);
+        } else {
+            return trimmed;
+        }
+    }
+}
+
+fn fence_is_closed(text: &str, range: std::ops::Range<usize>, last_text_end: Option<usize>) -> bool {
+    let block = &text[range.start..range.end];
+    let block_no_trailing_nl = block.strip_suffix('\n').unwrap_or(block);
+    let Some(last_nl_rel) = block_no_trailing_nl.rfind('\n') else {
+        // A single-line block has only an opener and no closing fence line.
+        return false;
+    };
+    let last_line_start = range.start + last_nl_rel + 1;
+    // Any text event reaching into the final line means the parser treated that
+    // line as code content rather than a closing fence delimiter.
+    if last_text_end.is_some_and(|end| end > last_line_start) {
+        return false;
+    }
+    let first = block_no_trailing_nl.lines().next().unwrap_or_default();
+    let opener = strip_container_prefix(first);
+    let marker = match opener.chars().next() {
+        Some(c @ ('`' | '~')) => c,
+        _ => return false,
+    };
+    let width = opener.chars().take_while(|&c| c == marker).count();
+    if width < 3 {
+        return false;
+    }
+    let last_line = &block_no_trailing_nl[last_nl_rel + 1..];
+    let closer = strip_container_prefix(last_line);
+    let n = closer.chars().take_while(|&c| c == marker).count();
+    n >= width && closer.get(n..).is_some_and(|rest| rest.trim().is_empty())
+}
+
 /// Extract every top-level ATX heading (`#` through `######`) from markdown, skipping
 /// content inside fenced code blocks (``` or ~~~).
 ///
@@ -334,6 +429,54 @@ mod tests {
         // A `````-fence must be closed by at least five backticks.
         let text = "## A\n\n`````\n## Hidden\n`````\n\n## B\n";
         assert_eq!(parse_required_headings(text), vec!["A", "B"]);
+    }
+
+    fn line_in_fence(text: &str, needle: &str, ranges: &[std::ops::Range<usize>]) -> bool {
+        let start = text.find(needle).expect(needle);
+        let end = start + needle.len();
+        ranges.iter().any(|range| start < range.end && end > range.start)
+    }
+
+    #[test]
+    fn four_backtick_fence_hides_inner_three_backtick_lines() {
+        let text = "keep\n````md\n```\ninside\n```\n````\nafter\n";
+        let ranges = fenced_code_block_ranges(text);
+        assert!(line_in_fence(text, "inside", &ranges));
+        assert!(line_in_fence(text, "```\ninside", &ranges));
+        assert!(!line_in_fence(text, "keep", &ranges));
+        assert!(!line_in_fence(text, "after", &ranges));
+        assert_eq!(closed_fenced_code_block_ranges(text), ranges);
+    }
+
+    #[test]
+    fn list_indented_fence_is_a_fenced_block() {
+        let text = "- item\n  ```\n  inside\n  ```\nafter\n";
+        let ranges = fenced_code_block_ranges(text);
+        assert!(line_in_fence(text, "inside", &ranges));
+        assert!(!line_in_fence(text, "after", &ranges));
+        assert_eq!(closed_fenced_code_block_ranges(text), ranges);
+    }
+
+    #[test]
+    fn unpaired_fence_is_omitted_from_closed_ranges() {
+        let text = "before\n```\nstill visible\n";
+        assert!(closed_fenced_code_block_ranges(text).is_empty());
+        assert!(line_in_fence(text, "still visible", &fenced_code_block_ranges(text)));
+    }
+
+    #[test]
+    fn closed_blockquoted_fence_is_in_closed_ranges() {
+        let text = "> ```text\n> inside\n> ```\nafter\n";
+        let ranges = fenced_code_block_ranges(text);
+        assert_eq!(ranges.len(), 1);
+        assert_eq!(closed_fenced_code_block_ranges(text), ranges);
+    }
+
+    #[test]
+    fn unclosed_fence_with_four_space_indented_marker_is_not_closed() {
+        let text = "```\n    ```\ntail\n";
+        assert!(closed_fenced_code_block_ranges(text).is_empty());
+        assert_eq!(fenced_code_block_ranges(text).len(), 1);
     }
 
     #[test]

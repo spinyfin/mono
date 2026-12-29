@@ -287,13 +287,16 @@ const OBJECTIONS: [&str; 16] = [
 /// A coordinator reply asks the owner something, anywhere in the message other
 /// than fenced code, quotes, or a courtesy sign-off.
 pub fn coordinator_reply_asks(reply: &str) -> bool {
-    let mut fenced = false;
-    for line in reply.lines().map(str::trim) {
-        if line.starts_with("```") {
-            fenced = !fenced;
+    let fences = boss_pr_template::fenced_code_block_ranges(reply);
+    let mut offset = 0usize;
+    for segment in reply.split_inclusive('\n') {
+        let start = offset;
+        offset += segment.len();
+        if fences.iter().any(|range| start < range.end && offset > range.start) {
             continue;
         }
-        if fenced || line.is_empty() || line.starts_with('>') {
+        let line = segment.trim();
+        if line.is_empty() || line.starts_with('>') {
             continue;
         }
         if asks(line) {
@@ -431,6 +434,13 @@ mod question_text {
     #[test]
     fn sentence_end_uses_the_current_occurrence() {
         assert!(coordinator_reply_asks("Open https://example.com/why?q=1 later. why?"));
+    }
+
+    #[test]
+    fn four_backtick_and_list_fences_hide_questions() {
+        assert!(!coordinator_reply_asks("````md\n```\nwhy?\n```\n````\nDone."));
+        assert!(!coordinator_reply_asks("- example\n  ```\n  why?\n  ```\nDone."));
+        assert!(coordinator_reply_asks("````md\n```\nwhy?\n```\n````\nwhy?"));
     }
 
     #[test]

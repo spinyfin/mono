@@ -865,35 +865,45 @@ fn truncate(s: &str, max: usize) -> String {
 /// ANSI SGR colour sequences, and carriage returns from a raw `bk job log`
 /// body so the signature matching above sees plain text.
 pub fn clean_buildkite_log(raw: &str) -> String {
-    let mut out = String::with_capacity(raw.len());
-    let mut chars = raw.chars().peekable();
-    while let Some(c) = chars.next() {
-        match c {
-            '\u{1b}' => match chars.peek() {
-                // OSC/APC-style `ESC _ … BEL` (Buildkite timestamps).
-                Some('_') => {
-                    for inner in chars.by_ref() {
-                        if inner == '\u{07}' {
-                            break;
-                        }
-                    }
-                }
-                // CSI `ESC [ … <final byte>` (colours, cursor moves).
-                Some('[') => {
-                    chars.next();
-                    for inner in chars.by_ref() {
-                        if ('@'..='~').contains(&inner) {
-                            break;
-                        }
-                    }
-                }
-                _ => {}
-            },
-            '\r' => {}
-            other => out.push(other),
+    struct Strip {
+        out: String,
+    }
+    impl anstyle_parse::Perform for Strip {
+        fn print(&mut self, c: char) {
+            if c != '\r' {
+                self.out.push(c);
+            }
+        }
+        fn execute(&mut self, byte: u8) {
+            if byte != b'\r' && byte != 0x1b {
+                self.out.push(byte as char);
+            }
         }
     }
-    out
+    let mut strip = Strip {
+        out: String::with_capacity(raw.len()),
+    };
+    let mut parser = anstyle_parse::Parser::<anstyle_parse::DefaultCharAccumulator>::new();
+    for byte in ansi_bytes_with_apc_as_osc(raw) {
+        parser.advance(&mut strip, byte);
+    }
+    strip.out
+}
+
+/// Buildkite timestamps are APC (`ESC _ … BEL`). `anstyle-parse` treats APC as
+/// ST-terminated, so map the introducer to OSC (`ESC ]`) which BEL closes.
+fn ansi_bytes_with_apc_as_osc(raw: &str) -> Vec<u8> {
+    let mut bytes = raw.as_bytes().to_vec();
+    let mut i = 0;
+    while i + 1 < bytes.len() {
+        if bytes[i] == 0x1b && bytes[i + 1] == b'_' {
+            bytes[i + 1] = b']';
+            i += 2;
+        } else {
+            i += 1;
+        }
+    }
+    bytes
 }
 
 /// Whether one more retry fits the per-head budget.
@@ -1557,6 +1567,12 @@ ERROR: Build did NOT complete successfully
     fn clean_buildkite_log_strips_timestamp_and_colour_escapes() {
         let raw = "\u{1b}_bk;t=1792517979290\u{07}\u{1b}[1;31merror\u{1b}[0m[\u{1b}[38;5;244mboss-ism/x\u{1b}[0m]: msg\r\r\n\u{1b}_bk;t=1\u{07}next\r\n";
         assert_eq!(clean_buildkite_log(raw), "error[boss-ism/x]: msg\nnext\n");
+    }
+
+    #[test]
+    fn clean_buildkite_log_strips_apc_timestamp_sequences() {
+        let raw = "plain\u{1b}_bk;t=42\u{07} text\u{1b}_bk;t=100\u{07}\n";
+        assert_eq!(clean_buildkite_log(raw), "plain text\n");
     }
 
     #[test]

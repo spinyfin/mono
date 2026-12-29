@@ -243,6 +243,7 @@ pulldown-cmark = { version = "0.13", default-features = false }
 # against this release.
 agent-client-protocol = "=5.5.1"
 anyhow = "1.0.97"
+anstyle-parse = "1.0"
 # Validates the GitHub GraphQL queries Boss sends against the vendored
 # GitHub schema (tools/boss/github-graphql-schema). Test-only.
 apollo-compiler = "1"
@@ -310,7 +311,6 @@ shlex = "1.3.0"
 syn = { version = "2.0.117", features = ["full"] }
 rusqlite = { version = "0.37.0", features = ["bundled", "hooks", "trace"] }
 sha2 = { version = "0.10.9", features = ["asm"] }
-shell-words = "1.0"
 tempfile = "3.25.0"
 thiserror = "1.0"
 tar = "0.4.45"

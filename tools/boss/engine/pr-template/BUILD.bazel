@@ -8,11 +8,14 @@ rust_library(
     crate_root = "src/lib.rs",
     edition = "2024",
     visibility = [
+        "//tools/boss/engine/coordinator-chat:__pkg__",
         "//tools/boss/engine/core:__pkg__",
         "//tools/boss/engine/execution-runner:__pkg__",
         "//tools/boss/engine/planner-validation:__pkg__",
         "//tools/boss/engine/pr-review:__pkg__",
         "//tools/boss/engine/review-guide:__pkg__",
+        "//tools/boss/engine/transcript-markdown:__pkg__",
+        "//tools/boss/engine/work-db:__pkg__",
         "//tools/cube:__pkg__",
     ],
     deps = all_crate_deps(

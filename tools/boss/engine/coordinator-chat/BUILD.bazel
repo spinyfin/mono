@@ -34,6 +34,7 @@ rust_library(
         "//tools/boss/engine/codex-rollout",
         "//tools/boss/engine/driver-home-retention",
         "//tools/boss/engine/live-status-redact",
+        "//tools/boss/engine/pr-template",
         "//tools/boss/engine/utils",
         "//tools/boss/protocol",
     ] + all_crate_deps(
@@ -79,6 +80,7 @@ rust_test(
         "//tools/boss/engine/codex-rollout",
         "//tools/boss/engine/driver-home-retention",
         "//tools/boss/engine/live-status-redact",
+        "//tools/boss/engine/pr-template",
         "//tools/boss/engine/utils",
         "//tools/boss/protocol",
         "@mono_crates_rs//tempfile",

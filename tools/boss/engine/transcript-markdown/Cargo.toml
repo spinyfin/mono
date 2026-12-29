@@ -7,6 +7,7 @@ workspace = "../../../.."
 [dependencies]
 boss-engine-codex-rollout = { path = "../codex-rollout" }
 boss-engine-utils = { path = "../utils" }
+boss-pr-template = { path = "../pr-template" }
 bon = { workspace = true }
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }

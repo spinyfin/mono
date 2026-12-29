@@ -84,28 +84,14 @@ fn mask_urls(raw: &str) -> String {
 /// quoted from code is not the guide naming a change. Byte offsets are kept.
 fn mask_quoted(raw: &str) -> String {
     let mut bytes = raw.as_bytes().to_vec();
-    let mut fence: Option<(u8, usize)> = None;
+    let fences = boss_pr_template::fenced_code_block_ranges(raw);
     let mut paragraph = 0;
     let mut offset = 0;
     for line in raw.split_inclusive('\n') {
         let start = offset;
         offset += line.len();
         let text = line.trim_start_matches([' ', '\t', '>']).trim_end();
-        let marker = text.bytes().next().filter(|byte| matches!(byte, b'`' | b'~'));
-        let run = marker.map_or(0, |marker| text.bytes().take_while(|byte| *byte == marker).count());
-        let fenced = match fence {
-            Some((open, length)) => {
-                if marker == Some(open) && run >= length && run == text.len() {
-                    fence = None;
-                }
-                true
-            }
-            None if run >= 3 => {
-                fence = marker.map(|marker| (marker, run));
-                true
-            }
-            None => false,
-        };
+        let fenced = fences.iter().any(|range| start < range.end && offset > range.start);
         if fenced || text.is_empty() {
             mask_spans(&mut bytes[paragraph..start]);
             paragraph = offset;
@@ -327,6 +313,8 @@ mod tests {
             "```rust\n// the original change\n```",
             "~~~~\n```\nthe parent task\n~~~~",
             "> ```\n> the prior run\n> ```",
+            "````md\n```\nthe original change\n```\n````",
+            "- example\n  ```\n  the parent task\n  ```",
             "Rejects `the original change` as vague.",
             "Rejects ``a ` and the parent task`` as vague.",
             "Rejects \"the original change\" and \"the parent task\".",

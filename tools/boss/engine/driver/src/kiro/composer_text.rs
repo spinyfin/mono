@@ -25,11 +25,6 @@
 //! the composer leaves alone, so the pasted bytes, the permit and the hook's
 //! view agree.
 
-use std::iter::Peekable;
-use std::str::Chars;
-
-const ESC: char = '\u{1b}';
-const BEL: char = '\u{07}';
 const TAB_STOP: usize = 2;
 
 /// Format characters (Unicode general category `Cf`) the composer keeps.
@@ -72,61 +67,83 @@ fn dropped(c: char) -> bool {
 /// Return `text` in a form Kiro's composer delivers to `UserPromptSubmit`
 /// byte for byte. Idempotent. Tabs are intentionally flattened to spaces.
 pub fn composer_stable(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    let mut column = 0usize;
-    let mut chars = text.chars().peekable();
-    while let Some(c) = chars.next() {
-        match c {
-            '\r' | '\n' => {
-                if c == '\r' {
-                    chars.next_if_eq(&'\n');
-                }
-                out.push('\n');
-                column = 0;
+    struct Stable {
+        out: String,
+        column: usize,
+        skip_lf: bool,
+    }
+    impl Stable {
+        fn newline(&mut self) {
+            self.out.push('\n');
+            self.column = 0;
+        }
+        fn push_visible(&mut self, c: char) {
+            if dropped(c) {
+                return;
             }
-            ESC => skip_escape_sequence(&mut chars),
-            '\t' => {
-                let pad = TAB_STOP - column % TAB_STOP;
-                out.extend(std::iter::repeat_n(' ', pad));
-                column += pad;
-            }
-            c if dropped(c) => {}
-            c => {
-                out.push(c);
-                column += 1;
-            }
+            self.out.push(c);
+            self.column += 1;
+        }
+        fn tab(&mut self) {
+            let pad = TAB_STOP - self.column % TAB_STOP;
+            self.out.extend(std::iter::repeat_n(' ', pad));
+            self.column += pad;
         }
     }
-    out
+    impl anstyle_parse::Perform for Stable {
+        fn print(&mut self, c: char) {
+            self.skip_lf = false;
+            self.push_visible(c);
+        }
+        fn execute(&mut self, byte: u8) {
+            match byte {
+                b'\n' if self.skip_lf => self.skip_lf = false,
+                b'\n' => self.newline(),
+                b'\r' => {
+                    self.skip_lf = true;
+                    self.newline();
+                }
+                b'\t' => {
+                    self.skip_lf = false;
+                    self.tab();
+                }
+                _ => self.skip_lf = false,
+            }
+        }
+        fn csi_dispatch(&mut self, _params: &anstyle_parse::Params, _intermediates: &[u8], _ignore: bool, _action: u8) {
+            self.skip_lf = false;
+        }
+        fn osc_dispatch(&mut self, _params: &[&[u8]], _bell_terminated: bool) {
+            self.skip_lf = false;
+        }
+        fn esc_dispatch(&mut self, _intermediates: &[u8], _ignore: bool, _byte: u8) {
+            self.skip_lf = false;
+        }
+    }
+    let mut stable = Stable {
+        out: String::with_capacity(text.len()),
+        column: 0,
+        skip_lf: false,
+    };
+    let mut parser = anstyle_parse::Parser::<anstyle_parse::DefaultCharAccumulator>::new();
+    for byte in ansi_bytes_with_apc_as_osc(text) {
+        parser.advance(&mut stable, byte);
+    }
+    stable.out
 }
 
-/// Consume the rest of an escape sequence whose ESC was already read. A
-/// character that cannot continue a sequence is left for the caller.
-fn skip_escape_sequence(chars: &mut Peekable<Chars<'_>>) {
-    let Some(&introducer) = chars.peek() else {
-        return;
-    };
-    match introducer {
-        '[' => {
-            chars.next();
-            while chars.next_if(|c| ('\u{20}'..='\u{3f}').contains(c)).is_some() {}
-            chars.next_if(|c| ('\u{40}'..='\u{7e}').contains(c));
-        }
-        ']' | 'P' | 'X' | '^' | '_' => {
-            chars.next();
-            // String sequences end at ST (ESC \); OSC also ends at BEL.
-            while let Some(c) = chars.next() {
-                if c == BEL && introducer == ']' {
-                    break;
-                }
-                if c == ESC && chars.next_if_eq(&'\\').is_some() {
-                    break;
-                }
-            }
-        }
-        _ => {
-            while chars.next_if(|c| ('\u{20}'..='\u{2f}').contains(c)).is_some() {}
-            chars.next_if(|c| ('\u{30}'..='\u{7e}').contains(c));
+/// Buildkite timestamps are APC (`ESC _ … BEL`). `anstyle-parse` treats APC as
+/// ST-terminated, so map the introducer to OSC (`ESC ]`) which BEL closes.
+fn ansi_bytes_with_apc_as_osc(text: &str) -> Vec<u8> {
+    let mut bytes = text.as_bytes().to_vec();
+    let mut i = 0;
+    while i + 1 < bytes.len() {
+        if bytes[i] == 0x1b && bytes[i + 1] == b'_' {
+            bytes[i + 1] = b']';
+            i += 2;
+        } else {
+            i += 1;
         }
     }
+    bytes
 }

@@ -1156,14 +1156,23 @@ fn is_heartbeat_message(text: &str) -> bool {
 }
 
 fn strip_markdown(md: &str) -> String {
+    let fences = boss_pr_template::fenced_code_block_ranges(md);
+    let closed = boss_pr_template::closed_fenced_code_block_ranges(md);
     let mut out = String::new();
-    let mut in_fence = false;
-    for line in md.lines() {
-        let trimmed = line.trim();
-        if trimmed.starts_with("```") {
-            in_fence = !in_fence;
+    let mut offset = 0usize;
+    for segment in md.split_inclusive('\n') {
+        let start = offset;
+        offset += segment.len();
+        let is_delimiter = fences.iter().any(|range| range.start >= start && range.start < offset)
+            || closed.iter().any(|range| {
+                let close_at = range.end.saturating_sub(1);
+                close_at >= start && close_at < offset
+            });
+        if is_delimiter {
             continue;
         }
+        let line = segment.trim_end_matches('\n').trim_end_matches('\r');
+        let trimmed = line.trim();
         if let Some(stripped) = trimmed.strip_prefix("> ") {
             out.push_str(stripped);
         } else if let Some(stripped) = trimmed.strip_prefix('>') {
@@ -1916,6 +1925,24 @@ mod tests {
     }
 
     // ── render_text ───────────────────────────────────────────────────────────
+
+    #[test]
+    fn strip_markdown_keeps_four_backtick_and_list_fenced_content() {
+        assert_eq!(
+            strip_markdown("before\n````md\n```\ninside\n```\n````\nafter\n"),
+            "before\n```\ninside\n```\nafter\n"
+        );
+        assert_eq!(
+            strip_markdown("- item\n  ```\n  inside\n  ```\nafter\n"),
+            "- item\ninside\nafter\n"
+        );
+    }
+
+    #[test]
+    fn strip_markdown_handles_blockquoted_and_unclosed_indented_fences() {
+        assert_eq!(strip_markdown("> ```\n> inside\n> ```\nafter\n"), "inside\nafter\n");
+        assert_eq!(strip_markdown("```\n    ```\ntail\n"), "```\ntail\n");
+    }
 
     #[test]
     fn render_text_produces_plain_text() {
