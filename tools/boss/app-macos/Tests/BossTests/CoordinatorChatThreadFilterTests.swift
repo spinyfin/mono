@@ -509,6 +509,9 @@ final class CoordinatorChatThreadFilterTests: XCTestCase {
         }
         XCTAssertLessThan(scroll.documentVisibleRect.minY, tail - 500)
         let anchor = try XCTUnwrap(topRow(probe, in: scroll))
+        let savedAnchorFrame = probe.rowFrames[anchor]
+        let savedDocHeight = scroll.documentView?.frame.height ?? -1
+        let savedOffsetY = scroll.documentVisibleRect.minY
 
         try AccessibilityTestHelpers.withAccessibilityTree {
             let badge = try XCTUnwrap(
@@ -517,12 +520,116 @@ final class CoordinatorChatThreadFilterTests: XCTestCase {
         }
         settle(host)
         XCTAssertEqual(model.activeFilterThreadID, "thr_cache")
+        let filteredDocHeight = scroll.documentView?.frame.height ?? -1
+        let snapshotAnchor = model.unfilteredScrollSnapshot?.anchorEntryID
+        let scrollCommandsBeforeClear = probe.scrollCommands
 
         model.clearThreadFilter()
-        settle(host)
+        let waitReason = waitForRestoreToSettle(
+            host,
+            scroll: scroll,
+            probe: probe,
+            model: model,
+            anchor: anchor
+        )
+        let checkedDocHeight = scroll.documentView?.frame.height ?? -1
+        let checkedOffsetY = scroll.documentVisibleRect.minY
+        let restorePending = model.pendingScrollJump != nil
+        let restoredFrame = probe.rowFrames[anchor]
+        let scrollCommandsAfterClear = probe.scrollCommands
+
+        let emitDiag: (CGFloat?, String) -> Void = { expectedOffset, failureKind in
+            let expected = expectedOffset.map { String(format: "%.2f", $0) } ?? "nil"
+            let delta = expectedOffset.map { String(format: "%.2f", checkedOffsetY - $0) } ?? "nil"
+            print(
+                "CHAT_FILTER_RESTORE_DIAG kind=\(failureKind) anchor=\(anchor) "
+                    + "snapshotAnchor=\(snapshotAnchor ?? "nil") "
+                    + "expectedOffset=\(expected) actualOffset=\(String(format: "%.2f", checkedOffsetY)) "
+                    + "delta=\(delta) savedOffset=\(String(format: "%.2f", savedOffsetY)) "
+                    + "savedFrame=\(Self.formatRect(savedAnchorFrame)) "
+                    + "checkedFrame=\(Self.formatRect(restoredFrame)) "
+                    + "savedDocH=\(String(format: "%.2f", savedDocHeight)) "
+                    + "filteredDocH=\(String(format: "%.2f", filteredDocHeight)) "
+                    + "checkedDocH=\(String(format: "%.2f", checkedDocHeight)) "
+                    + "restorePending=\(restorePending) "
+                    + "cmds=\(scrollCommandsBeforeClear)->\(scrollCommandsAfterClear) "
+                    + "wait=\(waitReason)"
+            )
+        }
+
+        if restorePending {
+            emitDiag(restoredFrame?.minY, "pending-jump")
+        }
         XCTAssertNil(model.pendingScrollJump)
-        let restored = try XCTUnwrap(probe.rowFrames[anchor], "\(anchor) is not mounted after clearing")
-        XCTAssertEqual(restored.minY, scroll.documentVisibleRect.minY, accuracy: 4)
+        guard let restored = restoredFrame else {
+            emitDiag(nil, "anchor-unmounted")
+            XCTFail("\(anchor) is not mounted after clearing")
+            return
+        }
+        if abs(restored.minY - checkedOffsetY) > 4 {
+            emitDiag(restored.minY, "offset-mismatch")
+        }
+        XCTAssertEqual(restored.minY, checkedOffsetY, accuracy: 4)
+    }
+
+    private struct RestoreLayoutSample: Equatable {
+        let offsetY: CGFloat
+        let docHeight: CGFloat
+        let anchorFrame: CGRect
+    }
+
+    /// Waits until the explicit jump is consumed, the anchor row is mounted,
+    /// and scroll geometry stops changing across consecutive layout passes.
+    /// Does not assert `offsetY == anchorFrame.minY`, so a real restore bug
+    /// still settles at the wrong offset and fails the test.
+    private func waitForRestoreToSettle(
+        _ host: NSView,
+        scroll: NSScrollView,
+        probe: CoordinatorChatRenderProbe,
+        model: CoordinatorChatModel,
+        anchor: String,
+        requiredStablePasses: Int = 3,
+        timeout: TimeInterval = 5.0
+    ) -> String {
+        let start = Date()
+        let deadline = start.addingTimeInterval(timeout)
+        var previous: RestoreLayoutSample?
+        var stablePasses = 0
+        var pass = 0
+        while Date() < deadline {
+            pass += 1
+            RunLoop.current.run(until: Date().addingTimeInterval(0.02))
+            host.layoutSubtreeIfNeeded()
+            guard model.pendingScrollJump == nil, let anchorFrame = probe.rowFrames[anchor] else {
+                previous = nil
+                stablePasses = 0
+                continue
+            }
+            let current = RestoreLayoutSample(
+                offsetY: scroll.documentVisibleRect.minY,
+                docHeight: scroll.documentView?.frame.height ?? -1,
+                anchorFrame: anchorFrame
+            )
+            if current == previous {
+                stablePasses += 1
+                if stablePasses >= requiredStablePasses {
+                    let elapsedMs = Int(Date().timeIntervalSince(start) * 1000)
+                    return "settled(stable=\(stablePasses),passes=\(pass),elapsedMs=\(elapsedMs))"
+                }
+            } else {
+                previous = current
+                stablePasses = 1
+            }
+        }
+        let elapsedMs = Int(Date().timeIntervalSince(start) * 1000)
+        let pending = model.pendingScrollJump != nil
+        let mounted = probe.rowFrames[anchor] != nil
+        return "timeout(passes=\(pass),elapsedMs=\(elapsedMs),pending=\(pending),mounted=\(mounted),stable=\(stablePasses))"
+    }
+
+    private static func formatRect(_ rect: CGRect?) -> String {
+        guard let rect else { return "nil" }
+        return String(format: "(%.2f,%.2f,%.2f,%.2f)", rect.minX, rect.minY, rect.width, rect.height)
     }
 
     private func loadLongTaggedChat(_ model: CoordinatorChatModel) {
