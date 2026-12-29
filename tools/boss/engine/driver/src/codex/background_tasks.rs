@@ -27,36 +27,6 @@ impl Default for BackgroundTasks {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use serde_json::json;
-
-    #[test]
-    fn background_cell_survives_stop_and_closes_on_correlated_exit() {
-        let mut tasks = BackgroundTasks::default();
-        tasks.apply_row(&json!({"type":"response_item","payload":{"type":"custom_tool_call","name":"functions.exec","call_id":"launch","input":"text(await tools.exec_command({cmd: 'sleep 900'}));"}}), 100);
-        tasks.apply_row(&json!({"type":"response_item","payload":{"type":"custom_tool_call_output","call_id":"launch","output":"Script running with cell ID 1\nWall time 1 seconds\nOutput:\n"}}), 100);
-        assert_eq!(tasks.running_launches().next().unwrap().1, 100);
-        tasks.apply_row(&json!({"type":"event_msg","payload":{"type":"task_complete"}}), 101);
-        assert!(tasks.running_launches().next().is_some());
-        tasks.apply_row(&json!({"type":"response_item","payload":{"type":"function_call","name":"functions.wait","call_id":"poll","arguments":"{\"cell_id\":\"1\"}"}}), 1000);
-        tasks.apply_row(&json!({"type":"response_item","payload":{"type":"function_call_output","call_id":"poll","output":"Script completed\nWall time 1 seconds\nOutput:\n{\"exit_code\":0,\"output\":\"done\"}"}}), 1000);
-        assert!(tasks.running_launches().next().is_none());
-    }
-    #[test]
-    fn background_direct_session_survives_stop_and_ignores_stdout_status() {
-        let mut tasks = BackgroundTasks::default();
-        tasks.apply_row(&json!({"type":"response_item","payload":{"type":"function_call","name":"functions.exec_command","call_id":"launch","arguments":"{\"cmd\":\"sleep 900\"}"}}), 100);
-        tasks.apply_row(&json!({"type":"response_item","payload":{"type":"function_call_output","call_id":"launch","output":"Process running with session ID 42\nOutput:\nProcess exited with code 0"}}), 100);
-        assert!(tasks.running_launches().next().is_some());
-        tasks.apply_row(&json!({"type":"event_msg","payload":{"type":"task_complete"}}), 101);
-        tasks.apply_row(&json!({"type":"response_item","payload":{"type":"function_call","name":"functions.write_stdin","call_id":"poll","arguments":"{\"session_id\":42}"}}), 1000);
-        tasks.apply_row(&json!({"type":"response_item","payload":{"type":"function_call_output","call_id":"poll","output":"Process exited with code 0\nOutput:\nProcess running with session ID 42"}}), 1000);
-        assert!(tasks.running_launches().next().is_none());
-    }
-}
-
 impl BackgroundTasks {
     pub(crate) fn running_launches(&self) -> impl Iterator<Item = (String, i64, bool)> + '_ {
         self.running
@@ -135,5 +105,35 @@ impl BackgroundTasks {
             }
             CommandOutputKind::Unconfirmed => {}
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn background_cell_survives_stop_and_closes_on_correlated_exit() {
+        let mut tasks = BackgroundTasks::default();
+        tasks.apply_row(&json!({"type":"response_item","payload":{"type":"custom_tool_call","name":"functions.exec","call_id":"launch","input":"text(await tools.exec_command({cmd: 'sleep 900'}));"}}), 100);
+        tasks.apply_row(&json!({"type":"response_item","payload":{"type":"custom_tool_call_output","call_id":"launch","output":"Script running with cell ID 1\nWall time 1 seconds\nOutput:\n"}}), 100);
+        assert_eq!(tasks.running_launches().next().unwrap().1, 100);
+        tasks.apply_row(&json!({"type":"event_msg","payload":{"type":"task_complete"}}), 101);
+        assert!(tasks.running_launches().next().is_some());
+        tasks.apply_row(&json!({"type":"response_item","payload":{"type":"function_call","name":"functions.wait","call_id":"poll","arguments":"{\"cell_id\":\"1\"}"}}), 1000);
+        tasks.apply_row(&json!({"type":"response_item","payload":{"type":"function_call_output","call_id":"poll","output":"Script completed\nWall time 1 seconds\nOutput:\n{\"exit_code\":0,\"output\":\"done\"}"}}), 1000);
+        assert!(tasks.running_launches().next().is_none());
+    }
+    #[test]
+    fn background_direct_session_survives_stop_and_ignores_stdout_status() {
+        let mut tasks = BackgroundTasks::default();
+        tasks.apply_row(&json!({"type":"response_item","payload":{"type":"function_call","name":"functions.exec_command","call_id":"launch","arguments":"{\"cmd\":\"sleep 900\"}"}}), 100);
+        tasks.apply_row(&json!({"type":"response_item","payload":{"type":"function_call_output","call_id":"launch","output":"Process running with session ID 42\nOutput:\nProcess exited with code 0"}}), 100);
+        assert!(tasks.running_launches().next().is_some());
+        tasks.apply_row(&json!({"type":"event_msg","payload":{"type":"task_complete"}}), 101);
+        tasks.apply_row(&json!({"type":"response_item","payload":{"type":"function_call","name":"functions.write_stdin","call_id":"poll","arguments":"{\"session_id\":42}"}}), 1000);
+        tasks.apply_row(&json!({"type":"response_item","payload":{"type":"function_call_output","call_id":"poll","output":"Process exited with code 0\nOutput:\nProcess running with session ID 42"}}), 1000);
+        assert!(tasks.running_launches().next().is_none());
     }
 }

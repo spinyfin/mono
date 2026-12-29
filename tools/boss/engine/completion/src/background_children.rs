@@ -66,30 +66,6 @@ impl BackgroundActivityProbe for NoopBackgroundActivityProbe {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    struct FixedProbe(usize);
-    impl BackgroundActivityProbe for FixedProbe {
-        fn live_delegated_descendant_count(&self, _execution_id: &str) -> Result<usize, String> {
-            Ok(self.0)
-        }
-    }
-
-    #[test]
-    fn noop_probe_always_reports_zero() {
-        let probe = NoopBackgroundActivityProbe;
-        assert_eq!(probe.live_delegated_descendant_count("exec_a"), Ok(0));
-    }
-
-    #[test]
-    fn fixed_probe_reports_configured_count() {
-        let probe = FixedProbe(3);
-        assert_eq!(probe.live_delegated_descendant_count("exec_a"), Ok(3));
-    }
-}
-
 /// Production probe using the same bounded native-task evidence as activity.
 /// With the runtime switch off, preserve the legacy indeterminate verdict.
 pub struct RegistryBackgroundActivityProbe {
@@ -151,5 +127,29 @@ mod registry_tests {
         let registry = std::sync::Arc::new(boss_engine_live_worker_state::LiveWorkerStateRegistry::new());
         let probe = RegistryBackgroundActivityProbe::new(registry);
         assert!(probe.live_delegated_descendant_count("exec_unknown").is_err());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct FixedProbe(usize);
+    impl BackgroundActivityProbe for FixedProbe {
+        fn live_delegated_descendant_count(&self, _execution_id: &str) -> Result<usize, String> {
+            Ok(self.0)
+        }
+    }
+
+    #[test]
+    fn noop_probe_always_reports_zero() {
+        let probe = NoopBackgroundActivityProbe;
+        assert_eq!(probe.live_delegated_descendant_count("exec_a"), Ok(0));
+    }
+
+    #[test]
+    fn fixed_probe_reports_configured_count() {
+        let probe = FixedProbe(3);
+        assert_eq!(probe.live_delegated_descendant_count("exec_a"), Ok(3));
     }
 }
