@@ -1003,3 +1003,5 @@ mod keep_approved_tests;
 mod submission_gate_tests;
 
 mod owner_decision_tests;
+
+mod repository_tests;

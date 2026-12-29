@@ -440,6 +440,15 @@ pub(crate) fn hold_for_repo_mismatch(
     Ok(())
 }
 
+/// The repository the product works in, else the task's own non-blank override.
+/// Dispatch and plan reapplication share this precedence so they agree on
+/// whether a declared repository matches.
+pub(crate) fn effective_repository(product_repo: Option<String>, task_repo: Option<String>) -> Option<String> {
+    product_repo
+        .filter(|repo| !repo.trim().is_empty())
+        .or(task_repo.filter(|repo| !repo.trim().is_empty()))
+}
+
 /// The mismatch between an item's declared repository and the repository its
 /// product (or its own override, for a product without a repository) names.
 /// `None` when the flag is off (stored declarations stay so re-enabling
@@ -474,9 +483,7 @@ pub(crate) fn repo_mismatch(conn: &Connection, work_item_id: &str) -> Result<Opt
     let Some((declared, task_repo, product_repo, product_slug)) = row else {
         return Ok(None);
     };
-    let effective = product_repo
-        .filter(|repo| !repo.trim().is_empty())
-        .or(task_repo.filter(|repo| !repo.trim().is_empty()));
+    let effective = effective_repository(product_repo, task_repo);
     if effective.as_deref().map(repo_key) == Some(repo_key(&declared)) {
         return Ok(None);
     }

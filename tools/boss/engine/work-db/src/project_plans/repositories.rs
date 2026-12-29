@@ -25,19 +25,13 @@ pub enum PlanRepositoryOutcome {
     Disagrees,
 }
 
-impl PlanRepositoryOutcome {
-    /// Whether the plan's author needs to look at this task.
-    pub fn needs_attention(self) -> bool {
-        self != Self::Unaffected
-    }
-}
-
 /// Apply an explicit plan repository in the materializer's transaction. The
 /// project remains the source of staging and dependency lifecycle; a different
 /// repository is visibly held. Resolving a hold means filing the work in the
-/// product that owns the repository (a coordinator's misfiled-item repair
-/// creates the replacement there) and retiring the held task; `task move`
-/// only changes the board column.
+/// product that owns the repository, re-creating the held task's blocking
+/// edges (both its prerequisites and its dependents) on the replacement, and
+/// only then archiving the held task; `task move` only changes the board
+/// column.
 ///
 /// Only tasks this apply created, or existing tasks that have not started and
 /// carry no declaration of their own, are declared and held. Any other
@@ -80,7 +74,7 @@ pub fn apply_plan_repository_in_tx(
                 Some(stored) => {
                     bg_cross_product_target::repo_key(stored) == bg_cross_product_target::repo_key(repository)
                 }
-                None => effective_repository(conn, task_id)?.is_some_and(|effective| {
+                None => product_or_task_repository(conn, task_id)?.is_some_and(|effective| {
                     bg_cross_product_target::repo_key(&effective) == bg_cross_product_target::repo_key(repository)
                 }),
             };
@@ -101,7 +95,7 @@ pub fn apply_plan_repository_in_tx(
 }
 
 /// The repository the task's product (or its own override) works in.
-fn effective_repository(conn: &Connection, task_id: &str) -> Result<Option<String>> {
+fn product_or_task_repository(conn: &Connection, task_id: &str) -> Result<Option<String>> {
     let row: Option<(Option<String>, Option<String>)> = conn
         .query_row(
             "SELECT p.repo_remote_url, t.repo_remote_url FROM tasks t
@@ -110,11 +104,7 @@ fn effective_repository(conn: &Connection, task_id: &str) -> Result<Option<Strin
             |row| Ok((row.get(0)?, row.get(1)?)),
         )
         .optional()?;
-    Ok(row.and_then(|(product, task)| {
-        product
-            .filter(|repo| !repo.trim().is_empty())
-            .or(task.filter(|repo| !repo.trim().is_empty()))
-    }))
+    Ok(row.and_then(|(product, task)| bg_cross_product_target::effective_repository(product, task)))
 }
 
 /// A task that is staged or waiting on prerequisites, has no PR, and has never
