@@ -35,6 +35,7 @@ impl WorkerCompletionHandler {
             probe_queuer,
             dispatch_events: Arc::new(NoopDispatchEventSink),
             staged_pr_urls: Arc::new(crate::pr_url_capture::StagedPrUrlCache::new()),
+            verified_signal_reports: std::sync::Mutex::new(std::collections::HashSet::new()),
             live_worker_states: None,
             recovery_liveness: Arc::new(crate::recovery::UnknownRecoveryLiveness),
             staged_pr_mid_turn_defer_secs: DEFAULT_STAGED_PR_MID_TURN_DEFER_SECS,

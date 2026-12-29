@@ -74,30 +74,32 @@ impl WorkerCompletionHandler {
             }
         };
         let open = |kind: &str| items.iter().any(|item| item.kind == kind && item.status != "resolved");
-        let blocker = open(worker_escalation::WORKER_BLOCKED_ATTENTION_KIND);
+        let mut blocker = open(worker_escalation::WORKER_BLOCKED_ATTENTION_KIND);
         let escalation = open(worker_escalation::WORKER_ESCALATION_ATTENTION_KIND);
+        let now = boss_engine_utils::epoch_time::now_epoch_secs();
+        // Delivery can supersede only an earlier blocker. An escalation keeps
+        // its own bounded hold even when the blocker no longer owns the run.
+        if blocker {
+            match self.primary_signal_delivery(execution).await {
+                Some(true) => blocker = false,
+                None => return None, // Association lookup failed; retry next pass.
+                Some(false) => {}
+            }
+        }
+        if !blocker && !escalation {
+            return None;
+        }
         // The hold starts when the oldest open signal was raised: a durable
         // stamp, so an engine restart does not restart the limit.
         let raised_at = items
             .iter()
             .filter(|item| {
-                (item.kind == worker_escalation::WORKER_BLOCKED_ATTENTION_KIND
+                ((blocker && item.kind == worker_escalation::WORKER_BLOCKED_ATTENTION_KIND)
                     || item.kind == worker_escalation::WORKER_ESCALATION_ATTENTION_KIND)
                     && item.status != "resolved"
             })
             .filter_map(|item| item.created_at.parse::<i64>().ok())
             .min()?;
-        let now = boss_engine_utils::epoch_time::now_epoch_secs();
-        // A leftover `propose blocked` must not fail a primary run that already
-        // has delivery the PR finalizer would accept, at Stop or on a later
-        // recheck. An open escalation still owns this hold.
-        if !escalation && self.stop_would_accept_primary_delivery(execution).await {
-            tracing::info!(
-                execution_id = %execution.id,
-                "signal hold: delivery evidence the PR finalizer would accept; not settling as blocked"
-            );
-            return None;
-        }
         // Anything else that owns the run's next step also restarts the clock.
         if self.hold_registry.get(&execution.id).is_some()
             || !matches!(self.work_db.execution_run_done_outcome(&execution.id), Ok(None))
@@ -162,52 +164,103 @@ impl WorkerCompletionHandler {
         })
     }
 
-    /// Delivery the Stop PR finalizer would itself accept for a primary run:
-    /// an applied, association-verified `pr_created` proposal, or a
-    /// branch-verified, finalization-armed PR this run published. Revisions —
-    /// including unverified merge-queue repairs — keep their own contribution
-    /// and queue-CI gates; a staged parent URL is not this evidence.
-    async fn stop_would_accept_primary_delivery(&self, execution: &crate::work::WorkExecution) -> bool {
-        if self.primary_has_staged_delivery(execution) {
-            return true;
+    /// Verify durable reports asynchronously, retaining only verified proposal
+    /// ids for synchronous veto checks. A restart safely requires verification
+    /// again; an undecided lookup must never become a permanent failure.
+    async fn primary_signal_delivery(&self, execution: &crate::work::WorkExecution) -> Option<bool> {
+        if self.stale_blocker_yields_to_primary_delivery(execution) {
+            return Some(true);
         }
-        if !Self::primary_delivery_kind(execution) {
-            return false;
+        let report = self.newer_primary_report(execution).ok()?;
+        let Some(report) = report else { return Some(false) };
+        let payload: PrCreatedProposalPayload = serde_json::from_str(&report.payload_json).ok()?;
+        match self
+            .check_pr_url_deliverable(execution, &payload.pr_url, "signal hold")
+            .await
+        {
+            PrUrlDeliverable::Associated { .. } => {
+                self.verified_signal_reports.lock().unwrap().insert(report.id);
+                Some(true)
+            }
+            PrUrlDeliverable::Unassociated => Some(false),
+            PrUrlDeliverable::Undecided => None,
         }
-        self.feature_flags.worker_terminal_policy().pr_created
-            && self.pr_created_from_proposal(execution).await.0.is_some()
     }
 
-    /// Sync counterpart used by the unresolved-signal hold: a leftover
-    /// worker blocker yields when this primary run already has delivery
-    /// evidence. Association for a `pr_created` URL is the Stop/recheck
-    /// settle path's job; an unassociated URL still settles as blocked.
+    /// Only association-verified publication evidence may lift the sync veto.
     pub(super) fn stale_blocker_yields_to_primary_delivery(&self, execution: &crate::work::WorkExecution) -> bool {
-        self.primary_has_staged_delivery(execution) || self.primary_has_applied_pr_created(execution)
-    }
-
-    fn primary_has_staged_delivery(&self, execution: &crate::work::WorkExecution) -> bool {
-        if !Self::primary_delivery_kind(execution) {
+        if !self
+            .feature_flags
+            .is_enabled(boss_feature_flags::HONOR_BLOCKED_DECLARATIONS_FLAG)
+            || !Self::primary_delivery_kind(execution)
+        {
             return false;
         }
-        self.staged_pr_urls.get_entry(&execution.id).is_some_and(|entry| {
-            entry.branch_verified
+        let Ok(latest_blocker) = self.latest_blocker_epoch(execution) else {
+            return false;
+        };
+        if let Some(entry) = self.staged_pr_urls.get_entry(&execution.id) {
+            let published_at = entry.staged_epoch;
+            if entry.branch_verified
                 && entry.finalization_armed
+                && latest_blocker.is_none_or(|blocked_at| published_at > blocked_at)
                 && (!self.feature_flags.worker_terminal_policy().proposal_only_pr_reports
                     || entry.origin_for(&entry.pr_url) == crate::pr_url_capture::StagedPrUrlOrigin::Hook)
-        })
+            {
+                return true;
+            }
+        }
+        self.newer_primary_report(execution)
+            .ok()
+            .flatten()
+            .is_some_and(|report| self.verified_signal_reports.lock().unwrap().contains(&report.id))
     }
 
-    fn primary_has_applied_pr_created(&self, execution: &crate::work::WorkExecution) -> bool {
-        if !Self::primary_delivery_kind(execution) {
-            return false;
+    fn latest_blocker_epoch(&self, execution: &crate::work::WorkExecution) -> anyhow::Result<Option<i64>> {
+        let items = self.work_db.list_attention_items(&execution.id)?;
+        let mut latest = None;
+        for item in items
+            .iter()
+            .filter(|item| item.kind == worker_escalation::WORKER_BLOCKED_ATTENTION_KIND && item.status != "resolved")
+        {
+            let at = item.created_at.parse::<i64>()?;
+            latest = Some(latest.map_or(at, |old: i64| old.max(at)));
         }
-        self.feature_flags.worker_terminal_policy().pr_created
-            && self
-                .applied_pr_created_report(execution)
-                .ok()
-                .and_then(|(url, _)| url)
-                .is_some()
+        for proposal in self
+            .work_db
+            .list_worker_proposals_for_execution(&execution.id, ProposalKind::Blocked)?
+            .iter()
+            .filter(|proposal| proposal.state == ProposalState::Applied)
+        {
+            let at = proposal.created_at.parse::<i64>()?;
+            latest = Some(latest.map_or(at, |old: i64| old.max(at)));
+        }
+        Ok(latest)
+    }
+
+    fn newer_primary_report(
+        &self,
+        execution: &crate::work::WorkExecution,
+    ) -> anyhow::Result<Option<boss_protocol::WorkerProposal>> {
+        if !Self::primary_delivery_kind(execution) || !self.feature_flags.worker_terminal_policy().pr_created {
+            return Ok(None);
+        }
+        let latest_blocker = self.latest_blocker_epoch(execution)?;
+        let reports = self
+            .work_db
+            .list_worker_proposals_for_execution(&execution.id, ProposalKind::PrCreated)?;
+        let report = reports
+            .into_iter()
+            .find(|report| report.state == ProposalState::Applied);
+        match report {
+            Some(report)
+                if latest_blocker
+                    .is_none_or(|at| report.created_at.parse::<i64>().is_ok_and(|published| published > at)) =>
+            {
+                Ok(Some(report))
+            }
+            _ => Ok(None),
+        }
     }
 
     fn primary_delivery_kind(execution: &crate::work::WorkExecution) -> bool {

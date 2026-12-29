@@ -1749,6 +1749,7 @@ pub struct WorkerCompletionHandler {
     /// the staging path get the same behaviour they always had —
     /// nothing is staged → fall through to `pr_detector`.
     staged_pr_urls: Arc<crate::pr_url_capture::StagedPrUrlCache>,
+    verified_signal_reports: std::sync::Mutex<std::collections::HashSet<String>>,
     /// Live worker activity used to distinguish a mid-turn finalization from
     /// one that occurs after the worker reached its Stop boundary.
     live_worker_states: Option<Arc<crate::live_worker_state::LiveWorkerStateRegistry>>,

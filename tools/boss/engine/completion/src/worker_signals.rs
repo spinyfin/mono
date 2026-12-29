@@ -587,9 +587,12 @@ impl WorkerCompletionHandler {
         if open.is_empty() {
             return Ok(None);
         }
-        if open
-            .iter()
-            .all(|kind| *kind == worker_escalation::WORKER_BLOCKED_ATTENTION_KIND)
+        if self
+            .feature_flags
+            .is_enabled(boss_feature_flags::HONOR_BLOCKED_DECLARATIONS_FLAG)
+            && open
+                .iter()
+                .all(|kind| *kind == worker_escalation::WORKER_BLOCKED_ATTENTION_KIND)
             && self.stale_blocker_yields_to_primary_delivery(execution)
         {
             return Ok(None);
