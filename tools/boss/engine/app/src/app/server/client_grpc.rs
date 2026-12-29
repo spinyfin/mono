@@ -2225,8 +2225,10 @@ mod phone_merge_tests {
     #[tokio::test]
     async fn phone_merge_resolves_revision_records_device_audit_and_handles_repeats_and_already_merged() {
         let gate = Arc::new(tokio::sync::Notify::new());
+        let entered = Arc::new(tokio::sync::Notify::new());
         let executor = Arc::new(ScriptedDirectMergeExecutor {
             hold_gate: Some(gate.clone()),
+            entered: Some(entered.clone()),
             ..Default::default()
         });
         let (state, runtime, _dir) = setup_runtime_with_executor(executor.clone());
@@ -2263,8 +2265,8 @@ mod phone_merge_tests {
         let first_fut = runtime.merge_when_ready(caller.clone(), req.clone());
         let second_fut = runtime.merge_when_ready(caller.clone(), req.clone());
         let release = tokio::spawn(async move {
-            tokio::time::sleep(Duration::from_millis(25)).await;
-            gate.notify_waiters();
+            entered.notified().await;
+            gate.notify_one();
         });
         let (first, second) = tokio::join!(first_fut, second_fut);
         release.await.unwrap();
