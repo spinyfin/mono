@@ -1,0 +1,36 @@
+load("@rules_cc//cc:cc_binary.bzl", "cc_binary")
+load("@rules_shell//shell:sh_test.bzl", "sh_test")
+
+package(default_visibility = ["//visibility:private"])
+
+cc_binary(
+    name = "exit_harness",
+    testonly = True,
+    srcs = ["ExitHarness.c"],
+    copts = ["-fno-optimize-sibling-calls"],
+    linkopts = [
+        "-Wl,-export_dynamic",
+        "-framework CoreVideo",
+        "-framework IOSurface",
+        "-framework Metal",
+        "-framework QuartzCore",
+    ],
+    deps = [
+        "//tools/boss/app-macos/Sources/ProcessExitGuard",
+        "@ghostty_kit//:GhosttyKit",
+    ],
+)
+
+sh_test(
+    name = "process_exit_test",
+    size = "small",
+    srcs = ["process_exit_test.sh"],
+    args = [
+        "$(rootpath :exit_harness)",
+        "$(rootpath process_exit_test.py)",
+    ],
+    data = [
+        "process_exit_test.py",
+        ":exit_harness",
+    ],
+)

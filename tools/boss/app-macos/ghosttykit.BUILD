@@ -17,5 +17,8 @@ apple_static_xcframework_import(
         "GameController",
     ],
     sdk_dylibs = ["c++"],
-    visibility = ["@@//tools/boss/app-macos:__pkg__"],
+    visibility = [
+        "@@//tools/boss/app-macos:__pkg__",
+        "@@//tools/boss/app-macos/Tests/ProcessExitGuard:__pkg__",
+    ],
 )

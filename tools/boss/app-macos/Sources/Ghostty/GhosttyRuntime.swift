@@ -1,6 +1,7 @@
 import AppKit
 import CrashWatchdog
 import Foundation
+import ProcessExitGuard
 import GhosttyKit
 import os.log
 
@@ -79,9 +80,17 @@ enum GhosttyBootstrap {
         // built separately and passed via `ghostty_surface_config_s.env_vars`.
         stripGhosttyEnvVars()
 
+        let savedPorts = boss_exception_ports_save()
         let result = ghostty_init(UInt(Swift.CommandLine.argc), Swift.CommandLine.unsafeArgv)
         guard result == GHOSTTY_SUCCESS else {
             fatalError("ghostty_init failed with status \(result)")
+        }
+
+        let restoredPorts = boss_exception_ports_restore()
+        if savedPorts != KERN_SUCCESS || restoredPorts != KERN_SUCCESS {
+            ghosttyBootstrapLog.error(
+                "could not restore pre-Ghostty exception ports: save=\(savedPorts) restore=\(restoredPorts)"
+            )
         }
 
         // `ghostty_init` is what initializes Sentry (and, through it,

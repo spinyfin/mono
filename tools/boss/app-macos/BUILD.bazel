@@ -157,6 +157,7 @@ swift_library(
         "//tools/boss/app-macos/Sources/CrashWatchdog",
         "//tools/boss/app-macos/Sources/DiagnosticIO",
         "//tools/boss/app-macos/Sources/PaneLayout",
+        "//tools/boss/app-macos/Sources/ProcessExitGuard",
         "//tools/boss/app-macos/Sources/UpdateCore",
         "@ghostty_kit//:GhosttyKit",
         "@swiftpkg_textual//:Textual",
