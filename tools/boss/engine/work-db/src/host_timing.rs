@@ -20,13 +20,17 @@ use boss_host_suspension::{
 
 use super::*;
 
+#[path = "host_timing_idle.rs"]
+mod idle;
 #[path = "host_timing_projection.rs"]
 mod projection;
+pub use idle::{ObservedHostIdle, STALE_WORKER_WAKE_GRACE_SECS};
 pub(crate) use projection::{
     ExecutionTimingWindow, HostBracketWindows, WindowOverlap, classify_window_overlap, project_execution_timings,
 };
 
 pub(crate) const MIGRATION_ID: &str = "20261206_0408_host_timing";
+pub(crate) const BRACKET_END_INDEX_MIGRATION_ID: &str = "20261228_1830_host_timing_bracket_end_idx";
 
 /// `metadata.key` stamped once when the host-timing tables are created.
 pub const HOST_TIMING_SINCE_METADATA_KEY: &str = "host_timing_since";
@@ -156,6 +160,14 @@ pub(crate) fn migrate(conn: &Connection) -> Result<()> {
     conn.execute(
         "INSERT OR IGNORE INTO metadata (key, value) VALUES (?1, CAST(strftime('%s', 'now') AS INTEGER))",
         params![HOST_TIMING_SINCE_METADATA_KEY],
+    )?;
+    Ok(())
+}
+
+pub(crate) fn migrate_bracket_end_idx(conn: &Connection) -> Result<()> {
+    conn.execute_batch(
+        "CREATE INDEX IF NOT EXISTS host_suspension_brackets_host_end_idx
+            ON host_suspension_brackets(host_id, window_end_wall_unix_ms);",
     )?;
     Ok(())
 }

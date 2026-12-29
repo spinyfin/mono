@@ -30,6 +30,9 @@ mod reap_guard_tests;
 #[path = "stale_worker_sweep_auto_reap_tests.rs"]
 mod auto_reap_tests;
 
+#[path = "stale_worker_sweep_awake_tests.rs"]
+mod awake_tests;
+
 #[path = "stale_worker_sweep_terminal_inspector_tests.rs"]
 mod terminal_inspector_tests;
 

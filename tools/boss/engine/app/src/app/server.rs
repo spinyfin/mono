@@ -2016,8 +2016,13 @@ async fn serve_scoped(
         boss_engine_runtime::guardrail_reconcile::DEFAULT_INTERVAL,
     );
 
+    // Start the shared sampler before consumers need fresh operational reads.
+    let host_timing_monitor =
+        boss_engine_runtime::host_timing::spawn_default(server_state.work_db.clone(), server_state.event_bus.clone());
+
     let _stale_worker_sweep_handle = boss_engine_runtime::stale_worker_sweep::spawn_loop(
         boss_engine_runtime::stale_worker_sweep::StaleWorkerSweepDeps {
+            idle_clock: host_timing_monitor.idle_clock(),
             work_db: server_state.work_db.clone(),
             live_states: server_state.live_worker_states.clone(),
             terminal_inspector: stale_worker_terminal_inspector,
@@ -2709,13 +2714,6 @@ async fn serve_scoped(
         server_state.work_db.clone(),
         &server_state.settings,
     );
-
-    // Paired-clock sampler: tracks host suspension via OS monotonic/awake
-    // counters, logs startup/suspension/shutdown, and persists session
-    // bounds, samples, and brackets to work-db. Persist failures stay
-    // diagnostic-only and never change operational horizons.
-    let host_timing_monitor =
-        boss_engine_runtime::host_timing::spawn_default(server_state.work_db.clone(), server_state.event_bus.clone());
 
     let _driver_quota_sample_handle = super::engine_meta::start_driver_quota_history(&server_state);
 

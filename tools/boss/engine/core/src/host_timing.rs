@@ -503,7 +503,24 @@ pub struct HostTimingMonitor {
     handles: Mutex<MonitorHandles>,
 }
 
+/// On-demand reader sharing the monitor's sampler and durable anchor.
+struct HostTimingReader(Arc<HostTimingState>);
+
+impl HostClock for HostTimingReader {
+    fn sample(&self) -> Result<HostClockSample, ClockError> {
+        self.0
+            .poll_once("stale_worker_idle")
+            .map(|step| step_sample(&step).clone())
+    }
+}
+
 impl HostTimingMonitor {
+    /// Fresh operational reads use the same serialized sampler and persistence
+    /// path as periodic reads, so a wake advances the shared anchor once.
+    pub fn idle_clock(&self) -> Arc<dyn HostClock> {
+        Arc::new(HostTimingReader(Arc::clone(&self.state)))
+    }
+
     /// Inspect the latest diagnostic counters and last sample.
     pub fn diagnostics(&self) -> SamplerDiagnostics {
         self.state
