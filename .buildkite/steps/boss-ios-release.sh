@@ -15,7 +15,7 @@ IOS_CHANGE_PATHS=(
 ios_release_fail() { echo "boss-ios-release: $*" >&2; exit 1; }
 
 ios_release_needed() {
-  git fetch origin 'refs/tags/boss-ios-v*:refs/tags/boss-ios-v*' || ios_release_fail "could not fetch release tags"
+  git fetch --prune --no-tags origin '+refs/tags/boss-ios-v*:refs/tags/boss-ios-v*' || ios_release_fail "could not fetch release tags"
   # Sort by build number, not version or tag creation date. Reject malformed tags.
   IOS_LAST_TAG=$(git tag --list 'boss-ios-v*' | \
     sed -nE 's/^(boss-ios-v[0-9]+\.[0-9]+\.[0-9]+-b([1-9][0-9]*))$/\2 \1/p' | \
@@ -74,7 +74,7 @@ ios_release_main() {
   testflight_path=$(binary_path //tools/testflight:testflight)
   [[ -f $testflight_path && -x $testflight_path ]] || ios_release_fail "could not resolve the TestFlight executable"
   cp "$testflight_path" "$IOS_RELEASE_WORK/testflight"
-  bazel test //tools/boss/app-ios/... //lib/swift/...
+  bazel test --compilation_mode=fastbuild //tools/boss/app-ios/... //lib/swift/...
   bazel build --ios_multi_cpus=arm64 --apple_platform_type=ios \
     --features=disable_legacy_signing --remote_download_outputs=toplevel //tools/boss/app-ios:BossIOS
   with_signing_env tools/boss/app-ios/scripts/sign-boss-ios.sh \

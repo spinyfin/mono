@@ -33,8 +33,15 @@ git add .; git commit -qm unrelated
 if ios_release_needed; then echo 'unrelated change did not skip'; exit 1; fi
 echo changed >>"$root/repo/tools/boss/app-ios/source"
 git add .; git commit -qm ios
+# A stale highest-numbered local tag (e.g. from a failed push) must be pruned
+# against origin without touching unrelated local tags.
+git tag boss-ios-v1.0.0-b99
+git tag unrelated-local
 ios_release_needed
-git tag boss-ios-v1.0.0-b11; git push -q origin --tags
+[[ $IOS_LAST_TAG == boss-ios-v1.0.0-b10 ]]
+[[ -z $(git tag --list boss-ios-v1.0.0-b99) ]]
+[[ $(git tag --list unrelated-local) == unrelated-local ]]
+git tag boss-ios-v1.0.0-b11; git push -q origin refs/tags/boss-ios-v1.0.0-b11:refs/tags/boss-ios-v1.0.0-b11
 export BUILDKITE_SOURCE=ui
 ios_release_needed
 export BUILDKITE_SOURCE=schedule
@@ -92,6 +99,8 @@ for failure in notes test build sign upload finish none; do
     python3 -c '
 import sys
 lines = open(sys.argv[1]).read().splitlines()
+test_cmd = next(line for line in lines if line.startswith("bazel test "))
+assert "--compilation_mode=fastbuild" in test_cmd.split(), test_cmd
 sign = lines.index("sign")
 upload = next(i for i, line in enumerate(lines) if line.startswith("testflight upload --validate"))
 finish = next(i for i, line in enumerate(lines) if line.startswith("testflight finish --wait-valid"))

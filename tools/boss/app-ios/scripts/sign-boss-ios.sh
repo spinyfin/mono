@@ -15,6 +15,7 @@ KEYCHAIN_SETTING=BOSS_IOS_CODESIGN_KEYCHAIN
 KEYCHAIN_PASSWORD_SETTING=BOSS_IOS_CODESIGN_KEYCHAIN_PASSWORD
 P12_SETTING=BOSS_IOS_DISTRIBUTION_P12_BASE64
 P12_PASSWORD_SETTING=BOSS_IOS_DISTRIBUTION_P12_PASSWORD
+PROFILE_SETTING=BOSS_IOS_PROVISIONING_PROFILE_BASE64
 PROBE_TIMEOUT_SETTING=BOSS_IOS_CODESIGN_PROBE_TIMEOUT_SECONDS
 IDENTITY_NAME_PREFIX="Apple Distribution: "
 IDENTITY_FAILURE_HELP=("Nothing was released. See ${SIGNING_DOC} for the Buildkite secrets.")
@@ -50,8 +51,9 @@ plutil -replace CFBundleShortVersionString -string "$version" "$plist"
 plutil -replace CFBundleVersion -string "$build" "$plist"
 plutil -replace BossFullVersion -string "$version ($build)" "$plist"
 
-printf '%s' "$BOSS_IOS_PROVISIONING_PROFILE_BASE64" | base64 --decode >"$WORK/profile.mobileprovision"
-ipa_prepare_profile "$WORK/profile.mobileprovision" "$app" "$WORK"
+printf '%s' "$BOSS_IOS_PROVISIONING_PROFILE_BASE64" | base64 --decode >"$WORK/profile.mobileprovision" \
+  || die "could not base64-decode $PROFILE_SETTING"
+ipa_prepare_profile "$WORK/profile.mobileprovision" "$app" "$WORK" app-store
 # Device lists identify development/ad-hoc profiles; ProvisionsAllDevices
 # identifies enterprise distribution, which is also not an App Store profile.
 python3 -c '
