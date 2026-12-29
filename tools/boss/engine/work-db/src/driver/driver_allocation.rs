@@ -390,10 +390,16 @@ impl ProbeDriverRouting {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Debug, Clone, Copy)]
 struct TrialAssignment {
     key: &'static str,
     arm: ExperimentArm,
+}
+
+impl std::fmt::Display for TrialAssignment {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{} {} arm", self.key, self.arm.as_str())
+    }
 }
 
 fn stamp_trial(routing: ProbeDriverRouting, trial: Option<TrialAssignment>) -> ProbeDriverRouting {
@@ -1458,9 +1464,9 @@ fn trial_assignment(
 }
 
 /// Send a treatment family to the trial candidate when that driver is
-/// available. A credential hold, CLI refusal, quota exhaustion, or pacing
-/// hold returns `None` so the caller can fall through to the ordinary split
-/// while still recording the treatment arm. Overflow candidates are the
+/// available. Credential and CLI admission holds keep treatment waiting.
+/// Quota and pacing holds fall through to the ordinary split while recording
+/// the treatment arm. Disabling the trial releases treatment holds. Overflow candidates are the
 /// availability-filtered remainder, not the raw eligible list.
 fn try_treatment_launch(
     conn: &Connection,
@@ -1505,6 +1511,13 @@ fn try_treatment_launch(
             )?))
         }
         Ok(_) => Ok(None),
+        Err(err)
+            if err
+                .downcast_ref::<DriverAllocationWait>()
+                .is_some_and(|wait| wait.credentials || wait.admission.is_some()) =>
+        {
+            Err(err)
+        }
         Err(err) if availability_hold(&err) => Ok(None),
         Err(err) => Err(err),
     }
@@ -1543,7 +1556,8 @@ fn allocate_from_task_kind(
             model_override,
             probe,
             assignment.key,
-        )?
+        )
+        .map_err(|error| error.context(*assignment))?
     {
         return Ok(routing.with_trial(assignment.key, assignment.arm));
     }
@@ -1787,7 +1801,10 @@ fn record_allocated_driver(
             if park {
                 crate::driver_exhaustion::park_allocation(conn, execution_id, wait)?;
             }
-            ProbeDriverRouting::new(DriverDecision::allocation_wait(wait.split), wait.drivers.clone())
+            stamp_trial(
+                ProbeDriverRouting::new(DriverDecision::allocation_wait(wait.split), wait.drivers.clone()),
+                err.downcast_ref::<TrialAssignment>().copied(),
+            )
         }
         Err(err) if err.downcast_ref::<DriverAllocationRefused>().is_some() => {
             tracing::warn!(

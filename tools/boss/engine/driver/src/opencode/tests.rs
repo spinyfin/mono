@@ -152,7 +152,9 @@ fn teardown_removes_legacy_codex_bedrock_token_and_keeps_the_home() {
     let token = home.join("bedrock-token");
     std::fs::write(&token, "secret").unwrap();
     std::fs::write(home.join("config.toml"), "retained").unwrap();
-    let state = crate::codex::CodexRuntimeState::without_auth(home.clone()).to_driver_runtime_state();
+    let state = DriverRuntimeState::new(json!({
+        "codex_home": home, "auth_source_path": "", "auth_fingerprint": "", "auth_policy": ""
+    }));
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -749,4 +751,26 @@ fn only_the_opencode_preamble_carries_the_bazel_timeout_guidance() {
         checked > 0,
         "expected at least one non-opencode driver in DriverRegistry"
     );
+}
+
+#[test]
+fn teardown_reports_unreadable_runtime_state() {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    for state in [
+        json!({"harness": HARNESS_OPENCODE}),
+        json!({"codex_home": "/old/home"}),
+        json!({}),
+    ] {
+        let error = runtime
+            .block_on(OpencodeBedrockDriver::default().teardown_workspace(
+                None,
+                "corrupt-state",
+                Some(&DriverRuntimeState::new(state)),
+            ))
+            .unwrap_err();
+        assert!(format!("{error:#}").contains("missing field"), "{error:#}");
+    }
 }

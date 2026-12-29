@@ -348,7 +348,12 @@ pub fn discover_execution_transcript_path(
         return Some((PathBuf::from(recorded), containment_root));
     }
     let root = containment_root.as_ref()?;
-    let (discovered, persist) = match driver.descriptor().harness {
+    let state = work_db.get_driver_runtime_state(execution_id).ok().flatten();
+    let harness = state
+        .as_ref()
+        .and_then(boss_engine_driver::DriverRegistry::harness_from_runtime_state)
+        .unwrap_or(driver.descriptor().harness);
+    let (discovered, persist) = match harness {
         boss_engine_driver::HARNESS_GROK => {
             discover_grok_transcript_in_root(execution_id, root).map(|path| (path, true))?
         }
@@ -627,6 +632,69 @@ mod tests {
         let (path, persist) = discover_agy_transcript_in_root(&db, &execution.id, &root).unwrap();
         assert_eq!(path, parent);
         assert!(!persist, "ambiguous conversations must not bind a heuristic pick");
+    }
+
+    #[test]
+    fn legacy_bedrock_discovers_codex_rollout_after_home_reclaim() {
+        let (dir, db) = open_db();
+        let homes = dir.path().join("homes");
+        let store = dir.path().join("executions");
+        let _homes = boss_engine_driver::test_support::codex_homes_override(&homes);
+        let _store = boss_engine_driver::test_support::transcript_store_override(&store);
+        let product = create_product(&db);
+        let task = create_test_chore(&db, &product, "legacy bedrock");
+        let execution = create_ready_chore_execution(&db, &task.id);
+        let workspace = dir.path().join("ws");
+        std::fs::create_dir_all(&workspace).unwrap();
+        let workspace = std::fs::canonicalize(workspace).unwrap();
+        db.start_execution_run(
+            &execution.id,
+            "worker",
+            "repo",
+            "lease",
+            "ws",
+            workspace.to_str().unwrap(),
+        )
+        .unwrap();
+        db.record_execution_launch_config(&execution.id, "bedrock", "test-model", None)
+            .unwrap();
+        let home = boss_engine_driver::codex::codex_home_for_run(&execution.id).unwrap();
+        db.set_driver_runtime_state(
+            &execution.id,
+            Some(&boss_engine_driver::DriverRuntimeState::new(json!({
+                "codex_home": home, "auth_source_path": "", "auth_fingerprint": "", "auth_policy": ""
+            }))),
+        )
+        .unwrap();
+        let root = store.join(&execution.id).join("transcripts/codex/sessions");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::create_dir_all(&home).unwrap();
+        std::os::unix::fs::symlink(&root, home.join("sessions")).unwrap();
+        let rollout = root.join("rollout-2026-01-01-legacy.jsonl");
+        std::fs::write(
+            &rollout,
+            format!(
+                "{}\n",
+                json!({
+                    "type": "session_meta", "payload": {"id": "legacy", "cwd": workspace, "originator": "codex_cli_rs"}
+                })
+            ),
+        )
+        .unwrap();
+        assert!(db.transcript_path_for_execution(&execution.id).unwrap().is_none());
+        let driver = crate::driver_transcript::driver_for_spawned_execution(&db, &execution.id).unwrap();
+        assert!(matches!(
+            driver.pane_conversation(&execution.id),
+            Some(boss_engine_driver::PaneConversation::TerminalInterface)
+        ));
+        std::fs::remove_dir_all(&home).unwrap();
+        let (path, containment) = discover_execution_transcript_path(&db, &execution.id).unwrap();
+        assert_eq!(path.canonicalize().unwrap(), rollout.canonicalize().unwrap());
+        assert_eq!(containment.unwrap(), root.canonicalize().unwrap());
+        assert!(matches!(
+            driver.pane_conversation(&execution.id),
+            Some(boss_engine_driver::PaneConversation::TerminalInterface)
+        ));
     }
 
     #[test]

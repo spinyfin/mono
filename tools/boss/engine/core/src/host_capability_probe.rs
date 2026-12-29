@@ -206,17 +206,6 @@ pub fn discover_local_driver_capabilities() -> Vec<String> {
 }
 
 /// Whether a local launch of `slug` can exec the binary its driver declared.
-pub fn local_driver_slug_available(slug: &str) -> bool {
-    let registry = crate::driver::DriverRegistry::default();
-    local_driver_slug_available_in(&registry, slug)
-}
-
-/// Registry-parameterised form of [`local_driver_slug_available`].
-pub fn local_driver_slug_available_in(registry: &crate::driver::DriverRegistry, slug: &str) -> bool {
-    local_slug_available(registry, slug)
-}
-
-/// Whether a local launch of `slug` can exec the binary its driver declared.
 fn local_slug_available(registry: &crate::driver::DriverRegistry, slug: &str) -> bool {
     let Some(driver) = registry.get(slug) else {
         return false;

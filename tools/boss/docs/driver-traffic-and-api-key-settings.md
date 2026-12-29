@@ -582,11 +582,14 @@ when the candidate overflows or is held, or `control`).
 trial enrollment immediately. Running workers keep their recorded driver.
 
 If Bedrock through OpenCode is unavailable (missing CLI or credentials),
-pinned or trial Bedrock work waits or is refused with a recorded reason.
-There is no Codex-harness rollback. Unpinned work still follows the ordinary
-traffic split, including a 0% Bedrock share. To halt new Bedrock allocations
-immediately, set `bedrock_traffic_allocation` false or set `bedrock=0` in
-Settings.
+pinned Bedrock work waits or is refused with a recorded reason. Trial treatment
+also waits on credential or CLI admission holds; disabling
+`bedrock_opencode_trial_5pct` releases those families to ordinary routing.
+There is no Codex-harness rollback. To stop ordinary and trial Bedrock
+allocations, turn off `bedrock_opencode_trial_5pct` and either set
+`bedrock_traffic_allocation` false or set `bedrock=0` in Settings.
+Explicit pins bypass both traffic settings and must be removed separately
+from unfinished work and product defaults to stop pinned allocations.
 
 ### Graduation gates before raising the Bedrock share
 

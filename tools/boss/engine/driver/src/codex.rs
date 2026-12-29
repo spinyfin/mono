@@ -724,17 +724,6 @@ impl CodexRuntimeState {
         }
     }
 
-    /// Historical Codex Bedrock rows recorded empty auth fields so teardown
-    /// skipped ChatGPT refresh adoption. New launches never write this shape.
-    pub fn without_auth(codex_home: PathBuf) -> Self {
-        Self {
-            codex_home,
-            auth_source_path: PathBuf::new(),
-            auth_fingerprint: String::new(),
-            auth_policy: String::new(),
-        }
-    }
-
     pub fn to_driver_runtime_state(&self) -> DriverRuntimeState {
         DriverRuntimeState::new(serde_json::to_value(self).expect("CodexRuntimeState is serializable"))
     }
