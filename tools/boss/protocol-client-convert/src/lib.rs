@@ -243,6 +243,7 @@ fn plan_from_proto(plan: proto::ProjectPlan) -> Result<ProjectPlan, ConvertError
 
 fn entry_to_proto(entry: &ProjectPlanEntry) -> proto::ProjectPlanEntry {
     proto::ProjectPlanEntry {
+        target_repo_remote_url: entry.target_repo_remote_url.clone(),
         handle: entry.handle.clone(),
         title: entry.title.clone(),
         kind: task_kind_to_proto(&entry.kind) as i32,
@@ -267,6 +268,7 @@ fn entry_to_proto(entry: &ProjectPlanEntry) -> proto::ProjectPlanEntry {
 
 fn entry_from_proto(entry: proto::ProjectPlanEntry) -> Result<ProjectPlanEntry, ConvertError> {
     Ok(ProjectPlanEntry {
+        target_repo_remote_url: entry.target_repo_remote_url,
         handle: entry.handle,
         title: entry.title,
         kind: task_kind_from_proto(entry.kind)?,
@@ -435,6 +437,7 @@ mod tests {
             .pr_head_sha("abc123")
             .plan(ProjectPlan {
                 entries: vec![ProjectPlanEntry {
+                    target_repo_remote_url: Some("spinyfin/nativelink".into()),
                     handle: Some("foundation".into()),
                     title: "Foundation".into(),
                     kind: TaskKind::ProjectTask,

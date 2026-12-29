@@ -207,6 +207,7 @@ fn seed_fixture(dir: &Path) -> (WorkDb, String, String) {
         .unwrap();
     let plan = ProjectPlan {
         entries: vec![ProjectPlanEntry {
+            target_repo_remote_url: None,
             handle: Some("foundation".into()),
             title: "Operator API foundation".into(),
             kind: TaskKind::ProjectTask,
