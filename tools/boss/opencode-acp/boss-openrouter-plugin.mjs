@@ -419,6 +419,7 @@ function wrapSseResponse(response, home, callId, attempt, state, secrets) {
         controller.enqueue(value);
       } catch (error) {
         finalizeParser();
+        state.errorClass = "transport_error";
         writeOnce();
         controller.error(error);
       }
