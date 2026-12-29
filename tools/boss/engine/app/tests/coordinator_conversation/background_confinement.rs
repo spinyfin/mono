@@ -579,3 +579,48 @@ async fn interactive_coordinator_may_change_runtime_config_behind_permission_swi
     }
     state.worker_registry.unregister(pid());
 }
+
+#[tokio::test]
+async fn client_api_admission_confines_each_caller_by_access_class() {
+    use boss_protocol::CoordinatorAccess::{Allow, HumanOnly, InteractiveConditional};
+    // (access, is_read)
+    const CALLS: [(boss_protocol::CoordinatorAccess, bool); 4] = [
+        (Allow, true),
+        (Allow, false),
+        (HumanOnly, true),
+        (InteractiveConditional, false),
+    ];
+    let (state, _dir) = test_server_state();
+    let admitted = || CALLS.map(|(access, is_read)| state.client_api_admission(Some(pid()), "Op", access, is_read));
+    let allowed = || admitted().map(|result| result.is_ok());
+
+    assert_eq!(state.classify_peer(Some(pid())), PeerClass::Other);
+    assert_eq!(allowed(), [true, true, true, true], "human");
+
+    state.set_boss_pid(pid());
+    assert_eq!(state.classify_peer(Some(pid())), PeerClass::Coordinator);
+    assert_eq!(allowed(), [true, true, false, true], "interactive coordinator");
+    state
+        .feature_flags
+        .set(boss_feature_flags::COORDINATOR_CONFIG_WRITES_FLAG, false)
+        .unwrap();
+    assert_eq!(allowed(), [true, true, false, false], "config writes switched off");
+    state
+        .feature_flags
+        .set(boss_feature_flags::COORDINATOR_CONFIG_WRITES_FLAG, true)
+        .unwrap();
+
+    state.set_bg_coordinator_pid(Some(pid()));
+    assert_eq!(state.classify_peer(Some(pid())), PeerClass::BackgroundCoordinator);
+    assert_eq!(allowed(), [true, false, false, false], "background coordinator");
+    // A caller with no kernel identity must not pass as a human.
+    let unverified = CALLS.map(|(access, is_read)| state.client_api_admission(None, "Op", access, is_read).is_ok());
+    assert_eq!(unverified, [true, false, false, false], "unverified caller");
+    state.set_bg_coordinator_pid(None);
+
+    state.worker_registry.register(pid(), "exec-worker");
+    for result in admitted() {
+        let message = result.unwrap_err();
+        assert!(message.contains("not available to worker sessions"), "{message}");
+    }
+}

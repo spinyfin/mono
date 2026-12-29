@@ -8,8 +8,26 @@ exports_files(["Cargo.toml"])
 
 proto_library(
     name = "client_v1_proto",
-    srcs = glob(["proto/boss/client/v1/*.proto"]),
+    srcs = [
+        "proto/boss/client/v1/board.proto",
+        "proto/boss/client/v1/common.proto",
+        "proto/boss/client/v1/coordinator.proto",
+        "proto/boss/client/v1/session.proto",
+    ],
     strip_import_prefix = "proto",
+    visibility = ["//tools/boss/engine/client-grpc:__pkg__"],
+)
+
+# Operator-only v1 schemas (used by bossctl and the engine's operator service
+# crate). Kept separate from `:client_v1_proto` so the iOS Swift bundle does not
+# compile operator stubs until a mobile client needs them.
+proto_library(
+    name = "client_operator_v1_proto",
+    srcs = [
+        "proto/boss/client/v1/work_catalog.proto",
+    ],
+    strip_import_prefix = "proto",
+    visibility = ["//tools/boss/engine/client-operator:__pkg__"],
 )
 
 # Uses the registered //third_party/prost:prost_toolchain, sharing the
@@ -17,6 +35,11 @@ proto_library(
 rust_prost_library(
     name = "client_v1_rust_proto",
     proto = ":client_v1_proto",
+)
+
+rust_prost_library(
+    name = "client_operator_v1_rust_proto",
+    proto = ":client_operator_v1_proto",
 )
 
 # The Swift messages and gRPC client stubs, for //tools/boss/app-ios. Swift 6
@@ -45,15 +68,42 @@ swift_proto_library(
 
 rust_library(
     name = "protocol-client",
-    srcs = glob(["src/**/*.rs"]),
+    srcs = [
+        "src/lib.rs",
+        "src/negotiate.rs",
+        "src/validate.rs",
+    ],
+    compile_data = [":client_v1_proto"],
     crate_name = "boss_protocol_client",
     crate_root = "src/lib.rs",
     edition = "2024",
+    rustc_env = {
+        "CLIENT_V1_DESCRIPTOR": "$(execpath :client_v1_proto)",
+    },
     visibility = [
         "//tools/boss/bossctl:__pkg__",
         "//tools/boss/engine/client-grpc:__pkg__",
+        "//tools/boss/engine/client-operator:__pkg__",
     ],
     deps = [":client_v1_rust_proto"],
+)
+
+rust_library(
+    name = "protocol-client-operator",
+    srcs = ["src/operator.rs"],
+    compile_data = [":client_operator_v1_proto"],
+    crate_name = "boss_protocol_client_operator",
+    crate_root = "src/operator.rs",
+    edition = "2024",
+    rustc_env = {
+        "CLIENT_OPERATOR_V1_DESCRIPTOR": "$(execpath :client_operator_v1_proto)",
+    },
+    visibility = [
+        "//tools/boss/bossctl:__pkg__",
+        "//tools/boss/engine/client-operator:__pkg__",
+        "//tools/boss/protocol-client-convert:__pkg__",
+    ],
+    deps = [":client_operator_v1_rust_proto"],
 )
 
 rust_test(
@@ -79,9 +129,15 @@ rust_test(
     name = "schema_rules_test",
     size = "small",
     srcs = ["tests/schema_rules.rs"],
-    data = [":client_v1_proto"],
+    data = [
+        ":client_operator_v1_proto",
+        ":client_v1_proto",
+    ],
     edition = "2024",
-    env = {"CLIENT_V1_DESCRIPTOR": "$(rootpath :client_v1_proto)"},
+    env = {
+        "CLIENT_V1_DESCRIPTOR": "$(rootpath :client_v1_proto)",
+        "CLIENT_OPERATOR_V1_DESCRIPTOR": "$(rootpath :client_operator_v1_proto)",
+    },
     deps = all_crate_deps(
         cargo_only = True,
         normal_dev = True,

@@ -23,8 +23,11 @@ boss-github = { path = "../github" }
 boss-log-files = { path = "../log-files" }
 boss-protocol = { path = "../protocol" }
 boss-protocol-client = { path = "../protocol-client" }
+boss-protocol-client-convert = { path = "../protocol-client-convert" }
 clap = { workspace = true, features = ["derive"] }
 hyper-util = { workspace = true, features = ["tokio"] }
+prost = { workspace = true }
+prost-types = { workspace = true }
 qrcode = { workspace = true }
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }
@@ -33,6 +36,10 @@ tonic = { workspace = true }
 tower = { workspace = true, features = ["util"] }
 
 [dev-dependencies]
+boss-client-auth = { path = "../engine/client-auth" }
+boss-client-grpc = { path = "../engine/client-grpc" }
+boss-client-operator = { path = "../engine/client-operator" }
+boss-feature-flags = { path = "../engine/feature-flags" }
 boss-work-db-fixtures = { path = "../engine/work-db-fixtures" }
 tempfile = { workspace = true }
 tokio-stream = { workspace = true, features = ["net"] }

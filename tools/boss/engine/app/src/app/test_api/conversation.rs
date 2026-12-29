@@ -42,6 +42,20 @@ impl TestServer {
         self.inner.coordinator_denial(peer, peer_pid, request)
     }
 
+    /// The client API's local admission check, as the gRPC server calls it.
+    pub fn client_api_admission(
+        &self,
+        peer_pid: Option<libc::pid_t>,
+        verb: &str,
+        access: boss_protocol::CoordinatorAccess,
+        is_read: bool,
+    ) -> Result<(), String> {
+        let runtime = crate::app::operator_runtime::AppOperatorRuntime {
+            state: self.inner.clone(),
+        };
+        boss_client_grpc::LocalOperationAdmission::admit(&runtime, peer_pid, verb, access, is_read)
+    }
+
     pub fn worker_tier_denial_for_peer(
         &self,
         peer: &PeerClass,

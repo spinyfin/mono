@@ -9,9 +9,16 @@ service SessionService {
   rpc RedeemPairingToken(RedeemPairingTokenRequest) returns (RedeemPairingTokenResponse);
   rpc Handshake(HandshakeRequest) returns (HandshakeResponse);
   // Local operator only (Unix socket): paired devices cannot invite more devices.
-  rpc CreatePairingInvite(CreatePairingInviteRequest) returns (CreatePairingInviteResponse);
-  rpc ListPairedDevices(ListPairedDevicesRequest) returns (ListPairedDevicesResponse);
-  rpc RevokePairedDevice(RevokePairedDeviceRequest) returns (Empty);
+  // Retrying may leave an unused single-use invite behind; it expires unseen.
+  rpc CreatePairingInvite(CreatePairingInviteRequest) returns (CreatePairingInviteResponse) {
+    option idempotency_level = IDEMPOTENT;
+  }
+  rpc ListPairedDevices(ListPairedDevicesRequest) returns (ListPairedDevicesResponse) {
+    option idempotency_level = NO_SIDE_EFFECTS;
+  }
+  rpc RevokePairedDevice(RevokePairedDeviceRequest) returns (Empty) {
+    option idempotency_level = IDEMPOTENT;
+  }
   rpc WatchEngineStatus(WatchEngineStatusRequest) returns (stream EngineStatus);
 }
 

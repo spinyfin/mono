@@ -5,6 +5,7 @@ pub mod board_service;
 mod coordinator_mapping;
 pub mod coordinator_service;
 pub mod limits;
+pub mod method_policy;
 mod pairing_invite;
 pub mod review_guide;
 pub mod session_service;
@@ -44,6 +45,10 @@ pub use boss_protocol_client::v1::{
     EngineHealth, EngineStatus, GetReviewGuideResponse as ClientReviewGuide, ProductSummary, WorkItem as ClientWorkItem,
 };
 pub use coordinator_service::{CoordinatorRuntime, InstanceSnapshot};
+pub use method_policy::{
+    AuthMode, DISABLED_FLAG_TRAILER, ExtraServices, LocalAccess, LocalOperationAdmission, MethodPolicy,
+    MethodPolicyTable, core_policies, disabled_by_flag_status,
+};
 pub use tonic::Status;
 
 /// Keeps startup arguments independent of the app crate's private state.
@@ -94,6 +99,9 @@ pub struct ClientServerStart {
     coordinator: Option<Arc<dyn CoordinatorRuntime>>,
     board: Option<Arc<dyn BoardRuntime>>,
     navigator_ring_capacity: Option<usize>,
+    local_admission: Option<Arc<dyn LocalOperationAdmission>>,
+    #[builder(default)]
+    extra_services: Vec<Arc<dyn ExtraServices>>,
 }
 
 impl ClientServer {
@@ -136,6 +144,8 @@ impl ClientServer {
             coordinator,
             board,
             navigator_ring_capacity,
+            local_admission,
+            extra_services,
         } = start;
         if !fixture {
             let parent = path.parent().context("client socket has no parent directory")?;
@@ -206,10 +216,26 @@ impl ClientServer {
                 }
             });
         }
+        let mut all_policies = method_policy::core_policies();
+        for group in &extra_services {
+            all_policies.extend(group.policies());
+        }
+        let policy_table = MethodPolicyTable::from_policies(all_policies);
         let auth_interceptor = ClientAuthInterceptor {
             store: auth,
             flags: flags.clone(),
+            local_admission,
         };
+        let generation_config = GenerationConfig::builder()
+            .auth_interceptor(auth_interceptor)
+            .policy_table(policy_table)
+            .extra_services(Arc::new(extra_services))
+            .status(status)
+            .status_watchers_tx(status_watchers_tx)
+            .endpoint_rx(endpoint_rx)
+            .maybe_coordinator(coordinator)
+            .maybe_board_hub(board_hub)
+            .build();
         let mut limits_changes = flags.subscribe(CLIENT_API_LIMITS_FLAG);
         // One accept task owns the listener for the process lifetime. Each
         // tonic generation receives already-accepted connections over a channel
@@ -230,15 +256,7 @@ impl ClientServer {
                     let _ = rx.borrow_and_update();
                 }
                 let active_limits = limits::ClientApiLimits::for_flags(&flags);
-                let generation = spawn_server_generation(
-                    active_limits,
-                    auth_interceptor.clone(),
-                    status.clone(),
-                    status_watchers_tx.clone(),
-                    endpoint_rx.clone(),
-                    coordinator.clone(),
-                    board_hub.clone(),
-                );
+                let generation = spawn_server_generation(active_limits, generation_config.clone());
                 {
                     let mut target = accept_target.lock().expect("client gRPC accept target lock");
                     *target = Some(AcceptTarget {
@@ -361,18 +379,39 @@ struct AcceptTarget {
     force_close: watch::Receiver<bool>,
 }
 
-fn spawn_server_generation(
-    active_limits: Option<limits::ClientApiLimits>,
+#[derive(Clone, bon::Builder)]
+struct GenerationConfig {
     auth_interceptor: ClientAuthInterceptor,
+    policy_table: MethodPolicyTable,
+    extra_services: Arc<Vec<Arc<dyn ExtraServices>>>,
     status: watch::Receiver<EngineStatus>,
     status_watchers_tx: watch::Sender<usize>,
     endpoint_rx: watch::Receiver<Option<RemoteEndpoint>>,
     coordinator: Option<Arc<dyn CoordinatorRuntime>>,
     board_hub: Option<Arc<NavigatorHub>>,
+}
+
+fn spawn_server_generation(
+    active_limits: Option<limits::ClientApiLimits>,
+    config: GenerationConfig,
 ) -> SpawnedGeneration {
+    let GenerationConfig {
+        auth_interceptor,
+        policy_table,
+        extra_services,
+        status,
+        status_watchers_tx,
+        endpoint_rx,
+        coordinator,
+        board_hub,
+    } = config;
     let (gen_shutdown_tx, gen_shutdown_rx) = watch::channel(false);
     let (force_close_tx, _) = watch::channel(false);
     let (inbox_tx, mut inbox_rx) = tokio::sync::mpsc::unbounded_channel();
+    let policy_layer = method_policy::MethodPolicyLayer {
+        auth: auth_interceptor.clone(),
+        table: policy_table,
+    };
     let sessions = Sessions::builder()
         .auth(auth_interceptor.clone())
         .status(status)
@@ -394,6 +433,7 @@ fn spawn_server_generation(
     let mut session_service = SessionServiceServer::new(sessions);
     let mut coordinator_service = CoordinatorServiceServer::new(coordinators);
     let mut board_service = BoardServiceServer::new(boards);
+    let max_frame_bytes = active_limits.map(|limits| limits.max_frame_bytes);
     let mut server = Server::builder();
     if let Some(limits) = active_limits {
         session_service = session_service
@@ -411,6 +451,15 @@ fn spawn_server_generation(
     } else {
         tracing::info!("client_api_limits disabled; using tonic transport defaults");
     }
+    let mut routes = tonic::service::Routes::builder();
+    routes
+        .add_service(session_service)
+        .add_service(coordinator_service)
+        .add_service(board_service);
+    for group in extra_services.iter() {
+        group.register(&mut routes, max_frame_bytes);
+    }
+    let routes = routes.routes();
     // tonic 0.12.3's `serve_with_incoming_shutdown` uses an unbiased `select!`
     // over the shutdown future and `incoming.next()`. A never-ready signal
     // keeps the generation alive until its inbox sender is dropped, which
@@ -423,9 +472,8 @@ fn spawn_server_generation(
     };
     let task = tokio::spawn(async move {
         if let Err(error) = server
-            .add_service(session_service)
-            .add_service(coordinator_service)
-            .add_service(board_service)
+            .layer(policy_layer)
+            .add_routes(routes)
             .serve_with_incoming_shutdown(gen_incoming, std::future::pending::<()>())
             .await
         {

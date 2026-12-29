@@ -111,7 +111,11 @@ mod tests {
         let (directory, db) = boss_work_db::test_support::open_db();
         let store = ClientAuthStore::open(db).unwrap();
         let flags = Arc::new(FeatureFlagsStore::new(directory.path().join("flags.toml")));
-        let auth = ClientAuthInterceptor { store, flags };
+        let auth = ClientAuthInterceptor {
+            store,
+            flags,
+            local_admission: None,
+        };
         let invite = auth.store.create_invite("Phone", 1_000).unwrap();
         let input = RedeemInviteInput::builder()
             .invite_secret(invite.secret)

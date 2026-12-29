@@ -1,0 +1,9 @@
+[package]
+name = "boss-protocol-client-convert"
+version.workspace = true
+edition.workspace = true
+workspace = "../../.."
+
+[dependencies]
+boss-protocol = { path = "../protocol" }
+boss-protocol-client = { path = "../protocol-client" }

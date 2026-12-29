@@ -91,8 +91,16 @@ re-encoding; retain original bytes when a later reader needs them.
 Root `CHECKS.yaml` gates these schemas with `proto/breaking`. Never reuse tags,
 change existing field types/cardinality, or rename/remove messages or RPCs.
 Removed fields and enum values must reserve both their number and name.
-Enums start with an unspecified zero. Add optional fields and capability-gated
-operations without increasing the epoch.
+Enums start with an unspecified zero. Add optional fields without increasing
+the epoch. A whole new operation needs no handshake capability — an older engine
+answers `UNIMPLEMENTED`, which distinguishes a missing operation without an
+extra round trip; a change in what an existing operation accepts or returns
+must be capability-gated.
+
+Operator-only schemas (such as `work_catalog.proto`) live in a separate
+`client_operator_v1_proto` library in `BUILD.bazel`, exposed to Rust as
+`protocol-client-operator`, so the iOS Swift bundle only compiles the phone
+client services in `client_v1_proto`.
 
 Run `bazel test //tools/boss/protocol-client/...`. Descriptor tests check proto3,
 versioned packages, enum defaults, bootstrap reservations and gRPC-Web-compatible

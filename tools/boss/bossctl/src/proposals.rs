@@ -10,9 +10,15 @@
 use std::path::PathBuf;
 
 use anyhow::{Context, Result};
-use boss_protocol::{ProposalKind, ProposalState, WorkerProposal};
+use boss_protocol::{ProjectPlanRecord, ProposalKind, ProposalState, WorkerProposal};
+use boss_protocol_client_convert::project_plan_record_from_proto;
+use boss_protocol_client_operator::v1::GetProjectPlanRequest;
+use boss_protocol_client_operator::v1::work_catalog_service_client::WorkCatalogServiceClient;
 
+use crate::api_client::{ApiCallOutcome, ApiClient, PermissionHint, request};
 use crate::open_state_db_read_only;
+
+const GET_PROJECT_PLAN_PATH: &str = "/boss.client.v1.WorkCatalogService/GetProjectPlan";
 
 /// `bossctl work proposals list` — optionally filtered by
 /// execution/work-item/kind/state, newest first, bounded by `limit` (`0` =
@@ -96,8 +102,45 @@ pub(crate) fn work_proposals_show(json: bool, state_root: Option<PathBuf>, id: &
 }
 
 /// `bossctl work project-plan <design-task>` — the latest validated plan
-/// stored against a design task. Reads `state.db` directly like the other proposal inspection verbs.
-pub(crate) fn work_project_plan(json: bool, state_root: Option<PathBuf>, design_task_id: &str) -> Result<()> {
+/// stored against a design task. Uses `WorkCatalogService.GetProjectPlan` over
+/// the engine's client API; falls back to the previous direct `state.db` read
+/// **only** when the engine reports `client_operator_api` disabled.
+pub(crate) async fn work_project_plan(
+    socket_path: &Option<String>,
+    json: bool,
+    state_root: Option<PathBuf>,
+    design_task_id: &str,
+) -> Result<()> {
+    let api =
+        ApiClient::connect_for_state(socket_path, state_root.as_deref(), PermissionHint::CoordinatorAllowed).await?;
+    let client = WorkCatalogServiceClient::new(api.channel());
+    let outcome = api
+        .call_outcome(GET_PROJECT_PLAN_PATH, || {
+            let mut client = client.clone();
+            let body = GetProjectPlanRequest {
+                design_task_id: design_task_id.to_owned(),
+            };
+            async move { client.get_project_plan(request(body)).await }
+        })
+        .await?;
+    match outcome {
+        ApiCallOutcome::Ok(response) => {
+            let response = response.into_inner();
+            let plan = response
+                .project_plan
+                .map(project_plan_record_from_proto)
+                .transpose()
+                .context("decoding stored project plan")?;
+            render_project_plan(json, &response.design_task_id, plan.as_ref());
+            Ok(())
+        }
+        ApiCallOutcome::DisabledByFlag { .. } => work_project_plan_from_db(json, state_root, design_task_id),
+    }
+}
+
+/// Direct `state.db` read of `work project-plan`, used only while the
+/// `client_operator_api` kill switch is off.
+fn work_project_plan_from_db(json: bool, state_root: Option<PathBuf>, design_task_id: &str) -> Result<()> {
     let db = open_state_db_read_only(state_root)?;
     let design_task_id = db
         .resolve_work_item_ref_strict(design_task_id)
@@ -105,9 +148,14 @@ pub(crate) fn work_project_plan(json: bool, state_root: Option<PathBuf>, design_
     let plan = db
         .project_plan_for_design_task(&design_task_id)
         .context("reading stored project plan")?;
+    render_project_plan(json, &design_task_id, plan.as_ref());
+    Ok(())
+}
+
+fn render_project_plan(json: bool, design_task_id: &str, plan: Option<&ProjectPlanRecord>) {
     if json {
         println!("{}", serde_json::json!({ "project_plan": plan }));
-    } else if let Some(plan) = &plan {
+    } else if let Some(plan) = plan {
         println!(
             "design_task: {}  pr_head: {}  submitted_by: {}  updated_at: {}",
             plan.design_task_id,
@@ -142,7 +190,6 @@ pub(crate) fn work_project_plan(json: bool, state_root: Option<PathBuf>, design_
     } else {
         println!("no validated project plan stored for {design_task_id}");
     }
-    Ok(())
 }
 
 fn print_proposal_row(proposal: &WorkerProposal) {

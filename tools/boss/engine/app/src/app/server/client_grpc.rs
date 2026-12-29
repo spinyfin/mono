@@ -423,6 +423,9 @@ pub(super) async fn start(
         changes_tx: board_changes_tx.clone(),
         watch_tx: board_watch_tx,
     });
+    let operator_runtime = Arc::new(super::super::operator_runtime::AppOperatorRuntime { state: state.clone() });
+    let operator_services: Arc<dyn boss_client_grpc::ExtraServices> =
+        Arc::new(boss_client_operator::OperatorServices::new(operator_runtime.clone()));
     let server = ClientServer::start_with_coordinator(
         ClientServerStart::builder()
             .path(path)
@@ -436,6 +439,8 @@ pub(super) async fn start(
                 state: state.clone(),
             }))
             .board(board_runtime)
+            .local_admission(operator_runtime)
+            .extra_services(vec![operator_services])
             .build(),
     )
     .await?;

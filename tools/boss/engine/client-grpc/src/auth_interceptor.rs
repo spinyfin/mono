@@ -8,7 +8,10 @@ use boss_feature_flags::{CLIENT_NETWORK_API_FLAG, FeatureFlagsStore};
 use boss_protocol_client::Validate;
 use boss_protocol_client::negotiate::{WIRE_EPOCH, WIRE_EPOCH_METADATA};
 use tokio::sync::watch;
+use tonic::codegen::http::HeaderMap;
 use tonic::{Request, Status};
+
+use crate::method_policy::LocalOperationAdmission;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LocalPeerClass {
@@ -40,17 +43,21 @@ pub enum CallerIdentity {
 pub struct ClientAuthInterceptor {
     pub store: ClientAuthStore,
     pub flags: Arc<FeatureFlagsStore>,
+    pub local_admission: Option<Arc<dyn LocalOperationAdmission>>,
 }
 
 impl ClientAuthInterceptor {
-    /// Called at every RPC entry, before request data or database access.
-    pub fn authorize<T>(
+    /// Authenticate transport identity, bearer token (for remote callers), and
+    /// wire epoch from HTTP headers. Shared by the router's method-policy layer
+    /// and direct handler checks.
+    pub(crate) fn authorize_parts(
         &self,
-        request: &mut Request<T>,
+        headers: &HeaderMap,
+        transport: Option<&TransportIdentity>,
         pairing: bool,
         handshake: bool,
     ) -> Result<CallerIdentity, Box<Status>> {
-        let caller = match request.extensions().get::<TransportIdentity>() {
+        let caller = match transport {
             Some(TransportIdentity::LocalUnix {
                 credentials,
                 peer_class,
@@ -73,8 +80,7 @@ impl ClientAuthInterceptor {
                 if pairing {
                     CallerIdentity::Pairing
                 } else {
-                    let device = request
-                        .metadata()
+                    let device = headers
                         .get("authorization")
                         .and_then(|value| value.to_str().ok())
                         .and_then(|header| self.store.verify_authorization_header(header))
@@ -86,8 +92,7 @@ impl ClientAuthInterceptor {
         };
         if !pairing
             && !handshake
-            && request
-                .metadata()
+            && headers
                 .get(WIRE_EPOCH_METADATA)
                 .and_then(|value| value.to_str().ok())
                 .and_then(|value| value.parse::<u32>().ok())
@@ -95,6 +100,24 @@ impl ClientAuthInterceptor {
         {
             return Err(Status::failed_precondition("negotiate and send x-boss-wire-epoch").into());
         }
+        Ok(caller)
+    }
+
+    /// Called at every RPC entry, before request data or database access.
+    /// Reuses the [`CallerIdentity`] inserted by the router's method-policy
+    /// layer when present so bearer tokens are verified once per call.
+    pub fn authorize<T>(
+        &self,
+        request: &mut Request<T>,
+        pairing: bool,
+        handshake: bool,
+    ) -> Result<CallerIdentity, Box<Status>> {
+        if let Some(caller) = request.extensions().get::<CallerIdentity>() {
+            return Ok(caller.clone());
+        }
+        let headers = request.metadata().clone().into_headers();
+        let transport = request.extensions().get::<TransportIdentity>();
+        let caller = self.authorize_parts(&headers, transport, pairing, handshake)?;
         request.extensions_mut().insert(caller.clone());
         Ok(caller)
     }

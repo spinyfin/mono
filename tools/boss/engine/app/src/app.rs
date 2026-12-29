@@ -2,9 +2,8 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
-use std::sync::Mutex as StdMutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Weak};
+use std::sync::{Arc, Mutex as StdMutex, Weak};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, bail};
@@ -46,8 +45,7 @@ use boss_engine_runtime::ipc_log::IpcLogger;
 use boss_engine_runtime::merge_when_ready;
 use boss_engine_runtime::repo_slug;
 use boss_engine_runtime::worker_registry::WorkerRegistry;
-use boss_execution_contracts::ExecutionRunner;
-use boss_execution_contracts::{CubeClient, ExecutionPublisher, LifecycleServices, WorkerPool};
+use boss_execution_contracts::{CubeClient, ExecutionPublisher, ExecutionRunner, LifecycleServices, WorkerPool};
 use boss_protocol::{
     DispatchAdmissionEntryPoint, EngineToAppError, EngineToAppRequest, EngineToAppResponse, FocusWorkerPaneInput,
     FrontendEvent, FrontendEventEnvelope, FrontendRequest, GitHubAuthStateDto, HostedPaneState, HostedPaneStatus,
@@ -156,6 +154,7 @@ mod metrics;
 mod mod_order_test;
 mod native_boundary;
 mod non_blocking_review_routing;
+mod operator_runtime;
 mod pane_delivery;
 mod pane_ops;
 mod pane_provider_limit;

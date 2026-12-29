@@ -1,0 +1,30 @@
+load("@rules_rust//rust:defs.bzl", "rust_library", "rust_test")
+
+exports_files(["Cargo.toml"])
+
+rust_library(
+    name = "protocol-client-convert",
+    srcs = ["src/lib.rs"],
+    crate_name = "boss_protocol_client_convert",
+    crate_root = "src/lib.rs",
+    edition = "2024",
+    visibility = [
+        "//tools/boss/bossctl:__pkg__",
+        "//tools/boss/engine/client-operator:__pkg__",
+    ],
+    deps = [
+        "//tools/boss/protocol",
+        "//tools/boss/protocol-client:protocol-client-operator",
+    ],
+)
+
+rust_test(
+    name = "protocol-client-convert_test",
+    size = "small",
+    crate = ":protocol-client-convert",
+    edition = "2024",
+    deps = [
+        "//tools/boss/protocol",
+        "//tools/boss/protocol-client:protocol-client-operator",
+    ],
+)

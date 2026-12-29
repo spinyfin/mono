@@ -22,6 +22,7 @@ rust_library(
         "//tools/boss/engine/app:__pkg__",
         "//tools/boss/engine/client-auth:__pkg__",
         "//tools/boss/engine/client-grpc:__pkg__",
+        "//tools/boss/engine/client-operator:__pkg__",
         "//tools/boss/engine/completion:__pkg__",
         "//tools/boss/engine/coordinator-thread-lifecycle:__pkg__",
         "//tools/boss/engine/coordinator-thread-reconciler:__pkg__",
