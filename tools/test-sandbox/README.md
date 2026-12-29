@@ -551,12 +551,12 @@ xctest [-XCTest <TestClassOne/testMethodA>(,...)] <path to test bundle>
 
 Supported identifiers, comma-separated when selecting more than one:
 
-| Filter                                  | What runs                                      |
-| --------------------------------------- | ---------------------------------------------- |
-| `PRDiffNativeViewTests`                 | every method on that class                     |
-| `PRDiffNativeViewTests/testName`        | that one method                                |
-| `BossTestsShard4.PRDiffNativeViewTests` | the same class, with an optional module prefix |
-| `AlphaTests,BetaTests`                  | every method on both classes                   |
+| Filter                                        | What runs                                      |
+| --------------------------------------------- | ---------------------------------------------- |
+| `PRDiffNativeViewTests`                       | every method on that class                     |
+| `PRDiffNativeViewTests/testName`              | that one method                                |
+| `PRDiffNativeViewTests.PRDiffNativeViewTests` | the same class, with an optional module prefix |
+| `AlphaTests,BetaTests`                        | every method on both classes                   |
 
 A module prefix is optional. The pinned `xctest` matches Swift classes by the XCTest class name (`PRDiffNativeViewTests`); `Module.Class` is accepted when that is how the bundle registers the class. Method names use a slash, not a dot.
 
