@@ -1,5 +1,7 @@
 //! Exercise the real classification -> terminal recheck -> destructive path.
 use super::*;
+use std::time::Duration;
+
 use boss_host_suspension::{FakeHostClock, HostClock, LOCAL_HOST_ID};
 
 struct SleepsOnRecheck {
@@ -127,6 +129,91 @@ async fn first_sweep_after_waking_does_not_stop_already_stale_worker() {
     let result = sweep(1860, 3600, false, true, true).await;
     assert_eq!(result.reaped, 0);
     assert_eq!(result.genuinely_stuck, 0);
+}
+
+#[tokio::test]
+async fn wake_grace_does_not_resolve_open_stale_worker_attention() {
+    let (_dir, db) = open_db();
+    let product = create_product(&db);
+    let item = create_active_chore(&db, &product, "idle worker");
+    let db = Arc::new(db);
+    let execution = create_old_execution(&db, &item);
+    let states = LiveWorkerStateRegistry::new();
+    register_slot(&states, 1, &execution, &item);
+    let since = boss_engine_utils::epoch_time::now_epoch_secs() - 7200;
+    db.force_started_at_for_test(&execution, since - 60).unwrap();
+    states.seed_semantic_progress(
+        1,
+        &SemanticProgressCheckpoint {
+            tool_condition: SemanticToolCondition::Idle,
+            turn_condition: crate::semantic_progress::SemanticTurnCondition::Unknown,
+            progress_at: iso8601_utc(since),
+        },
+    );
+    states.set_activity_for_test(1, WorkerActivity::Working);
+    states.set_last_event_at_for_test(1, iso8601_utc(since));
+    db.upsert_external_tracker_attention(
+        &item,
+        STALE_WORKER_ATTENTION_KIND,
+        "Worker appears stuck; inspection required",
+        "prior body",
+    )
+    .unwrap();
+    let clock = FakeHostClock::new(LOCAL_HOST_ID, "boot", since * 1000);
+    db.begin_engine_host_session(
+        crate::work::OpenEngineHostSession::builder()
+            .sample(clock.sample().unwrap())
+            .build(),
+    )
+    .unwrap();
+    clock.advance_awake(Duration::from_secs(1860));
+    clock.advance_asleep(Duration::from_secs(3600));
+    let inspector = SleepsOnRecheck {
+        clock: clock.clone(),
+        calls: StdMutex::new(0),
+        sleep_on_recheck: false,
+    };
+    let coordinator = make_coordinator(db.clone(), 1);
+    coordinator.worker_pool().claim_worker(&execution, None).await;
+    let reaper = RecordingReaper::new(coordinator.clone());
+    let sink = RecordingDispatchEventSink::new();
+    let hold = HoldRegistry::new();
+    let outcome = run_one_pass_with_policy(
+        &db,
+        &states,
+        Some(&inspector as &dyn WorkerTerminalInspector),
+        coordinator,
+        &sink,
+        StaleWorkerSweepControls {
+            reaper: &reaper,
+            hold_registry: &hold,
+            cube_client: &RecordingCube::default(),
+        },
+        StaleWorkerSweepPolicy {
+            idle_clock: Some(&clock as &dyn HostClock),
+            timing: StaleWorkerSweepTiming {
+                thresholds: StaleWorkerThresholds {
+                    stale_threshold_secs: DEFAULT_AUTO_REAP_THRESHOLD_SECS,
+                    auto_reap_threshold_secs: DEFAULT_AUTO_REAP_THRESHOLD_SECS,
+                },
+                startup_grace_secs: STALE_GRACE_SECS,
+            },
+            preserve_undeclared: true,
+        },
+    )
+    .await;
+    assert_eq!(outcome.alive_and_working, 0);
+    assert_eq!(outcome.reaped, 0);
+    let open_items: Vec<_> = db
+        .list_attention_items_for_work_item(&item)
+        .unwrap()
+        .into_iter()
+        .filter(|attention| attention.kind == STALE_WORKER_ATTENTION_KIND && attention.status == "open")
+        .collect();
+    assert!(
+        !open_items.is_empty(),
+        "wake grace must not resolve an open stale_worker attention: {open_items:?}"
+    );
 }
 
 #[tokio::test]

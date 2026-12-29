@@ -1,6 +1,6 @@
 //! Conservative idle accounting over the existing ledger, including an
 //! unpersisted tail read from the same host clock provider.
-use boss_host_suspension::{HostClock, LOCAL_HOST_ID, bounded_suspension_overlap};
+use boss_host_suspension::{HostClock, LOCAL_HOST_ID, SampleBracket, bounded_suspension_overlap};
 
 use super::*;
 
@@ -29,59 +29,63 @@ impl WorkDb {
         let tx = conn.transaction()?;
         let session = load_latest_session(&tx, LOCAL_HOST_ID)?;
         let end = now.wall_unix_ms;
-        let start = since_ms.min(end.saturating_sub(STALE_WORKER_WAKE_GRACE_SECS * 1000));
+        // Newest-inserted rows, not wall-time order: a backward clock step
+        // writes new brackets whose wall windows overlap earlier ones, and
+        // scanning by window_start would walk the host's whole history.
         let mut stmt = tx.prepare_cached(&format!(
             "SELECT {BRACKET_COLUMNS} FROM host_suspension_brackets
-             WHERE host_id = ?1 AND window_end_wall_unix_ms >= ?2
-               AND window_start_wall_unix_ms <= ?3
-             ORDER BY window_start_wall_unix_ms DESC, window_end_wall_unix_ms DESC, id DESC LIMIT ?4"
+             WHERE host_id = ?1 AND window_start_wall_unix_ms <= ?2
+             ORDER BY rowid DESC LIMIT ?3"
         ))?;
         let stored = stmt
-            .query_map(
-                params![LOCAL_HOST_ID, start, end, HOST_TIMING_WINDOW_QUERY_MAX],
-                map_bracket,
-            )?
+            .query_map(params![LOCAL_HOST_ID, end, HOST_TIMING_WINDOW_QUERY_MAX], map_bracket)?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         let mut measured = Vec::new();
-        let mut valid_since = since_ms;
+        let mut previous_end = i64::MIN;
         for bracket in stored.iter().rev() {
-            if let Some(b) = &bracket.measured
-                && b.epoch_discontinuity.is_none()
-            {
-                measured.push(b.clone());
-                continue;
-            }
-            // Wall timestamps cannot safely map across a clock step. Start
-            // counting again after it, rather than poisoning all future time.
-            valid_since = valid_since.max(bracket.start_wall_unix_ms.max(bracket.end_wall_unix_ms));
+            push_continuity_bracket(
+                &mut measured,
+                &mut previous_end,
+                bracket.measured.as_ref().filter(|b| b.epoch_discontinuity.is_none()),
+            );
         }
         if let Some(session) = session {
             let anchor = recovery_anchor_sample(&session);
-            match evaluate_bracket(&anchor, &now, &BracketConfig::default()) {
-                BracketOutcome::Measured(b) if b.epoch_discontinuity.is_none() => measured.push(b),
-                _ => valid_since = end,
-            }
+            let tail = match evaluate_bracket(&anchor, &now, &BracketConfig::default()) {
+                BracketOutcome::Measured(b) if b.epoch_discontinuity.is_none() => Some(b),
+                _ => None,
+            };
+            push_continuity_bracket(&mut measured, &mut previous_end, tail.as_ref());
         }
-        measured.sort_by_key(|b| (b.start_wall_unix_ms, b.end_wall_unix_ms));
-        let mut previous_end = i64::MIN;
-        for bracket in &measured {
-            if bracket.start_wall_unix_ms < previous_end {
-                // Conflicting/overlapping history is not evidence of idle.
-                // Later disjoint brackets still accumulate normally.
-                valid_since = valid_since.max(previous_end.max(bracket.end_wall_unix_ms));
-            }
-            previous_end = previous_end.max(bracket.end_wall_unix_ms);
-        }
+        let segment_lo = measured
+            .iter()
+            .map(|b| b.start_wall_unix_ms.min(b.end_wall_unix_ms))
+            .min()
+            .unwrap_or(end);
+        let segment_hi = measured
+            .iter()
+            .map(|b| b.start_wall_unix_ms.max(b.end_wall_unix_ms))
+            .max()
+            .unwrap_or(end)
+            .max(end);
+        let valid_since = if since_ms >= segment_lo && since_ms <= segment_hi {
+            since_ms
+        } else {
+            segment_lo
+        };
         let wake_grace = measured.iter().any(|b| {
             b.suspended_min_ns >= 1_000_000
                 && end.saturating_sub(b.end_wall_unix_ms) < STALE_WORKER_WAKE_GRACE_SECS * 1000
         });
         measured.retain(|b| b.end_wall_unix_ms > valid_since);
-        let overlap = bounded_suspension_overlap(LOCAL_HOST_ID, valid_since.min(end), end, &measured, 0);
+        measured.sort_by_key(|b| (b.start_wall_unix_ms, b.end_wall_unix_ms));
+        let overlap_end = valid_since.max(end);
+        let overlap =
+            bounded_suspension_overlap(LOCAL_HOST_ID, valid_since.min(overlap_end), overlap_end, &measured, 0);
         let span = end.saturating_sub(since_ms).max(0) as u64;
         let placement_uncertainty = measured
             .iter()
-            .filter(|b| b.end_wall_unix_ms > valid_since && b.start_wall_unix_ms < end)
+            .filter(|b| b.end_wall_unix_ms > valid_since && b.start_wall_unix_ms < overlap_end)
             .map(SampleBracket::epoch_skew_abs_ms)
             .fold(0u64, u64::saturating_add);
         let awake = overlap
@@ -95,6 +99,20 @@ impl WorkDb {
             wake_grace,
         })
     }
+}
+
+fn push_continuity_bracket(measured: &mut Vec<SampleBracket>, previous_end: &mut i64, next: Option<&SampleBracket>) {
+    let Some(bracket) = next else {
+        measured.clear();
+        *previous_end = i64::MIN;
+        return;
+    };
+    if bracket.start_wall_unix_ms < *previous_end {
+        measured.clear();
+        *previous_end = i64::MIN;
+    }
+    measured.push(bracket.clone());
+    *previous_end = (*previous_end).max(bracket.end_wall_unix_ms);
 }
 
 #[cfg(test)]

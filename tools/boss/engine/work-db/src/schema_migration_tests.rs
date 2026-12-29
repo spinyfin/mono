@@ -216,6 +216,58 @@ fn launch_failure_migration_preserves_started_runs_and_is_applied_once() {
 }
 
 #[test]
+fn host_timing_bracket_end_index_upgrades_existing_database() {
+    let (dir, db) = crate::test_support::open_db();
+    let path = db.path().to_path_buf();
+    {
+        let conn = db.connect().unwrap();
+        conn.execute_batch(
+            "DROP INDEX IF EXISTS host_suspension_brackets_host_end_idx;
+             DELETE FROM schema_migrations WHERE id = '20261228_1830_host_timing_bracket_end_idx';",
+        )
+        .unwrap();
+        let exists: bool = conn
+            .query_row(
+                "SELECT EXISTS(
+                     SELECT 1 FROM sqlite_master
+                     WHERE type = 'index' AND name = 'host_suspension_brackets_host_end_idx'
+                 )",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert!(!exists);
+    }
+    drop(db);
+
+    let upgraded = crate::test_support::open_with_cached_schema(path).unwrap();
+    {
+        let conn = upgraded.connect().unwrap();
+        let exists: bool = conn
+            .query_row(
+                "SELECT EXISTS(
+                     SELECT 1 FROM sqlite_master
+                     WHERE type = 'index' AND name = 'host_suspension_brackets_host_end_idx'
+                 )",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert!(exists, "upgrade must create host_suspension_brackets_host_end_idx");
+        let applied: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM schema_migrations WHERE id = '20261228_1830_host_timing_bracket_end_idx'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(applied, 1);
+    }
+    drop(upgraded);
+    drop(dir);
+}
+
+#[test]
 fn launch_failed_backfill_marks_old_unstarted_progression_failures() {
     let mut conn = Connection::open_in_memory().unwrap();
     conn.execute_batch(CREATE_LEDGER).unwrap();

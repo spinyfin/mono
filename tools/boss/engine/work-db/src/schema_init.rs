@@ -664,6 +664,21 @@ mod tests {
             "expected unique index preventing a second availability interval for one previous session"
         );
 
+        let host_timing_bracket_end_idx: bool = conn
+            .query_row(
+                "SELECT EXISTS(
+                     SELECT 1 FROM sqlite_master
+                     WHERE type = 'index' AND name = 'host_suspension_brackets_host_end_idx'
+                 )",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert!(
+            host_timing_bracket_end_idx,
+            "expected host_suspension_brackets index on (host_id, window_end_wall_unix_ms)"
+        );
+
         let turn_timing_tables: i64 = conn
             .query_row(
                 "SELECT COUNT(*) FROM sqlite_master

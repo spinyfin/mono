@@ -148,6 +148,24 @@ fn discontinuity_does_not_permanently_exempt_worker() {
 }
 
 #[test]
+fn backward_wall_step_does_not_block_later_awake_accounting() {
+    let mut f = Fixture::new();
+    for _ in 0..7 {
+        f.clock.advance_awake(Duration::from_secs(15));
+        f.persist(false);
+    }
+    f.clock.step_wall_clock_ms(-3_600_000);
+    f.persist(false);
+    f.clock.advance_awake(Duration::from_secs(1860));
+    f.persist(false);
+    let idle = f.idle();
+    assert!(
+        idle.awake_idle_secs >= 1800,
+        "current continuity segment must accumulate post-step awake time before wall time catches up; got {idle:?}"
+    );
+}
+
+#[test]
 fn small_wall_drift_does_not_count_as_awake_time() {
     let f = Fixture::new();
     f.clock.advance_awake(Duration::from_secs(1800));

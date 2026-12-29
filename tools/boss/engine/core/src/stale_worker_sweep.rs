@@ -88,6 +88,21 @@
 //!   (two hours) when the `hung_wait_probe_retry_escalate` kill switch is off),
 //!   the sweep does not stop at the attention — see the next section.
 //!
+//! ## Awake-time idle
+//!
+//! When `stale_worker_awake_idle` is on (the default), idle age is observed
+//! awake time from the host-timing ledger, not wall-clock elapsed. Sleep,
+//! engine-down gaps, and other unobserved periods add no idle. A 60-second
+//! wake grace ([`crate::work::STALE_WORKER_WAKE_GRACE_SECS`]) starts at the
+//! first bracket that observes suspension so resumed workers can emit
+//! progress before an idle stop. Timing errors, parse failures, and
+//! unobserved time that reset the awake total are not a health verdict: the
+//! sweep neither raises nor resolves `stale_worker` attention, and does not
+//! count the slot as alive and working, until wall-clock evidence is also
+//! healthy (recent progress, or a tool in flight or yielded) or enough awake
+//! idle has been observed. Turning the flag off restores wall-clock idle
+//! accounting.
+//!
 //! ## Token-verified auto-reap
 //!
 //! A `Working`, unheld, `Rich`, tmux-confirmed-live slot that reads
@@ -147,7 +162,7 @@ use crate::driver::ProgressFidelity;
 use crate::hold_registry::HoldRegistry;
 use crate::live_worker_state::{LiveWorkerStateRegistry, iso8601_utc};
 use crate::semantic_progress::SemanticToolCondition;
-use crate::work::WorkDb;
+use crate::work::{ObservedHostIdle, WorkDb};
 #[cfg(test)]
 use boss_execution_contracts::worker_id_for_slot;
 use boss_execution_contracts::{CubeClient, try_worker_id_for_slot};
@@ -1125,23 +1140,48 @@ async fn run_one_pass_with_policy(
         };
         let fidelity = live_states.progress_fidelity_for_slot(state.slot_id);
         let started_at = iso8601_utc(started_epoch);
-
-        let idle = idle_clock::read(
-            work_db,
-            policy.idle_clock,
-            &state.run_id,
-            progress_at.unwrap_or(&started_at),
-            now_epoch_secs,
-        );
-        let classification_epoch = idle_clock::classification_epoch(progress_at.unwrap_or(&started_at), &idle);
-        let verdict = classify_semantic_staleness(
+        let activity_at = progress_at.unwrap_or(started_at.as_str());
+        let wall_verdict = classify_semantic_staleness(
             tool_condition,
             progress_at,
             &started_at,
             fidelity,
-            classification_epoch,
+            now_epoch_secs,
             stale_threshold_secs,
         );
+        // Awake idle cannot exceed wall idle, so a wall-clock Healthy slot
+        // (recent progress, or a tool in flight or yielded) never needs a
+        // ledger read. Wake grace, a timing error, or a reset awake total
+        // would otherwise classify as Healthy and clear an open attention
+        // with no evidence of progress.
+        let (verdict, classification_epoch) = if matches!(wall_verdict, SemanticStaleness::Healthy) {
+            (wall_verdict, now_epoch_secs)
+        } else {
+            let idle = idle_clock::read(work_db, policy.idle_clock, &state.run_id, activity_at, now_epoch_secs);
+            if idle_clock::defers_verdict(&idle, stale_threshold_secs) {
+                tracing::debug!(
+                    execution_id = %state.run_id,
+                    wall_idle_secs = idle.wall_idle_secs,
+                    awake_idle_secs = idle.awake_idle_secs,
+                    wake_grace = idle.wake_grace,
+                    unknown_ms = idle.unknown_ms,
+                    "stale-worker sweep: wall-clock stale but awake idle is not a verdict yet"
+                );
+                continue;
+            }
+            let classification_epoch = idle_clock::classification_epoch(activity_at, &idle);
+            (
+                classify_semantic_staleness(
+                    tool_condition,
+                    progress_at,
+                    &started_at,
+                    fidelity,
+                    classification_epoch,
+                    stale_threshold_secs,
+                ),
+                classification_epoch,
+            )
+        };
 
         // Health is decided purely from `verdict` (semantic evidence) — tmux
         // identity never enters the health decision. A confirmed-live
@@ -1559,19 +1599,44 @@ async fn attempt_auto_reap(
     } else {
         now_epoch_secs
     };
-    let idle = idle_clock::read(
-        ctx.work_db,
-        ctx.idle_clock,
-        execution_id,
-        progress_at.unwrap_or(started_at),
+    let activity_at = progress_at.unwrap_or(started_at);
+    let wall_verdict = classify_semantic_staleness(
+        tool_condition,
+        progress_at,
+        started_at,
+        fidelity,
         now_epoch_secs,
+        auto_reap_threshold_secs,
     );
+    let SemanticStaleness::Stale { .. } = wall_verdict else {
+        tracing::warn!(
+            execution_id,
+            session_name,
+            verdict = semantic_verdict_label(&wall_verdict),
+            "stale-worker sweep: auto-reap recheck's semantic evidence no longer reads stale; \
+             aborting the reap (falling back to the non-destructive attention)",
+        );
+        return AutoReapDecision::Aborted;
+    };
+    let idle = idle_clock::read(ctx.work_db, ctx.idle_clock, execution_id, activity_at, now_epoch_secs);
+    if idle_clock::defers_verdict(&idle, auto_reap_threshold_secs) {
+        tracing::warn!(
+            execution_id,
+            session_name,
+            wall_idle_secs = idle.wall_idle_secs,
+            awake_idle_secs = idle.awake_idle_secs,
+            wake_grace = idle.wake_grace,
+            auto_reap_threshold_secs,
+            "stale-worker sweep: auto-reap recheck aborted; wake grace or awake idle at or below threshold",
+        );
+        return AutoReapDecision::Aborted;
+    }
     let verdict = classify_semantic_staleness(
         tool_condition,
         progress_at,
         started_at,
         fidelity,
-        idle_clock::classification_epoch(progress_at.unwrap_or(started_at), &idle),
+        idle_clock::classification_epoch(activity_at, &idle),
         auto_reap_threshold_secs,
     );
     let SemanticStaleness::Stale { progress_at } = verdict else {
@@ -1597,10 +1662,13 @@ async fn attempt_auto_reap(
         ctx,
         state,
         execution,
-        &session_name,
-        &progress_at,
-        auto_reap_threshold_secs,
-        now_epoch_secs,
+        AutoReapExecution {
+            session_name: &session_name,
+            progress_at: &progress_at,
+            idle,
+            auto_reap_threshold_secs,
+            now_epoch_secs,
+        },
     )
     .await
     {
@@ -1608,6 +1676,14 @@ async fn attempt_auto_reap(
     } else {
         AutoReapDecision::Aborted
     }
+}
+
+struct AutoReapExecution<'a> {
+    session_name: &'a str,
+    progress_at: &'a str,
+    idle: ObservedHostIdle,
+    auto_reap_threshold_secs: i64,
+    now_epoch_secs: i64,
 }
 
 /// Collaborators for [`recover_wedged_worker`], shared between
@@ -1768,13 +1844,24 @@ async fn execute_auto_reap(
     ctx: AutoReapContext<'_>,
     state: &boss_protocol::LiveWorkerState,
     execution: &boss_protocol::WorkExecution,
-    session_name: &str,
-    progress_at: &str,
-    auto_reap_threshold_secs: i64,
-    now_epoch_secs: i64,
+    reap: AutoReapExecution<'_>,
 ) -> bool {
-    let idle = idle_clock::read(ctx.work_db, ctx.idle_clock, &state.run_id, progress_at, now_epoch_secs);
+    let AutoReapExecution {
+        session_name,
+        progress_at,
+        idle,
+        auto_reap_threshold_secs,
+        now_epoch_secs,
+    } = reap;
     if idle.wake_grace || idle.awake_idle_secs <= auto_reap_threshold_secs {
+        tracing::warn!(
+            execution_id = %state.run_id,
+            wall_idle_secs = idle.wall_idle_secs,
+            awake_idle_secs = idle.awake_idle_secs,
+            wake_grace = idle.wake_grace,
+            auto_reap_threshold_secs,
+            "stale-worker sweep: auto-reap execution aborted; wake grace or awake idle at or below threshold",
+        );
         return false;
     }
     let awake_idle_secs = ctx.idle_clock.map(|_| idle.awake_idle_secs);

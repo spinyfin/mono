@@ -57,3 +57,9 @@ pub(super) fn classification_epoch(activity_at: &str, idle: &ObservedHostIdle) -
     let since = boss_engine_utils::iso8601::parse_iso8601_to_epoch(activity_at).unwrap_or(0);
     since.saturating_add(if idle.wake_grace { 0 } else { idle.awake_idle_secs })
 }
+
+/// Wake grace, a timing error (also reported as `wake_grace`), or an awake
+/// total that has not yet cleared `threshold_secs` is not a health verdict.
+pub(super) fn defers_verdict(idle: &ObservedHostIdle, threshold_secs: i64) -> bool {
+    idle.wake_grace || idle.awake_idle_secs <= threshold_secs
+}
