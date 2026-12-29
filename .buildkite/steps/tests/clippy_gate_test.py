@@ -19,7 +19,7 @@ MACOS_ONLY_GRAPH = json.dumps({'type': 'RULE', 'rule': {
 
 REAL_BAZEL_STUB = r'''#!/bin/bash
 # Models the real binary: query rejects build-only configs; cquery accepts them.
-# cquery must restrict analysis before filtering platform-specific targets.
+# Configuring the universe includes an unrelated manual XCTest bundle.
 # Labels on stdout, progress/warning noise on stderr (and a decoy stdout line).
 printf '%s\n' "$*" >> "$QUERIES"
 echo 'Loading: 0 packages loaded' >&2
@@ -43,23 +43,8 @@ if [[ "$cmd" == query ]]; then
   done
 fi
 if [[ "$cmd" == cquery ]]; then
-  universe=""
-  expression="${!#}"
-  for arg in "$@"; do
-    case "$arg" in
-      --universe_scope=*) universe="${arg#--universe_scope=}" ;;
-    esac
-  done
-  expected="//..."
-  for pattern in //tools/boss/app-macos/... //tools/boss/app-ios/... //tools/boss/installer/... //lib/swift/... //tools/capture-service/macos/...; do
-    if [[ "$expression" == *"except $pattern"* ]]; then
-      expected+=",-$pattern"
-    fi
-  done
-  if [[ "$universe" != "$expected" ]]; then
-    echo 'ERROR: cquery analyzes excluded macOS targets without a restricted universe' >&2
-    exit 1
-  fi
+  echo 'ERROR: configuring the universe requires a macOS XCTest bundle toolchain' >&2
+  exit 1
 fi
 if [[ "$cmd" == query && "$*" == *--output=streamed_jsonproto* ]]; then
   echo "$GRAPH"
@@ -105,7 +90,7 @@ bazel_verify_only() {
                     query = root / 'query'
                     query.write_text(
                         '#!/bin/bash\n'
-                        'if [[ " $* " == *" query "* ]]; then echo "$GRAPH"; exit; fi\n'
+                        'if [[ " $* " == *" --output=streamed_jsonproto "* ]]; then echo "$GRAPH"; exit; fi\n'
                         'echo //tools/boss/engine/core:coordinator_codex_live_test\n'
                         'echo //fixture:manual_rust_test\n')
                     query.chmod(0o755)
@@ -269,15 +254,14 @@ bazel_verify_only() {
                             # Manual-tagged Rust targets are linted, not built by default.
                             query = queries.read_text()
                             self.assertNotIn('WRAPPER', query)
-                            self.assertIn('cquery', query)
-                            self.assertNotIn(' query ', f' {query} ')
+                            self.assertIn('query', query)
+                            self.assertNotIn('cquery', query)
                             self.assertIn('--max_idle_secs=1', query)
-                            self.assertIn('--config=ci-linux', query)
-                            self.assertIn('--config=ci-remote', query)
-                            self.assertIn('--config=ci-strip', query)
-                            self.assertIn('--compilation_mode=fastbuild', query)
-                            self.assertIn('--output=starlark', query)
-                            self.assertIn('--universe_scope=' + ','.join(expected_targets) + ' ', query)
+                            self.assertNotIn('--config=ci-linux', query)
+                            self.assertNotIn('--config=ci-remote', query)
+                            self.assertNotIn('--config=ci-strip', query)
+                            self.assertNotIn('--compilation_mode=fastbuild', query)
+                            self.assertIn('--output=label', query)
                             self.assertIn("attr(tags, '\\bmanual\\b'", query)
                             self.assertIn('rust_', query)
                             self.assertIn('Loading: 0 packages loaded', result.stderr)
@@ -377,7 +361,7 @@ bazel_verify_only() {
                     self.assertIn('--output_groups=clippy_checks', invocations[1])
                     self.assertIn(live, invocations[1])
                     self.assertTrue(all(cmd[0] != 'test' for cmd in invocations))
-                    self.assertIn('cquery', queries.read_text())
+                    self.assertIn('query', queries.read_text())
 
     def test_mac_app_build_manual_query_matches_integrity_universe(self):
         workspace = Path(os.environ['TEST_SRCDIR']) / os.environ['TEST_WORKSPACE']
@@ -421,8 +405,7 @@ bazel_verify_only() {
                                     env=env, capture_output=True, text=True)
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
             query = queries.read_text()
-            self.assertIn('cquery', query)
-            self.assertIn('--universe_scope=//... ', query)
+            self.assertIn('query', query)
             self.assertNotIn('except //tools/boss/app-macos/...', query)
             self.assertIn("attr(tags, '\\bmanual\\b'", query)
             invocations = [line.split() for line in calls.read_text().splitlines()]

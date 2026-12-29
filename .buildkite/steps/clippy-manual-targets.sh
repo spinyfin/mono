@@ -13,7 +13,7 @@
 # (mac-app-build.sh) both call clippy_manual_targets with no arguments so the
 # selected set cannot drift. bazel-build-test.sh passes the same exclusions as
 # its //... build. mac_app_build_decision.py uses MANUAL_RUST_QUERY, which
-# must stay the same expression as the cquery below (mac_app_build_decision_test
+# must stay the same expression as the query below (mac_app_build_decision_test
 # compares them).
 #
 # Usage: clippy_manual_targets [-//excluded/pattern/... ...]
@@ -22,24 +22,19 @@
 
 clippy_manual_targets() {
   local scope="//..."
-  local universe="//..."
   local pattern
   for pattern in "$@"; do
     scope+=" except ${pattern#-}"
-    universe+=",${pattern}"
   done
 
-  # `query` does not register --compilation_mode or build-only configs
-  # (--config=ci-strip, --config=ci-remote). CI_BAZEL_FLAGS carries those after
-  # ci-env.sh appends step flags, and REPOBIN_BAZEL_FLAGS still includes
-  # --config=ci-remote when the step executes remotely. Use `cquery` with the
-  # step's own flags so the config is valid and the just-finished Clippy build's
-  # analysis cache is reused. The bazel() wrapper merges stderr into stdout, so
+  # Discover labels before configuration: cquery configures its whole universe,
+  # including manual XCTest bundles whose Apple transition needs a macOS
+  # toolchain even when their launcher is incompatible with Linux. The build
+  # below configures only the selected Rust targets using the step's flags.
+  # Query accepts startup flags, but not CI_BAZEL_FLAGS' build-only configs or
+  # --compilation_mode. The bazel() wrapper merges stderr into stdout, so
   # a captured invocation would treat progress/warning text as labels: call the
   # real binary and keep stderr on the step log.
-  # Restrict the analysis universe too: `except` filters query results but
-  # still configures excluded targets when cquery infers its universe. Those
-  # macOS targets cannot be analyzed on Linux agents.
   local bazel_bin="${CI_REAL_BAZEL:-}"
   if [[ -z "$bazel_bin" ]]; then
     bazel_bin="$(type -P bazel || true)"
@@ -51,14 +46,12 @@ clippy_manual_targets() {
 
   local query_status=0
   local targets
-  # shellcheck disable=SC2086 # startup and CI_BAZEL_FLAGS are word lists.
+  # shellcheck disable=SC2086 # startup flags are a word list.
   targets=$("$bazel_bin" \
     ${CI_BAZEL_STARTUP_FLAGS:-} \
-    cquery \
-    ${CI_BAZEL_FLAGS:-} \
-    --universe_scope="$universe" \
+    query \
     --keep_going --noshow_progress --color=no --curses=no \
-    --output=starlark --starlark:expr='str(target.label)' \
+    --output=label \
     "attr(tags, '\\bmanual\\b', kind('rust_.* rule', ${scope}))") || query_status=$?
   if ((query_status != 0)); then
     echo "[clippy-manual] manual-target query FAILED (exit ${query_status})" >&2

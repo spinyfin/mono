@@ -64,9 +64,6 @@ single_version_override(
     patches = [
         "//third_party/patches:rules_apple-4.5.1-no-test-env-heredoc.patch",
         "//third_party/patches:rules_apple-4.5.1-external-ios-signing.patch",
-        # Apply platform constraints to generated bundles as well as test launchers.
-        # Otherwise Linux cquery attempts to resolve macOS bundle toolchains.
-        "//third_party/patches:rules_apple-4.5.1-test-bundle-compatibility.patch",
     ],
     version = "4.5.1",
 )
