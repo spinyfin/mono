@@ -10,6 +10,7 @@
 use std::cell::{Cell, RefCell};
 use std::future::Future;
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, SystemTime};
 
 use anyhow::{Result, bail};
@@ -299,12 +300,15 @@ struct AttemptMeta {
 /// Run `attempt_fn` (1-based attempt index) up to `max_attempts` using
 /// [`backon::ExponentialBuilder`] for loop control, letting typed callers
 /// supply their own retry predicate, delay schedule, and retry callback.
+///
+/// The returned future is `Send` when the caller's closures and attempt future
+/// are `Send`.
 pub async fn retry_typed<T, E, F, Fut>(
     max_attempts: u32,
-    attempt_fn: F,
-    should_retry: impl FnMut(&E) -> bool,
-    delay_for: impl FnMut(&E, u32) -> Duration,
-    on_retry: impl FnMut(u32, u32, &E, Duration),
+    mut attempt_fn: F,
+    mut should_retry: impl FnMut(&E) -> bool,
+    mut delay_for: impl FnMut(&E, u32) -> Duration,
+    mut on_retry: impl FnMut(u32, u32, &E, Duration),
 ) -> std::result::Result<T, E>
 where
     F: FnMut(u32) -> Fut,
@@ -316,30 +320,20 @@ where
         .with_max_delay(Duration::from_secs(60))
         .with_max_times(max_attempts.saturating_sub(1) as usize);
 
-    let attempt_fn = RefCell::new(attempt_fn);
-    let attempts = Cell::new(0u32);
-    let should_retry = RefCell::new(should_retry);
-    let delay_for = RefCell::new(delay_for);
-    let on_retry = RefCell::new(on_retry);
+    let attempts = AtomicU32::new(0);
 
     (|| {
-        let attempt_fn = &attempt_fn;
-        let attempts = &attempts;
-        async move {
-            let attempt = attempts.get() + 1;
-            attempts.set(attempt);
-            let fut = (attempt_fn.borrow_mut())(attempt);
-            fut.await
-        }
+        let attempt = attempts.fetch_add(1, Ordering::Relaxed) + 1;
+        attempt_fn(attempt)
     })
     .retry(backoff)
-    .when(|err: &E| (should_retry.borrow_mut())(err))
+    .when(|err: &E| should_retry(err))
     .adjust(|err: &E, candidate: Option<Duration>| {
         let _ = candidate?;
-        Some((delay_for.borrow_mut())(err, attempts.get()))
+        Some(delay_for(err, attempts.load(Ordering::Relaxed)))
     })
     .notify(|err: &E, delay: Duration| {
-        (on_retry.borrow_mut())(attempts.get(), max_attempts, err, delay);
+        on_retry(attempts.load(Ordering::Relaxed), max_attempts, err, delay);
     })
     .sleep(|delay: Duration| async move {
         if !delay.is_zero() {
@@ -672,6 +666,22 @@ mod tests {
                 "{jittered:?}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn retry_typed_future_is_send() {
+        fn assert_send<F: Future + Send>(f: F) -> F {
+            f
+        }
+        let result = assert_send(retry_typed(
+            2,
+            |attempt| async move { if attempt == 1 { Err("transient") } else { Ok(42) } },
+            |err| *err == "transient",
+            |_err, _attempt| Duration::ZERO,
+            |_attempt, _max, _err, _delay| {},
+        ))
+        .await;
+        assert_eq!(result, Ok(42));
     }
 
     #[test]
