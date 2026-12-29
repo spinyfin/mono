@@ -19,7 +19,6 @@ boss-engine-codex-rollout = { path = "../codex-rollout" }
 boss-engine-utils = { path = "../utils" }
 boss-pr-template = { path = "../pr-template" }
 boss-protocol = { path = "../../protocol" }
-pulldown-cmark = { workspace = true }
 libc = { workspace = true }
 regex = { workspace = true }
 serde = { workspace = true, features = ["derive"] }

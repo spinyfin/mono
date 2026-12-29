@@ -9,6 +9,7 @@ anstyle-parse = { workspace = true }
 anyhow = { workspace = true }
 async-trait = { workspace = true }
 bon = { workspace = true }
+boss-engine-utils = { path = "../utils" }
 boss-github = { path = "../../github" }
 chrono = { workspace = true }
 serde = { workspace = true, features = ["derive"] }

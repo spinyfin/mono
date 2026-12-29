@@ -19,6 +19,7 @@ rust_library(
         "//tools/boss/engine/review-fix-brief:__pkg__",
     ],
     deps = [
+        "//tools/boss/engine/utils",
         "//tools/boss/github",
     ] + all_crate_deps(
         cargo_only = True,
@@ -32,6 +33,7 @@ rust_test(
     crate = ":ci-log-reader",
     edition = "2024",
     deps = [
+        "//tools/boss/engine/utils",
         "//tools/boss/github",
     ] + all_crate_deps(
         cargo_only = True,
