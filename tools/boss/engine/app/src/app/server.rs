@@ -1457,6 +1457,7 @@ async fn serve_scoped(
         boss_engine_utils::epoch_time::now_epoch_secs(),
     );
     post_bind.mark("guardrail_reconcile");
+    super::comments::flag_interrupted_comment_revisions_on_startup(&server_state);
 
     // Re-drive pane spawn for Live `running` executions whose lease was
     // just re-adopted but whose pane was never issued (the previous

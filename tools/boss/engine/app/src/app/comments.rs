@@ -7,6 +7,8 @@
 
 use super::*;
 
+pub(in crate::app) use revision_dispatch::flag_interrupted_on_startup as flag_interrupted_comment_revisions_on_startup;
+
 use boss_protocol::{
     AnswerAgentRun, COMMENT_STATUS_ACTIVE, COMMENT_STATUS_ANSWERING, COMMENT_STATUS_DISMISSED,
     COMMENT_STATUS_IN_REVISION, COMMENT_STATUS_ORPHANED, COMMENT_STATUS_RESOLVED, CommentThreadEntry, INTENT_REVISION,
@@ -1053,16 +1055,21 @@ pub(super) async fn handle_comments_banner_state(ctx: Dispatch, req: rpc::Commen
         artifact_id,
     } = req;
     match work_db.comments_banner_state(&artifact_kind, &artifact_id) {
-        Ok(state) => send_response_with_revision(
-            &sink,
-            &request_id,
-            server_state.current_work_revision(),
-            FrontendEvent::CommentsBannerState {
-                artifact_kind,
-                artifact_id,
-                state,
-            },
-        ),
+        Ok(mut state) => {
+            state.auto_revise_enabled = server_state
+                .feature_flags
+                .is_enabled(boss_feature_flags::AUTO_COMMENT_REVISION_FLAG);
+            send_response_with_revision(
+                &sink,
+                &request_id,
+                server_state.current_work_revision(),
+                FrontendEvent::CommentsBannerState {
+                    artifact_kind,
+                    artifact_id,
+                    state,
+                },
+            );
+        }
         Err(err) => send_work_error(&sink, &request_id, &err),
     }
 }
@@ -1629,8 +1636,10 @@ pub(super) async fn handle_comments_update_anchor(ctx: Dispatch, req: rpc::Comme
 #[cfg(test)]
 mod tests {
     use super::*;
+
     use boss_protocol::{ANSWER_AGENT_RUN_STATUS_SUPERSEDED, COMMENT_STATUS_IN_REVISION, THREAD_ENTRY_KIND_ANSWER};
     use boss_work_db::WorkDbTestCreators;
+    pub(in crate::app) use revision_dispatch::flag_interrupted_on_startup as flag_interrupted_comment_revisions_on_startup;
 
     pub(super) fn test_server_state() -> (Arc<ServerState>, tempfile::TempDir) {
         let temp = tempfile::tempdir().unwrap();

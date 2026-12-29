@@ -24,6 +24,18 @@ pub(super) async fn dispatch_auto_comment_revision(
     if comment.artifact_kind == "pr_review_guide" {
         return;
     }
+    if !server_state
+        .feature_flags
+        .is_enabled(boss_feature_flags::AUTO_COMMENT_REVISION_FLAG)
+    {
+        tracing::debug!(
+            comment_id = %comment.id,
+            artifact_kind = %comment.artifact_kind,
+            artifact_id = %comment.artifact_id,
+            "auto_comment_revision disabled; leaving comment waiting for explicit Revise",
+        );
+        return;
+    }
     let input = boss_work_db::ReviseDocInput {
         artifact_kind: comment.artifact_kind.clone(),
         artifact_id: comment.artifact_id.clone(),
@@ -43,9 +55,7 @@ async fn execute_revise_doc_and_record(
     input: boss_work_db::ReviseDocInput,
     actor: &str,
 ) -> Result<(ReviseDocOutcome, u64)> {
-    let artifact_kind = input.artifact_kind.clone();
-    let artifact_id = input.artifact_id.clone();
-    let target_comment_ids = input.comment_ids.clone();
+    let target = input.clone();
 
     match work_db.revise_doc_as_actor(input, server_state.pr_state_checker.as_ref(), actor) {
         Ok(outcome) => {
@@ -72,25 +82,16 @@ async fn execute_revise_doc_and_record(
                         server_state,
                         session_id,
                         request_id,
-                        &artifact_kind,
-                        &artifact_id,
+                        &target.artifact_kind,
+                        &target.artifact_id,
                         "comment_revise_doc",
                     )
                     .await;
                     comment_revision.max(work_revision)
                 }
                 ReviseDocOutcome::NotApplicable { ref reason } | ReviseDocOutcome::PrClosed { ref reason } => {
-                    record_revise_failure_and_publish(
-                        server_state,
-                        work_db,
-                        session_id,
-                        request_id,
-                        &artifact_kind,
-                        &artifact_id,
-                        target_comment_ids.as_deref(),
-                        reason,
-                    )
-                    .await
+                    record_revise_failure_and_publish(server_state, work_db, session_id, request_id, &target, reason)
+                        .await
                 }
                 ReviseDocOutcome::NoUnresolvedComments | ReviseDocOutcome::AlreadyInFlight { .. } => {
                     server_state.current_work_revision()
@@ -100,41 +101,34 @@ async fn execute_revise_doc_and_record(
         }
         Err(err) => {
             let reason = format!("{err:#}");
-            let _ = record_revise_failure_and_publish(
-                server_state,
-                work_db,
-                session_id,
-                request_id,
-                &artifact_kind,
-                &artifact_id,
-                target_comment_ids.as_deref(),
-                &reason,
-            )
-            .await;
+            let _ = record_revise_failure_and_publish(server_state, work_db, session_id, request_id, &target, &reason)
+                .await;
             Err(err)
         }
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn record_revise_failure_and_publish(
     server_state: &Arc<ServerState>,
     work_db: &Arc<WorkDb>,
     session_id: &str,
     request_id: &str,
-    artifact_kind: &str,
-    artifact_id: &str,
-    comment_ids: Option<&[String]>,
+    target: &boss_work_db::ReviseDocInput,
     reason: &str,
 ) -> u64 {
-    match work_db.record_comment_revise_failed(artifact_kind, artifact_id, comment_ids, reason) {
+    match work_db.record_comment_revise_failed(
+        &target.artifact_kind,
+        &target.artifact_id,
+        target.comment_ids.as_deref(),
+        reason,
+    ) {
         Ok(updated_ids) if !updated_ids.is_empty() => {
             publish_comment_invalidation(
                 server_state,
                 session_id,
                 request_id,
-                artifact_kind,
-                artifact_id,
+                &target.artifact_kind,
+                &target.artifact_id,
                 "comment_revise_failed",
             )
             .await
@@ -142,8 +136,8 @@ async fn record_revise_failure_and_publish(
         Ok(_) => server_state.current_work_revision(),
         Err(record_err) => {
             tracing::warn!(
-                artifact_kind,
-                artifact_id,
+                artifact_kind = %target.artifact_kind,
+                artifact_id = %target.artifact_id,
                 err = %record_err,
                 "comments_revise_doc: failed to persist per-comment revision creation failure",
             );
@@ -207,3 +201,23 @@ pub(in crate::app) async fn handle_comments_revise_doc(ctx: Dispatch, req: Front
         Err(err) => send_work_error(&sink, &request_id, &err),
     }
 }
+
+/// At engine startup, mark any revision-classified comments that have no task
+/// and no recorded failure as needing attention without starting them.
+pub(in crate::app) fn flag_interrupted_on_startup(server_state: &Arc<ServerState>) {
+    let auto_revise_enabled = server_state
+        .feature_flags
+        .is_enabled(boss_feature_flags::AUTO_COMMENT_REVISION_FLAG);
+    if let Err(err) = server_state
+        .work_db
+        .flag_interrupted_revision_comments_on_startup(auto_revise_enabled)
+    {
+        tracing::warn!(
+            err = %format!("{err:#}"),
+            "startup: failed to flag interrupted comment revisions",
+        );
+    }
+}
+
+#[cfg(test)]
+mod tests;

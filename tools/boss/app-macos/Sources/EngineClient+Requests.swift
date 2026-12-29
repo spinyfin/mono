@@ -1530,7 +1530,8 @@ extension EngineClient {
     /// The `[Revise]`-banner or per-comment Retry action: address unaddressed
     /// `revision` comments (or `commentIds` when specified) on the artifact.
     /// Engine replies `comments_revise_doc_result`.
-    func sendCommentsReviseDoc(artifactKind: String, artifactId: String, commentIds: [String]? = nil) {
+    @discardableResult
+    func sendCommentsReviseDoc(artifactKind: String, artifactId: String, commentIds: [String]? = nil) -> String? {
         var payload: [String: Any] = [
             "type": "comments_revise_doc",
             "artifact_kind": artifactKind,
@@ -1539,7 +1540,7 @@ extension EngineClient {
         if let commentIds {
             payload["comment_ids"] = commentIds
         }
-        sendLine(payload)
+        return sendLine(payload)
     }
 
     /// Resolve a project's design-doc pointer. Engine replies with

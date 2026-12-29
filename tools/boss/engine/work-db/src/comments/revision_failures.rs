@@ -43,6 +43,14 @@ fn flag_existing_stuck_revision_comments_on(conn: &Connection) -> Result<()> {
     let mut stmt = conn.prepare(&sql)?;
     let candidates = collect_rows(stmt.query_map([], map_comment)?)?;
 
+    flag_stuck_candidates_on(conn, candidates, true)
+}
+
+fn flag_stuck_candidates_on(
+    conn: &Connection,
+    candidates: Vec<WorkComment>,
+    include_active_non_guide: bool,
+) -> Result<()> {
     let mut affected_artifacts = BTreeSet::new();
     for comment in candidates {
         // Active review-guide comments on a still-open PR intentionally wait
@@ -65,6 +73,13 @@ fn flag_existing_stuck_revision_comments_on(conn: &Connection) -> Result<()> {
                 )
             )
         {
+            continue;
+        }
+
+        // When `auto_comment_revision` is disabled, active non-guide comments
+        // are intentionally waiting for an explicit Revise click rather than
+        // representing an interrupted automatic dispatch.
+        if !include_active_non_guide && comment.status == COMMENT_STATUS_ACTIVE {
             continue;
         }
 
@@ -277,11 +292,26 @@ impl WorkDb {
         Ok(updated)
     }
 
-    /// Reconcile `comment_revision_uncreated` attention for `(artifact_kind, artifact_id)`.
-    pub fn reconcile_comment_revision_attention(&self, artifact_kind: &str, artifact_id: &str) -> Result<()> {
+    /// At engine startup, mark any revision-classified comments that have no
+    /// task and no recorded failure as needing attention without starting them.
+    /// When `auto_revise_enabled` is false, active comments are left waiting
+    /// for an explicit Revise click instead of being flagged as interrupted.
+    pub fn flag_interrupted_revision_comments_on_startup(&self, auto_revise_enabled: bool) -> Result<()> {
         let mut conn = self.connect()?;
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        reconcile_comment_revision_attention_for_artifact_on(&tx, artifact_kind, artifact_id)?;
+        let sql = format!(
+            "SELECT {COMMENT_COLUMNS} FROM work_comments
+             WHERE intent = '{INTENT_REVISION}'
+               AND revise_task_id IS NULL
+               AND revise_error IS NULL
+               AND revise_needs_attention = 0
+               AND status IN ('{COMMENT_STATUS_ACTIVE}', '{COMMENT_STATUS_ORPHANED}')
+             ORDER BY created_at ASC, id ASC"
+        );
+        let mut stmt = tx.prepare(&sql)?;
+        let candidates = collect_rows(stmt.query_map([], map_comment)?)?;
+        drop(stmt);
+        flag_stuck_candidates_on(&tx, candidates, auto_revise_enabled)?;
         tx.commit()?;
         Ok(())
     }

@@ -46,12 +46,15 @@ impl WorkDb {
             return self.revise_guide_pr(input, pr_checker, actor);
         }
         let Some(owner) = self.resolve_doc_owner(&input.artifact_kind, &input.artifact_id)? else {
-            return Ok(ReviseDocOutcome::NotApplicable {
-                reason: format!(
+            let reason = if input.artifact_kind == "work_item" {
+                "Revisions are not available for task description comments. You can dismiss this comment.".to_owned()
+            } else {
+                format!(
                     "{}:{} is not a design/investigation-owned document",
                     input.artifact_kind, input.artifact_id
-                ),
-            });
+                )
+            };
+            return Ok(ReviseDocOutcome::NotApplicable { reason });
         };
 
         let conn = self.connect()?;

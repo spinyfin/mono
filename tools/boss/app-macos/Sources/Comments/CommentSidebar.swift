@@ -479,6 +479,10 @@ private struct IntentBadge: View {
             Label("Revision pending", systemImage: "clock")
                 .font(.caption2)
                 .foregroundStyle(.secondary)
+        } else if !layer.bannerState.autoReviseEnabled {
+            Label("Waiting for Revise", systemImage: "clock")
+                .font(.caption2)
+                .foregroundStyle(.secondary)
         } else {
             Label("Starting revision…", systemImage: "ellipsis.circle")
                 .font(.caption2)
@@ -657,6 +661,9 @@ private struct CommentRow: View {
             .onTapGesture {
                 layer.jumpTo(comment)
             }
+            .accessibilityAction(named: Text("Show in document")) {
+                layer.jumpTo(comment)
+            }
     }
 
     /// The bucket-2 thread-level indicators (design § "Comment/thread state
@@ -796,8 +803,20 @@ private struct CommentRow: View {
             .padding(.horizontal, 12)
             .padding(.vertical, 10)
 
-            // Action buttons: dismiss, stacked at top-right.
+            // Action buttons: show in document + dismiss, stacked at top-right.
             VStack(spacing: 4) {
+                Button {
+                    layer.jumpTo(comment)
+                } label: {
+                    Label("Show in document", systemImage: "text.magnifyingglass")
+                        .labelStyle(.iconOnly)
+                        .font(.caption)
+                }
+                .buttonStyle(.borderless)
+                .foregroundStyle(.secondary)
+                .help("Show in document")
+                .accessibilityLabel("Show in document")
+                .accessibilityIdentifier("comment-show-in-document")
                 Button {
                     layer.dismiss(comment)
                 } label: {

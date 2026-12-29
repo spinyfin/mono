@@ -2080,6 +2080,7 @@ fn tag_cases_7() -> Vec<TagCase> {
                     in_revision_count: 0,
                     doc_kind: None,
                     pr_closed: false,
+                    auto_revise_enabled: true,
                 },
             },
             expected_tag: "comments_banner_state",

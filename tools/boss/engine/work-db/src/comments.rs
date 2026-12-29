@@ -323,6 +323,7 @@ impl WorkDb {
             in_revision_count,
             doc_kind,
             pr_closed,
+            auto_revise_enabled: true,
         })
     }
 
@@ -344,9 +345,27 @@ impl WorkDb {
                  updated_at = ?4,
                  dismissed_at = CASE WHEN ?2 IN ('resolved', 'dismissed') THEN ?4 ELSE NULL END,
                  reopened_at = CASE WHEN ?2 = 'active' THEN NULL ELSE reopened_at END,
-                 revise_failed_at = CASE WHEN ?2 IN ('resolved', 'dismissed') THEN NULL ELSE revise_failed_at END,
-                 revise_error = CASE WHEN ?2 IN ('resolved', 'dismissed') THEN NULL ELSE revise_error END,
-                 revise_needs_attention = CASE WHEN ?2 IN ('resolved', 'dismissed') THEN 0 ELSE revise_needs_attention END
+                 revise_failed_at = CASE
+                     WHEN ?2 IN ('resolved', 'dismissed') THEN NULL
+                     WHEN ?2 = 'active' AND intent = 'revision' AND revise_task_id IS NULL
+                          AND artifact_kind != 'pr_review_guide' AND revise_error IS NULL
+                     THEN ?4
+                     ELSE revise_failed_at
+                 END,
+                 revise_error = CASE
+                     WHEN ?2 IN ('resolved', 'dismissed') THEN NULL
+                     WHEN ?2 = 'active' AND intent = 'revision' AND revise_task_id IS NULL
+                          AND artifact_kind != 'pr_review_guide' AND revise_error IS NULL
+                     THEN 'No revision was created for this comment. Retry to start one.'
+                     ELSE revise_error
+                 END,
+                 revise_needs_attention = CASE
+                     WHEN ?2 IN ('resolved', 'dismissed') THEN 0
+                     WHEN ?2 = 'active' AND intent = 'revision' AND revise_task_id IS NULL
+                          AND artifact_kind != 'pr_review_guide'
+                     THEN 1
+                     ELSE revise_needs_attention
+                 END
              WHERE id = ?1",
             params![comment_id, status, actor, now],
         )?;

@@ -529,10 +529,10 @@ indirect enum EngineEvent {
     /// Reply to `comments_banner_state` — a read-only `[Revise]`-banner summary
     /// for the artifact.
     case commentsBannerState(artifactKind: String, artifactId: String, state: CommentsBannerState)
-    /// Reply to `comments_revise_doc`. Carries no artifact identity (see
-    /// `ReviseDocOutcome`'s definition in `wire.rs`), so the bridge correlates
-    /// it to the call that issued it by send order.
-    case commentsReviseDocResult(outcome: ReviseDocOutcome)
+    /// Reply to `comments_revise_doc`. Correlated to its issuing request by
+    /// the envelope `requestId` so errors, reconnects, and discards never
+    /// shift replies onto another artifact's layer.
+    case commentsReviseDocResult(outcome: ReviseDocOutcome, requestId: String? = nil)
     // MARK: Background coordinator gatekeeper digest
     /// Reply to `get_gatekeeper_digest`: recent gatekeeper events with their
     /// recorded actions plus the rolling background-coordinator notes.

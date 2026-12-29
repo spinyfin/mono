@@ -1537,31 +1537,191 @@ final class CommentLayerTests: XCTestCase {
     // MARK: - Real Textual mouse selection + revision creation + failure/retry UI
 
     func testRealMouseSelectionInNestedNumberedListKeepsPlaceAndCreatesRevision() throws {
-        let markdown = """
-        # Merge Manager
+        struct SelectionFixture: Decodable {
+            struct Anchor: Decodable {
+                let exact: String
+                let prefix: String
+                let suffix: String
+            }
+            let markdown: String
+            let selected_text: String
+            let comment_body: String
+            let expected_anchor: Anchor
+        }
+        let fixtureURL = URL(fileURLWithPath: ProcessInfo.processInfo.environment["TEST_SRCDIR"] ?? "")
+            .appendingPathComponent("_main/tools/boss/comment_anchor/testdata/selection_revision_fixture.json")
+        let cwdFixtureURL = URL(fileURLWithPath: FileManager.default.currentDirectoryPath)
+            .appendingPathComponent("tools/boss/comment_anchor/testdata/selection_revision_fixture.json")
+        let fixtureData: Data
+        if FileManager.default.fileExists(atPath: fixtureURL.path) {
+            fixtureData = try Data(contentsOf: fixtureURL)
+        } else if FileManager.default.fileExists(atPath: cwdFixtureURL.path) {
+            fixtureData = try Data(contentsOf: cwdFixtureURL)
+        } else {
+            let repoURL = URL(fileURLWithPath: #filePath)
+                .deletingLastPathComponent() // BossTests
+                .deletingLastPathComponent() // Tests
+                .deletingLastPathComponent() // app-macos
+                .appendingPathComponent("../comment_anchor/testdata/selection_revision_fixture.json")
+            fixtureData = try Data(contentsOf: repoURL)
+        }
+        let fixture = try JSONDecoder().decode(SelectionFixture.self, from: fixtureData)
 
-        1. Keep merge poller authoritative while dark-launching queue shadows.
-        2. Gate cutover per product behind an explicit merge mechanism setting.
-        3. Stage daemon topology and placement carefully:
-           1. Keep spoke workers stateless across queue handoffs.
-           2. **Decision S2 (ship local Unix-socket daemon placement first, proven alongside remote spoke execution)** so local restarts stay sub-second.
+        let harness = try HostedCommentViewerHarness(markdown: fixture.markdown)
+        defer { harness.tearDown() }
+
+        let anchor = try harness.selectWithMouseAndCaptureAnchor(
+            selecting: fixture.selected_text,
+            body: fixture.comment_body
+        )
+        XCTAssertEqual(anchor.exact, fixture.expected_anchor.exact)
+        XCTAssertEqual(anchor.prefix, fixture.expected_anchor.prefix)
+        XCTAssertEqual(anchor.suffix, fixture.expected_anchor.suffix)
+        XCTAssertFalse(anchor.exact.contains("3."), "must never store drawn outer list number")
+        XCTAssertFalse(anchor.exact.contains("2."), "must never store drawn inner list number")
+        let projection = CommentProjection.plainText(for: fixture.markdown)
+        XCTAssertNotNil(HighlightingMarkdownParser.resolveRange(for: anchor, in: projection))
+    }
+
+    func testRealMouseSelectionInLaterSectionMatchingSubstringOfEarlierSection() throws {
+        let shared = "target decision summary"
+        let markdown = """
+        # Earlier Larger Section
+
+        This earlier prose embeds the exact phrase \(shared) inside a much longer paragraph for context.
+
+        # Later Section
+
+        \(shared)
         """
+        let projection = CommentProjection.plainText(for: markdown)
+        let ranges = HighlightingMarkdownParser.flexibleMatchRanges(of: shared, in: projection)
+        XCTAssertEqual(ranges.count, 2)
+
         let harness = try HostedCommentViewerHarness(markdown: markdown)
         defer { harness.tearDown() }
 
-        let created = try harness.selectWithMouseAndSubmitRevisionComment(
-            selecting: "Unix-socket daemon placement first",
-            body: "Split local socket lifecycle from remote spoke transport."
+        let anchor = try harness.selectWithMouseAndCaptureAnchor(
+            selecting: shared,
+            occurrence: 1,
+            body: "Target the later standalone section."
         )
-        XCTAssertEqual(created.anchor.exact, "Unix-socket daemon placement first")
-        XCTAssertFalse(created.anchor.exact.contains("3."), "must never store drawn outer list number")
-        XCTAssertFalse(created.anchor.exact.contains("2."), "must never store drawn inner list number")
-        XCTAssertTrue(created.anchor.prefix.hasSuffix("Decision S2 (ship local "))
-        XCTAssertTrue(created.anchor.suffix.hasPrefix(", proven alongside remote spoke execution)"))
-        XCTAssertTrue(created.comment.isHighlightable)
-        XCTAssertFalse(created.comment.isOrphaned)
-        XCTAssertEqual(created.comment.status, .inRevision)
-        XCTAssertEqual(created.comment.reviseTaskId, "rev_1")
+        let resolved = try XCTUnwrap(HighlightingMarkdownParser.resolveRange(for: anchor, in: projection))
+        XCTAssertEqual(resolved, ranges[1], "selection in later section must not collapse onto earlier prose substring")
+    }
+
+    func testRealMouseSelectionInRepeatedSectionAfterCollapsedSection() throws {
+        let repeatedBody = "Repeated section content line for anchor verification."
+        let markdown = """
+        ## Boilerplate
+
+        \(repeatedBody)
+
+        ## Active Notes
+
+        \(repeatedBody)
+        """
+        let projection = CommentProjection.plainText(for: markdown)
+        let ranges = HighlightingMarkdownParser.flexibleMatchRanges(of: repeatedBody, in: projection)
+        XCTAssertEqual(ranges.count, 2)
+
+        let harness = try HostedCommentViewerHarness(
+            markdown: markdown,
+            collapsedByDefaultHeadings: ["Boilerplate"]
+        )
+        defer { harness.tearDown() }
+
+        // Only the second occurrence is mounted because "Boilerplate" starts collapsed.
+        let anchor = try harness.selectWithMouseAndCaptureAnchor(
+            selecting: repeatedBody,
+            occurrence: 0,
+            body: "Target the second visible section."
+        )
+        let resolved = try XCTUnwrap(HighlightingMarkdownParser.resolveRange(for: anchor, in: projection))
+        XCTAssertEqual(resolved, ranges[1], "selection after collapsed duplicate section must resolve to the second section")
+    }
+
+    func testRetryRevisionWorkErrorClearsRetryingAndNextRequestReachesRightArtifact() throws {
+        let engine = EngineClient(socketPath: "/tmp/revise-error-test-\(UUID().uuidString).sock")
+        engine.simulateConnectedForTesting = true
+        let bridge = CommentEngineBridge(engine: engine, draftStore: GuideCommentDrafts(directory: nil))
+
+        let artifactA = CommentArtifactRef.prDoc(
+            repoRemoteURL: "repo",
+            branch: "branch",
+            path: "a.md"
+        )
+        let layerA = CommentLayer()
+        layerA.configure(
+            source: "alpha",
+            baseURL: nil,
+            artifact: artifactA,
+            backend: bridge
+        )
+        let commentA = Comment(
+            id: "cmt_a",
+            anchor: CommentAnchor(exact: "alpha"),
+            body: "Fix alpha",
+            author: "user:test",
+            createdAt: Date(),
+            intent: .revision,
+            status: .active,
+            reviseError: "Previous failure",
+            reviseNeedsAttention: true
+        )
+        layerA.applyList([CommentWithThread(
+            comment: WorkComment(
+                id: commentA.id,
+                artifactId: "pr_doc:repo:branch:a.md",
+                anchor: commentA.anchor,
+                artifactKind: "pr_doc",
+                author: commentA.author,
+                body: commentA.body,
+                createdAt: "1798500000",
+                docVersion: "v1",
+                plainTextProjectionVersion: 2,
+                status: "active",
+                updatedAt: "1798500000",
+                intent: "revision",
+                reviseError: "Previous failure",
+                reviseNeedsAttention: true
+            ),
+            threadEntries: [],
+            answerAgentRunning: false,
+            answerAgentFailed: false
+        )])
+
+        let artifactB = CommentArtifactRef.prDoc(
+            repoRemoteURL: "repo",
+            branch: "branch",
+            path: "b.md"
+        )
+        let layerB = CommentLayer()
+        layerB.configure(
+            source: "beta",
+            baseURL: nil,
+            artifact: artifactB,
+            backend: bridge
+        )
+
+        // Retry on A fails with a work_error carrying A's request id.
+        layerA.retryRevision(for: commentA)
+        XCTAssertTrue(layerA.isRetryingRevision(for: commentA))
+        let reqA = try XCTUnwrap(bridge.pendingReviseDocRequests.keys.first)
+        XCTAssertTrue(bridge.settleReviseDocError(message: "Engine refused retry", requestId: reqA))
+
+        XCTAssertFalse(layerA.isRetryingRevision(for: commentA), "Retry must become available again after work_error")
+        XCTAssertEqual(layerA.comments.first?.reviseError, "Engine refused retry")
+        XCTAssertEqual(layerA.reviseDocMessage, "Engine refused retry")
+
+        // Next request is for B — its reply must reach B, not A.
+        layerB.reviseDoc()
+        let reqB = try XCTUnwrap(bridge.pendingReviseDocRequests.keys.first)
+        XCTAssertNotEqual(reqA, reqB)
+        bridge.handleCommentsReviseDocResult(.noUnresolvedComments, requestId: reqB)
+
+        XCTAssertEqual(layerB.reviseDocMessage, "No unresolved comments to revise.")
+        XCTAssertEqual(layerA.reviseDocMessage, "Engine refused retry")
     }
 
     func testRealMouseSelectionAcrossBulletedTaskBoldInlineCodeAndSpanningTwoListItems() throws {
@@ -1997,7 +2157,7 @@ private final class HostedCommentViewerHarness {
     let hosting: NSHostingView<AnyView>
     var createdPayloads: [[String: Any]] = []
 
-    init(markdown: String) throws {
+    init(markdown: String, collapsedByDefaultHeadings: Set<String> = []) throws {
         self.markdown = markdown
         self.artifact = .prDoc(
             repoRemoteURL: "git@github.com:spinyfin/mono.git",
@@ -2021,7 +2181,8 @@ private final class HostedCommentViewerHarness {
                 subtitle: "tools/boss/docs/designs/test-doc.md",
                 source: markdown,
                 artifact: artifact,
-                commentsEnabled: true
+                commentsEnabled: true,
+                collapsedByDefaultHeadings: collapsedByDefaultHeadings
             )
             .environment(\.commentBackend, bridge)
             .frame(width: 980, height: 760)
@@ -2080,12 +2241,11 @@ private final class HostedCommentViewerHarness {
             }
     }
 
-    func selectWithMouseAndSubmitRevisionComment(
+    func selectWithMouseAndCaptureAnchor(
         selecting target: String,
         occurrence: Int = 0,
-        body: String,
-        revisionTaskId: String = "rev_1"
-    ) throws -> (anchor: CommentAnchor, comment: Comment) {
+        body: String
+    ) throws -> CommentAnchor {
         let commentLayer = try layer
         var seen = 0
         var matchedHost: (any TextualSelectionHost)?
@@ -2161,12 +2321,25 @@ private final class HostedCommentViewerHarness {
         commentLayer.addComment(quoted: commentLayer.pendingQuotedText, body: body)
         let payload = try XCTUnwrap(createdPayloads.last, "expected comments_create outbound payload")
         let anchorDict = try XCTUnwrap(payload["anchor"] as? [String: String])
-        let anchor = CommentAnchor(
+        return CommentAnchor(
             exact: anchorDict["exact"] ?? "",
             prefix: anchorDict["prefix"] ?? "",
             suffix: anchorDict["suffix"] ?? ""
         )
+    }
 
+    func selectWithMouseAndSubmitRevisionComment(
+        selecting target: String,
+        occurrence: Int = 0,
+        body: String,
+        revisionTaskId: String = "rev_1"
+    ) throws -> (anchor: CommentAnchor, comment: Comment) {
+        let commentLayer = try layer
+        let anchor = try selectWithMouseAndCaptureAnchor(
+            selecting: target,
+            occurrence: occurrence,
+            body: body
+        )
         let projection = commentLayer.currentProjection()
         let resolvedRange = try XCTUnwrap(
             HighlightingMarkdownParser.resolveRange(for: anchor, in: projection),

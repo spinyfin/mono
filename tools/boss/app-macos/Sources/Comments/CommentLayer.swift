@@ -1154,8 +1154,8 @@ final class CommentLayer: NSObject, ObservableObject {
     }
 
     /// Applies the `CommentsReviseDoc` reply once it arrives.
-    func applyReviseDocOutcome(_ outcome: ReviseDocOutcome) {
-        retryingRevisionCommentIDs.removeAll()
+    func applyReviseDocOutcome(_ outcome: ReviseDocOutcome, commentIds: [String]? = nil) {
+        clearRetryingRevision(commentIds: commentIds)
         switch outcome {
         case .created(_, _, let addressedCommentIds, let excludedCommentIds, _):
             guard !excludedCommentIds.isEmpty else { return }
@@ -1176,6 +1176,34 @@ final class CommentLayer: NSObject, ObservableObject {
         Task { @MainActor [weak self, message = reviseDocMessage] in
             try? await Task.sleep(for: .seconds(4))
             if self?.reviseDocMessage == message { self?.reviseDocMessage = nil }
+        }
+    }
+
+    /// Clears retrying state and surfaces `reason` when a `comments_revise_doc`
+    /// request fails with a `work_error`, `error`, rejected send, reconnect,
+    /// or discard (no `comments_revise_doc_result` will arrive).
+    func applyReviseDocFailure(commentIds: [String]?, reason: String) {
+        clearRetryingRevision(commentIds: commentIds)
+        if let commentIds {
+            for id in commentIds {
+                if let index = comments.firstIndex(where: { $0.id == id }) {
+                    comments[index].reviseError = reason
+                    comments[index].reviseNeedsAttention = true
+                }
+            }
+        }
+        reviseDocMessage = reason
+        Task { @MainActor [weak self, message = reason] in
+            try? await Task.sleep(for: .seconds(4))
+            if self?.reviseDocMessage == message { self?.reviseDocMessage = nil }
+        }
+    }
+
+    private func clearRetryingRevision(commentIds: [String]?) {
+        if let commentIds {
+            retryingRevisionCommentIDs.subtract(commentIds)
+        } else {
+            retryingRevisionCommentIDs.removeAll()
         }
     }
 
@@ -1363,9 +1391,27 @@ final class CommentLayer: NSObject, ObservableObject {
             let chunkText = effectiveBefore + parts.trimmed + effectiveAfter
             let shownPlain = currentShownProjection()
             if !shownPlain.isEmpty {
-                let chunkOccurrence = chunkOccurrenceIndex(of: host, matchingChunkText: chunkText)
-                if let chunkRange = Self.nthOccurrenceRange(of: chunkText, index: chunkOccurrence, in: shownPlain)
-                    ?? shownPlain.range(of: chunkText)
+                // Prefer the host's authoritative document chunk range (carried
+                // by `MarkdownChunkRangeMarkerView`), which counts every chunk
+                // in source order including collapsed and unmounted ones.
+                if let chunkStartOffset = chunkProjectionStartOffset(for: host) {
+                    let lower = chunkStartOffset + effectiveBefore.count
+                    let upper = lower + parts.trimmed.count
+                    if lower >= 0, upper <= shownPlain.count {
+                        let selStart = shownPlain.index(shownPlain.startIndex, offsetBy: lower)
+                        let selEnd = shownPlain.index(shownPlain.startIndex, offsetBy: upper)
+                        if String(shownPlain[selStart..<selEnd]) == parts.trimmed {
+                            let occ = countOccurrencesIn(prefix: String(shownPlain[..<selStart]), of: parts.trimmed)
+                            return CapturedSelection(
+                                text: parts.trimmed,
+                                shownRange: lower..<upper,
+                                occurrenceIndex: occ
+                            )
+                        }
+                    }
+                } else if !hasChunkRangeMarkers(),
+                          let chunkOccurrence = chunkOccurrenceIndexIfUnambiguous(of: host, matchingChunkText: chunkText),
+                          let chunkRange = Self.nthOccurrenceRange(of: chunkText, index: chunkOccurrence, in: shownPlain)
                 {
                     let lower = shownPlain.distance(from: shownPlain.startIndex, to: chunkRange.lowerBound)
                         + effectiveBefore.count
@@ -1453,12 +1499,51 @@ final class CommentLayer: NSObject, ObservableObject {
             .max(by: { $0.selectionOrder < $1.selectionOrder })
     }
 
-    private func chunkOccurrenceIndex(
+    private func hasChunkRangeMarkers() -> Bool {
+        let targetWindow = hostWindow ?? NSApp.keyWindow
+        guard let root = targetWindow?.contentView else { return false }
+        return !Self.descendants(of: root, as: MarkdownChunkRangeMarkerNSView.self).isEmpty
+    }
+
+    /// Resolves the authoritative starting character offset of `targetHost`'s
+    /// chunk in the document's shown projection by matching its view frame
+    /// against the `MarkdownChunkRangeMarkerNSView` placed behind each chunk.
+    ///
+    /// Searches `targetWindow.contentView` rather than `scopeView` because
+    /// `scopeView` is the sibling window-binder view (it has no descendants).
+    private func chunkProjectionStartOffset(for targetHost: any TextualSelectionHost) -> Int? {
+        let targetWindow = hostWindow ?? NSApp.keyWindow
+        guard let root = targetWindow?.contentView else { return nil }
+        let markers = Self.descendants(of: root, as: MarkdownChunkRangeMarkerNSView.self)
+            .filter { !$0.isHiddenOrHasHiddenAncestor && $0.projectionStartOffset != nil }
+        guard !markers.isEmpty else { return nil }
+
+        let hostRect = targetHost.convert(targetHost.bounds, to: root)
+        let hostCenter = NSPoint(x: hostRect.midX, y: hostRect.midY)
+        let containing = markers.compactMap { marker -> (marker: MarkdownChunkRangeMarkerNSView, area: CGFloat)? in
+            let rect = marker.convert(marker.bounds, to: root)
+            guard rect.contains(hostCenter) else { return nil }
+            return (marker, max(0, rect.width * rect.height))
+        }
+        if let best = containing.min(by: { $0.area < $1.area }) {
+            return best.marker.projectionStartOffset
+        }
+
+        let intersecting = markers.compactMap { marker -> (marker: MarkdownChunkRangeMarkerNSView, overlap: CGFloat)? in
+            let rect = marker.convert(marker.bounds, to: root)
+            let inter = rect.intersection(hostRect)
+            guard !inter.isNull, !inter.isEmpty else { return nil }
+            return (marker, inter.width * inter.height)
+        }
+        return intersecting.max(by: { $0.overlap < $1.overlap })?.marker.projectionStartOffset
+    }
+
+    private func chunkOccurrenceIndexIfUnambiguous(
         of targetHost: any TextualSelectionHost,
         matchingChunkText chunkText: String
-    ) -> Int {
+    ) -> Int? {
         let targetWindow = hostWindow ?? NSApp.keyWindow
-        guard let root = scopeView ?? targetWindow?.contentView else { return 0 }
+        guard let root = targetWindow?.contentView else { return nil }
         let matching = Self.descendants(of: root, as: (any TextualSelectionHost).self)
             .filter { !$0.isHiddenOrHasHiddenAncestor && $0.fullProjectionText == chunkText }
             .sorted { lhs, rhs in
@@ -1466,7 +1551,7 @@ final class CommentLayer: NSObject, ObservableObject {
                 let rhsTop = rhs.convert(NSPoint(x: 0, y: rhs.isFlipped ? 0 : rhs.bounds.maxY), to: root)
                 return root.isFlipped ? (lhsTop.y < rhsTop.y) : (lhsTop.y > rhsTop.y)
             }
-        return matching.firstIndex(where: { $0 === targetHost }) ?? 0
+        return matching.firstIndex(where: { $0 === targetHost })
     }
 
     private static func nthOccurrenceRange(

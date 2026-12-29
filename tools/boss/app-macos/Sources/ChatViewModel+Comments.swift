@@ -84,13 +84,18 @@ final class CommentEngineBridge: CommentBackend {
     private var registrations: [ObjectIdentifier: Registration] = [:]
     var registeredLayersForTesting: [CommentLayer] { registrations.values.compactMap(\.layer) }
 
-    /// FIFO queue of artifacts with an in-flight `comments_revise_doc` call.
-    /// `CommentsReviseDocResult` carries no artifact identity on the wire
-    /// (see `ReviseDocOutcome` in `wire.rs`), so replies are correlated to
-    /// the request that issued them by send order — the engine handles one
-    /// frontend request at a time per session, so a reply always corresponds
-    /// to the oldest still-pending call.
-    private var pendingReviseDocArtifacts: [(kind: String, id: String)] = []
+    /// In-flight `comments_revise_doc` calls, keyed by the envelope request id
+    /// `EngineClient.sendLine` stamped on them, so every outcome (result,
+    /// `work_error`/`error`, rejected send, reconnect, discard) settles only
+    /// the issuing artifact and comment(s) without shifting subsequent replies
+    /// onto the wrong layer.
+    struct PendingReviseDocRequest {
+        let kind: String
+        let id: String
+        let commentIds: [String]?
+    }
+    private(set) var pendingReviseDocRequests: [String: PendingReviseDocRequest] = [:]
+    private var pendingReviseDocOrder: [String] = []
 
     /// In-flight `comments_set_intent` calls, keyed by the envelope request
     /// id `EngineClient.sendLine` stamped on them, so a `work_error` reply
@@ -242,8 +247,44 @@ final class CommentEngineBridge: CommentBackend {
     }
 
     func reviseDoc(artifactKind: String, artifactId: String, commentIds: [String]? = nil) {
-        pendingReviseDocArtifacts.append((artifactKind, artifactId))
-        engine.sendCommentsReviseDoc(artifactKind: artifactKind, artifactId: artifactId, commentIds: commentIds)
+        guard let requestId = engine.sendCommentsReviseDoc(
+            artifactKind: artifactKind,
+            artifactId: artifactId,
+            commentIds: commentIds
+        ) else {
+            forEachLayer(kind: artifactKind, id: artifactId) {
+                $0.applyReviseDocFailure(
+                    commentIds: commentIds,
+                    reason: "Revision request was not sent. Connect to the engine or clear the Retry queue, then try again."
+                )
+            }
+            return
+        }
+        pendingReviseDocRequests[requestId] = PendingReviseDocRequest(
+            kind: artifactKind,
+            id: artifactId,
+            commentIds: commentIds
+        )
+        pendingReviseDocOrder.append(requestId)
+    }
+
+    /// A `work_error` or `error` reply that answers an in-flight
+    /// `comments_revise_doc`: clears both the pending artifact entry and the
+    /// per-comment retrying state, and surfaces the failure reason.
+    func settleReviseDocError(message: String, requestId: String?) -> Bool {
+        guard let requestId, let pending = removePendingReviseDocRequest(requestId: requestId) else {
+            return false
+        }
+        forEachLayer(kind: pending.kind, id: pending.id) {
+            $0.applyReviseDocFailure(commentIds: pending.commentIds, reason: message)
+        }
+        return true
+    }
+
+    private func removePendingReviseDocRequest(requestId: String) -> PendingReviseDocRequest? {
+        guard let pending = pendingReviseDocRequests.removeValue(forKey: requestId) else { return nil }
+        pendingReviseDocOrder.removeAll { $0 == requestId }
+        return pending
     }
 
     // MARK: Event routing (called from ChatViewModel.handle)
@@ -275,10 +316,19 @@ final class CommentEngineBridge: CommentBackend {
         forEachLayer(kind: artifactKind, id: artifactId) { $0.applyBannerState(state) }
     }
 
-    func handleCommentsReviseDocResult(_ outcome: ReviseDocOutcome) {
-        guard !pendingReviseDocArtifacts.isEmpty else { return }
-        let artifact = pendingReviseDocArtifacts.removeFirst()
-        forEachLayer(kind: artifact.kind, id: artifact.id) { $0.applyReviseDocOutcome(outcome) }
+    func handleCommentsReviseDocResult(_ outcome: ReviseDocOutcome, requestId: String? = nil) {
+        let pending: PendingReviseDocRequest?
+        if let requestId {
+            pending = removePendingReviseDocRequest(requestId: requestId)
+        } else if let oldest = pendingReviseDocOrder.first {
+            pending = removePendingReviseDocRequest(requestId: oldest)
+        } else {
+            pending = nil
+        }
+        guard let pending else { return }
+        forEachLayer(kind: pending.kind, id: pending.id) {
+            $0.applyReviseDocOutcome(outcome, commentIds: pending.commentIds)
+        }
     }
 
     /// A `comments.artifact.*` topic invalidation (fired by another session's
@@ -321,6 +371,8 @@ final class CommentEngineBridge: CommentBackend {
         // session; the reload below re-reads the engine's state instead.
         abandonIntentRequests(pendingIntentRequests.keys.filter { !engine.isAwaitingRetry($0) },
                               reason: "Request interrupted by reconnect. Pick a kind to try again.")
+        abandonReviseDocRequests(pendingReviseDocRequests.keys.filter { !engine.isAwaitingRetry($0) },
+                                 reason: "Revision request interrupted by reconnect. Try again.")
         var resubscribed = Set<String>()
         for reg in registrations.values {
             guard let layer = reg.layer else { continue }
@@ -334,6 +386,16 @@ final class CommentEngineBridge: CommentBackend {
 
     func handleDiscardedRequests(_ requestIds: [String]) {
         abandonIntentRequests(requestIds, reason: "Kind change discarded.")
+        abandonReviseDocRequests(requestIds, reason: "Revision request discarded.")
+    }
+
+    private func abandonReviseDocRequests(_ requestIds: [String], reason: String) {
+        for requestId in requestIds {
+            guard let pending = removePendingReviseDocRequest(requestId: requestId) else { continue }
+            forEachLayer(kind: pending.kind, id: pending.id) {
+                $0.applyReviseDocFailure(commentIds: pending.commentIds, reason: reason)
+            }
+        }
     }
 
     private func abandonIntentRequests(_ requestIds: [String], reason: String) {
