@@ -16,13 +16,13 @@
             {
               "id": "gemini-weekly",
               "window": "weekly",
-              "remaining_fraction": 0.9915769696235657,
-              "reset_time": "2026-11-25T00:52:21Z"
+              "remaining_fraction": 1.0000765323638916,
+              "reset_time": "2027-01-04T16:34:45Z"
             },
             {
               "id": "gemini-5h",
               "window": "5h",
-              "remaining_fraction": 0.9893192648887634,
+              "remaining_fraction": 1,
               "reset_time": "2026-11-21T03:34:29Z"
             }
           ]
@@ -33,13 +33,13 @@
             {
               "id": "3p-weekly",
               "window": "weekly",
-              "remaining_fraction": 1,
-              "reset_time": "2026-11-27T22:43:49Z"
+              "remaining_fraction": 0.04224923625588417,
+              "reset_time": "2027-01-02T10:16:13Z"
             },
             {
               "id": "3p-5h",
               "window": "5h",
-              "remaining_fraction": 1,
+              "remaining_fraction": 0.7751362323760986,
               "reset_time": "2026-11-21T08:43:49Z"
             }
           ]
