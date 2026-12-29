@@ -49,7 +49,12 @@ enum SecondaryWindowContent {
     }
 
     static func activity() -> some View {
-        ActivityView()
+        ActivityFeedWindow()
+            .secondaryWindowConfiguration()
+    }
+
+    static func diagnostics() -> some View {
+        DiagnosticsView()
             .secondaryWindowConfiguration()
     }
 

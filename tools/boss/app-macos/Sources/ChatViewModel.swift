@@ -793,6 +793,10 @@ final class ChatViewModel: ObservableObject {
     @Published var workItemHistories: [String: WorkItemHistoryState] = [:]
     var workItemHistoryRefreshTask: Task<Void, Never>?
     var workItemHistoryRefreshTaskID: String?
+    /// The Activity window's feed, filters and paging.
+    @Published var activityFeed = ActivityFeedState()
+    var activityFeedVisible = false
+    var activityFeedRefreshTask: Task<Void, Never>?
     /// A pending request to show one work item's runs in the Token Usage window.
     /// The window consumes it (sets it back to nil) when it applies it.
     @Published var tokenUsageFocus: TokenUsageFocusRequest?

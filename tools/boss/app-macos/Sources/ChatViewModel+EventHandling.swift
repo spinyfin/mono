@@ -120,6 +120,7 @@ extension ChatViewModel {
             openingLiveWorkspaceTerminalIDs.removeAll()
             failTokenUsageOnDisconnect()
             disconnectWorkItemHistories()
+            disconnectActivityFeed()
             // The engine ends a capture with its session.
             remotePaneViewer.connectionLost()
             coordinatorChat.connectionLost()
@@ -413,6 +414,7 @@ extension ChatViewModel {
             if settleRevealWorkError(message: message, requestId: requestId) { return }
             if settleGatekeeperRequestError(message: message, requestId: requestId) { return }
             if receiveWorkItemHistoryError(message: message, requestId: requestId) { return }
+            if receiveActivityFeedError(message: message, requestId: requestId) { return }
             if receiveTokenUsageError(message: message, requestId: requestId) { return }
             #if canImport(DiffModel)
             if prDiffs.contents.fail(message, requestID: requestId) { return }
@@ -586,6 +588,7 @@ extension ChatViewModel {
             if settleRevealWorkError(message: message, requestId: requestId) { return }
             if settleGatekeeperRequestError(message: message, requestId: requestId) { return }
             if receiveWorkItemHistoryError(message: message, requestId: requestId) { return }
+            if receiveActivityFeedError(message: message, requestId: requestId) { return }
             if receiveTokenUsageError(message: message, requestId: requestId) { return }
             #if canImport(DiffModel)
             if prDiffs.contents.fail(message, requestID: requestId) { return }
@@ -775,6 +778,8 @@ extension ChatViewModel {
             receiveTopCostConsumers(report, requestId: requestId)
         case .workItemCostReport(let report, let requestId):
             receiveWorkItemCost(report, requestId: requestId)
+        case .activityFeed(let page, let requestId):
+            receiveActivityFeed(page, requestId: requestId)
         case .workItemHistory(let history, let requestId):
             receiveWorkItemHistory(history, requestId: requestId)
         case .projectDesignDocResolved(let output):
