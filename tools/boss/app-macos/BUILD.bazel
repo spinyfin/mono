@@ -1264,6 +1264,24 @@ swift_library(
     deps = [":boss_mac_app_lib"],
 )
 
+# Keep deliberate main-thread blocking separate from the latency budgets.
+macos_unit_test(
+    name = "AppIdleTypingWatchdogTests",
+    size = "small",
+    env = XCODE_TEST_ENV,
+    minimum_os_version = "15.0",
+    runner = "//tools/test-sandbox:macos_direct_test_runner",
+    deps = [":app_idle_typing_watchdog_tests_lib"],
+)
+
+swift_library(
+    name = "app_idle_typing_watchdog_tests_lib",
+    testonly = True,
+    srcs = ["Tests/EngineIntegration/AppIdleTypingWatchdogTests.swift"],
+    module_name = "AppIdleTypingWatchdogTests",
+    deps = [":boss_mac_app_lib"],
+)
+
 # Lets a test that hosts a window fail with the error its own body threw.
 swift_library(
     name = "thrown_error_reporting",

@@ -162,9 +162,9 @@ final class AppIdleTests: XCTestCase {
             let typing = try await scenario.measureTyping(forceQueued: forceQueued)
             hogs.stop()
             print("IDLE_TYPING \(typing.metrics)")
-            XCTAssertGreaterThanOrEqual(Double(typing.inputs), 20, typing.line)
-            XCTAssertLessThanOrEqual(typing.p95Ms, IdleBudget.inputP95Milliseconds, typing.line)
-            XCTAssertLessThanOrEqual(typing.maxMs, IdleBudget.inputMaxMilliseconds, typing.line)
+            XCTAssertGreaterThanOrEqual(Double(typing.inputs), 20, typing.failureDetails)
+            XCTAssertLessThanOrEqual(typing.p95Ms, IdleBudget.inputP95Milliseconds, typing.failureDetails)
+            XCTAssertLessThanOrEqual(typing.maxMs, IdleBudget.inputMaxMilliseconds, typing.failureDetails)
         }
     }
 }

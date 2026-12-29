@@ -216,6 +216,9 @@ final class AppIdleModelTests: XCTestCase {
             scheduleCpuMs: [4, 5, 40, 5, 6],
             workMs: [2, 3, 2, 2, 3],
             workCpuMs: [1, 2, 2, 1, 2],
+            insertMs: [1, 2, 1, 1, 2],
+            layoutMs: [1, 1, 1, 1, 1],
+            stalls: ["APPIDLE_TYPING_STALL key=0 phase=insert frames=blocking_function"],
             mainCPUMs: 40,
             wallMs: 5_000,
             replayedEvents: 75,
@@ -224,6 +227,7 @@ final class AppIdleModelTests: XCTestCase {
             loadAverage: (4.5, 3.2, 2.1)
         )
         XCTAssertTrue(sample.line.hasPrefix("APPIDLE_TYPING_SAMPLE "))
+        XCTAssertTrue(sample.failureDetails.contains("frames=blocking_function"))
         XCTAssertEqual(sample.p95Ms, 50)
         XCTAssertEqual(sample.maxMs, 50)
         for token in [
@@ -242,6 +246,8 @@ final class AppIdleModelTests: XCTestCase {
             "schedule_cpu_ms=4.00,5.00,40.00,5.00,6.00",
             "work_ms=2.00,3.00,2.00,2.00,3.00",
             "work_cpu_ms=1.00,2.00,2.00,1.00,2.00",
+            "insert_ms=1.00,2.00,1.00,1.00,2.00",
+            "layout_ms=1.00,1.00,1.00,1.00,1.00",
             "work_p95_ms=3.00",
             "work_cpu_p95_ms=2.00",
         ] {
