@@ -6,7 +6,7 @@ use std::time::Duration;
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 
 use crate::app::CubeError;
-use crate::metadata::{ChangeRecord, RepoRecord, WorkspaceCandidate, WorkspaceHealth, WorkspaceRecord, WorkspaceState};
+use crate::metadata::{RepoRecord, WorkspaceCandidate, WorkspaceHealth, WorkspaceRecord, WorkspaceState};
 use crate::paths::database_path;
 
 mod catchup;
@@ -1017,7 +1017,8 @@ impl Store {
     /// `false` if the repo was not registered (idempotent no-op).
     ///
     /// The existing `ON DELETE CASCADE` foreign keys cascade the deletion to
-    /// `workspaces`, `workspace_setup`, and `changes` automatically.
+    /// `workspaces` and `workspace_setup` automatically (and to any legacy
+    /// `changes` table present in older databases).
     /// `PRAGMA foreign_keys = ON` is enforced by [`Store::migrate`] on every
     /// connection, so the cascade always fires.
     pub fn delete_repo(&self, repo: &str) -> Result<bool, CubeError> {
@@ -1643,61 +1644,6 @@ impl Store {
         Ok(swept)
     }
 
-    pub fn insert_change(&self, record: &ChangeRecord) -> Result<ChangeRecord, CubeError> {
-        self.connection
-            .execute(
-                r#"
-                INSERT INTO changes (
-                    change_id,
-                    repo,
-                    workspace_path,
-                    parent_change_id,
-                    title,
-                    jj_change_id,
-                    head_commit,
-                    created_at_epoch_s
-                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
-                "#,
-                params![
-                    record.change_id,
-                    record.repo,
-                    path_to_string(&record.workspace_path),
-                    record.parent_change_id,
-                    record.title,
-                    record.jj_change_id,
-                    record.head_commit,
-                    record.created_at_epoch_s,
-                ],
-            )
-            .map_err(CubeError::Storage)?;
-
-        self.get_change(&record.change_id)?
-            .ok_or_else(|| CubeError::ChangeNotFound(record.change_id.clone()))
-    }
-
-    pub fn get_change(&self, change_id: &str) -> Result<Option<ChangeRecord>, CubeError> {
-        self.connection
-            .query_row(
-                r#"
-                SELECT
-                    change_id,
-                    repo,
-                    workspace_path,
-                    parent_change_id,
-                    title,
-                    jj_change_id,
-                    head_commit,
-                    created_at_epoch_s
-                FROM changes
-                WHERE change_id = ?1
-                "#,
-                params![change_id],
-                row_to_change_record,
-            )
-            .optional()
-            .map_err(CubeError::Storage)
-    }
-
     fn migrate(&self) -> Result<(), CubeError> {
         self.connection
             .execute_batch(
@@ -1752,22 +1698,6 @@ impl Store {
 
                 CREATE INDEX IF NOT EXISTS workspaces_repo_state_idx
                     ON workspaces(repo, state);
-
-                CREATE TABLE IF NOT EXISTS changes (
-                    change_id TEXT PRIMARY KEY,
-                    repo TEXT NOT NULL,
-                    workspace_path TEXT NOT NULL,
-                    parent_change_id TEXT,
-                    title TEXT NOT NULL,
-                    jj_change_id TEXT NOT NULL,
-                    head_commit TEXT NOT NULL,
-                    created_at_epoch_s INTEGER NOT NULL,
-                    FOREIGN KEY(repo) REFERENCES repos(repo) ON DELETE CASCADE,
-                    FOREIGN KEY(parent_change_id) REFERENCES changes(change_id) ON DELETE SET NULL
-                );
-
-                CREATE INDEX IF NOT EXISTS changes_repo_created_idx
-                    ON changes(repo, created_at_epoch_s);
 
                 CREATE TABLE IF NOT EXISTS workspace_setup (
                     repo TEXT NOT NULL,
@@ -2087,24 +2017,11 @@ fn row_to_workspace_record(row: &rusqlite::Row<'_>) -> rusqlite::Result<Workspac
     })
 }
 
-fn row_to_change_record(row: &rusqlite::Row<'_>) -> rusqlite::Result<ChangeRecord> {
-    Ok(ChangeRecord {
-        change_id: row.get(0)?,
-        repo: row.get(1)?,
-        workspace_path: row.get::<_, String>(2)?.into(),
-        parent_change_id: row.get(3)?,
-        title: row.get(4)?,
-        jj_change_id: row.get(5)?,
-        head_commit: row.get(6)?,
-        created_at_epoch_s: row.get(7)?,
-    })
-}
-
 #[cfg(test)]
 mod tests {
     use tempfile::TempDir;
 
-    use crate::metadata::{ChangeRecord, RepoRecord, WorkspaceCandidate, WorkspaceRecord, WorkspaceState};
+    use crate::metadata::{RepoRecord, WorkspaceCandidate, WorkspaceRecord, WorkspaceState};
 
     use super::{EffectiveState, Store, WorkspaceListFilter};
 
@@ -2562,52 +2479,48 @@ mod tests {
     }
 
     #[test]
-    fn insert_and_get_change_round_trip() {
-        let (tempdir, store) = open_store();
+    fn opens_existing_database_with_legacy_changes_table_and_cascades_repo_delete() {
+        let tempdir = tempfile::tempdir().expect("tempdir");
+        let db_path = tempdir.path().join("state.db");
         let workspace_root = tempdir.path().join("workspaces");
-        let config = RepoRecord {
-            repo: "mono".to_string(),
-            origin: "git@github.com:spinyfin/mono.git".to_string(),
-            main_branch: "main".to_string(),
-            workspace_root,
-            workspace_prefix: "mono-agent-".to_string(),
-            source: None,
-            clone_command: None,
-        };
-        store.upsert_repo(&config).expect("repo");
 
-        let change = ChangeRecord {
-            change_id: "chg_test".to_string(),
-            repo: "mono".to_string(),
-            workspace_path: tempdir.path().join("workspaces/mono-agent-001"),
-            parent_change_id: None,
-            title: "Add parser".to_string(),
-            jj_change_id: "abc123xyz".to_string(),
-            head_commit: "d34db33".to_string(),
-            created_at_epoch_s: 123,
-        };
+        // Create a DB matching the legacy schema that still had `changes`.
+        {
+            let conn = rusqlite::Connection::open(&db_path).expect("open legacy db");
+            conn.execute_batch(
+                r#"
+                PRAGMA foreign_keys = ON;
+                CREATE TABLE repos (
+                    repo TEXT PRIMARY KEY,
+                    origin TEXT NOT NULL,
+                    main_branch TEXT NOT NULL,
+                    workspace_root TEXT NOT NULL,
+                    workspace_prefix TEXT NOT NULL,
+                    source_path TEXT,
+                    clone_command TEXT
+                );
+                CREATE TABLE changes (
+                    change_id TEXT PRIMARY KEY,
+                    repo TEXT NOT NULL,
+                    workspace_path TEXT NOT NULL,
+                    parent_change_id TEXT,
+                    title TEXT NOT NULL,
+                    jj_change_id TEXT NOT NULL,
+                    head_commit TEXT NOT NULL,
+                    created_at_epoch_s INTEGER NOT NULL,
+                    FOREIGN KEY(repo) REFERENCES repos(repo) ON DELETE CASCADE,
+                    FOREIGN KEY(parent_change_id) REFERENCES changes(change_id) ON DELETE SET NULL
+                );
+                INSERT INTO repos (repo, origin, main_branch, workspace_root, workspace_prefix)
+                VALUES ('mono', 'git@example.com:org/mono.git', 'main', '/tmp/ws', 'mono-agent-');
+                INSERT INTO changes (change_id, repo, workspace_path, title, jj_change_id, head_commit, created_at_epoch_s)
+                VALUES ('chg_legacy', 'mono', '/tmp/ws/mono-agent-001', 'legacy', 'abc123', 'dead', 1);
+                "#,
+            )
+            .expect("seed legacy db");
+        }
 
-        let inserted = store.insert_change(&change).expect("change");
-        assert_eq!(inserted, change);
-        let fetched = store.get_change("chg_test").expect("get");
-        assert_eq!(fetched, Some(change));
-    }
-
-    #[test]
-    fn delete_repo_cascades_workspaces_and_changes() {
-        let (tempdir, mut store) = open_store();
-        let workspace_root = tempdir.path().join("workspaces");
-        store
-            .upsert_repo(&RepoRecord {
-                repo: "mono".to_string(),
-                origin: "git@example.com:org/mono.git".to_string(),
-                main_branch: "main".to_string(),
-                workspace_root: workspace_root.clone(),
-                workspace_prefix: "mono-agent-".to_string(),
-                source: None,
-                clone_command: None,
-            })
-            .expect("repo");
+        let mut store = Store::open_at(&db_path).expect("open existing db with legacy changes table");
         store
             .sync_workspaces(
                 "mono",
@@ -2618,34 +2531,16 @@ mod tests {
             )
             .expect("sync");
 
-        store
-            .insert_change(&ChangeRecord {
-                change_id: "chg_cascade_test".to_string(),
-                repo: "mono".to_string(),
-                workspace_path: workspace_root.join("mono-agent-001"),
-                parent_change_id: None,
-                title: "test".to_string(),
-                jj_change_id: "abc123".to_string(),
-                head_commit: "dead".to_string(),
-                created_at_epoch_s: 1,
-            })
-            .expect("change");
-
         let removed = store.delete_repo("mono").expect("delete");
         assert!(removed, "delete_repo should return true when the repo existed");
+        assert!(store.get_repo("mono").expect("get").is_none());
+        assert!(store.list_workspaces("mono").expect("list").is_empty());
 
-        assert!(
-            store.get_repo("mono").expect("get").is_none(),
-            "repo row should be gone"
-        );
-        assert!(
-            store.list_workspaces("mono").expect("list").is_empty(),
-            "workspace rows should be cascade-deleted"
-        );
-        assert!(
-            store.get_change("chg_cascade_test").expect("get").is_none(),
-            "change row should be cascade-deleted"
-        );
+        let conn = rusqlite::Connection::open(&db_path).expect("reopen db");
+        let remaining: i64 = conn
+            .query_row("SELECT COUNT(*) FROM changes", [], |row| row.get(0))
+            .expect("count legacy changes");
+        assert_eq!(remaining, 0, "legacy change row should be cascade-deleted");
     }
 
     #[test]

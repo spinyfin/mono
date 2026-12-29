@@ -282,7 +282,7 @@ fn checkleft_gate_exports_pr_description_to_checkleft_subprocess() {
 
 #[test]
 fn checkleft_gate_leaves_pr_description_unset_when_none() {
-    // Callers with no PR body to check (cube pr update / pr push) must not
+    // Callers with no PR body to check (cube pr update) must not
     // fabricate one — checkleft falls through to its own branch/PR-number
     // resolution in that case. Deliberately set an ambient
     // CHECKS_PR_DESCRIPTION in cube's own process env first: `None` must

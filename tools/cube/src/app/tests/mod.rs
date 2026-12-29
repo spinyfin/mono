@@ -24,7 +24,6 @@ mod orphan_bazel_bases_tests;
 mod pr_body_tests;
 mod pr_bookmarks_tests;
 mod pr_confirm_tests;
-mod pr_push_tests;
 mod pr_tests;
 mod pr_update_body_tests;
 mod push_collapse_tests;

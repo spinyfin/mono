@@ -1261,7 +1261,7 @@ fn completeness_reason(completeness: &CiCompleteness) -> Option<String> {
 fn unknown_head_view(pr_url: &str) -> PrChecksView {
     PrChecksView::builder()
         .outcome(PrChecksOutcome::NoData)
-        .error("The latest pushed PR head is unknown. Publish with cube pr update or cube pr push, then retry.")
+        .error("The latest pushed PR head is unknown. Publish with cube pr update, then retry.")
         .pr_url(pr_url)
         .build()
 }

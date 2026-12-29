@@ -1,11 +1,14 @@
 use super::checkleft_tests::CheckleftEnvGuard;
-use super::pr_push_tests::remote_list_github;
 use super::rebase_tests::{CONFLICT_COMMITS_TMPL, failing_cmd};
 use super::support::ENV_MUTEX;
 use super::support::{ExpectedCommand, FakeRunner};
 
 use crate::app::errors::Result;
 use crate::app::workspace_ops::workspace_push;
+
+fn remote_list_github() -> &'static str {
+    "origin\t/Users/bduff/dev/agents/repos/mono\ngithub\tgit@github.com:spinyfin/mono.git\n"
+}
 
 /// `workspace_push` (the testable core of `cube workspace push`, including
 /// rung-0 conflict-ladder pushes) runs the real checkleft push gate against

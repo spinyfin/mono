@@ -44,35 +44,33 @@ fn state_normalizes_merged_over_closed() {
     assert_eq!(gh_pr::state(&open), "OPEN");
 }
 
-/// `find_open_pr_for_branch` replaces `gh pr list` with the REST `pulls`
-/// list endpoint filtered by `head`/`state` query params.
+/// `list_open_prs_for_branch` uses the REST `pulls` list endpoint filtered by
+/// `head`/`state` query params.
 #[test]
-fn find_open_pr_for_branch_uses_rest_list_endpoint() {
+fn list_open_prs_for_branch_uses_rest_list_endpoint() {
     let runner = FakeRunner::new(vec![ExpectedCommand::ok(
         cwd(),
         "gh",
         &["api", "repos/spinyfin/mono/pulls?head=spinyfin:boss/exec_y&state=open"],
         r#"[{"number":123}]"#,
     )]);
-    let number = gh_pr::find_open_pr_for_branch(&runner, &cwd(), OWNER_REPO, "boss/exec_y")
-        .expect("REST list succeeds")
-        .expect("one open PR found");
+    let prs = gh_pr::list_open_prs_for_branch(&runner, &cwd(), OWNER_REPO, "boss/exec_y").expect("REST list succeeds");
     runner.assert_exhausted();
-    assert_eq!(number, 123);
+    assert_eq!(prs.len(), 1);
+    assert_eq!(prs[0]["number"], 123);
 }
 
 #[test]
-fn find_open_pr_for_branch_returns_none_when_list_is_empty() {
+fn list_open_prs_for_branch_returns_empty_when_list_is_empty() {
     let runner = FakeRunner::new(vec![ExpectedCommand::ok(
         cwd(),
         "gh",
         &["api", "repos/spinyfin/mono/pulls?head=spinyfin:boss/exec_z&state=open"],
         "[]",
     )]);
-    let number =
-        gh_pr::find_open_pr_for_branch(&runner, &cwd(), OWNER_REPO, "boss/exec_z").expect("REST list succeeds");
+    let prs = gh_pr::list_open_prs_for_branch(&runner, &cwd(), OWNER_REPO, "boss/exec_z").expect("REST list succeeds");
     runner.assert_exhausted();
-    assert_eq!(number, None);
+    assert!(prs.is_empty());
 }
 
 /// When the REST `pulls` lookup itself fails with a rate-limit-shaped error
