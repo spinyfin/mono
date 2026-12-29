@@ -61,14 +61,13 @@ pub fn spawn_loop(work_db: Arc<WorkDb>, interval: Duration) -> tokio::task::Join
 /// Run a single retention pass with the default policy. Returns a summary;
 /// callers may log it.
 ///
-/// Order: Codex-home and agy-home reclaim first (while pointers exist),
+/// Order: driver-home reclaim first (while pointers exist),
 /// then row prune (which also reclaims Codex/Claude homes that lose their
 /// last pointer), and retains rows whose agy containers still exist.
 pub async fn run_one_pass(work_db: &WorkDb) -> ExecutionRetentionSweepOutcome {
     // Reclaim-before-prune: policy-eligible homes for terminal executions
     // that are about to (or may soon) leave the DB.
-    let _ = crate::codex_home_retention_sweep::run_one_pass(work_db, false).await;
-    let _ = crate::agy_home_retention_sweep::run_one_pass(work_db, false).await;
+    let _ = crate::home_retention_sweep::run_one_pass(work_db, false).await;
 
     let now_epoch = boss_engine_utils::epoch_time::now_epoch_secs();
     match work_db.prune_decided_worker_proposals(now_epoch) {

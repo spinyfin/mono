@@ -1,9 +1,0 @@
-[package]
-name = "boss-engine-grok-home-retention"
-version.workspace = true
-edition.workspace = true
-workspace = "../../../.."
-
-[dependencies]
-anyhow = { workspace = true }
-boss-engine-driver-home-retention = { path = "../driver-home-retention" }

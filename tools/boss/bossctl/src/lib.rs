@@ -300,12 +300,12 @@ enum Command {
     /// `work_executions.driver_runtime_state` — never scans `~/.codex` or
     /// deletes a rollout because its cwd is under a cube workspace. Live
     /// (non-terminal) executions are never touched. A running engine already
-    /// runs this on a background sweep (`codex_home_retention_sweep`); this
+    /// runs this on a background sweep (`home_retention_sweep`); this
     /// verb is for on-demand cleanup between sweeps or while the engine is
     /// stopped.
     CodexHomes {
         #[command(subcommand)]
-        action: homes::CodexHomesAction,
+        action: homes::HomesAction,
     },
     /// Reclaim Boss-owned per-run Grok home containers past retention
     /// policy. Mirrors `codex-homes` — see that verb's doc for the shared
@@ -321,7 +321,7 @@ enum Command {
     /// followed to its target.
     GrokHomes {
         #[command(subcommand)]
-        action: homes::GrokHomesAction,
+        action: homes::HomesAction,
     },
     /// Reclaim Boss-owned per-run Antigravity (`agy`) home containers past
     /// retention policy. Mirrors `grok-homes` — see that verb's doc for the
@@ -338,7 +338,7 @@ enum Command {
     /// directory entry, never followed to its target.
     AgyHomes {
         #[command(subcommand)]
-        action: homes::AgyHomesAction,
+        action: homes::HomesAction,
     },
     /// Inspect and reclaim stored screenshot evidence (`boss attach`).
     ///
@@ -1645,31 +1645,61 @@ async fn dispatch(cli: Cli) -> Result<()> {
         } => executions_prune(cli.json, state_root, older_than_days, keep_per_work_item, dry_run),
         Command::CodexHomes {
             action:
-                homes::CodexHomesAction::Sweep {
+                homes::HomesAction::Sweep {
                     older_than_days,
                     max_total_bytes,
                     dry_run,
                     state_root,
                 },
-        } => homes::codex_homes_sweep(cli.json, state_root, older_than_days, max_total_bytes, dry_run).await,
+        } => {
+            homes::homes_sweep(
+                boss_engine::driver::HARNESS_CODEX,
+                cli.json,
+                state_root,
+                older_than_days,
+                max_total_bytes,
+                dry_run,
+            )
+            .await
+        }
         Command::GrokHomes {
             action:
-                homes::GrokHomesAction::Sweep {
+                homes::HomesAction::Sweep {
                     older_than_days,
                     max_total_bytes,
                     dry_run,
                     state_root,
                 },
-        } => homes::grok_homes_sweep(cli.json, state_root, older_than_days, max_total_bytes, dry_run).await,
+        } => {
+            homes::homes_sweep(
+                boss_engine::driver::HARNESS_GROK,
+                cli.json,
+                state_root,
+                older_than_days,
+                max_total_bytes,
+                dry_run,
+            )
+            .await
+        }
         Command::AgyHomes {
             action:
-                homes::AgyHomesAction::Sweep {
+                homes::HomesAction::Sweep {
                     older_than_days,
                     max_total_bytes,
                     dry_run,
                     state_root,
                 },
-        } => homes::agy_homes_sweep(cli.json, state_root, older_than_days, max_total_bytes, dry_run).await,
+        } => {
+            homes::homes_sweep(
+                boss_engine::driver::HARNESS_AGY,
+                cli.json,
+                state_root,
+                older_than_days,
+                max_total_bytes,
+                dry_run,
+            )
+            .await
+        }
         Command::Attachments {
             action: AttachmentsAction::List { work_item, state_root },
         } => attachments_list(cli.json, state_root, work_item),
@@ -1905,7 +1935,7 @@ fn attachments_list(json: bool, state_root: Option<PathBuf>, work_item: Option<S
 }
 
 /// `bossctl attachments sweep` — on-demand evidence retention. Mirrors
-/// [`homes::grok_homes_sweep`]: same age + total-bytes policy shape, same
+/// [`homes::homes_sweep`]: same age + total-bytes policy shape, same
 /// `--dry-run`, same "a running engine already does this on a schedule".
 async fn attachments_sweep(
     json: bool,

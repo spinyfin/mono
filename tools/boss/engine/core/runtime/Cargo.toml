@@ -68,7 +68,6 @@ boss-editorial = { path = "../../editorial" }
 boss-engine-design-docs = { path = "../../design-docs" }
 boss-engine-codex-hook-trust = { path = "../../codex-hook-trust" }
 boss-engine-codex-rollout = { path = "../../codex-rollout" }
-boss-engine-codex-rollout-retention = { path = "../../codex-rollout-retention" }
 boss-engine-completion = { path = "../../completion" }
 boss-engine-coordinator-chat = { path = "../../coordinator-chat" }
 boss-engine-coordinator-instances = { path = "../../coordinator-instances" }
@@ -82,8 +81,6 @@ boss-engine-merge-freshness = { path = "../../merge-freshness" }
 boss-engine-merge-poller = { path = "../../merge-poller" }
 boss-engine-driver-quota = { path = "../../driver-quota" }
 boss-engine-attachments = { path = "../../attachments" }
-boss-engine-agy-home-retention = { path = "../../agy-home-retention" }
-boss-engine-grok-home-retention = { path = "../../grok-home-retention" }
 boss-engine-offsite-backup = { path = "../../offsite-backup" }
 boss-engine-effort = { path = "../../effort" }
 boss-feature-flags = { path = "../../feature-flags" }
