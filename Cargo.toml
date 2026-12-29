@@ -306,7 +306,6 @@ rayon = "1.10"
 # Ed25519 for the signed spoke release manifest: sign in the release step,
 # verify on the host. Already in the graph through rustls and rcgen.
 ring = "0.17.14"
-rsa = "0.9"
 regex = "1.11.1"
 reqwest = { version = "0.13.2", default-features = false, features = ["rustls-no-provider"] }
 rpassword = "7.5.0"

@@ -195,10 +195,11 @@ mod tests {
             .and(path("/repos/owner/repo/installation"))
             .respond_with(AdvanceClockRespond {
                 clock_ms: Arc::clone(&clock_ms),
-                // Consume 90ms of a 100ms budget during discovery; if the
+                // Consume 9990ms of a 10s budget during discovery; if the
                 // exchange shared this clock, only 10ms would remain (<= 20ms
-                // base_delay), preventing the retry.
-                advance_ms: 90,
+                // base_delay), preventing the retry. Scaling the fake budget
+                // up keeps real HTTP requests from being clamped to 100ms.
+                advance_ms: 9_990,
                 template: ResponseTemplate::new(200).set_body_json(serde_json::json!({ "id": 55 })),
             })
             .mount(&server)
@@ -218,7 +219,7 @@ mod tests {
             base_delay: Duration::from_millis(20),
             max_delay: Duration::from_millis(20),
             jitter: false,
-            budget: Duration::from_millis(100),
+            budget: Duration::from_secs(10),
         };
         let token = acquire_token_with_separate_budgets(
             "test-jwt",
@@ -234,5 +235,40 @@ mod tests {
 
         assert_eq!(token, "ghs_fresh_budget");
         assert_eq!(exchange_attempts.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn acquire_token_uses_configured_installation_id() {
+        http_retry::ensure_rustls_provider();
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/app/installations/77/access_tokens"))
+            .respond_with(ResponseTemplate::new(201).set_body_json(serde_json::json!({ "token": "ghs_configured" })))
+            .mount(&server)
+            .await;
+
+        let retry = GithubRetryPolicy {
+            max_attempts: 2,
+            base_delay: Duration::from_millis(20),
+            max_delay: Duration::from_millis(20),
+            jitter: false,
+            budget: Duration::from_secs(10),
+        };
+        let token = acquire_token_with_separate_budgets(
+            "test-jwt",
+            Some("77"),
+            "owner/repo",
+            &server.uri(),
+            &retry,
+            Duration::from_secs(5),
+            Instant::now,
+        )
+        .await
+        .expect("configured installation id should skip discovery and exchange directly");
+
+        assert_eq!(token, "ghs_configured");
+        let received = server.received_requests().await.expect("received requests");
+        assert_eq!(received.len(), 1);
+        assert_eq!(received[0].url.path(), "/app/installations/77/access_tokens");
     }
 }

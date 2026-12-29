@@ -23,8 +23,8 @@ pub struct AppCreds {
     pub app_id: String,
     /// RSA private key in PEM format (PKCS#1 or PKCS#8). Never log.
     pub private_key_pem: String,
-    /// Optional pre-configured installation ID. When `None`,
-    /// [`acquire_installation_token`] discovers it via the GitHub API.
+    /// Optional pre-configured installation ID. When `None`, callers pass the
+    /// repository to [`discover_installation_id`] to resolve it via the GitHub API.
     pub installation_id: Option<String>,
 }
 
@@ -160,25 +160,6 @@ pub async fn exchange_for_installation_token(
     )
     .await?;
     parse_installation_token(&bytes).context("parsing installation token response")
-}
-
-/// Sign a JWT, optionally discover the installation ID, and exchange it for a
-/// short-lived installation access token.
-pub async fn acquire_installation_token(
-    creds: &AppCreds,
-    owner_repo: &str,
-    base_url: &str,
-    user_agent: &str,
-    settings: &RetrySettings<'_>,
-) -> Result<String> {
-    http_retry::ensure_rustls_provider();
-    let client = reqwest::Client::new();
-    let jwt = build_jwt(&creds.app_id, creds.private_key_pem.as_bytes())?;
-    let installation_id = match &creds.installation_id {
-        Some(id) => id.clone(),
-        None => discover_installation_id(owner_repo, &jwt, base_url, &client, user_agent, settings).await?,
-    };
-    exchange_for_installation_token(&installation_id, &jwt, base_url, &client, user_agent, settings).await
 }
 
 async fn send_github_json(
@@ -393,50 +374,5 @@ mod tests {
             msg.contains("Bad credentials"),
             "error should include body excerpt: {msg}"
         );
-    }
-
-    #[tokio::test]
-    async fn acquire_installation_token_uses_configured_installation_id() {
-        let server = MockServer::start().await;
-        Mock::given(method("POST"))
-            .and(path("/app/installations/77/access_tokens"))
-            .respond_with(ResponseTemplate::new(201).set_body_json(serde_json::json!({ "token": "ghs_acquired" })))
-            .mount(&server)
-            .await;
-
-        let creds = AppCreds {
-            app_id: "app-123".into(),
-            private_key_pem: TEST_ONLY_RSA_KEY_NOT_A_SECRET_PRIVATE_PEM.into(),
-            installation_id: Some("77".into()),
-        };
-        let token = acquire_installation_token(&creds, "owner/repo", &server.uri(), "test-ua", &test_settings())
-            .await
-            .unwrap();
-        assert_eq!(token, "ghs_acquired");
-    }
-
-    #[tokio::test]
-    async fn acquire_installation_token_discovers_installation_when_id_absent() {
-        let server = MockServer::start().await;
-        Mock::given(method("GET"))
-            .and(path("/repos/owner/repo/installation"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({ "id": 55 })))
-            .mount(&server)
-            .await;
-        Mock::given(method("POST"))
-            .and(path("/app/installations/55/access_tokens"))
-            .respond_with(ResponseTemplate::new(201).set_body_json(serde_json::json!({ "token": "ghs_discovered" })))
-            .mount(&server)
-            .await;
-
-        let creds = AppCreds {
-            app_id: "app-456".into(),
-            private_key_pem: TEST_ONLY_RSA_KEY_NOT_A_SECRET_PRIVATE_PEM.into(),
-            installation_id: None,
-        };
-        let token = acquire_installation_token(&creds, "owner/repo", &server.uri(), "test-ua", &test_settings())
-            .await
-            .unwrap();
-        assert_eq!(token, "ghs_discovered");
     }
 }
