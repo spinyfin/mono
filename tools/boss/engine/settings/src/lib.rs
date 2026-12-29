@@ -495,8 +495,18 @@ pub const MERGE_FRESHNESS_MAX_BASE_AGE_HOURS_SETTING: &str = "merge.freshness_ma
 pub const COORDINATOR_THREAD_INACTIVITY_HOURS_SETTING: &str = "coordinator.thread_inactivity_hours";
 pub const COORDINATOR_HISTORY_RETENTION_DAYS_SETTING: &str = "coordinator.history_retention_days";
 
-/// Integer settings. Read with [`SettingsStore::get_int`]; applied at
-/// engine start (a restart picks up an edited file).
+/// Integer settings. Read with [`SettingsStore::get_int`]. [`SettingsStore::set_int`]
+/// updates the in-memory value immediately and persists it; a hand edit of
+/// `settings.toml` is picked up on the next engine start. Whether a runtime
+/// change takes effect live depends on when the consumer reads the key:
+///
+/// - Startup-only: `host_load.sample_interval_seconds` and
+///   `host_load.retention_days` are read once when the sampler starts.
+/// - Live: `coordinator.thread_inactivity_hours` and
+///   `coordinator.history_retention_days` on each lifecycle sweep;
+///   `kiro.credit_allowance` and `kiro.billing_period_days` on each quota
+///   calibration; `merge.freshness_max_base_age_hours` on each freshness
+///   check.
 ///
 /// In `settings.toml` write the key quoted, as the store itself does
 /// (`"host_load.retention_days" = 14`); the nested-table form
@@ -1213,22 +1223,30 @@ mod tests {
 
         let snap = store.snapshot_int_settings();
         assert_eq!(snap.len(), INT_REGISTRY.len());
+        let inactivity_spec = INT_REGISTRY
+            .iter()
+            .find(|spec| spec.key == COORDINATOR_THREAD_INACTIVITY_HOURS_SETTING)
+            .expect("inactivity spec");
         let inactivity = snap
             .iter()
             .find(|s| s.key == COORDINATOR_THREAD_INACTIVITY_HOURS_SETTING)
             .unwrap();
-        assert_eq!(inactivity.default_value, 72);
-        assert_eq!(inactivity.value, 72);
-        assert_eq!(inactivity.min, 1);
-        assert_eq!(inactivity.max, 720);
+        assert_eq!(inactivity.default_value, inactivity_spec.default);
+        assert_eq!(inactivity.value, inactivity_spec.default);
+        assert_eq!(inactivity.min, inactivity_spec.min);
+        assert_eq!(inactivity.max, inactivity_spec.max);
+        let retention_spec = INT_REGISTRY
+            .iter()
+            .find(|spec| spec.key == COORDINATOR_HISTORY_RETENTION_DAYS_SETTING)
+            .expect("retention spec");
         let retention = snap
             .iter()
             .find(|s| s.key == COORDINATOR_HISTORY_RETENTION_DAYS_SETTING)
             .unwrap();
-        assert_eq!(retention.default_value, 0);
-        assert_eq!(retention.value, 0);
-        assert_eq!(retention.min, 0);
-        assert_eq!(retention.max, 3650);
+        assert_eq!(retention.default_value, retention_spec.default);
+        assert_eq!(retention.value, retention_spec.default);
+        assert_eq!(retention.min, retention_spec.min);
+        assert_eq!(retention.max, retention_spec.max);
 
         store.set("default_pr_draft_mode", true).unwrap();
         store.set_string(COORDINATOR_MODEL_SETTING, "sonnet").unwrap();
@@ -1248,22 +1266,22 @@ mod tests {
         // Out-of-range and unknown writes fail without mutating memory or disk.
         assert!(
             reloaded
-                .set_int(COORDINATOR_THREAD_INACTIVITY_HOURS_SETTING, 0)
+                .set_int(COORDINATOR_THREAD_INACTIVITY_HOURS_SETTING, inactivity_spec.min - 1)
                 .is_err()
         );
         assert!(
             reloaded
-                .set_int(COORDINATOR_THREAD_INACTIVITY_HOURS_SETTING, 721)
+                .set_int(COORDINATOR_THREAD_INACTIVITY_HOURS_SETTING, inactivity_spec.max + 1)
                 .is_err()
         );
         assert!(
             reloaded
-                .set_int(COORDINATOR_HISTORY_RETENTION_DAYS_SETTING, -1)
+                .set_int(COORDINATOR_HISTORY_RETENTION_DAYS_SETTING, retention_spec.min - 1)
                 .is_err()
         );
         assert!(
             reloaded
-                .set_int(COORDINATOR_HISTORY_RETENTION_DAYS_SETTING, 3651)
+                .set_int(COORDINATOR_HISTORY_RETENTION_DAYS_SETTING, retention_spec.max + 1)
                 .is_err()
         );
         assert!(reloaded.set_int("unknown.int", 5).is_err());

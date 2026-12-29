@@ -382,7 +382,7 @@ Ongoing-effort threads do not exist yet. Their clearing and expiry rules belong 
 
 #### Settings and history retention
 
-The sweep reads both settings through `SettingsStore::get_int` on every pass. `boss-engine-settings` loads integer settings from `settings.toml` at engine start, so an edit takes effect on restart until integers gain a runtime transport and Coordinator settings controls.
+The sweep reads both settings through `SettingsStore::get_int` on every pass. Both can be changed at runtime from Coordinator settings and apply on the next sweep.
 
 `coordinator.history_retention_days` (default `0` = keep forever, `0`–`3650`), when non-zero, permanently deletes turns that ended before the cutoff, with their items, search rows and thread tags, and the images no remaining item refers to. Sessions and threads are kept. The engine remembers the cutoff so a replayed transcript cannot restore a deleted turn. Retention still runs when `coordinator_threads` is off, because history is kept either way.
 

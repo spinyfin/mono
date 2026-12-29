@@ -1,5 +1,4 @@
-//! Settings and off-machine backup RPC handlers, split out of `engine_meta.rs`
-//! to keep that file under the line-count limit.
+//! Settings and off-machine backup RPC handlers.
 
 use super::*;
 

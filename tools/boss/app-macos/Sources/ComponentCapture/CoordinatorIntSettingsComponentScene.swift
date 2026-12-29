@@ -12,6 +12,7 @@ enum CoordinatorIntSettingsComponentScene {
         "custom-retention",
         "validation-error",
         "saving",
+        "confirm-shorten",
     ]
 
     static let scene = ComponentCaptureScene(
@@ -25,6 +26,32 @@ enum CoordinatorIntSettingsComponentScene {
     )
 
     static func makeView(state: String, size: CGSize) -> some View {
+        if state == "confirm-shorten" {
+            // System `confirmationDialog` chrome is not painted in a
+            // never-presented capture window. This is the same title,
+            // message, and confirm button the dialog uses.
+            return AnyView(
+                VStack(alignment: .leading, spacing: 16) {
+                    Text(CoordinatorSettingsPresentation.historyRetentionConfirmTitle)
+                        .font(.headline)
+                    Text(CoordinatorSettingsPresentation.historyRetentionConfirmMessage(days: 9))
+                        .font(.body)
+                        .fixedSize(horizontal: false, vertical: true)
+                    HStack(spacing: 12) {
+                        Button(CoordinatorSettingsPresentation.historyRetentionConfirmButtonTitle, role: .destructive) {}
+                        Button("Cancel", role: .cancel) {}
+                    }
+                    Divider()
+                    Text("Presented when History Retention Apply or Return would shorten retention.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                .padding(20)
+                .frame(width: size.width, height: size.height, alignment: .topLeading)
+                .background(Color(nsColor: .windowBackgroundColor))
+            )
+        }
+
         let model = ComponentCaptureContext.makeDisconnectedModel()
         model.engineSettings = [
             EngineSetting(
@@ -138,9 +165,11 @@ enum CoordinatorIntSettingsComponentScene {
             model.pendingIntSettingKeys.insert(CoordinatorSettingKey.historyRetentionDays)
         }
 
-        return WorkerSettingsPane()
-            .environmentObject(model)
-            .frame(width: size.width, height: size.height, alignment: .topLeading)
-            .background(Color(nsColor: .windowBackgroundColor))
+        return AnyView(
+            WorkerSettingsPane()
+                .environmentObject(model)
+                .frame(width: size.width, height: size.height, alignment: .topLeading)
+                .background(Color(nsColor: .windowBackgroundColor))
+        )
     }
 }
