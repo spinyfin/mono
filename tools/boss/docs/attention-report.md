@@ -45,7 +45,7 @@ Aggregates `work_attention_items` across the fleet:
 
 ### 4. Automation-created tasks (`automation_tasks`)
 
-Counts open non-revision tasks created by automated sources (`source_automation_id IS NOT NULL`, `bg_coordinator*` excluding `bg_coordinator:followup_card:*` decision cards, `engine_auto`, `deferred-scope:*`, `boothby:*`, `pr_review:post_merge:*`, and `external_tracker_sync`):
+Counts open non-revision tasks created by automated sources (`source_automation_id IS NOT NULL`, `bg_coordinator*` excluding `bg_coordinator:followup_card:*` decision cards, `engine_auto`, `deferred-scope:*`, `pr_review:post_merge:*`, and `external_tracker_sync`):
 
 - `not_started_over_14d`: `status = 'todo'`, no `work_executions` row with `started_at IS NOT NULL`, and age at least 14 days, broken down by source when non-zero.
 - `open_automation_tasks`: total currently open (`status NOT IN ('done', 'archived')`) tasks from those automated sources.

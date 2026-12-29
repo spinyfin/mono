@@ -719,8 +719,11 @@ impl WorkDb {
     /// Like [`Self::dismiss_attention`] but attributes the dismissal to
     /// `actor`.
     ///
-    /// Both the group path and the `atn_…` member path (via
-    /// [`Self::set_member_answer_state`]) record `actor`.
+    /// Only the `atn_…` member path records `actor` (as `answer_actor`, via
+    /// [`Self::set_member_answer_state`]). A group dismissal does not persist
+    /// `actor`: its `UPDATE` sets only `state`, `dismissed_at`, and
+    /// `dismissed_reason`, and any staged follow-up proposals are marked
+    /// rejected by [`boss_protocol::ProposalDecider::Human`].
     pub fn dismiss_attention_as_actor(&self, id: &str, reason: Option<String>, actor: &str) -> Result<AttentionGroup> {
         let normalized_reason = reason.as_deref().map(str::trim).filter(|s| !s.is_empty());
         if id.starts_with("atn_") {

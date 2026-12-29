@@ -2,12 +2,10 @@
 //! "mini-coordinator" answer-agent run against a `question`-classified doc
 //! comment (P3a of `comment-triggered-document-revisions.md`).
 //!
-//! Deliberately parallels the `magic_wand_dispatches` CRUD in
-//! [`super::comments`]: a shared column list that must match
-//! [`map_answer_agent_run`], an insert that re-selects the created row, and a
-//! guarded completion transition (`running` → `replied`/`failed`). The table
-//! is comment-keyed with a per-run row, differing from magic-wand only in the
-//! `thread_turn` / `workspace_lease_id` / `reply_body` columns and the
+//! Uses a shared column list that must match [`map_answer_agent_run`], an
+//! insert that re-selects the created row, and a guarded completion transition
+//! (`running` → `replied`/`failed`). Rows are comment-keyed with a per-run
+//! record carrying `thread_turn`, `workspace_lease_id`, `reply_body`, and the
 //! distinct `answer_agent` capability profile.
 
 use super::*;

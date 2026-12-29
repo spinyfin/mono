@@ -118,14 +118,13 @@ fn actor_label(actor: &str) -> &str {
     match actor {
         "human" => "the owner",
         "boss" | "coordinator" | "bg_coordinator" => "the coordinator",
-        "boothby" => "Boothby",
         "engine" | "progression" => "Boss",
         other => other,
     }
 }
 
 fn is_deliberate_delete_actor(actor: &str) -> bool {
-    matches!(actor, "human" | "boss" | "coordinator" | "bg_coordinator" | "boothby")
+    matches!(actor, "human" | "boss" | "coordinator" | "bg_coordinator")
 }
 
 fn work_snapshot(db: &WorkDb, id: &str, provenance_notices: bool) -> Result<Option<WorkSnapshot>> {
